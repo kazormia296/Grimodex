@@ -162,19 +162,22 @@ describe("listPlacedBeatsFromJson", () => {
     );
   });
 
-  it("mention の label 欠損時は id にフォールバックする", () => {
-    const doc = {
-      type: "doc",
-      content: [
-        {
-          type: "sceneBeat",
-          attrs: { id: "b1", beatType: "free", pov: null },
-          content: [{ type: "mention", attrs: { id: "char-1" } }],
-        },
-      ],
-    };
-    expect(listPlacedBeatsFromJson(doc)[0].instructions).toBe("@char-1");
-  });
+  it.each([{ id: "char-1" }, { id: "char-1", label: "" }])(
+    "表示名のない mention は指示文に何も足さない: %j",
+    (attrs) => {
+      const doc = {
+        type: "doc",
+        content: [
+          {
+            type: "sceneBeat",
+            attrs: { id: "b1" },
+            content: [{ type: "mention", attrs }],
+          },
+        ],
+      };
+      expect(listPlacedBeatsFromJson(doc)[0].instructions).toBe("");
+    },
+  );
 });
 
 describe("extractBeatTextFromJson", () => {
@@ -203,10 +206,12 @@ describe("extractBeatTextFromNode / listPlacedBeats (live doc)", () => {
       type: "sceneBeat",
       attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
       content: [
+        { type: "mention", attrs: { id: "c2" } },
         {
           type: "mention",
           attrs: { id: "char-1", label: "主人公", role: "actor" },
         },
+        { type: "mention", attrs: { id: "c3", label: "" } },
         { type: "text", text: " が裏切る" },
       ],
     });

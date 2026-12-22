@@ -555,3 +555,42 @@ describe("get_codex_entry の legacy 特性", () => {
     legacyReadInvokeBridge.reset();
   });
 });
+
+it("get_codex_entry は本文の JSON を保ち、項目・詳細定義・値・子の版を返す", async () => {
+  await setWorld(MAIN_S1);
+  const expected = [];
+  for (const [table, kind, id] of [
+    ["codex_entries", "codex_entry", "ge-normal"],
+    ["codex_detail_definitions", "codex_detail_definition", "ge-def-age"],
+    ["codex_detail_values", "codex_detail_value", "ge-value-normal-age"],
+    ["codex_detail_definitions", "codex_detail_definition", "ge-def-secret"],
+    ["codex_entries", "codex_entry", "ge-normal-child"],
+  ] as const) {
+    await invoke("db_execute", {
+      sql: `UPDATE ${table} SET version = ? WHERE id = ?`,
+      params: [expected.length + 11, id],
+      method: "run",
+    });
+    const { rows } = await invoke<{ rows: { version: number }[] }>(
+      "db_execute",
+      {
+        sql: `SELECT version FROM ${table} WHERE id = ?`,
+        params: [id],
+        method: "all",
+      },
+    );
+    expect(rows[0]?.version).toBeGreaterThan(0);
+    expected.push({
+      sourceKind: kind,
+      sourceId: id,
+      version: String(rows[0]!.version),
+    });
+  }
+  const legacy = await run("ge-normal");
+  const recorded = await run("ge-normal", { includeSourceBasis: true });
+  expect(legacy.error).toBeUndefined();
+  expect(recorded.error).toBeUndefined();
+  expect(legacy).not.toHaveProperty("sourceBasis");
+  expect(JSON.stringify(recorded.content)).toBe(JSON.stringify(legacy.content));
+  expect(recorded.sourceBasis).toEqual(expected);
+});

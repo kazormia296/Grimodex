@@ -2,12 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-const { mockEditUnplacedBeat, mockLoadBeatTextByIndex } = vi.hoisted(() => ({
+const { mockEditUnplacedBeat, mockLoadBeatById } = vi.hoisted(() => ({
   mockEditUnplacedBeat: vi.fn(),
-  mockLoadBeatTextByIndex: vi.fn(),
+  mockLoadBeatById: vi.fn(),
 }));
-const { mockToastError } = vi.hoisted(() => ({
+const { mockToastError, mockToastInfo } = vi.hoisted(() => ({
   mockToastError: vi.fn(),
+  mockToastInfo: vi.fn(),
 }));
 
 vi.mock("@/features/editor/InlineSynopsisEditor", () => ({
@@ -21,13 +22,14 @@ vi.mock("@/features/editor/InlineSynopsisEditor", () => ({
 }));
 vi.mock("@/features/editor/beat/editUnplacedBeatFromGrid", () => ({
   editUnplacedBeatFromGrid: mockEditUnplacedBeat,
-  loadBeatTextByIndex: mockLoadBeatTextByIndex,
+  loadBeatTextById: mockLoadBeatById,
 }));
 vi.mock("sonner", () => ({
-  toast: { error: mockToastError },
+  toast: { error: mockToastError, info: mockToastInfo },
 }));
 
 import { GridCardBody } from "../GridCardBody";
+import { GridBeatWriteRejected } from "@/features/editor/beat/addUnplacedBeatFromGrid";
 import { useGridStore } from "../gridStore";
 import {
   _resetQuiescenceParticipantsForTests,
@@ -38,9 +40,17 @@ import {
 beforeEach(() => {
   _resetQuiescenceParticipantsForTests();
   vi.clearAllMocks();
-  mockLoadBeatTextByIndex.mockResolvedValue({
+  mockLoadBeatById.mockResolvedValue({
     id: "beat-1",
     text: "Beat A",
+    // 開いた時の行（編集の before）。
+    before: {
+      id: "beat-1",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: [{ type: "text", text: "Beat A" }],
+    },
   });
   // Reset global card tab mode between tests.
   useGridStore.getState().setCardTabMode("auto");
@@ -362,6 +372,28 @@ describe("GridCardBody", () => {
     expect(container.querySelector(".line-clamp-2")).not.toBeNull();
   });
 
+  it.each([{ ids: undefined }, { ids: [""] }])(
+    "番号が付いていない間はダブルクリックで読込も編集も始めない（$ids）",
+    ({ ids }) => {
+      const onEditingChange = vi.fn();
+      render(
+        <GridCardBody
+          nodeId="n1"
+          synopsis={null}
+          unplacedBeatIds={ids}
+          unplacedBeatPreview={'["Beat A"]'}
+          showSynopsis={false}
+          showBeats={true}
+          onEditingChange={onEditingChange}
+        />,
+      );
+      fireEvent.doubleClick(screen.getByText("Beat A"));
+      expect(mockLoadBeatById).not.toHaveBeenCalled();
+      expect(onEditingChange).not.toHaveBeenCalled();
+      expect(collectQuiescenceParticipantRecovery()).toEqual([]);
+    },
+  );
+
   it("既存 Beat 編集は unmount 時にも onEditingChange を均衡させる", async () => {
     const onEditingChange = vi.fn();
     const { unmount } = render(
@@ -369,6 +401,7 @@ describe("GridCardBody", () => {
         nodeId="n1"
         synopsis={null}
         unplacedBeatPreview={JSON.stringify(["Beat A"])}
+        unplacedBeatIds={["beat-1"]}
         showSynopsis={false}
         showBeats={true}
         onEditingChange={onEditingChange}
@@ -379,6 +412,7 @@ describe("GridCardBody", () => {
     await waitFor(() => {
       expect(screen.getByRole("textbox")).toBeDefined();
     });
+    expect(mockLoadBeatById).toHaveBeenCalledWith("n1", "beat-1");
     expect(onEditingChange).toHaveBeenLastCalledWith(true);
 
     unmount();
@@ -389,10 +423,11 @@ describe("GridCardBody", () => {
 
   it("既存 Beat の hydrate 失敗を通知し、編集 pin を必ず解除する", async () => {
     const onEditingChange = vi.fn();
-    mockLoadBeatTextByIndex.mockRejectedValueOnce(new Error("read failed"));
+    mockLoadBeatById.mockRejectedValueOnce(new Error("read failed"));
     render(
       <GridCardBody
         nodeId="n1"
+        unplacedBeatIds={["beat-1"]}
         synopsis={null}
         unplacedBeatPreview={JSON.stringify(["Beat A"])}
         showSynopsis={false}
@@ -413,6 +448,37 @@ describe("GridCardBody", () => {
     expect(mockEditUnplacedBeat).not.toHaveBeenCalled();
   });
 
+  it("ルビを含む Beat は Grid の欄を開かず、本文の画面で直すよう知らせる", async () => {
+    mockLoadBeatById.mockResolvedValueOnce({
+      id: "beat-1",
+      text: "Beat A",
+      hasRuby: true,
+    });
+    const onEditingChange = vi.fn();
+    render(
+      <GridCardBody
+        nodeId="n1"
+        unplacedBeatIds={["beat-1"]}
+        synopsis={null}
+        unplacedBeatPreview={JSON.stringify(["Beat A"])}
+        showSynopsis={false}
+        showBeats={true}
+        onEditingChange={onEditingChange}
+      />,
+    );
+
+    fireEvent.doubleClick(screen.getByText("Beat A"));
+
+    await waitFor(() => {
+      expect(mockToastInfo).toHaveBeenCalledWith(
+        "ルビを含む Beat は、本文の画面で直してください",
+      );
+    });
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(onEditingChange.mock.calls).toEqual([[true], [false]]);
+    expect(mockEditUnplacedBeat).not.toHaveBeenCalled();
+  });
+
   it("保存失敗した既存 Beat draft をstrict retryまで保持する", async () => {
     mockEditUnplacedBeat
       .mockRejectedValueOnce(new Error("disk full"))
@@ -420,6 +486,7 @@ describe("GridCardBody", () => {
     render(
       <GridCardBody
         nodeId="n1"
+        unplacedBeatIds={["beat-1"]}
         synopsis={null}
         unplacedBeatPreview={JSON.stringify(["Beat A"])}
         showSynopsis={false}
@@ -448,5 +515,36 @@ describe("GridCardBody", () => {
     await waitFor(() =>
       expect(screen.queryByRole("textbox")).not.toBeInTheDocument(),
     );
+  });
+
+  it("拒まれた既存 Beat の編集は、その場面の拒否の文を出す（保存されなかったので error、8 秒）", async () => {
+    mockEditUnplacedBeat.mockRejectedValueOnce(
+      new GridBeatWriteRejected("placed"),
+    );
+    render(
+      <GridCardBody
+        nodeId="n1"
+        unplacedBeatIds={["beat-1"]}
+        synopsis={null}
+        unplacedBeatPreview={JSON.stringify(["Beat A"])}
+        showSynopsis={false}
+        showBeats={true}
+      />,
+    );
+
+    fireEvent.doubleClick(screen.getByText("Beat A"));
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, { target: { value: "拒まれる Beat" } });
+    fireEvent.blur(input);
+
+    await waitFor(() =>
+      expect(mockToastError).toHaveBeenCalledWith(
+        "この Beat は本文に配置されているため、ここでは変更できません。",
+        { id: "grid-write-rejected:n1", duration: 8000 },
+      ),
+    );
+    // 一回の拒否は一件の文。別の種類（info）は出さない。
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+    expect(mockToastInfo).not.toHaveBeenCalled();
   });
 });

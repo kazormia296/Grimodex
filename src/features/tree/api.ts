@@ -1,8 +1,9 @@
 import { db } from "@/db/client";
 import { treeNodes } from "@/db/schema";
 import { eq, and, isNull, isNotNull, inArray, lt } from "drizzle-orm";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
+import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
 import {
   trackSceneContentWrite,
   awaitPendingSceneContentWrite,
@@ -29,11 +30,12 @@ import {
   type CanonicalWriteReceipt,
 } from "@/features/native-writes/writeContext";
 import {
-  runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
-  runTimelapseMutation,
+  runOrdinaryTimelapseMutation,
   type TimelapseDocumentIdentity,
 } from "@/features/timelapse/bodyWriteMode";
+import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 import type {
   TimelapseCoverageProof,
   TimelapseDocumentRef,
@@ -77,16 +79,12 @@ function publishPersistedTreeNodeMutation(
  * array string. Centralised here so every writer of `unplaced_beats_doc` keeps
  * the cache in sync without callers having to remember.
  */
-function deriveUnplacedPreview(unplacedBeatsDoc: string): string | null {
+function deriveUnplacedPreview(unplacedBeatsDoc: string) {
   try {
     const parsed: unknown = JSON.parse(unplacedBeatsDoc);
-    if (!Array.isArray(parsed)) return null;
-    const out = extractUnplacedBeatPreview(
-      parsed as { content: { text?: string }[] }[],
-    );
-    return out === "[]" ? null : out;
+    return buildUnplacedBeatPreview(Array.isArray(parsed) ? parsed : []);
   } catch {
-    return null;
+    return buildUnplacedBeatPreview([]);
   }
 }
 
@@ -99,8 +97,18 @@ export type TreeNode = typeof treeNodes.$inferSelect;
 export type NewTreeNode = typeof treeNodes.$inferInsert;
 export type NodeType = "folder" | "scene" | "note";
 
+type TreeNodeExpectedFields = Partial<
+  Record<"title" | "synopsis" | "intent", string | null>
+>;
+
+type SceneBeatsTarget = {
+  liveSceneFileBacked: boolean;
+  sceneIncarnationId: string;
+};
+
 export interface TreeNodeUpdateOptions {
   writeContext?: CanonicalWriteContext;
+  expectedFields?: TreeNodeExpectedFields;
   /** Permit only a draft that was queued before lifecycle quiescence. */
   preexistingDraft?: boolean;
 }
@@ -396,8 +404,25 @@ export async function loadProjectNarrativeSourceRows(
   return orderedRows;
 }
 
-export async function getNode(id: string): Promise<TreeNode | undefined> {
-  const rows = await db.select().from(treeNodes).where(eq(treeNodes.id, id));
+type NodeAiSettings = Pick<TreeNode, "id" | "nodeType" | "contextMode">;
+export function getNode(
+  id: string,
+  projection: "ai",
+): Promise<NodeAiSettings | undefined>;
+export function getNode(id: string): Promise<TreeNode | undefined>;
+export async function getNode(
+  id: string,
+  projection?: "ai",
+): Promise<NodeAiSettings | undefined> {
+  const query =
+    projection === "ai"
+      ? db.select({
+          id: treeNodes.id,
+          nodeType: treeNodes.nodeType,
+          contextMode: treeNodes.contextMode,
+        })
+      : db.select();
+  const rows = await query.from(treeNodes).where(eq(treeNodes.id, id));
   return rows[0];
 }
 
@@ -623,6 +648,8 @@ export async function createNode(
     timelapseDocumentIdentity?: TimelapseDocumentIdentity;
     /** Only the Undo of a delete passes this (DR-UND-1). */
     restoreState?: TreeNodeRestoreState;
+    /** Only the scan import passes this (see `runScanStagingMutation`). */
+    scanStagingImport?: boolean;
   } = {},
 ): Promise<TreeNodeWriteResult> {
   const writeContext = options.writeContext ?? createCanonicalWriteContext();
@@ -638,14 +665,19 @@ export async function createNode(
             title: data.title,
           },
           restoreState: options.restoreState,
+          requireScanStaging: options.scanStagingImport || undefined,
         }).filter(([, value]) => value !== undefined),
       ),
     });
     commitHistoryWriteContext(writeContext);
     return hideTreeWriteReceipt(result);
   };
+  // A staging project has no open editor or history to fence.
+  if (options.scanStagingImport) {
+    return runScanStagingMutation(data.projectId, write);
+  }
   if (!Object.prototype.hasOwnProperty.call(data, "content")) {
-    return runTimelapseMutation(data.projectId, write);
+    return runOrdinaryTimelapseMutation(data.projectId, write);
   }
   const documentIdentity: TimelapseDocumentIdentity | undefined =
     options.timelapseDocumentIdentity ??
@@ -658,7 +690,7 @@ export async function createNode(
           storage: "database",
         }
       : undefined);
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     {
       projectId: data.projectId,
       ...(documentIdentity ? { documentIdentity } : {}),
@@ -679,6 +711,7 @@ async function patchTreeNodeNative(
     bumpVersion: boolean;
     updatedAt?: string;
     writeContext?: LegacyTreeRestoreWriteContext | CanonicalWriteContext;
+    expectedFields?: TreeNodeExpectedFields | SceneBeatsTarget;
     timelapseDocStepCoverage?: TimelapseCoverageProof;
   },
 ): Promise<TreeNodeWriteResult> {
@@ -729,6 +762,9 @@ async function patchTreeNodeNative(
     patch: Object.fromEntries(
       Object.entries(patch).filter(([, value]) => value !== undefined),
     ),
+    ...(options.expectedFields === undefined
+      ? {}
+      : { expectedFields: options.expectedFields }),
     bumpVersion: options.bumpVersion,
     updatedAt: options.updatedAt ?? nextTreeNodeMutationTimestamp(),
     ...(options.baseVersion === undefined
@@ -859,6 +895,14 @@ export function updateNode(
           },
           { writeContext: options.writeContext },
         );
+        // この書込みは本文もビートも変えず、版だけを進める。開いている画面へ引き継がないと、
+        // 後の Grid のビートの引き継ぎが届かず、本文の保存が拒まれ続ける。
+        // 版とビートの列は、照合した版と同じ 1 回の読み（current）の値。
+        handOffSceneVersion(id, {
+          from: current.version,
+          to: temporalResult.version,
+          unplacedBeatsDoc: current.unplacedBeatsDoc,
+        });
         const persisted = hideTreeWriteReceipt({
           ...current,
           ...data,
@@ -876,15 +920,23 @@ export function updateNode(
       const persisted = await patchTreeNodeNative(id, current.projectId, data, {
         bumpVersion: false,
         writeContext: options.writeContext,
+        expectedFields: options.expectedFields,
+      }).catch((error: unknown) => {
+        // 欄の照合の不一致は本文の衝突ではないので、帯と読み直しを出さない。
+        if (options.expectedFields && error instanceof Error) {
+          Object.assign(error, { historyConflictSurfaceSkipped: true });
+        }
+        throw error;
       });
       publishPersistedTreeNodeMutation(persisted, workspaceIdentity);
       return persisted;
     });
   const projectId = getCurrentProjectId();
   if (data.content === undefined) {
-    return options.preexistingDraft === true
-      ? runTimelapseMutation(projectId, write, { preexistingDraft: true })
-      : runTimelapseMutation(projectId, write);
+    return runOrdinaryTimelapseMutation(projectId, write, {
+      ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
+      didCommit: (committed) => committed !== undefined,
+    });
   }
   const documentIdentity: TimelapseDocumentIdentity = {
     projectId,
@@ -893,7 +945,7 @@ export function updateNode(
     entityId: id,
     storage: "database",
   };
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     {
       projectId,
       documentIdentity,
@@ -915,7 +967,7 @@ export async function deleteNode(
   const current = await getNode(id);
   const scopedProjectId = projectId ?? current?.projectId;
   if (!scopedProjectId) return;
-  return runTimelapseMutation(scopedProjectId, async () => {
+  return runOrdinaryTimelapseMutation(scopedProjectId, async () => {
     const writeContext = options.writeContext ?? createCanonicalWriteContext();
     const result = await invoke<CanonicalWriteReceipt>("tree_node_delete", {
       payload: {
@@ -1016,6 +1068,7 @@ export interface DerivedPreviews {
   placedBeatPreview: string | null;
   /** Recomputed from `unplacedBeatsDoc` when that field is part of the payload. */
   unplacedBeatPreview?: string | null;
+  unplacedBeatIds?: string[];
   /** Exact scene revision written with this content. */
   contentVersion: number;
   contentUpdatedAt: string;
@@ -1066,21 +1119,24 @@ export async function saveSceneContent(
     return runTimelapseBodyWrite(
       {
         projectId,
+        allowDegraded: true,
         coverageReceipt: payload.timelapseDocument,
         documentIdentity,
         content: payload.content,
       },
       {
         commit,
+        didCommit: (committed) => committed.contentVersion !== 0,
         project: async (committed) => committed,
       },
     );
   }
 
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     { projectId, documentIdentity },
     {
       commit: () => commit(undefined),
+      didCommit: (committed) => committed.contentVersion !== 0,
       project: async (committed) => committed,
     },
   );
@@ -1107,10 +1163,10 @@ export async function saveSceneContentInner(
       : payloadOrContent;
 
   const placedBeatPreview = derivePlacedPreview(payload.content);
-  const unplacedBeatPreview =
+  const { unplacedBeatPreview, unplacedBeatIds } =
     payload.unplacedBeatsDoc !== undefined
       ? deriveUnplacedPreview(payload.unplacedBeatsDoc)
-      : undefined;
+      : {};
 
   // 本文消失系の調査用 catch-all: content を書く全 writer がここを通る。
   // 「いつ・どの scene に・何バイトの content が書かれたか」を残す。
@@ -1178,6 +1234,7 @@ export async function saveSceneContentInner(
   return {
     placedBeatPreview,
     unplacedBeatPreview,
+    unplacedBeatIds,
     contentVersion: rows[0]?.contentVersion ?? 0,
     contentUpdatedAt: rows[0]?.contentUpdatedAt ?? contentUpdatedAt,
   };
@@ -1229,13 +1286,18 @@ export async function saveSceneBeatsOnly(
     unplacedBeatsDoc: string;
     projectId: string;
     baseVersion: number;
+    /** 読取時の isFileBackedNode と場面の識別値。false でも生きた DB 場面を要求する。 */
+    expectedTarget?: SceneBeatsTarget;
   },
 ): Promise<{
   unplacedBeatPreview: string | null;
+  unplacedBeatIds?: string[];
   contentVersion: number;
   contentUpdatedAt: string;
 }> {
-  const unplacedBeatPreview = deriveUnplacedPreview(payload.unplacedBeatsDoc);
+  const { unplacedBeatPreview, unplacedBeatIds } = deriveUnplacedPreview(
+    payload.unplacedBeatsDoc,
+  );
   const workspaceIdentity = getCurrentWorkspaceIdentity();
   // 同一 tree_nodes 行を書くため saveSceneContent と同じ per-scene チェーンに載せる。
   const rows = await serializeSceneWrite(sceneId, async () => {
@@ -1249,6 +1311,7 @@ export async function saveSceneBeatsOnly(
       {
         baseVersion: payload.baseVersion,
         bumpVersion: true,
+        expectedFields: payload.expectedTarget,
       },
     );
     return [
@@ -1274,6 +1337,7 @@ export async function saveSceneBeatsOnly(
   );
   return {
     unplacedBeatPreview,
+    unplacedBeatIds,
     contentVersion: persisted.contentVersion,
     contentUpdatedAt: persisted.contentUpdatedAt,
   };

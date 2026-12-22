@@ -48,6 +48,7 @@ vi.mock("@/db/schema", () => ({
     codexEntryId: "codexEntryId",
     snippetId: "snippetId",
     stickyId: "stickyId",
+    pinSource: "pinSource",
   },
 }));
 
@@ -218,6 +219,7 @@ describe("chatApi - session/message persistence", () => {
         target: ["sessionId", "codexEntryId"],
         targetWhere: { isNotNull: "codexEntryId" },
         set: { pinSource: "manual", withChildren: 0 },
+        setWhere: { eq: ["pinSource", "chat_mention"] },
       });
       expect(chain.onConflictDoNothing).not.toHaveBeenCalled();
     });
@@ -231,6 +233,7 @@ describe("chatApi - session/message persistence", () => {
         target: ["sessionId", "snippetId"],
         targetWhere: { isNotNull: "snippetId" },
         set: { pinSource: "manual", withChildren: 1 },
+        setWhere: { eq: ["pinSource", "chat_mention"] },
       });
     });
   });

@@ -13,17 +13,19 @@ vi.mock("./queryEvents", () => ({
   loadProjectChangeEvents: vi.fn(),
 }));
 vi.mock("./snapshots", () => ({
-  loadLatestSnapshot: vi.fn(async () => null),
+  readReplaySnapshots: vi.fn(async function* () {
+    yield* [];
+  }),
 }));
 vi.mock("@/features/editor/extensions", () => ({
   getEditorExtensions: () => [StarterKit],
 }));
 
 import { loadProjectChangeEvents } from "./queryEvents";
-import { loadLatestSnapshot } from "./snapshots";
+import { readReplaySnapshots } from "./snapshots";
 
 const load = vi.mocked(loadProjectChangeEvents);
-const loadSnap = vi.mocked(loadLatestSnapshot);
+const loadSnap = vi.mocked(readReplaySnapshots);
 
 function ev(partial: Partial<ChangeEvent> & { sequence: number }): ChangeEvent {
   return {
@@ -111,7 +113,9 @@ describe("buildCompositeTimelapsePlan", () => {
   beforeEach(() => {
     load.mockReset();
     loadSnap.mockReset();
-    loadSnap.mockResolvedValue(null);
+    loadSnap.mockImplementation(async function* () {
+      yield* [];
+    });
   });
 
   it("throws when project has no events", async () => {
@@ -148,12 +152,12 @@ describe("buildCompositeTimelapsePlan", () => {
   it("loads entity baselines in parallel (not one roundtrip at a time)", async () => {
     let inFlight = 0;
     let maxInFlight = 0;
-    loadSnap.mockImplementation(async () => {
+    loadSnap.mockImplementation(async function* () {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       await new Promise((r) => setTimeout(r, 0));
       inFlight -= 1;
-      return null;
+      yield* [];
     });
     load.mockResolvedValue([
       ev({
@@ -195,26 +199,22 @@ describe("buildCompositeTimelapsePlan", () => {
       codex: "restored-codex-entry:item-2",
       snippet: "restored-snippet:item-3",
     };
-    loadSnap.mockImplementation(async ({ domain, entityId }) =>
-      domain === "editor" && entityId === ids.editor
-        ? {
-            domain,
-            entityType: "scene",
-            entityId,
-            anchorSequence: 0,
-            anchorTimestamp: 0,
-            payload: {
-              type: "doc",
-              content: [
-                {
-                  type: "paragraph",
-                  content: [{ type: "text", text: "復元時本文" }],
-                },
-              ],
-            },
-          }
-        : null,
-    );
+    loadSnap.mockImplementation(async function* ({ domain, entityId }) {
+      if (domain === "editor" && entityId === ids.editor) {
+        yield {
+          anchorSequence: 0,
+          payload: {
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: "復元時本文" }],
+              },
+            ],
+          },
+        };
+      }
+    });
     load.mockResolvedValue([
       ev({
         sequence: 1,

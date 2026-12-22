@@ -4,6 +4,8 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 type ListenHandler = (payload: unknown) => void;
 const listeners = new Map<string, ListenHandler>();
 const invokeMock = vi.fn();
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
 const beforeBridgeMock = vi.fn();
 const auditMocks = vi.hoisted(() => ({
   begin: vi.fn(async (input: Record<string, unknown>) => ({
@@ -57,10 +59,29 @@ vi.mock("@/features/snippets/snippetStore", () => ({
   },
 }));
 
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+    ensurePromptsForLanguage: async (lang: string) => {
+      if (englishPrompts.unloaded && lang === "en") {
+        throw new Error("英語の指示文を読めない（試験）");
+      }
+      return actual.ensurePromptsForLanguage(lang);
+    },
+  };
+});
+
 vi.mock("@/features/project/api", () => ({
   getProject: vi.fn(() => Promise.resolve({ language: "ja" })),
 }));
 
+import { getProject } from "@/features/project/api";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
@@ -124,7 +145,7 @@ function createEditorWithBeat(
     .insertContent({
       type: "sceneBeat",
       attrs: { id: beatId, beatType: "free", pov: null, collapsed: false },
-      content: [{ type: "text", text: instructions }],
+      content: instructions ? [{ type: "text", text: instructions }] : [],
     })
     .run();
   editor.commands.insertContentAt(editor.state.doc.content.size, {
@@ -336,6 +357,38 @@ describe("generateBeatAlternative", () => {
     }
   });
 
+  it("項目の別案はノートの読取を待たず、段階の切替前の本文を使う", async () => {
+    setPhaseMode("mentioned");
+    let resume!: () => void;
+    getNode.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        resume = resolve;
+      }),
+    );
+    const editor = createEditorWithBeat("b1");
+    try {
+      const pending = generateBeatAlternative(
+        editor,
+        "b1",
+        "entry",
+        undefined,
+        phaseDocument,
+      );
+      editor.commands.insertContentAt(1, "切替先");
+      resume();
+      await waitForStreamDispatch();
+      emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+      await pending;
+      expect(getNode).not.toHaveBeenCalled();
+      const messages = JSON.stringify(invokeMock.mock.calls[0][1].messages);
+      expect(messages).toContain("冒頭文。");
+      expect(messages).not.toContain("切替先");
+    } finally {
+      getNode.mockReset();
+      editor.destroy();
+    }
+  });
+
   it("Phase のビート別案は IPC 待ちの間に hidden になると送らない", async () => {
     setPhaseMode("mentioned");
     beforeBridgeMock.mockImplementationOnce(() => setPhaseMode("hidden"));
@@ -357,6 +410,106 @@ describe("generateBeatAlternative", () => {
       emit("inline-ai:stream-done", { stop_reason: "end_turn" });
       dispose();
     }
+  });
+
+  it("公開 Phase の通常保存後は継承元が hidden のままでも同じキーの別案を要求ごとに一度送る", async () => {
+    const previous = usePhaseStore.getState();
+    const editor = createEditorWithBeat("b1");
+    const request = () =>
+      generateBeatAlternative(editor, "b1", "entry", undefined, phaseDocument);
+    try {
+      const [scene] = useTreeStore.getState().nodes;
+      previous.recomputeSceneOrder([
+        scene,
+        { ...scene, id: "scene-2", sortOrder: "a1" },
+      ]);
+      setPhaseMode("mentioned");
+      const source = {
+        id: "source",
+        anchorNodeId: scene.id,
+        contextModeOverride: "hidden",
+        contentOverride: JSON.stringify(editor.getJSON()),
+      } as CodexEntryPhase;
+      const phase = usePhaseStore.getState().phasesByEntry.entry[0];
+      const setBody = (contentOverride: string | null) =>
+        usePhaseStore.setState({
+          phasesByEntry: {
+            entry: [
+              source,
+              { ...phase, anchorNodeId: "scene-2", contentOverride },
+            ],
+          },
+        });
+      setBody(null);
+      await request();
+      expect(auditMocks.begin).not.toHaveBeenCalled();
+      expect(invokeMock).not.toHaveBeenCalled();
+
+      editor.commands.insertContentAt(1, "追記。");
+      setBody(JSON.stringify(editor.getJSON()));
+      for (const count of [1, 2]) {
+        invokeMock.mockClear();
+        const pending = request();
+        await waitForStreamDispatch();
+        emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+        await pending;
+        expect(
+          invokeMock.mock.calls.filter(
+            ([cmd]) => cmd === "send_inline_ai_stream",
+          ),
+        ).toHaveLength(1);
+        expect(auditMocks.complete).toHaveBeenCalledTimes(count);
+        expect(auditMocks.cancel).not.toHaveBeenCalled();
+        expect(listeners.size).toBe(0);
+      }
+    } finally {
+      editor.destroy();
+      usePhaseStore.setState(previous, true);
+    }
+  });
+
+  it("別案の準備中に表示文書が変わったら生成を始めない", async () => {
+    const { registerEditorDocument } =
+      await import("../inlineAi/editorDocumentRegistry");
+    const { documentKeyForEditor, encodeDocumentKey } =
+      await import("../document/documentKey");
+    const editor = createEditorWithBeat("b1");
+    let scene = "scene-1";
+    const unregister = registerEditorDocument(editor, () =>
+      encodeDocumentKey(documentKeyForEditor("scene", scene)),
+    );
+    getNode.mockImplementationOnce(async () => {
+      scene = "scene-2";
+    });
+    const onStart = vi.fn(() => {
+      throw new Error("別の文書");
+    });
+    try {
+      await generateBeatAlternative(editor, "b1", "scene-1", { onStart });
+      expect(onStart).not.toHaveBeenCalled();
+      expect(invokeMock).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+      editor.destroy();
+    }
+  });
+
+  it("除外ノートの別案は生成を開始しない", async () => {
+    const { toast } = await import("sonner");
+    const info = vi.spyOn(toast, "info");
+    getNode.mockResolvedValueOnce({ nodeType: "note", contextMode: "hidden" });
+    const editor = createEditorWithBeat("b1");
+    const onStart = vi.fn();
+    await generateBeatAlternative(editor, "b1", "scene-1", { onStart });
+    expect(onStart).not.toHaveBeenCalled();
+    expect(
+      invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+    ).toBe(false);
+    expect(info).toHaveBeenCalledWith(expect.any(String), {
+      id: "inlineAi.noteHidden",
+    });
+    info.mockRestore();
+    editor.destroy();
   });
 
   it("ストリーム完了後に snippetStore.create が呼ばれる", async () => {
@@ -435,6 +588,26 @@ describe("generateBeatAlternative", () => {
     expect(createMock).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledWith("API error");
     editor.destroy();
+  });
+
+  it("英語の作品で指示文の読込に失敗したら、送らずに onError で止まる", async () => {
+    vi.mocked(getProject).mockResolvedValueOnce({ language: "en" } as never);
+    englishPrompts.unloaded = true;
+    const editor = createEditorWithBeat("b1");
+    const onError = vi.fn();
+    try {
+      await generateBeatAlternative(editor, "b1", "scene-1", { onError });
+      expect(onError).toHaveBeenCalledWith(
+        i18next.t("chat.englishPromptsUnavailable"),
+      );
+      expect(
+        invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+      ).toBe(false);
+      expect(createMock).not.toHaveBeenCalled();
+    } finally {
+      englishPrompts.unloaded = false;
+      editor.destroy();
+    }
   });
 
   it("beat のモデル属性(provider/variant/endpoint)を send_inline_ai_stream に渡す", async () => {
@@ -516,6 +689,20 @@ describe("generateBeatAlternative", () => {
     await generateBeatAlternative(editor, "ghost", "scene-1");
     expect(invokeMock).not.toHaveBeenCalled();
     expect(createMock).not.toHaveBeenCalled();
+    editor.destroy();
+  });
+
+  it("除外ノートの空のビートも別案の前に設定を知らせる", async () => {
+    const { toast } = await import("sonner");
+    const info = vi.spyOn(toast, "info");
+    const editor = createEditorWithBeat("b1", "");
+    getNode.mockResolvedValueOnce({ nodeType: "note", contextMode: "hidden" });
+    await generateBeatAlternative(editor, "b1", "scene-1");
+    expect(info).toHaveBeenCalledWith(expect.any(String), {
+      id: "inlineAi.noteHidden",
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+    info.mockRestore();
     editor.destroy();
   });
 

@@ -1,0 +1,1556 @@
+// @vitest-environment happy-dom
+import { DndContext, useDndContext } from "@dnd-kit/core";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { toast } from "sonner";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
+import * as treeApi from "@/features/tree/api";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { hasPendingOrFailedAutoSaveForDocument } from "@/hooks/useAutoSave";
+import i18next from "@/lib/i18n";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { setAiProviderReady } from "@/test-utils/aiProviderReady";
+import { seedWritableProject } from "@/test-utils/writableProject";
+import { addUnplacedBeatFromGrid } from "./beat/addUnplacedBeatFromGrid";
+import { unplaceBeat } from "./beat/beatOperations";
+import {
+  beatDocOf,
+  beatDocOfList,
+  getUnplacedBeatBasis,
+  recordUnplacedBeatBasis,
+  retainedBeatsOf,
+} from "./beat/unplacedBeatBasis";
+import { generateBeatsFromSynopsis } from "./beat/generateBeatsFromSynopsis";
+import * as stream from "./beat/streamInlineAiText";
+import {
+  isUnplacedBeatLoading,
+  keepBeatsThroughLoad,
+} from "./beat/unplacedBeatLoad";
+import {
+  type UnplacedBeat,
+  useUnplacedBeatsStore,
+} from "./beat/unplacedBeatsStore";
+import { BeatsHeader } from "./BeatsHeader";
+import {
+  createEditorInstanceId,
+  encodeDocumentKey,
+} from "./document/documentKey";
+import * as sidecars from "./document/sceneSidecars";
+import { EditorPane } from "./EditorPane";
+import {
+  clearRetainedEditorRecoveryDraft,
+  collectEditorRecoveryDrafts,
+  draftScope,
+  retainEditorRecoveryDraft,
+} from "./editorSaveRegistry";
+import { useEditorSessionStore } from "./editorSessionStore";
+import * as registry from "./inlineAi/editorDocumentRegistry";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { LinearSceneBlock } from "./LinearSceneBlock";
+import { SceneBeatNode } from "./SceneBeatNode";
+import {
+  append,
+  doc,
+  docText,
+  editorIn,
+  flush,
+  ID,
+  installSceneStorage,
+} from "./sceneBodyDateSave.testSupport";
+
+const projectId = "beat-load";
+const path = "/beat-load.gdx";
+const key = { kind: "tree", id: ID, storage: "database" } as const;
+const scene: TreeNodeData = {
+  id: ID,
+  projectId,
+  parentId: null,
+  nodeType: "scene",
+  title: "scene",
+  synopsis: "synopsis",
+  sortOrder: "a0",
+  status: null,
+  intent: null,
+  storyTimeOrder: null,
+  storyTimeLabel: null,
+  povCharacterId: null,
+  locationId: null,
+  charCount: 8,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+};
+const other = { ...scene, id: "other" };
+const noop = () => {};
+const store = useUnplacedBeatsStore.getState;
+const current = () => store().getBeats(ID);
+const dirty = () => useEditorSessionStore.getState().isDocumentDirty(key);
+const saved: UnplacedBeat = {
+  id: "saved",
+  beatType: "free",
+  pov: null,
+  collapsed: false,
+  content: [{ type: "text", text: "saved" }],
+};
+const generated = { content: [{ type: "text", text: "generated" }] };
+let db: ReturnType<typeof installSceneStorage>;
+
+beforeEach(() => {
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path, openRevision: 1 });
+  useWorkspaceStore.setState({
+    activeWorkspaceId: path,
+    activeWorkspacePath: path,
+    workspaceOpenRevision: 1,
+    workspaceHydrated: true,
+    workspaceSwitchInProgress: false,
+  });
+  useProjectStore.setState({ currentProjectId: projectId });
+  // 同じ欄を両方の表示の横に置き、本文を閉じた後の解除も観測する。
+  useSettingsStore.setState({
+    cache: { "editor.sceneMetaPanelOpen": "false" },
+  });
+  seedWritableProject();
+  setAiProviderReady();
+  useTreeStore.setState({ projectId, nodes: [scene, other] });
+  useExternalWriteStore.getState().clear();
+  store().resetForProject();
+  db = installSceneStorage(scene, JSON.stringify([saved]));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+type Mode = "central" | "linear";
+function pane(mode: Mode, node = scene) {
+  return mode === "central" ? (
+    <EditorPane
+      nodeId={node.id}
+      groupIndex={0}
+      contentType="scene"
+      onFocus={noop}
+    />
+  ) : (
+    <LinearSceneBlock
+      sceneId={node.id}
+      scene={node}
+      isMounted
+      isActive
+      placeholderHeight={100}
+      onHeightChange={noop}
+      onFocus={noop}
+    />
+  );
+}
+
+function DropState() {
+  const { droppableContainers } = useDndContext();
+  const zone = droppableContainers.get("unplaced-drop-zone");
+  return <span data-testid="drop-disabled">{String(zone?.disabled)}</span>;
+}
+
+function header(editor: Editor | null = null) {
+  return render(
+    <DndContext>
+      <BeatsHeader sceneId={ID} editor={editor} setMentionPopup={noop} />
+      <DropState />
+    </DndContext>,
+  );
+}
+
+const add = () => screen.getByTestId("beats-add-button");
+const generate = () => screen.getByTestId("beats-generate-from-synopsis");
+const duplicate = () =>
+  screen.getByText(i18next.t("editor.beat.unplacedMenuItems.duplicate"));
+
+function ready(root: HTMLElement, body = "old body") {
+  return waitFor(() => {
+    const editor = editorIn(root);
+    expect(editor.state.doc.textContent).toBe(body);
+    expect(editor.isEditable).toBe(true);
+  });
+}
+
+function reload() {
+  act(() => {
+    expect(
+      notifySameRendererDocumentWrite(
+        key,
+        { domain: "tree", opType: "test" },
+        { inlineAiPending: false },
+      ),
+    ).toBe("reload");
+  });
+}
+
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  onTestFinished(() => release());
+  return { wait, release };
+}
+
+// 合成行のスナップショットを取ってから、指定の SELECT の応答を一度だけ止める。
+function holdSelect(table = "tree_nodes") {
+  const inner = window.grimodex!;
+  const { wait, release } = gate();
+  let held = false;
+  vi.stubGlobal("grimodex", {
+    ...inner,
+    invoke: async (command: string, args?: Record<string, unknown>) => {
+      const result = await inner.invoke(command, args);
+      const sql = String(args?.sql);
+      if (
+        !held &&
+        command === "db_execute" &&
+        sql.includes(`from "${table}"`) &&
+        (table !== "tree_nodes" || sql.includes('"content"'))
+      ) {
+        held = true;
+        await wait;
+      }
+      return result;
+    },
+  });
+  return {
+    held: () => waitFor(() => expect(held).toBe(true)),
+    release: () => act(async () => release()),
+  };
+}
+
+async function pause(mode: Mode, when: string) {
+  const view = render(null);
+  if (when === "読み直し") {
+    view.rerender(pane(mode));
+    await ready(view.container);
+  }
+  const read = holdSelect();
+  if (when === "読み直し") reload();
+  else view.rerender(pane(mode));
+  await read.held();
+  return async () => {
+    await read.release();
+    await ready(view.container);
+  };
+}
+
+function generationResponse() {
+  let finish!: () => void;
+  const response = new Promise<stream.InlineAiTextResult>((resolve) => {
+    finish = () =>
+      resolve({
+        ok: true,
+        text: JSON.stringify({ beats: [{ instructions: "generated" }] }),
+      });
+  });
+  return { response, finish: () => act(async () => finish()) };
+}
+
+async function startGeneration() {
+  const { response, finish } = generationResponse();
+  const send = vi.spyOn(stream, "streamInlineAiText").mockReturnValue(response);
+  const onDone = vi.fn();
+  const pending = generateBeatsFromSynopsis(ID, { onDone });
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  return { finish, pending, onDone };
+}
+
+async function expectSaved() {
+  expect.soft(dirty()).toBe(true);
+  expect.soft(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+  // 本文には打鍵しない。未配置の購読で予約された分だけを流す。
+  await flush();
+  expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(current());
+  expect(db.bodyWrites()).toHaveLength(1);
+  expect(dirty()).toBe(false);
+}
+
+function placedEditor() {
+  const editor = new Editor({
+    extensions: [StarterKit, SceneBeatNode],
+    content: {
+      type: "doc",
+      content: [{ type: "sceneBeat", attrs: { id: "placed" } }],
+    },
+  });
+  onTestFinished(() => editor.destroy());
+  return editor;
+}
+
+describe.each(["central", "linear"] as const)("%s", (mode) => {
+  describe.each(["初回", "読み直し"])("%s", (when) => {
+    it("追加・生成・ドロップ・複製だけを無言で止め、解除後の追加を保存する", async () => {
+      const info = vi.spyOn(toast, "info");
+      const error = vi.spyOn(toast, "error");
+      const send = vi.spyOn(stream, "streamInlineAiText").mockResolvedValue({
+        ok: true,
+        text: '{"beats":[]}',
+      });
+      store().setBeats(ID, [saved], "load");
+      header(placedEditor());
+      const text = screen.getByTestId("beats-header").textContent;
+      const finish = await pause(mode, when);
+      expect(add()).toBeDisabled();
+      expect(generate()).toBeDisabled();
+      expect(screen.getByTestId("drop-disabled")).toHaveTextContent("true");
+      fireEvent.click(add());
+      fireEvent.click(generate());
+      expect(screen.getByTestId("beats-header").textContent).toBe(text);
+      fireEvent.click(screen.getByTestId("beat-item-menu-saved"));
+      expect(duplicate()).toBeDisabled();
+      fireEvent.click(duplicate());
+      expect(current()).toEqual([saved]);
+      expect(send).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expect(screen.getByTestId("beat-menu-place-at-end-saved")).toBeEnabled();
+      await finish();
+      expect(add()).toBeEnabled();
+      expect(generate()).toBeEnabled();
+      expect(screen.getByTestId("drop-disabled")).toHaveTextContent("false");
+      expect(duplicate()).toBeEnabled();
+      fireEvent.click(duplicate());
+      fireEvent.click(add());
+      expect(current()).toHaveLength(3);
+      expect(current()[1].content).toEqual(saved.content);
+      expect(current()[2].content).toEqual([]);
+      await expectSaved();
+    });
+
+    it("本文から戻せず、node と未配置の列を変えない", async () => {
+      const finish = await pause(mode, when);
+      const editor = placedEditor();
+      const before = editor.getJSON();
+      const beats = current();
+      act(() => {
+        expect(unplaceBeat(editor, "placed", ID)).toBe(false);
+      });
+      expect(editor.getJSON()).toEqual(before);
+      expect(current()).toEqual(beats);
+      await finish();
+      act(() => {
+        expect(unplaceBeat(editor, "placed", ID)).toBe(true);
+      });
+      expect(current().map((beat) => beat.id)).toEqual(["saved", "placed"]);
+      await expectSaved();
+    });
+
+    it("完了した生成は読込み中に足し、読込み後も一度だけ残し DB に保存する", async () => {
+      const generation = await startGeneration();
+      const finish = await pause(mode, when);
+      const before = current();
+      await generation.finish();
+      expect.soft(current()).toMatchObject([...before, generated]);
+      const added = current().at(-1);
+      expect.soft(generation.onDone).not.toHaveBeenCalled();
+      await finish();
+      await generation.pending;
+      expect(generation.onDone).toHaveBeenCalledOnce();
+      expect(current()).toMatchObject([saved, generated]);
+      expect(current()[1]).toEqual(added);
+      await expectSaved();
+    });
+
+    it("項目の編集・削除は止めない", async () => {
+      store().setBeats(ID, [saved], "load");
+      header();
+      const finish = await pause(mode, when);
+      const field = editorIn(screen.getByTestId("beats-unplaced-list"));
+      expect(field.isEditable).toBe(true);
+      act(() => {
+        field.commands.insertContent("edit");
+      });
+      expect(current()[0].content[0].text).toContain("edit");
+      fireEvent.click(screen.getByTestId("beat-item-menu-saved"));
+      fireEvent.click(screen.getByTestId("beat-menu-delete-saved"));
+      expect(current()).toEqual([]);
+      await finish();
+    });
+
+    it("Grid の追加は読込み中に DB に入り、古い応答を返した後も残る", async () => {
+      const finish = await pause(mode, when);
+      await act(async () => addUnplacedBeatFromGrid(ID, "grid"));
+      const expected = JSON.parse(db.row.unplacedBeatsDoc);
+      expect(expected).toMatchObject([saved, { content: [{ text: "grid" }] }]);
+      expect(db.writeCommands()).toEqual(["tree_node_patch"]);
+      await finish();
+      await flush();
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(expected);
+      reload();
+      await waitFor(() => expect(current()).toEqual(expected));
+    });
+  });
+
+  it("読めない列を読み直しても、置き場の前の中身を変えない", async () => {
+    header();
+    const view = render(pane(mode));
+    await ready(view.container);
+    await waitFor(() => expect(add()).toBeEnabled());
+    expect(current()).toEqual([saved]);
+    db.outsideWrite({ unplacedBeatsDoc: "[" });
+    const read = holdSelect();
+    reload();
+    await read.held();
+    expect(add()).toBeDisabled();
+    await read.release();
+    await waitFor(() => expect(add()).toBeEnabled());
+    expect(current()).toEqual([saved]);
+  });
+
+  it("読めない列を初めて開いても、置き場に空の列を入れない", async () => {
+    db.outsideWrite({ unplacedBeatsDoc: "[" });
+    header();
+    const read = holdSelect();
+    render(pane(mode));
+    await read.held();
+    expect(add()).toBeDisabled();
+    await read.release();
+    await waitFor(() => expect(add()).toBeEnabled());
+    expect(Object.hasOwn(store().sceneBeats, ID)).toBe(false);
+  });
+
+  it.each(["A", "C"])(
+    "%s: 読み直し中の生成に続く Grid 追加で両方が DB に一度ずつ残る",
+    async (order) => {
+      const generation = await startGeneration();
+      const finish = await pause(mode, "読み直し");
+      await generation.finish();
+      const added = current()[1];
+      expect(generation.onDone).not.toHaveBeenCalled();
+
+      // Grid が置き場から保存する列を作ったところで止める。書込み自体は実物を通す。
+      const { wait, release } = gate();
+      const save = treeApi.saveSceneBeatsOnly;
+      const write = vi
+        .spyOn(treeApi, "saveSceneBeatsOnly")
+        .mockImplementationOnce(async (...args) => {
+          await wait;
+          return save(...args);
+        });
+      const grid = addUnplacedBeatFromGrid(ID, "grid");
+      await waitFor(() => expect(write).toHaveBeenCalledOnce());
+      if (order === "C") await finish();
+      release();
+      await act(() => grid);
+      if (order === "A") await finish();
+      await generation.pending;
+      expect(generation.onDone).toHaveBeenCalledOnce();
+
+      // 古い読込み結果で Grid の版は引き継げない。通し表示は Grid 保存中は予約しない。
+      if (order === "A" || mode === "central")
+        await expect(flush()).rejects.toThrow("scene content conflict");
+      else await flush();
+      const persisted = JSON.parse(db.row.unplacedBeatsDoc);
+      expect(persisted).toMatchObject([
+        saved,
+        generated,
+        { content: [{ text: "grid" }] },
+      ]);
+      expect(persisted[1]).toEqual(added);
+      // 読み直しで置き場は DB と揃う（Grid の分も入る）。遅れた読込みが列を戻すことはない。
+      expect(current()).toEqual(persisted);
+      expect(current()[1]).toEqual(added);
+    },
+  );
+
+  it("列の反映後は生成をすぐ足し、帰属の読込み後に一度だけ保存する", async () => {
+    const generation = await startGeneration();
+    header();
+    const read = holdSelect("authorship_spans");
+    const view = render(pane(mode));
+    await read.held();
+    await generation.finish();
+    expect(current()).toMatchObject([saved, generated]);
+    const added = current()[1];
+    expect(generation.onDone).not.toHaveBeenCalled();
+    expect(add()).toBeDisabled();
+    await read.release();
+    await ready(view.container);
+    await generation.pending;
+    expect(generation.onDone).toHaveBeenCalledOnce();
+    expect(add()).toBeEnabled();
+    expect(current()).toEqual([saved, added]);
+    await expectSaved();
+  });
+
+  it("保存購読を張る直前の同期的な戻しも拒む", async () => {
+    const editor = placedEditor();
+    const finish = await pause(mode, "初回");
+    const { subscribe } = store();
+    const attempts: boolean[] = [];
+    onTestFinished(() => useUnplacedBeatsStore.setState({ subscribe }));
+    useUnplacedBeatsStore.setState({
+      subscribe(id, notify) {
+        if (id === ID) attempts.push(unplaceBeat(editor, "placed", id));
+        return subscribe(id, notify);
+      },
+    });
+    await finish();
+    expect(attempts).toEqual([false]);
+  });
+
+  it("読込み失敗後に解除する", async () => {
+    const error = vi.spyOn(toast, "error");
+    db.row.content = "{";
+    header();
+    const read = holdSelect();
+    render(pane(mode));
+    await read.held();
+    expect(add()).toBeDisabled();
+    await read.release();
+    await waitFor(() => expect(error).toHaveBeenCalledOnce());
+    expect(add()).toBeEnabled();
+  });
+
+  it.each(["閉じる", "場面変更", "作品変更"])(
+    "%s で応答を待たず解除し、遅れた応答を当てない",
+    async (action) => {
+      header();
+      const read = holdSelect();
+      const view = render(pane(mode));
+      await read.held();
+      expect(add()).toBeDisabled();
+      if (action === "閉じる") view.unmount();
+      else if (action === "場面変更") {
+        // 切替先の場面は、editor を作り直す分も含めて何度読まれても同じ内容を返す。
+        vi.spyOn(treeApi, "loadSceneFull").mockResolvedValue({
+          ...db.row,
+          content: doc("other body"),
+        });
+        view.rerender(pane(mode, other));
+        await ready(view.container, "other body");
+      } else {
+        db.row.unplacedBeatsDoc = "[]";
+        act(() => {
+          useProjectStore.setState({ currentProjectId: "new" });
+          useTreeStore.setState({ projectId: "new" });
+        });
+      }
+      await waitFor(() => expect(add()).toBeEnabled());
+      await read.release();
+      expect(current()).toEqual([]);
+    },
+  );
+
+  it("別の場面への追加は止めない", async () => {
+    const finish = await pause(mode, "初回");
+    render(
+      <BeatsHeader sceneId={other.id} editor={null} setMentionPopup={noop} />,
+    );
+    fireEvent.click(add());
+    expect(store().getBeats(other.id)).toHaveLength(1);
+    await finish();
+  });
+
+  it("読込みを待つ間に作品が替わったら、生成を終えて新しい作品には足さない", async () => {
+    const generation = await startGeneration();
+    const read = holdSelect();
+    const view = render(pane(mode));
+    await read.held();
+    await generation.finish();
+    expect(generation.onDone).not.toHaveBeenCalled();
+    act(() => {
+      view.unmount();
+      useTreeStore.setState({ projectId: "new" });
+      store().resetForProject();
+    });
+    await generation.pending;
+    expect(generation.onDone).toHaveBeenCalledOnce();
+    await read.release();
+    expect(current()).toEqual([]);
+    expect(db.writeCommands()).toEqual([]);
+  });
+
+  it("別の表示が読んでいる間は先の表示を閉じても解けない", async () => {
+    header();
+    const first = holdSelect();
+    const view = render(pane(mode));
+    await first.held();
+    const second = holdSelect();
+    const peer = render(pane(mode === "central" ? "linear" : "central"));
+    await second.held();
+    view.unmount();
+    await first.release();
+    expect(add()).toBeDisabled();
+    await second.release();
+    await ready(peer.container);
+    expect(add()).toBeEnabled();
+  });
+});
+
+async function openDraftChoice() {
+  const instance = createEditorInstanceId();
+  retainEditorRecoveryDraft(
+    key,
+    instance,
+    { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
+    {
+      scope: draftScope(projectId),
+      version: 0,
+      beats: { readDoc: beatDocOfList([saved]), list: [saved] },
+    },
+  );
+  header();
+  const view = render(pane("central"));
+  const restore = await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+  return { instance, view, restore };
+}
+
+it.each([
+  ["sceneLoad.restoreDraft", "draft"],
+  ["sceneLoad.openSavedBody", "old body"],
+] as const)(
+  "central 下書きの選択中に生成を足し、%s 後も一度だけ DB に保存する",
+  async (choice, body) => {
+    const generation = await startGeneration();
+    const { view } = await openDraftChoice();
+    expect(add()).toBeDisabled();
+    await generation.finish();
+    expect(current()).toMatchObject([saved, generated]);
+    const added = current()[1];
+    expect(add()).toBeDisabled();
+    expect(generation.onDone).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText(i18next.t(choice)));
+    await ready(view.container, body);
+    await generation.pending;
+    expect(generation.onDone).toHaveBeenCalledOnce();
+    expect(add()).toBeEnabled();
+    expect(current()).toEqual([saved, added]);
+    await expectSaved();
+    expect(docText(db.row.content)).toBe(body);
+  },
+);
+
+it("central 下書きの選択から再読込みまで生成を待たせ、保存する", async () => {
+  const generation = await startGeneration();
+  const { instance, view, restore } = await openDraftChoice();
+  expect(add()).toBeDisabled();
+  await generation.finish();
+  const retry = holdSelect();
+  clearRetainedEditorRecoveryDraft(key, instance);
+  fireEvent.click(restore);
+  await retry.held();
+  expect(add()).toBeDisabled();
+  expect(generation.onDone).not.toHaveBeenCalled();
+  await retry.release();
+  await ready(view.container);
+  await generation.pending;
+  expect(add()).toBeEnabled();
+  expect(current()).toMatchObject([
+    saved,
+    { content: [{ text: "generated" }] },
+  ]);
+  await expectSaved();
+});
+
+it("通しの読込み中に作品切替が先に始まったら、生成応答で表示を解除し足さない", async () => {
+  const { response, finish } = generationResponse();
+  const send = vi.spyOn(stream, "streamInlineAiText").mockReturnValue(response);
+  const error = vi.spyOn(console, "error");
+  header();
+  fireEvent.click(generate());
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  const message = i18next.t("editor.beat.generatingFromSynopsis");
+  expect(screen.getByText(message)).toBeVisible();
+  const read = holdSelect();
+  const view = render(pane("linear"));
+  await read.held();
+  act(() => useWorkspaceStore.setState({ workspaceSwitchInProgress: true }));
+  await finish();
+  expect.soft(screen.queryByText(message)).toBeNull();
+  expect(generate()).toBeDisabled();
+  expect(current()).toEqual([]);
+  await read.release();
+  act(() => useWorkspaceStore.setState({ workspaceSwitchInProgress: false }));
+  await ready(view.container);
+  expect(generate()).toBeEnabled();
+  expect(current()).toEqual([saved]);
+  expect(db.writeCommands()).toEqual([]);
+  expect(error).toHaveBeenCalledWith(expect.any(Error));
+});
+
+it("同じ欄で場面を往復しても生成中の表示とボタンは場面ごとに切り替わる", async () => {
+  const a = generationResponse();
+  const b = generationResponse();
+  // 生成の前の「AI から除外か」の確認は、模擬の DB に無い別の場面では読めないので、読める場面として返す。
+  vi.spyOn(treeApi, "getNode").mockResolvedValue(undefined);
+  const send = vi
+    .spyOn(stream, "streamInlineAiText")
+    .mockReturnValueOnce(a.response)
+    .mockReturnValueOnce(b.response);
+  const panel = (sceneId: string) => (
+    <BeatsHeader sceneId={sceneId} editor={null} setMentionPopup={noop} />
+  );
+  const view = render(panel(ID));
+  const message = i18next.t("editor.beat.generatingFromSynopsis");
+  fireEvent.click(generate());
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  expect(generate()).toBeDisabled();
+  expect(screen.getByText(message)).toBeVisible();
+  view.rerender(panel(other.id));
+  expect(generate()).toBeEnabled();
+  expect(screen.queryByText(message)).toBeNull();
+  fireEvent.click(generate());
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(generate()).toBeDisabled();
+  view.rerender(panel(ID));
+  expect(generate()).toBeDisabled();
+  expect(screen.getByText(message)).toBeVisible();
+  await a.finish();
+  expect(generate()).toBeEnabled();
+  expect(screen.queryByText(message)).toBeNull();
+  view.rerender(panel(other.id));
+  expect(generate()).toBeDisabled();
+  expect(screen.getByText(message)).toBeVisible();
+  await b.finish();
+  expect(generate()).toBeEnabled();
+  expect(screen.queryByText(message)).toBeNull();
+});
+
+it("分割の inline AI は従来の停止の文を出し項目も止める", () => {
+  // タブの重複は store によって解消される。分割の表示条件だけを与える。
+  vi.spyOn(registry, "isSceneDisplayedInBothGroups").mockReturnValue(true);
+  const owner = placedEditor();
+  for (const editor of [owner, placedEditor()]) {
+    onTestFinished(
+      registry.registerEditorDocument(
+        editor,
+        () => encodeDocumentKey(key),
+        () => true,
+      ),
+    );
+  }
+  store().setBeats(ID, [saved], "load");
+  header();
+  act(() => {
+    useInlineAiStore.setState({
+      status: "diffShown",
+      activeEditor: owner,
+      activeDocumentKey: encodeDocumentKey(key),
+    });
+  });
+  expect(
+    screen.getByText(i18next.t("inlineAi.unplacedBeatsLocked")),
+  ).toBeVisible();
+  expect(add()).toBeDisabled();
+  expect(screen.getByTestId("beat-item-menu-saved")).toBeDisabled();
+  act(() => useInlineAiStore.getState().reset());
+  expect(add()).toBeEnabled();
+  expect(screen.getByTestId("beat-item-menu-saved")).toBeEnabled();
+});
+
+// 読込み・帰属・生成・Grid の重なる順。読込みの SELECT を止めて順を決めてから流す。
+interface JsonNode {
+  type?: string;
+  attrs?: { id?: unknown };
+  content?: JsonNode[];
+}
+
+function placedIds(node: JsonNode): string[] {
+  const own =
+    node.type === "sceneBeat" && typeof node.attrs?.id === "string"
+      ? [node.attrs.id]
+      : [];
+  return [...own, ...(node.content ?? []).flatMap(placedIds)];
+}
+
+// 本文に入った分と置き場の分の合計。同じ番号は、どちらか一方に一度だけあるべき。
+function savedCount(id: string) {
+  const body = placedIds(JSON.parse(db.row.content) as JsonNode);
+  const list = JSON.parse(db.row.unplacedBeatsDoc) as UnplacedBeat[];
+  return (
+    body.filter((item) => item === id).length +
+    list.filter((beat) => beat.id === id).length
+  );
+}
+
+const textOf = (beat: UnplacedBeat) =>
+  beat.content.map((node) => node.text).join("");
+const generatedOf = (beats: UnplacedBeat[]) =>
+  beats.filter((beat) => textOf(beat) === "generated");
+const external: UnplacedBeat = {
+  id: "external",
+  beatType: "free",
+  pov: null,
+  collapsed: false,
+  content: [{ type: "text", text: "external" }],
+};
+
+describe.each(["central", "linear"] as const)(
+  "%s: 読込み・帰属・生成・Grid の重なる順",
+  (mode) => {
+    it.each([true, false])(
+      "帰属の読込み待ちで末尾に配置しても消えず、読込み後に本文と置き場に一度だけ残る（生成あり=%s）",
+      async (withGeneration) => {
+        const generation = withGeneration ? await startGeneration() : null;
+        const read = holdSelect("authorship_spans");
+        const view = render(pane(mode));
+        await read.held();
+        await generation?.finish();
+        const editor = editorIn(view.container);
+        header(editor);
+        fireEvent.click(screen.getByTestId("beat-item-menu-saved"));
+        fireEvent.click(screen.getByTestId("beat-menu-place-at-end-saved"));
+        // 読込み中の本文は挿入を受けないので、本文も置き場も変わらない。
+        expect(placedIds(editor.getJSON())).toEqual([]);
+        expect(current().map((beat) => beat.id)).toContain(saved.id);
+        await read.release();
+        await ready(view.container);
+        if (generation) {
+          await generation.pending;
+          expect(generation.onDone).toHaveBeenCalledOnce();
+        }
+        // 読込み後の同じ操作は、本文に入り置き場から消える。
+        fireEvent.click(screen.getByTestId("beat-item-menu-saved"));
+        fireEvent.click(screen.getByTestId("beat-menu-place-at-end-saved"));
+        expect(placedIds(editorIn(view.container).getJSON())).toEqual([
+          saved.id,
+        ]);
+        expect(current().map((beat) => beat.id)).not.toContain(saved.id);
+        await flush();
+        expect(savedCount(saved.id)).toBe(1);
+        append(editorIn(view.container), "x");
+        await flush();
+        expect(savedCount(saved.id)).toBe(1);
+        expect(generatedOf(current())).toHaveLength(withGeneration ? 1 : 0);
+        expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(current());
+      },
+    );
+
+    it("読込みの列の置き換えの後も、帰属の待ちの中で追加された Grid の分と生成分が残る", async () => {
+      const generation = await startGeneration();
+      const list = holdSelect();
+      const attribution = holdSelect("authorship_spans");
+      const view = render(pane(mode));
+      await list.held();
+      await generation.finish();
+      await list.release();
+      await attribution.held();
+      await act(async () => addUnplacedBeatFromGrid(ID, "grid"));
+      await attribution.release();
+      await ready(view.container);
+      await generation.pending;
+      expect(generation.onDone).toHaveBeenCalledOnce();
+      await expect(flush()).rejects.toThrow("scene content conflict");
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toMatchObject([
+        saved,
+        generated,
+        { content: [{ text: "grid" }] },
+      ]);
+      expect(current()).toEqual(JSON.parse(db.row.unplacedBeatsDoc));
+    });
+
+    it("読み直しの返す列の外部の一件は、Grid の保存が失敗しても残り、生成分も残る", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([saved, external]) });
+      const generation = await startGeneration();
+      const list = holdSelect();
+      const attribution = holdSelect("authorship_spans");
+      reload();
+      await list.held();
+      await generation.finish();
+      const generatedId = generatedOf(current())[0]?.id ?? "";
+      const { wait, release: failSave } = gate();
+      const write = vi
+        .spyOn(treeApi, "saveSceneBeatsOnly")
+        .mockImplementationOnce(async () => {
+          await wait;
+          throw new Error("save failed");
+        });
+      const grid = addUnplacedBeatFromGrid(ID, "grid");
+      await waitFor(() => expect(write).toHaveBeenCalledOnce());
+      await list.release();
+      await attribution.held();
+      failSave();
+      await expect(grid).rejects.toThrow("save failed");
+      await attribution.release();
+      await ready(view.container);
+      await generation.pending;
+      await flush();
+      const persisted = JSON.parse(db.row.unplacedBeatsDoc) as UnplacedBeat[];
+      expect(persisted.map((beat) => beat.id).sort()).toEqual(
+        [saved.id, external.id, generatedId].sort(),
+      );
+    });
+
+    it("応答の一件が null でも、有効な分は置き場と DB に入る", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      vi.spyOn(stream, "streamInlineAiText").mockResolvedValue({
+        ok: true,
+        text: JSON.stringify({ beats: [{ instructions: "valid" }, null] }),
+      });
+      const onDone = vi.fn();
+      await generateBeatsFromSynopsis(ID, { onDone });
+      expect(onDone).toHaveBeenCalledOnce();
+      expect(current()).toMatchObject([
+        saved,
+        { content: [{ text: "valid" }] },
+      ]);
+      await flush();
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(current());
+    });
+
+    it("壊れた行（null）の列を開いても飛ばし、保存の後の DB の列に null を残さない", async () => {
+      db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([saved, null]) });
+      const view = render(pane(mode));
+      await ready(view.container);
+      expect(current()).toEqual([saved]);
+      append(editorIn(view.container), "x");
+      await flush();
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([saved]);
+    });
+
+    it("読み直しの返す列に null があっても飛ばし、順のまま外部の一件を残す", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      db.outsideWrite({
+        unplacedBeatsDoc: JSON.stringify([saved, null, external]),
+      });
+      const read = holdSelect();
+      reload();
+      await read.held();
+      await read.release();
+      await ready(view.container);
+      await waitFor(() => expect(current()).toEqual([saved, external]));
+    });
+
+    it("読込み中に生成が完了し、読込みの列に null があっても、置き場は [保存分, 生成分] になる", async () => {
+      db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([saved, null]) });
+      vi.spyOn(treeApi, "getNode").mockResolvedValue(undefined);
+      const generation = await startGeneration();
+      const finish = await pause(mode, "初回");
+      await generation.finish();
+      await finish();
+      await generation.pending;
+      expect(generation.onDone).toHaveBeenCalledOnce();
+      expect(current()).toMatchObject([saved, generated]);
+      const generatedId = generatedOf(current())[0]?.id ?? "";
+      await expectSaved();
+      expect(savedCount(saved.id)).toBe(1);
+      expect(savedCount(generatedId)).toBe(1);
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).not.toContain(null);
+    });
+
+    const operations: {
+      name: string;
+      before: boolean;
+      run: (id: string) => void;
+      want: unknown[];
+    }[] = [
+      {
+        name: "列の置き換えの前に生成分を消す",
+        before: true,
+        run: (id) => store().removeBeat(ID, id),
+        want: [saved],
+      },
+      {
+        name: "列の置き換えの前に生成分を書き換える",
+        before: true,
+        run: (id) =>
+          store().updateBeat(ID, id, {
+            content: [{ type: "text", text: "edited" }],
+          }),
+        want: [saved, { content: [{ text: "edited" }] }],
+      },
+      {
+        name: "列の置き換えの後に生成分を消す",
+        before: false,
+        run: (id) => store().removeBeat(ID, id),
+        want: [saved],
+      },
+      {
+        name: "列の置き換えの後に生成分を書き換える",
+        before: false,
+        run: (id) =>
+          store().updateBeat(ID, id, {
+            content: [{ type: "text", text: "edited" }],
+          }),
+        want: [saved, { content: [{ text: "edited" }] }],
+      },
+      {
+        name: "列の置き換えの後に並べ替える",
+        before: false,
+        run: () => store().reorder(ID, 0, 1),
+        want: [generated, saved],
+      },
+      {
+        name: "列の置き換えの後に保存済みを消す",
+        before: false,
+        run: () => store().removeBeat(ID, saved.id),
+        want: [generated],
+      },
+    ];
+    it.each(operations)(
+      "読込み中の操作は残る: $name",
+      async ({ before, run, want }) => {
+        const generation = await startGeneration();
+        const list = holdSelect();
+        const attribution = holdSelect("authorship_spans");
+        const view = render(pane(mode));
+        await list.held();
+        await generation.finish();
+        const generatedId = generatedOf(current())[0]?.id ?? "";
+        if (before) {
+          run(generatedId);
+          await list.release();
+          await attribution.held();
+        } else {
+          await list.release();
+          await attribution.held();
+          run(generatedId);
+        }
+        await attribution.release();
+        await ready(view.container);
+        await generation.pending;
+        await flush();
+        expect(current()).toMatchObject(want);
+        expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(current());
+      },
+    );
+
+    it.each(["列の置き換えの前", "帰属の待ちの中", "読込みの後"])(
+      "生成が%s に完了しても、生成分は置き場と DB に一度だけ残る",
+      async (timing) => {
+        const generation = await startGeneration();
+        const list = holdSelect();
+        const attribution = holdSelect("authorship_spans");
+        const view = render(pane(mode));
+        await list.held();
+        if (timing === "列の置き換えの前") await generation.finish();
+        await list.release();
+        await attribution.held();
+        if (timing === "帰属の待ちの中") await generation.finish();
+        await attribution.release();
+        await ready(view.container);
+        if (timing === "読込みの後") await generation.finish();
+        await generation.pending;
+        expect(generation.onDone).toHaveBeenCalledOnce();
+        expect(generatedOf(current())).toHaveLength(1);
+        await flush();
+        expect(generatedOf(JSON.parse(db.row.unplacedBeatsDoc))).toHaveLength(
+          1,
+        );
+        expect(current()).toEqual(JSON.parse(db.row.unplacedBeatsDoc));
+      },
+    );
+
+    it.each(["初回", "読み直し"])(
+      "%s の読込みが失敗し、その間に生成が完了しても、生成分だけの列を DB に書かない",
+      async (when) => {
+        const error = vi.spyOn(toast, "error");
+        const view = render(null);
+        if (when === "読み直し") {
+          view.rerender(pane(mode));
+          await ready(view.container);
+        }
+        const generation = await startGeneration();
+        const read = holdSelect();
+        // 保留は SELECT の結果の後に入るので、失敗の入れ方は読込みの前に決める。
+        db.row.content = "{";
+        if (when === "読み直し") reload();
+        else view.rerender(pane(mode));
+        await read.held();
+        await generation.finish();
+        await read.release();
+        await waitFor(() => expect(error).toHaveBeenCalledOnce());
+        await generation.pending;
+        expect(generation.onDone).toHaveBeenCalledOnce();
+        await flush();
+        expect(db.row.unplacedBeatsDoc).toBe(JSON.stringify([saved]));
+      },
+    );
+  },
+);
+
+describe("central: 下書きを戻すか選ぶ画面の間の末尾への配置", () => {
+  it.each([
+    { choice: "sceneLoad.restoreDraft", body: "draft", withGeneration: true },
+    {
+      choice: "sceneLoad.openSavedBody",
+      body: "old body",
+      withGeneration: true,
+    },
+    { choice: "sceneLoad.restoreDraft", body: "draft", withGeneration: false },
+    {
+      choice: "sceneLoad.openSavedBody",
+      body: "old body",
+      withGeneration: false,
+    },
+  ])(
+    "$choice を選ぶまで置き場から消えず、選んだ後に一度だけ残る（生成あり=$withGeneration）",
+    async ({ choice, body, withGeneration }) => {
+      const generation = withGeneration ? await startGeneration() : null;
+      retainEditorRecoveryDraft(
+        key,
+        createEditorInstanceId(),
+        { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
+        {
+          scope: draftScope(projectId),
+          version: 0,
+          beats: { readDoc: beatDocOfList([saved]), list: [saved] },
+        },
+      );
+      const view = render(pane("central"));
+      await screen.findByText(i18next.t(choice));
+      const editor = editorIn(view.container);
+      header(editor);
+      fireEvent.click(screen.getByTestId("beat-item-menu-saved"));
+      fireEvent.click(screen.getByTestId("beat-menu-place-at-end-saved"));
+      expect(placedIds(editor.getJSON())).toEqual([]);
+      expect(current().map((beat) => beat.id)).toContain(saved.id);
+      await generation?.finish();
+      fireEvent.click(screen.getByText(i18next.t(choice)));
+      await ready(view.container, body);
+      if (generation) {
+        await generation.pending;
+        expect(generation.onDone).toHaveBeenCalledOnce();
+      }
+      fireEvent.click(screen.getByTestId("beat-item-menu-saved"));
+      fireEvent.click(screen.getByTestId("beat-menu-place-at-end-saved"));
+      expect(placedIds(editorIn(view.container).getJSON())).toEqual([saved.id]);
+      expect(current().map((beat) => beat.id)).not.toContain(saved.id);
+      await flush();
+      expect(savedCount(saved.id)).toBe(1);
+      append(editorIn(view.container), "x");
+      await flush();
+      expect(savedCount(saved.id)).toBe(1);
+      expect(generatedOf(current())).toHaveLength(withGeneration ? 1 : 0);
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(current());
+    },
+  );
+});
+
+// W10a-1：読込み（R2・R3）、保存（R5）、読込みの失敗（R7）で、Grid の書込みの基点が記録される。
+describe.each(["central", "linear"] as const)(
+  "Grid の書込みの基点（%s）",
+  (mode) => {
+    it("読込みの後、読んだ版と列を基点にする", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      await waitFor(() => expect(current()).toEqual([saved]));
+      expect(getUnplacedBeatBasis(ID)).toEqual({
+        version: db.row.version,
+        doc: beatDocOf([saved]),
+      });
+    });
+
+    it("本文の保存が成功したら、書いた列と保存の結果の版を基点にする", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      await waitFor(() => expect(current()).toEqual([saved]));
+      append(editorIn(view.container), " 追記");
+      await flush();
+      expect(db.bodyWrites()).toHaveLength(1);
+      expect(db.row.version).toBeGreaterThan(0);
+      expect(getUnplacedBeatBasis(ID)).toEqual({
+        version: db.row.version,
+        doc: beatDocOf(current()),
+      });
+    });
+
+    it("読込みに失敗したら、基点を消す", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      await waitFor(() => expect(getUnplacedBeatBasis(ID)).toBeDefined());
+      // 未配置の列だけを壊す（本文の読込みは別に進むので、本文の列は変えない）。
+      db.row.unplacedBeatsDoc = "{";
+      reload();
+      await waitFor(() => expect(getUnplacedBeatBasis(ID)).toBeUndefined());
+      // 読めない列は読込みを見送るので（#1843）、置き場は前の中身のまま。基点だけを消す。
+      expect(current()).toEqual([saved]);
+    });
+  },
+);
+
+// W10r-1：読込みの結果を採る前に、読み始めてから置き場が変わったかを比べる。変わっていれば、その読込みは
+// 本文も版も列も基点も採らず、Grid の書込みが終わってから一度だけ読み直す（読込みの途中の表示は動かさない）。
+describe.each(["central", "linear"] as const)(
+  "%s: 読込みの間に変わった置き場は、遅れて届いた読込みで採らない",
+  (mode) => {
+    const texts = () => current().map((beat) => beat.content[0]?.text);
+    // 本文を含む読込み（tree_nodes の SELECT）の数。読み直しの回数を数える。
+    const contentReads = () =>
+      db.afterSelect.mock.calls.filter(
+        ([row]) => typeof row === "object" && row !== null && "content" in row,
+      ).length;
+
+    it("読込みの間に Grid が足した行は、遅れた古い読込みで消えず、読み直した DB と揃う", async () => {
+      const read = holdSelect();
+      const view = render(pane(mode));
+      await read.held();
+      await act(async () => addUnplacedBeatFromGrid(ID, "grid"));
+      await read.release();
+      await ready(view.container);
+      // 列と基点の読み直しが採り終わる（読込みの保留が解ける）まで待つ。
+      await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+      expect(texts()).toEqual(["saved", "grid"]);
+      expect(getUnplacedBeatBasis(ID)).toEqual({
+        version: db.row.version,
+        doc: beatDocOf(current()),
+      });
+    });
+
+    it("Grid の保存が終わるまでは読み直さず、終わったら一度だけ読み直して、列と基点を揃える", async () => {
+      const read = holdSelect();
+      render(pane(mode));
+      await read.held();
+      // Grid の保存を実物の経路で止める（読込みの試験と同じ形）。
+      const { wait, release } = gate();
+      // 保存そのもの（保存の前の本文の確認を含む）が読む分は、保存が返った時点で数え終える。
+      let readsAfterSave = -1;
+      const save = treeApi.saveSceneBeatsOnly;
+      const write = vi
+        .spyOn(treeApi, "saveSceneBeatsOnly")
+        .mockImplementationOnce(async (...args) => {
+          await wait;
+          const saved = await save(...args);
+          readsAfterSave = contentReads();
+          return saved;
+        });
+      const grid = addUnplacedBeatFromGrid(ID, "grid");
+      try {
+        await waitFor(() => expect(write).toHaveBeenCalledOnce());
+        const readsBefore = contentReads();
+        await read.release();
+        // 保存の途中では、古い読込みの列を採らず、読み直しもしない。読込みの保留は読み直すまで持つ。
+        expect(texts()).toEqual(["saved", "grid"]);
+        expect(isUnplacedBeatLoading(ID)).toBe(true);
+        expect(contentReads()).toBe(readsBefore);
+        release();
+        await act(async () => {
+          await grid;
+        });
+        await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+        // 読み直しは保存の後に、一度だけ読む（保存の中の読込みは数えない）。
+        expect(contentReads() - readsAfterSave).toBe(1);
+        expect(texts()).toEqual(["saved", "grid"]);
+        expect(getUnplacedBeatBasis(ID)).toEqual({
+          version: db.row.version,
+          doc: beatDocOf(current()),
+        });
+      } finally {
+        // 失敗しても、保留の読込みと保存を閉じてから終える（次の試験へ持ち越さない）。
+        release();
+        await read.release();
+        await grid.catch(() => undefined);
+      }
+    });
+
+    it("読込みの間に変化が無ければ、従来どおり一度の読込みで列と基点を採る（置き場が無い場面も）", async () => {
+      const read = holdSelect();
+      const view = render(pane(mode));
+      await read.held();
+      await read.release();
+      await ready(view.container);
+      expect(texts()).toEqual(["saved"]);
+      expect(contentReads()).toBe(1);
+      expect(getUnplacedBeatBasis(ID)).toEqual({
+        version: db.row.version,
+        doc: beatDocOf([saved]),
+      });
+    });
+  },
+);
+
+it("central: ノートの下書きはビートの組がなくても本文だけを戻せる", async () => {
+  const note = { ...scene, nodeType: "note" as const };
+  useTreeStore.setState({ nodes: [note, other] });
+  retainEditorRecoveryDraft(
+    key,
+    createEditorInstanceId(),
+    { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
+    { scope: draftScope(projectId), version: db.row.version },
+  );
+  const view = render(pane("central", note));
+  fireEvent.click(await screen.findByText(i18next.t("sceneLoad.restoreDraft")));
+  await ready(view.container, "draft");
+  expect(current()).toEqual([saved]);
+  await flush();
+  expect(docText(db.row.content)).toBe("draft");
+  expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([saved]);
+});
+
+describe("central: 保持の下書きの「戻す」は、読んだ一覧と揃う時だけ出し、本文と組で戻す", () => {
+  const extra: UnplacedBeat = {
+    id: "extra",
+    beatType: "free",
+    pov: null,
+    collapsed: false,
+    content: [{ type: "text", text: "extra" }],
+  };
+  // 退避の時点で、この窓が読んだ DB の列は [saved]。下書きの本文に置いた分を外した置き場は []。
+  const readDoc = beatDocOfList([saved]);
+  const pairedList: UnplacedBeat[] = [];
+
+  function retainDraft(
+    beats: { readDoc: string; list: UnplacedBeat[] } | null,
+  ) {
+    retainEditorRecoveryDraft(
+      key,
+      createEditorInstanceId(),
+      { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
+      { scope: draftScope(projectId), version: 0, beats },
+    );
+  }
+
+  function exportable() {
+    return collectEditorRecoveryDrafts().map((draft) => draft.plainText);
+  }
+
+  // 次の本文の読込み（読み直し）だけを失敗させる。それ以外の応答は通す。
+  function failNextContentSelect() {
+    const inner = window.grimodex!;
+    let failed = false;
+    vi.stubGlobal("grimodex", {
+      ...inner,
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        const sql = String(args?.sql);
+        if (
+          !failed &&
+          command === "db_execute" &&
+          sql.includes(`from "tree_nodes"`) &&
+          sql.includes(`"content"`)
+        ) {
+          failed = true;
+          throw new Error("reread failed");
+        }
+        return inner.invoke(command, args);
+      },
+    });
+    return () => failed;
+  }
+
+  it("(i) 版も一覧も読んだ時と同じなら「戻す」を出し、本文と置き場の列を組で戻して保存する", async () => {
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.restoreDraft")),
+    );
+    await ready(view.container, "draft");
+    expect(current()).toEqual(pairedList);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(docText(db.row.content)).toBe("draftx");
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(pairedList);
+    expect(db.row.version).toBe(1);
+  });
+
+  it("(iii) 一覧は同じでも版が進んでいれば「戻す」は出るが、保存は版の競合で止まり、DB の本文を黙って消さない", async () => {
+    db.row.content = doc("outside body");
+    db.row.version = 1;
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.restoreDraft")),
+    );
+    await ready(view.container, "draft");
+    append(editorIn(view.container), "x");
+    // 版の競合で保存は止まり、flush はその通知を返す（DB は変えない）。
+    await flush().catch(() => undefined);
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    expect(docText(db.row.content)).toBe("outside body");
+    expect(db.row.version).toBe(1);
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([saved]);
+  });
+
+  it.each([
+    {
+      case: "(ii) 版は同じでも一覧が違う",
+      version: 0,
+      body: "old body",
+      list: [saved, extra],
+    },
+    {
+      case: "(iv) 版も一覧も違う",
+      version: 1,
+      body: "outside body",
+      list: [saved, extra],
+    },
+  ])(
+    "$case なら「戻す」を出さず、保存済みを開き、下書きは書き出せる形で残す",
+    async ({ version, body, list }) => {
+      db.row.version = version;
+      db.row.content = doc(body);
+      db.row.unplacedBeatsDoc = JSON.stringify(list);
+      retainDraft({ readDoc, list: pairedList });
+      const view = render(pane("central"));
+      await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+      expect(
+        screen.queryByText(i18next.t("sceneLoad.restoreDraft")),
+      ).toBeNull();
+      fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
+      await ready(view.container, body);
+      await flush();
+      expect(db.bodyWrites()).toHaveLength(0);
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(list);
+      expect(exportable()).toContain("draft");
+    },
+  );
+
+  it("基点の無い下書き（照合できない）は、版と一覧が同じでも「戻す」を出さない", async () => {
+    retainDraft(null);
+    const view = render(pane("central"));
+    await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
+    await ready(view.container, "old body");
+    expect(exportable()).toContain("draft");
+  });
+
+  it("組の基点は、読んだ列があるときだけ作る", async () => {
+    expect(retainedBeatsOf(ID, pairedList)).toBeNull();
+    const view = render(pane("central"));
+    await ready(view.container);
+    expect(retainedBeatsOf(ID, current())).toEqual({
+      readDoc,
+      list: [saved],
+    });
+    view.unmount();
+  });
+
+  it("選ぶ画面の前に読込みで残した生成の行は、戻しても残り、本文に配置した行は二重にならない", async () => {
+    const generated: UnplacedBeat = {
+      ...extra,
+      id: "generated",
+      content: [{ type: "text", text: "generated" }],
+    };
+    useUnplacedBeatsStore.getState().addBeat(ID, generated);
+    const release = keepBeatsThroughLoad([generated]);
+    // 下書きの本文は saved を配置済みにしたので、組の列は空。
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    release();
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    await ready(view.container, "draft");
+    expect(current()).toEqual([generated]);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([generated]);
+    view.unmount();
+  });
+
+  it("「戻す」で置き場を戻しても、同じ場面の購読者（linear 側の未保存の印）へは通知しない", async () => {
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    let notified = 0;
+    const unsubscribe = useUnplacedBeatsStore.getState().subscribe(ID, () => {
+      notified += 1;
+    });
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    await ready(view.container, "draft");
+    unsubscribe();
+    expect(notified).toBe(0);
+    view.unmount();
+  });
+
+  it("「戻す」を押した後に基点が変わっていたら、保存済みを黙って開かず、選ぶ画面を出し直す", async () => {
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    // 選ぶ画面の間に、基点が別の列へ進んだ（この窓の別の読み書きの想定）。
+    recordUnplacedBeatBasis(ID, 0, beatDocOfList([extra]));
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    // やり直しの読込みが基点を読み直し、選ぶ画面を出し直す。本文は下書きに替わらない。
+    await waitFor(() => expect(getUnplacedBeatBasis(ID)?.doc).toBe(readDoc));
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    expect(view.container.querySelector(".tiptap")).not.toHaveTextContent(
+      "draft",
+    );
+    view.unmount();
+  });
+
+  it("読込みの間に置き場が変わったら、読み直しが終わるまで選ぶ画面を出さず、終わってから「戻す」を判定する", async () => {
+    // 前の読込みの基点は、下書きが読んだ列と同じ（DB の列は変えない）。組の列には extra を入れる。
+    recordUnplacedBeatBasis(ID, db.row.version, beatDocOf([saved]));
+    retainDraft({ readDoc, list: [extra] });
+    const applied = vi.spyOn(sidecars, "applySceneSidecars");
+    const first = holdSelect();
+    const view = render(pane("central"));
+    await first.held();
+    // 読んでいる間に置き場が変わる（extra が入る）。読込みは採らず、読み直しへ進む。
+    act(() => {
+      store().addBeat(ID, extra);
+    });
+    // 読み直しの本文の読込みを止める。
+    const again = holdSelect();
+    await first.release();
+    await again.held();
+    // 本文の付随情報を反映し、選択画面のモジュールを読み終えるまで待つ。
+    await waitFor(() => expect(applied).toHaveBeenCalled());
+    await act(() => vi.dynamicImportSettled());
+    // 読み直しが終わるまで、選ぶ画面を出さない（前の基点のまま判定しない）。
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    expect(screen.queryByText(i18next.t("sceneLoad.openSavedBody"))).toBeNull();
+    await again.release();
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    await ready(view.container, "draft");
+    // 読み直した列（[saved]）に組の列（[extra]）を当てる。読み直しの前の置き場（extra を含む）で判定すると、extra は消える。
+    expect(current()).toEqual([extra]);
+    view.unmount();
+  });
+
+  it("読み直しが失敗したら、前の基点が読んだ列と同じでも「戻す」を出さず、保存済みを開く", async () => {
+    recordUnplacedBeatBasis(ID, db.row.version, beatDocOf([saved]));
+    retainDraft({ readDoc, list: pairedList });
+    const first = holdSelect();
+    const view = render(pane("central"));
+    await first.held();
+    act(() => {
+      store().addBeat(ID, extra);
+    });
+    const failed = failNextContentSelect();
+    await first.release();
+    await waitFor(() => expect(failed()).toBe(true));
+    await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
+    await ready(view.container, "old body");
+    expect(exportable()).toContain("draft");
+    view.unmount();
+  });
+
+  it("読み直した列が配列でなければ、前の基点が読んだ列と同じでも「戻す」を出さず、保存済みを開く", async () => {
+    recordUnplacedBeatBasis(ID, db.row.version, beatDocOf([saved]));
+    retainDraft({ readDoc, list: pairedList });
+    const first = holdSelect();
+    const view = render(pane("central"));
+    await first.held();
+    act(() => {
+      store().addBeat(ID, extra);
+    });
+    // 読み直しが読む列を、配列でない形にする（最初の読込みは前の列のまま）。
+    db.row.unplacedBeatsDoc = "{}";
+    await first.release();
+    await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    view.unmount();
+  });
+});

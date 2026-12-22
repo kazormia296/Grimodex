@@ -11,7 +11,27 @@ import {
   type AbSurface,
 } from "./abHarness";
 import { createAbRun, setAbRunChosen, type AbRunSlotRecord } from "./api";
+import i18next from "@/lib/i18n";
 import { useAiSettingsStore } from "@/features/chat/store";
+
+// cliFailureText.ts と同じ内容を保つ。試験が見る。
+export const abCliFailureKeys = new Map<string, string>([
+  ["CLI_CODEX_SETTINGS_UNSUPPORTED", "chat.codexSettingsUnsupported"],
+  ["CLI_CODEX_SIGN_IN_REQUIRED", "chat.codexSignInRequired"],
+  ["CLI_CODEX_FEATURES_UNVERIFIED", "chat.codexFeaturesUnverified"],
+  ["CLI_CLAUDE_MANAGED_MCP", "chat.claudeManagedMcp"],
+  ["CLI_OPENCODE_UNSUPPORTED", "chat.opencodeUnsupported"],
+]);
+
+function cliFailureText(message: string): string | null {
+  const key = abCliFailureKeys.get(message);
+  return key ? i18next.t(key) : null;
+}
+
+export function currentAbSettingsAuthority(): string | null {
+  const { settings } = useAiSettingsStore.getState();
+  return settings === null ? null : buildAbSettingsAuthority(settings);
+}
 
 export interface UseAbComparisonOptions {
   surface: AbSurface;
@@ -100,21 +120,37 @@ export function useAbComparison({
   }, []);
 
   const run = useCallback(
-    async (request: AbRequest, slots: AbRunSlot[]) => {
+    async (
+      request: AbRequest,
+      slots: AbRunSlot[],
+      expectedSettingsAuthority?: string | null,
+      isCurrent?: () => boolean,
+    ) => {
       // 二重発火ガード: state.running は非同期更新なので、連打で run() が並走しないよう
       // 同期 ref で弾く (並走すると N×2 回 LLM を叩いて課金が倍になる)。
       if (runningRef.current) return;
       runningRef.current = true;
       try {
-        const { snapshotAiAuditWorkspacePath } =
-          await import("@/features/ai-audit/api");
-        const expectedWorkspacePath = snapshotAiAuditWorkspacePath();
+        const guarded = expectedSettingsAuthority !== undefined || !!isCurrent;
+        const matches = (authority: string | null) =>
+          (expectedSettingsAuthority === undefined ||
+            expectedSettingsAuthority === authority) &&
+          (!isCurrent || isCurrent());
+        let expectedWorkspacePath: string;
+        let settingsAuthority: string | null;
+        try {
+          const { snapshotAiAuditWorkspacePath } =
+            await import("@/features/ai-audit/api");
+          if (guarded && !matches(currentAbSettingsAuthority()))
+            return "mismatch" as const;
+          expectedWorkspacePath = snapshotAiAuditWorkspacePath();
+          settingsAuthority = currentAbSettingsAuthority();
+          if (!matches(settingsAuthority)) return "mismatch" as const;
+        } catch (error) {
+          if (guarded) return "mismatch" as const;
+          throw error;
+        }
         const auditProjectId = projectId?.trim() || null;
-        const currentAiSettings = useAiSettingsStore.getState().settings;
-        const settingsAuthority =
-          currentAiSettings === null
-            ? null
-            : buildAbSettingsAuthority(currentAiSettings);
         // Reuse is authorized only by the exact project/workspace/final
         // messages/config tuple. Slot id or config equality alone is unsafe
         // when the base prompt or active workspace changed.
@@ -212,6 +248,9 @@ export function useAbComparison({
         > = {};
         const results: Record<string, AbRunResult | null> = {};
         slots.forEach((slot, i) => {
+          const result = out[i].result;
+          const error = !result.ok && cliFailureText(result.error);
+          if (error) out[i].result = { ok: false, error };
           byId[slot.id] = {
             config: slot.config,
             result: out[i].result,

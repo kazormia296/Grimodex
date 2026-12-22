@@ -11,7 +11,7 @@ import {
   JA_L1_TRIM_MARKERS,
   JA_L3_TRIM_MARKERS,
 } from "@/prompts/ja/chatSystem";
-import { getPromptCatalog } from "@/prompts/index";
+import { getChatSystemPrompts } from "@/prompts/index";
 import { recordMark } from "@/lib/perfLog";
 import type { IntraContextRelationEdge } from "@/features/codex/relationExpansion";
 import { selectContextItems } from "@/features/ai-context/budgetSelector";
@@ -26,10 +26,11 @@ import type {
   ContextDecision,
   PlannedContextUsage,
 } from "@/features/ai-context/types";
-import type {
-  ChatContextItem,
-  ChatContextPlan,
-  ChatContextPayload,
+import {
+  codexContextSummary,
+  type ChatContextItem,
+  type ChatContextPlan,
+  type ChatContextPayload,
 } from "./context/types";
 
 export interface SceneSemanticLink {
@@ -1108,7 +1109,7 @@ export function trimToFit(
 function buildSystemPromptWithActiveTokenMode(
   input: BuildSystemPromptInput,
 ): SystemPromptResult {
-  const s = getPromptCatalog(input.lang ?? "ja").chatSystem;
+  const s = getChatSystemPrompts(input.lang ?? "ja");
   // 伏線ブロックのラベルは catalog (lang 対応) だが、括弧/引用符/件 のタイポグラフィは
   // 従来ハードコード日本語だった。en では straight quote / 半角括弧 / 件なし にする
   // (ja は byte 不変 = 既存プロンプトキャッシュ温存)。
@@ -1390,9 +1391,7 @@ function buildSystemPromptWithActiveTokenMode(
     // (時系列矛盾・ネタバレ) ため、展開ブロックは関係ラベルのみ注入し summary /
     // content 本体は出さない。相手の詳細が要るなら seed (言及/pin) にすれば
     // フェーズ解決された summary が通常経路で入る。
-    const displaySummary = entry.relationVia
-      ? ""
-      : entry.summary.trim() || entry.contentFallback || "";
+    const displaySummary = codexContextSummary(entry);
     const phaseSuffix = entry.phaseLabel ? ` [${entry.phaseLabel}]` : "";
     const out = [
       `- **${entry.name}**${phaseSuffix} (${label})`,
@@ -2346,7 +2345,7 @@ export function buildStorySoFar(
     synopsis: scene.synopsis as string,
   }));
 
-  const s = getPromptCatalog(lang ?? "ja").chatSystem;
+  const s = getChatSystemPrompts(lang ?? "ja");
   // Trim oldest scenes first if token budget exceeded
   const header = s.headers.storySoFar;
   let kept = [...entries];

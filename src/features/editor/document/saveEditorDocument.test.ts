@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { AlreadyNotifiedSaveError } from "./saveErrors";
 import {
+  defaultEditorDocumentServices,
   saveEditorDocument,
   type EditorDocumentServices,
 } from "./saveEditorDocument";
+import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import type { LoadedEditorBinding } from "./types";
 import type { VersionedSaveOutcome } from "@/lib/saveOutcome";
 import {
@@ -37,6 +39,7 @@ function makeServices(
 } {
   return {
     persistSceneBody: vi.fn().mockResolvedValue(persistedSceneBody),
+    readUnplacedBeatsDoc: vi.fn((sceneId: string) => `beats of ${sceneId}`),
     updateCodexPhase: vi.fn().mockResolvedValue({ version: 5 }),
     updateCodexText: vi.fn().mockResolvedValue({ persisted: true, version: 4 }),
     updateSnippet: vi.fn().mockResolvedValue(snippetResult),
@@ -86,6 +89,7 @@ describe("saveEditorDocument", () => {
       expect(services.persistSceneBody).toHaveBeenCalledWith(binding.id, doc, {
         baseVersion: binding.loadedVersion,
         writer: "editor-autosave",
+        unplacedBeatsDoc: `beats of ${binding.id}`,
       });
       expect(services.updateCodexText).not.toHaveBeenCalled();
       expect(services.updateSnippet).not.toHaveBeenCalled();
@@ -96,6 +100,25 @@ describe("saveEditorDocument", () => {
       expect(result.persistedSceneBody).toEqual(persistedSceneBody);
     },
   );
+
+  it("reads the scene's unplaced beats from the shared store when saving", () => {
+    useUnplacedBeatsStore.getState().resetForProject();
+    useUnplacedBeatsStore.getState().addBeat("scene-1", {
+      id: "beat-1",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: [{ type: "text", text: "展開の案" }],
+    });
+
+    const read = defaultEditorDocumentServices.readUnplacedBeatsDoc("scene-1");
+
+    expect(JSON.parse(read)).toEqual(
+      useUnplacedBeatsStore.getState().getBeats("scene-1"),
+    );
+    expect(read).toContain("展開の案");
+    useUnplacedBeatsStore.getState().resetForProject();
+  });
 
   it("forwards the preexisting-draft permit to scene persistence", async () => {
     const services = makeServices();
@@ -115,6 +138,7 @@ describe("saveEditorDocument", () => {
       baseVersion: 8,
       preexistingDraft: true,
       writer: "editor-autosave",
+      unplacedBeatsDoc: "beats of scene-1",
     });
   });
 

@@ -1696,6 +1696,99 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
     }
 
+    #[test]
+    fn safe_mode_restore_refuses_while_the_live_database_is_in_use() {
+        let ws = temp_ws("restore-in-use");
+        create_migrated_db(&ws.join("grimodex.db"), "live");
+        create_migrated_db(&ws.join("backups/grimodex-auto.db"), "backup");
+        let state = safe_mode_state(&ws);
+        let candidate = candidate_id_for(&state, "grimodex-auto.db");
+        let other = rusqlite::Connection::open(ws.join("grimodex.db")).expect("open other");
+        let _: i64 = other
+            .query_row("SELECT count(*) FROM app_settings", [], |row| row.get(0))
+            .expect("attach the other connection");
+
+        let error = restore_safe_mode_candidate(&state, &candidate)
+            .expect_err("restore must be refused");
+
+        assert!(
+            error.to_string().contains("WORKSPACE_DATABASE_IN_USE"),
+            "{error}"
+        );
+        drop(other);
+        assert_eq!(marker_at(&ws.join("grimodex.db")), "live");
+        // The same candidate can be retried once the other application closed.
+        restore_safe_mode_candidate(&state, &candidate).expect("retry");
+        assert_eq!(marker_at(&ws.join("grimodex.db")), "backup");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn damaged_live_database_and_its_wal_are_kept_byte_for_byte() {
+        use crate::backup_restore::{install_staged_workspace_db, InstallStagedOptions};
+        use rusqlite::config::DbConfig;
+
+        let ws = temp_ws("forensic-wal");
+        let live = ws.join("grimodex.db");
+        create_migrated_db(&live, "live");
+        let offset: i64 = {
+            let conn = rusqlite::Connection::open(&live).expect("open live");
+            // Closing must not write the WAL back, here or below.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("no ckpt");
+            conn.execute_batch(
+                "CREATE TABLE content(body TEXT);
+                 INSERT INTO content VALUES ('work');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .expect("content");
+            conn.query_row(
+                "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size \
+                 WHERE name='content'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("content page")
+        };
+        commit_wal_only_marker(&live);
+        // An invalid page type leaves the header and the schema readable.
+        let mut main = fs::read(&live).expect("main");
+        main[usize::try_from(offset).expect("offset")] = 0xff;
+        fs::write(&live, &main).expect("damage");
+        let wal = fs::read(ws.join("grimodex.db-wal")).expect("wal");
+        assert!(!wal.is_empty());
+
+        create_migrated_db(&ws.join("backups/grimodex-auto.db"), "backup");
+        let state = safe_mode_state(&ws);
+        let staged = ws.join("staged-restore.db");
+        fs::copy(ws.join("backups/grimodex-auto.db"), &staged).expect("stage");
+        let exclusive = workspace_lease::acquire_exclusive_for_migration(&ws).expect("lease");
+        install_staged_workspace_db(
+            &state,
+            &ws,
+            &staged,
+            InstallStagedOptions::safe_mode(exclusive),
+        )
+        .expect("a damaged workspace stays restorable");
+
+        let bundle = fs::read_dir(ws.join("backups"))
+            .expect("backups")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "forensic"))
+            .expect("forensic bundle");
+        assert!(
+            fs::read(bundle.join("grimodex.db")).expect("bundle main") == main,
+            "the bundle must hold the main file as it was"
+        );
+        assert!(
+            fs::read(bundle.join("grimodex.db-wal")).expect("bundle wal") == wal,
+            "the bundle must hold the WAL as it was"
+        );
+        assert_eq!(marker_at(&live), "backup");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
     fn commit_wal_only_marker(db_path: &Path) {
         use rusqlite::config::DbConfig;
         use rusqlite::params;

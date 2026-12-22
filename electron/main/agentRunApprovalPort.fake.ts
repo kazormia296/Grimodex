@@ -342,7 +342,10 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
         issued: 2,
         consumed: 3,
       };
-      if (rank[update.capabilityState] <= rank[entry.capabilityState])
+      if (
+        entry.executionState !== "pending" ||
+        rank[update.capabilityState] <= rank[entry.capabilityState]
+      )
         fail("AGENT_RUN_TOOL_CALL_TRANSITION_INVALID");
     }
     if (update.executionState !== undefined) {

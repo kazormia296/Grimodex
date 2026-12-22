@@ -1052,6 +1052,81 @@ fn test_cascade_delete_session_to_messages() {
 }
 
 #[test]
+fn typed_chat_and_project_deletes_cascade_through_plans_tasks_and_links() {
+    use crate::chat_typed_writes::{
+        clear_project_history, delete_session, ClearProjectHistoryRequest, DeleteSessionRequest,
+    };
+    use crate::domain_writes::{project_delete, ProjectDeletePayload};
+
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects(id) VALUES ('session-work-project');
+             INSERT INTO chat_sessions(id, project_id)
+                VALUES ('s1','default-project'), ('s2','default-project'), ('s3','default-project'),
+                       ('s4','session-work-project');
+             INSERT INTO session_work_plans(plan_id, project_id, chat_session_id, status)
+                SELECT id, project_id, id, 'active' FROM chat_sessions;
+             INSERT INTO session_work_tasks(task_id, plan_id, project_id, position, title, status)
+                SELECT plan_id, plan_id, project_id, 0, 'Task title', 'ready' FROM session_work_plans;
+             INSERT INTO session_work_task_links(task_id, kind, ref_id)
+                SELECT task_id, 'tool_call', task_id FROM session_work_tasks;",
+        )?;
+        Ok(())
+    })
+    .expect("seed plans, tasks and links");
+
+    let assert_ids = |expected: &[&str]| {
+        db.with_conn(|conn| {
+            for (table, id) in [
+                ("session_work_plans", "plan_id"),
+                ("session_work_tasks", "task_id"),
+                ("session_work_task_links", "task_id"),
+            ] {
+                let mut stmt = conn.prepare(&format!("SELECT {id} FROM {table} ORDER BY {id}"))?;
+                let actual = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(actual, expected, "{table}");
+            }
+            Ok(())
+        })
+        .expect("inspect session work rows");
+    };
+    assert_ids(&["s1", "s2", "s3", "s4"]);
+
+    let result = delete_session(
+        &db,
+        DeleteSessionRequest {
+            project_id: "default-project".into(),
+            session_id: "s1".into(),
+        },
+    )
+    .expect("delete session");
+    assert_eq!(result.deleted, 1);
+    assert_ids(&["s2", "s3", "s4"]);
+
+    let result = clear_project_history(
+        &db,
+        ClearProjectHistoryRequest {
+            project_id: "default-project".into(),
+        },
+    )
+    .expect("clear history");
+    assert_eq!(result.deleted_sessions, 2);
+    assert_ids(&["s4"]);
+
+    project_delete(
+        &db,
+        ProjectDeletePayload {
+            project_id: "session-work-project".into(),
+        },
+    )
+    .expect("delete project");
+    assert_ids(&[]);
+}
+
+#[test]
 fn test_crud_settings() {
     let db = current_schema_db();
 
@@ -1094,6 +1169,11 @@ fn test_crud_settings() {
     assert_eq!(rows[0]["value"], Value::String("18".into()));
 }
 
+fn flush_test_codex_fts(db: &Database) {
+    db.with_conn(|conn| Ok(crate::codex_fts::flush_codex_fts_dirty(conn)?))
+        .expect("flush Codex FTS");
+}
+
 #[test]
 fn test_fts5_codex_search() {
     let db = current_schema_db();
@@ -1130,6 +1210,7 @@ fn test_fts5_codex_search() {
     )
     .expect("insert");
 
+    flush_test_codex_fts(&db);
     // Search by summary
     let rows = db
         .execute(
@@ -1181,6 +1262,7 @@ fn test_fts5_codex_search_matches_body_content() {
     )
     .expect("insert");
 
+    flush_test_codex_fts(&db);
     // 主席卒業 appears only in the body content, not name/summary/tags.
     let rows = db
         .execute(
@@ -1501,6 +1583,7 @@ fn test_fts5_sync_on_update() {
         "run",
     )
     .expect("insert");
+    flush_test_codex_fts(&db);
 
     db.execute(
         "UPDATE codex_entries SET name = ? WHERE id = ?",
@@ -1512,6 +1595,7 @@ fn test_fts5_sync_on_update() {
     )
     .expect("update");
 
+    flush_test_codex_fts(&db);
     // Old name should not match
     let rows = db
         .execute(
@@ -1552,6 +1636,7 @@ fn test_fts5_sync_on_delete() {
         "run",
     )
     .expect("insert");
+    flush_test_codex_fts(&db);
 
     let rows = db
         .execute(
@@ -1568,6 +1653,7 @@ fn test_fts5_sync_on_delete() {
         "run",
     )
     .expect("delete");
+    flush_test_codex_fts(&db);
 
     let rows = db
         .execute(
@@ -1693,10 +1779,9 @@ fn test_en_fts_no_orphan_on_cascade_delete() {
     assert_eq!(reindexed, 1, "new en scene indexed cleanly after cascade");
 }
 
-/// 再生（full DDL）の経路でも、収束済みの DB の `_en` の repair は早期に return する。
-/// `migrate_for_restore_preflight`（restore preflight と supervisor の修復が使う `force_full`）は
-/// fast path を通らず `ensure_en_fts` まで進むが、`_en` の 5 表を作り直したり trigger に触れたり
-/// してはならない（作り直しは既存の行を全部消して入れ直す）。guard 付きの旧形なら直す。
+/// clock trigger が欠けて checkpoint が偽の復元候補は全移行を通る。
+/// このとき `ensure_en_fts` は収束済みの `_en` を作り直さず、
+/// guard 付きの旧 trigger があれば修復して `_en` を作り直す。
 #[test]
 fn force_full_migrate_leaves_a_converged_en_fts_alone_and_repairs_a_guarded_one() {
     let db = current_schema_db();
@@ -1707,7 +1792,7 @@ fn force_full_migrate_leaves_a_converged_en_fts_alone_and_repairs_a_guarded_one(
              INSERT INTO chat_sessions(id, project_id, title, model) VALUES ('s1', 'p_en', 'S', 'm');
              INSERT INTO chat_messages(id, session_id, role, content)
                VALUES ('m1', 's1', 'assistant', 'alpha live row');
-             -- 本体に無い rowid の行。`_en` の作り直しがあれば消える（目印）。
+             -- 本体にない rowid の行を、`_en` が作り直されていないことの目印にする。
              INSERT INTO chat_messages_fts_en(rowid, content) VALUES (999999, 'sentinelword');",
         )
         .expect("seed a live row and a sentinel");
@@ -1723,6 +1808,8 @@ fn force_full_migrate_leaves_a_converged_en_fts_alone_and_repairs_a_guarded_one(
     };
     assert_eq!(sentinel(&db), 1);
 
+    db.with_conn(crate::migrate::drop_clock_trigger_for_full_migration)
+        .expect("prepare full migration");
     db.migrate_for_restore_preflight()
         .expect("force-full migrate of a converged database");
     {
@@ -3937,7 +4024,13 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
     let db = Database::new(&db_path).expect("open");
     db.migrate().expect("migrate");
 
-    // Codex entry → codex_fts をトリガで populate（識別語 スロウン）。
+    // Codex の両索引を埋めてから、slim ではコピーだけが空になることを確かめる。
+    db.execute(
+        "UPDATE projects SET language='en' WHERE id='default-project'",
+        &[],
+        "run",
+    )
+    .expect("set English project");
     db.execute(
         "INSERT INTO codex_entries (id, project_id, type, name, summary, tags_cache, created_at, updated_at) \
          VALUES ('c1','default-project','character','セラフ','古代の守護者スロウン','[]', datetime('now'), datetime('now'))",
@@ -3963,8 +4056,15 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
         .expect("seed chunk");
     }
 
+    db.fts_rebuild().expect("populate Codex indexes");
     let dest = dir.join("grimodex-20260708-000000.db.gz");
     db.backup_to(&dest).expect("backup slim");
+    for fts in ["codex_fts", "codex_fts_en"] {
+        let live = db
+            .execute(&format!("SELECT count(*) AS n FROM {fts}"), &[], "get")
+            .expect("live index");
+        assert_eq!(live[0]["n"], Value::from(1));
+    }
 
     // live DB は無変更（slim はコピー側だけ触る）。
     let live = db
@@ -3988,10 +4088,27 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
         )
         .expect("count bk fts");
     assert_eq!(fts[0]["n"], Value::from(0), "slim は FTS 索引を空にする");
+    let en = bk
+        .execute("SELECT count(*) AS n FROM codex_fts_en", &[], "get")
+        .expect("slim English index");
+    assert_eq!(en[0]["n"], Value::from(0));
     let content = bk
         .execute("SELECT count(*) AS n FROM codex_entries", &[], "get")
         .expect("count bk codex");
     assert_eq!(content[0]["n"], Value::from(1), "slim は content 表は残す");
+    db.with_conn(|conn| {
+        assert!(!crate::codex_fts::codex_fts_pending(conn)?);
+        Ok(())
+    })
+    .expect("live Codex indexes are still current");
+    bk.with_conn(|conn| {
+        assert!(
+            crate::codex_fts::codex_fts_pending(conn)?,
+            "slim copy must leave an FTS repair queue"
+        );
+        Ok(())
+    })
+    .expect("slim dirty table");
 
     drop(db);
     drop(bk);
@@ -4000,7 +4117,7 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
 
 #[test]
 fn test_slim_fts_lists_cover_all_fts_tables() {
-    // 新しい *_fts 表が追加されたのに SLIM_JA/EN_FTS_TABLES へ足し忘れると、slim
+    // 新しい *_fts 表を slim の対象に足し忘れると、slim
     // バックアップにその索引が残って容量を食う。schema の全 FTS5 表が slim リストで
     // カバーされることを parity gate する（seed_schema_parity と同じ流儀）。
     let db = current_schema_db();
@@ -4011,9 +4128,9 @@ fn test_slim_fts_lists_cover_all_fts_tables() {
             "all",
         )
         .expect("query fts tables");
-    let covered: std::collections::HashSet<&str> = SLIM_JA_FTS_TABLES
+    let covered: std::collections::HashSet<&str> = SLIM_EXTERNAL_FTS_TABLES
         .iter()
-        .chain(SLIM_EN_FTS_TABLES.iter())
+        .chain(SLIM_STANDALONE_FTS_TABLES.iter())
         .copied()
         .collect();
     let mut found = 0;
@@ -4021,7 +4138,7 @@ fn test_slim_fts_lists_cover_all_fts_tables() {
         if let Value::String(name) = &row["name"] {
             assert!(
                 covered.contains(name.as_str()),
-                "FTS 表 '{name}' が slim リストに無い — SLIM_JA/EN_FTS_TABLES に追加せよ"
+                "FTS 表 '{name}' が slim リストに無い"
             );
             found += 1;
         }
@@ -4061,7 +4178,8 @@ fn test_rebuild_fts_if_stale_repopulates_empty_index() {
     // slim 復元後を模す: FTS 索引を空にし、slim マーカーを立てる（slim_backup_copy と対）。
     {
         let conn = db.conn.lock().expect("lock");
-        conn.execute("INSERT INTO codex_fts(codex_fts) VALUES('delete-all')", [])
+        crate::codex_fts::flush_codex_fts_dirty(&conn).expect("populate fts and clear pending");
+        conn.execute_batch("DELETE FROM codex_fts; DELETE FROM codex_fts_en;")
             .expect("empty fts");
         conn.execute(
             "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('fts.slim_backup','1')",
@@ -4077,6 +4195,26 @@ fn test_rebuild_fts_if_stale_repopulates_empty_index() {
         )
         .expect("q before");
     assert_eq!(before[0]["n"], Value::from(0), "索引は空になっている");
+
+    // A pre-queue slim image must also leave a repair queue if rebuilding fails.
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fixture_fail_fts_refresh BEFORE DELETE ON codex_fts_dirty
+             BEGIN SELECT RAISE(ABORT, 'fixture FTS rebuild failure'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let error = db
+        .rebuild_fts_if_stale()
+        .expect_err("fail rebuilding indexes");
+    assert!(error.to_string().contains("fixture FTS rebuild failure"));
+    db.with_conn(|conn| {
+        assert!(crate::codex_fts::codex_fts_pending(conn)?);
+        conn.execute_batch("DROP TRIGGER fixture_fail_fts_refresh")?;
+        Ok(())
+    })
+    .unwrap();
 
     db.rebuild_fts_if_stale().expect("self-heal");
 
@@ -4118,6 +4256,7 @@ fn test_rebuild_fts_if_stale_is_noop_when_populated() {
         "run",
     )
     .expect("seed codex");
+    db.fts_rebuild().expect("populate indexes");
     db.rebuild_fts_if_stale().expect("noop");
     let after = db
         .execute(

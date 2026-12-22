@@ -230,6 +230,9 @@ function installBridge(kind: Kind) {
         }
         return { ok: true, value: { rows: [] } };
       }
+      if (cmd === "narrative_extraction_capture_workspace_binding") {
+        return { ok: true, value: { authorityInstanceId: "1" } };
+      }
       if (cmd === "timelapse_append_batch") {
         for (const _event of args?.events ?? []) h.seq += 1;
         return { ok: true, value: { tailSequence: h.seq } };
@@ -342,7 +345,7 @@ describe.each<[string, Kind]>([
       h.row = kind === "codex" ? { ...CODEX_ENTRY } : { ...SNIPPET };
       installBridge(kind);
       setRecorderEnabled(true);
-      await initRecorderForProject(PROJECT_ID);
+      await initRecorderForProject(PROJECT_ID, "/workspace/browser-test.gdx");
       let release!: () => void;
       h.holdUpdate = {
         release: () => release(),

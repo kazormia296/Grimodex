@@ -1,7 +1,7 @@
 use grimodex_core::{
     workspace_schema::has_current_schema_checkpoint_invariants,
     write_clock::{clock_target_tables, expected_clock_trigger_names},
-    PREVIOUS_COMPATIBLE_SCHEMA_VERSION, SCHEMA_VERSION,
+    SCHEMA_VERSION,
 };
 use grimodex_db::Database;
 use rusqlite::{params, Connection};
@@ -27,7 +27,7 @@ fn schema_46_upgrade_adds_closed_mastra_tables_with_cascades_and_clock_triggers(
              DROP TABLE mastra_thread_metadata;
              DROP TABLE mastra_message_parts;",
         )?;
-        conn.pragma_update(None, "user_version", PREVIOUS_COMPATIBLE_SCHEMA_VERSION)?;
+        conn.pragma_update(None, "user_version", 50)?;
         Ok(())
     })
     .expect("prepare schema 46 fixture");
@@ -246,7 +246,10 @@ fn schema_51_upgrades_history_and_isolates_run_steps() {
     let history = r#"{"format":2,"parts":[{"type":"text","text":"original"}]}"#;
     db.with_conn(|conn| {
         conn.execute_batch(
-            "DROP TABLE mastra_message_parts;
+            "DROP TABLE session_work_task_links;
+             DROP TABLE session_work_tasks;
+             DROP TABLE session_work_plans;
+             DROP TABLE mastra_message_parts;
              DROP INDEX idx_agent_runs_step_scope;
              DROP INDEX idx_chat_sessions_step_scope;
              DROP TRIGGER mastra_memory_turn_immutable;
@@ -290,7 +293,7 @@ fn schema_51_upgrades_history_and_isolates_run_steps() {
         .unwrap();
     }
     db.with_conn(|conn| {
-        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, 51);
+        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, SCHEMA_VERSION);
         assert!(has_current_schema_checkpoint_invariants(conn)?);
         assert_eq!(conn.query_row(
             "SELECT parts_json FROM mastra_message_parts WHERE message_id='history' AND run_id IS NULL",

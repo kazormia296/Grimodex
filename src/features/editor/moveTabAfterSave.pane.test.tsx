@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import i18next from "i18next";
 import { EditorPane } from "./EditorPane";
 import { moveTabAfterSave } from "./moveTabAfterSave";
+import { runAppCommand } from "@/features/commands/appCommandRegistry";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
@@ -383,6 +384,93 @@ describe("保存できないタブは、面の間で移さない", () => {
       timeout: 10_000,
     });
     expect(right()).toContain(d.id);
+    h.autoSaveDelay = 250;
+  }, 30_000);
+});
+
+const splitCommand = () =>
+  act(async () => {
+    runAppCommand("splitVertical", {
+      phoneWorkspace: false,
+      runtimeCapabilities: { genericProjectTransfer: false },
+      onToggleExport: () => {},
+      onOpenSettings: () => {},
+    });
+  });
+
+describe("Ctrl+\\ は同じ文書を左右に出さず、現在のタブを保存してから右へ移す（問 135）", () => {
+  it("打った直後（保存の前）の Ctrl+\\：右に今の文が出て、保存は成功し、左に同じタブは残らない", async () => {
+    const d = seed();
+    h.autoSaveDelay = 60_000;
+    const view = render(<SplitEditor />);
+    await openAndType(view.container, d.id);
+    // 打った文はまだ DB に無い。
+    expect(dbBody(d.id)).toBe("start.");
+    await splitCommand();
+    await waitFor(() => expect(right()).toContain(d.id), { timeout: 10_000 });
+    // 移す前に保存が済み、右の画面はその本文を読む。
+    expect(dbBody(d.id)).toBe(d.typed);
+    expect(left()).not.toContain(d.id);
+    await waitFor(() => expect(liveEditorWithText(d.typed)).toBeDefined(), {
+      timeout: 10_000,
+    });
+    // 同じ文書を出す画面は 1 つだけ。
+    expect(
+      h.editors.filter(
+        (candidate) =>
+          !(candidate as TiptapEditor).isDestroyed &&
+          (candidate as TiptapEditor).state.doc.textContent === d.typed,
+      ),
+    ).toHaveLength(1);
+    // 移した先で続けて打った分も、版の衝突なく保存できる。
+    h.autoSaveDelay = 250;
+    const moved = liveEditorWithText(d.typed)!;
+    const toastsBefore = h.toasts.length;
+    act(() => {
+      moved.view.dom.dispatchEvent(new FocusEvent("focus"));
+      moved.commands.insertContentAt(
+        moved.state.doc.content.size - 1,
+        " more.",
+      );
+    });
+    await waitFor(() => expect(dbBody(d.id)).toBe(d.typed + " more."), {
+      timeout: 10_000,
+    });
+    expect(h.toasts.slice(toastsBefore)).toEqual([]);
+    expect(h.saves.every((save) => save.ok)).toBe(true);
+  }, 30_000);
+
+  it("左のタブが 1 つだけの時の Ctrl+\\：左は空のエディタになり、移したタブは左へ足し直されない", async () => {
+    const d = seed();
+    h.autoSaveDelay = 60_000;
+    const tab = (nodeId: string): TabEntry => ({
+      nodeId,
+      contentType: "codex",
+      isPreview: false,
+    });
+    useTabStore.setState({
+      tabs: [tab(d.id)],
+      activeTabId: d.id,
+      secondaryTabs: [],
+      secondaryActiveTabId: null,
+      secondaryGroupOpen: false,
+    });
+    const view = render(<SplitEditor />);
+    await openAndType(view.container, d.id);
+    await splitCommand();
+    await waitFor(() => expect(right()).toEqual([d.id]), { timeout: 10_000 });
+    expect(left()).toEqual([]);
+    expect(useTabStore.getState().activeTabId).toBeNull();
+    await waitFor(() => expect(liveEditorWithText(d.typed)).toBeDefined(), {
+      timeout: 10_000,
+    });
+    // 空の左の画面は何も出さず、少し待っても左に足し直されない。
+    await sleep(600);
+    expect(left()).toEqual([]);
+    expect(
+      view.container.querySelector('[data-editor-input-group="0"]'),
+    ).toBeNull();
+    expect(dbBody(d.id)).toBe(d.typed);
     h.autoSaveDelay = 250;
   }, 30_000);
 });

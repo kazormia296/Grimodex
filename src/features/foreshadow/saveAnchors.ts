@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { normalizeForeshadowRow } from "./normalizeForeshadowRow";
 import type { ForeshadowRow } from "./types";
+import { FORESHADOW_VERSIONS_META } from "./marks/foreshadowHistoryVersions";
 import { foreshadowMutationIdentity } from "./api";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
@@ -325,7 +326,16 @@ export function refreshForeshadowPayoffMarkVersions(
         }),
       );
     }
-    if (replacements.length > 0) tr.setMeta("foreshadowVersionRefresh", true);
+    // この画面が保存で受け取った版。取り消し・やり直しの後の付け直しに使う。
+    tr.setMeta(FORESHADOW_VERSIONS_META, versions);
+    // 版の取込みは本文の記帳。取り消しの段にすると、取り消しが版だけを戻し、次の
+    // 保存がまた段を積むので、本文まで戻れない。
+    if (replacements.length > 0) {
+      tr.setMeta("foreshadowVersionRefresh", true).setMeta(
+        "addToHistory",
+        false,
+      );
+    }
   });
 }
 

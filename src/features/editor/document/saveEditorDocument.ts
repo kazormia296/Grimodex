@@ -5,20 +5,26 @@ import {
   persistSceneBody,
   type PersistedSceneBody,
 } from "@/features/editor/persistSceneBody";
+import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
 import type { AgentWriteResult } from "@/features/agent-writes/event";
 import { AlreadyNotifiedSaveError } from "./saveErrors";
 import type { LoadedEditorBinding } from "./types";
+import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
 import {
   openOwnSaveCapture,
   type TimelapseDocumentRef,
   type TimelapseOwnSaveCapture,
 } from "@/features/timelapse/documentCoverage";
 import type { TimelapseDocumentIdentity } from "@/features/timelapse/bodyWriteMode";
+import { isElectron } from "@/lib/shell";
+import { blockProseRedo } from "../inlineAi/proseRedoGuard";
+import { proseRevertWatch } from "../inlineAi/proseRevertWatch";
 
 export interface TimelapseDocumentSaveOptions {
   /** Accepted doc.step capability from the loaded editor session. */
@@ -35,12 +41,19 @@ export interface EditorDocumentServices {
     doc: ProseMirrorNode,
     options: {
       baseVersion: number;
+      sceneBodyBaseline?: SceneBodyBaseline;
       timelapseDocument?: TimelapseDocumentRef;
       timelapseDocumentIdentity?: TimelapseDocumentIdentity;
       preexistingDraft?: boolean;
       writer?: "editor-autosave";
+      unplacedBeatsDoc: string;
+      proseStagingId?: string;
+      proseRevertStagingId?: string;
+      timelapseSteps?: readonly unknown[];
     },
   ) => Promise<PersistedSceneBody>;
+  /** 場面の保存が書き戻す未配置ビート。`persistSceneBody` を呼ぶ時点で読む。 */
+  readUnplacedBeatsDoc: (sceneId: string) => string;
   updateCodexPhase: (
     phaseId: string,
     data: { contentOverride: string },
@@ -48,6 +61,7 @@ export interface EditorDocumentServices {
       baseVersion: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
+      onConflict?: () => void;
       onFailure?: (cause: unknown) => void;
     },
   ) => Promise<CodexEntryPhase | null>;
@@ -84,9 +98,17 @@ export interface EditorDocumentServices {
   serializeSnippet: (doc: ProseMirrorNode) => string;
 }
 
+export interface StagedProseSave {
+  stagingId: string;
+  steps: readonly unknown[];
+  unplacedBeatsDoc: string;
+  beforeSend: () => void;
+}
+
 export interface SaveEditorDocumentResult {
   binding: LoadedEditorBinding;
   persistedSceneBody?: PersistedSceneBody;
+  sceneBodyBaseline?: SceneBodyBaseline;
 }
 
 /**
@@ -121,8 +143,13 @@ export function serializeSnippet(doc: ProseMirrorNode): string {
 
 export const defaultEditorDocumentServices: EditorDocumentServices = {
   persistSceneBody,
+  readUnplacedBeatsDoc: (sceneId) =>
+    JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId)),
   updateCodexPhase: (phaseId, data, options) =>
-    usePhaseStore.getState().updatePhase(phaseId, data, options),
+    usePhaseStore.getState().updatePhase(phaseId, data, {
+      ...options,
+      onConflict: options.onFailure,
+    }),
   updateCodexText: (id, data, options) =>
     useCodexStore.getState().updateText(id, data, options),
   updateSnippet: (id, data, options) =>
@@ -146,33 +173,80 @@ export async function saveEditorDocument(
   binding: LoadedEditorBinding,
   doc: ProseMirrorNode,
   services: EditorDocumentServices = defaultEditorDocumentServices,
-  timelapseOptions: TimelapseDocumentSaveOptions = {},
+  {
+    sceneBodyBaseline,
+    stagedProse,
+    ...timelapseOptions
+  }: TimelapseDocumentSaveOptions & {
+    sceneBodyBaseline?: SceneBodyBaseline;
+    stagedProse?: StagedProseSave;
+  } = {},
 ): Promise<SaveEditorDocumentResult> {
   switch (binding.kind) {
     case "tree": {
-      const persistedSceneBody = await services.persistSceneBody(
-        binding.id,
-        doc,
-        {
+      const unplacedBeatsDoc =
+        stagedProse?.unplacedBeatsDoc ??
+        services.readUnplacedBeatsDoc(binding.id);
+      const watch =
+        !stagedProse &&
+        binding.storage === "database" &&
+        binding.nodeType === "scene" &&
+        isElectron()
+          ? proseRevertWatch.get(binding.id)
+          : undefined;
+      const matched =
+        watch &&
+        proseRevertWatch.consume(binding.id, JSON.stringify(doc.toJSON()));
+      const proseRevertStagingId =
+        binding.loadedVersion != null ? matched : undefined;
+      const releaseRedo =
+        proseRevertStagingId && watch?.editor
+          ? blockProseRedo(watch.editor)
+          : undefined;
+      let persistedSceneBody: PersistedSceneBody | undefined;
+      try {
+        persistedSceneBody = await services.persistSceneBody(binding.id, doc, {
           baseVersion: binding.loadedVersion,
           ...timelapseOptions,
           // この関数の呼び手は作者自身の editor の autosave だけ（EAR-1）。
           // 外部の書き換えは persistSceneBody を直接呼び、既定の fence を使う。
           writer: "editor-autosave",
-        },
-      );
+          ...(sceneBodyBaseline &&
+          binding.storage === "database" &&
+          binding.nodeType === "scene"
+            ? { sceneBodyBaseline }
+            : {}),
+          unplacedBeatsDoc,
+          ...(stagedProse && {
+            proseStagingId: stagedProse.stagingId,
+            timelapseSteps: stagedProse.steps,
+            beforeStagedProseSend: stagedProse.beforeSend,
+          }),
+          ...(proseRevertStagingId && { proseRevertStagingId }),
+        });
+      } finally {
+        if (!persistedSceneBody?.proseReverted) releaseRedo?.();
+      }
       return {
         binding: {
           ...binding,
           loadedVersion: persistedSceneBody.contentVersion,
         },
         persistedSceneBody,
+        ...(binding.storage === "database" &&
+          binding.nodeType === "scene" && {
+            sceneBodyBaseline: {
+              version: persistedSceneBody.contentVersion,
+              contentJson: persistedSceneBody.contentJson,
+              unplacedBeatsDoc,
+            },
+          }),
       };
     }
 
     case "codex": {
       // 本文の snapshot（toJSON）と同じ同期区間で hold を開く。await を挟まない（EAR-24）。
-      // phase の保存は fence を取らない（phaseApi は runTimelapseMutation）ので hold は要らない。
+      // phase の保存は fence を取らない（phaseApi は runOrdinaryTimelapseMutation）ので hold は要らない。
       const capture = binding.phaseId
         ? undefined
         : openBodyOwnSaveCapture(timelapseOptions);
@@ -254,6 +328,11 @@ async function saveCodexDocument(
         ...(timelapseOptions.preexistingDraft
           ? { preexistingDraft: true }
           : {}),
+        ...(binding.restoredFrom && {
+          onConflict: () => {
+            phaseCause = new Error("Phase version conflict");
+          },
+        }),
         onFailure: (cause) => {
           phaseCause = cause;
         },
@@ -265,8 +344,10 @@ async function saveCodexDocument(
         { cause: phaseCause },
       );
     }
+    // 読み直した行でなく、この書込みが作った版を持つ。間の外の書込みを含む版を
+    // 持つと、次の保存が外の本文を上書きする。
     return {
-      binding: { ...binding, loadedVersion: updated.version },
+      binding: { ...binding, loadedVersion: writtenVersionOf(updated) },
     };
   }
   const outcome = await services.updateCodexText(

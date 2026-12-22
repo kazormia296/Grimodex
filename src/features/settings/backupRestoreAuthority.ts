@@ -1,17 +1,32 @@
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import type { QuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import {
+  advanceProjectLoadGeneration,
+  getCurrentProjectId,
+  getLoadedProjectId,
+  subscribeCurrentProjectChange,
+} from "@/application/project/currentProjectAuthority";
+import { isUnsettledSaveError } from "@/lib/tauri";
 import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspaceScheduleQuiescence";
 import { clearRetainedEditorRecoveryDraftsForScopeChange } from "@/features/editor/editorSaveRegistry";
 import {
   beginWorkspaceSwitch,
   endWorkspaceSwitch,
+  invalidateWorkspaceBindingForLifecycle,
 } from "@/features/timelapse/recorder";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import type { WorkspaceRestoreOutcome } from "@/../electron/shared/workspaceRestoreOutcome";
-import { applyWorkspaceLifecycleUnchangedProof } from "@/features/workspace/workspaceLifecycleProjection";
+import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
+import {
+  applyWorkspaceLifecycleUnchangedProof,
+  cancelExplicitWorkspaceHydration,
+  captureSaveRefusalScope,
+  isSameLifecycleBinding,
+} from "@/features/workspace/workspaceLifecycleProjection";
 import {
   getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
   setCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import { restoreBackup } from "./backupApi";
@@ -30,6 +45,13 @@ export const RESTORE_FORENSIC_RECOVERY_REQUIRED =
 export const RESTORE_NOT_ADMITTED = "NEX_WORKSPACE_RESTORE_NOT_ADMITTED";
 /** Native proved that the exact previous LiveBinding survived this Restore. */
 export const RESTORE_UNCHANGED = "NEX_WORKSPACE_RESTORE_UNCHANGED";
+
+/** Native's reason when it refused because another app holds the workspace. */
+export const RESTORE_DATABASE_IN_USE_REASON = "restore-database-in-use";
+
+export function isRestoreRefusedInUse(error: unknown): boolean {
+  return String(error).includes(RESTORE_DATABASE_IN_USE_REASON);
+}
 
 /** Errors that leave Native replaced or unpublished must tear down the UI. */
 export function isTerminalRestoreError(error: unknown): boolean {
@@ -93,9 +115,10 @@ export async function restoreBackupWithWorkspaceAuthority(
       "NEX_WORKSPACE_RESTORE_AUTHORITY_UNAVAILABLE: cannot restore without a published Workspace identity",
     );
   }
-  const previousLifecycle = useWorkspaceStore.getState();
+  const { getState: get, setState: set } = useWorkspaceStore;
+  const previousLifecycle = get();
   const projectId = getCurrentProjectId();
-  const lease = await acquireQuiescenceLeaseAfterTimelapseGenesis(
+  const leaseArgs = [
     "workspace-restore",
     {
       transition: {
@@ -112,13 +135,33 @@ export async function restoreBackupWithWorkspaceAuthority(
         },
       },
     },
-  );
+  ] as const;
   let switchStarted = false;
+  // 復元の静止は当回の lease と記録切替が所有する。画面を未読込にすると、
+  // 同じ束縛の Ready でも投影が編集画面を破棄するので、静止中の印は照合にだけ渡す。
+  const scope = captureSaveRefusalScope(() => {
+    const state = get();
+    if (
+      !switchStarted ||
+      !state.workspaceHydrated ||
+      state.workspaceSwitchInProgress
+    )
+      return state;
+    return {
+      ...state,
+      workspaceSwitchInProgress: true,
+      workspaceHydrated: false,
+    };
+  }, getLoadedProjectId);
+  const stopWatchingProject = subscribeCurrentProjectChange(scope);
+  let lease: QuiescenceLease | undefined;
+  let saveRefused = false;
   let rendererTerminal = false;
   let rendererNotAdmitted = false;
-  let rendererUnchangedProof = false;
+  let restorePreviousBinding = false;
 
   try {
+    lease = await acquireQuiescenceLeaseAfterTimelapseGenesis(...leaseArgs);
     // Stop debounced work before the first await. The lease blocks new scoped
     // mutations while strict quiescence drains captures and writes admitted
     // before this replacement began.
@@ -130,12 +173,30 @@ export async function restoreBackupWithWorkspaceAuthority(
 
     // Keep the old identity published while old-scope persistence drains. It
     // becomes invalid only for the exact native replacement window.
-    setCurrentWorkspaceIdentity(null);
+    // 復元の排他 lease が作品の読込を止めている間に、旧読込の世代を一度だけ進める。
+    advanceProjectLoadGeneration();
     beginWorkspaceSwitch();
     switchStarted = true;
+    scope("before-unbind");
+    setCurrentWorkspaceIdentity(null);
     lease.sealReadsForAuthorityCommit();
     try {
-      const outcome = await restoreBackup(fileName);
+      const before = get();
+      scope();
+      // 別窓が閉じず Main が Native の前に断った時は、結果が返らない。固定の code に加えて、
+      // 見ている束縛（token と状態）が変わっていない時だけ、旧い束縛を戻す。
+      const outcome = await restoreBackup(fileName).catch((error: unknown) => {
+        if (isUnsettledSaveError(error, "restore_backup")) {
+          saveRefused = true;
+          scope(error);
+        } else if (isPanelWindowsStillOpenError(error)) {
+          restorePreviousBinding = [before, useWorkspaceStore.getState()].every(
+            (state) => isSameLifecycleBinding(previousLifecycle, state),
+          );
+        }
+        throw error;
+      });
+      const reason = outcome.reasonCode ? ` (${outcome.reasonCode})` : "";
       if (
         outcome.status === "restored" &&
         outcome.operationOutcome === "succeeded" &&
@@ -163,9 +224,9 @@ export async function restoreBackupWithWorkspaceAuthority(
             `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: unchanged proof could not resume the lifecycle projection`,
           );
         }
-        rendererUnchangedProof = true;
+        restorePreviousBinding = true;
         throw new Error(
-          `${RESTORE_UNCHANGED}: restore left the exact binding unchanged`,
+          `${RESTORE_UNCHANGED}: restore left the exact binding unchanged${reason}`,
         );
       } else if (outcome.status === "not-admitted") {
         rendererNotAdmitted = true;
@@ -183,16 +244,44 @@ export async function restoreBackupWithWorkspaceAuthority(
         // the old renderer binding is invalid and must be torn down.
         rendererTerminal = true;
         throw new Error(
-          `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: restore activated a replacement after failure`,
+          `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: restore activated a replacement after failure${reason}`,
         );
       } else {
         rendererTerminal = true;
         throw new Error(
-          `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: restore did not prove a resumable lifecycle outcome`,
+          `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: restore did not prove a resumable lifecycle outcome${reason}`,
         );
       }
     } catch (error) {
-      if (isTerminalRestoreError(error)) {
+      if (saveRefused) {
+        const { valid, completedOpen } = scope();
+        restorePreviousBinding = valid;
+        if (!valid) {
+          cancelExplicitWorkspaceHydration(true);
+          invalidateWorkspaceBindingForLifecycle();
+          if (
+            isCurrentWorkspaceIdentity(previousIdentity) ||
+            (completedOpen &&
+              isCurrentWorkspaceIdentity({
+                path: completedOpen.workspacePath,
+                openRevision: completedOpen.openRevision,
+              }))
+          )
+            setCurrentWorkspaceIdentity(null);
+          if (get().view !== "recovery") {
+            set({
+              view: "launcher",
+              activeWorkspacePath: null,
+              activeWorkspaceId: null,
+              activeWorkspaceName: null,
+              recoveryShell: null,
+              workspaceHydrated: false,
+              workspaceSwitchInProgress:
+                get().workspaceLifecycleStatus === "transition",
+            });
+          }
+        }
+      } else if (isTerminalRestoreError(error)) {
         rendererTerminal = true;
       } else if (isRestoreNotAdmittedError(error)) {
         // The Native request never acquired the transition. The concurrent
@@ -206,16 +295,20 @@ export async function restoreBackupWithWorkspaceAuthority(
       throw error;
     }
   } finally {
+    stopWatchingProject();
     if (switchStarted) {
       endWorkspaceSwitch({
         restoreBinding:
-          !rendererTerminal && !rendererNotAdmitted && rendererUnchangedProof,
+          !rendererTerminal && !rendererNotAdmitted && restorePreviousBinding,
       });
     }
-    if (!rendererTerminal && !rendererNotAdmitted && rendererUnchangedProof) {
+    if (!rendererTerminal && !rendererNotAdmitted && restorePreviousBinding) {
       setCurrentWorkspaceIdentity(previousIdentity);
     }
-    lease.release({
+    if (saveRefused && restorePreviousBinding) {
+      set({ workspaceHydrated: previousLifecycle.workspaceHydrated });
+    }
+    lease?.release({
       disposition: rendererTerminal ? "renderer-teardown" : "resume",
     });
   }

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertInitialProposals,
-  assertUnreviewedChild,
+  approveChronicleReviewOnlyChild,
+  readChronicleReviewOnlyPolicy,
   assertExplicitChildApproval,
   assertColdReviewBundle,
   assertScopeOverrideLineage,
@@ -70,24 +71,31 @@ test("normal root is sealed, secret, unreviewed, and unapplied", () => {
   assert.throws(() => assertInitialProposals([child()], 1));
 });
 
-test("secret-off produces a new sealed child and no carried decision", () => {
-  assertUnreviewedChild(proposal(), child());
+test("approval produces a new sealed child with its own Decision and no Application", () => {
+  assertExplicitChildApproval(proposal(), approve(child()), "project-1");
   for (const patch of [
     { currentRevisionId: "root-1" },
     { reconciliationEnvelopeDigest: digest("a") },
     { latestDecision: approve(proposal()).latestDecision },
-    { status: "approved" },
+    { status: "unreviewed" },
+    { application: {} },
   ])
     assert.throws(() =>
-      assertUnreviewedChild(proposal(), { ...child(), ...patch }),
+      assertExplicitChildApproval(
+        proposal(),
+        { ...approve(child()), ...patch },
+        "project-1",
+      ),
     );
-  const changedEvidence = child();
+  const changedEvidence = approve(child());
   changedEvidence.payloadJson.evidence[0].text = "別の記述";
-  assert.throws(() => assertUnreviewedChild(proposal(), changedEvidence));
+  assert.throws(() =>
+    assertExplicitChildApproval(proposal(), changedEvidence, "project-1"),
+  );
 });
 
 test("approval must identify this child and exact human authority", () => {
-  assertExplicitChildApproval(child(), approve(child()), "project-1");
+  assertExplicitChildApproval(proposal(), approve(child()), "project-1");
   for (const patch of [
     { revisionId: "root-1" },
     { actorKind: "agent" },
@@ -97,9 +105,77 @@ test("approval must identify this child and exact human authority", () => {
     const actual = approve(child());
     Object.assign(actual.latestDecision, patch);
     assert.throws(() =>
-      assertExplicitChildApproval(child(), actual, "project-1"),
+      assertExplicitChildApproval(proposal(), actual, "project-1"),
     );
   }
+});
+
+test("review-only setup records the observed mode and waits for approval to settle", async () => {
+  const policy = { runtimeMode: "review-only", effectiveMode: "review-only" };
+  const page = {};
+  const calls = [];
+  const harness = {
+    invokeOk: async (...args) => {
+      assert.deepEqual(args, [page, "narrative_runtime_policy_get", {}]);
+      return policy;
+    },
+    waitUntil: async (predicate) => {
+      assert.equal(await predicate(), false);
+      return predicate();
+    },
+  };
+  assert.deepEqual(await readChronicleReviewOnlyPolicy(harness, page), policy);
+  await assert.rejects(
+    readChronicleReviewOnlyPolicy(
+      {
+        ...harness,
+        invokeOk: async () => ({
+          ...policy,
+          effectiveMode: "disabled",
+        }),
+      },
+      page,
+    ),
+  );
+  const parent = proposal();
+  const approved = approve(child());
+  let reads = 0;
+  const result = await approveChronicleReviewOnlyChild({
+    harness,
+    parent,
+    projectId: "project-1",
+    readBundle: async () => ({
+      proposals: [reads++ === 0 ? parent : approved],
+    }),
+    dialog: {
+      getByTestId: (id) => {
+        assert.equal(id, "chronicle-proposal-card-proposal-1");
+        return {
+          getByRole: (role, options) => {
+            assert.deepEqual(
+              [role, options],
+              ["button", { name: "承認", exact: true }],
+            );
+            return { click: async () => calls.push("approve") };
+          },
+          getByTestId: (resultId) => {
+            assert.equal(resultId, "chronicle-action-result-proposal-1");
+            return {
+              getByText: (message) => {
+                assert.equal(
+                  message,
+                  "承認済み・年表への取り込みは設定で止まっています",
+                );
+                return { waitFor: async () => calls.push("settled") };
+              },
+            };
+          },
+        };
+      },
+    },
+  });
+  assert.equal(result, approved);
+  assert.deepEqual(calls, ["approve", "settled"]);
 });
 
 test("cold reopen preserves exact decisions, artifacts and model receipts", () => {
@@ -110,7 +186,7 @@ test("cold reopen preserves exact decisions, artifacts and model receipts", () =
     stageReceipts: [{ id: "receipt-1" }],
     artifacts: [{ id: "artifact-1" }],
   };
-  assertColdReviewBundle(bundle, structuredClone(bundle));
+  assertColdReviewBundle(bundle, globalThis.structuredClone(bundle));
   for (const key of ["proposals", "stageReceipts", "artifacts"]) {
     assert.throws(() =>
       assertColdReviewBundle(bundle, { ...bundle, [key]: [] }),
@@ -261,7 +337,7 @@ test("scope child binds immutable root and unchanged semantic core and Evidence"
         assertionCoreDigest: digest("d"),
         scopeDigest: digest("b"),
       },
-      effectiveMaterialBasis: structuredClone(
+      effectiveMaterialBasis: globalThis.structuredClone(
         root.envelope.effectiveMaterialBasis,
       ),
       revisionBasis: {
@@ -284,7 +360,7 @@ test("scope child binds immutable root and unchanged semantic core and Evidence"
     { rootInterpretationRevisionId: "other" },
     { expectedParentEnvelopeDigest: digest("f") },
   ]) {
-    const altered = structuredClone(derived);
+    const altered = globalThis.structuredClone(derived);
     Object.assign(altered.envelope.revisionBasis, patch);
     assert.throws(() => assertScopeOverrideLineage(root, altered));
   }
@@ -328,7 +404,7 @@ test("scope child binds immutable root and unchanged semantic core and Evidence"
       envelope.revisionBasis.revisionActor.kind = "agent";
     },
   ]) {
-    const altered = structuredClone(derived);
+    const altered = globalThis.structuredClone(derived);
     alter(altered.envelope);
     assert.throws(() => assertScopeOverrideLineage(root, altered));
   }

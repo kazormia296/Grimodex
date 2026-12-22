@@ -1,5 +1,6 @@
 import { invoke } from "@/lib/tauri";
 import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
+import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
 
 export interface RestoreSceneRevisionPayload {
   requestId: string;
@@ -40,7 +41,7 @@ export async function restoreSceneRevisionNative(
         domain: "editor",
         entityType: "scene",
         entityId: payload.entityId,
-        storage: "database",
+        storage: treeStorageOf(payload.entityId),
       },
     },
     {

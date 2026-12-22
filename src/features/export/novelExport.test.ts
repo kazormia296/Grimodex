@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { makeNodeData } from "@/test-utils/nodeFixture";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { NOVEL_SECTION_SEP, parseNovelFile } from "@/lib/novelFormat";
 import {
   buildNovelImportPlan,
@@ -268,6 +269,29 @@ describe("generateNovelExport", () => {
     });
     expect(out.split(NOVEL_SECTION_SEP)[4]).toBe(
       "a<|entry|>[概要]<|entry|>b<|entry|><|entry|>",
+    );
+  });
+
+  it("概要の文書を charBook の平文の説明に使い、空文書は囲まない", () => {
+    const out = generateNovelExport({
+      ...baseInput,
+      codexEntries: [
+        {
+          name: "a",
+          aliases: [],
+          contentJson: "{}",
+          summary: summaryDocFromPlain("テストの概要"),
+        },
+        {
+          name: "b",
+          aliases: [],
+          contentJson: "{}",
+          summary: summaryDocFromPlain(""),
+        },
+      ],
+    });
+    expect(out.split(NOVEL_SECTION_SEP)[4]).toBe(
+      "a<|entry|>[テストの概要]<|entry|>b<|entry|><|entry|>",
     );
   });
 

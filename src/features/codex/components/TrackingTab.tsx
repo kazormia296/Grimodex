@@ -1,8 +1,14 @@
+import { lazy, Suspense } from "react";
 import type { CodexContextMode } from "@/db/schema";
+import { isCodexIdentityCorrectionUiEnabled } from "../identityCorrection/codexIdentityCorrectionUiFlag";
 import { ContextModeSelector } from "./ContextModeSelector";
 import { ExcludedAliasesField } from "./ExcludedAliasesField";
 import { ReadingsField } from "./ReadingsField";
 import type { ReadingMap } from "../reading";
+
+const LearnedRulesSection = lazy(
+  () => import("../identityCorrection/LearnedRulesSection"),
+);
 
 interface TrackingTabProps {
   contextMode: CodexContextMode;
@@ -19,6 +25,9 @@ interface TrackingTabProps {
   estimateBlockedHidden?: boolean;
   /** Readings are a Japanese-project feature; tracking controls remain universal. */
   showReadings: boolean;
+  /** 覚えた規則の一覧（撤回）に使う。旗が閉じている間は出さない。 */
+  projectId?: string;
+  entryId?: string;
 }
 
 export function TrackingTab({
@@ -33,6 +42,8 @@ export function TrackingTab({
   estimatingReadings,
   estimateBlockedHidden = false,
   showReadings,
+  projectId,
+  entryId,
 }: TrackingTabProps) {
   return (
     <div className="space-y-3">
@@ -51,6 +62,11 @@ export function TrackingTab({
         excludedAliases={excludedAliases}
         onChange={onExcludedAliasesChange}
       />
+      {projectId && entryId && isCodexIdentityCorrectionUiEnabled() && (
+        <Suspense fallback={null}>
+          <LearnedRulesSection projectId={projectId} entryId={entryId} />
+        </Suspense>
+      )}
     </div>
   );
 }

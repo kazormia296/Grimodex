@@ -14,6 +14,7 @@
 //! their outline.
 
 use anyhow::Result;
+use grimodex_core::summary_document::summary_plain_opt;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 use rusqlite::{Connection, OptionalExtension};
@@ -488,7 +489,8 @@ fn to_context_entry(
     row: CodexScanRow,
     aliases: Vec<String>,
 ) -> Result<CodexContextEntry> {
-    let summary = match row.summary.as_deref().map(str::trim) {
+    let plain_summary = summary_plain_opt(row.summary.as_deref());
+    let summary = match plain_summary.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => {
             // Fall back to a content prefix so an entry without a summary
@@ -541,6 +543,7 @@ pub async fn get_writing_context(
 mod tests {
     use super::*;
     use crate::db::tests::make_simple_db;
+    use grimodex_core::summary_document::summary_doc_from_plain;
     use rusqlite::{params, Connection};
 
     // ---------------- fixture helpers ----------------
@@ -1038,6 +1041,56 @@ mod tests {
             ctx.codex.mentioned[0].summary.contains("没落した家の長女"),
             "summary fallback should use content text, got: {}",
             ctx.codex.mentioned[0].summary
+        );
+    }
+
+    #[test]
+    fn codex_summary_documents_are_flattened_before_trim_and_fallback() {
+        let conn = make_simple_db();
+        seed_project(&conn, "p1", "テスト作品");
+        seed_node(
+            &conn,
+            "s1",
+            "p1",
+            None,
+            "scene",
+            "空の項目",
+            None,
+            "a0",
+            &pm_doc("一行目"),
+        );
+        seed_codex(
+            &conn,
+            "c-empty",
+            "p1",
+            "空の項目",
+            None,
+            None,
+            Some(&summary_doc_from_plain("")),
+            &pm_doc("本文の先頭"),
+            "mentioned",
+        );
+        seed_codex(
+            &conn,
+            "c-doc",
+            "p1",
+            "文書の項目",
+            None,
+            None,
+            Some(&summary_doc_from_plain("  テストの概要\n一行目  ")),
+            &pm_doc("使わない本文"),
+            "always",
+        );
+
+        let ctx = build_writing_context(&conn, "p1", "s1").unwrap().unwrap();
+        assert_eq!(ctx.codex.mentioned.len(), 1);
+        assert_eq!(ctx.codex.always.len(), 1);
+        assert_eq!(
+            (
+                ctx.codex.mentioned[0].summary.as_str(),
+                ctx.codex.always[0].summary.as_str(),
+            ),
+            ("本文の先頭", "テストの概要\n一行目"),
         );
     }
 

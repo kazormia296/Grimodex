@@ -1,6 +1,44 @@
 import type { Editor } from "@tiptap/core";
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import {
+  isEditorBusyWithInlineAi,
+  isEditorLockedByInlineAiPeer,
+} from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
+import { hasStagedProsePreview } from "../inlineAi/stagedProsePreview";
+
+const activeStreams = new WeakMap<Editor, number>();
+const streamListeners = new WeakMap<Editor, Set<() => void>>();
+
+export function isBeatStreaming(editor: Editor): boolean {
+  return activeStreams.has(editor);
+}
+
+export function beginBeatStream(editor: Editor): () => void {
+  activeStreams.set(editor, (activeStreams.get(editor) ?? 0) + 1);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    const remaining = (activeStreams.get(editor) ?? 1) - 1;
+    if (remaining > 0) {
+      activeStreams.set(editor, remaining);
+      return;
+    }
+    activeStreams.delete(editor);
+    streamListeners.get(editor)?.forEach((listener) => listener());
+  };
+}
+
+export function subscribeBeatStreamEnd(editor: Editor, listener: () => void) {
+  const listeners = streamListeners.get(editor) ?? new Set<() => void>();
+  streamListeners.set(editor, listeners);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) streamListeners.delete(editor);
+  };
+}
 
 export interface BeatLocation {
   /** Position of the sceneBeat node start. */
@@ -63,7 +101,11 @@ export function ensureGeneratedBlock(
   editor: Editor,
   beatId: string,
 ): { blockPos: number; blockSize: number } | null {
-  if (isEditorLockedByInlineAiPeer(editor)) return null;
+  if (editor.isDestroyed || isEditorLockedByInlineAiPeer(editor)) return null;
+  if (hasStagedProsePreview(editor) || isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return null;
+  }
   const existing = findGeneratedBlockForBeat(editor, beatId);
   if (existing) return existing;
 
@@ -89,7 +131,7 @@ export function ensureGeneratedBlock(
   tr.insert(insertAt, block);
   editor.view.dispatch(tr);
 
-  return { blockPos: insertAt, blockSize: block.nodeSize };
+  return findGeneratedBlockForBeat(editor, beatId);
 }
 
 /**
@@ -99,7 +141,7 @@ export function ensureGeneratedBlock(
  * mid-stream beat deletion makes this a clean no-op.
  *
  * Returns `false` when the caller should stop streaming: the linked block
- * is no longer reachable or the peer pane now owns an inline-AI diff.
+ * is no longer reachable or an inline-AI diff blocks Beat writes.
  *
  * `\n` in the chunk triggers a fresh paragraph inside the block.
  */
@@ -109,8 +151,14 @@ export function appendBeatChunk(
   chunk: string,
   authorship: { model: string; traceId: string; timestamp?: string },
 ): boolean {
+  if (
+    editor.isDestroyed ||
+    hasStagedProsePreview(editor) ||
+    isEditorBusyWithInlineAi(editor)
+  ) {
+    return false;
+  }
   if (chunk.length === 0) return true;
-  if (isEditorLockedByInlineAiPeer(editor)) return false;
 
   const block = findGeneratedBlockForBeat(editor, beatId);
   if (!block) return false;

@@ -2881,7 +2881,7 @@ pub fn apply_project_snapshot_restore(
         validate_insert_project(&payload.project_id, insert.table, &insert.row)?;
     }
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         let transaction = conn.unchecked_transaction()?;
         ensure_snapshot_owned(&transaction, &payload.project_id, &payload.snapshot_id)?;
         let structural = transaction.query_row(
@@ -3310,7 +3310,13 @@ pub fn apply_project_snapshot_restore(
                 &payload.project_id,
                 &serde_json::to_value(&result)?,
             )?;
+            if scopes.contains(&RestoreScope::Codex) {
+                crate::codex_fts::flush_codex_fts_before_commit(&transaction);
+            }
             transaction.commit()?;
+            if scopes.contains(&RestoreScope::Codex) {
+                db.check_same_surfaces_after_commit(conn, &payload.project_id);
+            }
             return Ok(result);
         }
         let change_event_uid = uuid::Uuid::new_v4().to_string();
@@ -3422,7 +3428,13 @@ pub fn apply_project_snapshot_restore(
             &payload.project_id,
             &serde_json::to_value(&result)?,
         )?;
+        if scopes.contains(&RestoreScope::Codex) {
+            crate::codex_fts::flush_codex_fts_before_commit(&transaction);
+        }
         transaction.commit()?;
+        if scopes.contains(&RestoreScope::Codex) {
+            db.check_same_surfaces_after_commit(conn, &payload.project_id);
+        }
         Ok(result)
     })
 }
@@ -3561,6 +3573,65 @@ mod tests {
             scopes,
             inserts,
         }
+    }
+
+    #[test]
+    fn session_work_survives_all_project_snapshot_restore_scopes() {
+        use crate::session_work::{
+            add_tasks, list_project_plans, main_record_task_link, LinkKind, LinkOutcome, NewTask,
+            ToolEffect,
+        };
+
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("s-session-work")).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions(id, project_id) VALUES ('session-work', 'p1')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        add_tasks(
+            &db,
+            "p1",
+            "session-work",
+            "plan",
+            &[NewTask {
+                task_id: "task",
+                title: "Task created after the snapshot",
+                criterion: Some("Keep the task"),
+                expects_write: false,
+            }],
+        )
+        .unwrap();
+        for outcome in [LinkOutcome::Pending, LinkOutcome::Confirmed] {
+            main_record_task_link(
+                &db,
+                "p1",
+                "session-work",
+                "task",
+                LinkKind::ToolCall,
+                "reference",
+                Some(ToolEffect::Mutate),
+                Some(outcome),
+            )
+            .unwrap();
+        }
+        let before = list_project_plans(&db, "p1").unwrap();
+        assert_eq!(before[0].tasks[0].links.len(), 1);
+
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-session-work",
+                "s-session-work",
+                restore_test_support::ALL_SCOPES.to_vec(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(list_project_plans(&db, "p1").unwrap(), before);
     }
 
     fn seed_referenced_character(db: &Database) {
@@ -4080,6 +4151,25 @@ mod tests {
         .expect("read body Source token")
     }
 
+    #[test]
+    fn scene_beats_reject_same_version_snapshot_restore() {
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("s-beats")).unwrap();
+        crate::tree_patch_expectations::tests::assert_replaced_scene_rejects_beats(
+            &db,
+            "t1",
+            || {
+                let restore = canonical_restore_payload(
+                    &db,
+                    "restore-beats",
+                    "s-beats",
+                    vec![RestoreScope::Body],
+                );
+                apply_project_snapshot_restore(&db, restore).unwrap();
+            },
+        );
+    }
+
     /// X1-2 test 10 (binding side). A body restore replaces the Scene rows, so
     /// the restored Scene's binding is created again by Native: a new
     /// incarnation, the default (unapproved) A1, generation 1 and then 2 for the
@@ -4163,6 +4253,43 @@ mod tests {
             Ok(())
         })
         .expect("verify the restore epoch and Feed");
+    }
+
+    #[test]
+    fn body_restore_clears_an_author_reveal_scene_missing_from_the_snapshot() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (id, project_id, title, author_reveal_scene_id)
+                 VALUES ('e1', 'p1', 'Event', 't1')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        // 出来事は DB から採取されるが、木の写しには参照先の t1 がない。
+        let mut snapshot = empty_snapshot("s-author");
+        snapshot.tree_rows.clear();
+        create_project_snapshot(&db, snapshot)?;
+        let scopes = vec![RestoreScope::Body];
+        let preview =
+            project_snapshot_restore_context(&db, "p1".into(), "s-author".into(), scopes.clone())?;
+        let payload = canonical_restore_payload(&db, "restore-author", "s-author", scopes);
+        let restored = apply_project_snapshot_restore(&db, payload)?;
+        assert_eq!(restored.dropped, preview.loss_notices);
+        assert!(restored.dropped.contains(&LossNotice {
+            kind: "event_reveal_scene".into(),
+            count: 1,
+        }));
+        db.with_conn(|conn| {
+            let scene: Option<String> = conn.query_row(
+                "SELECT author_reveal_scene_id FROM events WHERE id = 'e1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(scene, None);
+            assert!(!conn.prepare("PRAGMA foreign_key_check(events)")?.exists([])?);
+            Ok(())
+        })
     }
 
     #[test]

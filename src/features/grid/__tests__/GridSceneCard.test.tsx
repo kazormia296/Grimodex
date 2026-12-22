@@ -1,5 +1,13 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   act,
   fireEvent,
@@ -9,6 +17,7 @@ import {
 } from "@testing-library/react";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { GridDisplaySettings } from "../gridStore";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const { mockOpenPreview, mockOpenPinned, mockSetActiveScene } = vi.hoisted(
   () => ({
@@ -17,13 +26,25 @@ const { mockOpenPreview, mockOpenPinned, mockSetActiveScene } = vi.hoisted(
     mockSetActiveScene: vi.fn(),
   }),
 );
-const { mockEditUnplacedBeat, mockLoadBeatTextByIndex } = vi.hoisted(() => ({
+const { mockEditUnplacedBeat, mockLoadBeatById } = vi.hoisted(() => ({
   mockEditUnplacedBeat: vi.fn(),
-  mockLoadBeatTextByIndex: vi.fn(),
+  mockLoadBeatById: vi.fn(),
 }));
-const { mockAddUnplacedBeat, mockPrepareUnplacedBeats } = vi.hoisted(() => ({
+const { mockDeleteNode } = vi.hoisted(() => ({
+  mockDeleteNode: vi.fn(),
+}));
+const { mockToastError, mockToastInfo } = vi.hoisted(() => ({
+  mockToastError: vi.fn(),
+  mockToastInfo: vi.fn(),
+}));
+const {
+  mockAddUnplacedBeat,
+  mockPrepareUnplacedBeats,
+  mockRefreshBeatRowFirst,
+} = vi.hoisted(() => ({
   mockAddUnplacedBeat: vi.fn(),
   mockPrepareUnplacedBeats: vi.fn(),
+  mockRefreshBeatRowFirst: vi.fn(),
 }));
 
 // --- dnd-kit stubs ---
@@ -45,6 +66,23 @@ vi.mock("@/features/editor/tabStore", () => ({
       openPreview: mockOpenPreview,
     })),
   },
+}));
+// 右クリックのメニューは押せる部品に替える（選んだ項目の削除を呼ぶ）。
+vi.mock("../GridSceneCardContextMenu", () => ({
+  GridSceneCardContextMenu: ({
+    children,
+    onDelete,
+  }: {
+    children: React.ReactNode;
+    onDelete: () => void;
+  }) => (
+    <>
+      {children}
+      <button type="button" onClick={() => onDelete()}>
+        試験の削除
+      </button>
+    </>
+  ),
 }));
 vi.mock("@/features/layout/layoutStore", () => ({
   useLayoutStore: { getState: vi.fn(() => ({ showPanel: vi.fn() })) },
@@ -68,14 +106,21 @@ vi.mock("@/features/codex/codexStore", () => ({
     sel({ entries: [] }),
   ),
 }));
+vi.mock("sonner", () => ({
+  toast: { error: mockToastError, info: mockToastInfo },
+}));
 vi.mock("@/features/editor/beat/editUnplacedBeatFromGrid", () => ({
   editUnplacedBeatFromGrid: mockEditUnplacedBeat,
-  loadBeatTextByIndex: mockLoadBeatTextByIndex,
+  loadBeatTextById: mockLoadBeatById,
 }));
 vi.mock("@/features/editor/beat/addUnplacedBeatFromGrid", () => ({
   addUnplacedBeatFromGrid: mockAddUnplacedBeat,
   saveUnplacedBeatDraftFromGrid: mockAddUnplacedBeat,
   prepareUnplacedBeatsForGrid: mockPrepareUnplacedBeats,
+}));
+vi.mock("../beatRowRefresh", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../beatRowRefresh")>()),
+  refreshBeatRowFirst: mockRefreshBeatRowFirst,
 }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: Object.assign(
@@ -84,13 +129,20 @@ vi.mock("@/features/tree/treeStore", () => ({
         sel: (s: {
           pendingRenameId: string | null;
           charCounts: Record<string, number>;
+          deleteNode: typeof mockDeleteNode;
         }) => unknown,
-      ) => sel({ pendingRenameId: null, charCounts: {} }),
+      ) =>
+        sel({
+          pendingRenameId: null,
+          charCounts: {},
+          deleteNode: mockDeleteNode,
+        }),
     ),
     {
       getState: vi.fn(() => ({
         pendingRenameId: null,
         charCounts: {},
+        deleteNode: mockDeleteNode,
         setPendingRenameId: vi.fn(),
         setActiveScene: mockSetActiveScene,
       })),
@@ -166,11 +218,14 @@ beforeEach(() => {
   _resetQuiescenceParticipantsForTests();
   resetGridVirtualEditingForTests();
   useGridStore.getState().clearSelection();
-  mockLoadBeatTextByIndex.mockResolvedValue({
+  mockLoadBeatById.mockResolvedValue({
     id: "beat-1",
     text: "Beat one",
   });
   mockPrepareUnplacedBeats.mockResolvedValue(undefined);
+  // vi.clearAllMocks は once の値を消さないので、前の試験の使われなかった once を先に外す。
+  mockRefreshBeatRowFirst.mockReset();
+  mockRefreshBeatRowFirst.mockResolvedValue(undefined);
   mockUseNodeBeatPreview.mockReturnValue({ placed: null, unplaced: null });
   mockUseDraggable.mockReturnValue({
     attributes: {},
@@ -312,6 +367,7 @@ describe("GridSceneCard", () => {
     mockUseNodeBeatPreview.mockReturnValue({
       placed: null,
       unplaced: JSON.stringify(["Beat one"]),
+      unplacedBeatIds: ["beat-1"],
     });
     const { unmount } = render(
       <GridSceneCard scene={makeScene()} display={DEFAULT_DISPLAY} />,
@@ -351,6 +407,184 @@ describe("GridSceneCard", () => {
     ).toBe(false);
   });
 
+  it("追加欄は、開く前の一覧の読み直しが済むまで開かない（W10r-2）", async () => {
+    let finishRefresh: () => void = () => {};
+    mockRefreshBeatRowFirst.mockReturnValueOnce(
+      new Promise<undefined>((resolve) => {
+        finishRefresh = () => resolve(undefined);
+      }),
+    );
+    render(
+      <GridSceneCard
+        scene={makeScene()}
+        display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("＋ Beat を追加"));
+    await waitFor(() =>
+      expect(mockRefreshBeatRowFirst).toHaveBeenCalledWith("scene-1"),
+    );
+    expect(mockPrepareUnplacedBeats).not.toHaveBeenCalled();
+    expect(screen.queryByRole("textbox")).toBeNull();
+
+    finishRefresh();
+    await screen.findByRole("textbox");
+    expect(mockPrepareUnplacedBeats).toHaveBeenCalledWith("scene-1");
+  });
+
+  it("読み直しが時間切れまで解けなければ、1,000 ms で読み直さずに欄を開く（W10r-2）", async () => {
+    vi.useFakeTimers();
+    mockRefreshBeatRowFirst.mockReturnValueOnce(
+      new Promise<undefined>(() => {}),
+    );
+    try {
+      render(
+        <GridSceneCard
+          scene={makeScene()}
+          display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+        />,
+      );
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      // 既定の待ちは 1,000 ms。999 ms では、まだ開かない（境界を固定する）。
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(999);
+      });
+      expect(mockPrepareUnplacedBeats).not.toHaveBeenCalled();
+      expect(screen.queryByRole("textbox")).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(mockPrepareUnplacedBeats).toHaveBeenCalledWith("scene-1");
+      expect(screen.getByRole("textbox")).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("読み直しの間に作業場が替わったら、準備も欄も行わず、次の押下は普通に開く（W10r-2）", async () => {
+    let finishRefresh: () => void = () => {};
+    mockRefreshBeatRowFirst.mockReturnValueOnce(
+      new Promise<undefined>((resolve) => {
+        finishRefresh = () => resolve(undefined);
+      }),
+    );
+    setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 });
+    try {
+      render(
+        <GridSceneCard
+          scene={makeScene()}
+          display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+        />,
+      );
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      await waitFor(() =>
+        expect(mockRefreshBeatRowFirst).toHaveBeenCalledWith("scene-1"),
+      );
+
+      act(() => {
+        setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 });
+      });
+      finishRefresh();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(mockPrepareUnplacedBeats).not.toHaveBeenCalled();
+      expect(screen.queryByRole("textbox")).toBeNull();
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      await screen.findByRole("textbox");
+      expect(mockPrepareUnplacedBeats).toHaveBeenCalledTimes(1);
+    } finally {
+      setCurrentWorkspaceIdentity(null);
+    }
+  });
+
+  it("待ちの間の二度押しは二本目の待ちを作らず、一本目の欄を閉じた後に空の欄を開き直さない（W10r-2）", async () => {
+    let finishFirst: () => void = () => {};
+    let finishSecond: () => void = () => {};
+    mockRefreshBeatRowFirst
+      .mockReturnValueOnce(
+        new Promise<undefined>((resolve) => {
+          finishFirst = () => resolve(undefined);
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise<undefined>((resolve) => {
+          finishSecond = () => resolve(undefined);
+        }),
+      );
+    render(
+      <GridSceneCard
+        scene={makeScene()}
+        display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("＋ Beat を追加"));
+    await waitFor(() =>
+      expect(mockRefreshBeatRowFirst).toHaveBeenCalledTimes(1),
+    );
+    // 待ちの間の二度押し（見た目は変わらないので、押されうる）。
+    fireEvent.click(screen.getByText("＋ Beat を追加"));
+    // 押しの後に流し切ってから数える。二本目の待ちが作られていれば、ここで 2 回になる。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(mockRefreshBeatRowFirst).toHaveBeenCalledTimes(1);
+
+    finishFirst();
+    const textbox = await screen.findByRole("textbox");
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    expect(screen.queryByRole("textbox")).toBeNull();
+
+    // 二本目の待ちは作られていないので、解けても欄は開かない。
+    finishSecond();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(mockPrepareUnplacedBeats).toHaveBeenCalledTimes(1);
+  });
+
+  it("取り消された準備中の読込みは、準備の終わりを待たずに編集中の印を外し、次の追加を塞がない（W10r-2）", async () => {
+    mockPrepareUnplacedBeats.mockReturnValueOnce(
+      new Promise<undefined>(() => {}),
+    );
+    setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 });
+    try {
+      render(
+        <GridSceneCard
+          scene={makeScene()}
+          display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+        />,
+      );
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      await waitFor(() =>
+        expect(mockPrepareUnplacedBeats).toHaveBeenCalledTimes(1),
+      );
+      expect(
+        useGridVirtualEditingStore.getState().editingRowIds.has("scene-1"),
+      ).toBe(true);
+
+      act(() => {
+        setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 });
+      });
+      expect(
+        useGridVirtualEditingStore.getState().editingRowIds.has("scene-1"),
+      ).toBe(false);
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      await screen.findByRole("textbox");
+    } finally {
+      setCurrentWorkspaceIdentity(null);
+    }
+  });
+
   it("strict quiescence persists an active add-Beat draft", async () => {
     mockAddUnplacedBeat.mockResolvedValue(undefined);
     render(
@@ -386,6 +620,43 @@ describe("GridSceneCard", () => {
         useGridVirtualEditingStore.getState().editingRowIds.has("scene-1"),
       ).toBe(false),
     );
+  });
+
+  let Rejected: typeof import("@/features/editor/beat/addUnplacedBeatFromGrid").GridBeatWriteRejected;
+  beforeAll(async () => {
+    // 書込みの層（addUnplacedBeatFromGrid）は、この試験ではモックなので、実物の例外の型を取り込む。
+    // 冷たい import は試験の時間（既定 5 秒）を使うので、準備（beforeAll）で行う。
+    ({ GridBeatWriteRejected: Rejected } = await vi.importActual<
+      typeof import("@/features/editor/beat/addUnplacedBeatFromGrid")
+    >("@/features/editor/beat/addUnplacedBeatFromGrid"));
+  });
+
+  it("拒まれた追加は、その場面の拒否の文を出す", async () => {
+    mockAddUnplacedBeat.mockRejectedValueOnce(new Rejected("changed"));
+    render(
+      <GridSceneCard
+        scene={makeScene()}
+        display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("＋ Beat を追加"));
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, {
+      target: { value: "拒まれる beat" },
+    });
+    // 拒まれた保存は、ライフサイクルの flush には失敗として伝わる（既存の契約）。文は同時に出る。
+    await expect(flushQuiescenceParticipants()).rejects.toThrow(AggregateError);
+
+    await waitFor(() =>
+      expect(mockToastError).toHaveBeenCalledWith(
+        "他の窓や別の操作で Beat が変わったか見つからないため、保存しませんでした。シーンを開き直してから、もう一度お試しください。",
+        { id: "grid-write-rejected:scene-1", duration: 8000 },
+      ),
+    );
+    // 一回の拒否は一件の文。別の文（info）は出さない。
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+    expect(mockToastInfo).not.toHaveBeenCalled();
   });
 
   it("IME composition Enter/Escape does not commit or cancel add-Beat", async () => {
@@ -534,5 +805,53 @@ describe("GridSceneCard", () => {
       expect(btn.className).toContain("group-focus-within:opacity-100");
       expect(btn.className).toContain("focus-visible:opacity-100");
     });
+  });
+});
+
+describe("GridSceneCard single delete keeps the selection unless the scene was deleted", () => {
+  beforeEach(() => {
+    mockDeleteNode.mockReset();
+    // 木の店の読み（選択の関数）を、この試験の削除の関数で作り直す。
+    vi.mocked(useTreeStore).mockImplementation(((
+      sel: (state: unknown) => unknown,
+    ) =>
+      sel({
+        pendingRenameId: null,
+        charCounts: {},
+        deleteNode: mockDeleteNode,
+      })) as never);
+    useGridStore.getState().clearSelection();
+  });
+
+  it("keeps the selection when the delete did not happen", async () => {
+    mockDeleteNode.mockResolvedValue(false);
+    render(
+      <GridSceneCard
+        scene={makeScene({ charCount: 0, synopsis: null })}
+        display={DEFAULT_DISPLAY}
+      />,
+    );
+    act(() => useGridStore.getState().selectOnly("scene-1"));
+    fireEvent.click(screen.getByRole("button", { name: "試験の削除" }));
+    await waitFor(() => expect(mockDeleteNode).toHaveBeenCalledWith("scene-1"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(useGridStore.getState().selectedSceneIds.has("scene-1")).toBe(true);
+  });
+
+  it("clears the selection once the scene was deleted", async () => {
+    mockDeleteNode.mockResolvedValue(true);
+    render(
+      <GridSceneCard
+        scene={makeScene({ charCount: 0, synopsis: null })}
+        display={DEFAULT_DISPLAY}
+      />,
+    );
+    act(() => useGridStore.getState().selectOnly("scene-1"));
+    fireEvent.click(screen.getByRole("button", { name: "試験の削除" }));
+    await waitFor(() =>
+      expect(useGridStore.getState().selectedSceneIds.size).toBe(0),
+    );
   });
 });

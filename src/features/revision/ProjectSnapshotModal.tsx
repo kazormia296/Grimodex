@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { cn } from "@/lib/utils";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { flushWritersBeforeRestore } from "@/application/lifecycle/quiescenceCoordinator";
 import { flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -80,23 +81,27 @@ const STICKY_DIALOG_FOOTER = "sticky bottom-0 -mb-4 bg-popover pb-4 pt-2";
  * 復元の前に、保留中の自動保存を保存する待ちの上限。保存が resolve も reject もしないと、
  * 「復元中」のまま確認の画面が固まるので、上限を超えたら失敗として扱う（復元を中止する）。
  *
- * 待つのは `flushAllAutoSaves`（エディタの本文などの AutoSave の登録簿）だけで、場面の概要・題名・
- * file-backed の write-back の debounce などの別の保存は待たない（設定のバックアップの復元は、
- * lease と `flushStrictQuiescence` で全段を待つが、AI の実行も待つので重い。ここは、本文の古い
- * 内容が復元を置き換える経路を閉じる小さな直し）。復元の最中に、新しい自動保存が走る穴も残る。
+ * 本文などの AutoSave に続けて、打った内容を書く別の保存（場面の概要・題名・file-backed の
+ * write-back など）も流す。復元の前の自動の控えに、直前の内容を入れるため。設定のバックアップの
+ * 復元のような lease は取らないので、復元の最中に新しい自動保存が走る穴は残る。
  */
 const FLUSH_BEFORE_RESTORE_TIMEOUT_MS = 30_000;
 
 async function flushAutoSavesBeforeRestore(): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  const shouldStop = () => expired;
   try {
     await Promise.race([
-      flushAllAutoSaves(),
+      flushAllAutoSaves().then(async () => {
+        if (shouldStop()) return;
+        await flushWritersBeforeRestore(shouldStop);
+      }),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error("flush before restore timed out")),
-          FLUSH_BEFORE_RESTORE_TIMEOUT_MS,
-        );
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new Error("flush before restore timed out"));
+        }, FLUSH_BEFORE_RESTORE_TIMEOUT_MS);
       }),
     ]);
   } finally {
@@ -223,7 +228,8 @@ export function ProjectSnapshotModal({
     // 未確定の inline-AI diff があれば止める。
     if (guardInlineAiPending()) return;
     const snap = snapshots.find((s) => s.id === confirmRestoreId);
-    if (!snap) return;
+    // 旧形式（構造なし）はこの版では復元できない。スナップショットは残す。
+    if (!snap || !snap.isStructural) return;
     setIsRestoring(true);
     try {
       try {
@@ -238,7 +244,7 @@ export function ProjectSnapshotModal({
         return;
       }
       const result = await restoreProjectSnapshot(snap.id, snap.name, {
-        scopes: snap.isStructural ? restoreScopes : undefined,
+        scopes: restoreScopes,
       });
       // 復元で DB が置き換わった。復元前の履歴（Ctrl+Z・Ctrl+Y）を、復元後の DB へ
       // 再生させない。結果の画面は OK まで再読み込みを遅らせるので、その間も効く。
@@ -339,49 +345,50 @@ export function ProjectSnapshotModal({
     <>
       <ResponsiveAlertDialog
         open={open && confirmRestoreId !== null && restoreResult === null}
+        data-blocking-confirm="snapshot-restore"
         onClose={() => {
           if (!isRestoring) setConfirmRestoreId(null);
         }}
         title={t("snapshot.restoreTitle")}
         description={
-          <>
-            {t("snapshot.restoreDesc", { name: confirmRestoreSnap?.name })}
-            <br />
-            {t("snapshot.restoreDescSub")}
-            {lossPreview.status === "ready" &&
-              (lossPreview.approvalLossCount ?? 0) > 0 && (
+          confirmRestoreSnap?.isStructural === false ? (
+            t("snapshot.restoreLegacyUnsupported")
+          ) : (
+            <>
+              {t("snapshot.restoreDesc", { name: confirmRestoreSnap?.name })}
+              <br />
+              {t("snapshot.restoreDescSub")}
+              {lossPreview.status === "ready" &&
+                (lossPreview.approvalLossCount ?? 0) > 0 && (
+                  <>
+                    <br />
+                    <span data-testid="snapshot-restore-approval-loss">
+                      {t(
+                        "snapshot.approvalLoss",
+                        "年表に取り込んだ AI 抽出の出来事が無くなり、{{count}} 件の提案の承認が外れます。",
+                        { count: lossPreview.approvalLossCount ?? 0 },
+                      )}
+                    </span>
+                  </>
+                )}
+              {lossPreview.status === "error" && (
                 <>
                   <br />
-                  <span data-testid="snapshot-restore-approval-loss">
+                  <span data-testid="snapshot-restore-approval-loss-unknown">
                     {t(
-                      "snapshot.approvalLoss",
-                      "年表に取り込んだ AI 抽出の出来事が無くなり、{{count}} 件の提案の承認が外れます。",
-                      { count: lossPreview.approvalLossCount ?? 0 },
+                      "snapshot.approvalLossUnknown",
+                      "取り込んだ出来事の承認が外れるかを確かめられませんでした。",
                     )}
                   </span>
                 </>
               )}
-            {lossPreview.status === "error" && (
-              <>
-                <br />
-                <span data-testid="snapshot-restore-approval-loss-unknown">
-                  {t(
-                    "snapshot.approvalLossUnknown",
-                    "取り込んだ出来事の承認が外れるかを確かめられませんでした。",
-                  )}
-                </span>
-              </>
-            )}
-          </>
+            </>
+          )
         }
         className="w-[480px] max-w-[95vw] max-h-[90vh] overflow-y-auto"
         restoreFocusRef={restoreActionRef}
       >
-        {confirmRestoreSnap?.isStructural === false ? (
-          <p className="mb-4 rounded border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-            {t("snapshot.restoreScopeLegacyNote")}
-          </p>
-        ) : (
+        {confirmRestoreSnap?.isStructural === false ? null : (
           <div className="mb-4">
             <h3 className="mb-2 text-sm font-medium">
               {t("snapshot.restoreScopeHeading")}
@@ -465,6 +472,7 @@ export function ProjectSnapshotModal({
               isRestoring ||
               // SRD/1 RD6 (確認 133 (4)): not before the count is shown.
               lossPreview.status === "loading" ||
+              confirmRestoreSnap?.isStructural === false ||
               (confirmRestoreSnap?.isStructural === true &&
                 restoreScopes.size === 0)
             }
@@ -477,6 +485,7 @@ export function ProjectSnapshotModal({
       </ResponsiveAlertDialog>
       <ResponsiveAlertDialog
         open={open && restoreResult !== null}
+        data-blocking-confirm="snapshot-restore"
         onClose={finishRestoreResult}
         title={t("snapshot.loss.resultHeading")}
         description={
@@ -512,6 +521,7 @@ export function ProjectSnapshotModal({
       </ResponsiveAlertDialog>
       <ResponsiveAlertDialog
         open={open && confirmDeleteId !== null}
+        data-blocking-confirm="snapshot-restore"
         onClose={() => {
           if (!isDeleting) setConfirmDeleteId(null);
         }}

@@ -89,7 +89,7 @@ function renderHosts() {
       <OpenaiCompatibleEndpointsManager
         endpoints={[]}
         activeId={null}
-        onChange={() => {}}
+        onChange={async () => true}
       />
       <AiProjectSettings />
       <ProfileEgressStatusIndicator />

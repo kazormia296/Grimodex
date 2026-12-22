@@ -14,6 +14,7 @@ import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { CodexRelationRow } from "@/features/codex/codexRelationApi";
 import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { Snippet } from "@/features/snippets/api";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -24,6 +25,8 @@ import {
   createNonSceneTurnContextRequest,
   type CreateNonSceneTurnContextRequestInput,
 } from "../turnContextRequest";
+import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
+import { contextReadSequence } from "./codexPhaseRead.testSupport";
 import {
   collectNonSceneContext,
   createNonSceneContextSourceDeps,
@@ -188,6 +191,131 @@ function request(
 }
 
 describe("collectNonSceneContext", () => {
+  it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
+    "読み順と照合の結果を確認する（%s）",
+    async (step) => {
+      const { deps, check } = contextReadSequence(step);
+      await check(
+        collectNonSceneContext(
+          request(),
+          createNonSceneContextSourceDeps({
+            ...deps,
+            fetchProjectContext: async () => ({ title: "P", language: "ja" }),
+          }),
+        ),
+      );
+    },
+  );
+
+  it("renders document summaries for base, child, manual and selected Phase contexts as plain text", async () => {
+    const selected = codexEntry("selected");
+    const child = codexEntry("child", {
+      name: "子項目",
+      parentId: selected.id,
+      contextMode: "always",
+      summary: summaryDocFromPlain("子の概要"),
+    });
+    const base = codexEntry("base", {
+      contextMode: "always",
+      summary: summaryDocFromPlain("テストの概要"),
+    });
+    const manual = codexEntry("manual", {
+      summary: summaryDocFromPlain("手動の概要"),
+    });
+    const anchor = scene("scene-1", "a0");
+    const result = await collectNonSceneContext(
+      request({
+        scope: { kind: "codex", entryId: selected.id },
+        containerScope: "codex",
+        scopeAnchorId: selected.id,
+        sessionId: "session-1",
+      }),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "Project", language: "en" }),
+        listCodexEntries: async () => [selected, child, base, manual],
+        listPinnedCodex: async () => [pinnedCodex(manual, "manual")],
+        getTemporalResolution: () => ({
+          sceneTimeIndex: buildSceneTimeIndex([anchor]),
+          resolutionMode: "reading",
+        }),
+        listPhases: async () => [
+          phase("phase-1", selected.id, anchor.id, {
+            summaryOverride: summaryDocFromPlain("一行目\n二行目"),
+          }),
+        ],
+      }),
+    );
+
+    expect(result.promptInput.focusSubject).toMatchObject({
+      kind: "codex",
+      entry: { summary: "一行目\n二行目" },
+    });
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain("テストの概要");
+    expect(prompt).toContain("子項目: 子の概要");
+    expect(prompt).toContain("手動の概要");
+    expect(prompt).toContain("Current state: 一行目\n二行目");
+    expect(prompt).toContain("@ scene-1: 一行目\n二行目");
+    expect(prompt).not.toContain('"type":"doc"');
+  });
+
+  it("選択 Phase の現在値と変遷に概要の文字そのものを載せる", async () => {
+    const plain = '{"type":"doc"}';
+    const selected = codexEntry("selected", {
+      summary: "別概要",
+      content: doc("別本文"),
+    });
+    const anchor = scene("scene-1", "a0");
+    const result = await collectNonSceneContext(
+      request({
+        scope: { kind: "codex", entryId: selected.id },
+        containerScope: "codex",
+        scopeAnchorId: selected.id,
+      }),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "P", language: "en" }),
+        listCodexEntries: async () => [selected],
+        getTemporalResolution: () => ({
+          sceneTimeIndex: buildSceneTimeIndex([anchor]),
+          resolutionMode: "reading",
+        }),
+        listPhases: async () => [
+          phase("p", selected.id, anchor.id, {
+            summaryOverride: summaryDocFromPlain(plain),
+          }),
+        ],
+      }),
+    );
+    expect(result.promptInput.focusSubject).toMatchObject({
+      entry: { summary: plain },
+    });
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain(`Current state: ${plain}`);
+    expect(prompt).toContain(`@ scene-1: ${plain}`);
+  });
+
+  it("uses body fallback after flattening an empty document summary", async () => {
+    const candidate = codexEntry("candidate", {
+      contextMode: "always",
+      summary: summaryDocFromPlain(""),
+      content: doc("テストの本文"),
+    });
+    const result = await collectNonSceneContext(
+      request(),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "Project", language: "en" }),
+        listCodexEntries: async () => [candidate],
+      }),
+    );
+
+    expect(result.promptInput.codexEntries?.[0]).toMatchObject({
+      summary: "",
+      contentFallback: "テストの本文",
+    });
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain("テストの本文");
+    expect(prompt).not.toContain('"type":"doc"');
+  });
   it("uses Codex metadata first and loads full bodies only for selected non-scene context ids", async () => {
     const alice = codexEntry("alice");
     const bob = codexEntry("bob");
@@ -769,6 +897,35 @@ describe("collectNonSceneContext", () => {
     ).rejects.toThrow("required codex context anchor is unavailable");
   });
 
+  it("Codex 会話の対象を三つの読みで照合する", async () => {
+    const selected = codexEntry("selected", { content: doc("人物の本文") });
+    const row = { ...stripCodexContent(selected), contextMode: "hidden" };
+    const order: string[] = [];
+    await expect(
+      collectNonSceneContext(
+        request({
+          scope: { kind: "codex", entryId: selected.id },
+          containerScope: "codex",
+          scopeAnchorId: selected.id,
+          activeSceneId: "",
+        }),
+        createNonSceneContextSourceDeps({
+          fetchProjectContext: async () => ({ title: "P", language: "ja" }),
+          listCodexContextMetadata: async () => {
+            order.push(row.contextMode);
+            return [row];
+          },
+          listCodexEntriesByIds: async (_project, ids) => {
+            expect(ids).toEqual([selected.id]);
+            order.push(selected.contextMode);
+            return [selected];
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(CodexContextReadError);
+    expect(order).toEqual(["hidden", "mentioned", "hidden"]);
+  });
+
   it("fails when an explicit codex anchor resolves hidden", async () => {
     const hidden = codexEntry("hidden-codex", { contextMode: "hidden" });
 
@@ -1290,12 +1447,15 @@ describe("collectNonSceneContext", () => {
       expect.not.arrayContaining(
         excludedIds.map((id) => expect.objectContaining({ id })),
       ),
+      expect.objectContaining({ excludedAutoIds: new Set(excludedIds) }),
     );
   });
 
-  it("passes only map-reference identity candidates to the non-scene map adapter", async () => {
+  it("場面なしの地図に Phase 解決後の全項目と参照できる項目、会話の除外を渡す", async () => {
+    const parent = codexEntry("parent", { aliases: '["別名"]' });
     const mentioned = codexEntry("map-mentioned", {
       contextMode: "mentioned",
+      parentId: parent.id,
     });
     const always = codexEntry("map-always", { contextMode: "always" });
     const suppressPin = codexEntry("map-suppress-pin", {
@@ -1305,39 +1465,45 @@ describe("collectNonSceneContext", () => {
     const excluded = codexEntry("map-excluded", {
       contextMode: "mentioned",
     });
-    const entries = [mentioned, always, suppressPin, hidden, excluded];
-    const loadMapBoardMarkdown = vi.fn(
-      async (
-        _request: CreateNonSceneTurnContextRequestInput,
-        _entries: Array<{ id: string; name: string }>,
-      ) => undefined,
-    );
+    const entries = [mentioned, always, suppressPin, hidden, excluded, parent];
+    const loadMapBoardMarkdown =
+      vi.fn<NonSceneContextSourceDeps["loadMapBoardMarkdown"]>();
 
     await collectNonSceneContext(
       request({
         sessionId: "session-1",
         map: { enabled: true, boardId: "board-1", activeBoardId: null },
-        excludedAutoEntryIds: [excluded.id],
+        excludedAutoEntryIds: [excluded.id, "note"],
       }),
       createNonSceneContextSourceDeps({
         fetchProjectContext: async () => ({ title: "Project", language: "en" }),
         listCodexEntries: async () => entries,
+        getTemporalResolution: () => ({
+          sceneTimeIndex: buildSceneTimeIndex([scene("scene-1", "a0")]),
+          resolutionMode: "reading",
+        }),
+        listPhases: async () => [
+          phase("ph", parent.id, "scene-1", {
+            contextModeOverride: "suppress",
+          }),
+        ],
         listPinnedCodex: async () => [pinnedCodex(suppressPin, "manual")],
         loadMapBoardMarkdown,
       }),
     );
 
-    expect(loadMapBoardMarkdown).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.arrayContaining([
-        expect.objectContaining({ id: mentioned.id }),
-        expect.objectContaining({ id: always.id }),
-      ]),
+    const [, eligible, { effectiveIndexEntries, excludedAutoIds }] =
+      loadMapBoardMarkdown.mock.calls[0]!;
+    expect(eligible.map((row) => row.id)).toEqual([mentioned.id, always.id]);
+    expect(effectiveIndexEntries.map((row) => row.id)).toEqual(
+      entries.map((row) => row.id),
     );
-    const mapEntries = loadMapBoardMarkdown.mock.calls[0]![1];
-    expect(mapEntries.map((entry) => entry.id)).not.toEqual(
-      expect.arrayContaining([suppressPin.id, hidden.id, excluded.id]),
-    );
+    expect(effectiveIndexEntries[0].parentId).toBe(parent.id);
+    expect(effectiveIndexEntries.at(-1)).toMatchObject({
+      aliases: '["別名"]',
+      contextMode: "suppress",
+    });
+    expect(excludedAutoIds).toEqual(new Set([excluded.id, "note"]));
   });
 
   it("renders mentioned relation targets as identity-only and keeps always targets canonical", async () => {

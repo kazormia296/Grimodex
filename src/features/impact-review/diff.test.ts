@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   computeCodexDiff,
   summarizeChanges,
@@ -21,6 +22,35 @@ describe("computeCodexDiff", () => {
   it("returns no changes when snapshots are identical", () => {
     const changes = computeCodexDiff(base, { ...base });
     expect(changes).toEqual([]);
+  });
+
+  it("compares base and Phase summaries as plain text and emits plain changes", () => {
+    const phase = {
+      phaseId: "p1",
+      label: "テスト",
+      contentPlain: null,
+      details: [],
+    };
+    const baseline = {
+      ...base,
+      summary: "テストの概要",
+      phases: [{ ...phase, summary: summaryDocFromPlain("一行目") }],
+    };
+    const current = {
+      ...baseline,
+      summary: summaryDocFromPlain("テストの概要"),
+      phases: [{ ...phase, summary: summaryDocFromPlain("二行目") }],
+    };
+
+    expect(computeCodexDiff(baseline, current)).toEqual([
+      {
+        field: "phase_summary",
+        name: null,
+        phase: "テスト",
+        old: "一行目",
+        new: "二行目",
+      },
+    ]);
   });
 
   it("detects a detail value change", () => {

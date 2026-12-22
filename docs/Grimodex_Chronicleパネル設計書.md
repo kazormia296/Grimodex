@@ -254,7 +254,9 @@ Event の時刻系は次の対で持つ（`schema.ts:1394-1406`）:
 
 ### ② アプリ内 Agent Tools（read 5 / write 8）
 
-- **read 5**: `list_events` / `get_event_detail` / `get_character_timeline` / `get_chronicle_state` / `search_events`（`chronicleReadTools.ts`・`toolDefinitions.ts`）。現在シーンは `useTreeStore.activeSceneId` で解決し、秘匿フィルタを各ツール冒頭で適用。
+- **read 5**: `list_events` / `get_event_detail` / `get_character_timeline` / `get_chronicle_state` / `search_events`（`chronicleReadTools.ts`・`toolDefinitions.ts`）。Codex 項目の秘匿判定は既存の読み取り経路で適用する。
+  - 一覧・詳細・人物年表・検索は、発言の送信時に固定した場面を基準に `position`（これまで・今の場面・同時進行・これから・不明）と確度を返す。基準の場面に結び付いた出来事には `current` が付く。位置の印による絞り込みは行わない。`get_chronicle_state` は今までどおり、渡された `sceneId`（無ければ固定した場面）を基準にする。
+  - 一覧・詳細・人物年表は `currentScene` に基準の場面の ID・題名・日時の出所と確度を返す。基準の場面が無いときは `currentScene` が `null` になり、位置はすべて `unknown` になる。一覧と人物年表は日時順で、日時が無い出来事は末尾。検索は関連度順。
 - **write 8**: `create_event` / `update_event` / `delete_event` / `stamp_scene_event` / `unstamp_scene_event` / `set_event_participants` / `add_event_relation` / `remove_event_relation`（`chronicleWriteTools.ts`）。全て tracked-write（後述）。`MUTATING_TOOL_NAMES` 登録で Hermes body channel の write をブロック。
 - **RAG**: `search_events` のみ dense 索引（後述）。
 

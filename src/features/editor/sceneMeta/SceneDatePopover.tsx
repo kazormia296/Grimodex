@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { Suspense, lazy, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import {
   EVENT_PRECISIONS,
@@ -13,11 +13,17 @@ import {
 } from "@/features/tree/treeStore";
 import type { ChronicleCalendar } from "@/features/chronicle/chronicleTime";
 import { useProjectCalendar } from "@/features/chronicle/useProjectCalendar";
-import {
-  EventDateFields,
-  type EventDatePatch,
-} from "@/features/chronicle/EventDateFields";
+import type { EventDatePatch } from "@/features/chronicle/EventDateFields";
 import { AnchoredPopoverShell } from "./AnchoredPopoverShell";
+import { SceneDateFieldsBoundary } from "./SceneDateFieldsBoundary";
+
+// 日付の入力欄（暦と時刻の選択を含む）は、popover を開いた時に読み込む。
+// 起動時の JS から外すため。popover は常に mount されるが、開くまで中身は描かれない。
+const EventDateFields = lazy(() =>
+  import("@/features/chronicle/EventDateFields").then((module) => ({
+    default: module.EventDateFields,
+  })),
+);
 
 /** 暦未設定時のフォールバック暦（SceneDateEditor と同じ挙動）。 */
 const FALLBACK_CALENDAR: ChronicleCalendar = {
@@ -80,21 +86,27 @@ export function SceneDatePopover({
       isInsideClick={isInsideRadixPopper}
       testId="scene-date-popover"
     >
-      <EventDateFields
-        calendar={cal}
-        startTime={node.chronicleStartTime ?? null}
-        startMinute={node.chronicleStartMinute ?? null}
-        startGranularity={
-          (node.chronicleStartGranularity ?? "none") as EventGranularity
-        }
-        endTime={node.chronicleEndTime ?? null}
-        endMinute={node.chronicleEndMinute ?? null}
-        endGranularity={
-          (node.chronicleEndGranularity ?? "none") as EventGranularity
-        }
-        onPatch={(p) => void updateChronicleDate(node.id, toChroniclePatch(p))}
-        lang={lang}
-      />
+      <SceneDateFieldsBoundary>
+        <Suspense fallback={null}>
+          <EventDateFields
+            calendar={cal}
+            startTime={node.chronicleStartTime ?? null}
+            startMinute={node.chronicleStartMinute ?? null}
+            startGranularity={
+              (node.chronicleStartGranularity ?? "none") as EventGranularity
+            }
+            endTime={node.chronicleEndTime ?? null}
+            endMinute={node.chronicleEndMinute ?? null}
+            endGranularity={
+              (node.chronicleEndGranularity ?? "none") as EventGranularity
+            }
+            onPatch={(p) =>
+              void updateChronicleDate(node.id, toChroniclePatch(p))
+            }
+            lang={lang}
+          />
+        </Suspense>
+      </SceneDateFieldsBoundary>
       <div className="mt-2.5 flex items-center gap-1.5 border-t border-border/60 pt-2.5">
         <span className="text-[10px] text-muted-foreground">
           {t("chronicle.precisionLabel", "日付の確度")}

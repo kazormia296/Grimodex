@@ -619,3 +619,81 @@ fn retry_keeps_one_phase_and_one_restore_audit_event() {
         vec![json!({ "count": 1 })]
     );
 }
+
+fn phase_sticky(body: &str, z_index: i64) -> Value {
+    json!({
+        "body": body,
+        "paletteId": "paper",
+        "colorSlot": 3,
+        "inlineOffset": 12.5,
+        "blockOffset": -3.25,
+        "zIndex": z_index
+    })
+}
+
+fn stickies_of(db: &Database, entry_id: &str) -> Vec<Value> {
+    select_rows(
+        db,
+        "SELECT body, phase_id, color_slot, inline_offset, block_offset, z_index
+           FROM editor_stickies WHERE codex_entry_id = ?1 ORDER BY body",
+        entry_id,
+    )
+}
+
+#[test]
+fn restores_phase_stickies_onto_the_restored_phases() {
+    let db = test_db();
+    let mut fields = codex_payload();
+    fields["phases"] = json!([
+        { "label": "First", "contextModeOverride": null,
+          "stickies": [phase_sticky("a", 1), phase_sticky("b", 2)] },
+        { "label": "Second", "contextModeOverride": "hidden",
+          "stickies": [phase_sticky("c", 3)] },
+        { "label": "Third", "contextModeOverride": null }
+    ]);
+    fields["stickies"] = json!([phase_sticky("base", 4)]);
+
+    let result = restore_codex(&db, "phase-stickies", fields);
+
+    assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+    let row = |body: &str, phase: Option<usize>, z_index: i64| {
+        json!({
+            "body": body,
+            "phase_id": phase.map(|index| format!("restored-phase:phase-stickies:{index}")),
+            "color_slot": 3,
+            "inline_offset": 12.5,
+            "block_offset": -3.25,
+            "z_index": z_index
+        })
+    };
+    assert_eq!(
+        stickies_of(&db, &result.new_id),
+        vec![
+            row("a", Some(0), 1),
+            row("b", Some(0), 2),
+            row("base", None, 4),
+            row("c", Some(1), 3),
+        ]
+    );
+}
+
+#[test]
+fn unusable_phase_stickies_are_reported_once_and_the_rest_restore() {
+    let db = test_db();
+    let mut fields = codex_payload();
+    fields["phases"] = json!([
+        { "label": "First", "contextModeOverride": null,
+          "stickies": [{ "body": "欄が足りない" }, phase_sticky("残る", 1)] },
+        { "label": "Second", "contextModeOverride": null, "stickies": "壊れている" }
+    ]);
+    fields["stickies"] = json!([{}]);
+
+    let result = restore_codex(&db, "broken-phase-stickies", fields);
+
+    assert_eq!(result.broken_links, ["stickies"]);
+    let bodies: Vec<Value> = stickies_of(&db, &result.new_id)
+        .into_iter()
+        .map(|row| row["body"].clone())
+        .collect();
+    assert_eq!(bodies, vec![json!("残る")]);
+}

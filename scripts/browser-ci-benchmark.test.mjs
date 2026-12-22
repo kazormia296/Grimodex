@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -86,6 +87,33 @@ test("buildVitestCommand keeps the baseline automatic and exposes measured candi
     () => buildVitestCommand({ suite: "browser", shard: "3/2" }),
     /shard/,
   );
+});
+
+test("benchmark timeout is extended only for the browser suite", () => {
+  for (const [suite, timeoutMs] of [
+    ["browser", 420_000],
+    ["webgl", 300_000],
+    ["storybook", 300_000],
+    [undefined, 300_000],
+  ]) {
+    assert.equal(buildBenchmarkConfiguration({ suite }).timeoutMs, timeoutMs);
+  }
+});
+
+test("browser CLI passes the recorded timeout to the measurement watchdog", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "grimodex-benchmark-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const output = path.join(directory, "browser.json");
+  // An empty command path exercises measureCommand without running Vitest.
+  const cli = spawnSync(
+    process.execPath,
+    [path.join(import.meta.dirname, "browser-ci-benchmark.mjs"), "--suite", "browser", "--output", output],
+    { cwd: directory, env: { ...process.env, PATH: directory }, timeout: 30_000 },
+  );
+  assert.equal(cli.status, 1);
+  const report = JSON.parse(await readFile(output, "utf8"));
+  assert.equal(report.runs[0].timeoutMs, 420_000);
+  assert.equal(report.configuration.timeoutMs, report.runs[0].timeoutMs);
 });
 
 test("aggregateProcessTree includes descendants and excludes unrelated processes", () => {

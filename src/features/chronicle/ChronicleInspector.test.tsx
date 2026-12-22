@@ -1,7 +1,10 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { readFileSync } from "node:fs";
 import { act, render, fireEvent, waitFor } from "@testing-library/react";
 import type { EventRow } from "./api";
+import { invoke } from "@/lib/tauri";
+import { useProjectStore } from "@/features/project/projectStore";
 
 // 重い子コンポーネントは軽量スタブへ（key の重複検出は親側で起きるので実装不要）。
 vi.mock("./ChronicleDatePicker", () => ({ ChronicleDatePicker: () => null }));
@@ -9,10 +12,27 @@ vi.mock("./ChronicleDetailField", () => ({
   ChronicleDetailField: () => <div data-testid="detail-field" />,
 }));
 vi.mock("./CodexEntryPicker", () => ({
-  CodexEntryPicker: () => <div data-testid="codex-picker" />,
+  CodexEntryPicker: ({
+    ariaLabel,
+    onChange,
+  }: {
+    ariaLabel?: string;
+    onChange: (id: string) => void;
+  }) => (
+    <div
+      data-testid="codex-picker"
+      aria-label={ariaLabel}
+      onClick={() => onChange("c2")}
+    />
+  ),
 }));
 vi.mock("./SceneLinkField", () => ({
   SceneLinkField: () => <div data-testid="scene-link" />,
+}));
+// 比較欄の読み取りの回数を数える。ほかの関数は本物のまま使う。
+vi.mock("@/lib/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tauri")>()),
+  invoke: vi.fn(async () => null),
 }));
 vi.mock("@/components/ui/popover", () => ({
   Popover: ({ children }: { children: React.ReactNode }) => (
@@ -74,6 +94,7 @@ function renderInspector(
     event?: EventRow;
     isScene?: boolean;
     scenes?: { id: string; title: string; hasDate?: boolean }[];
+    authorRevealScenes?: { id: string; title: string }[];
     onPatch?: (patch: Partial<EventRow>) => void;
   } = {},
 ) {
@@ -83,6 +104,7 @@ function renderInspector(
       laneOptions={[]}
       locations={[]}
       scenes={over.scenes ?? []}
+      authorRevealScenes={over.authorRevealScenes}
       calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
       allEvents={[]}
       onPatch={over.onPatch ?? (() => {})}
@@ -100,6 +122,52 @@ afterEach(() => {
   useExternalWriteStore.getState().clear();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+function titleInspector(event: EventRow) {
+  return (
+    <ChronicleInspector
+      event={event}
+      laneOptions={[]}
+      locations={[]}
+      scenes={[]}
+      calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+      allEvents={[]}
+      onPatch={() => {}}
+      onDelete={() => {}}
+      onClose={() => {}}
+      onLinkScene={() => {}}
+      onUnlinkScene={() => {}}
+    />
+  );
+}
+
+function comparisonReads() {
+  return vi
+    .mocked(invoke)
+    .mock.calls.filter(
+      ([command]) => command === "chronicle_event_record_comparison",
+    ).length;
+}
+
+describe("ChronicleInspector — 取り込んだ時との違いの読み直し", () => {
+  it("題が保存で変わると比較欄を読み直し、変わらない再描画では読み直さない", async () => {
+    const previousProjectId = useProjectStore.getState().currentProjectId;
+    useProjectStore.setState({ currentProjectId: "p1" });
+    vi.mocked(invoke).mockClear();
+    vi.mocked(invoke).mockResolvedValue(null);
+    try {
+      const { rerender } = render(titleInspector(ev({ title: "旧題" })));
+      await waitFor(() => expect(comparisonReads()).toBe(1));
+      rerender(titleInspector(ev({ title: "新題" })));
+      await waitFor(() => expect(comparisonReads()).toBe(2));
+      rerender(titleInspector(ev({ title: "新題" })));
+      await act(async () => {});
+      expect(comparisonReads()).toBe(2);
+    } finally {
+      useProjectStore.setState({ currentProjectId: previousProjectId });
+    }
+  });
 });
 
 describe("ChronicleInspector — 開示シーン", () => {
@@ -574,5 +642,189 @@ describe("ChronicleInspector の開始の粒度（CED/1 の N6）", () => {
 
   it("場面の欄には「なし」が残る", () => {
     expect(hasNone(true)).toBe(true);
+  });
+});
+
+describe("ChronicleInspector の参加者の操作", () => {
+  it("一覧の全件ではなく、足す・外すの操作を渡す", () => {
+    const onChangeParticipants = vi.fn();
+    const view = render(
+      <ChronicleInspector
+        event={ev()}
+        laneOptions={[
+          { id: "c1", name: "参加者1", type: "character" },
+          { id: "c2", name: "参加者2", type: "character" },
+        ]}
+        locations={[]}
+        scenes={[]}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        allEvents={[]}
+        participantIds={["c1"]}
+        onChangeParticipants={onChangeParticipants}
+        onPatch={() => {}}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(view.getByRole("button", { name: "外す" }));
+    expect(onChangeParticipants).toHaveBeenLastCalledWith({ remove: "c1" });
+    fireEvent.click(view.getByLabelText("＋参加レーン"));
+    expect(onChangeParticipants).toHaveBeenLastCalledWith({ add: "c2" });
+  });
+});
+
+describe("ChronicleInspector — 作者の開示場面", () => {
+  it("選ぶと authorRevealSceneId で patch し、指定なしは空文字（解除）で patch する", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({
+      event: ev({ authorRevealSceneId: null }),
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+      onPatch,
+    });
+    const select = getByLabelText("作者の開示場面") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "s2" } });
+    expect(onPatch).toHaveBeenLastCalledWith({ authorRevealSceneId: "s2" });
+    fireEvent.change(select, { target: { value: "" } });
+    expect(onPatch).toHaveBeenLastCalledWith({ authorRevealSceneId: "" });
+    // 作者の欄の選択は、旧欄の鍵を送らない。
+    for (const [patch] of onPatch.mock.calls) {
+      expect(Object.hasOwn(patch as object, "revealSceneId")).toBe(false);
+    }
+  });
+
+  it("旧欄を変えた時、patch に作者の欄の鍵を含めない", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({
+      event: ev({ revealSceneId: null, authorRevealSceneId: "s2" }),
+      scenes: [{ id: "s2", title: "第二章" }],
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+      onPatch,
+    });
+    fireEvent.change(getByLabelText("開示シーン"), {
+      target: { value: "s2" },
+    });
+    expect(onPatch).toHaveBeenCalledTimes(1);
+    const [patch] = onPatch.mock.calls[0]!;
+    expect(patch).toEqual({ revealSceneId: "s2" });
+    expect(Object.hasOwn(patch as object, "authorRevealSceneId")).toBe(false);
+  });
+
+  it("候補はゴミ箱の外の場面（authorRevealScenes）だけで、旧欄の候補（scenes）は別に保つ", () => {
+    const { getByLabelText } = renderInspector({
+      event: ev(),
+      scenes: [
+        { id: "s2", title: "第二章" },
+        { id: "trash", title: "ゴミ箱の場面" },
+      ],
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+    });
+    const author = getByLabelText("作者の開示場面") as HTMLSelectElement;
+    expect([...author.options].map((o) => o.textContent)).toEqual([
+      "指定なし",
+      "第二章",
+    ]);
+    const old = getByLabelText("開示シーン") as HTMLSelectElement;
+    expect([...old.options].map((o) => o.textContent)).toContain(
+      "ゴミ箱の場面",
+    );
+  });
+
+  it("候補に無い場面（後からゴミ箱に入れた場面など）を指すとき、見つからない表示にし、解除できる", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({
+      event: ev({ authorRevealSceneId: "trashed" }),
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+      onPatch,
+    });
+    const author = getByLabelText("作者の開示場面") as HTMLSelectElement;
+    expect(author.value).toBe("trashed");
+    expect(author.selectedOptions[0]?.textContent).toBe(
+      "（見つからないシーン）",
+    );
+    fireEvent.change(author, { target: { value: "" } });
+    expect(onPatch).toHaveBeenCalledWith({ authorRevealSceneId: "" });
+  });
+});
+
+describe("ChronicleInspector — 作者の開示場面の優先関係の注記", () => {
+  const NOTE = "作者の開示場面が選ばれているため、この欄は AI に使われません。";
+
+  it("作者の欄が選ばれている間だけ、旧欄に注記を出し、旧欄から結び付ける", () => {
+    const { getByLabelText, getByText } = renderInspector({
+      event: ev({ authorRevealSceneId: "s2", revealSceneId: "s2" }),
+      scenes: [{ id: "s2", title: "第二章" }],
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+    });
+    const old = getByLabelText("開示シーン") as HTMLSelectElement;
+    const note = getByText(NOTE);
+    expect(old.disabled).toBe(false);
+    expect(old.getAttribute("aria-describedby")).toBe(note.id);
+  });
+
+  it("作者の欄が無い時は注記も結び付けも出さない", () => {
+    const { getByLabelText, queryByText } = renderInspector({
+      event: ev({ authorRevealSceneId: null, revealSceneId: "s2" }),
+      scenes: [{ id: "s2", title: "第二章" }],
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+    });
+    expect(queryByText(NOTE)).toBeNull();
+    expect(
+      (getByLabelText("開示シーン") as HTMLSelectElement).hasAttribute(
+        "aria-describedby",
+      ),
+    ).toBe(false);
+  });
+
+  it("作者の欄を解除すると注記が消え、旧欄は変えられたまま patch できる", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText, queryByText, rerender } = render(
+      <ChronicleInspector
+        event={ev({ authorRevealSceneId: "s2" })}
+        laneOptions={[]}
+        locations={[]}
+        scenes={[{ id: "s2", title: "第二章" }]}
+        authorRevealScenes={[{ id: "s2", title: "第二章" }]}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        allEvents={[]}
+        onPatch={onPatch}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(queryByText(NOTE)).not.toBeNull();
+    rerender(
+      <ChronicleInspector
+        event={ev({ authorRevealSceneId: null })}
+        laneOptions={[]}
+        locations={[]}
+        scenes={[{ id: "s2", title: "第二章" }]}
+        authorRevealScenes={[{ id: "s2", title: "第二章" }]}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        allEvents={[]}
+        onPatch={onPatch}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(queryByText(NOTE)).toBeNull();
+    fireEvent.change(getByLabelText("開示シーン"), {
+      target: { value: "s2" },
+    });
+    expect(onPatch).toHaveBeenLastCalledWith({ revealSceneId: "s2" });
+  });
+});
+
+describe("ChronicleInspector — 作者の開示場面の説明文", () => {
+  it("画面の既定文が ja.json の authorRevealDesc と一致する", () => {
+    const source = readFileSync(
+      "src/features/chronicle/ChronicleInspector.tsx",
+      "utf8",
+    );
+    const match = source.match(/"chronicle\.authorRevealDesc",\s*"([^"]+)"/);
+    expect(match).not.toBeNull();
+    const ja = JSON.parse(readFileSync("src/locales/ja.json", "utf8")) as {
+      chronicle: { authorRevealDesc: string };
+    };
+    expect(match?.[1]).toBe(ja.chronicle.authorRevealDesc);
   });
 });

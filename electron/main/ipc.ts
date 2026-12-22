@@ -13,8 +13,8 @@ import {
   type ConfirmBackgroundMemory,
 } from "./mastraBackgroundConsent.js";
 import { app, BrowserWindow, ipcMain } from "electron";
-import { createHash, randomUUID } from "node:crypto";
-
+import { randomUUID } from "node:crypto";
+import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import {
   bindCanonicalAuthorityContext,
   D2A_DB_OWN_DATA_READ,
@@ -25,6 +25,11 @@ import {
   isNir1LocalGenerationCommand,
   toErrorString,
 } from "../shared/ipcContract.js";
+import {
+  dispatchAgentApprovalInvoke,
+  type AgentApprovalIpcWiring,
+} from "./agentApprovalIpc.js";
+import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
@@ -52,11 +57,18 @@ import {
   buildShellCommandHandlers,
   registerShellBridgeHandlers,
 } from "./shellCommands.js";
+import type {
+  MainWorkspaceSwitch,
+  PanelWorkspaceFollow,
+} from "./panelWorkspaceFollow.js";
+import { PANEL_WINDOWS_STILL_OPEN_MESSAGE } from "../shared/panelWorkspaceSwitchError.js";
 import {
   focusPanelWindow,
   hasPanelWindow,
   openPanelWindow,
+  senderDocument,
 } from "./windows.js";
+import { beginSceneEditWrite } from "./sceneEditWrites.js";
 import {
   claimNarrativeMaintenanceForegroundRelease,
   normalizeWorkspaceBinding,
@@ -82,6 +94,7 @@ import {
 } from "./nir1LocalGeneration.js";
 import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
 import {
+  AGENT_APPROVAL_PROTECTED_TOOLS,
   AGENT_APPROVAL_VERSIONED_TOOLS,
   agentApprovalExpectedKind,
   agentApprovalRequiresBodyWrite,
@@ -200,6 +213,8 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
+  "narrative_structure_health_decide",
   // entity_tags_set stays in this set so that an origin without a route is
   // still blanked (bound) below; authorityRouteForRendererCommand gives it
   // import-apply as well, before the human-only branch.
@@ -264,6 +279,8 @@ export interface AgentAuthorityCapabilityRecord {
   readonly canonicalInputDigest: string;
   readonly mainOwnedProvenanceId: string;
   readonly origin?: "approval-exchange";
+  readonly issuer?: "mastra";
+  readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
   readonly ledgerCall?: AgentLedgerCall;
   readonly issuedAt: number;
@@ -366,6 +383,7 @@ const HISTORY_JOURNAL_WRITER_COMMANDS = new Set([
   "tree_node_create",
   "tree_node_patch",
   "tree_node_delete",
+  "ai_tree_dialog_apply",
   "ai_tree_plan_apply",
   "ai_tree_plan_undo",
   "foreshadow_create",
@@ -468,16 +486,7 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
   );
 }
 
-export function agentAuthorityRequestId(
-  toolName: string,
-  projectId: string,
-  toolCallId: string,
-): string {
-  const digest = createHash("sha256")
-    .update(`${toolName}\0${projectId}\0${toolCallId}`)
-    .digest("hex");
-  return `agent-tool:${digest}`;
-}
+export { agentAuthorityRequestId };
 
 export interface PrepareAgentAuthorityCapabilityInput {
   readonly senderId: number;
@@ -491,6 +500,8 @@ export interface PrepareAgentAuthorityCapabilityInput {
   readonly canonicalInputDigest: string;
   readonly ttlMs: number;
   readonly origin?: "approval-exchange";
+  readonly issuer?: "mastra";
+  readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
 }
 
@@ -507,11 +518,7 @@ export function prepareAgentAuthorityCapability(
     return null;
   }
   const token = randomUUID();
-  const requestId = agentAuthorityRequestId(
-    input.toolName,
-    input.projectId,
-    input.toolCallId,
-  );
+  const requestId = agentAuthorityRequestId(input);
   const expectedEntityId = mainOwnedEntityId(input.toolName, requestId);
   const mainOwnedProvenanceId = randomUUID();
   const grant: AgentAuthorityCapabilityGrant = {
@@ -537,6 +544,8 @@ export function prepareAgentAuthorityCapability(
     canonicalInputDigest: input.canonicalInputDigest,
     mainOwnedProvenanceId,
     ...(input.origin ? { origin: input.origin } : {}),
+    ...(input.issuer ? { issuer: input.issuer } : {}),
+    ...(input.stillApproved ? { stillApproved: input.stillApproved } : {}),
     ...(input.approvedTarget !== undefined
       ? {
           approvedTarget: {
@@ -1312,6 +1321,7 @@ export type LegacyRunRecording =
       readonly recorder: LegacyReplyRecorder &
         Parameters<typeof createAgentLedgerSettle>[0];
       readonly lifecycle?: AgentRunLifecycle;
+      readonly approvalHold?: LegacyAgentApprovalHold;
     };
 
 /** DR-A3-23: only the legacy provider loop passes through this hook. */
@@ -1390,7 +1400,15 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   backend: NapiBackendLike | null,
   callerIdentity?: MainIssuedCallerIdentity,
   deferActivation?: (activate: () => void) => void,
-  ledger?: AgentLedgerIssuer,
+  {
+    ledger,
+    issuer,
+    legacyApprovalEnabled,
+  }: {
+    ledger?: AgentLedgerIssuer;
+    issuer?: "mastra";
+    legacyApprovalEnabled?: boolean;
+  } = {},
 ): Promise<unknown> {
   if (!backend || !isRecord(args.auditContext)) return response;
   if (args.auditContext.pathId !== "chat_agent_main") return response;
@@ -1416,7 +1434,8 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     if (
       !definition ||
       !isNonEmptyTrimmedString(toolCallId) ||
-      !isNonEmptyTrimmedString(toolName)
+      !isNonEmptyTrimmedString(toolName) ||
+      (legacyApprovalEnabled && AGENT_APPROVAL_PROTECTED_TOOLS.has(toolName))
     ) {
       continue;
     }
@@ -1452,6 +1471,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       modelInput: cloneJsonRecord(block.input),
       canonicalInputDigest,
       ttlMs: AGENT_AUTHORITY_CAPABILITY_TTL_MS,
+      issuer,
     });
     if (!prepared) continue;
     if (
@@ -1477,6 +1497,7 @@ export function consumeAgentAuthorityCapability(
   cmd: string,
   payload: CommandArgs,
   senderId: number,
+  legacyApprovalEnabled = false,
 ): AgentAuthorityCapabilityRecord | null {
   const capability = payload.agentAuthorityCapability;
   if (!isNonEmptyTrimmedString(capability)) return null;
@@ -1486,6 +1507,16 @@ export function consumeAgentAuthorityCapability(
   // Capabilities are one-shot. A malformed/re-targeted attempt must not leave
   // a valid token available for replay in a later renderer invocation.
   agentAuthorityCapabilities.delete(capability);
+  // 旗が開いている時の保護の道具は、直前の検査を持つ交換の許可か、Mastra の発行だけを通す。
+  if (
+    legacyApprovalEnabled &&
+    AGENT_APPROVAL_PROTECTED_TOOLS.has(record.toolName) &&
+    !(record.origin === "approval-exchange"
+      ? record.stillApproved
+      : record.issuer === "mastra")
+  ) {
+    return null;
+  }
   const projectId = payload.projectId;
   const requestId = payload.requestId;
   const toolCallId = payload.toolCallId;
@@ -1683,7 +1714,7 @@ function authorityRouteForRendererCommand(
   if (isHistoryReplayCommand(cmd, payload)) {
     return "history-replay";
   }
-  if (AGENT_AUTHORITY_COMMANDS.has(cmd)) {
+  if (cmd === "ai_tree_dialog_apply" || AGENT_AUTHORITY_COMMANDS.has(cmd)) {
     return "interactive-agent-command";
   }
 
@@ -1800,9 +1831,28 @@ function commandRequiresRendererAuthority(cmd: string): boolean {
     cmd === "tree_node_create" ||
     cmd === "tree_node_patch" ||
     cmd === "tree_node_delete" ||
+    cmd === "ai_tree_dialog_apply" ||
     cmd === "ai_tree_plan_apply" ||
     cmd === "ai_tree_plan_undo"
   );
+}
+
+/**
+ * Plot Thread writers take no authority route, but their contract requires a
+ * journal lineage id on Undo/Redo. The renderer has none and Native does not
+ * read it, so Main allocates one and never keeps a renderer value. A forward
+ * write is left as sent: the contract rejects a lineage id on it.
+ */
+function bindPlotHistoryLineage(cmd: string, args: CommandArgs): CommandArgs {
+  const key = cmd.endsWith("_update") ? "patch" : "payload";
+  const payload = args[key];
+  if (
+    !isRecord(payload) ||
+    (payload.origin !== "undo" && payload.origin !== "redo")
+  ) {
+    return args;
+  }
+  return { ...args, [key]: { ...payload, undoJournalId: randomUUID() } };
 }
 
 /**
@@ -1816,7 +1866,9 @@ export function bindRendererAuthorityForIpc(
   args: CommandArgs,
   senderId?: number,
   onCapability?: (capability: AgentAuthorityCapabilityRecord) => void,
+  legacyApprovalEnabled = false,
 ): CommandArgs {
+  if (cmd.startsWith("plot_thread_")) return bindPlotHistoryLineage(cmd, args);
   const directPayloadCommand = cmd === "foreshadow_setup_create_ai";
   const payloadKey =
     cmd === "foreshadow_update" || cmd === "foreshadow_update_setup"
@@ -1868,6 +1920,7 @@ export function bindRendererAuthorityForIpc(
         cmd,
         payload,
         senderId,
+        legacyApprovalEnabled,
       );
       if (!capability) {
         const invalidPayload = { ...payload, authorityRoute: "" };
@@ -1892,6 +1945,22 @@ export function bindRendererAuthorityForIpc(
     const authoritySession =
       rendererAuthoritySessions.get(senderId) ?? randomUUID();
     rendererAuthoritySessions.set(senderId, authoritySession);
+  }
+  if (cmd === "ai_tree_dialog_apply") {
+    // The dialog has no agent grant. Do not attest renderer-supplied agent identities.
+    payloadForBinding = {
+      ...payload,
+      origin: "ai-apply",
+      surface: "in-app-agent",
+    };
+    for (const key of [
+      "agentAuthorityCapability",
+      "chatMessageId",
+      "toolCallId",
+      "executionId",
+      "mainOwnedProvenanceId",
+    ])
+      delete payloadForBinding[key];
   }
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
   // The approval exchange owns Native's optional expected snapshot.
@@ -2050,7 +2119,16 @@ export function registerIpcRouter(
     win: BrowserWindow,
     ...args: Parameters<ConfirmBackgroundMemory>
   ) => Promise<boolean>,
+  /** DR-JF-14: panel windows ride the main window's workspace. */
+  panelWorkspace?: PanelWorkspaceFollow,
+  agentApprovalWiring?: AgentApprovalIpcWiring & {
+    readonly legacyApprovalEnabled?: boolean;
+  },
 ): void {
+  const legacyApprovalEnabled =
+    agentApprovalWiring?.legacyApprovalEnabled === true;
+  // 監視の登録が途中で投げた窓は、再読込を見落とし得るので、以後の承認も預からない。
+  const unwatchableSenders = new WeakSet<object>();
   const agentLedgerSettle = legacyRunRecording.enabled
     ? createAgentLedgerSettle(
         legacyRunRecording.recorder,
@@ -2120,6 +2198,12 @@ export function registerIpcRouter(
   ipcMain.handle(
     IPC.invoke,
     async (event, cmd: unknown, args: unknown): Promise<Envelope> => {
+      const sceneWrite = beginSceneEditWrite(
+        cmd,
+        args,
+        () => profileEgress?.readTrustedWorkspaceBinding?.()?.bindingToken,
+        () => senderDocument(event),
+      );
       const workspaceOpenStartedAt = workspaceOpenTraceEnabled(cmd)
         ? performance.now()
         : null;
@@ -2166,6 +2250,14 @@ export function registerIpcRouter(
           agentRunResumeDeps,
         );
         if (agentRunInvoke) return agentRunInvoke;
+        const agentApprovalInvoke = dispatchAgentApprovalInvoke(
+          cmd,
+          args,
+          event,
+          agentApprovalWiring,
+          profileEgress,
+        );
+        if (agentApprovalInvoke) return agentApprovalInvoke;
         if (
           cmd === "capture_current_chat_input" &&
           event.sender.isDestroyed()
@@ -2218,11 +2310,18 @@ export function registerIpcRouter(
           cmd,
           approvalOwnerIsCurrent,
         );
+        let stillApproved: AgentAuthorityCapabilityRecord["stillApproved"];
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
           rawArgs,
           event.sender.id,
-          ledger?.bindCapability,
+          (capability) => {
+            const { stillApproved: check, expiresAt } = capability;
+            // 承認の後の期限は、受付だけでなく書込みの直前にも守る。
+            if (check) stillApproved = () => Date.now() < expiresAt && check();
+            ledger?.bindCapability(capability);
+          },
+          legacyApprovalEnabled,
         );
         const boundArgs = relatedScenesAuthority.bind(
           cmd,
@@ -2290,14 +2389,55 @@ export function registerIpcRouter(
               : { status: "unavailable" },
           };
         }
-        const assertInvoke = () =>
+        const assertStillApproved = () => {
+          if (stillApproved && !stillApproved()) {
+            throw new Error("AGENT_APPROVAL_OWNER_UNAVAILABLE");
+          }
+        };
+        const assertInvoke = () => {
           profileEgress?.assertInvoke(cmd, dispatchArgs);
+          assertStillApproved();
+        };
         try {
           ledger?.assertAdmitted(canonicalArgs);
-          assertInvoke();
+          profileEgress?.assertInvoke(cmd, dispatchArgs);
         } catch (error) {
           if (ledger) await ledger.failBeforeDispatch();
           return { ok: false, error: toErrorString(error) };
+        }
+        if (cmd === "ai_tree_dialog_apply") {
+          const payload = canonicalArgs.payload;
+          if (
+            !backend ||
+            !isRecord(payload) ||
+            !isNonEmptyTrimmedString(payload.projectId) ||
+            !approvalOwnerIsCurrent() ||
+            !(await isAgentToolPolicyAllowed(
+              backend,
+              payload.projectId,
+              "apply_ai_tree_plan",
+              callerIdentity,
+              agentApprovalRequiresBodyWrite("apply_ai_tree_plan", {
+                ops: payload.ops,
+              }),
+            ).catch(() => false)) ||
+            !approvalOwnerIsCurrent()
+          ) {
+            return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+          }
+        }
+        // DR-JF-14: a panel window never switches the workspace itself. Main
+        // answers it before any lease, capture or lifecycle observation.
+        if (panelWorkspace && WORKSPACE_SWITCH_COMMANDS.has(cmd)) {
+          const answer = await panelWorkspace.answerPanel(
+            cmd,
+            dispatchArgs,
+            win,
+          );
+          if (answer) {
+            if (ledger) await ledger.failBeforeDispatch();
+            return answer;
+          }
         }
         // `own-data-read` (K3/2): Main's own classification of a generic DB
         // statement travels to Native as a non-enumerable, symbol-keyed
@@ -2345,14 +2485,45 @@ export function registerIpcRouter(
         if (cmd === MASTRA_AGENT_TURN_ANSWER_COMMAND && mastraForgedKey) {
           return { ok: true, value: { status: "refused", reason: "invalid" } };
         }
+        const approvalHold =
+          cmd === "send_agent_message" && legacyRunRecording.enabled
+            ? legacyRunRecording.approvalHold
+            : undefined;
+        let senderIsCurrent: (() => boolean) | undefined;
+        if (
+          approvalHold &&
+          legacyRunRecording.enabled &&
+          !unwatchableSenders.has(event.sender)
+        ) {
+          try {
+            senderIsCurrent = legacyRunRecording.lifecycle?.watchSender?.(
+              event.sender,
+            );
+          } catch {
+            // 送信元の世代を確認できないため、この応答の承認は預からない。
+            unwatchableSenders.add(event.sender);
+          }
+        }
+        const recordLegacyResponse = legacyRunRecording.enabled
+          ? (args: CommandArgs, response: unknown, model: unknown) =>
+              recordLegacyAgentResponse(
+                legacyRunRecording.recorder,
+                event.sender.id,
+                args,
+                response,
+                model,
+              )
+          : undefined;
         const dispatch = async (args = dispatchArgs): Promise<Envelope> => {
           // D-10 (DR-DA2-18): an admitted stream is recorded until its invoke
           // settles, so stage 2 can send it a typed terminal.
           const releaseStream =
             aiStreamTerminals?.track(event.sender.id, cmd, args) ?? null;
           try {
+            // 台帳の有無や分岐によらず、Native の直前で確かめる。
+            assertStillApproved();
             return await dispatchInvoke(cmd, args, {
-              backend,
+              backend: sceneWrite ? sceneWrite.wrap(backend) : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,
@@ -2400,16 +2571,27 @@ export function registerIpcRouter(
                         )
                       : undefined
                 : undefined,
-              recordLegacyAgentResponse: legacyRunRecording.enabled
-                ? (args, response, model) =>
-                    recordLegacyAgentResponse(
-                      legacyRunRecording.recorder,
-                      event.sender.id,
-                      args,
-                      response,
-                      model,
-                    )
-                : undefined,
+              recordLegacyAgentResponse:
+                recordLegacyResponse && approvalHold && senderIsCurrent
+                  ? async (args, response, model) => {
+                      const recorded = await recordLegacyResponse(
+                        args,
+                        response,
+                        model,
+                      );
+                      if (recorded) {
+                        await approvalHold({
+                          sender: event.sender,
+                          callerIdentity,
+                          args,
+                          response,
+                          model,
+                          senderIsCurrent,
+                        });
+                      }
+                      return recorded;
+                    }
+                  : recordLegacyResponse,
               issueAgentAuthorityCapabilities: (agentArgs, response) =>
                 issueAgentAuthorityCapabilitiesForSender(
                   event.sender.id,
@@ -2418,12 +2600,15 @@ export function registerIpcRouter(
                   backend,
                   callerIdentity,
                   undefined,
-                  agentLedgerSettle
-                    ? {
-                        settle: agentLedgerSettle,
-                        ownerIsCurrent: approvalOwnerIsCurrent,
-                      }
-                    : undefined,
+                  {
+                    legacyApprovalEnabled,
+                    ledger: agentLedgerSettle
+                      ? {
+                          settle: agentLedgerSettle,
+                          ownerIsCurrent: approvalOwnerIsCurrent,
+                        }
+                      : undefined,
+                  },
                 ),
             });
           } finally {
@@ -2432,6 +2617,7 @@ export function registerIpcRouter(
         };
         let envelope: Envelope;
         let manualMaintenanceAttemptId: string | null = null;
+        let mainSwitch: MainWorkspaceSwitch | undefined;
         try {
           if (WORKSPACE_SWITCH_COMMANDS.has(cmd)) {
             const requestedWorkspacePath =
@@ -2448,6 +2634,11 @@ export function registerIpcRouter(
                 "invalid args `path` for command `open_workspace`: expected a non-empty path",
               );
             }
+            // Before any lease: a panel may be saving, or asking the user.
+            if (panelWorkspace)
+              mainSwitch = await panelWorkspace.beginMainSwitch();
+            if (mainSwitch?.blocked)
+              throw new Error(PANEL_WINDOWS_STILL_OPEN_MESSAGE);
             const acquired: Array<
               | NarrativeMaintenanceQuiesceLease
               | NarrativeFreshnessQuiesceLease
@@ -2689,17 +2880,31 @@ export function registerIpcRouter(
             profileEgress?.observeWorkspaceLifecycleResult?.(envelope.value);
           }
         } finally {
-          if (agentRunSwitch) {
-            const { command, before, readSnapshot } = agentRunSwitch;
-            const outcome = await classifyWorkspaceSwitchOutcome({
-              command,
-              envelope,
-              before,
-              readSnapshot,
-            });
-            await agentRunSwitch.settle(outcome, command);
+          try {
+            if (agentRunSwitch) {
+              const { command, before, readSnapshot } = agentRunSwitch;
+              const outcome = await classifyWorkspaceSwitchOutcome({
+                command,
+                envelope,
+                before,
+                readSnapshot,
+              });
+              await agentRunSwitch.settle(outcome, command);
+            }
+          } finally {
+            // After the profile gate has seen the result: reopened panels use
+            // it. A skipped settle would leave panel opens waiting forever.
+            if (mainSwitch)
+              await mainSwitch.settle({
+                command: cmd,
+                path: "path" in dispatchArgs ? dispatchArgs.path : undefined,
+                envelope,
+              });
           }
         }
+        // DR-JF-14: panels held until a new workspace is trusted reopen now.
+        if (panelWorkspace && cmd === "save_global_settings" && envelope.ok)
+          await panelWorkspace.afterSettingsSaved();
         if (
           manualMaintenanceAttemptId !== null &&
           typeof narrativeMaintenance?.cancelNarrativeMaintenanceAttempt ===
@@ -2886,6 +3091,7 @@ export function registerIpcRouter(
         }
         return envelope;
       } finally {
+        sceneWrite?.finish();
         if (workspaceOpenStartedAt !== null) {
           logWorkspaceOpenMainTrace(
             workspaceOpenStartedAt,

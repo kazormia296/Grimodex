@@ -1,0 +1,110 @@
+{
+  "name": "day events overlap a timed scene, but the next minute is after it",
+  "input": {
+    "sceneId": "s1",
+    "nodes": [
+      {
+        "id": "s1",
+        "parentId": null,
+        "nodeType": "scene",
+        "sortOrder": "a0",
+        "chronicleStartTime": 10,
+        "chronicleStartMinute": 540,
+        "chronicleStartGranularity": "time",
+        "chroniclePrecision": "exact"
+      }
+    ],
+    "events": [
+      {
+        "id": "same-day",
+        "title": "Same day",
+        "ordinal": "a0",
+        "primaryCodexId": "day-person",
+        "locationCodexId": "place",
+        "startTime": 10,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "next-minute",
+        "title": "Next minute",
+        "ordinal": "a1",
+        "primaryCodexId": "later-person",
+        "locationCodexId": "place",
+        "startTime": 10,
+        "startMinute": 541,
+        "startGranularity": "time",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "future-effect",
+        "title": "Future effect",
+        "ordinal": "a2",
+        "startTime": 11,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      }
+    ],
+    "participants": [],
+    "relations": [
+      { "causeId": "same-day", "effectId": "future-effect" },
+      { "causeId": "next-minute", "effectId": "future-effect" }
+    ],
+    "sceneEvents": [
+      { "sceneId": "s1", "eventId": "same-day" },
+      { "sceneId": "s1", "eventId": "next-minute" }
+    ],
+    "calendar": null,
+    "codexNames": {
+      "day-person": "Day person",
+      "later-person": "Later person",
+      "place": "Library"
+    }
+  },
+  "expected": {
+    "time": {
+      "source": "scene",
+      "startTime": 10,
+      "season": null,
+      "precision": "exact",
+      "formattedDate": null
+    },
+    "characters": [
+      {
+        "codexId": "later-person",
+        "name": "Later person",
+        "status": "unknown",
+        "age": null,
+        "location": null
+      },
+      {
+        "codexId": "day-person",
+        "name": "Day person",
+        "status": "unknown",
+        "age": null,
+        "location": "Library"
+      }
+    ],
+    "recentEvents": [
+      {
+        "eventId": "same-day",
+        "title": "Same day",
+        "note": null,
+        "relTime": null,
+        "precision": "exact"
+      }
+    ],
+    "unresolvedCausal": [
+      {
+        "causeTitle": "Same day",
+        "effectTitle": "Future effect",
+        "causePrecision": "exact",
+        "effectPrecision": "exact"
+      }
+    ],
+    "offpage": []
+  }
+}

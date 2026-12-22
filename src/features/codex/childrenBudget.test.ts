@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   getChildrenFromArray,
   getDescendantsBFS,
@@ -200,6 +201,30 @@ describe("buildChildrenContext", () => {
     expect(result).toContain("ChildA");
     expect(result).toContain("Child A summary");
   });
+
+  it("counts the plain text of a child document summary against the budget", () => {
+    const child = { ...CHILD_A, summary: summaryDocFromPlain("テストの概要") };
+    const line = "  - ChildA: テストの概要";
+    expect(buildChildrenContext([child], line.length)).toBe(line);
+  });
+
+  it.each([
+    [null, "別本文"],
+    ["", "別本文"],
+    ['{"type":"doc"}', '{"type":"doc"}'],
+  ])(
+    "解決済みの概要と本文 fallback を表示長で計量する (%s)",
+    (summary, expected) => {
+      const resolved = new Map([
+        [CHILD_A.id, { summary, content: '{"text":"別本文"}' }],
+      ]);
+      const line = `  - ChildA: ${expected}`;
+      expect(buildChildrenContext([CHILD_A], line.length, resolved)).toBe(line);
+      expect(buildChildrenContext([CHILD_A], line.length - 1, resolved)).toBe(
+        "",
+      );
+    },
+  );
 
   it("stops adding entries when budget is exhausted", () => {
     // "  - ChildA: Child A summary" = 27 chars (with mock countTokens = s.length)

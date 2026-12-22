@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
-import type { DocumentKey } from "../document/documentKey";
+import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
+import { hasStagedProsePreview } from "../inlineAi/stagedProsePreview";
+import {
+  documentKeyForEditor,
+  type DocumentKey,
+} from "../document/documentKey";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
@@ -17,22 +22,36 @@ import {
 } from "@/features/attribution/generationLogApi";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
+import {
+  isAutoStoryReady,
+  type SceneTimeIndex,
+} from "@/features/codex/context/sceneTimeIndex";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { buildBeatMessages, type BeatPromptInput } from "./beatPromptBuilder";
+import {
+  englishPromptsPending,
+  ensurePromptsForLanguage,
+} from "@/prompts/index";
+import { replaceBeatBlock } from "./beatOperations";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
 import {
   appendBeatChunk,
+  beginBeatStream,
   ensureGeneratedBlock,
-  findBeatById,
   findGeneratedBlockForBeat,
 } from "./insertBeatStream";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { buildPendingBeatsSection } from "./pendingBeatsContext";
 import { inferMentionRoles } from "./inferMentionRoles";
 import { extractBeatMentions } from "./extractBeatMentions";
+import { extractBeatTextFromNode } from "./listPlacedBeats";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { RoleSuggestionEntry } from "./roleSuggestionsStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import {
   aiAuditContextForOperation,
   assertAiOperationAuthorityCurrent,
@@ -42,90 +61,183 @@ import {
 
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 
+// 許可の正本は visibleCodexForAi。同期の送信口では、その読みを古くする保存・切替だけを検出する。
+function mentionVisibilityStamp(id: string): string {
+  const { entries, completionTargets, selectedEntry } =
+    useCodexStore.getState();
+  const entry = entries.find((e) => e.id === id);
+  // 詳細欄だけが先に読み直される場合もある。同じ値の項目を選ぶだけなら失効させない。
+  const detail = selectedEntry?.id === id ? selectedEntry : entry;
+  const completion = completionTargets.find((e) => e.id === id);
+  const phaseState = usePhaseStore.getState();
+  return JSON.stringify([
+    entry && [entry.version, entry.contextMode],
+    detail && [detail.version, detail.contextMode],
+    completion && [completion.contextMode],
+    phaseState.projectEpoch,
+    readAiPhaseModeValue(phaseState),
+    phaseState.phasesByEntry[id]
+      ?.map(
+        (p) =>
+          [
+            p.id,
+            p.version,
+            p.contextModeOverride,
+            p.anchorNodeId,
+            p.createdAt,
+          ] as const,
+      )
+      .sort(([a], [b]) => a.localeCompare(b)),
+  ]);
+}
+
+function sceneOrderUnchanged(before: SceneTimeIndex): boolean {
+  const { sceneTimeIndex: now, resolutionMode } = usePhaseStore.getState();
+  if (before === now) return true;
+  if (before.readingOrder.size !== now.readingOrder.size) return false;
+  const storyKeys = (index: SceneTimeIndex) => {
+    if (resolutionMode === "story") return index.inheritedStoryOrder;
+    if (resolutionMode === "auto" && isAutoStoryReady(index))
+      return index.explicitStoryOrder;
+    return null;
+  };
+  const oldStory = storyKeys(before);
+  const newStory = storyKeys(now);
+  if ((oldStory === null) !== (newStory === null)) return false;
+  // DB が解決した Phase の起点は画面に未ロードの場合もある。全ての到達可能な場面を比べる。
+  for (const [id, order] of before.readingOrder) {
+    if (
+      order !== now.readingOrder.get(id) ||
+      oldStory?.get(id) !== newStory?.get(id)
+    )
+      return false;
+  }
+  return true;
+}
+
 async function runRoleInference(
   editor: Editor,
   beatId: string,
-  instructions: string,
+  sceneId: string,
+  lang: string,
   auditAuthority: AiOperationAuthority,
   documentKey: DocumentKey | null,
-  isDocumentCurrent?: () => boolean,
+  isDocumentCurrent: () => boolean,
 ): Promise<void> {
-  const settings = useSettingsStore.getState();
-  if (!settings.getBoolean("beat.inferRoles", true)) return;
+  const readSource = () => {
+    if (
+      !isDocumentCurrent() ||
+      editor.isDestroyed ||
+      !useSettingsStore.getState().getBoolean("beat.inferRoles", true) ||
+      isInlineAiPhaseBodyBlocked(documentKey)
+    )
+      return null;
+    try {
+      assertAiOperationAuthorityCurrent(
+        auditAuthority,
+        useTreeStore.getState().projectId,
+      );
+    } catch {
+      return null;
+    }
+    const linked = findGeneratedBlockForBeat(editor, beatId);
+    if (!linked) return null;
+    const { nodeBefore: beat, nodeAfter: block } = editor.state.doc.resolve(
+      linked.blockPos,
+    );
+    return beat && block ? { beat, block } : null;
+  };
+  const initial = readSource();
+  if (!initial) return;
+  useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
+  if (!initial.block.textContent.trim()) return;
 
-  // Get the generated prose for this beat.
-  // 生成ブロックが消えた瞬間（ユーザーが手動で削除等）に推論をスキップする
-  // ガード: nodeAt が null を返す場合は block 情報が stale。
-  const block = findGeneratedBlockForBeat(editor, beatId);
-  if (!block) return;
-  if (!editor.state.doc.nodeAt(block.blockPos)) return;
-  const generatedProse = editor.state.doc.textBetween(
-    block.blockPos,
-    block.blockPos + block.blockSize,
+  const readMentions = () =>
+    extractBeatMentions(editor.state.doc).filter((m) => m.beatId === beatId);
+  const ids = readMentions().map((m) => m.codexId);
+  if (!ids.length) return;
+  const { sceneTimeIndex } = usePhaseStore.getState();
+  const stamps = new Map(ids.map((id) => [id, mentionVisibilityStamp(id)]));
+  const visible = await visibleCodexForAi(ids, {
+    projectId: auditAuthority.projectId,
+    sceneId,
+  });
+  if (!visible.ids.length) return;
+  const source = readSource();
+  if (!source || source.block !== initial.block) return;
+  const generatedProse = source.block.textBetween(
+    0,
+    source.block.content.size,
     "\n",
     " ",
   );
   if (!generatedProse.trim()) return;
 
-  // Extract @mentions from this beat.
-  const allMentions = extractBeatMentions(editor.state.doc);
-  const beatMentions = allMentions.filter((m) => m.beatId === beatId);
-  if (beatMentions.length === 0) return;
-  if (isInlineAiPhaseBodyBlocked(documentKey)) return;
-
-  // Resolve character names from codex.
+  const allowed = new Set(visible.ids);
   const codexEntries = useCodexStore.getState().entries;
-  const mentions = beatMentions.map((m) => ({
-    codexId: m.codexId,
-    name: codexEntries.find((e) => e.id === m.codexId)?.name ?? m.codexId,
-    currentRole: m.role,
-  }));
+  const mentions = readMentions()
+    .filter((m) => allowed.has(m.codexId))
+    .map((m) => ({
+      codexId: m.codexId,
+      name: codexEntries.find((e) => e.id === m.codexId)?.name ?? m.codexId,
+      currentRole: m.role,
+    }));
 
-  const suggestions = await inferMentionRoles({
-    beatInstructions: instructions,
-    generatedProse,
-    mentions,
-    auditAuthority,
-    documentKey,
-    isDocumentCurrent,
-  });
+  const visibilityCurrent = () =>
+    sceneOrderUnchanged(sceneTimeIndex) &&
+    mentions.every(
+      (m) => stamps.get(m.codexId) === mentionVisibilityStamp(m.codexId),
+    );
+  if (!mentions.length || !visibilityCurrent()) return;
+  const requestCurrent = () => {
+    const current = readSource();
+    // PM ノードは不変。別の場所の編集で位置がずれても、この本文と指示が残ればよい。
+    return (
+      current?.block === source.block &&
+      current.beat.content.eq(source.beat.content) &&
+      visibilityCurrent()
+    );
+  };
+  if ((await blockHiddenNote(sceneId)) || !requestCurrent()) return;
+  const suggestions = await inferMentionRoles(
+    {
+      beatInstructions: extractBeatTextFromNode(source.beat),
+      generatedProse,
+      mentions,
+      auditAuthority,
+      documentKey,
+      isDocumentCurrent: requestCurrent,
+    },
+    lang,
+  );
 
   // Apply confidence threshold and exclude same-role / hallucinated suggestions.
   // Build a Map first so unknown codexIds returned by the AI are safely
   // rejected in O(1) rather than crashing via non-null assertion.
-  const beatMentionMap = new Map(beatMentions.map((m) => [m.codexId, m]));
-  const threshold = settings.getNumber(
-    "beat.roleInferenceConfidenceThreshold",
-    0.7,
-  );
+  const beatMentionMap = new Map(mentions.map((m) => [m.codexId, m]));
+  const threshold = useSettingsStore
+    .getState()
+    .getNumber("beat.roleInferenceConfidenceThreshold", 0.7);
   const filtered = suggestions.filter((s) => {
     const bm = beatMentionMap.get(s.codexId);
-    return bm !== undefined && s.confidence >= threshold && s.role !== bm.role;
+    return (
+      bm !== undefined && s.confidence >= threshold && s.role !== bm.currentRole
+    );
   });
-  if (filtered.length === 0) return;
-
-  // Orphan check: beat must still exist in doc.
-  if (!findBeatById(editor, beatId)) return;
+  if (filtered.length === 0 || !requestCurrent()) return;
 
   const entries: RoleSuggestionEntry[] = filtered.map((s) => {
     const bm = beatMentionMap.get(s.codexId)!; // safe: all passed the filter above
     return {
+      sceneId,
       codexId: s.codexId,
-      name: codexEntries.find((e) => e.id === s.codexId)?.name ?? s.codexId,
-      currentRole: bm.role,
+      name: bm.name,
+      currentRole: bm.currentRole,
       suggestedRole: s.role,
       confidence: s.confidence,
       status: "pending",
     };
   });
-
-  // Re-check immediately before writing to the store. Between the orphan
-  // check above and here, an entries.map() / closure setup runs synchronously
-  // — but the AI request itself is async, so by now `clearBeat` from the
-  // SceneBeatNodeView unmount cleanup may already have wiped this beat's
-  // suggestions. Without this second check the store would be re-populated
-  // with stale entries pointing at a deleted beat.
-  if (!findBeatById(editor, beatId)) return;
 
   useRoleSuggestionsStore.getState().setSuggestions(beatId, entries);
 }
@@ -135,14 +247,11 @@ export type BeatGenerationStatus = "idle" | "generating" | "error";
 export interface BeatGenerationState {
   status: BeatGenerationStatus;
   error: string | null;
-  /** Active stream cleanup; calling it stops listening (does not abort backend). */
-  cleanup: (() => void) | null;
 }
 
 const INITIAL_STATE: BeatGenerationState = {
   status: "idle",
   error: null,
-  cleanup: null,
 };
 
 /**
@@ -153,7 +262,7 @@ const INITIAL_STATE: BeatGenerationState = {
  * the linked generatedProseBlock with AuthorshipMark='ai'.
  *
  * Each call to `generate()` creates (or reuses) the generatedProseBlock and
- * appends streaming text. Regenerate is NOT handled here — that's Slice 3c.
+ * appends streaming text. Regeneration replaces the block after the send checks.
  */
 export function useBeatGeneration(
   editor: Editor | null,
@@ -167,141 +276,192 @@ export function useBeatGeneration(
   // onDone / onError / re-entrant generate() can read+clear it without going
   // through React state (which is async and would race with chunk events).
   const cleanupRef = useRef<(() => void) | null>(null);
-  // In-flight guard: synchronously prevents a double-click from registering
-  // two parallel listeners while React is still flushing the "generating"
-  // state update.
-  const inFlightRef = useRef(false);
-
+  // 役割推定は本文 stream の release 後にも続くため、世代は別に照合する。
+  const roleGeneration = useRef(0);
   const releaseCleanup = useCallback(() => {
+    roleGeneration.current++;
     cleanupRef.current?.();
-    cleanupRef.current = null;
-    inFlightRef.current = false;
   }, []);
 
   // Tear down active listeners when the NodeView unmounts (otherwise a beat
   // deleted mid-stream leaves event listeners alive forever).
-  useEffect(() => {
-    return () => {
-      cleanupRef.current?.();
-      cleanupRef.current = null;
-      inFlightRef.current = false;
-    };
-  }, []);
+  useEffect(() => releaseCleanup, [editor, beatId, sceneId, releaseCleanup]);
 
-  const generate = useCallback(async () => {
+  async function generate(regenerate = false) {
     if (!editor || !sceneId) return;
-    if (inFlightRef.current) return;
-    if (isEditorLockedByInlineAiPeer(editor)) return;
-    // Defense: bodyWrite がポリシーで OFF なら Beat 生成を弾く。生成ボタンは
-    // hide されるが、その判定とは独立に実アクションを最上部でゲートする。
-    if (blockIfPolicyOff("bodyWrite")) return;
-    if (blockIfUnlicensed()) return;
-    if (isInlineAiPhaseBodyBlocked(documentKey)) return;
+    if (cleanupRef.current) return;
 
-    const doc = editor.state.doc;
-    const auditAuthority = captureAiOperationAuthority(
-      useTreeStore.getState().projectId,
-      sceneId,
-    );
-    const result = await buildBeatContextForGeneration(
-      editor,
-      beatId,
-      sceneId,
-      auditAuthority.projectId,
-    );
-    if (!result.ok) {
-      // Only the missing-instructions case surfaces as an error; a vanished
-      // beat (deleted mid-flight) stays silent like before.
-      if (result.reason === "empty-instructions") {
-        setState({
-          status: "error",
-          error: "Beat has no instructions",
-          cleanup: null,
-        });
-      }
-      return;
-    }
-    const ctx = result.ctx;
-    const { instructions, beatType, node, codexEntries } = ctx;
-
-    // C-2: Build "pending beats" section if injection is enabled.
-    const injectEnabled = useSettingsStore
-      .getState()
-      .getBoolean("beat.injectIntoContext", true);
-    let pendingBeatsSection: string | undefined;
-    if (injectEnabled) {
-      const unplacedBeats = useUnplacedBeatsStore.getState().getBeats(sceneId);
-      pendingBeatsSection = buildPendingBeatsSection({
-        sceneDocJson: doc.toJSON(),
-        unplacedBeats,
-        resolveCharacterName: (id) =>
-          codexEntries.find((e) => e.id === id)?.name ?? null,
-        currentBeatId: beatId,
-        scenePovCharacterId: node?.povCharacterId ?? null,
-      });
-    }
-
-    const promptInput: BeatPromptInput = {
-      instructions,
-      beatType,
-      projectTitle: ctx.projectTitle,
-      sceneTitle: ctx.sceneTitle,
-      sceneTextSoFar: ctx.sceneTextSoFar,
-      povName: ctx.povName,
-      pendingBeatsSection,
-      lang: ctx.lang,
-      codexSummaries: ctx.codexSummaries,
-      customInstruction: useSettingsStore
-        .getState()
-        .get("aiPrompt.custom.beat", ""),
+    let endStream: (() => void) | undefined;
+    let streamCleanup: (() => void) | undefined;
+    const release = () => {
+      if (!isActive()) return;
+      cleanupRef.current = null;
+      editor.off("destroy", release);
+      endStream?.();
+      streamCleanup?.();
     };
-    const messages = bindInlineAiPrompt(
-      buildBeatMessages(promptInput),
-      documentKey,
-    );
-
-    assertAiOperationAuthorityCurrent(
-      auditAuthority,
-      useTreeStore.getState().projectId,
-    );
-    if (!ensureGeneratedBlock(editor, beatId)) return;
-
-    // Belt-and-suspenders: if a previous stream somehow left a cleanup behind
-    // (e.g. error path that bypassed releaseCleanup), unhook it now.
-    cleanupRef.current?.();
-    cleanupRef.current = null;
-
-    const beatModel = ctx.beatModel;
-    const resolvedModel = beatModel || null;
-    // マルチプロバイダ: beat がモデルを持つときは provider / variant / endpoint も
-    // 一緒に送る(別プロバイダのモデルがアクティブプロバイダの API へ誤送出される
-    // のを防ぐ)。継承(model=null)時は options 自体を渡さず backend 既定に委ねる。
-    const inlineAiOptions = resolvedModel
-      ? {
-          model: resolvedModel,
-          apiVariant: ctx.beatModelVariant,
-          provider: ctx.beatModelProvider,
-          endpointId: ctx.beatModelEndpointId,
-        }
-      : undefined;
-
-    const traceId = auditAuthority.operationId;
-    // One timestamp for the whole generation so streamed chunks share an
-    // identical authorship mark and merge into a single span (not one per chunk).
-    const generatedAt = new Date().toISOString();
-    inFlightRef.current = true;
-    setState({ status: "generating", error: null, cleanup: null });
-    let orphaned = false;
+    const isActive = () => cleanupRef.current === release;
     const reportError = (message: string, cause?: unknown) => {
-      releaseCleanup();
+      if (!isActive()) return;
+      release();
       setState({
         status: "error",
         error: cause instanceof InlineAiPhaseBodyBlockedError ? null : message,
-        cleanup: null,
       });
     };
+    cleanupRef.current = release;
+    editor.on("destroy", release);
 
+    const current = () =>
+      isActive() &&
+      !editor.isDestroyed &&
+      editor.isEditable &&
+      (isDocumentCurrent?.(documentKey) ?? true);
     try {
+      if (
+        (await blockHiddenNote(sceneId)) ||
+        !current() ||
+        isInlineAiPhaseBodyBlocked(documentKey)
+      )
+        return;
+      if (isEditorBusyWithInlineAi(editor)) {
+        guardInlineAiPending();
+        return;
+      }
+      if (blockIfPolicyOff("bodyWrite") || blockIfUnlicensed()) return;
+      const linkedBlock = () => {
+        const block = findGeneratedBlockForBeat(editor, beatId);
+        return block && editor.state.doc.nodeAt(block.blockPos);
+      };
+      const original = regenerate ? linkedBlock() : null;
+      if (
+        original?.attrs.modified === true &&
+        !window.confirm(i18next.t("editor.beat.regenerateConfirm"))
+      )
+        return;
+      const generation = ++roleGeneration.current;
+      const doc = editor.state.doc;
+      const auditAuthority = captureAiOperationAuthority(
+        useTreeStore.getState().projectId,
+        sceneId,
+      );
+      const result = await buildBeatContextForGeneration(
+        editor,
+        beatId,
+        sceneId,
+        auditAuthority.projectId,
+      );
+      if (!isActive() || editor.isDestroyed) return;
+      if (!result.ok) {
+        // Only the missing-instructions case surfaces as an error; a vanished
+        // beat (deleted mid-flight) stays silent like before.
+        if (result.reason === "empty-instructions") {
+          setState({
+            status: "error",
+            error: "Beat has no instructions",
+          });
+        }
+        return;
+      }
+      const ctx = result.ctx;
+      const { instructions, beatType, node, codexEntries } = ctx;
+
+      // C-2: Build "pending beats" section if injection is enabled.
+      const injectEnabled = useSettingsStore
+        .getState()
+        .getBoolean("beat.injectIntoContext", true);
+      let pendingBeatsSection: string | undefined;
+      if (injectEnabled) {
+        const input = {
+          sceneDocJson: doc.toJSON(),
+          unplacedBeats: useUnplacedBeatsStore.getState().getBeats(sceneId),
+          currentBeatId: beatId,
+          scenePovCharacterId: node?.povCharacterId ?? null,
+        };
+        const povIds = new Set<string>();
+        pendingBeatsSection = buildPendingBeatsSection({
+          ...input,
+          resolveCharacterName: (id) => {
+            povIds.add(id);
+            return null;
+          },
+        });
+        if (povIds.size > 0) {
+          const visible = await visibleCodexForAi([...povIds], {
+            projectId: auditAuthority.projectId,
+            sceneId,
+          });
+          if (!isActive() || editor.isDestroyed) return;
+          if (visible.ids.length > 0) {
+            const allowed = new Set(visible.ids);
+            pendingBeatsSection = buildPendingBeatsSection({
+              ...input,
+              resolveCharacterName: (id) =>
+                allowed.has(id)
+                  ? (codexEntries.find((e) => e.id === id)?.name ?? null)
+                  : null,
+            });
+          }
+        }
+      }
+
+      // 英語の作品で指示文が読めていなければ、本文の生成を始める前に画面に見える失敗にする。
+      // 役割推定は本文の生成の後にだけ来るので、この守りの内側に入る。
+      if (englishPromptsPending(ctx.lang)) {
+        try {
+          await ensurePromptsForLanguage(ctx.lang);
+        } catch {
+          reportError(i18next.t("chat.englishPromptsUnavailable"));
+          return;
+        }
+        if (!current()) return;
+      }
+      const promptInput: BeatPromptInput = {
+        instructions,
+        beatType,
+        projectTitle: ctx.projectTitle,
+        sceneTitle: ctx.sceneTitle,
+        sceneTextSoFar: ctx.sceneTextSoFar,
+        povName: ctx.povName,
+        pendingBeatsSection,
+        lang: ctx.lang,
+        codexSummaries: ctx.codexSummaries,
+        customInstruction: useSettingsStore
+          .getState()
+          .get("aiPrompt.custom.beat", ""),
+      };
+      const sourceKey = documentKey ?? documentKeyForEditor("scene", sceneId);
+      const messages = bindInlineAiPrompt(
+        buildBeatMessages(promptInput),
+        sourceKey,
+      );
+
+      if (!current() || isInlineAiPhaseBodyBlocked(documentKey)) return;
+      assertAiOperationAuthorityCurrent(
+        auditAuthority,
+        useTreeStore.getState().projectId,
+      );
+      endStream = beginBeatStream(editor);
+
+      const beatModel = ctx.beatModel;
+      const resolvedModel = beatModel || null;
+      // マルチプロバイダ: beat がモデルを持つときは provider / variant / endpoint も
+      // 一緒に送る(別プロバイダのモデルがアクティブプロバイダの API へ誤送出される
+      // のを防ぐ)。継承(model=null)時は options 自体を渡さず backend 既定に委ねる。
+      const inlineAiOptions = resolvedModel
+        ? {
+            model: resolvedModel,
+            apiVariant: ctx.beatModelVariant,
+            provider: ctx.beatModelProvider,
+            endpointId: ctx.beatModelEndpointId,
+          }
+        : undefined;
+
+      const traceId = auditAuthority.operationId;
+      // One timestamp for the whole generation so streamed chunks share an
+      // identical authorship mark and merge into a single span (not one per chunk).
+      const generatedAt = new Date().toISOString();
+      setState({ status: "generating", error: null });
       const cleanup = await sendInlineAiStream(
         messages,
         {
@@ -309,33 +469,45 @@ export function useBeatGeneration(
           pathId: "beat_generation",
         },
         {
+          onDispatch: () => {
+            // 送信が決まるまで本文を変えず、確認後の手直しも上書きしない。
+            if (!current() || (regenerate && linkedBlock() !== original))
+              return false;
+            if (original && !replaceBeatBlock(editor, beatId, sceneId))
+              return false;
+            return !!ensureGeneratedBlock(editor, beatId) && current();
+          },
           onTextDelta: (delta) => {
-            if (orphaned) return;
+            if (!isActive()) return;
             // appendBeatChunk re-locates the block by beatId on every call,
             // so upstream edits don't drift the insertion point. If the block
             // (or its beat) has been deleted mid-stream, it returns false and
             // we stop applying further chunks.
-            const ok = appendBeatChunk(editor, beatId, delta, {
-              model: resolvedModel ?? DEFAULT_MODEL,
-              traceId,
-              timestamp: generatedAt,
-            });
-            if (!ok) {
-              orphaned = true;
-              releaseCleanup();
-              setState({
-                status: "error",
-                error: isEditorLockedByInlineAiPeer(editor)
-                  ? i18next.t("inlineAi.pendingBlocked")
-                  : "Beat was removed during generation",
-                cleanup: null,
+            try {
+              const ok = appendBeatChunk(editor, beatId, delta, {
+                model: resolvedModel ?? DEFAULT_MODEL,
+                traceId,
+                timestamp: generatedAt,
               });
+              if (!ok) {
+                reportError(
+                  hasStagedProsePreview(editor) ||
+                    isEditorBusyWithInlineAi(editor)
+                    ? i18next.t("inlineAi.pendingBlocked")
+                    : "Beat was removed during generation",
+                );
+              }
+            } catch (error) {
+              reportError(
+                error instanceof Error ? error.message : String(error),
+                error,
+              );
             }
           },
           onDone: (info) => {
-            if (orphaned) return;
-            releaseCleanup();
-            setState({ status: "idle", error: null, cleanup: null });
+            if (!isActive()) return;
+            release();
+            setState(INITIAL_STATE);
             // N4: Beat 生成の usage を台帳に記録する。
             void recordAiUsage({
               surface: "beat",
@@ -362,10 +534,13 @@ export function useBeatGeneration(
             runRoleInference(
               editor,
               beatId,
-              instructions,
+              sceneId,
+              ctx.lang,
               auditAuthority,
-              documentKey,
-              isDocumentCurrent && (() => isDocumentCurrent(documentKey)),
+              sourceKey,
+              () =>
+                generation === roleGeneration.current &&
+                (isDocumentCurrent?.(documentKey) ?? true),
             ).catch((err) => {
               console.warn("role inference failed", err);
             });
@@ -374,16 +549,17 @@ export function useBeatGeneration(
         },
         inlineAiOptions,
       );
-      cleanupRef.current = cleanup;
-      // If onDone fired between sendInlineAiStream resolving and us assigning
-      // the cleanup ref above, it would have set cleanupRef to null already
-      // and we'd just be storing a no-op. Still safe.
-      setState((s) => (s.status === "generating" ? { ...s, cleanup } : s));
+      if (!isActive()) {
+        cleanup();
+        return;
+      }
+      streamCleanup = cleanup;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      reportError(msg, err);
+      reportError(err instanceof Error ? err.message : String(err), err);
+    } finally {
+      if (!streamCleanup) release();
     }
-  }, [editor, beatId, sceneId, documentKey, isDocumentCurrent, releaseCleanup]);
+  }
 
   const reset = useCallback(() => {
     releaseCleanup();

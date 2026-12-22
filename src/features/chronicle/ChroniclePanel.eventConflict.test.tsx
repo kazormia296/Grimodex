@@ -1,0 +1,390 @@
+// @vitest-environment happy-dom
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { getTableColumns } from "drizzle-orm";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { events } from "@/db/schema";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { IpcInvokeError } from "@/lib/tauri";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { ChroniclePanel } from "./ChroniclePanel";
+import { useChronicleStore } from "./chronicleStore";
+import type { EventRow } from "./api";
+
+vi.mock("./ChronicleViewport", () => ({
+  ChronicleViewport: ({
+    eventsById,
+  }: {
+    eventsById: Map<string, EventRow>;
+  }) => (
+    <output data-testid="listed-title">
+      {eventsById.get("event-1")?.title}
+    </output>
+  ),
+}));
+
+vi.mock("@/features/codex/components/CodexContentEditor", () => ({
+  CodexContentEditor: ({
+    onContentChange,
+  }: {
+    onContentChange: (value: string) => void;
+  }) => (
+    <button
+      data-testid="edit-body"
+      onClick={() => onContentChange(doc("下書き本文"))}
+    />
+  ),
+}));
+
+const EVENT_ID = "event-1";
+const WORKSPACE = "/chronicle-conflict.gdx";
+const DRAFT = "打ちかけの題";
+const OUTSIDE_TITLE = "外で変更した題";
+const doc = (text: string) =>
+  JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+
+async function open() {
+  const row = {
+    id: EVENT_ID,
+    projectId: "project-1",
+    version: 1,
+    title: "最初の題",
+    detail: doc("最初の本文"),
+    kind: "generic",
+    ordinal: "a0",
+    precision: "exact",
+    startGranularity: "none",
+    endGranularity: "none",
+    secret: 0,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const columns = Object.entries(getTableColumns(events));
+  const update = vi.fn(
+    async (payload: {
+      baseVersion: number;
+      title?: string;
+      detail?: string;
+    }) => {
+      if (payload.baseVersion !== row.version) {
+        return {
+          ok: false,
+          error: mismatch(row.id, payload.baseVersion, row.version),
+        };
+      }
+      if (payload.title !== undefined) row.title = payload.title;
+      if (payload.detail !== undefined) row.detail = payload.detail;
+      row.version += 1;
+      return {
+        ok: true,
+        value: {
+          entityId: row.id,
+          version: row.version,
+          changeEventUid: `event-${row.version}`,
+          maintenanceTransactionId: `tx-${row.version}`,
+          undoJournalId: `undo-${row.version}`,
+        },
+      };
+    },
+  );
+  vi.stubGlobal("grimodex", {
+    shell: "electron",
+    emit: async () => {},
+    listen: async () => () => {},
+    invoke: async (
+      command: string,
+      args?: { sql?: string; payload?: Parameters<typeof update>[0] },
+    ) => {
+      if (command === "db_execute") {
+        const rows = args?.sql?.includes('from "events"')
+          ? [
+              Object.fromEntries(
+                columns.map(([key, c]) => [
+                  c.name,
+                  Reflect.get(row, key) ?? null,
+                ]),
+              ),
+            ]
+          : [];
+        return { ok: true, value: { rows } };
+      }
+      if (command === "event_get_version")
+        return { ok: true, value: row.version };
+      if (command === "event_update") return update(args!.payload!);
+      return { ok: true, value: null };
+    },
+  });
+  publishCurrentProjectId(row.projectId);
+  setCurrentWorkspaceIdentity({ path: WORKSPACE, openRevision: 1 });
+  useWorkspaceStore.setState({
+    activeWorkspaceId: WORKSPACE,
+    activeWorkspacePath: WORKSPACE,
+    workspaceOpenRevision: 1,
+    workspaceHydrated: true,
+    workspaceSwitchInProgress: false,
+  });
+  useProjectStore.setState({ currentProjectId: row.projectId });
+  const view = render(<ChroniclePanel />);
+  await screen.findByText(row.title);
+  act(() => useChronicleStore.getState().setSelectedEventId(row.id));
+  const title = await screen.findByDisplayValue<HTMLInputElement>(row.title);
+  vi.useFakeTimers();
+  return { row, update, title, unmount: view.unmount };
+}
+
+const mismatch = (id: string, base: number, actual: number) =>
+  `event '${id}' version conflict: expected ${base}, found ${actual}`;
+const failure = (error: string) => ({ ok: false, error });
+
+function holdUpdate(
+  update: Awaited<ReturnType<typeof open>>["update"],
+  error?: string,
+) {
+  const write = update.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  update.mockImplementationOnce(async (payload) => {
+    await gate;
+    return error === undefined ? write(payload) : failure(error);
+  });
+  return () => act(async () => release());
+}
+
+const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+const conflict = () => screen.queryByTestId("external-edit-conflict");
+
+async function editAgainstRefreshedTitle() {
+  const panel = await open();
+  fireEvent.change(panel.title, { target: { value: DRAFT } });
+  await act(async () => {
+    panel.row.title = OUTSIDE_TITLE;
+    panel.row.version = 2;
+    useChronicleStore.getState().bumpRevision();
+  });
+  expect(screen.getByTestId("listed-title")).toHaveTextContent(OUTSIDE_TITLE);
+  expect(panel.title).toHaveValue(DRAFT);
+  await advance(500);
+  return panel;
+}
+
+afterEach(() => {
+  discardAllAutoSaves();
+  cleanup();
+  useExternalWriteStore.getState().clear();
+  useEditorSessionStore.getState().resetForProject();
+  useGlobalHistoryStore.setState({ isReplaying: false });
+  useGlobalHistoryStore.getState().clear();
+  publishCurrentProjectId(null);
+  setCurrentWorkspaceIdentity(null);
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("出来事の詳細欄の外部編集の衝突", () => {
+  it("一覧で外の題が届くと書かず、保持で最新の版に書く（帯は出直さない）", async () => {
+    const { row, update, title } = await editAgainstRefreshedTitle();
+
+    expect(update).not.toHaveBeenCalled();
+    expect(conflict()).toBeInTheDocument();
+    expect(title).toHaveValue(DRAFT);
+
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-keep")),
+    );
+    expect(conflict()).not.toBeInTheDocument();
+    await advance(2000);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({ baseVersion: 2, title: DRAFT }),
+    );
+    expect(row.title).toBe(DRAFT);
+    expect(conflict()).not.toBeInTheDocument();
+  });
+
+  it("一覧で外の題が届いた後に再読み込みを選ぶと、下書きを書かず外の題に戻す", async () => {
+    const { row, update, title } = await editAgainstRefreshedTitle();
+    expect(conflict()).toBeInTheDocument();
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-reload")),
+    );
+    await advance(2500);
+    expect(title).toHaveValue(OUTSIDE_TITLE);
+    expect(row.title).toBe(OUTSIDE_TITLE);
+    expect(update).not.toHaveBeenCalled();
+    expect(conflict()).not.toBeInTheDocument();
+  });
+
+  it.each(["題", "本文"])(
+    "native に%sの古い版を拒まれたら帯を出し、保持で最新の版に書く",
+    async (field) => {
+      const { row, update, title } = await open();
+      row.version = 2; // 保存先だけ進む。まだ一覧を読み直していない。
+      const patch =
+        field === "題" ? { title: DRAFT } : { detail: doc("下書き本文") };
+      if (field === "題") fireEvent.change(title, { target: { value: DRAFT } });
+      else fireEvent.click(screen.getByTestId("edit-body"));
+      await advance(2000);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ baseVersion: 1, ...patch }),
+      );
+      expect(conflict()).toBeInTheDocument();
+
+      await act(async () =>
+        fireEvent.click(screen.getByTestId("external-edit-keep")),
+      );
+      await advance(2500);
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ baseVersion: 2, ...patch }),
+      );
+      expect(row).toMatchObject({ version: 3, ...patch });
+      expect(conflict()).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    ["通信障害", "IPC_BACKEND_UNAVAILABLE"],
+    ["ライセンス", "License does not allow this operation"],
+    ["隔離", "WORKSPACE_QUARANTINED"],
+    ["別 id", mismatch("other-event", 1, 2)],
+    ["別の基底版", mismatch(EVENT_ID, 0, 2)],
+    ["同じ版", mismatch(EVENT_ID, 1, 1)],
+    ["似た文言", `${mismatch(EVENT_ID, 1, 2)} (cache)`],
+  ])(
+    "native の版違い以外（%s）の拒否や楽観更新の巻き戻しでは帯を出さない",
+    async (_name, message) => {
+      const { row, update, title } = await open();
+      update.mockResolvedValueOnce(failure(message));
+      fireEvent.change(title, { target: { value: DRAFT } });
+      await advance(2500);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("listed-title")).toHaveTextContent(row.title);
+      expect(title).toHaveValue(DRAFT);
+      expect(conflict()).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["別の command", "別の code", "型のない拒否"])(
+    "文言が一致しても%sでは帯を出さない",
+    async (kind) => {
+      const { update, title } = await open();
+      const message = mismatch(EVENT_ID, 1, 2);
+      update.mockRejectedValueOnce(
+        kind === "型のない拒否"
+          ? { message }
+          : new IpcInvokeError(
+              kind === "別の command" ? "agent_event_update" : "event_update",
+              {
+                message,
+                code:
+                  kind === "別の code" ? "IPC_BACKEND_UNAVAILABLE" : "UNKNOWN",
+                retryable: false,
+                outcome: "failed",
+              },
+            ),
+      );
+      fireEvent.change(title, { target: { value: DRAFT } });
+      await advance(500);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(conflict()).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["成功", "失敗"])(
+    "自分の楽観更新中に打ち足しても帯を出さない（先の保存が%s）",
+    async (outcome) => {
+      const { row, update, title } = await open();
+      const release = holdUpdate(
+        update,
+        outcome === "失敗" ? "Disk full" : undefined,
+      );
+      fireEvent.change(title, { target: { value: DRAFT } });
+      await advance(500);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("listed-title")).toHaveTextContent(DRAFT);
+      fireEvent.change(title, { target: { value: `${DRAFT}の続き` } });
+      await advance(2500);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(conflict()).not.toBeInTheDocument();
+      await release();
+      await advance(500);
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ title: `${DRAFT}の続き` }),
+      );
+      expect(conflict()).not.toBeInTheDocument();
+      expect(row.title).toBe(`${DRAFT}の続き`);
+    },
+  );
+
+  it.each(["開始時", "拒否時"])(
+    "取り消し・やり直しが%sに返事待ちなら帯を出さない",
+    async (phase) => {
+      const { row, update, title } = await open();
+      row.version = 2;
+      const release = holdUpdate(update);
+      useGlobalHistoryStore.setState({ isReplaying: phase === "開始時" });
+      fireEvent.change(title, { target: { value: DRAFT } });
+      await advance(500);
+      expect(update).toHaveBeenCalledTimes(1);
+      useGlobalHistoryStore.setState({ isReplaying: phase === "拒否時" });
+      await release();
+      expect(title).toHaveValue(DRAFT);
+      expect(conflict()).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["閉じた", "対象を外した", "作業場を開き直した"])(
+    "拒否を受けた時に詳細欄を%sなら帯を登録しない",
+    async (change) => {
+      const { row, update, title, unmount } = await open();
+      row.version = 2;
+      const release = holdUpdate(update);
+      fireEvent.change(title, { target: { value: DRAFT } });
+      await advance(500);
+      expect(update).toHaveBeenCalledTimes(1);
+      act(() => {
+        if (change === "閉じた") unmount();
+        else if (change === "対象を外した")
+          useChronicleStore.getState().setSelectedEventId(null);
+        else setCurrentWorkspaceIdentity({ path: WORKSPACE, openRevision: 2 });
+      });
+      await release();
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    },
+  );
+
+  it("native 拒否の帯が出ている間は打ち足しても題と本文の自動保存をしない", async () => {
+    const { row, update, title } = await open();
+    row.version = 2;
+    fireEvent.change(title, { target: { value: DRAFT } });
+    await advance(500);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(conflict()).toBeInTheDocument();
+    fireEvent.change(title, { target: { value: `${DRAFT}の続き` } });
+    fireEvent.click(screen.getByTestId("edit-body"));
+    await advance(4000);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(conflict()).toBeInTheDocument();
+  });
+});

@@ -109,7 +109,7 @@ Chronicle 抽出は、場面の本文から「観測」（モデルが本文か�
 ### 5.1. 方針
 
 - artifact の行は**追記だけ**で、GC も期限も無い。製品コードの INSERT は `repository.rs:997` の 1 箇所で、UPDATE／REPLACE／DROP／ALTER／TRUNCATE は無い。
-- 削除は **project の削除だけ**。製品コードで artifact を DELETE するのは `domain_writes.rs:2201`（`project_delete`）の 1 箇所で、run の削除（`domain_writes.rs:2248`）より前に消す（artifact は run への join で選ぶため）。`narrative_extraction_artifacts` は `policies/narrative/protected-writers.json` の active な table 保護（writer は `narrative.extraction-artifact`）で、renderer からの SQL の書き込みは拒否される（`execute.rs` の `PROTECTED_WRITER_SQL_ERROR`）。製品の TS が直接書き換えるコードも `validate-narrative-writers` が拒否する。
+- 削除は **project の削除だけ**。製品コードで artifact を DELETE するのは `domain_writes.rs` の `project_delete` の 1 箇所である。作品の削除の transaction では、Application を決定・根拠・版より先に消す。artifact は run への join で選び、最後に project への cascade で run が消える前に削除する。`narrative_extraction_artifacts` は `policies/narrative/protected-writers.json` の active な table 保護（writer は `narrative.extraction-artifact`）で、renderer からの SQL の書き込みは拒否される（`execute.rs` の `PROTECTED_WRITER_SQL_ERROR`）。製品の TS が直接書き換えるコードも `validate-narrative-writers` が拒否する。
 - `narrative_extraction_artifacts` には FK も CASCADE も無い。run や project を先に消す経路を作ると、artifact が孤児として残る。run／project を消す製品コードも `domain_writes.rs` の `project_delete` だけである。
 
 ### 5.2. 依存（消す経路を作るなら、これを壊さない設計が要る）

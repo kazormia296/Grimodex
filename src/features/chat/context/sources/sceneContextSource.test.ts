@@ -13,6 +13,7 @@ vi.mock(
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "@/db/schema";
 import type { CodexContextEntry } from "@/features/codex/api";
 import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { PinnedCodexEntryWithData } from "../../chatApi";
@@ -20,6 +21,8 @@ import type { ChatMessage } from "../../chatTypes";
 import { buildSystemPrompt } from "../../contextBuilder";
 import { createApprovedCodexRanker } from "../../context/approvedCodexRank";
 import { createSceneTurnContextRequest } from "../turnContextRequest";
+import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
+import { contextReadSequence } from "./codexPhaseRead.testSupport";
 import { resolveChatTurnRoute } from "../../turn/resolveTurnRoute";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "../../types";
 import {
@@ -281,6 +284,190 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
+    "読み順と照合の結果を確認する（%s）",
+    async (step) => {
+      const { deps, check } = contextReadSequence(step);
+      await check(
+        collectSceneContext(
+          request({ prefetch: false }),
+          createSceneContextSourceDeps(deps),
+        ),
+      );
+    },
+  );
+
+  it("snapshot の行に対して Phase を照合する", async () => {
+    const child = entry({
+      id: "b",
+      name: "乙",
+      parentId: "a",
+      contextMode: "hidden",
+    });
+    const parent = entry({ id: "a", name: "甲", contextMode: "always" });
+    const deps = phaseDeps([]);
+    const metadata = vi.fn(deps.listCodexContextMetadata);
+    const full = vi.fn(deps.listCodexEntriesByIds);
+    const phases = vi
+      .fn(deps.listPhases)
+      .mockResolvedValueOnce([
+        phase({ id: "p", entryId: child.id, contextModeOverride: "mentioned" }),
+      ])
+      .mockResolvedValueOnce([]);
+    const snapshot = vi.fn(async () => ({
+      entries: [parent, child].map(stripCodexContent),
+      phases: [
+        phase({ id: "p", entryId: child.id, contextModeOverride: "hidden" }),
+      ],
+    }));
+    await expect(
+      collectSceneContext(request({ entries: [parent, child] }), {
+        ...deps,
+        listCodexContextSnapshot: snapshot,
+        listPhases: phases,
+        listCodexContextMetadata: metadata,
+        listCodexEntriesByIds: full,
+      }),
+    ).rejects.toBeInstanceOf(CodexContextReadError);
+    expect(phases.mock.calls).toEqual([[["a", "b"]], [["a"]]]);
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(parent.projectId);
+    expect(metadata).not.toHaveBeenCalled();
+    expect(full).not.toHaveBeenCalled();
+  });
+
+  it("場面の地図に Phase 解決後の全項目と参照できる項目、会話の除外を渡す", async () => {
+    const entries = [
+      entry({ id: "p", name: "親", aliases: '["別名"]' }),
+      entry({ id: "c", name: "子", parentId: "p" }),
+      entry({ id: "s", name: "手動", contextMode: "suppress" }),
+      entry({ id: "x", name: "除外" }),
+    ];
+    const loadMapBoardMarkdown =
+      vi.fn<SceneContextSourceDeps["loadMapBoardMarkdown"]>();
+    await collectSceneContext(
+      request({ entries, excludedAutoEntryIds: ["x", "note"] }),
+      {
+        ...phaseDeps([
+          phase({ id: "ph", entryId: "p", contextModeOverride: "suppress" }),
+        ]),
+        loadMapBoardMarkdown,
+      },
+    );
+    const [, eligible, { effectiveIndexEntries, excludedAutoIds }] =
+      loadMapBoardMarkdown.mock.calls[0]!;
+    expect(eligible.map((row) => row.id)).toEqual(["c"]);
+    expect(effectiveIndexEntries).toMatchObject([
+      { id: "p", aliases: '["別名"]', contextMode: "suppress" },
+      { id: "c", parentId: "p" },
+      { id: "s", contextMode: "suppress" },
+      { id: "x", contextMode: "mentioned" },
+    ]);
+    expect(excludedAutoIds).toEqual(new Set(["x", "note"]));
+  });
+
+  it("renders document summaries for base, child and manual Phase contexts as plain text", async () => {
+    const parent = entry({
+      id: "parent",
+      name: "親項目",
+      contextMode: "always",
+      summary: summaryDocFromPlain("テストの概要"),
+    });
+    const child = entry({
+      id: "child",
+      name: "子項目",
+      parentId: parent.id,
+      contextMode: "always",
+      summary: summaryDocFromPlain("子の概要"),
+    });
+    const manual = entry({ id: "manual", name: "手動項目" });
+    const manualChild = entry({
+      id: "manual-child",
+      name: "手動の子項目",
+      parentId: manual.id,
+      summary: summaryDocFromPlain("手動の子の概要"),
+    });
+    const result = await collectSceneContext(
+      request({
+        entries: [parent, child, manual, manualChild],
+        sessionId: "session-1",
+      }),
+      {
+        ...phaseDeps([
+          phase({
+            id: "phase-1",
+            entryId: manual.id,
+            summaryOverride: summaryDocFromPlain("一行目\n二行目"),
+          }),
+        ]),
+        listPinnedCodex: async () => [pinnedCodex(manual, "manual", true)],
+      },
+    );
+
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain("Summary: テストの概要");
+    expect(prompt).toContain("子項目: 子の概要");
+    expect(prompt).toContain("一行目\n二行目");
+    expect(prompt).toContain("手動の子の概要");
+    expect(prompt).not.toContain('"type":"doc"');
+  });
+
+  it.each([undefined, null, summaryDocFromPlain('{"type":"doc"}')])(
+    "解決済みの概要を本文 fallback に変えない (%s)",
+    async (summaryOverride) => {
+      const plain = '{"type":"doc"}';
+      const candidate = entry({
+        id: "x",
+        name: "項目",
+        contextMode: "always",
+        content: doc("別本文"),
+        summary: summaryDocFromPlain(summaryOverride ? "別概要" : plain),
+      });
+      const result = await collectSceneContext(
+        request({ entries: [candidate] }),
+        phaseDeps(
+          summaryOverride === undefined
+            ? []
+            : [phase({ id: "p", entryId: candidate.id, summaryOverride })],
+        ),
+      );
+      expect(result.promptInput.codexEntries?.[0]).toMatchObject({
+        summary: plain,
+        contentFallback: undefined,
+      });
+      const prompt = buildSystemPrompt(result.promptInput).prompt;
+      expect(prompt).toContain(`Summary: ${plain}`);
+      expect(prompt).not.toContain("別本文");
+    },
+  );
+
+  it("uses body fallback when a Phase clears the summary with an empty document", async () => {
+    const candidate = entry({
+      id: "candidate",
+      name: "テスト項目",
+      contextMode: "always",
+      summary: "テストの概要",
+      content: doc("テストの本文"),
+    });
+    const result = await collectSceneContext(
+      request({ entries: [candidate] }),
+      phaseDeps([
+        phase({
+          id: "clear",
+          entryId: candidate.id,
+          summaryOverride: summaryDocFromPlain(""),
+        }),
+      ]),
+    );
+
+    expect(result.promptInput.codexEntries?.[0]).toMatchObject({
+      summary: "",
+      contentFallback: "テストの本文",
+    });
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain("テストの本文");
+    expect(prompt).not.toContain("テストの概要");
+    expect(prompt).not.toContain('"type":"doc"');
+  });
   it("does not call the approved Codex filter while the rank flag is closed", async () => {
     approvedCodexFilterMock.mockClear();
     const alice = entry({ id: "alice", name: "Alice" });
@@ -336,11 +523,21 @@ describe("collectSceneContext", () => {
 
   it("uses the request project id and source snapshot without global project lookup", async () => {
     const listCodexEntries = vi.fn(async () => []);
+    const listCodexContextSnapshot = vi.fn(async () => ({
+      entries: [],
+      phases: [],
+    }));
     const result = await collectSceneContext(
       request(),
-      createSceneContextSourceDeps({ listCodexEntries }),
+      createSceneContextSourceDeps({
+        listCodexEntries,
+        listCodexContextSnapshot,
+      }),
     );
 
+    expect(listCodexContextSnapshot).toHaveBeenCalledExactlyOnceWith(
+      "project-1",
+    );
     expect(listCodexEntries).not.toHaveBeenCalled();
     expect(result.scene.id).toBe("scene-1");
     expect(result.project?.title).toBe("Project");

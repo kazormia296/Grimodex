@@ -47,7 +47,7 @@ Feed除外をIRの無効化除外と読み替えない。current revisionやDeci
 | `mcp.generic-sql.batch` | 公開generic writerは保護テーブルDMLを拒否する。新vector tableも既存の全untrusted origin/DML denial testへ追加。 |
 | `workspace.backup.restore` | workspace/database authorityとconnection epochが変わり旧queryを拒否。cold readerは保存vectorだけでproofを復元しない。restore rebuildは新epochから再評価する。 |
 | `workspace.recovery.restore` | workspace/database authorityとconnection epochが変わり旧queryを拒否。cold readerは保存vectorだけでproofを復元しない。restore rebuildは新epochから再評価する。 |
-| `project.delete` | immutable Applicationがあれば削除自体を拒否。削除可能projectはFKでcacheも削除。queryのproject実在照合とmaintenance hintが終了を検知する。 |
+| `project.delete` | Applicationがあっても削除できる（作品の削除の transaction の中で、Application を消す。SRD/1 の Z）。cacheは project への ON DELETE CASCADE で消える。queryのproject実在照合とmaintenance hintが終了を検知する。 |
 | `workspace.web-editor.import` | 新workspaceのauthority/connection epochに束縛し直す。保存cacheのcold利用は禁止。 |
 | `narrative.runtime-policy.set` | 既存runtime policyの操作制限。Revision/Source/Decisionを書き換えず、query資格を授与しない。Native workspace/embedding generationとindex runtime状態は各queryで照合する。 |
 | `project.snapshot.capture` | snapshot保存のみ。実project restoreはrequired経路。 |

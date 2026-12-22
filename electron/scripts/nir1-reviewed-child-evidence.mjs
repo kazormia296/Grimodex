@@ -22,7 +22,7 @@ export function assertInitialProposals(proposals, expectedCount) {
   }
 }
 
-export function assertUnreviewedChild(parent, child) {
+export function assertExplicitChildApproval(parent, child, projectId) {
   assertSealed(child);
   assert.equal(child.proposalId, parent.proposalId);
   assert.equal(child.proposalSetId, parent.proposalSetId);
@@ -31,28 +31,12 @@ export function assertUnreviewedChild(parent, child) {
     child.reconciliationEnvelopeDigest,
     parent.reconciliationEnvelopeDigest,
   );
-  const expectedPayload = structuredClone(parent.payloadJson);
+  const expectedPayload = globalThis.structuredClone(parent.payloadJson);
   expectedPayload.disclosure.secret = false;
   assert.deepEqual(child.payloadJson, expectedPayload);
-  assert.equal(child.status, "unreviewed");
-  assert.equal(
-    child.latestDecision,
-    null,
-    "a child must not inherit a parent Decision",
-  );
-}
-
-export function assertExplicitChildApproval(child, approved, projectId) {
-  assertSealed(approved);
-  assert.equal(approved.proposalId, child.proposalId);
-  assert.equal(approved.currentRevisionId, child.currentRevisionId);
-  assert.equal(
-    approved.reconciliationEnvelopeDigest,
-    child.reconciliationEnvelopeDigest,
-  );
-  assert.deepEqual(approved.payloadJson, child.payloadJson);
-  assert.equal(approved.status, "approved");
-  const decision = approved.latestDecision;
+  assert.equal(parent.latestDecision, null);
+  assert.equal(child.status, "approved");
+  const decision = child.latestDecision;
   assert.ok(decision?.decisionId);
   assert.equal(decision.proposalId, child.proposalId);
   assert.equal(decision.revisionId, child.currentRevisionId);
@@ -63,6 +47,47 @@ export function assertExplicitChildApproval(child, approved, projectId) {
     decision.authorityScope,
     `project/${projectId}/proposal/${child.proposalId}/revision/${child.currentRevisionId}`,
   );
+}
+
+export const APPROVAL_PROCEDURE_CHANGE =
+  "Frozen: clear the secret checkbox to create a child, then approve. Observed: approval creates the nonsecret child and its Human Decision in one UI action.";
+
+export async function readChronicleReviewOnlyPolicy(harness, page) {
+  const { runtimeMode, effectiveMode } = await harness.invokeOk(
+    page,
+    "narrative_runtime_policy_get",
+    {},
+  );
+  assert.equal(runtimeMode, "review-only");
+  assert.equal(effectiveMode, "review-only");
+  return { runtimeMode, effectiveMode };
+}
+
+export async function approveChronicleReviewOnlyChild({
+  harness,
+  dialog,
+  parent,
+  readBundle,
+  projectId,
+}) {
+  const card = dialog.getByTestId(
+    `chronicle-proposal-card-${parent.proposalId}`,
+  );
+  await card.getByRole("button", { name: "承認", exact: true }).click();
+  const child = await harness.waitUntil(async () => {
+    const row = (await readBundle()).proposals.find(
+      (entry) => entry.proposalId === parent.proposalId,
+    );
+    return row?.latestDecision?.decision === "approved" && row;
+  }, "the author approves the current child");
+  assertExplicitChildApproval(parent, child, projectId);
+  await card
+    .getByTestId(`chronicle-action-result-${parent.proposalId}`)
+    .getByText("承認済み・年表への取り込みは設定で止まっています", {
+      exact: true,
+    })
+    .waitFor();
+  return child;
 }
 
 export function assertColdReviewBundle(approved, cold) {

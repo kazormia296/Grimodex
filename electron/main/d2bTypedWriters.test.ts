@@ -271,22 +271,56 @@ describe("DA-2b typed writers: Main re-validation", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("answers a non-record metadata key with Native's typed reason", async () => {
-    const { backend, calls } = recordingBackend();
-    await expect(
-      NAPI_COMMANDS.chat_message_metadata_record.run(
-        backend,
-        {
-          payload: {
-            ...VALID_PAYLOADS.chat_message_metadata_record,
-            patch: { thinking_blocks: [] },
+  it.each([
+    { thinking_blocks: [] },
+    { stop_reason: "approval_timeout" },
+    { insertedToEditor: true, resuming: true },
+  ])(
+    "旧 patch の許可外キーを Native と同じ語彙で拒否する %j",
+    async (patch) => {
+      const { backend, calls } = recordingBackend();
+      await expect(
+        NAPI_COMMANDS.chat_message_metadata_record.run(
+          backend,
+          {
+            payload: {
+              ...VALID_PAYLOADS.chat_message_metadata_record,
+              patch,
+            },
           },
-        },
+          deps,
+        ),
+      ).rejects.toThrow(/^CHAT_WRITE_REFUSED:metadata-key-not-allowed/);
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it.each(["beginResume", "clearResuming"])(
+    "%s を internal として扱い、Main 発行の identity を Native へ渡す",
+    async (kind) => {
+      const { backend, calls } = recordingBackend();
+      const command = "chat_message_metadata_record";
+      const payload = {
+        kind,
+        expectedWorkspacePath: WORKSPACE,
+        projectId: "p1",
+        sessionId: "s1",
+        messageId: "m1",
+      };
+      expect(route(command, { payload })).toBe("internal");
+      await NAPI_COMMANDS[command].run(
+        backend,
+        withIdentity({ payload }),
         deps,
-      ),
-    ).rejects.toThrow(/^CHAT_WRITE_REFUSED:metadata-key-not-allowed/);
-    expect(calls).toHaveLength(0);
-  });
+      );
+      expect(calls).toEqual([
+        {
+          method: "chatMessageMetadataRecord",
+          args: [payload, JSON.stringify({ senderId: 7, callerId: "caller" })],
+        },
+      ]);
+    },
+  );
 
   it("accepts one deletion of up to 10,000 messages (DR-DA2-56)", async () => {
     const { backend, calls } = recordingBackend();

@@ -18,6 +18,8 @@ import { sendChatMessageOnceAb } from "@/features/chat/chatApi";
 import i18next from "@/lib/i18n";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { streamInlineAiText } from "@/features/editor/beat/streamInlineAiText";
+import { inlineAiPromptDocument } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import type { AbDispatcher, AbRunResult } from "./abHarness";
 import { resolveSlotApiVariant } from "./abConfig";
 
@@ -55,9 +57,10 @@ export function createChatAbDispatcher(
       );
       const provider = config.provider?.trim() || undefined;
       const apiVariant = resolveSlotApiVariant(config);
-      // OpenAI 互換の枠だけ endpoint override を糸通しする (他 provider では backend が無視)。
+      // 提供元を指定しない枠 (既定の提供元で送る) と OpenAI 互換の枠だけ endpoint override を
+      // 糸通しする。互換以外を明示した枠では接続先を運ばない。
       const endpointId =
-        provider === "openai-compatible"
+        provider === undefined || provider === "openai-compatible"
           ? config.endpointId?.trim() || undefined
           : undefined;
       const res = await sendChatMessageOnceAb(
@@ -109,6 +112,9 @@ export function createInlineAbDispatcher(
       projectId,
       slotContext.projectId,
     );
+    const key = inlineAiPromptDocument(messages);
+    if (key?.kind === "tree" && (await blockHiddenNote(key.id)))
+      return { ok: false, error: i18next.t("inlineAi.noteHidden") };
     // 枠は順番に送るので、前の枠を待つ間に方針が変わったら残りは送らない。
     if (isAiFeatureBlockedByPolicy("bodyWrite")) {
       return {

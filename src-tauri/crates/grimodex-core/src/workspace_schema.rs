@@ -186,7 +186,7 @@ pub fn en_fts_delete_trigger_sql(trigger: &str, base_table: &str, fts_table: &st
 /// 入れた DB や、trigger が欠けた DB は偽になり、同版でも full migration が走って
 /// 差し替えと孤児の掃除が行われる。読み取りだけで、接続は変更しない。
 pub fn has_en_fts_delete_triggers(conn: &Connection) -> anyhow::Result<bool> {
-    for (trigger, base_table, fts_table) in EN_FTS_DELETE_TRIGGERS {
+    for (trigger, base_table, fts_table) in en_fts_delete_triggers_for_shape(conn)? {
         let actual: Option<String> = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
@@ -200,6 +200,70 @@ pub fn has_en_fts_delete_triggers(conn: &Connection) -> anyhow::Result<bool> {
         }
     }
     Ok(true)
+}
+
+pub fn en_fts_delete_triggers_for_shape(
+    conn: &Connection,
+) -> rusqlite::Result<impl Iterator<Item = (&'static str, &'static str, &'static str)>> {
+    // v55 Codex uses the dirty triggers instead of the old English DELETE trigger.
+    Ok(EN_FTS_DELETE_TRIGGERS
+        .into_iter()
+        .skip(usize::from(codex_fts_has_entry_id(conn)?)))
+}
+
+pub const CODEX_FTS_V55_DDL: &str = include_str!("codex_fts_v55.sql");
+pub const LEGACY_CODEX_FTS_TRIGGERS: [&str; 6] = [
+    "codex_fts_ai",
+    "codex_fts_ad",
+    "codex_fts_au",
+    "codex_fts_en_ai",
+    "codex_fts_en_ad",
+    "codex_fts_en_au",
+];
+pub const CODEX_FTS_DIRTY_TRIGGERS: [&str; 4] = [
+    "codex_fts_dirty_ai",
+    "codex_fts_dirty_au",
+    "codex_fts_dirty_ad",
+    "codex_fts_dirty_project_language",
+];
+
+pub fn codex_fts_has_entry_id(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM pragma_table_info('codex_fts') WHERE name = 'entry_id'")?
+        .exists([])
+}
+
+pub fn has_v55_codex_fts(conn: &Connection) -> anyhow::Result<bool> {
+    let mut lookup =
+        conn.prepare("SELECT sql FROM main.sqlite_schema WHERE name = ?1 AND type = ?2")?;
+    for name in LEGACY_CODEX_FTS_TRIGGERS {
+        if lookup.exists([name, "trigger"])? {
+            return Ok(false);
+        }
+    }
+    let mut definitions = CODEX_FTS_V55_DDL
+        .trim_end()
+        .trim_end_matches(';')
+        .split(";\n\n");
+    for (name, kind) in ["codex_fts", "codex_fts_en", "codex_fts_dirty"]
+        .into_iter()
+        .map(|name| (name, "table"))
+        .chain(
+            CODEX_FTS_DIRTY_TRIGGERS
+                .into_iter()
+                .map(|name| (name, "trigger")),
+        )
+    {
+        let Some(ddl) = definitions.next() else {
+            return Ok(false);
+        };
+        let actual: Option<String> = lookup
+            .query_row([name, kind], |row| row.get(0))
+            .optional()?;
+        if actual.as_deref().map(compact_sql) != Some(compact_sql(ddl)) {
+            return Ok(false);
+        }
+    }
+    Ok(definitions.next().is_none())
 }
 
 pub const CHANGE_EVENTS_SCENE_REF_CAPTURE: &str = "change_events_scene_ref_capture";
@@ -839,9 +903,51 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// Version 49 records repaired Chronicle events and completion of the date migration.
 /// Version 50 adds the closed durable AgentRun and Interaction tables (DR-A3).
 /// Version 51 binds private Mastra step parts to their Run, project, and session.
+/// Version 52 adds the three session work tables (DR-RB-1).
+/// Version 53 extends the immutable identity rule CHECKs (DR-M3-50).
+/// v54 は構造の健全性の現在状態と変更履歴を追加する。
+/// v55 は Codex の自前 FTS と dirty 表を追加する。
+/// v56 は Codex の状態履歴と専用の写しを追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 51
-        && has_v3_physical_invariants(conn)?
+    Ok(has_v56_checkpoint_invariants_without_author_column(conn)?
+        && has_author_reveal_scene_column(conn)?)
+}
+
+/// 版 56 の差分移行用。後から加わった作者の開示場面の列の有無だけは問わない。
+/// 版 56 に固定している。SCHEMA_VERSION を上げる時は、この述語と migrate.rs の差分移行の腕を見直す。
+pub fn has_v56_checkpoint_invariants_without_author_column(
+    conn: &Connection,
+) -> anyhow::Result<bool> {
+    Ok(SCHEMA_VERSION == 56
+        && crate::codex_state_storage::has_v56_codex_state_storage(conn)?
+        && has_v55_schema_checkpoint_invariants(conn)?)
+}
+
+/// 作者の開示の場面の列（events.author_reveal_scene_id）。版 56 の DB にも後から足す列なので、
+/// 版が 56 でも列が無ければ早道を外し、冪等な DDL（migrate の add_column_if_missing）で足す。
+pub fn has_author_reveal_scene_column(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(table_columns(conn, "events")?
+        .iter()
+        .any(|column| column.name == "author_reveal_scene_id"))
+}
+
+pub fn has_v55_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v55_codex_fts(conn)?
+        && has_v54_structure_health_storage(conn)?
+        && has_v53_common_invariants(conn)?)
+}
+
+pub fn has_v54_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v54_structure_health_storage(conn)? && has_v53_schema_checkpoint_invariants(conn)?)
+}
+
+/// 健全な v53 は旧マイグレーションのデータ修復を再実行せずに更新できる。
+pub fn has_v53_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(!codex_fts_has_entry_id(conn)? && has_v53_common_invariants(conn)?)
+}
+
+pub fn has_v53_common_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v3_physical_invariants(conn)?
         && has_v13_checkpoint_invariants(conn)?
         && table_exists(conn, "import_captures")?
         && has_v15_prepared_commit_columns(conn)?
@@ -915,8 +1021,37 @@ pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Re
         && has_chronicle_date_migration_table(conn)?
         && has_v50_agent_run_storage(conn)?
         && has_v51_mastra_step_storage(conn)?
+        && has_v52_session_work_storage(conn)?
+        && has_v53_identity_correction_rule_checks(conn)?
+        && has_identity_correction_application_rule_fk(conn)?
         && has_change_events_scene_ref(conn)?
         && change_event_scene_ref_repair_settled(conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?)
+}
+
+pub const STRUCTURE_HEALTH_FINDINGS: &str = "narrative_structure_health_findings";
+pub const STRUCTURE_HEALTH_CHANGES: &str = "narrative_structure_health_changes";
+pub const STRUCTURE_HEALTH_V54_DDL: &str = include_str!("structure_health_v54.sql");
+
+fn has_v54_structure_health_storage(conn: &Connection) -> anyhow::Result<bool> {
+    let mut query =
+        conn.prepare("SELECT sql FROM main.sqlite_schema WHERE type = ?1 AND name = ?2")?;
+    let mut definitions = STRUCTURE_HEALTH_V54_DDL.split_terminator(';');
+    for (kind, name) in [
+        ("table", STRUCTURE_HEALTH_FINDINGS),
+        ("table", STRUCTURE_HEALTH_CHANGES),
+        ("index", "idx_narrative_structure_health_findings_state"),
+    ] {
+        let Some(ddl) = definitions.next() else {
+            return Ok(false);
+        };
+        // 移植時の索引再生成で空白は変わる。CHECK のリテラルの大文字小文字は維持する。
+        let expected = ddl.trim().replacen(" IF NOT EXISTS", "", 1);
+        let actual: Option<String> = query.query_row([kind, name], |row| row.get(0)).optional()?;
+        if !actual.is_some_and(|sql| sql.split_whitespace().eq(expected.split_whitespace())) {
+            return Ok(false);
+        }
+    }
+    Ok(definitions.all(|ddl| ddl.trim().is_empty()))
 }
 
 pub const CHANGE_EVENTS_SCENE_REF_REPAIR_ID: &str = "change-events-scene-ref-repair";
@@ -1147,7 +1282,7 @@ fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='mastra_memory_turn_immutable' AND tbl_name='agent_runs'",
         [], |row| row.get(0),
     ).optional()?;
-    if !guard.is_some_and(|sql| compact_sql(&sql) == compact_sql(MASTRA_MEMORY_TURN_GUARD)) {
+    if guard.is_none_or(|sql| compact_sql(&sql) != compact_sql(MASTRA_MEMORY_TURN_GUARD)) {
         return Ok(false);
     }
     for &(table, name, ddl) in MASTRA_STEP_PARENT_INDEXES
@@ -1161,8 +1296,99 @@ fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
                 |row| row.get(0),
             )
             .optional()?;
-        if !sql.is_some_and(|sql| compact_sql(&sql) == compact_sql(ddl)) {
+        if sql.is_none_or(|sql| compact_sql(&sql) != compact_sql(ddl)) {
             return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub const SESSION_WORK_TABLES: &[(&str, &str)] = &[
+    (
+        "session_work_plans",
+        "CREATE TABLE session_work_plans (
+            plan_id TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL,
+            chat_session_id TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('active','closed')),
+            version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY(chat_session_id, project_id)
+                REFERENCES chat_sessions(id, project_id) ON DELETE CASCADE
+        )",
+    ),
+    (
+        "session_work_tasks",
+        "CREATE TABLE session_work_tasks (
+            task_id TEXT PRIMARY KEY NOT NULL,
+            plan_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            position INTEGER NOT NULL CHECK(position >= 0),
+            title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200),
+            criterion TEXT CHECK(criterion IS NULL OR length(criterion) <= 500),
+            expects_write INTEGER NOT NULL DEFAULT 0 CHECK(expects_write IN (0,1)),
+            status TEXT NOT NULL CHECK(status IN ('ready','in_progress','blocked','review','done','cancelled')),
+            status_reason TEXT CHECK(status_reason IS NULL OR length(status_reason) <= 200),
+            done_by TEXT CHECK(done_by IS NULL OR done_by IN ('agent','author','main')),
+            version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            CHECK ((status = 'done') = (done_by IS NOT NULL)),
+            FOREIGN KEY(plan_id, project_id)
+                REFERENCES session_work_plans(plan_id, project_id) ON DELETE CASCADE
+        )",
+    ),
+    (
+        "session_work_task_links",
+        "CREATE TABLE session_work_task_links (
+            task_id TEXT NOT NULL REFERENCES session_work_tasks(task_id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('agent_run','ai_audit_execution','chat_message','tool_call')),
+            ref_id TEXT NOT NULL CHECK(length(ref_id) BETWEEN 1 AND 256),
+            effect TEXT CHECK(effect IS NULL OR length(effect) <= 32),
+            outcome TEXT CHECK(outcome IS NULL OR length(outcome) <= 32),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (task_id, kind, ref_id)
+        )",
+    ),
+];
+
+pub const SESSION_WORK_INDEXES: &[(&str, &str)] = &[
+    (
+        "idx_session_work_plans_scope",
+        "CREATE UNIQUE INDEX idx_session_work_plans_scope ON session_work_plans(plan_id, project_id)",
+    ),
+    (
+        "idx_session_work_plans_one_active_session",
+        "CREATE UNIQUE INDEX idx_session_work_plans_one_active_session
+            ON session_work_plans(chat_session_id) WHERE status = 'active'",
+    ),
+    (
+        "idx_session_work_plans_chat_session_id",
+        "CREATE INDEX idx_session_work_plans_chat_session_id ON session_work_plans(chat_session_id)",
+    ),
+    (
+        "idx_session_work_tasks_plan_position",
+        "CREATE INDEX idx_session_work_tasks_plan_position ON session_work_tasks(plan_id, position)",
+    ),
+];
+
+fn has_v52_session_work_storage(conn: &Connection) -> anyhow::Result<bool> {
+    let mut stmt = conn.prepare("SELECT sql FROM sqlite_master WHERE type=?1 AND name=?2")?;
+    for (kind, objects) in [
+        ("table", SESSION_WORK_TABLES),
+        ("index", SESSION_WORK_INDEXES),
+    ] {
+        for &(name, ddl) in objects {
+            let actual: Option<String> =
+                stmt.query_row([kind, name], |row| row.get(0)).optional()?;
+            if !actual.is_some_and(|sql| {
+                sql.split_ascii_whitespace()
+                    .eq(ddl.split_ascii_whitespace())
+            }) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -1311,6 +1537,52 @@ fn has_v47_mastra_memory_storage(conn: &Connection) -> anyhow::Result<bool> {
             .contains("check(json_valid(metadata_json)andjson_type(metadata_json)='object')")
         && message_vector_index_exists
         && index_columns(conn, "idx_mastra_memory_vectors_message")?.as_slice() == ["message_id"])
+}
+
+pub const IDENTITY_CORRECTION_RULES_V53_DDL: &str =
+    include_str!("identity_correction_rules_v53.sql");
+
+pub fn has_v53_identity_correction_rule_checks(conn: &Connection) -> anyhow::Result<bool> {
+    fn normalized_definition(sql: &str) -> Option<String> {
+        let (_, definition) = sql.split_once('(')?;
+        // SQLite quotes the table name on RENAME. The definition excludes that
+        // name, and normalization preserves the case and spaces of CHECK literals.
+        Some(
+            definition
+                .split('\'')
+                .enumerate()
+                .map(|(index, part)| {
+                    if index % 2 == 0 {
+                        compact_sql(part)
+                    } else {
+                        part.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("'"),
+        )
+    }
+
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master
+              WHERE type = 'table' AND name = 'identity_correction_rule_revisions'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(sql.as_deref().and_then(normalized_definition)
+        == normalized_definition(IDENTITY_CORRECTION_RULES_V53_DDL))
+}
+
+pub fn has_identity_correction_application_rule_fk(conn: &Connection) -> anyhow::Result<bool> {
+    foreign_key_matches(
+        conn,
+        "identity_correction_applications",
+        "rule_revision_id",
+        "identity_correction_rule_revisions",
+        "id",
+    )
 }
 
 fn has_v48_identity_correction_storage(conn: &Connection) -> anyhow::Result<bool> {

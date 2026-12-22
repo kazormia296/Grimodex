@@ -18,7 +18,7 @@ use std::collections::HashMap;
 // Public types (camelCase ↔ Rust via serde)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchEntry {
     pub id: String,
@@ -373,6 +373,83 @@ impl CachedMatcher {
         }
 
         result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MatcherCache（Electron の native が持つ、項目の組ごとの照合器）
+// ---------------------------------------------------------------------------
+
+/// 同時に持つ照合器の数。画面の呼び手が使う項目の組（全項目、AI へ渡さない項目を除いた組、
+/// hidden だけの組など）が、互いを追い出さない数にする。
+pub const MATCHER_CACHE_CAPACITY: usize = 8;
+
+struct MatcherSlot {
+    key: String,
+    entries: Vec<MatchEntry>,
+    matcher: CachedMatcher,
+}
+
+/// 項目の組ごとの照合器。照合は [`MatcherCache::insert`] か [`MatcherCache::key_for`] が
+/// 返した鍵で指名し、持っていない鍵には `None` を返す。「一致なし」と「照合できない」を
+/// 分けないと、呼び手が本文と項目の紐づけを消してしまう。
+#[derive(Default)]
+pub struct MatcherCache {
+    /// 使った順（末尾が最新）。
+    slots: Vec<MatcherSlot>,
+    /// 鍵の通し番号。`reset` の後も戻さないので、古い鍵は別の組に当たらない。
+    serial: u64,
+}
+
+impl MatcherCache {
+    /// 作業場を開き直した時に、全部を捨てる。
+    pub fn reset(&mut self) {
+        self.slots.clear();
+    }
+
+    /// 同じ組の照合器を持っていれば、その鍵。
+    pub fn key_for(&mut self, entries: &[MatchEntry]) -> Option<String> {
+        let index = self.slots.iter().position(|slot| slot.entries == entries)?;
+        Some(self.touch(index).key.clone())
+    }
+
+    /// 組み立てた照合器を入れて、鍵を返す。組み立ての間に同じ組が入っていれば、その鍵。
+    pub fn insert(&mut self, entries: Vec<MatchEntry>, matcher: CachedMatcher) -> String {
+        if let Some(key) = self.key_for(&entries) {
+            return key;
+        }
+        if self.slots.len() >= MATCHER_CACHE_CAPACITY {
+            self.slots.remove(0);
+        }
+        self.serial += 1;
+        let key = format!("m{}", self.serial);
+        self.slots.push(MatcherSlot {
+            key: key.clone(),
+            entries,
+            matcher,
+        });
+        key
+    }
+
+    /// 鍵の照合器で照合する。持っていなければ `None`。
+    pub fn match_text(
+        &mut self,
+        key: &str,
+        text: &str,
+        exclude_entry_ids: &[String],
+    ) -> Option<Vec<CodexMatch>> {
+        let index = self.slots.iter().position(|slot| slot.key == key)?;
+        Some(
+            self.touch(index)
+                .matcher
+                .match_text(text, exclude_entry_ids),
+        )
+    }
+
+    fn touch(&mut self, index: usize) -> &MatcherSlot {
+        let slot = self.slots.remove(index);
+        self.slots.push(slot);
+        &self.slots[self.slots.len() - 1]
     }
 }
 
@@ -838,5 +915,74 @@ mod tests {
             "match_text on 150k chars took {}ms (regression: boundary-table fix lost?)",
             elapsed.as_millis()
         );
+    }
+
+    fn named(id: &str, name: &str) -> MatchEntry {
+        MatchEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            entry_type: "character".to_string(),
+            aliases: vec![],
+            excluded_aliases: vec![],
+        }
+    }
+
+    fn build_into(cache: &mut MatcherCache, entries: Vec<MatchEntry>) -> String {
+        let matcher = CachedMatcher::build(&entries).expect("build");
+        cache.insert(entries, matcher)
+    }
+
+    fn matched_ids(cache: &mut MatcherCache, key: &str) -> Option<Vec<String>> {
+        cache
+            .match_text(key, "アリスとクロエが来た。", &[])
+            .map(|matches| matches.into_iter().map(|m| m.entry_id).collect())
+    }
+
+    #[test]
+    fn matcher_cache_answers_each_key_with_its_own_set_only() {
+        let mut cache = MatcherCache::default();
+        let all = build_into(&mut cache, vec![named("a", "アリス"), named("c", "クロエ")]);
+        let part = build_into(&mut cache, vec![named("a", "アリス")]);
+        assert_ne!(all, part);
+        assert_eq!(matched_ids(&mut cache, &part), Some(vec!["a".to_string()]));
+        assert_eq!(
+            matched_ids(&mut cache, &all),
+            Some(vec!["a".to_string(), "c".to_string()])
+        );
+    }
+
+    #[test]
+    fn matcher_cache_reuses_the_key_for_the_same_set_and_renames_get_a_new_one() {
+        let mut cache = MatcherCache::default();
+        let first = build_into(&mut cache, vec![named("a", "アリス")]);
+        assert_eq!(cache.key_for(&[named("a", "アリス")]), Some(first.clone()));
+        assert_eq!(cache.key_for(&[named("a", "アリシア")]), None);
+        let renamed = build_into(&mut cache, vec![named("a", "アリシア")]);
+        assert_ne!(first, renamed);
+    }
+
+    #[test]
+    fn matcher_cache_refuses_unknown_and_reset_keys_instead_of_matching_nothing() {
+        let mut cache = MatcherCache::default();
+        assert_eq!(matched_ids(&mut cache, "m1"), None);
+        let before = build_into(&mut cache, vec![named("a", "アリス")]);
+        cache.reset();
+        assert_eq!(matched_ids(&mut cache, &before), None);
+        let after = build_into(&mut cache, vec![named("a", "アリス")]);
+        assert_ne!(before, after);
+        assert_eq!(matched_ids(&mut cache, &before), None);
+    }
+
+    #[test]
+    fn matcher_cache_evicts_the_least_recently_used_set() {
+        let mut cache = MatcherCache::default();
+        let keys: Vec<String> = (0..MATCHER_CACHE_CAPACITY)
+            .map(|i| build_into(&mut cache, vec![named(&format!("e{i}"), "アリス")]))
+            .collect();
+        // 最初の組を使い直すと、次に古い組が追い出される。
+        assert!(matched_ids(&mut cache, &keys[0]).is_some());
+        build_into(&mut cache, vec![named("extra", "クロエ")]);
+        assert!(matched_ids(&mut cache, &keys[0]).is_some());
+        assert_eq!(matched_ids(&mut cache, &keys[1]), None);
     }
 }

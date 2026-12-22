@@ -304,4 +304,24 @@ describe("detailApi OCC", () => {
     expect(limitMock).not.toHaveBeenCalled();
     expect(invokeMock).not.toHaveBeenCalled();
   });
+
+  it("upsertValue rejects a versioned write to a deleted row before creating it", async () => {
+    selectQueue.push([definition], [], [{ projectId: "p1" }], [existingValue]);
+
+    await expect(
+      upsertValue("e1", "d1", "主人公", { baseVersion: 2 }),
+    ).rejects.toBeInstanceOf(DetailValueVersionConflictError);
+    expect(limitMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("upsertValue maps a missing baseVersion from a concurrent insert", async () => {
+    selectQueue.push([definition], [], [{ projectId: "p1" }]);
+    invokeMock.mockRejectedValueOnce(new Error("BASEVERSION is REQUIRED"));
+
+    await expect(upsertValue("e1", "d1", "主人公")).rejects.toBeInstanceOf(
+      DetailValueVersionConflictError,
+    );
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
 });

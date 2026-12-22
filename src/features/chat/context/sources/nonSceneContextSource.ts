@@ -1,16 +1,10 @@
-import type {
-  CodexContextEntry,
-  CodexContextMetadataEntry,
-  CodexEntry,
-} from "@/features/codex/api";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
+import type { CodexContextEntry, CodexEntry } from "@/features/codex/api";
 import type { ContextDecision } from "@/features/ai-context/types";
-import type {
-  CodexEntryPhase,
-  CodexPhaseDetailOverride,
-} from "@/features/codex/phaseApi";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type {
   ResolvedCodexState,
-  SceneTimeIndex,
   TemporalAnchor,
 } from "@/features/codex/phaseResolver";
 import { formatTimelineContext } from "@/features/codex/phaseResolver";
@@ -18,13 +12,9 @@ import {
   canExposeResolvedCodexIdentity,
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
+  contextSummary,
 } from "@/features/codex/context/resolvedCodexContext";
-import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
-import {
-  closeResolvedCodexForUnresolvableScene,
-  listEntryIdsClosedForAi,
-} from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import {
   collectBudgetedDescendantIds,
   computeChildrenTokenBudget,
@@ -66,11 +56,19 @@ import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailabili
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
 import {
+  assertCodexContextModes,
+  CodexContextReadError,
+  defaultCodexContextSnapshot,
   orderEntriesByIds,
+  recheckCodexContextModes,
+  recordCodexContextModes,
+  rereadCodexContext,
+  resolveCodexContextRows,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
   type CodexContextIndexEntry,
+  type CodexContextReadDeps,
   type CodexNameLookupEntry,
 } from "./codexContextIndex";
 
@@ -114,29 +112,14 @@ export interface CodexScopeBlocks {
   relationExpanded: CodexContext[];
 }
 
-export interface NonSceneContextSourceDeps {
+export interface NonSceneContextSourceDeps extends CodexContextReadDeps {
+  injectionExposure?: InjectionExposureEvidence;
   fetchProjectContext: (projectId: string) => Promise<ProjectContext | null>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
-  listCodexContextMetadata: (
-    projectId: string,
-  ) => Promise<CodexContextMetadataEntry[]>;
   listCodexEntriesByIds: (
     projectId: string,
     ids: readonly string[],
   ) => Promise<CodexContextEntry[]>;
-  getTemporalResolution: (projectId: string) => {
-    sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: unknown;
-  };
-  listPhases: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
-  listPhaseDetailOverrides: (
-    phaseIds: string[],
-  ) => Promise<CodexPhaseDetailOverride[]>;
-  listRawDetailValues: (
-    entryIds: string[],
-  ) => Promise<
-    Array<{ entryId: string; definitionId: string; value: string | null }>
-  >;
   findMentionedEntries: (
     text: string,
     entries: CodexMatchTarget[],
@@ -169,6 +152,10 @@ export interface NonSceneContextSourceDeps {
   loadMapBoardMarkdown: (
     request: NonSceneTurnContextRequest,
     entries: CodexNameLookupEntry[],
+    visibility: {
+      effectiveIndexEntries: readonly CodexContextIndexEntry[];
+      excludedAutoIds: ReadonlySet<string>;
+    },
   ) => Promise<string | undefined>;
 }
 
@@ -179,6 +166,8 @@ export function createNonSceneContextSourceDeps(
     fetchProjectContext: async () => null,
     listCodexEntries: async () => [],
     listCodexContextMetadata: async () => [],
+    listCodexContextSnapshot: (projectId) =>
+      defaultCodexContextSnapshot(projectId, deps),
     listCodexEntriesByIds: async () => [],
     getTemporalResolution: () => ({
       sceneTimeIndex: buildSceneTimeIndex([]),
@@ -260,6 +249,8 @@ function buildChildrenCtxForEntry(
   l4Budget: number,
   excludeIds?: Set<string>,
   resolvedById?: ReadonlyMap<string, ResolvedCodexState>,
+  exposure?: InjectionExposureEvidence,
+  inFocus = false,
 ): string | undefined {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
@@ -267,13 +258,15 @@ function buildChildrenCtxForEntry(
   if (budget <= 0) return undefined;
   const lines: string[] = [];
   let usedTokens = 0;
+  const childIds =
+    AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
   for (const descendant of getDescendantsBFS(entry.id, allEntries)) {
     if (excludeIds?.has(descendant.id)) continue;
     const resolved = resolvedById?.get(descendant.id);
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
-    const resolvedSummary = resolved ? resolved.summary : descendant.summary;
+    const resolvedSummary = contextSummary(descendant, resolved);
     const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
       resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
@@ -283,8 +276,13 @@ function buildChildrenCtxForEntry(
         : `  - ${descendant.name} (${descendant.type}; id: ${descendant.id})`;
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
+    if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
     lines.push(line);
     usedTokens += lineTokens;
+  }
+  if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
+    if (exposure && inFocus) exposure.focusChildren = childIds;
+    else exposure?.children.set(entry.id, childIds);
   }
   return lines.join("\n") || undefined;
 }
@@ -296,8 +294,8 @@ async function enrichWithCustomDetails<T extends CodexContext>(
   deps: NonSceneContextSourceDeps,
 ): Promise<T[]> {
   if (entries.length === 0) return entries;
-  const details = await deps.listContextDetails(
-    entries.map((entry) => entry.id),
+  const details = await rereadCodexContext(() =>
+    deps.listContextDetails(entries.map((entry) => entry.id)),
   );
   const byEntryId = new Map<
     string,
@@ -317,6 +315,9 @@ async function enrichWithCustomDetails<T extends CodexContext>(
         : detailValueToPlainText(effectiveValue);
     if (!value.trim()) continue;
     const values = byEntryId.get(detail.entryId) ?? [];
+    if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
+      deps.injectionExposure?.referenceDetails.add(detail.entryId);
+    }
     values.push({ fieldName: detail.fieldName, value });
     byEntryId.set(detail.entryId, values);
   }
@@ -340,24 +341,6 @@ async function resolveEntriesForContext(
       : [];
   const rawDetails =
     entryIds.length > 0 ? await deps.listRawDetailValues(entryIds) : [];
-  const baseDetailsByEntry = new Map<string, Map<string, string | null>>();
-  for (const detail of rawDetails) {
-    const values = baseDetailsByEntry.get(detail.entryId) ?? new Map();
-    values.set(detail.definitionId, detail.value);
-    baseDetailsByEntry.set(detail.entryId, values);
-  }
-  const { sceneTimeIndex, resolutionMode } = deps.getTemporalResolution(
-    request.projectId,
-  );
-  const resolved = resolveCodexContextsForAi({
-    entries,
-    phases,
-    phaseDetailOverrides: overrides,
-    baseDetailsByEntry,
-    anchor,
-    sceneTimeIndex,
-    resolutionMode,
-  });
   // DR-MP4-41: when the current scene cannot be resolved (no scene, or an id the
   // reading order does not have; the codex scope's latest is not one) the Phases
   // were not applied, so an entry one of them hides is hidden. DR-MP4-46: an entry
@@ -365,19 +348,14 @@ async function resolveEntriesForContext(
   // deleted, archived) is hidden for every anchor, the codex scope's latest
   // included, because the resolver skips such a Phase. Every consumer of this
   // function (the index and the full bodies) reads the mode set here.
-  const closedIds = listEntryIdsClosedForAi({
+  return resolveCodexContextRows(
+    entries,
+    phases,
     anchor,
-    sceneTimeIndex,
-    phasesByEntry: resolved.phasesByEntry,
-  });
-  return {
-    ...resolved,
-    resolvedById: closeResolvedCodexForUnresolvableScene(
-      resolved.resolvedById,
-      closedIds,
-    ),
-    resolutionMode,
-  };
+    deps.getTemporalResolution(request.projectId),
+    overrides,
+    rawDetails,
+  );
 }
 
 async function buildResolvedCodexScopeBlocks(input: {
@@ -433,16 +411,7 @@ async function buildResolvedCodexScopeBlocks(input: {
   const finalContent = extractPlainText(selected.content) || "";
   const timelineText =
     timelinePhases.length > 0
-      ? formatTimelineContext(
-          {
-            name: selected.name,
-            type: selected.type,
-            summary: selected.summary,
-          },
-          timelinePhases,
-          resolved,
-          lang,
-        )
+      ? formatTimelineContext(selected, timelinePhases, resolved, lang)
       : "";
   const childrenContext = buildChildrenCtxForEntry(
     selected,
@@ -450,6 +419,8 @@ async function buildResolvedCodexScopeBlocks(input: {
     60_000,
     new Set([selected.id]),
     resolvedById,
+    AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
+    true,
   );
   const aliases = parseAliases(selected.aliases);
   const tags = parseTags(selected.tagsCache);
@@ -460,7 +431,7 @@ async function buildResolvedCodexScopeBlocks(input: {
     id: selected.id,
     type: selected.type,
     name: selected.name,
-    summary: selected.summary ?? "",
+    summary: resolved.summary ?? "",
     fullContent:
       [finalContent, timelineText].filter(Boolean).join("\n\n") || undefined,
     withChildren: false,
@@ -615,7 +586,7 @@ export async function collectNonSceneContext(
     (entry) => entry.projectId !== request.projectId,
   );
   if (foreignEntry) {
-    throw new Error(
+    throw new CodexContextReadError(
       `non-scene context project mismatch: ${foreignEntry.projectId}`,
     );
   }
@@ -639,11 +610,25 @@ export async function collectNonSceneContext(
     request,
     deps,
   );
+  const reads = recordCodexContextModes(
+    indexEntries,
+    resolvedIndexContexts.resolvedById,
+  );
+  if (AGENT_RUN_NOTIFY_ENABLED)
+    deps.injectionExposure?.read(
+      indexEntries,
+      resolvedIndexContexts.resolvedById,
+      resolvedIndexContexts.phasesByEntry,
+    );
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexContexts.resolvedById.get(entry.id);
       return resolved
-        ? materializeResolvedCodexContext(entry, resolved)
+        ? materializeResolvedCodexContext(
+            entry,
+            resolved,
+            resolvedIndexContexts.phasesByEntry.get(entry.id),
+          )
         : entry;
     },
   );
@@ -729,25 +714,33 @@ export async function collectNonSceneContext(
     entries.filter((entry) => mentionEligibleIds.has(entry.id));
 
   const resolveFullEntries = async (ids: readonly string[]) => {
-    const entries = await deps.listCodexEntriesByIds(
-      request.projectId,
-      uniqueIds(ids),
+    const entries = await rereadCodexContext(() =>
+      deps.listCodexEntriesByIds(request.projectId, uniqueIds(ids)),
     );
     if (entries.some((entry) => entry.projectId !== request.projectId)) {
-      throw new Error(
-        `non-scene context project mismatch: ${entries.find((entry) => entry.projectId !== request.projectId)?.projectId}`,
-      );
+      throw new CodexContextReadError();
     }
-    const resolved = await resolveEntriesForContext(
-      entries,
-      temporalAnchor,
-      request,
-      deps,
+    const resolved = await rereadCodexContext(() =>
+      resolveEntriesForContext(entries, temporalAnchor, request, deps),
     );
+    if (AGENT_RUN_NOTIFY_ENABLED)
+      deps.injectionExposure?.read(
+        entries,
+        resolved.resolvedById,
+        resolved.phasesByEntry,
+      );
     const effective = entries.map((entry) => {
       const state = resolved.resolvedById.get(entry.id);
-      return state ? materializeResolvedCodexContext(entry, state) : entry;
+      return state
+        ? materializeResolvedCodexContext(
+            entry,
+            state,
+            resolved.phasesByEntry.get(entry.id),
+          )
+        : entry;
     });
+    assertCodexContextModes(effectiveIndexById, effective);
+    recordCodexContextModes(entries, resolved.resolvedById, reads);
     const byId = new Map(effective.map((entry) => [entry.id, entry] as const));
     return { effective, byId, resolved };
   };
@@ -1036,7 +1029,7 @@ export async function collectNonSceneContext(
         id: child.id,
         type: child.type,
         name: child.name,
-        summary: child.summary ?? "",
+        summary: contextSummary(child, childResolved) ?? "",
         fullContent: extractPlainText(child.content) || undefined,
         ...(aliases ? { aliases } : {}),
         ...(tags ? { tags } : {}),
@@ -1053,6 +1046,7 @@ export async function collectNonSceneContext(
       l4Budget,
       automaticChildExclusions,
       resolvedContexts.resolvedById,
+      AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
     const aliases = parseAliases(entry.aliases);
     const tags = parseTags(entry.tagsCache);
@@ -1065,7 +1059,7 @@ export async function collectNonSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary: entry.summary ?? "",
+      summary: contextSummary(entry, resolved) ?? "",
       fullContent: extractPlainText(entry.content) || undefined,
       withChildren,
       children: withChildren ? children : undefined,
@@ -1191,8 +1185,8 @@ export async function collectNonSceneContext(
     ...alwaysNotDetected,
   ].map((entry) => {
     const aliases = parseAliases(entry.aliases);
-    const summary = entry.summary ?? "";
     const resolved = resolvedContexts.resolvedById.get(entry.id);
+    const summary = contextSummary(entry, resolved) ?? "";
     const phases = resolvedContexts.phasesByEntry.get(entry.id) ?? [];
     const activePhase = resolved?.activePhaseId
       ? phases.find((phase) => phase.id === resolved.activePhaseId)
@@ -1218,6 +1212,7 @@ export async function collectNonSceneContext(
       l4Budget,
       allPinnedIds,
       resolvedContexts.resolvedById,
+      AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
     return childrenContext ? { ...context, childrenContext } : context;
   });
@@ -1238,16 +1233,26 @@ export async function collectNonSceneContext(
   const mapBoardMarkdown = await deps.loadMapBoardMarkdown(
     request,
     mapIdentityEligibleIndexEntries,
+    { effectiveIndexEntries, excludedAutoIds },
   );
   let activeTabContent: BuildSystemPromptInput["activeTabContent"];
   try {
     if (visibleActiveTabCodexId) {
       const entry = effectiveById.get(visibleActiveTabCodexId);
       if (entry) {
+        if (AGENT_RUN_NOTIFY_ENABLED && deps.injectionExposure) {
+          deps.injectionExposure.activeTabId = entry.id;
+        }
         activeTabContent = {
           type: "codex",
           title: entry.name,
-          content: extractPlainText(entry.content) || entry.summary || "",
+          content:
+            extractPlainText(entry.content) ||
+            contextSummary(
+              entry,
+              resolvedContexts.resolvedById.get(entry.id),
+            ) ||
+            "",
         };
       }
     } else if (
@@ -1315,6 +1320,12 @@ export async function collectNonSceneContext(
     };
   }
 
+  await recheckCodexContextModes(
+    request.projectId,
+    reads,
+    temporalAnchor,
+    deps,
+  );
   return {
     promptInput: {
       approvedCodexRanker,

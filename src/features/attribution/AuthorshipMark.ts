@@ -30,6 +30,9 @@ export const AuthorshipMark = Mark.create({
   // back across an inclusive:false mark boundary and replace the paragraph.
   // AiEditedPlugin removes inherited ai/unknown attribution after composition.
   inclusive: true,
+  // 改行（Enter、Shift+Enter）で、出どころを次の行へ持ち越さない。持ち越すと、直接打った
+  // 人の文が AI や不明の文として記録される（AiEditedPlugin は持ち越した印を見ない）。
+  keepOnSplit: false,
 
   addAttributes() {
     return {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Node } from "@xyflow/react";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import {
   chatSessionPinnedCodex,
@@ -147,9 +148,9 @@ describe("collectAiBranchSeeds（同期の snapshot。今の形）", () => {
       branches as never,
     );
     expect(seeds).toEqual([
-      { type: "scene", title: "第一場", body: "あらすじ" },
-      { type: "scene", title: "(無題)", body: undefined },
-      { type: "note", title: "メモ", body: undefined },
+      { type: "scene", title: "第一場", body: "あらすじ", treeNodeId: "s1" },
+      { type: "scene", title: "(無題)", body: undefined, treeNodeId: "s2" },
+      { type: "note", title: "メモ", body: undefined, treeNodeId: "n1" },
       { type: "sticky", title: "付箋", body: "付箋の本文" },
       { type: "snippet", title: "断片", body: "断片の本文" },
       { type: "ai_branch", title: "短い依頼", body: undefined },
@@ -186,6 +187,26 @@ describe("collectAiBranchSeeds（同期の snapshot。今の形）", () => {
         body: "summary-d",
         codexEntryId: "d",
       },
+    ]);
+  });
+
+  it("文書の概要を平文にし、空段落なら本文を種にする", () => {
+    setStores({
+      codex: [
+        storeEntry("a", "mentioned", {
+          summary: summaryDocFromPlain(" 一行目\n二行目 "),
+        }),
+        storeEntry("b", "mentioned", {
+          summary: summaryDocFromPlain(""),
+          content: pm("テストの本文"),
+        }),
+      ],
+    });
+
+    const seeds = collectAiBranchSeeds(nodesOf("codex:a", "codex:b"), [], []);
+    expect(seeds.map((seed) => seed.body)).toEqual([
+      "一行目\n二行目",
+      "テストの本文",
     ]);
   });
 
@@ -242,6 +263,26 @@ describe("fetchActiveSessionSpotlight（今の形）", () => {
       },
       { type: "snippet", title: "断片", body: "断片本文" },
       { type: "sticky", title: "(Sticky)", body: "付箋本文" },
+    ]);
+  });
+
+  it("Codex の pin も文書の概要を平文にしてから本文へ fallback する", async () => {
+    vi.spyOn(chatApi, "listPinnedCodexEntries").mockResolvedValue([
+      storeEntry("a", "mentioned", {
+        summary: summaryDocFromPlain("テストの概要"),
+      }),
+      storeEntry("b", "mentioned", {
+        summary: summaryDocFromPlain(""),
+        content: pm("テストの本文"),
+      }),
+    ] as never);
+    vi.spyOn(chatApi, "listPinnedSnippetEntries").mockResolvedValue([]);
+    vi.spyOn(chatApi, "listPinnedStickyEntries").mockResolvedValue([]);
+
+    const pins = await fetchActiveSessionSpotlight();
+    expect(pins.map((pin) => pin.body)).toEqual([
+      "テストの概要",
+      "テストの本文",
     ]);
   });
 

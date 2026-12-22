@@ -1,11 +1,19 @@
 import { useTreeStore } from "@/features/tree/treeStore";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { getProject } from "@/features/project/api";
 import { streamInlineAiText } from "./streamInlineAiText";
+import {
+  isUnplacedBeatLoading,
+  pendingUnplacedBeatLoad,
+  keepBeatsThroughLoad,
+} from "./unplacedBeatLoad";
+import { bindInlineAiPrompt } from "../inlineAi/inlineAiPhaseBody";
+import { documentKeyForEditor } from "../document/documentKey";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { isBeatType, type BeatType } from "./beatTypes";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import i18next from "@/lib/i18n";
 import {
   blockUnplacedBeatEditing,
@@ -95,11 +103,27 @@ export async function generateBeatsFromSynopsis(
     // ignore
   }
   const lang = project?.language ?? "ja";
+  try {
+    await ensurePromptsForLanguage(lang);
+  } catch {
+    // 英語の指示文が読めない時は、生成を止めて知らせる（日本語へは落とさない）。
+    callbacks?.onError?.(i18next.t("chat.englishPromptsUnavailable"));
+    return;
+  }
 
-  const messages = getPromptCatalog(
-    lang,
-  ).beatGenerate.buildGenerateBeatsMessages(projectTitle, sceneTitle, synopsis);
+  const messages = bindInlineAiPrompt(
+    getPromptCatalog(lang).beatGenerate.buildGenerateBeatsMessages(
+      projectTitle,
+      sceneTitle,
+      synopsis,
+    ),
+    documentKeyForEditor("scene", sceneId),
+  );
 
+  if (await blockHiddenNote(sceneId)) {
+    callbacks?.onDone?.();
+    return;
+  }
   if (stopped()) return;
   callbacks?.onStart?.();
 
@@ -112,7 +136,8 @@ export async function generateBeatsFromSynopsis(
     auditPathId: "beats_from_synopsis",
   });
   if (!result.ok) {
-    callbacks?.onError?.(result.error);
+    if (result.phaseBodyBlocked) callbacks?.onDone?.();
+    else callbacks?.onError?.(result.error);
     return;
   }
 
@@ -130,17 +155,46 @@ export async function generateBeatsFromSynopsis(
   );
   if (stopped()) return;
   const store = useUnplacedBeatsStore.getState();
+  const added: Parameters<typeof store.addBeat>[1][] = [];
   for (const rb of rawBeats) {
     const instructions =
-      typeof rb.instructions === "string" ? rb.instructions.trim() : "";
+      typeof rb?.instructions === "string" ? rb.instructions.trim() : "";
     if (!instructions) continue;
-    store.addBeat(sceneId, {
+    added.push({
       id: crypto.randomUUID(),
       beatType: toBeatType(rb.beatType),
       pov: null,
       collapsed: false,
       content: [{ type: "text", text: instructions }],
     });
+  }
+
+  // 読込み中でもすぐ足し、読込みが列を置き換えても残す（Grid の書込みが一緒に運べる）。
+  const loading = isUnplacedBeatLoading(sceneId);
+  const release = keepBeatsThroughLoad(added);
+  try {
+    for (const beat of added) store.addBeat(sceneId, beat);
+    if (loading) {
+      // 一方を待つ間にもう一方が始まっても、差分と読込みの両方が終わるまで待つ。
+      for (;;) {
+        await waitForUnplacedBeatUnlock(sceneId);
+        const pending = pendingUnplacedBeatLoad(sceneId);
+        if (!pending) break;
+        await pending;
+      }
+      // 読込み中に足した分は未保存の印が無いので付ける。
+      try {
+        assertAiOperationAuthorityCurrent(
+          auditAuthority,
+          useTreeStore.getState().projectId,
+        );
+        for (const beat of added) store.updateBeat(sceneId, beat.id, {});
+      } catch {
+        // 読込み待ちの間に作品を離れた。切替先には何もしない。
+      }
+    }
+  } finally {
+    release();
   }
 
   callbacks?.onDone?.();

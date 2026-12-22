@@ -79,6 +79,42 @@ describe("invoke のディスパッチ順（isTauri → isElectron → browser-m
 });
 
 describe("envelope 解封 = typed error + legacy wire compatibility", () => {
+  it.each(["open_workspace", "restore_backup", "restore_recovery_candidate"])(
+    "%s: 型付きの当該命令の失敗だけを発行前拒否として渡す",
+    async (command) => {
+      const { invoke, isUnsettledSaveError } = await import("./tauri");
+      const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
+      const info = {
+        code,
+        message: code,
+        outcome: "failed",
+        retryable: false,
+        details: { bindingToken: "old" },
+      } as const;
+      const bridge = installBridge();
+      for (const errorInfo of [
+        info,
+        undefined,
+        { ...info, outcome: "unknown" },
+        { ...info, retryable: true },
+        { ...info, code: "WORKSPACE_SWITCHING" },
+      ]) {
+        bridge.invoke.mockResolvedValueOnce({
+          ok: false,
+          error: code,
+          errorInfo,
+        });
+        const error: unknown = await invoke(command).catch((e: unknown) => e);
+        expect(isUnsettledSaveError(error, command)).toBe(errorInfo === info);
+        expect(isUnsettledSaveError(error, "another_command")).toBe(false);
+        if (isUnsettledSaveError(error, command)) {
+          expect(error.details).toEqual(info.details);
+          expect(String(error)).toBe(code);
+        }
+      }
+    },
+  );
+
   it("legacy error 文字列を code 付き IpcInvokeError に正規化する", async () => {
     installBridge({
       invoke: vi
@@ -162,6 +198,29 @@ describe("envelope 解封 = typed error + legacy wire compatibility", () => {
     expect(String(caught)).not.toContain("WORKSPACE_SWITCHING");
   });
 
+  it("timelapse authority change is a non-retryable typed IPC failure", async () => {
+    installBridge({
+      invoke: vi.fn().mockResolvedValue({
+        ok: false,
+        error:
+          "TIMELAPSE_APPEND_AUTHORITY_CHANGED: workspace authority changed",
+        errorInfo: {
+          code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+          message:
+            "TIMELAPSE_APPEND_AUTHORITY_CHANGED: workspace authority changed",
+          retryable: false,
+          outcome: "failed",
+        },
+      }),
+    });
+    const { invoke } = await import("./tauri");
+    await expect(invoke("timelapse_append_batch", {})).rejects.toMatchObject({
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+      retryable: false,
+      outcome: "failed",
+    });
+  });
+
   it("NEX_EXISTENCE_SYNC_FAILED は Native が付ける符号と同じ文字列（SRD/1 HK2）", () => {
     const native = readFileSync(
       path.resolve(
@@ -189,6 +248,26 @@ describe("envelope 解封 = typed error + legacy wire compatibility", () => {
       outcome: "failed",
     });
   });
+
+  it.each(["", "Error invoking remote method: "])(
+    "reports added Codex content as a confirmed history refusal with prefix %j",
+    async (prefix) => {
+      installBridge({
+        invoke: vi.fn().mockResolvedValue({
+          ok: false,
+          error: `${prefix}CODEX_HISTORY_CONTENT_ADDED: Codex history deletion refused`,
+        }),
+      });
+      const { invoke } = await import("./tauri");
+      await expect(
+        invoke("agent_apply_undo_journal", { payload: {} }),
+      ).rejects.toMatchObject({
+        code: "CODEX_HISTORY_CONTENT_ADDED",
+        retryable: false,
+        outcome: "failed",
+      });
+    },
+  );
 
   it("RERANKER_BUSYをretryableなtyped errorへ正規化する", async () => {
     installBridge({
@@ -899,6 +978,8 @@ describe("caller timeout policy（electron 分岐）", () => {
     "nir1_entity_relation_revision_read_current",
     "nir1_entity_relation_revision_restore",
     "nir1_change_review_read",
+    "codex_state_history_list",
+    "narrative_structure_health_list",
     "narrative_scene_body_declaration_state",
     "get_model_capability_snapshot",
   ])(

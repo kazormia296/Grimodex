@@ -233,6 +233,20 @@ describe("seedProjectSettingsFromDefaults", () => {
     mockGlobalSettingsRepository();
   });
 
+  it("既定値に混ざっていても新規作品に提案の印を引き継がない", async () => {
+    const key = "editor.deferredProse.stage-1";
+    globalSettingsHarness.setSettings({
+      projectDefaults: { [key]: "1", "export.format": "docx" },
+    });
+    const { getProjectSetting } = await import("./api");
+    const { seedProjectSettingsFromDefaults } = await import("./migration");
+    await seedProjectSettingsFromDefaults();
+    expect(await getProjectSetting("default-project", key)).toBeNull();
+    expect(await getProjectSetting("default-project", "export.format")).toBe(
+      "docx",
+    );
+  });
+
   it("is a no-op when projectDefaults is empty", async () => {
     globalSettingsHarness.setSettings({ projectDefaults: {} });
     const { getProjectSetting } = await import("./api");

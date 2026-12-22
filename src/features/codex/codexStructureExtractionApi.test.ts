@@ -113,6 +113,8 @@ import {
   CODEX_STRUCTURE_PROPOSAL_SET_KIND,
   CODEX_STRUCTURE_REVIEW_ARTIFACT_KIND,
   decideCodexStructureProposal,
+  rebindCodexStructureProposal,
+  refreshCodexStructureReviewAfterRuleReapply,
   resetCodexStructureExtractionApiCachesForTests,
   resolveCodexStructureBinding,
   reviseCodexStructureProposal,
@@ -1682,7 +1684,10 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
     }
 
     function publish(
-      proposals: ReturnType<typeof bindRow | typeof createRow>[],
+      proposals: (ReturnType<typeof bindRow | typeof createRow> & {
+        learnedRuleChanged?: boolean;
+        identityRuleExcluded?: boolean;
+      })[],
     ) {
       useCodexStructureExtractionStore.getState().setProjection({
         runId: "run-1",
@@ -1758,6 +1763,147 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
       });
       expect(stored("b1")?.bulkApprovedExactBind).toBe(true);
       expect(stored("c1")?.bulkApprovedExactBind).toBe(false);
+    });
+
+    it("覚えた規則が変わった提案は、新規作成も結び付けも対象にしない", async () => {
+      publish([
+        { ...createRow("c1", "ミナ"), learnedRuleChanged: true },
+        {
+          ...bindRow("b1", "リク", "K0003", "ne-b1"),
+          learnedRuleChanged: true,
+        },
+        bindRow("b2", "ソラ", "K0005", "ne-b2"),
+      ]);
+      const result = await bulkApproveSafeCodexStructureProposals({
+        entries: LIVE_ENTRIES,
+      });
+      expect(result).toMatchObject({ approved: 1, excluded: [], failed: [] });
+      expect(stored("b2")?.status).toBe("approved");
+      expect(stored("c1")?.status).toBe("unreviewed");
+      expect(stored("b1")?.status).toBe("unreviewed");
+    });
+
+    it("現行の負の規則に当たる結び付けは対象にせず、他の結び付けを承認する", async () => {
+      publish([
+        {
+          ...bindRow("b1", "リク", "K0003", "ne-b1"),
+          identityRuleExcluded: true,
+        },
+        {
+          ...bindRow("b2", "ソラ", "K0005", "ne-b2"),
+          identityRuleExcluded: false,
+        },
+      ]);
+
+      const result = await bulkApproveSafeCodexStructureProposals({
+        entries: LIVE_ENTRIES,
+      });
+      expect(result).toMatchObject({ approved: 1, excluded: [], failed: [] });
+      expect(stored("b1")?.status).toBe("unreviewed");
+      expect(stored("b2")?.status).toBe("approved");
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("表記の編集で除外の印を外し、同じ表記と結び先の編集では保持する", async () => {
+      publish([
+        {
+          ...bindRow("b1", "リク", "K0003", "ne-b1"),
+          identityRuleExcluded: true,
+        },
+      ]);
+      appendRevisionMock
+        .mockResolvedValueOnce({ revisionId: "rev-same" })
+        .mockResolvedValueOnce({ revisionId: "rev-renamed" });
+      await reviseCodexStructureProposal({
+        proposalId: "b1",
+        patch: { canonicalName: "リク", typeRef: "T0001" },
+      });
+      expect(stored("b1")?.identityRuleExcluded).toBe(true);
+      await expect(
+        decideCodexStructureProposal({ proposalId: "b1", status: "approved" }),
+      ).rejects.toThrow("Cannot approve Entity");
+      await reviseCodexStructureProposal({
+        proposalId: "b1",
+        patch: { canonicalName: "ネル" },
+      });
+      expect(stored("b1")?.identityRuleExcluded).toBe(false);
+      await decideCodexStructureProposal({
+        proposalId: "b1",
+        status: "approved",
+        entries: LIVE_ENTRIES,
+      });
+      expect(stored("b1")?.status).toBe("approved");
+    });
+
+    it("別の項目への結び直しで除外の印を外し、個別に承認できる", async () => {
+      publish([
+        {
+          ...bindRow("b1", "リク", "K0003", "ne-b1"),
+          identityRuleExcluded: true,
+        },
+      ]);
+      appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-rebound" });
+      await rebindCodexStructureProposal({
+        proposalId: "b1",
+        entityRef: "K0005",
+      });
+      expect(stored("b1")?.identityRuleExcluded).toBe(false);
+      expect(stored("b1")?.proposal.payload.binding).toMatchObject({
+        entityRef: "K0005",
+      });
+      await decideCodexStructureProposal({
+        proposalId: "b1",
+        status: "approved",
+        entries: LIVE_ENTRIES,
+      });
+      expect(stored("b1")?.status).toBe("approved");
+    });
+
+    it("編集キューの中で除外が判明した行を失敗に数えず、後続の承認を続ける", async () => {
+      publish([
+        bindRow("b1", "リク", "K0003", "ne-b1"),
+        bindRow("b2", "ソラ", "K0005", "ne-b2"),
+      ]);
+      let finishEdit!: () => void;
+      const pendingEdit = new Promise<void>((resolve) => {
+        finishEdit = resolve;
+      });
+      appendRevisionMock.mockImplementationOnce(async () => {
+        await pendingEdit;
+        const store = useCodexStructureExtractionStore.getState();
+        const projection = store.projection!;
+        store.setProjection({
+          ...projection,
+          proposals: projection.proposals.map((row) =>
+            row.proposalId === "b1"
+              ? { ...row, identityRuleExcluded: true }
+              : row,
+          ),
+        });
+        return { revisionId: "rev-excluded" };
+      });
+      let edit: Promise<void> | undefined;
+      const bulk = bulkApproveSafeCodexStructureProposals({
+        readEntries: async () => {
+          edit = reviseCodexStructureProposal({
+            proposalId: "b1",
+            patch: { typeRef: "T0001" },
+          });
+          return LIVE_ENTRIES;
+        },
+      });
+      await vi.waitFor(() =>
+        expect(appendRevisionMock).toHaveBeenCalledTimes(1),
+      );
+      finishEdit();
+      await edit;
+      expect(await bulk).toMatchObject({
+        approved: 1,
+        failed: [],
+        excluded: [{ proposalId: "b1", reason: "no-longer-safe" }],
+      });
+      expect(stored("b1")?.status).toBe("unreviewed");
+      expect(stored("b2")?.status).toBe("approved");
     });
 
     it("run の後に同名の別 Entry が足されていたら結び付けを外して報告し、新規作成は通す", async () => {
@@ -2186,6 +2332,169 @@ describe("reviseCodexStructureProposal concurrency", () => {
     ).toEqual([{ surface: "姉ちゃん", kind: "kinship" }]);
   });
 
+  describe("refreshCodexStructureReviewAfterRuleReapply", () => {
+    /** Native が提案の版 `revisionId` を返す状態にする（seedEditableEntity の提案と同じ run）。 */
+    function nativeReviewAt(revisionId: string) {
+      const payload = createNewBindCodexEntityProposal(
+        {
+          narrativeEntityId: "ne-1",
+          canonicalName: "ライカ",
+          aliases: [],
+          coarseClass: "person",
+          typeResolution: { status: "resolved", typeRef: "T0001" },
+          binding: {
+            kind: "create-new",
+            entry: { name: "ライカ", aliases: [], summary: null },
+          },
+        },
+        { proposalId: "prop-edit" },
+      ).payload;
+      getRunMock.mockResolvedValue({
+        run: {
+          runId: "run-edit",
+          projectId: "p1",
+          surfacePathId: CODEX_STRUCTURE_EXTRACT_SURFACE_PATH,
+          scopeJson: { folderId: "folder-a" },
+          status: "completed",
+          coverageJson: {},
+          outcomeSummaryJson: null,
+          createdAt: "t",
+          startedAt: null,
+          completedAt: null,
+          version: 0,
+        },
+        tasks: [],
+        taskCounts: {
+          queued: 0,
+          running: 0,
+          completed: 1,
+          failed: 0,
+          cancelled: 0,
+        },
+      });
+      getRunReviewBundleMock.mockResolvedValue({
+        runId: "run-edit",
+        projectId: "p1",
+        artifacts: [
+          {
+            artifactId: "art-refresh",
+            runId: "run-edit",
+            taskId: "t1",
+            attemptId: "a1",
+            artifactKind: CODEX_STRUCTURE_REVIEW_ARTIFACT_KIND,
+            payloadStorage: "inline-json",
+            payloadJson: {
+              proposalSetId: "ps-1",
+              evidenceByProposalId: {
+                "prop-edit": [
+                  {
+                    anchorId: "a1",
+                    quote: "ライカ",
+                    documentRef: "D1",
+                    method: "exact",
+                  },
+                ],
+              },
+            },
+            payloadRef: null,
+            payloadDigest: null,
+            createdAt: "t",
+          },
+        ],
+        proposalSet: {
+          proposalSetId: "ps-1",
+          runId: "run-edit",
+          projectId: "p1",
+          setKind: CODEX_STRUCTURE_PROPOSAL_SET_KIND,
+          status: "draft",
+          summaryJson: {
+            proposalCount: 1,
+            catalog: { entities: [], types: [] },
+            existingRelations: [],
+            relationDependencies: {},
+          },
+          createdAt: "t",
+          updatedAt: "t",
+          version: 0,
+        },
+        proposals: [
+          {
+            proposalId: "prop-edit",
+            proposalSetId: "ps-1",
+            proposalKey: "ne-1",
+            kind: CODEX_ENTITY_BIND_PROPOSAL_KIND,
+            status: "unreviewed",
+            payloadJson: buildCodexReviewRevisionEnvelope({
+              reviewPayload: payload,
+            }) as unknown as Record<string, unknown>,
+            currentRevisionId: revisionId,
+            createdAt: "t",
+            updatedAt: "t",
+            latestDecision: null,
+          },
+        ],
+      });
+    }
+
+    beforeEach(() => {
+      resetNarrativeArtifactIndexForTests();
+      getRunReviewBundleMock.mockReset();
+    });
+
+    it("確認画面が開いていなければ、Native を読まない", async () => {
+      await expect(
+        refreshCodexStructureReviewAfterRuleReapply(),
+      ).resolves.toBeUndefined();
+      expect(getRunReviewBundleMock).not.toHaveBeenCalled();
+    });
+
+    it("開いている確認画面を、閉じずに Native の今の版へ差し替える", async () => {
+      seedEditableEntity();
+      nativeReviewAt("rev-2");
+      await refreshCodexStructureReviewAfterRuleReapply();
+      const state = useCodexStructureExtractionStore.getState();
+      expect(state.projection?.runId).toBe("run-edit");
+      expect(state.projection?.proposals[0]?.revisionId).toBe("rev-2");
+    });
+
+    it("読み直せなければ呼び手に投げ、今の画面はそのままにする", async () => {
+      seedEditableEntity();
+      getRunMock.mockRejectedValue(new Error("native down"));
+      await expect(
+        refreshCodexStructureReviewAfterRuleReapply(),
+      ).rejects.toThrow("native down");
+      expect(
+        useCodexStructureExtractionStore.getState().projection?.proposals[0]
+          ?.revisionId,
+      ).toBe("rev-1");
+    });
+
+    it("進行中の提案の編集が終わってから読む（古い版を読まない）", async () => {
+      seedEditableEntity();
+      nativeReviewAt("rev-2");
+      let release: (() => void) | undefined;
+      appendHumanDecisionMock.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const deciding = decideCodexStructureProposal({
+        proposalId: "prop-edit",
+        status: "rejected",
+        kind: "entity",
+      });
+      await vi.waitFor(() => expect(release).toEqual(expect.any(Function)));
+      const refreshing = refreshCodexStructureReviewAfterRuleReapply();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(getRunReviewBundleMock).not.toHaveBeenCalled();
+      release!();
+      await deciding;
+      await refreshing;
+      expect(getRunReviewBundleMock).toHaveBeenCalled();
+    });
+  });
+
   it("serializes decide and revise on the same proposal queue", async () => {
     seedEditableEntity();
     const order: string[] = [];
@@ -2513,6 +2822,57 @@ describe("already-satisfied Relation auto-decision queue", () => {
         ?.revisionId,
     ).toBe("rev-e2b");
   });
+
+  it.each(["rejected", "deferred", "held"] as const)(
+    "%s の関係は登録済みになっても作者の判断を維持し、承認で重複を作らない",
+    async (status) => {
+      seedBindingRematchProjection();
+      const store = useCodexStructureExtractionStore.getState();
+      const projection = store.projection!;
+      store.setProjection({
+        ...projection,
+        relationProposals: projection.relationProposals.map((row) => ({
+          ...row,
+          status,
+        })),
+      });
+      appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-e2b" });
+      appendHumanDecisionMock.mockReset().mockResolvedValue({});
+      reviseAndDecideAsHumanMock.mockReset();
+
+      await resolveCodexStructureBinding({
+        proposalId: "ent-2",
+        resolution: { kind: "bind-existing", entityRef: "K0002" },
+      });
+      const relation =
+        useCodexStructureExtractionStore.getState().projection!
+          .relationProposals[0]!;
+      expect(relation.status).toBe(status);
+      expect(appendDecisionMock).not.toHaveBeenCalled();
+      await expect(
+        decideCodexStructureProposal({
+          proposalId: "rel-1",
+          kind: "relation",
+          status: "approved",
+        }),
+      ).rejects.toThrow(/already-satisfied/);
+      expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+      expect(appendHumanDecisionMock).not.toHaveBeenCalled();
+      if (status !== "rejected") {
+        await decideCodexStructureProposal({
+          proposalId: "rel-1",
+          kind: "relation",
+          status: "rejected",
+        });
+        expect(appendHumanDecisionMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            revisionId: "rev-rel-1",
+            decision: "rejected",
+          }),
+        );
+      }
+    },
+  );
 
   it("keeps Entity Binding success when Relation auto-decision fails", async () => {
     seedBindingRematchProjection();
@@ -4038,5 +4398,338 @@ describe("applyCodexStructureExtractionReview: 古くなった結び付けの除
       kind: "codex.entity.bind-existing",
       payload: { baseVersion: 7 },
     });
+  });
+});
+
+describe("relation approval duplicate serialization", () => {
+  beforeEach(() => {
+    resetCodexStructureExtractionStoreForTests();
+    resetCodexStructureExtractionApiCachesForTests();
+    reviseAndDecideAsHumanMock.mockReset().mockResolvedValue({
+      proposalId: "rel-b",
+      revisionId: "rev-rel-b-2",
+      revisionNumber: 2,
+      decisionId: "d-rel-b",
+      decision: "approved",
+      status: "approved",
+    });
+    getRunReviewBundleMock
+      .mockReset()
+      .mockRejectedValue(new Error("no bundle"));
+  });
+
+  function bindRow(
+    proposalId: string,
+    narrativeEntityId: string,
+    entityRef: string,
+    entryId: string,
+  ) {
+    const proposal = bindExistingCodexEntityProposal(
+      {
+        narrativeEntityId,
+        canonicalName: narrativeEntityId,
+        aliases: [],
+        coarseClass: "person",
+        typeResolution: { status: "resolved", typeRef: "T0001" },
+        binding: {
+          kind: "bind-existing",
+          entityRef,
+          enrichment: { aliasesToAdd: [], summary: { kind: "leave" } },
+        },
+      },
+      { proposalId },
+    );
+    return {
+      proposalId,
+      revisionId: `rev-${proposalId}`,
+      proposalKey: proposalId,
+      status: "approved" as const,
+      applicability: "applicable" as const,
+      displayTitle: narrativeEntityId,
+      proposal,
+      evidence: [],
+      safety: buildCodexEntityProposalSafetyFlags({
+        bindingKind: "bind-existing",
+        typeStatus: "resolved",
+        evidenceMethods: [],
+        hasExistingCandidates: true,
+        hasProperNameMention: true,
+        aliasesAllExplicit: true,
+      }),
+      compiledOperation: {
+        kind: "codex.entity.bind-existing",
+        payload: { entryId },
+      },
+    };
+  }
+
+  function relationRow(
+    proposalId: string,
+    subjectEntityId: string,
+    objectEntityId: string,
+  ) {
+    const proposal = createCodexRelationProposalFromHypothesis({
+      hypothesis: {
+        hypothesisId: `hyp-${proposalId}`,
+        observationRefs: [],
+        subjectResolved: true,
+        objectResolved: true,
+        payload: {
+          subjectEntityId,
+          objectEntityId,
+          predicate: "knows",
+          family: "social",
+          validity: "current",
+          directionality: "directed",
+          forwardLabelSuggestion: "知人",
+          inverseLabelSuggestion: "知られる",
+        },
+        epistemic: {
+          polarity: "affirmed",
+          commitment: "story-fact",
+          support: "direct",
+          narrativeFrame: "primary",
+        },
+      },
+      gate: { kind: "proposal", validity: "current" },
+      logicalRef: proposalId,
+      relation: {
+        relationType: "knows",
+        directionality: "directed",
+        forwardLabel: "知人",
+        inverseLabel: "知られる",
+      },
+      dependencyProposalIds: [],
+      createId: () => proposalId,
+    })!;
+    return {
+      proposalId,
+      revisionId: `rev-${proposalId}`,
+      proposalKey: proposalId,
+      status: "unreviewed" as const,
+      applicability: "applicable" as const,
+      displayTitle: "知人",
+      proposal,
+      evidence: [],
+      subjectLabel: subjectEntityId,
+      objectLabel: objectEntityId,
+    };
+  }
+
+  function showRelations(
+    relationProposals: readonly ReturnType<typeof relationRow>[],
+  ) {
+    useCodexStructureExtractionStore.getState().setProjection({
+      runId: "run-relations",
+      projectId: "p1",
+      workspacePath: "/w",
+      openRevision: 1,
+      proposalSetId: "ps-relations",
+      status: "completed",
+      coverage: {},
+      taskCounts: {
+        queued: 0,
+        running: 0,
+        completed: 1,
+        failed: 0,
+        cancelled: 0,
+      },
+      proposals: [
+        bindRow("left-a", "ne-left-a", "K-left", "entry-same"),
+        bindRow("left-b", "ne-left-b", "K-left", "entry-same"),
+        bindRow("right", "ne-right", "K-right", "entry-other"),
+      ],
+      relationProposals: [...relationProposals],
+      baseDetailProposals: [],
+      phaseProposals: [],
+      entityCount: 3,
+      relationCount: 2,
+      baseDetailCount: 0,
+      phaseCount: 0,
+      unresolvedCount: 2,
+      approvedCount: 3,
+      catalog: {
+        entities: [
+          {
+            ref: "K-left",
+            sourceKey: "entry-same",
+            name: "Left",
+            typeRef: "T0001",
+          },
+          {
+            ref: "K-right",
+            sourceKey: "entry-other",
+            name: "Right",
+            typeRef: "T0001",
+          },
+        ],
+        types: [],
+      },
+      existingRelations: [],
+    });
+  }
+
+  it("rejects the second unawaited approval and clears its sibling when the owner is reset", async () => {
+    showRelations([
+      relationRow("rel-b", "ne-left-a", "ne-right"),
+      relationRow("rel-a", "ne-left-b", "ne-right"),
+    ]);
+
+    const first = decideCodexStructureProposal({
+      proposalId: "rel-b",
+      status: "approved",
+      kind: "relation",
+    });
+    const second = decideCodexStructureProposal({
+      proposalId: "rel-a",
+      status: "approved",
+      kind: "relation",
+    });
+    await expect(first).resolves.toBeUndefined();
+    await expect(second).rejects.toThrow(
+      "Cannot approve Relation rel-a: 同じ内容の関係を承認済みです",
+    );
+    expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1);
+
+    useCodexStructureExtractionStore
+      .getState()
+      .updateRelationProposalStatus("rel-b", "unreviewed");
+    const sibling = useCodexStructureExtractionStore
+      .getState()
+      .projection?.relationProposals.find(
+        ({ proposalId }) => proposalId === "rel-a",
+      );
+    expect(sibling).toMatchObject({ applicability: "applicable" });
+    expect(sibling?.blockedReason).toBeUndefined();
+  });
+
+  it.each([
+    [
+      { learnedRuleChanged: true },
+      "覚えた規則が変わっています。もう一度解析してください",
+    ],
+    [{ identityRuleExcluded: true }, "NEX_CODEX_IDENTITY_RULE_EXCLUDED"],
+  ] as const)(
+    "規則で止まった項目の提案 %j は承認できず、拒否はできる",
+    async (flag, reason) => {
+      appendHumanDecisionMock.mockReset().mockResolvedValue(undefined);
+      showRelations([]);
+      const store = useCodexStructureExtractionStore.getState();
+      store.setProjection({
+        ...store.projection!,
+        proposals: store.projection!.proposals.map((proposal) =>
+          proposal.proposalId === "left-a"
+            ? {
+                ...proposal,
+                status: "unreviewed" as const,
+                ...flag,
+              }
+            : proposal,
+        ),
+      });
+
+      await expect(
+        decideCodexStructureProposal({
+          proposalId: "left-a",
+          status: "approved",
+        }),
+      ).rejects.toThrow(`Cannot approve Entity left-a: ${reason}`);
+      expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+
+      await decideCodexStructureProposal({
+        proposalId: "left-a",
+        status: "rejected",
+      });
+      expect(appendHumanDecisionMock).toHaveBeenCalledWith(
+        expect.objectContaining({ proposalId: "left-a", decision: "rejected" }),
+      );
+    },
+  );
+
+  it("止めた行は却下でき、承認した側を却下すると承認できるようになる", async () => {
+    appendHumanDecisionMock.mockReset().mockResolvedValue(undefined);
+    showRelations([
+      relationRow("rel-b", "ne-left-a", "ne-right"),
+      relationRow("rel-a", "ne-left-b", "ne-right"),
+    ]);
+    const row = (id: string) =>
+      useCodexStructureExtractionStore
+        .getState()
+        .projection?.relationProposals.find(
+          ({ proposalId }) => proposalId === id,
+        );
+    const decide = (proposalId: string, status: "approved" | "rejected") =>
+      decideCodexStructureProposal({ proposalId, status, kind: "relation" });
+
+    await decide("rel-b", "approved");
+    await decide("rel-a", "rejected");
+    expect(row("rel-a")).toMatchObject({
+      status: "rejected",
+      applicability: "blocked",
+      blockedReason: "同じ内容の関係を承認済みです",
+    });
+    expect(appendHumanDecisionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ proposalId: "rel-a", decision: "rejected" }),
+    );
+
+    await decide("rel-b", "rejected");
+    expect(row("rel-a")).toMatchObject({
+      status: "rejected",
+      applicability: "applicable",
+    });
+    expect(row("rel-a")?.blockedReason).toBeUndefined();
+  });
+
+  it("keeps the click order of one Relation while another approval is in flight", async () => {
+    // 向きが逆の 2 本は別の内容なので、両方とも承認できる。
+    showRelations([
+      relationRow("rel-x", "ne-left-a", "ne-right"),
+      relationRow("rel-y", "ne-right", "ne-left-a"),
+    ]);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    reviseAndDecideAsHumanMock.mockImplementationOnce(async () => {
+      await gate;
+      return {
+        proposalId: "rel-x",
+        revisionId: "rev-rel-x-2",
+        revisionNumber: 2,
+        decisionId: "d-rel-x",
+        decision: "approved",
+        status: "approved",
+      };
+    });
+
+    const first = decideCodexStructureProposal({
+      proposalId: "rel-x",
+      status: "approved",
+      kind: "relation",
+    });
+    const second = decideCodexStructureProposal({
+      proposalId: "rel-y",
+      status: "approved",
+      kind: "relation",
+    });
+    const third = decideCodexStructureProposal({
+      proposalId: "rel-y",
+      status: "unreviewed",
+      kind: "relation",
+    });
+    await Promise.resolve();
+    release();
+    await Promise.all([first, second, third]);
+
+    const statuses = useCodexStructureExtractionStore
+      .getState()
+      .projection?.relationProposals.map(({ proposalId, status }) => [
+        proposalId,
+        status,
+      ]);
+    expect(statuses).toEqual([
+      ["rel-x", "approved"],
+      ["rel-y", "unreviewed"],
+    ]);
   });
 });

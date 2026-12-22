@@ -1,7 +1,10 @@
 import { useTranslation } from "react-i18next";
 import type { CodexRelationReviewProposal } from "./codexStructureExtractionStore";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
-import { localizeBlockedReason } from "./extraction/blockedReasons";
+import {
+  BLOCKED_REASON_RELATION_DUPLICATE,
+  localizeBlockedReason,
+} from "./extraction/blockedReasons";
 
 export interface CodexRelationProposalCardProps {
   readonly proposal: CodexRelationReviewProposal;
@@ -12,9 +15,20 @@ export interface CodexRelationProposalCardProps {
   ) => void;
 }
 
+/** 同じ内容の関係を承認済みで止めた行。承認だけを止め、却下と保留はできる。 */
+function isDuplicateBlocked(proposal: CodexRelationReviewProposal): boolean {
+  return (
+    proposal.applicability === "blocked" &&
+    proposal.blockedReason === BLOCKED_REASON_RELATION_DUPLICATE
+  );
+}
+
 function statusGlyph(proposal: CodexRelationReviewProposal): string {
   if (proposal.applicability === "already-satisfied") return "✓";
-  if (proposal.applicability === "blocked") return "⊘";
+  // 重複で止めた行は、作者が却下・保留した後はその判断の印を出す。
+  const decidedDuplicate =
+    isDuplicateBlocked(proposal) && proposal.status !== "unreviewed";
+  if (proposal.applicability === "blocked" && !decidedDuplicate) return "⊘";
   if (proposal.status === "approved") return "☑";
   if (proposal.status === "rejected") return "☒";
   if (proposal.status === "deferred" || proposal.status === "held") return "…";
@@ -34,6 +48,9 @@ export function CodexRelationProposalCard({
   const { t } = useTranslation();
   const blocked = proposal.applicability === "blocked";
   const alreadySatisfied = proposal.applicability === "already-satisfied";
+  // 却下・保留のまま登録済みになった関係にも理由を出し、承認は押せない（重ねて登録しない）。
+  const registered =
+    alreadySatisfied || proposal.existingRelationRef !== undefined;
   const applied = Boolean(proposal.application);
   const relation = proposal.proposal.payload.relation;
 
@@ -65,10 +82,10 @@ export function CodexRelationProposalCard({
               `codex.structureReview.relationCard.directionality.${relation.directionality}`,
             )}
           </span>
-          {(blocked || alreadySatisfied) && (
+          {(blocked || registered) && (
             <span className="block text-[10px] text-amber-700 dark:text-amber-400">
               {localizeBlockedReason(proposal.blockedReason, t) ??
-                (alreadySatisfied
+                (registered
                   ? t("codex.structureReview.blockedReason.relationExists")
                   : t(
                       "codex.structureReview.relationCard.unresolvedEndpoints",
@@ -83,37 +100,39 @@ export function CodexRelationProposalCard({
         </span>
       </button>
 
-      {!blocked && !alreadySatisfied && !applied && (
-        <div className="flex flex-wrap gap-1 pl-6">
-          <button
-            type="button"
-            className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-            disabled={proposal.status === "approved"}
-            onClick={() => onDecide?.("approved")}
-            data-testid={`codex-relation-approve-${proposal.proposalId}`}
-          >
-            {t("codex.structureReview.relationCard.approve")}
-          </button>
-          <button
-            type="button"
-            className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
-            disabled={proposal.status === "rejected"}
-            onClick={() => onDecide?.("rejected")}
-          >
-            {t("codex.structureReview.relationCard.reject")}
-          </button>
-          <button
-            type="button"
-            className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
-            disabled={
-              proposal.status === "deferred" || proposal.status === "held"
-            }
-            onClick={() => onDecide?.("deferred")}
-          >
-            {t("codex.structureReview.relationCard.defer")}
-          </button>
-        </div>
-      )}
+      {(!blocked || isDuplicateBlocked(proposal)) &&
+        !alreadySatisfied &&
+        !applied && (
+          <div className="flex flex-wrap gap-1 pl-6">
+            <button
+              type="button"
+              className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
+              disabled={blocked || registered || proposal.status === "approved"}
+              onClick={() => onDecide?.("approved")}
+              data-testid={`codex-relation-approve-${proposal.proposalId}`}
+            >
+              {t("codex.structureReview.relationCard.approve")}
+            </button>
+            <button
+              type="button"
+              className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+              disabled={proposal.status === "rejected"}
+              onClick={() => onDecide?.("rejected")}
+            >
+              {t("codex.structureReview.relationCard.reject")}
+            </button>
+            <button
+              type="button"
+              className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+              disabled={
+                proposal.status === "deferred" || proposal.status === "held"
+              }
+              onClick={() => onDecide?.("deferred")}
+            >
+              {t("codex.structureReview.relationCard.defer")}
+            </button>
+          </div>
+        )}
     </div>
   );
 }

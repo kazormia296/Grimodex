@@ -107,11 +107,17 @@ pub(super) fn proof_current_observed(
     if !is_generic_freshness_canonical(conn)? {
         return Ok(None);
     }
-    let language: String = conn.query_row(
-        "SELECT language FROM projects WHERE id=?1",
-        [&proof.project],
-        |row| row.get(0),
-    )?;
+    // A deleted project leaves its in-memory proof behind; it is simply no longer current.
+    let Some(language) = conn
+        .query_row(
+            "SELECT language FROM projects WHERE id=?1",
+            [&proof.project],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
     if language != proof.language {
         return Ok(None);
     }

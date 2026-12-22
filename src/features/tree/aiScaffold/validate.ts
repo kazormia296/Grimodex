@@ -13,6 +13,7 @@
  *  (f) afterRef 厳格化       — 最終 parent の sibling である / self でない (Codex High-2)
  *  (c)(d) 最終 forest 非循環
  */
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { generateKeyBetween } from "../fractionalIndex";
 import type { TreeNodeData } from "../treeStore";
 import {
@@ -82,6 +83,18 @@ export function collectDescendants(
     }
   }
   return out;
+}
+
+export function isOutlineNode(node: TreeNodeData): boolean {
+  return !isNoteHiddenFromAi(node);
+}
+
+/** ダイアログの生成時・適用時に使う編集対象。親の検証と配置は全ノードで行う。 */
+export function collectOutlineDescendants(
+  nodes: TreeNodeData[],
+  rootRef: string | null,
+): Set<string> {
+  return collectDescendants(nodes.filter(isOutlineNode), rootRef);
 }
 
 export function validateAiTreePlan(

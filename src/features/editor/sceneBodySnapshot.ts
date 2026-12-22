@@ -2,7 +2,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { MentionRole } from "@/features/codex/CodexMentionExtension";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 
 const MAX_PREVIEW_BEATS = 8;
 const MAX_PREVIEW_CHARS = 60;
@@ -20,14 +20,14 @@ export interface SceneAuthorshipSpanInput {
 export interface SceneForeshadowSetupInput {
   id: string;
   foreshadowId: string;
-  baseVersion: number;
+  baseVersion?: number;
   fromPos: number;
   toPos: number;
 }
 
 export interface SceneForeshadowPayoffInput {
   foreshadowId: string;
-  baseVersion: number;
+  baseVersion?: number;
   fromPos: number;
   toPos: number;
 }
@@ -125,7 +125,7 @@ export function deriveSceneBodySnapshot(
   doc: ProseMirrorNode,
   unplacedBeats: UnplacedBeat[],
   includeSidecars = true,
-): SceneBodyDerivedSnapshot {
+): SceneBodyDerivedSnapshot & { unplacedBeatIds?: string[] } {
   let charCount = 0;
   const placedPreview: string[] = [];
   const authorshipSpans: SceneAuthorshipSpanInput[] = [];
@@ -201,21 +201,23 @@ export function deriveSceneBodySnapshot(
       const id = nullableString(setup.attrs.setupId);
       const foreshadowId = nullableString(setup.attrs.foreshadowId);
       if (id && foreshadowId) {
-        const baseVersion = setup.attrs.baseVersion;
-        if (
-          typeof baseVersion !== "number" ||
-          !Number.isSafeInteger(baseVersion) ||
-          baseVersion < 0
-        ) {
-          throw new Error(
-            `Foreshadow setup '${foreshadowId}' has no valid baseVersion; reload the scene before saving`,
-          );
+        const baseVersion = setup.attrs.baseVersion ?? undefined;
+        if (baseVersion !== undefined) {
+          if (
+            typeof baseVersion !== "number" ||
+            !Number.isSafeInteger(baseVersion) ||
+            baseVersion < 0
+          ) {
+            throw new Error(
+              `Foreshadow setup '${foreshadowId}' has no valid baseVersion; reload the scene before saving`,
+            );
+          }
+          foreshadowBaseVersions[foreshadowId] = baseVersion;
         }
-        foreshadowBaseVersions[foreshadowId] = baseVersion;
         foreshadowSetups.push({
           id,
           foreshadowId,
-          baseVersion,
+          ...(baseVersion !== undefined && { baseVersion }),
           fromPos: pos,
           toPos,
         });
@@ -228,18 +230,20 @@ export function deriveSceneBodySnapshot(
     if (payoff) {
       const foreshadowId = nullableString(payoff.attrs.foreshadowId);
       if (foreshadowId) {
-        const baseVersion = payoff.attrs.baseVersion;
-        if (
-          typeof baseVersion !== "number" ||
-          !Number.isSafeInteger(baseVersion) ||
-          baseVersion < 0
-        ) {
-          throw new Error(
-            `Foreshadow payoff '${foreshadowId}' has no valid baseVersion; reload the scene before saving`,
-          );
+        const baseVersion = payoff.attrs.baseVersion ?? undefined;
+        if (baseVersion !== undefined) {
+          if (
+            typeof baseVersion !== "number" ||
+            !Number.isSafeInteger(baseVersion) ||
+            baseVersion < 0
+          ) {
+            throw new Error(
+              `Foreshadow payoff '${foreshadowId}' has no valid baseVersion; reload the scene before saving`,
+            );
+          }
+          foreshadowBaseVersions[foreshadowId] = baseVersion;
         }
         const previous = foreshadowPayoffs.at(-1);
-        foreshadowBaseVersions[foreshadowId] = baseVersion;
         if (
           previous?.foreshadowId === foreshadowId &&
           previous.baseVersion === baseVersion &&
@@ -249,7 +253,7 @@ export function deriveSceneBodySnapshot(
         } else {
           foreshadowPayoffs.push({
             foreshadowId,
-            baseVersion,
+            ...(baseVersion !== undefined && { baseVersion }),
             fromPos: pos,
             toPos,
           });
@@ -280,7 +284,6 @@ export function deriveSceneBodySnapshot(
   });
 
   const unplacedBeatsDoc = JSON.stringify(unplacedBeats);
-  const unplacedPreviewJson = extractUnplacedBeatPreview(unplacedBeats);
 
   return {
     contentJson: JSON.stringify(doc.toJSON()),
@@ -288,8 +291,7 @@ export function deriveSceneBodySnapshot(
     placedBeatPreview:
       placedPreview.length > 0 ? JSON.stringify(placedPreview) : null,
     unplacedBeatsDoc,
-    unplacedBeatPreview:
-      unplacedPreviewJson === "[]" ? null : unplacedPreviewJson,
+    ...buildUnplacedBeatPreview(unplacedBeats),
     authorshipSpans,
     foreshadowSetups,
     foreshadowPayoffs,

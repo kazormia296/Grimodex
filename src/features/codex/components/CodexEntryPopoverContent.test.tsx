@@ -2,6 +2,9 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { resolveCodexStatesFor } from "../resolveCodexStatesFor";
+import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { CodexEntryPopoverContent } from "./CodexEntryPopoverContent";
 import type { CodexEntry } from "@/features/codex/api";
 
@@ -49,6 +52,68 @@ describe("CodexEntryPopoverContent", () => {
       />,
     );
     expect(screen.getByText("主人公の少女")).toBeInTheDocument();
+  });
+
+  it("解決済みの概要と base の概要を平文で表示する", () => {
+    const entry = {
+      ...mockEntry,
+      summary: summaryDocFromPlain("テストの概要"),
+    };
+    const props = { entry, dotColor: "#000", typeLabel: "人物" };
+    const { container, rerender } = render(
+      <CodexEntryPopoverContent {...props} />,
+    );
+    expect(screen.getByText("テストの概要")).toBeInTheDocument();
+    expect(container.textContent).not.toContain('"type":"doc"');
+
+    const literal = '{"type":"doc"}';
+    const index = buildSceneTimeIndex([]);
+    index.readingOrder.set("scene", 0);
+    for (const summaryOverride of [
+      undefined,
+      null,
+      summaryDocFromPlain(literal),
+    ]) {
+      const base = {
+        ...entry,
+        summary: summaryDocFromPlain(summaryOverride ? "別" : literal),
+      };
+      const phases =
+        summaryOverride === undefined
+          ? []
+          : [
+              {
+                id: "phase",
+                entryId: base.id,
+                anchorNodeId: "scene",
+                label: "P",
+                summaryOverride,
+                contentOverride: null,
+                contextModeOverride: null,
+                version: 0,
+                createdAt: base.createdAt,
+                updatedAt: base.updatedAt,
+              },
+            ];
+      const state = resolveCodexStatesFor(
+        [base],
+        { [base.id]: phases },
+        {},
+        index,
+        "reading",
+        { kind: "scene", sceneId: "scene" },
+      ).get(base.id)!;
+      rerender(
+        <CodexEntryPopoverContent
+          {...props}
+          entry={base}
+          resolvedSummary={state.resolvedSummary}
+        />,
+      );
+      expect(screen.getByRole("paragraph").textContent).toBe(literal);
+    }
+    rerender(<CodexEntryPopoverContent {...props} resolvedSummary={null} />);
+    expect(screen.queryByRole("paragraph")).not.toBeInTheDocument();
   });
 
   it("summaryがない場合は表示しない", () => {

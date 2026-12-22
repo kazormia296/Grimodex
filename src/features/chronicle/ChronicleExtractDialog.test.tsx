@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -20,9 +21,7 @@ const extractionMocks = vi.hoisted(() => ({
   startChronicleExtraction: vi.fn(),
   resumeChronicleExtraction: vi.fn(),
   applyChronicleExtractionReview: vi.fn(),
-  abandonChroniclePartialReview: vi.fn(),
   restoreChronicleExtractionReview: vi.fn().mockResolvedValue(null),
-  refreshChronicleRedecideState: vi.fn().mockResolvedValue(true),
 }));
 vi.mock("./extractEventsApi", () => extractionMocks);
 
@@ -50,9 +49,28 @@ vi.mock(
 );
 
 const sameSceneMocks = vi.hoisted(() => ({ read: vi.fn() }));
+const refreshChronicleReview = vi.hoisted(() =>
+  vi.fn().mockResolvedValue("applied"),
+);
+const approveMock = vi.hoisted(() => vi.fn());
+const retryApply = vi.hoisted(() => vi.fn());
+const readOrder = vi.hoisted(() => vi.fn());
+vi.mock("./extraction/chronicleProposalActions", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("./extraction/chronicleProposalActions")
+  >()),
+  approveAndApplyChronicleProposal: approveMock,
+  getChronicleProposalActionTarget: async () => ({
+    kind: "target",
+    target: { proposal: { existingEvents: [] } },
+  }),
+  retryChronicleProposalApply: retryApply,
+  getChronicleProposalApplyOrder: readOrder,
+}));
 vi.mock("./chronicleExtractionApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./chronicleExtractionApi")>()),
   hasApprovedUnappliedProposalForScene: sameSceneMocks.read,
+  refreshChronicleReview,
 }));
 
 const toastMocks = vi.hoisted(() => ({
@@ -62,7 +80,78 @@ const toastMocks = vi.hoisted(() => ({
 }));
 vi.mock("sonner", () => ({ toast: toastMocks }));
 
+// 取り込みの有効化の試験。policy の 2 command（get と set）だけを横取りし、他の command は
+// 元の invoke へ流す。既定の get は manual-apply（フッターに出ない）にし、既存の試験は変えない。
+type PolicyReply =
+  | Record<string, unknown>
+  | Promise<Record<string, unknown>>
+  | Error;
+const tauriMocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  actual: undefined as
+    | undefined
+    | ((command: string, args?: Record<string, unknown>) => Promise<unknown>),
+}));
+const policyReplies = vi.hoisted(() => ({
+  get: [] as PolicyReply[],
+  set: [] as PolicyReply[],
+}));
+vi.mock("@/lib/tauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri")>();
+  tauriMocks.actual = actual.invoke as unknown as (
+    command: string,
+    args?: Record<string, unknown>,
+  ) => Promise<unknown>;
+  return { ...actual, invoke: tauriMocks.invoke };
+});
+
+function policyPayload(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    runtimeMode: "manual-apply",
+    effectiveMode: "manual-apply",
+    maintenanceEnabled: false,
+    maintenancePreviewAllowed: false,
+    genericImportEnabled: false,
+    backgroundAiEnabled: false,
+    version: 1,
+    ...overrides,
+  };
+}
+
+function answerPolicy(
+  queue: PolicyReply[],
+  fallback: PolicyReply,
+): Promise<unknown> {
+  const reply = queue.shift() ?? fallback;
+  if (reply instanceof Error) return Promise.reject(reply);
+  return Promise.resolve(reply);
+}
+
+beforeEach(() => {
+  policyReplies.get.length = 0;
+  policyReplies.set.length = 0;
+  tauriMocks.invoke.mockImplementation(
+    (command: string, args?: Record<string, unknown>) => {
+      if (command === "narrative_runtime_policy_get") {
+        return answerPolicy(policyReplies.get, policyPayload());
+      }
+      if (command === "narrative_runtime_policy_set") {
+        return answerPolicy(
+          policyReplies.set,
+          new Error("unexpected narrative_runtime_policy_set"),
+        );
+      }
+      return tauriMocks.actual
+        ? tauriMocks.actual(command, args)
+        : Promise.reject(new Error(`unmocked invoke: ${command}`));
+    },
+  );
+});
+
 import { ChronicleExtractDialog } from "./ChronicleExtractDialog";
+import type { ChronicleProposalActionRef } from "./extraction/chronicleProposalActions";
 import { chronicleCurrentSceneOptionValue } from "./chronicleExtractScene";
 import { SceneBodyLengthError } from "@/application/narrative-extraction/sceneBodyLength";
 import type { ChronicleScope } from "./chronicleScope";
@@ -312,359 +401,312 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     });
     extractionMocks.resumeChronicleExtraction.mockReset();
     extractionMocks.applyChronicleExtractionReview.mockResolvedValue(1);
-    extractionMocks.abandonChroniclePartialReview.mockReset();
     extractionMocks.restoreChronicleExtractionReview.mockResolvedValue(null);
   });
 
-  it("分析時に固定したProjectへ取り込み、現在Projectを取り直さない", async () => {
-    const onOpenChange = vi.fn();
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={onOpenChange}
-      />,
-    );
-
-    await analyze();
-    expect(await screen.findByText("抽出候補")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "取り込む" }));
-
-    await waitFor(() =>
-      expect(
-        extractionMocks.applyChronicleExtractionReview,
-      ).toHaveBeenCalledWith(
-        expect.objectContaining({
-          projectId: "project-a",
-        }),
-      ),
-    );
-    expect(toastMocks.success).toHaveBeenCalled();
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  it("未判断Proposalが残る間は部分Applyを開始しない", async () => {
-    seedProjection();
-    const current = useChronicleExtractionStore.getState().projection;
-    if (!current) throw new Error("expected seeded projection");
-    const approved = current.proposals[0];
-    if (!approved) throw new Error("expected seeded proposal");
-    useChronicleExtractionStore.getState().setProjection({
-      ...current,
-      proposals: [
-        approved,
-        {
-          ...approved,
-          proposalId: "proposal-2",
-          revisionId: "rev-2",
-          proposalKey: "key-2",
-          status: "unreviewed",
-          displayTitle: "未判断候補",
-          payload: approved.payload
-            ? {
-                ...approved.payload,
-                eventId: "event-2",
-                title: "未判断候補",
-              }
-            : null,
-        },
-      ],
-    });
-
+  it("作品全体の承認が外れた提案の入口は、結果が無くても押せる", async () => {
+    const onShowRemovedApprovals = vi.fn();
     render(
       <ChronicleExtractDialog
         open
         scope={SCOPE_A}
         isActive
         onOpenChange={vi.fn()}
+        onShowRemovedApprovals={onShowRemovedApprovals}
       />,
     );
 
-    const importButton = screen.getByRole("button", { name: "取り込む" });
-    expect(importButton).toBeDisabled();
-    fireEvent.click(importButton);
-    expect(
-      extractionMocks.applyChronicleExtractionReview,
-    ).not.toHaveBeenCalled();
-
-    act(() => {
-      useChronicleExtractionStore
-        .getState()
-        .updateProposalStatus("proposal-2", "rejected");
-    });
-    expect(importButton).toBeEnabled();
-    fireEvent.click(importButton);
-    await waitFor(() =>
-      expect(
-        extractionMocks.applyChronicleExtractionReview,
-      ).toHaveBeenCalledWith(
-        expect.objectContaining({
-          projectId: "project-a",
-          proposals: expect.arrayContaining([
-            expect.objectContaining({
-              proposalId: "proposal-1",
-              status: "approved",
-            }),
-            expect.objectContaining({
-              proposalId: "proposal-2",
-              status: "rejected",
-            }),
-          ]),
-        }),
-      ),
-    );
-  });
-
-  it("部分Apply済みのcold restoreは再適用を禁止し再解析を案内する", () => {
-    seedProjection();
-    const current = useChronicleExtractionStore.getState().projection;
-    if (!current) throw new Error("expected seeded projection");
-    const first = current.proposals[0];
-    if (!first?.revisionId) throw new Error("expected seeded revision");
-    useChronicleExtractionStore.getState().setProjection({
-      ...current,
-      proposals: [
-        {
-          ...first,
-          application: {
-            commitId: "commit-partial",
-            revisionId: first.revisionId,
-            appliedEntityKind: "chronicle-event",
-            appliedEntityId: "event-1",
-            createdAt: "2026-08-26T00:00:00.000Z",
-            applicationKind: "normal",
-            compensatesApplicationId: null,
-          },
-        },
-        {
-          ...first,
-          proposalId: "proposal-2",
-          revisionId: "rev-2",
-          proposalKey: "key-2",
-          status: "unreviewed",
-          displayTitle: "未適用候補",
-          payload: first.payload
-            ? {
-                ...first.payload,
-                eventId: "event-2",
-                title: "未適用候補",
-              }
-            : null,
-          application: null,
-        },
-      ],
-    });
-
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={vi.fn()}
-      />,
-    );
-
-    expect(
-      screen.getByTestId("chronicle-partial-apply-blocked"),
-    ).toHaveTextContent("一部取り込み済み");
-    expect(screen.getByText("取り込み済み（再適用しません）")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "取り込む" })).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "未適用の提案を破棄" }),
-    ).toBeEnabled();
-  });
-
-  it("historical partialをdurableに破棄した後だけ新しい解析を許可する", async () => {
-    let releaseAbandon!: () => void;
-    const abandonGate = new Promise<void>((resolve) => {
-      releaseAbandon = resolve;
-    });
-    seedProjection();
-    const current = useChronicleExtractionStore.getState().projection;
-    if (!current) throw new Error("expected seeded projection");
-    const applied = current.proposals[0];
-    if (!applied?.revisionId) throw new Error("expected seeded revision");
-    useChronicleExtractionStore.getState().setProjection({
-      ...current,
-      proposals: [
-        {
-          ...applied,
-          application: {
-            commitId: "commit-partial",
-            revisionId: applied.revisionId,
-            appliedEntityKind: "chronicle-event",
-            appliedEntityId: "event-1",
-            createdAt: "2026-08-26T00:00:00.000Z",
-            applicationKind: "normal",
-            compensatesApplicationId: null,
-          },
-        },
-        {
-          ...applied,
-          proposalId: "proposal-2",
-          revisionId: "rev-2",
-          proposalKey: "key-2",
-          status: "unreviewed",
-          displayTitle: "未適用候補",
-          payload: applied.payload
-            ? {
-                ...applied.payload,
-                eventId: "event-2",
-                title: "未適用候補",
-              }
-            : null,
-          application: null,
-        },
-      ],
-    });
-    extractionMocks.abandonChroniclePartialReview.mockImplementationOnce(
-      async ({ runId, projectId }) => {
-        expect({ runId, projectId }).toEqual({
-          runId: "run-1",
-          projectId: "project-a",
-        });
-        await abandonGate;
-        useChronicleExtractionStore.getState().clearProjection();
-        return { runId, terminalizedProposalCount: 1 };
-      },
-    );
-
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={vi.fn()}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "未適用の提案を破棄" }));
-    await waitFor(() =>
-      expect(
-        extractionMocks.abandonChroniclePartialReview,
-      ).toHaveBeenCalledTimes(1),
-    );
-    expect(screen.getByRole("button", { name: "キャンセル" })).toBeDisabled();
-    expect(screen.getByRole("combobox")).toBeDisabled();
-    expect(extractionMocks.startChronicleExtraction).not.toHaveBeenCalled();
-
-    releaseAbandon();
-    await waitFor(() =>
-      expect(useChronicleExtractionStore.getState().projection).toBeNull(),
-    );
-    expect(extractionMocks.startChronicleExtraction).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("chronicle-partial-apply-blocked")).toBeNull();
-    expect(screen.getByRole("combobox")).toBeEnabled();
-
-    fireEvent.change(screen.getByRole("combobox"), {
-      target: { value: "folder-a" },
-    });
-    const analyzeButton = screen.getByRole("button", { name: "解析" });
-    expect(analyzeButton).toBeEnabled();
-    fireEvent.click(analyzeButton);
-    await waitFor(() =>
-      expect(extractionMocks.startChronicleExtraction).toHaveBeenCalledTimes(1),
-    );
-  });
-
-  it("Proposal判断の永続化中はApplyを開始しない", () => {
-    seedProjection();
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={vi.fn()}
-      />,
-    );
-    const importButton = screen.getByRole("button", { name: "取り込む" });
-    expect(importButton).toBeEnabled();
-
-    act(() => {
-      expect(
-        useChronicleExtractionStore.getState().tryBeginReviewMutation(),
-      ).toBe(true);
-    });
-    expect(importButton).toBeDisabled();
-    fireEvent.click(importButton);
-    expect(
-      extractionMocks.applyChronicleExtractionReview,
-    ).not.toHaveBeenCalled();
-
-    act(() => {
-      useChronicleExtractionStore.getState().endReviewMutation();
-    });
-    expect(importButton).toBeEnabled();
-  });
-
-  it("Apply中は新しいProposal判断・編集を開始しない", async () => {
-    let resolveApply!: (count: number) => void;
-    extractionMocks.applyChronicleExtractionReview.mockReturnValueOnce(
-      new Promise<number>((resolve) => {
-        resolveApply = resolve;
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "作品全体の承認が外れた提案を見る",
       }),
     );
-    seedProjection();
+    expect(onShowRemovedApprovals).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the dialog, run, selection and active draft after another card is imported", async () => {
+    seedProjection({ status: "unreviewed" });
+    const store = useChronicleExtractionStore.getState();
+    const current = store.projection!;
+    const other = {
+      ...current.proposals[0]!,
+      proposalId: "proposal-other",
+      revisionId: "rev-other",
+      displayTitle: "別の提案",
+    };
+    store.setProjection({
+      ...current,
+      proposals: [...current.proposals, other],
+    });
+    store.selectProposal(other.proposalId);
+    const onOpenChange = vi.fn();
+    const onImported = vi.fn();
+    const ref = {
+      runId: current.runId,
+      projectId: current.projectId,
+      proposalSetId: current.proposalSetId,
+      proposalId: current.proposals[0]!.proposalId,
+      revisionId: current.proposals[0]!.revisionId,
+    };
+    approveMock.mockResolvedValueOnce({
+      kind: "applied",
+      ref,
+      commitId: "commit-a",
+      applied: true,
+    });
     render(
       <ChronicleExtractDialog
         open
         scope={SCOPE_A}
-        isActive
-        onOpenChange={vi.fn()}
+        onOpenChange={onOpenChange}
+        onImported={onImported}
       />,
     );
-
-    fireEvent.click(screen.getByRole("button", { name: "取り込む" }));
     await waitFor(() =>
-      expect(
-        extractionMocks.applyChronicleExtractionReview,
-      ).toHaveBeenCalledTimes(1),
+      expect(refreshChronicleReview).toHaveBeenCalledTimes(1),
     );
-
-    expect(useChronicleExtractionStore.getState().applyMutationInFlight).toBe(
-      true,
-    );
-    expect(
-      useChronicleExtractionStore.getState().tryBeginReviewMutation(),
-    ).toBe(false);
-    expect(screen.getByRole("button", { name: "拒否" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "保留" })).toBeDisabled();
-    expect(screen.getByDisplayValue("抽出候補")).toBeDisabled();
-    expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(0);
-
-    await act(async () => {
-      resolveApply(1);
-      await Promise.resolve();
+    refreshChronicleReview.mockImplementationOnce(async () => {
+      const state = useChronicleExtractionStore.getState();
+      const row = current.proposals[0]!;
+      state.applyNativeReviewRows(current, [
+        {
+          proposalId: row.proposalId,
+          bulkApproval: null,
+          sync: {
+            revisionId: row.revisionId!,
+            payload: row.payload!,
+            status: "approved",
+            application: {
+              commitId: "commit-a",
+              revisionId: row.revisionId!,
+              applicationKind: "normal",
+              appliedEntityKind: "chronicle-event",
+              appliedEntityId: "event-1",
+              createdAt: "2026-12-06T00:00:00Z",
+              compensatesApplicationId: null,
+            },
+            reconciliationEnvelopeDigest: null,
+            reconciliationEnvelopeSchemaVersion: null,
+            match: row.match,
+            redecide: null,
+            probableDuplicateChoice: null,
+          },
+        },
+      ]);
+      return "applied";
     });
-    await waitFor(() =>
-      expect(useChronicleExtractionStore.getState().applyMutationInFlight).toBe(
-        false,
-      ),
+    const draft = screen.getByTestId("chronicle-proposal-title-input");
+    fireEvent.change(draft, { target: { value: "編集中の題" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "承認" })[0]!);
+    expect(await screen.findByText("年表に取り込みました")).toBeVisible();
+    expect(onImported).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(useChronicleExtractionStore.getState().projection?.runId).toBe(
+      current.runId,
+    );
+    expect(useChronicleExtractionStore.getState().selectedProposalId).toBe(
+      other.proposalId,
+    );
+    expect(screen.getByTestId("chronicle-proposal-title-input")).toHaveValue(
+      "編集中の題",
     );
   });
 
-  it("候補表示後にProject authorityが変わるとimport直前に拒否する", async () => {
-    const onOpenChange = vi.fn();
+  const batchLabel = "承認済みをまとめて年表に入れる";
+  const batchButton = () => screen.getByRole("button", { name: batchLabel });
+
+  function seedBatch() {
+    seedProjection();
+    const projection = useChronicleExtractionStore.getState().projection!;
+    const first = projection.proposals[0];
+    useChronicleExtractionStore.getState().setProjection({
+      ...projection,
+      proposals: [
+        first,
+        { ...first, proposalId: "p2", revisionId: "r2", proposalKey: "k2" },
+        { ...first, proposalId: "p3", revisionId: "r3", proposalKey: "k3" },
+        { ...first, proposalId: "waiting", status: "unreviewed" },
+        {
+          ...first,
+          proposalId: "imported",
+          application: {
+            commitId: "commit-existing",
+            revisionId: first.revisionId!,
+            appliedEntityKind: "chronicle-event",
+            appliedEntityId: "event-existing",
+            createdAt: "2026-08-26T00:00:00.000Z",
+            applicationKind: "normal",
+            compensatesApplicationId: null,
+          },
+        },
+      ],
+    });
+    readOrder.mockResolvedValue({
+      createdAt: "2026-08-26",
+      proposalSetId: projection.proposalSetId,
+      indexByProposalId: new Map([
+        ["proposal-1", 0],
+        ["p2", 1],
+        ["p3", 2],
+      ]),
+    });
+    return projection;
+  }
+
+  function pendingApply() {
+    let resolve!: (result: unknown) => void;
+    const promise = new Promise((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  const applied = (ref: ChronicleProposalActionRef) => ({
+    kind: "applied",
+    ref,
+    commitId: "new-commit",
+    applied: true,
+  });
+  const renderBatch = (onImported = vi.fn()) =>
     render(
       <ChronicleExtractDialog
         open
         scope={SCOPE_A}
-        isActive
-        onOpenChange={onOpenChange}
+        onOpenChange={vi.fn()}
+        onImported={onImported}
       />,
     );
 
-    await analyze();
-    expect(await screen.findByText("抽出候補")).toBeTruthy();
-    publishScope(SCOPE_B);
-    fireEvent.click(screen.getByRole("button", { name: "取り込む" }));
+  it("shows no batch action with zero approved and unapplied proposals", () => {
+    seedProjection({ status: "unreviewed" });
+    renderBatch();
+    expect(screen.queryByRole("button", { name: batchLabel })).toBeNull();
+  });
 
-    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  it("imports a partially settled Run serially, keeps the lock and continues after failure", async () => {
+    seedBatch();
+    const pending = pendingApply();
+    retryApply
+      .mockReset()
+      .mockReturnValueOnce(pending.promise)
+      .mockImplementation(applied);
+    const onImported = vi.fn();
+    renderBatch(onImported);
+    expect(screen.queryByTestId("chronicle-partial-apply-blocked")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "未適用の提案を破棄" }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "キャンセル" })).toBeEnabled();
+    expect(screen.getByText("取り込み済み（再適用しません）")).toBeTruthy();
+
+    act(() => {
+      fireEvent.click(batchButton());
+      fireEvent.click(batchButton());
+    });
+    await waitFor(() => expect(retryApply).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+      "1/3 件目",
+    );
+    expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(1);
+    for (const button of screen.getAllByRole("button", { name: "却下" })) {
+      expect(button).toBeDisabled();
+    }
+    expect(screen.getByDisplayValue("抽出候補")).toBeDisabled();
+    expect(useChronicleExtractionStore.getState().tryBeginApplyMutation()).toBe(
+      false,
+    );
+    await act(async () =>
+      pending.resolve({
+        kind: "failed",
+        ref: retryApply.mock.calls[0][0],
+        stage: "apply",
+        code: "TEST_FAILURE",
+        applied: false,
+        approvalRecorded: true,
+        retry: "apply-only",
+        evidenceChanged: false,
+        changedSceneIds: [],
+      }),
+    );
+    expect(retryApply.mock.calls.map(([ref]) => ref.proposalId)).toEqual([
+      "proposal-1",
+      "p2",
+      "p3",
+    ]);
+    expect(retryApply.mock.calls[0][0]).toMatchObject({
+      projectId: SCOPE_A.projectId,
+      runId: "run-1",
+    });
+    expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+      "2 件を年表に追加、1 件は取り込みに失敗",
+    );
+    expect(
+      screen.getByText(/年表に入れられませんでした.*承認済み/),
+    ).toBeInTheDocument();
     expect(
       extractionMocks.applyChronicleExtractionReview,
     ).not.toHaveBeenCalled();
-    expect(toastMocks.success).not.toHaveBeenCalled();
+    expect(refreshChronicleReview).toHaveBeenCalledTimes(2);
+    expect(onImported).toHaveBeenCalledTimes(1);
+    expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(0);
+  });
+
+  it.each(["stop", "project", "run", "unmount"] as const)(
+    "stops between proposals on %s and keeps the lock until the first call settles",
+    async (stop) => {
+      const projection = seedBatch();
+      const pending = pendingApply();
+      retryApply.mockReset().mockReturnValueOnce(pending.promise);
+      const onImported = vi.fn();
+      const view = renderBatch(onImported);
+      fireEvent.click(batchButton());
+      await waitFor(() => expect(retryApply).toHaveBeenCalledTimes(1));
+
+      if (stop === "stop")
+        fireEvent.click(
+          screen.getByRole("button", { name: "次の件から止める" }),
+        );
+      if (stop === "project") act(() => publishScope(SCOPE_B));
+      if (stop === "run")
+        act(() => {
+          useChronicleExtractionStore
+            .getState()
+            .setProjection({ ...projection, runId: "run-2" });
+          useChronicleExtractionStore.getState().setProjection(projection);
+        });
+      if (stop === "unmount") view.unmount();
+      expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(
+        1,
+      );
+      await act(async () =>
+        pending.resolve(applied(retryApply.mock.calls[0][0])),
+      );
+      expect(retryApply).toHaveBeenCalledTimes(1);
+      expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(
+        0,
+      );
+      if (stop === "stop") {
+        expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+          "2 件は停止で未処理",
+        );
+      } else {
+        expect(screen.queryByTestId("chronicle-batch-status")).toBeNull();
+      }
+    },
+  );
+
+  it("disables batch apply while another review mutation is in flight", () => {
+    seedProjection();
+    renderBatch();
+    expect(batchButton()).toBeEnabled();
+    act(() => {
+      useChronicleExtractionStore.getState().tryBeginReviewMutation();
+    });
+    expect(batchButton()).toBeDisabled();
+    fireEvent.click(batchButton());
+    expect(retryApply).not.toHaveBeenCalled();
+    act(() => useChronicleExtractionStore.getState().endReviewMutation());
+    expect(batchButton()).toBeEnabled();
   });
 
   it("LLM待機中にscopeが変わると候補を破棄してDialogを閉じる", async () => {
@@ -732,7 +774,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
 
   it("投影が残っていても、開くと取り込み済みの提案の状態を読み直す（SRD/1 RA7）", async () => {
     seedProjection();
-    extractionMocks.refreshChronicleRedecideState.mockClear();
+    refreshChronicleReview.mockClear();
     render(
       <ChronicleExtractDialog
         open
@@ -742,9 +784,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       />,
     );
     await waitFor(() =>
-      expect(
-        extractionMocks.refreshChronicleRedecideState,
-      ).toHaveBeenCalledTimes(1),
+      expect(refreshChronicleReview).toHaveBeenCalledTimes(1),
     );
     expect(
       extractionMocks.restoreChronicleExtractionReview,
@@ -764,7 +804,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
         compensatesApplicationId: null,
       },
     });
-    const refresh = extractionMocks.refreshChronicleRedecideState;
+    const refresh = refreshChronicleReview;
     refresh.mockClear();
     const { rerender } = render(
       <ChronicleExtractDialog
@@ -803,7 +843,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
           },
         })),
       });
-      return true;
+      return "applied";
     });
     rerender(
       <ChronicleExtractDialog
@@ -821,7 +861,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
   });
 
   it("投影が無ければ復元し、読み直しは復元に任せる（SRD/1 RA7）", async () => {
-    extractionMocks.refreshChronicleRedecideState.mockClear();
+    refreshChronicleReview.mockClear();
     render(
       <ChronicleExtractDialog
         open
@@ -835,9 +875,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
         extractionMocks.restoreChronicleExtractionReview,
       ).toHaveBeenCalled(),
     );
-    expect(
-      extractionMocks.refreshChronicleRedecideState,
-    ).not.toHaveBeenCalled();
+    expect(refreshChronicleReview).not.toHaveBeenCalled();
   });
 
   it("保存済み候補の実在性不整合を再解析案内として通知する", async () => {
@@ -858,6 +896,32 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       ),
     );
     expect(extractionMocks.startChronicleExtraction).not.toHaveBeenCalled();
+  });
+
+  it("復元した投影を保存しても、開いているダイアログは再読込できる", async () => {
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={onOpenChange}
+      />,
+    );
+    const restore = extractionMocks.restoreChronicleExtractionReview;
+    await waitFor(() => expect(restore).toHaveBeenCalled());
+    const dialogIsCurrent = restore.mock.lastCall?.[1] as () => boolean;
+    act(() => seedProjection());
+    expect(dialogIsCurrent()).toBe(true);
+    rerender(
+      <ChronicleExtractDialog
+        open={false}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={onOpenChange}
+      />,
+    );
+    expect(dialogIsCurrent()).toBe(false);
   });
 
   it.each(["closed", "scope-changed"] as const)(
@@ -1426,9 +1490,12 @@ describe("ChronicleExtractDialog 場面 1 つの抽出（SSE/1）", () => {
         ).toBeNull();
         expect(toastMocks.info).toHaveBeenCalledTimes(1);
         const message = String(toastMocks.info.mock.calls[0]?.[0]);
-        expect(message).toContain("前の組の提案が2件残っています");
-        expect(message).toContain("提案は消えません");
-        expect(message).toContain("秘密の印を外した提案は");
+        expect(message).toContain(
+          "前の組に、取り込みや拒否がまだの提案が2件あります。前の組の提案は、この組とは別にそのまま保存されています。",
+        );
+        expect(message).toContain(
+          "秘密の印を外した提案は、取り込まなくても関連する過去シーンに使われることがあります。",
+        );
         expect(toastMocks.error).not.toHaveBeenCalled();
         unmount();
         resetChronicleExtractionStoreForTests();
@@ -1727,5 +1794,428 @@ describe("ChronicleExtractDialog 場面 1 つの抽出（SSE/1）", () => {
       );
       expect(screen.getByRole("combobox")).toHaveValue("folder-a");
     });
+  });
+});
+
+describe("ChronicleExtractDialog 取り込みを有効にする（P0d）", () => {
+  const ENABLE_BUTTON = "取り込みを有効にする…";
+  const STOPPED_TEXT = "この作業場では取り込みが止まっています。";
+  const CONFIRM_TITLE = "年表への取り込みを有効にしますか";
+  const DONE_TEXT = "年表への取り込みを有効にしました。";
+  const STALE_TEXT =
+    "この作業場の設定が別の場所で変わりました。一覧を読み直してから、もう一度お試しください。";
+  const FAILED_TEXT = "取り込みを有効にできませんでした。";
+
+  function reviewOnly(
+    version: number,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return policyPayload({
+      runtimeMode: "review-only",
+      effectiveMode: "review-only",
+      version,
+      ...overrides,
+    });
+  }
+
+  function manualApply(
+    version: number,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return policyPayload({
+      runtimeMode: "manual-apply",
+      effectiveMode: "manual-apply",
+      version,
+      ...overrides,
+    });
+  }
+
+  function renderDialog() {
+    return render(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+  }
+
+  function callsTo(command: string): unknown[][] {
+    return tauriMocks.invoke.mock.calls.filter(([name]) => name === command);
+  }
+
+  function setArgs(): unknown[] {
+    return callsTo("narrative_runtime_policy_set").map(([, args]) => args);
+  }
+
+  async function flush(): Promise<void> {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  function confirmDialog(): HTMLElement | null {
+    return screen.queryByRole("dialog", { name: CONFIRM_TITLE });
+  }
+
+  async function openConfirm(): Promise<HTMLElement> {
+    fireEvent.click(await screen.findByRole("button", { name: ENABLE_BUTTON }));
+    return screen.findByRole("dialog", { name: CONFIRM_TITLE });
+  }
+
+  async function confirmEnable(): Promise<void> {
+    const dialog = await openConfirm();
+    fireEvent.click(within(dialog).getByRole("button", { name: "有効にする" }));
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    _resetMutationAuthorityForTests();
+    resetChronicleExtractionStoreForTests();
+    publishScope(SCOPE_A);
+    useTreeStore.setState({
+      activeSceneId: undefined,
+      nodes: [node("folder-a", "folder", null)],
+    });
+    apiMocks.listEvents.mockResolvedValue([]);
+    extractionMocks.discoverChronicleTaskResumeCandidates.mockReset();
+    extractionMocks.discoverChronicleTaskResumeCandidates.mockResolvedValue([]);
+    extractionMocks.restoreChronicleExtractionReview.mockResolvedValue(null);
+  });
+
+  it("取り込みが止まっている（review-only）では説明とボタンを出し、manual-apply では出さない", async () => {
+    policyReplies.get.push(reviewOnly(3));
+    const first = renderDialog();
+    expect(await screen.findByText(STOPPED_TEXT)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+    first.unmount();
+
+    policyReplies.get.push(manualApply(3));
+    renderDialog();
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2);
+    expect(screen.queryByText(STOPPED_TEXT)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("実効が disabled（hard-disable）の review-only では出さない", async () => {
+    policyReplies.get.push(reviewOnly(3, { effectiveMode: "disabled" }));
+    renderDialog();
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(1);
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("提案のレビューがある時のフッターにも出す", async () => {
+    seedProjection();
+    policyReplies.get.push(reviewOnly(3));
+    renderDialog();
+    expect(
+      await screen.findByRole("button", { name: ENABLE_BUTTON }),
+    ).toBeInTheDocument();
+  });
+
+  it("キャンセルでは何も送らない", async () => {
+    policyReplies.get.push(reviewOnly(3));
+    renderDialog();
+    const dialog = await openConfirm();
+    fireEvent.click(within(dialog).getByRole("button", { name: "キャンセル" }));
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(1);
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+  });
+
+  it("有効にすると、最新の版を expectedVersion にし、ほかの 3 つは最新で読んだ値のまま送る", async () => {
+    policyReplies.get.push(
+      reviewOnly(3),
+      reviewOnly(5, { maintenanceEnabled: true, backgroundAiEnabled: true }),
+      manualApply(6, { maintenanceEnabled: true, backgroundAiEnabled: true }),
+    );
+    policyReplies.set.push(
+      manualApply(6, { maintenanceEnabled: true, backgroundAiEnabled: true }),
+    );
+    renderDialog();
+    await confirmEnable();
+    await waitFor(() => expect(setArgs()).toHaveLength(1));
+    expect(setArgs()[0]).toEqual({
+      payload: {
+        expectedVersion: 5,
+        runtimeMode: "manual-apply",
+        maintenanceEnabled: true,
+        genericImportEnabled: false,
+        backgroundAiEnabled: true,
+      },
+    });
+  });
+
+  it("成功で完了の文（status）が出て、説明とボタンは消える", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), manualApply(4));
+    policyReplies.set.push(manualApply(4));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(DONE_TEXT)).toHaveAttribute(
+      "role",
+      "status",
+    );
+    expect(screen.queryByText(STOPPED_TEXT)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+    expect(confirmDialog()).not.toBeInTheDocument();
+    expect(setArgs()).toHaveLength(1);
+  });
+
+  it("送信が失敗し、読み直した版が変わっていたら版違いの文（alert）。文字列は見ない", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), reviewOnly(4));
+    policyReplies.set.push(new Error("ipc unavailable"));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(STALE_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("送信が版違いの文字列で失敗しても、読み直した版が同じなら失敗の文（alert）", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), reviewOnly(3));
+    policyReplies.set.push(new Error("runtime policy version conflict"));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("送信も読み直しも失敗したら失敗の文", async () => {
+    policyReplies.get.push(
+      reviewOnly(3),
+      reviewOnly(3),
+      new Error("get failed"),
+    );
+    policyReplies.set.push(new Error("ipc unavailable"));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    // 読み直せなかったので、表示中の policy を残す（ボタンは残り、もう一度できる）。
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("最新を読んだら review-only でなくなっていた時は送らず、説明とボタンを消す", async () => {
+    policyReplies.get.push(reviewOnly(3), manualApply(4));
+    renderDialog();
+    await confirmEnable();
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    await flush();
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("最新の読み取りが失敗したら送らず、失敗の文を出し、ボタンは残す", async () => {
+    policyReplies.get.push(reviewOnly(3), new Error("get failed"));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("閉じた時は表示中の policy を捨て、開き直すと読み直す", async () => {
+    policyReplies.get.push(reviewOnly(3), manualApply(4));
+    const first = renderDialog();
+    expect(await screen.findByText(STOPPED_TEXT)).toBeInTheDocument();
+    first.rerender(
+      <ChronicleExtractDialog
+        open={false}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    first.rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2);
+    expect(screen.queryByText(STOPPED_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("送信中は「有効にする」と「キャンセル」を押せず、二重に送らない", async () => {
+    let resolveSet!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), manualApply(4));
+    policyReplies.set.push(
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveSet = resolve;
+      }),
+    );
+    renderDialog();
+    const dialog = await openConfirm();
+    fireEvent.click(within(dialog).getByRole("button", { name: "有効にする" }));
+    await waitFor(() => expect(setArgs()).toHaveLength(1));
+    expect(
+      within(dialog).getByRole("button", { name: "有効にする" }),
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByRole("button", { name: "キャンセル" }),
+    ).toBeDisabled();
+    resolveSet(manualApply(4));
+    expect(await screen.findByText(DONE_TEXT)).toBeInTheDocument();
+    expect(setArgs()).toHaveLength(1);
+  });
+
+  it("送る前に閉じた後で最新の読み取りが返っても、送らない", async () => {
+    let resolveLatest!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(
+      reviewOnly(3),
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveLatest = resolve;
+      }),
+    );
+    const { rerender } = renderDialog();
+    await confirmEnable();
+    await waitFor(() =>
+      expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2),
+    );
+    rerender(
+      <ChronicleExtractDialog
+        open={false}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    resolveLatest(reviewOnly(5));
+    await flush();
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+  });
+
+  it("set の応答が壊れていても、読み直しが manual-apply なら完了の文（status）。版違いの文は出ない", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), manualApply(4));
+    policyReplies.set.push(policyPayload({ version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(DONE_TEXT)).toHaveAttribute(
+      "role",
+      "status",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("set の応答が壊れて読み直しも有効でなければ、版違いではなく失敗の文（alert）", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), reviewOnly(4));
+    policyReplies.set.push(policyPayload({ version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("送る前の最新の応答が壊れていたら、送らず、失敗の文を出し、ボタンは残す", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3, { version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("送る前の読み取りの間に作業場を切り替えたら、送らず、文も出さない", async () => {
+    let resolveLatest!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(
+      reviewOnly(3),
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveLatest = resolve;
+      }),
+    );
+    const { rerender } = renderDialog();
+    await confirmEnable();
+    await waitFor(() =>
+      expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2),
+    );
+    publishScope(SCOPE_B);
+    rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_B}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    // 作業場 A の読みは後から返るが、送らない（set が呼ばれない）。
+    resolveLatest(reviewOnly(5));
+    await flush();
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.queryByText(DONE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("送る前の読み取りの間に作業場を切り替えたら、確認ダイアログを文なしで閉じ、古い読みで表示を変えない", async () => {
+    let resolveLatest!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(
+      reviewOnly(3),
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveLatest = resolve;
+      }),
+    );
+    const { rerender } = renderDialog();
+    await confirmEnable();
+    await waitFor(() =>
+      expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2),
+    );
+    publishScope(SCOPE_B);
+    // 親は閉じず、画面は開いたまま作業場だけが変わる（確認だけを閉じる形）。
+    rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_B}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    resolveLatest(manualApply(5));
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.queryByText(DONE_TEXT)).not.toBeInTheDocument();
+    // 古い読み（manual-apply）で表示を変えない。ボタンは残る。
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
   });
 });

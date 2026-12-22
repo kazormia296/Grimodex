@@ -1,0 +1,788 @@
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+fn parse_summary_document(value: &str) -> Option<Value> {
+    // 旧来の平文が偶然 doc の形をしている場合も文書として読む。
+    serde_json::from_str::<Value>(value)
+        .ok()
+        .filter(|node| node.get("type").and_then(Value::as_str) == Some("doc"))
+}
+
+pub fn is_summary_document(value: &str) -> bool {
+    parse_summary_document(value).is_some()
+}
+
+fn node_plain(node: &Value) -> String {
+    match node.get("type").and_then(Value::as_str) {
+        Some("text") => node
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        Some("hardBreak") => "\n".to_owned(),
+        kind => node
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|children| {
+                let separator = if kind == Some("paragraph") { "" } else { "\n" };
+                children
+                    .iter()
+                    .map(node_plain)
+                    .collect::<Vec<_>>()
+                    .join(separator)
+            })
+            .unwrap_or_default(),
+    }
+}
+
+pub fn summary_plain(value: &str) -> String {
+    match parse_summary_document(value) {
+        Some(doc) => node_plain(&doc),
+        None => value.to_owned(),
+    }
+}
+
+pub fn summary_plain_opt(value: Option<&str>) -> Option<String> {
+    value.map(summary_plain)
+}
+
+pub fn summary_doc_from_plain(plain: &str) -> String {
+    doc_from_plain(plain, None)
+}
+
+fn doc_from_plain(plain: &str, mark: Option<&Value>) -> String {
+    let content: Vec<_> = plain
+        .split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                paragraph(Vec::new())
+            } else {
+                paragraph(vec![text_node(line, mark.cloned().into_iter().collect())])
+            }
+        })
+        .collect();
+    json!({"type": "doc", "content": content}).to_string()
+}
+
+pub struct AiMarkAttrs<'a> {
+    pub model: Option<&'a str>,
+    /// 呼び手が渡す RFC 3339 の時刻。
+    pub timestamp: &'a str,
+    pub chat_message_id: Option<&'a str>,
+    pub trace_id: Option<&'a str>,
+}
+
+pub enum SummaryOrigin<'a> {
+    Unmarked,
+    Ai(AiMarkAttrs<'a>),
+}
+
+/// 保存用に概要を正規化する。AI の入力は文書の形でも平文として扱う。
+pub fn normalize_summary_for_storage(
+    value: &str,
+    origin: &SummaryOrigin<'_>,
+    current: Option<&str>,
+) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    if matches!(origin, SummaryOrigin::Unmarked) {
+        if let Some(doc) = parse_summary_document(value) {
+            // 平文が同じでも、入力文書の出典編集は残す。
+            let normalized = normalize_document(&doc);
+            return if node_plain(&normalized).is_empty() {
+                String::new()
+            } else {
+                normalized.to_string()
+            };
+        }
+    }
+    if let Some(current) = current.filter(|current| summary_plain(current) == value) {
+        return current.to_owned();
+    }
+    match origin {
+        SummaryOrigin::Unmarked => summary_doc_from_plain(value),
+        SummaryOrigin::Ai(attrs) => {
+            let model = attrs.model.filter(|model| {
+                !model
+                    .strip_prefix("__lane_")
+                    .is_some_and(|suffix| suffix.ends_with("__"))
+            });
+            let mark = authorship_mark(&json!({
+                "source": "ai",
+                "model": model,
+                "timestamp": attrs.timestamp,
+                "chatMessageId": attrs.chat_message_id,
+                "traceId": attrs.trace_id,
+            }));
+            doc_from_plain(value, Some(&mark))
+        }
+    }
+}
+
+fn authorship_mark(attrs: &Value) -> Value {
+    let string = |key: &str| attrs.get(key).and_then(Value::as_str);
+    let source = string("source")
+        .filter(|source| matches!(*source, "ai" | "human" | "unknown"))
+        .unwrap_or("unknown");
+    // キーの順は AuthorshipMark.ts の addAttributes と揃える。
+    json!({"type": "authorship", "attrs": {
+        "source": source,
+        "timestamp": string("timestamp"),
+        "model": string("model"),
+        "chatMessageId": string("chatMessageId"),
+        "traceId": string("traceId"),
+        "toolName": string("toolName"),
+        "toolVersion": string("toolVersion"),
+        "manualOverride": attrs.get("manualOverride").and_then(Value::as_bool).unwrap_or(false),
+        "originalLength": attrs.get("originalLength").filter(|n| n.is_i64() || n.is_u64()),
+    }})
+}
+
+fn text_node(text: &str, marks: Vec<Value>) -> Value {
+    if marks.is_empty() {
+        json!({"type": "text", "text": text})
+    } else {
+        json!({"type": "text", "text": text, "marks": marks})
+    }
+}
+
+fn paragraph(content: Vec<Value>) -> Value {
+    if content.is_empty() {
+        json!({"type": "paragraph"})
+    } else {
+        json!({"type": "paragraph", "content": content})
+    }
+}
+
+/// 呼び手がこの概要欄用に選んだ legacy summary lane の範囲。
+pub struct LegacySummarySpan<'a> {
+    /// 平文の UTF-16 での半開区間 [from, to)。改行も 1 と数える。
+    pub from: i64,
+    pub to: i64,
+    pub source: &'a str,
+    pub timestamp: Option<&'a str>,
+    pub chat_message_id: Option<&'a str>,
+    pub trace_id: Option<&'a str>,
+}
+
+pub enum LegacySummaryProjection<'a> {
+    /// NULL または既存文書。範囲を評価せず、保存値をそのまま返す。
+    Unchanged(Option<&'a str>),
+    Plain {
+        storage: String,
+        /// 元の範囲配列における不正な範囲の添字。
+        invalid_span_indices: Vec<usize>,
+        /// 元の範囲配列における、別の有効な非空範囲と重なる範囲の添字。
+        overlapping_span_indices: Vec<usize>,
+    },
+}
+
+fn requested_boundaries(
+    plain: &str,
+    spans: &[LegacySummarySpan<'_>],
+) -> BTreeMap<i64, Option<usize>> {
+    let mut boundaries: BTreeMap<_, _> = spans
+        .iter()
+        .flat_map(|span| [(span.from, None), (span.to, None)])
+        .collect();
+    let mut chars = plain.chars();
+    let (mut utf16, mut byte) = (0_i64, 0);
+    for (&offset, boundary) in &mut boundaries {
+        while utf16 < offset {
+            let Some(ch) = chars.next() else { break };
+            utf16 += ch.len_utf16() as i64;
+            byte += ch.len_utf8();
+        }
+        *boundary = (utf16 == offset).then_some(byte);
+    }
+    boundaries
+}
+
+/// 旧平文だけを文書へ写す。行の消費や記録は呼び手に委ねる。
+pub fn project_legacy_summary<'a>(
+    value: Option<&'a str>,
+    spans: &[LegacySummarySpan<'_>],
+) -> LegacySummaryProjection<'a> {
+    let Some(plain) = value.filter(|value| !is_summary_document(value)) else {
+        return LegacySummaryProjection::Unchanged(value);
+    };
+
+    let mut ranges = Vec::new();
+    let mut invalid_span_indices = Vec::new();
+    let boundaries = requested_boundaries(plain, spans);
+    for (index, span) in spans.iter().enumerate() {
+        match (boundaries[&span.from], boundaries[&span.to]) {
+            (Some(from), Some(to)) if from < to => ranges.push((from, to, index)),
+            (Some(from), Some(to)) if from == to => {}
+            _ => invalid_span_indices.push(index),
+        }
+    }
+
+    ranges.sort_unstable();
+    let mut overlapping_span_indices = Vec::new();
+    let mut projected: Vec<(usize, usize, Value)> = Vec::new();
+    let mut furthest_end = 0;
+    for (i, &(from, to, index)) in ranges.iter().enumerate() {
+        // 先行範囲の最大終端と次の開始を見れば、重なる全範囲を除ける。
+        let overlaps = from < furthest_end || ranges.get(i + 1).is_some_and(|next| next.0 < to);
+        furthest_end = furthest_end.max(to);
+        if overlaps {
+            overlapping_span_indices.push(index);
+            continue;
+        }
+        let span = &spans[index];
+        let mark = authorship_mark(&json!({
+            "source": span.source,
+            "timestamp": span.timestamp,
+            "chatMessageId": span.chat_message_id,
+            "traceId": span.trace_id,
+        }));
+        if let Some((_, previous_end, previous_mark)) = projected.last_mut() {
+            if *previous_end == from && *previous_mark == mark {
+                *previous_end = to;
+                continue;
+            }
+        }
+        projected.push((from, to, mark));
+    }
+    overlapping_span_indices.sort_unstable();
+
+    let storage = if plain.is_empty() {
+        String::new()
+    } else if projected.is_empty() {
+        summary_doc_from_plain(plain)
+    } else {
+        doc_from_projected_spans(plain, &projected)
+    };
+    LegacySummaryProjection::Plain {
+        storage,
+        invalid_span_indices,
+        overlapping_span_indices,
+    }
+}
+
+fn doc_from_projected_spans(plain: &str, ranges: &[(usize, usize, Value)]) -> String {
+    let mut ranges = ranges.iter().peekable();
+    let mut line_start = 0;
+    let mut paragraphs = Vec::new();
+    for line in plain.split('\n') {
+        let line_end = line_start + line.len();
+        let mut cursor = line_start;
+        let mut content = Vec::new();
+        while let Some(&(from, to, ref mark)) = ranges.peek().copied().filter(|r| r.0 < line_end) {
+            let start = from.max(line_start);
+            let end = to.min(line_end);
+            if start < end {
+                if cursor < start {
+                    content.push(text_node(&plain[cursor..start], vec![]));
+                }
+                content.push(text_node(&plain[start..end], vec![mark.clone()]));
+                cursor = end;
+            }
+            if to > line_end {
+                break;
+            }
+            ranges.next();
+        }
+        if cursor < line_end {
+            content.push(text_node(&plain[cursor..line_end], vec![]));
+        }
+        paragraphs.push(paragraph(content));
+        line_start = line_end + 1;
+    }
+    json!({"type": "doc", "content": paragraphs}).to_string()
+}
+
+fn children(node: &Value) -> impl Iterator<Item = &Value> {
+    node.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+fn collect_inline(node: &Value, keep_breaks: bool, content: &mut Vec<Value>) {
+    match node.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if let Some(text) = node
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                let marks = node
+                    .get("marks")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|mark| mark.get("type").and_then(Value::as_str) == Some("authorship"))
+                    .map(|mark| authorship_mark(&mark["attrs"]))
+                    .collect();
+                content.push(text_node(text, marks));
+            }
+        }
+        Some("hardBreak") if keep_breaks => content.push(json!({"type": "hardBreak"})),
+        Some("hardBreak") => {}
+        kind => {
+            // 未許可の node の下では text だけを取り出す。
+            let keep_breaks = keep_breaks && matches!(kind, Some("doc" | "paragraph"));
+            for child in children(node) {
+                collect_inline(child, keep_breaks, content);
+            }
+        }
+    }
+}
+
+fn normalize_document(doc: &Value) -> Value {
+    let content: Vec<_> = children(doc)
+        .filter_map(|block| {
+            let mut inline = Vec::new();
+            collect_inline(block, true, &mut inline);
+            if inline.is_empty() && block.get("type").and_then(Value::as_str) != Some("paragraph") {
+                return None;
+            }
+            Some(paragraph(inline))
+        })
+        .collect();
+    json!({"type": "doc", "content": content})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Cases {
+        plain_to_doc: Vec<PlainToDoc>,
+        doc_to_plain: Vec<DocToPlain>,
+        is_document: Vec<IsDocument>,
+    }
+
+    #[derive(Deserialize)]
+    struct PlainToDoc {
+        name: String,
+        plain: String,
+        doc: String,
+    }
+
+    #[derive(Deserialize)]
+    struct DocToPlain {
+        name: String,
+        value: String,
+        plain: String,
+    }
+
+    #[derive(Deserialize)]
+    struct IsDocument {
+        name: String,
+        value: String,
+        expected: bool,
+    }
+
+    fn cases() -> Cases {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/summary_document_cases.json"
+        ))
+        .expect("valid summary document fixture")
+    }
+
+    #[test]
+    fn plain_to_doc_and_back() {
+        for case in cases().plain_to_doc {
+            let actual = summary_doc_from_plain(&case.plain);
+            assert_eq!(actual, case.doc, "{}", case.name);
+            assert_eq!(summary_plain(&actual), case.plain, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn doc_to_plain() {
+        for case in cases().doc_to_plain {
+            assert_eq!(summary_plain(&case.value), case.plain, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn is_document() {
+        for case in cases().is_document {
+            assert_eq!(
+                is_summary_document(&case.value),
+                case.expected,
+                "{}",
+                case.name
+            );
+            if !case.expected {
+                assert_eq!(summary_plain(&case.value), case.value, "{}", case.name);
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct NormalizeCases {
+        ai: Vec<NormalizeCase>,
+        plain: Vec<NormalizeCase>,
+        document: Vec<NormalizeCase>,
+        current: Vec<NormalizeCase>,
+        empty: Vec<NormalizeCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct NormalizeCase {
+        name: String,
+        value: String,
+        plain: String,
+        expected: String,
+        current: Option<String>,
+        ai: Option<FixtureAiAttrs>,
+        #[serde(default)]
+        exact: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureAiAttrs {
+        model: Option<String>,
+        timestamp: String,
+        chat_message_id: Option<String>,
+        trace_id: Option<String>,
+    }
+
+    fn normalize_cases() -> NormalizeCases {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/summary_normalize_cases.json"
+        ))
+        .expect("valid summary normalize fixture")
+    }
+
+    fn check_normalization(cases: Vec<NormalizeCase>) {
+        for case in cases {
+            let origin = match &case.ai {
+                Some(ai) => SummaryOrigin::Ai(AiMarkAttrs {
+                    model: ai.model.as_deref(),
+                    timestamp: &ai.timestamp,
+                    chat_message_id: ai.chat_message_id.as_deref(),
+                    trace_id: ai.trace_id.as_deref(),
+                }),
+                None => SummaryOrigin::Unmarked,
+            };
+            let actual =
+                normalize_summary_for_storage(&case.value, &origin, case.current.as_deref());
+            if case.exact {
+                assert_eq!(actual, case.expected, "{}", case.name);
+            } else {
+                let expected: Value = serde_json::from_str(&case.expected).expect(&case.name);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&actual).expect(&case.name),
+                    expected,
+                    "{}",
+                    case.name
+                );
+            }
+            assert_eq!(summary_plain(&actual), case.plain, "{}", case.name);
+            if case.current.is_none() {
+                assert_eq!(
+                    normalize_summary_for_storage(&actual, &SummaryOrigin::Unmarked, None),
+                    actual,
+                    "{}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_ai_plaintext() {
+        check_normalization(normalize_cases().ai);
+    }
+
+    #[test]
+    fn normalize_unmarked_plaintext() {
+        check_normalization(normalize_cases().plain);
+    }
+
+    #[test]
+    fn normalize_unmarked_document() {
+        check_normalization(normalize_cases().document);
+    }
+
+    #[test]
+    fn normalize_current_passthrough() {
+        check_normalization(normalize_cases().current);
+    }
+
+    #[test]
+    fn normalize_empty() {
+        check_normalization(normalize_cases().empty);
+    }
+
+    #[test]
+    fn normalize_over_depth_as_plaintext() {
+        let value = format!(
+            "{{\"type\":\"doc\",\"content\":{}null{}}}",
+            "[".repeat(10_000),
+            "]".repeat(10_000)
+        );
+        assert!(!is_summary_document(&value));
+        let actual = normalize_summary_for_storage(&value, &SummaryOrigin::Unmarked, None);
+        assert!(is_summary_document(&actual));
+        assert_eq!(summary_plain(&actual), value);
+        assert_eq!(
+            normalize_summary_for_storage(&actual, &SummaryOrigin::Unmarked, None),
+            actual
+        );
+    }
+
+    fn legacy_span(from: i64, to: i64, source: &str) -> LegacySummarySpan<'_> {
+        LegacySummarySpan {
+            from,
+            to,
+            source,
+            timestamp: Some("2026-01-01T00:00:00Z"),
+            chat_message_id: Some("chat-1"),
+            trace_id: Some("trace-1"),
+        }
+    }
+
+    fn project_plain(
+        plain: &str,
+        spans: &[LegacySummarySpan<'_>],
+    ) -> (String, Vec<usize>, Vec<usize>) {
+        let LegacySummaryProjection::Plain {
+            storage,
+            invalid_span_indices,
+            overlapping_span_indices,
+        } = project_legacy_summary(Some(plain), spans)
+        else {
+            panic!("expected a legacy plain summary");
+        };
+        assert_eq!(summary_plain(&storage).as_bytes(), plain.as_bytes());
+        (storage, invalid_span_indices, overlapping_span_indices)
+    }
+
+    fn expected_authorship(source: &str, chat: Option<&str>, trace: Option<&str>) -> Value {
+        json!({"type": "authorship", "attrs": {
+            "source": source,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "model": null,
+            "chatMessageId": chat,
+            "traceId": trace,
+            "toolName": null,
+            "toolVersion": null,
+            "manualOverride": false,
+            "originalLength": null,
+        }})
+    }
+
+    #[test]
+    fn project_empty_or_unmarked_summary() {
+        assert!(matches!(
+            project_legacy_summary(None, &[]),
+            LegacySummaryProjection::Unchanged(None)
+        ));
+        assert_eq!(project_plain("", &[]), (String::new(), vec![], vec![]));
+        assert_eq!(
+            project_plain("", &[legacy_span(0, 1, "ai"), legacy_span(0, 0, "ai")]),
+            (String::new(), vec![0], vec![])
+        );
+        for plain in ["abc", "\n a\r \n\n", "\n", " \t "] {
+            assert_eq!(
+                project_plain(plain, &[]),
+                (summary_doc_from_plain(plain), vec![], vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn project_already_marked_document_is_unchanged() {
+        let stored = r#" { "type":"doc", "content":[{"type":"paragraph","content":[{"type":"text","text":"abc","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}] } "#;
+        let LegacySummaryProjection::Unchanged(Some(value)) =
+            project_legacy_summary(Some(stored), &[legacy_span(0, 3, "ai")])
+        else {
+            panic!("expected an unchanged document");
+        };
+        assert_eq!(value.as_bytes(), stored.as_bytes());
+    }
+
+    #[test]
+    fn project_preserves_nullable_timestamps() {
+        let spans = [
+            LegacySummarySpan {
+                timestamp: None,
+                ..legacy_span(0, 1, "ai")
+            },
+            legacy_span(1, 2, "ai"),
+        ];
+        let (storage, invalid, overlaps) = project_plain("ab", &spans);
+        assert!(invalid.is_empty() && overlaps.is_empty());
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        let nodes = &doc["content"][0]["content"];
+        for (node, text, timestamp) in [
+            (&nodes[0], "a", Value::Null),
+            (&nodes[1], "b", json!("2026-01-01T00:00:00Z")),
+        ] {
+            assert_eq!(node["text"], text);
+            assert_eq!(node["marks"][0]["type"], "authorship");
+            assert_eq!(node["marks"][0]["attrs"].get("timestamp"), Some(&timestamp));
+        }
+    }
+
+    #[test]
+    fn project_utf16_spans_across_paragraphs() {
+        let spans = [
+            LegacySummarySpan {
+                chat_message_id: None,
+                trace_id: None,
+                ..legacy_span(7, 8, "human")
+            },
+            legacy_span(1, 6, "ai"),
+            legacy_span(9, 10, "unknown"),
+        ];
+        let (storage, invalid, overlaps) = project_plain("xA😀\nByCz!", &spans);
+        assert!(invalid.is_empty());
+        assert!(overlaps.is_empty());
+        let ai = expected_authorship("ai", Some("chat-1"), Some("trace-1"));
+        let human = expected_authorship("human", None, None);
+        let unknown = expected_authorship("unknown", Some("chat-1"), Some("trace-1"));
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        assert_eq!(
+            doc["content"],
+            json!([
+                {"type":"paragraph","content":[
+                    {"type":"text","text":"x"},
+                    {"type":"text","text":"A😀","marks":[ai]},
+                ]},
+                {"type":"paragraph","content":[
+                    {"type":"text","text":"B","marks":[ai]},
+                    {"type":"text","text":"y"},
+                    {"type":"text","text":"C","marks":[human]},
+                    {"type":"text","text":"z"},
+                    {"type":"text","text":"!","marks":[unknown]},
+                ]},
+            ])
+        );
+    }
+
+    #[test]
+    fn boundary_table_only_stores_requested_endpoints() {
+        let plain = "a".repeat(64);
+        let boundaries = requested_boundaries(&plain, &[legacy_span(62, 63, "ai")]);
+        assert_eq!(boundaries.len(), 2);
+    }
+
+    #[test]
+    fn project_rejects_invalid_boundaries_without_rounding() {
+        let spans = [
+            legacy_span(-1, 1, "ai"),
+            legacy_span(4, 3, "ai"),
+            legacy_span(3, 6, "ai"),
+            legacy_span(2, 4, "ai"),
+            legacy_span(0, 2, "ai"),
+            legacy_span(2, 2, "ai"),
+            legacy_span(4, 4, "ai"),
+            legacy_span(5, 5, "ai"),
+            legacy_span(3, 4, "human"),
+        ];
+        let (storage, invalid, overlaps) = project_plain("a😀bc", &spans);
+        assert_eq!(invalid, [0, 1, 2, 3, 4, 5]);
+        assert!(overlaps.is_empty());
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        assert_eq!(
+            doc["content"][0]["content"],
+            json!([
+                {"type":"text","text":"a😀"},
+                {"type":"text","text":"b","marks":[expected_authorship("human", Some("chat-1"), Some("trace-1"))]},
+                {"type":"text","text":"c"},
+            ])
+        );
+    }
+
+    #[test]
+    fn project_rejects_all_overlapping_ranges_but_not_adjacent_ranges() {
+        let spans = [
+            legacy_span(3, 5, "ai"),
+            legacy_span(6, 7, "unknown"),
+            legacy_span(2, 4, "human"),
+            legacy_span(5, 8, "human"),
+            legacy_span(8, 9, "ai"),
+            legacy_span(0, 3, "ai"),
+            legacy_span(9, 10, "human"),
+            legacy_span(9, 9, "unknown"),
+            legacy_span(10, 11, "human"),
+        ];
+        let (storage, invalid, overlaps) = project_plain("abcdefghijk", &spans);
+        assert!(invalid.is_empty());
+        assert_eq!(overlaps, [0, 1, 2, 3, 5]);
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        assert_eq!(
+            doc["content"][0]["content"],
+            json!([
+                {"type":"text","text":"abcdefgh"},
+                {"type":"text","text":"i","marks":[expected_authorship("ai", Some("chat-1"), Some("trace-1"))]},
+                {"type":"text","text":"jk","marks":[expected_authorship("human", Some("chat-1"), Some("trace-1"))]},
+            ])
+        );
+    }
+
+    #[test]
+    fn project_newline_without_marking_empty_paragraphs() {
+        let spans = [legacy_span(0, 4, "ai"), legacy_span(4, 5, "human")];
+        let (storage, invalid, overlaps) = project_plain("\n a\n\n", &spans);
+        assert!(invalid.is_empty());
+        assert!(overlaps.is_empty());
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        assert_eq!(
+            doc["content"],
+            json!([
+                {"type":"paragraph"},
+                {"type":"paragraph","content":[
+                    {"type":"text","text":" a","marks":[expected_authorship("ai", Some("chat-1"), Some("trace-1"))]},
+                ]},
+                {"type":"paragraph"},
+                {"type":"paragraph"},
+            ])
+        );
+    }
+
+    #[test]
+    fn project_keeps_five_human_added_characters_unmarked_on_second_pass() {
+        let (storage, invalid, overlaps) = project_plain("ab", &[legacy_span(0, 2, "ai")]);
+        assert!(invalid.is_empty());
+        assert!(overlaps.is_empty());
+        let mut edited: Value = serde_json::from_str(&storage).unwrap();
+        edited["content"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"type":"text","text":"12345"}));
+        let edited_storage = edited.to_string();
+        let LegacySummaryProjection::Unchanged(Some(second)) =
+            project_legacy_summary(Some(&edited_storage), &[])
+        else {
+            panic!("expected the edited document to be unchanged");
+        };
+        assert_eq!(second.as_bytes(), edited_storage.as_bytes());
+        assert_eq!(summary_plain(second), "12345ab");
+        let second_doc: Value = serde_json::from_str(second).unwrap();
+        assert_eq!(
+            second_doc["content"][0]["content"],
+            json!([
+                {"type":"text","text":"12345"},
+                {"type":"text","text":"ab","marks":[expected_authorship("ai", Some("chat-1"), Some("trace-1"))]},
+            ])
+        );
+    }
+
+    #[test]
+    fn optional_summary() {
+        assert_eq!(summary_plain_opt(None), None);
+        assert_eq!(summary_plain_opt(Some("")), Some(String::new()));
+        assert_eq!(
+            summary_plain_opt(Some(&summary_doc_from_plain(""))),
+            Some(String::new())
+        );
+        assert_eq!(
+            summary_plain_opt(Some(&summary_doc_from_plain("テストの本文"))),
+            Some("テストの本文".to_owned())
+        );
+    }
+}

@@ -98,13 +98,17 @@ const REASONS: Readonly<Record<string, ReasonEntry>> = {
     key: "chronicle.extract.bulkReason.parentSealMissing",
     text: "元の版の封印の記録がありません",
   },
+  "candidate-events": {
+    kind: "info",
+    key: "chronicle.extract.bulkReason.candidateEvents",
+    text: "似た出来事の候補があるため、1 件ずつ確かめてください",
+  },
   approved: { kind: "state", key: "", text: "" },
   rejected: { kind: "state", key: "", text: "" },
   held: { kind: "state", key: "", text: "" },
   deferred: { kind: "state", key: "", text: "" },
   "status-other": { kind: "state", key: "", text: "" },
   applied: { kind: "state", key: "", text: "" },
-  "set-applied": { kind: "state", key: "", text: "" },
   "proposal-not-found": {
     kind: "command",
     key: "chronicle.extract.bulkReason.proposalNotFound",
@@ -127,6 +131,31 @@ const UNKNOWN_REASON = {
   text: "まとめて承認の対象ではありません",
 } as const;
 
+/** Translator for a sentence with a count: the default text carries `{{count}}`. */
+export type BulkApprovalCountTranslate = (
+  key: string,
+  defaultValue: string,
+  options: { readonly count: number },
+) => string;
+
+const CANDIDATE_EVENTS_COUNT = {
+  key: "chronicle.extract.bulkResultCandidateEvents",
+  text: "{{count}} 件は、似た出来事があるため 1 件ずつ確かめてください",
+} as const;
+
+/**
+ * The count line of a bulk approval result: how many proposals have Native's
+ * `candidate-events` among their reasons (other reasons may be attached too).
+ * No line when there are none.
+ */
+export function describeCandidateEventsCount(
+  count: number,
+  t: BulkApprovalCountTranslate,
+): string | null {
+  if (!(count > 0)) return null;
+  return t(CANDIDATE_EVENTS_COUNT.key, CANDIDATE_EVENTS_COUNT.text, { count });
+}
+
 /**
  * Codes after which the proposal is decided (or applied) and the card shows
  * that state. `held` and `deferred` are not decided: their reasons still show.
@@ -135,7 +164,6 @@ const DECIDED_CODES: ReadonlySet<string> = new Set([
   "approved",
   "rejected",
   "applied",
-  "set-applied",
   "status-other",
 ]);
 
@@ -161,7 +189,7 @@ export function hasReviewReason(
 
 /**
  * Sentences for the card of a proposal that is not a target. If Native reports
- * any decided/apply state (approved, rejected, applied, set-applied, status-other)
+ * any decided/apply state (approved, rejected, applied, status-other)
  * the proposal is already decided: the card shows that state, and the other codes
  * would describe the decided revision (an approved bulk-approved child is
  * "edited"), so no line is given. An unknown code gets one generic sentence. `omitDuplicate`: the card already has its own duplicate

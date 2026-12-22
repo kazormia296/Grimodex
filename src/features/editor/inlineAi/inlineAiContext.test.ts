@@ -3,6 +3,7 @@ import { EditorState } from "@tiptap/pm/state";
 import { schema } from "prosemirror-schema-basic";
 import { TextSelection } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/core";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 import { buildInlineAiContext } from "./inlineAiContext";
 
@@ -65,6 +66,24 @@ describe("buildInlineAiContext", () => {
       ],
     });
     expect(ctx.codexSummaries).toBe("- Alice: 勇敢な騎士");
+  });
+
+  it("文書の概要を平文で載せ、空段落は含めない", () => {
+    const ctx = buildInlineAiContext({
+      editor: editorLike("一行目", 1, 1),
+      projectTitle: "P",
+      sceneTitle: "S",
+      matchedCodexIds: ["a", "b"],
+      codexEntries: [
+        {
+          id: "a",
+          name: "A",
+          summary: summaryDocFromPlain(" テストの概要\n一行目 "),
+        },
+        { id: "b", name: "B", summary: summaryDocFromPlain("") },
+      ],
+    });
+    expect(ctx.codexSummaries).toBe("- A: テストの概要\n一行目");
   });
 
   it("trims codexSummaries past the character budget", () => {

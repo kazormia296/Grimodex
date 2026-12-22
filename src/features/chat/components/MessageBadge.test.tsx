@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
+import { changeUiLanguage } from "@/lib/i18n";
 
 // perf 契約: ChatPanel の仮想化 (3ab21233) でメッセージ行は scroll out/in の
 // たびに remount する。MessageBadge が mount 毎に codex+snippet の DB クエリを
@@ -34,11 +35,6 @@ vi.mock("@/lib/debugLog", () => ({
 }));
 vi.mock("@/lib/tauri", () => ({
   isIpcLifecycleCancellation: mockIsIpcLifecycleCancellation,
-}));
-vi.mock("react-i18next", () => ({
-  useTranslation: () => ({
-    t: (k: string, o?: { count?: number }) => `${k}:${o?.count ?? ""}`,
-  }),
 }));
 vi.mock("@/lib/animation", () => ({
   DURATIONS: { fast: 0 },
@@ -106,6 +102,36 @@ beforeEach(() => {
 function renderBadge(messageId = "m1") {
   return render(<MessageBadge messageId={messageId} />);
 }
+
+describe("MessageBadge — 承認満了の印", () => {
+  it.each([
+    ["ja", "承認の返事が 30 分無かったため中断しました"],
+    [
+      "en",
+      "Stopped because there was no reply to the approval for 30 minutes.",
+    ],
+  ] as const)(
+    "%s の画面に時計と理由の文を表示する",
+    async (language, label) => {
+      await changeUiLanguage(language);
+      mockListCodex.mockResolvedValue([]);
+      const { unmount } = render(
+        <MessageBadge messageId="m1" stopReason="approval_timeout" />,
+      );
+      try {
+        const badge = screen.getByTestId("badge-stop-reason-m1");
+        expect(badge.textContent?.trim()).toBe(label);
+        expect(badge.querySelector("svg")?.getAttribute("aria-hidden")).toBe(
+          "true",
+        );
+        expect(screen.queryByTestId("badge-stopped-m1")).toBeNull();
+      } finally {
+        unmount();
+        await changeUiLanguage("ja");
+      }
+    },
+  );
+});
 
 describe("MessageBadge: remount キャッシュ (perf 契約)", () => {
   it("remount ではキャッシュから返し、DB クエリを再発行しない", async () => {

@@ -16,6 +16,7 @@ const ROLE_LABELS: Record<string, string> = {
 interface BadgeItemProps {
   editor: Editor;
   beatId: string;
+  sceneId?: string;
   codexId: string;
   name: string;
   suggestedRole: string;
@@ -25,6 +26,7 @@ interface BadgeItemProps {
 function BadgeItem({
   editor,
   beatId,
+  sceneId,
   codexId,
   name,
   suggestedRole,
@@ -42,12 +44,12 @@ function BadgeItem({
       codexId,
       suggestedRole as import("@/features/codex/CodexMentionExtension").MentionRole,
     );
-    markStatus(beatId, codexId, "accepted");
+    markStatus(beatId, codexId, "accepted", sceneId);
     setOpen(false);
   };
 
   const handleReject = () => {
-    markStatus(beatId, codexId, "rejected");
+    markStatus(beatId, codexId, "rejected", sceneId);
     setOpen(false);
   };
 
@@ -128,7 +130,8 @@ export function RoleSuggestionBadges({
     <div className="flex items-center gap-1">
       {visible.map((s) => (
         <BadgeItem
-          key={s.codexId}
+          key={JSON.stringify([s.sceneId, s.codexId])}
+          sceneId={s.sceneId}
           editor={editor}
           beatId={beatId}
           codexId={s.codexId}

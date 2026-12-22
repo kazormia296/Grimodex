@@ -228,6 +228,9 @@ function installBridge() {
         // recorder の readChainTail（T-10）。空の chain。
         return { ok: true, value: { rows: [] } };
       }
+      if (cmd === "narrative_extraction_capture_workspace_binding") {
+        return { ok: true, value: { authorityInstanceId: "1" } };
+      }
       if (cmd === "timelapse_append_batch") {
         for (const event of args?.events ?? []) {
           h.seq += 1;
@@ -454,7 +457,7 @@ describe("T-10：bind した recorder と実 LinearSceneBlock の結合", () => 
   it("bundle の応答待ちに打った step は hold に入って queue へ直行せず、放流後の再生が editor の最終 doc と一致する", async () => {
     installBridge();
     setRecorderEnabled(true);
-    await initRecorderForProject(PROJECT_ID);
+    await initRecorderForProject(PROJECT_ID, "/workspace/browser-test.gdx");
     let releaseFirst!: () => void;
     h.holdBundle = {
       release: () => releaseFirst(),

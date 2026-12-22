@@ -6,6 +6,10 @@ import {
   treeStickyKeys,
 } from "@/features/editor/stickies/ownerStickyMemory";
 import { useTreeStore } from "./treeStore";
+import {
+  CONFIRMED_IN_EXISTING_DIALOG,
+  registerDeleteConfirmGate,
+} from "./deleteConfirmGate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   __resetChatNavigationGuardForTests,
@@ -83,6 +87,7 @@ const stickyMemory = vi.hoisted(() => ({
   capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
   restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
   captured: vi.fn((_id: string): unknown[] => []),
+  changedSinceCapture: vi.fn(async (_id: string, _keys: unknown) => false),
 }));
 vi.mock(
   "@/features/editor/stickies/ownerStickyMemory",
@@ -124,6 +129,8 @@ const baseNode = {
 };
 
 beforeEach(() => {
+  // 削除の確認ゲートは別の試験で扱う。ここは本体の挙動だけを見るため、確認を通す。
+  registerDeleteConfirmGate(async () => true);
   vi.clearAllMocks();
   __resetChatNavigationGuardForTests();
   _resetQuiescenceLeasesForTests();
@@ -541,7 +548,7 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(restored.updatedAt).toBe("2026-01-01T00:00:00Z");
   });
 
-  it("reads the row again before a redo, so an edit between undo and redo survives the next undo", async () => {
+  it("reads the row again before a redo, so the next undo restores what that redo deleted", async () => {
     useTreeStore.setState({ nodes: [noteNode] });
     await useTreeStore.getState().deleteNode(noteNode.id);
     const command = useGlobalHistoryStore.getState().past.at(-1)!;
@@ -613,5 +620,190 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
       sceneNode.id,
       toDatabaseTreeKey,
     );
+  });
+});
+
+describe("treeStore delete confirm gate refusal", () => {
+  it("deleteNode does not touch the repository when the gate declines", async () => {
+    registerDeleteConfirmGate(async () => false);
+    const scene = {
+      ...baseNode,
+      id: "gate-declined",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await useTreeStore.getState().deleteNode(scene.id);
+
+    expect(api.deleteNode).not.toHaveBeenCalled();
+    expect(useTreeStore.getState().nodes).toContainEqual(scene);
+  });
+
+  it("deleteNodes asks once and deletes nothing when the gate declines", async () => {
+    const gate = vi.fn(async () => false);
+    registerDeleteConfirmGate(gate);
+    const a = { ...baseNode, id: "gate-a", nodeType: "scene" as const };
+    const b = { ...baseNode, id: "gate-b", nodeType: "scene" as const };
+    useTreeStore.setState({ nodes: [a, b], scenes: [a, b] });
+
+    await useTreeStore.getState().deleteNodes([a.id, b.id]);
+
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+});
+
+describe("treeStore delete entrance: confirm token and project boundary", () => {
+  it("a confirmed call does not ask the gate again", async () => {
+    const gate = vi.fn(async () => false);
+    registerDeleteConfirmGate(gate);
+    const scene = {
+      ...baseNode,
+      id: "token-scene",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await expect(
+      useTreeStore.getState().deleteNodes([scene.id], {
+        confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+        projectId: "proj-1",
+      }),
+    ).resolves.toBe(true);
+
+    expect(gate).not.toHaveBeenCalled();
+    expect(api.deleteNode).toHaveBeenCalledTimes(1);
+  });
+
+  it("a confirmed call from another project deletes nothing", async () => {
+    const scene = {
+      ...baseNode,
+      id: "other-project-scene",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await expect(
+      useTreeStore.getState().deleteNodes([scene.id], {
+        confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+        projectId: "proj-before-switch",
+      }),
+    ).resolves.toBe(false);
+
+    expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it("deletes nothing when the project changes while the gate is open", async () => {
+    registerDeleteConfirmGate(async () => {
+      // 確認の間に、利用者が別の作品へ切り替えた。
+      useTreeStore.setState({ projectId: "proj-switched" });
+      return true;
+    });
+    const scene = {
+      ...baseNode,
+      id: "switch-scene",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await expect(useTreeStore.getState().deleteNode(scene.id)).resolves.toBe(
+      false,
+    );
+
+    expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it("returns true when the node was deleted", async () => {
+    const scene = {
+      ...baseNode,
+      id: "returns-true",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await expect(useTreeStore.getState().deleteNode(scene.id)).resolves.toBe(
+      true,
+    );
+  });
+});
+
+describe("treeStore delete result", () => {
+  it("deleteNode returns true only when the subtree was deleted", async () => {
+    useTreeStore.setState({
+      nodes: [{ ...baseNode, id: "done-scene", nodeType: "scene" as const }],
+    });
+    await expect(
+      useTreeStore.getState().deleteNode("done-scene"),
+    ).resolves.toBe(true);
+  });
+
+  it("deleteNode returns false, and keeps the scene, when the native delete fails", async () => {
+    useTreeStore.setState({
+      nodes: [{ ...baseNode, id: "failed-scene", nodeType: "scene" as const }],
+    });
+    vi.mocked(api.deleteNode).mockRejectedValueOnce(new Error("forced"));
+    await expect(
+      useTreeStore.getState().deleteNode("failed-scene"),
+    ).resolves.toBe(false);
+    expect(useTreeStore.getState().nodes.map((n) => n.id)).toContain(
+      "failed-scene",
+    );
+  });
+
+  it("deleteNodes returns false when one of the deletes fails", async () => {
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "many-a", nodeType: "scene" as const },
+        { ...baseNode, id: "many-b", nodeType: "scene" as const },
+      ],
+    });
+    vi.mocked(api.deleteNode).mockRejectedValueOnce(new Error("forced"));
+    await expect(
+      useTreeStore.getState().deleteNodes(["many-a", "many-b"]),
+    ).resolves.toBe(false);
+  });
+});
+
+describe("treeStore deleteNodes over a selection", () => {
+  it("skips an id that went with an earlier item's subtree and deletes the rest", async () => {
+    // 展開した F の配下に S1・S2、その後ろに T。選択は F・S1・S2・T の順。
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "S1", parentId: "F", nodeType: "scene" as const },
+        { ...baseNode, id: "S2", parentId: "F", nodeType: "scene" as const },
+        { ...baseNode, id: "T", nodeType: "scene" as const },
+      ],
+    });
+    await expect(
+      useTreeStore.getState().deleteNodes(["F", "S1", "S2", "T"]),
+    ).resolves.toBe(true);
+    const deleted = vi.mocked(api.deleteNode).mock.calls.map((call) => call[0]);
+    expect(deleted).toEqual(["F", "T"]);
+    expect(useTreeStore.getState().nodes).toEqual([]);
+  });
+
+  it("keeps going after a real failure, and returns false only then", async () => {
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "B", nodeType: "scene" as const },
+        { ...baseNode, id: "C", nodeType: "scene" as const },
+      ],
+    });
+    vi.mocked(api.deleteNode).mockImplementation(async (id: string) => {
+      if (id === "B") throw new Error("forced");
+      return {
+        changeEventUid: "event",
+        maintenanceTransactionId: "transaction",
+        undoJournalId: "journal",
+      };
+    });
+    await expect(
+      useTreeStore.getState().deleteNodes(["A", "B", "C"]),
+    ).resolves.toBe(false);
+    const deleted = vi.mocked(api.deleteNode).mock.calls.map((call) => call[0]);
+    expect(deleted).toEqual(["A", "B", "C"]);
+    expect(useTreeStore.getState().nodes.map((n) => n.id)).toEqual(["B"]);
   });
 });

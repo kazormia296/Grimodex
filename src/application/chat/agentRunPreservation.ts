@@ -11,6 +11,7 @@ import {
   invokeAgentRunInterruptedContent,
   invokeAgentRunInterruptedStatus,
 } from "@/lib/agentRunResumeApi";
+import { clearAssistantResuming } from "./chatAgentResumeBatch";
 
 export async function preserveInterruptedRun(input: {
   request: AgentRunResumeRequests["agent_run_interrupted_status"];
@@ -155,12 +156,27 @@ export async function preserveInterruptedRun(input: {
     }
 
     if (!canWrite()) return false;
-    return (
-      (await invokeAgentRunCloseAfterPreserve({
-        ...identity,
-        operationId: crypto.randomUUID(),
-      })) === (replay ? "finished" : "discarded")
-    );
+    const result = await invokeAgentRunCloseAfterPreserve({
+      ...identity,
+      operationId: crypto.randomUUID(),
+    });
+    if (
+      result === "discarded" &&
+      plan.next === "discard" &&
+      plan.assistantMessage &&
+      canWrite()
+    ) {
+      writeAttempted = true;
+      await clearAssistantResuming(
+        {
+          expectedWorkspacePath: request.expectedWorkspacePath,
+          projectId: request.projectId,
+          sessionId,
+        },
+        plan.assistantMessage.id,
+      );
+    }
+    return result === (replay ? "finished" : "discarded");
   } finally {
     try {
       // 終端の再確認で対象の回が消える前に、保存済みの行を反映する。

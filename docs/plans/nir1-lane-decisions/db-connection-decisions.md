@@ -263,6 +263,7 @@ lease の timeout の案内文を出す画面の場所、SQLite が TRIGGER 本�
 
 - **backup の設計と `Backup::new`**：起案は「backup は VACUUM INTO の設計で、`Backup::new` は test-support の外に無い」としていたが、製品側に 1 件ある（`grimodex-db/src/bin/support/private_fixture.rs` の fixture bin の補助。required-features 付きで lib・napi には入らない。READ_ONLY の複製元を新しい file へ写すだけで既存 DB には書かない）。grep 試験（`tests/write_clock_forbidden_patterns.rs`）の許可リストに理由と件数つきで入れた。
 - **`writable_schema`**：起案は「OFF」としていたが、過去の版の CHECK widening migration 4 本（`migrate.rs`。`verify_post_effect_category_migration` を呼ぶもの）が `pragma_update(None,"writable_schema",true)` で `post_effect_runs`／`post_effect_annotations` の `sqlite_master.sql` の CHECK 文字列だけを書き換え、すぐ false に戻す。trigger には触らず、clock の install は stamp の直前に表の実態から作り直すので、clock を迂回しない。許可リストに件数一致で固定した。
+  - **2026-12-05 訂正**：製品の接続は `SQLITE_DBCONFIG_DEFENSIVE` なので、この 4 本の `sqlite_master` の書き換えは `table sqlite_master may not be modified` で拒まれ、4 本が走る形の古い DB（CHECK に `impact_review` が無い）は移行できなかった。接続の設定は変えず、4 本を表の作り直し（`rebuild_post_effect_tables`）に置き換えた。製品のソースに `writable_schema` の使用は無くなり、許可リストの項目も削除した。
 - **trigger の本数**：生成した contract で表 157→159、trigger 63→505（clock の 441 本＋guard 1 本＝442 本の増加。clock 以外の増減なし）。起案の 441 本＋guard の見込みと一致。
 - **Web Editor の取り込みは SQLite の画像（base64）を受け取って開く**（起案は JSON だけの可能性を残していた）。lineage を持ち込める経路なので `database.migrate()` の直後に作り直す。取り込みの `rebuild_trusted_schema_objects` は全 trigger を DROP して contract の trigger だけ作り直すので、contract に clock の trigger を入れる再生成が必須（再生成済み）。
 - **authorizer の集合**：clock 表への DML は、authorizer の trigger 名の引数が「実表から `expected_clock_triggers` と同じ規則で作った名前の集合」に完全一致するときだけ通す（名前の規則だけだと、取り込んだ DB に紛れた `grimodex_clock_evil_ai` が通るため）。集合は書込みになり得る文のときだけ authorizer を付ける前に作り、作れなければ空（fail-closed）。**1 回あたりの費用は未測定→gate G1 に含める。重ければ接続ごとの cache にする**。限界：`grimodex_clock_<実表>_ai` と同じ名前で本体を差し替えた trigger は authorizer では見分けられず、`has_v46_write_clock` の SQL 完全一致の領分。
@@ -1055,3 +1056,40 @@ S3 の 3 回目の確認（記録は `fusion-eval-data/db-stage1-pr3-2026-11-15/
   - Index metadata は 2 回とも開き直しの前後で同じ（b・chronicle とも generation 1、dirty なし、digest も同じ）で、`maintenance-quiesce` では止まらなかった。
   - **限界**：running の行が残った例は 1 回で、dev-shape の preview の fixture。凍結の G-03/frontier-exceeded では走らせていない。開き直しの session の中で Verify が完走しない場合に使い切って止まる経路と、will-quit の障壁を通る終わり方で running が残るかは実機で見ていない。記録は `setup-quiesce-dev.md`（前回の「dev の受領書は `assertCompleteSetupReceipt` を通らない」という書き方は、弾かれるとも読めて誤りだった。事実は、dev の受領書はこの検査の対象外で、`maintenanceQuiet` は frozen のときだけ当たる）。上の「dev の確認 1 回」の「開き直しの経路は実機では通っていない」は、この確認の前の記述。
 - **試験**：開き直しが Index の metadata を動かしたとき `[precheck] S1i maintenance-quiesce` で止まり cold DB を作らない試験（推奨 3）と、S2 の新しい読みの変異の試験を足した。
+
+## 版を上げる移行は、元の DB がほかで開かれていないことを確かめてから差し替える（2026-12-05。利用者の回答は contracts の統合者の問 102「版の前に直す」）
+
+### 判断
+
+1. 版を上げる移行（`shadow_migrate`）の差し替えは、元の DB がほかで使われていないことを前提にする。workspace の lease を使わない接続（公開済みの版、ほかの SQLite client）は lease では分からないので、SQLite 自身の lock で確かめる（`migration_supervisor/live_db_watch.rs`）。
+2. 手順：① 排他の lease の後、何も作る前に、別の接続で排他の lock が取れることを確かめる。② 見張りの接続を 1 本持ち、移行前の checkpoint と複製もこの接続で行う。③ 差し替えの直前に見張りの接続を排他に上げ、`PRAGMA data_version` が変わっていないことを確かめる。Windows 以外は差し替えが終わるまで lock を持つ。
+3. 使われていた場合は、再試行できる `Err`（`WORKSPACE_DATABASE_IN_USE`）にする。Safe Mode にしない。画面の案内は既存の `workspace.leaseTimeoutHint` を使い、文言は足さない。
+
+### 接続と信頼境界
+
+見張りの接続は、読み取りと checkpoint だけを行い、行を書かない。移行前の複製のためにこれまで開いていた接続の置き換えで、`WorkspaceAuthority` は通らない。新しい thread・subprocess・送信先・保存先は無い。
+
+### 範囲
+
+- 同じ版でも定義の修復が要る DB は、移行と同じ差し替えの経路を通るので、同じ確認の対象になる。修復が要らない DB を開く経路と、新規作成は変えない。
+- 確かめられるのは、WAL の DB を一度でも読んで開いたままの接続と、移行中の commit。開いただけで一度も読んでいない接続と、WAL でない DB の待機中の接続は分からない（Grimodex の本体と MCP は開く時に WAL にする）。
+
+## バックアップからの復元も、ほかで開かれていないことを確かめてから差し替える（2026-12-05。利用者の回答は contracts の統合者の問 104「版の前に直す」）
+
+### 判断
+
+1. 通常の復元と Safe Mode の復元が共通で通る `install_staged_workspace_db` で、移行と同じ `LiveDbWatch` を使う。① 排他の lease の後、安全用の複製の前に、ほかの接続がないことを確かめる。② 読める DB は、差し替えの直前に排他に上げ、`data_version` が変わっていないことを確かめて、WAL を本体へ書き戻す。復元で開く見張りの接続は、閉じる時には書き戻さない（`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`）。壊れた DB は、控える前の file を変えないため。
+   - 壊れていると確かめて file をそのまま控える（forensic）場合は、控える直前に見張りを手放す（file を直接開くと POSIX lock が外れるため）。この場合の確認は ① だけになる（残る制限）。
+2. 読める DB の差し替え前の digest は、排他の lock を持ったまま取り、開いた handle は lock を手放すまで閉じない（ほかの handle を閉じると SQLite の POSIX lock が外れる）。`abort_install` に進む前と Windows の差し替えの前には lock を手放す。
+3. SQLite が読めない DB（`SQLITE_NOTADB`・`SQLITE_CORRUPT`）は、今まで通り復元する。壊れた作品を戻せなくしないための技術判断で、この場合はほかの接続の有無を確かめない（残る制限）。
+4. 使われていて断った結果は、`reasonCode: "restore-database-in-use"` を載せる（lease の時間切れも同じ）。画面は既存の `workspace.leaseTimeoutHint` を足し、文言は足さない。権限を開き直した結果は画面が読み込み直されるので、案内は `sessionStorage` に置いて次の起動で 1 回だけ出す。
+
+### 接続と信頼境界
+
+見張りの接続は読み取りと checkpoint と排他の lock だけを行う。新しい thread・subprocess・送信先は無い。`sessionStorage` に置くのは、画面に出す固定の文言だけ。
+
+### 範囲
+
+- 差し替えに失敗した後の巻き戻しの差し替えは変えない（直前に自分で置いた image の digest の照合がある）。
+- 確かめられる接続の範囲は、移行の節と同じ。
+- 断る場合も、その前に作る通常の復元の安全 backup（gzip）は残る。

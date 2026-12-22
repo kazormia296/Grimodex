@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import {
+  isUnplacedBeatListReplacedSince,
+  unplacedBeatListMark,
+  useUnplacedBeatsStore,
+} from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
 
 function makeBeat(id: string, text = "test"): UnplacedBeat {
@@ -204,6 +208,55 @@ describe("unplacedBeatsStore", () => {
       useUnplacedBeatsStore.getState().setBeats("s1", [makeBeat("b1")], "load");
       useUnplacedBeatsStore.getState().clearScene("s1");
       expect(useUnplacedBeatsStore.getState().getBeats("s1")).toEqual([]);
+    });
+  });
+
+  describe("置き場の入れ替えの印（作品の世代・場面の回数）", () => {
+    it("行単位の編集（追加・編集・並べ替え・削除）では、印は入れ替わらない", () => {
+      useUnplacedBeatsStore
+        .getState()
+        .setBeats("s1", [makeBeat("b1"), makeBeat("b2")], "load");
+      const mark = unplacedBeatListMark("s1");
+      useUnplacedBeatsStore.getState().addBeat("s1", makeBeat("b3"));
+      useUnplacedBeatsStore.getState().updateBeat("s1", "b1", { pov: "変更" });
+      useUnplacedBeatsStore.getState().reorder("s1", 0, 2);
+      useUnplacedBeatsStore.getState().removeBeat("s1", "b2");
+      expect(isUnplacedBeatListReplacedSince("s1", mark)).toBe(false);
+    });
+
+    it("読込み・戻しを含む一括の置き換え（setBeats）は、その場面の印だけを入れ替わったものにする", () => {
+      useUnplacedBeatsStore.getState().setBeats("s1", [makeBeat("b1")], "load");
+      useUnplacedBeatsStore.getState().setBeats("s2", [makeBeat("c1")], "load");
+      const markS1 = unplacedBeatListMark("s1");
+      const markS2 = unplacedBeatListMark("s2");
+      useUnplacedBeatsStore.getState().setBeats("s1", [makeBeat("b9")], "load");
+      expect(isUnplacedBeatListReplacedSince("s1", markS1)).toBe(true);
+      expect(isUnplacedBeatListReplacedSince("s2", markS2)).toBe(false);
+    });
+
+    it("clearScene は、中身が無くても、その場面の印を入れ替わったものにする（他の場面は変えない）", () => {
+      const markEmpty = unplacedBeatListMark("s3");
+      const markOther = unplacedBeatListMark("s4");
+      useUnplacedBeatsStore.getState().clearScene("s3");
+      expect(isUnplacedBeatListReplacedSince("s3", markEmpty)).toBe(true);
+      expect(isUnplacedBeatListReplacedSince("s4", markOther)).toBe(false);
+    });
+
+    it("作品の切替（resetForProject）は、中身の無い場面も含めて全ての印を入れ替わったものにする", () => {
+      useUnplacedBeatsStore.getState().setBeats("s1", [makeBeat("b1")], "load");
+      const markWithBeats = unplacedBeatListMark("s1");
+      const markEmpty = unplacedBeatListMark("s2");
+      useUnplacedBeatsStore.getState().resetForProject();
+      expect(isUnplacedBeatListReplacedSince("s1", markWithBeats)).toBe(true);
+      expect(isUnplacedBeatListReplacedSince("s2", markEmpty)).toBe(true);
+    });
+
+    it("切替の後に取った印は、その後の入れ替えだけを数える", () => {
+      useUnplacedBeatsStore.getState().resetForProject();
+      const mark = unplacedBeatListMark("s1");
+      expect(isUnplacedBeatListReplacedSince("s1", mark)).toBe(false);
+      useUnplacedBeatsStore.getState().setBeats("s1", [makeBeat("b1")], "load");
+      expect(isUnplacedBeatListReplacedSince("s1", mark)).toBe(true);
     });
   });
 });

@@ -6,8 +6,11 @@ export async function getAiSettings(): Promise<AiSettings> {
   return invoke<AiSettings>("get_ai_settings");
 }
 
-export async function saveAiSettings(settings: AiSettings): Promise<void> {
-  await invoke("save_ai_settings", { settings });
+export async function saveAiSettings(
+  settings: AiSettings,
+  before?: AiSettings,
+): Promise<AiSettings | null> {
+  return invoke("save_ai_settings", { settings, ...(before && { before }) });
 }
 
 /**
@@ -30,11 +33,13 @@ export async function saveApiKey(
   provider: AiProvider,
   key: string,
   endpointId?: string | null,
+  expectedOrigin?: string,
 ): Promise<void> {
   await invoke("save_api_key", {
     provider,
     key,
     endpointId: endpointId ?? null,
+    ...(expectedOrigin === undefined ? {} : { expectedOrigin }),
   });
 }
 

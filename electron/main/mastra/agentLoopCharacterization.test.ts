@@ -23,6 +23,7 @@ import {
   AGENT_NO_RETRY_CONFIG,
 } from "./agentModelPolicy.js";
 import {
+  createClosedMReentryProbe,
   createMastraAgentRuntime,
   MastraAgentToolNotAllowedError,
   type MastraAgentToolBinding,
@@ -30,6 +31,12 @@ import {
 } from "./agentRuntime.js";
 import { createMastraAgentTools } from "./agentToolAdapter.js";
 import { loadMastraForTest } from "./agentModel.testSupport.js";
+import {
+  restoreDurableMastraHistory,
+  type SavedMastraStep,
+} from "./durableMemoryHistory.js";
+import { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
+import type { NativeMemoryBackend } from "./napiMemoryBackend.js";
 import type {
   AgentRoute,
   AgentSend,
@@ -1123,7 +1130,438 @@ describe("4c-1 loop characterization", () => {
   });
 });
 
+describe("U2c: closed M reentry with the real SDK", () => {
+  const scope = {
+    projectId: "project",
+    chatSessionId: "session",
+    runId: "run",
+    turnId: "turn",
+  };
+  const { name, description } = TOOL_SNAPSHOT;
+  const inputs = ["A", "B"].map((query) => ({ query, filter: { z: 2, a: 1 } }));
+  function prefix(secondId = "X"): SavedMastraStep[] {
+    return inputs.map((args, index) => ({
+      ...scope,
+      stepNumber: index + 1,
+      sdkMessageId: "sdk",
+      calls: [
+        {
+          toolCallId: index ? secondId : "X",
+          toolName: name,
+          args,
+          result: `R${index + 1}`,
+          sourceBasis: [
+            { sourceKind: "tree_node", sourceId: args.query, version: "1" },
+          ],
+        },
+      ],
+    }));
+  }
+
+  function setup(steps = prefix()) {
+    const { audit, events } = auditHarness(true);
+    const sent: AgentWireArgs[] = [];
+    const controller = new AbortController();
+    const execute = vi.fn<MastraAgentToolBinding["execute"]>(async (args) => {
+      const text = (args as { query: string }).query === "A" ? "R1" : "R2";
+      return { text, summary: text, tokensUsed: 1 };
+    });
+    const turn = toolTurnInput(
+      async (request) => {
+        const step = steps[sent.length];
+        sent.push(structuredClone(request));
+        if (!step) return response("end_turn");
+        return {
+          stopReason: "tool_use",
+          blocks: step.calls.map(({ toolCallId }) => ({
+            type: "tool_use" as const,
+            id: toolCallId,
+            name,
+            input: inputs[step.stepNumber - 1]!,
+          })),
+        };
+      },
+      {
+        audit,
+        signal: controller.signal,
+        bindings: [{ name, description, execute }],
+        toolDefinitions: [TOOL_SNAPSHOT],
+        tokenBudget: 1000,
+        countTokens: (text) => text.length,
+      },
+    );
+    async function replay(
+      state: "current" | "changed" | "hidden" | "cancel" = "current",
+    ) {
+      const history = await restoreDurableMastraHistory({
+        scope,
+        steps,
+        lastCompletedStep: 2,
+        toolNames: new Set([name]),
+        signal: turn.signal,
+        evaluate: async ({ result }) => {
+          if (result !== "R2") return "current";
+          if (state !== "cancel") return state;
+          controller.abort(new Error("stopped"));
+          return "current";
+        },
+      });
+      const original = structuredClone(history);
+      await createClosedMReentryProbe(history, (request) => {
+        sent.push(structuredClone(request));
+      })(turn);
+      expect(history).toEqual(original);
+    }
+    return { turn, sent, events, execute, replay };
+  }
+
+  it.each(["X", "Y"])(
+    "matches the continuous third send for X then %s",
+    async (id) => {
+      const steps = prefix(id);
+      const live = setup(steps);
+      await createMastraAgentRuntime().runTurn(live.turn);
+      expect(live.sent).toHaveLength(3);
+      expect(live.execute.mock.calls.map(([, ctx]) => ctx.toolCallId)).toEqual([
+        "X",
+        id,
+      ]);
+      const next = live.sent[2]!;
+      expect(next.messages.slice(2)).toEqual(
+        inputs.flatMap((input, index) => {
+          const toolUseId = index ? id : "X";
+          return [
+            {
+              role: "assistant",
+              content: "",
+              toolUses: [{ id: toolUseId, name, input }],
+            },
+            {
+              role: "tool_result",
+              toolUseId,
+              content: `R${index + 1}`,
+              isError: false,
+            },
+          ];
+        }),
+      );
+      const resumed = setup(steps);
+      await resumed.replay();
+      expect(resumed.execute).not.toHaveBeenCalled();
+      expect(resumed.sent).toHaveLength(1);
+      const wire = (request: AgentWireArgs) =>
+        JSON.stringify({
+          ...request,
+          auditContext: { ...request.auditContext, executionId: undefined },
+        });
+      expect(wire(resumed.sent[0]!)).toBe(wire(next));
+      expect(findPreparedRequest(resumed.events)?.messages).toEqual(
+        next.messages,
+      );
+      for (const { events, sent, execute } of [live, resumed]) {
+        expect(
+          JSON.stringify([events, sent, execute.mock.calls]),
+        ).not.toContain("u2c_");
+      }
+    },
+  );
+
+  it("keeps a sibling whose provider ID matches the next step's SDK alias", async () => {
+    const steps = prefix();
+    const first = steps[0]!;
+    const reserved = "u2c_l2_0";
+    steps[0] = {
+      ...first,
+      calls: [
+        ...first.calls,
+        { ...first.calls[0]!, toolCallId: reserved, result: "sibling" },
+      ],
+    };
+    const probe = setup(steps);
+    await probe.replay();
+    expect(probe.execute).not.toHaveBeenCalled();
+    expect(probe.sent).toHaveLength(1);
+    expect(probe.sent[0]!.messages.slice(2)).toMatchObject([
+      { toolUses: [{ id: "X" }, { id: reserved }] },
+      { toolUseId: "X", content: "R1" },
+      { toolUseId: reserved, content: "sibling" },
+      { toolUses: [{ id: "X", input: inputs[1] }] },
+      { toolUseId: "X", content: "R2" },
+    ]);
+    expect(JSON.stringify([probe.sent, probe.events])).not.toContain(
+      "u2c_l1_1",
+    );
+  });
+
+  it("replaces only the changed step with a reused ID", async () => {
+    const probe = setup();
+    await probe.replay("changed");
+    expect(probe.execute).not.toHaveBeenCalled();
+    expect(probe.sent).toHaveLength(1);
+    expect(probe.sent[0]!.messages.slice(2)).toMatchObject([
+      { toolUses: [{ id: "X", input: inputs[0] }] },
+      { toolUseId: "X", content: "R1" },
+      { toolUses: [{ id: "X", input: inputs[1] }] },
+      { toolUseId: "X", content: expect.stringContaining("source changed") },
+    ]);
+  });
+
+  it.each(["hidden", "gap", "scope", "duplicate", "cancel"] as const)(
+    "never sends or executes on %s",
+    async (failure) => {
+      const steps = prefix();
+      const second = steps[1]!;
+      if (failure === "gap") steps[1] = { ...second, stepNumber: 3 };
+      if (failure === "scope") steps[1] = { ...second, runId: "other" };
+      if (failure === "duplicate")
+        steps[1] = { ...second, calls: [...second.calls, ...second.calls] };
+      const probe = setup(steps);
+      const state =
+        failure === "hidden" || failure === "cancel" ? failure : "current";
+      await expect(probe.replay(state)).rejects.toThrow(
+        state === "hidden"
+          ? "HIDDEN_SOURCE"
+          : state === "cancel"
+            ? "stopped"
+            : "HISTORY_INVALID",
+      );
+      expect(probe.sent).toHaveLength(0);
+      expect(probe.events).toHaveLength(0);
+      expect(probe.execute).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe("T-a runtime tool adapter", () => {
+  it("keeps each input paired with its result in real SDK history when responses reuse a toolCallId", async () => {
+    const id = "X";
+    const name = "create_foreshadow";
+    const inputs = [{ title: "A" }, { title: "B" }];
+    const sent: AgentWireArgs["messages"][] = [];
+    const writes: unknown[] = [];
+    const binding: MastraAgentToolBinding = {
+      name,
+      description: "dummy writer",
+      async execute(args, context) {
+        writes.push({ id: context.toolCallId, input: args });
+        const text = `R${writes.length}`;
+        return { text, tokensUsed: 1, summary: text };
+      },
+    };
+    await createMastraAgentRuntime().runTurn(
+      toolTurnInput(
+        async ({ messages }) => {
+          const input = inputs[sent.length];
+          sent.push(structuredClone(messages));
+          return input
+            ? {
+                blocks: [{ type: "tool_use", id, name, input }],
+                stopReason: "tool_use",
+              }
+            : response("end_turn");
+        },
+        {
+          bindings: [binding],
+          toolDefinitions: [
+            {
+              name,
+              description: binding.description,
+              inputSchema: {
+                type: "object",
+                properties: { title: { type: "string" } },
+                required: ["title"],
+              },
+            },
+          ],
+          maxToolCalls: 3,
+          maxUserQuestions: 0,
+          tokenBudget: 2000,
+          countTokens: (text) => text.length,
+        },
+      ),
+    );
+    const legacy = await vi.importActual<{
+      runAgentLoop(options: never): Promise<unknown>;
+    }>("../../../src/features/chat/agent/agentLoop");
+    const legacySent: unknown[][] = [];
+    await legacy.runAgentLoop({
+      messages: [{ role: "user", content: "start" }],
+      tools: [{ name }],
+      tokenBudget: 2000,
+      sendToLLM: async (messages: unknown[]) => {
+        const input = inputs[legacySent.length];
+        legacySent.push(structuredClone(messages));
+        return input
+          ? {
+              blocks: [{ type: "tool_use", id, name, input }],
+              stopReason: "tool_use",
+            }
+          : response("end_turn");
+      },
+      executeTool: async (name: string, toolCallId: string) => ({
+        name,
+        toolCallId,
+        content: null,
+        summary: `R${legacySent.length}`,
+        tokensUsed: 1,
+      }),
+      onProgress: () => undefined,
+      onTextChunk: () => undefined,
+      callLimitMessage: "calls",
+      tokenBudgetMessage: "tokens",
+    } as never);
+    expect(sent.map((messages) => messages.slice(1))).toEqual(legacySent);
+    expect(sent).toHaveLength(3);
+    expect(writes).toEqual(inputs.map((input) => ({ id, input })));
+    expect(
+      sent[2]!.filter(
+        ({ role }) => role === "assistant" || role === "tool_result",
+      ),
+    ).toEqual(
+      inputs.flatMap((input, index) => [
+        { role: "assistant", content: "", toolUses: [{ id, name, input }] },
+        {
+          role: "tool_result",
+          toolUseId: id,
+          content: `R${index + 1}`,
+          isError: false,
+        },
+      ]),
+    );
+  });
+
+  it("U2c: keeps callbacks and truncated results paired through a throw and an undeclared tool without retries", async () => {
+    const names = ["search_events", "search_events", "get_scene"];
+    const starts = vi.fn();
+    const results = vi.fn();
+    const execute = vi
+      .fn<MastraAgentToolBinding["execute"]>()
+      .mockResolvedValueOnce({
+        text: "a".repeat(200),
+        summary: "ok",
+        tokensUsed: 200,
+      })
+      .mockRejectedValueOnce(new Error("failed"));
+    const sent: AgentWireArgs[] = [];
+    await createMastraAgentRuntime().runTurn(
+      toolTurnInput(
+        async (args) => {
+          const name = names[sent.length];
+          sent.push(structuredClone(args));
+          return name
+            ? {
+                stopReason: "tool_use",
+                blocks: [{ type: "tool_use", id: "X", name, input: {} }],
+              }
+            : response("end_turn");
+        },
+        {
+          bindings: [{ name: "search_events", description: "test", execute }],
+          toolDefinitions: [TOOL_SNAPSHOT],
+          tokenBudget: 400,
+          countTokens: (text) => text.length,
+          onToolStart: starts,
+          onToolResult: results,
+        },
+      ),
+    );
+    expect(sent).toHaveLength(4);
+    expect(execute.mock.calls.map(([, ctx]) => ctx.toolCallId)).toEqual([
+      "X",
+      "X",
+    ]);
+    for (const callback of [starts, results]) {
+      expect(callback.mock.calls.map(([event]) => event)).toMatchObject(
+        names.map((toolName) => ({ toolName, toolCallId: "X" })),
+      );
+    }
+    expect(
+      sent[3]!.messages.filter((m) => m.role === "tool_result"),
+    ).toMatchObject([
+      {
+        toolUseId: "X",
+        content: `${"a".repeat(100)}...[truncated: 元 200 tokens]`,
+        isError: false,
+      },
+      { toolUseId: "X", content: "Error: failed", isError: true },
+      {
+        toolUseId: "X",
+        content: "Error: Tool not available this turn: get_scene",
+        isError: true,
+      },
+    ]);
+  });
+
+  it("U2c: memory turns keep provider IDs in storage, sends and audit", async () => {
+    const memoryMessageWrite = vi.fn(
+      async ({ messages }: { messages: unknown[] }) => JSON.stringify(messages),
+    );
+    const memory = new MemoryRuntimeOwner({
+      memoryMessageWrite,
+      memoryResourceRead: async () => '{"id":"resource"}',
+      memoryThreadRead: async () =>
+        '{"id":"thread","resourceId":"resource","title":"test"}',
+      memoryMessageRead: async () =>
+        '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+    } as unknown as NativeMemoryBackend);
+    const { audit, events } = auditHarness(true);
+    const sent: AgentWireArgs[] = [];
+    const ids = ["u2c_original", "X", "X"];
+    const execute = vi.fn<MastraAgentToolBinding["execute"]>(async () => ({
+      text: "ok",
+      tokensUsed: 1,
+      summary: "ok",
+    }));
+    await memory.withTurn(
+      () => {},
+      (backend) =>
+        createMastraAgentRuntime().runTurn(
+          toolTurnInput(
+            async (args) => {
+              const id = ids[sent.length];
+              sent.push(structuredClone(args));
+              return id
+                ? {
+                    stopReason: "tool_use",
+                    blocks: [
+                      {
+                        type: "tool_use",
+                        id,
+                        name: TOOL_SNAPSHOT.name,
+                        input: { query: "a" },
+                      },
+                    ],
+                  }
+                : response("end_turn");
+            },
+            {
+              memory: {
+                backend,
+                projectId: "project",
+                chatSessionId: "thread",
+              },
+              audit,
+              bindings: [
+                { name: TOOL_SNAPSHOT.name, description: "test", execute },
+              ],
+              toolDefinitions: [TOOL_SNAPSHOT],
+              tokenBudget: 1000,
+              countTokens: (text) => text.length,
+            },
+          ),
+        ),
+    );
+    expect(execute.mock.calls.map(([, ctx]) => ctx.toolCallId)).toEqual(ids);
+    expect(sent).toHaveLength(4);
+    expect(memoryMessageWrite).toHaveBeenCalled();
+    for (const boundary of [memoryMessageWrite.mock.calls, sent, events]) {
+      const json = JSON.stringify(boundary);
+      expect(json).toContain("u2c_original");
+      expect(json).toContain('"X"');
+      expect(json).not.toMatch(/u2c_l\d+_\d+/);
+    }
+  });
+
   it("executes a selected tool, derives the step limit, caps its result, and reports the original token count", async () => {
     const sent: AgentWireArgs[] = [];
     const events: unknown[] = [];

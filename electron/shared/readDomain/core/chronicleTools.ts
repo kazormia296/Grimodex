@@ -1,19 +1,17 @@
 import type {
+  ChronicleCodexNameRow,
   CoreChronicleReadContext,
-  CoreTreeNode,
+  CoreTreeState,
 } from "../../mastraRead/ports.js";
 import {
   collectChronicleCandidateCodexIds,
   dropHiddenCodexFromChronicleInput,
 } from "../features/chronicle/chronicleHiddenCodex.js";
 import {
-  deriveChronicleSnapshot,
+  deriveChronicleSnapshotWithRefs,
   pickSnapshotCharacters,
 } from "../features/chronicle/chronicleSnapshot.js";
-import {
-  chronicleRevealMarks,
-  type ChronicleRevealView,
-} from "../features/chronicle/chronicleRevealMark.js";
+import { chronicleRevealMarks } from "../features/chronicle/chronicleRevealMark.js";
 import {
   calendarFromRow,
   formatChronicleDate,
@@ -21,9 +19,19 @@ import {
   type DateLang,
 } from "../features/chronicle/chronicleTime.js";
 import { resolveSnapshotSceneAnchor } from "../features/chronicle/chronicleAnchorByDate.js";
-import { effectiveEventPrecision } from "../features/chronicle/chronicleSpan.js";
-import { cmpKeys } from "../features/tree/fractionalIndex.js";
+import {
+  effectiveEventPrecision,
+  eventSpan,
+} from "../features/chronicle/chronicleSpan.js";
+import { sortChronicleEvents } from "../features/chronicle/chronicleOrder.js";
+import { fitChronicleList } from "./chronicleListBudget.js";
+import {
+  chronicleToolScene,
+  readChronicleSceneView,
+} from "./chronicleToolScene.js";
 import { requireCoreProjectId } from "./readContext.js";
+import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
+import type { createCodexToolExposure } from "./codexToolExposure.js";
 import type { CoreToolResult } from "./toolResult.js";
 
 /**
@@ -60,16 +68,6 @@ function fmtEventDate(
   return formatChronicleDate(day, minute, granularity, cal, lang) || null;
 }
 
-/** 開示の印の基準（開いている場面と読む順）。 */
-function revealView(ctx: CoreChronicleReadContext): ChronicleRevealView {
-  const { nodes, activeSceneId } = ctx.getTreeState();
-  return {
-    nodes,
-    currentSceneId: activeSceneId,
-    readingOrder: ctx.chronicle.getReadingOrder(nodes),
-  };
-}
-
 function result(
   ctx: CoreChronicleReadContext,
   name: string,
@@ -84,23 +82,82 @@ function result(
   };
 }
 
+type Exposure = ReturnType<typeof createCodexToolExposure>;
+
+async function readNames(
+  ctx: CoreChronicleReadContext,
+  projectId: string,
+  exposure?: Exposure,
+) {
+  if (!exposure) return { names: await ctx.chronicle.getCodexNames(projectId) };
+  const rows = await ctx.chronicle.getCodexNameRows(projectId);
+  return { names: new Map(rows.map(({ id, name }) => [id, name])), rows };
+}
+
+async function readVisibility(
+  ctx: CoreChronicleReadContext,
+  projectId: string,
+  ids: readonly string[],
+  nameRows: readonly ChronicleCodexNameRow[] | undefined,
+  exposure?: Exposure,
+) {
+  if (!ids.length) {
+    return { hidden: new Set<string>(), finishExposure: exposure?.finish };
+  }
+  if (!exposure) {
+    return { hidden: await ctx.chronicle.listHiddenCodexIds(projectId, ids) };
+  }
+  // 名前を表示した版が、後の可視性 SELECT の版に置き換わらないよう先に記録する。
+  const candidates = new Set(ids);
+  exposure.read(nameRows?.filter(({ id }) => candidates.has(id)) ?? []);
+  const { hidden, evidence } =
+    await ctx.chronicle.listHiddenCodexIdsWithEvidence(projectId, ids);
+  if (!evidence) return { hidden };
+  // 名前の行がなかった ID は、ID だけを出す場合に限り可視性 SELECT の版を使う。
+  exposure.read(evidence.rows);
+  return {
+    hidden,
+    finishExposure: (exposedIds: readonly string[]) => {
+      const texts = new Map<
+        string,
+        NonNullable<ReturnType<typeof evidence.texts.get>>
+      >();
+      for (const id of exposedIds) {
+        const text = evidence.texts.get(id);
+        if (!text) return;
+        texts.set(id, text);
+      }
+      exposure.visible(texts, evidence.phases);
+      return exposure.finish();
+    },
+  };
+}
+
 /** 作中順イベント一覧（kind フィルタ可）。XPROJ=events の reader が project gate。 */
 export async function listEvents(
   ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
+  exposure?: Exposure,
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
   const kind = String(params["kind"] ?? "").trim();
   const events = await ctx.chronicle.getEvents(projectId);
-  const names = await ctx.chronicle.getCodexNames(projectId);
+  const { names, rows } = await readNames(ctx, projectId, exposure);
   const calendarRow = await ctx.chronicle.getCalendar(projectId);
+  const sceneEvents = await ctx.chronicle.getSceneEvents(projectId);
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
   const lang: DateLang = ctx.getUiLanguage();
   const filtered =
     kind === "birth" || kind === "death" || kind === "generic"
       ? events.filter((e) => e.kind === kind)
       : events;
-  const revealOf = chronicleRevealMarks(filtered, () => revealView(ctx));
+  const view = readChronicleSceneView(ctx);
+  const { currentScene, markOf } = chronicleToolScene(
+    view,
+    { events, sceneEvents, calendar },
+    lang,
+  );
+  const revealOf = chronicleRevealMarks(filtered, () => view);
   const ids = [
     ...new Set(
       filtered.flatMap((e) =>
@@ -108,38 +165,69 @@ export async function listEvents(
       ),
     ),
   ];
-  const hidden = ids.length
-    ? await ctx.chronicle.listHiddenCodexIds(projectId, ids)
-    : new Set<string>();
-  const content = {
-    events: filtered.map((e) => ({
-      id: e.id,
-      title: e.title,
-      kind: e.kind,
-      ordinal: e.ordinal,
-      startTime: e.startTime,
-      startDate: fmtEventDate(
-        calendar,
-        e.startTime,
-        e.startMinute,
-        e.startGranularity,
-        lang,
-      ),
-      primaryCharacter:
-        e.primaryCodexId != null && !hidden.has(e.primaryCodexId)
-          ? (names.get(e.primaryCodexId) ?? null)
-          : null,
-      precision: effectiveEventPrecision(e),
-      ...revealOf(e.id),
-    })),
+  const { hidden, finishExposure } = await readVisibility(
+    ctx,
+    projectId,
+    ids,
+    rows,
+    exposure,
+  );
+  const { content, tokensUsed } = fitChronicleList(
+    { currentScene },
+    sortChronicleEvents(filtered, calendar).map((e) => {
+      const { position, relation } = markOf(e);
+      return {
+        marker: position,
+        relation,
+        dated: eventSpan(e, calendar) !== null,
+        row: {
+          id: e.id,
+          title: e.title,
+          kind: e.kind,
+          ordinal: e.ordinal,
+          startTime: e.startTime,
+          startDate: fmtEventDate(
+            calendar,
+            e.startTime,
+            e.startMinute,
+            e.startGranularity,
+            lang,
+          ),
+          primaryCharacter:
+            e.primaryCodexId != null && !hidden.has(e.primaryCodexId)
+              ? (names.get(e.primaryCodexId) ?? null)
+              : null,
+          precision: effectiveEventPrecision(e),
+          position,
+          ...revealOf(e.id),
+        },
+      };
+    }),
+    ctx.resultTokenCap,
+    ctx.countTokens,
+  );
+  const primaryByEvent =
+    finishExposure && new Map(filtered.map((e) => [e.id, e.primaryCodexId]));
+  return {
+    name: "list_events",
+    content,
+    // 画面の履歴の件数は、省く前の数のまま（省いた件数は content の omitted にある）。
+    summary: `${filtered.length} events`,
+    tokensUsed,
+    ...finishExposure?.(
+      content.events.flatMap((row) => {
+        const id = primaryByEvent?.get(row.id);
+        return row.primaryCharacter !== null && id != null ? [id] : [];
+      }),
+    ),
   };
-  return result(ctx, "list_events", content, `${content.events.length} events`);
 }
 
 /** 単一イベント詳細（参加者/紐づきシーン/因果）。XPROJ=project の events に在ること。 */
 export async function getEventDetail(
   ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
+  exposure?: Exposure,
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
   const eventId = String(params["eventId"] ?? "").trim();
@@ -161,14 +249,19 @@ export async function getEventDetail(
       tokensUsed: 0,
     };
 
-  const [names, participants, allSceneEvents, allRelations, calendarRow] =
-    await Promise.all([
-      ctx.chronicle.getCodexNames(projectId),
-      ctx.chronicle.listParticipants(projectId, [eventId]),
-      ctx.chronicle.getSceneEvents(projectId),
-      ctx.chronicle.listRelations(projectId),
-      ctx.chronicle.getCalendar(projectId),
-    ]);
+  const [
+    { names, rows },
+    participants,
+    allSceneEvents,
+    allRelations,
+    calendarRow,
+  ] = await Promise.all([
+    readNames(ctx, projectId, exposure),
+    ctx.chronicle.listParticipants(projectId, [eventId]),
+    ctx.chronicle.getSceneEvents(projectId),
+    ctx.chronicle.listRelations(projectId),
+    ctx.chronicle.getCalendar(projectId),
+  ]);
   const ids = [
     ...new Set(
       [
@@ -178,16 +271,35 @@ export async function getEventDetail(
       ].filter((id): id is string => id != null),
     ),
   ];
-  const hidden = ids.length
-    ? await ctx.chronicle.listHiddenCodexIds(projectId, ids)
-    : new Set<string>();
+  const { hidden, finishExposure } = await readVisibility(
+    ctx,
+    projectId,
+    ids,
+    rows,
+    exposure,
+  );
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
   const lang: DateLang = ctx.getUiLanguage();
-  const sceneLinks = allSceneEvents.filter((s) => s.eventId === eventId);
   const titleByEvent = new Map(events.map((e) => [e.id, e.title] as const));
-  const nodes = ctx.getTreeState().nodes;
-  const titleByScene = new Map(nodes.map((n) => [n.id, n.title] as const));
-  const revealOf = chronicleRevealMarks([ev], () => revealView(ctx));
+  const view = readChronicleSceneView(ctx);
+  const nodes = new Map(view.nodes.map((n) => [n.id, n]));
+  let sceneLinks = allSceneEvents.filter((s) => {
+    const node = nodes.get(s.sceneId);
+    return s.eventId === eventId && (!node || !isNoteHiddenFromAi(node));
+  });
+  if (
+    ctx.chronicle.listHiddenNoteIds &&
+    sceneLinks.some((s) => nodes.get(s.sceneId)?.nodeType === "note")
+  ) {
+    const excluded = await ctx.chronicle.listHiddenNoteIds(projectId);
+    sceneLinks = sceneLinks.filter((s) => !excluded.has(s.sceneId));
+  }
+  const { currentScene, positionOf } = chronicleToolScene(
+    view,
+    { events, sceneEvents: allSceneEvents, calendar },
+    lang,
+  );
+  const revealOf = chronicleRevealMarks([ev], () => view);
 
   const content = {
     id: ev.id,
@@ -217,6 +329,7 @@ export async function getEventDetail(
       lang,
     ),
     precision: effectiveEventPrecision(ev),
+    position: positionOf(ev),
     primaryCharacter:
       ev.primaryCodexId != null && !hidden.has(ev.primaryCodexId)
         ? (names.get(ev.primaryCodexId) ?? null)
@@ -234,7 +347,7 @@ export async function getEventDetail(
       })),
     scenes: sceneLinks.map((s) => ({
       sceneId: s.sceneId,
-      title: titleByScene.get(s.sceneId) ?? null,
+      title: nodes.get(s.sceneId)?.title ?? null,
     })),
     relations: allRelations
       .filter((r) => r.causeId === eventId || r.effectId === eventId)
@@ -243,14 +356,27 @@ export async function getEventDetail(
         effect: titleByEvent.get(r.effectId) ?? null,
       })),
     ...revealOf(ev.id),
+    currentScene,
   };
-  return result(ctx, "get_event_detail", content, `Event '${ev.title}'`);
+  return {
+    ...result(ctx, "get_event_detail", content, `Event '${ev.title}'`),
+    ...finishExposure?.([
+      ...(content.primaryCharacter !== null && ev.primaryCodexId != null
+        ? [ev.primaryCodexId]
+        : []),
+      ...(content.location !== null && ev.locationCodexId != null
+        ? [ev.locationCodexId]
+        : []),
+      ...content.participants.map((p) => p.codexId),
+    ]),
+  };
 }
 
-/** 人物の作中経歴（primary/participant で関与した出来事を作中順・各時点の年齢）。 */
+/** 人物の作中経歴（primary/participant で関与した出来事を日時順・各時点の年齢）。 */
 export async function getCharacterTimeline(
   ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
+  exposure?: Exposure,
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
   const codexId = String(params["codexId"] ?? "").trim();
@@ -262,32 +388,45 @@ export async function getCharacterTimeline(
       tokensUsed: 0,
     };
 
-  const [events, participants, calendarRow, names] = await Promise.all([
-    ctx.chronicle.getEvents(projectId),
-    ctx.chronicle.listParticipants(projectId),
-    ctx.chronicle.getCalendar(projectId),
-    ctx.chronicle.getCodexNames(projectId),
-  ]);
-  const hidden = await ctx.chronicle.listHiddenCodexIds(projectId, [codexId]);
+  const [events, participants, calendarRow, { names, rows }] =
+    await Promise.all([
+      ctx.chronicle.getEvents(projectId),
+      ctx.chronicle.listParticipants(projectId),
+      ctx.chronicle.getCalendar(projectId),
+      readNames(ctx, projectId, exposure),
+    ]);
+  const { hidden, finishExposure } = await readVisibility(
+    ctx,
+    projectId,
+    [codexId],
+    rows,
+    exposure,
+  );
   if (hidden.has(codexId))
     return {
       name: "get_character_timeline",
       content: null,
       summary: "Character not found",
       tokensUsed: 0,
+      ...finishExposure?.([]),
     };
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
+  const sceneEvents = await ctx.chronicle.getSceneEvents(projectId);
   const participantEventIds = new Set(
     participants
       .filter((p) => p.codexEntryId === codexId)
       .map((p) => p.eventId),
   );
-  const involved = events
-    .filter(
-      (e) => e.primaryCodexId === codexId || participantEventIds.has(e.id),
-    )
-    .sort((a, b) => cmpKeys(a.ordinal, b.ordinal));
-  const revealOf = chronicleRevealMarks(involved, () => revealView(ctx));
+  const involved = events.filter(
+    (e) => e.primaryCodexId === codexId || participantEventIds.has(e.id),
+  );
+  const view = readChronicleSceneView(ctx);
+  const { currentScene, markOf } = chronicleToolScene(
+    view,
+    { events, sceneEvents, calendar },
+    ctx.getUiLanguage(),
+  );
+  const revealOf = chronicleRevealMarks(involved, () => view);
 
   // 誕生時刻（年齢算出基準）。出来事はすべて対象。
   let birthTime: number | null = null;
@@ -302,38 +441,50 @@ export async function getCharacterTimeline(
         birthTime == null ? e.startTime : Math.min(birthTime, e.startTime);
 
   const daysPerYear = calendar?.daysPerYear ?? 0;
-  const content = {
-    character: names.get(codexId) ?? codexId,
-    events: involved.map((e) => ({
-      id: e.id,
-      title: e.title,
-      kind: e.kind,
-      ordinal: e.ordinal,
-      startTime: e.startTime,
-      ageAtEvent:
-        birthTime != null && e.startTime != null && daysPerYear > 0
-          ? Math.floor((e.startTime - birthTime) / daysPerYear)
-          : null,
-      precision: effectiveEventPrecision(e),
-      ...revealOf(e.id),
-    })),
-  };
-  return result(
-    ctx,
-    "get_character_timeline",
-    content,
-    `${content.events.length} events for ${content.character}`,
+  const { content, tokensUsed } = fitChronicleList(
+    { character: names.get(codexId) ?? codexId, currentScene },
+    sortChronicleEvents(involved, calendar).map((e) => {
+      const { position, relation } = markOf(e);
+      return {
+        marker: position,
+        relation,
+        dated: eventSpan(e, calendar) !== null,
+        row: {
+          id: e.id,
+          title: e.title,
+          kind: e.kind,
+          ordinal: e.ordinal,
+          startTime: e.startTime,
+          ageAtEvent:
+            birthTime != null && e.startTime != null && daysPerYear > 0
+              ? Math.floor((e.startTime - birthTime) / daysPerYear)
+              : null,
+          precision: effectiveEventPrecision(e),
+          position,
+          ...revealOf(e.id),
+        },
+      };
+    }),
+    ctx.resultTokenCap,
+    ctx.countTokens,
   );
+  return {
+    name: "get_character_timeline",
+    content,
+    summary: `${involved.length} events for ${content.character}`,
+    tokensUsed,
+    ...finishExposure?.([codexId]),
+  };
 }
 
 /** 現在(または指定)シーンの作中時刻における世界状態スナップショット（構造化JSON）。 */
 export async function getChronicleState(
   ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
+  exposure?: Exposure,
+  admitted?: (tree: CoreTreeState) => boolean,
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
-  // The model's sceneId wins over the active scene for the snapshot anchor.
-  // The tree state is read only when no sceneId was given.
   const sceneId =
     String(params["sceneId"] ?? "").trim() || ctx.getTreeState().activeSceneId;
   if (!sceneId)
@@ -342,35 +493,44 @@ export async function getChronicleState(
       content: null,
       summary: "No sceneId and no active scene",
       tokensUsed: 0,
+      ...exposure?.finish(),
     };
 
   const events = await ctx.chronicle.getEvents(projectId);
+  if (exposure && !admitted?.(ctx.getTreeState())) exposure = undefined;
   if (events.length === 0)
     return {
       name: "get_chronicle_state",
       content: null,
       summary: "No chronicle events",
       tokensUsed: 0,
+      ...exposure?.finish(),
     };
 
-  const [participants, sceneEvents, calendarRow, relations, names] =
+  const [participants, sceneEvents, calendarRow, relations, { names, rows }] =
     await Promise.all([
       ctx.chronicle.listParticipants(projectId),
       ctx.chronicle.getSceneEvents(projectId),
       ctx.chronicle.getCalendar(projectId),
       ctx.chronicle.listRelations(projectId),
-      ctx.chronicle.getCodexNames(projectId),
+      readNames(ctx, projectId, exposure),
     ]);
-  const nodes: readonly CoreTreeNode[] = ctx.getTreeState().nodes;
+  const tree = ctx.getTreeState();
+  if (exposure && !admitted?.(tree)) exposure = undefined;
+  const { nodes } = tree;
   const readingOrder = new Map(ctx.chronicle.getReadingOrder(nodes));
   const ids = collectChronicleCandidateCodexIds({
     events,
     participants,
     codexNames: names,
   });
-  const hidden = ids.length
-    ? await ctx.chronicle.listHiddenCodexIds(projectId, ids)
-    : new Set<string>();
+  const { hidden, finishExposure } = await readVisibility(
+    ctx,
+    projectId,
+    ids,
+    rows,
+    exposure,
+  );
   const input = dropHiddenCodexFromChronicleInput(
     { events, participants, codexNames: names },
     hidden,
@@ -385,7 +545,7 @@ export async function getChronicleState(
   };
   const anchor = resolveSnapshotSceneAnchor(sceneId, args);
   const characterIds = pickSnapshotCharacters({ ...args, anchor });
-  const snapshot = deriveChronicleSnapshot(
+  const { snapshot, locationCodexIds } = deriveChronicleSnapshotWithRefs(
     {
       ...args,
       anchor,
@@ -409,10 +569,16 @@ export async function getChronicleState(
         },
       }
     : snapshot;
-  return result(
-    ctx,
-    "get_chronicle_state",
-    content,
-    `Chronicle state at scene (${anchor.source})`,
-  );
+  return {
+    ...result(
+      ctx,
+      "get_chronicle_state",
+      content,
+      `Chronicle state at scene (${anchor.source})`,
+    ),
+    ...finishExposure?.([
+      ...snapshot.characters.map(({ codexId }) => codexId),
+      ...locationCodexIds,
+    ]),
+  };
 }

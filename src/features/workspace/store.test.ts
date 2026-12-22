@@ -9,6 +9,7 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   isProjectLoading,
   resetProjectLoadGateForTests,
@@ -20,6 +21,7 @@ import {
   isQuiescenceLeaseActive,
 } from "@/application/lifecycle/quiescenceLease";
 import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import { switchRefusedError } from "@/application/lifecycle/quiescenceCoordinator";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import {
@@ -28,8 +30,24 @@ import {
 } from "@/features/ime/workspaceScope";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import {
+  createQuiescenceProviderId,
+  registerQuiescenceProvider,
+} from "@/lib/quiescenceProviders";
+import { _resetSwitchBlockedNoticeForTests } from "@/application/lifecycle/switchBlockedNotice";
+import { saveTextFile } from "@/lib/exportFile";
+import i18next from "@/lib/i18n";
+import { toast } from "sonner";
 import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
 import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import {
+  _resetTimelapseGenesisBarriersForTests,
+  beginTimelapseGenesisBarrier,
+  getTimelapseGenesisDegradation,
+  registerTimelapseGenesisRetry,
+} from "@/features/timelapse/genesisBarrier";
+import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import * as recorder from "@/features/timelapse/recorder";
 import {
   LIFECYCLE_TRACE_OPT_IN_KEY,
   subscribeLifecycleTrace,
@@ -48,6 +66,18 @@ const lifecycleHarness = vi.hoisted(() => ({
   listener: null as ((payload: unknown) => void) | null,
 }));
 
+vi.mock(import("sonner"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    toast: Object.assign(vi.fn(), actual.toast, {
+      dismiss: vi.fn(),
+      error: vi.fn(),
+    }),
+  };
+});
+vi.mock("@/lib/exportFile", () => ({ saveTextFile: vi.fn() }));
+
 vi.mock("@/features/ime/scheduler", () => ({
   cancelScheduledImeExports: cancelScheduledImeExportsMock,
   setImeExportRefreshPaused: (paused: boolean) => {
@@ -64,7 +94,8 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   cancelAllScheduledSemanticIndexes: cancelAllScheduledSemanticIndexesMock,
 }));
 
-vi.mock("@/lib/tauri", () => ({
+vi.mock("@/lib/tauri", async (original) => ({
+  ...(await original<typeof import("@/lib/tauri")>()),
   invoke: vi.fn(),
   listen: vi.fn(
     async (_channel: string, listener: (payload: unknown) => void) => {
@@ -76,7 +107,7 @@ vi.mock("@/lib/tauri", () => ({
 
 // Import the mocked modules to configure per-test
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
-import { invoke } from "@/lib/tauri";
+import { IpcInvokeError, invoke } from "@/lib/tauri";
 import {
   applyWorkspaceLifecycleProjectionForTest,
   resetWorkspaceLifecycleProjectionForTest,
@@ -109,6 +140,7 @@ function resetStore() {
 
 describe("useWorkspaceStore", () => {
   beforeEach(() => {
+    _resetSwitchBlockedNoticeForTests();
     _resetQuiescenceLeasesForTests();
     resetProjectLoadGateForTests();
     resetStore();
@@ -425,6 +457,65 @@ describe("useWorkspaceStore", () => {
   });
 
   describe("openWorkspace", () => {
+    it("flushes the current draft before swapping a Workspace with repeated genesis failure", async () => {
+      const path = "D:\\Novels\\Replacement";
+      setCurrentImeWorkspaceIdentity({
+        path: "D:\\Novels\\Original",
+        openRevision: 1,
+      });
+      useProjectStore.setState({ currentProjectId: "project-1" });
+      publishCurrentProjectId("project-1");
+      beginTimelapseGenesisBarrier("project-1").fail(
+        new Error("first failure"),
+      );
+      const unregister = registerTimelapseGenesisRetry(
+        async (projectId) => {
+          const error = new Error("second failure");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
+      const order: string[] = [];
+      const autoSave = createAutoSave(
+        () =>
+          runOrdinaryTimelapseMutation(
+            "project-1",
+            async () => {
+              expect(getTimelapseGenesisDegradation()).toBeTruthy();
+              order.push("body");
+            },
+            { preexistingDraft: true },
+          ),
+        60_000,
+      );
+      const unregisterAutoSave = registerAutoSaveForQuiesce(autoSave);
+      autoSave.schedule();
+      mockInvoke.mockImplementation(async (command: string) => {
+        if (command === "open_workspace") {
+          order.push("swap");
+          return { name: "Replacement", isExisting: true };
+        }
+        if (command === "get_global_settings") {
+          return { recentWorkspaces: [], lastActiveWorkspace: path };
+        }
+        return { rows: [] };
+      });
+      try {
+        await useWorkspaceStore.getState().openWorkspace(path);
+        expect(order).toEqual(["body", "swap"]);
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          activeWorkspacePath: path,
+          workspaceHydrated: true,
+        });
+        expect(getTimelapseGenesisDegradation()).toBeNull();
+      } finally {
+        unregisterAutoSave();
+        autoSave.cancel();
+        unregister();
+        _resetTimelapseGenesisBarriersForTests();
+      }
+    });
     it("does not call Native open when stopping the active turn is declined", async () => {
       let active = true;
       registerActiveTurnStopper({
@@ -548,6 +639,156 @@ describe("useWorkspaceStore", () => {
       } finally {
         dataDeleteLease.release();
       }
+    });
+
+    it("執筆画面で未保存分を書き出して破棄し、同じパスと経路で開き直す", async () => {
+      const path = "D:\\Novels\\Replacement";
+      const source = "workspace-menu-recent";
+      useWorkspaceStore.setState({
+        view: "editor",
+        activeWorkspacePath: "D:\\Novels\\Existing",
+        workspaceHydrated: true,
+      });
+      const store = useWorkspaceStore.getState();
+      const openWorkspace = store.openWorkspace;
+      const open = vi.spyOn(store, "openWorkspace");
+      const toastError = vi.mocked(toast.error);
+      const toastDismiss = vi.mocked(toast.dismiss);
+      const exportFile = vi.mocked(saveTextFile);
+      let draft: { text: string } | null = { text: "未保存の返信" };
+      const flush = vi.fn(async () => {
+        if (draft) throw new Error("ディスク容量不足");
+      });
+      const discard = vi.fn(() => {
+        draft = null;
+      });
+      const unregister = registerQuiescenceProvider({
+        id: createQuiescenceProviderId("store-test-broken-writer"),
+        stage: "autosave",
+        flush,
+        recovery: () => draft,
+        discard,
+      });
+      exportFile.mockResolvedValueOnce("/tmp/recovery.json");
+      mockInvoke.mockImplementation(async (command: string) => {
+        if (command === "open_workspace") {
+          return { name: "Replacement", isExisting: true };
+        }
+        if (command === "get_global_settings") {
+          return { recentWorkspaces: [], lastActiveWorkspace: path };
+        }
+        return { rows: [] };
+      });
+
+      try {
+        await expect(store.openWorkspace(path, source)).resolves.toBe("failed");
+
+        expect(toastDismiss).not.toHaveBeenCalled();
+        expect(toastError).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("autoSave.unresolvedChanges"),
+          {
+            id: expect.stringMatching(/^switch-blocked-by-unsaved:\d+$/),
+            duration: Infinity,
+            action: {
+              label: i18next.t("closeSaveFailure.switchExportDiscard"),
+              onClick: expect.any(Function),
+            },
+          },
+        );
+        expect(mockInvoke).not.toHaveBeenCalledWith(
+          "open_workspace",
+          expect.anything(),
+        );
+        expect(useWorkspaceStore.getState().view).toBe("editor");
+
+        const noticeId = toastError.mock.lastCall?.[1]?.id;
+        const action = toastError.mock.lastCall?.[1]?.action;
+        if (
+          !action ||
+          typeof action !== "object" ||
+          !("onClick" in action) ||
+          typeof action.onClick !== "function"
+        ) {
+          throw new Error("切替通知に操作がありません");
+        }
+        Reflect.apply(action.onClick, action, []);
+        await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(2));
+        await expect(open.mock.results[1].value).resolves.toBe("opened");
+
+        expect(open.mock.calls).toEqual([
+          [path, source],
+          [path, source],
+        ]);
+        expect(toastDismiss.mock.calls).toEqual([[noticeId]]);
+        expect(exportFile).toHaveBeenCalledOnce();
+        expect(JSON.parse(exportFile.mock.calls[0][2]).providers).toEqual([
+          { text: "未保存の返信" },
+        ]);
+        expect(exportFile).toHaveBeenCalledBefore(discard);
+        expect(discard.mock.invocationCallOrder[0]).toBeLessThan(
+          open.mock.invocationCallOrder[1],
+        );
+        expect(
+          mockInvoke.mock.calls.filter(
+            ([command]) => command === "open_workspace",
+          ),
+        ).toEqual([["open_workspace", { path }]]);
+        expect(useWorkspaceStore.getState().activeWorkspacePath).toBe(path);
+        expect(toastError).toHaveBeenCalledOnce();
+      } finally {
+        unregister();
+        open.mockRestore();
+        useWorkspaceStore.setState({ openWorkspace });
+      }
+    });
+
+    it("ランチャーでは未保存分で切替を拒まれてもトーストを出さない", async () => {
+      useWorkspaceStore.setState({ view: "launcher" });
+      const unregister = registerQuiescenceProvider({
+        id: createQuiescenceProviderId("store-test-launcher-writer"),
+        stage: "autosave",
+        flush: async () => {
+          throw new Error("ディスク容量不足");
+        },
+        recovery: () => ({ text: "未保存の返信" }),
+      });
+
+      try {
+        await expect(
+          useWorkspaceStore.getState().openWorkspace("D:\\Novels\\Replacement"),
+        ).resolves.toBe("failed");
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(mockInvoke).not.toHaveBeenCalledWith(
+          "open_workspace",
+          expect.anything(),
+        );
+        expect(useWorkspaceStore.getState().view).toBe("launcher");
+      } finally {
+        unregister();
+      }
+    });
+
+    it("執筆画面の Native 呼び出し前の別の失敗は従来の案内を出す", async () => {
+      useWorkspaceStore.setState({ view: "editor" });
+      const message = "WORKSPACE_DATABASE_IN_USE: 作業場を使用中";
+      registerActiveTurnStopper({
+        isActive: () => {
+          throw new Error(message);
+        },
+        stop: () => {},
+      });
+
+      await expect(
+        useWorkspaceStore.getState().openWorkspace("D:\\Novels\\Replacement"),
+      ).resolves.toBe("failed");
+
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        message + " " + i18next.t("workspace.leaseTimeoutHint"),
+      );
+      expect(mockInvoke).not.toHaveBeenCalledWith(
+        "open_workspace",
+        expect.anything(),
+      );
     });
 
     it("blocks Workspace replacement before state changes while inline AI is pending", async () => {
@@ -840,7 +1081,8 @@ describe("useWorkspaceStore", () => {
       });
     });
 
-    it("fails closed when the Native open request rejects without a terminal outcome", async () => {
+    it("Native に依頼した後の失敗は旧状態に戻さず、未保存分の通知も出さない", async () => {
+      const path = "D:\\Novels\\Broken";
       useWorkspaceStore.setState({
         view: "editor",
         activeWorkspacePath: "D:\\Novels\\Existing",
@@ -848,16 +1090,197 @@ describe("useWorkspaceStore", () => {
         workspaceOpenRevision: 3,
         workspaceHydrated: true,
       });
-      mockInvoke.mockRejectedValueOnce(new Error("new DB rejected"));
+      const unregister = registerQuiescenceProvider({
+        id: createQuiescenceProviderId("store-test-native-rejection"),
+        stage: "autosave",
+        flush: async () => {},
+        recovery: () => ({ text: "未保存の返信" }),
+      });
+      mockInvoke.mockRejectedValueOnce(switchRefusedError());
 
-      await useWorkspaceStore.getState().openWorkspace("D:\\Novels\\Broken");
-      const state = useWorkspaceStore.getState();
-      expect(state.view).toBe("launcher");
-      expect(state.activeWorkspacePath).toBe("D:\\Novels\\Broken");
-      expect(state.workspaceOpenRevision).toBe(3);
-      expect(state.workspaceHydrated).toBe(false);
-      expect(state.workspaceSwitchInProgress).toBe(false);
-      expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+      try {
+        await expect(
+          useWorkspaceStore.getState().openWorkspace(path),
+        ).resolves.toBe("failed");
+
+        expect(mockInvoke).toHaveBeenCalledWith("open_workspace", { path });
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          view: "launcher",
+          activeWorkspacePath: path,
+          workspaceOpenRevision: 3,
+          workspaceHydrated: false,
+          workspaceSwitchInProgress: false,
+        });
+        expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+      } finally {
+        unregister();
+      }
+    });
+
+    it.each([
+      "unchanged",
+      "revision changed",
+      "token changed",
+      "changed before invoke",
+      "status changed",
+    ])("handles a panel-blocked Open with lifecycle %s", async (lifecycle) => {
+      const path = "/workspace/current";
+      const identity = { path, openRevision: 3 };
+      const unchanged = ["unchanged", "revision changed"].includes(lifecycle);
+      useWorkspaceStore.setState({
+        view: "editor",
+        activeWorkspacePath: path,
+        activeWorkspaceId: "current-id",
+        workspaceOpenRevision: 3,
+        workspaceHydrated: true,
+        workspaceLifecycleRevision: 7,
+        workspaceLifecycleStatus: "ready",
+        workspaceLifecycleActivation: "ready",
+        workspaceLifecycleBindingToken: "current-token",
+      });
+      setCurrentImeWorkspaceIdentity(identity);
+      const endSwitch = vi.spyOn(recorder, "endWorkspaceSwitch");
+      const showError = vi
+        .spyOn(toast, "error")
+        .mockImplementation(() => "toast");
+      mockInvoke.mockImplementationOnce(async () => {
+        if (lifecycle === "revision changed") {
+          useWorkspaceStore.setState({ workspaceLifecycleRevision: 8 });
+        } else if (lifecycle === "token changed") {
+          useWorkspaceStore.setState({
+            workspaceLifecycleBindingToken: "new-token",
+          });
+        } else if (lifecycle === "status changed") {
+          useWorkspaceStore.setState({
+            workspaceLifecycleStatus: "closed",
+          });
+        }
+        throw new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+      });
+      const save = vi.fn(async () => {
+        expect(getCurrentImeWorkspaceIdentity()).toEqual(identity);
+      });
+      const autoSave = createAutoSave(save, 2000);
+      const unregister = registerAutoSaveForQuiesce(autoSave);
+      try {
+        const message =
+          "別の窓を閉じられなかったため、切り替えませんでした。別の窓の作業を終えて閉じてから、もう一度切り替えてください。";
+        const opening = useWorkspaceStore
+          .getState()
+          .openWorkspace("/workspace/next");
+        if (lifecycle === "changed before invoke") {
+          expect(mockInvoke).not.toHaveBeenCalled();
+          useWorkspaceStore.setState({
+            workspaceLifecycleBindingToken: "new-token",
+          });
+        }
+        await expect(opening).resolves.toBe("failed");
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          view: unchanged ? "editor" : "launcher",
+          activeWorkspacePath: unchanged ? path : "/workspace/next",
+          activeWorkspaceId: unchanged ? "current-id" : null,
+          workspaceOpenRevision: 3,
+          workspaceHydrated: unchanged,
+          workspaceSwitchInProgress: false,
+          error: message,
+        });
+        expect(showError).toHaveBeenCalledExactlyOnceWith(message);
+        expect(endSwitch).toHaveBeenCalledExactlyOnceWith({
+          restoreBinding: unchanged,
+        });
+        expect(getCurrentImeWorkspaceIdentity()).toEqual(
+          unchanged ? identity : null,
+        );
+        expect(isQuiescenceLeaseActive()).toBe(false);
+        if (unchanged) {
+          autoSave.schedule();
+          await autoSave.flush();
+          expect(save).toHaveBeenCalledOnce();
+        }
+      } finally {
+        unregister();
+        autoSave.cancel();
+        endSwitch.mockRestore();
+        showError.mockRestore();
+      }
+    });
+
+    it("keeps the strict handling when a Ready notification during the wait drops the scope", async () => {
+      resetWorkspaceLifecycleProjectionForTest();
+      const path = "/workspace/current";
+      useWorkspaceStore.setState({
+        view: "editor",
+        activeWorkspacePath: path,
+        activeWorkspaceId: "current-id",
+        workspaceOpenRevision: 3,
+        workspaceHydrated: true,
+        workspaceLifecycleRevision: 7,
+        workspaceLifecycleStatus: "ready",
+        workspaceLifecycleActivation: "ready",
+        workspaceLifecycleBindingToken: "current-token",
+      });
+      setCurrentImeWorkspaceIdentity({ path, openRevision: 3 });
+      const endSwitch = vi.spyOn(recorder, "endWorkspaceSwitch");
+      const showError = vi
+        .spyOn(toast, "error")
+        .mockImplementation(() => "toast");
+      mockInvoke.mockImplementationOnce(async () => {
+        // 同じ token の、revision だけが進んだ通知。切替の待ちの間は画面の scope が落ちる。
+        applyWorkspaceLifecycleProjectionForTest(
+          useWorkspaceStore.getState,
+          useWorkspaceStore.setState,
+          {
+            schemaVersion: 1,
+            revision: 8,
+            status: "ready",
+            bindingToken: "current-token",
+            activation: "ready",
+          },
+        );
+        throw new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+      });
+      try {
+        await expect(
+          useWorkspaceStore.getState().openWorkspace("/workspace/next"),
+        ).resolves.toBe("failed");
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          view: "launcher",
+          workspaceHydrated: false,
+          workspaceSwitchInProgress: false,
+        });
+        expect(endSwitch).toHaveBeenCalledExactlyOnceWith({
+          restoreBinding: false,
+        });
+        expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+        expect(isQuiescenceLeaseActive()).toBe(false);
+      } finally {
+        endSwitch.mockRestore();
+        showError.mockRestore();
+        resetWorkspaceLifecycleProjectionForTest();
+      }
+    });
+
+    it("moves a panel-blocked startup Open to the launcher", async () => {
+      useWorkspaceStore.setState({ view: "loading", workspaceHydrated: false });
+      const showError = vi
+        .spyOn(toast, "error")
+        .mockImplementation(() => "toast");
+      mockInvoke.mockImplementationOnce(async () => {
+        throw new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+      });
+      try {
+        await expect(
+          useWorkspaceStore.getState().openWorkspace("/workspace/next"),
+        ).resolves.toBe("failed");
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          view: "launcher",
+          workspaceHydrated: false,
+          workspaceSwitchInProgress: false,
+        });
+      } finally {
+        showError.mockRestore();
+      }
     });
 
     it.each([
@@ -1003,6 +1426,129 @@ describe("useWorkspaceStore", () => {
           unsubscribe();
           useSettingsStore.setState({ loadAll: previousLoadAll });
           resetWorkspaceLifecycleProjectionForTest();
+        }
+      },
+    );
+
+    it.each([
+      ["not-admitted", "before"],
+      ["not-admitted", "after"],
+      ["save", "before"],
+      ["save", "after"],
+    ])(
+      "遅着した Ready の扱いを照合する（照合不能の拒否）",
+      async (route, order) => {
+        const { getState: get, setState: set } = useWorkspaceStore;
+        const ready = (revision: number, bindingToken: string) => ({
+          schemaVersion: 1,
+          revision,
+          status: "ready",
+          activation: "ready",
+          bindingToken,
+        });
+        const previous = ready(2, "previous");
+        const next = ready(5, "next");
+        const deliver = () => {
+          applyWorkspaceLifecycleProjectionForTest(get, set, {
+            ...ready(1, "opening"),
+            status: "transition",
+            activation: "none",
+          });
+          applyWorkspaceLifecycleProjectionForTest(get, set, previous);
+        };
+        resetWorkspaceLifecycleProjectionForTest();
+        recorder._resetRecorderForTests();
+        mockInvoke.mockImplementation(async (command, args) => {
+          if (command === "open_workspace") {
+            const lifecycle = args?.path === "/previous" ? previous : next;
+            return {
+              status: "ready",
+              workspace: { name: lifecycle.bindingToken, isExisting: true },
+              lifecycle,
+            };
+          }
+          if (command === "get_global_settings")
+            return { recentWorkspaces: [] };
+          return { rows: [] };
+        });
+        const event = {
+          domain: "editor",
+          opType: "step",
+          payload: {},
+        } as const;
+        const publications: string[] = [];
+        const unsubscribe = useWorkspaceStore.subscribe((state) => {
+          if (state.workspaceHydrated && state.activeWorkspacePath)
+            publications.push(state.activeWorkspacePath);
+        });
+        try {
+          await expect(get().openWorkspace("/previous")).resolves.toBe(
+            "opened",
+          );
+          const write = captureWorkspaceWriteScope("project");
+          expect(write.isCurrent()).toBe(true);
+          await recorder.initRecorderForProject("project", "/previous");
+          recorder.setRecorderEnabled(true);
+          expect(recorder.recordChangeEvent(event)).not.toBeNull();
+          recorder.resetRecorderChain();
+          publications.length = 0;
+          mockInvoke.mockImplementationOnce(async () => {
+            if (order === "before") deliver();
+            if (route === "not-admitted")
+              return {
+                status: "not-admitted",
+                reasonCode: "busy",
+                snapshot: { state: "transition", revision: 3 },
+              };
+            throw new IpcInvokeError("open_workspace", {
+              code: "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE",
+              outcome: "failed",
+              retryable: false,
+              message: "save",
+            });
+          });
+          await expect(get().openWorkspace("/target")).resolves.toBe(
+            route === "not-admitted" ? "blocked" : "failed",
+          );
+          expect(get()).toMatchObject({
+            view: "launcher",
+            workspaceHydrated: false,
+          });
+          const { error } = get();
+          if (order === "after") deliver();
+          expect.soft(get()).toMatchObject({
+            view: "launcher",
+            workspaceHydrated: false,
+            workspaceSwitchInProgress: false,
+            workspaceLifecycleRevision: 2,
+            error,
+          });
+          // 先着の行は照合の確定より前の publish を含むため、後着の行だけで見る。
+          if (order === "after") expect.soft(publications).toEqual([]);
+          expect.soft(getCurrentImeWorkspaceIdentity()).toBeNull();
+          expect.soft(write.isCurrent()).toBe(false);
+          expect.soft(recorder.recordChangeEvent(event)).toBeNull();
+          recorder.setRecorderEnabled(false);
+          expect(isQuiescenceLeaseActive()).toBe(false);
+          await expect(get().openWorkspace("/next")).resolves.toBe("opened");
+          applyWorkspaceLifecycleProjectionForTest(get, set, next);
+          expect(get()).toMatchObject({
+            view: "editor",
+            activeWorkspacePath: "/next",
+            workspaceHydrated: true,
+            workspaceLifecycleBindingToken: "next",
+            error: null,
+          });
+          expect(getCurrentImeWorkspaceIdentity()).toEqual({
+            path: "/next",
+            openRevision: 2,
+          });
+          expect(write.isCurrent()).toBe(false);
+        } finally {
+          unsubscribe();
+          recorder._resetRecorderForTests();
+          resetWorkspaceLifecycleProjectionForTest();
+          setCurrentImeWorkspaceIdentity(null);
         }
       },
     );
@@ -1265,7 +1811,8 @@ describe("useWorkspaceStore", () => {
           .openWorkspace("D:\\Novels\\Replacement");
 
         const state = useWorkspaceStore.getState();
-        expect(save).toHaveBeenCalledOnce();
+        // 枠を取る前の流しと、枠の中の確かめの 2 回。
+        expect(save).toHaveBeenCalledTimes(2);
         expect(mockInvoke).not.toHaveBeenCalledWith(
           "open_workspace",
           expect.anything(),
@@ -1331,7 +1878,9 @@ describe("useWorkspaceStore", () => {
         .getState()
         .openWorkspace("D:\\Novels\\Replacement");
       try {
-        await vi.waitFor(() => expect(isQuiescenceLeaseActive()).toBe(true));
+        // 枠を取る前の流しが、この書込みを待つ。
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(isQuiescenceLeaseActive()).toBe(false);
         expect(mockInvoke).not.toHaveBeenCalledWith(
           "open_workspace",
           expect.anything(),
@@ -1753,6 +2302,50 @@ describe("useWorkspaceStore", () => {
       expect(
         useWorkspaceStore.getState().globalSettings?.trustedWorkspaces,
       ).not.toContain(path);
+    });
+
+    // Panel windows are reopened for a new Workspace only once Main sees this
+    // save (DR-JF-14); the order is part of that contract.
+    it("saves a new workspace's trust after its Native open", async () => {
+      const path = "D:\\Novels\\New";
+      useWorkspaceStore.setState({
+        globalSettings: {
+          recentWorkspaces: [],
+          lastActiveWorkspace: null,
+          theme: "system",
+          uiLanguage: "ja",
+          uiScale: 1,
+          showLauncherOnStartup: false,
+          trustedWorkspaces: [],
+        },
+      });
+      mockInvoke.mockImplementation(async (command: string) => {
+        if (command === "validate_workspace_path") return false;
+        if (command === "open_workspace") {
+          return { name: "New", isExisting: false };
+        }
+        if (command === "get_global_settings") {
+          return useWorkspaceStore.getState().globalSettings;
+        }
+        if (command === "db_execute") return { rows: [] };
+        return undefined;
+      });
+
+      await useWorkspaceStore.getState().requestOpenWorkspace(path);
+
+      const calls = mockInvoke.mock.calls;
+      const opened = calls.findIndex(
+        ([command]) => command === "open_workspace",
+      );
+      const trusted = calls.findIndex(
+        ([command, args]) =>
+          command === "save_global_settings" &&
+          (
+            args as { settings: { trustedWorkspaces?: string[] } }
+          ).settings.trustedWorkspaces?.includes(path) === true,
+      );
+      expect(opened).toBeGreaterThanOrEqual(0);
+      expect(trusted).toBeGreaterThan(opened);
     });
 
     it("releases request admission after path validation fails", async () => {

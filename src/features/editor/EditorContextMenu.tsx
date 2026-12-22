@@ -14,6 +14,10 @@ import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { snippetOneLine } from "@/features/editor/snippetInsertText";
 import { useSceneStore } from "@/features/tree/store";
+import {
+  canReadNodeForAi,
+  notifyHiddenNote,
+} from "@/features/tree/noteAiVisibility";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import {
   LintDisablePicker,
@@ -34,6 +38,8 @@ interface Position {
 
 interface EditorContextMenuProps {
   editor: Editor | null;
+  /** null はツリー以外、false は文書が未確定。 */
+  treeNodeId?: string | null | false;
   containerRef: React.RefObject<HTMLElement | null>;
   toolbarActionsRef?: React.RefObject<ToolbarActions | null>;
   /** DB-backed sceneだけが明示Codexリンクを作成できる。 */
@@ -52,13 +58,20 @@ interface EditorContextMenuProps {
  */
 export function EditorContextMenu({
   editor,
+  treeNodeId,
   containerRef,
   toolbarActionsRef,
   canEditCodexSemanticLink = false,
   onAddSticky,
 }: EditorContextMenuProps) {
   const { t } = useTranslation();
-  const [pos, setPos] = useState<Position | null>(null);
+  const [pos, setPos] = useState<
+    | (Position & {
+        lookup?: boolean;
+        owner: EditorContextMenuProps["treeNodeId"];
+      })
+    | null
+  >(null);
   const [selectedText, setSelectedText] = useState("");
   const [contextTarget, setContextTarget] = useState<EventTarget | null>(null);
   const [lintDisableOpen, setLintDisableOpen] = useState(false);
@@ -82,6 +95,7 @@ export function EditorContextMenu({
     useState<CodexMatchTarget | null>(null);
 
   const activeSceneId = useSceneStore((s) => s.activeSceneId);
+  const owner = treeNodeId === undefined ? activeSceneId : treeNodeId;
   const codexCreate = useCodexStore((s) => s.create);
   const snippetCreate = useSnippetStore((s) => s.create);
   const snippetEntries = useSnippetStore((s) => s.entries);
@@ -169,12 +183,23 @@ export function EditorContextMenu({
       setHasAuthorship(authorshipSnapshot);
       setSingleMatchedCodex(single);
       setContextTarget(e.target);
-      setPos({ x: e.clientX, y: e.clientY });
+      const menu = {
+        x: e.clientX,
+        y: e.clientY,
+        owner,
+        lookup: owner ? undefined : true,
+      };
+      setPos(menu);
+      if (owner && trimmed && chatGate.presentation !== "hidden") {
+        void canReadNodeForAi(owner).then((lookup) => {
+          setPos((open) => (open === menu ? { ...menu, lookup } : open));
+        });
+      }
     }
 
     container.addEventListener("contextmenu", onContextMenu);
     return () => container.removeEventListener("contextmenu", onContextMenu);
-  }, [editor, containerRef]);
+  }, [editor, containerRef, owner, chatGate.presentation]);
 
   // Close on outside click or Escape
   useEffect(() => {
@@ -313,6 +338,10 @@ export function EditorContextMenu({
 
   const handleLookUpInChat = () => {
     close();
+    if (!pos?.lookup) {
+      notifyHiddenNote();
+      return;
+    }
     useLayoutStore.getState().showPanel("chat");
     setPendingLookupText(selectedText);
   };
@@ -384,6 +413,7 @@ export function EditorContextMenu({
         null,
         undefined,
         snippet.sourceChatMessageId,
+        editor ?? undefined,
       );
     if (success) {
       void incrementSnippetUsage(snippet.id);
@@ -622,15 +652,18 @@ export function EditorContextMenu({
             </button>
             {/* chat がポリシーで OFF のときは「チャットで調べる」を隠す
                 (composer が hide され指す先が無くなるため)。 */}
-            {chatGate.presentation !== "hidden" && (
-              <button
-                type="button"
-                className="px-3 py-1.5 text-sm text-left hover:bg-primary hover:text-primary-foreground"
-                onClick={handleLookUpInChat}
-              >
-                {t("editor.contextMenu.lookUpInChat")}
-              </button>
-            )}
+            {owner !== false &&
+              owner === pos.owner &&
+              chatGate.presentation !== "hidden" && (
+                <button
+                  type="button"
+                  disabled={pos.lookup === undefined}
+                  className="px-3 py-1.5 text-sm text-left hover:bg-primary hover:text-primary-foreground"
+                  onClick={handleLookUpInChat}
+                >
+                  {t("editor.contextMenu.lookUpInChat")}
+                </button>
+              )}
             <button
               type="button"
               className="px-3 py-1.5 text-sm text-left hover:bg-primary hover:text-primary-foreground"

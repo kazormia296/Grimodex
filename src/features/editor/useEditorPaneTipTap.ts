@@ -22,6 +22,10 @@ import {
 } from "@/features/editor/sceneEditorTransactionPipeline";
 import { setLogicalScrollOffset } from "@/features/editor/editorLayout";
 import { readLoadedPhaseBodySource } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import {
+  hasStagedProsePreview,
+  STAGED_PROSE_COMMITTED,
+} from "./inlineAi/stagedProsePreview";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -97,6 +101,15 @@ export function useEditorPaneTipTap({
   setMentionIndex,
 }: EditorPaneTipTapOptions) {
   const { mutationGate, setDirtyRef: setIsDirtyRef } = documentSession;
+  function markBodyDirty() {
+    setIsDirtyRef.current(true);
+    const key = loadedDocumentKeyRef.current;
+    if (key) {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(key, true, editorInstanceIdRef.current);
+    }
+  }
   const isCodexMode = contentType === "codex";
   const isSnippetMode = contentType === "snippet";
   const isChronicleEventMode = contentType === "chronicle_event";
@@ -111,6 +124,10 @@ export function useEditorPaneTipTap({
     const extensions = isFileBacked
       ? getFileBackedEditorExtensions()
       : getEditorExtensions({
+          getTreeNodeId: () => {
+            const key = loadedDocumentKeyRef.current;
+            return key?.kind === "tree" ? key.id : undefined;
+          },
           setMentionPopup: (s) => {
             setMentionPopupState(s);
             setMentionIndex(0);
@@ -129,6 +146,7 @@ export function useEditorPaneTipTap({
     inputProjectionReadyRef,
     isApplyingProgrammaticProjectionUpdate,
     isFileBacked,
+    loadedDocumentKeyRef,
     setMentionIndex,
     setMentionPopupState,
   ]);
@@ -157,7 +175,7 @@ export function useEditorPaneTipTap({
             if (html.includes("data-grimodex-source")) {
               const segments = parseClipboardHtml(html);
               if (segments) {
-                insertFromPaste(segments);
+                insertFromPaste(segments, editorRef.current ?? undefined);
                 return true;
               }
             }
@@ -192,7 +210,7 @@ export function useEditorPaneTipTap({
               pasteExternalText(
                 ed,
                 plainText,
-                (text) => insertFromPaste([{ text, source: "unknown" }]),
+                (text) => insertFromPaste([{ text, source: "unknown" }], ed),
                 wantPlain,
               );
             } else {
@@ -245,6 +263,7 @@ export function useEditorPaneTipTap({
               originalContent,
               coords?.pos,
               sourceChatMessageId ?? null,
+              editorRef.current ?? undefined,
             );
             return true;
           } catch {
@@ -269,10 +288,13 @@ export function useEditorPaneTipTap({
         // 空 doc に pending が arm され本文消失の引き金になる (実機で
         // useLicenseEditableSync の mount 同期がこれを踏んでいた)。
         // 実際に doc が変わった transaction だけを保存系に通す。
+        const stagedProseCommitted =
+          transaction.getMeta(STAGED_PROSE_COMMITTED) === true;
         if (
           !shouldHandleEditorUpdate({
             docChanged: transaction.docChanged,
-            isApplyingExternalUpdate: isApplyingExternalUpdate.current,
+            isApplyingExternalUpdate:
+              isApplyingExternalUpdate.current && !stagedProseCommitted,
             isInlineAiRollback:
               transaction.getMeta("inlineAiRollback") === true,
             inlineAiStatus: ai.status,
@@ -304,27 +326,19 @@ export function useEditorPaneTipTap({
           return;
         }
         markStart("editor.onUpdate");
-        markStart("editor.onUpdate.schedule");
-        schedule();
-        markEnd("editor.onUpdate.schedule");
-        markStart("editor.onUpdate.setDirty");
-        // 伏線の印の版の取込みは本文の変更に数えない。画面ごとに起きるので、
-        // 数えると同じ本文の 2 画面が互いを含まなくなる。
-        if (!transaction.getMeta("foreshadowVersionRefresh")) {
-          splitLineage.edited();
+        if (!stagedProseCommitted) {
+          markStart("editor.onUpdate.schedule");
+          schedule();
+          markEnd("editor.onUpdate.schedule");
+          markStart("editor.onUpdate.setDirty");
+          // 伏線の印の版の取込みは本文の変更に数えない。画面ごとに起きるので、
+          // 数えると同じ本文の 2 画面が互いを含まなくなる。
+          if (!transaction.getMeta("foreshadowVersionRefresh")) {
+            splitLineage.edited();
+          }
+          markBodyDirty();
+          markEnd("editor.onUpdate.setDirty");
         }
-        setIsDirtyRef.current(true);
-        const dirtyDocumentKey = loadedDocumentKeyRef.current;
-        if (dirtyDocumentKey) {
-          useEditorSessionStore
-            .getState()
-            .setDocumentDirty(
-              dirtyDocumentKey,
-              true,
-              editorInstanceIdRef.current,
-            );
-        }
-        markEnd("editor.onUpdate.setDirty");
         const sid = saveSceneIdRef.current;
 
         // Auto-promote preview tab to pinned when user starts editing.
@@ -362,7 +376,11 @@ export function useEditorPaneTipTap({
           // or second EditorPane group is subscribed for this scene id — the
           // common case during normal scene editing.
           const documentKey = loadedDocumentKeyRef.current;
-          if (documentKey && hasOtherLiveContentSubscriber(documentKey)) {
+          if (
+            !stagedProseCommitted &&
+            documentKey &&
+            hasOtherLiveContentSubscriber(documentKey)
+          ) {
             markStart("editor.setLiveContent");
             useSceneContentStore
               .getState()
@@ -387,9 +405,12 @@ export function useEditorPaneTipTap({
         // state に置くとペイン全体が再レンダーされるため分離した）。
         markEnd("editor.onUpdate");
       },
-      onTransaction({ transaction }) {
+      onTransaction({ editor: e, transaction }) {
         handleSceneEditorTransaction({
           transaction,
+          isStagedForeshadowRefresh:
+            transaction.getMeta("foreshadowVersionRefresh") === true &&
+            hasStagedProsePreview(e),
           timelapseDescriptor: loadedTimelapseDescriptorRef.current,
           beatSceneId: saveSceneIdRef.current,
           isApplyingExternalUpdate: isApplyingExternalUpdate.current,

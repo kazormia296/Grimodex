@@ -2,7 +2,7 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { debugLog } from "@/lib/debugLog";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { useEffect } from "react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { isEditorComposing } from "@/features/editor/pendingForeshadowRefresh";
@@ -17,6 +17,7 @@ import {
   readLoadedPhaseBodySource,
 } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { useEditorPaneSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import {
   useSceneContentStore,
   subscribeLiveContentRafCoalesced,
@@ -49,7 +50,7 @@ function matchesPeerDocument(editor: TiptapEditor, content: object): boolean {
 interface EditorPaneLiveSyncOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "isDirtyRef" | "setDirtyRef"
+    "mutationGate" | "sceneBodyBaselineRef" | "isDirtyRef" | "setDirtyRef"
   >;
   editor: TiptapEditor | null;
   nodeId: string;
@@ -84,8 +85,14 @@ export function useEditorPaneLiveSync({
   beginApplyingExternalUpdate,
   runProgrammaticProjectionUpdate,
 }: EditorPaneLiveSyncOptions) {
+  useEditorPaneSceneVersionHandoff(
+    isEntryMode ? null : nodeId,
+    documentSession.mutationGate,
+    documentSession.sceneBodyBaselineRef,
+  );
   const {
     mutationGate,
+    sceneBodyBaselineRef,
     isDirtyRef,
     setDirtyRef: setIsDirtyRef,
   } = documentSession;
@@ -162,11 +169,11 @@ export function useEditorPaneLiveSync({
                 resetUndo: !!senderVersion || !!droppedPaneMirror,
                 asSent: !!senderVersion,
               });
-              if (
-                documentKey.kind === "codex" &&
-                !editor.state.doc.eq(before)
-              ) {
-                adoptPeerBodySource(documentKey, senderVersion);
+              if (!editor.state.doc.eq(before)) {
+                if (documentKey.kind === "tree")
+                  sceneBodyBaselineRef.current = null;
+                if (documentKey.kind === "codex")
+                  adoptPeerBodySource(documentKey, senderVersion);
               }
             });
             markEnd("editor.externalSync.setContent");
@@ -230,6 +237,7 @@ export function useEditorPaneLiveSync({
     isDirtyRef,
     loadedDocumentKeyRef,
     mutationGate,
+    sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     sceneDocumentKey,
     schedule,
@@ -281,10 +289,11 @@ export function useEditorPaneLiveSync({
             );
         }
         const beats = useUnplacedBeatsStore.getState().getBeats(nodeId);
-        const unplaced = extractUnplacedBeatPreview(beats);
-        useTreeStore.getState().setNodePreview(nodeId, {
-          unplaced: unplaced === "[]" ? null : unplaced,
-        });
+        const { unplacedBeatPreview: unplaced, unplacedBeatIds } =
+          buildUnplacedBeatPreview(beats);
+        useTreeStore
+          .getState()
+          .setNodePreview(nodeId, { unplaced, unplacedBeatIds });
       });
     return unsubscribe;
   }, [

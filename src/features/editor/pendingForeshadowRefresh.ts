@@ -1,7 +1,9 @@
 import type { Editor } from "@tiptap/core";
+import { FORESHADOW_VERSIONS_META } from "@/features/foreshadow/marks/foreshadowHistoryVersions";
 import { refreshForeshadowPayoffMarkVersions } from "@/features/foreshadow/saveAnchors";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 import { debugLog } from "@/lib/debugLog";
+import { noteDraftChange } from "@/lib/editorQuiescence";
 
 /**
  * 伏線 mark の楽観ロック token（`baseVersion` 属性）の更新を、日本語の変換中は
@@ -45,6 +47,7 @@ const compositionPhase = new WeakMap<Editor, CompositionPhase>();
 const staleCompositionWarned = new WeakSet<Editor>();
 
 function markCompositionPhase(editor: Editor, phase: CompositionPhase): void {
+  noteDraftChange();
   compositionPhase.set(editor, phase);
   staleCompositionWarned.delete(editor);
 }
@@ -123,7 +126,10 @@ export function dispatchForeshadowRefresh(
   refreshForeshadowPayoffMarkVersions((apply) => {
     const tr = editor.state.tr;
     apply(tr);
-    if (tr.steps.length > 0) editor.view.dispatch(tr);
+    // 印が全部消えていても、受け取った版は画面に覚えさせる（取り消しで戻る印のため）。
+    if (tr.steps.length > 0 || tr.getMeta(FORESHADOW_VERSIONS_META)) {
+      editor.view.dispatch(tr);
+    }
   }, rows);
 }
 

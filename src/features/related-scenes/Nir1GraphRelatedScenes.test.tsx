@@ -95,6 +95,66 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("Nir1GraphRelatedScenes", () => {
+  it.each([
+    {
+      count: 5,
+      additions: ["rule-a", "rule-b"],
+      keep: 5,
+      tail: ["g", "rule-a", "rule-b"],
+    },
+    {
+      count: 6,
+      additions: ["rule-a", "rule-b"],
+      keep: 6,
+      tail: ["rule-a", "rule-b"],
+    },
+    { count: 7, additions: ["g", "rule-a"], keep: 7, tail: ["rule-a"] },
+    {
+      count: 7,
+      additions: ["rule-a", "rule-b"],
+      keep: 6,
+      tail: ["rule-a", "rule-b"],
+    },
+    { count: 7, additions: [], keep: 7, tail: ["g"] },
+  ])(
+    "fits rule rows after $count Raw rows and Graph-only with $additions",
+    ({ count, additions, keep, tail }) => {
+      const scenes = Array.from({ length: count }, (_, i) => ({
+        sceneId: `base-${i}`,
+        sceneTitle: `Kavor-${i}`,
+        chunkText: "Zylar",
+        score: 0.91,
+      }));
+      const initial = fetchWith();
+      view(
+        fetchWith({
+          result: { kind: "raw", scenes, ir: { status: "empty" } },
+          graph: { ...initial.graph!, pathAttachments: [] },
+          ruleScenes: additions.map((sceneId) => ({
+            sceneId,
+            sceneTitle: "Qirin",
+            synopsis: "Norel",
+          })),
+        }),
+      );
+
+      const rows = screen.getAllByTestId("related-scene-row");
+      expect(
+        rows.map((row) => row.getAttribute("data-related-scene-id")),
+      ).toEqual([
+        ...scenes.slice(0, keep).map(({ sceneId }) => sceneId),
+        ...tail,
+      ]);
+      expect(rows[0].textContent).toBe("Kavor-091%Zylar");
+      for (const row of rows
+        .slice(keep)
+        .filter((row) => row.getAttribute("data-related-scene-id") !== "g")) {
+        expect(row.textContent).toBe("QirinNorel");
+        expect(within(row).getAllByRole("button")).toHaveLength(1);
+      }
+    },
+  );
+
   it("shows the path Evidence apart from the body anchor", () => {
     view();
     const rawRow = screen

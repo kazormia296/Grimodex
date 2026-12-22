@@ -2,9 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   runTimelapseBodyWrite: vi.fn(),
-  runTimelapseBodyReplacement: vi.fn(),
+  runOrdinaryTimelapseBodyReplacement: vi.fn(),
   runTimelapseEditorBodyWrite: vi.fn(),
-  runTimelapseMutation: vi.fn(),
+  runOrdinaryTimelapseMutation: vi.fn(),
 }));
 
 vi.mock("@/db/client", () => ({ db: {} }));
@@ -42,9 +42,9 @@ import { updateCodexEntry } from "./api";
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.runTimelapseBodyWrite.mockResolvedValue(undefined);
-  mocks.runTimelapseBodyReplacement.mockResolvedValue(undefined);
+  mocks.runOrdinaryTimelapseBodyReplacement.mockResolvedValue(undefined);
   mocks.runTimelapseEditorBodyWrite.mockResolvedValue(undefined);
-  mocks.runTimelapseMutation.mockResolvedValue(undefined);
+  mocks.runOrdinaryTimelapseMutation.mockResolvedValue(undefined);
 });
 
 describe("updateCodexEntry preexisting-draft propagation", () => {
@@ -74,10 +74,10 @@ describe("updateCodexEntry preexisting-draft propagation", () => {
       { baseVersion: 4, preexistingDraft: true },
     );
 
-    expect(mocks.runTimelapseMutation).toHaveBeenCalledWith(
+    expect(mocks.runOrdinaryTimelapseMutation).toHaveBeenCalledWith(
       "project-1",
       expect.any(Function),
-      { preexistingDraft: true },
+      { preexistingDraft: true, didCommit: expect.any(Function) },
     );
   });
 
@@ -101,10 +101,10 @@ describe("updateCodexEntry preexisting-draft propagation", () => {
 
     const bodyInput = mocks.runTimelapseBodyWrite.mock.calls[0]?.[0];
     expect(bodyInput).not.toHaveProperty("preexistingDraft");
-    expect(mocks.runTimelapseMutation).toHaveBeenCalledWith(
+    expect(mocks.runOrdinaryTimelapseMutation).toHaveBeenCalledWith(
       "project-1",
       expect.any(Function),
-      undefined,
+      { didCommit: expect.any(Function) },
     );
   });
 });
@@ -157,7 +157,7 @@ describe("updateCodexEntry の自分の autosave（EAR-12）", () => {
     );
 
     expect(mocks.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
-    expect(mocks.runTimelapseMutation).toHaveBeenCalledTimes(1);
+    expect(mocks.runOrdinaryTimelapseMutation).toHaveBeenCalledTimes(1);
   });
 
   it("preexistingDraft の permit も hold の経路へ渡す", async () => {

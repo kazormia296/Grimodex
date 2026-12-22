@@ -1,13 +1,31 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import type { useEditor } from "@tiptap/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
+  isUnplacedBeatReadStale,
+  rereadUnplacedBeatList,
+  setLoadedBeats,
+  startUnplacedBeatRead,
+  useBeginUnplacedBeatLoad,
+} from "./beat/unplacedBeatLoad";
+import {
+  beatDocOf,
+  clearUnplacedBeatBasis,
+  getUnplacedBeatBasis,
+  recordUnplacedBeatBasis,
+} from "./beat/unplacedBeatBasis";
+import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import {
   loadEditorDocument,
   targetFromTab,
@@ -32,12 +50,24 @@ import {
 } from "@/features/editor/editorLayout";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
-import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
+import {
+  announcePersistedBinding,
+  clearRetainedEditorRecoveryDraft,
+  retainedDraftFor,
+  draftScope,
+} from "@/features/editor/editorSaveRegistry";
+import {
+  hasRetiringSave,
+  resolveRetiringEditorSave,
+} from "@/hooks/useAutoSave";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
+import { clearStaleBodyMark } from "./staleBodyMarks";
 import {
   isSameDocumentAsShown,
   type DocumentLoadFailure,
 } from "./document/loadFailure";
+import { previousSceneSave } from "./document/previousSceneSave";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
@@ -67,6 +97,8 @@ import {
   type CenterBodyAttempt,
 } from "./useCenterBodyPaneClaims";
 
+import type { PreparedStagedProseReload } from "./inlineAi/applyStagedProse";
+
 export interface EditorCursorState {
   from: number;
   to: number;
@@ -77,7 +109,7 @@ export interface EditorCursorState {
 interface EditorPaneDocumentLoadOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "setDirtyRef" | "setLoadedPhaseId"
+    "mutationGate" | "sceneBodyBaselineRef" | "setDirtyRef" | "setLoadedPhaseId"
   >;
   editor: TiptapEditor | null;
   nodeId: string;
@@ -93,6 +125,7 @@ interface EditorPaneDocumentLoadOptions {
   phaseResolutionMode: PhaseResolutionMode | null;
   activeDocumentStateKey: string | null;
   externalReloadNonce: number;
+  stagedProseReloadRef: RefObject<PreparedStagedProseReload | null>;
   inputTargetProjectionKey: string;
   effectiveInputScopeKey: EditorInputScopeKey;
   editorRef: RefObject<ReturnType<typeof useEditor> | null>;
@@ -138,6 +171,7 @@ export function useEditorPaneDocumentLoad({
   phaseResolutionMode,
   activeDocumentStateKey,
   externalReloadNonce,
+  stagedProseReloadRef,
   inputTargetProjectionKey,
   effectiveInputScopeKey,
   editorRef,
@@ -163,6 +197,7 @@ export function useEditorPaneDocumentLoad({
 }: EditorPaneDocumentLoadOptions) {
   const {
     mutationGate,
+    sceneBodyBaselineRef,
     setDirtyRef: setIsDirtyRef,
     setLoadedPhaseId,
   } = documentSession;
@@ -175,13 +210,16 @@ export function useEditorPaneDocumentLoad({
   const workspaceOpenRevision = useWorkspaceStore(
     (state) => state.workspaceOpenRevision,
   );
-  const workspaceSwitchInProgress = useWorkspaceStore(
-    (state) => state.workspaceSwitchInProgress,
-  );
+  const workspaceSwitch = useWorkspaceStore((state) => {
+    if (!state.workspaceSwitchInProgress) return null;
+    return state.workspaceLifecycleStatus === "transition" ? "native" : "local";
+  });
 
   const preserveCurrentLoadedDocumentRef = useRef<string | null>(null);
   // 失敗した文書の画面。editor に残る本文は、最後に読込みを確定した文書のもの。
   const [failure, setFailure] = useState<DocumentLoadFailure | null>(null);
+  // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
+  const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
   const shownRef = useRef<{ editor: TiptapEditor; key: DocumentKey } | null>(
     null,
   );
@@ -199,11 +237,15 @@ export function useEditorPaneDocumentLoad({
     };
   }
 
-  // Load content when nodeId changes
-  useEffect(() => {
+  const beginBeatLoad = useBeginUnplacedBeatLoad();
+  // 読み込み済みの文書は、切替の静止が拒まれただけでは読み直さない。
+  // 再登録で切替通知の写しを失効させないよう、切替中の印以外の依存をまとめる。
+  const committed = useRef(false);
+  const load = useCallback(() => {
     if (!editor || !nodeId) return;
 
     let cancelled = false;
+    const abandoned = new AbortController();
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -221,15 +263,12 @@ export function useEditorPaneDocumentLoad({
       );
     };
 
-    // Let the post-switch render start the load against the new database. The
-    // dependency on workspaceSwitchInProgress guarantees this effect is
-    // retried once hydration has settled.
-    if (workspaceSwitchInProgress) {
-      return () => {
-        cancelled = true;
-      };
-    }
-
+    const beatLoad =
+      !isEntryMode && treeNodeType === "scene" ? beginBeatLoad(nodeId) : null;
+    const retryLoad = () => {
+      beatLoad?.retry();
+      setSaveFinishedNonce((n) => n + 1);
+    };
     const target = targetFromTab(contentType, nodeId, {
       tree: {
         nodeType: treeNodeType,
@@ -272,7 +311,10 @@ export function useEditorPaneDocumentLoad({
         const currentDocumentStateKey = externalReloadRef.current.key;
         const externalReloadRequested =
           currentDocumentStateKey !== null &&
-          externalReloadRef.current.nonce !== externalReloadNonce;
+          externalReloadRef.current.nonce !== externalReloadNonce &&
+          // 切替元の文書の binding が残る間は、切替先の通知で保存を打ち切らない。
+          (loadedDocumentKeyRef.current === null ||
+            loadedDocumentKeyRef.current.id === nodeId);
         externalReloadRef.current = {
           key: currentDocumentStateKey,
           nonce: externalReloadNonce,
@@ -348,11 +390,30 @@ export function useEditorPaneDocumentLoad({
         // 保存禁止 (coreSave が skip)。途中失敗した doc を autosave が
         // 書き戻すと本文消失になるため。
 
+        // 閉じた画面の保存を待つのは、下の目印を持つ前。持ったまま待つと、この画面が
+        // 別の文書へ移った後も目印が残り、移った先で打った分が保存されない。
+        if (
+          target.kind === "tree" &&
+          target.nodeType === "scene" &&
+          target.storage === "database"
+        ) {
+          const previous = previousSceneSave(
+            target,
+            abandoned.signal,
+            retryLoad,
+          );
+          if (previous) {
+            await previous;
+            if (isLoadStale()) return;
+          }
+        }
+
         // Hold the external-update guard for the entire scene-switch sequence
         // (setContent + authorship load + foreshadow load). Releasing it earlier
         // lets a fast typist trigger autosave while marks are mid-load, which
         // would persist a doc with no setup marks and orphan every setup row.
         const finishExternalUpdate = beginApplyingExternalUpdate();
+        let onStagedProseLoaded: (() => void) | undefined;
         try {
           const phaseContext =
             target.kind !== "codex"
@@ -362,15 +423,55 @@ export function useEditorPaneDocumentLoad({
                 : target.phase.mode === "explicit"
                   ? { mode: "explicit" as const, phaseId: target.phase.phaseId }
                   : { mode: "auto" as const, sceneId: target.phase.sceneId };
-          const loaded = await loadEditorDocument(target, {
-            codex: {
-              phase: phaseContext,
-              sceneTimeIndex: phaseSceneTimeIndex,
-              resolutionMode: phaseResolutionMode,
-            },
-          });
+          // 読込みが走る間は版を引き継がせない。下の置き場への反映まで同期で進む。
+          const releaseVersionHold = holdSceneVersionHandoff(nodeId);
+          // 解くのは続きの先頭で行う。finally で解くと、続きが走る前に隙間ができる。
+          const stagedReload = stagedProseReloadRef.current;
+          const prepared =
+            externalReloadRequested &&
+            stagedReload?.nonce === externalReloadNonce &&
+            stagedReload.loaded.binding.id === nodeId &&
+            stagedReload.isCurrent()
+              ? stagedReload
+              : null;
+          if (externalReloadRequested) stagedProseReloadRef.current = null;
+          // 読む前の置き場の印。読んでいる間に置き場が変わったら、読んだ列も基点も採らない（W10r-1）。
+          // 読み直しが残っていれば、その完了を待ってから下書きの選ぶ画面を出す（W10r-1）。
+          let pendingBeatReread: Promise<void> | null = null;
+          // この読込みで列を採れなかった（読み直しが失敗した、配列でない）。前の基点では照合しない。
+          let beatListUnread = false;
+          const beatReadStart = startUnplacedBeatRead(nodeId);
+          const loaded =
+            prepared?.loaded ??
+            (await loadEditorDocument(target, {
+              codex: {
+                phase: phaseContext,
+                sceneTimeIndex: phaseSceneTimeIndex,
+                resolutionMode: phaseResolutionMode,
+              },
+            }).catch((error: unknown) => {
+              releaseVersionHold();
+              throw error;
+            }));
+          releaseVersionHold();
           if (isLoadStale()) return;
+          sceneBodyBaselineRef.current = loaded.sceneBodyBaseline ?? null;
           attemptedKey = documentKeyFromBinding(loaded.binding);
+          const nextDocumentKey = attemptedKey;
+          const committedProjectId = loaded.projectId ?? loadProjectId;
+          const scope = draftScope(committedProjectId);
+          const draft =
+            externalReloadRequested || isFileBacked
+              ? undefined
+              : retainedDraftFor(nextDocumentKey, scope);
+          const previous =
+            draft &&
+            previousSceneSave(nextDocumentKey, abandoned.signal, retryLoad);
+          if (previous) {
+            await previous;
+            if (!isLoadStale()) retryLoad();
+            return;
+          }
           let loadedBinding = loaded.binding;
           if (loaded.title !== undefined) {
             setChronicleEventTitle(loaded.title);
@@ -387,6 +488,11 @@ export function useEditorPaneDocumentLoad({
           });
           // editor の本文が入れ替わったのはここ。後の段で失敗しても、残る本文はこの文書のもの。
           shownRef.current = { editor: editor!, key: attemptedKey };
+          clearStaleBodyMark(
+            externalDocumentStateKey(attemptedKey),
+            editorInstanceIdRef.current,
+            "body",
+          );
           if (loaded.binding.kind === "tree") {
             const contentLength =
               typeof loaded.content === "string"
@@ -401,14 +507,71 @@ export function useEditorPaneDocumentLoad({
                 fileBacked: isFileBacked,
               }),
             );
-            try {
-              const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
-              useUnplacedBeatsStore.getState().setBeats(nodeId, beats, "load");
-            } catch {
-              useUnplacedBeatsStore.getState().setBeats(nodeId, [], "load");
+            if (
+              isUnplacedBeatReadStale(
+                nodeId,
+                beatReadStart,
+                loaded.unplacedBeatsDoc,
+              )
+            ) {
+              // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
+              // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
+              // 本文と版は、この読込みのものをそのまま使う。
+              beatLoad?.reread();
+              // 読み直すまで、この読込みの版は引き継がせない（既存の期待を保つため。覆い隠しの防止ではない）。
+              const releaseStaleVersionHold = holdSceneVersionHandoff(nodeId);
+              pendingBeatReread = rereadUnplacedBeatList(
+                nodeId,
+                abandoned.signal,
+                async () => {
+                  const again = await loadEditorDocument(target, {
+                    codex: {
+                      phase: phaseContext,
+                      sceneTimeIndex: phaseSceneTimeIndex,
+                      resolutionMode: phaseResolutionMode,
+                    },
+                  });
+                  return {
+                    version: again.binding.loadedVersion,
+                    unplacedBeatsDoc: again.unplacedBeatsDoc,
+                  };
+                },
+                isLoadStale,
+              )
+                .catch((error: unknown) => {
+                  // 読み直せなかった。前の基点は今の DB の列とは限らないので、「戻す」は出さない。
+                  beatListUnread = true;
+                  debugLog.error(
+                    "EditorPane",
+                    `reread beats failed ${nodeId.slice(0, 8)}`,
+                    errorDetail(error),
+                  );
+                })
+                .finally(() => {
+                  releaseStaleVersionHold();
+                  beatLoad?.settle();
+                });
+            } else {
+              try {
+                const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
+                setLoadedBeats(nodeId, beats);
+                // 読んだ列を基点にする（W10a-1 の R2）。配列でなければ置き場も基点も触らない。
+                if (Array.isArray(beats)) {
+                  recordUnplacedBeatBasis(
+                    nodeId,
+                    loaded.binding.loadedVersion,
+                    beatDocOf(beats),
+                  );
+                } else {
+                  beatListUnread = true;
+                }
+              } catch {
+                // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
+                clearUnplacedBeatBasis(nodeId);
+              }
             }
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
-            if (curPreview?.placed == null) {
+            if (!prepared && curPreview?.placed == null) {
               const preview = extractPlacedBeatPreview(editor!.getJSON());
               if (preview !== "[]") {
                 loadedBinding = await backfillPlacedBeatPreview(
@@ -417,6 +580,14 @@ export function useEditorPaneDocumentLoad({
                   preview,
                 );
                 if (isLoadStale()) return;
+                // この書込みは本文もビートも変えず、版だけを進める。土台の版も進める。
+                const baseline = sceneBodyBaselineRef.current;
+                if (baseline?.version === loaded.binding.loadedVersion) {
+                  sceneBodyBaselineRef.current = {
+                    ...baseline,
+                    version: loadedBinding.loadedVersion,
+                  };
+                }
                 announcePersistedBinding(
                   documentKeyFromBinding(loadedBinding),
                   editorInstanceIdRef.current,
@@ -430,10 +601,12 @@ export function useEditorPaneDocumentLoad({
           }
           if (!isEntryMode) {
             if (isLoadStale()) return;
-            const sidecars = await loadSceneSidecars(
-              nodeId,
-              loaded.projectId ?? loadProjectId,
-            );
+            const sidecars =
+              prepared?.sidecars ??
+              (await loadSceneSidecars(
+                nodeId,
+                loaded.projectId ?? loadProjectId,
+              ));
             if (isLoadStale()) return;
             mutationGate.runProgrammatic(() => {
               runProgrammaticProjectionUpdate(() => {
@@ -447,18 +620,73 @@ export function useEditorPaneDocumentLoad({
           // editable hook re-enable input while isApplyingExternalUpdate still
           // suppresses dirty/autosave, making those keystrokes losable.
           if (isLoadStale()) return;
+          const version = loadedBinding.loadedVersion;
+          if (draft) {
+            const { chooseDraft, restoreDraftBody } =
+              await import("./retainedEditorDraft");
+            if (isLoadStale()) return;
+            // 場面の下書きは、読んだ列（基点）と今の DB の列が同じ時だけ「戻す」を出す。本文と組で戻すため。
+            // この読込みで列を採れなかった時は、前の基点で照合しない。
+            const restorable = () =>
+              !beatLoad ||
+              (!beatListUnread &&
+                draft.base.beats != null &&
+                getUnplacedBeatBasis(nodeId)?.doc === draft.base.beats.readDoc);
+            // 読み直しが残っていれば、列が決まってから選ぶ画面を出す（画面の時点の列を読み直し後のものにする）。
+            if (pendingBeatReread) {
+              await pendingBeatReread;
+              if (isLoadStale()) return;
+            }
+            // 選ぶ画面を出した時点の置き場の列。戻すときは、読んだ DB の列との差を組の列へ当てる。
+            const shownBeats = useUnplacedBeatsStore
+              .getState()
+              .getBeats(nodeId);
+            const restore = await chooseDraft(
+              abandoned.signal,
+              (choice) => setFailure({ nodeId, hideBody: true, choice }),
+              restorable(),
+            );
+            if (isLoadStale()) return;
+            if (
+              hasRetiringSave(nextDocumentKey) ||
+              retainedDraftFor(nextDocumentKey, scope) !== draft
+            ) {
+              return retryLoad();
+            }
+            if (restore && !restorable()) {
+              // 押した後に基点が変わっていたら、黙って保存済みを開かず、選ぶ画面を出し直す。
+              return retryLoad();
+            }
+            if (restore) {
+              loadedBinding = mutationGate.runProgrammatic(() =>
+                restoreDraftBody(
+                  editor!,
+                  loadedBinding,
+                  draft,
+                  shownBeats,
+                  beatLoad ? useUnplacedBeatsStore.getState() : null,
+                ),
+              );
+            } else {
+              resolveRetiringEditorSave(
+                nextDocumentKey,
+                draft.instanceId,
+                true,
+              );
+              useExternalWriteStore.getState().shiftConflict(nextDocumentKey);
+            }
+            setFailure(null);
+          }
           setLoadedPhaseId(
             loadedBinding.kind === "codex" ? loadedBinding.phaseId : null,
           );
           mutationGate.commitLoad(loadedBinding);
           splitLineage.load(loadedBinding.kind);
-          const committedProjectId = loaded.projectId ?? loadProjectId;
           loadedTimelapseDescriptorRef.current =
             createLoadedTimelapseDescriptor(committedProjectId, loadedBinding);
           if (isCodexMode && phaseIdOverride === undefined) {
             loadedCodexTabOverrideRef.current = overridePhaseId ?? null;
           }
-          const nextDocumentKey = documentKeyFromBinding(loadedBinding);
           if (loadedBinding.kind === "codex") {
             recordLoadedPhaseBodySource(
               nextDocumentKey,
@@ -476,8 +704,29 @@ export function useEditorPaneDocumentLoad({
           // 表示用の count 系は EditorStatsFooter が isLoading の false 遷移で
           // 再計算・tree 同期する。ここでは auto-draft 判定用の空判定だけ行う。
           const count = getDocText(editor!.state.doc).length;
-          setIsDirtyRef.current(false);
+          setIsDirtyRef.current(!!loadedBinding.restoredFrom);
+          if (loadedBinding.restoredFrom) {
+            useEditorSessionStore
+              .getState()
+              .setDocumentDirty(
+                nextDocumentKey,
+                true,
+                editorInstanceIdRef.current,
+              );
+            // 継承した本文の出所（項目本体や祖先の段階）の更新は、この文書自身の
+            // 版に出ない。復元した稿を黙って段階の本文にしないよう、帯で選ばせる。
+            const inheritedBody =
+              loadedBinding.kind === "codex" &&
+              loaded.codexContentSourcePhaseId !== undefined &&
+              loaded.codexContentSourcePhaseId !== loadedBinding.phaseId;
+            if (loadedBinding.loadedVersion !== version || inheritedBody)
+              notifySameRendererDocumentWrite(nextDocumentKey, {
+                domain: nextDocumentKey.kind,
+                opType: `${nextDocumentKey.kind}.update`,
+              });
+          }
           wasEmptyRef.current = count === 0;
+          onStagedProseLoaded = prepared?.onLoaded;
         } finally {
           finishExternalUpdate();
         }
@@ -600,6 +849,10 @@ export function useEditorPaneDocumentLoad({
         }
         if (externalReloadRequested && loadedDocumentKeyRef.current) {
           const reloadedDocumentKey = loadedDocumentKeyRef.current;
+          clearRetainedEditorRecoveryDraft(
+            reloadedDocumentKey,
+            editorInstanceIdRef.current,
+          );
           useEditorSessionStore
             .getState()
             .setDocumentDirty(
@@ -608,6 +861,10 @@ export function useEditorPaneDocumentLoad({
               editorInstanceIdRef.current,
             );
           useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
+        }
+        if (!isLoadStale()) {
+          onStagedProseLoaded?.();
+          committed.current = true;
         }
       } catch (err) {
         if (!isLoadStale()) {
@@ -692,6 +949,7 @@ export function useEditorPaneDocumentLoad({
           }
           loadedTimelapseDescriptorRef.current = null;
           mutationGate.failLoad();
+          sceneBodyBaselineRef.current = null;
           centerBody?.fail();
           setLoadedProjection(null, null, "", "");
           if (getFocusedEditor() === editorRef.current) {
@@ -721,6 +979,7 @@ export function useEditorPaneDocumentLoad({
         }
         throw err;
       } finally {
+        if (!cancelled) beatLoad?.finish();
         centerBody?.abandon();
         markEnd("editor.switchScene");
       }
@@ -732,8 +991,11 @@ export function useEditorPaneDocumentLoad({
     void switchScene().catch(() => {});
     return () => {
       cancelled = true;
+      abandoned.abort();
+      beatLoad?.cancel();
     };
   }, [
+    beginBeatLoad,
     nodeId,
     editor,
     activeTreeProjectId,
@@ -751,15 +1013,15 @@ export function useEditorPaneDocumentLoad({
     groupIndex,
     effectiveInputScopeKey,
     externalReloadNonce,
+    stagedProseReloadRef,
     inputTargetProjectionKey,
     workspaceOpenRevision,
-    workspaceSwitchInProgress,
-    codexPhaseStructureKey,
     phaseResolutionSceneId,
     phaseSceneTimeIndex,
     phaseResolutionMode,
     beginApplyingExternalUpdate,
     mutationGate,
+    sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
     setLoadedPhaseId,
@@ -779,6 +1041,40 @@ export function useEditorPaneDocumentLoad({
     setIsSceneContentLoading,
     setLoadedProjection,
     wasEmptyRef,
+  ]);
+
+  useEffect(() => {
+    committed.current = false;
+  }, [load, codexPhaseStructureKey, saveFinishedNonce]);
+
+  useEffect(() => {
+    if (workspaceSwitch) {
+      // Native の遷移は確定を解除し、終えた後に読み直す。
+      if (workspaceSwitch === "native") committed.current = false;
+      // ローカルの静止中は lease が入力を止める。
+      if (
+        committed.current &&
+        workspaceSwitch === "local" &&
+        isQuiescenceLeaseActive("workspace-open")
+      )
+        return;
+      setIsSceneContentLoading(true);
+      setFailure(null);
+      return;
+    }
+    // path や open revision が変われば load が変わり、上の効果が確定を解除する。
+    // 同じ文書が確定済みなら、切替中の表示だけを終える。
+    if (committed.current) {
+      setIsSceneContentLoading(false);
+      return;
+    }
+    return load();
+  }, [
+    load,
+    codexPhaseStructureKey,
+    saveFinishedNonce,
+    workspaceSwitch,
+    setIsSceneContentLoading,
   ]);
 
   return failure?.nodeId === nodeId ? failure : null;

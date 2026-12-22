@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AGENT_RUN_START_COMMAND_MAX_BYTES,
@@ -7,6 +8,11 @@ import {
 } from "@/../electron/shared/agentRunLimits";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import { createAgentRunNotifier } from "./agentRunNotifier";
+
+const sendCheckpoint = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("./agentRunCheckpointSend", () => ({
+  sendAgentRunCheckpoint: sendCheckpoint,
+}));
 
 type Deps = Parameters<typeof createAgentRunNotifier>[0];
 type Status = Awaited<ReturnType<Deps["notify"]>>;
@@ -39,13 +45,13 @@ const w0 = {
 function setup(enabled = true) {
   const notify = vi.fn<Deps["notify"]>().mockResolvedValue("recorded");
   const workspacePath = vi.fn(() => scope.expectedWorkspacePath);
-  const { forTurn } = createAgentRunNotifier({
+  const { forTurn, adopt } = createAgentRunNotifier({
     enabled,
     notify,
     workspacePath,
     waitMs: { start: 20, terminal: 30 },
   });
-  return { forTurn, turn: forTurn(identity), notify, workspacePath };
+  return { forTurn, adopt, turn: forTurn(identity), notify, workspacePath };
 }
 
 function heldReply() {
@@ -554,4 +560,116 @@ describe("createAgentRunNotifier", () => {
     reply.resolve("recorded");
     retry.resolve("recorded");
   });
+});
+
+describe("途中経過を送る条件", () => {
+  const cut = {
+    kind: "tool_result",
+    toolUseId: "tool-1",
+    content: "{}",
+    isError: false,
+    summary: "読んだ",
+    tokensUsed: 1,
+  } as const;
+  afterEach(() => sendCheckpoint.mockClear());
+
+  it("開始が記録された回は、開始の後に送る", async () => {
+    const { turn } = setup();
+    await turn.start();
+    turn.checkpoint(cut);
+    await vi.waitFor(() =>
+      expect(sendCheckpoint).toHaveBeenCalledExactlyOnceWith(
+        scope,
+        cut,
+        undefined,
+      ),
+    );
+  });
+
+  it("開始の前は送らない", async () => {
+    const { turn } = setup();
+    turn.checkpoint(cut);
+    await vi.dynamicImportSettled();
+    expect(sendCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it.each(["not_recording", "unrecorded", "interrupted", "refused"] as const)(
+    "開始の結果が %s の回は送らない",
+    async (status) => {
+      const { turn, notify } = setup();
+      notify.mockResolvedValueOnce(status);
+      await turn.start();
+      turn.checkpoint(cut);
+      await turn.closed("provider_error");
+      await vi.dynamicImportSettled();
+      expect(sendCheckpoint).not.toHaveBeenCalled();
+    },
+  );
+
+  it("開始の結果が分からない回は送らない", async () => {
+    const { turn, notify } = setup();
+    notify.mockResolvedValueOnce("error");
+    await turn.start();
+    turn.checkpoint(cut);
+    await turn.closed("provider_error");
+    await vi.dynamicImportSettled();
+    expect(sendCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it("引き継ぎ後は開始通知なしで注入・結果・計数の順に送る", async () => {
+    const { turn, adopt, notify } = setup();
+    const injection = {
+      kind: "injection",
+      items: [],
+      unrecorded: false,
+      generation: 4,
+    } as const;
+    const counters = {
+      kind: "counters",
+      counters: {
+        totalCalls: 1,
+        userQuestionCalls: 0,
+        totalTokens: 1,
+        limitMessageInserted: false,
+        limitReason: null,
+        cost: null,
+        tokensIn: null,
+        tokensOut: null,
+      },
+    } as const;
+    const counts = [1, 2, { calls: 3, chars: 40 }] as const;
+    turn.checkpoint(injection);
+    const adopted = adopt({
+      ...identity,
+      expectedWorkspacePath: scope.expectedWorkspacePath,
+    });
+    expect(adopted.recorded()).toBe(true);
+    adopted.checkpoint(injection);
+    adopted.checkpoint(cut);
+    adopted.checkpoint(counters, counts);
+    await vi.waitFor(() => expect(sendCheckpoint).toHaveBeenCalledTimes(3));
+    await adopted.closed("provider_error");
+    expect(sendCheckpoint.mock.calls).toEqual([
+      [scope, injection, undefined],
+      [scope, cut, undefined],
+      [scope, counters, counts],
+    ]);
+    expect(events(notify)).toEqual(["closed"]);
+  });
+
+  it.each(["finalizing", "closed"] as const)(
+    "%s を呼んだ後は送らない",
+    async (event) => {
+      const { turn } = setup();
+      await turn.start();
+      const ending =
+        event === "closed"
+          ? turn.closed("provider_error")
+          : turn.finalizing("completed");
+      turn.checkpoint(cut);
+      await ending;
+      await vi.dynamicImportSettled();
+      expect(sendCheckpoint).not.toHaveBeenCalled();
+    },
+  );
 });

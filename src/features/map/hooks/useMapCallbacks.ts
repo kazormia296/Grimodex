@@ -1,11 +1,17 @@
 import { useCallback, useMemo } from "react";
+import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { useDebouncedCallback } from "@/lib/useDebounce";
 import type { Node, Edge, Connection } from "@xyflow/react";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
-import { createUserEdge, deleteUserEdge } from "../mapApi";
+import {
+  createUserEdge,
+  deleteUserEdge,
+  listNodePositions,
+  listUserEdges,
+} from "../mapApi";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { NewMapEdge } from "@/db/schema";
 
@@ -67,15 +73,27 @@ export function useMapCallbacks({
       setUserEdges((prev) => [...prev, newEdge]);
 
       if (!useGlobalHistoryStore.getState().isReplaying) {
-        const captured = { ...newEdge };
+        let captured = { ...newEdge };
         useGlobalHistoryStore.getState().push({
           kind: "map",
           label: i18next.t("map.history.edgeCreate"),
           async undo() {
+            const current = (await listUserEdges(boardId)).find(
+              (e) => e.id === captured.id,
+            );
             await deleteUserEdge(captured.id);
+            captured = current ?? captured;
             setUserEdges((prev) => prev.filter((e) => e.id !== captured.id));
           },
           async redo() {
+            const ids = (await listNodePositions(boardId)).map((p) => p.id);
+            const ends = [captured.fromPositionId, captured.toPositionId];
+            if (!ends.every((id) => ids.includes(id))) {
+              toast.warning(
+                i18next.t("map.toast.aiBranchConnectionsMissing", { count: 1 }),
+              );
+              return;
+            }
             const recreated = await createUserEdge({
               id: captured.id,
               boardId: captured.boardId,

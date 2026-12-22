@@ -79,6 +79,7 @@ const MODEL_TOOL_INPUT_SPECS: Readonly<Record<string, AgentToolInputSpec>> = {
       "title",
       "note",
       "kind",
+      "precision",
       "primaryCodexId",
       "locationCodexId",
       "startTime",
@@ -633,6 +634,7 @@ function isRecord(value: unknown): value is CommandArgs {
 export {
   AGENT_TOOL_INPUT_DEFAULTS,
   EFFECTIVE_NATIVE_MUTATION_SPECS,
+  MODEL_TOOL_INPUT_SPECS,
   canonicalAgentInputValue,
   canonicalAgentToolInput,
   isRecord,

@@ -196,6 +196,109 @@ describe("tabPersistence", () => {
       );
     });
 
+    // 公開版 v2.0.10 は Ctrl+\ が複写なので、同じ場面を左右に開いたまま保存した作品がある。
+    // 読む時に 1 つへそろえ、起動時の場面の選択（getPersistedActiveSceneId）も同じ側に揃える。
+    describe("v2.0.10 が保存した同じ場面の左右（A|A）", () => {
+      const tab = (nodeId: string) => ({
+        nodeId,
+        isPreview: false,
+        contentType: "scene" as const,
+      });
+      const load = async (saved: object) => {
+        mockGetProjectSetting.mockResolvedValueOnce(JSON.stringify(saved));
+        let applied: TabPersistenceSnapshot | undefined;
+        await useTabStore
+          .getState()
+          .loadTabState(PROJECT_ID, undefined, (snapshot) => {
+            applied = snapshot;
+            return true;
+          });
+        return applied!;
+      };
+
+      it("左にフォーカスがあった時は左に残し、空になった右の group は閉じる。選ぶ場面も左のまま", async () => {
+        const applied = await load({
+          tabs: [tab("scene-a"), tab("scene-b")],
+          activeTabId: "scene-a",
+          secondaryTabs: [tab("scene-a")],
+          secondaryActiveTabId: "scene-a",
+          secondaryGroupOpen: true,
+          activeGroupIndex: 0,
+        });
+
+        const state = useTabStore.getState();
+        expect(state.tabs.map((t) => t.nodeId)).toEqual(["scene-a", "scene-b"]);
+        expect(state.activeTabId).toBe("scene-a");
+        expect(state.secondaryTabs).toEqual([]);
+        expect(state.secondaryGroupOpen).toBe(false);
+        expect(state.activeGroupIndex).toBe(0);
+        expect(getPersistedActiveSceneId(applied)).toBe("scene-a");
+        expect(getPersistedActiveSceneId(state)).toBe("scene-a");
+      });
+
+      it("右にフォーカスがあった時は右に残し、左からは外す。選ぶ場面は右の A", async () => {
+        const applied = await load({
+          tabs: [tab("scene-a"), tab("scene-b")],
+          activeTabId: "scene-b",
+          secondaryTabs: [tab("scene-a")],
+          secondaryActiveTabId: "scene-a",
+          secondaryGroupOpen: true,
+          activeGroupIndex: 1,
+        });
+
+        const state = useTabStore.getState();
+        expect(state.tabs.map((t) => t.nodeId)).toEqual(["scene-b"]);
+        expect(state.activeTabId).toBe("scene-b");
+        expect(state.secondaryTabs.map((t) => t.nodeId)).toEqual(["scene-a"]);
+        expect(state.secondaryGroupOpen).toBe(true);
+        expect(state.activeGroupIndex).toBe(1);
+        expect(getPersistedActiveSceneId(applied)).toBe("scene-a");
+        expect(getPersistedActiveSceneId(state)).toBe("scene-a");
+      });
+
+      it("右にフォーカスがあり左が A だけの時は、左が空になって右に A が残る（空の左は許す）", async () => {
+        const applied = await load({
+          tabs: [tab("scene-a")],
+          activeTabId: "scene-a",
+          secondaryTabs: [tab("scene-a")],
+          secondaryActiveTabId: "scene-a",
+          secondaryGroupOpen: true,
+          activeGroupIndex: 1,
+        });
+
+        const state = useTabStore.getState();
+        expect(state.tabs).toEqual([]);
+        expect(state.activeTabId).toBeNull();
+        expect(state.secondaryTabs.map((t) => t.nodeId)).toEqual(["scene-a"]);
+        expect(state.secondaryGroupOpen).toBe(true);
+        expect(getPersistedActiveSceneId(applied)).toBe("scene-a");
+      });
+
+      it("旧い全体の設定から移す時も、project に書き直す値は 1 つへそろっている", async () => {
+        const legacy = JSON.stringify({
+          tabs: [tab("scene-a"), tab("scene-b")],
+          activeTabId: "scene-a",
+          secondaryTabs: [tab("scene-a")],
+          secondaryActiveTabId: "scene-a",
+          secondaryGroupOpen: true,
+          activeGroupIndex: 0,
+        });
+        mockGetProjectSetting.mockResolvedValueOnce(null);
+        mockGetSetting.mockResolvedValueOnce(legacy);
+
+        await useTabStore.getState().loadTabState(PROJECT_ID);
+
+        const written = JSON.parse(
+          mockSetProjectSetting.mock.calls.at(-1)![2] as string,
+        ) as TabPersistenceSnapshot;
+        const ids = [...written.tabs, ...written.secondaryTabs].map(
+          (t) => t.nodeId,
+        );
+        expect(ids.filter((id) => id === "scene-a")).toHaveLength(1);
+        expect(written.secondaryGroupOpen).toBe(false);
+      });
+    });
+
     it("resets to empty state when no saved state exists (new workspace)", async () => {
       // Simulate having tabs from a previous workspace
       useTabStore.setState({

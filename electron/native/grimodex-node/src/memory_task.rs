@@ -168,15 +168,24 @@ mod tests {
             || Ok(()),
             |workspace, ()| mastra_memory::vector_delete_index(workspace.db(), "private-index"),
         );
+        // Under the parallel full run, a fresh-DB open took 10-13 s; run alone, the
+        // database setup takes about 1.3 s. A 60 s bound still fails a real hang.
+        let wait_limit = Duration::from_secs(60);
+        let started = std::time::Instant::now();
         let opener = Arc::clone(&backend);
         let open = tokio::spawn(async move {
             opener
                 .open_workspace(workspace_b.to_string_lossy().into_owned())
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(10), open)
+        tokio::time::timeout(wait_limit, open)
             .await
-            .unwrap()
+            .unwrap_or_else(|_| {
+                panic!(
+                    "workspace B open did not finish within {wait_limit:?} (elapsed {:?})",
+                    started.elapsed()
+                )
+            })
             .unwrap()
             .unwrap();
         let create_private_index = pending_memory_work(

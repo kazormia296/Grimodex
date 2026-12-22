@@ -75,12 +75,16 @@ export interface ChatIrUsedIds {
 export interface ChatToolRunContext {
   /** Turn-start scene, present even when the IR feature is disabled. */
   readonly currentSceneId?: string | null;
+  readonly resultTokenCap?: number;
   readonly scope?: ChatTurnToolScope;
   readonly ir?: ChatIrCapability;
+  readonly includeSourceBasis?: boolean;
 }
 
 export interface ChatReadOnlyToolRunContext {
   /** Turn-start scene, present even when the IR feature is disabled. */
   readonly currentSceneId?: string | null;
+  readonly resultTokenCap?: number;
   readonly scope?: ChatTurnToolScope;
+  readonly includeSourceBasis?: boolean;
 }

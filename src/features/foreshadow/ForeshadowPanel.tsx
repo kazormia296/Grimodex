@@ -645,6 +645,16 @@ export function ForeshadowPanel() {
                         {item.intent}
                       </p>
                     )}
+                    {item.payoffSceneId &&
+                      (item.payoffFromPos == null ||
+                        item.payoffToPos == null) && (
+                        <p
+                          data-testid={`foreshadow-payoff-mark-missing-${item.id}`}
+                          className="mt-0.5 truncate text-[10px] text-muted-foreground"
+                        >
+                          {t("foreshadow.panel.payoffMarkMissing")}
+                        </p>
+                      )}
                   </div>
 
                   {deleteConfirmId === item.id ? (

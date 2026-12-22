@@ -206,8 +206,7 @@ Codex データ内部の食い違いを埋める（genuine 空白）。検出す
 - **別名衝突**: 同じ表記（`normalizeSurface` = trim + toLowerCase + NFC）が複数エントリの
   名前/別名にまたがる状態。matcher はこの重複を黙って**先勝ち**で畳む（type は見ず name
   だけでキー化するため、同名なら type が違っても後勝ちエントリは自動検出されず AI 文脈にも
-  誤注入されうる）→ 可視化する。**誤検出回避**: あるエントリの `excludedAliases` に入っている
-  表記は実行時に一致しないので衝突報告からも外す（matcher の effective 挙動に合わせる）。
+  誤注入されうる）→ 可視化する。**除外表記**: `excludedAliases` の表記は衝突報告から外さない。matcher は除外を一致した位置単位でしか適用しないため、大半の位置では実行時に一致しうる（`checkAliasCollisions` の注記）。本物の衝突を隠さないよう、作者に報告して判断を委ねる。
 - **重複/自己参照リレーション**: 無向ペア + relationType の二重定義（A→B と B→A の同 type も
   `expandCodexRelationsBFS` が双方向展開するため冗長）、および from===to の自己参照。
 

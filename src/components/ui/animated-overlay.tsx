@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "@/lib/utils";
+import type { BlockingConfirm } from "@/lib/blockingConfirm";
 import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 
 const FOCUSABLE_SELECTOR = [
@@ -24,6 +25,7 @@ interface AnimatedOverlayProps {
   testId?: string;
   /** data-tour-target forwarded to the inner content motion.div */
   "data-tour-target"?: string;
+  "data-blocking-confirm"?: BlockingConfirm;
   children: React.ReactNode;
 }
 
@@ -34,6 +36,7 @@ export function AnimatedOverlay({
   backdropClassName = "bg-black/50",
   testId,
   "data-tour-target": tourTarget,
+  "data-blocking-confirm": blockingConfirm,
   children,
 }: AnimatedOverlayProps) {
   const reduced = useReducedMotion();
@@ -153,6 +156,7 @@ export function AnimatedOverlay({
             className={cn(className)}
             data-testid={testId}
             data-tour-target={tourTarget}
+            data-blocking-confirm={blockingConfirm}
             initial={{ opacity: 0, scale: 0.97 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.97 }}

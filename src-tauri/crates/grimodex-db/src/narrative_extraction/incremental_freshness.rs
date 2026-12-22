@@ -17,6 +17,7 @@ use grimodex_core::narrative_dependency::{
     DependencyEffectInput, DependencyEffectRegistry, DependencyRole,
     EvidenceFreshness as V2EvidenceFreshness, SourceChangeClass,
 };
+use grimodex_core::state_change::valid_state_id;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -50,8 +51,8 @@ use super::execution_state::{
 };
 use super::models::ClaimTaskPayload;
 use super::publish_runtime::{
-    publish_freshness_evaluation_edges_only_in_tx, seed_consumer_freshness_unknown_in_tx,
-    verify_publish_reservation_in_tx,
+    publish_freshness_evaluation_edges_only_in_tx, reservation_only_lost_current_epoch_in_tx,
+    seed_consumer_freshness_unknown_in_tx, verify_publish_reservation_in_tx,
 };
 use super::repository::{create_system_run_in_tx, record_run_outcome_in_tx, SystemRunWorkKeyReuse};
 use super::restore_rebuild::{
@@ -107,7 +108,8 @@ pub const NARRATIVE_DEPENDENCY_V2_SHADOW_RUNTIME: &str = "NARRATIVE_DEPENDENCY_V
 static CYCLE_SERIALIZER: Mutex<()> = Mutex::new(());
 
 /// A publication guard saw that a Source, Edge or producer Epoch changed
-/// after the bounded evaluation read it (optimistic concurrency with a
+/// after the bounded evaluation read it, or that only the project's current
+/// Semantic Epoch rotated past this reservation (optimistic concurrency with a
 /// foreground writer). Only these guards construct it, so the cycle can
 /// classify the race by type instead of by message text.
 #[derive(Debug)]
@@ -140,7 +142,9 @@ fn is_publish_guard_race(error: &anyhow::Error) -> bool {
 /// The cycle lost a publication race to a foreground writer and its Attempt
 /// was durably requeued as retryable in the same authority (Attempt failed
 /// with `NEX_INCREMENTAL_FRESHNESS_RETRYABLE`, Task queued, cursor reservation
-/// kept for this Run). The next cycle resumes the same range.
+/// kept for this Run). The next cycle resumes the same range with this Run,
+/// except after an Epoch rotation: then it supersedes this Run and reserves a
+/// new one under the current Epoch.
 ///
 /// It is still an `Err`: the cycle did not complete, so no liveness
 /// capability is minted. Only the shared crate constructs it, after the
@@ -184,8 +188,8 @@ impl std::error::Error for IncrementalFreshnessCycleRequeued {}
 /// range again under a new Run with a fresh Attempt budget.
 ///
 /// It is still an `Err` and a different type from
-/// [`IncrementalFreshnessCycleRequeued`]: that one means the same Run resumes
-/// the same range, this one means the Run is closed. Only the shared crate
+/// [`IncrementalFreshnessCycleRequeued`]: that one keeps the reservation for
+/// the next cycle, this one means the Run is closed. Only the shared crate
 /// constructs it, after the closing transaction committed; any other failure
 /// (retry exhaustion without a guard race, lost lease, evaluation or lifecycle
 /// failure, failed requeue) never takes this form. Its message is the guard's
@@ -3307,14 +3311,31 @@ fn publish_batch_in_tx_with_control(
 ) -> anyhow::Result<Option<String>> {
     check_cycle_control(control, GraphWorkStage::Publish)?;
     verify_task_lease(conn, &batch.task_id, &batch.run_id, &batch.lease_owner)?;
-    verify_publish_reservation_in_tx(
+    if let Err(error) = verify_publish_reservation_in_tx(
         conn,
         &batch.project_id,
         &batch.run_id,
         CURSOR_CONSUMER_ID,
         &batch.semantic_epoch_id,
         batch.through_sequence_inclusive,
-    )?;
+    ) {
+        // A failed statement (interrupt, I/O) is never a race: only the
+        // check's own refusal is re-read.
+        let rotated_only = error.downcast_ref::<rusqlite::Error>().is_none()
+            && reservation_only_lost_current_epoch_in_tx(
+                conn,
+                &batch.project_id,
+                &batch.run_id,
+                CURSOR_CONSUMER_ID,
+                &batch.semantic_epoch_id,
+                batch.through_sequence_inclusive,
+            )
+            .unwrap_or(false);
+        if rotated_only {
+            return Err(publish_guard_conflict(format!("{error:#}")));
+        }
+        return Err(error);
+    }
     if batch.idle_checkpoint {
         publish_idle_checkpoint_in_tx(conn, batch)?;
         return Ok(None);
@@ -3939,6 +3960,15 @@ fn source_identity_for_event(
         // Index reads them as a Source.
         "identity-correction-application" => {
             required("applicationId")?;
+            None
+        }
+        // State changes are contribution targets, not catalog Sources.
+        "codex-state-change" => {
+            anyhow::ensure!(
+                valid_state_id(required("changeId")?)
+                    && event.object_key.as_object().is_some_and(|key| key.len() == 2),
+                "NEX_CHANGE_FEED_OBJECT_KEY_INVALID: invalid codex-state-change key"
+            );
             None
         }
         "temporal-projection" => Some(format!("projection:{}", required("projectionId")?)),
@@ -6359,6 +6389,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn idle_checkpoint_epoch_rotation_requeues_and_next_cycle_finishes() {
+        let db = rotated_idle_checkpoint_db();
+        // As in the product, the rotation commits together with a Feed event.
+        let _race = arm_restore_epoch_rotation(&db, true);
+        let error =
+            run_incremental_freshness_cycle(&db).expect_err("stale idle checkpoint requeues");
+        let requeued = error
+            .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        let old_run = requeued.run_id().to_owned();
+        let head = db
+            .with_conn(|conn| current_feed_head(conn, PROJECT_ID))
+            .expect("feed head");
+        let next = run_incremental_freshness_cycle(&db).expect("next cycle is not blocked");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = next else {
+            panic!("the Feed after the rotation must be processed: {next:?}");
+        };
+        assert_ne!(summary.run_id, old_run);
+        assert_eq!(freshness_cursor(&db), (head, None));
+    }
+
     fn mark_component_schema_change(db: &Database) {
         db.with_conn(|conn| {
             conn.execute(
@@ -6628,6 +6680,85 @@ mod tests {
             application_ids: Vec::new(),
             occurred_at: OCCURRED_AT.into(),
         }
+    }
+
+    #[test]
+    fn codex_state_change_key_is_known_but_not_a_source() -> anyhow::Result<()> {
+        let event = routing_event(
+            serde_json::json!({"kind": "codex-state-change", "changeId": "change:1"}),
+            "update",
+            None,
+        );
+        let events = &[event];
+        assert!(affected_source_identities(PROJECT_ID, events)?.is_empty());
+        assert!(event_signals_by_source(PROJECT_ID, events)?.is_empty());
+        for key in [
+            serde_json::json!({"kind": "codex-state-change"}),
+            serde_json::json!({"kind": "codex-state-change", "changeId": ""}),
+            serde_json::json!({"kind": "codex-state-change", "changeId": " "}),
+            serde_json::json!({"kind": "codex-state-change", "changeId": 1}),
+            serde_json::json!({"kind": "codex-state-change", "changeId": "c", "extra": true}),
+        ] {
+            let event = routing_event(key, "update", None);
+            assert!(affected_source_identities(PROJECT_ID, &[event]).is_err());
+        }
+        Ok(())
+    }
+
+    /// The judgment must refuse and accept the same state change ids as the
+    /// Feed's key check (`valid_state_id`), not a per-language trim.
+    #[test]
+    fn codex_state_change_key_judgment_follows_the_state_id_contract() -> anyhow::Result<()> {
+        let refused = [
+            "\u{feff}".to_string(),
+            "\u{85}".to_string(),
+            " c".to_string(),
+            "c\u{feff}".to_string(),
+            "a\u{1}b".to_string(),
+            "a\tb".to_string(),
+            "\u{7f}".to_string(),
+            "a\u{85}b".to_string(),
+            "a".repeat(257),
+            "あ".repeat(86),
+        ];
+        let accepted = [
+            "change:1".to_string(),
+            "a".repeat(256),
+            "あ".repeat(85) + "a",
+            "a b".to_string(),
+            "a\u{feff}b".to_string(),
+        ];
+        let mut wrongly_accepted = Vec::new();
+        for change_id in &refused {
+            let event = routing_event(
+                serde_json::json!({"kind": "codex-state-change", "changeId": change_id}),
+                "update",
+                None,
+            );
+            if affected_source_identities(PROJECT_ID, &[event]).is_ok() {
+                wrongly_accepted.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_accepted.is_empty(),
+            "refused state change ids were accepted: {wrongly_accepted:?}"
+        );
+        let mut wrongly_refused = Vec::new();
+        for change_id in &accepted {
+            let event = routing_event(
+                serde_json::json!({"kind": "codex-state-change", "changeId": change_id}),
+                "update",
+                None,
+            );
+            if affected_source_identities(PROJECT_ID, &[event]).is_err() {
+                wrongly_refused.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_refused.is_empty(),
+            "valid state change ids were refused: {wrongly_refused:?}"
+        );
+        Ok(())
     }
 
     /// X1-3 routing: which Feed events select a Scene's Scope projection.
@@ -7101,6 +7232,267 @@ mod tests {
             })
             .expect("foreground write with a Feed event between evaluation and publication");
         })
+    }
+
+    fn arm_restore_epoch_rotation(
+        db: &Database,
+        append_feed: bool,
+    ) -> publish_race_for_test::ArmedPublishRace {
+        publish_race_for_test::arm(db, move |db| {
+            db.with_conn_mut(|conn| {
+                with_immediate_transaction(conn, |conn| {
+                    crate::narrative_extraction::restore_rebuild::rotate_epoch_for_restore_in_tx(
+                        conn,
+                        PROJECT_ID,
+                        "project-restored",
+                        Some("restore-feed-event"),
+                    )?;
+                    if append_feed {
+                        let head = current_feed_head(conn, PROJECT_ID)?;
+                        append_scene_feed_event(conn, head + 1)?;
+                    }
+                    Ok(())
+                })
+            })
+            .expect("rotate the restore epoch between evaluation and publication");
+        })
+    }
+
+    #[test]
+    fn restore_epoch_rotation_requeues_and_next_cycle_supersedes_old_run() {
+        let db = fixture_db();
+        let _race = arm_restore_epoch_rotation(&db, true);
+        let error = run_incremental_freshness_cycle(&db).expect_err("rotated publish requeues");
+        let requeued = error
+            .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+            .expect("only an epoch-only stale reservation becomes a guard conflict");
+        assert!(format!("{error:#}").contains("NEX_PUBLISH_RUNTIME_STALE_RESERVATION"));
+        assert_eq!(freshness_cursor(&db).0, 0);
+        assert_eq!(freshness_runs(&db), vec![("running".to_owned(), None)]);
+        let old_run = requeued.run_id().to_owned();
+
+        let next = run_incremental_freshness_cycle(&db).expect("new epoch cycle completes");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = next else {
+            panic!("new epoch cycle must process the feed: {next:?}");
+        };
+        assert_ne!(summary.run_id, old_run);
+        assert_eq!(freshness_cursor(&db), (2, None));
+        assert_eq!(freshness_runs(&db)[0].0, "superseded");
+        assert_eq!(freshness_runs(&db)[1].0, "completed");
+    }
+
+    #[test]
+    fn restore_epoch_rotation_at_retry_limit_without_feed_advance_stays_dead_lettered() {
+        let db = fixture_db();
+        lose_race_as_requeue(&db, MAX_ATTEMPTS_PER_BATCH - 1);
+        let _race = arm_restore_epoch_rotation(&db, false);
+        let error =
+            run_incremental_freshness_cycle(&db).expect_err("last stale publish dead-letters");
+        // Neither public cycle type: the owner moves to recovery as before.
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                .is_none()
+                && error
+                    .downcast_ref::<IncrementalFreshnessCycleContended>()
+                    .is_none(),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("NEX_PUBLISH_RUNTIME_STALE_RESERVATION"));
+        assert_eq!(
+            latest_attempt(&db).1.as_deref(),
+            Some("NEX_INCREMENTAL_FRESHNESS_RETRY_EXHAUSTED")
+        );
+        let next = run_incremental_freshness_cycle(&db).expect("next cycle handles dead letter");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = next else {
+            panic!("the current epoch must retry the unacknowledged Feed: {next:?}");
+        };
+        assert_eq!(summary.from_sequence_exclusive, 0);
+        assert_eq!(summary.through_sequence_inclusive, 1);
+        assert_eq!(freshness_cursor(&db), (1, None));
+    }
+
+    #[test]
+    fn restore_epoch_rotation_at_retry_limit_with_feed_advance_closes_contended_run() {
+        let db = fixture_db();
+        lose_race_as_requeue(&db, MAX_ATTEMPTS_PER_BATCH - 1);
+        let _race = arm_restore_epoch_rotation(&db, true);
+        let error =
+            run_incremental_freshness_cycle(&db).expect_err("last stale publish is contended");
+        let contended = error
+            .downcast_ref::<IncrementalFreshnessCycleContended>()
+            .expect("feed advance at the retry limit is typed contention");
+        assert!(format!("{error:#}").contains("NEX_PUBLISH_RUNTIME_STALE_RESERVATION"));
+        assert_eq!(latest_attempt(&db).1.as_deref(), Some(PUBLISH_CONTENDED));
+        assert_eq!(freshness_cursor(&db), (0, None), "reservation is returned");
+        let old_run = contended.run_id().to_owned();
+        let next = run_incremental_freshness_cycle(&db).expect("new run catches up");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = next else {
+            panic!("the returned range must run under a new epoch: {next:?}");
+        };
+        assert_ne!(summary.run_id, old_run);
+        assert_eq!(freshness_cursor(&db), (2, None));
+    }
+
+    /// The re-read is the whole classification: every clause other than the
+    /// current-Epoch one has to hold (DR-JF-11).
+    #[test]
+    fn epoch_only_reread_requires_the_same_running_reservation() {
+        let db = fixture_db();
+        let _race =
+            publish_race_for_test::arm(&db, |db| {
+                db.with_conn_mut(|conn| {
+                with_immediate_transaction(conn, |conn| {
+                    let (run, epoch, through): (String, String, i64) = conn.query_row(
+                        "SELECT active_run_id, semantic_epoch_id, reserved_through_sequence
+                           FROM narrative_change_cursors
+                          WHERE project_id = ?1 AND consumer_id = ?2",
+                        params![PROJECT_ID, CURSOR_CONSUMER_ID],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                    let only_rotated = |run: &str, epoch: &str, through: i64| {
+                        reservation_only_lost_current_epoch_in_tx(
+                            conn,
+                            PROJECT_ID,
+                            run,
+                            CURSOR_CONSUMER_ID,
+                            epoch,
+                            through,
+                        )
+                    };
+                    assert!(!only_rotated(&run, &epoch, through)?, "not rotated yet");
+                    crate::narrative_extraction::restore_rebuild::rotate_epoch_for_restore_in_tx(
+                        conn,
+                        PROJECT_ID,
+                        "project-restored",
+                        Some("restore-feed-event"),
+                    )?;
+                    assert!(only_rotated(&run, &epoch, through)?, "only the Epoch rotated");
+                    assert!(!only_rotated("another-run", &epoch, through)?);
+                    // A running Run of the same Epoch that the cursor does not
+                    // reserve, and a cursor that moved to another Epoch.
+                    seed_completed_incremental_run(
+                        conn,
+                        "unreserved-running-run",
+                        &epoch,
+                        "2026-08-19T00:00:03.000Z",
+                    )?;
+                    conn.execute(
+                        "UPDATE narrative_extraction_runs SET status = 'running'
+                          WHERE id = 'unreserved-running-run'",
+                        [],
+                    )?;
+                    assert!(
+                        !only_rotated("unreserved-running-run", &epoch, through)?,
+                        "the cursor reserves another Run"
+                    );
+                    conn.execute(
+                        "UPDATE narrative_change_cursors
+                            SET semantic_epoch_id = (
+                              SELECT id FROM narrative_semantic_epochs
+                               WHERE project_id = ?1 ORDER BY epoch_number DESC LIMIT 1)
+                          WHERE project_id = ?1 AND consumer_id = ?2",
+                        params![PROJECT_ID, CURSOR_CONSUMER_ID],
+                    )?;
+                    assert!(!only_rotated(&run, &epoch, through)?, "moved cursor Epoch");
+                    conn.execute(
+                        "UPDATE narrative_change_cursors SET semantic_epoch_id = ?3
+                          WHERE project_id = ?1 AND consumer_id = ?2",
+                        params![PROJECT_ID, CURSOR_CONSUMER_ID, epoch],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM narrative_extraction_runs WHERE id = 'unreserved-running-run'",
+                        [],
+                    )?;
+                    assert!(!only_rotated(&run, "another-epoch", through)?);
+                    assert!(!only_rotated(&run, &epoch, through + 1)?);
+                    conn.execute(
+                        "UPDATE narrative_change_cursors SET reserved_through_sequence = ?3
+                          WHERE project_id = ?1 AND consumer_id = ?2",
+                        params![PROJECT_ID, CURSOR_CONSUMER_ID, through + 1],
+                    )?;
+                    assert!(!only_rotated(&run, &epoch, through)?, "replaced reservation");
+                    conn.execute(
+                        "UPDATE narrative_change_cursors SET reserved_through_sequence = ?3
+                          WHERE project_id = ?1 AND consumer_id = ?2",
+                        params![PROJECT_ID, CURSOR_CONSUMER_ID, through],
+                    )?;
+                    assert!(only_rotated(&run, &epoch, through)?);
+                    conn.execute(
+                        "UPDATE narrative_extraction_runs SET status = 'failed' WHERE id = ?1",
+                        [run.as_str()],
+                    )?;
+                    assert!(!only_rotated(&run, &epoch, through)?, "stopped run");
+                    conn.execute(
+                        "UPDATE narrative_extraction_runs SET status = 'running' WHERE id = ?1",
+                        [run.as_str()],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                })
+            })
+            .expect("probe the re-read during publication");
+            });
+        let error = run_incremental_freshness_cycle(&db).expect_err("rotated publish requeues");
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                .is_some(),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn restore_epoch_rotation_does_not_type_a_replaced_or_stopped_reservation() {
+        // A replaced reservation also fails the requeue's own cursor CAS, so
+        // the surfaced error is the lease loss; a stopped run surfaces the
+        // stale-reservation error itself.
+        for (mutation, expected) in [
+            ("through", "NEX_INCREMENTAL_FRESHNESS_LEASE_LOST"),
+            ("status", "NEX_PUBLISH_RUNTIME_STALE_RESERVATION"),
+        ] {
+            let db = fixture_db();
+            let _race = publish_race_for_test::arm(&db, move |db| {
+                db.with_conn_mut(|conn| {
+                    with_immediate_transaction(conn, |conn| {
+                        crate::narrative_extraction::restore_rebuild::rotate_epoch_for_restore_in_tx(
+                            conn,
+                            PROJECT_ID,
+                            "project-restored",
+                            Some("restore-feed-event"),
+                        )?;
+                        let sql = match mutation {
+                            "through" => {
+                                "UPDATE narrative_change_cursors SET reserved_through_sequence = 2
+                                  WHERE project_id = ?1 AND consumer_id = ?2"
+                            }
+                            "status" => {
+                                "UPDATE narrative_extraction_runs SET status = 'failed'
+                                  WHERE id = (SELECT active_run_id FROM narrative_change_cursors
+                                    WHERE project_id = ?1 AND consumer_id = ?2)"
+                            }
+                            _ => unreachable!(),
+                        };
+                        conn.execute(sql, params![PROJECT_ID, CURSOR_CONSUMER_ID])?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                })
+                .expect("rotate and mutate the reservation during publication");
+            });
+            let error = run_incremental_freshness_cycle(&db).expect_err("stale reservation fails");
+            assert!(
+                error
+                    .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                    .is_none()
+                    && error
+                        .downcast_ref::<IncrementalFreshnessCycleContended>()
+                        .is_none(),
+                "{mutation}: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{mutation}: {error:#}"
+            );
+        }
     }
 
     /// Lose the publication race on the first `attempts` Attempts of one
@@ -8860,17 +9252,18 @@ mod tests {
 
         #[test]
         fn the_restore_preflight_of_a_current_workspace_leaves_its_dead_letters() {
-            // The restore preflight migrates a copy that is then installed as
-            // live, so a full pass over a 45 workspace must not release what a
-            // 45 build left visible (a guard race without Feed evidence, a
-            // deterministic mismatch). The supervisor's current-version
-            // invariant-repair path is the same full pass.
+            // A missing clock trigger makes each preflight take the same full
+            // pass as supervisor repair. The copy becomes live, so dead-letters
+            // from schema 45 onward must retain their cursor reservations.
             let db = dead_lettered_by_contention();
             assert_eq!(user_version(&db), grimodex_core::SCHEMA_VERSION);
             let before = terminal_records(&db);
             let reserved = reservation(&db);
-            db.migrate_for_restore_preflight().expect("first full pass");
-            db.migrate_for_restore_preflight().expect("second full pass");
+            for pass in ["first full pass", "second full pass"] {
+                db.with_conn(crate::migrate::drop_clock_trigger_for_full_migration)
+                    .expect("prepare full migration");
+                db.migrate_for_restore_preflight().expect(pass);
+            }
             assert_eq!(terminal_records(&db), before);
             assert_eq!(reservation(&db), reserved);
             assert!(reserved.0.is_some());

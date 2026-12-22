@@ -9,6 +9,18 @@ const getRunReviewBundleMock = vi.hoisted(() => vi.fn());
 const getRunMock = vi.hoisted(() => vi.fn());
 const listResumableRunsMock = vi.hoisted(() => vi.fn());
 const carryoverSourceMock = vi.hoisted(() => vi.fn());
+const resolveRulesMock = vi.hoisted(() => vi.fn());
+const appendRevisionMock = vi.hoisted(() => vi.fn());
+
+vi.mock(
+  "@/application/narrative-extraction/proposalRepository",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/application/narrative-extraction/proposalRepository")
+    >()),
+    appendRevision: appendRevisionMock,
+  }),
+);
 
 vi.mock(
   "@/application/narrative-extraction/nativeApi",
@@ -26,6 +38,12 @@ vi.mock(
     };
   },
 );
+
+vi.mock("./identityCorrectionApi", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./identityCorrectionApi")>();
+  return { ...actual, resolveIdentityCorrectionSurfaces: resolveRulesMock };
+});
 
 vi.mock("@/application/narrative-extraction/runRepository", () => ({
   getRun: (...args: unknown[]) => getRunMock(...args),
@@ -57,6 +75,7 @@ import {
   CODEX_STRUCTURE_PROPOSAL_SET_KIND,
   CODEX_STRUCTURE_REVIEW_ARTIFACT_KIND,
   getCodexStructureExtractionReview,
+  rebindCodexStructureProposal,
   resetCodexStructureExtractionApiCachesForTests,
   restoreCodexStructureExtractionReview,
 } from "./codexStructureExtractionApi";
@@ -244,6 +263,8 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
           proposalKey: "ne-1",
           kind: CODEX_ENTITY_BIND_PROPOSAL_KIND,
           status: "approved",
+          identityRuleChanged: true,
+          identityRuleExcluded: false,
           payloadJson: buildCodexReviewRevisionEnvelope({
             reviewPayload: entity.payload,
             compiledOperation: {
@@ -300,6 +321,12 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
     expect(useCodexStructureExtractionStore.getState().projection).toBeNull();
     expect(restored.proposalSetId).toBe("set-cold-1");
     expect(restored.folderId).toBe("folder-cold");
+    // 読み取りの欄は項目の提案にだけ付く。
+    expect(restored.proposals[0]?.learnedRuleChanged).toBe(true);
+    expect(restored.proposals[0]?.identityRuleExcluded).toBe(false);
+    expect(restored.relationProposals[0]).not.toHaveProperty(
+      "learnedRuleChanged",
+    );
     expect(restored.proposals[0]?.compiledOperation?.kind).toBe(
       "codex.entry.create",
     );
@@ -978,8 +1005,18 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
     expect(restored.approvedCount).toBe(1);
   });
 
-  it("ignores already-satisfied decisions bound to a prior revision", async () => {
-    const entity = sampleEntityProposal("prop-entity-cold");
+  it("選び直し後に Native の関係の新版を読み直し、旧版の適用不要を復元しない", async () => {
+    const entity = bindExistingCodexEntityProposal(
+      {
+        ...sampleEntityProposal("prop-entity-cold").payload,
+        binding: {
+          kind: "bind-existing",
+          entityRef: "K0002",
+          enrichment: { aliasesToAdd: [], summary: { kind: "leave" } },
+        },
+      },
+      { proposalId: "prop-entity-cold" },
+    );
     const relation = sampleRelationProposal("prop-rel-edited", [
       "prop-entity-cold",
     ]);
@@ -1135,6 +1172,87 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
     expect(restored.relationProposals[0]?.applicability).not.toBe(
       "already-satisfied",
     );
+
+    useCodexStructureExtractionStore.setState({
+      projection: {
+        ...restored,
+        proposals: restored.proposals.map((row) => ({
+          ...row,
+          revisionId: "rev-entity-old",
+          proposal: {
+            ...row.proposal,
+            payload: {
+              ...entity.payload,
+              binding: { ...entity.payload.binding, entityRef: "K0001" },
+            },
+          },
+        })),
+        relationProposals: restored.relationProposals.map((row) => ({
+          ...row,
+          revisionId: "rev-rel-1",
+          applicability: "already-satisfied",
+        })),
+      },
+    });
+    appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-entity" });
+    await rebindCodexStructureProposal({
+      proposalId: "prop-entity-cold",
+      entityRef: "K0002",
+    });
+    expect(getRunReviewBundleMock).toHaveBeenCalledTimes(2);
+    expect(
+      useCodexStructureExtractionStore.getState().projection
+        ?.relationProposals[0],
+    ).toMatchObject({ revisionId: "rev-rel-2", status: "unreviewed" });
+
+    // 読み直しに失敗しても、保存の済んだ結び先の選び直しは失敗にしない。
+    const adopted = useCodexStructureExtractionStore.getState().projection!;
+    useCodexStructureExtractionStore.setState({
+      projection: {
+        ...adopted,
+        relationProposals: adopted.relationProposals.map((row) => ({
+          ...row,
+          applicability: "already-satisfied" as const,
+        })),
+      },
+    });
+    appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-entity-3" });
+    getRunReviewBundleMock.mockRejectedValueOnce(
+      new Error("bundle read failed"),
+    );
+    await expect(
+      rebindCodexStructureProposal({
+        proposalId: "prop-entity-cold",
+        entityRef: "K0001",
+      }),
+    ).resolves.toBeUndefined();
+    expect(getRunReviewBundleMock).toHaveBeenCalledTimes(3);
+    expect(
+      useCodexStructureExtractionStore.getState().projection?.proposals[0],
+    ).toMatchObject({ revisionId: "rev-entity-3", status: "unreviewed" });
+
+    // 適用不要でなかった行は、読み直しの結果で置き換えない（古い読み取りで巻き戻さない）。
+    const current = useCodexStructureExtractionStore.getState().projection!;
+    useCodexStructureExtractionStore.setState({
+      projection: {
+        ...current,
+        relationProposals: current.relationProposals.map((row) => ({
+          ...row,
+          revisionId: "rev-rel-9",
+          applicability: "applicable" as const,
+        })),
+      },
+    });
+    appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-entity-4" });
+    await rebindCodexStructureProposal({
+      proposalId: "prop-entity-cold",
+      entityRef: "K0002",
+    });
+    expect(getRunReviewBundleMock).toHaveBeenCalledTimes(3);
+    expect(
+      useCodexStructureExtractionStore.getState().projection
+        ?.relationProposals[0]?.revisionId,
+    ).toBe("rev-rel-9");
   });
 
   it("prefers entityTitles over artifact labels after endpoint swap", async () => {
@@ -2241,5 +2359,208 @@ describe("restoreCodexStructureExtractionReview folder + candidate fallback", ()
 
     expect(restored?.runId).toBe("run-old-review");
     expect(listResumableRunsMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe("開き直した時の覚えた規則の食い違いの印", () => {
+  const scope = {
+    projectId: "project-conf",
+    workspacePath: "/ws/conf",
+    openRevision: 1,
+    folderId: "folder-conf",
+  };
+  const conflictResult = (inputs: readonly { surface: string }[]) => ({
+    resolutions: inputs.map(() => ({
+      byScene: [
+        {
+          sceneId: "s1",
+          outcome: {
+            kind: "conflict" as const,
+            ruleRevisionIds: ["rule-a", "rule-b"],
+          },
+        },
+      ],
+    })),
+    unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+  });
+
+  function mockEntityOnlyRun(status: "unreviewed" | "deferred" | "approved") {
+    const entity = sampleEntityProposal("prop-entity-conf");
+    const evidence = [
+      {
+        anchorId: "a1",
+        quote: "ライカは友人だ",
+        documentRef: "doc:scene-1",
+        sceneId: "s1",
+        sceneTitle: "Scene 1",
+        method: "exact" as const,
+      },
+    ];
+    getRunMock.mockResolvedValue({
+      run: {
+        runId: "run-conf-1",
+        projectId: "project-conf",
+        surfacePathId: CODEX_STRUCTURE_EXTRACT_SURFACE_PATH,
+        scopeJson: { folderId: "folder-conf", sceneIds: ["s1"] },
+        specJson: {},
+        specDigest: "spec",
+        snapshotDigest: null,
+        catalogDigest: null,
+        registryDigest: null,
+        status: "completed",
+        coverageJson: {
+          mode: "complete",
+          documentCount: 1,
+          windowCount: 1,
+          completedWindows: 1,
+          gaps: [],
+        },
+        outcomeSummaryJson: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        completedAt: "2026-01-01T00:01:00.000Z",
+        version: 1,
+      },
+      tasks: [],
+      taskCounts: {
+        queued: 0,
+        running: 0,
+        completed: 1,
+        failed: 0,
+        cancelled: 0,
+      },
+    });
+    getRunReviewBundleMock.mockResolvedValue({
+      runId: "run-conf-1",
+      projectId: "project-conf",
+      artifacts: [
+        {
+          artifactId: "art-review",
+          runId: "run-conf-1",
+          taskId: "task-1",
+          attemptId: "attempt-1",
+          artifactKind: CODEX_STRUCTURE_REVIEW_ARTIFACT_KIND,
+          payloadStorage: "inline-json",
+          payloadJson: {
+            proposalSetId: "set-conf-1",
+            evidenceByProposalId: { "prop-entity-conf": evidence },
+            relationLabelsByProposalId: {},
+          },
+          payloadRef: null,
+          payloadDigest: null,
+          createdAt: "2026-01-01T00:00:30.000Z",
+        },
+      ],
+      proposalSet: {
+        proposalSetId: "set-conf-1",
+        runId: "run-conf-1",
+        projectId: "project-conf",
+        setKind: CODEX_STRUCTURE_PROPOSAL_SET_KIND,
+        status: "draft",
+        summaryJson: {
+          proposalCount: 1,
+          catalog: {
+            entities: [],
+            types: [
+              {
+                ref: "T0001",
+                sourceKey: "character",
+                slug: "character",
+                label: "character",
+              },
+            ],
+          },
+          existingRelations: [],
+          relationDependencies: {},
+        },
+        createdAt: "2026-01-01T00:00:40.000Z",
+        updatedAt: "2026-01-01T00:00:40.000Z",
+        version: 0,
+      },
+      proposals: [
+        {
+          proposalId: "prop-entity-conf",
+          proposalSetId: "set-conf-1",
+          proposalKey: "ne-1",
+          kind: CODEX_ENTITY_BIND_PROPOSAL_KIND,
+          status,
+          payloadJson: buildCodexReviewRevisionEnvelope({
+            reviewPayload: entity.payload,
+          }) as unknown as Record<string, unknown>,
+          currentRevisionId: "rev-entity-conf",
+          createdAt: "2026-01-01T00:00:40.000Z",
+          updatedAt: "2026-01-01T00:00:50.000Z",
+          latestDecision: null,
+        },
+      ],
+    });
+  }
+
+  beforeEach(() => {
+    setCurrentWorkspaceIdentity({ path: "/ws/conf", openRevision: 1 });
+    resetNarrativeArtifactIndexForTests();
+    resetCodexStructureExtractionStoreForTests();
+    resetCodexStructureExtractionApiCachesForTests();
+    getRunReviewBundleMock.mockReset();
+    getRunMock.mockReset();
+    listResumableRunsMock.mockReset();
+    resolveRulesMock.mockReset();
+  });
+
+  it("決めていない提案は、解析の時と同じ入力（表記と根拠の場面）で規則を読み直し、食い違う時だけ印を付ける", async () => {
+    resolveRulesMock.mockImplementation(
+      async (_projectId: string, inputs: readonly { surface: string }[]) =>
+        conflictResult(inputs),
+    );
+    mockEntityOnlyRun("unreviewed");
+    const restored = await getCodexStructureExtractionReview(
+      "run-conf-1",
+      scope,
+    );
+    expect(resolveRulesMock).toHaveBeenCalledTimes(1);
+    expect(resolveRulesMock).toHaveBeenCalledWith("project-conf", [
+      { surface: "ライカ", sceneIds: ["s1"] },
+    ]);
+    expect(restored.proposals[0]?.learnedRuleConflict).toBe(true);
+
+    resetCodexStructureExtractionApiCachesForTests();
+    resolveRulesMock.mockReset();
+    resolveRulesMock.mockImplementation(
+      async (_projectId: string, inputs: readonly { surface: string }[]) => ({
+        resolutions: inputs.map(() => ({
+          byScene: [{ sceneId: "s1", outcome: { kind: "none" as const } }],
+        })),
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+      }),
+    );
+    mockEntityOnlyRun("deferred");
+    const quiet = await getCodexStructureExtractionReview("run-conf-1", scope);
+    expect(quiet.proposals[0]).not.toHaveProperty("learnedRuleConflict");
+  });
+
+  it("承認済みの提案は規則を読み直さず、印も付けない", async () => {
+    resolveRulesMock.mockImplementation(
+      async (_projectId: string, inputs: readonly { surface: string }[]) =>
+        conflictResult(inputs),
+    );
+    mockEntityOnlyRun("approved");
+    const restored = await getCodexStructureExtractionReview(
+      "run-conf-1",
+      scope,
+    );
+    expect(resolveRulesMock).not.toHaveBeenCalled();
+    expect(restored.proposals[0]).not.toHaveProperty("learnedRuleConflict");
+  });
+
+  it("規則の読み取りが失敗しても、開き直しは止めず、印は付けない", async () => {
+    resolveRulesMock.mockRejectedValue(new Error("read failed"));
+    mockEntityOnlyRun("unreviewed");
+    const restored = await getCodexStructureExtractionReview(
+      "run-conf-1",
+      scope,
+    );
+    expect(resolveRulesMock).toHaveBeenCalledTimes(1);
+    expect(restored.proposals).toHaveLength(1);
+    expect(restored.proposals[0]).not.toHaveProperty("learnedRuleConflict");
   });
 });

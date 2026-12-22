@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ChronicleCommandPorts } from "./chronicleCommands";
 import {
+  applyParticipantChange,
   clearChronicleDate,
   createChronicleEvent,
   deleteChronicleItem,
@@ -15,7 +16,7 @@ function ports(): ChronicleCommandPorts {
       delete: vi.fn().mockResolvedValue({ version: 0 }),
       addRelation: vi.fn().mockResolvedValue(undefined),
       removeRelation: vi.fn().mockResolvedValue(undefined),
-      setParticipants: vi.fn().mockResolvedValue(undefined),
+      changeParticipants: vi.fn().mockResolvedValue(undefined),
       linkScene: vi.fn().mockResolvedValue(undefined),
       unlinkScene: vi.fn().mockResolvedValue(undefined),
     },
@@ -68,6 +69,54 @@ describe("chronicle commands", () => {
       chroniclePrecision: "approx",
     });
     expect(commandPorts.event.update).not.toHaveBeenCalled();
+  });
+
+  it("clears a scene's lane and location when the screen sends an empty string", async () => {
+    const commandPorts = ports();
+    await patchChronicleItem(
+      { kind: "scene", id: "scene-1" },
+      { primaryCodexId: "", locationCodexId: "" },
+      commandPorts,
+    );
+
+    expect(commandPorts.scene.updatePov).toHaveBeenCalledWith("scene-1", null);
+    expect(commandPorts.scene.updateLocation).toHaveBeenCalledWith(
+      "scene-1",
+      null,
+    );
+  });
+
+  it("clears them on the preexisting-draft save too", async () => {
+    const commandPorts = ports();
+    await patchChronicleItem(
+      { kind: "scene", id: "scene-1" },
+      { primaryCodexId: "", locationCodexId: "" },
+      commandPorts,
+      { preexistingDraft: true },
+    );
+
+    expect(commandPorts.scene.updatePov).toHaveBeenCalledWith("scene-1", null, {
+      preexistingDraft: true,
+    });
+    expect(commandPorts.scene.updateLocation).toHaveBeenCalledWith(
+      "scene-1",
+      null,
+      { preexistingDraft: true },
+    );
+  });
+
+  // 出来事の更新は空文字が消去で、null は「変えない」。ここでは変換しない。
+  it("leaves the empty string as is for a real event", async () => {
+    const commandPorts = ports();
+    await patchChronicleItem(
+      { kind: "event", id: "event-1" },
+      { primaryCodexId: "", locationCodexId: "" },
+      commandPorts,
+    );
+
+    expect(commandPorts.event.update).toHaveBeenCalledWith(
+      expect.objectContaining({ primaryCodexId: "", locationCodexId: "" }),
+    );
   });
 
   it("keeps real event patches on the tracked event port", async () => {
@@ -184,5 +233,14 @@ describe("chronicle commands", () => {
       chronicleEndMinute: null,
       chronicleEndGranularity: "none",
     });
+  });
+});
+
+describe("applyParticipantChange", () => {
+  it("足す・外すを今の参加者に当てはめ、変化が無ければ null を返す", () => {
+    expect(applyParticipantChange(["a"], { add: "b" })).toEqual(["a", "b"]);
+    expect(applyParticipantChange(["a", "b"], { remove: "a" })).toEqual(["b"]);
+    expect(applyParticipantChange(["a"], { add: "a" })).toBeNull();
+    expect(applyParticipantChange(["a"], { remove: "b" })).toBeNull();
   });
 });

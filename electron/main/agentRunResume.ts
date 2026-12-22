@@ -1,7 +1,4 @@
-import {
-  isBoundedId,
-  parseAgentRunStartW0,
-} from "../shared/agentRunLifecycleWire.js";
+import { parseAgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_RESUME_COMMANDS,
   isAgentRunReadRecord as isRecord,
@@ -9,10 +6,6 @@ import {
   type AgentRunResumeRequests,
   type AgentRunResumeResponses,
 } from "../shared/agentRunResumeWire.js";
-import type {
-  NapiBackendLike,
-  SecretsResolver,
-} from "../shared/ipcContract.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
 import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import {
@@ -32,109 +25,23 @@ import {
   type CallerGate,
 } from "./agentRunLifecycleRoute.js";
 import type { SenderLike } from "./agentRunRecording.js";
-import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
+import {
+  checkGates,
+  claimBatchResume,
+  revokeAgentRunCapabilities,
+  type AgentRunResumeDeps,
+} from "./agentRunResumeClaim.js";
+import { matchFixedTextLocale } from "./agentRunResumeFixedTexts.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
-import { aiPolicyAllowsChat } from "./mastraChatPolicy.js";
+
+export { revokeAgentRunCapabilities, type AgentRunResumeDeps };
 
 const { resume } = AGENT_RUN_RESUME_COMMANDS;
 type Request = AgentRunResumeRequests[typeof resume];
 type Response = AgentRunResumeResponses[typeof resume];
 type Reader = ReturnType<typeof readyRead>;
 type View = Awaited<ReturnType<Reader["readView"]>>;
-
-export function revokeAgentRunCapabilities(
-  capabilities: Map<string, { executionId: string }>,
-  executionIds: ReadonlySet<string>,
-): void {
-  if (executionIds.size === 0) return;
-  for (const [token, record] of capabilities)
-    if (executionIds.has(record.executionId)) capabilities.delete(token);
-}
-
-export interface AgentRunResumeDeps {
-  backend: Pick<
-    NapiBackendLike,
-    "getLicenseState" | "dbExecute" | "getAiSettings"
-  > | null;
-  secrets?: Pick<SecretsResolver, "resolveApiKeyForRequest">;
-  capabilities: Map<string, { executionId: string }>;
-}
-
-async function checkGates(
-  request: Request,
-  reader: Reader,
-  row: unknown,
-  gate: CallerGate | undefined,
-  { backend, secrets }: AgentRunResumeDeps,
-) {
-  if (!backend?.getLicenseState || !secrets) return unavailable();
-  const { callerIdentity } = reader.context;
-  if (!allowsAgentRunProvider(gate, callerIdentity)) return "profile_egress";
-  const license = await reader.read(backend.getLicenseState.bind(backend));
-  if (
-    !isRecord(license) ||
-    typeof license.licensingEnabled !== "boolean" ||
-    typeof license.status !== "string"
-  )
-    return unavailable();
-  if (
-    license.licensingEnabled &&
-    (license.status === "trial_expired" || license.status === "revoked")
-  )
-    return "license_restricted";
-
-  const policy = await reader.read(() =>
-    backend.dbExecute(
-      "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
-      [request.projectId],
-      "get",
-      JSON.stringify(callerIdentity),
-    ),
-  );
-  if (
-    !isRecord(policy) ||
-    !Array.isArray(policy.rows) ||
-    policy.rows.length !== 1 ||
-    !isRecord(policy.rows[0]) ||
-    !Object.hasOwn(policy.rows[0], "ai_policy")
-  )
-    return unavailable();
-  if (!aiPolicyAllowsChat(policy.rows[0].ai_policy)) return "ai_policy";
-
-  const settings = await reader.read(() => backend.getAiSettings());
-  const binding = resolveAgentRunBinding(settings, request);
-  if (
-    !binding ||
-    !isRecord(row) ||
-    !isBoundedId(row.modelProviderId) ||
-    !isBoundedId(row.modelId) ||
-    !isBoundedId(row.endpointHash)
-  )
-    return unavailable();
-  if (binding.reason !== undefined) return binding.reason;
-  if (
-    row.modelProviderId !== binding.providerId ||
-    row.modelId !== binding.modelId ||
-    row.endpointHash !== binding.endpointHash
-  )
-    return "endpoint_changed";
-  try {
-    secrets.resolveApiKeyForRequest(
-      settings,
-      request.provider,
-      request.endpointId,
-    );
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message === `No API key configured for ${binding.providerId}`
-    )
-      return "provider_unavailable";
-    return unavailable();
-  }
-  return { providerId: row.modelProviderId, endpointHash: row.endpointHash };
-}
 
 async function hasResponseAudit(
   reader: Reader,
@@ -180,7 +87,7 @@ async function beforeResponse(
   )
     return;
   const saved = await readPersistence(reader, request, view);
-  if (saved.assistantMessageComplete) return;
+  if (saved.assistantMessageComplete || saved.assistantPartial) return;
   const state = await readInterruptedOrigin(reader, view);
   if (!state.beforeResponse) {
     if (state.missing) return unavailable();
@@ -201,10 +108,12 @@ async function beforeResponse(
       assistantMessageId: origin.assistant.id,
       w0,
     });
-  // W0 だけを採用する。以後の切れ目や露出の根拠は 5-3d 以降が扱う。
+  // W0 だけを採用する。応答前の注入の記録は派生した内容が無いので、照合から外し引き継がない。
+  const w0Only: Record<string, unknown> = { ...checkpoint };
+  delete w0Only.injection;
   if (
     !initial ||
-    initial.digest !== digest ||
+    initial.digest !== sha256Hex(canonicalJson(w0Only)) ||
     sha256Hex(canonicalJson(checkpoint)) !== digest
   )
     return unavailable();
@@ -273,15 +182,32 @@ export async function resumeInterruptedRun(
         const operation = reader.port.resumeOperation(adoption, fingerprint);
         if (operation === "conflict") return { status: "conflict" };
         const replay = operation === "replay";
+        const batchReplay = replay && view.ledgerEntryCount > 0;
         if (
           view.turnId === operationId ||
           (replay
             ? !view.ownedByCaller ||
-              view.status !== "running" ||
+              (view.status !== "running" &&
+                !(batchReplay && view.status === "waiting_approval")) ||
               view.version !== expectedVersion + 1
             : view.status !== "interrupted" || view.version !== expectedVersion)
         )
           return { status: "conflict" };
+        if (batchReplay) return { status: "not_resumable" };
+        if (!replay && view.ledgerEntryCount > 0)
+          return claimBatchResume({
+            request,
+            reader,
+            current,
+            check,
+            claim,
+            adoption,
+            fingerprint,
+            gate,
+            deps,
+          });
+        if (request.fixedTexts && !matchFixedTextLocale(request.fixedTexts))
+          return { status: "not_resumable" };
         const before = await beforeResponse(reader, request, current);
         if (!before) return { status: "not_resumable" };
         const gateBeforeClaim = await checkGates(

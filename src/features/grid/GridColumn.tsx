@@ -156,6 +156,7 @@ export function GridColumn({
     id: `grid-column-title:${folder.id}`,
     enabled: editingTitle,
     isDirty: () => editingTitleRef.current && titleController.dirty,
+    generation: () => titleController.generation,
     flush: commitTitle,
     discard: cancelTitle,
     recovery: () =>

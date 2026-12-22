@@ -952,6 +952,13 @@ fn relation_delete(
         params![relation_id, payload.project_id],
     )?;
     anyhow::ensure!(deleted == 1, "codex relation '{relation_id}' not found");
+    crate::structure_health::resolve_deleted_health_subjects_in_tx(
+        conn,
+        &payload.project_id,
+        "relation",
+        [relation_id.as_str()],
+        chrono::Utc::now().timestamp_millis(),
+    )?;
     Ok((relation_id, 0))
 }
 
@@ -967,9 +974,20 @@ fn phase_create(
     if let Some(anchor_id) = anchor.as_deref() {
         ensure_scene_in_project(conn, anchor_id, &payload.project_id)?;
     }
+    if payload.fields.get("requireScanStaging") == Some(&Value::Bool(true)) {
+        crate::scan_staging_authority::require_scan_staging(
+            conn,
+            &payload.project_id,
+            &[
+                ("codex_entries", Some(entry_id.as_str())),
+                ("tree_nodes", anchor.as_deref()),
+            ],
+        )?;
+    }
     let label = optional_string(&payload.fields, "label")?.unwrap_or_default();
     let now = optional_string(&payload.fields, "createdAt")?
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    crate::narrative_extraction::ensure_phase_id_available(conn, &phase_id)?;
     conn.execute(
         "INSERT INTO codex_entry_phases
             (id, entry_id, anchor_node_id, label, summary_override,
@@ -1613,6 +1631,12 @@ pub fn renderer_codex_mutate_impl(
             "restore-or-migration",
         ],
     )?;
+    // Only `phase_create` verifies the marker, so no other operation may ask.
+    match payload.fields.get("requireScanStaging") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) if payload.operation == "phase.create" => {}
+        Some(_) => anyhow::bail!("requireScanStaging is only a boolean of phase.create"),
+    }
     agent_codex_mutate_internal(db, payload, Some(context))
 }
 
@@ -1810,6 +1834,46 @@ mod tests {
             .expect("count relations"),
             0
         );
+    }
+
+    fn assert_phase_id_taken(phase_id: &str) -> anyhow::Result<()> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('proj-1', 'P1'), ('proj-2', 'P2');
+                 INSERT INTO codex_entries (id, project_id)
+                 VALUES ('entry-1', 'proj-1'), ('entry-2', 'proj-2');
+                 INSERT INTO codex_entry_phases (id, entry_id, version, label, summary_override)
+                 VALUES ('phase-1', 'entry-1', 3, 'A', NULL),
+                        ('phase-2', 'entry-2', 5, 'B', 'S2');
+                 INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+                 VALUES ('def-2', 'proj-2', 'character', 'D2');
+                 INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+                 VALUES ('phase-2', 'def-2', 'V2');",
+            )?;
+            Ok(())
+        })?;
+        let payload = mutation(
+            "proj-1",
+            "phase.create",
+            json!({ "phaseId": phase_id, "entryId": "entry-1", "label": "D" }),
+        );
+        let err = agent_codex_mutate_impl(&db, payload).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("codex phase '{phase_id}' already exists")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn phase_create_existing_id_reports_existing_text() -> anyhow::Result<()> {
+        assert_phase_id_taken("phase-1")
+    }
+
+    #[test]
+    fn phase_create_existing_id_in_other_project_reports_existing_text() -> anyhow::Result<()> {
+        assert_phase_id_taken("phase-2")
     }
 
     #[test]
@@ -2010,6 +2074,72 @@ mod tests {
             .expect("read the updated phase");
         assert_eq!(state.0, ("renamed".to_string(), 2));
         assert_eq!(state.1.as_deref(), Some("changed"));
+    }
+
+    /// 画面の段階の窓は触った項目だけを送る。送らない AI への出し方は変わらない。
+    #[test]
+    fn phase_update_without_context_mode_keeps_hidden() {
+        let db = test_db();
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-1",
+                    "entryId": "e1",
+                    "anchorNodeId": "scene1",
+                    "label": "secret",
+                    "contextModeOverride": "hidden",
+                }),
+            ),
+        )
+        .expect("create the hidden phase");
+        let response = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({ "phaseId": "phase-1", "baseVersion": 0, "summaryOverride": "summary only" }),
+            ),
+        )
+        .expect("update the summary only");
+        // 履歴はこの版を使う（Undo が間の外の変更を戻さないため）。行の版と同じであること。
+        let row_version = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT version FROM codex_entry_phases WHERE id = 'phase-1'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .expect("read the phase version");
+        assert_eq!(response["version"].as_i64(), Some(row_version));
+
+        let state = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT label, context_mode_override, summary_override
+                       FROM codex_entry_phases WHERE id = 'phase-1'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )?)
+            })
+            .expect("read the phase");
+        assert_eq!(
+            state,
+            (
+                "secret".to_string(),
+                Some("hidden".to_string()),
+                Some("summary only".to_string())
+            )
+        );
     }
 
     /// R2：詳細定義の削除は、その定義を使う phase の値（codex_phase_detail_overrides）を cascade で消す。

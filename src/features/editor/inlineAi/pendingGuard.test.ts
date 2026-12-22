@@ -10,6 +10,8 @@ import type { InlineAiStatus } from "./inlineAiTypes";
 import {
   isInlineAiPending,
   guardInlineAiPending,
+  guardInlineAiBeforeLeave,
+  isInlineAiBlockingLeave,
   resetPendingGuardThrottle,
 } from "./pendingGuard";
 
@@ -77,5 +79,23 @@ describe("guardInlineAiPending", () => {
     expect(guardInlineAiPending({ silent: true })).toBe(true);
     expect(mockToastInfo).not.toHaveBeenCalled();
     expect(useInlineAiStore.getState().attentionNonce).toBe(0);
+  });
+});
+
+describe("終了の守り", () => {
+  it("通常の差分は終了を止め、反映の成否が不明な差分は終了だけを通す", () => {
+    setStatus("diffShown");
+    useInlineAiStore.setState({ stagedProseUncertain: false });
+    expect(isInlineAiBlockingLeave()).toBe(true);
+    expect(guardInlineAiBeforeLeave()).toBe(true);
+
+    resetPendingGuardThrottle();
+    mockToastInfo.mockClear();
+    useInlineAiStore.setState({ stagedProseUncertain: true });
+    expect(isInlineAiBlockingLeave()).toBe(false);
+    expect(guardInlineAiBeforeLeave()).toBe(false);
+    expect(mockToastInfo).not.toHaveBeenCalled();
+    expect(guardInlineAiPending({ silent: true })).toBe(true);
+    useInlineAiStore.setState({ stagedProseUncertain: false });
   });
 });

@@ -137,18 +137,7 @@ export function useEditorPaneTitle({
             undefined,
             undefined,
             snapshot.binding.loadedVersion,
-          );
-        } else {
-          const binding = {
-            kind: "codex",
-            id: nodeId,
-            phaseId: null,
-            loadedVersion: outcome.version,
-          } as const;
-          announcePersistedBinding(
-            documentKeyFromBinding(binding),
-            editorInstanceIdRef.current,
-            binding,
+            snapshot.binding.loadedVersion,
           );
         }
       } else if (contentType === "snippet") {
@@ -177,6 +166,7 @@ export function useEditorPaneTitle({
           binding,
           undefined,
           undefined,
+          snapshot.binding.loadedVersion,
           snapshot.binding.loadedVersion,
         );
       } else if (isChronicleEventMode) {
@@ -296,6 +286,7 @@ export function useEditorPaneTitle({
         : undefined,
     enabled: titleEditingCurrentDocument,
     isDirty: () => titleController.dirty,
+    generation: () => titleController.generation,
     flush: handleTitleSave,
     discard: handleTitleCancel,
     recovery: () =>
@@ -384,10 +375,15 @@ export function useEditorPaneTitle({
     editorInstanceIdRef,
   ]);
 
+  const followsCodexTitle =
+    contentType === "codex" &&
+    !titleController.dirty &&
+    titleDraft === titleController.persistedValue;
   return {
     titleEditing: titleEditingCurrentDocument,
-    titleDraft,
+    titleDraft: followsCodexTitle ? editorTitle : titleDraft,
     setTitleDraft(value: string) {
+      if (followsCodexTitle) titleController.reset(editorTitle);
       titleController.markDirty(value.trim() ? value : editorTitle);
       updateTitleDraft(value);
     },

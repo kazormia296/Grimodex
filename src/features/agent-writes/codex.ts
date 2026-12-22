@@ -20,8 +20,8 @@ import { notifySameRendererDocumentWrite } from "@/features/concurrency/document
 import { validateAgentProseMirrorJson } from "./richTextInput";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 import {
-  runTimelapseBodyReplacement,
-  runTimelapseMutation,
+  runOrdinaryTimelapseBodyReplacement,
+  runOrdinaryTimelapseMutation,
 } from "@/features/timelapse/bodyWriteMode";
 
 export interface AgentCodexCreateInput {
@@ -87,6 +87,8 @@ interface AgentWriteResult {
   undoJournalId: string;
   maintenanceTransactionId: string;
 }
+
+export type CodexWriteCommit = Pick<AgentWriteResult, "entityId" | "version">;
 
 function agentCodexWriteContext(
   surface: string | undefined,
@@ -250,11 +252,23 @@ export async function projectCodexWrite(
   return entry;
 }
 
+export function agentCreateCodexEntry(
+  input: AgentCodexCreateInput,
+  chatMessageId?: string | null,
+  writeOpts?: TrackedWriteOpts,
+): Promise<CodexEntry>;
+export function agentCreateCodexEntry(
+  input: AgentCodexCreateInput,
+  chatMessageId: string | null | undefined,
+  writeOpts: TrackedWriteOpts | undefined,
+  returnCommit: boolean,
+): Promise<CodexEntry | CodexWriteCommit>;
 export async function agentCreateCodexEntry(
   input: AgentCodexCreateInput,
   chatMessageId?: string | null,
   writeOpts?: TrackedWriteOpts,
-): Promise<CodexEntry> {
+  returnCommit = false,
+) {
   if (!writeOpts?.skipPolicyGate && blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
   }
@@ -291,7 +305,7 @@ export async function agentCreateCodexEntry(
     writeOpts,
   );
 
-  const write = async (): Promise<CodexEntry> => {
+  const write = async () => {
     const result = await invoke<AgentWriteResult>("agent_codex_create", {
       payload: {
         ...writeContext,
@@ -327,6 +341,9 @@ export async function agentCreateCodexEntry(
       result.undoJournalId,
       true,
     );
+    if (returnCommit) {
+      return { entityId: result.entityId, version: result.version };
+    }
     if (!entry) {
       throw new Error(
         `Created codex entry ${result.entityId} not found after reload`,
@@ -335,7 +352,7 @@ export async function agentCreateCodexEntry(
     return entry;
   };
   if (input.content !== undefined) {
-    return runTimelapseBodyReplacement(
+    return runOrdinaryTimelapseBodyReplacement(
       {
         projectId,
         documentIdentity: {
@@ -348,14 +365,32 @@ export async function agentCreateCodexEntry(
       { commit: write, project: async (entry) => entry },
     );
   }
-  return runTimelapseMutation(projectId, write);
+  return runOrdinaryTimelapseMutation(projectId, write);
 }
 
+type CodexUpdateOptions = {
+  baseVersion?: number;
+  restoreHuman?: boolean;
+  writeOpts?: TrackedWriteOpts;
+};
+
+export function agentUpdateCodexEntry(
+  input: AgentCodexUpdateInput,
+  chatMessageId?: string | null,
+  options?: CodexUpdateOptions,
+): Promise<CodexEntry>;
+export function agentUpdateCodexEntry(
+  input: AgentCodexUpdateInput,
+  chatMessageId: string | null | undefined,
+  options: CodexUpdateOptions | undefined,
+  returnCommit: boolean,
+): Promise<CodexEntry | CodexWriteCommit>;
 export async function agentUpdateCodexEntry(
   input: AgentCodexUpdateInput,
   chatMessageId?: string | null,
-  options?: { restoreHuman?: boolean; writeOpts?: TrackedWriteOpts },
-): Promise<CodexEntry> {
+  options?: CodexUpdateOptions,
+  returnCommit = false,
+) {
   if (
     !options?.writeOpts?.skipPolicyGate &&
     blockIfPolicyOff("knowledgeWrite")
@@ -396,7 +431,7 @@ export async function agentUpdateCodexEntry(
     options?.writeOpts,
   );
 
-  const write = async (): Promise<CodexEntry> => {
+  const write = async () => {
     const before = useCodexStore
       .getState()
       .entries.find((e) => e.id === input.entryId);
@@ -414,7 +449,9 @@ export async function agentUpdateCodexEntry(
         projectId,
         surface: options?.writeOpts?.surface ?? null,
         entryId: input.entryId,
-        baseVersion: await getCodexEntryVersion(projectId, input.entryId),
+        baseVersion:
+          options?.baseVersion ??
+          (await getCodexEntryVersion(projectId, input.entryId)),
         ...(input.type !== undefined ? { typeSlug: input.type } : {}),
         ...(input.name !== undefined
           ? { name: input.name === null ? "" : input.name }
@@ -474,6 +511,9 @@ export async function agentUpdateCodexEntry(
       result.undoJournalId,
       input.name !== undefined || input.aliases !== undefined,
     );
+    if (returnCommit) {
+      return { entityId: result.entityId, version: result.version };
+    }
     if (!entry) {
       throw new Error(
         `Updated codex entry ${result.entityId} not found after reload`,
@@ -482,7 +522,7 @@ export async function agentUpdateCodexEntry(
     return entry;
   };
   if (input.content !== undefined) {
-    return runTimelapseBodyReplacement(
+    return runOrdinaryTimelapseBodyReplacement(
       {
         projectId,
         documentIdentity: {
@@ -495,5 +535,5 @@ export async function agentUpdateCodexEntry(
       { commit: write, project: async (entry) => entry },
     );
   }
-  return runTimelapseMutation(projectId, write);
+  return runOrdinaryTimelapseMutation(projectId, write);
 }

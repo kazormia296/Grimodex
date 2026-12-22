@@ -7,6 +7,8 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "agent_run_interactions",
   "agent_runs",
   "chronicle_date_migration_events",
+  "codex_state_captures",
+  "codex_state_changes",
   "narrative_apply_commits",
   "narrative_apply_operations",
   "narrative_commit_journals",
@@ -25,6 +27,8 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "narrative_proposal_revisions",
   "narrative_proposal_sets",
   "narrative_proposals",
+  "narrative_structure_health_changes",
+  "narrative_structure_health_findings",
   "nir1_chat_input_captures",
   "nir1_chat_input_submission_keys",
   "nir1_generation_attempts",
@@ -44,6 +48,9 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "mastra_observational_memory",
   "mastra_resources",
   "mastra_thread_metadata",
+  "session_work_plans",
+  "session_work_tasks",
+  "session_work_task_links",
 ];
 
 export const NATIVE_READ_OPEN_TABLES: readonly string[] = [

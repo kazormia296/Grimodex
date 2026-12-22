@@ -1,4 +1,12 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Fragment,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   Clock,
@@ -12,6 +20,7 @@ import {
   EyeOff,
 } from "lucide-react";
 import type { CodexEntry } from "../api";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import {
@@ -28,12 +37,25 @@ import {
 } from "@/components/ui/popover";
 import { TimelineItemSkeletonList } from "@/components/ui/skeleton-patterns";
 import { resolveApplicablePhases } from "../context/resolveApplicablePhases";
+import { CODEX_STATE_HISTORY_UI_ENABLED } from "../stateHistoryAvailability";
 
 interface TimelineTabProps {
   entry: CodexEntry;
+  baseSummary?: string | null;
 }
 
 const EMPTY_PHASES: CodexEntryPhase[] = [];
+
+// 変化の履歴の節（I3-2）は旗が開くまで読まない。閉じた build でも節の chunk ファイルは出力されるが、
+// どこからも参照されず、起動時には読まれない（起動時の JS の graph は増えない）。
+const StateHistorySection = /* @__PURE__ */ lazy(() =>
+  import("./StateHistorySection")
+    .then((m) => ({
+      default: m.StateHistorySection,
+    }))
+    // 節の読込みに失敗しても年表タブは描く（節だけ空になる）。型を節と合わせるため <></> を返す。
+    .catch(() => ({ default: () => <></> })),
+);
 
 export function resolvePhaseContentSeed(input: {
   phases: CodexEntryPhase[];
@@ -83,7 +105,10 @@ export function resolvePhaseContentSeed(input: {
   return input.baseContent;
 }
 
-export function TimelineTab({ entry }: TimelineTabProps) {
+export function TimelineTab({
+  entry,
+  baseSummary = summaryPlainOrNull(entry.summary),
+}: TimelineTabProps) {
   const { t } = useTranslation();
   const rawPhases = usePhaseStore((s) => s.phasesByEntry[entry.id]);
   const phases = rawPhases ?? EMPTY_PHASES;
@@ -182,11 +207,11 @@ export function TimelineTab({ entry }: TimelineTabProps) {
   const exposure = useMemo(
     () =>
       computePhaseExposureBreakdown({
-        baseSummary: entry.summary,
+        baseSummary,
         baseContextMode: entry.contextMode,
         phases: latestPhaseResolution.orderedPhases,
       }),
-    [entry.summary, entry.contextMode, latestPhaseResolution],
+    [baseSummary, entry.contextMode, latestPhaseResolution],
   );
 
   const currentSceneTitle = activeSceneId
@@ -246,6 +271,14 @@ export function TimelineTab({ entry }: TimelineTabProps) {
             scene: confirmSceneTitle,
           });
 
+  // 変化の履歴の節（I3-2）は時期の有無と別のデータなので、時期が 0 件の空状態にも出す。
+  // 読み込み中の骨組みには出さない。旗が閉じている間は何も描かず、節の chunk も要求しない。
+  const stateHistoryNode = CODEX_STATE_HISTORY_UI_ENABLED ? (
+    <Suspense fallback={null}>
+      <StateHistorySection entryId={entry.id} />
+    </Suspense>
+  ) : null;
+
   if (rawPhases === undefined) {
     return (
       <TimelineItemSkeletonList
@@ -258,33 +291,36 @@ export function TimelineTab({ entry }: TimelineTabProps) {
   // フェーズ0件の空状態
   if (phases.length === 0) {
     return (
-      <div className="flex flex-col items-center gap-3 py-8 text-center">
-        <p className="text-[13px] font-medium text-foreground">
-          {t("codex.timeline.noPhases")}
-        </p>
-        <p className="max-w-[240px] text-xs text-muted-foreground">
-          {t("codex.timeline.noPhasesDesc")}
-        </p>
-        <button
-          type="button"
-          onClick={handleAdd}
-          className="mt-1 flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm hover:bg-accent"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          {t("codex.timeline.addPhase")}
-        </button>
+      <>
+        <div className="flex flex-col items-center gap-3 py-8 text-center">
+          <p className="text-[13px] font-medium text-foreground">
+            {t("codex.timeline.noPhases")}
+          </p>
+          <p className="max-w-[240px] text-xs text-muted-foreground">
+            {t("codex.timeline.noPhasesDesc")}
+          </p>
+          <button
+            type="button"
+            onClick={handleAdd}
+            className="mt-1 flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm hover:bg-accent"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {t("codex.timeline.addPhase")}
+          </button>
 
-        {dialogOpen && (
-          <PhaseDialog
-            entryId={entry.id}
-            phase={null}
-            onClose={handleClose}
-            resolveCurrentContent={resolveContentAtAnchor}
-            isSelectableAnchor={isSelectableAnchor}
-            existingDetailOverrideCount={0}
-          />
-        )}
-      </div>
+          {dialogOpen && (
+            <PhaseDialog
+              entryId={entry.id}
+              phase={null}
+              onClose={handleClose}
+              resolveCurrentContent={resolveContentAtAnchor}
+              isSelectableAnchor={isSelectableAnchor}
+              existingDetailOverrideCount={0}
+            />
+          )}
+        </div>
+        {stateHistoryNode}
+      </>
     );
   }
 
@@ -435,9 +471,9 @@ export function TimelineTab({ entry }: TimelineTabProps) {
           <p className="text-xs font-semibold">
             {t("codex.timeline.baseState")}
           </p>
-          {entry.summary && (
+          {baseSummary && (
             <p className="mt-0.5 text-[11px] text-muted-foreground line-clamp-2">
-              {entry.summary}
+              {baseSummary}
             </p>
           )}
         </div>
@@ -446,6 +482,9 @@ export function TimelineTab({ entry }: TimelineTabProps) {
       {/* Sorted phases */}
       {sortedPhases.map((phase, i) => {
         const isActive = phase.id === activePhaseId;
+        const summaryOverride = summaryPlainOrNull(
+          phase.summaryOverride ?? null,
+        );
         return (
           <Fragment key={phase.id}>
             {!currentMarker.missing &&
@@ -502,12 +541,12 @@ export function TimelineTab({ entry }: TimelineTabProps) {
 
                 {/* Diff view */}
                 <div className="mt-1 space-y-0.5">
-                  {phase.summaryOverride != null && (
+                  {summaryOverride !== null && (
                     <p className="text-[11px] text-muted-foreground">
                       <span className="text-foreground/60">summary →</span>{" "}
-                      {phase.summaryOverride
+                      {summaryOverride
                         ? t("codex.timeline.summaryQuoted", {
-                            value: phase.summaryOverride,
+                            value: summaryOverride,
                           })
                         : t("codex.timeline.empty")}
                     </p>
@@ -652,6 +691,8 @@ export function TimelineTab({ entry }: TimelineTabProps) {
           </div>
         </div>
       )}
+
+      {stateHistoryNode}
     </div>
   );
 }

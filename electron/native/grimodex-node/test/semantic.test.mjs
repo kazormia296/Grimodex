@@ -408,7 +408,7 @@ test("openWorkspace後は同一IDでも新DBだけを読み、旧epochの状態�
   );
   assert.equal(fromA.sceneTitle, "Workspace A");
   assert.equal(fromA.chunk, "alpha");
-  await fixture.backend.codexRebuildMatcher([
+  const matcherKeyA = await fixture.backend.codexRebuildMatcher([
     {
       id: "workspace-a-entry",
       name: "旧ワークスペース人物",
@@ -418,17 +418,26 @@ test("openWorkspace後は同一IDでも新DBだけを読み、旧epochの状態�
     },
   ]);
   assert.equal(
-    JSON.parse(await fixture.backend.codexMatchText("旧ワークスペース人物", []))
-      .length,
+    JSON.parse(
+      await fixture.backend.codexMatchText(
+        "旧ワークスペース人物",
+        [],
+        matcherKeyA,
+      ),
+    ).length,
     1,
   );
 
   await fixture.backend.openWorkspace(workspaceB);
-  assert.deepEqual(
+  assert.equal(
     JSON.parse(
-      await fixture.backend.codexMatchText("旧ワークスペース人物", []),
+      await fixture.backend.codexMatchText(
+        "旧ワークスペース人物",
+        [],
+        matcherKeyA,
+      ),
     ),
-    [],
+    null,
     "workspace swapはDB由来matcherも破棄する",
   );
   await seedScene(fixture.backend, "collision", "Workspace B", "bravo only");

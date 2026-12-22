@@ -23,17 +23,16 @@ import {
  */
 
 /** A row of the entries select. `content` is there only when it was asked for. */
-export type CodexVisibilityEntryRow =
-  | { id: string; summary: string | null; contextMode: string }
-  | {
-      id: string;
-      summary: string | null;
-      contextMode: string;
-      content: string | null;
-    };
+export type CodexVisibilityEntryRow = {
+  id: string;
+  summary: string | null;
+  contextMode: string;
+  version?: number;
+  content?: string | null;
+};
 
 /**
- * The entries of one project among `ids`: `id`, `summary` and `contextMode`
+ * The entries of one project among `ids`: `id`, stored `summary` and `contextMode`
  * (and `content` when `withContent`). The project condition is always in the
  * statement. An id the database does not return (not an entry, or an entry of
  * another project) is simply absent; the caller counts it as hidden.
@@ -43,11 +42,13 @@ export async function readCodexVisibilityEntries(
   projectId: string,
   ids: readonly string[],
   withContent: boolean,
+  withVersion?: boolean,
 ): Promise<CodexVisibilityEntryRow[]> {
   const baseColumns = {
     id: codexEntries.id,
     summary: codexEntries.summary,
     contextMode: codexEntries.contextMode,
+    ...(withVersion && { version: codexEntries.version }),
   };
   return db
     .select(

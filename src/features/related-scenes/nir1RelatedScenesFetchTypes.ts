@@ -8,6 +8,7 @@ import type { Nir1RelatedScenesSession } from "./nir1RelatedScenesSession";
 import type { RelatedScene } from "./selectRelatedScenes";
 import type { Nir1GraphJoinOutcome } from "./nir1RelatedScenesGraphJoin";
 import type {
+  RelatedRuleScene,
   RelatedScenesBeginResponse,
   RelatedScenesGraphOnlyRow,
   RelatedScenesGraphPathAttachment,
@@ -59,6 +60,7 @@ export interface Nir1RelatedScenesFetchResult {
   readonly initialSnapshot: Nir1InitialUsabilitySnapshot | null;
   readonly completion: Nir1RelatedScenesCompletion | null;
   readonly rawScenes: readonly RelatedScene[];
+  readonly ruleScenes?: readonly RelatedRuleScene[];
   readonly result: Nir1RelatedScenesResult;
   /** Present only for a seeded query: how the Graph joined the result. */
   readonly graphOutcome?: Nir1GraphJoinOutcome;

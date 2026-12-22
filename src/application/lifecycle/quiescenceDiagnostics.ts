@@ -27,6 +27,9 @@ export interface SafeQuiescenceDiagnostic {
   readonly providerId?: QuiescenceProviderId;
   readonly errorName: SafeErrorName;
   readonly ipcCode?: SafeIpcCode;
+  readonly causeCode?: SafeIpcCode | SafeErrorName;
+  readonly genesisGeneration?: number;
+  readonly closeAttemptId?: number;
   readonly outcome?: SafeOutcome;
 }
 
@@ -263,6 +266,7 @@ export function projectQuiescenceDiagnostic(input: {
   stage?: QuiescenceStage | QuiescenceProviderStage;
   providerId?: QuiescenceProviderId;
   originalError: unknown;
+  closeAttemptId?: number;
 }): SafeQuiescenceDiagnostic {
   try {
     const originalError = input.originalError;
@@ -273,6 +277,9 @@ export function projectQuiescenceDiagnostic(input: {
       providerId?: QuiescenceProviderId;
       errorName: SafeErrorName;
       ipcCode?: SafeIpcCode;
+      causeCode?: SafeIpcCode | SafeErrorName;
+      genesisGeneration?: number;
+      closeAttemptId?: number;
       outcome?: SafeOutcome;
     } = {
       closePhase: safeClosePhase(input.closePhase),
@@ -284,6 +291,25 @@ export function projectQuiescenceDiagnostic(input: {
     if (providerId !== undefined) diagnostic.providerId = providerId;
     if (ipc.code !== undefined) diagnostic.ipcCode = ipc.code;
     if (ipc.outcome !== undefined) diagnostic.outcome = ipc.outcome;
+    if (originalError && typeof originalError === "object") {
+      const cause = readOwnProperty(originalError, "cause");
+      if (cause !== undefined) {
+        diagnostic.causeCode = safeIpcInfo(cause).code ?? safeErrorName(cause);
+      }
+      const genesisGeneration = readOwnProperty(
+        originalError,
+        "genesisGeneration",
+      );
+      if (
+        typeof genesisGeneration === "number" &&
+        Number.isSafeInteger(genesisGeneration)
+      ) {
+        diagnostic.genesisGeneration = genesisGeneration;
+      }
+    }
+    if (Number.isSafeInteger(input.closeAttemptId)) {
+      diagnostic.closeAttemptId = input.closeAttemptId;
+    }
     return Object.freeze(diagnostic);
   } catch {
     try {
@@ -310,6 +336,7 @@ export function publishCloseQuiescenceDiagnostics(
   closePhase: ClosePhase,
   error: unknown,
   failures: readonly QuiescenceFailure[] = [],
+  closeAttemptId?: number,
 ): readonly SafeQuiescenceDiagnostic[] {
   let diagnostics: readonly SafeQuiescenceDiagnostic[];
   try {
@@ -342,7 +369,9 @@ export function publishCloseQuiescenceDiagnostics(
       inputs.push({ closePhase, originalError: error });
     }
     diagnostics = Object.freeze(
-      inputs.map((input) => projectQuiescenceDiagnostic(input)),
+      inputs.map((input) =>
+        projectQuiescenceDiagnostic({ ...input, closeAttemptId }),
+      ),
     );
   } catch {
     diagnostics = Object.freeze([fallbackDiagnostic(closePhase, error)]);

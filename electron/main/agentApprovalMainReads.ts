@@ -7,6 +7,7 @@ import {
   type AgentApprovalRequest,
 } from "./agentApprovalExchange.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import type { AgentApprovalEventPreviewBackend } from "./agentApprovalEventPreview.js";
 import {
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
@@ -26,7 +27,8 @@ type ToolCall = Pick<
 >;
 
 interface ApprovalReadOwner {
-  readonly backend: Pick<NapiBackendLike, "dbExecute">;
+  readonly backend: Pick<NapiBackendLike, "dbExecute"> &
+    AgentApprovalEventPreviewBackend;
   readonly profile: Pick<
     ProductProfileEgressGate,
     "isIssuedCallerIdentity" | "restricted" | "activating" | "unavailable"
@@ -34,6 +36,7 @@ interface ApprovalReadOwner {
   readonly identity: MainIssuedCallerIdentity;
   readonly projectId: string;
   readonly sender: { readonly id: number; isDestroyed(): boolean };
+  readonly senderIsCurrent?: () => boolean;
   readonly trackInFlight?: MainReadHooks["trackInFlight"];
 }
 
@@ -42,7 +45,7 @@ export function createMainAgentApprovalExchange(
   owner: ApprovalReadOwner,
   dependencies: Pick<
     AgentApprovalExchangeDependencies<AgentAuthorityCapabilityGrant>,
-    "port" | "onPending" | "newId" | "setTimer"
+    "port" | "onPending" | "newId" | "setTimer" | "buildCard" | "now"
   >,
 ) {
   const { identity, profile, sender, projectId, backend } = owner;
@@ -52,6 +55,7 @@ export function createMainAgentApprovalExchange(
       !identity.workspaceId ||
       sender.id !== identity.senderId ||
       sender.isDestroyed() ||
+      owner.senderIsCurrent?.() === false ||
       profile.restricted ||
       profile.activating ||
       profile.unavailable ||
@@ -67,18 +71,20 @@ export function createMainAgentApprovalExchange(
   const hooks = { assertLive, trackInFlight: owner.trackInFlight };
   const read = createAgentApprovalTargetReader({
     readDb: createMainReadDb({ backend, identity, ...hooks }),
+    eventPreviews: { backend, hooks },
   });
-  const owns = (call: ToolCall) =>
+  const owns = (call: Pick<ToolCall, "projectId" | "senderId">) =>
     call.projectId === projectId && call.senderId === identity.senderId;
   const readTarget = async (call: ToolCall) => {
     if (!owns(call)) return null;
     assertLive();
     const target = await read(call);
-    assertLive(); // Create-only calls have no Native read of their own.
+    assertLive(); // Some targets can be observed without a Native read.
     return target;
   };
   const exchange = createAgentApprovalExchange({
     ...dependencies,
+    isOwnerLive: isLive,
     readTarget,
     inputDigest: agentToolInputDigest,
     setTimer(ms, expire) {
@@ -102,6 +108,7 @@ export function createMainAgentApprovalExchange(
         canonicalInputDigest,
         approvedTarget: target,
         origin: "approval-exchange",
+        stillApproved: () => !call.signal.aborted && isLive(),
         ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
       });
       if (!prepared) return null;
@@ -157,8 +164,19 @@ export function createMainAgentApprovalExchange(
         return null;
       }
     },
+    async reopen(input: Parameters<typeof exchange.reopen>[0]) {
+      if (!owns(input) || !isLive() || input.signal.aborted)
+        return { kind: "unavailable" } as const;
+      return exchange.reopen({
+        ...input,
+        signal: AbortSignal.any([input.signal, lifetime.signal]),
+      });
+    },
     resolve(input: Parameters<typeof exchange.resolve>[0]) {
       return isLive() ? exchange.resolve(input) : "unknown";
+    },
+    getAwaiting(query: Parameters<typeof exchange.getAwaiting>[0]) {
+      return isLive() ? exchange.getAwaiting(query) : null;
     },
     recordExecution: exchange.recordExecution,
   };

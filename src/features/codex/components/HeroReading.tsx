@@ -26,13 +26,17 @@ export function HeroReading({
   const [draft, setDraft] = useState(representative);
   const cancelNextBlurRef = useRef(false);
 
+  const editingRef = useRef(false);
   useEffect(() => {
+    // 改名や読みの取り消しが届いても、打ちかけは確定まで残す。
+    if (editingRef.current) return;
     setDraft(representative);
   }, [name, representative]);
 
   if (!enabled || !name.trim()) return null;
 
   const commit = () => {
+    editingRef.current = false;
     const trimmed = draft.trim();
     // An automatically derived kana/ASCII reading is virtual. Clearing the
     // input cannot remove it, so restore it instead of creating a no-op save.
@@ -54,6 +58,7 @@ export function HeroReading({
     } else if (event.key === "Escape") {
       event.preventDefault();
       cancelNextBlurRef.current = true;
+      editingRef.current = false;
       setDraft(representative);
       event.currentTarget.blur();
     }
@@ -70,7 +75,10 @@ export function HeroReading({
         type="text"
         data-testid="codex-hero-reading-input"
         value={draft}
-        onChange={(event) => setDraft(event.currentTarget.value)}
+        onChange={(event) => {
+          editingRef.current = event.currentTarget.value !== representative;
+          setDraft(event.currentTarget.value);
+        }}
         onBlur={() => {
           if (cancelNextBlurRef.current) {
             cancelNextBlurRef.current = false;

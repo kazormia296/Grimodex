@@ -16,6 +16,7 @@ use crate::agent_writes::{
     RendererCanonicalWriteContext, RendererMutationProvenance,
 };
 use crate::change_events::AppendChangeEvent;
+use crate::codex_fts::flush_codex_fts_before_commit;
 use crate::idempotency::{
     canonical_write_payload_fingerprint, insert_idempotent_response, load_idempotent_response,
     payload_fingerprint, IdempotencyRequest,
@@ -648,6 +649,9 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
             &project_id,
             &json!({ "eventUid": payload.event_uid }),
         )?;
+        if payload.entity_kind == "codex" {
+            flush_codex_fts_before_commit(&tx);
+        }
         tx.commit()?;
         Ok(())
     })
@@ -1231,6 +1235,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
             "maintenanceTransactionId": append.narrative.transaction_id,
         });
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
+        flush_codex_fts_before_commit(&tx);
         tx.commit()?;
         Ok(response)
     })
@@ -1430,6 +1435,7 @@ pub fn apply_codex_rename(
 
         match result {
             Ok(value) => {
+                flush_codex_fts_before_commit(conn);
                 grimodex_core::commit_or_rollback(conn)?;
                 Ok(value)
             }
@@ -2066,6 +2072,9 @@ pub fn project_patch(db: &Database, payload: ProjectPatchPayload) -> anyhow::Res
                 }),
             );
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
+        if payload.patch.contains_key("language") {
+            flush_codex_fts_before_commit(&tx);
+        }
         tx.commit()?;
         Ok(response)
     })
@@ -2113,52 +2122,86 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             "project '{}' has active lifecycle ownership; deletion is not admitted",
             payload.project_id
         );
-        let immutable_applications: i64 = tx.query_row(
-            "SELECT COUNT(*)
-               FROM narrative_proposal_applications a
-               INNER JOIN narrative_apply_commits c ON c.id = a.commit_id
-              WHERE c.project_id = ?1",
-            rusqlite::params![payload.project_id],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            immutable_applications == 0,
-            "project '{}' has immutable Narrative applications; export or retain the project before deletion",
-            payload.project_id
-        );
-
-        // Several provenance tables intentionally have no FK to domain rows:
-        // immutable history must survive source deletion. A project delete is
-        // therefore allowed only before any immutable Application exists, and
-        // explicitly removes the remaining un-applied narrative graph so no
-        // run/task/revision rows are orphaned behind the root project row.
+        // The proposal set identifies the project when an Application has lost its commit.
+        let project_applications = "SELECT a.id
+              FROM narrative_proposal_applications a
+              JOIN narrative_apply_commits c ON c.id = a.commit_id
+             WHERE c.project_id = ?1
+             UNION ALL
+            SELECT a.id
+              FROM narrative_proposal_applications a
+              JOIN narrative_proposals p ON p.id = a.proposal_id
+              JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
+              LEFT JOIN narrative_apply_commits c ON c.id = a.commit_id
+             WHERE s.project_id = ?1 AND c.id IS NULL";
         tx.execute(
-            "DELETE FROM narrative_projection_freshness
-              WHERE application_id IN (
-                SELECT a.id
-                  FROM narrative_proposal_applications a
-                  INNER JOIN narrative_apply_commits c ON c.id = a.commit_id
-                 WHERE c.project_id = ?1
-              )",
+            &format!(
+                "DELETE FROM narrative_projection_freshness
+                  WHERE application_id IN ({project_applications})"
+            ),
             rusqlite::params![payload.project_id],
         )?;
         tx.execute(
-            "DELETE FROM narrative_projection_dependencies
-              WHERE application_id IN (
-                SELECT a.id
-                  FROM narrative_proposal_applications a
-                  INNER JOIN narrative_apply_commits c ON c.id = a.commit_id
-                 WHERE c.project_id = ?1
-              )",
+            &format!(
+                "DELETE FROM narrative_projection_dependencies
+                  WHERE application_id IN ({project_applications})"
+            ),
             rusqlite::params![payload.project_id],
         )?;
+        // Operations carry no project column. A lost commit's operations are reached only
+        // through the Applications that still name it, so this runs before those are deleted.
         tx.execute(
             "DELETE FROM narrative_apply_operations
               WHERE commit_id IN (
                 SELECT id FROM narrative_apply_commits WHERE project_id = ?1
+                 UNION
+                SELECT a.commit_id
+                  FROM narrative_proposal_applications a
+                  JOIN narrative_proposals p ON p.id = a.proposal_id
+                  JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
+                  LEFT JOIN narrative_apply_commits c ON c.id = a.commit_id
+                 WHERE s.project_id = ?1 AND c.id IS NULL
+                   -- Only when every record naming the lost commit is provably this project's.
+                   AND NOT EXISTS (
+                     SELECT 1 FROM narrative_proposal_applications o
+                      WHERE o.commit_id = a.commit_id
+                        AND NOT EXISTS (
+                          SELECT 1
+                            FROM narrative_proposals op
+                            JOIN narrative_proposal_sets os ON os.id = op.proposal_set_id
+                           WHERE op.id = o.proposal_id AND os.project_id = ?1
+                        )
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM narrative_application_contributions k
+                      WHERE k.commit_id = a.commit_id AND k.project_id <> ?1
+                   )
               )",
             rusqlite::params![payload.project_id],
         )?;
+        let has_applications: bool = tx.query_row(
+            &format!("SELECT EXISTS ({project_applications})"),
+            rusqlite::params![payload.project_id],
+            |row| row.get(0),
+        )?;
+        if has_applications {
+            // Keep the exact trigger definition installed in this workspace.
+            let trigger_sql: String = tx.query_row(
+                "SELECT sql FROM sqlite_master
+                  WHERE type = 'trigger' AND name = 'narrative_application_immutable_delete'",
+                [],
+                |row| row.get(0),
+            )?;
+            tx.execute_batch("DROP TRIGGER narrative_application_immutable_delete")?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM narrative_proposal_applications
+                      WHERE id IN ({project_applications})"
+                ),
+                rusqlite::params![payload.project_id],
+            )?;
+            tx.execute_batch(&trigger_sql)?;
+        }
         tx.execute(
             "DELETE FROM narrative_proposal_decisions
               WHERE proposal_id IN (
@@ -2244,10 +2287,6 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             "DELETE FROM narrative_proposal_sets WHERE project_id = ?1",
             rusqlite::params![payload.project_id],
         )?;
-        tx.execute(
-            "DELETE FROM narrative_extraction_runs WHERE project_id = ?1",
-            rusqlite::params![payload.project_id],
-        )?;
         // Upgraded workspaces may have received project_id through ALTER TABLE,
         // which cannot add the fresh-schema foreign key. Keep that legacy
         // cleanup inside the same trusted transaction as the root delete.
@@ -2255,11 +2294,19 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             "DELETE FROM lint_term_dictionary WHERE project_id = ?1",
             rusqlite::params![payload.project_id],
         )?;
+        // The project cascade deletes Runs with the change cursors that reference them.
         let deleted = tx.execute(
             "DELETE FROM projects WHERE id = ?1",
             rusqlite::params![payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "project '{}' not found", payload.project_id);
+        // Do not rely on that cascade alone: a Run table without the project foreign key would
+        // keep its rows. Deleting after the root row cannot trip a cursor's Run reference.
+        tx.execute(
+            "DELETE FROM narrative_extraction_runs WHERE project_id = ?1",
+            rusqlite::params![payload.project_id],
+        )?;
+        flush_codex_fts_before_commit(&tx);
         tx.commit()?;
         Ok(())
     });
@@ -2379,14 +2426,14 @@ pub fn publish_scan_staging_project(
                 "requestId": payload.request_id,
                 "sessionId": payload.session_id,
             });
-            let before = json!({
-                "id": payload.project_id,
-                "visibility": "hidden",
-            });
-            let after = json!({
-                "id": payload.project_id,
-                "visibility": "visible",
-            });
+            // The Project head is shared with `project_patch`, so both writers must
+            // describe the row the same way. Publication removes the staging
+            // marker and leaves the Project row itself unchanged.
+            let project_snapshot = crate::canonical_feed_snapshots::canonical_project_snapshot(
+                tx,
+                &payload.project_id,
+            )?;
+            let project_digest = narrative_snapshot_digest(&project_snapshot)?;
             let append = append_canonical_and_narrative_change_in_tx(
                 tx,
                 &payload.project_id,
@@ -2423,9 +2470,9 @@ pub fn publish_scan_staging_project(
                         change_kind: "metadata".to_string(),
                         mutation_kind: "update".to_string(),
                         before_version: None,
-                        before_digest: Some(narrative_snapshot_digest(&before)?),
+                        before_digest: Some(project_digest.clone()),
                         after_version: None,
-                        after_digest: Some(narrative_snapshot_digest(&after)?),
+                        after_digest: Some(project_digest.clone()),
                         changed_paths: vec!["/visibility".to_string()],
                         text_impact: None,
                         structural_impact: Some(json!({
@@ -2562,6 +2609,11 @@ pub struct TreeNodeCreateWire {
     pub payload: TreeNodeCreatePayload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_state: Option<TreeNodeRestoreState>,
+    /// A scan import's write into its own unpublished project (see
+    /// `scan_staging_authority`). Not serialized when false, so the request
+    /// fingerprint of every other create is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_scan_staging: bool,
 }
 
 /// `restoreState` wire key -> `tree_nodes` column, for the columns an Undo of a
@@ -3078,29 +3130,99 @@ fn select_tree_subtree(
         .collect()
 }
 
-/// Recursive walk over the subtree of `?1` in project `?2`. A Scene is live when
-/// neither it nor any node on the path from the root (inclusive) down to it is
-/// archived. Shared by the count and the id list so the two cannot disagree.
-macro_rules! live_scene_subtree_cte {
-    () => {
-        "WITH RECURSIVE subtree(id, node_type, ancestor_live, path) AS (
-           SELECT id,
-                  node_type,
+/// Walk from `?1` in project `?2`. A Scene is live when neither it nor any
+/// node on the path to the root (inclusive) is archived. Share that predicate
+/// between the downward subtree queries and the upward single-Scene check.
+macro_rules! live_scene_path_cte {
+    ($step:literal) => {
+        concat!(
+            "WITH RECURSIVE walk(id, parent_id, node_type, path_live, path) AS (
+           SELECT id, parent_id, node_type,
                   (archived_at IS NULL),
                   char(31) || id || char(31)
              FROM tree_nodes
             WHERE id = ?1 AND project_id = ?2
            UNION ALL
-           SELECT child.id,
-                  child.node_type,
-                  (subtree.ancestor_live AND child.archived_at IS NULL),
-                  subtree.path || child.id || char(31)
-             FROM tree_nodes child
-             JOIN subtree ON child.parent_id = subtree.id
-            WHERE child.project_id = ?2
-              AND instr(subtree.path, char(31) || child.id || char(31)) = 0
+           SELECT node.id, node.parent_id, node.node_type,
+                  (walk.path_live AND node.archived_at IS NULL),
+                  walk.path || node.id || char(31)
+             FROM tree_nodes node
+             JOIN walk ON ",
+            $step,
+            "
+            WHERE node.project_id = ?2
+              AND instr(walk.path, char(31) || node.id || char(31)) = 0
          )"
+        )
     };
+}
+
+pub(crate) fn is_live_scene(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        concat!(
+            live_scene_path_cte!("node.id = walk.parent_id AND node.node_type = 'folder'"),
+            "SELECT EXISTS (SELECT 1 FROM walk WHERE id = ?1 AND node_type = 'scene')
+                AND EXISTS (SELECT 1 FROM walk WHERE parent_id IS NULL AND path_live)"
+        ),
+        params![scene_id, project_id],
+        |row| row.get(0),
+    )
+}
+
+fn check_scene_beats_target(
+    conn: &rusqlite::Connection,
+    payload: &TreeNodePatchPayload,
+    expected: &serde_json::Map<String, Value>,
+) -> anyhow::Result<()> {
+    use crate::tree_patch_expectations::{LIVE_SCENE_FILE_BACKED, SCENE_INCARNATION_ID};
+    let storage = expected.get(LIVE_SCENE_FILE_BACKED);
+    let incarnation = expected.get(SCENE_INCARNATION_ID);
+    if storage.is_none() && incarnation.is_none() {
+        return Ok(());
+    }
+    let patch = &payload.patch;
+    let conflict = || {
+        anyhow::anyhow!(
+            "TREE_NODE_VERSION_MISMATCH: node '{}' version conflict; invalid scene beats target",
+            payload.node_id
+        )
+    };
+    anyhow::ensure!(
+        payload.bump_version
+            && payload.base_version.is_some_and(|v| v >= 0)
+            && patch.len() == 2
+            && patch
+                .get("unplacedBeatPreview")
+                .is_some_and(|v| v.is_string() || v.is_null())
+            && patch
+                .get("unplacedBeatsDoc")
+                .and_then(Value::as_str)
+                .is_some_and(|doc| serde_json::from_str::<Value>(doc).is_ok_and(|v| v.is_array())),
+        conflict()
+    );
+    // A missing parent or a cycle cannot reach a live root.
+    let (uri, current): (Option<String>, String) = conn
+        .query_row(
+            concat!(
+                live_scene_path_cte!("node.id = walk.parent_id AND node.node_type = 'folder'"),
+                "SELECT t.source_uri, b.scene_incarnation_id FROM tree_nodes t
+                   JOIN narrative_scene_scope_bindings b ON b.project_id = t.project_id AND b.scene_id = t.id
+                  WHERE t.id = ?1 AND t.project_id = ?2 AND t.node_type = 'scene' AND t.version = ?3
+                    AND EXISTS (SELECT 1 FROM walk WHERE parent_id IS NULL AND path_live)"
+            ),
+            params![payload.node_id, payload.project_id, payload.base_version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| conflict())?;
+    // Match externalRootStore.isFileBackedNode, including its case-sensitive suffix.
+    let file_backed = uri.is_some_and(|s| !s.is_empty() && !s.ends_with("/.mount"));
+    anyhow::ensure!(storage == Some(&Value::Bool(file_backed)), conflict());
+    anyhow::ensure!(incarnation == Some(&Value::String(current)), conflict());
+    Ok(())
 }
 
 fn live_scene_subtree_count(
@@ -3110,11 +3232,11 @@ fn live_scene_subtree_count(
 ) -> anyhow::Result<i64> {
     let count = conn.query_row(
         concat!(
-            live_scene_subtree_cte!(),
+            live_scene_path_cte!("node.parent_id = walk.id"),
             "
          SELECT COUNT(*)
-           FROM subtree
-          WHERE node_type = 'scene' AND ancestor_live"
+           FROM walk
+          WHERE node_type = 'scene' AND path_live"
         ),
         params![root_id, project_id],
         |row| row.get::<_, i64>(0),
@@ -3132,11 +3254,11 @@ fn live_scene_subtree_ids(
     root_id: &str,
 ) -> anyhow::Result<Vec<String>> {
     let mut statement = conn.prepare(concat!(
-        live_scene_subtree_cte!(),
+        live_scene_path_cte!("node.parent_id = walk.id"),
         "
          SELECT id
-           FROM subtree
-          WHERE node_type = 'scene' AND ancestor_live
+           FROM walk
+          WHERE node_type = 'scene' AND path_live
           ORDER BY id"
     ))?;
     let ids = statement
@@ -3228,7 +3350,7 @@ fn live_scene_subtree_count_from_snapshots(root_id: &str, snapshots: &[Value]) -
     visit(root_id, &nodes, &children, true, &mut HashSet::new())
 }
 
-fn tree_object_key(snapshot: &Value, node_id: &str) -> Value {
+pub(crate) fn tree_object_key(snapshot: &Value, node_id: &str) -> Value {
     if snapshot.get("nodeType").and_then(Value::as_str) == Some("scene") {
         json!({ "kind": "scene", "sceneId": node_id })
     } else {
@@ -3245,7 +3367,7 @@ fn tree_version(snapshot: Option<&Value>) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
-fn tree_feed_event(
+pub(crate) fn tree_feed_event(
     node_id: &str,
     before: Option<&Value>,
     after: Option<&Value>,
@@ -3600,6 +3722,7 @@ pub fn tree_node_create_with_authority(
         TreeNodeCreateWire {
             payload,
             restore_state: None,
+            require_scan_staging: false,
         },
         renderer_context,
     )
@@ -3616,6 +3739,7 @@ pub fn tree_node_create_wire_with_authority(
     let TreeNodeCreateWire {
         payload,
         restore_state,
+        require_scan_staging,
     } = wire;
     if let Some(restore_state) = restore_state.as_ref() {
         // Only the Undo of a delete may use it (that Undo Journal's op_kind is
@@ -3691,6 +3815,13 @@ pub fn tree_node_create_wire_with_authority(
         if let Some(response) = load_idempotent_response(&tx, &idempotency_request)? {
             tx.commit()?;
             return Ok(response);
+        }
+        if require_scan_staging {
+            crate::scan_staging_authority::require_scan_staging(
+                &tx,
+                &payload.project_id,
+                &[("tree_nodes", payload.parent_id.as_deref())],
+            )?;
         }
         validate_tree_replay_lineage_in_tx(
             &tx,
@@ -3879,6 +4010,11 @@ pub fn tree_node_delete(db: &Database, payload: TreeNodeDeletePayload) -> anyhow
     tree_node_delete_with_authority(db, payload, None)
 }
 
+#[path = "tree_create_undo_guard.rs"]
+mod tree_create_undo_guard;
+#[path = "tree_delete_redo_guard.rs"]
+mod tree_delete_redo_guard;
+
 pub fn tree_node_delete_with_authority(
     db: &Database,
     payload: TreeNodeDeletePayload,
@@ -3949,7 +4085,15 @@ pub fn tree_node_delete_with_authority(
             &payload.node_id,
             "delete",
         )?;
-        let before_nodes = select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?;
+        let before_nodes = if payload.origin == NarrativeChangeOrigin::Undo {
+            // The creation undo guard refuses any child, so only the root can be deleted.
+            vec![tree_create_undo_guard::read_undoable_node(&tx, &payload)?]
+        } else {
+            select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?
+        };
+        if payload.origin == NarrativeChangeOrigin::Redo {
+            tree_delete_redo_guard::ensure_recoverable(&tx, &payload, &before_nodes)?;
+        }
         let before = before_nodes
             .first()
             .ok_or_else(|| anyhow::anyhow!("tree subtree snapshot is empty"))?;
@@ -3966,6 +4110,11 @@ pub fn tree_node_delete_with_authority(
         // phase の台帳の after は anchor を含むので、変わった phase の事象を同じ transaction に残す。
         let phase_cascade =
             crate::phase_cascade_feed::collect_anchored_in(&tx, &payload.project_id, &deleted_ids)?;
+        let references = crate::reference_cascade_feed::collect_for_tree(
+            &tx,
+            &payload.project_id,
+            &deleted_ids,
+        )?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -3993,8 +4142,9 @@ pub fn tree_node_delete_with_authority(
             params![payload.node_id, payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "tree node '{}' not found", payload.node_id);
-        let phase_cascade_events =
+        let mut cascade_events =
             crate::phase_cascade_feed::update_events(&tx, phase_cascade, "/anchorNodeId")?;
+        cascade_events.extend(references.update_events(&tx, &payload.project_id)?);
         let journal_id = payload
             .undo_journal_id
             .clone()
@@ -4089,7 +4239,7 @@ pub fn tree_node_delete_with_authority(
                             ),
                         )
                     })
-                    .chain(phase_cascade_events.into_iter().map(Ok))
+                    .chain(cascade_events.into_iter().map(Ok))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             },
         )?;
@@ -4114,6 +4264,16 @@ pub fn tree_node_patch_with_authority(
     db: &Database,
     payload: TreeNodePatchPayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value> {
+    tree_node_patch_with_expected_fields(db, payload, renderer_context, None)
+}
+
+/// Expected fields are a precondition for new requests, outside the replay fingerprint.
+pub fn tree_node_patch_with_expected_fields(
+    db: &Database,
+    payload: TreeNodePatchPayload,
+    renderer_context: Option<RendererCanonicalWriteContext>,
+    expected_fields: Option<&serde_json::Map<String, Value>>,
 ) -> anyhow::Result<Value> {
     require_non_empty(&payload.project_id, "projectId")?;
     require_non_empty(&payload.node_id, "nodeId")?;
@@ -4281,7 +4441,13 @@ pub fn tree_node_patch_with_authority(
             &payload.node_id,
             "patch",
         )?;
+        if let Some(expected) = expected_fields {
+            check_scene_beats_target(tx, &payload, expected)?;
+        }
         let before = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
+        if let Some(expected_fields) = expected_fields {
+            crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
+        }
         // T guarantee: a Scene rewrite that does not advance `version` must leave
         // `updated_at` strictly later (as an instant) than the row's current
         // value, so the body Source token `v{version}@{updated_at}` never
@@ -6401,6 +6567,9 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
     })
 }
 
+#[path = "ai_tree_plan_undo_guard.rs"]
+mod ai_tree_plan_undo_guard;
+
 pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyhow::Result<Value> {
     for (value, field) in [
         (&payload.request_id, "requestId"),
@@ -6471,7 +6640,7 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             "AI tree plan expectedVersions must cover the exact forward result"
         );
         let mut before = BTreeMap::<String, Value>::new();
-        for id in &affected_ids {
+        for id in &restored_ids {
             let snapshot = select_tree_node(&tx, &payload.project_id, id)?;
             anyhow::ensure!(
                 snapshot.get("version").and_then(Value::as_i64)
@@ -6481,6 +6650,12 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             );
             before.insert((*id).to_string(), snapshot);
         }
+        let created_ids_json = serde_json::to_string(&journal.created_ids)?;
+        before.extend(ai_tree_plan_undo_guard::select_created_nodes(
+            &tx,
+            &payload.project_id,
+            &created_ids_json,
+        )?);
         let mut before_live_scene_subtree_counts = BTreeMap::<String, i64>::new();
         for (id, snapshot) in &before {
             if snapshot.get("nodeType").and_then(Value::as_str) == Some("folder") {
@@ -6568,6 +6743,14 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             }
             after.insert(id.to_string(), restored_row);
         }
+        ai_tree_plan_undo_guard::ensure_no_added_content(
+            &tx,
+            &payload,
+            &journal.created_ids,
+            &created_ids_json,
+            &expected_versions,
+            &before,
+        )?;
         // 作ったノードの削除は、その部分木のシーンを anchor にする phase の anchor を NULL にする
         // （SET NULL）。phase の台帳の after は anchor を含むので、変わった phase の事象を同じ
         // transaction に残す（残さないと、その phase の次の書き込みや、項目の削除が不連続で拒否される）。
@@ -6583,7 +6766,8 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             )?;
             anyhow::ensure!(
                 deleted == 1,
-                "AI_TREE_PLAN_VERSION_MISMATCH: created node '{}' changed before undo",
+                "{}created node '{}' changed before undo",
+                ai_tree_plan_undo_guard::CONTENT_ADDED,
                 id
             );
         }
@@ -6732,11 +6916,19 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
 }
 
 #[cfg(test)]
+#[path = "domain_writes_project_delete_tests.rs"]
+mod project_delete_tests;
+
+#[cfg(test)]
 mod tests {
 
     use crate::narrative_extraction::{discover_durable_maintenance_work, AutomaticRunKind};
 
     use super::*;
+
+    mod ai_tree_plan_undo;
+    mod tree_create_undo;
+    mod tree_delete_redo;
 
     fn tree_create_payload(
         id: &str,
@@ -8136,11 +8328,10 @@ mod tests {
         .expect("verify legacy tree denial is atomic");
     }
 
-    /// AI の構成案の Undo が、作ったノードの部分木を消す時、そのシーンを anchor にする phase の
-    /// anchor が NULL になる。その phase の事象が台帳に残ること（残らないと、その phase の次の
-    /// 書き込みや、項目の削除が不連続で拒否される）。
+    /// AI の構成案の取り消しは、作った folder の中の場面に phase の anchor がある時、全体を断る。
+    /// anchor も台帳も変わらない。
     #[test]
-    fn ai_tree_plan_undo_records_a_feed_event_for_a_phase_anchored_below_a_created_node() {
+    fn ai_tree_plan_undo_preserves_a_phase_anchored_below_a_created_node() {
         let db = fixture();
         seed_ai_tree_authority(&db, "moved");
         let forward = apply_ai_tree_plan(&db, ai_tree_payload("ai-tree-phase-forward"))
@@ -8178,7 +8369,7 @@ mod tests {
             "change-event",
             "change-feed",
         ];
-        undo_ai_tree_plan(
+        let refusal = undo_ai_tree_plan(
             &db,
             UndoAiTreePlanPayload {
                 request_id: "ai-tree-phase-undo".to_string(),
@@ -8207,21 +8398,24 @@ mod tests {
                 ],
             },
         )
-        .expect("undo AI tree plan");
+        .expect_err("undo would remove the scene and clear the phase anchor");
+        assert!(refusal
+            .to_string()
+            .starts_with(ai_tree_plan_undo_guard::CONTENT_ADDED));
         db.with_conn(|conn| {
             let anchor: Option<String> = conn.query_row(
                 "SELECT anchor_node_id FROM codex_entry_phases WHERE id = 'phase-below'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(anchor, None, "the cascade clears the anchor");
+            assert_eq!(anchor.as_deref(), Some("scene-under-ai-folder"));
             let (scene_id, scene_ref): (Option<String>, Option<String>) = conn.query_row(
                 "SELECT scene_id, scene_ref FROM change_events WHERE event_uid = 'undo-scene-event'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(scene_id, None);
-            assert_eq!(scene_ref.as_deref(), Some("scene-under-ai-folder"));
+            assert_eq!(scene_id.as_deref(), Some("scene-under-ai-folder"));
+            assert_eq!(scene_ref, None);
             crate::change_events::assert_chain_ok(conn, "p1");
             let events: i64 = conn.query_row(
                 "SELECT COUNT(*)
@@ -8233,10 +8427,7 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(
-                events, 1,
-                "the phase whose anchor was cleared has a feed event"
-            );
+            assert_eq!(events, 0);
             Ok(())
         })
         .expect("verify the phase feed event");
@@ -8578,6 +8769,57 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .expect("verify Scan publish ledgers");
+    }
+
+    #[test]
+    fn scan_staging_project_publish_chains_with_project_metadata_writes() {
+        // The scan import screen always patches the title right before publishing.
+        for patch_before_publish in [true, false] {
+            let db = fixture();
+            let id = "scan-metadata";
+            create_scan_staging_project(
+                &db,
+                CreateScanStagingProjectPayload {
+                    id: id.to_string(),
+                    title: "Imported".to_string(),
+                    language: "en".to_string(),
+                    created_at: "2026-12-01T00:00:00.000Z".to_string(),
+                },
+            )
+            .expect("create staging project");
+            let mut updated_at = "2026-12-01T00:00:00.000Z";
+            if patch_before_publish {
+                project_patch(
+                    &db,
+                    project_patch_payload(
+                        id,
+                        "scan-metadata-patch",
+                        updated_at,
+                        "2026-12-01T00:00:01.000Z",
+                    ),
+                )
+                .expect("patch metadata before publishing");
+                updated_at = "2026-12-01T00:00:01.000Z";
+            }
+
+            publish_scan_staging_project(
+                &db,
+                scan_publish_payload(id, "scan-metadata-publish", "scan-metadata-event"),
+            )
+            .expect("publish after the metadata step");
+
+            let mut later = project_patch_payload(
+                id,
+                "scan-metadata-later",
+                updated_at,
+                "2026-12-01T00:00:02.000Z",
+            );
+            later.patch = serde_json::Map::from_iter([(
+                "title".to_string(),
+                Value::String("Renamed".to_string()),
+            )]);
+            project_patch(&db, later).expect("rename the published project");
+        }
     }
 
     #[test]

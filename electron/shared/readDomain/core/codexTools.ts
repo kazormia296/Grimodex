@@ -1,6 +1,20 @@
-import { and, eq, inArray, ne } from "drizzle-orm";
+import {
+  and,
+  eq,
+  inArray,
+  like,
+  ne,
+  notLike,
+  or,
+  type AnyColumn,
+  type SQL,
+} from "drizzle-orm";
 
-import type { CoreCodexReadContext } from "../../mastraRead/ports.js";
+import type {
+  CoreCodexReadContext,
+  CoreReadDb,
+} from "../../mastraRead/ports.js";
+import { summaryPlain } from "../../summaryDocument.js";
 import { codexEntries, codexEntryTags, codexTags } from "../db/schema.js";
 import {
   fuseCodexHybrid,
@@ -9,13 +23,16 @@ import {
 } from "../features/chat/agent/codexHybridSearch.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
 import {
+  codexToolRow,
   dropHiddenCodexRows,
   resolveCodexAiVisibility,
+  type CodexExposureContext,
 } from "./codexVisibility.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
   ftsHitIds,
+  likeContains,
   orderByIds,
   parseTagsCacheNames,
 } from "./searchHelpers.js";
@@ -24,9 +41,8 @@ import type { CoreToolResult } from "./toolResult.js";
 /**
  * The four Codex read tools that pass through the author's hidden marking, in the shared core
  * (Mastra migration MP-4b PR-8b, DR-MP4-40): `search_codex`, `list_codex_by_type`,
- * `search_codex_by_tags` and `find_related_entries`. The SQL, the order of the statements, the strings and
- * the key order of every result are those of the renderer's executors they were moved from (the PR-0
- * golden and `toolExecutors.codexCharacterization.test.ts` fix them).
+ * `search_codex_by_tags` and `find_related_entries`. The PR-0 golden fixes the result shape and order
+ * for plain summaries; the LIKE paths read document-shaped summaries separately (A10b).
  *
  * Each tool checks its arguments first (an empty query, tag list or id is answered before the project is
  * looked at; `list_codex_by_type` checks none), then takes the project once (`requireCoreProjectId`) before
@@ -46,6 +62,52 @@ const SEARCH_CODEX_LIMIT = 20;
 const SEARCH_CODEX_DENSE_LIMIT = 30;
 /** The most related entries `find_related_entries` returns. */
 const RELATED_LIMIT = 20;
+
+async function readCodexLikeRows(
+  db: CoreReadDb,
+  scope: SQL | undefined,
+  terms: string[],
+  columns: AnyColumn[],
+  limit: number,
+  withVersion = false,
+) {
+  const { id, name, type, summary, version } = codexEntries;
+  const selectRows = () =>
+    db
+      .select({
+        id,
+        name,
+        type,
+        storedSummary: summary,
+        ...(withVersion && { version }),
+      })
+      .from(codexEntries);
+  const rows = await selectRows()
+    .where(
+      and(
+        scope,
+        or(
+          buildLikeOrCondition(terms, columns),
+          and(
+            notLike(summary, "{%"),
+            or(...terms.map((term) => like(summary, `%${term}%`))),
+          ),
+        ),
+      ),
+    )
+    .limit(limit);
+  // JSON のキー順を問わず拾い、平文化してから残りの枠に足す。
+  const candidates = await selectRows().where(and(scope, like(summary, "{%")));
+  const seen = new Set(rows.map((row) => row.id));
+  const matches = candidates
+    .filter((row) => !seen.has(row.id))
+    .map(codexToolRow)
+    .filter(
+      ({ summary }) =>
+        summary !== null && terms.some((term) => likeContains(summary, term)),
+    );
+  return rows.map(codexToolRow).concat(matches).slice(0, limit);
+}
 
 /**
  * The dense read's answer as the fusion takes it. Narrowed fail closed, like `ftsHitIds`: a result that is
@@ -90,7 +152,7 @@ export function narrowCodexDenseHits(raw: unknown): CodexDenseHit[] {
 }
 
 export async function searchCodex(
-  ctx: CoreCodexReadContext,
+  ctx: CoreCodexReadContext & CodexExposureContext,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   const query = String(params["query"] ?? "").trim();
@@ -139,7 +201,7 @@ export async function searchCodex(
             id: codexEntries.id,
             name: codexEntries.name,
             type: codexEntries.type,
-            summary: codexEntries.summary,
+            storedSummary: codexEntries.summary,
           })
           .from(codexEntries)
           .where(
@@ -149,33 +211,24 @@ export async function searchCodex(
             ),
           ),
         hitIds,
-      );
+      ).map(codexToolRow);
     }
   } else {
     // `content` (the ProseMirror body) is matched too, so a short (1-2 code point) token, the LIKE-fallback
     // case and common in Japanese, can hit body text and not only metadata. The FTS route covers content
     // through `codex_fts`.
-    rows = await db
-      .select({
-        id: codexEntries.id,
-        name: codexEntries.name,
-        type: codexEntries.type,
-        summary: codexEntries.summary,
-      })
-      .from(codexEntries)
-      .where(
-        and(
-          eq(codexEntries.projectId, projectId),
-          buildLikeOrCondition(tokens.length > 0 ? tokens : [query], [
-            codexEntries.name,
-            codexEntries.summary,
-            codexEntries.tagsCache,
-            codexEntries.aliases,
-            codexEntries.content,
-          ]),
-        ),
-      )
-      .limit(SEARCH_CODEX_LIMIT);
+    rows = await readCodexLikeRows(
+      db,
+      eq(codexEntries.projectId, projectId),
+      tokens.length > 0 ? tokens : [query],
+      [
+        codexEntries.name,
+        codexEntries.tagsCache,
+        codexEntries.aliases,
+        codexEntries.content,
+      ],
+      SEARCH_CODEX_LIMIT,
+    );
   }
 
   const sparse: CodexHybridResult[] = rows.map((r) => ({
@@ -196,17 +249,47 @@ export async function searchCodex(
     }),
   );
 
-  // Hidden entries are dropped from both arms after the fusion and the cut (a dense hit does not go through
-  // the database and carries a name and summary, so it is judged by id). The summary after phase
+  const candidates =
+    dense.length > 0
+      ? fuseCodexHybrid(dense, sparse, SEARCH_CODEX_LIMIT)
+      : sparse;
+  if (ctx.exposure && candidates.length > 0) {
+    const { id, version, name, type, summary } = codexEntries;
+    const ids = candidates.map((candidate) => candidate.id);
+    let current;
+    try {
+      current = await db
+        .select({ id, version, name, type, summary })
+        .from(codexEntries)
+        .where(and(eq(codexEntries.projectId, projectId), inArray(id, ids)));
+    } catch {
+      // 記録専用の照会は hidden の候補 ID を含む。例外を返さず、通常の可視性判定へ進む。
+      ctx.exposure.invalidate();
+    }
+    const byId = new Map(current?.map((row) => [row.id, row]));
+    // 版は先勝ち。可視性の読みより先に、候補の内容と照合できた版だけを渡す。
+    for (const candidate of candidates) {
+      const row = byId.get(candidate.id);
+      const matches =
+        row !== undefined &&
+        row.name === candidate.name &&
+        row.type === candidate.type &&
+        summaryPlain(row.summary ?? "") === candidate.summary;
+      ctx.exposure.read([
+        matches
+          ? { id: candidate.id, version: row.version }
+          : { id: candidate.id },
+      ]);
+    }
+  }
+
+  // Hidden entries are dropped from both arms after the fusion and the cut. The summary after phase
   // resolution can be null, so it is put back to the empty string.
   const content = (
-    await dropHiddenCodexRows(
-      ctx,
-      dense.length > 0
-        ? fuseCodexHybrid(dense, sparse, SEARCH_CODEX_LIMIT)
-        : sparse,
-      { projectId, sceneId: ctx.getTreeState().activeSceneId },
-    )
+    await dropHiddenCodexRows(ctx, candidates, {
+      projectId,
+      sceneId: ctx.getTreeState().activeSceneId,
+    })
   ).map((row) => ({ ...row, summary: row.summary ?? "" }));
   const json = JSON.stringify(content);
   return {
@@ -218,7 +301,7 @@ export async function searchCodex(
 }
 
 export async function listCodexByType(
-  ctx: CoreCodexReadContext,
+  ctx: CoreCodexReadContext & CodexExposureContext,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   // `type` is not checked: a missing one is the empty string.
@@ -229,8 +312,9 @@ export async function listCodexByType(
     .select({
       id: codexEntries.id,
       name: codexEntries.name,
-      summary: codexEntries.summary,
+      storedSummary: codexEntries.summary,
       tagsCache: codexEntries.tagsCache,
+      ...(ctx.exposure && { version: codexEntries.version }),
     })
     .from(codexEntries)
     .where(
@@ -238,7 +322,7 @@ export async function listCodexByType(
     );
 
   const content = (
-    await dropHiddenCodexRows(ctx, rows, {
+    await dropHiddenCodexRows(ctx, rows.map(codexToolRow), {
       projectId,
       sceneId: ctx.getTreeState().activeSceneId,
     })
@@ -258,7 +342,7 @@ export async function listCodexByType(
 }
 
 export async function searchCodexByTags(
-  ctx: CoreCodexReadContext,
+  ctx: CoreCodexReadContext & CodexExposureContext,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   const tags = Array.isArray(params["tags"])
@@ -280,7 +364,8 @@ export async function searchCodexByTags(
       id: codexEntries.id,
       name: codexEntries.name,
       type: codexEntries.type,
-      summary: codexEntries.summary,
+      storedSummary: codexEntries.summary,
+      ...(ctx.exposure && { version: codexEntries.version }),
     })
     .from(codexEntries)
     .innerJoin(codexEntryTags, eq(codexEntries.id, codexEntryTags.entryId))
@@ -290,7 +375,7 @@ export async function searchCodexByTags(
     );
 
   const content = (
-    await dropHiddenCodexRows(ctx, rows, {
+    await dropHiddenCodexRows(ctx, rows.map(codexToolRow), {
       projectId,
       sceneId: ctx.getTreeState().activeSceneId,
     })
@@ -314,7 +399,7 @@ export async function searchCodexByTags(
  * a relation finder for "what relates to X". Can be narrowed by type.
  */
 export async function findRelatedEntries(
-  ctx: CoreCodexReadContext,
+  ctx: CoreCodexReadContext & CodexExposureContext,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   const id = String(params["id"] ?? "").trim();
@@ -333,6 +418,7 @@ export async function findRelatedEntries(
     .select()
     .from(codexEntries)
     .where(and(eq(codexEntries.id, id), eq(codexEntries.projectId, projectId)));
+  if (source) ctx.exposure?.read([source]);
   // A source that is hidden gets the same answer as an id that does not exist (its existence is not told).
   // `!source` short-circuits: with no source entry, neither the scene nor the decision's statements are read.
   if (
@@ -379,28 +465,18 @@ export async function findRelatedEntries(
 
   const typeFilter = params["type"] ? String(params["type"]).trim() : undefined;
 
-  const rows = await db
-    .select({
-      id: codexEntries.id,
-      name: codexEntries.name,
-      type: codexEntries.type,
-      summary: codexEntries.summary,
-    })
-    .from(codexEntries)
-    .where(
-      and(
-        eq(codexEntries.projectId, projectId),
-        ne(codexEntries.id, id),
-        buildLikeOrCondition(terms, [
-          codexEntries.name,
-          codexEntries.summary,
-          codexEntries.aliases,
-          codexEntries.tagsCache,
-        ]),
-        typeFilter ? eq(codexEntries.type, typeFilter) : undefined,
-      ),
-    )
-    .limit(RELATED_LIMIT);
+  const rows = await readCodexLikeRows(
+    db,
+    and(
+      eq(codexEntries.projectId, projectId),
+      ne(codexEntries.id, id),
+      typeFilter ? eq(codexEntries.type, typeFilter) : undefined,
+    ),
+    terms,
+    [codexEntries.name, codexEntries.aliases, codexEntries.tagsCache],
+    RELATED_LIMIT,
+    !!ctx.exposure,
+  );
 
   const content = (
     await dropHiddenCodexRows(ctx, rows, {

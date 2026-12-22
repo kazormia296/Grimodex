@@ -1,12 +1,20 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { IpcInvokeError } from "@/lib/tauri";
+import * as projects from "@/application/project/currentProjectAuthority";
+import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspaceScheduleQuiescence";
 import {
   _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+  isQuiescenceLeaseActive,
   isRendererTeardownStarted,
 } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   _resetMutationAuthorityForTests,
   captureMutationAuthority,
+  captureWorkspaceWriteScope,
   runAuthoritativeMutation,
 } from "@/features/concurrency/mutationAuthority";
 import {
@@ -17,6 +25,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import type { WorkspaceRestoreOutcome } from "@/../electron/shared/workspaceRestoreOutcome";
 import {
   applyWorkspaceLifecycleProjectionForTest,
+  noteExplicitWorkspaceHydration,
   resetWorkspaceLifecycleProjectionForTest,
 } from "@/features/workspace/workspaceLifecycleProjection";
 
@@ -26,6 +35,9 @@ const restoreMock = vi.hoisted(() =>
 const recorderMock = vi.hoisted(() => ({
   beginWorkspaceSwitch: vi.fn(),
   endWorkspaceSwitch: vi.fn(),
+  invalidateWorkspaceBindingForLifecycle: vi.fn(),
+  pauseWorkspaceBindingForLifecycle: vi.fn(),
+  resumeWorkspaceBindingAfterExplicitOpen: vi.fn(() => true),
   resumeWorkspaceBindingAfterLifecycleUnchanged: vi.fn(() => true),
 }));
 
@@ -40,7 +52,11 @@ vi.mock("@/features/editor/editorSaveRegistry", () => ({
 }));
 vi.mock("@/features/timelapse/recorder", () => recorderMock);
 
-import { restoreBackupWithWorkspaceAuthority } from "./backupRestoreAuthority";
+import {
+  isRestoreRefusedInUse,
+  isTerminalRestoreError,
+  restoreBackupWithWorkspaceAuthority,
+} from "./backupRestoreAuthority";
 
 function restoredOutcome(): WorkspaceRestoreOutcome {
   return {
@@ -101,7 +117,30 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+const { getState: get, setState: set } = useWorkspaceStore;
+const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
+const identity = { path: "/workspace/a", openRevision: 3 };
+const ready = {
+  schemaVersion: 1,
+  revision: 4,
+  status: "ready",
+  bindingToken: "ready-token",
+  activation: "ready",
+};
+
+function refusal(bindingToken: string | null = ready.bindingToken) {
+  return new IpcInvokeError("restore_backup", {
+    code,
+    message: code,
+    retryable: false,
+    outcome: "failed",
+    details: bindingToken ? { bindingToken } : undefined,
+  });
+}
+
 describe("restoreBackupWithWorkspaceAuthority", () => {
+  afterEach(() => vi.restoreAllMocks());
+
   beforeEach(() => {
     vi.clearAllMocks();
     _resetMutationAuthorityForTests();
@@ -115,6 +154,9 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
       activeWorkspaceName: "Workspace A",
       workspaceOpenRevision: 3,
       workspaceHydrated: true,
+      workspaceSwitchInProgress: false,
+      recoveryShell: null,
+      error: null,
       workspaceLifecycleRevision: 3,
       workspaceLifecycleStatus: "ready",
       workspaceLifecycleActivation: "ready",
@@ -132,7 +174,7 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
         activation: "ready",
       },
     );
-    restoreMock.mockResolvedValue(restoredOutcome());
+    restoreMock.mockReset().mockResolvedValue(restoredOutcome());
   });
 
   it("drains an in-flight binding capture before replacing the Workspace and rejects captures during restore", async () => {
@@ -174,6 +216,19 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     });
   });
 
+  it("成功する差し替えの途中に、別の identity を保持しない", async () => {
+    vi.mocked(cancelWorkspaceScopedSchedules).mockImplementationOnce(() =>
+      setCurrentWorkspaceIdentity({ ...identity, openRevision: 4 }),
+    );
+    restoreMock.mockImplementationOnce(async () => {
+      expect(getCurrentWorkspaceIdentity()).toBeNull();
+      return restoredOutcome();
+    });
+
+    await restoreBackupWithWorkspaceAuthority("backup.db");
+    expect(restoreMock).toHaveBeenCalledTimes(1);
+  });
+
   it("restores the renderer identity only for an exact unchanged proof", async () => {
     restoreMock.mockResolvedValue(unchangedOutcome());
 
@@ -204,6 +259,246 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
       restoreBinding: false,
     });
   });
+
+  it.each([
+    "unchanged",
+    "revision changed",
+    "token changed",
+    "changed before invoke",
+    "status changed",
+  ])("handles a panel-blocked Restore with lifecycle %s", async (lifecycle) => {
+    const unchanged = ["unchanged", "revision changed"].includes(lifecycle);
+    const error = new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+    restoreMock.mockImplementationOnce(async () => {
+      if (lifecycle === "revision changed") {
+        useWorkspaceStore.setState({ workspaceLifecycleRevision: 4 });
+      } else if (lifecycle === "token changed") {
+        useWorkspaceStore.setState({
+          workspaceLifecycleBindingToken: "new-token",
+        });
+      } else if (lifecycle === "status changed") {
+        useWorkspaceStore.setState({
+          workspaceLifecycleStatus: "recovery-required",
+        });
+      }
+      throw error;
+    });
+
+    const restoring = restoreBackupWithWorkspaceAuthority("backup.db");
+    if (lifecycle === "changed before invoke") {
+      expect(restoreMock).not.toHaveBeenCalled();
+      useWorkspaceStore.setState({
+        workspaceLifecycleBindingToken: "new-token",
+      });
+    }
+    await expect(restoring).rejects.toBe(error);
+    expect(getCurrentWorkspaceIdentity()).toEqual(
+      unchanged ? { path: "/workspace/a", openRevision: 3 } : null,
+    );
+    expect(recorderMock.endWorkspaceSwitch).toHaveBeenCalledExactlyOnceWith({
+      restoreBinding: unchanged,
+    });
+    expect(isQuiescenceLeaseActive()).toBe(false);
+    expect(isRendererTeardownStarted()).toBe(false);
+  });
+
+  it("別窓による中止を待つ間の同じ束縛の Ready は従来の編集画面を保つ", async () => {
+    const error = new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+    restoreMock.mockImplementationOnce(async () => {
+      applyWorkspaceLifecycleProjectionForTest(get, set, ready);
+      throw error;
+    });
+    await expect(restoreBackupWithWorkspaceAuthority("backup.db")).rejects.toBe(
+      error,
+    );
+    expect(get()).toMatchObject({ view: "editor", workspaceHydrated: true });
+    expect(getCurrentWorkspaceIdentity()).toEqual(identity);
+    expect(recorderMock.endWorkspaceSwitch).toHaveBeenCalledExactlyOnceWith({
+      restoreBinding: true,
+    });
+  });
+
+  describe.each(["拒否前", "拒否後"])("Ready が%s", (order) => {
+    it.each([
+      "一致",
+      "読込未完了",
+      "照合値なし",
+      "照合値相違",
+      "読込世代交替",
+      "作品交替",
+      "静止中に作品が往復",
+      "通知で旧 identity が再公開",
+    ])("保存未決：%s", async (scenario) => {
+      const valid = scenario === "一致";
+      const write = captureWorkspaceWriteScope("project-a");
+      if (scenario === "読込未完了") set({ workspaceHydrated: false });
+      const error =
+        scenario === "照合値なし"
+          ? refusal(null)
+          : scenario === "照合値相違"
+            ? refusal("private-proof")
+            : refusal();
+      const transition = scenario === "通知で旧 identity が再公開";
+      const deliver = () =>
+        applyWorkspaceLifecycleProjectionForTest(get, set, {
+          ...ready,
+          revision: 5,
+        });
+      restoreMock.mockImplementationOnce(async () => {
+        expect(isQuiescenceLeaseActive("workspace-restore")).toBe(true);
+        expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+        if (scenario === "読込世代交替")
+          projects.advanceProjectLoadGeneration();
+        if (scenario === "作品交替") publishCurrentProjectId("project-b");
+        if (transition) {
+          applyWorkspaceLifecycleProjectionForTest(get, set, {
+            ...ready,
+            status: "transition",
+            activation: "none",
+          });
+        }
+        if (order === "拒否前") deliver();
+        throw error;
+      });
+      const result = restoreBackupWithWorkspaceAuthority("backup.db");
+      if (scenario === "静止中に作品が往復") {
+        publishCurrentProjectId("project-b");
+        publishCurrentProjectId("project-a");
+      }
+      await expect(result).rejects.toBe(error);
+      expect(get().view).toBe(valid ? "editor" : "launcher");
+      expect(write.isCurrent()).toBe(valid);
+      if (order === "拒否後") deliver();
+      expect(restoreMock).toHaveBeenCalledTimes(1);
+      expect(recorderMock.endWorkspaceSwitch).toHaveBeenCalledExactlyOnceWith({
+        restoreBinding: valid,
+      });
+      expect(getCurrentWorkspaceIdentity()).toEqual(valid ? identity : null);
+      expect(getCurrentImeWorkspaceIdentity()).toEqual(valid ? identity : null);
+      expect(write.isCurrent()).toBe(valid);
+      expect(get()).toMatchObject({
+        view: valid ? "editor" : "launcher",
+        activeWorkspacePath: valid ? identity.path : null,
+        activeWorkspaceId: valid ? "workspace-a" : null,
+        activeWorkspaceName: valid ? "Workspace A" : null,
+        workspaceHydrated: valid,
+        workspaceSwitchInProgress: false,
+        error: null,
+      });
+      expect(isQuiescenceLeaseActive()).toBe(false);
+      expect(isRendererTeardownStarted()).toBe(false);
+    });
+  });
+
+  it("照合できないときは前回の Open の後着 Ready でも再開しない", async () => {
+    noteExplicitWorkspaceHydration({
+      workspacePath: identity.path,
+      workspaceId: "workspace-a",
+      workspaceName: "Workspace A",
+      openRevision: identity.openRevision,
+      lifecycleRevision: 4,
+      lifecycleBindingToken: ready.bindingToken,
+    });
+    restoreMock.mockRejectedValueOnce(refusal(null));
+    await expect(
+      restoreBackupWithWorkspaceAuthority("backup.db"),
+    ).rejects.toThrow(code);
+    applyWorkspaceLifecycleProjectionForTest(get, set, ready);
+    expect(get()).toMatchObject({ view: "launcher", workspaceHydrated: false });
+    expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+    expect(
+      recorderMock.resumeWorkspaceBindingAfterExplicitOpen,
+    ).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "回復画面",
+    "新しい identity",
+    "静止中の identity 交替",
+    "受信後の交替",
+  ])("照合不成立：%s で旧 identity を反映しない", async (scenario) => {
+    const newer = { ...identity, openRevision: 4 };
+    const error = refusal();
+    restoreMock.mockImplementationOnce(async () => {
+      if (scenario === "回復画面") {
+        applyWorkspaceLifecycleProjectionForTest(get, set, {
+          ...ready,
+          status: "recovery-required",
+          activation: "requires-open",
+        });
+      } else if (scenario === "新しい identity") {
+        setCurrentWorkspaceIdentity(newer);
+      } else if (scenario === "受信後の交替") {
+        queueMicrotask(() =>
+          queueMicrotask(() => set({ workspaceOpenRevision: 4 })),
+        );
+      }
+      throw error;
+    });
+    if (scenario === "静止中の identity 交替") {
+      vi.mocked(cancelWorkspaceScopedSchedules).mockImplementationOnce(() =>
+        setCurrentWorkspaceIdentity(newer),
+      );
+    }
+    await expect(restoreBackupWithWorkspaceAuthority("backup.db")).rejects.toBe(
+      error,
+    );
+    expect(getCurrentImeWorkspaceIdentity()).toEqual(
+      scenario === "新しい identity" ? newer : null,
+    );
+    expect(get()).toMatchObject({
+      view: scenario === "回復画面" ? "recovery" : "launcher",
+      recoveryShell:
+        scenario === "回復画面" ? { workspacePath: identity.path } : null,
+      workspaceHydrated: false,
+      workspaceSwitchInProgress: false,
+    });
+    expect(recorderMock.endWorkspaceSwitch).toHaveBeenCalledExactlyOnceWith({
+      restoreBinding: false,
+    });
+  });
+
+  it.each(["成功", "保存未決", "例外", "lease 競合"])(
+    "%sでも当回の購読と lease だけを解く",
+    async (scenario) => {
+      const subscribe = projects.subscribeCurrentProjectChange;
+      const stopped = vi.fn();
+      vi.spyOn(projects, "subscribeCurrentProjectChange").mockImplementation(
+        (listener) => {
+          const stop = subscribe(listener);
+          return () => {
+            stopped();
+            return stop();
+          };
+        },
+      );
+      const other =
+        scenario === "lease 競合"
+          ? acquireQuiescenceLease("project-load")
+          : null;
+      if (scenario === "保存未決") restoreMock.mockRejectedValueOnce(refusal());
+      if (scenario === "例外")
+        restoreMock.mockRejectedValueOnce(new Error(code));
+      try {
+        const result = restoreBackupWithWorkspaceAuthority("backup.db");
+        if (scenario === "成功") await result;
+        else await expect(result).rejects.toThrow();
+        expect(stopped).toHaveBeenCalledTimes(1);
+        expect(isQuiescenceLeaseActive()).toBe(!!other);
+        expect(get().workspaceSwitchInProgress).toBe(false);
+        expect(isRendererTeardownStarted()).toBe(scenario === "成功");
+        if (other) expect(restoreMock).not.toHaveBeenCalled();
+        if (scenario === "例外") {
+          expect(getCurrentWorkspaceIdentity()).toBeNull();
+          expect(recorderMock.endWorkspaceSwitch).toHaveBeenCalledWith({
+            restoreBinding: false,
+          });
+        }
+      } finally {
+        other?.release();
+      }
+    },
+  );
 
   it("fails closed when unchanged proof has a stale binding token", async () => {
     restoreMock.mockResolvedValue(unchangedOutcome("stale-token"));
@@ -273,5 +568,29 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     ).rejects.toThrow("NEX_WORKSPACE_RESTORE_AUTHORITY_UNAVAILABLE");
     expect(restoreMock).not.toHaveBeenCalled();
     expect(isRendererTeardownStarted()).toBe(false);
+  });
+
+  it("keeps Native's in-use reason on the error of a refused Restore", async () => {
+    restoreMock.mockResolvedValue({
+      status: "activated",
+      operationOutcome: "failed",
+      contentEffect: "retained",
+      lifecycle: {
+        schemaVersion: 1,
+        revision: 4,
+        status: "ready",
+        bindingToken: "reopened-token",
+        activation: "ready",
+      },
+      activation: "ready",
+      reasonCode: "restore-database-in-use",
+    });
+
+    const error = await restoreBackupWithWorkspaceAuthority(
+      "grimodex-A.db",
+    ).catch((reason: unknown) => reason);
+
+    expect(isRestoreRefusedInUse(error)).toBe(true);
+    expect(isTerminalRestoreError(error)).toBe(true);
   });
 });

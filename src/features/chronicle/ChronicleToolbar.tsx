@@ -17,6 +17,7 @@ import {
   PanelRight,
   Rows3,
   Info,
+  RotateCcw,
 } from "lucide-react";
 import type { LaneDensity } from "./chronicleLayout";
 import type { ChronicleCalendar } from "./chronicleTime";
@@ -37,6 +38,10 @@ export interface ChronicleToolbarProps {
   disabled?: boolean;
   onNew: () => void;
   onExtract: () => void;
+  /** SRD/1 RD3: the whole-project list of removed approvals. */
+  onShowRemovedApprovals: () => void;
+  /** How many can be approved again; `null` while unknown. */
+  removedApprovalCount: number | null;
   onSaveCalendar: (cal: ChronicleCalendar) => void | Promise<void>;
   onToggleLock: () => void;
   onGotoConflict: () => void;
@@ -86,6 +91,19 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
     props.onSetDensity(
       DENSITIES[(DENSITIES.indexOf(props.density) + 1) % DENSITIES.length],
     );
+  const removedApprovals = t(
+    "chronicle.reapproveAll.entry",
+    "承認が外れた提案",
+  );
+  const removedCount = props.removedApprovalCount ?? 0;
+  const removedApprovalsTitle =
+    removedCount > 0
+      ? t(
+          "chronicle.reapproveAll.entryCount",
+          "承認が外れた提案（{{count}} 件）",
+          { count: removedCount },
+        )
+      : removedApprovals;
   const hasCalendar =
     !!props.calendar && props.calendar.seasonBoundaries.length > 0;
 
@@ -123,6 +141,26 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
           <span className={collapseLabel}>
             {t("chronicle.aiExtract", "AI 抽出")}
           </span>
+        </button>
+        <button
+          type="button"
+          data-testid="toolbar-removed-approvals"
+          onClick={props.onShowRemovedApprovals}
+          disabled={props.disabled}
+          className={ghost}
+          title={removedApprovalsTitle}
+          aria-label={removedApprovalsTitle}
+        >
+          <RotateCcw className="size-3.5" />
+          <span className={collapseLabel}>{removedApprovals}</span>
+          {removedCount > 0 && (
+            <span
+              data-testid="toolbar-removed-approvals-count"
+              className="rounded bg-accent px-1 tabular-nums text-foreground"
+            >
+              {removedCount}
+            </span>
+          )}
         </button>
         <div className="mx-0.5 h-5 w-px bg-border" />
         <button

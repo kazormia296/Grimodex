@@ -8,6 +8,8 @@ import type {
   PinnedSnippetEntryWithData,
 } from "@/features/chat/chatApi";
 
+import type { ExportedTaskPlan } from "./sessionTasksReader";
+
 export interface ChatSessionExport {
   schemaVersion: 2;
   session: {
@@ -48,6 +50,7 @@ export interface ChatSessionExport {
     createdAt: string;
     sourceMessageIds: string[];
   }>;
+  sessionTasks?: { plans: ExportedTaskPlan[] };
 }
 
 function parseMetadata(raw: string | null | undefined): unknown {
@@ -65,6 +68,7 @@ export function serializeChatSession(
   summaries: ChatSummary[],
   pinnedCodex: PinnedCodexEntryWithData[],
   pinnedSnippets: PinnedSnippetEntryWithData[],
+  plans?: ExportedTaskPlan[],
 ): ChatSessionExport {
   return {
     schemaVersion: 2,
@@ -112,5 +116,6 @@ export function serializeChatSession(
       createdAt: s.createdAt,
       sourceMessageIds: s.sourceMessageIds,
     })),
+    ...(plans?.length ? { sessionTasks: { plans } } : {}),
   };
 }

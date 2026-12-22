@@ -3,7 +3,7 @@
 ## Status
 
 - **Lifecycle:** Active mutable roadmap
-- **Last updated:** 2026-11-26（日付だけ更新。変更は追記のみ：Status の「Sync addendum (2026-11-26)」。2026-11-23 の追記と注記、既存の Current focus・Previous focus の文は変えていない）
+- **Last updated:** 2026-12-14（追記と、M5 の Epic P2・M6 の Epic F1 の State の更新：Status の「Order change (2026-12-14)」と各節の第一版の注記。以前の追記と、Current focus・Previous focus の文は変えていない）
 - **Current focus:** R-hook（#609）、D-final内部候補とcurrent-turn Human capture（#611）、C-queryの別process worker・Native owner・100 ms result lease（#610）は、確認基点のmaster `a153743b`（#629）時点でmasterに入っている。Graph先Scene本文の開示（C-body）、実Graph G-01〜G-08（C-product）、履歴の実authority、local生成送信、NIR-1全体受入れはHOLDで、製品Graph入口と送信は閉じている。C-resourceの受入れは、2026-10-13のCR-RECで [C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md) に記録し、HOLDを解除済み。条件：CR-1（#636）のmergeと最終headのQuick・PR checks・lane 6本のgreen（CR-1 の squash commit：750741183cf4d75ccf18b3904a5751b762284bda）。U7（2026-10-13のユーザー決定）により Full は merge 後の master で走らせる。台帳の未充足はHOLDのまま。2 MiB／8 msは前提にせず、資源契約は防御用の上限へ簡素化した（2026-10-12にK1、`nir1-l6-l9-contract-proposal/6` の2行を確認）。次の工程は続行計画のWave 1（G0、K1、SPIKE、CR-1／CR-REC、CP-0、DT-1〜3、HP-1、契約K2〜K6の起案）。Graph公開とlocal生成公開のAND条件は維持する。[L6〜L9実行計画](nir1-l6-l9-execution-plan.md)の残HOLD表、[post-B実行計画](nir1-post-b-execution-plan.md)、[NIR-1続行計画の作業記録](nir1-continuation-2026-10.md)を参照。
 - **Previous focus (2026-09-22):** PR #591の限定A2と#600/#601共有lifecycleはmasterへマージ済み。2026-09-22 B-close追記: #604を親とするstacked実装で、lifecycle SQL上界・WAL/journal/backup/Restore copyを含む総一時logical disk上界、必須lifecycle境界、数値容量契約とN/N+1検証を完了した。19-path / 114-childの測定と、確定値に対する8成功・4安全拒否のrelease childを分けて記録する。数値と適用範囲はユーザーが明示確認した。詳細は [B-close completion evidence](nir1-b-close-completion-2026-09-22.md)。Graph、Packing、AI dispatchは未activateで、NIR-1全体受入れは未完了。ユーザー指定により本候補のFull CI・独立受入れレビューは省略し、mergeは依頼範囲外として行っていない。 downstream threat modelはdraft。NIR-1 overall acceptance remains incomplete.
 - **Sync addendum (2026-11-23):** 基点は master `b7f8fa336`（#1028）。上の Current focus（2026-10-13 時点）と Previous focus は、その時点の記録として残し、書き換えない。次の語は、この追記では上の記述を置き換えるのでなく、2026-11-23 時点の実態として読む。確かめた範囲だけを書く（正本は [NIR-1続行計画の作業記録](nir1-continuation-2026-10.md) §4 のレーン表と `git log`、各定数・policy）。
@@ -17,6 +17,7 @@
   - **M2-D1 の土台。** #1108（master `b04fd5f3e`、2026-11-25）が、object 同一性の宣言（`policies/narrative/narrative-object-identity-declarations.json`。registry とは別 file で、registry の宣言は 5 件のまま）と変更レビューの Rust・IPC の土台を入れた。呼び手は無く、旗は閉じている。設計は [M2-D1 の同一性の設計](m2-d1-identity-design-draft.md)。
   - **残りの 2 項目。** 「Retrieval participation」と「Migration evidence」は [M2-D1 の残りの起案](m2-d1-remainder-design-draft.md)（DR-M2R-1〜5）が扱う。M2-D1 で消す候補は 0 件、承認済みの typed ER の Retrieval への参加は NIR-1 の Graph の index（#596、閉じている）だけ。Chat の候補の並べ替え（案 B）は検討中で、形と送信をユーザーに伺うまで実装しない。消す前の証跡の規則は全 wave に共通で、D2〜D4 の起案も参照する。
   - **完了の印。** 7 項目のどれにも完了の印は付けない。M2-D1 の受入れは、呼び手と旗を開けるときに行う。起案の結論はユーザーの確認の前である。
+- **Order change (2026-12-14):** ユーザーの決定で、M5 の Epic P2（Relation Path Explorer）の第一版と、M6 の Epic F1 の場所の地図を次の版に入れる。graph retrieval と Relation の移行を待たず、今の Codex の関係（`codex_relations`）の上で作る。上の Last updated と追記の文は変えていない。範囲と残る制限は [M5 関係パスと M6 場所の地図の起案](m5-relation-paths-m6-places-map-design-draft.md)。
 - **North star:** **本文に追従し、根拠を示し、人間の修正を覚える Living Story Bible**
 
 This document is the canonical **mutable implementation and product roadmap** for Narrative Semantic Core, AI-assisted extraction, incremental maintenance, and the Living Story Bible product surface.
@@ -76,7 +77,7 @@ When this roadmap conflicts with an accepted ADR or validated policy, the ADR or
 | C2-ZB Application re-key migration | **Complete**             | SCHEMA 32 performs the schema-owned, all-project preflighted Application re-key, Finding/Attention re-home, derived invalidation, migration Epoch, and final marker atomically. PR #559 closed the remaining ownership, restart, and compatibility findings.                                                                                                                                                                                                                        |
 | C2-ZC canonical cutover            | **Complete**             | [PR #564](https://github.com/kazormia296/Grimodex/pull/564) merged the accepted candidate (`base 201f8968f324bef1341282c625aee3fb164ea401`, `head 2c1bc67c749eb90e4d441099bfa9bc7ea6ee950e`, `tree e7dff96286be3f111d9130cf89faf37929b88f17`, merge `0e62b40b622652f203690968d308b837e1481a33`). Quick/verify, Rust 17/17, Verify 13/13, Full run `cb03f6fb-b711-4377-bf7b-a5bd23c7ce79`, product journeys 26/26 allPassed/allClean, runtime performance, and Sol final all passed. |
 | First Retrieval Vertical Slice     | **Partial**              | L0〜L5のRelated Scenes、Evidence navigation、失効・復旧は[PR #567](https://github.com/kazormia296/Grimodex/pull/567)で、A2 Entity／Relation reviewの限定範囲は[PR #591](https://github.com/kazormia296/Grimodex/pull/591)で通常準備 → Evidence確認 → immutable Revisionへの明示Decision → 対象別cold reopenまで完了した。#608で内部Graph reader、共通snapshot Packing、attempt／receipt／recoveryと標準ビルド証跡producerが、#609で実Open／Restore hookが、#611でD-final内部候補が、#610でC-query workerがmasterに入った。C-resourceの受入れは [C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md) に記録し、HOLDを解除済み（条件：CR-1（#636）のmergeと最終headのQuick・PR checks・lane 6本のgreen。CR-1 の squash commit：750741183cf4d75ccf18b3904a5751b762284bda。U7（2026-10-13のユーザー決定）により Full は merge 後の master で走らせる。台帳の未充足はHOLDのまま）だが、履歴authority、Graph先本文の開示、Graphの製品評価はHOLD。GraphとAI送信は未activate、downstream threat modelはdraft、残るL6〜L9の製品接続・受入れとNIR-1全体受入れは未完了である。R0の評価母集団・契約行・PR-P固定性能gateとGraph-integrated recheck pending/Holdは履歴として保持する。 |
-| Living Story Bible product Epics   | **Planned**              | Correction Memory, live Structure Health, Change Review, reports, graph exploration, and Map proposals are defined below.                                                                                                                                                                                                                                                                                                                                                           |
+| Living Story Bible product Epics   | **Planned**              | Correction Memory, live Structure Health, Change Review, reports, graph exploration, and Map proposals are defined below. 2026-12-14: first versions of relation paths and the places map are planned for the next release (see the order change above). |
 
 ## Critical path
 
@@ -107,6 +108,8 @@ Map draft proposals and later visualization products
 ```
 
 The ordering after PR #536 remains intentional: **Consumer granularity → Finding identity → lifecycle activation → Application re-key → canonical cutover**. Those joins, including the C2-ZC authority switch, are complete. NIR-1 L0〜L5 are merged in PR #567; the standalone PR-P performance gate is resolved and only Graph-integrated recheck pending/Hold remains. L6〜L9 are the next planned runtime lanes. #572 merged the typed foundational runtime, while production runtime integration/activation for that range and L6〜L9 acceptance remain incomplete. NIR-1 overall acceptance remains incomplete, and its implementation must not reopen C2-ZC or smuggle another authority into NIR-0 certification.
+
+**Order exception (2026-12-14).** The first versions of relation paths and the places map run outside this chain, on the current `codex_relations` table ([M5 関係パスと M6 場所の地図の起案](m5-relation-paths-m6-places-map-design-draft.md)). The chain above is unchanged for everything else.
 
 **ERM v1 の位置（2026-11-23 の注記。起案者の見立てで、条件つき。図の順序は変えない）。** 上の図の「Codex Entity / Relation projection migration」は M2-D1 である。「ERM v1」はこの roadmap の語ではなく、M3 の ERM-0〜ERM-1（下の「Epic P0-A」節）のうち最初に作る版を指す。正本は [ADR 改訂案の draft](nir1-identity-correction-adr-amendment-draft.md) で、その案では規則の型を `must-link-surface` だけにし、作者が宣言した「この表記はこの項目」を既存の Codex 抽出の照合 `matchExistingEntity`（`src/features/codex/extraction/existingEntityMatcher.ts`）に当てる。
 
@@ -580,6 +583,8 @@ Each wave must provide:
 
 The default order may change only when evaluation evidence shows a safer or higher-value bounded slice. Such a change updates this roadmap; it does not silently create a parallel semantic authority.
 
+**波の順の注記（2026-12-14、利用者の指示による並行化）。** 利用者は D2〜D4 を並行で再開するよう指示し、D2・D3・D4 のすべてを次の版の条件にした（2026-12-14、問 271・273）。上の「順の変更は評価の根拠がある時だけ」は、この決定には当てていない。順は、共通の土台（同一性の宣言と比較の key の検査）、公開版の互換の試験（D3、次に D4。同じ fixture の file を触るので直列）、各 wave の単位。持ち主は、D2 と土台が年表の担当、D3 が M3 の担当、D4 が M4 の担当。D4 は、D2・D3 の未確定の仕組みに依存しない単位から進める。各 wave の受入れの項目は変えず、波ごとの別の authority も作らない。
+
 ---
 
 # Milestone M3 — Living Codex Core
@@ -764,6 +769,8 @@ The UI is named **変更レビュー**, not Auto Sync. It never silently rewrite
 
 **State:** Planned; may start after live provenance and Freshness labels are available
 
+2026-12-14: 次の版の範囲には入らない（後回し。移し先は未定）。
+
 ### Templates
 
 - **Story Bible** — people, places, organizations, items, concepts, and relationships.
@@ -796,7 +803,9 @@ This is distinct from Portable Narrative IR Export. A human-readable report is a
 
 ## Epic P2: Relation Path Explorer
 
-**State:** Planned after graph retrieval and Relation migration
+**State:** First version planned for the next release (user decision 2026-12-14); the full scope below still waits for graph retrieval and Relation migration
+
+**First version (2026-12-14).** 今の Codex の関係の上で、2 項目の間の道を作者が調べ、作者が選んだ道や AI の道具を通して AI に渡せるようにする（[M5 関係パスと M6 場所の地図の起案](m5-relation-paths-m6-places-map-design-draft.md)）。根拠を開くこと、Phase・作中の時間などの絞り込み、AI の候補の併記は、この下の範囲に残す。
 
 ### Capabilities
 
@@ -818,7 +827,9 @@ This is distinct from Portable Narrative IR Export. A human-readable report is a
 
 ## Epic F1: Codex-to-Map draft generation
 
-**State:** Deferred
+**State:** Places map (first version) planned for the next release (user decision 2026-12-14); other proposals deferred
+
+**First version (2026-12-14).** 下の「First scope」と違う点：包含は Codex の項目の親子から読み、場所どうしの関係は作者の書いた名前のまま全部を線にする（`contains`／`adjacent` の種類は足さない）。新しいボードを作り、既存の Map には触れない（別の preview Proposal は作らない）。詳しくは [M5 関係パスと M6 場所の地図の起案](m5-relation-paths-m6-places-map-design-draft.md)。
 
 ### First scope
 

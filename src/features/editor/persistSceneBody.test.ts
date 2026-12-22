@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getSchema } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import StarterKit from "@tiptap/starter-kit";
+import { ForeshadowPayoffMark } from "@/features/foreshadow/marks/ForeshadowPayoffMark";
+import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import type { BeatMention } from "@/features/editor/beat/extractBeatMentions";
 import {
   getCurrentWorkspaceIdentity,
@@ -23,7 +27,11 @@ import {
 // the mutable mock state must live inside vi.hoisted().
 const h = vi.hoisted(() => ({
   state: {
-    treeNodes: [] as Array<{ id: string; sourceUri?: string }>,
+    treeNodes: [] as Array<{
+      id: string;
+      sourceUri?: string;
+      nodeType?: "scene" | "note";
+    }>,
     codexEntries: [] as Array<{ id: string; name?: string }>,
     activeChatSceneId: null as string | null,
     fileBacked: false,
@@ -36,6 +44,7 @@ const h = vi.hoisted(() => ({
     contentUpdatedAt: "2026-07-13T00:00:01.000Z",
   })),
   saveAuthorshipSpans: vi.fn(async () => {}),
+  getSceneForeshadowBaseVersions: vi.fn(() => ({ "cached-foreshadow": 7 })),
   saveForeshadowAnchors: vi.fn(async () => []),
   saveAnnotationAnchors: vi.fn(async () => {}),
   extractBeatMentions: vi.fn<(doc: ProseMirrorNode) => BeatMention[]>(() => []),
@@ -59,16 +68,19 @@ const h = vi.hoisted(() => ({
   refreshContextLayers: vi.fn(() => Promise.resolve()),
   scheduleEditorAnalysisTask: vi.fn(),
   runTimelapseBodyWrite: vi.fn(),
-  runTimelapseBodyReplacement: vi.fn(),
+  runOrdinaryTimelapseBodyReplacement: vi.fn(),
   runTimelapseEditorBodyWrite: vi.fn(),
-  runTimelapseMutation: vi.fn(),
+  runOrdinaryTimelapseMutation: vi.fn(),
   deriveSceneAiRatio: vi.fn(() => 37 as number | undefined),
-  deriveSceneBodySnapshot: vi.fn((_doc: ProseMirrorNode) => ({
+  deriveSceneBodySnapshot: vi.fn<
+    typeof import("./sceneBodySnapshot").deriveSceneBodySnapshot
+  >(() => ({
     contentJson: JSON.stringify({ type: "doc", content: [] }),
     charCount: 42,
     placedBeatPreview: null,
     unplacedBeatsDoc: "[]",
     unplacedBeatPreview: null,
+    unplacedBeatIds: [],
     authorshipSpans: [],
     foreshadowSetups: [],
     foreshadowPayoffs: [],
@@ -80,7 +92,7 @@ const h = vi.hoisted(() => ({
   })),
   saveSceneBodyBundle: vi.fn(async (_payload: unknown) => ({
     placedBeatPreview: null,
-    unplacedBeatPreview: null,
+    unplacedBeatPreview: null as string | null,
     contentVersion: 2,
     contentUpdatedAt: "2026-07-28T00:00:00.000Z",
     dbTransactionCount: 1,
@@ -105,9 +117,6 @@ vi.mock("@/lib/debugLog", () => ({
 }));
 vi.mock("@/features/editor/charCountForBody", () => ({
   countSceneBodyChars: () => 42,
-}));
-vi.mock("@/features/editor/beat/unplacedBeatsStore", () => ({
-  useUnplacedBeatsStore: { getState: () => ({ getBeats: () => [] }) },
 }));
 // persistSceneBody はチェーン単位の内側で非チェーンの saveSceneContentInner を
 // 呼ぶ (公開 saveSceneContent だと自己 await デッドロック)。mock fn の名前は
@@ -138,7 +147,7 @@ vi.mock("@/features/attribution/api", () => ({
   saveAuthorshipSpans: h.saveAuthorshipSpans,
 }));
 vi.mock("@/features/foreshadow/saveAnchors", () => ({
-  getSceneForeshadowBaseVersions: vi.fn(() => ({})),
+  getSceneForeshadowBaseVersions: h.getSceneForeshadowBaseVersions,
   saveForeshadowAnchors: h.saveForeshadowAnchors,
 }));
 vi.mock("@/features/post-effect/syncAnnotations", () => ({
@@ -189,50 +198,33 @@ vi.mock("@/features/editor/sceneBodySnapshot", () => ({
 vi.mock("@/features/editor/sceneBodyBundleApi", () => ({
   saveSceneBodyBundle: h.saveSceneBodyBundle,
 }));
-vi.mock("@/features/timelapse/recorder", () => ({
+vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/timelapse/recorder")>()),
   getRecorderSessionId: () => "scene-recorder-session",
   recordChangeEvent: h.recordChangeEvent,
 }));
-vi.mock("@/features/timelapse/bodyWriteMode", () => ({
-  runTimelapseBodyWrite: (
-    input: unknown,
-    callbacks: {
-      commit: (coverage: undefined) => Promise<unknown>;
-      project: (committed: unknown) => Promise<unknown>;
-    },
-  ) => {
-    h.runTimelapseBodyWrite(input, callbacks);
-    return callbacks.commit(undefined).then(callbacks.project);
-  },
-  runTimelapseBodyReplacement: (
-    input: unknown,
-    callbacks: {
-      commit: () => Promise<unknown>;
-      project: (committed: unknown) => Promise<unknown>;
-    },
-  ) => {
-    h.runTimelapseBodyReplacement(input, callbacks);
-    return callbacks.commit().then(callbacks.project);
-  },
-  runTimelapseEditorBodyWrite: (
-    input: unknown,
-    callbacks: {
-      commit: () => Promise<unknown>;
-      project: (committed: unknown) => Promise<unknown>;
-    },
-  ) => {
-    h.runTimelapseEditorBodyWrite(input, callbacks);
-    return callbacks.commit().then(callbacks.project);
-  },
-  runTimelapseMutation: (
-    projectId: string,
-    operation: () => Promise<unknown>,
-    options?: unknown,
-  ) => {
-    h.runTimelapseMutation(projectId, operation, options);
-    return operation();
-  },
-}));
+vi.mock("@/features/timelapse/bodyWriteMode", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/timelapse/bodyWriteMode")>();
+  return {
+    ...actual,
+    runTimelapseBodyWrite: h.runTimelapseBodyWrite.mockImplementation(
+      actual.runTimelapseBodyWrite,
+    ),
+    runOrdinaryTimelapseBodyReplacement:
+      h.runOrdinaryTimelapseBodyReplacement.mockImplementation(
+        actual.runOrdinaryTimelapseBodyReplacement,
+      ),
+    runTimelapseEditorBodyWrite:
+      h.runTimelapseEditorBodyWrite.mockImplementation(
+        actual.runTimelapseEditorBodyWrite,
+      ),
+    runOrdinaryTimelapseMutation:
+      h.runOrdinaryTimelapseMutation.mockImplementation(
+        actual.runOrdinaryTimelapseMutation,
+      ),
+  };
+});
 vi.mock("@/features/matrix/matrixDataVersion", () => ({
   bumpMatrixDataVersion: h.bumpMatrixDataVersion,
 }));
@@ -243,10 +235,24 @@ vi.mock("@/lib/treeNodeMutationRegistry", () => ({
 
 import {
   _resetBodyMentionScanSchedulerForTests,
-  persistSceneBody,
+  persistSceneBody as persistSceneBodyWithBeats,
 } from "@/features/editor/persistSceneBody";
 import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  _resetTimelapseGenesisBarriersForTests,
+  beginTimelapseGenesisBarrier,
+  getTimelapseGenesisDegradation,
+  registerTimelapseGenesisRetry,
+  settleCurrentTimelapseGenesisBeforeQuiescence,
+} from "@/features/timelapse/genesisBarrier";
+
+/** 未配置ビートを対象にしない試験は、空の列を渡す。 */
+const persistSceneBody = (
+  id: string,
+  doc: ProseMirrorNode,
+  options: Partial<Parameters<typeof persistSceneBodyWithBeats>[2]> = {},
+) => persistSceneBodyWithBeats(id, doc, { unplacedBeatsDoc: "[]", ...options });
 
 const DOC_JSON = { type: "doc", content: [] };
 const fakeDoc = { toJSON: () => DOC_JSON } as unknown as ProseMirrorNode;
@@ -279,6 +285,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  _resetTimelapseGenesisBarriersForTests();
   publishCurrentProjectId(null);
   setCurrentWorkspaceIdentity(null);
   _resetSceneBodyCommitRegistryForTests();
@@ -316,6 +323,45 @@ describe("persistSceneBody — committed-body publication", () => {
 });
 
 describe("persistSceneBody — DB-native scene", () => {
+  it.each([
+    ["本文のあるビート", "展開の案", '["展開の案"]'],
+    ["空のビート", "", null],
+  ])(
+    "渡した未配置ビートを列の値のまま書き、preview を作る（%s）",
+    async (_name, text, preview) => {
+      h.state.electron = true;
+      const unplacedBeatsDoc = JSON.stringify([
+        { id: "beat-1", content: [{ type: "text", text }] },
+      ]);
+
+      h.saveSceneBodyBundle.mockResolvedValueOnce({
+        placedBeatPreview: null,
+        unplacedBeatPreview: preview,
+        contentVersion: 2,
+        contentUpdatedAt: "2026-07-28T00:00:00.000Z",
+        dbTransactionCount: 1,
+        foreshadowRows: [],
+      });
+      await persistSceneBodyWithBeats("scene-1", fakeDoc, { unplacedBeatsDoc });
+
+      expect(h.saveSceneBodyBundle.mock.calls[0][0]).not.toHaveProperty(
+        "unplacedBeatIds",
+      );
+      expect(h.setNodePreview).toHaveBeenCalledWith("scene-1", {
+        placed: null,
+        unplaced: preview,
+        unplacedBeatIds: text ? ["beat-1"] : [],
+      });
+
+      expect(h.saveSceneBodyBundle).toHaveBeenCalledWith(
+        expect.objectContaining({
+          unplacedBeatsDoc,
+          unplacedBeatPreview: preview,
+        }),
+      );
+    },
+  );
+
   it("serializes an Electron tree save once and returns that exact durable snapshot", async () => {
     h.state.electron = true;
     const toJSON = vi.fn(() => DOC_JSON);
@@ -325,6 +371,7 @@ describe("persistSceneBody — DB-native scene", () => {
       placedBeatPreview: null,
       unplacedBeatsDoc: "[]",
       unplacedBeatPreview: null,
+      unplacedBeatIds: [],
       authorshipSpans: [],
       foreshadowSetups: [],
       foreshadowPayoffs: [],
@@ -354,6 +401,93 @@ describe("persistSceneBody — DB-native scene", () => {
     });
   });
 
+  it.each(["note", "scene"] as const)(
+    "handles marks with missing or inconsistent versions and separated payoffs in a %s",
+    async (nodeType) => {
+      h.state.electron = true;
+      h.state.treeNodes = [{ id: "scene-1", nodeType }];
+      const { deriveSceneBodySnapshot } = await vi.importActual<
+        typeof import("./sceneBodySnapshot")
+      >("./sceneBodySnapshot");
+      h.deriveSceneBodySnapshot.mockImplementationOnce(deriveSceneBodySnapshot);
+      const schema = getSchema([
+        StarterKit,
+        ForeshadowSetupMark,
+        ForeshadowPayoffMark,
+      ]);
+      const setup = schema.marks.foreshadowSetup;
+      const payoff = schema.marks.foreshadowPayoff;
+      const doc = schema.node("doc", null, [
+        schema.node("paragraph", null, [
+          schema.text("版なし", [
+            setup.create({ setupId: "setup-1", foreshadowId: "fs-1" }),
+          ]),
+          schema.text("初版", [
+            setup.create({
+              setupId: "setup-2",
+              foreshadowId: "fs-2",
+              baseVersion: 1,
+            }),
+          ]),
+          schema.text("別版", [
+            setup.create({
+              setupId: "setup-3",
+              foreshadowId: "fs-2",
+              baseVersion: 2,
+            }),
+          ]),
+          schema.text("回収", [
+            payoff.create({ foreshadowId: "fs-3", baseVersion: 3 }),
+          ]),
+          schema.text("間隔"),
+          schema.text("回収", [
+            payoff.create({ foreshadowId: "fs-3", baseVersion: 3 }),
+          ]),
+        ]),
+      ]);
+
+      await persistSceneBody("scene-1", doc);
+
+      expect(h.saveSceneBodyBundle).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contentJson: JSON.stringify(doc.toJSON()),
+          foreshadowSetups: [
+            { id: "setup-1", foreshadowId: "fs-1", fromPos: 1, toPos: 4 },
+            {
+              id: "setup-2",
+              foreshadowId: "fs-2",
+              fromPos: 4,
+              toPos: 6,
+              baseVersion: 1,
+            },
+            {
+              id: "setup-3",
+              foreshadowId: "fs-2",
+              fromPos: 6,
+              toPos: 8,
+              baseVersion: 2,
+            },
+          ],
+          foreshadowPayoffs: [
+            { foreshadowId: "fs-3", fromPos: 8, toPos: 10, baseVersion: 3 },
+            {
+              foreshadowId: "fs-3",
+              fromPos: 12,
+              toPos: 14,
+              baseVersion: 3,
+            },
+          ],
+          foreshadowBaseVersions: {
+            "cached-foreshadow": 7,
+            "fs-2": 2,
+            "fs-3": 3,
+          },
+          includeSidecars: true,
+        }),
+      );
+    },
+  );
+
   it("Electron uses one derived snapshot and one domain IPC for content + sidecars", async () => {
     h.state.electron = true;
 
@@ -371,6 +505,7 @@ describe("persistSceneBody — DB-native scene", () => {
         origin: "human",
         includeSidecars: true,
         contentJson: JSON.stringify(DOC_JSON),
+        foreshadowBaseVersions: { "cached-foreshadow": 7 },
         charCount: 42,
         updatedAt: expect.any(String),
       }),
@@ -415,7 +550,7 @@ describe("persistSceneBody — DB-native scene", () => {
 
     await persistSceneBody("scene-1", fakeDoc, { preexistingDraft: true });
 
-    expect(h.runTimelapseBodyReplacement).toHaveBeenCalledWith(
+    expect(h.runOrdinaryTimelapseBodyReplacement).toHaveBeenCalledWith(
       expect.objectContaining({
         projectId: "proj-1",
         preexistingDraft: true,
@@ -446,13 +581,14 @@ describe("persistSceneBody — DB-native scene", () => {
       expect(h.runTimelapseEditorBodyWrite).toHaveBeenCalledWith(
         {
           projectId: "proj-1",
+          allowDegraded: true,
           documentIdentity: IDENTITY,
           preexistingDraft: true,
         },
         expect.anything(),
       );
       expect(h.runTimelapseBodyWrite).not.toHaveBeenCalled();
-      expect(h.runTimelapseBodyReplacement).not.toHaveBeenCalled();
+      expect(h.runOrdinaryTimelapseBodyReplacement).not.toHaveBeenCalled();
     });
 
     it("T-2：hold を開く（runTimelapseEditorBodyWrite の呼び出し）は doc の捕捉・serialize と同じ同期区間にある（top-level に await が入ったら落ちる）", () => {
@@ -478,7 +614,7 @@ describe("persistSceneBody — DB-native scene", () => {
       });
 
       expect(h.runTimelapseEditorBodyWrite).toHaveBeenCalledTimes(1);
-      expect(h.runTimelapseBodyReplacement).not.toHaveBeenCalled();
+      expect(h.runOrdinaryTimelapseBodyReplacement).not.toHaveBeenCalled();
     });
 
     it("file-backed の場面でも、descriptor の identity（storage: file）どおりの key で hold を開く", async () => {
@@ -504,7 +640,7 @@ describe("persistSceneBody — DB-native scene", () => {
       });
 
       expect(h.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
-      expect(h.runTimelapseBodyReplacement).toHaveBeenCalledTimes(1);
+      expect(h.runOrdinaryTimelapseBodyReplacement).toHaveBeenCalledTimes(1);
     });
 
     it("identity と receipt があっても writer が無ければ従来の fence（外部の呼び手の既定は外部）", async () => {
@@ -529,7 +665,7 @@ describe("persistSceneBody — DB-native scene", () => {
       });
 
       expect(h.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
-      expect(h.runTimelapseBodyReplacement).toHaveBeenCalledTimes(1);
+      expect(h.runOrdinaryTimelapseBodyReplacement).toHaveBeenCalledTimes(1);
     });
 
     it("web 経路（Electron でない）では writer を見ない", async () => {
@@ -539,8 +675,24 @@ describe("persistSceneBody — DB-native scene", () => {
       });
 
       expect(h.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
-      expect(h.runTimelapseMutation).toHaveBeenCalledTimes(1);
+      expect(h.runOrdinaryTimelapseMutation).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("saves foreshadow sidecars of a note in the browser fallback", async () => {
+    h.state.treeNodes = [{ id: "scene-1", nodeType: "note" }];
+
+    await persistSceneBody("scene-1", fakeDoc);
+
+    expect(h.saveForeshadowAnchors).toHaveBeenCalledWith("scene-1", fakeDoc);
+    expect(h.saveAuthorshipSpans).toHaveBeenCalledWith("scene-1", fakeDoc);
+    expect(h.saveAnnotationAnchors).toHaveBeenCalledWith(
+      "proj-1",
+      "scene-1",
+      fakeDoc,
+    );
+    expect(h.upsertSceneBeatMentions).toHaveBeenCalledWith("scene-1", []);
+    expect(h.upsertSceneBeatPovOverrides).toHaveBeenCalledWith("scene-1", []);
   });
 
   it("forwards the loaded OCC version through the browser fallback", async () => {
@@ -616,6 +768,22 @@ describe("persistSceneBody — DB-native scene", () => {
         },
       ],
     );
+  });
+
+  it("does not mark a scene as scanned when its text cannot be matched", async () => {
+    h.state.codexEntries = [{ id: "codex-1" }];
+    h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+    h.upsertSceneBodyMentions.mockImplementationOnce(() =>
+      Promise.reject(new Error("matcher unavailable")),
+    );
+
+    await persistSceneBody("scene-1", {
+      toJSON: () => DOC_JSON,
+    } as unknown as ProseMirrorNode);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(h.upsertSceneBodyMentions).toHaveBeenCalledTimes(1);
+    expect(h.recordBodyMentionScans).not.toHaveBeenCalled();
   });
 
   it("coalesces deferred body mention scans to the latest saved document", async () => {
@@ -775,6 +943,47 @@ describe("persistSceneBody — DB-native scene", () => {
     );
     expect(h.recordChangeEvent).not.toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    "persists a headless AI edit without replay steps after degradation (Electron: %s)",
+    async (electron) => {
+      h.state.electron = electron;
+      const projectId = "proj-1";
+      beginTimelapseGenesisBarrier(projectId).fail(new Error("first failure"));
+      const unregister = registerTimelapseGenesisRetry(
+        async () => {
+          const error = new Error("retry failed");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
+      try {
+        await settleCurrentTimelapseGenesisBeforeQuiescence({
+          allowDegraded: true,
+        });
+        expect(getTimelapseGenesisDegradation(projectId)).toBeTruthy();
+        await persistSceneBody("scene-1", fakeDoc, {
+          origin: "ai-apply",
+          timelapseSteps: [{ stepType: "replace", from: 1, to: 1 }],
+        });
+        if (electron) {
+          expect(h.saveSceneBodyBundle).toHaveBeenCalledOnce();
+          const payload = h.saveSceneBodyBundle.mock.calls[0]?.[0];
+          expect(payload).toMatchObject({
+            origin: "ai-apply",
+            contentJson: JSON.stringify(DOC_JSON),
+          });
+          expect(payload).not.toHaveProperty("timelapseSteps");
+        } else {
+          expect(h.saveSceneContent).toHaveBeenCalledOnce();
+        }
+        expect(h.recordChangeEvent).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
+    },
+  );
 
   it("retains renderer replay capture only for the non-Native compatibility path", async () => {
     const steps = [{ stepType: "replace", from: 1, to: 1 }];

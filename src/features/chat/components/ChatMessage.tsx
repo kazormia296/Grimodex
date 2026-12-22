@@ -52,6 +52,7 @@ interface ParsedMetadata {
   cost?: number;
   codex_items?: unknown[];
   codex_warnings?: string[];
+  stop_reason?: unknown;
   /** 応答が出力の上限などで途中で切れた。 */
   output_truncated?: boolean;
 }
@@ -125,6 +126,10 @@ function ChatMessageImpl({
   );
   const messageContent = streamingContent ?? msg.content;
   const parsedMeta = useMemo(() => parseMetadata(msg.metadata), [msg.metadata]);
+  const stopReason =
+    isAssistant && parsedMeta.stop_reason === "approval_timeout"
+      ? parsedMeta.stop_reason
+      : undefined;
   const isSummary = "summary_id" in parsedMeta;
   // 一部モデルが本文に吐き出す擬似ツール記法 (<tool_call>/<tool_response>) を
   // 描画・コピー・挿入・履歴の全消費前に除去する。生は DB に保持（可逆）。
@@ -144,6 +149,16 @@ function ChatMessageImpl({
   const citations =
     isAssistant && !isSummary ? (parsedMeta.citations ?? []) : [];
   const ragCost = isAssistant && !isSummary ? parsedMeta.cost : undefined;
+  const showOnlyStopReason =
+    stopReason !== undefined &&
+    !safeContent.trim() &&
+    !isSummary &&
+    !toolCalls.length &&
+    !thinkingBlocks.length &&
+    !citations.length &&
+    !(Array.isArray(parsedMeta.codex_items) && parsedMeta.codex_items.length) &&
+    !parsedMeta.codex_warnings?.length &&
+    !parsedMeta.output_truncated;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const codexComponents = useCodexMarkdownComponents();
@@ -238,11 +253,13 @@ function ChatMessageImpl({
         className={
           msg.role === "user"
             ? "max-w-[85%] rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground"
-            : "max-w-[95%] rounded-lg bg-muted px-3 py-2 text-sm text-foreground"
+            : showOnlyStopReason
+              ? "max-w-[95%]"
+              : "max-w-[95%] rounded-lg bg-muted px-3 py-2 text-sm text-foreground"
         }
         onContextMenu={handleContextMenu}
       >
-        {isAssistant && isSummary ? (
+        {showOnlyStopReason ? null : isAssistant && isSummary ? (
           <SummaryBlock summary={messageContent} />
         ) : isAssistant ? (
           <>
@@ -412,7 +429,9 @@ function ChatMessageImpl({
             {messageContent}
           </p>
         )}
-        {(isAssistant || isUser) && <MessageBadge messageId={msg.id} />}
+        {(isAssistant || isUser) && (
+          <MessageBadge messageId={msg.id} stopReason={stopReason} />
+        )}
       </div>
     </div>
   );

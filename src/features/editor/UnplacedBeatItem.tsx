@@ -1,7 +1,8 @@
-import { useRef, useState, useCallback, useEffect } from "react";
+import { useRef, useState, useCallback, useLayoutEffect } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
 import { Plugin, Selection } from "@tiptap/pm/state";
+import type { Fragment } from "@tiptap/pm/model";
 import { GripVertical, MoreVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSortable } from "@dnd-kit/sortable";
@@ -13,6 +14,7 @@ import {
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { createUnplacedBeatExtensions } from "@/features/editor/beat/createUnplacedBeatExtensions";
 import { placeBeatAtEnd } from "@/features/editor/beat/beatOperations";
+import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import { generateBeatOnce } from "@/features/editor/beat/generateBeatOnce";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { BEAT_TYPES } from "@/features/editor/beat/beatTypes";
@@ -21,51 +23,49 @@ import type { Editor as TiptapEditor } from "@tiptap/core";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
 import { blockUnplacedBeatEditing } from "./inlineAi/inlineAiPeerGuard";
 import { resetEditorHistory } from "./editorDocumentLoad";
+import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
+import { getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
+import { hasWrittenBeats } from "./sceneVersionHandoff";
+import {
+  installCompositionIdleListener,
+  isEditorComposing,
+} from "./pendingForeshadowRefresh";
+import {
+  isUnplacedBeatLoading,
+  useUnplacedBeatLoading,
+} from "./beat/unplacedBeatLoad";
 
 /** 置き場に欄を合わせる transaction の印。利用者の編集ではないので、差し止めを通す。 */
 const FOLLOW_STORE_META = "unplacedBeatFollowStore";
 
 /**
- * 欄の外の編集（Grid の編集、分割表示の相手の欄の打鍵）に欄を合わせる。合わせないと、次の打鍵が
- * 古い文で置き場を上書きして、その編集が消える。読込みや保存の失敗の巻き戻しで置き場が古い内容に
- * 戻った時は合わせない。打った文が置き場から消えた欄は、欄の文を消す編集には合わせない
- * （呼び手が除く）。合わせると打った文が消える。
+ * 欄の外の編集（Grid の編集、分割表示の相手の欄の打鍵）に欄の表示を合わせる。
+ * 読込みでは、DB の基点と一致する表示だけを直す。
+ * 打った文がある欄は、置き場の中身に合わせる編集の対象にしない（呼び手が除く）。
  *
  * - 置き場へは書き戻さない（emitUpdate: false）。
- * - undo の記録は切る。残すと、Ctrl+Z が前の文（消した文字も）を戻して置き場に書く。
- *   resetEditorHistory は plugin の状態を作り直すが、この欄には失って困る状態が無い。
- * - 差し替えるのは先頭の段落の中身だけ。置き場に無い 2 段落目は欄に残す。先頭がリストなどで
- *   中身を差し替えられない欄は触らない。
- * - 日本語の変換中は差し替えず false を返す。呼び手が変換の後にもう一度呼ぶ。
+ * - undo の記録は切る（この欄の差し替えは、置き場の undo の履歴に載せない）。
+ *   resetEditorHistory は plugin の状態を作り直す。この欄に保つべき状態は無い。
+ * - 欄は段落 1 つ（createUnplacedBeatExtensions）。差し替えるのはその中身だけ。
+ * - 変換中は呼ばない。欄の schema で照合した中身をそのまま使う。
  */
-function followStoredContent(
-  editor: TiptapEditor,
-  content: UnplacedBeat["content"],
-) {
-  if (editor.isDestroyed || editor.view.composing) return false;
-  // 置き場に書くのは先頭の段落の中身だけ。省いた属性の違いで差し替えないよう、欄の schema で
-  // 読んでから比べる。
-  const next = readBeatDoc(editor, content)?.firstChild;
+function followStoredContent(editor: TiptapEditor, next: Fragment) {
   const shown = editor.state.doc.firstChild;
-  if (
-    next &&
-    shown?.isTextblock &&
-    shown.type.validContent(next.content) &&
-    !shown.content.eq(next.content)
-  ) {
+  if (shown && !shown.content.eq(next)) {
     const tr = editor.state.tr
-      .replaceWith(1, 1 + shown.content.size, next.content)
+      .replaceWith(1, 1 + shown.content.size, next)
       .setMeta(FOLLOW_STORE_META, true)
+      // 当てる中身の ai／unknown の印は、打鍵の引継ぎとして外させない。
+      .setMeta("programmaticInsert", true)
       .setMeta("preventUpdate", true);
     // 打っていない欄は caret を先頭へ。末尾のままだと、文が @ で終わる時にこの面にも候補が開く。
     if (!editor.isFocused) tr.setSelection(Selection.atStart(tr.doc));
     editor.view.dispatch(tr);
     resetEditorHistory(editor.view);
   }
-  return true;
 }
 
-/** 欄の schema で読めない中身（段落に入らないリストなど）は欄に当てない（null）。 */
+/** 欄の schema で読めない中身（知らない node など）は欄に当てない（null）。 */
 function readBeatDoc(editor: TiptapEditor, content: UnplacedBeat["content"]) {
   try {
     const doc = editor.schema.nodeFromJSON(toBeatDoc(content));
@@ -83,12 +83,13 @@ function readBeatDoc(editor: TiptapEditor, content: UnplacedBeat["content"]) {
 function compareShown(editor: TiptapEditor, content: UnplacedBeat["content"]) {
   const next = readBeatDoc(editor, content)?.firstChild?.content;
   const shown = editor.state.doc.firstChild?.content;
-  if (!next || !shown) return { same: false, insertsOnly: false };
+  if (!next || !shown) return null;
   const start = shown.findDiffStart(next);
-  if (start === null) return { same: true, insertsOnly: true };
+  if (start === null) return { next, same: true, insertsOnly: true };
   const end = shown.findDiffEnd(next);
   // 同じ字が続く所を消すと、前後の一致が重なって end.a <= start になる。短くならないことも見る。
   return {
+    next,
     same: false,
     insertsOnly: next.size >= shown.size && !!end && end.a <= start,
   };
@@ -137,8 +138,13 @@ export function UnplacedBeatItem({
   const keepsOwnTextRef = useRef(false);
   // 今の変換で欄の文が変わったか。変わっていれば、確定の後は欄の文を残す。
   const typedInCompositionRef = useRef(false);
-  const followRef = useRef<() => void>(() => {});
-  const settleCompositionRef = useRef<() => void>(() => {});
+  const followRef = useRef<(phase?: "end" | "idle") => void>(() => {});
+  const settleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const resumeComposition = () => {
+    clearTimeout(settleTimer.current);
+    settleTimer.current = undefined;
+    return false;
+  };
 
   const handleUpdate = useCallback(
     ({
@@ -190,65 +196,115 @@ export function UnplacedBeatItem({
     editorProps: {
       handleDOMEvents: {
         compositionstart: () => {
-          typedInCompositionRef.current = false;
-          return false;
+          if (!settleTimer.current) typedInCompositionRef.current = false;
+          return resumeComposition();
         },
+        compositionupdate: resumeComposition,
         compositionend: () => {
-          // ProseMirror が変換の結果を doc に当ててから比べる。
-          setTimeout(() => settleCompositionRef.current(), 30);
+          // 連続変換では、前の確定の timer を新しい確定で置き換える。
+          clearTimeout(settleTimer.current);
+          settleTimer.current = setTimeout(() => {
+            settleTimer.current = undefined;
+            followRef.current("end");
+          }, 30);
           return false;
         },
       },
     },
   });
 
-  useEffect(() => {
-    settleCompositionRef.current = () => {
-      if (!typedInCompositionRef.current) return followRef.current();
-      // 変換中に欄の外で変わっていた：確定した欄の文を置き場へ戻す。
-      if (
-        editor &&
-        !editor.isDestroyed &&
-        beat.content !== writtenContentRef.current
-      ) {
-        handleUpdate({ editor });
-      }
-    };
-    followRef.current = () => {
-      if (!editor || editor.isDestroyed) return;
+  useLayoutEffect(() => {
+    followRef.current = (phase) => {
+      if (!editor || editor.isDestroyed || settleTimer.current) return;
+      const comparison = compareShown(editor, beat.content);
+      if (phase === "end" && typedInCompositionRef.current && !comparison?.same)
+        return handleUpdate({ editor });
+      // 静止中は、欄の DOM で変換の終了を確認する。
+      if (!comparison || (editor.view.composing && phase !== "idle")) return;
+      const { next, same, insertsOnly } = comparison;
       const revision = unplacedBeatEditRevision(beat.content);
-      const { same, insertsOnly } = compareShown(editor, beat.content);
       if (revision <= seenRevisionRef.current) {
         // 自分の打鍵の戻り、読込み、巻き戻し。打った欄の文が置き場に無い間は残す。
         if (writtenContentRef.current) keepsOwnTextRef.current = !same;
+        else if (!same) {
+          const basis = getUnplacedBeatBasis(sceneId);
+          if (basis && hasWrittenBeats(sceneId, basis.doc))
+            followStoredContent(editor, next);
+        }
         return;
       }
       if (keepsOwnTextRef.current && !insertsOnly) return;
-      if (!followStoredContent(editor, beat.content)) return;
+      followStoredContent(editor, next);
       seenRevisionRef.current = revision;
       // 差し替えられなかった欄は、打った文を持ったまま。
-      if (!compareShown(editor, beat.content).same) return;
+      if (!editor.state.doc.firstChild?.content.eq(next)) return;
       keepsOwnTextRef.current = false;
       // 足すだけの追いつき方なら打った文は欄に残るので、控えも残す。
       if (!insertsOnly) writtenContentRef.current = null;
     };
     followRef.current();
-  }, [editor, beat.content, handleUpdate]);
+  }, [editor, sceneId, beat.content, handleUpdate]);
+
+  useLayoutEffect(() => {
+    if (!editor) return;
+    const remove = installCompositionIdleListener(editor, () => {
+      if (editor.view.composing) followRef.current("idle");
+    });
+    return () => {
+      clearTimeout(settleTimer.current);
+      settleTimer.current = undefined;
+      remove();
+    };
+  }, [sceneId, beat.id, editor]);
 
   useLicenseEditableSync(editor, locked);
 
+  // 欄の先頭の段落が置き場の中身と違う間は、通常の表示へ版を引き継がせない（次の保存が拒まれる）。
+  // 変換中と確定の直後、打った文が置き場から消えた欄が当たる。引き継ぐと、
+  // 欄が後で置き場へ書く文が版の検査を通り、Grid の分を消す。欄の schema で読めない中身
+  // （欄に無い型など）は Grid が書いた分ではない（Grid は文字だけを書く）ので、打った文が残る時だけ止める。
+  useLayoutEffect(
+    () =>
+      holdSceneVersionHandoff(sceneId, (forAi) => {
+        if (!editor || editor.isDestroyed) return false;
+        if (forAi && isEditorComposing(editor)) return true;
+        const stored = useUnplacedBeatsStore
+          .getState()
+          .getBeats(sceneId)
+          .find((item) => item.id === beat.id);
+        if (!stored) return true;
+        const comparison = compareShown(editor, stored.content);
+        return comparison
+          ? !comparison.same
+          : !!forAi || keepsOwnTextRef.current;
+      }),
+    [sceneId, beat.id, editor],
+  );
+
   const handlePlaceAtEnd = useCallback(() => {
-    if (mainEditor) placeBeatAtEnd(mainEditor, sceneId, beat);
+    // Grid の保存中の仮の文を本文へ持ち出さない（失敗した時に戻せなくなる）。
+    if (mainEditor && !isGridBeatMutationRunning(sceneId))
+      placeBeatAtEnd(mainEditor, sceneId, beat);
     setMenuOpen(false);
   }, [mainEditor, sceneId, beat]);
 
-  const handlePlaceAtEndAndGenerate = useCallback(() => {
+  const placing = useRef(false);
+  const handlePlaceAtEndAndGenerate = useCallback(async () => {
     setMenuOpen(false);
-    if (!mainEditor || !placeBeatAtEnd(mainEditor, sceneId, beat)) return;
-    void generateBeatOnce(mainEditor, beat.id, sceneId);
+    // Grid の保存中は仮の文を本文へ持ち出さない（置く操作と同じ）。
+    if (!mainEditor || placing.current || isGridBeatMutationRunning(sceneId))
+      return;
+    placing.current = true;
+    try {
+      await generateBeatOnce(mainEditor, beat, sceneId);
+    } finally {
+      placing.current = false;
+    }
   }, [mainEditor, sceneId, beat]);
 
+  const loading = useUnplacedBeatLoading(sceneId);
   const handleDuplicate = useCallback(() => {
+    if (isUnplacedBeatLoading(sceneId)) return;
     addBeat(sceneId, { ...beat, id: crypto.randomUUID() });
     setMenuOpen(false);
   }, [addBeat, beat, sceneId]);
@@ -401,8 +457,9 @@ export function UnplacedBeatItem({
               <button
                 type="button"
                 role="menuitem"
+                disabled={loading}
                 onClick={handleDuplicate}
-                className="block w-full px-3 py-1.5 text-left hover:bg-primary hover:text-primary-foreground"
+                className="block w-full px-3 py-1.5 text-left hover:bg-primary hover:text-primary-foreground disabled:opacity-50"
               >
                 {t("editor.beat.unplacedMenuItems.duplicate")}
               </button>

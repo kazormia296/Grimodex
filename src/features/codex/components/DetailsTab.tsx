@@ -3,17 +3,25 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
+import {
+  summaryLF,
+  summaryPlainOrNull,
+} from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
 import { extractPlainText } from "../prosemirrorTextExtractor";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
+import type { SynopsisContentOwner } from "@/features/chat/synopsisContentOwner";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
+import { writtenVersionOf } from "@/features/codex/writtenVersion";
+import { getPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { useCodexStore } from "../codexStore";
+import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { resolveCodexState } from "../phaseResolver";
 import type { TemporalAnchor } from "../phaseResolver";
@@ -22,31 +30,61 @@ import {
   resolvePhaseEditState,
 } from "../context/resolveApplicablePhases";
 import { useAutoSave } from "@/hooks/useAutoSave";
+import { isCenterBodyClaimed } from "@/features/editor/centerBodyClaims";
+import {
+  assertPhaseStillBased,
+  rejectPhaseDraft,
+  requestPhaseChoice,
+  settlePhaseDraft,
+  usePhaseDraftRestore,
+  type PhaseDraft,
+  type PhaseDraftField,
+} from "./phaseDraftRestore";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import {
   createEditorInstanceId,
   type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
-import type { LoadedEditorBinding } from "@/features/editor/document/types";
-import {
-  announcePersistedBinding,
-  registerPersistedBindingHandler,
-  unregisterPersistedBindingHandler,
-} from "@/features/editor/editorSaveRegistry";
+import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
+  isDraftConflict,
+  type ExternalEditConflict,
 } from "@/features/concurrency/externalWriteStore";
+import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
+import { useDropPhaseDraftConflicts } from "@/features/concurrency/useDetailDraftConflict";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { rootCause } from "@/lib/debugLog";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
 
+type PhaseConflict = ExternalEditConflict & {
+  documentKey: DetailDraftSource & { kind: "codex"; phaseId: string };
+};
+
+function phaseConflicts(conflicts: ExternalEditConflict[], entryId: string) {
+  return conflicts.filter((conflict): conflict is PhaseConflict => {
+    const key = conflict.documentKey;
+    return key?.kind === "codex" && key.id === entryId && key.phaseId !== null;
+  });
+}
+
+function hasSaveableDraft(drafts: Map<string, PhaseDraft>) {
+  return [...drafts.values()].some((draft) => !draft.needsChoice);
+}
+
 interface DetailsTabProps {
   entry: CodexEntry;
+  summaryOwner: SynopsisContentOwner;
+  draftContextModeRef: React.RefObject<string>;
+  /** Base の表示用の平文。 */
   summary: string;
+  /** 表示中の概要を読み出した行が空の文書だったか。 */
+  summaryFromBlankDoc?: boolean;
   onSummaryChange: (value: string) => void;
   onContentChange: (
     content: string,
@@ -75,7 +113,10 @@ interface DetailsTabProps {
 
 export function DetailsTab({
   entry,
+  summaryOwner,
+  draftContextModeRef,
   summary,
+  summaryFromBlankDoc,
   onSummaryChange,
   onContentChange,
   onExternalSync,
@@ -92,6 +133,32 @@ export function DetailsTab({
   const { t } = useTranslation();
   const emptyContent = !entry.content || entry.content === "{}";
   const [isGenerating, setIsGenerating] = useState(false);
+  const summaryHidden = (
+    draftMode: string,
+    {
+      entries,
+      selectedEntry,
+      completionTargets,
+    }: ReturnType<typeof useCodexStore.getState>,
+  ) => {
+    const hiddenEntry = (row: CodexEntry) =>
+      row.id === entry.id &&
+      row.projectId === entry.projectId &&
+      isCodexContextModeHiddenFromAi(row.contextMode);
+    return (
+      isCodexContextModeHiddenFromAi(draftMode) ||
+      (selectedEntry !== null && hiddenEntry(selectedEntry)) ||
+      entries.some(hiddenEntry) ||
+      completionTargets.some(
+        (row) =>
+          row.id === entry.id &&
+          isCodexContextModeHiddenFromAi(row.contextMode ?? ""),
+      )
+    );
+  };
+  const hideGenerateSummary = useCodexStore((s) =>
+    summaryHidden(entry.contextMode, s),
+  );
 
   // プレビューフェーズ管理（codexStore にリフトアップ済み — wide mode の中央 EditorPane と共有）
   const previewPhaseId = useCodexStore(
@@ -132,11 +199,11 @@ export function DetailsTab({
     () =>
       currentPhaseResolution
         ? resolvePhaseEditState(currentPhaseResolution, {
-            summary: entry.summary ?? null,
+            summary: null,
             content: entry.content ?? "{}",
           })
         : null,
-    [currentPhaseResolution, entry.summary, entry.content],
+    [currentPhaseResolution, entry.content],
   );
   const activePhase = activePhaseEditState?.targetPhase ?? null;
   const activeResolvedDetailValues = useMemo(() => {
@@ -172,7 +239,7 @@ export function DetailsTab({
 
     return resolveCodexState(
       {
-        summary: entry.summary ?? null,
+        summary: null,
         content: entry.content ?? "{}",
         contextMode: entry.contextMode ?? "mentioned",
       },
@@ -189,7 +256,6 @@ export function DetailsTab({
     detailOverrides,
     sceneTimeIndex,
     resolutionMode,
-    entry.summary,
     entry.content,
     entry.contextMode,
   ]);
@@ -199,61 +265,51 @@ export function DetailsTab({
   const isActivePhaseSummaryMode = !isPreviewMode && activePhase !== null;
   const isActivePhaseContentMode = !isPreviewMode && activePhase !== null;
   const [phaseContentReloadToken, setPhaseContentReloadToken] = useState(0);
-  const phaseVersionsRef = useRef(new Map<string, number>());
+  const phaseBasesRef = useRef<Partial<Record<PhaseDraftField, string | null>>>(
+    {},
+  );
   const phaseWriteTailsRef = useRef(new Map<string, Promise<void>>());
   const phaseQueuedWritesRef = useRef(new Map<string, number>());
   const phaseEditorInstanceIdRef = useRef(createEditorInstanceId("phase-mini"));
-  const pendingPhaseSummariesRef = useRef(
-    new Map<string, { value: string; initialVersion: number }>(),
-  );
-  const pendingPhaseContentsRef = useRef(
-    new Map<string, { value: string; initialVersion: number }>(),
-  );
+  const pendingPhaseSummariesRef = useRef(new Map<string, PhaseDraft>());
+  const pendingPhaseContentsRef = useRef(new Map<string, PhaseDraft>());
+  const phaseRetiredRef = useRef(false);
+  const reloadsRef = useRef(new Map<string, { explicit: boolean }>());
+  const [reloadPending, setReloadPending] = useState(false);
+  /** 保持の実行中の時期（時期 id → 重なる保持の数）。出し直しの effect はこの時期を飛ばす。 */
+  const keepingPhaseIdsRef = useRef(new Map<string, number>());
+  /** 保持が終わるたびに進める。出し直しの effect を、保持の終わりにもう一度走らせる。 */
+  const [keepSettled, setKeepSettled] = useState(0);
   const activePhaseId = isActivePhaseContentMode
     ? (activePhase?.id ?? null)
     : null;
-  const activePhaseDocumentKey = useMemo<DocumentKey | null>(
+  /** 今表示している phase。保存先を読む間に切り替わるので、読んだ後はこれを見る。 */
+  const shownPhaseIdRef = useRef(activePhaseId);
+  shownPhaseIdRef.current = activePhaseId;
+  const activePhaseDocumentKey = useMemo<DetailDraftSource | null>(
     () =>
       activePhaseId
         ? { kind: "codex", id: entry.id, phaseId: activePhaseId }
         : null,
     [activePhaseId, entry.id],
   );
-  const entryPhaseConflict = useExternalWriteStore((state) =>
-    state.conflicts.find(
-      (conflict) =>
-        conflict.documentKey?.kind === "codex" &&
-        conflict.documentKey.id === entry.id &&
-        conflict.documentKey.phaseId !== null,
-    ),
-  );
-  // Keep a conflict-staged Phase as the session owner even if scene/preview
-  // navigation changes which Phase is currently rendered. Otherwise the old
-  // paused drafts remain queued with no banner capable of resolving them.
-  const phaseSessionDocumentKey =
-    entryPhaseConflict?.documentKey?.kind === "codex"
-      ? entryPhaseConflict.documentKey
-      : activePhaseDocumentKey;
+  const conflicts = useExternalWriteStore((state) => state.conflicts);
+  const found = phaseConflicts(conflicts, entry.id);
+  // ほかの Phase が先頭になっても未解決の下書きの帯は閉じない。
+  const entryPhaseConflict =
+    found.find((conflict) => !isDraftConflict(conflict)) ?? found[0];
   const phaseSessionId =
-    phaseSessionDocumentKey?.kind === "codex"
-      ? phaseSessionDocumentKey.phaseId
-      : null;
-  const phaseSessionDocumentStateKey = phaseSessionDocumentKey
-    ? externalDocumentStateKey(phaseSessionDocumentKey)
-    : null;
-  const phaseSessionReloadNonce = useExternalWriteStore((state) =>
-    phaseSessionDocumentStateKey
-      ? (state.reloadNonce[phaseSessionDocumentStateKey] ?? 0)
-      : 0,
+    entryPhaseConflict?.documentKey.phaseId ?? activePhaseId;
+  const draftConflict = found.find(
+    (c) => c.documentKey.phaseId === phaseSessionId && isDraftConflict(c),
   );
+  const rootRef = useRef<HTMLDivElement>(null);
+  const readComposition = useCompositionActivity(rootRef);
+  useDropPhaseDraftConflicts(entry.id);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
-  const seenPhaseReloadRef = useRef({
-    stateKey: phaseSessionDocumentStateKey,
-    nonce: phaseSessionReloadNonce,
-  });
 
   const documentKeyForPhase = useCallback(
-    (phaseId: string): DocumentKey => ({
+    (phaseId: string): DetailDraftSource => ({
       kind: "codex",
       id: entry.id,
       phaseId,
@@ -290,62 +346,32 @@ export function DetailsTab({
     [documentKeyForPhase],
   );
 
-  useEffect(() => {
-    if (!activePhase || !activePhaseId) return;
-    // Capture the version when this Phase editor session becomes active.
-    // Same-id store refreshes must not advance the base under a stale buffer.
-    phaseVersionsRef.current.set(activePhaseId, activePhase.version ?? 0);
-    // intentional: reset only when the active Phase identity changes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePhaseId]);
-
-  useEffect(() => {
-    if (!activePhaseDocumentKey || !activePhaseId) return;
-    const instanceId = phaseEditorInstanceIdRef.current;
-    const handlePeerSave = (binding: LoadedEditorBinding) => {
-      if (
-        binding.kind === "codex" &&
-        binding.id === entry.id &&
-        binding.phaseId === activePhaseId
-      ) {
-        phaseVersionsRef.current.set(
-          activePhaseId,
-          Math.max(
-            phaseVersionsRef.current.get(activePhaseId) ?? 0,
-            binding.loadedVersion,
-          ),
-        );
-        clearPhaseDirtyIfSettled(activePhaseId);
-      }
-    };
-    registerPersistedBindingHandler(
-      activePhaseDocumentKey,
-      instanceId,
-      handlePeerSave,
-    );
-    return () =>
-      unregisterPersistedBindingHandler(
-        activePhaseDocumentKey,
-        instanceId,
-        handlePeerSave,
-      );
-  }, [
-    activePhaseDocumentKey,
-    activePhaseId,
-    clearPhaseDirtyIfSettled,
-    entry.id,
-  ]);
-
   const persistPhasePatch = useCallback(
     (
       phaseId: string,
-      initialVersion: number,
-      data: Parameters<typeof updatePhase>[1],
+      field: PhaseDraftField,
+      draft: PhaseDraft,
       context?: QuiescenceProviderFlushOptions,
     ) => {
-      if (!phaseVersionsRef.current.has(phaseId)) {
-        phaseVersionsRef.current.set(phaseId, initialVersion);
-      }
+      const drafts =
+        field === "summary"
+          ? pendingPhaseSummariesRef.current
+          : pendingPhaseContentsRef.current;
+      // 待機・照合中の打ち直しは新しい予約へ。送出後の追記は settlePhaseDraft が残す。
+      const snapshot = { ...draft };
+      const data =
+        field === "summary"
+          ? { summaryOverride: snapshot.value }
+          : { contentOverride: snapshot.value };
+      const view = {
+        documentKey: documentKeyForPhase(phaseId),
+        entryId: entry.id,
+        isRetired: () => phaseRetiredRef.current,
+        isCurrent: () =>
+          drafts.get(phaseId) === draft &&
+          draft.reservation === snapshot.reservation &&
+          !draft.needsChoice,
+      };
       phaseQueuedWritesRef.current.set(
         phaseId,
         (phaseQueuedWritesRef.current.get(phaseId) ?? 0) + 1,
@@ -356,22 +382,66 @@ export function DetailsTab({
         .catch(() => {})
         .then(async () => {
           let failureCause: unknown;
-          const baseVersion =
-            phaseVersionsRef.current.get(phaseId) ?? initialVersion;
-          const updated = await updatePhase(phaseId, data, {
-            baseVersion,
-            ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
-            onFailure: (cause) => {
-              failureCause = cause;
-            },
-          });
+          const historyVersion = () =>
+            usePhaseStore
+              .getState()
+              .phasesByEntry[entry.id]?.find((phase) => phase.id === phaseId)
+              ?.version ?? -1;
+          const attempt = async () => {
+            if (!view.isCurrent()) return;
+            const baseVersion = await assertPhaseStillBased(
+              field,
+              phaseId,
+              snapshot,
+              view,
+            );
+            if (baseVersion === undefined || !view.isCurrent()) return;
+            // store は Undo の元を一覧から取る。古い段と外の保存をつながない。
+            // 一覧が先なら、送る版を替えずに書込み側の照合に任せる。
+            if (historyVersion() < baseVersion) {
+              await loadPhasesForEntry(entry.id);
+              if (!view.isCurrent()) return;
+              if (historyVersion() < baseVersion) {
+                toast.error(t("phase.updateFailed"));
+                throw new AlreadyNotifiedSaveError(
+                  `phase history unavailable: ${phaseId}`,
+                );
+              }
+            }
+            let conflict = false;
+            const updated = await updatePhase(phaseId, data, {
+              baseVersion,
+              callerNotifiesConflict: true,
+              ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
+              onFailure: (cause) => {
+                failureCause = cause;
+              },
+              onConflict: () => {
+                conflict = true;
+              },
+            });
+            return { updated, baseVersion, conflict };
+          };
+          let result = await attempt();
+          if (result?.conflict) result = await attempt();
+          if (!result || (result.conflict && !view.isCurrent())) return;
+          const { updated, baseVersion, conflict } = result;
           if (!updated) {
+            if (conflict) rejectPhaseDraft(phaseId, view);
             throw new AlreadyNotifiedSaveError(
               `phase save not persisted: ${phaseId}`,
               { cause: failureCause },
             );
           }
-          phaseVersionsRef.current.set(phaseId, updated.version ?? 0);
+          // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
+          const written = writtenVersionOf(updated);
+          if (
+            drafts.get(phaseId) === draft &&
+            shownPhaseIdRef.current === phaseId
+          ) {
+            phaseBasesRef.current[field] = snapshot.value;
+          }
+          settlePhaseDraft(drafts, phaseId, draft, snapshot);
           const documentKey: DocumentKey = {
             kind: "codex",
             id: updated.entryId,
@@ -384,11 +454,12 @@ export function DetailsTab({
               kind: "codex",
               id: updated.entryId,
               phaseId,
-              loadedVersion: updated.version ?? 0,
+              loadedVersion: written,
             },
             undefined,
             undefined,
             data.contentOverride === undefined ? baseVersion : undefined,
+            baseVersion,
           );
           return updated;
         })
@@ -410,95 +481,121 @@ export function DetailsTab({
       );
       return run;
     },
-    [updatePhase],
+    [documentKeyForPhase, entry.id, loadPhasesForEntry, t, updatePhase],
   );
 
-  // フェーズsummaryのローカル状態（入力ラグ防止）
-  const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(
-    activePhaseEditState?.summary ?? "",
+  // 平文に戻すのは Phase の保存値だけ。継承した Base の prop や下書きはそのまま出す。
+  const phaseSummary = useMemo(
+    () => summaryPlainOrNull(activePhaseEditState?.summary ?? null) ?? summary,
+    [activePhaseEditState?.summary, summary],
   );
+  const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(phaseSummary);
   // アクティブフェーズが変わったときにローカル状態を同期
   useEffect(() => {
-    setPhaseSummaryLocal(activePhaseEditState?.summary ?? "");
-    // intentional: sync only when phase identity changes, not on value update
+    // 同じ ID の一覧更新では、表示していない値を打ち始めの土台にしない。
+    if (activePhase && activePhaseId) {
+      phaseBasesRef.current = {
+        summary: activePhase.summaryOverride,
+        content: activePhase.contentOverride,
+      };
+    }
+    // 保存できていない下書きがある phase は、保存先でなく下書きを出す。
+    setPhaseSummaryLocal(
+      (activePhase &&
+        pendingPhaseSummariesRef.current.get(activePhase.id)?.value) ??
+        phaseSummary,
+    );
+    // intentional: sync only when phase identity changes, not on value update.
+    // activePhaseId はプレビューの開閉でも変わる。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePhase?.id]);
+  }, [activePhase?.id, activePhaseId]);
 
-  // 中央が閉じて読み直した行は、版と要約を組で受ける。要約の下書き（未保存、
-  // 失敗中）がある間は欄を残し、版も進めない（保存は版の拒否になり、通知が出る）。
+  // 中央を閉じて読み直した時も、表示を差し替える欄だけ土台を替える。
   useEffect(() => {
     if (!bodyReloadToken || !activePhase || !activePhaseId) return;
+    phaseBasesRef.current.content = activePhase.contentOverride;
     if (pendingPhaseSummariesRef.current.has(activePhaseId)) return;
-    phaseVersionsRef.current.set(activePhaseId, activePhase.version ?? 0);
-    setPhaseSummaryLocal(activePhaseEditState?.summary ?? "");
+    phaseBasesRef.current.summary = activePhase.summaryOverride;
+    setPhaseSummaryLocal(phaseSummary);
     // intentional: only when the body was re-read
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bodyReloadToken]);
 
-  // Phase summaryの自動保存（1秒デバウンス）
+  const phaseRetireOptions = {
+    onActivate: () => {
+      phaseRetiredRef.current = false;
+    },
+    onRetire: () => {
+      phaseRetiredRef.current = true;
+      reloadsRef.current.clear();
+    },
+  };
+  const requirePhaseFollowUp = useCallback(
+    (draft: PhaseDraft) => {
+      if (draft.needsChoice) {
+        throw new AlreadyNotifiedSaveError("Phase reload unresolved");
+      }
+      if (draft.reservation?.scheduled === false) {
+        toast.error(t("phase.updateFailed"));
+        throw new AlreadyNotifiedSaveError("Phase save not queued");
+      }
+    },
+    [t],
+  );
+  const savePhaseDrafts = async (
+    field: PhaseDraftField,
+    context?: QuiescenceProviderFlushOptions,
+  ) => {
+    const drafts =
+      field === "summary"
+        ? pendingPhaseSummariesRef.current
+        : pendingPhaseContentsRef.current;
+    // 同じ巡回の前の Phase を待つ間に、後ろの予約が替わることもある。
+    const pending = Array.from(
+      drafts,
+      ([id, draft]) => [id, draft, draft.reservation] as const,
+    );
+    for (const [id, draft, reservation] of pending) {
+      if (
+        drafts.get(id) !== draft ||
+        draft.reservation !== reservation ||
+        draft.needsChoice
+      ) {
+        continue;
+      }
+      const saved = await persistPhasePatch(id, field, draft, context);
+      clearPhaseDirtyIfSettled(id);
+      if (saved && field === "content") onBodySaved?.();
+    }
+    // 破棄未確定・追従予約の拒否を AutoSave の成功にしない。
+    for (const draft of drafts.values()) requirePhaseFollowUp(draft);
+  };
+  const phaseSummaryAutoSave = useAutoSave(
+    (context) => savePhaseDrafts("summary", context),
+    1000,
+    phaseRetireOptions,
+  );
   const {
     schedule: schedulePhaseSummarySave,
     cancel: cancelPhaseSummarySave,
     pause: pausePhaseSummarySave,
     resume: resumePhaseSummarySave,
     flush: flushPhaseSummarySave,
-  } = useAutoSave(
-    useCallback(
-      async (context?: QuiescenceProviderFlushOptions) => {
-        const pending = [...pendingPhaseSummariesRef.current.entries()];
-        for (const [phaseId, snapshot] of pending) {
-          await persistPhasePatch(
-            phaseId,
-            snapshot.initialVersion,
-            {
-              summaryOverride: snapshot.value,
-            },
-            context,
-          );
-          if (pendingPhaseSummariesRef.current.get(phaseId) === snapshot) {
-            pendingPhaseSummariesRef.current.delete(phaseId);
-          }
-          clearPhaseDirtyIfSettled(phaseId);
-        }
-      },
-      [clearPhaseDirtyIfSettled, persistPhasePatch],
-    ),
-    1000,
-  );
+  } = phaseSummaryAutoSave;
 
-  // Phase content uses the same per-Phase write chain and loaded version as
-  // summary, so the two debounce lanes cannot issue parallel CAS writes.
+  // 概要と本文は別のタイマーから同じ Phase の直列処理へ入る。
+  const phaseContentAutoSave = useAutoSave(
+    (context) => savePhaseDrafts("content", context),
+    2000,
+    { ...phaseRetireOptions, detachedOwner: () => `codex:${entry.id}` },
+  );
   const {
     schedule: schedulePhaseContentSave,
     cancel: cancelPhaseContentSave,
     pause: pausePhaseContentSave,
     resume: resumePhaseContentSave,
     flush: flushPhaseContentSave,
-  } = useAutoSave(
-    useCallback(
-      async (context?: QuiescenceProviderFlushOptions) => {
-        const pending = [...pendingPhaseContentsRef.current.entries()];
-        for (const [phaseId, snapshot] of pending) {
-          await persistPhasePatch(
-            phaseId,
-            snapshot.initialVersion,
-            {
-              contentOverride: snapshot.value,
-            },
-            context,
-          );
-          if (pendingPhaseContentsRef.current.get(phaseId) === snapshot) {
-            pendingPhaseContentsRef.current.delete(phaseId);
-          }
-          clearPhaseDirtyIfSettled(phaseId);
-          onBodySaved?.();
-        }
-      },
-      [clearPhaseDirtyIfSettled, onBodySaved, persistPhasePatch],
-    ),
-    2000,
-    { detachedOwner: () => `codex:${entry.id}` },
-  );
+  } = phaseContentAutoSave;
 
   useEffect(() => {
     if (!phaseBodyFlushes) return;
@@ -518,7 +615,7 @@ export function DetailsTab({
   }, [flushPhaseContentSave, flushPhaseSummarySave, phaseBodyFlushes]);
 
   useEffect(() => {
-    if (hasEntryPhaseConflict) {
+    if (hasEntryPhaseConflict || reloadPending) {
       pausePhaseSummarySave();
       pausePhaseContentSave();
     } else {
@@ -527,161 +624,376 @@ export function DetailsTab({
     }
   }, [
     hasEntryPhaseConflict,
+    reloadPending,
     pausePhaseContentSave,
     pausePhaseSummarySave,
     resumePhaseContentSave,
     resumePhaseSummarySave,
   ]);
 
-  const refreshPhaseBinding = useCallback(
-    async (phaseId: string, allowMissing = false) => {
-      await (phaseWriteTailsRef.current.get(phaseId) ?? Promise.resolve());
-      await loadPhasesForEntry(entry.id);
-
-      const phaseState = usePhaseStore.getState();
-      const latest = phaseState.phasesByEntry[entry.id]?.find(
-        (phase) => phase.id === phaseId,
-      );
-      if (!latest) {
-        if (allowMissing) {
-          return { latest: null, editState: null };
-        }
-        throw new Error(`Phase '${phaseId}' no longer exists`);
-      }
-      phaseVersionsRef.current.set(phaseId, latest.version ?? 0);
-
-      const resolution = activeSceneId
-        ? resolveApplicablePhases({
-            phases: phaseState.phasesByEntry[entry.id] ?? [],
-            index: phaseState.sceneTimeIndex,
-            mode: phaseState.resolutionMode,
-            anchor: { kind: "scene", sceneId: activeSceneId },
-          })
-        : null;
-      return {
-        latest,
-        editState: resolution
-          ? resolvePhaseEditState(resolution, {
-              summary: entry.summary ?? null,
-              content: entry.content ?? "{}",
-            })
-          : null,
-      };
+  // 保存できなかった下書きを、開き直した欄へ戻す（問 90）。
+  const markPhaseEdited = usePhaseDraftRestore({
+    entryId: entry.id,
+    activePhaseId,
+    fields: {
+      summary: {
+        drafts: pendingPhaseSummariesRef.current,
+        autoSave: phaseSummaryAutoSave,
+        canRestore: () => !readOnly && !reloadsRef.current.has(activePhaseId!),
+        show: setPhaseSummaryLocal,
+      },
+      content: {
+        drafts: pendingPhaseContentsRef.current,
+        autoSave: phaseContentAutoSave,
+        // 中央が本文を持つ間は戻さない。
+        canRestore: () =>
+          !readOnly &&
+          !reloadsRef.current.has(activePhaseId!) &&
+          !bodyWriteBlocked &&
+          !isCenterBodyClaimed("codex", entry.id),
+        show: () => setPhaseContentReloadToken((token) => token + 1),
+      },
     },
-    [activeSceneId, entry.content, entry.id, entry.summary, loadPhasesForEntry],
+    markDirty: markPhaseDirty,
+    clearDirtyIfSettled: clearPhaseDirtyIfSettled,
+  });
+
+  const phaseBinding = (phaseId: string, allowMissing = false) => {
+    const phaseState = usePhaseStore.getState();
+    const latest = phaseState.phasesByEntry[entry.id]?.find(
+      (phase) => phase.id === phaseId,
+    );
+    if (!latest) {
+      if (allowMissing) {
+        return { latest: null, summaryValue: "" };
+      }
+      throw new Error(`Phase '${phaseId}' no longer exists`);
+    }
+
+    const resolution = activeSceneId
+      ? resolveApplicablePhases({
+          phases: phaseState.phasesByEntry[entry.id] ?? [],
+          index: phaseState.sceneTimeIndex,
+          mode: phaseState.resolutionMode,
+          anchor: { kind: "scene", sceneId: activeSceneId },
+        })
+      : null;
+    const editState = resolution
+      ? resolvePhaseEditState(resolution, {
+          summary: null,
+          content: entry.content ?? "{}",
+        })
+      : null;
+    return {
+      latest,
+      summaryValue:
+        editState?.targetPhase?.id === phaseId
+          ? (summaryPlainOrNull(editState.summary) ?? summary)
+          : (summaryPlainOrNull(latest.summaryOverride) ?? ""),
+    };
+  };
+  const bindingRef = useRef(phaseBinding);
+  bindingRef.current = phaseBinding;
+  const refreshPhaseBinding = useCallback(
+    async (phaseId: string) => {
+      await phaseWriteTailsRef.current.get(phaseId);
+      await loadPhasesForEntry(entry.id);
+    },
+    [entry.id, loadPhasesForEntry],
   );
 
-  useEffect(() => {
-    if (seenPhaseReloadRef.current.stateKey !== phaseSessionDocumentStateKey) {
-      seenPhaseReloadRef.current = {
-        stateKey: phaseSessionDocumentStateKey,
-        nonce: phaseSessionReloadNonce,
-      };
-      return;
-    }
-    if (!phaseSessionDocumentKey || !phaseSessionId) return;
-    if (seenPhaseReloadRef.current.nonce === phaseSessionReloadNonce) return;
-    seenPhaseReloadRef.current.nonce = phaseSessionReloadNonce;
-
-    let cancelled = false;
-    void (async () => {
-      try {
-        const { latest, editState } = await refreshPhaseBinding(
-          phaseSessionId,
-          true,
-        );
-        if (cancelled) return;
-
-        pendingPhaseSummariesRef.current.delete(phaseSessionId);
-        pendingPhaseContentsRef.current.delete(phaseSessionId);
-        if (latest && activePhaseId === phaseSessionId) {
-          setPhaseSummaryLocal(
-            editState?.targetPhase?.id === phaseSessionId
-              ? (editState.summary ?? "")
-              : (latest.summaryOverride ?? ""),
-          );
-          setPhaseContentReloadToken((token) => token + 1);
-        }
-        useEditorSessionStore
-          .getState()
-          .setDocumentDirty(
-            phaseSessionDocumentKey,
-            false,
-            phaseEditorInstanceIdRef.current,
-          );
-        useExternalWriteStore.getState().shiftConflict(phaseSessionDocumentKey);
-      } catch (error) {
-        if (cancelled) return;
-        toast.error(t("autoSave.failed", { reason: rootCause(error) }));
+  const stopPhaseDrafts = useCallback((id: string) => {
+    for (const drafts of [
+      pendingPhaseSummariesRef.current,
+      pendingPhaseContentsRef.current,
+    ]) {
+      const pending = drafts.get(id);
+      if (pending) {
+        pending.needsChoice = true;
+        delete pending.reservation;
       }
-    })();
+    }
+  }, []);
 
+  useEffect(() => {
+    let active = true;
+    // 合図が届いた時の衝突を控える。中央が帯を外しても、選択した読取りは続ける。
+    const unsubscribe = useExternalWriteStore.subscribe((state, previous) => {
+      if (state.reloadNonce === previous.reloadNonce) return;
+      const changed = (key: DocumentKey) => {
+        const encoded = externalDocumentStateKey(key);
+        return (
+          state.reloadNonce[encoded] > (previous.reloadNonce[encoded] ?? 0)
+        );
+      };
+      const conflicts = phaseConflicts(state.conflicts, entry.id);
+      const selected = conflicts.find((c) => changed(c.documentKey));
+      const key = selected?.documentKey ?? activePhaseDocumentKey;
+      if (key?.kind !== "codex" || !key.phaseId || !changed(key)) return;
+      const id = key.phaseId;
+      const explicit = !!selected;
+      const reloads = reloadsRef.current;
+      if (!explicit && reloads.get(id)?.explicit) return;
+      const reload = { explicit };
+      reloads.set(id, reload);
+      const current = () => reloads.get(id) === reload && (explicit || active);
+      const original = conflicts.filter(
+        (c) =>
+          c.documentKey.phaseId === id &&
+          (c === selected || isDraftConflict(c)),
+      );
+      const summaries = pendingPhaseSummariesRef.current;
+      const contents = pendingPhaseContentsRef.current;
+      if (explicit) {
+        stopPhaseDrafts(id);
+        // 先頭の競合で消費した予約と、入力時に拒まれた予約を欄ごとに戻す。
+        if (hasSaveableDraft(summaries)) schedulePhaseSummarySave();
+        if (hasSaveableDraft(contents)) schedulePhaseContentSave();
+        setReloadPending(true);
+      }
+      const generation = readComposition().generation;
+      const hasDraft = () => summaries.has(id) || contents.has(id);
+      const verify = hasDraft();
+      void (async () => {
+        try {
+          await refreshPhaseBinding(id);
+          if (!current()) return;
+          // 一覧の失敗は store が吸収する。破棄前に対象行の版または不存在を確かめる。
+          const row = verify ? await getPhase(id) : undefined;
+          if (!current()) return;
+          const { latest, summaryValue } = bindingRef.current(id, true);
+          if (verify && row?.version !== latest?.version) {
+            toast.error(t("codex.store.loadFailed"));
+            return;
+          }
+          const external = useExternalWriteStore.getState();
+          const replaced =
+            selected &&
+            phaseConflicts(external.conflicts, entry.id).some(
+              (c) =>
+                c.documentKey.phaseId === id &&
+                !original.includes(c) &&
+                (!isDraftConflict(selected) || isDraftConflict(c)),
+            );
+          if (replaced) return;
+          // 選択時に予約を外したので、今ある予約は同じ文への打ち直しでも新しい入力。
+          const composition = readComposition();
+          if (
+            composition.isComposing ||
+            composition.generation !== generation ||
+            summaries.get(id)?.reservation ||
+            contents.get(id)?.reservation ||
+            (!explicit && hasDraft())
+          ) {
+            if (!explicit || !hasDraft()) requestPhaseChoice(entry.id, id);
+            return;
+          }
+          summaries.delete(id);
+          contents.delete(id);
+          if (!summaries.size) cancelPhaseSummarySave();
+          if (!contents.size) cancelPhaseContentSave();
+          if (latest && shownPhaseIdRef.current === id) {
+            phaseBasesRef.current = {
+              summary: latest.summaryOverride,
+              content: latest.contentOverride,
+            };
+            setPhaseSummaryLocal(summaryValue);
+            setPhaseContentReloadToken((token) => token + 1);
+          }
+          clearPhaseDirtyIfSettled(id);
+          for (const conflict of original) {
+            if (useExternalWriteStore.getState().conflicts.includes(conflict)) {
+              external.shiftConflict(conflict.documentKey);
+            }
+          }
+        } catch (error) {
+          if (current()) {
+            toast.error(t("autoSave.failed", { reason: rootCause(error) }));
+          }
+        } finally {
+          if (reloads.get(id) === reload) {
+            reloads.delete(id);
+            if (explicit) {
+              if (hasDraft()) requestPhaseChoice(entry.id, id);
+              setReloadPending([...reloads.values()].some((r) => r.explicit));
+            }
+          }
+        }
+      })();
+    });
     return () => {
-      cancelled = true;
+      active = false;
+      unsubscribe();
     };
   }, [
-    activePhaseId,
-    phaseSessionDocumentKey,
-    phaseSessionDocumentStateKey,
-    phaseSessionId,
-    phaseSessionReloadNonce,
+    activePhaseDocumentKey,
+    activeSceneId,
+    cancelPhaseContentSave,
+    cancelPhaseSummarySave,
+    clearPhaseDirtyIfSettled,
+    entry.id,
+    readComposition,
     refreshPhaseBinding,
+    schedulePhaseContentSave,
+    schedulePhaseSummarySave,
+    stopPhaseDrafts,
     t,
   ]);
 
-  const handlePhaseKeepMine = useCallback(async () => {
+  const keepPhaseMine = useCallback(async () => {
     if (!phaseSessionId) return;
+    // 保持より前に選んだ再読み込みだけ失効させ、読取り中の新しい選択は優先する。
+    const reloads = reloadsRef.current;
+    if (reloads.get(phaseSessionId)?.explicit) {
+      reloads.delete(phaseSessionId);
+      setReloadPending([...reloads.values()].some((r) => r.explicit));
+    }
     await refreshPhaseBinding(phaseSessionId);
-    if (bodyWriteBlocked && phaseSessionDocumentKey) {
-      // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
-      const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
-      if (summaryDraft) {
-        await persistPhasePatch(phaseSessionId, summaryDraft.initialVersion, {
-          summaryOverride: summaryDraft.value,
-        });
-        const pending = pendingPhaseSummariesRef.current;
-        if (pending.get(phaseSessionId) === summaryDraft) {
-          pending.delete(phaseSessionId);
+    if (reloads.get(phaseSessionId)?.explicit) {
+      throw new AlreadyNotifiedSaveError("Phase reload pending");
+    }
+    const { latest, summaryValue } = bindingRef.current(phaseSessionId);
+    if (!latest) return;
+    // 保持で選んだ値と、変更の有無を判定する元の土台は分けておく。
+    for (const [drafts, keptBase] of [
+      [pendingPhaseSummariesRef.current, latest.summaryOverride],
+      [pendingPhaseContentsRef.current, latest.contentOverride],
+    ] as const) {
+      const draft = drafts.get(phaseSessionId);
+      if (!draft) continue;
+      delete draft.needsChoice;
+      if (draft.value === draft.base && !draft.retyped) {
+        drafts.delete(phaseSessionId);
+      } else {
+        draft.keptBase = keptBase;
+      }
+    }
+    const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
+    // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
+    if (shownPhaseIdRef.current === phaseSessionId) {
+      if (!summaryDraft) {
+        phaseBasesRef.current.summary = latest.summaryOverride;
+        setPhaseSummaryLocal(summaryValue);
+      }
+      if (
+        !bodyWriteBlocked &&
+        !pendingPhaseContentsRef.current.has(phaseSessionId)
+      ) {
+        phaseBasesRef.current.content = latest.contentOverride;
+        setPhaseContentReloadToken((token) => token + 1);
+      }
+    }
+    clearPhaseDirtyIfSettled(phaseSessionId);
+    if (bodyWriteBlocked) {
+      const pending = pendingPhaseSummariesRef.current;
+      const checkHandoff = async (bodyUnchanged = true) => {
+        const row = bodyUnchanged ? await getPhase(phaseSessionId) : undefined;
+        if (
+          pending.has(phaseSessionId) ||
+          row?.entryId !== entry.id ||
+          row.contentOverride !== latest.contentOverride
+        ) {
+          if (phaseRetiredRef.current) toast.error(t("phase.editConflict"));
+          throw new AlreadyNotifiedSaveError("Phase keep needs another choice");
         }
+      };
+      // 中央は本文を照合せず版を取り直す。保持後の変更があれば渡さない。
+      if (summaryDraft) {
+        const saved = await persistPhasePatch(
+          phaseSessionId,
+          "summary",
+          summaryDraft,
+        );
+        if (pending.get(phaseSessionId) === summaryDraft)
+          requirePhaseFollowUp(summaryDraft);
         if (pending.size === 0) cancelPhaseSummarySave();
         clearPhaseDirtyIfSettled(phaseSessionId);
+        await checkHandoff(saved?.contentOverride === latest.contentOverride);
       }
-      await keepMineInStandaloneEditor(phaseSessionDocumentKey);
-      return;
+      const needsBodyChoice = await keepMineInStandaloneEditor(
+        documentKeyForPhase(phaseSessionId),
+        !!draftConflict,
+      );
+      // 中央が版を読む間の変更でも、共有の帯を外して本文の保存を再開しない。
+      if (!draftConflict) await checkHandoff();
+      return needsBodyChoice;
     }
-    if (pendingPhaseSummariesRef.current.has(phaseSessionId)) {
-      schedulePhaseSummarySave();
+    if (summaryDraft) {
+      summaryDraft.reservation = { scheduled: schedulePhaseSummarySave() };
     }
-    if (pendingPhaseContentsRef.current.has(phaseSessionId)) {
-      schedulePhaseContentSave();
+    const contentDraft = pendingPhaseContentsRef.current.get(phaseSessionId);
+    if (contentDraft) {
+      contentDraft.reservation = { scheduled: schedulePhaseContentSave() };
     }
   }, [
     bodyWriteBlocked,
     cancelPhaseSummarySave,
     clearPhaseDirtyIfSettled,
+    draftConflict,
+    entry.id,
     persistPhasePatch,
-    phaseSessionDocumentKey,
+    documentKeyForPhase,
     phaseSessionId,
     refreshPhaseBinding,
+    requirePhaseFollowUp,
     schedulePhaseContentSave,
     schedulePhaseSummarySave,
+    t,
   ]);
 
-  const handlePhaseReload = useCallback(() => {
-    cancelPhaseSummarySave();
-    cancelPhaseContentSave();
-  }, [cancelPhaseContentSave, cancelPhaseSummarySave]);
+  // 保持の実行中は、下の出し直しの effect が時期の帯を足さない。保持が終わった後に、
+  // 残った下書きの帯を戻すため、effect を走らせ直す（keepSettled）。
+  const handlePhaseKeepMine = useCallback(async () => {
+    if (!phaseSessionId) return;
+    const keeping = keepingPhaseIdsRef.current;
+    keeping.set(phaseSessionId, (keeping.get(phaseSessionId) ?? 0) + 1);
+    try {
+      return await keepPhaseMine();
+    } finally {
+      const left = (keeping.get(phaseSessionId) ?? 1) - 1;
+      if (left > 0) keeping.set(phaseSessionId, left);
+      else keeping.delete(phaseSessionId);
+      setKeepSettled((count) => count + 1);
+    }
+  }, [keepPhaseMine, phaseSessionId]);
+
+  // 古い欄の保持が後から終わると、選び直し待ちの帯まで外れる。帯がなければ出し直す。
+  useEffect(() => {
+    if (reloadPending || phaseRetiredRef.current) return;
+    for (const drafts of [
+      pendingPhaseSummariesRef.current,
+      pendingPhaseContentsRef.current,
+    ]) {
+      for (const [id, draft] of drafts) {
+        // 保持の実行中の時期は飛ばす。保持が終わった時に、keepSettled で走り直す。
+        if (keepingPhaseIdsRef.current.has(id)) continue;
+        // 一覧から消えた時期は出し直さない。既定の読取りは投げるので、無い時期を許す。
+        if (
+          draft.needsChoice &&
+          bindingRef.current(id, true).latest &&
+          !phaseConflicts(conflicts, entry.id).some(
+            (conflict) => conflict.documentKey.phaseId === id,
+          )
+        ) {
+          requestPhaseChoice(entry.id, id);
+        }
+      }
+    }
+  }, [conflicts, entry.id, keepSettled, reloadPending]);
 
   // Base contentを表示の折りたたみ状態
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
+  const baseSummary = summary;
+  const summaryEmpty = summary === "" && !summaryFromBlankDoc;
   const previewSummary =
     isPreviewMode && previewResolvedState != null
       ? previewResolvedState.summary
       : null;
   const hasPreviewSummary =
-    previewSummary != null && previewSummary !== (entry.summary ?? "");
+    previewSummary != null &&
+    summaryLF(previewSummary) !== summaryLF(baseSummary);
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
@@ -696,7 +1008,10 @@ export function DetailsTab({
   }-${bodyReloadToken}`;
 
   const contentForEditor = isActivePhaseContentMode
-    ? (activePhaseEditState?.content ?? "")
+    ? ((activePhase &&
+        pendingPhaseContentsRef.current.get(activePhase.id)?.value) ??
+      activePhaseEditState?.content ??
+      "")
     : emptyContent
       ? ""
       : entry.content;
@@ -709,20 +1024,44 @@ export function DetailsTab({
       ? previewResolvedState.content
       : null;
 
+  const editPhase = (
+    phaseId: string,
+    field: PhaseDraftField,
+    value: string,
+  ) => {
+    markPhaseDirty(phaseId);
+    markPhaseEdited(field, phaseId);
+    const [drafts, schedule] =
+      field === "summary"
+        ? [pendingPhaseSummariesRef.current, schedulePhaseSummarySave]
+        : [pendingPhaseContentsRef.current, schedulePhaseContentSave];
+    let draft = drafts.get(phaseId);
+    if (draft) {
+      draft.value = value;
+      // 打って土台へ戻した欄も、打ち直しとして数える。
+      if (value === draft.base) draft.retyped = true;
+    } else {
+      draft = { value, base: phaseBasesRef.current[field] };
+      drafts.set(phaseId, draft);
+    }
+    if (reloadsRef.current.get(phaseId)?.explicit) draft.needsChoice = true;
+    // 帯の出ている間に打った下書きは、閉じ直しても次の選択まで送らない（保持の実行中は保持が勝つ）。
+    const draftBanded = phaseConflicts(
+      useExternalWriteStore.getState().conflicts,
+      entry.id,
+    ).some((c) => c.documentKey.phaseId === phaseId && isDraftConflict(c));
+    if (draftBanded && !keepingPhaseIdsRef.current.has(phaseId))
+      draft.needsChoice = true;
+    draft.edits = (draft.edits ?? 0) + 1;
+    draft.reservation = { scheduled: schedule() };
+  };
+
   // Summary変更ハンドラ
   const handleSummaryChange = (value: string) => {
     if (isPreviewMode) return;
     if (isActivePhaseSummaryMode && activePhase) {
       setPhaseSummaryLocal(value);
-      markPhaseDirty(activePhase.id);
-      pendingPhaseSummariesRef.current.set(activePhase.id, {
-        value,
-        initialVersion:
-          phaseVersionsRef.current.get(activePhase.id) ??
-          activePhase.version ??
-          0,
-      });
-      schedulePhaseSummarySave();
+      editPhase(activePhase.id, "summary", value);
     } else {
       onSummaryChange(value);
     }
@@ -735,15 +1074,7 @@ export function DetailsTab({
   ) => {
     if (isPreviewMode) return;
     if (isActivePhaseContentMode && activePhase) {
-      markPhaseDirty(activePhase.id);
-      pendingPhaseContentsRef.current.set(activePhase.id, {
-        value: newContent,
-        initialVersion:
-          phaseVersionsRef.current.get(activePhase.id) ??
-          activePhase.version ??
-          0,
-      });
-      schedulePhaseContentSave();
+      editPhase(activePhase.id, "content", newContent);
     } else {
       onContentChange(newContent, timelapseDocument);
     }
@@ -753,14 +1084,16 @@ export function DetailsTab({
   const contentEntryId =
     isActivePhaseContentMode || isPreviewMode ? undefined : entry.id;
 
-  const handlePhaseExternalSync = useCallback(() => {
-    if (!activePhaseId) return;
-    // The peer EditorPane now owns persistence of the body it just broadcast.
-    // Drop an older mini-editor debounce snapshot so it cannot overwrite that
-    // newer full document after adopting the peer's advanced version.
-    pendingPhaseContentsRef.current.delete(activePhaseId);
-    clearPhaseDirtyIfSettled(activePhaseId);
-  }, [activePhaseId, clearPhaseDirtyIfSettled]);
+  const handlePhaseExternalSync = useCallback(
+    (content: string) => {
+      if (!activePhaseId) return;
+      // 中央が送った本文は中央が保存する。以後の打ち始めは受け取った本文から。
+      phaseBasesRef.current.content = content;
+      pendingPhaseContentsRef.current.delete(activePhaseId);
+      clearPhaseDirtyIfSettled(activePhaseId);
+    },
+    [activePhaseId, clearPhaseDirtyIfSettled],
+  );
 
   const contentExternalSync = isPreviewMode
     ? undefined
@@ -774,14 +1107,32 @@ export function DetailsTab({
       : undefined;
 
   return (
-    <div className="space-y-3">
-      {phaseSessionDocumentKey && (
+    <div ref={rootRef} className="space-y-3">
+      {phaseSessionId && (
         <ExternalEditConflictBanner
           nodeId={entry.id}
-          documentKey={phaseSessionDocumentKey}
+          documentKey={
+            entryPhaseConflict?.documentKey ?? activePhaseDocumentKey
+          }
           editorInstanceId={phaseEditorInstanceIdRef.current}
-          onKeepMine={handlePhaseKeepMine}
-          onReload={handlePhaseReload}
+          // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
+          onKeepMine={async () => {
+            const needsBodyChoice = await handlePhaseKeepMine();
+            if (draftConflict)
+              useExternalWriteStore
+                .getState()
+                .shiftConflict(draftConflict.documentKey);
+            if (
+              needsBodyChoice &&
+              entryPhaseConflict &&
+              !isDraftConflict(entryPhaseConflict)
+            ) {
+              throw new AlreadyNotifiedSaveError(
+                "The shared conflict is still open",
+              );
+            }
+          }}
+          onReload={() => stopPhaseDrafts(phaseSessionId)}
         />
       )}
       <PhaseIndicator
@@ -805,9 +1156,9 @@ export function DetailsTab({
                 </span>
               )}
             </p>
-            {entry.summary && (
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
-                Base: {entry.summary}
+            {baseSummary && (
+              <p className="mt-0.5 whitespace-pre-wrap text-[11px] text-muted-foreground">
+                Base: {baseSummary}
               </p>
             )}
           </div>
@@ -821,9 +1172,9 @@ export function DetailsTab({
               className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
               placeholder={t("codex.detail.phaseSummaryPlaceholder")}
             />
-            {entry.summary && (
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
-                Base: {entry.summary}
+            {baseSummary && (
+              <p className="mt-0.5 whitespace-pre-wrap text-[11px] text-muted-foreground">
+                Base: {baseSummary}
               </p>
             )}
           </div>
@@ -839,7 +1190,7 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {summary === "" &&
+        {summaryEmpty &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -848,7 +1199,8 @@ export function DetailsTab({
             </p>
           )}
         {/* M4: AI auto-generate button */}
-        {summary === "" &&
+        {!hideGenerateSummary &&
+          summaryEmpty &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -861,12 +1213,20 @@ export function DetailsTab({
                 // (same generateSynopsisFromContent primitive as scene synopsis).
                 if (blockIfPolicyOff("bodyWrite")) return;
                 if (blockIfUnlicensed()) return;
+                if (
+                  summaryHidden(
+                    draftContextModeRef.current,
+                    useCodexStore.getState(),
+                  )
+                )
+                  return;
                 setIsGenerating(true);
                 try {
                   const plainText = extractPlainText(entry.content ?? "{}");
                   const generated = await generateSynopsisFromContent(
                     entry.name,
                     plainText,
+                    summaryOwner,
                   );
                   onSummaryChange(generated);
                 } catch {
@@ -928,6 +1288,9 @@ export function DetailsTab({
         {/* フェーズによるcontentOverrideがある場合は左ボーダーで強調 */}
         <div
           hidden={bodyHidden}
+          data-codex-phase-content={
+            isActivePhaseContentMode || isPreviewMode || undefined
+          }
           className={
             isActivePhaseContentMode || contentExternalContent != null
               ? "border-l-2 border-primary pl-2"

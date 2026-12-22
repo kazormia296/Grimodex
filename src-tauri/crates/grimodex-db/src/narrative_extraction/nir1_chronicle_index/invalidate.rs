@@ -159,9 +159,27 @@ pub(crate) fn classify_current_revision_with_list_in_tx(
     })
 }
 
+/// True while the project has an Index row of either key that is not dirty yet.
+fn has_index_left_to_dirty(conn: &Connection, project: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+                 SELECT 1 FROM narrative_semantic_index_metadata
+                  WHERE project_id=?1 AND index_key IN (?2, ?3)
+                    AND dirty_cache_flag IS NOT 1
+             )",
+        params![project, CHRONICLE_INDEX_KEY, GRAPH_INDEX_KEY],
+        |row| row.get(0),
+    )?)
+}
+
 /// The Freshness hook: a change of a current proposal Revision's Freshness
 /// dirties the Indexes it feeds (X1-5). Both, unless the Revision is proved
 /// in this transaction to be a known non-Graph Revision only.
+///
+/// Its only effect is to set `dirty_cache_flag`, so inside a transaction
+/// where no Index of the project is left to dirty, the classification is not
+/// read. The classification scans the project's proposals, and one
+/// transaction reaches this hook for each dependency Edge it writes.
 pub(crate) fn suspend_current_revision_in_tx(
     conn: &Connection,
     project: &str,
@@ -169,6 +187,9 @@ pub(crate) fn suspend_current_revision_in_tx(
     consumer_key: &str,
 ) -> Result<()> {
     if consumer_kind != "proposal-revision" {
+        return Ok(());
+    }
+    if !conn.is_autocommit() && !has_index_left_to_dirty(conn, project)? {
         return Ok(());
     }
     match classify_current_revision_in_tx(conn, project, consumer_key)? {

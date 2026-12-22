@@ -10,19 +10,22 @@ import "./lib/imeLog";
 import "./index.css";
 import "./features/editor/stickies/editorStickyCard.css";
 import { installSuppressSystemMenuOnAlt } from "./lib/suppressSystemMenuOnAlt";
-import { isElectron, isTauri, listen } from "./lib/tauri";
+import { isElectron, isTauri } from "./lib/tauri";
 import { installDefaultEditorNavigation } from "./features/editor/editorNavigationPorts";
 import { installSnippetBodyReader } from "./features/trash-bin/snippetBodyText";
 import { RuntimeCapabilitiesProvider } from "./runtime/runtimeCapabilitiesContext";
 import { AiDataConsentGate } from "./features/ai-policy/AiDataConsentGate";
-import { requestWebEditorHandoffImport } from "./features/import/webEditorHandoffRequest";
 import { installSelectedBundledFontLoading } from "./features/settings/bundledFontLoader";
+import { loadEnglishPrompts } from "./prompts/index";
+import { registerEnglishPromptLoader } from "./prompts/englishLoaderPort";
 
 performance.mark("grimodex:renderer-bootstrap");
 
 installDefaultEditorNavigation();
 installSnippetBodyReader();
 installSelectedBundledFontLoading();
+// 英語の指示文の読込を、作品を開く・言語を切り替える側へ渡す（読込の本体はここで登録する）。
+registerEnglishPromptLoader(loadEnglishPrompts);
 
 // Electron シェル判定フラグ。S6 の drag-region CSS
 // （html[data-shell="electron"] セレクタ、設計書 §6.2）がこの属性を条件に
@@ -33,23 +36,6 @@ if (isElectron()) {
 document.documentElement.dataset.runtimeTarget = isElectron()
   ? "electron"
   : "web";
-
-// Install this listener during module evaluation, before Electron's
-// did-finish-load signal. App may mount a little later; the request module
-// retains one pending UI request until the root subscribes.
-if (isElectron()) {
-  void listen<{ kind: string }>("web-editor-handoff:requested", (payload) => {
-    if (payload?.kind === "web-editor-handoff") {
-      requestWebEditorHandoffImport();
-    }
-  }).catch((error) => {
-    debugLog.error(
-      "WebEditorHandoff",
-      "failed to install desktop handoff listener",
-      errorDetail(error),
-    );
-  });
-}
 
 window.addEventListener("unhandledrejection", (event) => {
   debugLog.error("Global", "unhandled rejection", errorDetail(event.reason));
@@ -72,7 +58,12 @@ if (isElectron()) {
   installSuppressSystemMenuOnAlt();
 }
 
+import { installDeleteConfirmGate } from "@/features/tree/installDeleteConfirmGate";
+
 const rootElement = document.getElementById("root") as HTMLElement;
+
+// 削除の確認ゲートの登録（未登録なら削除は止まる）。ダイアログ本体は遅延の chunk。
+installDeleteConfirmGate();
 
 function renderApplication(): void {
   ReactDOM.createRoot(rootElement).render(

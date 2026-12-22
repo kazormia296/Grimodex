@@ -8,7 +8,10 @@
  */
 
 export type GrimodexIpcErrorCode =
+  | "AI_SETTINGS_CONFLICT"
+  | "AI_KEY_DESTINATION_CHANGED"
   | "WORKSPACE_SWITCHING"
+  | "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE"
   | "WORKSPACE_QUARANTINED"
   | "NO_WORKSPACE_OPEN"
   | "RERANKER_BUSY"
@@ -53,6 +56,13 @@ export interface GrimodexOpenTextResult {
   content: string;
 }
 
+export type CloseRequest =
+  | { requestId: number; phase: "request" | "continue" | "cancel" }
+  | { requestId: number; phase: "final"; discard: boolean };
+export type CloseControl =
+  | { requestId: number; phase: "continue"; discard: boolean }
+  | { requestId: number; phase: "cancel" };
+
 export interface GrimodexBridge {
   readonly shell: "electron";
   /**
@@ -73,13 +83,13 @@ export interface GrimodexBridge {
   windowControls: {
     minimize(): Promise<void>;
     toggleMaximize(): Promise<void>;
-    close(): Promise<void>;
+    close(control?: CloseControl): Promise<void>;
     isMaximized(): Promise<boolean>;
     toggleFullscreen(): Promise<boolean>;
     isFullscreen(): Promise<boolean>;
     onResized(cb: () => void): () => void;
     /** cb が true を返したら veto（閉じない）。 */
-    onCloseRequested(cb: () => boolean): () => void;
+    onCloseRequested(cb: (request: CloseRequest) => boolean): () => void;
   };
   dialog: {
     openFolder(): Promise<string | null>;

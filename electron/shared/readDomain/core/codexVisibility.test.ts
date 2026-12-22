@@ -14,6 +14,7 @@ import {
 } from "../../mastraRead/ports.js";
 import { checkReadSql } from "../../mastraRead/sql.js";
 import { MAIN_READ_TABLE_SET } from "../../mastraRead/tables.js";
+import { summaryDocFromPlain } from "../../summaryDocument.js";
 import { createMainCodexVisibilityPorts } from "./codexMainContext.js";
 import {
   readCodexDetailValues,
@@ -211,6 +212,42 @@ const ask = (
   });
 
 describe("resolveCodexAiVisibility", () => {
+  it("reads a visible Base document and a released Phase document as text", async () => {
+    const { ports, sqlite } = setup();
+    sqlite
+      .prepare("UPDATE codex_entries SET summary = ? WHERE id = 'pub'")
+      .run(summaryDocFromPlain("テストの概要"));
+    sqlite
+      .prepare(
+        "UPDATE codex_entry_phases SET summary_override = ? WHERE id = 'ph-rel'",
+      )
+      .run(summaryDocFromPlain("一行目\n二行目"));
+
+    const result = await ask(ports, ["pub", "rel"], "s3");
+    expect(result.texts.get("pub")?.summary).toBe("テストの概要");
+    expect(result.texts.get("rel")?.summary).toBe("一行目\n二行目");
+    expect(JSON.stringify([...result.texts])).not.toContain(
+      '\\"type\\":\\"doc\\"',
+    );
+  });
+
+  it("does not parse inherited text as a second document on Phase release", async () => {
+    const { ports, sqlite } = setup();
+    const literal = '{"type":"doc"}';
+    sqlite
+      .prepare("UPDATE codex_entries SET summary = ? WHERE id = 'rel'")
+      .run(summaryDocFromPlain(literal));
+    sqlite.exec(
+      "UPDATE codex_entry_phases SET summary_override = NULL WHERE id = 'ph-rel'",
+    );
+
+    const result = await ask(ports, ["rel"], "s3");
+    expect(result.texts.get("rel")).toMatchObject({
+      summary: literal,
+      released: true,
+    });
+  });
+
   it("decides hidden and texts from the project's entries and phases at the current scene", async () => {
     const { ports } = setup();
     const ids = ["pub", "hid", "rel", "hide-later", "gone"];

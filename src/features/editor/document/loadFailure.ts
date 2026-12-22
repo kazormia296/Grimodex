@@ -9,6 +9,7 @@ import type { EditorDocumentTarget } from "./types";
 export interface DocumentLoadFailure {
   nodeId: string;
   hideBody: boolean;
+  choice?: React.ReactNode;
 }
 
 /**

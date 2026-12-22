@@ -614,7 +614,7 @@ fn seed_locked_entry_approved(db: &Database) -> anyhow::Result<(String, String, 
         .as_str()
         .expect("revision id")
         .to_string();
-    narrative_extraction::narrative_extraction_append_decision(
+    narrative_extraction::narrative_extraction_append_human_decision(
         db,
         AppendDecisionPayload {
             run_id: run_id.to_string(),
@@ -622,7 +622,7 @@ fn seed_locked_entry_approved(db: &Database) -> anyhow::Result<(String, String, 
             proposal_id: proposal_id.clone(),
             revision_id: revision_id.clone(),
             decision: "approved".to_string(),
-            decision_json: Some(json!({"actorKind": "ai"})),
+            decision_json: Some(json!({"actorKind": "human"})),
             created_by: Some("agent:planner".to_string()),
         },
     )?;
@@ -698,6 +698,18 @@ fn build_retraction_prepare(
 #[test]
 fn review_only_blocks_prepare() {
     let db = migrated_db();
+    let before = load_narrative_runtime_policy_from_db(&db).expect("load");
+    set_narrative_runtime_policy(
+        &db,
+        SetNarrativeRuntimePolicyInput {
+            expected_version: before.version,
+            runtime_mode: "review-only".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .expect("set review-only");
     let (run_id, set_id, proposal_id, revision_id) = seed_one_approved(&db);
     let err = narrative_extraction::narrative_extraction_prepare_commit(
         &db,
@@ -1492,7 +1504,10 @@ fn locked_field_invalidates_ai_apply_without_partial_mutation() -> anyhow::Resul
             |row| row.get(0),
         )?)
     })?;
-    assert_eq!(name, "AI changed");
+    assert_eq!(
+        grimodex_core::summary_document::summary_plain(&name),
+        "AI changed"
+    );
     Ok(())
 }
 
@@ -1565,7 +1580,7 @@ fn semantic_retraction_appends_compensation_and_preserves_prior_history() -> any
         .as_str()
         .expect("retraction revision id")
         .to_string();
-    narrative_extraction::narrative_extraction_append_decision(
+    narrative_extraction::narrative_extraction_append_human_decision(
         &db,
         AppendDecisionPayload {
             run_id: run_id_2.to_string(),
@@ -1721,7 +1736,7 @@ fn legacy_unbound_revision_fails_closed_at_prepare() {
             created_by: Some("reviewer".to_string()),
         },
     )
-    .expect("approve legacy proposal for review-only proof");
+    .expect("approve legacy proposal before prepare");
     enable_manual_apply(&db);
     let error = narrative_extraction::narrative_extraction_prepare_commit(
         &db,

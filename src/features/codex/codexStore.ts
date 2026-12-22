@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import i18next from "i18next";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -19,6 +20,9 @@ import type {
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
+import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
+import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
+import { announceOwnWrite } from "./announceOwnWrite";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -32,6 +36,7 @@ import {
 } from "@/features/trash-bin/codexPhaseSnapshot";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
+import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { _clearCodexCrossMentionCaches } from "./codexCrossMentions";
 import {
   blockIfUnlicensed,
@@ -120,6 +125,17 @@ type StructuralPatch = Partial<
 >;
 
 type TextPatch = Partial<Pick<NewCodexEntry, "summary" | "content" | "notes">>;
+const historyTextFields = ["summary", "content", "notes"];
+
+function announceStructuralWrite(row: CodexEntry, patch: TextPatch = {}) {
+  if (
+    !historyTextFields.some((field) => field in patch) &&
+    row.projectId === getCurrentProjectId() &&
+    returnedWrittenVersionOf(row) !== undefined
+  ) {
+    announceOwnWrite("codex", row.id, writtenVersionOf(row));
+  }
+}
 
 const FIELD_LABEL_KEYS: Record<string, string> = {
   type: "codex.history.typeChanged",
@@ -158,6 +174,8 @@ function codexHistoryWriteLease(
     undoJournalId: receipt.undoJournalId,
   });
 }
+
+type TypeAndSummarySeen = Pick<CodexEntry, "version" | "type" | "summary">;
 
 interface CodexState {
   entries: CodexEntry[];
@@ -224,14 +242,17 @@ interface CodexState {
       timelapseDocument?: TimelapseDocumentRef;
     },
   ) => Promise<VersionedSaveOutcome>;
-  /**
-   * Type + summary detail form save. Persists both fields in one OCC-protected
-   * write and reports whether the complete save was committed.
-   */
+  /** 開いた行（保持時は読み直した行）を基準に、種別・概要の指定された欄だけを保存する。 */
   saveTypeAndSummary: (
     id: string,
-    data: { type: CodexEntryType; summary: string },
-  ) => Promise<boolean>;
+    edits: { type?: string; summary?: string },
+    seen: TypeAndSummarySeen,
+    keep?: boolean,
+  ) => Promise<
+    | { status: "saved"; seen: TypeAndSummarySeen }
+    | { status: "conflict" }
+    | { status: "failed" }
+  >;
   /**
    * 手動ルビを未設定の Codex 読みへ登録する。DB の最新行へ非破壊マージし、
    * version OCC で別窓/MCPとの競合を弾く。
@@ -610,6 +631,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         selectedEntry:
           state.selectedEntry?.id === id ? saved : state.selectedEntry,
       }));
+      if (options?.baseVersion === undefined)
+        announceStructuralWrite(saved, data);
     } catch (e) {
       if (e instanceof CodexVersionConflictError) {
         codexEditConflictHandler(id);
@@ -622,15 +645,18 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       return notPersistedBecause(e);
     }
 
-    if (!before) return persistedVersion(updated.version);
+    if (!before) return persistedVersion(writtenVersionOf(updated));
     if (useGlobalHistoryStore.getState().isReplaying) {
-      return persistedVersion(updated.version);
+      return persistedVersion(writtenVersionOf(updated));
     }
 
     const undoPatch: Record<string, unknown> = {};
     for (const key of Object.keys(data)) {
       const v = (before as unknown as Record<string, unknown>)[key];
-      undoPatch[key] = v ?? undefined;
+      undoPatch[key] =
+        key !== "summary" && historyTextFields.includes(key)
+          ? (v ?? undefined)
+          : v;
     }
     // Defensive copy so later mutation of `data` by the caller cannot change
     // the redo behavior captured in this closure.
@@ -638,8 +664,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const receipt = updated.__writeReceipt;
     const undoWrite = codexHistoryWriteLease("undo", receipt);
     const redoWrite = codexHistoryWriteLease("redo", receipt);
-    let undoBaseVersion = updated.version;
-    let redoBaseVersion: number | undefined;
+    const versions = historyStepVersions(
+      getCurrentProjectId(),
+      id,
+      before,
+      updated,
+      data,
+    );
 
     useGlobalHistoryStore.getState().push({
       kind: "codex",
@@ -651,12 +682,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           id,
           undoPatch as StructuralPatch,
           {
-            baseVersion: undoBaseVersion,
+            baseVersion: versions.undoBase(),
             writeContext: undoWrite.acquire(),
           },
         );
         if (restored) {
-          redoBaseVersion = restored.version;
+          versions.undone(restored);
           undoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? restored : e)),
@@ -667,6 +698,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             selectedEntry:
               state.selectedEntry?.id === id ? restored : state.selectedEntry,
           }));
+          announceStructuralWrite(restored, redoPatch);
         }
       },
       async redo() {
@@ -675,12 +707,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           id,
           redoPatch,
           {
-            baseVersion: redoBaseVersion,
+            baseVersion: versions.redoBase(),
             writeContext: redoWrite.acquire(),
           },
         );
         if (reapplied) {
-          undoBaseVersion = reapplied.version;
+          versions.redone(reapplied);
           redoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? reapplied : e)),
@@ -691,62 +723,81 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             selectedEntry:
               state.selectedEntry?.id === id ? reapplied : state.selectedEntry,
           }));
+          announceStructuralWrite(reapplied, redoPatch);
         }
       },
     });
-    return persistedVersion(updated.version);
+    return persistedVersion(writtenVersionOf(updated));
   },
 
-  saveTypeAndSummary: async (id, data) => {
-    if (blockIfUnlicensed()) return false;
-    const snapshot = get();
-    const before =
-      snapshot.entries.find((entry) => entry.id === id) ??
-      (snapshot.selectedEntry?.id === id ? snapshot.selectedEntry : undefined);
-    if (!before) return false;
-
-    const changedFields: Array<"type" | "summary"> = [];
-    if (data.type !== before.type) changedFields.push("type");
-    if (data.summary !== (before.summary ?? "")) changedFields.push("summary");
-    if (changedFields.length === 0) return true;
+  saveTypeAndSummary: async (id, edits, opened, keep) => {
+    if (blockIfUnlicensed()) return { status: "failed" };
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
       getCurrentProjectId,
     );
     const { projectId } = authority;
-    let updated: CodexEntryWriteResult | undefined;
+    const patch: typeof edits = {};
+    if (edits.type !== undefined) patch.type = edits.type;
+    if (edits.summary !== undefined) patch.summary = edits.summary;
+    let outcome;
     try {
-      const outcome = await runAuthoritativeMutation(authority, () =>
-        updateCodexEntry(
-          projectId,
-          id,
-          { type: data.type, summary: data.summary },
-          { baseVersion: before.version },
-        ),
-      );
-      if (outcome.status === "stale") {
-        // A completed old-scope write remains persisted, but must publish no
-        // renderer/history/timelapse side effects into the replacement scope.
-        return outcome.value !== undefined;
-      }
-      updated = outcome.value;
-      if (!updated) return false;
+      const save = runAuthoritativeMutation(authority, async () => {
+        let seen = opened;
+        // 通常保存は開いた版で書き、保持のときだけ最新の行を基準にする。
+        if (keep) {
+          const row = await getCodexEntry(projectId, id);
+          if (!row || !isCurrentMutationAuthority(authority)) return;
+          const { version, type, summary } = row;
+          seen = { version, type, summary };
+        }
+        const typeChanged =
+          patch.type !== undefined && patch.type !== seen.type;
+        const summaryChanged =
+          patch.summary !== undefined &&
+          patch.summary !==
+            (keep ? summaryDisplay(seen.summary) : (seen.summary ?? ""));
+        if (keep && !summaryChanged) delete patch.summary;
+        if (!typeChanged && !summaryChanged) {
+          return { status: "saved", seen } as const;
+        }
+
+        try {
+          const updated = await updateCodexEntry(projectId, id, patch, {
+            baseVersion: seen.version,
+            // 読込中に静止が始まっても、受付済みの保存を内側の判定で落とさない。
+            preexistingDraft: true,
+          });
+          return { updated, seen, typeChanged, summaryChanged };
+        } catch (error) {
+          if (error instanceof CodexVersionConflictError) {
+            return { status: "conflict" } as const;
+          }
+          throw error;
+        }
+      });
+      // 切替が読み取りを閉じる前に、更新側の再読込まで待たせる。
+      outcome = await trackPendingEditorWrite(save);
     } catch (error) {
-      if (error instanceof CodexVersionConflictError) {
-        codexEditConflictHandler(id);
-        return false;
-      }
       toast.error(i18next.t("codex.store.updateFailed"));
       debugLog.error(
         "CodexStore",
         "saveTypeAndSummary failed",
         errorDetail(error),
       );
-      return false;
+      return { status: "failed" };
     }
+    if (outcome.value?.status) return outcome.value;
+    if (!outcome.value?.updated) return { status: "failed" };
+    const { updated, seen, typeChanged, summaryChanged } = outcome.value;
+    const version = writtenVersionOf(updated);
+    const { type, summary } =
+      updated.version === version ? updated : { ...seen, ...patch };
+    const nextSeen = { version, type, summary };
+    const saved = { status: "saved", seen: nextSeen } as const;
 
-    const syncUpdatedEntry = (entry: CodexEntry): void => {
+    const syncUpdatedEntry = (entry: CodexEntry, replayPatch?: TextPatch) => {
       if (!isCurrentMutationAuthority(authority)) return;
       set((state) => ({
         entries: state.entries.map((candidate) =>
@@ -759,23 +810,26 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         selectedEntry:
           state.selectedEntry?.id === id ? entry : state.selectedEntry,
       }));
+      if (replayPatch) announceStructuralWrite(entry, replayPatch);
     };
     // Persistence is scoped to the project/workspace captured before the
     // await. If renderer authority changed while that write was in flight, the
     // write is still successful but none of its renderer/history/timelapse
     // side effects belong to the newly active scope.
-    if (!isCurrentMutationAuthority(authority)) return true;
+    if (outcome.status === "stale" || !isCurrentMutationAuthority(authority)) {
+      return saved;
+    }
     syncUpdatedEntry(updated);
 
     const changedPatch: StructuralPatch = {};
     const undoPatch: StructuralPatch = {};
-    if (changedFields.includes("type")) {
-      changedPatch.type = data.type;
-      undoPatch.type = before.type;
+    if (typeChanged) {
+      changedPatch.type = patch.type;
+      undoPatch.type = seen.type;
     }
-    if (changedFields.includes("summary")) {
-      changedPatch.summary = data.summary;
-      undoPatch.summary = before.summary;
+    if (summaryChanged) {
+      changedPatch.summary = patch.summary;
+      undoPatch.summary = seen.summary;
     }
 
     if (!useGlobalHistoryStore.getState().isReplaying) {
@@ -783,43 +837,46 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const receipt = updated.__writeReceipt;
       const undoWrite = codexHistoryWriteLease("undo", receipt);
       const redoWrite = codexHistoryWriteLease("redo", receipt);
-      let undoBaseVersion = updated.version;
-      let redoBaseVersion: number | undefined;
+      const versions = historyStepVersions(
+        projectId,
+        id,
+        seen,
+        updated,
+        changedPatch,
+      );
       useGlobalHistoryStore.getState().push({
         kind: "codex",
         label: labelForPatch(changedPatch),
         entityId: id,
         async undo() {
           const restored = await updateCodexEntry(projectId, id, undoPatch, {
-            baseVersion: undoBaseVersion,
+            baseVersion: versions.undoBase(),
             writeContext: undoWrite.acquire(),
           });
           if (!restored) return;
-          redoBaseVersion = restored.version;
+          versions.undone(restored);
           undoWrite.committed();
-          syncUpdatedEntry(restored);
+          syncUpdatedEntry(restored, undoPatch);
         },
         async redo() {
+          const baseVersion = versions.redoBase();
           const reapplied = await updateCodexEntry(
             projectId,
             id,
             redoPatch,
-            redoBaseVersion === undefined
+            baseVersion === undefined
               ? { writeContext: redoWrite.acquire() }
-              : {
-                  baseVersion: redoBaseVersion,
-                  writeContext: redoWrite.acquire(),
-                },
+              : { baseVersion, writeContext: redoWrite.acquire() },
           );
           if (!reapplied) return;
-          undoBaseVersion = reapplied.version;
+          versions.redone(reapplied);
           redoWrite.committed();
-          syncUpdatedEntry(reapplied);
+          syncUpdatedEntry(reapplied, redoPatch);
         },
       });
     }
 
-    return true;
+    return saved;
   },
 
   registerRubyReading: async (expectedEntryId, surface, rawReading) => {
@@ -864,22 +921,30 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       );
       if (!updated) return false;
 
-      set((state) => ({
-        entries: state.entries.map((entry) =>
-          entry.id === expectedEntryId ? updated : entry,
-        ),
-        completionTargets: upsertCompletionTarget(
-          state.completionTargets,
-          updated,
-        ),
-      }));
+      const syncReadingWrite = (entry: CodexEntry) => {
+        set((state) => ({
+          entries: state.entries.map((row) =>
+            row.id === expectedEntryId ? entry : row,
+          ),
+          completionTargets: upsertCompletionTarget(
+            state.completionTargets,
+            entry,
+          ),
+          selectedEntry:
+            state.selectedEntry?.id === expectedEntryId
+              ? entry
+              : state.selectedEntry,
+        }));
+        announceStructuralWrite(entry);
+      };
+      syncReadingWrite(updated);
 
       if (!useGlobalHistoryStore.getState().isReplaying) {
         const beforeReadings = before.readings;
         const receipt = updated.__writeReceipt;
         const undoWrite = codexHistoryWriteLease("undo", receipt);
         const redoWrite = codexHistoryWriteLease("redo", receipt);
-        let undoBaseVersion = updated.version;
+        let undoBaseVersion = writtenVersionOf(updated);
         let redoBaseVersion: number | undefined;
         useGlobalHistoryStore.getState().push({
           kind: "codex",
@@ -898,17 +963,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
               },
             );
             if (restored) {
-              redoBaseVersion = restored.version;
+              redoBaseVersion = writtenVersionOf(restored);
               undoWrite.committed();
-              set((state) => ({
-                entries: state.entries.map((entry) =>
-                  entry.id === expectedEntryId ? restored : entry,
-                ),
-                completionTargets: upsertCompletionTarget(
-                  state.completionTargets,
-                  restored,
-                ),
-              }));
+              syncReadingWrite(restored);
             }
           },
           async redo() {
@@ -922,17 +979,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
               },
             );
             if (reapplied) {
-              undoBaseVersion = reapplied.version;
+              undoBaseVersion = writtenVersionOf(reapplied);
               redoWrite.committed();
-              set((state) => ({
-                entries: state.entries.map((entry) =>
-                  entry.id === expectedEntryId ? reapplied : entry,
-                ),
-                completionTargets: upsertCompletionTarget(
-                  state.completionTargets,
-                  reapplied,
-                ),
-              }));
+              syncReadingWrite(reapplied);
             }
           },
         });
@@ -987,7 +1036,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       if (e instanceof CodexVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
         codexEditConflictHandler(id);
-        return SAVE_NOT_PERSISTED;
+        return notPersistedBecause(e);
       }
       if (!notifyIfWorkspaceQuarantined(e)) {
         toast.error(i18next.t("codex.store.updateFailed"));
@@ -996,11 +1045,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       return notPersistedBecause(e);
     }
 
-    return persistedVersion(updated.version);
+    return persistedVersion(writtenVersionOf(updated));
   },
 
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
+    stopHistoryLinking(getCurrentProjectId(), id);
     const stickies = createOwnerStickyMemory(getCurrentProjectId());
     // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
     let phases: CodexPhaseSnapshot | undefined;
@@ -1043,7 +1093,6 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         label: i18next.t("codex.history.deleted"),
         entityId: captured.id,
         async undo() {
-          cancelPendingTrash(trashTempId);
           const restored = await createCodexEntry(
             {
               id: captured.id,
@@ -1065,6 +1114,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             },
             { writeContext: undoWrite.acquire() },
           );
+          // 作成が済んでから、保留中のゴミ箱の記録を外す。
+          cancelPendingTrash(trashTempId);
           redoBaseVersion = restored.version;
           undoWrite.committed();
           await stickies.restore(captured.id);

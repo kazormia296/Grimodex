@@ -440,16 +440,33 @@ test("registered CI exposes only opt-in canonical source contracts without gener
 // The `test-failpoints` library step of migration-recovery-gate runs only the
 // modules that hold the feature. These constants are the single source for the
 // step's expected run text and for the source scan below.
-const failpointLibraryModules = ["backup_restore", "recovery", "migration_supervisor"];
+const failpointLibraryModules = ["backup_restore", "recovery", "migration_supervisor", "structure_health"];
 const failpointLibraryRequiredTests = [
   "backup_restore::tests::finalize_marker_failpoint_keeps_restored_authority_and_runs_hook_once",
   "backup_restore::tests::normal_restore_epoch_failpoints_never_leave_live_image_epochless",
   "backup_restore::tests::restore_failure_leaves_declarations_untouched",
+  "migration_supervisor::agent_runs_snapshot_tests::agent_runs_migration_failure_removes_staged_bodies",
+  "migration_supervisor::agent_runs_snapshot_tests::agent_runs_migration_guard_failed_migration_preserves_reason_warns_and_retries",
   "recovery::tests::atomic_replace_failure_republish_path_uses_pre_restore_digest",
   "recovery::tests::forensic_post_replace_failure_requires_recovery_not_main_only_success",
   "recovery::tests::safe_mode_restore_after_live_seal_failpoint_keeps_wal_commits_and_marker",
   "recovery::tests::safe_mode_restore_after_replace_failpoint_rolls_back_live",
   "recovery::tests::safe_mode_restore_after_rollback_snapshot_failpoint_leaves_live",
+  "structure_health::tests::same_surface_check_failure_keeps_snapshot_restore_and_recomputes_on_next_save",
+  "structure_health::tests::same_surface_check_panic_keeps_the_save_and_the_connection",
+  "structure_health::tests::same_surface_check_rolls_back_independently_of_entry_save",
+  "structure_health::tests::same_surface_check_runs_from_commit_apply_path",
+  "structure_health::tests::same_surface_check_runs_from_commit_undo_and_redo_paths",
+  "structure_health::tests::same_surface_check_runs_from_create_path",
+  "structure_health::tests::same_surface_check_runs_from_history_undo_and_redo_paths",
+  "structure_health::tests::same_surface_check_runs_from_map_extract_path",
+  "structure_health::tests::same_surface_check_runs_from_sample_seed_path",
+  "structure_health::tests::same_surface_check_runs_from_snapshot_restore_changed_path",
+  "structure_health::tests::same_surface_check_runs_from_snapshot_restore_path",
+  "structure_health::tests::same_surface_check_runs_from_trash_restore_path",
+  "structure_health::tests::same_surface_check_skips_snapshot_restore_without_codex_scope",
+  "structure_health::tests::same_surface_check_skips_undo_of_bind_only_commit",
+  "structure_health::tests::same_surface_check_skips_undo_of_relation_only_commit",
 ];
 const failpointLibraryPassedFloor = 58;
 const failpointLibraryRunLines = [
@@ -922,7 +939,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
         [`${standalone.canonical_profile},${other}`, `${other},${standalone.canonical_profile}`]),
     ]) assert.deepEqual(admitted({ ...standalone, canonical_profile: profile }), ["canonical"]);
   }
-  assert.equal(workers.steps.length, 12);
+  assert.equal(workers.steps.length, 13);
   assert.deepEqual(workers.steps.slice(2, 4).map((step) => step.uses), [
     "dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8",
     "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266",
@@ -964,7 +981,19 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
     if: "inputs.canonical_profile == 'c-query-lifecycle'",
     shell: "bash", run: "bash scripts/nir1-c-query-worker-ci.sh lifecycle",
   });
+  // Database upgrades depend on SQLite file locking, which differs by OS; this
+  // matrix is the only place macOS runs them.
   assert.deepEqual(workers.steps[11], {
+    name: "Test database upgrades on macOS",
+    if: "!inputs.canonical_profile && matrix.os == 'macos-latest'",
+    shell: "bash",
+    run: "cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --test workspace_migration_supervisor",
+  });
+  const upgradeStepRuns = (inputs, os) => evaluateIf(workers.steps[11].if, { inputs, matrix: { os } });
+  assert.equal(upgradeStepRuns(defaults, "macos-latest"), true);
+  for (const os of ["ubuntu-latest", "windows-latest"]) assert.equal(upgradeStepRuns(defaults, os), false, os);
+  assert.equal(upgradeStepRuns(workerOnly, "macos-latest"), false);
+  assert.deepEqual(workers.steps[12], {
     name: "Build private Q2/Q512 fixtures and run focused real-worker tests",
     if: "!inputs.canonical_profile || inputs.canonical_profile == 'c-query-workers'",
     shell: "bash", run: "bash scripts/nir1-c-query-worker-ci.sh",

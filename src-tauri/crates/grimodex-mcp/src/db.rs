@@ -6,6 +6,7 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
+use grimodex_core::summary_document::{summary_plain, summary_plain_opt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -196,8 +197,26 @@ pub fn get_project(conn: &Connection, project_id: &str) -> Result<Project> {
     .with_context(|| format!("Project '{project_id}' not found"))
 }
 
-/// archived（`archived_at IS NOT NULL`。外部 Markdown のマウントが消失・重複で自動 archive した行）を
-/// 除いた一覧。行単位の規則で、祖先は見ない（DR-ARC-2）。木の構造が要る呼び手は
+// 別名だけ変えて同じ式を作る（tn・hn）。`NODE_AI_VISIBLE` の文字列は試験で固定する。
+macro_rules! node_ai_visible_clause {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            ".node_type <> 'note'\n    OR COALESCE(",
+            $alias,
+            ".context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        )
+    };
+}
+
+/// 節点の読みではノートだけを AI 向けの許可値で絞る。NULL は mentioned と同じ。
+const NODE_AI_VISIBLE: &str = node_ai_visible_clause!("tn");
+/// `NODE_AI_VISIBLE` と同じ式を `hn` の別名で使う（会話の題の判定の EXISTS 用）。
+const NODE_AI_VISIBLE_HN: &str = node_ai_visible_clause!("hn");
+
+/// archived と AI から除外したノートを除いた一覧。行単位の規則で、祖先は見ない
+/// （DR-ARC-2）。木の構造が要る呼び手は
 /// `list_tree_nodes_with_archived` と `collapse_archived_nodes` を使う。
 pub fn list_tree_nodes(
     conn: &Connection,
@@ -210,8 +229,8 @@ pub fn list_tree_nodes(
         .collect())
 }
 
-/// archived の行も含めた一覧。bool が archived。木を root から辿る呼び手
-/// （`list_tree`・`get_writing_context`）が、archived の folder の下の live の場面を
+/// 木の構築用。bool は archived または AI から除外したノートなら true。
+/// `list_tree`・`get_writing_context` が、繰り上げ対象の子孫を
 /// 見失わないための入力（`collapse_archived_nodes` に渡す）。
 pub fn list_tree_nodes_with_archived(
     conn: &Connection,
@@ -270,13 +289,15 @@ fn list_tree_rows(
     filter: &TreeFilter,
     include_archived: bool,
 ) -> Result<Vec<(TreeNode, bool)>> {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
-                sort_order, status, created_at, updated_at, archived_at IS NOT NULL
-         FROM tree_nodes WHERE project_id = ?1",
+                sort_order, status, created_at, updated_at,
+                archived_at IS NOT NULL OR NOT {NODE_AI_VISIBLE}
+         FROM tree_nodes tn WHERE project_id = ?1"
     );
     if !include_archived {
-        sql.push_str(" AND archived_at IS NULL");
+        sql.push_str(" AND archived_at IS NULL AND ");
+        sql.push_str(NODE_AI_VISIBLE);
     }
     if filter.node_type.is_some() {
         sql.push_str(" AND node_type = ?2");
@@ -321,9 +342,12 @@ pub fn get_scene_meta(conn: &Connection, project_id: &str, scene_id: &str) -> Re
     // `project_id` でスコープしないと、別プロジェクトの scene_id を渡すだけで
     // クロスプロジェクト読み取りができてしまう（単一 DB に全プロジェクトを持つため）。
     conn.query_row(
-        "SELECT id, project_id, parent_id, node_type, title, synopsis,
-                sort_order, status, created_at, updated_at
-         FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+        &format!(
+            "SELECT id, project_id, parent_id, node_type, title, synopsis,
+                    sort_order, status, created_at, updated_at
+             FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+               AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+        ),
         params![scene_id, project_id],
         map_tree_node,
     )
@@ -333,7 +357,10 @@ pub fn get_scene_meta(conn: &Connection, project_id: &str, scene_id: &str) -> Re
 /// Fetch the raw `content` column (ProseMirror JSON) for a scene.
 pub fn get_scene_content(conn: &Connection, project_id: &str, scene_id: &str) -> Result<String> {
     conn.query_row(
-        "SELECT content FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+        &format!(
+            "SELECT content FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+               AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+        ),
         params![scene_id, project_id],
         |row| row.get(0),
     )
@@ -346,13 +373,13 @@ pub fn find_scene_by_title(
     title: &str,
 ) -> Result<Vec<TreeNode>> {
     let pattern = format!("%{title}%");
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
                 sort_order, status, created_at, updated_at
-         FROM tree_nodes
-         WHERE project_id = ?1 AND title LIKE ?2 AND archived_at IS NULL
-         ORDER BY sort_order",
-    )?;
+         FROM tree_nodes tn
+         WHERE project_id = ?1 AND title LIKE ?2 AND archived_at IS NULL AND {NODE_AI_VISIBLE}
+         ORDER BY sort_order"
+    ))?;
     let rows = stmt.query_map(params![project_id, pattern], map_tree_node)?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("find_scene_by_title query failed")
@@ -419,7 +446,7 @@ fn map_codex_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexEntrySumm
         type_slug: row.get(3)?,
         name: row.get(4)?,
         aliases: row.get(5)?,
-        summary: row.get(6)?,
+        summary: summary_plain_opt(row.get::<_, Option<String>>(6)?.as_deref()),
         tags_cache: row.get(7)?,
         context_mode: row.get(8)?,
         created_at: row.get(9)?,
@@ -479,7 +506,7 @@ pub fn get_codex_entry_full(
                         type_slug: row.get(3)?,
                         name: row.get(4)?,
                         aliases: row.get(5)?,
-                        summary: row.get(6)?,
+                        summary: summary_plain_opt(row.get::<_, Option<String>>(6)?.as_deref()),
                         tags_cache: row.get(7)?,
                         context_mode: row.get(8)?,
                         created_at: row.get(9)?,
@@ -543,7 +570,7 @@ pub fn get_codex_entry_full(
             Ok(CodexPhase {
                 id: row.get(0)?,
                 label: row.get(1)?,
-                summary_override: row.get(2)?,
+                summary_override: summary_plain_opt(row.get::<_, Option<String>>(2)?.as_deref()),
                 content_override: row.get(3)?,
                 context_mode_override: row.get(4)?,
                 anchor_node_id: row.get(5)?,
@@ -719,6 +746,7 @@ pub fn search_fts(
     scope: &str,
     limit: u32,
 ) -> Result<Vec<SearchResult>> {
+    grimodex_db::fts::register_summary_plain(conn)?;
     let mut results: Vec<SearchResult> = Vec::new();
     let lim = limit.min(50) as i64;
 
@@ -772,22 +800,35 @@ pub fn search_fts(
     }
 
     if scope == "all" || scope == "codex" {
-        if use_like {
+        // Keep the dirty check and MATCH in one read snapshot, even across processes.
+        let snapshot = if !use_like && conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?)
+        } else {
+            None
+        };
+        let conn = snapshot.as_deref().unwrap_or(conn);
+        let codex_use_like =
+            use_like || grimodex_db::codex_fts::codex_fts_pending(conn).unwrap_or(true);
+        let map_codex_hit = |row: &rusqlite::Row<'_>| {
+            Ok(SearchResult {
+                source_type: "codex".to_string(),
+                id: row.get(0)?,
+                title: row.get(1)?,
+                excerpt: summary_plain(&row.get::<_, String>(2)?),
+            })
+        };
+        if codex_use_like {
             let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_entries e
                  WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
-                   AND (e.name LIKE ?2 OR e.aliases LIKE ?2 OR e.summary LIKE ?2 OR e.content LIKE ?2)
+                   AND (e.name LIKE ?2 OR e.aliases LIKE ?2 OR grimodex_summary_plain(e.summary) LIKE ?2 OR e.content LIKE ?2)
                  LIMIT ?3"
             ))?;
-            let rows = stmt.query_map(params![project_id, like_pattern, lim], |row| {
-                Ok(SearchResult {
-                    source_type: "codex".to_string(),
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    excerpt: row.get(2)?,
-                })
-            })?;
+            let rows = stmt.query_map(params![project_id, like_pattern, lim], map_codex_hit)?;
             for r in rows {
                 results.push(r.context("search codex (like)")?);
             }
@@ -795,21 +836,17 @@ pub fn search_fts(
             let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_fts
-                 JOIN codex_entries e ON e.rowid = codex_fts.rowid
+                 JOIN codex_entries e ON e.id = codex_fts.entry_id
                  WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
-                 ORDER BY rank LIMIT ?3"
+                 ORDER BY rank, e.rowid LIMIT ?3"
             ))?;
-            let rows = stmt.query_map(params![match_expr, project_id, lim], |row| {
-                Ok(SearchResult {
-                    source_type: "codex".to_string(),
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    excerpt: row.get(2)?,
-                })
-            })?;
+            let rows = stmt.query_map(params![match_expr, project_id, lim], map_codex_hit)?;
             for r in rows {
                 results.push(r.context("search codex")?);
             }
+        }
+        if let Some(snapshot) = snapshot {
+            snapshot.commit()?;
         }
     }
 
@@ -857,9 +894,10 @@ pub fn search_fts(
     if scope == "all" || scope == "chat" {
         let session_visibility = chat_session_codex_visible();
         let message_visibility = chat_message_not_hidden_source("m");
+        let session_title = chat_session_title_sql();
         if use_like {
             let sql = format!(
-                "SELECT m.id, cs.title, substr(m.content, 1, 300)
+                "SELECT m.id, {session_title}, substr(m.content, 1, 300)
                  FROM chat_messages m
                  JOIN chat_sessions cs ON cs.id = m.session_id
                  WHERE cs.project_id = ?1 AND m.content LIKE ?2 AND {session_visibility}
@@ -880,7 +918,7 @@ pub fn search_fts(
             }
         } else {
             let sql = format!(
-                "SELECT m.id, cs.title, substr(m.content, 1, 300)
+                "SELECT m.id, {session_title}, substr(m.content, 1, 300)
                  FROM chat_messages_fts
                  JOIN chat_messages m ON m.rowid = chat_messages_fts.rowid
                  JOIN chat_sessions cs ON cs.id = m.session_id
@@ -913,23 +951,21 @@ pub fn list_chat_sessions(
 ) -> Result<Vec<ChatSession>> {
     let session_visibility = chat_session_codex_visible();
     let message_visibility = chat_message_not_hidden_source("cm");
-    let sql = if node_id.is_some() {
-        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
-                COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
-         FROM chat_sessions cs
-         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
-         LEFT JOIN chat_messages cm ON cm.session_id = cs.id AND {message_visibility}
-         WHERE cs.project_id = ?1 AND cs.node_id = ?2 AND {session_visibility}
-         GROUP BY cs.id ORDER BY cs.updated_at DESC")
+    let node_filter = if node_id.is_some() {
+        "AND cs.node_id = ?2"
     } else {
-        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
+        ""
+    };
+    let session_title = chat_session_title_sql();
+    let sql = format!(
+        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, {session_title}, cs.model,
                 COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
          FROM chat_sessions cs
-         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
+         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id AND {NODE_AI_VISIBLE}
          LEFT JOIN chat_messages cm ON cm.session_id = cs.id AND {message_visibility}
-         WHERE cs.project_id = ?1 AND {session_visibility}
-         GROUP BY cs.id ORDER BY cs.updated_at DESC")
-    };
+         WHERE cs.project_id = ?1 {node_filter} AND {session_visibility}
+         GROUP BY cs.id ORDER BY cs.updated_at DESC"
+    );
 
     let mut stmt = conn.prepare(&sql)?;
     let map_row = |row: &rusqlite::Row<'_>| {
@@ -1114,14 +1150,15 @@ pub fn get_attribution_report(
         // node_id 単独だと別プロジェクトの scene_id を渡すだけで他プロジェクトの
         // シーン帰属統計を読めてしまう。authorship_spans に project_id 列は無いため
         // tree_nodes へ JOIN して `tn.project_id` でゲートする (XPROJ read 防御)。
-        "SELECT a.source,
-                SUM(a.to_pos - a.from_pos) as char_count,
-                COUNT(*) as span_count
-         FROM authorship_spans a
-         JOIN tree_nodes tn ON tn.id = a.node_id
-         WHERE a.node_id = ?1 AND tn.project_id = ?2
-         GROUP BY a.source ORDER BY char_count DESC"
-            .to_string()
+        format!(
+            "SELECT a.source,
+                    SUM(a.to_pos - a.from_pos) as char_count,
+                    COUNT(*) as span_count
+             FROM authorship_spans a
+             JOIN tree_nodes tn ON tn.id = a.node_id
+             WHERE a.node_id = ?1 AND tn.project_id = ?2 AND {NODE_AI_VISIBLE}
+             GROUP BY a.source ORDER BY char_count DESC"
+        )
     } else {
         // Codex の分は、base が非公開値か不明な override を持つ項目の span と、hidden の
         // Phase に付いた span を数えない（件数・文字数も hidden の派生情報）。
@@ -1132,7 +1169,7 @@ pub fn get_attribution_report(
                SELECT a.source, (a.to_pos - a.from_pos) as char_count
                FROM authorship_spans a
                JOIN tree_nodes tn ON tn.id = a.node_id
-               WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
+               WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL AND {NODE_AI_VISIBLE}
                UNION ALL
                SELECT a.source, (a.to_pos - a.from_pos) as char_count
                FROM authorship_spans a
@@ -1177,16 +1214,16 @@ pub fn get_attribution_report(
 
     // Per-scene breakdown (only when querying the whole project)
     let by_scene = if scene_id.is_none() {
-        let mut stmt2 = conn.prepare(
+        let mut stmt2 = conn.prepare(&format!(
             "SELECT tn.id, tn.title, a.source,
                     SUM(a.to_pos - a.from_pos) as char_count,
                     COUNT(*) as span_count
              FROM authorship_spans a
              JOIN tree_nodes tn ON tn.id = a.node_id
-             WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
+             WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL AND {NODE_AI_VISIBLE}
              GROUP BY tn.id, a.source
-             ORDER BY tn.sort_order, tn.id, a.source",
-        )?;
+             ORDER BY tn.sort_order, tn.id, a.source"
+        ))?;
         let mut raw: Vec<(String, String, AttributionSourceSummary)> = stmt2
             .query_map(params![project_id], |row| {
                 Ok((
@@ -1258,6 +1295,17 @@ fn chat_session_codex_visible() -> String {
               AND {}
         ))",
         codex_visible_without_scene_for("ae")
+    )
+}
+
+/// 会話の題。節点が AI に見せない時は空にする。会話の行と件数は変えない。
+/// project_id では絞らない（ID で当たった節点が見せないものなら空にする側へ倒す）。
+fn chat_session_title_sql() -> String {
+    format!(
+        "CASE WHEN EXISTS (
+            SELECT 1 FROM tree_nodes hn
+            WHERE hn.id = cs.node_id AND NOT {NODE_AI_VISIBLE_HN}
+        ) THEN '' ELSE cs.title END"
     )
 }
 
@@ -1370,7 +1418,7 @@ pub fn search_codex_by_tags(
             id: row.get(0)?,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            summary: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            summary: summary_plain(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
         })
     })?;
 
@@ -1434,6 +1482,7 @@ pub fn find_related_entries(
     entry_id: &str,
     type_filter: Option<&str>,
 ) -> Result<Vec<RelatedCodexEntry>> {
+    grimodex_db::fts::register_summary_plain(conn)?;
     let source = conn.query_row(
         &format!(
             "SELECT e.name, e.aliases FROM codex_entries e
@@ -1460,7 +1509,12 @@ pub fn find_related_entries(
         return Ok(Vec::new());
     }
 
-    let columns = ["e.name", "e.summary", "e.aliases", "e.tags_cache"];
+    let columns = [
+        "e.name",
+        "grimodex_summary_plain(e.summary)",
+        "e.aliases",
+        "e.tags_cache",
+    ];
     let (like_clause, like_params) = build_like_or_clause(&terms, &columns);
 
     let mut sql = format!(
@@ -1488,7 +1542,7 @@ pub fn find_related_entries(
             id: row.get(0)?,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            summary: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            summary: summary_plain(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
         })
     })?;
 
@@ -1833,7 +1887,8 @@ pub fn list_open_foreshadows(
          WHERE foreshadow_id IN ({placeholders})
            AND NOT EXISTS (
              SELECT 1 FROM tree_nodes tn
-             WHERE tn.id = foreshadow_setups.scene_id AND tn.archived_at IS NOT NULL)"
+             WHERE tn.id = foreshadow_setups.scene_id
+               AND (tn.archived_at IS NOT NULL OR NOT {NODE_AI_VISIBLE}))"
     );
     let setup_params: Vec<rusqlite::types::Value> = ids
         .iter()
@@ -2006,8 +2061,10 @@ pub fn get_foreshadow_detail(
     // / import bug) cannot leak a foreign scene's title via this gated tool.
     let payoff_scene = if let Some(psid) = payoff_scene_id {
         conn.query_row(
-            "SELECT id, title FROM tree_nodes
-             WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+            &format!(
+                "SELECT id, title FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+                   AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+            ),
             params![psid, project_id],
             |row| {
                 Ok(ForeshadowPayoffScene {
@@ -2021,13 +2078,14 @@ pub fn get_foreshadow_detail(
         None
     };
 
-    let mut setup_stmt = conn.prepare(
+    let mut setup_stmt = conn.prepare(&format!(
         "SELECT fs.scene_id, fs.kind, fs.strength, fs.ai_strength, fs.attribution,
                 fs.ai_rationale, fs.is_orphan, tn.title
          FROM foreshadow_setups fs
          INNER JOIN tree_nodes tn ON fs.scene_id = tn.id
-         WHERE fs.foreshadow_id = ?1 AND tn.project_id = ?2 AND tn.archived_at IS NULL",
-    )?;
+         WHERE fs.foreshadow_id = ?1 AND tn.project_id = ?2
+           AND tn.archived_at IS NULL AND {NODE_AI_VISIBLE}"
+    ))?;
     let setups: Vec<ForeshadowSetupDetail> = setup_stmt
         .query_map(params![foreshadow_id, project_id], |row| {
             let strength: Option<String> = row.get(2)?;
@@ -2138,6 +2196,7 @@ pub struct ChronicleEventRow {
     pub precision: String,
     pub kind: String,
     pub version: i64,
+    /// 開示の場面。作者の欄があればそれ、無ければ旧欄（一覧の SQL で決める）。
     #[serde(skip_serializing)]
     pub reveal_scene_id: Option<String>,
 }
@@ -2214,14 +2273,15 @@ pub fn chronicle_list_events(
     project_id: &str,
 ) -> Result<Vec<ChronicleEventRow>> {
     // The shared source for all Chronicle read tools; scope rows to the active project.
-    let mut stmt = conn.prepare(
+    let reveal = reveal_scene_sql(conn)?;
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, title, note, ordinal, primary_codex_id, location_codex_id,
                 start_time, end_time, start_minute, end_minute,
                 start_granularity, end_granularity, precision, kind, version,
-                reveal_scene_id
+                {reveal}
          FROM events WHERE project_id = ?1
          ORDER BY ordinal ASC, id ASC",
-    )?;
+    ))?;
     let rows = stmt
         .query_map(params![project_id], map_chronicle_event)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -2276,13 +2336,14 @@ pub fn chronicle_list_scene_events(
     conn: &Connection,
     project_id: &str,
 ) -> Result<Vec<ChronicleSceneEvent>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT se.scene_id, se.event_id
          FROM scene_events se
          JOIN events e ON e.id = se.event_id
-         WHERE e.project_id = ?1
-         ORDER BY se.event_id, se.scene_id",
-    )?;
+         WHERE e.project_id = ?1 AND NOT EXISTS (
+             SELECT 1 FROM tree_nodes tn WHERE tn.id = se.scene_id AND NOT {NODE_AI_VISIBLE})
+         ORDER BY se.event_id, se.scene_id"
+    ))?;
     let rows = stmt
         .query_map(params![project_id], |row| {
             Ok(ChronicleSceneEvent {
@@ -2351,15 +2412,29 @@ pub fn chronicle_scene_titles(
     Ok(rows.into_iter().collect())
 }
 
-/// プロジェクト内イベントの id と開示場面 id を返す。
+/// 開示の場面の式。作者の欄が無い版の DB（前の版を読み専用で開いた時）は、旧欄だけを読む。
+fn reveal_scene_sql(conn: &Connection) -> Result<&'static str> {
+    Ok(
+        if grimodex_core::workspace_schema::has_author_reveal_scene_column(conn)? {
+            "COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, ''))"
+        } else {
+            "NULLIF(reveal_scene_id, '')"
+        },
+    )
+}
+
+/// プロジェクト内イベントの id と開示場面 id を返す。作者の欄があればそれ、無ければ旧欄。
 pub fn chronicle_event_reveal_scene_ids(
     conn: &Connection,
     project_id: &str,
 ) -> Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, reveal_scene_id FROM events
-         WHERE project_id = ?1 AND reveal_scene_id IS NOT NULL AND reveal_scene_id <> ''",
-    )?;
+    let reveal = reveal_scene_sql(conn)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, {reveal} AS scene
+         FROM events
+         WHERE project_id = ?1
+           AND {reveal} IS NOT NULL",
+    ))?;
     let rows = stmt
         .query_map(params![project_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -2392,9 +2467,8 @@ fn in_immediate_tx<T>(
 }
 
 /// Self-contained snapshot of an event row + participants + scene links +
-/// relations (both directions). Byte-identical shape to
-/// `agent_writes.rs::collect_event_snapshot` so undo payloads are cross-surface
-/// portable.
+/// relations (both directions). Unlike `agent_writes.rs::collect_event_snapshot`,
+/// this legacy MCP snapshot omits `authorRevealSceneId`.
 #[allow(dead_code)]
 fn collect_event_snapshot(conn: &Connection, event_id: &str) -> anyhow::Result<serde_json::Value> {
     use serde_json::json;
@@ -3399,9 +3473,119 @@ pub fn chronicle_event_relation(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use grimodex_core::summary_document::summary_doc_from_plain;
     use rusqlite::Connection;
 
     mod phase_detail_hidden;
+    mod summary_documents;
+
+    fn marked_summary() -> String {
+        serde_json::json!({
+            "type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "概", "marks": [{"type": "authorship", "attrs": {"source": "human"}}]},
+                {"type": "text", "text": "要"}
+            ]}]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn search_codex_like_uses_plain_summary_in_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "テスト甲");
+        insert_project(&conn, "p2", "テスト乙");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, summary) VALUES
+             ('other', 'p2', '項目甲', 'character', ?1),
+             ('doc', 'p1', '項目乙', 'character', ?1),
+             ('plain', 'p1', '項目丙', 'character', '平文のテスト')",
+            [marked_summary()],
+        )
+        .unwrap();
+
+        for scope in ["codex", "all"] {
+            for (query, id, excerpt) in [("概要", "doc", "概要"), ("平文", "plain", "平文のテスト")]
+            {
+                let hits = search_fts(&conn, "p1", query, scope, 20).unwrap();
+                assert_eq!(hits.len(), 1, "{scope}: {query}");
+                assert_eq!(hits[0].id, id);
+                assert_eq!(hits[0].excerpt, excerpt);
+            }
+            // Full JSON keys take the MATCH arm; use prefixes to exercise LIKE.
+            for query in ["pa", "ty"] {
+                assert!(
+                    search_fts(&conn, "p1", query, scope, 20)
+                        .unwrap()
+                        .is_empty(),
+                    "{scope}: {query}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_codex_like_excludes_hidden_summary_documents() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "テスト");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, summary, context_mode) VALUES
+             ('hidden', 'p1', '項目甲', 'character', ?1, 'hidden'),
+             ('visible', 'p1', '項目乙', 'character', ?2, 'always')",
+            [
+                grimodex_core::summary_document::summary_doc_from_plain("テストの概要"),
+                marked_summary(),
+            ],
+        )
+        .unwrap();
+
+        let hits = search_fts(&conn, "p1", "概要", "codex", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "visible");
+    }
+
+    #[test]
+    fn related_codex_matches_plain_summary_and_excludes_source() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "テスト");
+        insert_codex_entry(&conn, "source", "p1", "概要", "character");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, summary)
+             VALUES ('doc', 'p1', '項目', 'character', ?1)",
+            [marked_summary()],
+        )
+        .unwrap();
+
+        let hits = find_related_entries(&conn, "p1", "source", None).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["doc"]
+        );
+    }
+
+    #[test]
+    fn related_codex_ignores_summary_document_keys() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "テスト");
+        insert_codex_entry(&conn, "type-source", "p1", "type", "character");
+        insert_codex_entry(&conn, "paragraph-source", "p1", "paragraph", "character");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, summary)
+             VALUES ('doc', 'p1', '項目', 'character', ?1)",
+            [grimodex_core::summary_document::summary_doc_from_plain(
+                "テストの概要",
+            )],
+        )
+        .unwrap();
+
+        for source in ["type-source", "paragraph-source"] {
+            assert!(
+                find_related_entries(&conn, "p1", source, None)
+                    .unwrap()
+                    .is_empty(),
+                "{source}"
+            );
+        }
+    }
 
     /// Simpler in-memory DB with just enough tables for our tests.
     /// pub(crate): tools/context.rs のテストも同じ fixture を使う（DDL 二重化を避ける）。
@@ -3456,6 +3640,7 @@ pub(crate) mod tests {
                 project_id TEXT NOT NULL,
                 parent_id TEXT,
                 node_type TEXT NOT NULL,
+                context_mode TEXT,
                 title TEXT NOT NULL DEFAULT 'Untitled',
                 synopsis TEXT,
                 sort_order TEXT NOT NULL DEFAULT 'a0',
@@ -3711,6 +3896,7 @@ pub(crate) mod tests {
                 kind TEXT NOT NULL DEFAULT 'generic',
                 secret INTEGER NOT NULL DEFAULT 0,
                 reveal_scene_id TEXT,
+                author_reveal_scene_id TEXT,
                 version INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -3989,6 +4175,121 @@ pub(crate) mod tests {
         .expect("table count")
     }
 
+    fn insert_reveal_event(conn: &Connection, id: &str, old: Option<&str>, author: Option<&str>) {
+        conn.execute(
+            "INSERT INTO events (id, project_id, title, reveal_scene_id, author_reveal_scene_id, created_at, updated_at)
+             VALUES (?1, 'p1', ?1, ?2, ?3, '', '')",
+            params![id, old, author],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn chronicle_reveal_scene_prefers_the_author_field_then_the_old_field() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_scene(&conn, "s2", "p1", "S2", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        insert_reveal_event(&conn, "author-only", None, Some("s2"));
+        insert_reveal_event(&conn, "both", Some("s1"), Some("s2"));
+        insert_reveal_event(&conn, "empty-author", Some("s1"), Some(""));
+        insert_reveal_event(&conn, "neither", None, None);
+
+        let mut ids = chronicle_event_reveal_scene_ids(&conn, "p1").unwrap();
+        ids.sort();
+        let expected: Vec<(String, String)> = [
+            ("author-only", "s2"),
+            ("both", "s2"),
+            ("empty-author", "s1"),
+            ("old-only", "s1"),
+        ]
+        .iter()
+        .map(|(e, s)| (e.to_string(), s.to_string()))
+        .collect();
+        assert_eq!(ids, expected);
+
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        assert_eq!(of("old-only").as_deref(), Some("s1"));
+        assert_eq!(of("author-only").as_deref(), Some("s2"));
+        assert_eq!(of("both").as_deref(), Some("s2"));
+        assert_eq!(of("empty-author").as_deref(), Some("s1"));
+        assert_eq!(of("neither"), None);
+    }
+
+    #[test]
+    fn chronicle_reveal_reads_fall_back_to_the_old_field_without_the_author_column() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        insert_reveal_event(&conn, "neither", None, None);
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+
+        let ids = chronicle_event_reveal_scene_ids(&conn, "p1").unwrap();
+        assert_eq!(ids, vec![("old-only".to_string(), "s1".to_string())]);
+
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        assert_eq!(of("old-only").as_deref(), Some("s1"));
+        assert_eq!(of("neither"), None);
+    }
+
+    #[test]
+    fn chronicle_reveal_author_scene_before_the_old_scene_is_still_chosen() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, status, sort_order)
+               VALUES ('s1', 'p1', 'scene', 'S1', 'draft', 1), ('s2', 'p1', 'scene', 'S2', 'draft', 2);",
+        )
+        .unwrap();
+        insert_reveal_event(&conn, "e1", Some("s2"), Some("s1"));
+        assert_eq!(
+            chronicle_event_reveal_scene_ids(&conn, "p1").unwrap(),
+            vec![("e1".to_string(), "s1".to_string())]
+        );
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn an_empty_old_field_with_no_author_scene_is_not_a_reveal_in_either_schema() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_reveal_event(&conn, "e-empty", Some(""), None);
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id, None);
+
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id, None);
+    }
+
+    #[test]
+    fn a_read_only_version_56_db_without_the_author_column_reads_the_old_field() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+        conn.pragma_update(None, "user_version", 56).unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+
+        assert_eq!(
+            chronicle_event_reveal_scene_ids(&conn, "p1").unwrap(),
+            vec![("old-only".to_string(), "s1".to_string())]
+        );
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id.as_deref(), Some("s1"));
+    }
+
     #[test]
     fn test_get_project() {
         let conn = make_simple_db();
@@ -4259,6 +4560,138 @@ pub(crate) mod tests {
         let sessions = list_chat_sessions(&conn, "p1", Some("s1")).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "S1 chat");
+    }
+
+    /// AI に見せる節点と見せない節点の会話を並べる。題の空欄を試験する共通の fixture。
+    fn seed_chat_title_visibility(conn: &Connection) {
+        insert_project(conn, "p1", "Novel");
+        insert_scene(conn, "s-scene", "p1", "Prologue", "draft");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-mentioned', 'p1', 'note', 'mentioned', '見せるノート'),
+               ('n-hidden', 'p1', 'note', 'hidden', '見せないノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-scene', 'p1', 's-scene', '場面の会話'),
+               ('c-mentioned', 'p1', 'n-mentioned', '見せる会話'),
+               ('c-hidden', 'p1', 'n-hidden', '節点の会話'),
+               ('c-unbound', 'p1', NULL, '全体の会話'),
+               ('c-missing', 'p1', 'gone', '消えた節点の会話');
+             INSERT INTO chat_messages (id, session_id, role, content) VALUES
+               ('m-scene', 'c-scene', 'user', '夜明けの場面'),
+               ('m-mentioned', 'c-mentioned', 'user', '夜明けの対話'),
+               ('m-hidden', 'c-hidden', 'user', '夜明けの独白'),
+               ('m-unbound', 'c-unbound', 'user', '夜明けの全体'),
+               ('m-missing', 'c-missing', 'user', '夜明けの残り');",
+        )
+        .unwrap();
+    }
+
+    /// 会話の題の期待値。m-hidden だけ空になり、件数は変わらない。
+    fn assert_chat_hit_titles(hits: &[SearchResult]) {
+        let expected = [
+            ("m-scene", "場面の会話"),
+            ("m-mentioned", "見せる会話"),
+            ("m-hidden", ""),
+            ("m-unbound", "全体の会話"),
+            ("m-missing", "消えた節点の会話"),
+        ];
+        assert_eq!(hits.len(), expected.len());
+        for (message_id, title) in expected {
+            let hit = hits
+                .iter()
+                .find(|hit| hit.id == message_id)
+                .expect("chat hit");
+            assert_eq!(hit.source_type, "chat");
+            assert_eq!(hit.title, title, "{message_id}");
+        }
+    }
+
+    #[test]
+    fn list_chat_sessions_blanks_title_only_for_sessions_on_nodes_not_shown_to_ai() {
+        let conn = make_simple_db();
+        seed_chat_title_visibility(&conn);
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 5);
+        let session = |id: &str| sessions.iter().find(|s| s.id == id).expect("session row");
+        assert_eq!(session("c-scene").title, "場面の会話");
+        assert_eq!(session("c-mentioned").title, "見せる会話");
+        assert_eq!(session("c-hidden").title, "");
+        assert_eq!(session("c-unbound").title, "全体の会話");
+        assert_eq!(session("c-missing").title, "消えた節点の会話");
+        assert_eq!(session("c-hidden").node_title, None);
+        assert_eq!(
+            session("c-mentioned").node_title.as_deref(),
+            Some("見せるノート")
+        );
+        assert!(sessions.iter().all(|s| s.message_count == 1));
+    }
+
+    #[test]
+    fn search_chat_blanks_session_title_only_for_sessions_on_nodes_not_shown_to_ai() {
+        let conn = make_simple_db();
+        seed_chat_title_visibility(&conn);
+        // 2 文字は trigram に載らないので LIKE の腕を通る。
+        let like_hits = search_fts(&conn, "p1", "夜明", "chat", 20).unwrap();
+        assert_chat_hit_titles(&like_hits);
+        // 3 文字以上は trigram の腕を通る。この腕だけ chat_messages_fts を要する。
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE chat_messages_fts USING fts5(
+               content, content=chat_messages, content_rowid=rowid, tokenize='trigram');
+             INSERT INTO chat_messages_fts(chat_messages_fts) VALUES ('rebuild');",
+        )
+        .unwrap();
+        let fts_hits = search_fts(&conn, "p1", "夜明け", "chat", 20).unwrap();
+        assert_chat_hit_titles(&fts_hits);
+    }
+
+    #[test]
+    fn node_ai_visible_clause_keeps_previous_sql_text() {
+        assert_eq!(
+            NODE_AI_VISIBLE,
+            "(tn.node_type <> 'note'\n    OR COALESCE(tn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        );
+        assert_eq!(
+            NODE_AI_VISIBLE_HN,
+            "(hn.node_type <> 'note'\n    OR COALESCE(hn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        );
+    }
+
+    #[test]
+    fn list_chat_sessions_keeps_title_for_note_with_unset_context_mode() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-unset', 'p1', 'note', NULL, '未設定のノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-unset', 'p1', 'n-unset', '未設定の会話');",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "c-unset");
+        assert_eq!(sessions[0].title, "未設定の会話");
+        assert_eq!(sessions[0].node_title.as_deref(), Some("未設定のノート"));
+    }
+
+    #[test]
+    fn list_chat_sessions_blanks_title_when_bound_node_is_hidden_in_another_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_project(&conn, "p2", "Other");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-other', 'p2', 'note', 'hidden', '別作品のノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-cross', 'p1', 'n-other', '別作品の会話');",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "c-cross");
+        // 節点は ID だけで引くので、別の作品にあっても AI に見せない節点なら題を空にする。
+        assert_eq!(sessions[0].title, "");
+        assert_eq!(sessions[0].node_title, None);
     }
 
     #[test]
@@ -5524,7 +5957,7 @@ pub(crate) mod tests {
         .unwrap();
         conn.execute(
             "UPDATE codex_entries SET summary = ?1, context_mode = 'hidden' WHERE id = 'e-hidden'",
-            params![HIDDEN_SUMMARY],
+            params![summary_doc_from_plain(HIDDEN_SUMMARY)],
         )
         .unwrap();
         conn.execute(
@@ -5538,10 +5971,10 @@ pub(crate) mod tests {
     fn seed_codex_fts(conn: &Connection) {
         conn.execute_batch(
             "CREATE VIRTUAL TABLE codex_fts USING fts5(
-                 name, aliases, summary, tags_cache, content,
-                 content=codex_entries, content_rowid=rowid, tokenize='trigram'
+                 name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='trigram'
              );
-             INSERT INTO codex_fts(codex_fts) VALUES('rebuild');",
+             INSERT INTO codex_fts(name, aliases, summary, tags_cache, content, entry_id)
+             SELECT name, aliases, summary, tags_cache, content, id FROM codex_entries;",
         )
         .unwrap();
     }
@@ -5945,6 +6378,234 @@ pub(crate) mod tests {
         let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    fn assert_mcp_codex_tie_order(tokenizer: &str, query: &str) {
+        use grimodex_db::codex_fts::flush_codex_fts_dirty;
+
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        // MCP always queries codex_fts; vary its tokenizer only in this fixture.
+        conn.execute_batch(
+            &grimodex_core::workspace_schema::CODEX_FTS_V55_DDL
+                .replace("tokenize='trigram'", &format!("tokenize='{tokenizer}'")),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO codex_entries(rowid, id, project_id, type, name) VALUES
+                (42, 'z', 'p1', 'character', 'synthetic studies'),
+                (84, 'a', 'p1', 'character', 'synthetic studies'),
+                (126, 'm', 'p1', 'character', 'synthetic studies');",
+        )
+        .unwrap();
+        let hits = || {
+            let tied: bool = conn
+                .query_row(
+                    "SELECT count(*) = 3 AND min(rank) = max(rank) FROM codex_fts WHERE codex_fts MATCH ?1",
+                    [query],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(tied, "{tokenizer}: fixture must have three equal scores");
+            (1..=3)
+                .map(|limit| {
+                    search_fts(&conn, "p1", query, "codex", limit)
+                        .unwrap()
+                        .into_iter()
+                        .map(|hit| hit.id)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flush_codex_fts_dirty(&conn).unwrap(), 3);
+        let before = hits();
+        assert_eq!(before, [vec!["z"], vec!["z", "a"], vec!["z", "a", "m"]]);
+        conn.execute(
+            "UPDATE codex_entries SET name = 'Synthetic studies' WHERE id = 'z'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(flush_codex_fts_dirty(&conn).unwrap(), 1);
+        assert_eq!(
+            hits(),
+            before,
+            "{tokenizer}: after reindexing the first entry"
+        );
+    }
+
+    #[test]
+    fn mcp_codex_rank_ties_trigram() {
+        assert_mcp_codex_tie_order("trigram", "studies");
+    }
+
+    #[test]
+    fn mcp_codex_rank_ties_porter() {
+        assert_mcp_codex_tie_order("porter unicode61", "study");
+    }
+
+    #[test]
+    fn search_codex_pending_reads_current_plain_text_without_writing() {
+        let conn = make_simple_db();
+        conn.execute_batch(grimodex_core::workspace_schema::CODEX_FTS_V55_DDL)
+            .unwrap();
+        insert_project(&conn, "p1", "Synthetic");
+        insert_codex_entry(&conn, "e1", "p1", "Entry", "character");
+        conn.execute("UPDATE codex_entries SET summary = 'oldneedle'", [])
+            .unwrap();
+        grimodex_db::codex_fts::flush_codex_fts_dirty(&conn).unwrap();
+        assert_eq!(
+            search_fts(&conn, "p1", "oldneedle", "codex", 20)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        conn.execute(
+            "UPDATE codex_entries SET summary = ?1",
+            [r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"new"},{"type":"text","text":"needle"}]}]}"#],
+        )
+        .unwrap();
+        let assert_fresh = |reader: &Connection| {
+            let hits = search_fts(reader, "p1", "newneedle", "codex", 20).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "e1");
+            assert_eq!(hits[0].excerpt, "newneedle");
+            assert!(search_fts(reader, "p1", "oldneedle", "codex", 20)
+                .unwrap()
+                .is_empty());
+        };
+        assert_fresh(&conn);
+        assert_eq!(table_count(&conn, "codex_fts_dirty"), 1);
+        let indexed: String = conn
+            .query_row("SELECT summary FROM codex_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed, "oldneedle");
+        assert_eq!(table_count(&conn, "codex_fts_en"), 0);
+
+        let path = std::env::temp_dir().join(format!("mcp-codex-{}.db", uuid::Uuid::new_v4()));
+        conn.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
+        .unwrap();
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(reader.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert_fresh(&reader);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn search_codex_without_dirty_table_uses_plain_text() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        insert_codex_entry(&conn, "e1", "p1", "Legacyneedle", "character");
+        let hits = search_fts(&conn, "p1", "legacyneedle", "codex", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "e1");
+    }
+
+    #[test]
+    fn search_codex_after_slim_restore_with_failed_rebuild() {
+        use grimodex_db::open::{open_workspace_sync, OpenDeps};
+        use grimodex_db::{
+            with_db_state, GlobalSettingsPath, WorkspaceLifecycleCompatibilityView, WorkspaceState,
+        };
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("mcp-slim-{}", uuid::Uuid::new_v4()));
+        let workspace = dir.join("ws");
+        let state = WorkspaceState {
+            inner: Mutex::new(None),
+            safe_mode: Default::default(),
+            switching: WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: Mutex::new(Default::default()),
+        };
+        let settings = GlobalSettingsPath {
+            path: dir.join("settings.json"),
+            write_lock: Mutex::new(()),
+        };
+        open_workspace_sync(
+            &state,
+            &mut OpenDeps {
+                gs_path: &settings,
+                on_swapped: &mut || {},
+            },
+            workspace.to_str().unwrap(),
+        )
+        .unwrap();
+        let backup_name = "grimodex-20200101-000000.db.gz";
+        std::fs::create_dir_all(workspace.join("backups")).unwrap();
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute("UPDATE projects SET language = 'en' WHERE id = 'default-project'", [])?;
+                conn.execute(
+                    "INSERT INTO codex_entries(id, project_id, type, name, summary, created_at, updated_at)
+                     VALUES ('c1', 'default-project', 'character', 'Synthetic', ?1, datetime('now'), datetime('now'))",
+                    [r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"restore"},{"type":"text","text":"needle"}]}]}"#],
+                )?;
+                grimodex_db::codex_fts::flush_codex_fts_dirty(conn)?;
+                assert_eq!(table_count(conn, "codex_fts_dirty"), 0);
+                // Fail both the staged rebuild and the desktop retry at the end of
+                // their transaction, after the two indexes would have been filled.
+                conn.execute_batch(
+                    "CREATE TRIGGER fixture_fail_fts_refresh BEFORE DELETE ON codex_fts_dirty
+                     BEGIN SELECT RAISE(ABORT, 'fixture FTS rebuild failure'); END;",
+                )?;
+                Ok(())
+            })?;
+            db.backup_to(&workspace.join("backups").join(backup_name))
+        }).unwrap();
+        grimodex_db::backup_restore::restore_backup_core(&state, backup_name, || {})
+            .expect("failed FTS rebuild is non-fatal");
+
+        let conn = Connection::open_with_flags(
+            workspace.join("grimodex.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let assert_unindexed = || {
+            assert_eq!(table_count(&conn, "codex_fts"), 0);
+            assert_eq!(table_count(&conn, "codex_fts_en"), 0);
+            assert_eq!(table_count(&conn, "codex_fts_dirty"), 1);
+        };
+        assert_unindexed();
+        let hits = search_fts(&conn, "default-project", "restoreneedle", "codex", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "c1");
+        assert_eq!(hits[0].excerpt, "restoreneedle");
+        assert_unindexed();
+
+        with_db_state(&state, |db| {
+            let hits = db.search_fts("default-project", "restoreneedle", "codex", 20)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["id"], "c1");
+            assert_eq!(hits[0]["excerpt"], "restoreneedle");
+            Ok(())
+        })
+        .unwrap();
+        assert_unindexed();
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER fixture_fail_fts_refresh")?;
+                Ok(())
+            })?;
+            assert_eq!(
+                db.search_fts("default-project", "restoreneedle", "codex", 20)?
+                    .len(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(table_count(&conn, "codex_fts"), 1);
+        assert_eq!(table_count(&conn, "codex_fts_en"), 1);
+        assert_eq!(table_count(&conn, "codex_fts_dirty"), 0);
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

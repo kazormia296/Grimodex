@@ -8,13 +8,27 @@ import {
   listCodexTags,
   createCodexTag,
   deleteCodexTag,
-  setEntryTags,
+  isCodexTagAttached,
 } from "../tagApi";
 import type { CodexTag } from "../tagApi";
+import {
+  applyEntityTagChange,
+  listEntityTags,
+  type AppliedEntityTagChange,
+  type EntityTagChange,
+  type TaggedEntityKind,
+} from "../entityTagChanges";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 
-type PersistFn = (entryId: string, tagIds: string[]) => Promise<void>;
+/**
+ * `saved` が true の時だけ、`tags` は保存した後に DB から読んだ集合
+ * （表示のほかに保存を続けてよい）。false は表示だけの先回り・巻き戻し。
+ */
+export type TagsChangeHandler = (
+  tags: CodexTag[],
+  meta?: { saved: boolean },
+) => void;
 
 const PRESET_COLORS = [
   "#534AB7",
@@ -26,25 +40,25 @@ const PRESET_COLORS = [
 ];
 
 interface TagSelectorProps {
+  /** 保存先の種類（`entryType` は絞り込み用の型名で、保存先ではない）。 */
+  entityKind: TaggedEntityKind;
   entryId: string;
   entryType: string;
   projectId?: string;
   selectedTags: CodexTag[];
-  onTagsChange: (tags: CodexTag[]) => void;
+  onTagsChange: TagsChangeHandler;
   /** 直接表示するタグの最大数。超えた分は +N ボタンに折りたたむ */
   maxVisible?: number;
-  /** タグ永続化関数。省略時は setEntryTags を使用 */
-  persistTags?: PersistFn;
 }
 
 export function TagSelector({
+  entityKind,
   entryId,
   entryType,
   projectId = getCurrentProjectId(),
   selectedTags,
   onTagsChange,
   maxVisible,
-  persistTags = setEntryTags,
 }: TagSelectorProps) {
   const { t } = useTranslation();
   const [allTags, setAllTags] = useState<CodexTag[]>([]);
@@ -108,75 +122,93 @@ export function TagSelector({
 
   const selectedIds = new Set(selectedTags.map((t) => t.id));
 
-  const pushTagAssociation = (
-    before: CodexTag[],
-    after: CodexTag[],
-    label: string,
-  ) => {
-    if (useGlobalHistoryStore.getState().isReplaying) return;
-    const cap = {
-      entryId,
-      before: [...before],
-      after: [...after],
-    };
-    useGlobalHistoryStore.getState().push({
-      kind: "tags",
-      label,
-      async undo() {
-        await persistTags(
-          cap.entryId,
-          cap.before.map((t) => t.id),
-        );
-        onTagsChange(cap.before);
-      },
-      async redo() {
-        await persistTags(
-          cap.entryId,
-          cap.after.map((t) => t.id),
-        );
-        onTagsChange(cap.after);
-      },
+  const applyChange = (id: string, change: EntityTagChange) =>
+    applyEntityTagChange(entityKind, id, change);
+
+  /** 保存に失敗した時の表示。先回りの一覧ではなく、DB の今の集合へ戻す。 */
+  const showSaved = async (fallback: CodexTag[]) => {
+    const saved = await listEntityTags(entityKind, entryId).catch(
+      () => fallback,
+    );
+    onTagsChange(saved, { saved: false });
+  };
+
+  /** 読み直せなかった時は、先回りの表示のままにして、続きの保存もしない。 */
+  const showApplied = (result: AppliedEntityTagChange) => {
+    if (!result.tags) return;
+    onTagsChange(result.tags, {
+      saved: result.added.length + result.removed.length > 0,
     });
   };
 
-  const handleToggle = async (tag: CodexTag) => {
-    const before = selectedTags;
-    const next = selectedIds.has(tag.id)
-      ? selectedTags.filter((t) => t.id !== tag.id)
-      : [...selectedTags, tag];
-    onTagsChange(next);
-    try {
-      await persistTags(
-        entryId,
-        next.map((t) => t.id),
-      );
-    } catch (err) {
-      onTagsChange(before);
-      toast.error(t("codex.tag.saveFailed"), {
-        description: d2aFailureText(err, String(err)),
-      });
-      return;
-    }
-    pushTagAssociation(before, next, t("codex.tag.historyToggle"));
+  /**
+   * Undo／Redo は、直前に実際に当てはめた分だけを逆にする。途中で他所がタグを
+   * 変えて何も当てはまらなかった時は、次の再生も何もしない（他所の分を外さない）。
+   */
+  const pushTagAssociation = (
+    applied: AppliedEntityTagChange,
+    label: string,
+  ) => {
+    if (useGlobalHistoryStore.getState().isReplaying) return;
+    const targetId = entryId;
+    let next: EntityTagChange = {
+      add: applied.removed,
+      remove: applied.added,
+    };
+    const replay = async () => {
+      const result = await applyChange(targetId, next);
+      next = { add: result.removed, remove: result.added };
+      showApplied(result);
+    };
+    useGlobalHistoryStore
+      .getState()
+      .push({ kind: "tags", label, undo: replay, redo: replay });
   };
 
-  const handleRemove = async (tagId: string) => {
+  const changeTags = async (
+    change: EntityTagChange,
+    optimistic: CodexTag[],
+    label: string,
+  ) => {
     const before = selectedTags;
-    const next = selectedTags.filter((t) => t.id !== tagId);
-    onTagsChange(next);
+    onTagsChange(optimistic, { saved: false });
+    let applied: AppliedEntityTagChange;
     try {
-      await persistTags(
-        entryId,
-        next.map((t) => t.id),
-      );
+      applied = await applyChange(entryId, change);
     } catch (err) {
-      onTagsChange(before);
+      await showSaved(before);
       toast.error(t("codex.tag.saveFailed"), {
         description: d2aFailureText(err, String(err)),
       });
       return;
     }
-    pushTagAssociation(before, next, t("codex.tag.historyRemove"));
+    showApplied(applied);
+    if (applied.added.length + applied.removed.length > 0) {
+      pushTagAssociation(applied, label);
+    }
+  };
+
+  const handleToggle = async (tag: CodexTag) => {
+    if (selectedIds.has(tag.id)) {
+      await handleRemove(tag.id, t("codex.tag.historyToggle"));
+      return;
+    }
+    await changeTags(
+      { add: [tag.id] },
+      [...selectedTags, tag],
+      t("codex.tag.historyToggle"),
+    );
+  };
+
+  const handleRemove = async (
+    tagId: string,
+    label = t("codex.tag.historyRemove"),
+  ) => {
+    await changeTags(
+      { remove: [tagId] },
+      selectedTags.filter((t) => t.id !== tagId),
+      label,
+    );
   };
 
   const handleCreate = async () => {
@@ -198,18 +230,15 @@ export function TagSelector({
     }
     setAllTags((prev) => [...prev, tag]);
     const before = selectedTags;
-    const next = [...selectedTags, tag];
-    onTagsChange(next);
+    onTagsChange([...selectedTags, tag], { saved: false });
+    let applied: AppliedEntityTagChange;
     try {
-      await persistTags(
-        entryId,
-        next.map((t) => t.id),
-      );
+      applied = await applyChange(entryId, { add: [tag.id] });
     } catch (err) {
       // Tag is created (DB row exists, allTags includes it). Roll back the
       // optimistic association only and skip the history push — the tag
       // creation itself is a valid standalone outcome.
-      onTagsChange(before);
+      await showSaved(before);
       toast.error(t("codex.tag.linkFailed"), {
         description: d2aFailureText(err, String(err)),
       });
@@ -218,47 +247,52 @@ export function TagSelector({
       setShowCreate(false);
       return;
     }
+    showApplied(applied);
     setNewName("");
     setNewColor(PRESET_COLORS[0]);
     setShowCreate(false);
 
     // Atomic: tag definition creation + association in one history entry.
-    // Undo deletes both the association and the tag definition.
+    // Undo removes the association, and the definition too unless it has
+    // since been attached elsewhere.
     if (!useGlobalHistoryStore.getState().isReplaying) {
       const cap = {
         tag: { ...tag },
         entryId,
-        before: [...before],
-        after: [...next],
+        // この段がこの項目に付けた時だけ、取り消しで外す。
+        attached: applied.added.includes(tag.id),
       };
       useGlobalHistoryStore.getState().push({
         kind: "tags",
         label: t("codex.tag.historyCreate"),
         async undo() {
-          await persistTags(
-            cap.entryId,
-            cap.before.map((t) => t.id),
-          );
-          await deleteCodexTag(cap.tag.id);
-          setAllTags((prev) => prev.filter((t) => t.id !== cap.tag.id));
-          onTagsChange(cap.before);
+          const result = await applyChange(cap.entryId, {
+            remove: cap.attached ? [cap.tag.id] : [],
+          });
+          // 後から別の項目や断片にも付いていれば、定義は残す。
+          if (!(await isCodexTagAttached(cap.tag.id))) {
+            await deleteCodexTag(cap.tag.id);
+            setAllTags((prev) => prev.filter((t) => t.id !== cap.tag.id));
+          }
+          showApplied(result);
         },
         async redo() {
-          await createCodexTag({
-            id: cap.tag.id,
-            projectId: cap.tag.projectId,
-            name: cap.tag.name,
-            color: cap.tag.color ?? undefined,
-            typeFilter: cap.tag.typeFilter
-              ? JSON.parse(cap.tag.typeFilter)
-              : undefined,
-          });
-          setAllTags((prev) => [...prev, cap.tag]);
-          await persistTags(
-            cap.entryId,
-            cap.after.map((t) => t.id),
-          );
-          onTagsChange(cap.after);
+          const defined = await listCodexTags(cap.tag.projectId);
+          if (!defined.some((t) => t.id === cap.tag.id)) {
+            await createCodexTag({
+              id: cap.tag.id,
+              projectId: cap.tag.projectId,
+              name: cap.tag.name,
+              color: cap.tag.color ?? undefined,
+              typeFilter: cap.tag.typeFilter
+                ? JSON.parse(cap.tag.typeFilter)
+                : undefined,
+            });
+            setAllTags((prev) => [...prev, cap.tag]);
+          }
+          const redone = await applyChange(cap.entryId, { add: [cap.tag.id] });
+          cap.attached = redone.added.includes(cap.tag.id);
+          showApplied(redone);
         },
       });
     }

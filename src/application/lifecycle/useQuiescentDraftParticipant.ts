@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import {
   registerQuiescenceParticipant,
+  type QuiescenceParticipant,
   type QuiescenceParticipantFlushOptions,
   type QuiescenceParticipantScope,
 } from "./quiescenceParticipants";
@@ -14,12 +15,27 @@ export interface QuiescentDraftParticipantOptions {
   scope?: QuiescenceParticipantScope;
   /** Must read refs so it remains valid after the component unmounts. */
   isDirty: () => boolean;
+  generation?: () => number;
   /** Persist the latest ref-backed draft. Rejections veto strict lifecycle. */
   flush: (options?: QuiescenceParticipantFlushOptions) => Promise<void>;
   /** Explicit destructive lifecycle path. */
   discard: () => void;
   /** Serializable best-effort recovery snapshot. */
   recovery?: () => unknown | null;
+}
+
+// 離脱後も回収用に残る参加者には、画面からの操作を渡さない。
+const mountedDrafts = new Set<QuiescenceParticipant>();
+
+export function findMountedDraft(id: string, generation: number) {
+  const matches = [...mountedDrafts].filter(
+    (p) => p.id === id && p.generation?.() === generation && p.isDirty?.(),
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function _resetMountedDraftsForTests(): void {
+  mountedDrafts.clear();
 }
 
 interface DraftSession {
@@ -67,6 +83,9 @@ export function useQuiescentDraftParticipant(
         return session.current.scope;
       },
       isDirty: () => session.current.isDirty(),
+      get generation() {
+        return session.current.generation;
+      },
       flush: (options?: QuiescenceParticipantFlushOptions): Promise<void> => {
         if (inFlight) return inFlight;
         let flushResult: Promise<void>;
@@ -95,8 +114,10 @@ export function useQuiescentDraftParticipant(
       recovery: () => session.current.recovery?.() ?? null,
     };
     unregister = registerQuiescenceParticipant(participant);
+    mountedDrafts.add(participant);
 
     return () => {
+      mountedDrafts.delete(participant);
       mounted = false;
       if (activeSessionRef.current === session) {
         activeSessionRef.current = null;

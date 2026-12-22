@@ -69,6 +69,7 @@ import type { CodexEntry } from "./api";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { usePhaseStore } from "./phaseStore";
 import { useTabStore } from "@/features/editor/tabStore";
+import { isCenterBodyClaimed } from "@/features/editor/centerBodyClaims";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -425,6 +426,14 @@ afterEach(async () => {
   _resetRetainedEditorRecoveryDraftsForTests();
   useExternalWriteStore.setState({ conflicts: [] });
   useCodexStore.setState({ entries: [], selectedEntry: null });
+  useTabStore.setState({
+    tabs: [],
+    activeTabId: null,
+    secondaryTabs: [],
+    secondaryActiveTabId: null,
+    secondaryGroupOpen: false,
+    activeGroupIndex: 0,
+  });
   usePhaseStore.getState().resetForProject();
   useTreeStore.setState({ activeSceneId: undefined });
   useFocusedContentEditorStore.getState().setCurrent(null, null);
@@ -436,6 +445,186 @@ afterEach(async () => {
 const T = 40_000;
 /** 自動保存（本文は 2 秒）を待つ上限。 */
 const SAVED = { timeout: 15_000 };
+
+describe("広い表示と中央の Codex タブ", () => {
+  it.each([
+    { title: "左の前面", group: 0, background: false },
+    { title: "右の前面", group: 1, background: false },
+    { title: "右の裏", group: 1, background: true },
+  ] as const)(
+    "$title に同じ項目のタブがあると本文欄を案内に替える",
+    async ({ group, background }) => {
+      const s = await setup(1200);
+      await s.centralReady("start.");
+      expect(s.view.queryByTestId("codex-wide-in-center-notice")).toBeNull();
+
+      act(() => {
+        const tabs = useTabStore.getState();
+        tabs.openCodexTab(s.id);
+        if (group === 1) tabs.moveTabBetweenGroups(s.id, 0, 1);
+        if (background) tabs.openInSecondaryGroup("other");
+      });
+
+      expect(s.view.getByTestId("codex-wide-in-center-notice")).toBeVisible();
+      expect(s.view.getByTestId("codex-wide-bring-to-front")).toBeVisible();
+      expect(s.central()).toBeUndefined();
+      expect(s.detailVisible()).toBe(false);
+      expect(isCenterBodyClaimed("codex", s.id)).toBe(false);
+    },
+    T,
+  );
+
+  it.each([
+    ["左", 0],
+    ["右", 1],
+  ] as const)(
+    "%s の裏にあるタブを前に出してもタブは一つのまま",
+    async (_side, group) => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      act(() => {
+        const tabs = useTabStore.getState();
+        tabs.openCodexTab(s.id, "__base__");
+        if (group === 0) {
+          tabs.openPinned("other");
+        } else {
+          tabs.moveTabBetweenGroups(s.id, 0, 1);
+          tabs.openInSecondaryGroup("other");
+        }
+        tabs.setActiveGroup(group === 0 ? 1 : 0);
+      });
+
+      await userEvent.click(s.view.getByTestId("codex-wide-bring-to-front"));
+
+      const {
+        activeTabId,
+        secondaryActiveTabId,
+        activeGroupIndex,
+        tabs,
+        secondaryTabs,
+      } = useTabStore.getState();
+      expect(activeGroupIndex).toBe(group);
+      expect(group === 0 ? activeTabId : secondaryActiveTabId).toBe(s.id);
+      expect(
+        [...tabs, ...secondaryTabs].filter((tab) => tab.nodeId === s.id),
+      ).toEqual([
+        expect.objectContaining({
+          contentType: "codex",
+          overridePhaseId: "__base__",
+        }),
+      ]);
+    },
+    T,
+  );
+
+  it(
+    "中央のタブを閉じても保存と claim の解除を待ってから本文欄を戻す",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      const wideBody = () =>
+        s.view.container.querySelector("[data-editor-target-document-id]");
+      const tab = render(
+        <div style={{ width: 600, height: 500 }}>
+          <CentralTab />
+        </div>,
+      );
+      act(() => useTabStore.getState().openCodexTab(s.id));
+      expect(wideBody()).toBeNull();
+      await s.centralReady("start.");
+
+      let release!: () => void;
+      h.hold = new Promise<void>((resolve) => (release = resolve));
+      try {
+        await s.typeAtEnd(s.central()!, "(T1)");
+        expect(s.contentSaves()).toEqual([]);
+        await act(async () => useTabStore.getState().closeTab(s.id));
+        expect(useTabStore.getState().tabs).toEqual([]);
+        expect(
+          tab.container.querySelector("[data-editor-target-document-id]"),
+        ).toBeNull();
+        expect(isCenterBodyClaimed("codex", s.id)).toBe(true);
+        expect(s.view.getByTestId("codex-wide-in-center-notice")).toBeVisible();
+        expect(s.view.getByTestId("codex-wide-bring-to-front")).toBeDisabled();
+        expect(wideBody()).toBeNull();
+        expect(dbText()).toBe("start.");
+      } finally {
+        h.hold = null;
+        release();
+      }
+
+      await s.centralReady("start.(T1)");
+      expect(isCenterBodyClaimed("codex", s.id)).toBe(false);
+      expect(s.view.queryByTestId("codex-wide-in-center-notice")).toBeNull();
+      expect(wideBody()).toBeInTheDocument();
+      expect(dbText()).toBe("start.(T1)");
+    },
+    T,
+  );
+
+  it(
+    "広い本文欄の未保存の入力は、中央のタブを開くと表示され DB にも保存される",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      const wideEditor = s.central()!;
+      await s.typeAtEnd(wideEditor, "(W1)");
+      expect(wideEditor.state.doc.textContent).toBe("start.(W1)");
+      expect(s.contentSaves()).toEqual([]);
+
+      const tab = render(
+        <div style={{ width: 600, height: 500 }}>
+          <CentralTab />
+        </div>,
+      );
+      act(() => useTabStore.getState().openCodexTab(s.id));
+      expect(s.view.getByTestId("codex-wide-in-center-notice")).toBeVisible();
+      expect(wideEditor.view.dom.isConnected).toBe(false);
+
+      await s.centralReady("start.(W1)");
+      expect(tab.container.contains(s.central()!.view.dom)).toBe(true);
+      expect(dbText()).toBe("start.(W1)");
+      expect(s.contentSaves()).toEqual([{ content: "start.(W1)", ok: true }]);
+    },
+    T,
+  );
+
+  it(
+    "広い本文欄の保存が遅れていても、中央のタブは保存の後の文を出し、古い文を書き戻さない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await s.typeAtEnd(s.central()!, "(W2)");
+      expect(s.contentSaves()).toEqual([]);
+
+      // 広い本文欄が外れる時の保存を、DB に届く前で止める。
+      let release!: () => void;
+      h.hold = new Promise<void>((resolve) => (release = resolve));
+      const tab = render(
+        <div style={{ width: 600, height: 500 }}>
+          <CentralTab />
+        </div>,
+      );
+      try {
+        act(() => useTabStore.getState().openCodexTab(s.id));
+        expect(s.view.getByTestId("codex-wide-in-center-notice")).toBeVisible();
+        // 保存が届く前の DB は古いまま。タブはその間に書かない。
+        await sleep(500);
+        expect(dbText()).toBe("start.");
+        expect(s.contentSaves()).toEqual([]);
+      } finally {
+        h.hold = null;
+        release();
+      }
+
+      await s.centralReady("start.(W2)");
+      expect(tab.container.contains(s.central()!.view.dom)).toBe(true);
+      expect(dbText()).toBe("start.(W2)");
+      expect(s.contentSaves()).toEqual([{ content: "start.(W2)", ok: true }]);
+    },
+    T,
+  );
+});
 
 describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
   it(
@@ -778,6 +967,9 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       await s.detailReady("phase.(T1)");
       expect(toastError).not.toHaveBeenCalled();
       h.failPhaseRead = false;
+      // 送った保存の数と版を、入力の前に控える。
+      const sentBefore = h.saves.length;
+      const versionBefore = h.phase!.version;
       await s.typeAtEnd(s.detail()!, "(D1)");
       if (external === "外部の変更なし") {
         await waitFor(
@@ -786,10 +978,34 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
         );
         expect(h.saves.every((save) => save.ok)).toBe(true);
       } else {
-        // 手元の版は古いので、保存は版の拒否になり、外部の本文は残る。
+        // 手元の版は古い。送る前の読み直しで版の差が見つかり、保存は送らず、
+        // 外部の本文は残る。toast と、詳細欄の下書きの衝突（帯）が出る。
         await waitFor(() => expect(toastError).toHaveBeenCalled(), SAVED);
+        await waitFor(
+          () =>
+            expect(
+              s.view.container.querySelector(
+                '[data-testid="external-edit-conflict"]',
+              ),
+            ).not.toBeNull(),
+          SAVED,
+        );
+        expect(
+          useExternalWriteStore
+            .getState()
+            .conflicts.map((conflict) => conflict.documentKey),
+        ).toContainEqual(
+          expect.objectContaining({
+            kind: "codex",
+            phaseId: h.phase!.id,
+            draftOnly: true,
+          }),
+        );
+        await sleep(3000);
+        // 衝突の中では、打った本文を送らない。送信数と版は入力の前と同じ。
+        expect(h.saves.length).toBe(sentBefore);
+        expect(h.phase!.version).toBe(versionBefore);
         expect(textOf(h.phase!.contentOverride)).toBe("external");
-        expect(h.saves.at(-1)!.ok).toBe(false);
       }
       toastError.mockRestore();
     },
@@ -884,6 +1100,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
             bumpChronicleRevision: () => {},
             reloadPlotThreads: async () => {},
             reloadLabels: async () => {},
+            reloadProjects: async () => {},
           });
           h.row = { ...h.row, content: doc("external"), version: 5 };
           await processExternalEventsForTest(
@@ -1550,16 +1767,24 @@ describe("読み直しと版の組", () => {
     T,
   );
 
-  /** 広い表示で打った Phase の要約が版の衝突で失敗した後、狭くする。 */
+  /** 広い表示で打った Phase の要約が版の衝突で止まった後、狭くする。 */
   const narrowWithRejectedPhaseSummary = async () => {
     const s = await setup(WIDE, { phase: true });
     await s.centralReady("phase.");
     peerWritesPhaseSummary("peer");
     await userEvent.type(phaseSummary(s), "S1");
+    // 版の衝突は送る前の読み直しで見つかり、帯が出る。要約は送られず、相手の要約は残る。
     await waitFor(
-      () => expect(h.saves.some((save) => !save.ok)).toBe(true),
+      () =>
+        expect(
+          s.view.container.querySelector(
+            '[data-testid="external-edit-conflict"]',
+          ),
+        ).not.toBeNull(),
       SAVED,
     );
+    expect(h.saves).toEqual([]);
+    expect(h.phase!.summaryOverride).toBe("peer");
     s.resize(NARROW);
     await s.detailReady("phase.");
     expect(phaseSummary(s).value).toBe("S1");
@@ -1579,20 +1804,38 @@ describe("読み直しと版の組", () => {
   );
 
   it(
-    "失敗した Phase の要約が残る間は本文の保存も拒否され、タブを移り直すと書ける",
+    "失敗した Phase の要約が残る間は帯を出して本文を送らず、タブを移り直すと下書きが戻り、帯で選ぶと書ける",
     async () => {
       const s = await narrowWithRejectedPhaseSummary();
-      const toastError = vi.spyOn(toast, "error");
-      await s.typeAtEnd(s.detail()!, "(D1)");
+      // 要約が拒まれた時点で帯が出る。選ぶまで、打った本文は送らない。
       await waitFor(
         () =>
-          expect(toastError).toHaveBeenCalledWith(i18n.t("phase.editConflict")),
+          expect(
+            s.view.container.querySelector(
+              '[data-testid="external-edit-conflict"]',
+            ),
+          ).not.toBeNull(),
         SAVED,
       );
+      const sent = h.saves.length;
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await sleep(3000);
+      expect(h.saves.length).toBe(sent);
       expect(textOf(h.phase!.contentOverride)).toBe("phase.");
       await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
       await sleep(1500);
       await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      // 拒まれた下書きは欄に戻る（問 90）。保存先が変わっているので帯で選ぶ。
+      await waitFor(() => expect(phaseSummary(s).value).toBe("S1"), SAVED);
+      await s.detailReady("phase.(D1)");
+      const reload = () =>
+        s.view.container.querySelector<HTMLButtonElement>(
+          '[data-testid="external-edit-reload"]',
+        );
+      await waitFor(() => expect(reload()).not.toBeNull(), SAVED);
+      expect(h.phase!.summaryOverride).toBe("peer");
+      expect(textOf(h.phase!.contentOverride)).toBe("phase.");
+      await userEvent.click(reload()!);
       await waitFor(() => expect(phaseSummary(s).value).toBe("peer"), SAVED);
       await s.detailReady("phase.");
       await s.typeAtEnd(s.detail()!, "(D2)");

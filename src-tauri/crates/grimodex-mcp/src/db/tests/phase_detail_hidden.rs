@@ -147,7 +147,7 @@ fn seed_phase_entries(conn: &Connection) {
         "ph-hidden",
         "e-hidden-phase",
         SECRET_LABEL,
-        Some(SECRET_SUMMARY),
+        Some(&summary_doc_from_plain(SECRET_SUMMARY)),
         Some(SECRET_CONTENT),
         Some("hidden"),
         Some(SECRET_ANCHOR),
@@ -273,6 +273,43 @@ fn hidden_phase_row_is_not_returned_but_the_entry_itself_is() {
     assert_eq!(full.content, "base-content");
     assert_eq!(full.tags, vec!["kept-tag".to_string()]);
     assert_eq!(codex_ids(&full.children), vec!["e-child"]);
+}
+
+#[test]
+fn phase_summary_override_documents_keep_empty_and_null_distinct() {
+    let conn = make_simple_db();
+    seed_phase_entries(&conn);
+    conn.execute(
+        "UPDATE codex_entry_phases SET summary_override = ?1 WHERE id = 'ph-inh-mentioned'",
+        params![summary_doc_from_plain("テストの概要")],
+    )
+    .unwrap();
+    insert_phase(
+        &conn,
+        "ph-empty",
+        "e-inherit",
+        "empty",
+        Some(&summary_doc_from_plain("")),
+        None,
+        Some("always"),
+        None,
+        "2024-01-04",
+    );
+
+    let full = get_codex_entry_full(&conn, "p1", "e-inherit").unwrap();
+    let overrides: Vec<_> = full
+        .phases
+        .iter()
+        .map(|p| (p.id.as_str(), p.summary_override.as_deref()))
+        .collect();
+    assert_eq!(
+        overrides,
+        [
+            ("ph-inh-null", None),
+            ("ph-inh-mentioned", Some("テストの概要")),
+            ("ph-empty", Some("")),
+        ]
+    );
 }
 
 #[test]
@@ -421,7 +458,7 @@ fn production_schema_omits_hidden_phases() {
                 "ph-secret-hidden",
                 "e-secret",
                 SECRET_LABEL,
-                Some(SECRET_SUMMARY),
+                Some(&summary_doc_from_plain(SECRET_SUMMARY)),
                 Some(SECRET_CONTENT),
                 Some("hidden"),
                 None,

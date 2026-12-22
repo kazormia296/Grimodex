@@ -225,6 +225,79 @@ fn scene_ids_of(nodes: &[PersistedProjectTreeNode]) -> ProjectSceneIds {
     )
 }
 
+fn read_project_tree(
+    conn: &Connection,
+    project_id: &str,
+) -> rusqlite::Result<Vec<PersistedProjectTreeNode>> {
+    let mut statement = conn.prepare(
+        "SELECT id, parent_id, node_type, sort_order, story_time_order, archived_at
+           FROM tree_nodes
+          WHERE project_id = ?1
+          ORDER BY id",
+    )?;
+    let nodes = statement
+        .query_map(params![project_id], |row| {
+            Ok(PersistedProjectTreeNode {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                node_type: row.get(2)?,
+                sort_order: row.get(3)?,
+                story_time_order: row.get(4)?,
+                archived: row.get::<_, Option<String>>(5)?.is_some(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(nodes)
+}
+
+/// Past scenes under the Related Scenes reading/story setting. This uses the same
+/// persisted tree projection as Scope authority, without opening Scope bindings.
+pub(crate) fn related_past_scene_ids(
+    conn: &Connection,
+    project_id: &str,
+    current_scene_id: &str,
+    mode: &str,
+) -> anyhow::Result<Vec<String>> {
+    use crate::identity_correction_resolve::is_ecmascript_trim_char;
+
+    let nodes = read_project_tree(conn, project_id)?;
+    let scenes = derive_live_scene_projection(&nodes)?;
+    fn story_key(key: Option<&str>) -> Option<&str> {
+        key.map(|key| key.trim_matches(is_ecmascript_trim_char))
+            .filter(|key| !key.is_empty())
+    }
+    let story = match mode {
+        "reading" => false,
+        "story" => scenes
+            .first()
+            .is_some_and(|scene| story_key(scene.raw_story_key.as_deref()).is_some()),
+        // Coverage includes non-archived rows cut off by archived folders.
+        "auto" => nodes
+            .iter()
+            .filter(|node| !node.archived && node.node_type == "scene")
+            .all(|node| story_key(node.story_time_order.as_deref()).is_some()),
+        _ => return Ok(Vec::new()),
+    };
+    let mut order = scenes
+        .into_iter()
+        .scan(String::new(), |inherited, scene| {
+            if story {
+                if let Some(key) = story_key(scene.raw_story_key.as_deref()) {
+                    *inherited = key.to_owned();
+                }
+            }
+            Some((inherited.clone(), scene.scene_id))
+        })
+        .collect::<Vec<_>>();
+    if story {
+        order.sort_by(|(left, _), (right, _)| compare_utf16(left, right));
+    }
+    let Some(current) = order.iter().position(|(_, id)| id == current_scene_id) else {
+        return Ok(Vec::new());
+    };
+    Ok(order.into_iter().take(current).map(|(_, id)| id).collect())
+}
+
 fn load_live_project_scope_authority_in_snapshot(
     conn: &Connection,
     project_id: &str,
@@ -248,24 +321,7 @@ fn load_live_project_scope_authority_in_snapshot(
         "NEX_SOURCE_MISSING: project '{project_id}' was not found"
     );
 
-    let mut statement = conn.prepare(
-        "SELECT id, parent_id, node_type, sort_order, story_time_order, archived_at
-           FROM tree_nodes
-          WHERE project_id = ?1
-          ORDER BY id",
-    )?;
-    let nodes = statement
-        .query_map(params![project_id], |row| {
-            Ok(PersistedProjectTreeNode {
-                id: row.get(0)?,
-                parent_id: row.get(1)?,
-                node_type: row.get(2)?,
-                sort_order: row.get(3)?,
-                story_time_order: row.get(4)?,
-                archived: row.get::<_, Option<String>>(5)?.is_some(),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let nodes = read_project_tree(conn, project_id)?;
     let scenes = derive_live_scene_projection(&nodes)?;
     // The tree rows and the scene inputs are not read again; release them
     // before the extension digest so they are not live at the peak (DR-GRW-5).

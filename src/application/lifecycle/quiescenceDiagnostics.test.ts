@@ -45,10 +45,12 @@ describe("quiescence diagnostics projection", () => {
       providerId: "ipc-actual-tasks",
       errorName: "IpcInvokeError",
       ipcCode: "IPC_TIMEOUT",
+      causeCode: "Error",
       outcome: "unknown",
     });
     expect(JSON.stringify(diagnostic)).not.toContain(secret);
     expect(Object.keys(diagnostic).sort()).toEqual([
+      "causeCode",
       "closePhase",
       "errorName",
       "ipcCode",

@@ -177,6 +177,8 @@ mod tests {
     use super::*;
     use crate::db::tests::make_simple_db;
     use crate::server::GrimodexServer;
+    use crate::tools::{assert_body_authorship, write_result_body};
+    use serde_json::json;
 
     const FULL_POLICY: &str = r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#;
 
@@ -204,21 +206,39 @@ mod tests {
     async fn create_snippet_is_idempotent_and_appends_the_feed_on_mcp_surface() {
         let server = make_writable_server();
         let request_id = "mcp-snippet-create-1";
+        let mut results = Vec::new();
         for _ in 0..2 {
-            create_snippet(
+            let response = create_snippet(
                 &server,
                 CreateSnippetParams {
                     request_id: request_id.to_string(),
                     title: "Clue".to_string(),
-                    content: Some("The brass key.".to_string()),
+                    content: Some("The brass key.\n\n🙂".to_string()),
                     scene_id: None,
                 },
             )
             .await
             .expect("create/retry Snippet");
+            results.push(write_result_body(response));
         }
 
         let conn = server.conn.lock().expect("lock MCP database");
+        let (id, content): (String, String) = conn
+            .query_row("SELECT id, content FROM snippets", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        let expected = json!({"id": id, "title": "Clue"});
+        assert_eq!(results, vec![expected.clone(), expected]);
+        assert_body_authorship(
+            &conn,
+            "SELECT from_pos, to_pos, source, model, timestamp, chat_msg_id, trace_id
+               FROM authorship_spans WHERE snippet_id = ?1",
+            &id,
+            &content,
+            &["The brass key.", "🙂"],
+            16,
+        );
         let counts: (i64, i64, i64, i64, String, i64) = conn
             .query_row(
                 "SELECT

@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, Tag as TagIcon } from "lucide-react";
-import { TagSelector } from "./TagSelector";
+import { TagSelector, type TagsChangeHandler } from "./TagSelector";
+import type { TaggedEntityKind } from "../entityTagChanges";
 import type { CodexTag } from "../tagApi";
 
 interface TagsChipProps {
+  entityKind: TaggedEntityKind;
   entryId: string;
   entryType: string;
   selectedTags: CodexTag[];
-  onTagsChange: (tags: CodexTag[]) => void;
+  onTagsChange: TagsChangeHandler;
 }
 
 export function TagsChip({
+  entityKind,
   entryId,
   entryType,
   selectedTags,
@@ -51,6 +54,7 @@ export function TagsChip({
       {open && (
         <div className="absolute left-0 top-full z-30 mt-1.5 min-w-[220px] rounded-lg border border-border bg-popover p-2 shadow-lg">
           <TagSelector
+            entityKind={entityKind}
             entryId={entryId}
             entryType={entryType}
             selectedTags={selectedTags}

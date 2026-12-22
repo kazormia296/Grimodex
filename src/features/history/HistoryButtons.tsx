@@ -2,6 +2,7 @@ import { Undo2, Redo2 } from "lucide-react";
 import { toast } from "sonner";
 import i18next from "i18next";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { historyFailureMessage } from "./historyFailureMessage";
 import { formatShortcut } from "@/lib/platform";
 import { useQuiescenceLeaseActive } from "@/application/lifecycle/useQuiescenceLeaseActive";
 
@@ -25,13 +26,13 @@ export function HistoryButtons() {
     : i18next.t("history.redo", "やり直し") + ` (${redoKey})`;
 
   const onUndo = () => {
-    undo().catch(() => {
-      toast.error(i18next.t("history.undoError", "元に戻す操作に失敗しました"));
+    undo().catch((error: unknown) => {
+      toast.error(historyFailureMessage("undo", error));
     });
   };
   const onRedo = () => {
-    redo().catch(() => {
-      toast.error(i18next.t("history.redoError", "やり直し操作に失敗しました"));
+    redo().catch((error: unknown) => {
+      toast.error(historyFailureMessage("redo", error));
     });
   };
 

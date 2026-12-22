@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 51,
+  "schemaVersion": 56,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -2736,6 +2736,13 @@
           "default": null,
           "primaryKey": 0
         },
+        "entry_id": {
+          "ordinal": 5,
+          "declaredType": "",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
         "name": {
           "ordinal": 0,
           "declaredType": "",
@@ -2760,7 +2767,22 @@
       },
       "foreignKeys": [],
       "uniqueConstraints": [],
-      "createSql": "CREATE VIRTUAL TABLE codex_fts USING fts5( name, aliases, summary, tags_cache, content, content=codex_entries, content_rowid=rowid, tokenize='trigram' )"
+      "createSql": "CREATE VIRTUAL TABLE codex_fts USING fts5( name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='trigram' )"
+    },
+    "codex_fts_dirty": {
+      "kind": "table",
+      "columns": {
+        "entry_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        }
+      },
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE codex_fts_dirty (entry_id TEXT PRIMARY KEY) WITHOUT ROWID"
     },
     "codex_fts_en": {
       "kind": "virtual",
@@ -2779,6 +2801,13 @@
           "default": null,
           "primaryKey": 0
         },
+        "entry_id": {
+          "ordinal": 5,
+          "declaredType": "",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
         "name": {
           "ordinal": 0,
           "declaredType": "",
@@ -2803,7 +2832,7 @@
       },
       "foreignKeys": [],
       "uniqueConstraints": [],
-      "createSql": "CREATE VIRTUAL TABLE codex_fts_en USING fts5( name, aliases, summary, tags_cache, content, tokenize='porter unicode61' )"
+      "createSql": "CREATE VIRTUAL TABLE codex_fts_en USING fts5( name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='porter unicode61' )"
     },
     "codex_phase_detail_overrides": {
       "kind": "table",
@@ -3024,6 +3053,121 @@
       ],
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE codex_relations ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, from_codex_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, to_codex_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, relation_type TEXT NOT NULL DEFAULT 'custom', label TEXT, directionality TEXT NOT NULL DEFAULT 'directed' CHECK (directionality IN ('directed', 'symmetric')), inverse_label TEXT, semantic_key TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, depth_hint INTEGER, source_map_edge_id TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')) )"
+    },
+    "codex_state_captures": {
+      "kind": "table",
+      "columns": {
+        "body_json": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "owner_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 3
+        },
+        "owner_kind": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "part": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 4
+        },
+        "project_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "projects",
+          "from": "project_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE codex_state_captures ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, part TEXT NOT NULL, body_json TEXT NOT NULL, PRIMARY KEY (project_id, owner_kind, owner_id, part) )"
+    },
+    "codex_state_changes": {
+      "kind": "table",
+      "columns": {
+        "change_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "entry_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "occurrence_key": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "state_json": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 3,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "codex_entries",
+          "from": "entry_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [
+        {
+          "columns": [
+            "entry_id",
+            "occurrence_key"
+          ]
+        }
+      ],
+      "createSql": "CREATE TABLE codex_state_changes ( change_id TEXT PRIMARY KEY NOT NULL, entry_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, occurrence_key TEXT NOT NULL, version INTEGER NOT NULL CHECK(typeof(version) = 'integer' AND version > 0), state_json TEXT NOT NULL, UNIQUE (entry_id, occurrence_key) )"
     },
     "codex_tags": {
       "kind": "table",
@@ -3651,8 +3795,15 @@
     "events": {
       "kind": "table",
       "columns": {
-        "created_at": {
+        "author_reveal_scene_id": {
           "ordinal": 18,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "created_at": {
+          "ordinal": 19,
           "declaredType": "TEXT",
           "notNull": true,
           "default": "datetime('now')",
@@ -3701,7 +3852,7 @@
           "primaryKey": 0
         },
         "lane_group": {
-          "ordinal": 21,
+          "ordinal": 22,
           "declaredType": "TEXT",
           "notNull": false,
           "default": null,
@@ -3792,14 +3943,14 @@
           "primaryKey": 0
         },
         "updated_at": {
-          "ordinal": 19,
+          "ordinal": 20,
           "declaredType": "TEXT",
           "notNull": true,
           "default": "datetime('now')",
           "primaryKey": 0
         },
         "version": {
-          "ordinal": 20,
+          "ordinal": 21,
           "declaredType": "INTEGER",
           "notNull": true,
           "default": "0",
@@ -3811,7 +3962,7 @@
           "id": 0,
           "sequence": 0,
           "table": "tree_nodes",
-          "from": "reveal_scene_id",
+          "from": "author_reveal_scene_id",
           "to": "id",
           "onUpdate": "NO ACTION",
           "onDelete": "SET NULL",
@@ -3820,8 +3971,8 @@
         {
           "id": 1,
           "sequence": 0,
-          "table": "codex_entries",
-          "from": "location_codex_id",
+          "table": "tree_nodes",
+          "from": "reveal_scene_id",
           "to": "id",
           "onUpdate": "NO ACTION",
           "onDelete": "SET NULL",
@@ -3831,7 +3982,7 @@
           "id": 2,
           "sequence": 0,
           "table": "codex_entries",
-          "from": "primary_codex_id",
+          "from": "location_codex_id",
           "to": "id",
           "onUpdate": "NO ACTION",
           "onDelete": "SET NULL",
@@ -3839,6 +3990,16 @@
         },
         {
           "id": 3,
+          "sequence": 0,
+          "table": "codex_entries",
+          "from": "primary_codex_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "SET NULL",
+          "match": "NONE"
+        },
+        {
+          "id": 4,
           "sequence": 0,
           "table": "projects",
           "from": "project_id",
@@ -3849,7 +4010,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE events ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL DEFAULT '', note TEXT, detail TEXT, ordinal TEXT NOT NULL DEFAULT 'a0', primary_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, location_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, start_time INTEGER, end_time INTEGER, start_minute INTEGER, end_minute INTEGER, start_granularity TEXT NOT NULL DEFAULT 'none' CHECK(start_granularity IN ('none','season','year','month','day','time')), end_granularity TEXT NOT NULL DEFAULT 'none' CHECK(end_granularity IN ('none','season','year','month','day','time')), precision TEXT NOT NULL DEFAULT 'exact' CHECK(precision IN ('exact','approx','unknown')), kind TEXT NOT NULL DEFAULT 'generic' CHECK(kind IN ('generic','birth','death')), secret INTEGER NOT NULL DEFAULT 0, reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), version INTEGER NOT NULL DEFAULT 0 , lane_group TEXT)"
+      "createSql": "CREATE TABLE events ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL DEFAULT '', note TEXT, detail TEXT, ordinal TEXT NOT NULL DEFAULT 'a0', primary_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, location_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, start_time INTEGER, end_time INTEGER, start_minute INTEGER, end_minute INTEGER, start_granularity TEXT NOT NULL DEFAULT 'none' CHECK(start_granularity IN ('none','season','year','month','day','time')), end_granularity TEXT NOT NULL DEFAULT 'none' CHECK(end_granularity IN ('none','season','year','month','day','time')), precision TEXT NOT NULL DEFAULT 'exact' CHECK(precision IN ('exact','approx','unknown')), kind TEXT NOT NULL DEFAULT 'generic' CHECK(kind IN ('generic','birth','death')), secret INTEGER NOT NULL DEFAULT 0, reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), version INTEGER NOT NULL DEFAULT 0 , lane_group TEXT)"
     },
     "foreshadow_codex_links": {
       "kind": "table",
@@ -5053,7 +5214,7 @@
           ]
         }
       ],
-      "createSql": "CREATE TABLE identity_correction_rule_revisions ( id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, rule_id TEXT NOT NULL, revision_no INTEGER NOT NULL CHECK(revision_no >= 1), supersedes_revision_id TEXT UNIQUE, state TEXT NOT NULL CHECK(state IN ('active', 'retired')), kind TEXT NOT NULL CHECK(kind IN ( 'must-link-surface', 'cannot-link-entries', 'preferred-binding', 'preferred-canonical-name', 'suppressed-merge-candidate' )), scope_kind TEXT NOT NULL CHECK(scope_kind IN ('any', 'exact')), scope_scene_id TEXT, surface_text TEXT, entry_id TEXT, other_entry_id TEXT, canonical_name TEXT, keep_previous_as_alias INTEGER CHECK(keep_previous_as_alias IN (0, 1)), reason TEXT, provenance_kind TEXT NOT NULL, provenance_ref TEXT, actor_id TEXT NOT NULL, created_at TEXT NOT NULL, request_id TEXT NOT NULL, UNIQUE(rule_id, revision_no), UNIQUE(project_id, request_id), UNIQUE(project_id, id), FOREIGN KEY(project_id, supersedes_revision_id) REFERENCES identity_correction_rule_revisions(project_id, id) ON DELETE CASCADE, CHECK((revision_no = 1 AND supersedes_revision_id IS NULL) OR (revision_no > 1 AND supersedes_revision_id IS NOT NULL)), CHECK((scope_kind = 'any' AND scope_scene_id IS NULL) OR (scope_kind = 'exact' AND scope_scene_id IS NOT NULL)), CHECK( (kind IN ('must-link-surface', 'preferred-binding') AND surface_text IS NOT NULL AND entry_id IS NOT NULL AND other_entry_id IS NULL AND canonical_name IS NULL AND keep_previous_as_alias IS NULL) OR (kind IN ('cannot-link-entries', 'suppressed-merge-candidate') AND entry_id IS NOT NULL AND other_entry_id IS NOT NULL AND entry_id < other_entry_id AND surface_text IS NULL AND canonical_name IS NULL AND keep_previous_as_alias IS NULL) OR (kind = 'preferred-canonical-name' AND entry_id IS NOT NULL AND canonical_name IS NOT NULL AND keep_previous_as_alias IS NOT NULL AND keep_previous_as_alias IN (0, 1) AND surface_text IS NULL AND other_entry_id IS NULL) ) )"
+      "createSql": "CREATE TABLE identity_correction_rule_revisions ( id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, rule_id TEXT NOT NULL, revision_no INTEGER NOT NULL CHECK(revision_no >= 1), supersedes_revision_id TEXT UNIQUE, state TEXT NOT NULL CHECK(state IN ('active', 'retired')), kind TEXT NOT NULL CHECK(kind IN ( 'must-link-surface', 'cannot-link-surface', 'cannot-link-entries', 'preferred-binding', 'preferred-canonical-name', 'suppressed-merge-candidate' )), scope_kind TEXT NOT NULL CHECK(scope_kind IN ('any', 'exact')), scope_scene_id TEXT, surface_text TEXT, entry_id TEXT, other_entry_id TEXT, canonical_name TEXT, keep_previous_as_alias INTEGER CHECK(keep_previous_as_alias IN (0, 1)), reason TEXT, provenance_kind TEXT NOT NULL, provenance_ref TEXT, actor_id TEXT NOT NULL, created_at TEXT NOT NULL, request_id TEXT NOT NULL, UNIQUE(rule_id, revision_no), UNIQUE(project_id, request_id), UNIQUE(project_id, id), FOREIGN KEY(project_id, supersedes_revision_id) REFERENCES identity_correction_rule_revisions(project_id, id) ON DELETE CASCADE, CHECK((revision_no = 1 AND supersedes_revision_id IS NULL) OR (revision_no > 1 AND supersedes_revision_id IS NOT NULL)), CHECK((scope_kind = 'any' AND scope_scene_id IS NULL) OR (scope_kind = 'exact' AND scope_scene_id IS NOT NULL)), CHECK( (kind IN ('must-link-surface', 'preferred-binding', 'cannot-link-surface') AND surface_text IS NOT NULL AND entry_id IS NOT NULL AND other_entry_id IS NULL AND canonical_name IS NULL AND keep_previous_as_alias IS NULL AND (kind <> 'cannot-link-surface' OR scope_kind = 'any')) OR (kind IN ('cannot-link-entries', 'suppressed-merge-candidate') AND entry_id IS NOT NULL AND other_entry_id IS NOT NULL AND entry_id < other_entry_id AND surface_text IS NULL AND canonical_name IS NULL AND keep_previous_as_alias IS NULL) OR (kind = 'preferred-canonical-name' AND entry_id IS NOT NULL AND canonical_name IS NOT NULL AND keep_previous_as_alias IS NOT NULL AND keep_previous_as_alias IN (0, 1) AND surface_text IS NULL AND other_entry_id IS NULL) ) )"
     },
     "identity_lineage_mappings": {
       "kind": "table",
@@ -11769,6 +11930,173 @@
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE narrative_semantic_index_metadata ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, index_key TEXT NOT NULL CHECK(length(index_key) > 0), generation INTEGER NOT NULL CHECK(generation >= 0), built_at TEXT NOT NULL, source_digest TEXT NOT NULL CHECK(length(source_digest) > 0), dependency_set_digest TEXT NOT NULL CHECK(length(dependency_set_digest) > 0), dirty_cache_flag INTEGER NOT NULL CHECK(dirty_cache_flag IN (0, 1)), producer_id TEXT, producer_version TEXT, PRIMARY KEY(project_id, index_key) )"
     },
+    "narrative_structure_health_changes": {
+      "kind": "table",
+      "columns": {
+        "change_kind": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "changed_at_ms": {
+          "ordinal": 4,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "finding_id": {
+          "ordinal": 1,
+          "declaredType": "BLOB",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "project_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "version": {
+          "ordinal": 2,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 3
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "narrative_structure_health_findings",
+          "from": "project_id",
+          "to": "project_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 0,
+          "sequence": 1,
+          "table": "narrative_structure_health_findings",
+          "from": "finding_id",
+          "to": "finding_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE narrative_structure_health_changes ( project_id TEXT NOT NULL, finding_id BLOB NOT NULL CHECK(typeof(finding_id) = 'blob' AND length(finding_id) = 32), version INTEGER NOT NULL CHECK(typeof(version) = 'integer' AND version > 0), change_kind TEXT NOT NULL CHECK(change_kind IN ('opened', 'changed', 'resolved', 'recurred')), changed_at_ms INTEGER NOT NULL CHECK(typeof(changed_at_ms) = 'integer'), PRIMARY KEY (project_id, finding_id, version), FOREIGN KEY (project_id, finding_id) REFERENCES narrative_structure_health_findings(project_id, finding_id) ON DELETE CASCADE )"
+    },
+    "narrative_structure_health_findings": {
+      "kind": "table",
+      "columns": {
+        "basis_digest": {
+          "ordinal": 7,
+          "declaredType": "BLOB",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "disposition": {
+          "ordinal": 10,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "finding_id": {
+          "ordinal": 1,
+          "declaredType": "BLOB",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "kind": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "other_rule_id": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "project_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "snoozed_until_ms": {
+          "ordinal": 11,
+          "declaredType": "INTEGER",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "state": {
+          "ordinal": 8,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "subject_id": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "subject_kind": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "surface_digest": {
+          "ordinal": 6,
+          "declaredType": "BLOB",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 9,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "projects",
+          "from": "project_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE narrative_structure_health_findings ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, finding_id BLOB NOT NULL CHECK(typeof(finding_id) = 'blob' AND length(finding_id) = 32), kind TEXT NOT NULL, subject_kind TEXT NOT NULL, subject_id TEXT, other_rule_id TEXT, surface_digest BLOB CHECK(surface_digest IS NULL OR (typeof(surface_digest) = 'blob' AND length(surface_digest) = 32)), basis_digest BLOB NOT NULL CHECK(typeof(basis_digest) = 'blob' AND length(basis_digest) = 32), state TEXT NOT NULL CHECK(state IN ('active', 'resolved')), version INTEGER NOT NULL CHECK(typeof(version) = 'integer' AND version > 0), disposition TEXT CHECK(disposition IN ('snoozed', 'confirmed', 'dismissed')), snoozed_until_ms INTEGER CHECK(snoozed_until_ms IS NULL OR typeof(snoozed_until_ms) = 'integer'), PRIMARY KEY (project_id, finding_id), CHECK ( (kind IN ('entry-unmentioned-without-evidence', 'generic-surface') AND subject_kind = 'entry' AND subject_id IS NOT NULL AND other_rule_id IS NULL AND surface_digest IS NULL) OR (kind = 'ambiguous-identity' AND subject_kind = 'entry-surface' AND subject_id IS NULL AND other_rule_id IS NULL AND surface_digest IS NOT NULL) OR (kind = 'unsupported-relation' AND subject_kind = 'relation' AND subject_id IS NOT NULL AND other_rule_id IS NULL AND surface_digest IS NULL) OR (kind = 'correction-conflict' AND subject_kind = 'correction-rule-pair' AND subject_id IS NOT NULL AND other_rule_id IS NOT NULL AND subject_id < other_rule_id AND surface_digest IS NULL) ), CHECK ((disposition IS 'snoozed') = (snoozed_until_ms IS NOT NULL)), CHECK (state = 'active' OR disposition IS NULL) )"
+    },
     "narrative_temporal_constraints": {
       "kind": "table",
       "columns": {
@@ -14815,6 +15143,272 @@
       "foreignKeys": [],
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE schema_data_migrations ( migration_id TEXT NOT NULL, contract_version INTEGER NOT NULL CHECK(contract_version > 0), applied_at TEXT NOT NULL, PRIMARY KEY(migration_id) )"
+    },
+    "session_work_plans": {
+      "kind": "table",
+      "columns": {
+        "chat_session_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "created_at": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "plan_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "project_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "status": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "updated_at": {
+          "ordinal": 6,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 4,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "chat_sessions",
+          "from": "chat_session_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 0,
+          "sequence": 1,
+          "table": "chat_sessions",
+          "from": "project_id",
+          "to": "project_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE session_work_plans ( plan_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, chat_session_id TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','closed')), version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), FOREIGN KEY(chat_session_id, project_id) REFERENCES chat_sessions(id, project_id) ON DELETE CASCADE )"
+    },
+    "session_work_task_links": {
+      "kind": "table",
+      "columns": {
+        "created_at": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "effect": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "kind": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "outcome": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "ref_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 3
+        },
+        "task_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "updated_at": {
+          "ordinal": 6,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "session_work_tasks",
+          "from": "task_id",
+          "to": "task_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE session_work_task_links ( task_id TEXT NOT NULL REFERENCES session_work_tasks(task_id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('agent_run','ai_audit_execution','chat_message','tool_call')), ref_id TEXT NOT NULL CHECK(length(ref_id) BETWEEN 1 AND 256), effect TEXT CHECK(effect IS NULL OR length(effect) <= 32), outcome TEXT CHECK(outcome IS NULL OR length(outcome) <= 32), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (task_id, kind, ref_id) )"
+    },
+    "session_work_tasks": {
+      "kind": "table",
+      "columns": {
+        "created_at": {
+          "ordinal": 11,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "criterion": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "done_by": {
+          "ordinal": 9,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "expects_write": {
+          "ordinal": 6,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        },
+        "plan_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "position": {
+          "ordinal": 3,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "project_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "status": {
+          "ordinal": 7,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "status_reason": {
+          "ordinal": 8,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "task_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "title": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "updated_at": {
+          "ordinal": 12,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 10,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "session_work_plans",
+          "from": "plan_id",
+          "to": "plan_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 0,
+          "sequence": 1,
+          "table": "session_work_plans",
+          "from": "project_id",
+          "to": "project_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE session_work_tasks ( task_id TEXT PRIMARY KEY NOT NULL, plan_id TEXT NOT NULL, project_id TEXT NOT NULL, position INTEGER NOT NULL CHECK(position >= 0), title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200), criterion TEXT CHECK(criterion IS NULL OR length(criterion) <= 500), expects_write INTEGER NOT NULL DEFAULT 0 CHECK(expects_write IN (0,1)), status TEXT NOT NULL CHECK(status IN ('ready','in_progress','blocked','review','done','cancelled')), status_reason TEXT CHECK(status_reason IS NULL OR length(status_reason) <= 200), done_by TEXT CHECK(done_by IS NULL OR done_by IN ('agent','author','main')), version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), CHECK ((status = 'done') = (done_by IS NOT NULL)), FOREIGN KEY(plan_id, project_id) REFERENCES session_work_plans(plan_id, project_id) ON DELETE CASCADE )"
     },
     "snippet_entry_tags": {
       "kind": "table",
@@ -18299,6 +18893,26 @@
       ],
       "createSql": "CREATE INDEX idx_narrative_stage_receipts_owner ON narrative_extraction_stage_receipts(project_id, run_id, task_id, attempt_id)"
     },
+    "idx_narrative_structure_health_findings_state": {
+      "table": "narrative_structure_health_findings",
+      "unique": false,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "project_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "state"
+        },
+        {
+          "ordinal": 2,
+          "column": "finding_id"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_narrative_structure_health_findings_state ON narrative_structure_health_findings(project_id, state, finding_id)"
+    },
     "idx_narrative_tasks_run_kind_status": {
       "table": "narrative_extraction_tasks",
       "unique": false,
@@ -18943,6 +19557,62 @@
       ],
       "createSql": "CREATE INDEX idx_scm_scene ON scene_codex_mentions(scene_id)"
     },
+    "idx_session_work_plans_chat_session_id": {
+      "table": "session_work_plans",
+      "unique": false,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "chat_session_id"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_session_work_plans_chat_session_id ON session_work_plans(chat_session_id)"
+    },
+    "idx_session_work_plans_one_active_session": {
+      "table": "session_work_plans",
+      "unique": true,
+      "partial": true,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "chat_session_id"
+        }
+      ],
+      "createSql": "CREATE UNIQUE INDEX idx_session_work_plans_one_active_session ON session_work_plans(chat_session_id) WHERE status = 'active'"
+    },
+    "idx_session_work_plans_scope": {
+      "table": "session_work_plans",
+      "unique": true,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "plan_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "project_id"
+        }
+      ],
+      "createSql": "CREATE UNIQUE INDEX idx_session_work_plans_scope ON session_work_plans(plan_id, project_id)"
+    },
+    "idx_session_work_tasks_plan_position": {
+      "table": "session_work_tasks",
+      "unique": false,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "plan_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "position"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_session_work_tasks_plan_position ON session_work_tasks(plan_id, position)"
+    },
     "idx_snippet_entry_tags_tag_id": {
       "table": "snippet_entry_tags",
       "unique": false,
@@ -19545,12 +20215,10 @@
     "chat_messages_fts_en_ad": "CREATE TRIGGER chat_messages_fts_en_ad AFTER DELETE ON chat_messages BEGIN DELETE FROM chat_messages_fts_en WHERE rowid = old.rowid; END",
     "chat_messages_fts_en_ai": "CREATE TRIGGER chat_messages_fts_en_ai AFTER INSERT ON chat_messages WHEN (SELECT language FROM projects WHERE id = (SELECT project_id FROM chat_sessions WHERE id = new.session_id)) LIKE 'en%' BEGIN INSERT INTO chat_messages_fts_en(rowid, content) VALUES (new.rowid, new.content); END",
     "chat_messages_fts_en_au": "CREATE TRIGGER chat_messages_fts_en_au AFTER UPDATE ON chat_messages WHEN (old.content IS NOT new.content) AND (SELECT language FROM projects WHERE id = (SELECT project_id FROM chat_sessions WHERE id = new.session_id)) LIKE 'en%' BEGIN DELETE FROM chat_messages_fts_en WHERE rowid = old.rowid; INSERT INTO chat_messages_fts_en(rowid, content) VALUES (new.rowid, new.content); END",
-    "codex_fts_ad": "CREATE TRIGGER codex_fts_ad AFTER DELETE ON codex_entries BEGIN INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content) VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, '')); END",
-    "codex_fts_ai": "CREATE TRIGGER codex_fts_ai AFTER INSERT ON codex_entries BEGIN INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content) VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, '')); END",
-    "codex_fts_au": "CREATE TRIGGER codex_fts_au AFTER UPDATE ON codex_entries WHEN old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content BEGIN INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content) VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, '')); INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content) VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, '')); END",
-    "codex_fts_en_ad": "CREATE TRIGGER codex_fts_en_ad AFTER DELETE ON codex_entries BEGIN DELETE FROM codex_fts_en WHERE rowid = old.rowid; END",
-    "codex_fts_en_ai": "CREATE TRIGGER codex_fts_en_ai AFTER INSERT ON codex_entries WHEN (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%' BEGIN INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content) VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,'')); END",
-    "codex_fts_en_au": "CREATE TRIGGER codex_fts_en_au AFTER UPDATE ON codex_entries WHEN (old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content) AND (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%' BEGIN DELETE FROM codex_fts_en WHERE rowid = old.rowid; INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content) VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,'')); END",
+    "codex_fts_dirty_ad": "CREATE TRIGGER codex_fts_dirty_ad AFTER DELETE ON codex_entries BEGIN INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT OLD.id WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = OLD.id); END",
+    "codex_fts_dirty_ai": "CREATE TRIGGER codex_fts_dirty_ai AFTER INSERT ON codex_entries BEGIN INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = NEW.id); END",
+    "codex_fts_dirty_au": "CREATE TRIGGER codex_fts_dirty_au AFTER UPDATE ON codex_entries WHEN OLD.name IS NOT NEW.name OR OLD.aliases IS NOT NEW.aliases OR OLD.summary IS NOT NEW.summary OR OLD.tags_cache IS NOT NEW.tags_cache OR OLD.content IS NOT NEW.content OR OLD.project_id IS NOT NEW.project_id BEGIN INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT OLD.id WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = OLD.id); INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = NEW.id); END",
+    "codex_fts_dirty_project_language": "CREATE TRIGGER codex_fts_dirty_project_language AFTER UPDATE OF language ON projects WHEN OLD.language IS NOT NEW.language BEGIN INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT e.id FROM codex_entries e WHERE e.project_id = NEW.id AND NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = e.id); END",
     "delete_cv_on_codex_entry_delete": "CREATE TRIGGER delete_cv_on_codex_entry_delete AFTER DELETE ON codex_entries BEGIN DELETE FROM content_versions WHERE entity_type = 'codex_entry' AND entity_id = old.id AND id NOT IN (SELECT version_id FROM project_snapshot_entries) AND id NOT IN (SELECT body_version_id FROM project_snapshot_tree_nodes WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_codex_entries WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_snippets WHERE body_version_id IS NOT NULL); END",
     "delete_cv_on_snippet_delete": "CREATE TRIGGER delete_cv_on_snippet_delete AFTER DELETE ON snippets BEGIN DELETE FROM content_versions WHERE entity_type = 'snippet' AND entity_id = old.id AND id NOT IN (SELECT version_id FROM project_snapshot_entries) AND id NOT IN (SELECT body_version_id FROM project_snapshot_tree_nodes WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_codex_entries WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_snippets WHERE body_version_id IS NOT NULL); END",
     "delete_cv_on_tree_node_delete": "CREATE TRIGGER delete_cv_on_tree_node_delete AFTER DELETE ON tree_nodes BEGIN DELETE FROM content_versions WHERE entity_type IN ('scene', 'note') AND entity_id = old.id AND id NOT IN (SELECT version_id FROM project_snapshot_entries) AND id NOT IN (SELECT body_version_id FROM project_snapshot_tree_nodes WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_codex_entries WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_snippets WHERE body_version_id IS NOT NULL); END",
@@ -19632,6 +20300,9 @@
     "grimodex_clock_codex_entry_tags_ad": "CREATE TRIGGER \"grimodex_clock_codex_entry_tags_ad\" AFTER DELETE ON \"codex_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_entry_tags_ai": "CREATE TRIGGER \"grimodex_clock_codex_entry_tags_ai\" AFTER INSERT ON \"codex_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_entry_tags_au": "CREATE TRIGGER \"grimodex_clock_codex_entry_tags_au\" AFTER UPDATE ON \"codex_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_fts_dirty_ad": "CREATE TRIGGER \"grimodex_clock_codex_fts_dirty_ad\" AFTER DELETE ON \"codex_fts_dirty\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_fts_dirty_ai": "CREATE TRIGGER \"grimodex_clock_codex_fts_dirty_ai\" AFTER INSERT ON \"codex_fts_dirty\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_fts_dirty_au": "CREATE TRIGGER \"grimodex_clock_codex_fts_dirty_au\" AFTER UPDATE ON \"codex_fts_dirty\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_phase_detail_overrides_ad": "CREATE TRIGGER \"grimodex_clock_codex_phase_detail_overrides_ad\" AFTER DELETE ON \"codex_phase_detail_overrides\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_phase_detail_overrides_ai": "CREATE TRIGGER \"grimodex_clock_codex_phase_detail_overrides_ai\" AFTER INSERT ON \"codex_phase_detail_overrides\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_phase_detail_overrides_au": "CREATE TRIGGER \"grimodex_clock_codex_phase_detail_overrides_au\" AFTER UPDATE ON \"codex_phase_detail_overrides\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
@@ -19641,6 +20312,12 @@
     "grimodex_clock_codex_relations_ad": "CREATE TRIGGER \"grimodex_clock_codex_relations_ad\" AFTER DELETE ON \"codex_relations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_relations_ai": "CREATE TRIGGER \"grimodex_clock_codex_relations_ai\" AFTER INSERT ON \"codex_relations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_relations_au": "CREATE TRIGGER \"grimodex_clock_codex_relations_au\" AFTER UPDATE ON \"codex_relations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_captures_ad": "CREATE TRIGGER \"grimodex_clock_codex_state_captures_ad\" AFTER DELETE ON \"codex_state_captures\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_captures_ai": "CREATE TRIGGER \"grimodex_clock_codex_state_captures_ai\" AFTER INSERT ON \"codex_state_captures\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_captures_au": "CREATE TRIGGER \"grimodex_clock_codex_state_captures_au\" AFTER UPDATE ON \"codex_state_captures\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_changes_ad": "CREATE TRIGGER \"grimodex_clock_codex_state_changes_ad\" AFTER DELETE ON \"codex_state_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_changes_ai": "CREATE TRIGGER \"grimodex_clock_codex_state_changes_ai\" AFTER INSERT ON \"codex_state_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_changes_au": "CREATE TRIGGER \"grimodex_clock_codex_state_changes_au\" AFTER UPDATE ON \"codex_state_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_tags_ad": "CREATE TRIGGER \"grimodex_clock_codex_tags_ad\" AFTER DELETE ON \"codex_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_tags_ai": "CREATE TRIGGER \"grimodex_clock_codex_tags_ai\" AFTER INSERT ON \"codex_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_tags_au": "CREATE TRIGGER \"grimodex_clock_codex_tags_au\" AFTER UPDATE ON \"codex_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
@@ -19918,6 +20595,12 @@
     "grimodex_clock_narrative_semantic_index_metadata_ad": "CREATE TRIGGER \"grimodex_clock_narrative_semantic_index_metadata_ad\" AFTER DELETE ON \"narrative_semantic_index_metadata\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_semantic_index_metadata_ai": "CREATE TRIGGER \"grimodex_clock_narrative_semantic_index_metadata_ai\" AFTER INSERT ON \"narrative_semantic_index_metadata\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_semantic_index_metadata_au": "CREATE TRIGGER \"grimodex_clock_narrative_semantic_index_metadata_au\" AFTER UPDATE ON \"narrative_semantic_index_metadata\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_changes_ad": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_changes_ad\" AFTER DELETE ON \"narrative_structure_health_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_changes_ai": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_changes_ai\" AFTER INSERT ON \"narrative_structure_health_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_changes_au": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_changes_au\" AFTER UPDATE ON \"narrative_structure_health_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_findings_ad": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_findings_ad\" AFTER DELETE ON \"narrative_structure_health_findings\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_findings_ai": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_findings_ai\" AFTER INSERT ON \"narrative_structure_health_findings\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_findings_au": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_findings_au\" AFTER UPDATE ON \"narrative_structure_health_findings\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_temporal_constraints_ad": "CREATE TRIGGER \"grimodex_clock_narrative_temporal_constraints_ad\" AFTER DELETE ON \"narrative_temporal_constraints\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_temporal_constraints_ai": "CREATE TRIGGER \"grimodex_clock_narrative_temporal_constraints_ai\" AFTER INSERT ON \"narrative_temporal_constraints\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_temporal_constraints_au": "CREATE TRIGGER \"grimodex_clock_narrative_temporal_constraints_au\" AFTER UPDATE ON \"narrative_temporal_constraints\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
@@ -20017,6 +20700,15 @@
     "grimodex_clock_schema_data_migrations_ad": "CREATE TRIGGER \"grimodex_clock_schema_data_migrations_ad\" AFTER DELETE ON \"schema_data_migrations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_schema_data_migrations_ai": "CREATE TRIGGER \"grimodex_clock_schema_data_migrations_ai\" AFTER INSERT ON \"schema_data_migrations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_schema_data_migrations_au": "CREATE TRIGGER \"grimodex_clock_schema_data_migrations_au\" AFTER UPDATE ON \"schema_data_migrations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_plans_ad": "CREATE TRIGGER \"grimodex_clock_session_work_plans_ad\" AFTER DELETE ON \"session_work_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_plans_ai": "CREATE TRIGGER \"grimodex_clock_session_work_plans_ai\" AFTER INSERT ON \"session_work_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_plans_au": "CREATE TRIGGER \"grimodex_clock_session_work_plans_au\" AFTER UPDATE ON \"session_work_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_task_links_ad": "CREATE TRIGGER \"grimodex_clock_session_work_task_links_ad\" AFTER DELETE ON \"session_work_task_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_task_links_ai": "CREATE TRIGGER \"grimodex_clock_session_work_task_links_ai\" AFTER INSERT ON \"session_work_task_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_task_links_au": "CREATE TRIGGER \"grimodex_clock_session_work_task_links_au\" AFTER UPDATE ON \"session_work_task_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_tasks_ad": "CREATE TRIGGER \"grimodex_clock_session_work_tasks_ad\" AFTER DELETE ON \"session_work_tasks\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_tasks_ai": "CREATE TRIGGER \"grimodex_clock_session_work_tasks_ai\" AFTER INSERT ON \"session_work_tasks\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_tasks_au": "CREATE TRIGGER \"grimodex_clock_session_work_tasks_au\" AFTER UPDATE ON \"session_work_tasks\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_snippet_entry_tags_ad": "CREATE TRIGGER \"grimodex_clock_snippet_entry_tags_ad\" AFTER DELETE ON \"snippet_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_snippet_entry_tags_ai": "CREATE TRIGGER \"grimodex_clock_snippet_entry_tags_ai\" AFTER INSERT ON \"snippet_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_snippet_entry_tags_au": "CREATE TRIGGER \"grimodex_clock_snippet_entry_tags_au\" AFTER UPDATE ON \"snippet_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",

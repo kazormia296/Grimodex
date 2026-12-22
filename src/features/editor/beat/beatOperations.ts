@@ -2,15 +2,24 @@ import type { Editor } from "@tiptap/core";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import {
   blockUnplacedBeatEditing,
+  isEditorBusyWithInlineAi,
   isEditorLockedByInlineAiPeer,
 } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
+import { getEditorDocumentKey } from "../inlineAi/editorDocumentRegistry";
+import {
+  documentKeyForEditor,
+  encodeDocumentKey,
+} from "../document/documentKey";
 // ライセンスゲートは本モジュールの各関数先頭で一括 enforcement する。
 // TipTap の editable:false はユーザー DOM 入力しか止めず、commands/dispatch に
 // よるプログラム的書き込み（配置ボタン・D&D・SceneBeatNodeView）は素通りする
 // ため、エディタ側のゲートだけでは本文編集を塞げない（設計書 §13.2）。
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { findBeatById, findGeneratedBlockForBeat } from "./insertBeatStream";
-import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import { extractBeatTextFromNode } from "./listPlacedBeats";
+import { useUnplacedBeatsStore, type UnplacedBeat } from "./unplacedBeatsStore";
+import { isUnplacedBeatLoading } from "./unplacedBeatLoad";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { BeatType } from "./beatTypes";
 
@@ -21,14 +30,18 @@ import type { BeatType } from "./beatTypes";
  *
  * Returns true if a beat was found and removed.
  */
-export function deleteBeatOnly(editor: Editor, beatId: string): boolean {
+export function deleteBeatOnly(
+  editor: Editor,
+  beatId: string,
+  sceneId?: string | null,
+): boolean {
   if (blockIfUnlicensed()) return false;
   const beat = findBeatById(editor, beatId);
   if (!beat) return false;
   const { tr } = editor.state;
   tr.delete(beat.beatPos, beat.beatPos + beat.beatSize);
   editor.view.dispatch(tr);
-  useRoleSuggestionsStore.getState().clearBeat(beatId);
+  useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
   return true;
 }
 
@@ -36,7 +49,11 @@ export function deleteBeatOnly(editor: Editor, beatId: string): boolean {
  * Delete the sceneBeat and its linked generatedProseBlock (if it sits as
  * the immediate next sibling). Done in one transaction so undo is one step.
  */
-export function deleteBeatAndProse(editor: Editor, beatId: string): boolean {
+export function deleteBeatAndProse(
+  editor: Editor,
+  beatId: string,
+  sceneId?: string | null,
+): boolean {
   if (blockIfUnlicensed()) return false;
   const beat = findBeatById(editor, beatId);
   if (!beat) return false;
@@ -51,7 +68,7 @@ export function deleteBeatAndProse(editor: Editor, beatId: string): boolean {
     : beat.beatPos + beat.beatSize;
   tr.delete(from, to);
   editor.view.dispatch(tr);
-  useRoleSuggestionsStore.getState().clearBeat(beatId);
+  useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
   return true;
 }
 
@@ -83,11 +100,18 @@ export function convertBeatToText(editor: Editor, beatId: string): boolean {
  * Uses BEAT_STREAM_META so appendTransaction does not flip modified=true.
  * The caller should then invoke generate() to stream new content.
  */
-export function replaceBeatBlock(editor: Editor, beatId: string): boolean {
+export function replaceBeatBlock(
+  editor: Editor,
+  beatId: string,
+  sceneId?: string | null,
+): boolean {
   if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;
   const block = findGeneratedBlockForBeat(editor, beatId);
   if (!block) return false;
+  // リンクされたブロックの直前は対象の beat。空指示の通知は generate() に任せる。
+  const beatNode = editor.state.doc.resolve(block.blockPos).nodeBefore;
+  if (!beatNode || !extractBeatTextFromNode(beatNode).trim()) return false;
 
   const blockType = editor.schema.nodes["generatedProseBlock"];
   const paraType = editor.schema.nodes["paragraph"];
@@ -101,7 +125,8 @@ export function replaceBeatBlock(editor: Editor, beatId: string): boolean {
   tr.setMeta(BEAT_STREAM_META, true);
   tr.replaceWith(block.blockPos, block.blockPos + block.blockSize, emptyBlock);
   editor.view.dispatch(tr);
-  useRoleSuggestionsStore.getState().clearBeat(beatId);
+  if (!editor.state.doc.nodeAt(block.blockPos)?.eq(emptyBlock)) return false;
+  useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
   return true;
 }
 
@@ -141,27 +166,22 @@ export function clearBeatContent(editor: Editor, beatId: string): boolean {
   return true;
 }
 
-/**
- * Insert an Unplaced beat as a sceneBeat node at the end of the document,
- * then remove it from the unplacedBeatsStore.
- *
- * Returns false if placement is blocked.
- */
-export function placeBeatAtEnd(
-  editor: Editor,
-  sceneId: string,
-  beat: {
-    id: string;
-    beatType: BeatType;
-    pov: string | null;
-    collapsed: boolean;
-    content: { type?: string; text?: string; [key: string]: unknown }[];
-  },
-): boolean {
-  if (blockUnplacedBeatEditing(sceneId)) return false;
-  if (isEditorLockedByInlineAiPeer(editor)) return false;
-  if (blockIfUnlicensed()) return false;
-  const beatJSON = {
+/** Linear は場面ごとの editor を使い、ペイン用の文書キーを登録しない。 */
+export function beatEditorOwner(editor: Editor, sceneId: string) {
+  const key = getEditorDocumentKey(editor);
+  if (
+    key !== null &&
+    key !== encodeDocumentKey(documentKeyForEditor("scene", sceneId))
+  )
+    return null;
+  return () =>
+    !editor.isDestroyed &&
+    editor.isEditable &&
+    getEditorDocumentKey(editor) === key;
+}
+
+export function placedBeatContent(beat: UnplacedBeat) {
+  return {
     type: "sceneBeat",
     attrs: {
       id: beat.id,
@@ -171,7 +191,25 @@ export function placeBeatAtEnd(
     },
     content: beat.content?.length ? beat.content : undefined,
   };
-  editor.commands.insertContentAt(editor.state.doc.content.size, beatJSON);
+}
+
+/** 未配置から消すのは、本文への挿入を確認できたときだけ。 */
+export function placeBeatAtEnd(
+  editor: Editor,
+  sceneId: string,
+  beat: UnplacedBeat,
+): boolean {
+  if (isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return false;
+  }
+  if (blockUnplacedBeatEditing(sceneId) || blockIfUnlicensed()) return false;
+  if (findBeatById(editor, beat.id)) return false;
+  editor.commands.insertContentAt(
+    editor.state.doc.content.size,
+    placedBeatContent(beat),
+  );
+  if (!findBeatById(editor, beat.id)) return false;
   useUnplacedBeatsStore.getState().removeBeat(sceneId, beat.id);
   return true;
 }
@@ -187,6 +225,7 @@ export function unplaceBeat(
   beatId: string,
   sceneId: string,
 ): boolean {
+  if (isUnplacedBeatLoading(sceneId)) return false;
   if (blockUnplacedBeatEditing(sceneId)) return false;
   if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;

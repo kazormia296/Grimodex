@@ -1,4 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  onTestFinished,
+  vi,
+} from "vitest";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { generateSessionTitle } from "./chatContentGeneration";
 import {
   __discardPendingCompletedChatTurnsForTests,
   awaitChatComposerAuthority,
@@ -11,6 +21,8 @@ import {
   hashChatInputDraftWorkspace,
 } from "./chatInputDraftPurge";
 import { useAiSettingsStore, DEFAULT_AI_SETTINGS } from "./store";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { codexPhaseRead } from "./context/sources/codexPhaseRead.testSupport";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import {
@@ -20,6 +32,7 @@ import {
 import type { ChatMessage, ChatSession } from "./chatTypes";
 import type { AiModel } from "./types";
 import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { collectQuiescenceProviderRecovery } from "@/lib/quiescenceProviders";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
 import { trackSceneContentWrite } from "@/features/tree/pendingSceneWrites";
@@ -67,6 +80,7 @@ import {
   _resetTimelapseGenesisBarriersForTests,
   beginTimelapseGenesisBarrier,
   registerTimelapseGenesisRetry,
+  settleCurrentTimelapseGenesisBeforeQuiescence,
 } from "@/features/timelapse/genesisBarrier";
 
 const agentRun = vi.hoisted(() => ({ enabled: false }));
@@ -269,6 +283,12 @@ vi.mock("@/features/codex/api", () => {
     listCodexContextMetadata: vi.fn(async (projectId: string) =>
       (await listCodexEntriesForContext(projectId)).map(withoutContent),
     ),
+    listCodexContextSnapshot: vi.fn(async (projectId: string) => ({
+      entries: (await listCodexEntriesForContext(projectId)).map(
+        withoutContent,
+      ),
+      phases: [],
+    })),
     listCodexEntriesForContextByIds: vi.fn(
       async (projectId: string, ids: readonly string[]) => {
         const byId = new Map(
@@ -345,6 +365,7 @@ vi.mock("@/features/semantic-search/api", () => ({
 import * as chatApi from "./chatApi";
 import * as aiApi from "./api";
 import * as codexAppApi from "./codexAppApi";
+import { cliFailureCases } from "./cliFailure.testSupport";
 import type { ChatMessageResult, StreamCallbacks } from "./chatApi";
 import * as contextBuilder from "./contextBuilder";
 import {
@@ -630,6 +651,61 @@ function installChatCaptureBridge(
     },
   });
   return invoke;
+}
+
+function disableProjectChat() {
+  useProjectStore.setState({
+    projects: [
+      {
+        id: "proj-1",
+        aiPolicy: JSON.stringify({
+          preset: "review-only",
+          toggles: { chat: false, bodyWrite: false, analysis: true },
+        }),
+      },
+    ] as never,
+  });
+}
+
+function observeSessionTitleIpc() {
+  const { activeWorkspacePath } = useWorkspaceStore.getState();
+  useWorkspaceStore.setState({
+    activeWorkspacePath: "/workspace/chat-store-test",
+  });
+  mockGenerateSessionTitle.mockImplementationOnce(generateSessionTitle);
+  const bridge = installChatCaptureBridge(async (command) => ({
+    ok: true,
+    value:
+      command === "send_chat_message"
+        ? {
+            blocks: [{ type: "text", content: "generated title" }],
+            stopReason: "end_turn",
+            inputTokens: 2,
+            outputTokens: 1,
+          }
+        : {},
+  }));
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+    useWorkspaceStore.setState({ activeWorkspacePath });
+  });
+  return async (allowed: boolean, fallback: string) => {
+    await vi.waitFor(() =>
+      expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledOnce(),
+    );
+    expect(
+      bridge.mock.calls.filter(
+        ([cmd, args]) =>
+          cmd === "send_chat_message" &&
+          (args?.auditContext as { pathId: string }).pathId === "session_title",
+      ),
+    ).toHaveLength(allowed ? 1 : 0);
+    expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledWith(
+      session1.id,
+      allowed ? "generated title" : fallback,
+    );
+    return bridge;
+  };
 }
 
 function captureAcceptedEnvelope(args?: Record<string, unknown>) {
@@ -3433,6 +3509,42 @@ describe("useChatStore", () => {
   });
 
   describe("deleteSession", () => {
+    it("deletes one session and its input draft when recording is degraded", async () => {
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [msg1],
+      });
+      beginTimelapseGenesisBarrier("proj-1").fail(new Error("first failure"));
+      const unregister = registerTimelapseGenesisRetry(
+        async (projectId) => {
+          const error = new Error("second failure");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
+      try {
+        await settleCurrentTimelapseGenesisBeforeQuiescence({
+          allowDegraded: true,
+        });
+        await useChatStore.getState().deleteSession(session1.id);
+        expect(mockDeleteSession).toHaveBeenCalledWith(session1.id);
+        expect(codexAppApi.archiveCodexSessionThread).toHaveBeenCalledOnce();
+        expect(getChatInputDraftPurges()).toContainEqual([
+          hashChatInputDraftWorkspace("/workspace/chat-store-test"),
+          "proj-1",
+          session1.id,
+          true,
+        ]);
+        expect(useChatStore.getState().sessions).toEqual([]);
+      } finally {
+        unregister();
+        _resetTimelapseGenesisBarriersForTests();
+        useProjectStore.setState({ currentProjectId: null });
+      }
+    });
     it("deletes a session and clears selection if active", async () => {
       useChatStore.setState({
         sessions: [session1, session2],
@@ -3697,9 +3809,12 @@ describe("useChatStore", () => {
       useProjectStore.setState({ currentProjectId: "proj-1" });
       const genesis = beginTimelapseGenesisBarrier("proj-1");
       genesis.fail(new Error("initial genesis failed"));
-      const unregisterRetry = registerTimelapseGenesisRetry(async () => {
-        throw failure;
-      });
+      const unregisterRetry = registerTimelapseGenesisRetry(
+        async () => {
+          throw failure;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
       process.on("unhandledRejection", captureUnhandledRejection);
 
       try {
@@ -4099,18 +4214,7 @@ describe("useChatStore", () => {
               path: "/workspace/other",
               openRevision: 2,
             });
-          if (cause === "policy")
-            useProjectStore.setState({
-              projects: [
-                {
-                  id: "proj-1",
-                  aiPolicy: JSON.stringify({
-                    preset: "review-only",
-                    toggles: { chat: false, bodyWrite: false, analysis: true },
-                  }),
-                },
-              ] as never,
-            });
+          if (cause === "policy") disableProjectChat();
           if (cause === "license")
             useLicenseStore.setState({
               licensingEnabled: true,
@@ -4119,8 +4223,13 @@ describe("useChatStore", () => {
           expect(cancel).toHaveBeenCalledExactlyOnceWith({
             turnId: start.mock.calls[0]![0].turnId,
           });
+          const checkTitle =
+            cause === "Stop" || cause === "policy" || cause === "license"
+              ? observeSessionTitleIpc()
+              : null;
           finish();
           await running;
+          await checkTitle?.(cause === "Stop", "observe the active turn");
           if (cause === "project" || cause === "workspace") {
             expect(mockAddMessage).not.toHaveBeenCalled();
             expect(
@@ -4255,6 +4364,142 @@ describe("useChatStore", () => {
       expect(useChatStore.getState().isStreaming).toBe(false);
     });
 
+    describe.each(["Chat", "Agent"])("%s の文脈の照合", (mode) => {
+      it.each([
+        ["scene", "Phase"],
+        ["project", "Phase"],
+        ["scene", "項目"],
+        ["project", "項目"],
+      ] as const)(
+        "送信時に Phase の読みを照合する（%s・%s）",
+        async (chatScope, step) => {
+          const codex = await import("@/features/codex/api");
+          const phases = await import("@/features/codex/phaseApi");
+          const details = await import("@/features/codex/detailApi");
+          const { entry, sceneTimeIndex, phase, last, detail, override } =
+            codexPhaseRead("proj-1", "scene-1");
+          const rows = vi.mocked(codex.listCodexEntriesForContext);
+          const snapshot = vi.mocked(codex.listCodexContextSnapshot);
+          const list = vi.mocked(phases.listPhasesByEntryIds);
+          const overrides = vi.mocked(phases.listDetailOverridesByPhaseIds);
+          const values = vi.mocked(details.listContextDetailsByEntryIds);
+          const previous = usePhaseStore.getState().sceneTimeIndex;
+          const settings = useAiSettingsStore.getState().settings;
+          onTestFinished(() => {
+            for (const mock of [rows, snapshot, list, overrides, values])
+              mock.mockReset();
+            usePhaseStore.setState({ sceneTimeIndex: previous });
+            useAiSettingsStore.setState({ settings });
+            vi.unstubAllGlobals();
+          });
+          configurePlainCaptureTurn();
+          useChatStore.setState({ chatScope, agentMode: mode === "Agent" });
+          usePhaseStore.setState({ sceneTimeIndex });
+          installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+          rows.mockResolvedValue([entry]);
+          list.mockResolvedValue([phase]);
+          snapshot.mockResolvedValueOnce(
+            step === "Phase"
+              ? { entries: [entry], phases: [last] }
+              : {
+                  entries: [{ ...entry, contextMode: "hidden" }],
+                  phases: [{ ...phase, contextModeOverride: null }],
+                },
+          );
+          overrides.mockResolvedValue([override]);
+          values.mockResolvedValue([detail]);
+          mockStreamResponse("返答");
+          mockSendAgentMessage.mockResolvedValue({
+            blocks: [{ type: "text", content: "返答" }],
+            stopReason: "end_turn",
+          });
+
+          await useChatStore.getState().sendMessage("案を出す", "指示");
+
+          expect(codex.listCodexContextMetadata).toHaveBeenCalledOnce();
+          expect(snapshot).toHaveBeenCalledExactlyOnceWith(entry.projectId);
+          expect(
+            codex.listCodexEntriesForContextByIds,
+          ).toHaveBeenCalledExactlyOnceWith(entry.projectId, [entry.id]);
+          expect(list.mock.calls).toEqual(Array(2).fill([[entry.id]]));
+          expect(values).toHaveBeenCalledWith([entry.id]);
+          expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+          expect(mockSendAgentMessage).not.toHaveBeenCalled();
+          expect(mockAddMessage).not.toHaveBeenCalled();
+          expect(mockBuildSystemPrompt).not.toHaveBeenCalled();
+          const message = i18next.t("common.error");
+          expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+          expect(useChatStore.getState()).toMatchObject({
+            error: message,
+            messages: [],
+            isStreaming: false,
+          });
+        },
+      );
+
+      it.each(["指定", "fetch timeout", "rate limit 429"])(
+        "送信時の表示と記録を確認する（%s）",
+        async (step) => {
+          const { listCodexContextMetadata, listCodexContextSnapshot } =
+            await import("@/features/codex/api");
+          const metadata = vi.mocked(listCodexContextMetadata);
+          const snapshot = vi.mocked(listCodexContextSnapshot);
+          const row = {
+            id: "a",
+            projectId: "proj-1",
+            type: "character",
+            name: "甲",
+            contextMode: "mentioned",
+          };
+          metadata.mockResolvedValueOnce([row] as never);
+          if (step === "指定")
+            snapshot.mockResolvedValueOnce({
+              entries: [{ ...row, contextMode: "hidden" }] as never,
+              phases: [],
+            });
+          else snapshot.mockRejectedValueOnce(new Error(step));
+          const settings = useAiSettingsStore.getState().settings;
+          configurePlainCaptureTurn();
+          useChatStore.setState({ agentMode: mode === "Agent" });
+          installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+          mockStreamResponse("返答");
+          mockSendAgentMessage.mockResolvedValue({
+            blocks: [{ type: "text", content: "返答" }],
+            stopReason: "end_turn",
+          });
+          const { sendMessage } = useChatStore.getState();
+          const retry = vi.fn();
+          vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+          try {
+            await sendMessage("案を出す", "指示");
+            useChatStore.setState({ sendMessage: retry });
+            await vi.advanceTimersByTimeAsync(10_000);
+            const message = i18next.t("common.error");
+            expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+            expect(toast.warning).not.toHaveBeenCalled();
+            expect(useChatStore.getState()).toMatchObject({
+              error: message,
+              messages: [],
+              isStreaming: false,
+            });
+            expect(retry).not.toHaveBeenCalled();
+            expect(mockAddMessage).not.toHaveBeenCalled();
+            expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+            expect(mockSendAgentMessage).not.toHaveBeenCalled();
+            expect(metadata).toHaveBeenCalledOnce();
+            expect(snapshot).toHaveBeenCalledExactlyOnceWith(row.projectId);
+          } finally {
+            vi.useRealTimers();
+            useChatStore.setState({ sendMessage });
+            metadata.mockReset();
+            snapshot.mockReset();
+            useAiSettingsStore.setState({ settings });
+            vi.unstubAllGlobals();
+          }
+        },
+      );
+    });
+
     it("validates persisted session ownership before reading turn sources", async () => {
       mockGetSessionForProject.mockResolvedValueOnce(null);
       useChatStore.setState({
@@ -4271,6 +4516,29 @@ describe("useChatStore", () => {
       expect(useChatStore.getState().error).toBe(
         "chat session project mismatch",
       );
+    });
+
+    it("legacy stream の返答中に chat 禁止になったら自動題を送らない", async () => {
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+      });
+      const started = deferred<StreamCallbacks>();
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, callbacks) => {
+          started.resolve(callbacks);
+          return () => {};
+        },
+      );
+      const running = useChatStore.getState().sendMessage("legacy question");
+      const stream = await started.promise;
+      stream.onTextDelta("legacy answer");
+      disableProjectChat();
+      const checkTitle = observeSessionTitleIpc();
+      stream.onDone({ stopReason: "end_turn" });
+      await running;
+      await checkTitle(false, "legacy question");
     });
 
     it("continues the turn after adopting its auto-created session", async () => {
@@ -6030,6 +6298,110 @@ describe("useChatStore", () => {
         mockAdvanceCodexHistoryRevision.mock.calls[0]?.[0].nextHistoryRevision,
       ).not.toBe(startPayload?.historyRevision);
       useAiSettingsStore.setState({ settings: null });
+    });
+
+    it.each([
+      ["policy", "during reply"],
+      ["license", "during reply"],
+      ["policy", "after title generation"],
+      ["license", "after title generation"],
+      ["allowed", "completed"],
+      ["allowed", "user stop"],
+    ])("Codex title IPC: %s / %s", async (cause, timing) => {
+      const { useLicenseStore } = await import("@/features/license/store");
+      const { useSettingsStore } =
+        await import("@/features/settings/settingsStore");
+      onTestFinished(registerChatTurnContextFixture());
+      const actual = await vi.importActual<typeof codexAppApi>("./codexAppApi");
+      const sync = vi.mocked(codexAppApi.setCodexSessionThreadName);
+      sync.mockImplementationOnce(actual.setCodexSessionThreadName);
+      const previousLicense = useLicenseStore.getState();
+      const { cache } = useSettingsStore.getState();
+      const { settings } = useAiSettingsStore.getState();
+      onTestFinished(() => {
+        useLicenseStore.setState(previousLicense);
+        useSettingsStore.setState({ cache });
+        useAiSettingsStore.setState({ settings });
+      });
+      useSettingsStore.setState({
+        cache: {
+          ...cache,
+          "aiModel.role.cheap": "gpt-4o-mini",
+          "aiModel.roleProviders": JSON.stringify({
+            cheap: { provider: "openai" },
+          }),
+        },
+      });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/usr/bin/codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        ragEnabled: false,
+      });
+      const revoke = () => {
+        if (cause === "policy") disableProjectChat();
+        if (cause === "license")
+          useLicenseStore.setState({
+            licensingEnabled: true,
+            status: "revoked",
+          });
+      };
+      const checkTitle = observeSessionTitleIpc();
+      mockUpdateSessionTitleIfAutomatic.mockImplementationOnce(async () => {
+        if (timing === "after title generation") revoke();
+        return true;
+      });
+      mockSendCodexAppTurn.mockImplementationOnce(
+        async (_payload, callbacks) => {
+          callbacks.onTextDelta("Codex response");
+          if (timing === "during reply") revoke();
+          if (timing === "user stop") useChatStore.getState().stopGeneration();
+          else callbacks.onDone({ stopReason: "completed" });
+          return () => {};
+        },
+      );
+
+      const question = "Codex question longer than thirty characters";
+      await useChatStore.getState().sendMessage(question);
+      const generated = timing !== "during reply";
+      const bridge = await checkTitle(generated, question.slice(0, 30));
+      if (generated) {
+        expect(bridge).toHaveBeenCalledWith(
+          "send_chat_message",
+          expect.objectContaining({ provider: "openai", model: "gpt-4o-mini" }),
+        );
+      }
+      // The store starts sync without awaiting it. Wait for the real IPC decision.
+      await vi.waitFor(() =>
+        expect(sync.mock.settledResults[0]?.type).toBe("fulfilled"),
+      );
+      expect(useChatStore.getState().sessions[0]?.title).toBe(
+        generated ? "generated title" : question.slice(0, 30),
+      );
+      const names = bridge.mock.calls.filter(
+        ([cmd]) => cmd === "codex_app_set_thread_name",
+      );
+      expect(names).toHaveLength(cause === "allowed" ? 1 : 0);
+      if (cause === "allowed") {
+        expect(names[0]?.[1]).toEqual({
+          projectId: "proj-1",
+          sessionId: session1.id,
+          expectedWorkspacePath: "/workspace/chat-store-test",
+          name: "generated title",
+        });
+      }
     });
 
     it("does not publish a generated title after a manual rename wins during Codex generation", async () => {
@@ -8998,6 +9370,85 @@ describe("useChatStore", () => {
       const { error, isStreaming } = useChatStore.getState();
       expect(error).toBe("API error");
       expect(isStreaming).toBe(false);
+    });
+
+    it.each(cliFailureCases)(
+      "CLI の起動時の表示: %s %s",
+      async (locale, message, expected, kind, model) => {
+        const { changeUiLanguage } = await import("@/lib/i18n");
+        const cliApi = await import("./cliApi");
+        const previous = useAiSettingsStore.getState().settings;
+        const send = vi
+          .spyOn(cliApi, "sendCliChatStream")
+          .mockImplementation(async (_payload, _context, callbacks) => {
+            vi.useFakeTimers();
+            callbacks.onError(message);
+            return () => {};
+          });
+        onTestFinished(async () => {
+          vi.useRealTimers();
+          send.mockRestore();
+          useAiSettingsStore.setState({ settings: previous });
+          await changeUiLanguage("ja");
+        });
+        await changeUiLanguage(locale);
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "cli",
+            model,
+            cli: { kind, binaryPath: `/opt/${kind}`, model },
+          },
+        });
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        vi.mocked(toast.error).mockClear();
+        vi.mocked(toast.warning).mockClear();
+        await useChatStore.getState().sendMessage("テスト");
+        expect(send).toHaveBeenCalledOnce();
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(expected);
+        expect(toast.warning).not.toHaveBeenCalled();
+        expect(useChatStore.getState().error).toBe(expected);
+        expect(useChatStore.getState().isStreaming).toBe(false);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(send).toHaveBeenCalledOnce();
+        const { chatFailure } =
+          await import("@/application/chat/chatStoreSupport");
+        expect(chatFailure(new Error(message))).toEqual({
+          msg: message,
+          fixed: expected,
+          kind: null,
+        });
+      },
+    );
+
+    it("codex の自動選択時の表示", async () => {
+      const [, message, expected] = cliFailureCases[0];
+      await import("./cliApi");
+      const previous = useAiSettingsStore.getState().settings;
+      onTestFinished(() => useAiSettingsStore.setState({ settings: previous }));
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/opt/codex",
+            model: "gpt-5",
+            codexTransport: "auto",
+          },
+        },
+      });
+      useChatStore.setState({ agentMode: false, ragEnabled: false });
+      mockSendCodexAppTurn.mockImplementationOnce(async (_, callbacks) => {
+        callbacks.onFallback?.();
+        callbacks.onError(message);
+        return () => {};
+      });
+      vi.mocked(toast.error).mockClear();
+      await useChatStore.getState().sendMessage("テスト");
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(expected);
+      expect(useChatStore.getState().error).toBe(expected);
     });
 
     it("toasts the reason of the profile activation's AI terminal, keeping the raw code in the store (DA-2 D-10 (a))", async () => {

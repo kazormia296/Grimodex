@@ -4,11 +4,11 @@ import {
   createLabel,
   updateLabel,
   deleteLabel,
-  setNodeLabels,
+  changeNodeLabels as writeNodeLabelChanges,
   reorderLabels,
   listAllNodeLabels,
 } from "./labelApi";
-import type { Label } from "./labelApi";
+import type { Label, NodeLabelChanges } from "./labelApi";
 
 interface LabelState {
   labels: Label[];
@@ -25,7 +25,10 @@ interface LabelState {
     data: { name?: string; color?: string },
   ) => Promise<void>;
   removeLabel: (id: string) => Promise<void>;
-  setNodeLabels: (nodeId: string, labelIds: string[]) => Promise<void>;
+  changeNodeLabels: (
+    nodeId: string,
+    changes: NodeLabelChanges,
+  ) => Promise<void>;
   reorderLabels: (orderedIds: string[]) => Promise<void>;
 }
 
@@ -89,10 +92,10 @@ export const useLabelStore = create<LabelState>()((set, get) => ({
     }));
   },
 
-  async setNodeLabels(nodeId, labelIds) {
-    await setNodeLabels(nodeId, labelIds);
+  async changeNodeLabels(nodeId, changes) {
+    const saved = await writeNodeLabelChanges(nodeId, changes);
     set((s) => ({
-      nodeLabels: { ...s.nodeLabels, [nodeId]: labelIds },
+      nodeLabels: { ...s.nodeLabels, [nodeId]: saved },
     }));
   },
 

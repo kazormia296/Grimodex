@@ -83,6 +83,7 @@ vi.mock("@/db/client", async () => {
       kind TEXT NOT NULL DEFAULT 'generic',
       secret INTEGER NOT NULL DEFAULT 0,
       reveal_scene_id TEXT,
+      author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
       version INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -532,6 +533,7 @@ describe("normalizeEvent", () => {
       kind: "birth",
       secret: true,
       revealSceneId: "s3",
+      authorRevealSceneId: null,
       version: 4,
       createdAt: NOW,
       updatedAt: NOW,

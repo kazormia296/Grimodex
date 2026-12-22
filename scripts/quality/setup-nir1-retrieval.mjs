@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import os from "node:os";
 import { generateNKeysBetween } from "fractional-indexing";
 import { configureWorkspace } from "../../electron/scripts/product-journeys.mjs";
@@ -12,8 +13,9 @@ import {
 } from "../../electron/scripts/chronicle-extraction-product-journey.mjs";
 import {
   assertInitialProposals,
-  assertUnreviewedChild,
-  assertExplicitChildApproval,
+  APPROVAL_PROCEDURE_CHANGE,
+  approveChronicleReviewOnlyChild,
+  readChronicleReviewOnlyPolicy,
   assertScopeOverrideLineage,
   assertColdReviewBundle,
 } from "../../electron/scripts/nir1-reviewed-child-evidence.mjs";
@@ -125,6 +127,7 @@ const receipt = {
   status: "blocked",
   diagnosticOnly: true,
   normalPlannerUi: true,
+  approvalProcedureChange: APPROVAL_PROCEDURE_CHANGE,
   searchEligibility: "not-evaluated",
   qualityAcceptance: false,
   contract: contract.digests,
@@ -341,11 +344,16 @@ try {
     }
     const reviewed = await harness.launch(`${query.id}/extract-and-review`);
     const generated = [];
+    let reviewPolicy;
     try {
       await waitForChronicleFixtureWorkspace(harness, reviewed.page, {
         projectId,
         sceneId: query.currentSceneId,
       });
+      reviewPolicy = await readChronicleReviewOnlyPolicy(
+        harness,
+        reviewed.page,
+      );
       await showChronicleFixturePanel(reviewed.page);
       await reviewed.page.getByTitle("AI 抽出", { exact: true }).click();
       const dialog = reviewed.page.getByRole("dialog");
@@ -365,32 +373,13 @@ try {
           path.join(caseDirectory, `${scene.id}-initial.json`),
           JSON.stringify(initial, null, 2) + "\n",
         );
-        const card = dialog.getByTestId(
-          `chronicle-proposal-card-${parent.proposalId}`,
-        );
-        await card.getByRole("button").first().click();
-        const checkbox = dialog.getByTestId("chronicle-proposal-secret-input");
-        assert.equal(await checkbox.isChecked(), true);
-        await checkbox.click();
-        const child = await harness.waitUntil(async () => {
-          const row = (await bundle(reviewed.page, identity)).proposals[0];
-          return (
-            row.currentRevisionId !== parent.currentRevisionId &&
-            row.payloadJson.disclosure.secret === false &&
-            row
-          );
-        }, "nonsecret current child saved");
-        await harness.waitUntil(
-          async () => !(await checkbox.isChecked()),
-          "nonsecret checkbox settled",
-        );
-        assertUnreviewedChild(parent, child);
-        await card.getByRole("button", { name: "承認", exact: true }).click();
-        const approved = await harness.waitUntil(async () => {
-          const row = (await bundle(reviewed.page, identity)).proposals[0];
-          return row.latestDecision?.decision === "approved" && row;
-        }, "current child's explicit own Decision");
-        assertExplicitChildApproval(child, approved, projectId);
+        const approved = await approveChronicleReviewOnlyChild({
+          harness,
+          dialog,
+          parent,
+          projectId,
+          readBundle: () => bundle(reviewed.page, identity),
+        });
         const after = await bundle(reviewed.page, identity);
         assert.deepEqual(after.artifacts, initial.artifacts);
         assert.deepEqual(after.stageReceipts, initial.stageReceipts);
@@ -399,7 +388,7 @@ try {
           identity,
           initial,
           rootRevisionId: parent.currentRevisionId,
-          childRevisionId: child.currentRevisionId,
+          childRevisionId: approved.currentRevisionId,
           approved,
           bundle: after,
         });
@@ -486,7 +475,15 @@ try {
         ) + "\n",
       );
     }
+    const approvalProcedure = {
+      change: APPROVAL_PROCEDURE_CHANGE,
+      ...reviewPolicy,
+      applicationRecorded: generated.some(
+        ({ approved }) => approved.application !== null,
+      ),
+    };
     const caseReceipt = {
+      approvalProcedure,
       status: "setup-complete",
       queryId: query.id,
       language: query.language,
@@ -515,6 +512,7 @@ try {
       JSON.stringify(caseReceipt, null, 2) + "\n",
     );
     receipt.cases.push({
+      approvalProcedure,
       queryId: query.id,
       setupPath: path.join(caseDirectory, "setup.json"),
       setupSha256: await hashFile(path.join(caseDirectory, "setup.json")),

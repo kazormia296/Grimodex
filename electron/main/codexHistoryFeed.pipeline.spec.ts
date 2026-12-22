@@ -1,0 +1,626 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+import { summaryPlain } from "../shared/summaryDocument.js";
+
+type Handler = (
+  event: unknown,
+  command: string,
+  args: unknown,
+) => Promise<Envelope>;
+type Route = (
+  command: string,
+  args?: Record<string, unknown>,
+) => Promise<Envelope>;
+
+const mocks = vi.hoisted(() => ({
+  handlers: new Map<string, Handler>(),
+  toastError: vi.fn(),
+  toastWarning: vi.fn(),
+}));
+
+vi.mock("electron", () => ({
+  app: {
+    getVersion: () => "0.0.0-test",
+    getPath: () => os.tmpdir(),
+    getGPUFeatureStatus: () => ({}),
+  },
+  dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() },
+  shell: { openExternal: vi.fn(), openPath: vi.fn() },
+  BrowserWindow: { fromWebContents: () => null, getAllWindows: () => [] },
+  ipcMain: {
+    handle: (channel: string, handler: Handler) =>
+      mocks.handlers.set(channel, handler),
+    on: vi.fn(),
+  },
+}));
+vi.mock("./windows.js", () => ({
+  focusPanelWindow: () => false,
+  hasPanelWindow: () => false,
+  openPanelWindow: () => undefined,
+}));
+vi.mock("@/features/layout/multiwindow/panelWindow", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  isPanelWindow: () => false,
+  getPanelWindowHandle: async () => null,
+}));
+vi.mock("@/features/timelapse/recorder", () => ({
+  getRecorderSessionId: () => "codex-history-feed-test",
+  recordChangeEvent: vi.fn(),
+  acquireTimelapseReplacementFence: () => ({
+    commit: vi.fn(),
+    release: vi.fn(),
+  }),
+  flushStrict: vi.fn(async () => {}),
+}));
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleEventIndex: vi.fn(),
+  scheduleCodexIndex: vi.fn(),
+  scheduleSceneIndex: vi.fn(),
+}));
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), {
+    error: mocks.toastError,
+    warning: mocks.toastWarning,
+    success: vi.fn(),
+    info: vi.fn(),
+  }),
+}));
+
+// Keep renderer imports out of the Electron tsc project, as in the related pipeline specs.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function renderer(specifier: string): Promise<Record<string, any>> {
+  return import(/* @vite-ignore */ specifier);
+}
+
+// 削除の確認ゲートを、許可の代役で登録する（この試験は削除の後の挙動を見る。確認の判断は別の試験で扱う）。
+beforeAll(async () => {
+  const gate = await renderer("@/features/tree/deleteConfirmGate");
+  gate.registerDeleteConfirmGate(async () => true);
+});
+
+const ADDON = path.join(
+  path.resolve(__dirname, "..", ".."),
+  "electron",
+  "native",
+  "grimodex-node",
+  "grimodex-node.node",
+);
+const projectId = "default-project";
+
+let root: string | undefined;
+let backend: NapiBackendLike | undefined;
+let route: Route;
+let bridge: { invoke: Route };
+let history: () => {
+  past: unknown[];
+  future: unknown[];
+  clear: () => void;
+  undo: () => Promise<void>;
+  redo: () => Promise<void>;
+  push: (action: {
+    kind: "codex";
+    label: string;
+    undo: () => Promise<void>;
+    redo: () => Promise<void>;
+  }) => void;
+};
+type Seen = { version: number; type: string; summary: string | null };
+let codex: () => {
+  entries: ({ id: string } & Seen)[];
+  create: (data: {
+    type: string;
+    name: string;
+    summary?: string;
+  }) => Promise<{ id: string }>;
+  update: (
+    id: string,
+    patch: { name: string } | { summary: string },
+    options: { baseVersion: number },
+  ) => Promise<{ persisted: boolean }>;
+  remove: (id: string) => Promise<void>;
+  loadEntries: () => Promise<void>;
+  saveTypeAndSummary: (
+    id: string,
+    patch: { type: string; summary?: string },
+    seen: Seen,
+  ) => Promise<
+    | { status: "saved"; seen: Seen }
+    | { status: "conflict" }
+    | { status: "failed" }
+  >;
+  registerRubyReading: (
+    id: string,
+    name: string,
+    reading: string,
+  ) => Promise<boolean>;
+};
+
+function ok<T>(result: Envelope): T {
+  if (!result.ok) throw new Error(result.error);
+  return result.value as T;
+}
+
+beforeAll(async () => {
+  root = realpathSync(
+    mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-history-")),
+  );
+  const appData = path.join(root, "app-data");
+  mkdirSync(appData);
+  const { Backend } = createRequire(import.meta.url)(ADDON) as {
+    Backend: new (appData: string) => NapiBackendLike;
+  };
+  backend = new Backend(appData);
+  const { createProfileEgressGate } = await import("./profileEgress.js");
+  const { registerEventBus } = await import("./events.js");
+  const { registerIpcRouter } = await import("./ipc.js");
+  const { IPC } = await import("../shared/ipcContract.js");
+  const gate = await createProfileEgressGate(backend);
+  registerEventBus(backend, undefined, gate);
+  registerIpcRouter(
+    backend,
+    {} as never,
+    undefined,
+    undefined,
+    { active: false } as never,
+    gate,
+  );
+
+  const handler = mocks.handlers.get(IPC.invoke);
+  if (!handler) throw new Error("Main did not register the invoke handler");
+  const event = {
+    sender: { id: 7, isDestroyed: () => false, once: () => undefined },
+  };
+  route = (command, args = {}) => handler(event, command, args);
+
+  const workspacePath = path.join(root, "workspace");
+  ok(await route("open_workspace", { path: workspacePath }));
+  bridge = { invoke: route };
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), { grimodex: bridge }),
+  );
+  const { default: i18next } = await import("i18next");
+  await i18next.init({ lng: "ja", fallbackLng: false, resources: {} });
+
+  const { setCurrentWorkspaceIdentity } = await renderer(
+    "@/runtime/workspaceIdentity",
+  );
+  const { setCurrentRuntimeProjectId } = await renderer(
+    "@/runtime/projectIdentity",
+  );
+  const { publishCurrentProjectId } = await renderer(
+    "@/application/project/currentProjectAuthority",
+  );
+  const { useProjectStore } = await renderer("@/features/project/projectStore");
+  setCurrentWorkspaceIdentity({ path: workspacePath, openRevision: 1 });
+  publishCurrentProjectId(projectId);
+  setCurrentRuntimeProjectId(projectId);
+  useProjectStore.setState({ currentProjectId: projectId });
+
+  const { useGlobalHistoryStore } = await renderer(
+    "@/store/globalHistoryStore",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  history = useGlobalHistoryStore.getState;
+  codex = useCodexStore.getState;
+});
+
+afterAll(async () => {
+  vi.unstubAllGlobals();
+  if (backend) {
+    const wire = await backend.shutdownWorkspaceLifecycle!();
+    expect(JSON.parse(wire).status).toBe("closed");
+  }
+  if (root) rmSync(root, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  history().clear();
+  mocks.toastError.mockClear();
+  mocks.toastWarning.mockClear();
+});
+
+afterEach(() => {
+  expect(mocks.toastError).not.toHaveBeenCalled();
+  expect(mocks.toastWarning).not.toHaveBeenCalled();
+});
+
+async function query<T>(sql: string, params: unknown[]) {
+  return ok<{ rows: T[] }>(
+    await route("db_execute", { sql, params, method: "all" }),
+  ).rows;
+}
+
+const labels = {
+  codex_entries: "name",
+  snippets: "title",
+  tree_nodes: "title",
+  events: "title",
+  codex_entry_phases: "label",
+} as const;
+
+type Table = keyof typeof labels;
+
+async function expectLabel(table: Table, id: string, label: string | null) {
+  expect(
+    await query(`SELECT ${labels[table]} AS label FROM ${table} WHERE id = ?`, [
+      id,
+    ]),
+  ).toEqual(label === null ? [] : [{ label }]);
+}
+
+async function createCodex(name: string, summary?: string): Promise<string> {
+  const { id } = await codex().create({ type: "character", name, summary });
+  await expectLabel("codex_entries", id, name);
+  return id;
+}
+
+async function saveCodex(id: string, name: string) {
+  const store = codex();
+  const entry = store.entries.find((candidate) => candidate.id === id);
+  if (!entry) throw new Error(`Codex entry ${id} is missing from the store`);
+  expect(
+    await store.update(id, { name }, { baseVersion: entry.version }),
+  ).toMatchObject({
+    persisted: true,
+  });
+  await expectLabel("codex_entries", id, name);
+}
+
+it.each([0, 3])(
+  "saves and deletes a Codex entry with %i Undo/Redo cycles",
+  async (cycles) => {
+    const id = await createCodex("Original");
+    await saveCodex(id, "Edited");
+    if (cycles === 0) {
+      await history().undo();
+      await expectLabel("codex_entries", id, "Original");
+    }
+    for (let cycle = 0; cycle < cycles; cycle += 1) {
+      await history().undo();
+      await expectLabel("codex_entries", id, "Original");
+      await history().redo();
+      await expectLabel("codex_entries", id, "Edited");
+    }
+    await saveCodex(id, "Saved");
+    await codex().remove(id);
+    await expectLabel("codex_entries", id, null);
+    if (cycles === 3) {
+      await history().undo();
+      await expectLabel("codex_entries", id, "Saved");
+      await saveCodex(id, "Saved after restore");
+    }
+  },
+);
+
+it("undoes and redoes two Codex edits in a row, then still saves", async () => {
+  const id = await createCodex("Original");
+  await saveCodex(id, "First");
+  await saveCodex(id, "Second");
+  for (let cycle = 0; cycle < 2; cycle += 1) {
+    await history().undo();
+    await expectLabel("codex_entries", id, "First");
+    await history().undo();
+    await expectLabel("codex_entries", id, "Original");
+    await history().redo();
+    await expectLabel("codex_entries", id, "First");
+    await history().redo();
+    await expectLabel("codex_entries", id, "Second");
+  }
+  await saveCodex(id, "Saved");
+  await codex().remove(id);
+  await expectLabel("codex_entries", id, null);
+});
+
+it("undoes a Codex creation after redoing it", async () => {
+  const id = await createCodex("Created again");
+  await history().undo();
+  await expectLabel("codex_entries", id, null);
+  await history().redo();
+  await expectLabel("codex_entries", id, "Created again");
+  await history().undo();
+  await expectLabel("codex_entries", id, null);
+});
+
+it("restores the stored summary even when replay sends display text", async () => {
+  const raw = `{ "type": "doc", "content": [
+    {"type":"paragraph","content":[{"type":"text","text":"概要"}]}
+  ] }`;
+  const id = await createCodex("Summary replay", "");
+  const read = () =>
+    query("SELECT summary FROM codex_entries WHERE id = ?", [id]);
+  expect(
+    await codex().update(id, { summary: raw }, { baseVersion: 1 }),
+  ).toMatchObject({ persisted: true });
+  // 別プロセスで旧形式の生値を項目と履歴の両方に置く。
+  execFileSync(process.execPath, [
+    "-e",
+    `const { DatabaseSync } = require("node:sqlite");
+     const [file, id, raw] = process.argv.slice(1);
+     const db = new DatabaseSync(file);
+     db.exec("PRAGMA busy_timeout = 10000; BEGIN IMMEDIATE");
+     const live = db.prepare("UPDATE codex_entries SET summary = ? WHERE id = ?").run(raw, id);
+     const journal = db.prepare("UPDATE undo_journal SET after_json = json_set(after_json, '$.summary', ?) WHERE entity_id = ? AND op_kind = 'update'").run(raw, id);
+     if (live.changes !== 1 || journal.changes !== 1) throw Error("summary fixture");
+     db.exec("COMMIT");
+     db.close();`,
+    path.join(root!, "workspace", "grimodex.db"),
+    id,
+    raw,
+  ]);
+  await history().undo();
+  expect(await read()).toEqual([{ summary: "" }]);
+
+  const invoke = vi
+    .spyOn(bridge, "invoke")
+    .mockImplementation((command, args) => {
+      if (command !== "codex_update") return route(command, args);
+      const payload = args?.payload as Record<string, unknown>;
+      return route(command, {
+        ...args,
+        payload: { ...payload, summary: "概要" },
+      });
+    });
+  try {
+    await history().redo();
+    expect(invoke).toHaveBeenCalledWith("codex_update", expect.anything());
+  } finally {
+    invoke.mockRestore();
+  }
+  expect(await read()).toEqual([{ summary: raw }]);
+  await saveCodex(id, "Saved after summary replay");
+});
+
+it("saves a Codex entry after undoing its type and summary change", async () => {
+  const [{ slug: type }] = await query<{ slug: string }>(
+    "SELECT slug FROM codex_types WHERE project_id = ? AND slug <> 'character' ORDER BY slug LIMIT 1",
+    [projectId],
+  );
+  const id = await createCodex("Type and summary", "Original summary");
+  const read = async () => {
+    const rows = await query<{ type: string; summary: string }>(
+      "SELECT type, summary FROM codex_entries WHERE id = ?",
+      [id],
+    );
+    return rows.map(({ type, summary }) => ({
+      type,
+      summary: summaryPlain(summary),
+    }));
+  };
+  const seen = codex().entries.find((entry) => entry.id === id)!;
+  const edits = { type, summary: "New summary" };
+  const saved = await codex().saveTypeAndSummary(id, edits, seen);
+  expect(saved.status).toBe("saved");
+  expect(await read()).toEqual([{ type, summary: "New summary" }]);
+  await history().undo();
+  expect(await read()).toEqual([
+    { type: "character", summary: "Original summary" },
+  ]);
+  await saveCodex(id, "Saved type and summary");
+});
+
+it("saves a Codex entry after undoing its ruby reading change", async () => {
+  const name = "検証項目";
+  const reading = "けんしょうこうもく";
+  const id = await createCodex(name);
+  const read = () =>
+    query<{ readings: string | null }>(
+      "SELECT readings FROM codex_entries WHERE id = ?",
+      [id],
+    );
+  const before = await read();
+  expect(await codex().registerRubyReading(id, name, reading)).toBe(true);
+  const [{ readings }] = await read();
+  expect(JSON.parse(readings ?? "{}")).toEqual({ [name]: [reading] });
+  await history().undo();
+  expect(await read()).toEqual(before);
+  await saveCodex(id, "Saved reading");
+});
+
+type LabelActions = {
+  table: Exclude<Table, "codex_entries">;
+  create: () => Promise<{ id: string } | null | undefined>;
+  update: (id: string, label: string) => Promise<unknown>;
+  remove: (id: string) => Promise<unknown>;
+};
+
+async function undoThenSaveAndDelete({
+  table,
+  create,
+  update,
+  remove,
+}: LabelActions) {
+  const created = await create();
+  if (!created) throw new Error(`Creation failed for ${table}`);
+  const { id } = created;
+  await expectLabel(table, id, "Original");
+  await update(id, "Edited");
+  await expectLabel(table, id, "Edited");
+  await history().undo();
+  await expectLabel(table, id, "Original");
+  await update(id, "Saved");
+  await expectLabel(table, id, "Saved");
+  await remove(id);
+  await expectLabel(table, id, null);
+}
+
+/** 作成を 2 回往復してから、普通の保存と削除が通ることを確かめる。 */
+async function replayCreationThenSaveAndDelete({
+  table,
+  create,
+  update,
+  remove,
+}: LabelActions) {
+  const created = await create();
+  if (!created) throw new Error(`Creation failed for ${table}`);
+  const { id } = created;
+  await history().undo();
+  await expectLabel(table, id, null);
+  await history().redo();
+  await expectLabel(table, id, "Original");
+  await history().undo();
+  await expectLabel(table, id, null);
+  await history().redo();
+  await expectLabel(table, id, "Original");
+  await update(id, "Saved");
+  await expectLabel(table, id, "Saved");
+  await remove(id);
+  await expectLabel(table, id, null);
+}
+
+const scenarios = [
+  ["undoing an edit", undoThenSaveAndDelete],
+  ["replaying its creation", replayCreationThenSaveAndDelete],
+] as const;
+
+it.each(scenarios)("saves and deletes a snippet after %s", async (_, run) => {
+  const { useSnippetStore } = await renderer(
+    "@/features/snippets/snippetStore",
+  );
+  const snippets = useSnippetStore.getState;
+  await run({
+    table: "snippets",
+    create: () => snippets().create({ title: "Original", content: "{}" }),
+    update: (id, title) => snippets().update(id, { title }),
+    remove: (id) => snippets().remove(id),
+  });
+});
+
+it.each(scenarios)("saves and deletes a scene after %s", async (_, run) => {
+  const { useTreeStore } = await renderer("@/features/tree/treeStore");
+  const tree = useTreeStore.getState;
+  await tree().loadTree(projectId, 1);
+  await run({
+    table: "tree_nodes",
+    create: () =>
+      tree().createNode({
+        nodeType: "scene",
+        parentId: null,
+        title: "Original",
+      }),
+    update: (id, title) => tree().updateNodeTitle(id, title),
+    remove: (id) => tree().deleteNode(id),
+  });
+});
+
+it.each(scenarios)("saves and deletes an event after %s", async (_, run) => {
+  const { uiCreateEvent, uiUpdateEvent, uiDeleteEvent } = await renderer(
+    "@/features/agent-writes/event",
+  );
+  const version = async (id: string) => {
+    const [row] = await query<{ version: number }>(
+      "SELECT version FROM events WHERE id = ?",
+      [id],
+    );
+    return row.version;
+  };
+  await run({
+    table: "events",
+    create: () =>
+      uiCreateEvent({
+        title: "Original",
+        startTime: 1,
+        startGranularity: "day",
+      }),
+    update: async (eventId, title) =>
+      uiUpdateEvent(
+        { eventId, title, baseVersion: await version(eventId) },
+        { suppressDocumentNotification: true },
+      ),
+    remove: async (id) => uiDeleteEvent(id, { baseVersion: await version(id) }),
+  });
+});
+
+it.each(scenarios)("saves and deletes a phase after %s", async (_, run) => {
+  const { usePhaseStore } = await renderer("@/features/codex/phaseStore");
+  const { useTreeStore } = await renderer("@/features/tree/treeStore");
+  const phases = usePhaseStore.getState;
+  const tree = useTreeStore.getState;
+  const entryId = await createCodex("Phase owner");
+  await tree().loadTree(projectId, 1);
+  const anchor = await tree().createNode({
+    nodeType: "scene",
+    parentId: null,
+    title: "Phase anchor",
+  });
+  if (!anchor) throw new Error("Phase anchor creation failed");
+  await run({
+    table: "codex_entry_phases",
+    create: () =>
+      phases().createPhase({
+        entryId,
+        label: "Original",
+        anchorNodeId: anchor.id,
+      }),
+    update: (id, label) => phases().updatePhase(id, { label }),
+    remove: (id) => phases().deletePhase(id),
+  });
+});
+
+it("saves and removes a Codex parent relation after undoing its change", async () => {
+  const { setParentRelation } = await renderer("@/features/codex/relationApi");
+  const child = await createCodex("Child");
+  const first = await createCodex("First parent");
+  const second = await createCodex("Second parent");
+  const read = () =>
+    query("SELECT parent_id AS parentId FROM codex_entries WHERE id = ?", [
+      child,
+    ]);
+  const assign = async (parentId: string | null) => {
+    await setParentRelation(child, parentId);
+    await codex().loadEntries();
+  };
+
+  await assign(first);
+  expect(await read()).toEqual([{ parentId: first }]);
+  await assign(second);
+  expect(await read()).toEqual([{ parentId: second }]);
+  // RelationSection owns the history action and replays through this renderer API.
+  history().push({
+    kind: "codex",
+    label: "Change parent",
+    undo: () => assign(first),
+    redo: () => assign(second),
+  });
+  await history().undo();
+  expect(await read()).toEqual([{ parentId: first }]);
+  await assign(second);
+  expect(await read()).toEqual([{ parentId: second }]);
+  await assign(null);
+  expect(await read()).toEqual([{ parentId: null }]);
+});
+
+it("keeps a Codex entry that gained a child when its creation is undone", async () => {
+  const { setParentRelation } = await renderer("@/features/codex/relationApi");
+  const child = await createCodex("Kept child");
+  const parent = await createCodex("Kept parent");
+  await setParentRelation(child, parent);
+  await codex().loadEntries();
+  const steps = history().past.length;
+
+  // Native refuses, and the renderer drops only this step and says why once.
+  await history().undo();
+  await expectLabel("codex_entries", parent, "Kept parent");
+  expect(history().past).toHaveLength(steps - 1);
+  expect(history().future).toHaveLength(0);
+  expect(mocks.toastError).toHaveBeenCalledTimes(1);
+  mocks.toastError.mockClear();
+
+  await saveCodex(child, "Kept child renamed");
+  await codex().remove(child);
+  await expectLabel("codex_entries", child, null);
+});

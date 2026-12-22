@@ -1,5 +1,6 @@
 import { invoke } from "@/lib/tauri";
 
+import type { CodexEntityIdentityReviewFlags } from "@/../electron/shared/ipcContract";
 import type {
   NarrativeExtractionRunProjection,
   NarrativeProposalDecision,
@@ -279,7 +280,6 @@ export type ChronicleBulkApprovalReasonCode =
   | "deferred"
   | "status-other"
   | "applied"
-  | "set-applied"
   | "edited"
   | "probable-duplicate"
   | "plan-unavailable"
@@ -294,6 +294,7 @@ export type ChronicleBulkApprovalReasonCode =
   | "scope-authority-unavailable"
   | "semantic-epoch-missing"
   | "parent-seal-missing"
+  | "candidate-events"
   | "proposal-not-found"
   | "revision-changed";
 
@@ -302,7 +303,8 @@ export interface ChronicleBulkApproval {
   readonly reasons: readonly ChronicleBulkApprovalReasonCode[];
 }
 
-export interface ReviewBundleProposal extends Partial<RedecideStatus> {
+export interface ReviewBundleProposal
+  extends Partial<RedecideStatus>, CodexEntityIdentityReviewFlags {
   readonly proposalId: string;
   readonly proposalSetId: string;
   readonly proposalKey: string;
@@ -316,6 +318,7 @@ export interface ReviewBundleProposal extends Partial<RedecideStatus> {
   readonly reconciliationEnvelopeDigest?: string | null;
   readonly reconciliationEnvelopeSchemaVersion?: 1 | 2 | null;
   readonly latestDecision: ReviewBundleLatestDecision | null;
+  readonly existingEvents?: readonly ChronicleEventHint[];
   /** Present when Native already applied this proposal (partial Apply / cold-start). */
   readonly application?: ReviewBundleProposalApplication | null;
   /** Native's bulk-approval judgement; current Chronicle reviews only. */
@@ -1149,8 +1152,20 @@ export interface RedecideStatus {
   };
 }
 
+export interface ChronicleEventHint {
+  readonly eventId: string;
+  readonly reasons: readonly (
+    | "same-title"
+    | "same-imported-title"
+    | "same-quote"
+    | "previously-same"
+    | "previously-different"
+  )[];
+}
+
 export interface SceneProposalItem extends RedecideStatus {
   readonly proposalId: string;
+  readonly runId: string;
   /** The proposal's current revision. */
   readonly revisionId: string;
   readonly title: string | null;
@@ -1162,6 +1177,7 @@ export interface SceneProposalItem extends RedecideStatus {
   readonly reviewState: SceneProposalReviewState;
   readonly sourceState: SceneProposalSourceState;
   readonly chronicleState: SceneProposalChronicleState;
+  readonly existingEvents: readonly ChronicleEventHint[];
   readonly probableDuplicate: SceneProposalDuplicateSuspicion;
   readonly relatedUse: SceneProposalRelatedUse;
 }

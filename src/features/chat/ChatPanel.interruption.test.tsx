@@ -101,6 +101,7 @@ const found: AgentRunInterruptedStatus = {
   runStatus: "interrupted",
   phase: "resumable",
   resumable: true,
+  resumeKind: "before_response",
   contentAvailable: true,
   savedPendingDiscard: false,
   userMessageComplete: true,
@@ -350,6 +351,7 @@ it("モバイルの確認を断ると送信が受理されず、入力欄に下�
   const cancel = await screen.findByTestId("agent-run-discard-cancel");
   expect(send).toHaveBeenCalledExactlyOnceWith("送信前の下書き", undefined, {
     _onAccepted: expect.any(Function),
+    _onCliNoResponse: expect.any(Function),
   });
   expect(input).toHaveValue("送信前の下書き");
   await act(async () => fireEvent.click(cancel));
@@ -401,6 +403,7 @@ it.each([
                 : "interrupted",
             contentAvailable: phase === "resumable",
             resumable: phase === "resumable",
+            resumeKind: phase === "resumable" ? "before_response" : null,
             savedPendingDiscard: phase === "saved_pending_discard",
             reason:
               phase === "blocked"
@@ -440,6 +443,36 @@ it.each([
     expect(screen.queryByText(i18next.t("chat.noMessages"))).toBeNull();
   },
 );
+
+// 道具を呼んだ回（batch_resume）も、main の判定が通した時だけ「続ける」を出す。
+it.each([
+  ["通った回", true],
+  ["判定が拒んだ回", false],
+] as const)("道具を呼んだ中断の%sの「続ける」", async (_label, allowed) => {
+  mocks.invoke.mockImplementation(async (command) =>
+    command === statusCommand
+      ? {
+          ...found,
+          phase: allowed ? "resumable" : "not_resumable",
+          runStatus: "interrupted",
+          contentAvailable: allowed,
+          resumable: allowed,
+          resumeKind: allowed ? "batch_resume" : null,
+          savedPendingDiscard: false,
+          reason: null,
+        }
+      : otherIpcResponse(command),
+  );
+  const { ChatPanel, open, select } = await setup();
+  open(1);
+  await select("chat-a");
+  render(<ChatPanel />);
+  const band = await region();
+  const resume = within(band).queryByRole("button", { name: "続きから再開" });
+  if (allowed) expect(resume).toBeEnabled();
+  else expect(resume).toBeNull();
+  expect(within(band).getByRole("button", { name: "破棄" })).toBeEnabled();
+});
 
 it("二度押ししても同じ会話・回・版を一度だけ再開し、送信と破棄を止めて終了後に読み直す", async () => {
   const finish = deferred<undefined>();
@@ -523,6 +556,7 @@ it("二度押ししても同じ会話・回・版を一度だけ再開し、送�
       version: 3,
       phase: "interrupted_during_save",
       resumable: false,
+      resumeKind: null,
     }),
   );
   expect(band).toHaveAttribute("aria-busy", "false");
@@ -756,6 +790,7 @@ it("回収待ちは状態を受け取っても帯を表示しない", async () =
           phase: "waiting_for_recovery",
           runStatus: "running",
           resumable: false,
+          resumeKind: null,
           contentAvailable: false,
           reason: { kind: "fixed", code: "waiting_for_recovery" },
         }
@@ -864,6 +899,7 @@ it.each(["会話", "workspace の再オープン"] as const)(
         ...found,
         phase: "interrupted_during_save",
         resumable: false,
+        resumeKind: null,
       });
     });
     expect(await region()).toHaveTextContent("返答の保存中に止まりました。");
@@ -973,6 +1009,7 @@ it.each([
               ...found,
               phase: "interrupted_during_save",
               resumable: false,
+              resumeKind: null,
             })
         : Promise.resolve(otherIpcResponse(command)),
     );
@@ -1057,6 +1094,7 @@ const replayRun: AgentRunInterruptedStatus = {
   contentAvailable: true,
   userMessageComplete: false,
   resumable: false,
+  resumeKind: null,
 };
 const replayUser = {
   ...requestContent.userMessage,

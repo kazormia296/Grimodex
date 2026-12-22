@@ -7,6 +7,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import type { BlockingConfirm } from "@/lib/blockingConfirm";
 import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext";
 
 interface ResponsiveAlertDialogProps {
@@ -17,6 +18,7 @@ interface ResponsiveAlertDialogProps {
   children: ReactNode;
   className?: string;
   testId?: string;
+  "data-blocking-confirm"?: BlockingConfirm;
   restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 
@@ -28,6 +30,7 @@ export function ResponsiveAlertDialog({
   children,
   className,
   testId,
+  "data-blocking-confirm": blockingConfirm,
   restoreFocusRef,
 }: ResponsiveAlertDialogProps) {
   const phoneWorkspace = useWorkspaceViewportProfile() === "phone";
@@ -43,6 +46,7 @@ export function ResponsiveAlertDialog({
         role="alertdialog"
         showClose={false}
         data-testid={testId}
+        data-blocking-confirm={open ? blockingConfirm : undefined}
         className={cn(
           className,
           phoneWorkspace &&

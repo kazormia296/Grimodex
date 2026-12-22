@@ -22,14 +22,17 @@ const {
 } = vi.hoisted(() => ({
   mockLoadSceneFull: vi.fn(),
   mockLoadAuthorshipSpans: vi.fn().mockResolvedValue([]),
-  mockPersist: vi.fn().mockResolvedValue({
-    placedBeatPreview: null,
-    unplacedBeatPreview: null,
-    contentVersion: 1,
-    contentUpdatedAt: "2026-08-11T00:00:00.000Z",
-    dbTransactionCount: 1,
-    foreshadowRows: [],
-  }),
+  mockPersist: vi
+    .fn()
+    .mockImplementation(async (_id, doc: { toJSON(): unknown }) => ({
+      contentJson: JSON.stringify(doc.toJSON()),
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      contentVersion: 1,
+      contentUpdatedAt: "2026-08-11T00:00:00.000Z",
+      dbTransactionCount: 1,
+      foreshadowRows: [],
+    })),
   mockToastError: vi.fn(),
   mockToastInfo: vi.fn(),
   createdEditors: [] as unknown[],
@@ -66,6 +69,11 @@ const mockSaveBeatsOnly = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({
   loadSceneFull: mockLoadSceneFull,
   saveSceneBeatsOnly: mockSaveBeatsOnly,
+}));
+// Grid の書込みの直前の読み（loadBeatOperationTarget）は、各試験の偽の DB の列を返す模型にする。
+const mockLoadBeatTarget = vi.hoisted(() => vi.fn());
+vi.mock("@/features/editor/beat/loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: mockLoadBeatTarget,
 }));
 vi.mock("@/features/agent-writes/prose", () => ({
   agentAcceptProseStage: vi.fn(async () => ({})),
@@ -349,9 +357,20 @@ import {
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { DndContext } from "@dnd-kit/core";
+import { listPlacedBeatsFromJson } from "@/features/editor/beat/listPlacedBeats";
 import { UnplacedBeatItem } from "./UnplacedBeatItem";
 
 const TEST_PROJECT_ID = "project-1";
+
+/** Grid の編集に渡す、開いている未配置の行（before）。試験ではこの時点で置き場と DB が一致している。 */
+function openedBeat(sceneId: string, id: string): UnplacedBeat {
+  const row = useUnplacedBeatsStore
+    .getState()
+    .getBeats(sceneId)
+    .find((beat) => beat.id === id);
+  if (!row) throw new Error(`test: no beat ${id}`);
+  return row;
+}
 
 /** 画面の上の未配置ビートの欄（先頭の 1 件）。 */
 function FirstBeatField({ sceneId }: { sceneId: string }) {
@@ -457,6 +476,11 @@ describe("LinearSceneBlock: 本文消失ガード", () => {
         expect.anything(),
         {
           baseVersion: 0,
+          sceneBodyBaseline: {
+            version: 0,
+            contentJson: MENTION_CONTENT,
+            unplacedBeatsDoc: "[]",
+          },
           timelapseDocumentIdentity: {
             domain: "editor",
             entityId: "scene-0001",
@@ -465,6 +489,7 @@ describe("LinearSceneBlock: 本文消失ガード", () => {
             storage: "database",
           },
           writer: "editor-autosave",
+          unplacedBeatsDoc: "[]",
         },
       );
     });
@@ -740,6 +765,11 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
     await saveScene("scene-0001");
     expect(mockPersist).toHaveBeenCalledWith("scene-0001", expect.anything(), {
       baseVersion: 0,
+      sceneBodyBaseline: {
+        version: 0,
+        contentJson: MENTION_CONTENT,
+        unplacedBeatsDoc: "[]",
+      },
       timelapseDocumentIdentity: {
         domain: "editor",
         entityId: "scene-0001",
@@ -748,6 +778,7 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
         storage: "database",
       },
       writer: "editor-autosave",
+      unplacedBeatsDoc: "[]",
     });
 
     unmount();
@@ -858,10 +889,11 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
     await renderLoaded();
     lastEditor().commands.insertContentAt(1, "編集A");
     expect(mockDirtyTabIds.has("scene-0001")).toBe(true);
-    mockPersist.mockImplementationOnce(async () => {
+    mockPersist.mockImplementationOnce(async (_id, doc) => {
       // 保存の await 中に次の編集が入る
       lastEditor().commands.insertContentAt(1, "編集B");
       return {
+        contentJson: JSON.stringify(doc.toJSON()),
         placedBeatPreview: null,
         unplacedBeatPreview: null,
         contentVersion: 1,
@@ -884,7 +916,7 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
 
   it("setLiveContent (agent 書き込み/改名波及の resync) を editor doc に反映する", async () => {
     await renderLoaded();
-    const RESYNC_GROUP = -1; // autoApplyProse / renameEngine の sentinel
+    const RESYNC_GROUP = -1; // renameEngine の sentinel
     useSceneContentStore.getState().setLiveContent(
       { kind: "tree", id: "scene-0001", storage: "database" },
       {
@@ -1292,15 +1324,16 @@ describe("LinearSceneBlock: 未配置ビートだけの変更", () => {
   const addBeat = (id = "beat-1") =>
     act(() => store().addBeat(SCENE_ID, beat(id)));
 
-  /** persistSceneBody と同じく、呼ばれた時点の置き場の値を「保存した値」にする。 */
+  /** persistSceneBody に渡った値を「保存した値」にする。 */
   let savedBeatsDocs: string[] = [];
 
   beforeEach(() => {
     store().resetForProject();
     savedBeatsDocs = [];
-    mockPersist.mockImplementation(async (sceneId: string) => {
-      savedBeatsDocs.push(JSON.stringify(store().getBeats(sceneId)));
+    mockPersist.mockImplementation(async (_sceneId, doc, options) => {
+      savedBeatsDocs.push(options.unplacedBeatsDoc);
       return {
+        contentJson: JSON.stringify(doc.toJSON()),
         placedBeatPreview: null,
         unplacedBeatPreview: null,
         contentVersion: 1,
@@ -1680,11 +1713,10 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
           throw new Error(`scene content conflict: ${sceneId}`);
         }
         db.content = JSON.stringify(doc.toJSON());
-        db.unplacedBeatsDoc =
-          options.unplacedBeatsDoc ??
-          JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId));
+        db.unplacedBeatsDoc = options.unplacedBeatsDoc!;
         db.version += 1;
         return {
+          contentJson: db.content,
           placedBeatPreview: null,
           unplacedBeatPreview: null,
           contentVersion: db.version,
@@ -1694,6 +1726,25 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
         };
       },
     );
+    mockLoadBeatTarget.mockImplementation(async () => {
+      const beats = (JSON.parse(db.unplacedBeatsDoc) as unknown[]).filter(
+        (beat) => beat != null && typeof beat === "object",
+      );
+      return {
+        status: "loaded",
+        projectId: TEST_PROJECT_ID,
+        version: db.version,
+        content: db.content,
+        beats,
+        placedBeatIds: new Set(
+          listPlacedBeatsFromJson(JSON.parse(db.content)).map((p) => p.beatId),
+        ),
+        expectedTarget: {
+          liveSceneFileBacked: false,
+          sceneIncarnationId: "incarnation-1",
+        },
+      };
+    });
   });
 
   async function renderLoaded() {
@@ -1717,8 +1768,11 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     });
   const save = () => act(() => saveScene(SCENE_ID));
 
-  /** 書込みより前に出た読込みが、書込みの前の値を置き場に戻してから使える状態になる順。 */
-  it("読込みが置き場を書込みの前に戻した時は引き継がず、足した分は消えない", async () => {
+  /**
+   * 書込みより前に出て、書込みの後に届いた読込み。読んだ列は書込みの前の値なので置き場へ入れず、
+   * 書込みの後に読み直す（W10r-1）。読込みの版は書込みの版と同じ時に引き継がれ、本文は保存できる。
+   */
+  it("読込みが置き場を書込みの前に戻さなければ、Grid の版を引き継いで本文を保存でき、足した分も残る", async () => {
     let releaseLoad!: () => void;
     mockLoadSceneFull.mockImplementationOnce(() => {
       const read = { ...db, projectId: TEST_PROJECT_ID };
@@ -1756,7 +1810,12 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     });
     await typeBody();
 
-    await expect(save()).rejects.toThrow("conflict");
+    // 読込みは置き場を戻さないので、版は引き継がれ、本文は衝突せず保存できる。足した分は DB に残る。
+    // Grid の保存は本文を変えない（置き場の列だけを書く）。本文の保存は、その版を引き継いで一つ進める。
+    const versionBeforeSave = db.version;
+    await save();
+    expect(db.version).toBe(versionBeforeSave + 1);
+    expect(db.content).toContain("追記");
     expect(dbBeats()).toEqual(["grid"]);
     unmount();
   });
@@ -1777,7 +1836,14 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
       await import("@/features/editor/beat/editUnplacedBeatFromGrid");
     const { unmount } = await renderLoaded();
     await gridAdd();
-    await act(() => editUnplacedBeatFromGrid(SCENE_ID, "grid", "edited"));
+    await act(() =>
+      editUnplacedBeatFromGrid(
+        SCENE_ID,
+        "grid",
+        "edited",
+        openedBeat(SCENE_ID, "grid"),
+      ),
+    );
     addBeat();
     await save();
 
@@ -1795,7 +1861,14 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     const fieldIndex = createdEditors.length;
     const field = render(<FirstBeatField sceneId={SCENE_ID} />);
     await act(async () => {});
-    await act(() => editUnplacedBeatFromGrid(SCENE_ID, "grid", "edited"));
+    await act(() =>
+      editUnplacedBeatFromGrid(
+        SCENE_ID,
+        "grid",
+        "edited",
+        openedBeat(SCENE_ID, "grid"),
+      ),
+    );
 
     await act(async () => {
       const beatEditor = createdEditors[fieldIndex] as Editor;
@@ -1847,26 +1920,123 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     unmount();
   });
 
-  it("AI の反映の後は、反映した本文の上に打って保存できる", async () => {
+  it.each([false, true])(
+    "AI の反映の後は、反映した本文の上に打って保存できる（反映時の変換: %s）",
+    async (deferred) => {
+      const { autoApplyProseProposal } =
+        await import("@/features/agent-writes/autoApplyProse");
+      const { unmount } = await renderLoaded();
+      const editor = lastEditor();
+      const composing = deferred
+        ? vi.spyOn(editor.view, "composing", "get").mockReturnValue(true)
+        : undefined;
+      const persist = mockPersist.getMockImplementation()!;
+      mockPersist.mockImplementationOnce(async (...args) => {
+        const stale = JSON.parse(db.content) as object;
+        const result = await persist(...args);
+        useSceneContentStore
+          .getState()
+          .setLiveContent(
+            { kind: "tree", id: SCENE_ID, storage: "database" },
+            stale,
+            -1,
+          );
+        return result;
+      });
+      await act(async () => {
+        const outcome = await autoApplyProseProposal({
+          stagingId: "stage-1",
+          sceneId: SCENE_ID,
+          text: "反映された文",
+          mode: "append",
+        } as never);
+        expect(outcome).toEqual({ applied: true });
+      });
+      if (composing) {
+        act(() => {
+          composing.mockRestore();
+          editor.view.dom.dispatchEvent(new Event("compositionend"));
+        });
+        await waitFor(() =>
+          expect(getDocText(editor.state.doc)).toContain("反映された文"),
+        );
+      }
+      expect(getDocText(editor.state.doc)).toContain("反映された文");
+      await act(async () => {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve()),
+        );
+      });
+      expect(getDocText(lastEditor().state.doc)).toContain("反映された文");
+      await typeBody();
+      await save();
+
+      expect(mockPersist.mock.lastCall?.[2]).toMatchObject({
+        baseVersion: 1,
+        sceneBodyBaseline: {
+          version: 1,
+          contentJson: expect.stringContaining("反映された文"),
+          unplacedBeatsDoc: "[]",
+        },
+      });
+      expect(db.content).toContain("反映された文");
+      expect(db.content).toContain("追記");
+      expect(mockToastError).not.toHaveBeenCalled();
+      unmount();
+    },
+  );
+
+  it("linear で AI 自動反映と打鍵の保存を2回繰り返せる", async () => {
     const { autoApplyProseProposal } =
       await import("@/features/agent-writes/autoApplyProse");
     const { unmount } = await renderLoaded();
-    await act(async () => {
-      const outcome = await autoApplyProseProposal({
-        stagingId: "stage-1",
-        sceneId: SCENE_ID,
-        text: "反映された文",
-        mode: "append",
-      } as never);
-      expect(outcome).toEqual({ applied: true });
-    });
-    expect(getDocText(lastEditor().state.doc)).toContain("反映された文");
-    await typeBody();
-    await save();
+    const editor = lastEditor();
+    const dbText = () =>
+      getDocText(editor.schema.nodeFromJSON(JSON.parse(db.content)));
+    let expected = "主人公はと出会った。";
 
-    expect(db.content).toContain("反映された文");
-    expect(db.content).toContain("追記");
-    expect(mockToastError).not.toHaveBeenCalled();
+    for (const [prose, typed, deferUntilCompositionEnd] of [
+      ["反映1", "追記1", false],
+      ["反映2", "追記2", true],
+    ] as const) {
+      const baseVersion = db.version;
+      const composing = deferUntilCompositionEnd
+        ? vi.spyOn(editor.view, "composing", "get").mockReturnValue(true)
+        : undefined;
+      await act(async () => {
+        expect(
+          await autoApplyProseProposal({
+            stagingId: `stage-${baseVersion}`,
+            sceneId: SCENE_ID,
+            mode: "append",
+            text: prose,
+            baseVersion,
+          }),
+        ).toEqual({ applied: true });
+      });
+      expected += `\n${prose}`;
+      expect(db.version).toBe(baseVersion + 1);
+      expect(dbText()).toBe(expected);
+      if (composing) {
+        act(() => {
+          composing.mockRestore();
+          editor.view.dom.dispatchEvent(new Event("compositionend"));
+        });
+      }
+      await waitFor(() => expect(getDocText(editor.state.doc)).toBe(expected));
+
+      act(() => {
+        editor.commands.insertContentAt(
+          editor.state.doc.content.size - 1,
+          typed,
+        );
+      });
+      await save();
+      expected += typed;
+      expect(db.version).toBe(baseVersion + 2);
+      expect(dbText()).toBe(expected);
+      expect(getDocText(editor.state.doc)).toBe(expected);
+    }
     unmount();
   });
 
@@ -1879,7 +2049,7 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
       handOffSceneVersion(SCENE_ID, {
         from: db.version - 1,
         to: db.version,
-        content: JSON.parse(db.content) as object,
+        contentJson: db.content,
         unplacedBeatsDoc: db.unplacedBeatsDoc,
       });
       lastEditor().commands.insertContentAt(1, "追記");
@@ -1901,14 +2071,110 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
       handOffSceneVersion(SCENE_ID, {
         from: db.version - 1,
         to: db.version,
-        content: JSON.parse(applied) as object,
+        contentJson: applied,
         unplacedBeatsDoc: db.unplacedBeatsDoc,
       });
     });
 
-    await expect(save()).rejects.toThrow("conflict");
+    expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+      { sceneId: SCENE_ID, opType: "doc.step" },
+    ]);
     expect(db.content).toBe(applied);
     expect(getDocText(lastEditor().state.doc)).toContain("追記");
+    unmount();
+  });
+
+  it.each([false, true])(
+    "変換確定後に判定し直す（確定した打鍵: %s）",
+    async (dirty) => {
+      const { unmount } = await renderLoaded();
+      const editor = lastEditor();
+      const composing = vi.spyOn(editor.view, "composing", "get");
+      composing.mockReturnValue(true);
+      db.content = MENTION_CONTENT.replace("主人公は", "反映後は");
+      db.version = 1;
+      act(() => {
+        handOffSceneVersion(SCENE_ID, {
+          from: 0,
+          to: 1,
+          contentJson: db.content,
+          unplacedBeatsDoc: db.unplacedBeatsDoc,
+        });
+      });
+      expect(getDocText(editor.state.doc)).toContain("主人公は");
+      act(() => {
+        composing.mockReturnValue(false);
+        if (dirty) editor.commands.insertContentAt(1, "確定した入力");
+        editor.view.dom.dispatchEvent(new Event("compositionend"));
+      });
+      if (dirty) {
+        await waitFor(() =>
+          expect(useExternalWriteStore.getState().conflicts).toHaveLength(1),
+        );
+        expect(getDocText(editor.state.doc)).toContain("確定した入力");
+        expect(getDocText(editor.state.doc)).not.toContain("反映後は");
+      } else {
+        await waitFor(() =>
+          expect(getDocText(editor.state.doc)).toContain("反映後は"),
+        );
+        await typeBody();
+        await save();
+        expect(db.content).toContain("追記");
+        expect(db.version).toBe(2);
+      }
+      composing.mockRestore();
+      unmount();
+    },
+  );
+
+  it("linear の AI 差分が保留中の場面は、自動反映を始めない", async () => {
+    const { autoApplyProseProposal } =
+      await import("@/features/agent-writes/autoApplyProse");
+    const { unmount } = await renderLoaded();
+    const before = { content: db.content, version: db.version };
+    // linear の editor は文書の登録が無いので、差分の持ち主の key は null になる。
+    act(() => {
+      useInlineAiStore.setState({
+        status: "diffShown",
+        activeEditor: lastEditor(),
+        activeDocumentKey: null,
+      });
+    });
+    await act(async () => {
+      expect(
+        await autoApplyProseProposal({
+          stagingId: "stage-linear-diff",
+          sceneId: SCENE_ID,
+          mode: "append",
+          text: "反映1",
+          baseVersion: before.version,
+        }),
+      ).toEqual({ applied: false, reason: "inline-ai-pending" });
+    });
+    expect(db).toMatchObject(before);
+    act(() => useInlineAiStore.getState().reset());
+    unmount();
+  });
+
+  it("保留中の AI 差分を差し替えず、破棄後に本文を引き継ぐ", async () => {
+    const { unmount } = await renderLoaded();
+    const editor = lastEditor();
+    db.content = MENTION_CONTENT.replace("主人公は", "反映後は");
+    db.version = 1;
+    act(() => {
+      useInlineAiStore.setState({ status: "diffShown", activeEditor: editor });
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        contentJson: db.content,
+        unplacedBeatsDoc: db.unplacedBeatsDoc,
+      });
+    });
+    expect(getDocText(editor.state.doc)).toContain("主人公は");
+    act(() => useInlineAiStore.getState().reset());
+    await waitFor(() =>
+      expect(getDocText(editor.state.doc)).toContain("反映後は"),
+    );
     unmount();
   });
 });

@@ -2,15 +2,19 @@ import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { RotateCcw } from "lucide-react";
+import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { isUnsettledSaveError } from "@/lib/tauri";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { listBackups, type BackupInfo } from "../backupApi";
 import {
   isTerminalRestoreError,
+  isRestoreRefusedInUse,
   restoreBackupWithWorkspaceAuthority,
 } from "../backupRestoreAuthority";
 import { reloadRendererAfterReleasingGpuSurfaces } from "@/lib/rendererReload";
+import { leaveNoticeForReload } from "@/lib/noticeAfterReload";
 
 /** 復元に対応する形式（無圧縮 .db / gzip .db.gz）。 */
 function isSupportedFormat(format: string): boolean {
@@ -97,14 +101,34 @@ export function BackupRestoreSection() {
       // DB を丸ごと差し替えたので全フロント状態を捨てて作り直す。
       void reloadRendererAfterReleasingGpuSurfaces();
     } catch (err) {
-      debugLog.error("backup-restore", "restore failed", errorDetail(err));
-      toast.error(t("settings.data.restoreFail"));
       setRestoringFile(null);
       setConfirmFile(null);
+      if (isUnsettledSaveError(err, "restore_backup")) {
+        toast.error(t("workspace.restoreBlockedBySave"));
+        return;
+      }
+      debugLog.error("backup-restore", "restore failed", errorDetail(err));
+      const title = isPanelWindowsStillOpenError(err)
+        ? t("workspace.restoreBlockedByPanelWindow")
+        : t("settings.data.restoreFail");
+      const guidance = isRestoreRefusedInUse(err)
+        ? t("workspace.leaseTimeoutHint")
+        : null;
+      if (guidance) {
+        toast.error(title, { description: guidance });
+      } else {
+        toast.error(title);
+      }
       // Native authorityの公開後またはforensic recoveryへの移行後は、旧renderer
       // identityを再開せずbootstrap open_workspaceへ戻す。それ以外の事前失敗だけが
       // 旧セッションを継続できる。
       if (isTerminalRestoreError(err)) {
+        if (guidance) {
+          leaveNoticeForReload({
+            title,
+            description: guidance,
+          });
+        }
         void reloadRendererAfterReleasingGpuSurfaces();
       }
     }

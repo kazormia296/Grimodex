@@ -1,9 +1,14 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntry } from "@/features/codex/api";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: vi.fn(),
+}));
+
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
 }));
 
 // hidden の判定（resolveCodexForAi）が引く DB と Phase。where は解釈せず、store の
@@ -31,7 +36,8 @@ vi.mock("@/db/client", () => {
 
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
-import { detectRelatedCodex } from "./api";
+import { sendChatMessageWithThinking } from "@/features/chat/chatApi";
+import { auditChapter, detectRelatedCodex, proposePastSetups } from "./api";
 
 function makeEntry(overrides: Partial<CodexEntry> = {}): CodexEntry {
   return {
@@ -120,6 +126,26 @@ describe("detectRelatedCodex", () => {
 
     expect(result.map((e) => e.id)).toEqual(["c-1"]);
   });
+  it("文書の概要は平文で 3000 字の上限を数え、空段落は含めない", async () => {
+    const name = "テスト項目";
+    const plain = `一行目\n${"あ".repeat(2960)}`;
+    const document = summaryDocFromPlain(` ${plain} `);
+    expect(`- ${name}: ${document}\n`.length).toBeGreaterThan(3000);
+    expect(`- ${name}: ${plain}\n`.length).toBeLessThanOrEqual(3000);
+    setEntries([
+      makeEntry({
+        id: "c-empty",
+        name: "空の項目",
+        summary: summaryDocFromPlain(""),
+      }),
+      makeEntry({ name, summary: document }),
+    ]);
+
+    await expect(detectRelatedCodex(`空の項目と${name}`)).resolves.toEqual([
+      { id: "c-1", name, summary: plain },
+    ]);
+  });
+
   describe("Phase 解決後の hidden（伏線の提案の AI）", () => {
     const now = "2026-01-01T00:00:00.000Z";
     const node = (id: string, sortOrder: string) => ({
@@ -188,6 +214,74 @@ describe("detectRelatedCodex", () => {
       ]);
       await expect(detectRelatedCodex("朱音が現れた。")).resolves.toEqual([]);
     });
+
+    it.each(["提案", "章監査"])(
+      "Base と公開 Phase の概要を %s の最終プロンプトに残す",
+      async (route) => {
+        const plain = '{"type":"doc"}';
+        const document = summaryDocFromPlain(plain);
+        setEntries([
+          makeEntry({ id: "b", name: "基点", summary: document }),
+          makeEntry({
+            id: "p",
+            name: "段階",
+            contextMode: "hidden",
+            summary: "秘匿",
+          }),
+          makeEntry({
+            id: "t",
+            name: "項目",
+            summary: summaryDocFromPlain("テストの概要"),
+          }),
+        ]);
+        h.phases = [
+          phase("p", {
+            summaryOverride: document,
+            contextModeOverride: "mentioned",
+          }),
+        ];
+        const relatedCodex = await detectRelatedCodex("基点と段階と項目", {
+          sceneIds: ["scene-2"],
+        });
+        expect
+          .soft(relatedCodex)
+          .toContainEqual({ id: "p", name: "段階", summary: plain });
+        const send = vi.mocked(sendChatMessageWithThinking);
+        send.mockResolvedValueOnce({
+          text: '{"candidates":[]}',
+          thinkingBlocks: [],
+        });
+        if (route === "提案") {
+          await proposePastSetups({
+            intent: "確認",
+            payoffSceneId: "scene-2",
+            payoffExcerpt: "甲",
+            pastScenes: [],
+            relatedCodex,
+          });
+        } else {
+          await auditChapter({
+            chapterId: "ch",
+            scenes: [
+              {
+                sceneId: "scene-2",
+                title: "場面",
+                orderIndex: 1,
+                bodyText: "乙",
+              },
+            ],
+            existingForeshadows: [],
+            relatedCodex,
+          });
+        }
+        const prompt = send.mock.lastCall![0][0].content;
+        expect(prompt).toContain(`- 基点: ${plain}`);
+        expect(prompt).toContain(`- 段階: ${plain}`);
+        expect(prompt).toContain("- 項目: テストの概要");
+        expect(prompt).not.toContain('"content":');
+        expect(prompt).not.toContain("秘匿");
+      },
+    );
 
     it("base が hidden でも Phase で解除されたものは、base でなく Phase 解決後の summary を渡す", async () => {
       setEntries([

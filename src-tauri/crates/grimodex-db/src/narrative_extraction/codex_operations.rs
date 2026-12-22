@@ -2,6 +2,10 @@
 
 use std::collections::HashMap;
 
+use grimodex_core::snapshots::codex_span_items;
+use grimodex_core::summary_document::{
+    normalize_summary_for_storage, summary_plain, SummaryOrigin,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -385,7 +389,11 @@ pub(crate) fn apply_codex_entry_create(
         payload.parent_id.is_none(),
         "NEX_CODEX_PARENT_ID_FORBIDDEN: kinship must not be projected onto parentId"
     );
-    let summary = payload.summary.clone().unwrap_or_default();
+    let summary = normalize_summary_for_storage(
+        payload.summary.as_deref().unwrap_or_default(),
+        &SummaryOrigin::Unmarked,
+        None,
+    );
     let content = payload
         .content
         .clone()
@@ -394,7 +402,7 @@ pub(crate) fn apply_codex_entry_create(
     let undo_id = uuid::Uuid::new_v4().to_string();
     let event_uid = uuid::Uuid::new_v4().to_string();
 
-    apply_codex_entry_create_in_tx(
+    let mut result = apply_codex_entry_create_in_tx(
         conn,
         CodexEntryCreateTxInput {
             project_id,
@@ -424,7 +432,11 @@ pub(crate) fn apply_codex_entry_create(
             write_undo_journal: false,
             write_change_event: false,
         },
-    )
+    )?;
+    // 作成の写しは概要行を時刻つきで持つ。作成の後に足された行を、取り消しで照合するため。
+    result.after_snapshot["authorshipSpans"] =
+        codex_span_items(conn, &result.entity_id, true, true)?;
+    Ok(result)
 }
 
 pub(crate) fn apply_codex_entry_patch(
@@ -455,7 +467,7 @@ pub(crate) fn apply_codex_entry_patch(
         );
     }
 
-    let (current_aliases_raw, current_summary): (Option<String>, String) = conn.query_row(
+    let (current_aliases_raw, current_summary): (Option<String>, Option<String>) = conn.query_row(
         "SELECT aliases, summary FROM codex_entries WHERE id = ?1 AND project_id = ?2",
         params![payload.entry_id, project_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -482,7 +494,9 @@ pub(crate) fn apply_codex_entry_patch(
         Some(field) if field.kind == "leave" => (None, false),
         Some(field) if field.kind == "set" => {
             anyhow::ensure!(
-                current_summary.trim().is_empty(),
+                summary_plain(current_summary.as_deref().unwrap_or_default())
+                    .trim()
+                    .is_empty(),
                 "NEX_CODEX_PATCH_SUMMARY_OVERWRITE: summary.set refused for non-empty summary; use fill-if-empty"
             );
             (
@@ -512,7 +526,8 @@ pub(crate) fn apply_codex_entry_patch(
     let event_uid = uuid::Uuid::new_v4().to_string();
     let summary_ref = summary_value.as_deref();
 
-    apply_codex_entry_patch_in_tx(
+    let before_spans = codex_span_items(conn, &payload.entry_id, true, true)?;
+    let mut result = apply_codex_entry_patch_in_tx(
         conn,
         CodexEntryPatchTxInput {
             project_id,
@@ -548,7 +563,14 @@ pub(crate) fn apply_codex_entry_patch(
             write_change_event: false,
             aliases_and_empty_summary_only: true,
         },
-    )
+    )?;
+    // 概要の生値が変わった patch だけ、概要行を時刻つきで写す。別名だけの patch は今の形のまま。
+    if result.before_snapshot["summary"] != result.after_snapshot["summary"] {
+        result.before_snapshot["authorshipSpans"] = before_spans;
+        result.after_snapshot["authorshipSpans"] =
+            codex_span_items(conn, &payload.entry_id, true, true)?;
+    }
+    Ok(result)
 }
 
 fn resolve_endpoint(

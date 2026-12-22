@@ -3,6 +3,12 @@
 // and result shape. Renderer parity is updated separately in PR-3d. Relative
 // imports only (the electron vitest config has no `@` alias).
 import { describe, expect, it, vi } from "vitest";
+import {
+  MAX_APPLIED_PHASES,
+  MAX_EXPOSURE_ITEMS,
+} from "../../agentRunLimits.js";
+import { judgeResume } from "../../agentRunResumeJudge.js";
+import { buildSceneTimeIndex } from "../features/codex/context/sceneTimeIndex.js";
 
 import {
   CoreProjectRequiredError,
@@ -89,6 +95,7 @@ interface World {
   /** The reading order the port answers; default: the scenes of `nodes` in array order. */
   readingOrder?: ReadonlyMap<string, number>;
   lang?: CoreUiLanguage;
+  resultTokenCap?: number;
 }
 
 function makeCtx(world: World = {}) {
@@ -122,6 +129,19 @@ function makeCtx(world: World = {}) {
       log.push("listHiddenCodexIds");
       return new Set<string>();
     }),
+    getCodexNameRows: vi.fn(async (_p: string) =>
+      [...names].map(([id, name]) => ({ id, name, version: 1 })),
+    ),
+    listHiddenCodexIdsWithEvidence: vi.fn<
+      CoreChronicleReadContext["chronicle"]["listHiddenCodexIdsWithEvidence"]
+    >(async (_p, ids) => ({
+      hidden: new Set(),
+      evidence: {
+        rows: ids.map((id) => ({ id, version: 2 })),
+        texts: new Map(ids.map((id) => [id, { released: false }])),
+        phases: [],
+      },
+    })),
     getReadingOrder: vi.fn((ns: readonly CoreTreeNode[]) => {
       log.push("getReadingOrder");
       return (
@@ -154,6 +174,7 @@ function makeCtx(world: World = {}) {
     countTokens: (text) => text.length,
     getUiLanguage,
     chronicle,
+    resultTokenCap: world.resultTokenCap,
   };
   return {
     executors: createChronicleReadExecutors(ctx),
@@ -164,6 +185,824 @@ function makeCtx(world: World = {}) {
     nodes,
   };
 }
+
+describe("Chronicle Codex exposure", () => {
+  const participants: ParticipantRow[] = [
+    { eventId: "event", codexEntryId: "withName", role: "witness" },
+    { eventId: "event", codexEntryId: "idOnly", role: null },
+    { eventId: "event", codexEntryId: "hiddenPerson", role: null },
+  ];
+  const world: World = {
+    names: {
+      primary: "Same name",
+      place: "Place",
+      withName: "Witness",
+      omitted: "Same name",
+      hiddenPerson: "Hidden",
+      hiddenPlace: "Hidden place",
+      unused: "Unused",
+    },
+    events: [
+      event("event", {
+        primaryCodexId: "primary",
+        locationCodexId: "place",
+        startTime: 1,
+      }),
+      event("no-primary", { locationCodexId: "hiddenPlace" }),
+      event("hidden-primary", { primaryCodexId: "hiddenPerson" }),
+      event("omitted", {
+        primaryCodexId: "omitted",
+        title: "long ".repeat(400),
+      }),
+    ],
+    participants,
+    resultTokenCap: 850,
+  };
+
+  const stateWorld: World = {
+    ...world,
+    nodes: [
+      scene("s3", "a2", {
+        chronicleStartTime: 3,
+        chronicleStartGranularity: "day",
+      }),
+    ],
+    names: { ...world.names, otherPlace: "Place", visitor: "Visitor" },
+    events: [
+      ...world.events!,
+      event("old", {
+        primaryCodexId: "visitor",
+        locationCodexId: "otherPlace",
+        startTime: 1,
+      }),
+      event("latest", {
+        primaryCodexId: "visitor",
+        locationCodexId: "hiddenPlace",
+        startTime: 2,
+      }),
+      event("unnamed", {
+        primaryCodexId: "idOnly",
+        locationCodexId: "missingPlace",
+        startTime: 3,
+      }),
+      event("future", {
+        primaryCodexId: "omitted",
+        locationCodexId: "otherPlace",
+        startTime: 4,
+      }),
+    ],
+  };
+
+  it.each([
+    ["list_events", {}],
+    ["get_chronicle_state", { sceneId: "s3" }],
+    ["get_event_detail", { eventId: "event" }],
+    ["get_character_timeline", { codexId: "primary" }],
+    ["get_character_timeline", { codexId: "idOnly" }],
+  ] as const)(
+    "%s %j: output references and only those references are recorded",
+    async (name, params) => {
+      const c = makeCtx(name === "get_chronicle_state" ? stateWorld : world);
+      const decide = vi.fn(
+        (ids: readonly string[]) =>
+          new Set(ids.filter((id) => id.startsWith("hidden"))),
+      );
+      c.chronicle.listHiddenCodexIds.mockImplementation(async (_p, ids) =>
+        decide(ids),
+      );
+      c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+        async (_p, ids) => {
+          const hidden = decide(ids);
+          return {
+            hidden,
+            evidence: {
+              rows: ids.map((id) => ({ id, version: 2 })),
+              texts: new Map(
+                ids
+                  .filter((id) => !hidden.has(id))
+                  .map((id) => [
+                    id,
+                    id === "primary"
+                      ? { released: true, appliedPhaseIds: ["phase"] }
+                      : { released: false },
+                  ]),
+              ),
+              phases: [{ id: "phase", version: 7 }],
+            },
+          };
+        },
+      );
+      const plain = await c.executors[name](params);
+      expect(c.chronicle.getCodexNames).toHaveBeenCalledTimes(1);
+      expect(c.chronicle.getCodexNameRows).not.toHaveBeenCalled();
+      expect(c.chronicle.listHiddenCodexIdsWithEvidence).not.toHaveBeenCalled();
+      expect(decide).toHaveBeenCalledTimes(1);
+      const { exposure, ...recorded } = await c.executors[name](
+        params,
+        undefined,
+        true,
+      );
+      expect(recorded).toEqual(plain);
+      expect(JSON.stringify(recorded)).toBe(JSON.stringify(plain));
+      expect(c.chronicle.getCodexNames).toHaveBeenCalledTimes(1);
+      expect(c.chronicle.getCodexNameRows).toHaveBeenCalledTimes(1);
+      expect(c.chronicle.listHiddenCodexIds).toHaveBeenCalledTimes(1);
+      expect(c.chronicle.listHiddenCodexIdsWithEvidence).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(decide).toHaveBeenCalledTimes(2);
+      expect(decide.mock.calls[0]).toEqual(decide.mock.calls[1]);
+
+      const ids = new Set<string>();
+      if (name === "list_events") {
+        const { events } = recorded.content as {
+          events: { id: string; primaryCharacter: string | null }[];
+        };
+        expect(events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: "event",
+              primaryCharacter: "Same name",
+            }),
+            expect.objectContaining({
+              id: "no-primary",
+              primaryCharacter: null,
+            }),
+            expect.objectContaining({
+              id: "hidden-primary",
+              primaryCharacter: null,
+            }),
+          ]),
+        );
+        expect(events.map(({ id }) => id)).not.toContain("omitted");
+        for (const output of events) {
+          if (output.primaryCharacter !== null)
+            ids.add(
+              world.events!.find(({ id }) => id === output.id)!.primaryCodexId!,
+            );
+        }
+      } else if (name === "get_event_detail") {
+        const content = recorded.content as {
+          id: string;
+          primaryCharacter: string | null;
+          location: string | null;
+          participants: { codexId: string; name: string | null }[];
+        };
+        expect(content).toMatchObject({
+          primaryCharacter: "Same name",
+          location: "Place",
+          participants: [
+            { codexId: "withName", name: "Witness" },
+            { codexId: "idOnly", name: null },
+          ],
+        });
+        const row = world.events!.find(({ id }) => id === content.id)!;
+        if (content.primaryCharacter !== null) ids.add(row.primaryCodexId!);
+        if (content.location !== null) ids.add(row.locationCodexId!);
+        for (const participant of content.participants)
+          ids.add(participant.codexId);
+      } else if (name === "get_chronicle_state") {
+        const { characters } = recorded.content as {
+          characters: { codexId: string; location: string | null }[];
+        };
+        expect(
+          Object.fromEntries(
+            characters.map(({ codexId, location }) => [codexId, location]),
+          ),
+        ).toEqual({
+          primary: "Place",
+          withName: "Place",
+          visitor: null,
+          idOnly: null,
+        });
+        for (const { codexId } of characters) ids.add(codexId);
+        ids.add("place");
+        expect(exposure).toHaveLength(ids.size);
+        for (const port of [
+          c.chronicle.getEvents,
+          c.chronicle.listParticipants,
+          c.chronicle.getSceneEvents,
+          c.chronicle.getCalendar,
+          c.chronicle.listRelations,
+          c.chronicle.getReadingOrder,
+        ]) {
+          expect(port.mock.calls[0]).toBeDefined();
+          expect(port.mock.calls).toEqual([
+            port.mock.calls[0],
+            port.mock.calls[0],
+          ]);
+        }
+      } else {
+        expect(recorded.content).toMatchObject({
+          character: world.names![params.codexId] ?? params.codexId,
+        });
+        ids.add(params.codexId);
+      }
+      expect(new Set(exposure?.map(({ entryId }) => entryId))).toEqual(ids);
+      for (const item of exposure ?? []) {
+        expect(item).toEqual({
+          entryId: item.entryId,
+          entryVersion: item.entryId === "idOnly" ? 2 : 1,
+          released: item.entryId === "primary",
+          appliedPhases:
+            item.entryId === "primary"
+              ? [{ phaseId: "phase", phaseVersion: 7 }]
+              : [],
+        });
+      }
+    },
+  );
+
+  it("records the location version read before a rename during visibility resolution", async () => {
+    const c = makeCtx(stateWorld);
+    const place = { id: "place", name: "Old", version: 1 };
+    c.chronicle.getCodexNameRows.mockResolvedValue([place]);
+    const decide =
+      c.chronicle.listHiddenCodexIdsWithEvidence.getMockImplementation()!;
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (p, ids) => {
+        place.name = "New";
+        place.version = 2;
+        return decide(p, ids);
+      },
+    );
+    const result = await c.executors.get_chronicle_state({}, undefined, true);
+    expect(result.content).toMatchObject({
+      characters: expect.arrayContaining([
+        expect.objectContaining({ codexId: "primary", location: "Old" }),
+      ]),
+    });
+    expect(result.exposure).toContainEqual(
+      expect.objectContaining({ entryId: "place", entryVersion: 1 }),
+    );
+  });
+
+  it.each([{ activeSceneId: null }, { events: [] }])(
+    "only records a confirmed empty state on request: %j",
+    async (empty) => {
+      const c = makeCtx({ ...world, ...empty });
+      const plain = await c.executors.get_chronicle_state({});
+      expect(plain.content).toBeNull();
+      expect(plain).not.toHaveProperty("exposure");
+      expect(
+        await c.executors.get_chronicle_state({}, undefined, true),
+      ).toEqual({ ...plain, exposure: [] });
+      expect(c.chronicle.getEvents).toHaveBeenCalledTimes(
+        "events" in empty ? 2 : 0,
+      );
+      for (const [key, port] of Object.entries(c.chronicle)) {
+        if (key !== "getEvents") expect(port).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(
+    ["gone", "folder", "note"].flatMap((sceneId) =>
+      [[], world.events!].map((events) => ({ sceneId, events })),
+    ),
+  )(
+    "uses the plain path for an invalid requested scene: $sceneId ($events.length events)",
+    async ({ sceneId, events }) => {
+      const c = makeCtx({
+        ...world,
+        events,
+        nodes: [
+          ...NODES,
+          scene("folder", "a3", { nodeType: "folder" }),
+          scene("note", "a4", { nodeType: "note" }),
+        ],
+      });
+      const params = { sceneId };
+      const plain = await c.executors.get_chronicle_state(params);
+      const recorded = await c.executors.get_chronicle_state(
+        params,
+        undefined,
+        true,
+      );
+      expect(JSON.stringify(recorded)).toBe(JSON.stringify(plain));
+      expect(recorded).not.toHaveProperty("exposure");
+      expect(c.chronicle.getCodexNameRows).not.toHaveBeenCalled();
+      expect(c.chronicle.listHiddenCodexIdsWithEvidence).not.toHaveBeenCalled();
+    },
+  );
+
+  describe("state at the exposure import boundary", () => {
+    const params = { sceneId: "s3" };
+
+    it.each([
+      ["s3", "s1"],
+      [null, "s3"],
+    ])(
+      "uses the live scene without recording after a change from %s to %s",
+      async (from, to) => {
+        const c = makeCtx({ ...stateWorld, activeSceneId: from });
+        const plain = await c.executors.get_chronicle_state({});
+        const initial = c.getTreeState();
+        const pending = c.executors.get_chronicle_state({}, undefined, true);
+        c.getTreeState.mockReturnValue({ ...initial, activeSceneId: to });
+        const result = await pending;
+        expect(result.content).not.toEqual(plain.content);
+        expect(result).toStrictEqual(await c.executors.get_chronicle_state({}));
+        expect(result).not.toHaveProperty("exposure");
+      },
+    );
+
+    it.each([
+      { restore: false, empty: false },
+      { restore: true, empty: false },
+      { restore: true, empty: true },
+    ])(
+      "omits exposure for an archived scene (restored: $restore, no events: $empty)",
+      async ({ restore, empty }) => {
+        // listNodes / readTreeRows only return rows with archived_at IS NULL.
+        const rows = [
+          scene("s1", "a0"),
+          scene("s3", "a2", { archivedAt: "2026-01-01" }),
+        ];
+        const nodes = rows.filter((node) => node.archivedAt == null);
+        const input = {
+          ...stateWorld,
+          activeSceneId: "s1",
+          nodes,
+          events: empty ? [] : stateWorld.events,
+        };
+        const liveNodes = restore ? [...nodes, ...stateWorld.nodes!] : nodes;
+        const plain = await makeCtx({
+          ...input,
+          nodes: liveNodes,
+        }).executors.get_chronicle_state(params);
+        const c = makeCtx(input);
+        const initial = c.getTreeState();
+        const pending = c.executors.get_chronicle_state(
+          params,
+          undefined,
+          true,
+        );
+        const started = c.chronicle.getEvents.mock.calls.length;
+        if (restore) {
+          c.getTreeState.mockReturnValue({
+            ...initial,
+            nodes: liveNodes,
+          });
+        }
+        const result = await pending;
+        expect(result).not.toHaveProperty("exposure");
+        expect(result).toStrictEqual(plain);
+        expect(started).toBe(1); // No wait for the recorder on an initial mismatch.
+        expect(c.chronicle.getCodexNameRows).not.toHaveBeenCalled();
+        expect(
+          c.chronicle.listHiddenCodexIdsWithEvidence,
+        ).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([false, true])(
+      "uses live nodes without recording after removal (restored during getEvents: %s)",
+      async (restore) => {
+        const c = makeCtx(stateWorld);
+        const removed: CoreTreeNode[] = [];
+        const nodes = restore ? c.nodes : removed;
+        const plain = await makeCtx({
+          ...stateWorld,
+          nodes,
+        }).executors.get_chronicle_state(params);
+        const initial = c.getTreeState();
+        c.chronicle.getEvents.mockImplementationOnce(async () => {
+          if (restore) c.getTreeState.mockReturnValue(initial);
+          return stateWorld.events!;
+        });
+        const pending = c.executors.get_chronicle_state(
+          params,
+          undefined,
+          true,
+        );
+        c.getTreeState.mockReturnValue({ ...initial, nodes: removed });
+        expect(await pending).toStrictEqual(plain);
+        expect(c.chronicle.getReadingOrder.mock.calls[0]![0]).toBe(nodes);
+      },
+    );
+
+    it("keeps each call's arguments but reads live nodes across concurrent calls", async () => {
+      const c = makeCtx(stateWorld);
+      const initial = c.getTreeState();
+      const input = { ...params };
+      const first = c.executors.get_chronicle_state(input, undefined, true);
+      input.sceneId = "s1";
+      const nodes = [
+        ...NODES.slice(0, 2),
+        scene("s3", "a2", {
+          chronicleStartTime: 8,
+          chronicleStartGranularity: "day",
+        }),
+      ];
+      c.getTreeState.mockReturnValue({ ...initial, nodes });
+      const second = c.executors.get_chronicle_state(input, undefined, true);
+      const original = await makeCtx(stateWorld).executors.get_chronicle_state(
+        params,
+        undefined,
+        true,
+      );
+      const live = makeCtx({ ...stateWorld, nodes }).executors;
+      const firstResult = await live.get_chronicle_state(params);
+      const next = await live.get_chronicle_state(input, undefined, true);
+      expect(original.exposure).toBeDefined();
+      expect(next.exposure).toBeDefined();
+      expect(original.content).not.toEqual(firstResult.content);
+      expect(firstResult.content).not.toEqual(next.content);
+      expect(await first).toStrictEqual(firstResult);
+      expect(await second).toStrictEqual(next);
+      c.getTreeState.mockReturnValue(initial);
+      expect(
+        await c.executors.get_chronicle_state(params, undefined, true),
+      ).toStrictEqual(original);
+    });
+
+    it.each([null, "s3"])(
+      "checks the tree once before import and rejects a project switch before any reads (active: %s)",
+      async (activeSceneId) => {
+        const c = makeCtx({ activeSceneId });
+        const pending = c.executors.get_chronicle_state({}, undefined, true);
+        const reads = c.getTreeState.mock.calls.length;
+        c.getTreeState.mockReturnValue({
+          projectId: "p2",
+          activeSceneId,
+          nodes: NODES,
+        });
+        await expect(pending).rejects.toBeInstanceOf(CoreProjectRequiredError);
+        expect(reads).toBe(1);
+        expect(portCalls(c)).toBe(0);
+      },
+    );
+  });
+
+  describe.each([
+    ["project switch", { projectId: "p2" }],
+    ["removed scene", { nodes: [] }],
+    ["replaced scene", { nodes: [scene("s3", "a2", { nodeType: "note" })] }],
+  ] as const)("state exposure after a %s", (_reason, change) => {
+    const params = { sceneId: "s3" };
+
+    it("does not record an empty event read", async () => {
+      const c = makeCtx();
+      const plain = await c.executors.get_chronicle_state(params);
+      expect(c.log).toEqual(["getTreeState", "getEvents"]);
+      c.chronicle.getEvents.mockImplementationOnce(async () => {
+        c.getTreeState.mockReturnValue({ ...c.getTreeState(), ...change });
+        return [];
+      });
+      expect(
+        await c.executors.get_chronicle_state(params, undefined, true),
+      ).toStrictEqual(plain);
+    });
+
+    it("does not resume recording if the tree recovers after the event read", async () => {
+      const c = makeCtx(stateWorld);
+      const plain = await c.executors.get_chronicle_state(params);
+      const initial = c.getTreeState();
+      c.chronicle.getEvents.mockImplementationOnce(async () => {
+        c.getTreeState.mockReturnValue({ ...initial, ...change });
+        return stateWorld.events!;
+      });
+      c.chronicle.getCalendar.mockImplementationOnce(async () => {
+        c.getTreeState.mockReturnValue(initial);
+        return CALENDAR;
+      });
+      expect(
+        await c.executors.get_chronicle_state(params, undefined, true),
+      ).toStrictEqual(plain);
+    });
+
+    it.each([false, true])(
+      "checks the tree after the parallel reads even if it recovers before the result (record: %s)",
+      async (record) => {
+        const c = makeCtx(stateWorld);
+        const initial = c.getTreeState();
+        const changed = { ...initial, ...change };
+        c.chronicle.getCalendar.mockImplementationOnce(async () => {
+          c.getTreeState.mockReturnValueOnce(changed);
+          return CALENDAR;
+        });
+        const result = await c.executors.get_chronicle_state(
+          params,
+          undefined,
+          record,
+        );
+        const nodes = changed.nodes;
+        expect(c.chronicle.getReadingOrder.mock.calls[0]![0]).toBe(nodes);
+        const plain = makeCtx({ ...stateWorld, nodes: [...nodes] });
+        expect(result).toStrictEqual(
+          await plain.executors.get_chronicle_state(params),
+        );
+        expect(result).not.toHaveProperty("exposure");
+      },
+    );
+
+    it("keeps the snapshot but omits exposure after a change during visibility", async () => {
+      const c = makeCtx(stateWorld);
+      const plain = await c.executors.get_chronicle_state(params);
+      const visibility = c.chronicle.listHiddenCodexIdsWithEvidence;
+      const decide = visibility.getMockImplementation()!;
+      visibility.mockImplementationOnce(async (p, ids) => {
+        c.getTreeState.mockReturnValue({ ...c.getTreeState(), ...change });
+        return decide(p, ids);
+      });
+      expect(
+        await c.executors.get_chronicle_state(params, undefined, true),
+      ).toStrictEqual(plain);
+    });
+  });
+
+  it("checks the project at completion even with an implicit scene and no Codex candidates", async () => {
+    const c = makeCtx({ events: [event("event")] });
+    const plain = await c.executors.get_chronicle_state({});
+    expect(
+      await c.executors.get_chronicle_state({}, undefined, true),
+    ).toStrictEqual({ ...plain, exposure: [] });
+    const order = c.chronicle.getReadingOrder.getMockImplementation()!;
+    c.chronicle.getReadingOrder.mockImplementationOnce((nodes) => {
+      c.getTreeState.mockReturnValue({ ...c.getTreeState(), projectId: "p2" });
+      return order(nodes);
+    });
+    expect(
+      await c.executors.get_chronicle_state({}, undefined, true),
+    ).toStrictEqual(plain);
+    expect(c.chronicle.listHiddenCodexIdsWithEvidence).not.toHaveBeenCalled();
+  });
+
+  it("keeps the version from before visibility, so a concurrent rename is stripped on resume", async () => {
+    const c = makeCtx(world);
+    const cached = { id: "primary", name: "Old", version: 1 };
+    c.chronicle.getCodexNameRows.mockResolvedValue([cached]);
+    const decide =
+      c.chronicle.listHiddenCodexIdsWithEvidence.getMockImplementation()!;
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (p, ids) => {
+        cached.name = "New";
+        cached.version = 2;
+        return decide(p, ids);
+      },
+    );
+    const result = await c.executors.get_character_timeline(
+      { codexId: "primary" },
+      undefined,
+      true,
+    );
+    expect(result.content).toMatchObject({ character: "Old" });
+    expect(result.exposure).toMatchObject([
+      { entryId: "primary", entryVersion: 1 },
+    ]);
+    expect(
+      judgeResume(
+        {
+          anchorSceneId: "s3",
+          complete: true,
+          items: result.exposure!.map((item) => ({
+            ...item,
+            source: "tool",
+            toolCallId: "timeline",
+          })),
+        },
+        {
+          entries: [
+            {
+              id: "primary",
+              version: 2,
+              contextMode: "always",
+              summary: null,
+              content: "",
+            },
+          ],
+          phases: [],
+          sceneTimeIndex: {
+            ...buildSceneTimeIndex([]),
+            readingOrder: new Map([["s3", 0]]),
+            liveSceneCount: 1,
+          },
+          resolutionMode: { kind: "resolved", mode: "reading" },
+        },
+      ),
+    ).toEqual({ kind: "strip", toolCallIds: ["timeline"] });
+  });
+
+  it("records an empty exposure for a hidden or missing subject and omits a hidden location", async () => {
+    const c = makeCtx(world);
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (_p, ids) => ({
+        hidden: new Set(ids),
+        evidence: { rows: [], texts: new Map(), phases: [] },
+      }),
+    );
+    for (const codexId of ["hiddenPerson", "missing"]) {
+      expect(
+        await c.executors.get_character_timeline({ codexId }, undefined, true),
+      ).toMatchObject({
+        content: null,
+        summary: "Character not found",
+        exposure: [],
+      });
+    }
+    expect(
+      await c.executors.get_event_detail(
+        { eventId: "no-primary" },
+        undefined,
+        true,
+      ),
+    ).toMatchObject({
+      content: { primaryCharacter: null, location: null },
+      exposure: [],
+    });
+  });
+
+  it.each(["version", "phaseVersion", "phaseLimit", "noEvidence"] as const)(
+    "keeps the result but omits incomplete exposure: %s",
+    async (missing) => {
+      const c = makeCtx({
+        names: { primary: "Same name" },
+        events: [event("event", { primaryCodexId: "primary", startTime: 1 })],
+        sceneEvents: [{ sceneId: "s3", eventId: "event" }],
+      });
+      if (missing === "version")
+        c.chronicle.getCodexNameRows.mockResolvedValue([
+          { id: "primary", name: "Same name", version: NaN },
+        ]);
+      const phases = Array.from(
+        { length: missing === "phaseLimit" ? MAX_APPLIED_PHASES + 1 : 1 },
+        (_, i) => ({ id: `phase-${i}`, version: 1 }),
+      );
+      c.chronicle.listHiddenCodexIdsWithEvidence.mockResolvedValue({
+        hidden: new Set(),
+        evidence:
+          missing === "noEvidence"
+            ? undefined
+            : {
+                rows: [{ id: "primary", version: 2 }],
+                texts: new Map([
+                  [
+                    "primary",
+                    {
+                      released: true,
+                      appliedPhaseIds: phases.map(({ id }) => id),
+                    },
+                  ],
+                ]),
+                phases: missing === "phaseVersion" ? [] : phases,
+              },
+      });
+      const result = await c.executors.get_character_timeline(
+        { codexId: "primary" },
+        undefined,
+        true,
+      );
+      expect(result.content).toMatchObject({ character: "Same name" });
+      expect(result).not.toHaveProperty("exposure");
+      const state = await c.executors.get_chronicle_state({}, undefined, true);
+      expect(state.content).toMatchObject({
+        characters: [{ codexId: "primary", name: "Same name" }],
+      });
+      expect(state).not.toHaveProperty("exposure");
+    },
+  );
+
+  it("does not turn too many exposed participants into a complete record", async () => {
+    const c = makeCtx({
+      events: [event("event")],
+      participants: Array.from({ length: MAX_EXPOSURE_ITEMS + 1 }, (_, i) => ({
+        eventId: "event",
+        codexEntryId: `entry-${i}`,
+        role: null,
+      })),
+    });
+    const result = await c.executors.get_event_detail(
+      { eventId: "event" },
+      undefined,
+      true,
+    );
+    expect(result).not.toHaveProperty("exposure");
+  });
+
+  it("does not turn a visibility error or missing project into a successful exposure", async () => {
+    const c = makeCtx(world);
+    const error = new Error("visibility unavailable");
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockRejectedValue(error);
+    await expect(
+      c.executors.get_character_timeline(
+        { codexId: "primary" },
+        undefined,
+        true,
+      ),
+    ).rejects.toBe(error);
+    await expect(
+      c.executors.get_chronicle_state({}, undefined, true),
+    ).rejects.toBe(error);
+    const noProject = makeCtx({ projectId: "" });
+    await expect(
+      noProject.executors.list_events({}, undefined, true),
+    ).rejects.toBeInstanceOf(CoreProjectRequiredError);
+    expect(noProject.chronicle.getCodexNameRows).not.toHaveBeenCalled();
+  });
+});
+
+describe("budgeted chronicle lists", () => {
+  const largeTitle = '「昔の出来事」"🦉'.repeat(100);
+
+  it("counts only matching kinds and uses date spans for month, year and undated rows", async () => {
+    const world: World = {
+      resultTokenCap: 500,
+      nodes: [
+        scene("s3", "a2", {
+          chronicleStartTime: 800,
+          chronicleStartGranularity: "day",
+        }),
+      ],
+      events: [
+        event("omit-year", {
+          startTime: 10,
+          startGranularity: "year",
+          title: largeTitle,
+        }),
+        event("omit-month", {
+          startTime: 30,
+          startGranularity: "month",
+          title: largeTitle,
+        }),
+        event("kept", { startTime: 800 }),
+        event("omit-undated", {
+          startTime: 0,
+          startGranularity: "none",
+          title: largeTitle,
+        }),
+        event("filtered-birth", {
+          kind: "birth",
+          startTime: 0,
+          title: largeTitle,
+        }),
+      ],
+    };
+    const result = await makeCtx(world).executors.list_events({
+      kind: "generic",
+    });
+    expect(result.content).toMatchObject({
+      omitted: { earlier: 2, later: 0, undated: 1 },
+      events: [{ id: "kept", position: "concurrent" }],
+    });
+    // 履歴の件数は、省く前の数。
+    expect(result.summary).toBe("4 events");
+    expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+    expect(JSON.stringify(result)).not.toMatch(/omit-|filtered-birth/u);
+  });
+
+  it("keeps linked events first even when the current scene has no date", async () => {
+    const result = await makeCtx({
+      resultTokenCap: 420,
+      events: [
+        event("dated", { startTime: 50, title: largeTitle }),
+        event("linked"),
+      ],
+      sceneEvents: [{ sceneId: "s3", eventId: "linked" }],
+    }).executors.list_events({});
+    expect(result.content).toMatchObject({
+      currentScene: { time: { source: "none" } },
+      omitted: { earlier: 0, later: 1, undated: 0 },
+      events: [{ id: "linked", position: "current" }],
+    });
+  });
+
+  it("calculates each age before dropping the birth row", async () => {
+    const world: World = {
+      names: { c1: "Alice" },
+      events: [
+        event("omitted-birth", {
+          kind: "birth",
+          startTime: 0,
+          primaryCodexId: "c1",
+          title: largeTitle,
+        }),
+        event("kept", { startTime: 720, primaryCodexId: "c1" }),
+      ],
+      sceneEvents: [{ sceneId: "s3", eventId: "kept" }],
+    };
+    const params = { codexId: "c1" };
+    const full = await makeCtx(world).executors.get_character_timeline(params);
+    const result = await makeCtx({
+      ...world,
+      resultTokenCap: 500,
+    }).executors.get_character_timeline(params);
+    expect(full.content).toMatchObject({
+      events: [
+        { id: "omitted-birth", ageAtEvent: 0 },
+        { id: "kept", ageAtEvent: 2 },
+      ],
+    });
+    expect(result.content).toMatchObject({
+      character: "Alice",
+      omitted: { earlier: 1, later: 0, undated: 0 },
+      events: [{ id: "kept", ageAtEvent: 2 }],
+    });
+    expect(result.summary).toBe("2 events for Alice");
+    expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+    expect(JSON.stringify(result)).not.toContain("omitted-birth");
+  });
+});
 
 /** The ports of the four tools, in one place: a tool that has no project must touch none of them. */
 function portCalls(c: ReturnType<typeof makeCtx>): number {
@@ -246,14 +1085,12 @@ describe("revealScene marks on the four chronicle read tools", () => {
     "get_event_detail",
     "get_character_timeline",
   ] as const)(
-    "%s leaves unmarked output and reads unchanged when no event has a disclosure scene",
+    "%s omits revealScene without a disclosure scene and reads the position context once",
     async (tool) => {
       const { item, c } = await run(tool, "s3", null);
       expect(item && Object.hasOwn(item, "revealScene")).toBe(false);
-      expect(c.chronicle.getReadingOrder).not.toHaveBeenCalled();
-      expect(c.getTreeState).toHaveBeenCalledTimes(
-        tool === "get_event_detail" ? 2 : 1,
-      );
+      expect(c.chronicle.getReadingOrder).toHaveBeenCalledTimes(1);
+      expect(c.getTreeState).toHaveBeenCalledTimes(2);
     },
   );
 });
@@ -283,6 +1120,180 @@ describe("the table of the chronicle tools", () => {
   });
 });
 
+describe("positions relative to the current scene", () => {
+  const events = [
+    event("undated", { ordinal: "a0", primaryCodexId: "c1" }),
+    event("linked-later", {
+      ordinal: "a1",
+      startTime: 40,
+      primaryCodexId: "c1",
+    }),
+    event("earlier", {
+      ordinal: "a2",
+      startTime: 10,
+      primaryCodexId: "c1",
+    }),
+  ];
+  const sceneEvents = [{ sceneId: "s2", eventId: "linked-later" }];
+
+  it("sorts both lists by story time, with a future linked event marked current", async () => {
+    const { executors } = makeCtx({
+      events,
+      sceneEvents,
+      nodes: [
+        NODES[0]!,
+        scene("s2", "a1", {
+          chronicleStartTime: 20,
+          chronicleStartGranularity: "day",
+        }),
+      ],
+      activeSceneId: "s2",
+    });
+    for (const result of [
+      await executors.list_events({}),
+      await executors.get_character_timeline({ codexId: "c1" }),
+    ]) {
+      expect(result.content).toMatchObject({
+        currentScene: { id: "s2", time: { source: "scene", startTime: 20 } },
+        events: [
+          { id: "earlier", position: "before" },
+          { id: "linked-later", position: "current" },
+          { id: "undated", position: "unknown" },
+        ],
+      });
+    }
+    const { content } = await executors.get_event_detail({
+      eventId: "linked-later",
+    });
+    expect(content).toMatchObject({ position: "current" });
+  });
+
+  it.each([null, "missing"])(
+    "returns unknown positions with no matching scene (%s)",
+    async (activeSceneId) => {
+      const { executors } = makeCtx({ events, sceneEvents, activeSceneId });
+      for (const result of [
+        await executors.list_events({}),
+        await executors.get_character_timeline({ codexId: "c1" }),
+      ]) {
+        expect(result.content).toMatchObject({
+          currentScene: null,
+          events: [
+            { position: "unknown" },
+            { position: "unknown" },
+            { position: "unknown" },
+          ],
+        });
+      }
+      const { content } = await executors.get_event_detail({
+        eventId: "linked-later",
+      });
+      expect(content).toMatchObject({
+        currentScene: null,
+        position: "unknown",
+      });
+    },
+  );
+
+  it("treats a linked scene outside the reading order (archived) as no current scene", async () => {
+    const { executors } = makeCtx({
+      events,
+      sceneEvents,
+      nodes: [NODES[0]!, scene("s2", "a1", { archivedAt: "archived" })],
+      activeSceneId: "s2",
+    });
+    const { content } = await executors.list_events({});
+    expect(content).toMatchObject({
+      currentScene: null,
+      events: [
+        { position: "unknown" },
+        { position: "unknown" },
+        { position: "unknown" },
+      ],
+    });
+  });
+
+  it("marks same-day events concurrent against the scene's own date, in ordinal order", async () => {
+    const { executors } = makeCtx({
+      // The ids sort the other way round than the ordinals.
+      events: [
+        event("alpha", { ordinal: "a2", startTime: 20 }),
+        event("omega", { ordinal: "a1", startTime: 20 }),
+      ],
+      nodes: [
+        NODES[0]!,
+        scene("s2", "a1", {
+          chronicleStartTime: 20,
+          chronicleStartGranularity: "day",
+        }),
+      ],
+      activeSceneId: "s2",
+    });
+    const { content } = await executors.list_events({});
+    expect(content).toMatchObject({
+      currentScene: { time: { source: "scene", startTime: 20 } },
+      events: [
+        { id: "omega", position: "concurrent" },
+        { id: "alpha", position: "concurrent" },
+      ],
+    });
+  });
+
+  it("marks an overlapping event before when the current date is borrowed", async () => {
+    const { executors } = makeCtx({
+      activeSceneId: "s2",
+      events: [
+        event("anchor", { ordinal: "a1", startTime: 20 }),
+        event("overlap", { ordinal: "a2", startTime: 20 }),
+      ],
+      sceneEvents: [{ sceneId: "s1", eventId: "anchor" }],
+    });
+    const { content } = await executors.list_events({});
+    expect(content).toMatchObject({
+      currentScene: { time: { source: "proxy", startTime: 20 } },
+      events: [
+        { id: "anchor", position: "before" },
+        { id: "overlap", position: "before" },
+      ],
+    });
+  });
+
+  it("uses the same proxy date as the snapshot from an event outside both filters", async () => {
+    const { executors } = makeCtx({
+      activeSceneId: "s2",
+      lang: "en",
+      events: [
+        event("anchor", { startTime: 20, kind: "birth", precision: "approx" }),
+        events[1]!,
+      ],
+      sceneEvents: [{ sceneId: "s1", eventId: "anchor" }],
+    });
+    const snapshot = await executors.get_chronicle_state({});
+    const { formattedDate } = (
+      snapshot.content as { time: { formattedDate: string } }
+    ).time;
+    expect(formattedDate).toBeTruthy();
+    for (const result of [
+      await executors.list_events({ kind: "generic" }),
+      await executors.get_character_timeline({ codexId: "c1" }),
+    ]) {
+      expect(result.content).toMatchObject({
+        currentScene: {
+          id: "s2",
+          title: "scene-s2",
+          time: {
+            source: "proxy",
+            startTime: 20,
+            formattedDate,
+            precision: "approx",
+          },
+        },
+        events: [{ id: "linked-later", position: "after" }],
+      });
+    }
+  });
+});
+
 describe("the project is checked before the arguments and before any read", () => {
   // `projectId: ""` is the empty project; the arguments are missing too, so a
   // tool that looked at them first would answer "… is required" instead.
@@ -303,10 +1314,13 @@ describe("the project is checked before the arguments and before any read", () =
     const c = makeCtx({ events: [event("e1")] });
     await c.executors.list_events({});
     expect(c.chronicle.getEvents).toHaveBeenCalledWith("p1");
-    for (const fn of [c.chronicle.getCodexNames, c.chronicle.getCalendar]) {
+    for (const fn of [
+      c.chronicle.getCodexNames,
+      c.chronicle.getCalendar,
+      c.chronicle.getSceneEvents,
+    ]) {
       expect(fn).toHaveBeenCalledWith("p1");
     }
-    expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
     expect(c.chronicle.listHiddenCodexIds).not.toHaveBeenCalled();
   });
 });
@@ -327,7 +1341,7 @@ describe("list_events", () => {
     names: { c1: "Alice" },
   };
 
-  it("lists the events in the order the port gave them, with the key order of the renderer's result", async () => {
+  it("lists all events with the key order of the renderer's result", async () => {
     const c = makeCtx(world);
     const r = await c.executors.list_events({});
     expect(r.name).toBe("list_events");
@@ -344,8 +1358,9 @@ describe("list_events", () => {
       "startDate",
       "primaryCharacter",
       "precision",
+      "position",
     ]);
-    expect(Object.keys(content)).toEqual(["events"]);
+    expect(Object.keys(content)).toEqual(["currentScene", "events"]);
     expect(r.tokensUsed).toBe(JSON.stringify(r.content).length);
   });
 
@@ -478,7 +1493,7 @@ describe("list_events", () => {
     ]);
   });
 
-  it("reads events, names, and calendar before Codex visibility, without a secrecy tree/order/scene read", async () => {
+  it("reads the events and position context before checking Codex visibility", async () => {
     const c = makeCtx(world);
     await c.executors.list_events({});
     expect(c.log).toEqual([
@@ -486,14 +1501,15 @@ describe("list_events", () => {
       "getEvents",
       "getCodexNames",
       "getCalendar",
+      "getSceneEvents",
+      "getTreeState",
+      "getReadingOrder",
       "listHiddenCodexIds",
     ]);
     expect(c.chronicle.listHiddenCodexIds).toHaveBeenCalledWith("p1", [
       "c1",
       "c-gone",
     ]);
-    expect(c.chronicle.getReadingOrder).not.toHaveBeenCalled();
-    expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
   });
 });
 
@@ -518,11 +1534,11 @@ describe("event secrecy is retired from the chronicle read tools", () => {
     const c = makeCtx(
       secretWorld({ activeSceneId: null, readingOrder: new Map() }),
     );
-    expect(await ids(c)).toEqual(["open", "hid", "never"]);
+    expect(await ids(c)).toEqual(["hid", "never", "open"]);
     expect(c.chronicle.listHiddenCodexIds).not.toHaveBeenCalled();
-    expect(c.getTreeState).toHaveBeenCalledTimes(2); // project id and reveal mark
+    expect(c.getTreeState).toHaveBeenCalledTimes(2); // project id and position context
     expect(c.chronicle.getReadingOrder).toHaveBeenCalledTimes(1);
-    expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
+    expect(c.chronicle.getSceneEvents).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -558,6 +1574,29 @@ describe("get_event_detail", () => {
     ],
     activeSceneId: "s2",
     ...over,
+  });
+
+  it("出来事に結び付けた節点は AI に見せるものだけを返す", async () => {
+    const c = makeCtx(
+      detailWorld({
+        nodes: [
+          ...NODES,
+          scene("n1", "a3", { nodeType: "note", contextMode: "hidden" }),
+          scene("n2", "a4", { nodeType: "note", contextMode: "suppress" }),
+        ],
+        sceneEvents: ["s1", "n1", "n2"].map((sceneId) => ({
+          sceneId,
+          eventId: "e1",
+        })),
+      }),
+    );
+    const r = await c.executors.get_event_detail({ eventId: "e1" });
+    expect(r.content).toMatchObject({
+      scenes: [
+        { sceneId: "s1", title: "scene-s1" },
+        { sceneId: "n2", title: "scene-n2" },
+      ],
+    });
   });
 
   it("drops a participant whose Codex id is the empty string when the port says it is hidden", async () => {
@@ -640,11 +1679,13 @@ describe("get_event_detail", () => {
       "startDate",
       "endDate",
       "precision",
+      "position",
       "primaryCharacter",
       "location",
       "participants",
       "scenes",
       "relations",
+      "currentScene",
     ]);
     expect(content.primaryCharacter).toBe("Alice");
     expect(content.location).toBe("Place");
@@ -716,8 +1757,8 @@ describe("get_event_detail", () => {
       "getCalendar",
       "listHiddenCodexIds",
       "getTreeState", // the nodes, for the scene titles
+      "getReadingOrder",
     ]);
-    expect(c.chronicle.getReadingOrder).not.toHaveBeenCalled();
   });
 });
 
@@ -763,7 +1804,7 @@ describe("get_character_timeline", () => {
     expect(c.chronicle.getEvents).not.toHaveBeenCalled();
   });
 
-  it("lists every involved event by ordinal and uses the earliest birth, including a secret birth", async () => {
+  it("lists every involved event by date and uses the earliest birth, including a secret birth", async () => {
     const r = await makeCtx(timelineWorld).executors.get_character_timeline({
       codexId: "c1",
     });
@@ -772,7 +1813,11 @@ describe("get_character_timeline", () => {
       character: string;
       events: Array<Record<string, unknown>>;
     };
-    expect(Object.keys(content)).toEqual(["character", "events"]);
+    expect(Object.keys(content)).toEqual([
+      "character",
+      "currentScene",
+      "events",
+    ]);
     expect(content.events[2]!.precision).toBe("approx");
     expect(content.events.map((e) => e.id)).toEqual([
       "hidden-birth",
@@ -788,6 +1833,7 @@ describe("get_character_timeline", () => {
       "startTime",
       "ageAtEvent",
       "precision",
+      "position",
       "revealScene",
     ]);
     expect(content.events[0]!.revealScene).toEqual({
@@ -905,16 +1951,16 @@ describe("get_character_timeline", () => {
       ],
       activeSceneId: "s3",
     });
-    // base 100: (500 - 100) / 360 is 1, (100 - 100) is 0, (300 - 100) is 0, (460 - 100) is 1
+    // base 100, 360 days per year
     expect(events.map((e) => [e.id, e.ageAtEvent])).toEqual([
-      ["b500", 1],
       ["b100", 0],
       ["b300", 0],
       ["later", 1],
+      ["b500", 1],
     ]);
   });
 
-  it("orders the events by the plain string order of the ordinal (not by its number, not by the locale)", async () => {
+  it("breaks ties between undated events by the plain string order of the ordinal", async () => {
     const at = (ordinal: string) =>
       event(`e-${ordinal}`, { ordinal, primaryCodexId: "c1" });
     const events = await timelineOf({
@@ -935,13 +1981,14 @@ describe("get_character_timeline", () => {
       "getCalendar",
       "getCodexNames",
       "listHiddenCodexIds",
+      "getSceneEvents",
       "getTreeState",
       "getReadingOrder",
     ]);
     expect(c.chronicle.listParticipants).toHaveBeenCalledWith("p1");
     expect(c.chronicle.listHiddenCodexIds).toHaveBeenCalledWith("p1", ["c1"]);
     expect(c.chronicle.getReadingOrder).toHaveBeenCalledTimes(1);
-    expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
+    expect(c.chronicle.getSceneEvents).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -975,7 +2022,7 @@ describe("get_chronicle_state", () => {
     ...over,
   });
 
-  it("keeps only unstamped background in both outputs when all events lack dates", async () => {
+  it("keeps only unstamped background events in both outputs when all events lack dates", async () => {
     const events = ["a", "b", "c", "d", "linked"].map((id) =>
       event(id, { primaryCodexId: "hero" }),
     );
@@ -993,7 +2040,7 @@ describe("get_chronicle_state", () => {
       lang: "en",
     };
     expect(assembleChronicleSnapshotText(args)).toBe(
-      "Off-page background:\n- title-d (date uncertain)\n- title-c (date uncertain)\n- title-b (date uncertain)",
+      "Story time: not determined\nOff-page background:\n- title-d (date uncertain)\n- title-c (date uncertain)\n- title-b (date uncertain)",
     );
     const result = await makeCtx({
       events,

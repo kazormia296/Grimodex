@@ -11,11 +11,24 @@ import {
   type DocumentKey,
   type EditorInstanceId,
 } from "./document/documentKey";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { LoadedEditorBinding } from "./document/types";
 import type { Lineage } from "./document/splitLineage";
+import type { UnplacedBeat } from "./beat/unplacedBeatsStore";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 
-type SaveHandler = (canSaveBeforeInlineAi?: () => boolean) => Promise<void>;
+/**
+ * 保存口の任意の付記。`prepare` は提案の経路だけが指定し、その場合は予約を
+ * 前倒しで書く（延期・失敗の扱いは準備の結果による）。指定しなければ従来どおり
+ * schedule と flush で保存する。
+ */
+export interface SaveDocumentOptions {
+  prepare?: boolean;
+}
+type SaveHandler = (
+  canSaveBeforeInlineAi?: () => boolean,
+  options?: SaveDocumentOptions,
+) => Promise<void>;
 type DiscardHandler = () => void;
 type DocumentReference = string | DocumentKey;
 /** 分割の相手が版を進めてよいか判定するための、tree の本文の保存の付記。 */
@@ -34,6 +47,7 @@ type PersistedBindingHandler = (
   persistedContent?: object,
   context?: PersistedPeerContext,
   bodylessFrom?: number,
+  comparedVersion?: number,
 ) => void;
 export interface EditorRecoveryDraft {
   documentId: string;
@@ -69,14 +83,45 @@ const discardHandlers = new Map<
     >;
   }
 >();
+interface RegisteredRecoveryProvider {
+  provider: RecoveryDraftProvider;
+  generation?: () => number | undefined;
+}
 const recoveryDraftProviders = new Map<
   string,
   {
     documentId: string;
-    providers: Map<string, RecoveryDraftProvider>;
+    providers: Map<string, RegisteredRecoveryProvider>;
   }
 >();
-const retainedRecoveryDrafts = new Map<string, EditorRecoveryDraft>();
+/**
+ * 未配置ビートの組（tree の下書きが持つ。戻すのは場面の下書きだけ）。`readDoc` は退避の時点でこの窓が読んだ DB の列
+ * （基点の形）、`list` は下書きの本文と組になる置き場の列。読んだ列が無い時は `null`（照合できない）。
+ */
+export type RetainedBeats = { readDoc: string; list: UnplacedBeat[] };
+type RetainedBase = {
+  scope: string;
+  version: number;
+  /** scene 以外の下書きは持たない（undefined）。 */
+  beats?: RetainedBeats | null;
+};
+const retainedRecoveryDrafts = new Map<
+  string,
+  EditorRecoveryDraft & { base?: RetainedBase }
+>();
+
+export const draftScope = (projectId?: string) =>
+  JSON.stringify([getCurrentWorkspaceIdentity(), projectId]);
+
+export function retainedDraftFor(key: DocumentKey, scope: string) {
+  const encoded = encodeDocumentKey(key);
+  return [...retainedRecoveryDrafts.values()]
+    .reverse()
+    .find(
+      (draft): draft is EditorRecoveryDraft & { base: RetainedBase } =>
+        draft.documentKey === encoded && draft.base?.scope === scope,
+    );
+}
 
 function referenceIdentity(reference: DocumentReference): {
   encoded: string;
@@ -233,17 +278,29 @@ export function unregisterDiscardHandler(
   if (bucket.handlers.size === 0) discardHandlers.delete(encoded);
 }
 
+let recoveryProviderRevision = 0;
+export function captureEditorDraftGenerations() {
+  const generations: (number | undefined)[] = [recoveryProviderRevision];
+  for (const { providers } of recoveryDraftProviders.values()) {
+    for (const entry of providers.values())
+      generations.push(entry.generation?.());
+  }
+  return generations;
+}
+
 export function registerRecoveryDraftProvider(
   reference: DocumentReference,
   instanceId: EditorInstanceId,
   provider: RecoveryDraftProvider,
+  generation?: () => number | undefined,
 ): void {
   const { encoded, documentId } = referenceIdentity(reference);
   const bucket = recoveryDraftProviders.get(encoded) ?? {
     documentId,
-    providers: new Map<string, RecoveryDraftProvider>(),
+    providers: new Map<string, RegisteredRecoveryProvider>(),
   };
-  bucket.providers.set(instanceId, provider);
+  recoveryProviderRevision++;
+  bucket.providers.set(instanceId, { provider, generation });
   recoveryDraftProviders.set(encoded, bucket);
 }
 
@@ -255,16 +312,19 @@ export function unregisterRecoveryDraftProvider(
   const { encoded } = referenceIdentity(reference);
   const bucket = recoveryDraftProviders.get(encoded);
   if (!bucket) return;
-  if (provider !== undefined && bucket.providers.get(instanceId) !== provider) {
+  if (
+    provider !== undefined &&
+    bucket.providers.get(instanceId)?.provider !== provider
+  ) {
     return;
   }
-  bucket.providers.delete(instanceId);
+  if (bucket.providers.delete(instanceId)) recoveryProviderRevision++;
   if (bucket.providers.size === 0) recoveryDraftProviders.delete(encoded);
 }
 
 function recoveryDraftIdentity(
   reference: DocumentReference,
-  instanceId: EditorInstanceId,
+  instanceId: string,
 ): string {
   return `${referenceIdentity(reference).encoded}\u0000${instanceId}`;
 }
@@ -279,21 +339,26 @@ export function retainEditorRecoveryDraft(
   reference: DocumentReference,
   instanceId: EditorInstanceId,
   draft: Omit<EditorRecoveryDraft, "documentId" | "documentKey" | "instanceId">,
+  base?: RetainedBase,
 ): void {
   const { encoded, documentId } = referenceIdentity(reference);
+  recoveryProviderRevision++;
   retainedRecoveryDrafts.set(recoveryDraftIdentity(reference, instanceId), {
     documentId,
     documentKey: encoded,
     instanceId,
     ...draft,
+    base,
   });
 }
 
 export function clearRetainedEditorRecoveryDraft(
   reference: DocumentReference,
-  instanceId: EditorInstanceId,
-): void {
-  retainedRecoveryDrafts.delete(recoveryDraftIdentity(reference, instanceId));
+  instanceId: string,
+): boolean {
+  return retainedRecoveryDrafts.delete(
+    recoveryDraftIdentity(reference, instanceId),
+  );
 }
 
 /** Whether an unmounted editor still owns a recovery snapshot for this document. */
@@ -318,11 +383,13 @@ export function clearRetainedEditorRecoveryDraftsForScopeChange(): void {
   retainedRecoveryDrafts.clear();
 }
 
-export function collectEditorRecoveryDrafts(): EditorRecoveryDraft[] {
+export function collectEditorRecoveryDrafts(
+  strict = false,
+): EditorRecoveryDraft[] {
   const drafts: EditorRecoveryDraft[] = [];
   const liveDraftKeys = new Set<string>();
   for (const [documentKey, bucket] of recoveryDraftProviders) {
-    for (const [instanceId, provider] of bucket.providers) {
+    for (const [instanceId, { provider }] of bucket.providers) {
       try {
         const draft = provider();
         if (!draft) continue;
@@ -333,12 +400,13 @@ export function collectEditorRecoveryDrafts(): EditorRecoveryDraft[] {
           instanceId,
           ...draft,
         });
-      } catch {
+      } catch (error) {
+        if (strict) throw error;
         // One destroyed editor must not prevent recovery of the other drafts.
       }
     }
   }
-  for (const [key, draft] of retainedRecoveryDrafts) {
+  for (const [key, { base: _base, ...draft }] of retainedRecoveryDrafts) {
     if (!liveDraftKeys.has(key)) drafts.push(draft);
   }
   return drafts;
@@ -404,6 +472,8 @@ export function discardDocumentInGroup(
  * 中央の題からの改名（Phase を開いていない時）、詳細欄の名前の保存が渡す（改名の波及の
  * 前に詳細欄の未保存を先に保存するので、名前の保存も渡せる。CodexDetailContent）。
  * その版を持つ未保存の受け手は、版だけを進める。本文を書いた保存には渡さない。
+ * `comparedVersion` はこの保存が照合した版（`binding.loadedVersion` が書いた版）。Phase の
+ * 保存が渡す。本文を受けない受け手は、手元の版がこれと同じ時だけ版を進める。
  */
 export function announcePersistedBinding(
   documentKey: DocumentKey,
@@ -412,12 +482,19 @@ export function announcePersistedBinding(
   persistedContent?: object,
   context?: PersistedPeerContext,
   bodylessFrom?: number,
+  comparedVersion?: number,
 ): void {
   const bucket = persistedBindingHandlers.get(encodeDocumentKey(documentKey));
   if (!bucket) return;
   for (const [instanceId, handler] of bucket) {
     if (instanceId !== originInstanceId) {
-      handler(binding, persistedContent, context, bodylessFrom);
+      handler(
+        binding,
+        persistedContent,
+        context,
+        bodylessFrom,
+        comparedVersion,
+      );
     }
   }
 }
@@ -446,6 +523,7 @@ export async function saveScene(nodeId: string): Promise<void> {
 export async function saveDocument(
   key: DocumentKey,
   canSaveBeforeInlineAi?: () => boolean,
+  options?: SaveDocumentOptions,
 ): Promise<void> {
   const bucket = handlers.get(encodeDocumentKey(key));
   if (!bucket) return;
@@ -454,7 +532,9 @@ export async function saveDocument(
     return;
   }
   const results = await Promise.allSettled(
-    [...bucket.handlers.values()].map(async (fn) => fn(canSaveBeforeInlineAi)),
+    [...bucket.handlers.values()].map(async (fn) =>
+      fn(canSaveBeforeInlineAi, options),
+    ),
   );
   for (const result of results) {
     if (result.status === "rejected") throw result.reason;

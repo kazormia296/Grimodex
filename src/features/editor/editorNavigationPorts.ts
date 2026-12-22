@@ -1,6 +1,7 @@
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { registerEditorDocumentOpener } from "@/application/editor/editorNavigationRegistry";
 import { isInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { openInSecondaryAfterSave } from "@/features/editor/moveTabAfterSave";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -18,14 +19,14 @@ export const defaultEditorNavigationPorts: EditorNavigationPorts = {
       useTabStore.getState().openSnippetTab(documentId),
     openChronicleEventTab: (documentId, label) =>
       useTabStore.getState().openChronicleEventTab(documentId, label),
-    openInSecondaryGroup: (documentId) =>
-      useTabStore.getState().openInSecondaryGroup(documentId),
-    openInSecondaryGroupDirectional: (documentId, direction) =>
-      useTabStore
-        .getState()
-        .openInSecondaryGroupDirectional(documentId, direction),
-    requestEditorFocus: (group) =>
-      useTabStore.getState().requestEditorFocus(group),
+    openInSecondaryGroup: (documentId, onOpened) =>
+      openInSecondaryAfterSave(documentId, undefined, onOpened),
+    openInSecondaryGroupDirectional: (documentId, direction, onOpened) =>
+      openInSecondaryAfterSave(documentId, direction, onOpened),
+    requestEditorFocus: () => {
+      const tabs = useTabStore.getState();
+      tabs.requestEditorFocus(tabs.activeGroupIndex);
+    },
   },
   layout: {
     showEditor: () => useLayoutStore.getState().showPanel("editor"),

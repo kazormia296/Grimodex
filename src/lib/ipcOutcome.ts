@@ -1,3 +1,5 @@
+export const CODEX_HISTORY_CONTENT_ADDED = "CODEX_HISTORY_CONTENT_ADDED";
+
 /**
  * Leaf-level IPC outcome guard.
  *

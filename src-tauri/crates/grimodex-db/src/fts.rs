@@ -1,7 +1,25 @@
+use grimodex_core::summary_document::summary_plain;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::params_from_iter;
 use rusqlite::Connection;
 
 use super::Database;
+
+mod identity_search;
+pub use identity_search::{related_rule_scenes, RelatedRuleScene};
+
+/// Register the plain-text projection of Codex summaries on this connection.
+pub fn register_summary_plain(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "grimodex_summary_plain",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let summary = ctx.get::<Option<String>>(0)?;
+            Ok(summary.as_deref().map(summary_plain))
+        },
+    )
+}
 
 impl Database {
     pub fn fts_optimize(&self) -> anyhow::Result<()> {
@@ -40,6 +58,9 @@ impl Database {
         limit: u32,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let conn = self.lock_conn()?;
+        let codex_use_like = (scope == "all" || scope == "codex")
+            && crate::codex_fts::flush_codex_fts_dirty(&conn).is_err();
+        register_summary_plain(&conn)?;
         let mut results: Vec<serde_json::Value> = Vec::new();
         let lim = limit.min(50) as i64;
 
@@ -134,12 +155,12 @@ impl Database {
         }
 
         if scope == "all" || scope == "codex" {
-            if use_like {
+            if use_like || codex_use_like {
                 let mut stmt = conn.prepare(
                     "SELECT id, name, COALESCE(summary, '')
                      FROM codex_entries
                      WHERE project_id = ?1
-                       AND (name LIKE ?2 ESCAPE '\\' OR aliases LIKE ?2 ESCAPE '\\' OR summary LIKE ?2 ESCAPE '\\' OR tags_cache LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
+                       AND (name LIKE ?2 ESCAPE '\\' OR aliases LIKE ?2 ESCAPE '\\' OR grimodex_summary_plain(summary) LIKE ?2 ESCAPE '\\' OR tags_cache LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
                      LIMIT ?3",
                 )?;
                 let rows = stmt.query_map(
@@ -149,7 +170,7 @@ impl Database {
                             "sourceType": "codex",
                             "id": row.get::<_, String>(0)?,
                             "title": row.get::<_, String>(1)?,
-                            "excerpt": row.get::<_, String>(2)?,
+                            "excerpt": summary_plain(&row.get::<_, String>(2)?),
                         }))
                     },
                 )?;
@@ -161,9 +182,9 @@ impl Database {
                 let sql = format!(
                     "SELECT e.id, e.name, COALESCE(e.summary, '')
                      FROM {fts}
-                     JOIN codex_entries e ON e.rowid = {fts}.rowid
+                     JOIN codex_entries e ON e.id = {fts}.entry_id
                      WHERE {fts} MATCH ?1 AND e.project_id = ?2
-                     ORDER BY rank LIMIT ?3"
+                     ORDER BY rank, e.rowid LIMIT ?3"
                 );
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(
@@ -173,7 +194,7 @@ impl Database {
                             "sourceType": "codex",
                             "id": row.get::<_, String>(0)?,
                             "title": row.get::<_, String>(1)?,
-                            "excerpt": row.get::<_, String>(2)?,
+                            "excerpt": summary_plain(&row.get::<_, String>(2)?),
                         }))
                     },
                 )?;
@@ -353,14 +374,16 @@ impl Database {
             }
         }
 
+        if scope == "all" && lim > 0 {
+            identity_search::augment(&conn, project_id, query, lim as usize, &mut results);
+        }
         Ok(results)
     }
 
     pub fn fts_rebuild(&self) -> anyhow::Result<()> {
         let conn = self.lock_conn()?;
         conn.execute_batch(
-            "INSERT INTO codex_fts(codex_fts) VALUES('rebuild');
-             INSERT INTO snippets_fts(snippets_fts) VALUES('rebuild');
+            "INSERT INTO snippets_fts(snippets_fts) VALUES('rebuild');
              INSERT INTO chat_messages_fts(chat_messages_fts) VALUES('rebuild');
              INSERT INTO tree_nodes_fts(tree_nodes_fts) VALUES('rebuild');
              INSERT INTO post_effect_annotations_fts(post_effect_annotations_fts) VALUES('rebuild');",
@@ -387,6 +410,8 @@ impl Database {
         })?;
         if pending {
             tracing::info!("open: slim backup restore detected — rebuilding FTS index");
+            // Older slim copies could have empty Codex indexes without a repair queue.
+            self.with_conn(|conn| Ok(crate::codex_fts::mark_all_codex_fts_dirty(conn)?))?;
             self.fts_rebuild()?;
             self.with_conn(|conn| {
                 conn.execute("DELETE FROM app_settings WHERE key='fts.slim_backup'", [])?;
@@ -394,6 +419,15 @@ impl Database {
             })?;
         }
         Ok(())
+    }
+
+    pub(crate) fn flush_pending_codex_fts(&self) -> anyhow::Result<()> {
+        self.with_conn(|conn| {
+            if crate::codex_fts::codex_fts_pending(conn)? {
+                crate::codex_fts::flush_codex_fts_dirty(conn)?;
+            }
+            Ok(())
+        })
     }
 
     /// Rebuild all `_en` FTS tables from English-project content. Used on a
@@ -422,19 +456,27 @@ fn to_fts_match(raw: &str) -> String {
         .join(" OR ")
 }
 
-/// Repopulate every `_en` FTS table from scratch, restricted to English
-/// projects (`projects.language LIKE 'en%'`). `_en` tables are non-external,
-/// so a plain `DELETE FROM` + filtered `INSERT ... SELECT` is correct and the
-/// FTS5 `('rebuild')` external-content footgun does not apply.
+/// Repopulate the English FTS tables and refresh both Codex tokenizers.
 pub fn rebuild_en_fts_sql(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "DELETE FROM codex_fts_en;
-         INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
-           SELECT rowid, COALESCE(name,''), COALESCE(aliases,''), COALESCE(summary,''), COALESCE(tags_cache,''), COALESCE(content,'')
-           FROM codex_entries
-           WHERE project_id IN (SELECT id FROM projects WHERE language LIKE 'en%');
+    crate::codex_fts::rebuild_codex_fts(conn)?;
+    rebuild_en_fts_for_migration(conn, false)
+}
 
-         DELETE FROM snippets_fts_en;
+pub(super) fn rebuild_en_fts_for_migration(
+    conn: &Connection,
+    legacy_codex: bool,
+) -> rusqlite::Result<()> {
+    if legacy_codex {
+        conn.execute_batch(
+            "DELETE FROM codex_fts_en;
+             INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
+               SELECT rowid, COALESCE(name,''), COALESCE(aliases,''), COALESCE(summary,''), COALESCE(tags_cache,''), COALESCE(content,'')
+               FROM codex_entries
+               WHERE project_id IN (SELECT id FROM projects WHERE language LIKE 'en%');",
+        )?;
+    }
+    conn.execute_batch(
+        "DELETE FROM snippets_fts_en;
          INSERT INTO snippets_fts_en(rowid, title, content, tags_cache)
            SELECT rowid, COALESCE(title,''), COALESCE(content,''), COALESCE(tags_cache,'')
            FROM snippets
@@ -465,8 +507,88 @@ pub fn rebuild_en_fts_sql(conn: &Connection) -> rusqlite::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{to_fts_match, Database};
+    use super::{register_summary_plain, to_fts_match, Database};
     use crate::test_support::current_schema_memory;
+    use grimodex_core::summary_document::summary_doc_from_plain;
+
+    #[test]
+    fn summary_plain_sql_preserves_plain_text_and_null() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        register_summary_plain(&conn).unwrap();
+        register_summary_plain(&conn).unwrap();
+        let plain = "テストの概要\n別の段落";
+        let doc = summary_doc_from_plain(plain);
+        let (legacy, document, null): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT grimodex_summary_plain(?1), grimodex_summary_plain(?2), grimodex_summary_plain(NULL)",
+                rusqlite::params![plain, doc],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(legacy, plain);
+        assert_eq!(document, plain);
+        assert_eq!(null, None);
+    }
+
+    #[test]
+    fn short_codex_fts_matches_plain_summary_not_json_keys() {
+        let db = current_schema_memory().unwrap();
+        let marked_doc = serde_json::json!({
+            "type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "概", "marks": [{"type": "authorship", "attrs": {"source": "human"}}]},
+                {"type": "text", "text": "要"}
+            ]}]
+        });
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name, summary) VALUES
+                 ('doc', 'default-project', 'character', '項目甲', ?1),
+                 ('plain', 'default-project', 'character', '項目乙', '平文のテスト')",
+                [marked_doc.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        for scope in ["codex", "all"] {
+            for (query, id) in [("概要", "doc"), ("平文", "plain")] {
+                let hits = db.search_fts("default-project", query, scope, 1).unwrap();
+                assert_eq!(ids(&hits), [id], "{scope}: {query}");
+            }
+            // Full JSON keys take the MATCH arm; use prefixes to exercise LIKE.
+            for query in ["pa", "ty"] {
+                assert!(
+                    db.search_fts("default-project", query, scope, 20)
+                        .unwrap()
+                        .is_empty(),
+                    "{scope}: {query}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_fts_excerpts_are_plain_in_like_and_match() {
+        let db = current_schema_memory().unwrap();
+        let plain = "テストの概要\n別の段落";
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name, summary)
+                 VALUES ('doc', 'default-project', 'character', 'テスト標識', ?1)",
+                [summary_doc_from_plain(plain)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        for query in ["標識", "テスト標識"] {
+            let hits = db
+                .search_fts("default-project", query, "codex", 20)
+                .unwrap();
+            assert_eq!(ids(&hits), ["doc"], "{query}");
+            assert_eq!(hits[0]["excerpt"], plain, "{query}");
+        }
+    }
 
     #[test]
     fn quotes_tokens_and_joins_with_or() {

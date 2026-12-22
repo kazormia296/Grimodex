@@ -203,6 +203,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "./editorSaveRegistry";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import { toast } from "sonner";
 import { runExclusiveDocumentMutation } from "./document/documentSaveCoordinator";
@@ -285,6 +286,9 @@ function installBridge() {
       if (cmd === "db_execute") {
         // recorder の readChainTail（T-10）。空の chain。
         return { ok: true, value: { rows: [] } };
+      }
+      if (cmd === "narrative_extraction_capture_workspace_binding") {
+        return { ok: true, value: { authorityInstanceId: "1" } };
       }
       if (cmd === "timelapse_append_batch") {
         for (const event of args?.events ?? []) {
@@ -385,6 +389,7 @@ afterEach(async () => {
   cleanup();
   await nextFrame();
   _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetTimelapseBodyWriteTailsForTests();
   _resetRecorderForTests();
   delete (window as unknown as { grimodex?: unknown }).grimodex;
@@ -628,7 +633,7 @@ describe("T-10：bind した recorder と実 EditorPane の結合（hold が実�
   it("bundle の応答待ちに打った step は hold に入って queue へ直行せず、放流後に snapshot ＋ seq > anchor の再生が editor の最終 doc と一致する", async () => {
     installBridge();
     setRecorderEnabled(true);
-    await initRecorderForProject(PROJECT_ID);
+    await initRecorderForProject(PROJECT_ID, "/workspace/browser-test.gdx");
     // 1 回目の bundle の応答待ち（holdBundle）と、2 回目の応答待ち（gate）。
     let releaseFirst!: () => void;
     h.holdBundle = {

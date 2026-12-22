@@ -330,6 +330,43 @@ mod schema_compatibility_tests {
             .expect("verify missing runtime policy forces read-only");
     }
 
+    #[test]
+    fn current_marker_with_v52_rule_checks_forces_mcp_readonly_mode() {
+        let database =
+            Database::new(std::path::Path::new(":memory:")).expect("open compatibility fixture");
+        database.migrate().expect("create current schema");
+        database
+            .with_conn(|conn| {
+                let marker = grimodex_core::SCHEMA_VERSION;
+                assert!(schema_allows_writes(conn, marker)?);
+                let objects = conn
+                    .prepare(
+                        "SELECT sql FROM sqlite_master
+                      WHERE tbl_name = 'identity_correction_rule_revisions'
+                        AND type IN ('trigger', 'index') AND sql IS NOT NULL",
+                    )?
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                conn.execute("DROP TABLE identity_correction_rule_revisions", [])?;
+                conn.execute_batch(include_str!(
+                    "../../grimodex-db/tests/fixtures/identity_correction_rules_v52.sql"
+                ))?;
+                for sql in objects {
+                    conn.execute_batch(&sql)?;
+                }
+                assert!(!schema_allows_writes(conn, marker)?);
+                Ok(())
+            })
+            .expect("only the old rule CHECKs block MCP writes");
+        database.migrate().expect("repair rule definition");
+        database
+            .with_conn(|conn| {
+                assert!(schema_allows_writes(conn, grimodex_core::SCHEMA_VERSION)?);
+                Ok(())
+            })
+            .expect("repaired workspace allows writes");
+    }
+
     /// DB 段 1 PR-1（DR-DBC-3）：user_version が現行でも、clock の TRIGGER が 1 本欠けた
     /// DB は MCP が書込み不可（readonly）にする。
     #[test]

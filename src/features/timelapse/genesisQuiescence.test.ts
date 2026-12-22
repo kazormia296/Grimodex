@@ -40,9 +40,11 @@ describe("genesis-safe production quiescence entry", () => {
       const genesis = beginTimelapseGenesisBarrier("project-1");
       const leasePromise = acquireQuiescenceLeaseAfterTimelapseGenesis(reason);
 
-      await Promise.resolve();
+      // 切替の枠は、残りの保存を流してから予約を閉じる。
+      await vi.waitFor(() =>
+        expect(canScheduleQuiescenceMutation()).toBe(false),
+      );
       expect(isQuiescenceLeaseActive(reason)).toBe(false);
-      expect(canScheduleQuiescenceMutation()).toBe(false);
 
       genesis.complete();
       const lease = await leasePromise;
@@ -58,7 +60,10 @@ describe("genesis-safe production quiescence entry", () => {
       const next = beginTimelapseGenesisBarrier("project-1");
       next.complete();
     });
-    const unregister = registerTimelapseGenesisRetry(retry);
+    const unregister = registerTimelapseGenesisRetry(
+      retry,
+      () => import("@/features/timelapse/recorder"),
+    );
 
     const lease =
       await acquireQuiescenceLeaseAfterTimelapseGenesis("audit-export");

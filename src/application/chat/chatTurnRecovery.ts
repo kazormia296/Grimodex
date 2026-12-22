@@ -1,6 +1,7 @@
 import { advanceActiveLifecycleTransition } from "@/application/lifecycle/lifecycleTrace";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import type { chatFailure } from "./chatStoreSupport";
 import { reserveChatMessageAdds } from "@/features/timelapse/captureChat";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
@@ -35,10 +36,44 @@ type CompletedTurn = {
   retry: () => Promise<void>;
   sessionId: string;
   userMetadata?: string;
+  recordUserTimelapse?: false;
   assistantMessage?: ChatMessage;
   terminalWord?: FinalizingWord;
   closedWord?: ClosingWord;
 };
+
+function stoppedAgentMetadata(
+  metadata: ChatMessage["metadata"],
+  approvalTimedOut: boolean,
+): string {
+  return JSON.stringify({
+    ...parseMetadataRecord(metadata),
+    stopped: true,
+    ...(approvalTimedOut ? { stop_reason: "approval_timeout" } : {}),
+  });
+}
+
+async function persistStoppedAgentTurn(
+  deps: {
+    persistCompletedTurn: (turn: CompletedTurn) => Promise<void>;
+    debugLog: {
+      warn: (scope: string, operation: string, detail: string) => void;
+    };
+    errorDetail: (error: unknown) => string;
+  },
+  turn: CompletedTurn,
+): Promise<void> {
+  try {
+    await deps.persistCompletedTurn(turn);
+  } catch (error) {
+    deps.debugLog.warn(
+      "ChatStore",
+      "persist stopped agent turn",
+      deps.errorDetail(error),
+    );
+    throw error;
+  }
+}
 
 export function createTurnRecovery(input: {
   runtime: ChatTurnRuntime;
@@ -75,9 +110,7 @@ export function createTurnRecovery(input: {
   routeModel: string | undefined;
   isAiFeatureBlockedByPolicy: (feature: "chat") => boolean;
   isWriteRestrictedByLicense: () => boolean;
-  classifyError: (
-    error: unknown,
-  ) => "auth" | "rate_limit" | "network" | "context_length" | "unknown";
+  chatFailure: typeof chatFailure;
   aiFailureToastText: (key: string, message: string) => string;
   toast: {
     error: (message: string) => void;
@@ -105,6 +138,8 @@ export function createTurnRecovery(input: {
     agentTokensIn: number | null;
     agentTokensOut: number | null;
     metadata: string;
+    hasToolCalls?: boolean;
+    hasMastraToolCalls?: boolean;
     outputTruncated: boolean;
     terminalWord?: ClosingWord;
     commitAssistantReplacement: () => Promise<void>;
@@ -131,6 +166,11 @@ export function createTurnRecovery(input: {
     titleLanguage: string;
   }) => void;
   persistCompletedTurn: (input: CompletedTurn) => Promise<void>;
+  persistApprovalTimedOutReply: (input: {
+    assistantRow: AssistantRowReservation;
+    canPersist: () => boolean;
+    showReply: (message: ChatMessage) => void;
+  }) => Promise<void>;
   preserveFailedAnchoredTurn: (error: unknown) => Promise<boolean>;
   hasManualSessionTitleInStore: (sessionId: string) => boolean;
   hasManualSessionTitle: (
@@ -202,7 +242,8 @@ export function createTurnRecovery(input: {
         : {}),
       onRegister: () => {
         const reservation = reserveChatMessageAdds([
-          ...(input.userMessageAlreadySaved
+          ...(input.userMessageAlreadySaved ||
+          turn.recordUserTimelapse === false
             ? []
             : [
                 {
@@ -321,8 +362,8 @@ export function createTurnRecovery(input: {
       return true;
     }
 
-    const failureMessage =
-      error instanceof Error ? error.message : String(error);
+    const { kind, msg, fixed } = input.chatFailure(error);
+    const failureMessage = fixed ?? msg;
     const userMetadata =
       input.options?.mentionedSceneIds &&
       input.options.mentionedSceneIds.length > 0
@@ -385,8 +426,9 @@ export function createTurnRecovery(input: {
       );
     }
 
-    const kind = input.classifyError(error);
-    if (kind === "auth") {
+    if (fixed || kind === "context") {
+      input.toast.error(failureMessage);
+    } else if (kind === "auth") {
       input.toast.error(input.i18next.t("chat.invalidApiKey"));
     } else if (kind === "rate_limit") {
       input.toast.warning(input.i18next.t("chat.rateLimited"));
@@ -449,10 +491,11 @@ export function createTurnRecovery(input: {
     const assistant = args
       .get()
       .messages.find((message) => message.id === args.assistantMessageId);
-    const stoppedMetadata = JSON.stringify({
-      ...parseMetadataRecord(assistant?.metadata),
-      stopped: true,
-    });
+    const approvalTimedOut = args.sendControl.stopReason === "approval_timeout";
+    const stoppedMetadata = stoppedAgentMetadata(
+      assistant?.metadata,
+      approvalTimedOut,
+    );
     args.set((state) => ({
       messages: state.messages.map((message) =>
         message.id === args.assistantMessageId
@@ -472,9 +515,11 @@ export function createTurnRecovery(input: {
     const latestAssistant = args
       .get()
       .messages.find((message) => message.id === args.assistantMessageId);
+    const hasReplacement =
+      Boolean(latestAssistant?.content) || args.assistantRow.reserved;
     const recoverableStoppedAssistant =
       latestAssistant?.role === "assistant" &&
-      latestAssistant.content &&
+      (latestAssistant.content || approvalTimedOut) &&
       sessionId
         ? {
             ...latestAssistant,
@@ -512,7 +557,7 @@ export function createTurnRecovery(input: {
             );
         }
       },
-      ...(sessionId && (latestAssistant?.content || args.assistantRow.reserved)
+      ...(sessionId && (hasReplacement || approvalTimedOut)
         ? {
             persistAssistant: async () => {
               await args.assistantRow.persist(
@@ -523,42 +568,81 @@ export function createTurnRecovery(input: {
                   metadata: stoppedMetadata,
                 },
               );
-              await args.commitAssistantReplacement();
+              // 満了の理由だけを残すときは元の返答を保つ。
+              if (hasReplacement) await args.commitAssistantReplacement();
             },
           }
         : {}),
     });
-    try {
-      await args.persistCompletedTurn({
-        retry,
-        sessionId: sessionId!,
-        ...(word === "author_stop"
-          ? { terminalWord: word }
-          : { closedWord: word }),
-        ...(userMetadata ? { userMetadata } : {}),
-        ...(recoverableStoppedAssistant
-          ? { assistantMessage: recoverableStoppedAssistant }
-          : {}),
-      });
-    } catch (error) {
-      args.debugLog.warn(
-        "ChatStore",
-        "persist stopped agent turn",
-        args.errorDetail(error),
-      );
-      throw error;
-    }
+    await persistStoppedAgentTurn(args, {
+      retry,
+      sessionId: sessionId!,
+      ...(word === "author_stop"
+        ? { terminalWord: word }
+        : { closedWord: word }),
+      ...(userMetadata ? { userMetadata } : {}),
+      ...(recoverableStoppedAssistant
+        ? { assistantMessage: recoverableStoppedAssistant }
+        : {}),
+    });
     return true;
   };
 
   return {
+    async persistApprovalTimedOutReply({
+      assistantRow,
+      canPersist,
+      showReply,
+    }) {
+      const metadata = stoppedAgentMetadata(
+        input.assistantMessage.metadata,
+        true,
+      );
+      const assistantMessage = {
+        ...input.assistantMessage,
+        content: input.getObservedResponseText(),
+        model: input.routeModel,
+        metadata,
+      };
+      const { sessionId } = assistantMessage;
+      try {
+        showReply(assistantMessage);
+        await persistStoppedAgentTurn(
+          {
+            persistCompletedTurn,
+            debugLog: input.debugLog,
+            errorDetail: input.errorDetail,
+          },
+          {
+            sessionId,
+            assistantMessage,
+            recordUserTimelapse: false,
+            retry: async () => {
+              if (!canPersist())
+                throw new Error("再開した回の権限が変わりました");
+              await assistantRow.persist(sessionId, assistantMessage.content, {
+                model: assistantMessage.model,
+                metadata,
+              });
+            },
+          },
+        );
+      } finally {
+        // 保存を再試行する場合にも終了通知は最初の一度に限る。
+        await agentRun?.closed("abandoned").catch(() => {});
+      }
+    },
     persistAgentTurn(turn) {
+      // Mastra の道具の記録だけで残す行は、再生成前の返答を置き換えない。
+      const replacesAssistant =
+        turn.lastMessage?.content ||
+        turn.assistantRow.reserved ||
+        turn.hasToolCalls ||
+        turn.outputTruncated;
       const savesAssistant =
         turn.sessionId &&
         turn.lastMessage?.role === "assistant" &&
-        (turn.lastMessage.content ||
-          turn.assistantRow.reserved ||
-          turn.outputTruncated);
+        (replacesAssistant || turn.hasMastraToolCalls);
       const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
           if (!turn.sessionId) return;
@@ -602,7 +686,7 @@ export function createTurnRecovery(input: {
                     metadata: turn.metadata,
                   },
                 );
-                await turn.commitAssistantReplacement();
+                if (replacesAssistant) await turn.commitAssistantReplacement();
               },
             }
           : {}),

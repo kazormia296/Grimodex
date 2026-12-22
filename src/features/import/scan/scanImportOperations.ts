@@ -97,7 +97,10 @@ async function importNodes(
             title: node.title || "Untitled",
             sortOrder,
           },
-          { writeContext: createCanonicalWriteContext("import") },
+          {
+            writeContext: createCanonicalWriteContext("import"),
+            scanStagingImport: true,
+          },
         );
         imported++;
         await insertNodes(node.children, node.id);
@@ -115,7 +118,10 @@ async function importNodes(
           sortOrder,
           content,
         },
-        { writeContext: createCanonicalWriteContext("import") },
+        {
+          writeContext: createCanonicalWriteContext("import"),
+          scanStagingImport: true,
+        },
       );
       imported++;
     }
@@ -191,6 +197,7 @@ async function importCodex(
       {
         suppressImeExport: true,
         writeContext: createCanonicalWriteContext("import"),
+        scanStagingImport: true,
       },
     );
   }
@@ -207,6 +214,7 @@ async function importCodex(
         {
           suppressImeExport: true,
           writeContext: createCanonicalWriteContext("import"),
+          scanStagingImport: true,
         },
       );
     }
@@ -226,7 +234,10 @@ async function importRelations(
         fromCodexId: relation.fromCodexId,
         toCodexId: relation.toCodexId,
         relationType: relation.type || "custom",
-        label: relation.label,
+        // Native requires a label; the screen already shows the type for none.
+        label: relation.label?.trim()
+          ? relation.label
+          : relation.type.trim() || "custom",
       },
       { writeContext: createCanonicalWriteContext("import") },
     );
@@ -260,7 +271,10 @@ async function importPhases(
                 : `${phase.title} · 根拠 ${anchorIndex + 1}`,
             summaryOverride: phase.summary ?? null,
           },
-          { writeContext: createCanonicalWriteContext("import") },
+          {
+            writeContext: createCanonicalWriteContext("import"),
+            scanStagingImport: true,
+          },
         );
         imported += 1;
       }
@@ -356,7 +370,10 @@ async function importFindings(
       sortOrder: generateNKeysBetween(lastRoot, null, 1)[0]!,
       content: fieldValueToProseMirror(body),
     },
-    { writeContext: createCanonicalWriteContext("import") },
+    {
+      writeContext: createCanonicalWriteContext("import"),
+      scanStagingImport: true,
+    },
   );
   return result(findings.length);
 }

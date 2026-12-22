@@ -469,11 +469,12 @@ export function safeErrorSummary(error) {
 
 // ---- 一括承認可・集合の突合 -------------------------------------------------
 
-/** 製品の画面（safeCount）と bulkApproveSafeCodexStructureProposals の 3 条件。 */
+/** 製品の画面（safeCount）と bulkApproveSafeCodexStructureProposals の条件。 */
 export function isBulkApprovableRow(row) {
   return (
     row.applicability === "applicable" &&
     row.status === "unreviewed" &&
+    row.identityRuleExclusionApplied !== true &&
     row.safe === true
   );
 }

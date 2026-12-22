@@ -13,6 +13,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAiSettingsStore } from "../store";
 import { useChatStore } from "../chatStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { prepareDiscard } from "@/lib/closePreparation";
+import { toast } from "sonner";
 import {
   chatInputDraftKey,
   readChatInputDraft,
@@ -34,22 +36,29 @@ vi.mock("../useChatModelCatalog", () => ({
   useChatModelCatalog: () => ({ sections: [], loading: false }),
 }));
 
-const KEY = chatInputDraftKey({
+const TARGET = {
   workspacePath: "/ws/chat-input-draft",
   projectId: "p1",
   sessionId: "s1",
   scopeSlot: "project:::",
-});
+};
+const KEY = chatInputDraftKey(TARGET);
 
-function renderInput(onSend: () => Promise<boolean>) {
+function renderInput(onSend: React.ComponentProps<typeof ChatInput>["onSend"]) {
   const editorRef =
     createRef<Editor | null>() as MutableRefObject<Editor | null>;
-  render(<ChatInput onSend={onSend} editorRef={editorRef} />);
+  const input = (disabled: boolean) => (
+    <ChatInput onSend={onSend} editorRef={editorRef} disabled={disabled} />
+  );
+  const { rerender } = render(input(false));
   const editor = () => {
     if (!editorRef.current) throw new Error("editor is not created");
     return editorRef.current;
   };
-  return { editor };
+  return {
+    editor,
+    setDisabled: (disabled: boolean) => rerender(input(disabled)),
+  };
 }
 
 describe("ChatInput の書きかけの保存", () => {
@@ -78,6 +87,8 @@ describe("ChatInput の書きかけの保存", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.useRealTimers();
     setCurrentWorkspaceIdentity(null);
   });
@@ -98,6 +109,162 @@ describe("ChatInput の書きかけの保存", () => {
     return editor;
   }
 
+  it.each(["待ち時間後に復旧して破棄", "待ち時間内に復旧"])(
+    "持ち越し後の編集可否だけでは移り先を上書きしない（%s）",
+    async (mode) => {
+      const target = {
+        workspacePath: "/ws/chat-input-draft",
+        projectId: "p1",
+        sessionId: "s2",
+        scopeSlot: "project:::",
+      };
+      const key = chatInputDraftKey(target);
+      const { editor, setDisabled } = renderInput(async () => false);
+      expect(
+        writeChatInputDraft(key, target, 0, {
+          doc: {
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: "移り先" }],
+              },
+            ],
+          },
+          commandId: null,
+        }),
+      ).toBe("saved");
+      const stored = localStorage.getItem(key);
+      const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+      vi.stubGlobal("localStorage", {
+        length: localStorage.length,
+        key: localStorage.key.bind(localStorage),
+        getItem: localStorage.getItem.bind(localStorage),
+        setItem() {
+          throw new DOMException("quota", "QuotaExceededError");
+        },
+      });
+      const settle = () =>
+        act(() => {
+          vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+        });
+      act(() => {
+        editor().commands.insertContent("持ち越し");
+      });
+      settle();
+      expect(localStorage.getItem(KEY)).toBeNull();
+      act(() => {
+        useChatStore.setState({ activeSessionId: "s2" });
+      });
+      setDisabled(true);
+      expect(editor().isEditable).toBe(false);
+      setDisabled(false);
+      expect(editor().isEditable).toBe(true);
+      if (mode === "待ち時間後に復旧して破棄") {
+        settle();
+        vi.unstubAllGlobals();
+        const allowed = (await prepareDiscard(new AbortController().signal))();
+        expect(localStorage.getItem(key)).toBe(stored);
+        expect(allowed).toBe(false);
+        expect(notify).toHaveBeenCalledOnce();
+      } else {
+        vi.unstubAllGlobals();
+        settle();
+        expect(notify).not.toHaveBeenCalled();
+      }
+      expect(editor().getText()).toBe("持ち越し");
+      expect(localStorage.getItem(key)).toBe(stored);
+      act(() => {
+        editor().commands.insertContent("追記");
+      });
+      settle();
+      expect(readChatInputDraft(key)?.doc).toEqual(editor().getJSON());
+    },
+  );
+
+  it("slash command だけなら保存を消して破棄を通し、本文を足せば command も照合する", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+    const { editor } = renderInput(async () => false);
+    await act(async () => {
+      editor().commands.insertContent("/");
+    });
+    act(() => {
+      vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+    });
+    expect(readChatInputDraft(KEY)?.doc).toEqual(editor().getJSON());
+    fireEvent.click(screen.getByText("/brainstorm"));
+    expect(editor().getText()).toBe("");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(readChatInputDraft(KEY)).toBeNull();
+    act(() => {
+      editor().commands.insertContent("案を出して");
+    });
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(readChatInputDraft(KEY)).toEqual({
+      doc: editor().getJSON(),
+      commandId: "brainstorm",
+    });
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("CLI の通知が送信受付の処理より先のときの状態", async () => {
+    const { editor } = renderInput(async (_, options) => {
+      if (
+        options &&
+        "_onCliNoResponse" in options &&
+        typeof options._onCliNoResponse === "function"
+      )
+        options._onCliNoResponse("s1");
+      return true;
+    });
+    act(() => {
+      editor().commands.insertContent("質問A");
+      vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+    });
+    const draft = readChatInputDraft(KEY);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chat-send"));
+    });
+    expect(editor().getText()).toBe("質問A");
+    expect(readChatInputDraft(KEY)).toEqual(draft);
+  });
+
+  it("CLI の通知が送信受付の処理より先で、保存値が欄の文と違うときの戻し", async () => {
+    const results: boolean[] = [];
+    const { editor } = renderInput(async (_, options) => {
+      if (
+        options &&
+        "_onCliNoResponse" in options &&
+        typeof options._onCliNoResponse === "function"
+      )
+        results.push(options._onCliNoResponse("s1"));
+      return true;
+    });
+    act(() => {
+      editor().commands.insertContent("質問A");
+      vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+    });
+    act(() => {
+      writeChatInputDraft(KEY, TARGET, 0, {
+        doc: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [{ type: "text", text: "質問A より前の稿" }],
+            },
+          ],
+        },
+        commandId: null,
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chat-send"));
+    });
+    expect(results).toEqual([true]);
+    expect(editor().getText()).toBe("質問A");
+  });
+
   it("送信が受け付けられたら保存を消す", async () => {
     const onSend = vi.fn(async () => true);
     const editor = await typeAndSend(onSend);
@@ -113,6 +280,59 @@ describe("ChatInput の書きかけの保存", () => {
     expect(editor().getText()).toBe("送信する文");
     expect(localStorage.getItem(KEY)).not.toBeNull();
   });
+
+  it.each([false, true])(
+    "保存失敗後の送信受付で送った文だけ消す（引継ぎ先に別窓の稿: %s）",
+    async (occupied) => {
+      useChatStore.setState({ activeSessionId: null, sessions: [] });
+      let accept!: (value: boolean) => void;
+      const { editor } = renderInput(
+        () => new Promise<boolean>((resolve) => (accept = resolve)),
+      );
+      const writes = vi
+        .spyOn(localStorage, "setItem")
+        .mockImplementation(() => {
+          throw new DOMException("quota", "QuotaExceededError");
+        });
+      act(() => {
+        editor().commands.insertContent("送信する文");
+        vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+      });
+      expect(writes).toHaveBeenCalled();
+      writes.mockRestore();
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("chat-send"));
+      });
+      if (occupied) {
+        const text = { type: "text", text: "別窓の稿" };
+        expect(
+          writeChatInputDraft(KEY, TARGET, 0, {
+            doc: {
+              type: "doc",
+              content: [{ type: "paragraph", content: [text] }],
+            },
+            commandId: null,
+          }),
+        ).toBe("saved");
+      }
+      act(() => {
+        useChatStore.setState({ activeSessionId: "s1" });
+      });
+      if (!occupied)
+        expect(readChatInputDraft(KEY)?.doc).toEqual(editor().getJSON());
+      await act(async () => {
+        accept(true);
+      });
+      expect(editor().getText()).toBe("");
+      if (!occupied) expect(localStorage.getItem(KEY)).toBeNull();
+      cleanup();
+      expect(
+        renderInput(async () => false)
+          .editor()
+          .getText(),
+      ).toBe(occupied ? "別窓の稿" : "");
+    },
+  );
 
   it("送信の準備中に既存の session へ移ったら、受付の後も移り先の下書きを消さない", async () => {
     const target = {

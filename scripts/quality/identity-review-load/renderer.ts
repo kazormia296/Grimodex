@@ -52,6 +52,7 @@ import {
   narrativeExtractionListResumableRuns,
 } from "@/application/narrative-extraction/nativeApi";
 import { isSafeForCodexEntityBulkApprove } from "@/features/codex/codexStructureExtractionStore";
+import { isLearnedRuleChangeBlocked } from "@/features/codex/extraction/learnedRuleChange";
 import {
   activeCandidates,
   candidateKey as productCandidateKey,
@@ -652,13 +653,18 @@ async function extractStructureBody(
       applicability: String(proposal.applicability),
       status: String(proposal.status),
       blocked: proposal.applicability === "blocked",
-      safe: isSafeForCodexEntityBulkApprove(proposal.safety),
+      identityRuleExclusionApplied:
+        proposal.identityRuleExclusionApplied === true,
+      safe:
+        !isLearnedRuleChangeBlocked(proposal) &&
+        !proposal.identityRuleExclusionApplied &&
+        isSafeForCodexEntityBulkApprove(proposal.safety),
       typeStatus: payload.typeResolution.status,
       form: proposal.safety.explicitProperName ? "proper-name" : "alias",
       evidenceCount: proposal.evidence.length,
     });
   }
-  // 製品の画面（safeCount）・一括承認と同じ 3 条件で数える。
+  // 製品の画面（safeCount）・一括承認と同じ条件で数える。
   const rowsWithBulk = rows.map((row) => ({
     ...row,
     bulkApprovable: isBulkApprovableRow(row),

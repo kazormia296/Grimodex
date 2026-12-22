@@ -104,6 +104,10 @@ vi.mock(
   },
 );
 vi.mock("@/db/client", () => ({ db: {} }));
+vi.mock("@/features/chronicle/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/chronicle/api")>()),
+  getProjectCalendar: async () => null,
+}));
 vi.mock("@/features/tree/api", () => ({ loadSceneContent: vi.fn() }));
 vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
   extractPlainText: vi.fn(),

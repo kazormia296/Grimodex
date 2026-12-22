@@ -49,6 +49,10 @@ const {
       label: "paid",
       intent: null,
       setupCount: 1,
+      // 回収先の場面は残り、本文の印だけが無い。
+      payoffSceneId: "scene-1",
+      payoffFromPos: null,
+      payoffToPos: null,
     },
     {
       id: "4",
@@ -153,6 +157,24 @@ vi.mock("./CreateForeshadowDialog", () => ({
 }));
 
 import { ForeshadowPanel } from "./ForeshadowPanel";
+
+// ── 回収の印が本文に無い時の表示 ──────────────────────────────────────
+
+describe("ForeshadowPanel - 回収の印が本文に無い", () => {
+  it("回収先だけ残り本文の位置が無い行に、印が無いと表示する", () => {
+    render(<ForeshadowPanel />);
+
+    expect(
+      screen.getByTestId("foreshadow-payoff-mark-missing-3"),
+    ).toHaveTextContent("本文に印がありません");
+    expect(
+      screen.queryByTestId("foreshadow-payoff-mark-missing-1"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("foreshadow-payoff-jump-3"),
+    ).not.toBeInTheDocument();
+  });
+});
 
 // ── ステータスフィルタ ────────────────────────────────────────────────
 

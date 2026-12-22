@@ -230,6 +230,8 @@ async function openFixture(withProfileActivation: boolean) {
         recordTimelapse: boolean;
         metadata?: string;
         replaceReservedAssistant?: boolean;
+        requireReservedAssistantCreatedAt?: boolean;
+        replacePartialAssistant?: boolean;
       },
     ): Promise<unknown>;
   };
@@ -418,3 +420,85 @@ it.each([
     );
   },
 );
+
+// 生成 SQL の条件（json_valid・json_extract）が、製品の db_execute の検査と SQLite を通ることを確かめる。
+it("実 Native で、再開の確定は部分保存の行だけを置き換える", async () => {
+  const { invoke, addMessage, scope } = await openFixture(false);
+  const { projectId, chatSessionId, expectedWorkspacePath } = scope;
+  await expect(
+    invoke("db_execute", {
+      sql: "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+      params: [chatSessionId, projectId, "再開する会話"],
+      method: "run",
+    }),
+  ).resolves.toEqual(ok({ rows: [] }));
+  const typedWrites = "@/features/chat/chatTypedWrites";
+  const { recordMessageResumeMark } = (await import(
+    /* @vite-ignore */ typedWrites
+  )) as {
+    recordMessageResumeMark(
+      scope: {
+        expectedWorkspacePath: string;
+        projectId: string;
+        sessionId: string;
+      },
+      messageId: string,
+      kind: "beginResume",
+    ): Promise<{ updated: number }>;
+  };
+  const createdAt = "2026-12-07T03:00:00.000Z";
+  const rows = [
+    {
+      id: "a-timeout",
+      metadata: '{"stopped":true,"stop_reason":"approval_timeout"}',
+    },
+    {
+      id: "b-resuming",
+      metadata: '{"stopped":true,"stop_reason":"approval_timeout"}',
+      beginResume: true,
+    },
+    { id: "c-complete", metadata: '{"tool_calls":[]}', kept: true },
+    { id: "d-broken", metadata: '{"resuming":true', kept: true },
+  ];
+  for (const { id, metadata, beginResume, kept } of rows) {
+    const options = { id, createdAt, recordTimelapse: false };
+    await addMessage(chatSessionId, "assistant", "途中の本文", {
+      ...options,
+      metadata,
+    });
+    if (beginResume) {
+      // Native が書き換えた形の印も、確定の条件が部分保存と読めること。
+      await expect(
+        recordMessageResumeMark(
+          { expectedWorkspacePath, projectId, sessionId: chatSessionId },
+          id,
+          "beginResume",
+        ),
+      ).resolves.toEqual({ updated: 1 });
+    }
+    const finalize = addMessage(chatSessionId, "assistant", "確定した本文", {
+      ...options,
+      metadata: '{"tool_calls":[]}',
+      replaceReservedAssistant: true,
+      requireReservedAssistantCreatedAt: true,
+      replacePartialAssistant: true,
+    });
+    if (kept) await expect(finalize).rejects.toThrow(/collision/);
+    else await finalize;
+  }
+  await expect(
+    invoke("db_execute", {
+      sql: "SELECT id, content, metadata FROM chat_messages WHERE session_id = ? ORDER BY id",
+      params: [chatSessionId],
+      method: "all",
+    }),
+  ).resolves.toEqual(
+    ok({
+      rows: rows.map(({ id, metadata, kept }) => ({
+        id,
+        content: kept ? "途中の本文" : "確定した本文",
+        metadata: kept ? metadata : '{"tool_calls":[]}',
+      })),
+    }),
+  );
+});

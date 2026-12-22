@@ -303,6 +303,9 @@ export async function upsertValue(
     );
 
   if (existing.length === 0) {
+    if (opts?.baseVersion !== undefined) {
+      throw new DetailValueVersionConflictError(entryId, definitionId);
+    }
     const entry = await db
       .select({ projectId: codexEntries.projectId })
       .from(codexEntries)
@@ -320,6 +323,11 @@ export async function upsertValue(
         definitionId,
         value: encoded,
       },
+    }).catch((error: unknown) => {
+      if (String(error).toLowerCase().includes("baseversion is required")) {
+        throw new DetailValueVersionConflictError(entryId, definitionId);
+      }
+      throw error;
     });
     const created = await db
       .select()

@@ -5,6 +5,7 @@
  */
 
 import { stableStringify } from "@/features/post-effect/canonicalize";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 
 export type ImpactChangeField =
   | "name"
@@ -48,7 +49,7 @@ export interface PhaseSnapshot {
 
 /**
  * 差分の対象となる Codex の正規化済みスナップショット。
- * summary/contentPlain は plain text、details は includeInContext な値のみ。
+ * summary は平文（保存値が文書の形でも、比較の前に平文にする）、contentPlain は plain text、details は includeInContext な値のみ。
  * phases はフェーズ別オーバーライド（任意・旧 baseline には存在しない）。
  */
 export interface CodexSnapshot {
@@ -131,12 +132,14 @@ export function computeCodexDiff(
     });
   }
 
-  if (cmp(b.summary) !== cmp(current.summary)) {
+  const oldSummary = summaryPlain(b.summary);
+  const newSummary = summaryPlain(current.summary);
+  if (cmp(oldSummary) !== cmp(newSummary)) {
     changes.push({
       field: "summary",
       name: null,
-      old: cap(b.summary),
-      new: cap(current.summary),
+      old: cap(oldSummary),
+      new: cap(newSummary),
     });
   }
 
@@ -199,8 +202,8 @@ function diffPhases(
     // label は現在側を優先（削除フェーズは baseline 側）。
     const label = cp?.label ?? bp?.label ?? "";
 
-    const oldSummary = bp?.summary ?? "";
-    const newSummary = cp?.summary ?? "";
+    const oldSummary = summaryPlain(bp?.summary ?? "");
+    const newSummary = summaryPlain(cp?.summary ?? "");
     if (cmp(oldSummary) !== cmp(newSummary)) {
       changes.push({
         field: "phase_summary",

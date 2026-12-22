@@ -24,6 +24,7 @@ import {
 } from "@/features/layout/layoutStateUtils";
 import type { PanelId } from "@/features/layout/panelIds";
 import { PANEL_COMMANDS } from "@/features/settings/keybindings";
+import { openInSecondaryAfterSave } from "@/features/editor/moveTabAfterSave";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { matchesMod } from "@/lib/platform";
@@ -208,10 +209,14 @@ function splitCommand(
     agent: false,
     run: (ctx) => {
       // phone は単一文書の投影で、隠れた desktop の tab model を変えない。
-      if (ctx.phoneWorkspace) return { ok: false, reason: "unavailable" };
       const tabs = useTabStore.getState();
-      if (tabs.activeTabId) {
-        tabs.openInSecondaryGroupDirectional(tabs.activeTabId, direction);
+      if (ctx.phoneWorkspace || tabs.isLinearMode) {
+        return { ok: false, reason: "unavailable" };
+      }
+      if (tabs.activeGroupIndex === 1 && tabs.secondaryGroupOpen) {
+        tabs.setSplitDirection(direction);
+      } else if (tabs.activeTabId) {
+        openInSecondaryAfterSave(tabs.activeTabId, direction);
       } else {
         tabs.createEmptySecondaryGroup(direction);
       }

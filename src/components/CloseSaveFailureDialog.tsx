@@ -20,6 +20,7 @@ export function CloseSaveFailureDialog({
   return (
     <ResponsiveAlertDialog
       open={open}
+      data-blocking-confirm="app-close"
       onClose={onCancel}
       title={t("closeSaveFailure.title")}
       description={t("closeSaveFailure.description")}

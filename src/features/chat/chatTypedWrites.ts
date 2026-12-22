@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
 import type {
   ChatMessageRecordPatch,
+  ChatResumeMark,
   ChatScope,
   InvokeTypedWriter,
 } from "@/lib/typedWriters";
@@ -135,4 +136,15 @@ export async function recordMessageMetadata(
     },
   });
   return true;
+}
+
+export async function recordMessageResumeMark(
+  scope: ChatWriteScope,
+  messageId: string,
+  kind: ChatResumeMark,
+): Promise<{ updated: number }> {
+  const { expectedWorkspacePath, projectId, sessionId } = scope;
+  return invokeTypedWriter("chat_message_metadata_record", {
+    payload: { expectedWorkspacePath, projectId, sessionId, messageId, kind },
+  });
 }

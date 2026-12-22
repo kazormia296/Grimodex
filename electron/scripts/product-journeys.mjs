@@ -44,8 +44,10 @@ const DEFAULT_SCENE_TITLE = "シーン 1";
 const SCENES_PANEL_TITLE = "シーン";
 const CREATE_BUTTON_TITLE = "新規作成";
 const NEW_SCENE_MENU_ITEM = "新しいシーン"; // ja.json scenes.newScene
+const NEW_NOTE_MENU_ITEM = "新しいノート"; // ja.json scenes.newNote
 const NEW_FOLDER_MENU_ITEM = "新しいフォルダー"; // ja.json scenes.newFolder
 const JOURNEY_TEXT = `PRODUCT-JOURNEY-${Date.now()}`;
+const NOTE_PERSISTENCE_TEXT = `NOTE-PERSISTENCE-JOURNEY-${Date.now()}`;
 const PENDING_SAVE_TEXT = `PENDING-SAVE-JOURNEY-${Date.now()}`;
 const PENDING_PROJECT_SAVE_TEXT = `PENDING-PROJECT-SAVE-JOURNEY-${Date.now()}`;
 const CLEAN_EXTERNAL_TEXT = `CLEAN-EXTERNAL-JOURNEY-${Date.now()}`;
@@ -1435,12 +1437,91 @@ export async function createSceneThroughUi(harness, page) {
   };
 }
 
+function loadedNotePane(page, noteId) {
+  return page
+    .locator(
+      `[data-editor-loaded-document-id="${noteId}"][data-editor-document-loading="false"]:visible`,
+    )
+    .last();
+}
+
+async function noteBodyPersisted(harness, page, noteId) {
+  const [note] = await queryRows(
+    harness,
+    page,
+    "SELECT content FROM tree_nodes WHERE node_type = 'note' AND id = ?",
+    [noteId],
+  );
+  return String(note?.content ?? "").includes(NOTE_PERSISTENCE_TEXT);
+}
+
+export async function writeNoteAndAssertAutosave(harness, page) {
+  const header = scenesPanelHeader(page);
+  await header.waitFor({ state: "visible", timeout: 60_000 });
+  const existingIds = await treeNodeIds(harness, page, "note");
+  const findCreatedNotes = createdNodeFinder(harness, page, "note", existingIds);
+  await clickCreateMenuItem(header, page, NEW_NOTE_MENU_ITEM, {
+    findCreatedNodes: findCreatedNotes,
+  });
+  const renameInput = page.locator(
+    '[data-droptarget-id="scenes-panel"] input:focus',
+  );
+  if (
+    await renameInput
+      .waitFor({ state: "visible", timeout: 1_000 })
+      .then(() => true)
+      .catch(() => false)
+  ) {
+    await page.keyboard.press("Enter");
+  }
+  const created = await harness.waitUntil(async () => {
+    const rows = await findCreatedNotes();
+    return rows.length > 0 ? rows : null;
+  }, "new note persistence");
+  const noteId = String(assertSingleCreatedNode(created, "note").id);
+  const pane = loadedNotePane(page, noteId);
+  const editor = pane.locator('.ProseMirror[contenteditable="true"]').first();
+  await editor.waitFor({ state: "visible", timeout: 30_000 });
+  assertSingleCreatedNode(await findCreatedNotes(), "note");
+  await editor.click();
+  await page.keyboard.insertText(NOTE_PERSISTENCE_TEXT);
+  await editor
+    .filter({ hasText: NOTE_PERSISTENCE_TEXT })
+    .waitFor({ state: "visible", timeout: 30_000 });
+  const saved = pane.getByText("保存済み", { exact: true }); // ja.json editor.status.saved
+  await harness.waitUntil(
+    async () =>
+      (await noteBodyPersisted(harness, page, noteId)) &&
+      (await saved.isVisible()),
+    "note autosave in SQLite and editor",
+    30_000,
+  );
+  return noteId;
+}
+
+export async function assertNoteRestored(harness, page, noteId) {
+  await harness.waitUntil(
+    () => noteBodyPersisted(harness, page, noteId),
+    "persisted note text after restart",
+    30_000,
+  );
+  await page
+    .locator(`[data-droptarget-id="scenes-panel"] [data-node-row="${noteId}"]`)
+    .dblclick({ timeout: 30_000 });
+  await loadedNotePane(page, noteId)
+    .locator(".ProseMirror")
+    .filter({ hasText: NOTE_PERSISTENCE_TEXT })
+    .first()
+    .waitFor({ state: "visible", timeout: 30_000 });
+}
+
 async function runEditorPersistenceJourney(harness) {
   const workspace = harness.workspacePath("editor-persistence");
   await configureWorkspace(harness, workspace);
 
   const writing = await harness.launch("editor-persistence/write");
   let sceneId;
+  let noteId;
   try {
     const { sceneId: createdSceneId, editor } = await createSceneThroughUi(
       harness,
@@ -1455,6 +1536,12 @@ async function runEditorPersistenceJourney(harness) {
       30_000,
     );
     log("Editor persistence: autosave reached SQLite");
+    noteId = await writeNoteAndAssertAutosave(harness, writing.page);
+    log("Editor persistence: note autosave reached SQLite and editor");
+    await writing.page
+      .locator(`[data-editor-tab-id="${sceneId}"]:not([data-tab-exiting] *)`)
+      .click({ timeout: 30_000 });
+    await editor.waitFor({ state: "visible", timeout: 30_000 });
   } finally {
     await harness.close(writing.app, writing.page, "editor-persistence/write");
   }
@@ -1478,6 +1565,8 @@ async function runEditorPersistenceJourney(harness) {
       .first()
       .waitFor({ state: "visible", timeout: 30_000 });
     log("Editor persistence: restart restored DB and UI content");
+    await assertNoteRestored(harness, restart.page, noteId);
+    log("Editor persistence: restart restored note DB and UI content");
   } finally {
     await harness.close(
       restart.app,
@@ -2021,6 +2110,16 @@ async function selectChatSnippet(harness, page, snippet) {
   }, `chat Snippet scope ${snippet.title}`);
 }
 
+// productJourneyAi の gate ファイル名（electron/main/productJourneyAi.ts）と揃える。
+const CODEX_SWITCH_STREAM_GATE_FILE = "release-codex-chat-switch";
+const FOLDER_SWITCH_STREAM_GATE_FILE = "release-folder-chat-switch";
+const SNIPPET_SWITCH_STREAM_GATE_FILE = "release-snippet-chat-switch";
+
+async function releaseSwitchStreamGate(harness, gateFile) {
+  await mkdir(harness.streamGateDir, { recursive: true });
+  await writeFile(path.join(harness.streamGateDir, gateFile), "release\n");
+}
+
 async function runFolderStreamSwitchJourney(harness, laneContext) {
   const workspace = harness.workspacePath("chat-stream-folder-switch");
   await configureWorkspace(harness, workspace, { deterministicAi: true });
@@ -2121,6 +2220,7 @@ async function runFolderStreamSwitchJourney(harness, laneContext) {
         "folder B did not become an isolated visible scope while folder A was pending",
       );
     }
+    await releaseSwitchStreamGate(harness, FOLDER_SWITCH_STREAM_GATE_FILE);
     harness.recordTimeline("folder-chat-scope-switched", {
       workspace,
       projectId: project.id,
@@ -2385,6 +2485,7 @@ async function runSnippetStreamSwitchJourney(harness, laneContext) {
         "snippet B did not become isolated while snippet A was pending",
       );
     }
+    await releaseSwitchStreamGate(harness, SNIPPET_SWITCH_STREAM_GATE_FILE);
     harness.recordTimeline("snippet-chat-scope-switched", {
       workspace,
       projectId: project.id,
@@ -2540,17 +2641,6 @@ async function runSnippetStreamSwitchJourney(harness, laneContext) {
   return { anchorScopeDiagnostics };
 }
 
-// productJourneyAi の gate ファイル名（electron/main/productJourneyAi.ts）と揃える。
-const CODEX_SWITCH_STREAM_GATE_FILE = "release-codex-chat-switch";
-
-async function releaseCodexSwitchStreamGate(harness) {
-  await mkdir(harness.streamGateDir, { recursive: true });
-  await writeFile(
-    path.join(harness.streamGateDir, CODEX_SWITCH_STREAM_GATE_FILE),
-    "release\n",
-  );
-}
-
 async function runCodexStreamSwitchJourney(harness, laneContext) {
   const journeyId = "chat-stream-codex-switch";
   const workspace = harness.workspacePath(journeyId);
@@ -2667,7 +2757,7 @@ async function runCodexStreamSwitchJourney(harness, laneContext) {
         "Codex A response.completed was already audited before the Codex B switch was confirmed (stream gate not honored)",
       );
     }
-    await releaseCodexSwitchStreamGate(harness);
+    await releaseSwitchStreamGate(harness, CODEX_SWITCH_STREAM_GATE_FILE);
     harness.recordTimeline("codex-chat-scope-switched", {
       workspace,
       projectId: project.id,

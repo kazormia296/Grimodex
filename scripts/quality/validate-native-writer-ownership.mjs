@@ -416,6 +416,12 @@ const TABLE_EXACT_WRITERS = {
   ],
   // rekey での finding_key の付け替え。
   narrative_maintenance_attention: ["src-tauri/crates/grimodex-db/src/narrative_extraction/c2zb_application_rekey.rs"],
+  narrative_structure_health_findings: [
+    "src-tauri/crates/grimodex-db/src/structure_health.rs",
+  ],
+  narrative_structure_health_changes: [
+    "src-tauri/crates/grimodex-db/src/structure_health.rs",
+  ],
   // ゴミ箱の復元（codex-entry）が、項目と同じ transaction でフェーズとフェーズごとの値を戻す（DR-M2R-19）。
   // `phases.rs` は同名の file に広がらないよう、WRITER_TO_MODULES ではなくここに完全一致の path で登録する。
   codex_entry_phases: ["src-tauri/crates/grimodex-db/src/trash_bin/phases.rs"],

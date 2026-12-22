@@ -20,6 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 
+use super::chronicle_event_hints::EventHintTargets;
 use super::declaration_storage::{
     read_active_dependency_declaration_set_in_tx, ActiveDependencyDeclarationSetRead,
 };
@@ -66,11 +67,12 @@ pub enum BulkApprovalReason {
     Deferred,
     StatusOther,
     Applied,
-    SetApplied,
     // (b) the current revision is not the AI interpretation root
     Edited,
     // (c) sealed duplicate judgement
     ProbableDuplicate,
+    // PlanUnavailable は (h) の候補の読みが失敗した時（CandidateReading::Unreadable）も入る。
+    // 読めなかった候補は candidate-events に数えず、承認の対象からも外す。
     PlanUnavailable,
     // (d) evidence correspondence
     EvidenceUnverified,
@@ -86,6 +88,8 @@ pub enum BulkApprovalReason {
     ScopeAuthorityUnavailable,
     SemanticEpochMissing,
     ParentSealMissing,
+    // (h) a current Chronicle candidate (現在の年表の候補)
+    CandidateEvents,
     // command-only
     ProposalNotFound,
     RevisionChanged,
@@ -100,7 +104,6 @@ impl BulkApprovalReason {
             Self::Deferred => "deferred",
             Self::StatusOther => "status-other",
             Self::Applied => "applied",
-            Self::SetApplied => "set-applied",
             Self::Edited => "edited",
             Self::ProbableDuplicate => "probable-duplicate",
             Self::PlanUnavailable => "plan-unavailable",
@@ -115,6 +118,7 @@ impl BulkApprovalReason {
             Self::ScopeAuthorityUnavailable => "scope-authority-unavailable",
             Self::SemanticEpochMissing => "semantic-epoch-missing",
             Self::ParentSealMissing => "parent-seal-missing",
+            Self::CandidateEvents => "candidate-events",
             Self::ProposalNotFound => "proposal-not-found",
             Self::RevisionChanged => "revision-changed",
         }
@@ -501,31 +505,11 @@ pub(crate) struct ProposalFacts {
     /// `revision_number` of the current Revision row.
     revision_number: Option<i64>,
     application_count: i64,
-    /// Some Proposal of the same ProposalSet already has an Application.
-    set_applied: bool,
 }
 
-/// Whether any Proposal of the set has an Application. One bounded probe.
-fn set_has_application(conn: &Connection, proposal_set_id: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1
-              FROM narrative_proposal_applications application
-              JOIN narrative_proposals sibling ON sibling.id = application.proposal_id
-             WHERE sibling.proposal_set_id = ?1)",
-        params![proposal_set_id],
-        |row| row.get(0),
-    )
-}
-
-/// `shared_set_applied`: the answer of [`set_has_application`] the caller
-/// already read once for `(proposal_set_id, applied)` in the same transaction.
-/// The write path passes `None` and reads it inside every per-proposal
-/// transaction.
 pub(crate) fn load_facts(
     conn: &Connection,
     proposal_id: &str,
-    shared_set_applied: Option<(&str, bool)>,
 ) -> anyhow::Result<Option<ProposalFacts>> {
     #[allow(clippy::type_complexity)]
     let row: Option<(
@@ -594,10 +578,6 @@ pub(crate) fn load_facts(
     else {
         return Ok(None);
     };
-    let set_applied = match shared_set_applied {
-        Some((set_id, applied)) if set_id == proposal_set_id => applied,
-        _ => set_has_application(conn, &proposal_set_id)?,
-    };
     Ok(Some(ProposalFacts {
         proposal_id: proposal_id.to_owned(),
         proposal_set_id,
@@ -613,7 +593,6 @@ pub(crate) fn load_facts(
         envelope: envelope.and_then(|text| serde_json::from_str(&text).ok()),
         revision_number,
         application_count,
-        set_applied,
     }))
 }
 
@@ -738,15 +717,67 @@ pub(crate) fn sealed_probable_duplicate(
     Some(status != Some("none") || title != Some(plan.planned_title.as_str()))
 }
 
+/// 候補の読みの結果（(h) の入力）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CandidateReading {
+    Candidate,
+    /// 正規化した題が空で、DB を読まない場合も含む。
+    NoCandidate,
+    /// 候補を読めなかったので plan-unavailable で外す。
+    Unreadable,
+    /// 取り込み済み、または材料なし。(a)(b)(c) で外す。
+    NotRead,
+}
+
+/// facts の位置を保って一度だけ読む。失敗を空に変えるカードの結果は使わない。
+fn candidate_readings(
+    conn: &Connection,
+    ctx: &BulkApprovalContext,
+    facts: &[Option<&ProposalFacts>],
+) -> Vec<CandidateReading> {
+    let mut readings = vec![CandidateReading::NotRead; facts.len()];
+    let mut targets = EventHintTargets::default();
+    let mut registered = Vec::new();
+    for (i, row) in facts.iter().enumerate() {
+        let Some(row) = row else { continue };
+        let (0, Some(payload), Some(envelope)) =
+            (row.application_count, &row.payload, &row.envelope)
+        else {
+            continue;
+        };
+        let title = payload.get("title").and_then(Value::as_str);
+        if targets.include(i, &row.proposal_id, &row.run_id, title, envelope) {
+            registered.push(i);
+        } else {
+            readings[i] = CandidateReading::NoCandidate;
+        }
+    }
+    if registered.is_empty() {
+        return readings;
+    }
+    #[cfg(test)]
+    candidate_reading_tests::HINT_READS.set(candidate_reading_tests::HINT_READS.get() + 1);
+    let hints = targets.event_hints(conn, &ctx.project_id, facts.len());
+    for i in registered {
+        readings[i] = match &hints {
+            Ok(hints) if hints[i].is_empty() => CandidateReading::NoCandidate,
+            Ok(_) => CandidateReading::Candidate,
+            Err(_) => CandidateReading::Unreadable,
+        };
+    }
+    readings
+}
+
 /// The one judgement. `conn` must be inside a transaction.
 pub(crate) fn evaluate(
     conn: &Connection,
     ctx: &BulkApprovalContext,
     facts: &ProposalFacts,
+    candidate: CandidateReading,
 ) -> BulkApprovalVerdict {
     let mut reasons = BTreeSet::new();
 
-    // (a) review state; no Application, and the set is not consumed.
+    // (a) review state; this Proposal has no Application.
     match facts.status.as_str() {
         "unreviewed" => {}
         "approved" => {
@@ -767,9 +798,6 @@ pub(crate) fn evaluate(
     }
     if facts.application_count > 0 {
         reasons.insert(BulkApprovalReason::Applied);
-    }
-    if facts.set_applied {
-        reasons.insert(BulkApprovalReason::SetApplied);
     }
     if facts.kind != CHRONICLE_EVENT_PROPOSAL_KIND
         || facts.project_id != ctx.project_id
@@ -837,6 +865,19 @@ pub(crate) fn evaluate(
             reasons.insert(BulkApprovalReason::ProbableDuplicate);
         }
         Some(false) => {}
+    }
+
+    // (h) 現在の年表の候補。取り込み済みは読まない。
+    if facts.application_count == 0 {
+        match candidate {
+            CandidateReading::Candidate => {
+                reasons.insert(BulkApprovalReason::CandidateEvents);
+            }
+            CandidateReading::Unreadable => {
+                reasons.insert(BulkApprovalReason::PlanUnavailable);
+            }
+            CandidateReading::NoCandidate | CandidateReading::NotRead => {}
+        }
     }
 
     // (g) can the unsealed child be created now? Only read-only prerequisites;
@@ -939,8 +980,7 @@ fn child_prerequisites(
 /// `verified_plan` is the (Task, Attempt) pair whose Plan binding the bundle has
 /// just verified. Run-level material is read the first time a judgement needs
 /// it (the Snapshot documents, Scope authority and Semantic Epoch only when a
-/// proposal passes every earlier condition), and the set-wide Application probe
-/// runs once for the whole set.
+/// proposal passes every earlier condition).
 pub(crate) fn attach_bulk_approval(
     conn: &Connection,
     project_id: &str,
@@ -954,13 +994,23 @@ pub(crate) fn attach_bulk_approval(
             BulkApprovalReason::R0MaterialUnavailable,
         ]))
     };
-    let Ok(tx) = conn.unchecked_transaction() else {
-        for proposal in proposals {
-            if let Some(object) = proposal.as_object_mut() {
-                object.insert("bulkApproval".to_owned(), unavailable().to_value());
+    // A nested BEGIN fails, and that would mark every proposal unavailable. Read
+    // inside the caller's transaction when there is one; open our own only when the
+    // connection is idle.
+    let own_transaction;
+    let reader: &Connection = if conn.is_autocommit() {
+        let Ok(tx) = conn.unchecked_transaction() else {
+            for proposal in proposals {
+                if let Some(object) = proposal.as_object_mut() {
+                    object.insert("bulkApproval".to_owned(), unavailable().to_value());
+                }
             }
-        }
-        return;
+            return;
+        };
+        own_transaction = tx;
+        &own_transaction
+    } else {
+        conn
     };
     let plan_source = match verified_plan {
         Some((task_id, attempt_id)) => PlanSource::Verified {
@@ -970,21 +1020,18 @@ pub(crate) fn attach_bulk_approval(
         None => PlanSource::Verify,
     };
     let ctx = BulkApprovalContext::new(project_id, run_id, proposal_set_id, plan_source);
-    let set_applied = set_has_application(&tx, proposal_set_id).ok();
-    for proposal in proposals {
-        let verdict = proposal
-            .get("proposalId")
-            .and_then(Value::as_str)
-            .and_then(|proposal_id| {
-                load_facts(
-                    &tx,
-                    proposal_id,
-                    set_applied.map(|applied| (proposal_set_id, applied)),
-                )
-                .ok()
-                .flatten()
-            })
-            .map(|facts| evaluate(&tx, &ctx, &facts))
+    let facts: Vec<_> = proposals
+        .iter()
+        .map(|proposal| {
+            let id = proposal.get("proposalId")?.as_str()?;
+            load_facts(reader, id).ok().flatten()
+        })
+        .collect();
+    let refs: Vec<_> = facts.iter().map(Option::as_ref).collect();
+    let readings = candidate_readings(reader, &ctx, &refs);
+    for (i, proposal) in proposals.iter_mut().enumerate() {
+        let verdict = refs[i]
+            .map(|facts| evaluate(reader, &ctx, facts, readings[i]))
             .unwrap_or_else(unavailable);
         if let Some(object) = proposal.as_object_mut() {
             object.insert("bulkApproval".to_owned(), verdict.to_value());
@@ -1052,7 +1099,7 @@ fn approve_one(
     target: &ChronicleBulkApproveTarget,
 ) -> anyhow::Result<Outcome> {
     require_narrative_extraction_allowed(conn)?;
-    let Some(facts) = load_facts(conn, &target.proposal_id, None)? else {
+    let Some(facts) = load_facts(conn, &target.proposal_id)? else {
         return Ok(Outcome::Skipped(vec![BulkApprovalReason::ProposalNotFound]));
     };
     if facts.project_id != ctx.project_id
@@ -1064,7 +1111,8 @@ fn approve_one(
     if facts.current_revision_id.as_deref() != Some(target.revision_id.as_str()) {
         return Ok(Outcome::Skipped(vec![BulkApprovalReason::RevisionChanged]));
     }
-    let verdict = evaluate(conn, ctx, &facts);
+    let candidate = candidate_readings(conn, ctx, &[Some(&facts)])[0];
+    let verdict = evaluate(conn, ctx, &facts, candidate);
     if !verdict.eligible {
         return Ok(Outcome::Skipped(verdict.reasons));
     }
@@ -1111,8 +1159,8 @@ fn approve_one(
     // The sealed plan roster and Snapshot proof were verified in full when the
     // run-level material was warmed. The writer still reads, for this
     // proposal and inside this transaction, everything that can change between
-    // two proposals (set consumption, Applications, Run spec, current Revision
-    // and status, the child's title).
+    // two proposals (this Proposal's Applications, the Run spec, current
+    // Revision and status, and the child's title).
     let reuse = if reusable {
         ctx.decision_reuse(conn)
     } else {
@@ -1193,11 +1241,14 @@ pub fn chronicle_bulk_approve(
         Ok(ctx)
     })?;
     run_targets(&payload.targets, should_stop, &mut |target| {
-        db.with_conn_mut(|conn| {
+        let outcome = db.with_conn_mut(|conn| {
             Ok(with_immediate_transaction(conn, |conn| {
                 approve_one(conn, &ctx, target)
             }))
-        })
+        })?;
+        #[cfg(test)]
+        candidate_reading_tests::after_target();
+        Ok(outcome)
     })
 }
 
@@ -1354,5 +1405,354 @@ mod run_targets_tests {
         });
         assert!(result.is_err());
         assert_eq!(ran, 1);
+    }
+}
+
+#[cfg(test)]
+mod candidate_reading_tests {
+    use super::*;
+    use crate::narrative_extraction::nir1_chronicle_index::test_support::Fixture;
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        pub(super) static HINT_READS: Cell<usize> = const { Cell::new(0) };
+        static AFTER_TARGET: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_target() {
+        let hook = AFTER_TARGET.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn two_targets(fixture: &Fixture) -> ChronicleBulkApprovePayload {
+        let run = &fixture.manifest["runs"]["three"];
+        ChronicleBulkApprovePayload {
+            project_id: fixture.project().to_owned(),
+            run_id: run["runId"].as_str().unwrap().to_owned(),
+            targets: run["proposals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| ChronicleBulkApproveTarget {
+                    proposal_id: row["proposalId"].as_str().unwrap().to_owned(),
+                    revision_id: row["revisionId"].as_str().unwrap().to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn approval_rereads_candidates_after_the_previous_transaction() -> anyhow::Result<()> {
+        let fixture = Fixture::multi_window();
+        let payload = two_targets(&fixture);
+        let before = chronicle_bulk_approve(&fixture.db, payload.clone(), &mut || false)?;
+        let second = &payload.targets[1];
+        assert_eq!(before["skipped"][1]["proposalId"], second.proposal_id);
+        let mut expected = before["skipped"][1].clone();
+        let reasons = expected["reasons"].as_array_mut().unwrap();
+        assert!(!reasons.contains(&json!("candidate-events")));
+        reasons.push(json!("candidate-events"));
+        let path = fixture.path().to_owned();
+        let id = second.proposal_id.clone();
+        AFTER_TARGET.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let conn = Connection::open(path).unwrap();
+                let added = conn.execute(
+                    "INSERT INTO events (id, project_id, title)
+                     SELECT 'late',s.project_id,json_extract(r.payload_json,'$.title')
+                       FROM narrative_proposals p JOIN narrative_proposal_sets s ON s.id=p.proposal_set_id
+                       JOIN narrative_proposal_revisions r ON r.id=p.current_revision_id WHERE p.id=?1",
+                    [id],
+                ).unwrap();
+                assert_eq!(added, 1);
+            }));
+        });
+        let after = chronicle_bulk_approve(&fixture.db, payload, &mut || false)?;
+        assert_eq!(after["skipped"][0], before["skipped"][0]);
+        assert_eq!(after["skipped"][1], expected);
+        assert_eq!(after["approved"], json!([]));
+        assert_eq!(after["failed"], json!([]));
+        Ok(())
+    }
+
+    // Break only current children: the Plan is bound to the intact first revisions.
+    // Malformed payload JSON cannot pass the public bundle decoder, so call its
+    // bulk judgement directly, with the same stored rows as the command.
+    #[test]
+    fn missing_material_is_refused_on_read_and_write() -> anyhow::Result<()> {
+        let fixture = Fixture::multi_window();
+        let payload = two_targets(&fixture);
+        let [no_envelope, no_payload] = &payload.targets[..] else {
+            panic!("two proposals");
+        };
+        let mut rows = [
+            json!({"proposalId": no_envelope.proposal_id}),
+            json!({"proposalId": no_payload.proposal_id}),
+        ];
+        fixture.db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TRIGGER narrative_revision_envelope_immutable_update;
+                 DROP TRIGGER narrative_proposal_revisions_v2_immutable_update_guard;",
+            )?;
+            conn.execute(
+                "UPDATE narrative_proposal_revisions SET reconciliation_envelope_json = NULL WHERE id = ?1",
+                [&no_envelope.revision_id],
+            )?;
+            conn.execute(
+                "UPDATE narrative_proposal_revisions SET payload_json = 'not json' WHERE id = ?1",
+                [&no_payload.revision_id],
+            )?;
+            let tx = conn.unchecked_transaction()?;
+            let set = BulkApprovalContext::proposal_set_id(&tx, fixture.project(), &payload.run_id)?
+                .expect("Chronicle Plan");
+            let ctx = BulkApprovalContext::new(
+                fixture.project(),
+                &payload.run_id,
+                &set,
+                PlanSource::Verify,
+            );
+            assert!(ctx.plan(&tx).is_some());
+            attach_bulk_approval(&tx, fixture.project(), &payload.run_id, &set, None, &mut rows);
+            Ok(())
+        })?;
+        let result = chronicle_bulk_approve(&fixture.db, payload, &mut || false)?;
+        assert_eq!(result["approved"], json!([]));
+        assert_eq!(result["failed"], json!([]));
+        for (i, row) in rows.iter().enumerate() {
+            let verdict = &row["bulkApproval"];
+            assert_eq!(verdict["eligible"], false);
+            assert_eq!(result["skipped"][i]["proposalId"], row["proposalId"]);
+            assert_eq!(result["skipped"][i]["reasons"], verdict["reasons"]);
+        }
+        assert_eq!(
+            rows[0]["bulkApproval"]["reasons"],
+            json!(["approved", "r0-material-unavailable"])
+        );
+        assert_eq!(
+            rows[1]["bulkApproval"]["reasons"],
+            json!([
+                "approved",
+                "edited",
+                "probable-duplicate",
+                "r3-significance"
+            ])
+        );
+        Ok(())
+    }
+
+    fn ctx() -> BulkApprovalContext {
+        BulkApprovalContext::new("project", "run", "set", PlanSource::Verify)
+    }
+
+    fn facts(payload: Option<Value>, envelope: Option<Value>) -> ProposalFacts {
+        ProposalFacts {
+            proposal_id: "proposal".to_owned(),
+            proposal_set_id: "set".to_owned(),
+            project_id: "project".to_owned(),
+            run_id: "run".to_owned(),
+            proposal_key: "key".to_owned(),
+            kind: CHRONICLE_EVENT_PROPOSAL_KIND.to_owned(),
+            status: "unreviewed".to_owned(),
+            current_revision_id: Some("revision".to_owned()),
+            origin_kind: Some("enveloped".to_owned()),
+            envelope_digest: Some("digest".to_owned()),
+            payload,
+            envelope,
+            revision_number: Some(1),
+            application_count: 0,
+        }
+    }
+
+    fn seed_candidates(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            r#"INSERT INTO projects (id,title) VALUES ('project','test');
+               INSERT INTO events (id,project_id,title) VALUES
+                   ('t','project','title'),('q','project','imported'),
+                   ('s','project','renamed'),('d','project','different'),
+                   ('a1','project','many'),('a2','project','many'),
+                   ('a3','project','many'),('a4','project','many');
+               INSERT INTO narrative_proposal_sets (id,project_id,run_id,set_kind,created_at,updated_at)
+                   VALUES ('prior','project','other-run','chronicle.extract.review@1','1','1');
+               INSERT INTO narrative_proposals
+                   (id,proposal_set_id,proposal_key,kind,status,payload_json,current_revision_id,created_at,updated_at)
+                   VALUES ('origin','prior','q','chronicle.create-event@1','approved','{}','q','1','1'),
+                          ('same','prior','s','chronicle.create-event@1','rejected','{}','s','1','1'),
+                          ('different','prior','d','chronicle.create-event@1','approved','{}','d','1','1');
+               INSERT INTO narrative_proposal_revisions
+                   (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
+                   VALUES ('q','origin',1,'{"title":"imported"}',
+                           '{"effectiveMaterialBasis":{"evidenceSet":[{"sourceKey":"project:scene:x","quoteDigest":"digest"}]}}','1','test'),
+                          ('s','same',1,'{"title":"same"}','{}','1','test'),
+                          ('d','different',1,'{"title":"different"}','{}','1','test');
+               INSERT INTO narrative_proposal_decisions
+                   (id,proposal_id,revision_id,decision,decision_json,actor_kind,created_at,created_by)
+                   VALUES ('s','same','s','rejected','{"probableDuplicateChoice":"skip-as-same","existingEventId":"s"}','human','1','test'),
+                          ('d','different','d','approved','{"probableDuplicateChoice":"create-as-new","differentEventIds":["d"]}','human','1','test');
+               INSERT INTO narrative_apply_commits
+                   (id,project_id,run_id,proposal_set_id,request_id,plan_digest,status,created_at)
+                   VALUES ('c','project','other-run','prior','c','digest','applied','1');
+               INSERT INTO narrative_proposal_applications
+                   (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+                   VALUES ('a','c','origin','q','event','q','1');
+               INSERT INTO narrative_application_contributions
+                   (id,project_id,application_id,commit_id,proposal_id,revision_id,
+                    target_object_identity,field_path,target_state,created_at)
+                   VALUES ('a','project','a','c','origin','q','q','title','unchanged','1');"#,
+        )?;
+        Ok(())
+    }
+
+    fn hints(conn: &Connection, rows: &[&ProposalFacts]) -> anyhow::Result<Value> {
+        let mut targets = EventHintTargets::default();
+        for (i, row) in rows.iter().enumerate() {
+            if let (0, Some(payload), Some(envelope)) =
+                (row.application_count, &row.payload, &row.envelope)
+            {
+                targets.include(
+                    i,
+                    &row.proposal_id,
+                    &row.run_id,
+                    payload["title"].as_str(),
+                    envelope,
+                );
+            }
+        }
+        Ok(json!(targets.event_hints(conn, "project", rows.len())?))
+    }
+
+    fn titled(title: &str) -> ProposalFacts {
+        facts(Some(json!({"title": title})), Some(json!({})))
+    }
+
+    #[test]
+    fn batch_matches_single_readings_and_ordered_hints() -> anyhow::Result<()> {
+        use CandidateReading::*;
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            seed_candidates(conn)?;
+            let quote = json!({"effectiveMaterialBasis": {"evidenceSet": [
+                {"sourceKey": "project:scene:x", "quoteDigest": "digest"}
+            ]}});
+            let mut rows = [
+                titled("TITLE"),
+                titled("unmatched"),
+                facts(Some(json!({"title":"other title"})), Some(quote.clone())),
+                titled("same"),
+                facts(Some(json!({"title":"  "})), Some(quote.clone())),
+                titled("different"),
+                titled("many"),
+                titled("imported"),
+                facts(None, Some(json!({}))),
+                facts(Some(json!({"title":"title"})), None),
+                // 同じ題（大文字小文字だけ違う）の登録対象 2 件と、同じ引用の組（題は違う）。
+                titled("title"),
+                titled("Title"),
+                facts(Some(json!({"title":"quoted one"})), Some(quote.clone())),
+                facts(Some(json!({"title":"quoted two"})), Some(quote)),
+            ];
+            rows[7].application_count = 1;
+            for (i, row) in rows.iter_mut().enumerate() {
+                row.proposal_id = format!("target-{i}");
+            }
+            let refs: Vec<_> = rows.iter().map(Some).collect();
+            let readings = candidate_readings(conn, &ctx(), &refs);
+            assert_eq!(
+                readings,
+                [
+                    Candidate,
+                    NoCandidate,
+                    Candidate,
+                    Candidate,
+                    NoCandidate,
+                    Candidate,
+                    Candidate,
+                    NotRead,
+                    NotRead,
+                    NotRead,
+                    Candidate,
+                    Candidate,
+                    Candidate,
+                    Candidate,
+                ]
+            );
+            let batch = hints(conn, &rows.iter().collect::<Vec<_>>())?;
+            assert_eq!(
+                batch,
+                json!([
+                    [{"eventId":"t","reasons":["same-title"]}], [],
+                    [{"eventId":"q","reasons":["same-quote"]}],
+                    [{"eventId":"s","reasons":["previously-same"]}], [],
+                    [{"eventId":"d","reasons":["same-title","previously-different"]}],
+                    [{"eventId":"a1","reasons":["same-title"]},
+                     {"eventId":"a2","reasons":["same-title"]},
+                     {"eventId":"a3","reasons":["same-title"]}], [], [], [], [{"eventId":"t","reasons":["same-title"]}],
+                     [{"eventId":"t","reasons":["same-title"]}],
+                     [{"eventId":"q","reasons":["same-quote"]}],
+                     [{"eventId":"q","reasons":["same-quote"]}]
+                ])
+            );
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    readings[i],
+                    candidate_readings(conn, &ctx(), &[Some(row)])[0]
+                );
+                assert_eq!(batch[i], hints(conn, &[row])?[0]);
+            }
+            conn.execute_batch("DROP TABLE events")?;
+            let failed = candidate_readings(conn, &ctx(), &refs);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(failed[i], candidate_readings(conn, &ctx(), &[Some(row)])[0]);
+                match i {
+                    4 => assert_eq!(failed[i], NoCandidate),
+                    7..=9 => assert_eq!(failed[i], NotRead),
+                    _ => assert_eq!(failed[i], Unreadable),
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn reads_once_for_any_nonempty_batch_and_never_for_no_targets() -> anyhow::Result<()> {
+        HINT_READS.set(0);
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            seed_candidates(conn)?;
+            let mut applied = titled("imported");
+            applied.application_count = 1;
+            let empty = titled("\u{feff} ");
+            let missing = facts(None, None);
+            let skipped = [None, Some(&applied), Some(&empty), Some(&missing)];
+            candidate_readings(conn, &ctx(), &skipped);
+            assert_eq!(HINT_READS.get(), 0);
+            for count in [2, 10, 300] {
+                HINT_READS.set(0);
+                let rows: Vec<_> = (0..count).map(|i| titled(&format!("event-{i}"))).collect();
+                let refs: Vec<_> = rows.iter().map(Some).collect();
+                assert_eq!(
+                    candidate_readings(conn, &ctx(), &refs),
+                    vec![CandidateReading::NoCandidate; count]
+                );
+                assert_eq!(HINT_READS.get(), 1);
+            }
+
+            HINT_READS.set(0);
+            let mut proposals = [
+                json!({"proposalId":"same"}),
+                json!({"proposalId":"missing"}),
+                json!({"proposalId":"different"}),
+            ];
+            attach_bulk_approval(conn, "project", "other-run", "prior", None, &mut proposals);
+            assert_eq!(HINT_READS.get(), 1);
+            assert_eq!(
+                proposals[1]["bulkApproval"],
+                json!({"eligible": false, "reasons": ["r0-material-unavailable"]})
+            );
+            Ok(())
+        })
     }
 }

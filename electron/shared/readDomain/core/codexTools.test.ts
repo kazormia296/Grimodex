@@ -16,6 +16,7 @@ import {
 } from "../../mastraRead/ports.js";
 import { checkReadSql } from "../../mastraRead/sql.js";
 import { MAIN_READ_TABLE_SET } from "../../mastraRead/tables.js";
+import { summaryDocFromPlain } from "../../summaryDocument.js";
 import { fuseCodexHybrid } from "../features/chat/agent/codexHybridSearch.js";
 import { CHRONICLE_READ_TOOL_NAMES } from "./chronicleReadExecutors.js";
 import {
@@ -236,6 +237,9 @@ function harness(
 const ids = (result: { content: unknown }): string[] =>
   (result.content as Array<{ id: string }>).map((r) => r.id);
 
+const isVersionSelect = ({ sql }: Harness["sent"][number]) =>
+  sql.includes('"version"') && sql.includes('"name"');
+
 describe("list_codex_tags", () => {
   it.each([undefined, "char"])(
     "counts only visible project entries and keeps zero-use tags (type=%s)",
@@ -376,7 +380,105 @@ describe("result strings and shape", () => {
   });
 });
 
+// `ab` と `c` は装飾境界をまたぐ。Rust と同様に content が type より先。
+const splitSummary = JSON.stringify({
+  content: [
+    {
+      type: "paragraph",
+      content: [
+        { type: "text", text: "ab", marks: [{ type: "bold" }] },
+        { type: "text", text: "c" },
+      ],
+    },
+  ],
+  type: "doc",
+});
+
 describe("search_codex", () => {
+  it("only matches document text, across marks and regardless of key order", async () => {
+    const h = harness({
+      entries: [
+        { id: "split", name: "One", summary: splitSummary },
+        { id: "doc", name: "Two", summary: summaryDocFromPlain("ABC") },
+        { id: "null", name: "Three", summary: null },
+        { id: "foreign", name: "Four", summary: splitSummary, project: "p-b" },
+      ],
+    });
+    for (const key of ["paragraph", "type", "content"]) {
+      expect(ids(await searchCodex(h.ctx, { query: `${key} 甲` }))).toEqual([]);
+    }
+    expect(ids(await searchCodex(h.ctx, { query: "a_c 甲" }))).toEqual([
+      "split",
+      "doc",
+    ]);
+    expect(h.fts).not.toHaveBeenCalled();
+  });
+
+  it("still compares a brace-leading malformed summary as literal text", async () => {
+    const h = harness({
+      entries: [
+        { id: "doc", name: "One", summary: splitSummary },
+        { id: "broken", name: "Two", summary: '{"type":"doc"' },
+        { id: "null", name: "Three", summary: null },
+      ],
+    });
+    expect(ids(await searchCodex(h.ctx, { query: "type 甲" }))).toEqual([
+      "broken",
+    ]);
+  });
+
+  it("drops a hidden summary-only hit after applying the combined limit", async () => {
+    const h = harness({
+      entries: [
+        { id: "hidden", name: "One", summary: splitSummary, mode: "hidden" },
+        ...Array.from({ length: 20 }, (_, i) => ({
+          id: `visible-${i}`,
+          name: "Two",
+          summary: splitSummary,
+        })),
+      ],
+    });
+    expect(ids(await searchCodex(h.ctx, { query: "abc 甲" }))).toEqual(
+      Array.from({ length: 19 }, (_, i) => `visible-${i}`),
+    );
+  });
+  it.each(["検", "テスト"])(
+    "returns plain sparse and dense summaries for %s",
+    async (query) => {
+      const sparse = "<甲>\n\n乙";
+      const dense = '{"type":"doc"}';
+      const h = harness({
+        entries: [
+          { id: "sparse", name: "検索", summary: summaryDocFromPlain(sparse) },
+          { id: "dense", name: "別項目" },
+        ],
+        fts: () => [
+          { sourceType: "codex", id: "sparse", title: "", excerpt: "" },
+        ],
+        dense: () => [
+          {
+            entryId: "dense",
+            entryName: "別項目",
+            entryType: "character",
+            summary: dense,
+            score: 1,
+          },
+        ],
+        tags: false,
+      });
+      const result = await searchCodex(h.ctx, { query });
+      expect(result.content).toEqual(
+        expect.arrayContaining([
+          { id: "sparse", name: "検索", type: "character", summary: sparse },
+          { id: "dense", name: "別項目", type: "character", summary: dense },
+        ]),
+      );
+      const json = JSON.stringify(result.content);
+      expect(json).not.toContain('\\"content\\":');
+      expect(result.tokensUsed).toBe(json.length);
+    },
+  );
+
   it("asks fts for scope codex with limit 20 and the trimmed query, then the dense read with limit 30 and the same project, in that order; fts hits of other source types are dropped and the rows follow the hit order", async () => {
     const h = harness({
       fts: () => [
@@ -417,10 +519,15 @@ describe("search_codex", () => {
     expect(h.sent[0]!.params).toEqual([
       "p-a",
       ...["dragon", "ab"].flatMap((t) =>
-        Array.from({ length: 5 }, () => `%${t}%`),
+        Array.from({ length: 4 }, () => `%${t}%`),
       ),
+      "{%",
+      "%dragon%",
+      "%ab%",
       20,
     ]);
+    expect(h.sent[1]!.params).toEqual(["p-a", "{%"]);
+    expect(h.sent[1]!.sql).not.toMatch(/limit/iu);
     expect(ids(result)).toContain("pub");
   });
 
@@ -489,6 +596,18 @@ describe("search_codex", () => {
     expect(ids(result)).toEqual(expect.arrayContaining(denseIds));
     expect(ids(result)).not.toContain("v17");
     expect(ids(result)).not.toContain("h1");
+
+    h.sent.length = 0;
+    const recorded = await createCodexReadExecutors(h.ctx).search_codex(
+      { query: "dragon" },
+      true,
+      true,
+    );
+    expect(recorded.exposure).toHaveLength(17);
+    const checks = h.sent.filter(isVersionSelect);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]!.params).toHaveLength(21); // project ID + 20 final candidates
+    expect(checks[0]!.params).not.toContain("v17");
   });
 
   it("a dense hit that is not in the database is hidden; a dense summary is returned as it is for an entry that was not released; a released entry has the phase's summary", async () => {
@@ -675,7 +794,306 @@ describe("the hidden decision in list_codex_by_type, search_codex_by_tags and fi
   });
 });
 
+describe("Codex LIKE merge", () => {
+  it.each([2, 21])(
+    "keeps Q1 in order before deduplicated Q2 and cuts at 20 (%s Q1 hits)",
+    async (count) => {
+      const plain = Array.from({ length: count - 1 }, (_, i) => ({
+        id: `plain-${i}`,
+        name: "Entry",
+        summary: "test abc",
+      }));
+      const docs = [
+        { id: "only-q2", name: "One", summary: summaryDocFromPlain("abc") },
+        { id: "both", name: "abc", summary: splitSummary },
+      ];
+      const expected = ["both", ...plain.map(({ id }) => id), "only-q2"].slice(
+        0,
+        20,
+      );
+      const baseline = harness({ entries: plain });
+      expect(ids(await searchCodex(baseline.ctx, { query: "abc 甲" }))).toEqual(
+        plain.map(({ id }) => id).slice(0, 20),
+      );
+      const search = harness({ entries: [...docs, ...plain] });
+      expect(ids(await searchCodex(search.ctx, { query: "abc 甲" }))).toEqual(
+        expected,
+      );
+      const related = harness({
+        entries: [...docs, ...plain, { id: "src", name: "abc" }],
+      });
+      expect(ids(await findRelatedEntries(related.ctx, { id: "src" }))).toEqual(
+        expected,
+      );
+    },
+  );
+});
+
+describe("search_codex の露出", () => {
+  const densePub = {
+    entryId: "pub",
+    entryName: "Pub",
+    entryType: "character",
+    summary: "テストの概要",
+    score: 1,
+  };
+  const ftsHit = (id: string) => ({
+    sourceType: "codex",
+    id,
+    title: "",
+    excerpt: "",
+  });
+  it.each([
+    {
+      arm: "FTS",
+      query: "test",
+      sparse: ["pub"],
+      dense: [],
+      expected: ["pub"],
+    },
+    { arm: "LIKE", query: "概", sparse: [], dense: [], expected: ["pub"] },
+    {
+      arm: "dense",
+      query: "test",
+      sparse: [],
+      dense: [densePub],
+      expected: ["pub"],
+    },
+    {
+      arm: "混在と重複 ID",
+      query: "test",
+      sparse: ["rel", "pub"],
+      dense: [
+        densePub,
+        { ...densePub, entryId: "empty", entryName: "Empty", summary: "" },
+      ],
+      expected: ["pub", "empty", "rel"],
+    },
+  ])(
+    "$arm の最終結果に DB の版を記録し、AI に返す値は変えない",
+    async ({ query, sparse, dense, expected }) => {
+      const h = harness({
+        scene: "s3",
+        entries: [
+          {
+            id: "pub",
+            name: "Pub",
+            summary: summaryDocFromPlain(densePub.summary),
+          },
+          { id: "empty", name: "Empty" },
+          {
+            id: "rel",
+            name: "Released",
+            summary: "テストの基礎情報",
+            mode: "hidden",
+          },
+        ],
+        fts: () => sparse.map(ftsHit),
+        dense: () => dense,
+      });
+      h.sqlite.exec(`
+      update codex_entries set version = case id when 'pub' then 7 when 'empty' then 8 else 9 end;
+      update codex_entry_phases set version = 4 where id = 'ph-rel';
+    `);
+      const run = createCodexReadExecutors(h.ctx).search_codex;
+      const ordinary = await run({ query }, true);
+      expect(h.sent.filter(isVersionSelect)).toHaveLength(0);
+      expect(ordinary.exposure).toBeUndefined();
+      const ordinaryReadCount = h.sent.length;
+      h.sent.length = 0;
+      const { exposure, ...result } = await run({ query }, true, true);
+      expect(result).toStrictEqual(ordinary);
+      expect(ids(result).sort()).toEqual([...expected].sort());
+      expect(result.content).toEqual(
+        expect.arrayContaining([
+          {
+            id: "pub",
+            name: "Pub",
+            type: "character",
+            summary: densePub.summary,
+          },
+        ]),
+      );
+      for (const row of result.content as object[])
+        expect(row).not.toHaveProperty("version");
+      const items = {
+        pub: {
+          entryId: "pub",
+          entryVersion: 7,
+          appliedPhases: [],
+          released: false,
+        },
+        empty: {
+          entryId: "empty",
+          entryVersion: 8,
+          appliedPhases: [],
+          released: false,
+        },
+        rel: {
+          entryId: "rel",
+          entryVersion: 9,
+          appliedPhases: [{ phaseId: "ph-rel", phaseVersion: 4 }],
+          released: true,
+        },
+      };
+      expect(exposure).toHaveLength(expected.length);
+      expect(exposure).toEqual(
+        expect.arrayContaining(
+          expected.map((id) => items[id as keyof typeof items]),
+        ),
+      );
+      const checks = h.sent.filter(isVersionSelect);
+      expect(checks).toHaveLength(1);
+      expect(h.sent).toHaveLength(ordinaryReadCount + 1);
+      expect(checks[0]!.params).toEqual(["p-a", ...ids(result)]);
+    },
+  );
+
+  it("空の保存概要を文書に似た dense 平文の版根拠にしない", async () => {
+    const summary = '{"type":"doc"}';
+    const h = harness({
+      entries: [{ id: "pub", name: "Pub", summary: "" }],
+      dense: () => [{ ...densePub, summary }],
+    });
+    const result = await createCodexReadExecutors(h.ctx).search_codex(
+      { query: "test" },
+      true,
+      true,
+    );
+    expect(result.content).toEqual([
+      { id: "pub", name: "Pub", type: "character", summary },
+    ]);
+    expect(result.exposure).toBeUndefined();
+  });
+
+  it.each(["FTS", "LIKE", "全候補が hidden"])(
+    "%s の版照合失敗では露出だけを省き、可視性の照会失敗は握りつぶさない",
+    async (arm) => {
+      const h = harness({
+        fts: () =>
+          arm === "FTS" ? [ftsHit("pub"), ftsHit("hid")] : [ftsHit("hid")],
+      });
+      const run = createCodexReadExecutors(h.ctx).search_codex;
+      const input = { query: arm === "LIKE" ? "dr" : "dragon" };
+      const plain = await run(input);
+      expect(ids(plain)).not.toContain("hid");
+      expect(ids(plain).length === 0).toBe(arm === "全候補が hidden");
+      let failVisibility = false;
+      h.onSql.current = (sql) => {
+        if (isVersionSelect({ sql, params: [] })) throw new Error("版照合失敗");
+        if (failVisibility && sql.includes('"context_mode"'))
+          throw new Error("可視性判定失敗");
+      };
+      expect(await run(input, true, true)).toStrictEqual(plain);
+      expect(h.sent.filter(isVersionSelect)).toHaveLength(1);
+      failVisibility = true;
+      await expect(run(input, true, true)).rejects.toThrow();
+      expect(h.sent.at(-1)?.sql).toContain('"context_mode"');
+    },
+  );
+
+  it("版の select は可視性の select より先に行う", async () => {
+    const h = harness({
+      entries: [{ id: "pub", name: "Pub", summary: densePub.summary }],
+      dense: () => [densePub],
+    });
+    await createCodexReadExecutors(h.ctx).search_codex(
+      { query: "test" },
+      true,
+      true,
+    );
+    const versionRead = h.sent.findIndex(isVersionSelect);
+    const visibilityRead = h.sent.findIndex(({ sql }) =>
+      sql.includes('"context_mode"'),
+    );
+    expect(versionRead).toBeGreaterThanOrEqual(0);
+    expect(visibilityRead).toBeGreaterThan(versionRead);
+  });
+
+  it.each([
+    { field: "name", stale: { entryName: "古い名前" } },
+    { field: "summary", stale: { summary: "古い概要" } },
+    { field: "type", stale: { entryType: "place" } },
+  ])(
+    "dense の $field だけが古ければ、sparse に同じ ID があっても露出欄を付けない",
+    async ({ stale }) => {
+      const h = harness({
+        entries: [{ id: "pub", name: "Pub", summary: densePub.summary }],
+        fts: () => [ftsHit("pub")],
+        dense: () => [{ ...densePub, ...stale }],
+      });
+      const run = createCodexReadExecutors(h.ctx).search_codex;
+      const result = await run({ query: "test" }, true, true);
+      expect(ids(result)).toEqual(["pub"]);
+      expect(result.exposure).toBeUndefined();
+
+      h.sqlite.exec(
+        "update codex_entries set context_mode = 'hidden' where id = 'pub'",
+      );
+      const hidden = await run({ query: "test" }, true, true);
+      expect(hidden.content).toEqual([]);
+      expect(hidden.exposure).toEqual([]);
+    },
+  );
+
+  it.each([false, true])(
+    "版の照合時に行がなければ版を記録しない（可視性の読みで出現: %s）",
+    async (appears) => {
+      const h = harness({ entries: [], dense: () => [densePub] });
+      if (appears) {
+        h.onSql.current = (sql) => {
+          if (sql.includes('"context_mode"')) {
+            h.sqlite
+              .prepare(
+                "insert into codex_entries (id, project_id, name, summary, created_at, updated_at, version) values (?, 'p-a', ?, ?, ?, ?, 8)",
+              )
+              .run(
+                densePub.entryId,
+                densePub.entryName,
+                densePub.summary,
+                T,
+                T,
+              );
+          }
+        };
+      }
+      const result = await createCodexReadExecutors(h.ctx).search_codex(
+        { query: "test" },
+        true,
+        true,
+      );
+      expect(ids(result)).toEqual(appears ? ["pub"] : []);
+      expect(result.exposure).toEqual(appears ? undefined : []);
+    },
+  );
+});
+
 describe("find_related_entries", () => {
+  it("matches the source's name and aliases against document text, with project, type and self filters", async () => {
+    const h = harness({
+      entries: [
+        { id: "src", name: "ABC", summary: splitSummary, aliases: '["def"]' },
+        { id: "split", name: "One", summary: splitSummary },
+        { id: "doc", name: "Two", summary: summaryDocFromPlain("def") },
+        { id: "foreign", name: "Three", summary: splitSummary, project: "p-b" },
+        { id: "place", name: "Four", summary: splitSummary, type: "place" },
+        { id: "hidden", name: "Five", summary: splitSummary, mode: "hidden" },
+      ],
+    });
+    expect(
+      ids(await findRelatedEntries(h.ctx, { id: "src", type: "character" })),
+    ).toEqual(["split", "doc"]);
+  });
+
+  it("does not match document structure to the source's name or aliases", async () => {
+    const h = harness({
+      entries: [
+        { id: "src", name: "paragraph", aliases: '["type","content"]' },
+        { id: "doc", name: "Test", summary: splitSummary },
+      ],
+    });
+    expect(ids(await findRelatedEntries(h.ctx, { id: "src" }))).toEqual([]);
+  });
   const dragonEntries: Entry[] = [
     {
       id: "src",
@@ -719,16 +1137,21 @@ describe("find_related_entries", () => {
       id: "src",
       type: " place ",
     });
-    const related = h.sent.find((s) => /like/iu.test(s.sql))!;
-    expect(related.params).toEqual([
+    const [related, candidates] = h.sent.filter((s) => /like/iu.test(s.sql));
+    expect(related!.params).toEqual([
       "p-a",
       "src",
-      ...["Dragon", "Wyrm"].flatMap((t) =>
-        Array.from({ length: 4 }, () => `%${t}%`),
-      ),
       "place",
+      ...["Dragon", "Wyrm"].flatMap((t) =>
+        Array.from({ length: 3 }, () => `%${t}%`),
+      ),
+      "{%",
+      "%Dragon%",
+      "%Wyrm%",
       20,
     ]);
+    expect(candidates!.params).toEqual(["p-a", "src", "place", "{%"]);
+    expect(candidates!.sql).not.toMatch(/limit/iu);
     expect(ids(result)).toEqual(["r1"]);
     expect(result.summary).toBe("1 related to Dragon (type=place)");
     const none = await findRelatedEntries(

@@ -148,17 +148,17 @@ fn merge_codex_authorship_spans(
     } = merge;
     if update_summary && update_content {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
             params![entry_id],
         )?;
     } else if update_summary {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND model = ?2",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
             params![entry_id, LANE_SUMMARY_MODEL],
         )?;
     } else if update_content {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND model = ?2",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
             params![entry_id, LANE_CONTENT_MODEL],
         )?;
     }
@@ -249,7 +249,7 @@ pub fn tracked_codex_create_in_tx(
     )?;
 
     let after_base = codex_snapshot_json(conn, input.entry_id)?;
-    let after_snapshot = codex_update_after_snapshot(conn, input.entry_id, &after_base)?;
+    let after_snapshot = codex_update_after_snapshot(conn, input.entry_id, &after_base, true)?;
     let change_payload = json!({
         "type": input.type_slug,
         "name": input.name,
@@ -318,7 +318,16 @@ pub fn tracked_codex_update_in_tx(
         )
         .context("codex entry not found")?;
 
-    let before_row = codex_update_before_snapshot(conn, input.entry_id, &before_base)?;
+    let record_time = input.authorship_spans.is_some_and(|spans| {
+        input.summary.is_some()
+            || spans.iter().any(|span| {
+                span_lane_model(span)
+                    .or(span.model.as_deref())
+                    .or(input.model)
+                    == Some(LANE_SUMMARY_MODEL)
+            })
+    });
+    let before_row = codex_update_before_snapshot(conn, input.entry_id, &before_base, record_time)?;
 
     if db_version != input.expected_base_version {
         anyhow::bail!(
@@ -405,7 +414,7 @@ pub fn tracked_codex_update_in_tx(
     }
 
     let after_base = codex_snapshot_json(conn, input.entry_id)?;
-    let after_row = codex_update_after_snapshot(conn, input.entry_id, &after_base)?;
+    let after_row = codex_update_after_snapshot(conn, input.entry_id, &after_base, record_time)?;
     let fields: Vec<&str> = [
         input.name.map(|_| "name"),
         input.summary.map(|_| "summary"),
@@ -540,6 +549,8 @@ mod tests {
              CREATE TABLE authorship_spans (
                 id TEXT PRIMARY KEY,
                 codex_entry_id TEXT,
+                phase_id TEXT,
+                detail_value_id TEXT,
                 snippet_id TEXT,
                 from_pos INTEGER NOT NULL,
                 to_pos INTEGER NOT NULL,
@@ -604,6 +615,47 @@ mod tests {
             .collect();
         keys.sort();
         keys
+    }
+
+    #[test]
+    fn tracked_rename_omits_summary_time_but_consumption_records_it() {
+        let conn = setup_conn();
+        conn.execute_batch(
+            "INSERT INTO codex_entries (id, project_id, type, name) VALUES ('e1', 'p1', 'lore', 'A');
+             INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source, model, timestamp)
+             VALUES ('s', 'e1', 0, 2, 'ai', '__lane_summary__', '2001-02-03T04:05:06Z');",
+        ).unwrap();
+        for consume in [false, true] {
+            let result = tracked_codex_update(
+                &conn,
+                TrackedCodexUpdateInput {
+                    project_id: "p1",
+                    session_id: "sess",
+                    surface: "test",
+                    entry_id: "e1",
+                    expected_base_version: if consume { 2 } else { 1 },
+                    name: Some("B"),
+                    summary: consume.then_some("new"),
+                    content: None,
+                    aliases: None,
+                    model: None,
+                    chat_message_id: None,
+                    trace_id: None,
+                    authorship_spans: consume.then_some(&[]),
+                    tags: None,
+                },
+            )
+            .unwrap();
+            let (before, after): (String, String) = conn
+                .query_row(
+                    "SELECT before_json, after_json FROM undo_journal WHERE id = ?1",
+                    [result.undo_journal_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(before.contains("2001-02-03T04:05:06Z"), consume);
+            assert!(!after.contains("timestamp"));
+        }
     }
 
     #[test]

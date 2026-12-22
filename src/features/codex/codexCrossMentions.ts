@@ -1,3 +1,4 @@
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "./api";
 import {
   createCodexMatcher,
@@ -36,7 +37,7 @@ export function getEntryScanText(entry: {
   const cached = plainTextCache.get(entry.id);
   if (cached && cached.stamp === entry.updatedAt) return cached.text;
   const text =
-    `${entry.summary ?? ""}\n${extractPlainText(entry.content)}`.trim();
+    `${summaryPlain(entry.summary ?? "")}\n${extractPlainText(entry.content)}`.trim();
   plainTextCache.set(entry.id, { stamp: entry.updatedAt, text });
   return text;
 }

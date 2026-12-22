@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 const h = vi.hoisted(() => ({
   rows: [] as Array<{
@@ -38,6 +39,7 @@ vi.mock("@/db/client", async () => {
 import {
   dropCodexHiddenFromAi,
   listCodexIdsHiddenFromAi,
+  resolveCodexForAi,
   visibleCodexIdsForAi,
 } from "./codexHiddenFromAi";
 import { usePhaseStore } from "../phaseStore";
@@ -69,6 +71,16 @@ describe("listCodexIdsHiddenFromAi", () => {
       entryIds: ["m", "h", "u", "gone"],
     });
     expect([...hidden].sort()).toEqual(["gone", "h", "u"]);
+  });
+
+  it("projects plain AI text without modifying the loaded summary", async () => {
+    const summary = summaryDocFromPlain("テストの概要");
+    const row = { id: "visible", contextMode: "always", summary };
+    h.rows.push(row);
+    const result = await resolveCodexForAi({ entryIds: [row.id, "h"] });
+    expect(result.texts.get(row.id)?.summary).toBe("テストの概要");
+    expect(result.texts.has("h")).toBe(false);
+    expect(row.summary).toBe(summary);
   });
 
   it("空の入力は DB を引かず空", async () => {

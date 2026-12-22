@@ -19,6 +19,7 @@ type ConsumedCapability = Call & {
   readonly mainOwnedProvenanceId: string;
   readonly ledgerCall?: AgentLedgerCall;
   readonly origin?: "approval-exchange";
+  readonly issuer?: "mastra";
 };
 export interface AgentLedgerIssuer {
   settle: ReturnType<typeof createAgentLedgerSettle>;
@@ -134,8 +135,18 @@ export function createAgentLedgerSettle(
     beginInvoke(command: string, ownerIsCurrent: () => boolean) {
       if (!commands.has(command)) return undefined;
       let bound: { call: AgentLedgerCall; provenanceId: string } | undefined;
+      let mastraIssued = false;
       return {
         bindCapability(capability: ConsumedCapability) {
+          // Mastra の画面委譲は legacy の再開台帳に載らない（DR-A3R-31）。
+          if (
+            capability.issuer === "mastra" &&
+            (capability.toolName === "apply_ai_tree_plan" ||
+              capability.toolName === "propose_scene_body")
+          ) {
+            mastraIssued = true;
+            return;
+          }
           const call =
             capability.ledgerCall ??
             (capability.origin === "approval-exchange"
@@ -147,6 +158,7 @@ export function createAgentLedgerSettle(
         assertAdmitted(args: CommandArgs) {
           if (
             !bound &&
+            !mastraIssued &&
             !(
               isRecord(args.payload) &&
               args.payload.authorityRoute === "history-replay"

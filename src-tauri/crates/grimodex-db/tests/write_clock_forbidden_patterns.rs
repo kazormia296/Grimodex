@@ -97,17 +97,6 @@ const ALLOWLIST: &[Allowed] = &[
                  製品の lib／napi には入らず、READ_ONLY で開いた複製元を新しい file へ写すだけで、\
                  既存 DB には書かない",
     },
-    Allowed {
-        file: "src-tauri/crates/grimodex-db/src/migrate.rs",
-        rule: Rule::WritableSchemaOn,
-        snippet: "pragma_update(None, \"writable_schema\", true)",
-        count: 4,
-        reason: "過去の版の one-shot migration 4 本（typo／intent／timeline／impact_review の CHECK \
-                 widening。`verify_post_effect_category_migration` の呼び出し元）。post_effect_runs／\
-                 post_effect_annotations の `sqlite_master.sql` の CHECK 文字列だけを書き換え、\
-                 すぐ writable_schema を false に戻す。TRIGGER は触らず、clock の install は \
-                 この後（stamp の直前）で表の実態から作り直すので、clock を迂回しない",
-    },
 ];
 
 // ---------------------------------------------------------------------------

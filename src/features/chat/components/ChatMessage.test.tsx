@@ -69,7 +69,10 @@ vi.mock("./ChatMessageActions", () => ({
     </>
   ),
 }));
-vi.mock("./MessageBadge", () => ({ MessageBadge: () => null }));
+vi.mock("./MessageBadge", () => ({
+  MessageBadge: ({ stopReason }: { stopReason?: "approval_timeout" }) =>
+    stopReason && <span data-testid="stop-reason">{stopReason}</span>,
+}));
 vi.mock("./ToolCallBlock", () => ({ ToolCallBlock: () => null }));
 vi.mock("./SettingProposalCard", () => ({
   SettingProposalCard: ({ proposal }: { proposal: { id: string } }) => (
@@ -418,5 +421,41 @@ describe("ChatMessage — 出力の打ち切りの注記", () => {
   it("印が無ければ出さない", () => {
     renderMsg({ metadata: JSON.stringify({ tool_calls: [] }) });
     expect(screen.queryByTestId("output-truncated-m1")).toBeNull();
+  });
+});
+
+describe("ChatMessage — 承認満了の印", () => {
+  const metadata = JSON.stringify({
+    stopped: true,
+    stop_reason: "approval_timeout",
+  });
+
+  it("本文が空ならモデル名や吹き出しを出さず理由の印を見せる", () => {
+    renderMsg({ content: "", metadata });
+    const row = screen.getByTestId("chat-message-m1");
+    expect(screen.getByTestId("stop-reason").textContent).toBe(
+      "approval_timeout",
+    );
+    expect(row.querySelector(".bg-muted, .prose")).toBeNull();
+    expect(row.textContent).toBe("approval_timeout");
+  });
+
+  it("本文があれば吹き出しに本文と理由の印を残す", () => {
+    renderMsg({ metadata });
+    expect(
+      screen
+        .getByText("本文テキスト")
+        .closest(".bg-muted")
+        ?.contains(screen.getByTestId("stop-reason")),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["ユーザー行", { role: "user", metadata }],
+    ["理由の無い停止行", { metadata: JSON.stringify({ stopped: true }) }],
+  ] as const)("%s には理由の印を付けない", (_label, overrides) => {
+    renderMsg(overrides);
+    expect(screen.getByText("本文テキスト")).toBeTruthy();
+    expect(screen.queryByTestId("stop-reason")).toBeNull();
   });
 });

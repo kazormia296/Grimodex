@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { RuntimeCapabilitiesProvider } from "@/runtime/runtimeCapabilitiesContext";
 import { AiCategory } from "./AiCategory";
 
@@ -24,6 +30,7 @@ const aiStoreFixture = vi.hoisted(() => ({
   },
   models: [] as Array<Record<string, unknown>>,
   saveSettings: vi.fn(),
+  setSetting: vi.fn(),
   setModelInfoAutoUpdate: vi.fn(),
 }));
 
@@ -133,7 +140,7 @@ vi.mock("@/features/settings/settingsStore", () => {
       parseFloat(cache[key] ?? String(def)),
     getBoolean: (key: string, def: boolean) =>
       cache[key] === "true" ? true : cache[key] === "false" ? false : def,
-    set: vi.fn(),
+    set: aiStoreFixture.setSetting,
   };
   // selector 購読（useSettingsStore((s) => ...)）と whole-store の両方に対応する。
   return {
@@ -144,6 +151,7 @@ vi.mock("@/features/settings/settingsStore", () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  aiStoreFixture.saveSettings.mockResolvedValue(true);
   aiStoreFixture.settings = {
     provider: "anthropic",
     model: "claude-sonnet-4-6",
@@ -164,6 +172,25 @@ function renderDesktopAiCategory() {
     </RuntimeCapabilitiesProvider>,
   );
 }
+
+it.each([false, true])(
+  "updates model history only after a successful provider switch (%s)",
+  async (saved) => {
+    let finish!: (result: boolean) => void;
+    aiStoreFixture.saveSettings.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    renderDesktopAiCategory();
+    fireEvent.click(screen.getByRole("button", { name: "OpenAI" }));
+    expect(aiStoreFixture.saveSettings).toHaveBeenCalled();
+    expect(aiStoreFixture.setSetting).not.toHaveBeenCalled();
+    await act(async () => finish(saved));
+    expect(aiStoreFixture.setSetting).toHaveBeenCalledTimes(saved ? 1 : 0);
+  },
+);
 
 describe("AiCategory — Beat セクション", () => {
   it("Beat AI integration セクションが描画される", () => {

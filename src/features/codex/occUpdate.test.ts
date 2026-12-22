@@ -53,8 +53,10 @@ vi.mock("@/features/foreshadow/authoritativeRows", () => ({
     publishAuthoritativeForeshadowRowsMock(...args),
 }));
 
+import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { updateCodexEntry } from "./api";
 import { CodexVersionConflictError } from "./occ";
+import { writtenVersionOf } from "./writtenVersion";
 
 const currentEntry = {
   id: "e1",
@@ -77,12 +79,30 @@ beforeEach(() => {
     undoJournalId: "native-journal",
     relatedForeshadows: [],
   });
+  vi.mocked(scheduleCodexIndex).mockClear();
   scheduleImeExportRefreshMock.mockReset();
   publishAuthoritativeForeshadowRowsMock.mockReset();
   selectQueue = [];
 });
 
 describe("updateCodexEntry OCC (base_version)", () => {
+  it("書込みが返した版を、読み直した行の版とは別に添える（行の写しには混ざらない）", async () => {
+    // 書込みが作ったのは 3。読み直すまでの間に、外の書込みが 4 にしている。
+    selectQueue.push([currentEntry], [{ ...currentEntry, version: 4 }]);
+
+    const result = await updateCodexEntry(
+      "p",
+      "e1",
+      { contextMode: "always" },
+      { baseVersion: 2 },
+    );
+
+    expect(result?.version).toBe(4);
+    expect(writtenVersionOf(result!)).toBe(3);
+    expect(Object.keys(result!)).not.toContain("__writtenVersion");
+    expect(writtenVersionOf({ ...result! })).toBe(4);
+  });
+
   it("baseVersion 一致で typed writer を呼び、永続化後の version を返す", async () => {
     const content = JSON.stringify({
       type: "doc",
@@ -125,6 +145,15 @@ describe("updateCodexEntry OCC (base_version)", () => {
     });
     expect(Object.keys(result ?? {})).not.toContain("__writeReceipt");
     expect(JSON.stringify(result)).not.toContain("__writeReceipt");
+  });
+
+  it("種別だけの保存でも意味検索の再索引を予約する", async () => {
+    selectQueue.push(
+      [{ ...currentEntry, type: "character" }],
+      [{ ...currentEntry, type: "location", version: 3 }],
+    );
+    await updateCodexEntry("p", "e1", { type: "location" }, { baseVersion: 2 });
+    expect(scheduleCodexIndex).toHaveBeenCalledExactlyOnceWith("e1");
   });
 
   it("publishes linked Foreshadow dirty rows returned by the same native write", async () => {

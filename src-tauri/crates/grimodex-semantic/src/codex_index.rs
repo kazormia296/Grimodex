@@ -23,7 +23,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::chunker::extract_paragraph_texts;
-use grimodex_db::Database;
+use grimodex_db::{summary_document::summary_plain, Database};
 
 /// upsert の結果。codex は 1 entry 1 ベクトルなので Indexed は 0 か 1。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +58,7 @@ fn codex_body_plaintext(content: &str) -> String {
 
 /// 埋め込み対象テキストを組み立てる: `name。aliases。summary。本文(平文)`。
 /// 空フィールドは除外、区切りは「。」(eval-codex-recall.py の `doc_for` と同形)。
+/// `summary` は平文（呼び手が保存値を `summary_plain` に通す）。
 pub fn build_codex_embed_text(name: &str, aliases: &str, summary: &str, content: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !name.is_empty() {
@@ -80,6 +81,7 @@ pub fn build_codex_embed_text(name: &str, aliases: &str, summary: &str, content:
 /// entry の DB 状態から決定的に hash を出す。`read_codex_for_index` (read 時) と
 /// `upsert_codex_chunk` (TX 内 re-check) が同じ入力で同じ hash を出すための正本。
 /// notes は埋め込み対象外なので hash にも含めない。
+/// `summary` は平文（呼び手が保存値を `summary_plain` に通す）。
 pub fn compute_codex_content_hash(
     name: &str,
     aliases: &str,
@@ -119,6 +121,7 @@ pub fn read_codex_for_index(db: &Database, entry_id: &str) -> Result<Option<(Str
         Ok(v)
     })?;
     Ok(row.map(|(name, aliases, summary, content)| {
+        let summary = summary_plain(&summary);
         let text = build_codex_embed_text(&name, &aliases, &summary, &content);
         let hash = compute_codex_content_hash(&name, &aliases, &summary, &content);
         (text, hash)
@@ -172,6 +175,7 @@ pub fn upsert_codex_chunk(
             return Ok(CodexUpsertOutcome::SkippedMissing);
         };
 
+        let summary = summary_plain(&summary);
         let current_hash = compute_codex_content_hash(&name, &aliases, &summary, &content);
         if current_hash != expected_hash {
             return Ok(CodexUpsertOutcome::SkippedHashMismatch);
@@ -310,6 +314,7 @@ pub fn embed_codex_text(embedder: &mut crate::embedding::Embedder, text: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grimodex_db::summary_document::summary_doc_from_plain;
 
     fn mem_db() -> Database {
         crate::test_support::current_schema_memory().expect("current-schema fixture")
@@ -385,6 +390,47 @@ mod tests {
         assert_ne!(base, compute_codex_content_hash("n", "a", "S", "c"));
         assert_ne!(base, compute_codex_content_hash("n", "a", "s", "C"));
         assert_eq!(base.len(), 64);
+    }
+
+    #[test]
+    fn summary_document_keeps_index_text_and_hash() {
+        let db = mem_db();
+        let plain = "テストの概要";
+        let doc = summary_doc_from_plain(plain);
+        seed_codex(&db, "p1", "plain", "character", "テスト", plain, "{}");
+        seed_codex(&db, "p1", "doc", "character", "テスト", &doc, "{}");
+
+        let indexed_plain = read_codex_for_index(&db, "plain").unwrap().unwrap();
+        assert_eq!(indexed_plain.0, "テスト。テストの概要");
+        assert_eq!(
+            indexed_plain.1,
+            "a642a47cd087d64e9db6983c98bda6dd2d9991296ca785039f3672c4f4b6ca9f"
+        );
+        assert_eq!(
+            read_codex_for_index(&db, "doc").unwrap().unwrap(),
+            indexed_plain
+        );
+    }
+
+    #[test]
+    fn summary_document_keeps_upsert_hash_match() {
+        let db = mem_db();
+        let plain = "テストの概要";
+        seed_codex(&db, "p1", "c1", "character", "テスト", plain, "{}");
+        let (text, hash) = read_codex_for_index(&db, "c1").unwrap().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET summary = ? WHERE id = 'c1'",
+                [summary_doc_from_plain(plain)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let out =
+            upsert_codex_chunk(&db, "c1", &hash, &emb_bytes(8, 0.1), &text, "m", 8, "v1").unwrap();
+        assert_eq!(out, CodexUpsertOutcome::Indexed(1));
+        assert_eq!(count_chunks(&db, "c1"), 1);
     }
 
     #[test]

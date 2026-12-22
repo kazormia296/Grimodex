@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useReducer, useSyncExternalStore } from "react";
 import type { Editor } from "@tiptap/react";
 import { useLicenseWriteRestricted } from "./gate";
 import {
@@ -60,11 +60,13 @@ export function useLicenseEditableSync(
         : false,
     () => false,
   );
+  const leased = isExclusiveDocumentLeaseActive(documentKey);
+  const [, redraw] = useReducer((count: number) => count + 1, 0);
   const readOnly =
     restricted ||
     forceReadOnly ||
     quiescenceLeaseActive ||
-    isExclusiveDocumentLeaseActive(documentKey) ||
+    leased ||
     timelapseReplacementFenceActive;
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
@@ -93,6 +95,8 @@ export function useLicenseEditableSync(
     // と合わせて acquisition〜commit の TOCTOU を閉じる。
     const syncEditable = () => {
       if (editor.isDestroyed) return;
+      // 排他の中で描いた戻り値（入力のガードが使う）は残るので、解けたら描き直す。
+      if (leased && !isExclusiveDocumentLeaseActive(documentKey)) redraw();
       applyEditable(
         !(
           restricted ||
@@ -119,6 +123,7 @@ export function useLicenseEditableSync(
     // editor becomes non-editable during the fence notification itself.
     const unsubscribeTimelapse =
       subscribeTimelapseReplacementFence(syncEditable);
+    syncEditable(); // 描画から購読までの間に解けた分。
     return () => {
       unsubscribeQuiescence();
       unsubscribeDocument();
@@ -128,6 +133,7 @@ export function useLicenseEditableSync(
     documentKey,
     editor,
     forceReadOnly,
+    leased,
     loadedProjectId,
     readOnly,
     restricted,

@@ -1,5 +1,6 @@
-import { useSyncExternalStore } from "react";
-import { Toaster } from "sonner";
+import { useEffect, useSyncExternalStore } from "react";
+import { toast, Toaster } from "sonner";
+import { takeNoticeLeftForReload } from "@/lib/noticeAfterReload";
 
 /**
  * Where the app's toasts appear (DR-PUBG-35-1).
@@ -35,6 +36,13 @@ function snapshot(): boolean {
 
 export function AppToaster() {
   const phone = useSyncExternalStore(subscribe, snapshot, () => false);
+  // Runs after the Toaster below has subscribed (child effects run first).
+  useEffect(() => {
+    const notice = takeNoticeLeftForReload();
+    if (notice) {
+      toast.error(notice.title, { description: notice.description });
+    }
+  }, []);
   // One Toaster in both layouts, so a toast on screen survives a window
   // resize across the breakpoint.
   return (

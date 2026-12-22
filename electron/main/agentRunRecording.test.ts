@@ -37,7 +37,12 @@ function makeSender(id = turn.senderId, destroyed = false) {
 function fixture({
   enabled = true,
   shutdownDeadlineMs,
-}: { enabled?: boolean; shutdownDeadlineMs?: number } = {}) {
+  approvalRuns,
+}: {
+  enabled?: boolean;
+  shutdownDeadlineMs?: number;
+  approvalRuns?: Parameters<typeof createAgentRunRecording>[0]["approvalRuns"];
+} = {}) {
   const noop = vi.fn(async () => "null");
   const backend = {
     agentRunStart: vi.fn(async () =>
@@ -81,8 +86,29 @@ function fixture({
     lifecycleDeps,
     isQuitting,
     shutdownDeadlineMs,
+    approvalRuns,
   });
   return { ...recording, backend, lifecycleDeps, isEnabled, isQuitting, warn };
+}
+
+function approvalWaits() {
+  return { close: vi.fn(), closeSender: vi.fn(), closeAll: vi.fn() };
+}
+
+/** 記録済みの回を 1 つ持つ組み立て。中断の書込みは成功する。 */
+async function recordedFixture(waits = approvalWaits()) {
+  const built = fixture({ approvalRuns: waits });
+  built.backend.agentRunInterrupt.mockImplementation(async () =>
+    JSON.stringify({
+      runId: "private-run",
+      version: 1,
+      status: "interrupted",
+    }),
+  );
+  await expect(built.recorder.start(turn)).resolves.toMatchObject({
+    kind: "recorded",
+  });
+  return { ...built, waits };
 }
 
 afterEach(() => {
@@ -406,6 +432,180 @@ describe("watchSender", () => {
       expect(warn.mock.calls).toEqual([
         ["AGENT_RUN_SENDER_LOST_INTERRUPT_FAILED"],
       ]);
+    } finally {
+      await lease.resume(false);
+    }
+  });
+});
+
+describe("承認の待ちの解除", () => {
+  it("経路と記録器が同じ持ち主を受け、渡さなければ欄を作らない", () => {
+    const waits = approvalWaits();
+    expect(fixture({ approvalRuns: waits }).lifecycle.approvalRuns).toBe(waits);
+    expect(fixture().lifecycle).not.toHaveProperty("approvalRuns");
+  });
+
+  it("窓の中断は、記録の中断より先にその窓の待ちを解く", async () => {
+    const { recorder, backend, waits } = await recordedFixture();
+    await recorder.interruptSender(turn.senderId, "renderer_lost");
+    expect(waits.closeSender).toHaveBeenCalledExactlyOnceWith(turn.senderId);
+    expect(waits.closeAll).not.toHaveBeenCalled();
+    expect(waits.closeSender.mock.invocationCallOrder[0]).toBeLessThan(
+      backend.agentRunInterrupt.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("窓が消えた通知でも、その窓の待ちを解く", async () => {
+    const { watchSender, waits } = await recordedFixture();
+    const sender = makeSender();
+    watchSender(sender);
+    sender.emit("render-process-gone");
+    expect(waits.closeSender).toHaveBeenCalledExactlyOnceWith(turn.senderId);
+  });
+
+  it.each([
+    [
+      "interruptAll",
+      (recorder: ReturnType<typeof fixture>["recorder"]) =>
+        recorder.interruptAll("workspace_switched"),
+    ],
+    [
+      "interruptForSwitch",
+      (recorder: ReturnType<typeof fixture>["recorder"]) =>
+        recorder.interruptForSwitch("workspace_switched"),
+    ],
+    [
+      "beginSwitch",
+      (recorder: ReturnType<typeof fixture>["recorder"]) =>
+        recorder.beginSwitch("workspace_switched"),
+    ],
+  ])("%s は、記録の中断より先に全部の待ちを解く", async (_name, interrupt) => {
+    const { recorder, backend, waits } = await recordedFixture();
+    const result = interrupt(recorder);
+    // 呼んだ時点で解いている（記録の書込みを待たない）。
+    expect(waits.closeAll).toHaveBeenCalledTimes(1);
+    await result;
+    expect(backend.agentRunInterrupt).toHaveBeenCalledTimes(1);
+    expect(waits.closeAll.mock.invocationCallOrder[0]).toBeLessThan(
+      backend.agentRunInterrupt.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("終了の処理でも全部の待ちを解く", async () => {
+    const { shutdown, waits } = await recordedFixture();
+    await shutdown();
+    expect(waits.closeAll).toHaveBeenCalled();
+  });
+
+  it("口が投げても、記録の中断は続ける", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const waits = approvalWaits();
+    waits.closeSender.mockImplementation(() => {
+      throw privateError;
+    });
+    const { recorder, backend } = await recordedFixture(waits);
+    await expect(
+      recorder.interruptSender(turn.senderId, "renderer_lost"),
+    ).resolves.toEqual([]);
+    expect(backend.agentRunInterrupt).toHaveBeenCalledTimes(1);
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      "AGENT_RUN_APPROVAL_RELEASE_FAILED",
+    );
+    warning.mockRestore();
+  });
+});
+
+describe("interruptForProfile", () => {
+  it("旗が閉じていれば中断を依頼せず、Native も呼ばない", async () => {
+    const { backend, isEnabled, recorder, interruptForProfile } = fixture({
+      enabled: false,
+    });
+    const interruptAll = vi.spyOn(recorder, "interruptAll");
+    const result = interruptForProfile();
+    isEnabled.mockReturnValue(true);
+    await expect(result).resolves.toBeUndefined();
+    expect(interruptAll).not.toHaveBeenCalled();
+    for (const method of Object.values(backend)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+  });
+
+  it("記録済みの回を profile_switched で中断し、承認の待ちを先に解く", async () => {
+    const waits = approvalWaits();
+    const { backend, interruptForProfile, warn } = await recordedFixture(waits);
+    await expect(interruptForProfile()).resolves.toBeUndefined();
+    expect(backend.agentRunInterrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reason: "profile_switched" }),
+    );
+    expect(waits.closeAll).toHaveBeenCalledTimes(1);
+    expect(waits.closeAll.mock.invocationCallOrder[0]).toBeLessThan(
+      backend.agentRunInterrupt.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("同時の呼びと forceStop の再呼びで、中断は一度だけ", async () => {
+    const { recorder, interruptForProfile, warn } = fixture();
+    const interruptAll = vi.spyOn(recorder, "interruptAll");
+    const result = interruptForProfile();
+    const concurrent = interruptForProfile();
+    await expect(result).resolves.toBeUndefined();
+    const retry = interruptForProfile();
+    await expect(retry).resolves.toBeUndefined();
+    expect(interruptAll.mock.calls).toEqual([["profile_switched"]]);
+    expect(concurrent).toBe(result);
+    expect(retry).toBe(result);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("未確定の中断を符号だけで記録する", async () => {
+    const { recorder, interruptForProfile, warn } = fixture();
+    vi.spyOn(recorder, "interruptAll").mockResolvedValue(["private-run"]);
+    await interruptForProfile();
+    expect(warn.mock.calls).toEqual([
+      ["AGENT_RUN_PROFILE_INTERRUPT_UNSETTLED"],
+    ]);
+  });
+
+  it("期限で返し、後着した失敗は処理して符号だけを記録する", async () => {
+    vi.useFakeTimers();
+    const { recorder, interruptForProfile, warn } = fixture({
+      shutdownDeadlineMs: 25,
+    });
+    let rejectInterrupt!: (error: Error) => void;
+    const interruptAll = vi.spyOn(recorder, "interruptAll").mockReturnValue(
+      new Promise<string[]>((_, reject) => {
+        rejectInterrupt = reject;
+      }),
+    );
+    const result = interruptForProfile();
+    await vi.advanceTimersByTimeAsync(24);
+    expect(warn).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(result).resolves.toBeUndefined();
+    rejectInterrupt(privateError);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(warn.mock.calls).toEqual([["AGENT_RUN_PROFILE_INTERRUPT_TIMEOUT"]]);
+    await expect(interruptForProfile()).resolves.toBeUndefined();
+    expect(interruptAll).toHaveBeenCalledTimes(1);
+  });
+
+  it("例外でも返し、符号だけを記録する", async () => {
+    const { recorder, interruptForProfile, warn } = fixture();
+    vi.spyOn(recorder, "interruptAll").mockImplementation(() => {
+      throw privateError;
+    });
+    await expect(interruptForProfile()).resolves.toBeUndefined();
+    expect(warn.mock.calls).toEqual([["AGENT_RUN_PROFILE_INTERRUPT_FAILED"]]);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
+  });
+
+  it("workspace 切替の受付停止中は、中断を断られても返し、符号だけを記録する", async () => {
+    const { recorder, interruptForProfile, warn } = fixture();
+    const lease = await recorder.beginSwitch("workspace_switched");
+    try {
+      await expect(interruptForProfile()).resolves.toBeUndefined();
+      expect(warn.mock.calls).toEqual([["AGENT_RUN_PROFILE_INTERRUPT_FAILED"]]);
     } finally {
       await lease.resume(false);
     }

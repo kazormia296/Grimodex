@@ -10,7 +10,9 @@ import {
  */
 export function createDefaultContextPlannerDeps(
   sources: Pick<ContextPlannerDeps, "collectRequiredSceneContext"> &
-    Partial<Pick<ContextPlannerDeps, "collectOptionalSceneContext">>,
+    Partial<
+      Pick<ContextPlannerDeps, "collectOptionalSceneContext" | "renderPrompt">
+    >,
 ): ContextPlannerDeps {
   return createContextPlannerDeps({
     ensureTokenizer,

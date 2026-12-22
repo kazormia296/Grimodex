@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { shallow } from "zustand/shallow";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import * as api from "./api";
@@ -31,9 +32,17 @@ import {
   addPinnedCodex,
   removePinnedCodex,
 } from "./codexQuickPinApi";
-import { recomputeCodexSceneOrder } from "@/features/codex/phaseProjection";
+import {
+  readScenePhase,
+  recomputeCodexSceneOrder,
+} from "@/features/codex/phaseProjection";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
+import {
+  APPROVED_BY_GATE,
+  requestDeleteConfirm,
+  type DeleteNodeOptions,
+} from "./deleteConfirmGate";
 import { moveTreeNode } from "@/application/tree/moveTreeNode";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
@@ -51,7 +60,7 @@ import {
   isCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import {
-  hasExternalEditConflictForId,
+  hasExternalEditConflictForCenterTab,
   hasExternalEditConflictForKind,
 } from "@/lib/externalEditConflictRegistry";
 import {
@@ -71,8 +80,15 @@ import {
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { publishSceneAuthorityCommit } from "@/application/tree/sceneAuthorityRegistry";
 import { tryAcquireTreeTopologyMutationLease } from "@/application/tree/treeTopologyMutationRegistry";
+import {
+  flushAutoSavesForEntity,
+  hasPendingOrFailedAutoSaveForEntity,
+} from "@/hooks/useAutoSave";
+import { acquireExclusiveDocumentMutationLease } from "@/features/editor/document/documentSaveCoordinator";
+import { flushCreateUndoTrash } from "./flushCreateUndoTrash";
 
 export type { NodeType, SceneStatus, TreeNodeData } from "./types";
+export { readScenePhase };
 
 function activeEditorHasExternalConflict(): boolean {
   const tabs = activeEditorDocumentIds();
@@ -80,7 +96,7 @@ function activeEditorHasExternalConflict(): boolean {
     return hasExternalEditConflictForKind("tree", { includeLegacy: true });
   }
   return [tabs.activeTabId, tabs.secondaryActiveTabId].some(
-    (id) => id !== null && hasExternalEditConflictForId(id),
+    (id) => id !== null && hasExternalEditConflictForCenterTab(id),
   );
 }
 
@@ -571,6 +587,7 @@ function toNodeData(
 export interface NodeBeatPreview {
   placed: string | null;
   unplaced: string | null;
+  unplacedBeatIds?: string[];
 }
 
 export interface TreeHydrationSnapshot {
@@ -788,7 +805,13 @@ interface TreeState {
     title: string,
     options?: TreeNodeMutationOptions,
   ) => Promise<void>;
-  deleteNode: (id: string) => Promise<void>;
+  /** 削除した時は true。取りやめ・作品の変更・永続化の失敗・権限が取れない時は false。 */
+  deleteNode: (id: string, options?: DeleteNodeOptions) => Promise<boolean>;
+  /** 削除した時は true。取りやめ・作品の変更・永続化の失敗・権限が取れない時は false。 */
+  deleteNodes: (
+    ids: readonly string[],
+    options?: DeleteNodeOptions,
+  ) => Promise<boolean>;
   updateSynopsis: (
     id: string,
     synopsis: string,
@@ -860,10 +883,7 @@ interface TreeState {
    * Beat preview を更新する。同値なら set 自体を skip して subscriber 全員への
    * notify を回避する (feedback_zustand_set_empty_object.md)。partial 指定可。
    */
-  setNodePreview: (
-    id: string,
-    next: { placed?: string | null; unplaced?: string | null },
-  ) => void;
+  setNodePreview: (id: string, next: Partial<NodeBeatPreview>) => void;
 
   // Display settings
   setCharCount: (id: string, count: number) => void;
@@ -1386,11 +1406,21 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           forwardReceipt = api.treeWriteReceipt(created);
           return toNodeData(created);
         },
+        flushPendingAutoSaves: (id) => flushAutoSavesForEntity("tree", id),
+        hasPendingOrFailedAutoSave: (id) =>
+          hasPendingOrFailedAutoSaveForEntity("tree", id),
+        flushPendingTrash: (id) => flushCreateUndoTrash(projectId, id),
         deletePersisted: async (id) => {
-          await stickies.capture(id, treeStickyKeys(id));
-          await api.deleteNode(id, projectId, {
-            writeContext: api.historyWriteContext("undo", forwardReceipt),
-          });
+          const keys = treeStickyKeys(id);
+          const leases = keys.map(acquireExclusiveDocumentMutationLease);
+          try {
+            await stickies.capture(id, keys);
+            await api.deleteNode(id, projectId, {
+              writeContext: api.historyWriteContext("undo", forwardReceipt),
+            });
+          } finally {
+            for (const lease of leases) lease.release();
+          }
         },
         recreatePersisted: async (node) => {
           const recreated = await api.createNode(
@@ -1478,6 +1508,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       options,
     );
     const forwardReceipt = api.treeWriteReceipt(persisted);
+    let titleAfterWrite = persisted?.title ?? title;
+    let titleAfterUndo = oldTitle;
     set((state) => {
       const nodes = state.nodes.map((n) =>
         n.id === id
@@ -1499,8 +1531,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           const restored = await api.updateNode(
             id,
             { title: oldTitle },
-            { writeContext: api.historyWriteContext("undo", forwardReceipt) },
+            {
+              writeContext: api.historyWriteContext("undo", forwardReceipt),
+              expectedFields: { title: titleAfterWrite },
+            },
           );
+          titleAfterUndo = restored?.title ?? oldTitle;
           set((state) => {
             const nodes = state.nodes.map((n) =>
               n.id === id
@@ -1520,8 +1556,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             { title },
             {
               writeContext: api.historyWriteContext("redo", forwardReceipt),
+              expectedFields: { title: titleAfterUndo },
             },
           );
+          titleAfterWrite = restored?.title ?? title;
           set((state) => {
             const nodes = state.nodes.map((n) =>
               n.id === id
@@ -1539,10 +1577,54 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     }
   },
 
-  async deleteNode(id) {
+  async deleteNodes(ids, options) {
+    // 対象の集合に 1 回だけ確認する（個々の削除で確認を重ねない）。
+    const startProjectId = get().projectId;
+    if (options?.confirmed) {
+      // 件数の行を見せた確認の確定。開いた時の作品と今の作品が違えば消さない。
+      if (
+        options.projectId !== undefined &&
+        options.projectId !== startProjectId
+      )
+        return false;
+    } else {
+      const ok = await requestDeleteConfirm({ ids, projectId: startProjectId });
+      // 確認の間に作品が変わっていたら、確認の結果で別の作品を消さない。
+      if (!ok || get().projectId !== startProjectId) return false;
+    }
+    let allDone = true;
+    for (const id of ids) {
+      // 前の項目の配下として消えた id は、今の木に無ければ飛ばす（もう消えている）。
+      if (!get().nodes.some((node) => node.id === id)) continue;
+      // 本当の失敗の後も次へ進む。全部できた時だけ true を返す。
+      const done = await get().deleteNode(id, {
+        confirmed: APPROVED_BY_GATE,
+        projectId: startProjectId,
+      });
+      if (!done) allDone = false;
+    }
+    return allDone;
+  },
+
+  async deleteNode(id, options) {
+    // 利用者の削除の入口。確認済みの印が無ければ、ゲートで件数を確かめてから消す。
+    if (options?.confirmed) {
+      if (
+        options.projectId !== undefined &&
+        options.projectId !== get().projectId
+      )
+        return false;
+    } else {
+      const startProjectId = get().projectId;
+      const ok = await requestDeleteConfirm({
+        ids: [id],
+        projectId: startProjectId,
+      });
+      if (!ok || get().projectId !== startProjectId) return false;
+    }
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const stickies = createOwnerStickyMemory(get().projectId);
-    await deleteTreeSubtree(id, {
+    return deleteTreeSubtree(id, {
       guardPending: guardInlineAiPending,
       tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
       getNodes: () => get().nodes,
@@ -1562,6 +1644,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         });
         if (!replaying) forwardReceipt = receipt;
       },
+      flushPendingAutoSaves: (nodeId) =>
+        flushAutoSavesForEntity("tree", nodeId),
+      hasPendingOrFailedAutoSave: (nodeId) =>
+        hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
+      hasChangedStickies: (nodeId) =>
+        stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
       restorePersisted: async (node, content, snapshot) => {
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
@@ -1648,6 +1736,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       recomputeSceneOrder: recomputeCodexSceneOrder,
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,
       pushHistory: (command) => useGlobalHistoryStore.getState().push(command),
+      hasLaterRedoSteps: (command) => {
+        const { future } = useGlobalHistoryStore.getState();
+        const index = future.indexOf(command);
+        return index >= 0 && index < future.length - 1;
+      },
       closeTabs: closeEditorDocumentTabs,
       captureTrash: (input) =>
         captureSceneDeletion({
@@ -1674,6 +1767,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       options,
     );
     const forwardReceipt = api.treeWriteReceipt(persisted);
+    let synopsisAfterWrite =
+      persisted?.synopsis === undefined ? synopsis : persisted.synopsis;
+    let synopsisAfterUndo = oldSynopsis;
     set((state) => ({
       nodes: state.nodes.map((n) =>
         n.id === id
@@ -1694,8 +1790,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           const restored = await api.updateNode(
             id,
             { synopsis: oldSynopsis },
-            { writeContext: api.historyWriteContext("undo", forwardReceipt) },
+            {
+              writeContext: api.historyWriteContext("undo", forwardReceipt),
+              expectedFields: { synopsis: synopsisAfterWrite },
+            },
           );
+          synopsisAfterUndo =
+            restored?.synopsis === undefined ? oldSynopsis : restored.synopsis;
           set((state) => ({
             nodes: state.nodes.map((n) =>
               n.id === id
@@ -1714,8 +1815,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             { synopsis },
             {
               writeContext: api.historyWriteContext("redo", forwardReceipt),
+              expectedFields: { synopsis: synopsisAfterUndo },
             },
           );
+          synopsisAfterWrite =
+            restored?.synopsis === undefined ? synopsis : restored.synopsis;
           set((state) => ({
             nodes: state.nodes.map((n) =>
               n.id === id
@@ -1736,6 +1840,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     const oldIntent = get().nodes.find((n) => n.id === id)?.intent ?? null;
     const persisted = await api.updateNode(id, { intent });
     const forwardReceipt = api.treeWriteReceipt(persisted);
+    let intentAfterWrite =
+      persisted?.intent === undefined ? intent : persisted.intent;
+    let intentAfterUndo = oldIntent;
     set((state) => ({
       nodes: state.nodes.map((n) =>
         n.id === id
@@ -1756,8 +1863,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           const restored = await api.updateNode(
             id,
             { intent: oldIntent },
-            { writeContext: api.historyWriteContext("undo", forwardReceipt) },
+            {
+              writeContext: api.historyWriteContext("undo", forwardReceipt),
+              expectedFields: { intent: intentAfterWrite },
+            },
           );
+          intentAfterUndo =
+            restored?.intent === undefined ? oldIntent : restored.intent;
           set((state) => ({
             nodes: state.nodes.map((n) =>
               n.id === id
@@ -1776,8 +1888,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             { intent },
             {
               writeContext: api.historyWriteContext("redo", forwardReceipt),
+              expectedFields: { intent: intentAfterUndo },
             },
           );
+          intentAfterWrite =
+            restored?.intent === undefined ? intent : restored.intent;
           set((state) => ({
             nodes: state.nodes.map((n) =>
               n.id === id
@@ -2168,8 +2283,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       next.placed === undefined ? (prev?.placed ?? null) : next.placed;
     const unplacedNext =
       next.unplaced === undefined ? (prev?.unplaced ?? null) : next.unplaced;
+    const unplacedBeatIds = (next.unplaced === undefined ? prev : next)
+      ?.unplacedBeatIds;
     if (prev && prev.placed === placedNext && prev.unplaced === unplacedNext) {
-      return;
+      if (shallow(prev.unplacedBeatIds, unplacedBeatIds)) return;
     }
     if (!prev && placedNext === null && unplacedNext === null) {
       return;
@@ -2177,7 +2294,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     set((state) => ({
       nodePreviews: {
         ...state.nodePreviews,
-        [id]: { placed: placedNext, unplaced: unplacedNext },
+        [id]: { placed: placedNext, unplaced: unplacedNext, unplacedBeatIds },
       },
     }));
   },

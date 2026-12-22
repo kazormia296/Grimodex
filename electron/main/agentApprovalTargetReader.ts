@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 
+import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
+import {
+  readAgentApprovalEventPreview,
+  type AgentApprovalEventPreviewDependencies,
+} from "./agentApprovalEventPreview.js";
 import type {
   AgentApprovalRequest,
   AgentApprovalTarget,
@@ -13,6 +18,7 @@ import {
 } from "./agentApprovalProtectedTools.js";
 import type { CoreReadDbClient } from "../shared/mastraRead/ports.js";
 import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
+import { summaryPlain } from "../shared/summaryDocument.js";
 
 type TargetRequest = Pick<
   AgentApprovalRequest,
@@ -29,6 +35,15 @@ interface TreeNode {
   readonly id: string;
   readonly version: number;
 }
+
+interface TreeNodeBefore {
+  readonly title: string | null;
+  readonly parentId: string | null;
+}
+
+type EventDeleteBefore = NonNullable<
+  AgentApprovalCardFacts["eventDelete"]
+>["before"];
 
 const MAX_ID_BYTES = 256;
 const MAX_SUMMARY_BYTES = 64 * 1024;
@@ -52,6 +67,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isVersion(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
 }
 
 function compareCodeUnits(left: string, right: string): number {
@@ -90,12 +109,14 @@ function target(
     | readonly { readonly id: string; readonly version: number }[]
     | null,
   expected: AgentApprovalExpected | null = null,
+  cardFacts?: AgentApprovalCardFacts,
 ): AgentApprovalTarget {
   return {
     summary: summarize(toolName, targets),
     basis,
     baseVersions,
     expected,
+    ...(cardFacts && { cardFacts }),
   };
 }
 
@@ -103,11 +124,35 @@ function contentHash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function eventParticipantsHash(preview: unknown): string | undefined {
+  if (!isRecord(preview) || !Array.isArray(preview.before)) return;
+  const rows: [string, string | null, boolean][] = [];
+  const seen = new Set<string>();
+  for (const row of preview.before as unknown[]) {
+    if (!isRecord(row)) return;
+    const { codexEntryId, role, hidden } = row;
+    if (
+      typeof codexEntryId !== "string" ||
+      codexEntryId === "" ||
+      !isNullableString(role) ||
+      typeof hidden !== "boolean" ||
+      seen.has(codexEntryId)
+    ) {
+      return;
+    }
+    seen.add(codexEntryId);
+    rows.push([codexEntryId, role, hidden]);
+  }
+  rows.sort(([left], [right]) => compareCodeUnits(left, right));
+  return contentHash(rows);
+}
+
 function versionedTarget(
   toolName: string,
   kind: string,
   id: unknown,
   version: unknown,
+  cardFacts?: AgentApprovalCardFacts,
 ): AgentApprovalTarget | null {
   if (!isId(id) || !isVersion(version)) return null;
   return target(
@@ -115,11 +160,112 @@ function versionedTarget(
     [{ kind, id }],
     [{ sourceKind: kind, sourceId: id, version: String(version) }],
     [{ id, version }],
+    null,
+    cardFacts,
   );
 }
 
 function firstRow(rows: unknown[][]): unknown[] | null {
   return rows.length === 1 ? rows[0]! : null;
+}
+
+async function readRefLabels(
+  readDb: CoreReadDbClient,
+  sql: string,
+  projectId: string,
+  id: unknown,
+): Promise<AgentApprovalCardFacts["refLabels"]> {
+  if (!isId(id)) return new Map();
+  let label: string | null = null;
+  try {
+    const { rows } = await readDb(sql, [projectId, id], "all");
+    const row = firstRow(rows);
+    if (row?.[0] === id && typeof row[1] === "string") label = row[1];
+  } catch {
+    // The label is display-only, so a failed lookup does not refuse the target.
+  }
+  return new Map([[id, label]]);
+}
+
+async function readRefLabelsByIds(
+  readDb: CoreReadDbClient,
+  select: string,
+  projectId: string,
+  references: Iterable<string | null>,
+): Promise<Map<string, string | null>> {
+  const ids = [...new Set([...references].filter(isId))];
+  const labels = new Map<string, string | null>(ids.map((id) => [id, null]));
+  if (ids.length === 0) return labels;
+  try {
+    const { rows } = await readDb(
+      `${select} WHERE project_id = ? AND id IN (${ids.map(() => "?").join(", ")})`,
+      [projectId, ...ids],
+      "all",
+    );
+    for (const [id, label] of rows) {
+      if (typeof id === "string" && labels.has(id) && typeof label === "string")
+        labels.set(id, label);
+    }
+  } catch {
+    // 表示用の名前が読めなくても承認対象は維持する。
+  }
+  return labels;
+}
+
+function isNullableInteger(value: unknown): value is number | null {
+  return value === null || Number.isSafeInteger(value);
+}
+
+function readEventDeleteBefore(value: unknown): EventDeleteBefore | null {
+  if (typeof value !== "string") return null;
+  const data: unknown = JSON.parse(value);
+  if (!isRecord(data)) return null;
+  const {
+    title,
+    note,
+    kind,
+    precision,
+    startGranularity,
+    endGranularity,
+    startTime,
+    endTime,
+    startMinute,
+    endMinute,
+    primaryCodexId,
+    locationCodexId,
+    revealSceneId,
+  } = data;
+  if (
+    !isNullableString(title) ||
+    !isNullableString(note) ||
+    !isNullableString(kind) ||
+    !isNullableString(precision) ||
+    !isNullableString(startGranularity) ||
+    !isNullableString(endGranularity) ||
+    !isNullableInteger(startTime) ||
+    !isNullableInteger(endTime) ||
+    !isNullableInteger(startMinute) ||
+    !isNullableInteger(endMinute) ||
+    !isNullableString(primaryCodexId) ||
+    !isNullableString(locationCodexId) ||
+    !isNullableString(revealSceneId)
+  )
+    return null;
+  return {
+    title,
+    note,
+    kind,
+    precision,
+    startGranularity,
+    endGranularity,
+    startTime,
+    endTime,
+    startMinute,
+    endMinute,
+    primaryCodexId,
+    locationCodexId,
+    revealSceneId,
+  };
 }
 
 async function readEventDeleteTarget(
@@ -132,6 +278,16 @@ async function readEventDeleteTarget(
   const { rows } = await readDb(
     `SELECT kind, id, value, COUNT(*) OVER () AS total FROM (
       SELECT 'event' AS kind, e.id AS id, e.version AS value
+        FROM events AS e WHERE e.project_id = ?1 AND e.id = ?2
+      UNION ALL
+      SELECT 'event_card', e.id, json_object(
+        'title', e.title, 'note', e.note, 'kind', e.kind, 'precision', e.precision,
+        'startGranularity', e.start_granularity, 'endGranularity', e.end_granularity,
+        'startTime', e.start_time, 'endTime', e.end_time,
+        'startMinute', e.start_minute, 'endMinute', e.end_minute,
+        'primaryCodexId', e.primary_codex_id, 'locationCodexId', e.location_codex_id,
+        'revealSceneId', e.reveal_scene_id
+      )
         FROM events AS e WHERE e.project_id = ?1 AND e.id = ?2
       UNION ALL
       SELECT 'participant', c.id, CASE WHEN c.id IS NOT NULL THEN p.role END
@@ -160,6 +316,7 @@ async function readEventDeleteTarget(
     "all",
   );
   let version: number | null = null;
+  let before: EventDeleteBefore | null = null;
   const participants: Array<AgentEventDeleteExpected["participants"][number]> =
     [];
   const sceneLinks: Array<AgentEventDeleteExpected["sceneLinks"][number]> = [];
@@ -172,6 +329,11 @@ async function readEventDeleteTarget(
         if (version !== null || id !== eventId || !isVersion(value))
           return null;
         version = value;
+        break;
+      case "event_card":
+        if (before !== null || id !== eventId) return null;
+        before = readEventDeleteBefore(value);
+        if (before === null) return null;
         break;
       case "participant":
         if (value !== null && typeof value !== "string") return null;
@@ -190,7 +352,7 @@ async function readEventDeleteTarget(
         return null;
     }
   }
-  if (version === null) return null;
+  if (version === null || before === null) return null;
   const expected = normalizeAgentEventDeleteExpected({
     kind: "delete_event",
     participants,
@@ -199,6 +361,29 @@ async function readEventDeleteTarget(
     causeEventIds,
   });
   if (!expected) return null;
+  const sceneIds = sceneLinks.map(({ sceneId }) => sceneId);
+  const codexLabels = await readRefLabelsByIds(
+    readDb,
+    "SELECT id, name FROM codex_entries",
+    projectId,
+    [
+      ...participants.map(({ codexEntryId }) => codexEntryId),
+      before.primaryCodexId,
+      before.locationCodexId,
+    ],
+  );
+  const sceneLabels = await readRefLabelsByIds(
+    readDb,
+    "SELECT id, title FROM tree_nodes",
+    projectId,
+    [...sceneIds, before.revealSceneId],
+  );
+  const eventLabels = await readRefLabelsByIds(
+    readDb,
+    "SELECT id, title FROM events",
+    projectId,
+    [...effectEventIds, ...causeEventIds],
+  );
   return target(
     "delete_event",
     [{ kind: "event", id: eventId }],
@@ -217,13 +402,73 @@ async function readEventDeleteTarget(
     ],
     [{ id: eventId, version }],
     expected,
+    {
+      refLabels: new Map([...codexLabels, ...sceneLabels, ...eventLabels]),
+      eventDelete: {
+        eventTitle: before.title,
+        before,
+        participants,
+        sceneIds,
+        relations: [
+          ...effectEventIds.map((effectEventId) => ({
+            causeEventId: eventId,
+            effectEventId,
+          })),
+          ...causeEventIds.map((causeEventId) => ({
+            causeEventId,
+            effectEventId: eventId,
+          })),
+        ],
+        complete: true,
+      },
+    },
   );
+}
+
+async function readTreeCardFacts(
+  readDb: CoreReadDbClient,
+  projectId: string,
+  ops: readonly Record<string, unknown>[],
+  treeNodes = new Map<string, TreeNodeBefore>(),
+): Promise<AgentApprovalCardFacts> {
+  const ids = new Set<string>();
+  for (const { op, nodeId, parentRef, newParentRef, pos } of ops) {
+    const oldParent =
+      op === "move" && typeof nodeId === "string"
+        ? treeNodes.get(nodeId)?.parentId
+        : null;
+    for (const ref of [
+      parentRef,
+      newParentRef,
+      isRecord(pos) ? pos.afterRef : null,
+      oldParent,
+    ]) {
+      if (
+        ids.size < MAX_TREE_NODES &&
+        isId(ref) &&
+        !ref.startsWith("tmp:") &&
+        !treeNodes.has(ref)
+      )
+        ids.add(ref);
+    }
+  }
+  const labels = await readRefLabelsByIds(
+    readDb,
+    "SELECT id, title FROM tree_nodes",
+    projectId,
+    ids,
+  );
+  for (const [id, title] of labels)
+    treeNodes.set(id, { title, parentId: null });
+  return { refLabels: new Map(), treeNodes };
 }
 
 export function createAgentApprovalTargetReader({
   readDb,
+  eventPreviews,
 }: {
   readonly readDb: CoreReadDbClient;
+  readonly eventPreviews?: AgentApprovalEventPreviewDependencies;
 }): (request: TargetRequest) => Promise<AgentApprovalTarget | null> {
   return async ({ projectId, toolName, modelInput }) => {
     if (
@@ -235,12 +480,77 @@ export function createAgentApprovalTargetReader({
     }
 
     if (
-      toolName === "create_codex_entry" ||
-      toolName === "create_foreshadow" ||
-      toolName === "create_snippet" ||
-      toolName === "create_event"
+      toolName === "create_event" ||
+      toolName === "update_event" ||
+      toolName === "set_event_participants"
     ) {
-      return target(toolName, [], null, null);
+      let observed: AgentApprovalTarget | null;
+      if (toolName === "create_event") {
+        observed = target(toolName, [], null, null);
+      } else {
+        const id = modelInput.eventId;
+        if (!isId(id)) return null;
+        try {
+          const { rows } = await readDb(
+            "SELECT id, version FROM events WHERE project_id = ? AND id = ? LIMIT 1",
+            [projectId, id],
+            "all",
+          );
+          const row = firstRow(rows);
+          observed = row
+            ? versionedTarget(toolName, "event", row[0], row[1])
+            : null;
+        } catch {
+          eventPreviews?.hooks?.assertLive?.();
+          return null;
+        }
+      }
+      if (!observed || !eventPreviews) return observed;
+      const event = observed.baseVersions?.[0];
+      const cardFacts = await readAgentApprovalEventPreview(
+        eventPreviews,
+        { projectId, toolName, modelInput, event },
+        (select, ids) => readRefLabelsByIds(readDb, select, projectId, ids),
+      );
+      if (!cardFacts) return observed;
+      if (toolName !== "set_event_participants")
+        return { ...observed, cardFacts };
+      const hash = eventParticipantsHash(cardFacts.eventPreview);
+      if (hash === undefined || !event || !observed.basis) return observed;
+      return {
+        ...observed,
+        basis: [
+          ...observed.basis,
+          {
+            sourceKind: "event_participants",
+            sourceId: event.id,
+            contentHash: hash,
+          },
+        ],
+        cardFacts,
+      };
+    }
+
+    if (toolName === "create_foreshadow") {
+      return target(toolName, [], null, null, null, { refLabels: new Map() });
+    }
+
+    if (toolName === "create_codex_entry" || toolName === "create_snippet") {
+      const refLabels =
+        toolName === "create_codex_entry"
+          ? await readRefLabels(
+              readDb,
+              "SELECT id, name FROM codex_entries WHERE project_id = ? AND id = ? LIMIT 1",
+              projectId,
+              modelInput.parentId,
+            )
+          : await readRefLabels(
+              readDb,
+              "SELECT id, title FROM tree_nodes WHERE project_id = ? AND id = ? AND node_type = 'scene' LIMIT 1",
+              projectId,
+              modelInput.sceneId,
+            );
+      return target(toolName, [], null, null, null, { refLabels });
     }
 
     try {
@@ -248,49 +558,80 @@ export function createAgentApprovalTargetReader({
         const id = modelInput.id;
         if (!isId(id)) return null;
         const { rows } = await readDb(
-          "SELECT id, version FROM codex_entries WHERE project_id = ? AND id = ? LIMIT 1",
+          "SELECT id, version, name, summary, content, aliases FROM codex_entries WHERE project_id = ? AND id = ? LIMIT 1",
           [projectId, id],
           "all",
         );
-        const row = firstRow(rows);
-        return row
-          ? versionedTarget(toolName, "codex_entry", row[0], row[1])
-          : null;
+        const [rowId, version, name, summary, content, aliases] =
+          firstRow(rows) ?? [];
+        if (
+          !isId(rowId) ||
+          typeof name !== "string" ||
+          !isNullableString(summary) ||
+          typeof content !== "string" ||
+          !isNullableString(aliases)
+        ) {
+          return null;
+        }
+        return versionedTarget(toolName, "codex_entry", rowId, version, {
+          refLabels: new Map(),
+          codexBefore: {
+            id: rowId,
+            name,
+            summary: summaryPlain(summary ?? ""),
+            content,
+            aliases: aliases ?? "[]",
+          },
+        });
       }
 
       if (toolName === "update_foreshadow") {
         const id = modelInput.id;
         if (!isId(id)) return null;
         const { rows } = await readDb(
-          "SELECT id, version FROM foreshadows WHERE project_id = ? AND id = ? LIMIT 1",
+          "SELECT id, version, title, intent, notes, load_bearing, payoff_confirmed, abandoned FROM foreshadows WHERE project_id = ? AND id = ? LIMIT 1",
           [projectId, id],
           "all",
         );
-        const row = firstRow(rows);
-        return row
-          ? versionedTarget(toolName, "foreshadow", row[0], row[1])
-          : null;
+        const [
+          rowId,
+          version,
+          title,
+          intent,
+          notes,
+          loadBearing,
+          payoffConfirmed,
+          abandoned,
+        ] = firstRow(rows) ?? [];
+        if (
+          !isId(rowId) ||
+          typeof title !== "string" ||
+          !isNullableString(intent) ||
+          !isNullableString(notes) ||
+          !isNullableString(loadBearing) ||
+          (payoffConfirmed !== 0 && payoffConfirmed !== 1) ||
+          (abandoned !== 0 && abandoned !== 1)
+        ) {
+          return null;
+        }
+        return versionedTarget(toolName, "foreshadow", rowId, version, {
+          refLabels: new Map(),
+          foreshadowBefore: {
+            id: rowId,
+            title,
+            intent,
+            notes,
+            loadBearing,
+            payoffConfirmed: payoffConfirmed === 1,
+            abandoned: abandoned === 1,
+          },
+        });
       }
 
       if (toolName === "delete_event") {
         const id = modelInput.eventId;
         if (!isId(id)) return null;
         return await readEventDeleteTarget(readDb, projectId, id);
-      }
-
-      if (
-        toolName === "update_event" ||
-        toolName === "set_event_participants"
-      ) {
-        const id = modelInput.eventId;
-        if (!isId(id)) return null;
-        const { rows } = await readDb(
-          "SELECT id, version FROM events WHERE project_id = ? AND id = ? LIMIT 1",
-          [projectId, id],
-          "all",
-        );
-        const row = firstRow(rows);
-        return row ? versionedTarget(toolName, "event", row[0], row[1]) : null;
       }
 
       if (
@@ -303,7 +644,7 @@ export function createAgentApprovalTargetReader({
         const sourceId = JSON.stringify([sceneId, eventId]);
         if (!isId(sourceId)) return null;
         const { rows } = await readDb(
-          "SELECT s.id AS scene_id, e.id AS event_id, e.version AS event_version, l.scene_id AS link_scene_id, l.incarnation_token AS link_incarnation FROM tree_nodes AS s JOIN events AS e ON e.id = ? AND e.project_id = ? LEFT JOIN scene_events AS l ON l.scene_id = s.id AND l.event_id = e.id WHERE s.project_id = ? AND s.id = ? LIMIT 1",
+          "SELECT s.id AS scene_id, e.id AS event_id, e.version AS event_version, l.scene_id AS link_scene_id, l.incarnation_token AS link_incarnation, s.title AS scene_title, e.title AS event_title FROM tree_nodes AS s JOIN events AS e ON e.id = ? AND e.project_id = ? LEFT JOIN scene_events AS l ON l.scene_id = s.id AND l.event_id = e.id WHERE s.project_id = ? AND s.id = ? LIMIT 1",
           [eventId, projectId, projectId, sceneId],
           "all",
         );
@@ -342,6 +683,13 @@ export function createAgentApprovalTargetReader({
           ],
           null,
           expected,
+          {
+            refLabels: new Map([
+              [sceneId, typeof row[5] === "string" ? row[5] : null],
+              [eventId, typeof row[6] === "string" ? row[6] : null],
+            ]),
+            linkedBefore: linked,
+          },
         );
       }
 
@@ -363,7 +711,7 @@ export function createAgentApprovalTargetReader({
         // 関係の有無は Native の writer と同じく両端の組だけで決める
         // （作品の縛りは両端の出来事に掛かっている）。
         const { rows } = await readDb(
-          "SELECT c.id AS cause_id, c.version AS cause_version, e.id AS effect_id, e.version AS effect_version, r.cause_event_id AS relation_cause_id FROM events AS c JOIN events AS e ON e.id = ? AND e.project_id = ? LEFT JOIN event_relations AS r ON r.cause_event_id = c.id AND r.effect_event_id = e.id WHERE c.project_id = ? AND c.id = ? LIMIT 1",
+          "SELECT c.id AS cause_id, c.version AS cause_version, e.id AS effect_id, e.version AS effect_version, r.cause_event_id AS relation_cause_id, c.title AS cause_title, e.title AS effect_title FROM events AS c JOIN events AS e ON e.id = ? AND e.project_id = ? LEFT JOIN event_relations AS r ON r.cause_event_id = c.id AND r.effect_event_id = e.id WHERE c.project_id = ? AND c.id = ? LIMIT 1",
           [effectEventId, projectId, projectId, causeEventId],
           "all",
         );
@@ -411,17 +759,32 @@ export function createAgentApprovalTargetReader({
           ],
           null,
           expected,
+          {
+            refLabels: new Map([
+              [causeEventId, typeof row[5] === "string" ? row[5] : null],
+              [effectEventId, typeof row[6] === "string" ? row[6] : null],
+            ]),
+            relatedBefore: related,
+          },
         );
       }
 
       if (toolName === "apply_ai_tree_plan") {
-        const ops = modelInput.ops;
-        const requiresVersion = agentTreePlanRequiresVersion(ops);
+        const requiresVersion = agentTreePlanRequiresVersion(modelInput.ops);
         if (requiresVersion === null) return null;
-        if (!requiresVersion) return target(toolName, [], null, null);
+        const ops = modelInput.ops as Array<Record<string, unknown>>;
+        if (!requiresVersion)
+          return target(
+            toolName,
+            [],
+            null,
+            null,
+            null,
+            await readTreeCardFacts(readDb, projectId, ops),
+          );
         const ids = [
           ...new Set(
-            (ops as Array<{ op: string; nodeId?: unknown }>).flatMap((op) =>
+            ops.flatMap((op) =>
               op.op === "move" || op.op === "rename"
                 ? [op.nodeId as string]
                 : [],
@@ -436,22 +799,28 @@ export function createAgentApprovalTargetReader({
           return null;
 
         const { rows } = await readDb(
-          `SELECT id, version FROM tree_nodes WHERE project_id = ? AND id IN (${ids.map(() => "?").join(", ")})`,
+          `SELECT id, version, title, parent_id FROM tree_nodes WHERE project_id = ? AND id IN (${ids.map(() => "?").join(", ")})`,
           [projectId, ...ids],
           "all",
         );
         if (rows.length !== ids.length) return null;
         const nodes = new Map<string, TreeNode>();
-        for (const [id, version] of rows) {
+        const treeNodes = new Map<string, TreeNodeBefore>();
+        for (const [id, version, title, parentId] of rows) {
           if (
             !isId(id) ||
             !ids.includes(id) ||
             !isVersion(version) ||
+            !isNullableString(parentId) ||
             nodes.has(id)
           ) {
             return null;
           }
           nodes.set(id, { id, version });
+          treeNodes.set(id, {
+            title: typeof title === "string" ? title : null,
+            parentId,
+          });
         }
         if (nodes.size !== ids.length) return null;
         const ordered = ids.map((id) => nodes.get(id)!);
@@ -480,6 +849,8 @@ export function createAgentApprovalTargetReader({
           ordered.map(({ id }) => ({ kind: "tree_node", id })),
           boundedBasis,
           versions,
+          null,
+          await readTreeCardFacts(readDb, projectId, ops, treeNodes),
         );
       }
 

@@ -1,4 +1,6 @@
 import i18next from "@/lib/i18n";
+import { toast } from "sonner";
+import { rootCause } from "@/lib/debugLog";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
 import type {
   CreateNodeOpts,
@@ -27,6 +29,9 @@ export interface CreateTreeNodePorts {
   isCurrentAuthority(): boolean;
   getSetting(key: string, fallback: string): string;
   createPersisted(record: CreateTreeNodeRecord): Promise<TreeNodeData>;
+  flushPendingAutoSaves(id: string): Promise<void>;
+  hasPendingOrFailedAutoSave(id: string): boolean;
+  flushPendingTrash(id: string): Promise<void>;
   deletePersisted(id: string): Promise<void>;
   recreatePersisted(node: TreeNodeData): Promise<TreeNodeData>;
   tryAcquireCreationAuthority(): TreeNavigationAuthority | null;
@@ -44,6 +49,13 @@ export interface CreateTreeNodePorts {
     sceneId: string | null;
     payload: Record<string, unknown>;
   }): void;
+}
+
+const UNDO_CONTENT_ADDED = "TREE_CREATE_UNDO_CONTENT_ADDED:";
+
+function refuseUndoForAddedContent(nodeType: NodeType, message: string): Error {
+  toast.error(i18next.t(`tree.undo.${nodeType}ContentAdded`));
+  return Object.assign(new Error(message), { historyNoticeHandled: true });
 }
 
 function isValidOrderKey(key: string): boolean {
@@ -254,10 +266,38 @@ async function createTreeNodeWithAuthority(
       label,
       entityId: captured.id,
       async undo() {
+        if (!ports.isCurrentAuthority()) return;
+        const refusePendingContent = () =>
+          refuseUndoForAddedContent(
+            captured.nodeType,
+            `${UNDO_CONTENT_ADDED} version conflict: pending editor content`,
+          );
+        // 保存とゴミ箱への書き込みは、ナビゲーション権限を取る前に済ませる。
+        try {
+          await ports.flushPendingAutoSaves(captured.id);
+          if (!ports.isCurrentAuthority()) return;
+          if (!ports.hasPendingOrFailedAutoSave(captured.id)) {
+            await ports.flushPendingTrash(captured.id);
+          }
+        } catch {
+          throw refusePendingContent();
+        }
+        if (!ports.isCurrentAuthority()) return;
+        if (ports.hasPendingOrFailedAutoSave(captured.id)) {
+          throw refusePendingContent();
+        }
         const navigationAuthority = ports.tryAcquireNavigationAuthority();
         if (!navigationAuthority) return;
         try {
-          await ports.deletePersisted(captured.id);
+          try {
+            await ports.deletePersisted(captured.id);
+          } catch (error) {
+            const message = rootCause(error);
+            if (message.includes(UNDO_CONTENT_ADDED)) {
+              throw refuseUndoForAddedContent(captured.nodeType, message);
+            }
+            throw error;
+          }
           if (!ports.isCurrentAuthority()) return;
           ports.applyRemoved(captured.id);
           ports.recomputeSceneOrder(ports.getNodes());

@@ -663,6 +663,39 @@ describe("再開の判定", () => {
     ).toEqual(blocked);
   });
 
+  it.each([tool, releasedTool, injection, releasedInjection])(
+    "ゴミ箱で hidden の $source は released=$released でも止める",
+    (item) => {
+      for (const entries of [[], [base]]) {
+        const current = now({ entries });
+        expect(
+          judgeResume(exposure([item]), {
+            ...current,
+            trashedHiddenEntryIds: new Set([item.entryId]),
+          }),
+        ).toEqual(blocked);
+        expect(
+          judgeResume(exposure([item]), {
+            ...current,
+            trashedHiddenEntryIds: new Set(["other"]),
+          }),
+        ).toEqual(judgeResume(exposure([item]), current));
+      }
+    },
+  );
+
+  it("ゴミ箱の hidden は、先の項目や現在値が「判定できない」でも先に止める", () => {
+    const trashed = { ...tool, entryId: "removed", toolCallId: "call-2" };
+    const current = now({ sceneTimeIndex: undefined as never });
+    expect(judgeResume(exposure([tool]), current).kind).toBe("unverifiable");
+    expect(
+      judgeResume(exposure([tool, trashed]), {
+        ...current,
+        trashedHiddenEntryIds: new Set(["removed"]),
+      }),
+    ).toEqual(blocked);
+  });
+
   it.each([
     {
       name: "記録の完全性が未定義",
@@ -790,6 +823,14 @@ describe("再開の判定", () => {
       }),
     },
     { name: "現在の状態の形が不正", value: null },
+    {
+      name: "ゴミ箱の hidden ID が Set ではない",
+      value: { ...now(), trashedHiddenEntryIds: [base.id] },
+    },
+    {
+      name: "ゴミ箱の hidden ID が不正",
+      value: { ...now(), trashedHiddenEntryIds: new Set([123]) },
+    },
   ])("$name ときは検証不能", ({ value }) => {
     expect(judgeResume(exposure(), value as ResumeJudgeNow)).toEqual(
       unverifiable,

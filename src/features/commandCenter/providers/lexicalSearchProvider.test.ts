@@ -99,6 +99,43 @@ describe("lexicalSearchProvider", () => {
     expect(section.items[2].title).not.toBe(""); // fallback applied
   });
 
+  it("renders appended scene and Codex results as ordinary lexical items", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce([
+      { sourceType: "snippet", id: "s0", title: "Vexa-7", excerpt: "" },
+      { sourceType: "scene", id: "s1", title: "Qirin", excerpt: "Zylar" },
+      { sourceType: "codex", id: "c1", title: "Kavor", excerpt: "Norel" },
+    ]);
+    const section = await lexicalSearchProvider.search(
+      makeContext({ query: "Vexa-7" }),
+    );
+    expect(section.items).toEqual([
+      {
+        id: "lexical-snippet:s0",
+        kind: "lexical-snippet",
+        title: "Vexa-7",
+        subtitle: undefined,
+        badge: { label: "Snippet", tone: "snippet" },
+        onSelect: expect.any(Function),
+      },
+      {
+        id: "lexical-scene:s1",
+        kind: "lexical-scene",
+        title: "Qirin",
+        subtitle: "Zylar",
+        badge: { label: "Scene", tone: "scene" },
+        onSelect: expect.any(Function),
+      },
+      {
+        id: "lexical-codex:c1",
+        kind: "lexical-codex",
+        title: "Kavor",
+        subtitle: "Norel",
+        badge: { label: "Codex", tone: "codex" },
+        onSelect: expect.any(Function),
+      },
+    ]);
+  });
+
   it("onSelect (scene) calls setActiveScene + showPanel('editor')", async () => {
     const setActiveScene = vi.fn();
     const showPanel = vi.fn();

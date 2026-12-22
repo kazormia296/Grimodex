@@ -42,6 +42,7 @@ export declare class Backend {
   agentRunReadResumeState(payload: any): Promise<string>
   agentRunReadFinalizingOrigin(payload: any): Promise<string>
   agentRunReadTurnPersistence(payload: any): Promise<string>
+  agentRunReadInteractions(payload: { projectId: string; chatSessionId: string; runId: string }): Promise<string>
   /** Returns JSON null or the session's unfinished run status with `ownedByCaller`. */
   agentRunGetUnfinishedForSession(payload: any): Promise<string>
   /**
@@ -369,7 +370,7 @@ export declare class Backend {
   chatProjectHistoryClear(payload: any, callerIdentity?: string | undefined | null): Promise<string>
   /** DA-2b CW: the manual rename (title, title_manual, updated_at only). */
   chatSessionRename(payload: any, callerIdentity?: string | undefined | null): Promise<string>
-  /** DA-2b CW: the extraction / insertion record (three metadata keys only). */
+  /** DA-2b CW の抽出・挿入記録と、DR-INT-A2M-1 の再開印の遷移。 */
   chatMessageMetadataRecord(payload: any, callerIdentity?: string | undefined | null): Promise<string>
   /**
    * DA-2b M (DR-DA2-51): record a content version unless the latest one
@@ -410,6 +411,11 @@ export declare class Backend {
    * advances the event version and replaces participants in one DB tx.
    */
   eventGetVersion(projectId: string, eventId: string): Promise<string>
+  /**
+   * 年表の出来事の取り込み記録と今の出来事を比べる（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
+   * 読み取り取引の中で比べ、書き込みの経路を持たない。結果が無い時は null を返す。
+   */
+  chronicleEventRecordComparison(projectId: string, eventId: string): Promise<string>
   eventSetParticipants(payload: any): Promise<string>
   /**
    * Project Calendar create/update, single-row OCC (see `chronicle` module
@@ -456,6 +462,12 @@ export declare class Backend {
    * the typed snapshot as camelCase JSON.
    */
   saveSceneBodyBundle(payload: any): Promise<string>
+  agentApplyProseStage(payload: any): Promise<string>
+  /**
+   * Save the reverted scene body and return its accepted proposal to
+   * proposed, with deferral and the Change Event in the same transaction.
+   */
+  agentRevertProseStage(payload: any): Promise<string>
   /**
    * CI-only deterministic runtime fixture writer. The per-launch owner
    * token makes the command fail closed outside the performance harness;
@@ -573,7 +585,7 @@ export declare class Backend {
    * 返り値: `AppendResult` (`{"insertedCount":…,"tailSequence":…,"tailHash":…}`)
    * の JSON 文字列。
    */
-  timelapseAppendBatch(projectId: string, sessionId: string, events: any): Promise<string>
+  timelapseAppendBatch(projectId: string, sessionId: string, events: any, expectedAuthorityInstanceId: string): Promise<string>
   /**
    * Append missing genesis editor-body baselines in one native transaction.
    * Any existing same-entity snapshot (including a later rebaseline) makes
@@ -748,17 +760,20 @@ export declare class Backend {
    * 本体は grimodex-core::codex_matching を Tauri と共用)。`entries` は
    * camelCase の MatchEntry 配列 (rustMatcher.ts が entryType/excludedAliases
    * で送る)。Aho-Corasick 構築は CPU バウンドなので spawn_blocking。
+   * 返り値は、その項目の組の照合器を指名する鍵。同じ組なら作り直さない。
    * rebuild と match_text は AppState.codex_matcher の**同一インスタンス**を
    * 見る (Tauri の CodexMatcherState 相当)。
    */
-  codexRebuildMatcher(entries: any): Promise<void>
+  codexRebuildMatcher(entries: any): Promise<string>
   /**
-   * `text` を現在のマッチャで名寄せする (commands/codex_matching.rs の写像)。
-   * マッチャ未構築時は空配列 (Tauri 実装と同一の fail-soft)。高頻度 IPC だが
-   * 作法統一のため async + spawn_blocking。
-   * 返り値: `CodexMatch` (UTF-16 offset、camelCase) 配列の JSON 文字列。
+   * `text` を `matcher_key` の照合器で名寄せする。高頻度 IPC だが作法統一のため
+   * async + spawn_blocking。
+   * 返り値: `CodexMatch` (UTF-16 offset、camelCase) 配列の JSON 文字列。鍵の照合器が
+   * 無い時（未構築、作業場の開き直し、追い出し）は `null`。空配列は返さない
+   * （呼び手が「一致なし」と読んで紐づけを消すため）。
    */
-  codexMatchText(text: string, excludeEntryIds: Array<string>): Promise<string>
+  codexMatchText(text: string, excludeEntryIds: Array<string>, matcherKey: string): Promise<string>
+  codexStateHistoryList(projectId: string, entryId: string, includeDeleted: boolean, limit: number, cursor?: string | undefined | null): Promise<string>
   /**
    * Canonical Source View から決定的な Entity Seed を抽出する。
    * workspace/DB 状態を一切参照せず、strict DTO validation 後に blocking pool で
@@ -1140,6 +1155,9 @@ export declare class Backend {
   agentEventCreate(payload: any): Promise<string>
   agentEventUpdate(payload: any): Promise<string>
   agentEventWriteProbe(payload: any): Promise<string>
+  agentEventUpdatePreview(payload: any): Promise<string>
+  agentEventParticipantsPreview(payload: any): Promise<string>
+  agentEventCreatePreview(payload: any): Promise<string>
   agentEventDelete(payload: any): Promise<string>
   agentChronicleBulkMutate(payload: any): Promise<string>
   agentEventSetParticipants(payload: any): Promise<string>
@@ -1298,6 +1316,28 @@ export declare class Backend {
   narrativeMaintenanceInboxList(payload: any): Promise<string>
   /** Read-only aggregate maintenance health counts for one project as of now. */
   narrativeMaintenanceHealthSummary(payload: any): Promise<string>
+  /**
+   * Records one author decision (snooze, confirm, dismiss, reopen) on a structure-health
+   * finding, in one immediate transaction. The clock is read here, in the app. The result
+   * is `applied` with the new version, `unchanged`, or `stale`: the version, lineage, or
+   * project did not match, and nothing was written. Surface text and match values are never
+   * returned. Main allows only the human-direct route to call this.
+   */
+  narrativeStructureHealthDecide(payload: any): Promise<string>
+  /**
+   * Read-only list of the same-surface attention findings for one project, with the
+   * lineage and the counts read at call time, in one read transaction. Nothing is written
+   * or stored, and surface text and match values are never returned. `relatedComplete` is
+   * false while an entry row is unreadable; then an empty related list does not mean none.
+   * `after` must be a finding id in its canonical form (64 lowercase hex digits).
+   */
+  narrativeStructureHealthList(payload: any): Promise<string>
+  /**
+   * Read-only detail of one same-surface attention finding, with its history, in one read
+   * transaction. Resolves to `null` when the project has no finding with this id. Nothing is
+   * written. `findingId` must be a finding id in its canonical form (64 lowercase hex digits).
+   */
+  narrativeStructureHealthDetail(payload: any): Promise<string>
   /** Read-only count of stale proposals for one project as of now. */
   narrativeMaintenanceStaleProposalCount(payload: any): Promise<string>
   /** Read-only scene counts for stale proposals in one project. */

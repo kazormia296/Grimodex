@@ -1,0 +1,214 @@
+{
+  "plainToDoc": [
+    {
+      "name": "empty plain text",
+      "plain": "",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\"}]}"
+    },
+    {
+      "name": "single line",
+      "plain": "test text",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"test text\"}]}]}"
+    },
+    {
+      "name": "two lines",
+      "plain": "一行目\n二行目",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"一行目\"}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"二行目\"}]}]}"
+    },
+    {
+      "name": "trailing newline",
+      "plain": "一行目\n",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"一行目\"}]},{\"type\":\"paragraph\"}]}"
+    },
+    {
+      "name": "consecutive newlines",
+      "plain": "\n\n",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\"},{\"type\":\"paragraph\"},{\"type\":\"paragraph\"}]}"
+    },
+    {
+      "name": "blank line between text",
+      "plain": "A\n\nB",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\"}]},{\"type\":\"paragraph\"},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"B\"}]}]}"
+    },
+    {
+      "name": "leading newline",
+      "plain": "\nA",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\"},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\"}]}]}"
+    },
+    {
+      "name": "CRLF preserves CR",
+      "plain": "A\r\nB",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\\r\"}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"B\"}]}]}"
+    },
+    {
+      "name": "standalone carriage return",
+      "plain": "\r",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\r\"}]}]}"
+    },
+    {
+      "name": "emoji surrogate pair",
+      "plain": "A\ud83d\ude00B",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A😀B\"}]}]}"
+    },
+    {
+      "name": "control characters",
+      "plain": "\u0000\u0001\b\t\f\u001f",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\u0000\\u0001\\b\\t\\f\\u001f\"}]}]}"
+    },
+    {
+      "name": "document-shaped plain text",
+      "plain": "{\"type\":\"doc\"}",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"type\\\":\\\"doc\\\"}\"}]}]}"
+    },
+    {
+      "name": "Japanese synthetic text",
+      "plain": "テストの本文",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"テストの本文\"}]}]}"
+    },
+    {
+      "name": "quotes backslash and slash",
+      "plain": "\"\\/",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\\"\\\\/\"}]}]}"
+    },
+    {
+      "name": "whitespace-only lines",
+      "plain": " \n\t",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\" \"}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\t\"}]}]}"
+    },
+    {
+      "name": "Unicode separators are not LF",
+      "plain": "A\u2028\u2029B",
+      "doc": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\u2028\u2029B\"}]}]}"
+    }
+  ],
+  "docToPlain": [
+    {
+      "name": "marks ignored and adjacent text joined",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"テスト\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\"}}]},{\"type\":\"text\",\"text\":\"の本文\"}]}]}",
+      "plain": "テストの本文"
+    },
+    {
+      "name": "hardBreak inside paragraph",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\"},{\"type\":\"hardBreak\"},{\"type\":\"text\",\"text\":\"B\"}]}]}",
+      "plain": "A\nB"
+    },
+    {
+      "name": "document-shaped legacy text is read as a doc without content",
+      "value": "{\"type\":\"doc\"}",
+      "plain": ""
+    },
+    {
+      "name": "doc with empty content array",
+      "value": "{\"content\":[],\"type\":\"doc\"}",
+      "plain": ""
+    },
+    {
+      "name": "doc with non-array content",
+      "value": "{\"type\":\"doc\",\"content\":{\"type\":\"text\",\"text\":\"ignored\"}}",
+      "plain": ""
+    },
+    {
+      "name": "two paragraphs",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"一行目\"}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"二行目\"}]}]}",
+      "plain": "一行目\n二行目"
+    },
+    {
+      "name": "unknown block joins children by newline",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"blockquote\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\"}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"B\"}]}]}]}",
+      "plain": "A\nB"
+    },
+    {
+      "name": "empty paragraphs preserve block boundaries",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\"},{\"type\":\"paragraph\",\"content\":[]}]}",
+      "plain": "\n"
+    },
+    {
+      "name": "non-string or missing text is empty",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\"},{\"type\":\"text\",\"text\":123},{\"type\":\"text\"},{\"type\":\"text\",\"text\":\"B\"}]}]}",
+      "plain": "AB"
+    },
+    {
+      "name": "text and hardBreak outside a paragraph",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"text\",\"text\":\"A\"},{\"type\":\"hardBreak\"},{\"type\":\"text\",\"text\":\"B\"}]}",
+      "plain": "A\n\n\nB"
+    },
+    {
+      "name": "malformed blocks are empty but not skipped",
+      "value": "{\"type\":\"doc\",\"content\":[null,17,\"ignored\",[]]}",
+      "plain": "\n\n\n"
+    },
+    {
+      "name": "legacy plain text unchanged",
+      "value": "  テストの本文\r\n\n",
+      "plain": "  テストの本文\r\n\n"
+    },
+    {
+      "name": "HTML-like legacy text unchanged",
+      "value": "<p>テストの本文</p>",
+      "plain": "<p>テストの本文</p>"
+    },
+    {
+      "name": "BOM-prefixed legacy text unchanged",
+      "value": "\ufeff{\"type\":\"doc\"}",
+      "plain": "\ufeff{\"type\":\"doc\"}"
+    }
+  ],
+  "isDocument": [
+    { "name": "doc object", "value": "{\"type\":\"doc\"}", "expected": true },
+    {
+      "name": "reversed key order",
+      "value": "{\"content\":[],\"type\":\"doc\"}",
+      "expected": true
+    },
+    {
+      "name": "JSON whitespace around doc",
+      "value": " \t\n\r{ \"type\" : \"doc\" }\r\n\t ",
+      "expected": true
+    },
+    {
+      "name": "escaped type key and value",
+      "value": "{\"t\\u0079pe\":\"d\\u006fc\"}",
+      "expected": true
+    },
+    {
+      "name": "array",
+      "value": "[{\"type\":\"doc\"}]",
+      "expected": false
+    },
+    { "name": "JSON string", "value": "\"doc\"", "expected": false },
+    { "name": "number", "value": "123", "expected": false },
+    { "name": "JSON null", "value": "null", "expected": false },
+    {
+      "name": "other type",
+      "value": "{\"type\":\"paragraph\"}",
+      "expected": false
+    },
+    {
+      "name": "non-string type",
+      "value": "{\"type\":[\"doc\"]}",
+      "expected": false
+    },
+    { "name": "missing type", "value": "{\"content\":[]}", "expected": false },
+    {
+      "name": "incomplete JSON",
+      "value": "{\"type\":\"doc\"",
+      "expected": false
+    },
+    {
+      "name": "trailing non-JSON text",
+      "value": "{\"type\":\"doc\"}test",
+      "expected": false
+    },
+    {
+      "name": "BOM prefix",
+      "value": "\ufeff{\"type\":\"doc\"}",
+      "expected": false
+    },
+    {
+      "name": "non-JSON whitespace prefix",
+      "value": "\u00a0{\"type\":\"doc\"}",
+      "expected": false
+    },
+    { "name": "empty string", "value": "", "expected": false }
+  ]
+}

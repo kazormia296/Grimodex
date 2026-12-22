@@ -1,9 +1,18 @@
 use anyhow::Context;
+use grimodex_core::workspace_schema::{
+    codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
+    has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
+    has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
+    CODEX_FTS_DIRTY_TRIGGERS,
+    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
+};
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
 
 use super::codex_relation_keys::build_codex_relation_semantic_key;
 use super::Database;
+
+mod identity_correction_v53;
 
 enum ConvergedPreviousFinalize {
     Finalized,
@@ -12,6 +21,17 @@ enum ConvergedPreviousFinalize {
 }
 
 type ForeignKeyViolation = (String, Option<i64>, String, i64);
+
+fn table_rebuild_dependents(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "SELECT sql FROM sqlite_master
+         WHERE tbl_name = ?1 COLLATE NOCASE
+           AND type IN ('index','trigger') AND sql IS NOT NULL
+         ORDER BY rowid",
+    )?
+    .query_map([table], |row| row.get(0))?
+    .collect()
+}
 
 const CHANGE_EVENTS_SCENE_REF_REPAIR_ID: &str = "change-events-scene-ref-repair";
 const CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID: &str =
@@ -501,10 +521,8 @@ impl Database {
         Ok(())
     }
 
-    /// Restore preflight operates on a disposable copy and must retain the
-    /// historical full idempotent migration as its schema-compatibility probe.
-    /// Normal workspace open uses `migrate()` so current schemas stay on the
-    /// read-only fast path.
+    /// 復元の検査では、現行の版に揃った DB は通常の移行と同じく早期終了する。
+    /// 移行した写しは、復元などでそのまま作品の DB になる。
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
         self.migrate_impl(true)
     }
@@ -517,49 +535,57 @@ impl Database {
             current <= SCHEMA_VERSION,
             "workspace schema version {current} is newer than supported version {SCHEMA_VERSION}"
         );
-        if !force_full {
-            if current == SCHEMA_VERSION {
-                // A current marker is not sufficient when an interrupted or
-                // prerelease migration left required physical objects absent.
-                // The checkpoint is read-only, so a healthy workspace retains
-                // the non-blocking open path.
-                if !grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(
-                    &conn,
-                )? {
-                    // Fall through to the idempotent DDL below.
-                } else {
-                    // Crash recovery is an open-time operational invariant, not a
-                    // schema revision. The helper first performs a read-only EXISTS
-                    // check, so the healthy current-version path never takes a write
-                    // lock (and cannot sit behind an unrelated SQLite writer).
-                    Self::recover_interrupted_post_effect_runs(&conn)?;
-                    return Ok(());
-                }
-            }
+        if current == SCHEMA_VERSION
+            && has_current_schema_checkpoint_invariants(&conn)?
+            // 復元候補では checkpoint の対象外の列のうち context_mode を確認し、欠けていれば全移行で補う。
+            && (!force_full
+                || conn
+                    .prepare("SELECT 1 FROM pragma_table_info('tree_nodes') WHERE name='context_mode'")?
+                    .exists([])?)
+        {
+            Self::recover_interrupted_post_effect_runs(&conn)?;
+            return Ok(());
+        }
 
-            if current == grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION
-                && grimodex_core::workspace_schema::is_previous_workspace_schema_write_compatible(
-                    &conn,
-                )?
-            {
-                // The immediately previous marker may already carry every
-                // current physical invariant after a prerelease/interrupted
-                // marker update. Avoid replaying the full migration merely to
-                // advance the marker. Finalization rechecks the invariant under
-                // a zero-wait write reservation so an older process cannot
-                // mutate the schema between the probe and stamp.
-                let recovery_required = Self::has_interrupted_post_effect_runs(&conn)?;
-                match Self::try_finalize_previous_schema_without_wait(&conn, SCHEMA_VERSION)? {
-                    ConvergedPreviousFinalize::Finalized => return Ok(()),
-                    ConvergedPreviousFinalize::Busy if !recovery_required => return Ok(()),
-                    ConvergedPreviousFinalize::Busy => {
-                        anyhow::bail!(
-                            "workspace crash recovery is blocked by another SQLite writer; retry after it finishes"
-                        )
-                    }
-                    ConvergedPreviousFinalize::NeedsFullMigration => {}
+        if !force_full
+            && current == grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION
+            && grimodex_core::workspace_schema::is_previous_workspace_schema_write_compatible(
+                &conn,
+            )?
+        {
+            // The immediately previous marker may already carry every
+            // current physical invariant after a prerelease/interrupted
+            // marker update. Avoid replaying the full migration merely to
+            // advance the marker. Finalization rechecks the invariant under
+            // a zero-wait write reservation so an older process cannot
+            // mutate the schema between the probe and stamp.
+            let recovery_required = Self::has_interrupted_post_effect_runs(&conn)?;
+            match Self::try_finalize_previous_schema_without_wait(&conn, SCHEMA_VERSION)? {
+                ConvergedPreviousFinalize::Finalized => return Ok(()),
+                ConvergedPreviousFinalize::Busy if !recovery_required => return Ok(()),
+                ConvergedPreviousFinalize::Busy => {
+                    anyhow::bail!(
+                        "workspace crash recovery is blocked by another SQLite writer; retry after it finishes"
+                    )
                 }
+                ConvergedPreviousFinalize::NeedsFullMigration => {}
             }
+        }
+
+        // 版 56 の腕は、述語 has_v56_checkpoint_invariants_without_author_column と同じ版 56 に固定している。
+        // SCHEMA_VERSION を上げる時は、この腕と述語を見直す。
+        if (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
+            || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
+            || (current == 53 && has_v53_common_invariants(&conn)?)
+            || (current == SCHEMA_VERSION
+                && has_v56_checkpoint_invariants_without_author_column(&conn)?
+                && !has_author_reveal_scene_column(&conn)?)
+        {
+            // v56 で作者の開示場面の列だけが欠けた場合も、既存行を変える旧移行を通さない。
+            let upgrade = conn.savepoint()?;
+            Self::finish_schema_upgrade(&upgrade)?;
+            upgrade.commit()?;
+            return Ok(());
         }
 
         conn.execute_batch(
@@ -1228,12 +1254,6 @@ impl Database {
             );
 
             -- FTS5 full-text search indexes (trigram tokenizer for Japanese)
-            CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts USING fts5(
-                name, aliases, summary, tags_cache, content,
-                content=codex_entries, content_rowid=rowid,
-                tokenize='trigram'
-            );
-
             CREATE VIRTUAL TABLE IF NOT EXISTS snippets_fts USING fts5(
                 title, content, tags_cache,
                 content=snippets, content_rowid=rowid,
@@ -1251,26 +1271,6 @@ impl Database {
                 content=tree_nodes, content_rowid=rowid,
                 tokenize='trigram'
             );
-
-            -- Triggers to keep FTS indexes in sync: codex_entries
-            -- `content` (ProseMirror body JSON) is indexed alongside the metadata
-            -- columns so search_codex can match on the body, not just name/summary.
-            CREATE TRIGGER IF NOT EXISTS codex_fts_ai AFTER INSERT ON codex_entries BEGIN
-                INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content)
-                VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, ''));
-            END;
-            CREATE TRIGGER IF NOT EXISTS codex_fts_ad AFTER DELETE ON codex_entries BEGIN
-                INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content)
-                VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, ''));
-            END;
-            CREATE TRIGGER IF NOT EXISTS codex_fts_au AFTER UPDATE ON codex_entries
-              WHEN old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content
-            BEGIN
-                INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content)
-                VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, ''));
-                INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content)
-                VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, ''));
-            END;
 
             -- Triggers to keep FTS indexes in sync: snippets
             CREATE TRIGGER IF NOT EXISTS snippets_fts_ai AFTER INSERT ON snippets BEGIN
@@ -1672,6 +1672,25 @@ impl Database {
                 if Self::table_exists_for_v28(&repair, parent)? {
                     Self::install_mastra_step_index(&repair, ddl)?;
                 }
+            }
+            repair.commit()?;
+        }
+
+        // The v52 composite foreign keys need their parent keys before those
+        // same checks. This does not depend on the Mastra tables above.
+        if Self::table_exists_for_v28(&conn, "session_work_plans")? {
+            let has_tasks = Self::table_exists_for_v28(&conn, "session_work_tasks")?;
+            let chat_scope = grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES
+                .iter()
+                .filter(|(parent, _, _)| *parent == "chat_sessions")
+                .map(|&(_, _, ddl)| ddl);
+            let plan_scope = grimodex_core::workspace_schema::SESSION_WORK_INDEXES
+                .iter()
+                .filter(|(name, _)| has_tasks && *name == "idx_session_work_plans_scope")
+                .map(|&(_, ddl)| ddl);
+            let repair = conn.savepoint()?;
+            for ddl in chat_scope.chain(plan_scope) {
+                repair.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
             }
             repair.commit()?;
         }
@@ -2423,7 +2442,10 @@ impl Database {
         // from the CREATE batch above; this rebuilds the virtual table + triggers
         // for existing DBs and re-indexes their rows. Must run after the codex_fts
         // CREATE above; idempotent once the `content` column is present.
-        Self::migrate_codex_fts_add_content(&conn)?;
+        if !codex_fts_has_entry_id(&conn)? {
+            Self::ensure_legacy_codex_fts(&conn)?;
+            Self::migrate_codex_fts_add_content(&conn)?;
+        }
 
         Self::ensure_en_fts(&conn)?;
 
@@ -2629,6 +2651,7 @@ impl Database {
                                    CHECK(kind IN ('generic','birth','death')),
                 secret           INTEGER NOT NULL DEFAULT 0,
                 reveal_scene_id  TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
+                author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
                 created_at       TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at       TEXT NOT NULL DEFAULT (datetime('now')),
                 version          INTEGER NOT NULL DEFAULT 0
@@ -2672,6 +2695,14 @@ impl Database {
             &conn,
             "events",
             "reveal_scene_id",
+            "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+        )?;
+        // 作者が決める読者への開示の場面（問 480・485）。既定 NULL。既存の出来事は
+        // 空から始め、旧欄の値は移さない。既存 DB へは素 ALTER で追加する。
+        Self::add_column_if_missing(
+            &conn,
+            "events",
+            "author_reveal_scene_id",
             "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
         )?;
         // 出来事の詳細（リッチテキスト = ProseMirror JSON）。既存 DB へは素 ALTER で追加。
@@ -2855,7 +2886,11 @@ impl Database {
 
         // SCHEMA 4: Native-owned Narrative runtime policy (Release Gate B Foundation).
         // Must exist before the marker advances so renderer cannot own authority.
-        crate::narrative_runtime_policy::ensure_narrative_runtime_policy_row(&conn)?;
+        // The row's initial mode follows the user_version this open started from:
+        // workspaces that predate the policy table start at manual-apply.
+        crate::narrative_runtime_policy::ensure_narrative_runtime_policy_row_for_migration(
+            &conn, current,
+        )?;
         // Narrative Extraction persistence (Run / Proposal / Apply).
         // Mirrors src/db/schema.ts and the ensure_test_schema shape in
         // narrative_extraction/repository.rs, plus Apply／Provenance tables.
@@ -4697,6 +4732,7 @@ impl Database {
         // preserves and checks all FK relationships, then restores the
         // connection setting before the C2-ZB data migration starts.
         Self::migrate_chat_input_capture_lifecycle_v41(&conn)?;
+        identity_correction_v53::migrate(&conn)?;
 
         // SCHEMA 32 / C2-ZB: move legacy Backfill Run Edges onto their
         // durable Application identities. The savepoint is schema-owned and
@@ -4769,76 +4805,23 @@ impl Database {
             // connection, or any other post-rekey failure must roll back the
             // edge/history/derived-state changes, marker, and schema version
             // together so the next open can retry the complete migration.
-            // SCHEMA 45 / DR-JF-9 M1: a data-only step, after every table and
-            // data migration above, in the same savepoint as the stamp. Only a
-            // workspace that has not reached 45 yet: a full pass over a 45
-            // workspace (the restore preflight and the supervisor's
-            // invariant-repair path both install the migrated copy as live)
-            // must leave the dead-letters a 45 build created, which are the
-            // visible ones (no Feed evidence, deterministic mismatch).
+            // SCHEMA 45: release reservations only when upgrading from below 45,
+            // in the same savepoint as the stamp. A full pass for a restore
+            // candidate that fails the checkpoint or lacks tree_nodes.context_mode,
+            // or for supervisor repair, must preserve dead-letters from 45
+            // onward (no Feed evidence, deterministic mismatch).
+            // Both paths install the migrated copy as live.
             if current < 45 {
                 Self::release_contended_freshness_exhaustions_v45(&conn)?;
             }
             // SCHEMA 48 / DR-M3-39: immutable identity correction rules,
             // lineage records, and rule application history. Codex and scene
             // IDs intentionally remain unlinked so scoped snapshot restores
-            // cannot erase these records or be blocked by them.
+            // cannot erase these records or be blocked by them. New tables
+            // start with the v53 CHECKs.
+            conn.execute_batch(grimodex_core::workspace_schema::IDENTITY_CORRECTION_RULES_V53_DDL)?;
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS identity_correction_rule_revisions (
-                    id                       TEXT PRIMARY KEY NOT NULL,
-                    project_id               TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                    rule_id                  TEXT NOT NULL,
-                    revision_no              INTEGER NOT NULL CHECK(revision_no >= 1),
-                    supersedes_revision_id   TEXT UNIQUE,
-                    state                    TEXT NOT NULL CHECK(state IN ('active', 'retired')),
-                    kind                     TEXT NOT NULL CHECK(kind IN (
-                        'must-link-surface',
-                        'cannot-link-entries',
-                        'preferred-binding',
-                        'preferred-canonical-name',
-                        'suppressed-merge-candidate'
-                    )),
-                    scope_kind               TEXT NOT NULL CHECK(scope_kind IN ('any', 'exact')),
-                    scope_scene_id           TEXT,
-                    surface_text             TEXT,
-                    entry_id                 TEXT,
-                    other_entry_id           TEXT,
-                    canonical_name           TEXT,
-                    keep_previous_as_alias  INTEGER CHECK(keep_previous_as_alias IN (0, 1)),
-                    reason                   TEXT,
-                    provenance_kind          TEXT NOT NULL,
-                    provenance_ref           TEXT,
-                    actor_id                 TEXT NOT NULL,
-                    created_at               TEXT NOT NULL,
-                    request_id               TEXT NOT NULL,
-                    UNIQUE(rule_id, revision_no),
-                    UNIQUE(project_id, request_id),
-                    UNIQUE(project_id, id),
-                    FOREIGN KEY(project_id, supersedes_revision_id)
-                        REFERENCES identity_correction_rule_revisions(project_id, id) ON DELETE CASCADE,
-                    CHECK((revision_no = 1 AND supersedes_revision_id IS NULL)
-                       OR (revision_no > 1 AND supersedes_revision_id IS NOT NULL)),
-                    CHECK((scope_kind = 'any' AND scope_scene_id IS NULL)
-                       OR (scope_kind = 'exact' AND scope_scene_id IS NOT NULL)),
-                    CHECK(
-                        (kind IN ('must-link-surface', 'preferred-binding')
-                         AND surface_text IS NOT NULL AND entry_id IS NOT NULL
-                         AND other_entry_id IS NULL AND canonical_name IS NULL
-                         AND keep_previous_as_alias IS NULL)
-                        OR
-                        (kind IN ('cannot-link-entries', 'suppressed-merge-candidate')
-                         AND entry_id IS NOT NULL AND other_entry_id IS NOT NULL
-                         AND entry_id < other_entry_id AND surface_text IS NULL
-                         AND canonical_name IS NULL AND keep_previous_as_alias IS NULL)
-                        OR
-                        (kind = 'preferred-canonical-name'
-                         AND entry_id IS NOT NULL AND canonical_name IS NOT NULL
-                         AND keep_previous_as_alias IS NOT NULL
-                         AND keep_previous_as_alias IN (0, 1)
-                         AND surface_text IS NULL AND other_entry_id IS NULL)
-                    )
-                );
-                CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_kind
+                "CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_kind
                     ON identity_correction_rule_revisions(project_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_entry
                     ON identity_correction_rule_revisions(project_id, entry_id);
@@ -5028,19 +5011,18 @@ impl Database {
                     CREATE INDEX IF NOT EXISTS idx_agent_run_interactions_run_id ON agent_run_interactions(run_id);",
             )?;
             Self::install_mastra_step_storage(&conn)?;
+            for &(_, ddl) in grimodex_core::workspace_schema::SESSION_WORK_TABLES {
+                conn.execute_batch(&ddl.replacen(
+                    "CREATE TABLE ",
+                    "CREATE TABLE IF NOT EXISTS ",
+                    1,
+                ))?;
+            }
+            for &(_, ddl) in grimodex_core::workspace_schema::SESSION_WORK_INDEXES {
+                conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
+            }
             repair_change_event_scene_refs_if_due(&conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?;
-            // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
-            // per-table triggers. Idempotent and last, so every table the
-            // passes above created is covered; inside the same savepoint as
-            // the invariant check and the stamp, so a failure unwinds them
-            // together. A converged database executes no DDL here.
-            crate::write_clock::install_write_clock_in_tx(&conn)?;
-            anyhow::ensure!(
-                grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(&conn)?,
-                "workspace schema did not satisfy current schema invariants after migration"
-            );
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            Ok(())
+            Self::finish_schema_upgrade(&conn)
         })();
         match c2zb_result {
             Ok(()) => {
@@ -5071,6 +5053,41 @@ impl Database {
             }
         }
 
+        Ok(())
+    }
+
+    // Runs inside the caller's migration savepoint, including the schema stamp.
+    fn finish_schema_upgrade(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(STRUCTURE_HEALTH_V54_DDL)?;
+        if !has_v55_codex_fts(conn)? {
+            for trigger in LEGACY_CODEX_FTS_TRIGGERS
+                .into_iter()
+                .chain(CODEX_FTS_DIRTY_TRIGGERS)
+            {
+                conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {trigger};"))?;
+            }
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS codex_fts;
+                 DROP TABLE IF EXISTS codex_fts_en;
+                 DROP TABLE IF EXISTS codex_fts_dirty;",
+            )?;
+            crate::codex_fts::create_codex_fts_schema(conn)?;
+            crate::codex_fts::rebuild_codex_fts(conn)?;
+        }
+        conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)?;
+        Self::add_column_if_missing(
+            conn,
+            "events",
+            "author_reveal_scene_id",
+            "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+        )?;
+        // Install the per-table clock triggers after all schema additions.
+        crate::write_clock::install_write_clock_in_tx(conn)?;
+        anyhow::ensure!(
+            has_current_schema_checkpoint_invariants(conn)?,
+            "workspace schema did not satisfy current schema invariants after migration"
+        );
+        conn.pragma_update(None, "user_version", grimodex_core::SCHEMA_VERSION)?;
         Ok(())
     }
 
@@ -9295,12 +9312,32 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS fts_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
 
+        let legacy_codex = !codex_fts_has_entry_id(conn)?;
+        if legacy_codex {
+            conn.execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts_en USING fts5(
+                     name, aliases, summary, tags_cache, content,
+                     tokenize='porter unicode61'
+                 );
+                 CREATE TRIGGER IF NOT EXISTS codex_fts_en_ai AFTER INSERT ON codex_entries
+                   WHEN (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%'
+                 BEGIN
+                     INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
+                     VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,''));
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS codex_fts_en_au AFTER UPDATE ON codex_entries
+                   WHEN (old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content)
+                    AND (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%'
+                 BEGIN
+                     DELETE FROM codex_fts_en WHERE rowid = old.rowid;
+                     INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
+                     VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,''));
+                 END;",
+            )?;
+        }
+
         conn.execute_batch(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts_en USING fts5(
-                 name, aliases, summary, tags_cache, content,
-                 tokenize='porter unicode61'
-             );
-             CREATE VIRTUAL TABLE IF NOT EXISTS snippets_fts_en USING fts5(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS snippets_fts_en USING fts5(
                  title, content, tags_cache,
                  tokenize='porter unicode61'
              );
@@ -9316,22 +9353,6 @@ impl Database {
                  content,
                  tokenize='porter unicode61'
              );
-
-             -- codex_entries (direct project_id)
-             CREATE TRIGGER IF NOT EXISTS codex_fts_en_ai AFTER INSERT ON codex_entries
-               WHEN (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%'
-             BEGIN
-                 INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
-                 VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,''));
-             END;
-             CREATE TRIGGER IF NOT EXISTS codex_fts_en_au AFTER UPDATE ON codex_entries
-               WHEN (old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content)
-                AND (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%'
-             BEGIN
-                 DELETE FROM codex_fts_en WHERE rowid = old.rowid;
-                 INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
-                 VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,''));
-             END;
 
              -- snippets (direct project_id)
              CREATE TRIGGER IF NOT EXISTS snippets_fts_en_ai AFTER INSERT ON snippets
@@ -9394,7 +9415,10 @@ impl Database {
              END;",
         )?;
 
-        let rebuilt = Self::repair_en_fts_delete_triggers(conn)?;
+        let rebuilt = Self::repair_en_fts_delete_triggers(conn, legacy_codex)?;
+        if !legacy_codex {
+            return Ok(());
+        }
 
         // One-time backfill of pre-existing English content (flagged so it runs
         // exactly once, independent of content shape). A repair above already
@@ -9406,7 +9430,7 @@ impl Database {
         )?;
         if !done {
             if !rebuilt {
-                super::fts::rebuild_en_fts_sql(conn)?;
+                super::fts::rebuild_en_fts_for_migration(conn, true)?;
             }
             conn.execute(
                 "INSERT OR REPLACE INTO fts_meta(key, value) VALUES ('en_backfilled', '1')",
@@ -9448,9 +9472,12 @@ impl Database {
     ///
     /// 作り直しが既存の行を消した表には、FTS5 の `optimize` をかける。`DELETE` は segment の
     /// 索引に削除済みの本文の語を残すので、merge して取り除く。VACUUM はしない。
-    fn repair_en_fts_delete_triggers(conn: &Connection) -> anyhow::Result<bool> {
+    fn repair_en_fts_delete_triggers(
+        conn: &Connection,
+        legacy_codex: bool,
+    ) -> anyhow::Result<bool> {
         use grimodex_core::workspace_schema::{
-            en_fts_delete_trigger_sql, has_en_fts_delete_triggers, EN_FTS_DELETE_TRIGGERS,
+            en_fts_delete_trigger_sql, en_fts_delete_triggers_for_shape, has_en_fts_delete_triggers,
         };
         if has_en_fts_delete_triggers(conn)? {
             return Ok(false);
@@ -9458,7 +9485,7 @@ impl Database {
         const SAVEPOINT: &str = "en_fts_delete_trigger_repair";
         conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))?;
         let repair = (|| -> anyhow::Result<()> {
-            for (trigger, base_table, fts_table) in EN_FTS_DELETE_TRIGGERS {
+            for (trigger, base_table, fts_table) in en_fts_delete_triggers_for_shape(conn)? {
                 conn.execute_batch(&format!(
                     "DROP TRIGGER IF EXISTS {trigger}; {};",
                     en_fts_delete_trigger_sql(trigger, base_table, fts_table)
@@ -9466,7 +9493,7 @@ impl Database {
             }
             // 作り直しの前に、既存の行がある表を控える（optimize の対象）。
             let mut populated = Vec::new();
-            for (_, _, fts_table) in EN_FTS_DELETE_TRIGGERS {
+            for (_, _, fts_table) in en_fts_delete_triggers_for_shape(conn)? {
                 let has_rows: bool = conn.query_row(
                     &format!("SELECT EXISTS(SELECT 1 FROM {fts_table})"),
                     [],
@@ -9476,7 +9503,7 @@ impl Database {
                     populated.push(fts_table);
                 }
             }
-            super::fts::rebuild_en_fts_sql(conn)?;
+            super::fts::rebuild_en_fts_for_migration(conn, legacy_codex)?;
             for fts_table in populated {
                 conn.execute(
                     &format!("INSERT INTO {fts_table}({fts_table}) VALUES('optimize')"),
@@ -9513,10 +9540,10 @@ impl Database {
     /// 既存 DB の post_effect_runs.effect_type / post_effect_annotations.category の
     /// CHECK 制約に `typo_detection` / `typo_anchor` を追加する。
     ///
-    /// CHECK を緩める方向 (許容値の追加) のみで既存データに矛盾は生じないため、
-    /// `writable_schema` で sqlite_master.sql を直接書き換える方式を採る
-    /// (テーブル再構築より影響範囲が小さく、FTS5/triggers/indexes/外部 FK の
-    /// 取り回しが要らない)。冪等性は CHECK 文字列の中に新値が含まれるかで判定。
+    /// CHECK を緩める方向 (許容値の追加) のみで既存データに矛盾は生じない。
+    /// 冪等性は CHECK 文字列の中に新値が含まれるかで判定し、書き換えは
+    /// `rebuild_post_effect_tables` の表の作り直しで行う (製品の接続は
+    /// `SQLITE_DBCONFIG_DEFENSIVE` なので sqlite_master は直接書き換えられない)。
     fn verify_post_effect_category_migration(
         conn: &Connection,
         checks: &[(&str, &str)],
@@ -9550,6 +9577,106 @@ impl Database {
         Ok(())
     }
 
+    /// post_effect の CHECK を広げる移行 4 本の書き込み。`rewrites` は
+    /// (表, 新しい CREATE TABLE 文)。全部を 1 つの savepoint で作り直し、
+    /// `checks` の確認まで通らなければ元の表のまま返す。
+    ///
+    /// 外部キーは作り直しの間だけ切る。有効なまま DROP TABLE すると子の行が
+    /// CASCADE／SET NULL で失われるので、切れたことを確かめてから進む
+    /// (`PRAGMA foreign_keys` は transaction の中では効かない)。
+    fn rebuild_post_effect_tables(
+        conn: &Connection,
+        rewrites: &[(&str, String)],
+        checks: &[(&str, &str)],
+        migration_name: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            conn.is_autocommit(),
+            "{migration_name}: table rebuild requires an autocommit connection"
+        );
+        let foreign_keys_enabled: bool =
+            conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        if foreign_keys_enabled {
+            conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+        }
+        let rebuild = (|| -> anyhow::Result<()> {
+            let still_enabled: bool =
+                conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+            anyhow::ensure!(
+                !still_enabled,
+                "{migration_name}: could not disable foreign keys for the table rebuild"
+            );
+            conn.execute_batch("SAVEPOINT post_effect_category_rebuild")?;
+            let applied = (|| -> anyhow::Result<()> {
+                for (table, create_sql) in rewrites {
+                    Self::rebuild_table_with_create_sql(conn, table, create_sql)?;
+                }
+                Self::verify_post_effect_category_migration(conn, checks, migration_name)?;
+                conn.execute_batch("RELEASE post_effect_category_rebuild")?;
+                Ok(())
+            })();
+            if applied.is_err() {
+                if let Err(unwind) = conn.execute_batch(
+                    "ROLLBACK TO post_effect_category_rebuild;
+                     RELEASE post_effect_category_rebuild;",
+                ) {
+                    tracing::error!(
+                        %unwind,
+                        "failed to unwind post_effect category table rebuild"
+                    );
+                }
+            }
+            applied
+        })();
+        let restore = if foreign_keys_enabled {
+            conn.execute_batch("PRAGMA foreign_keys=ON;")
+                .map_err(anyhow::Error::from)
+        } else {
+            Ok(())
+        };
+        rebuild.and(restore)
+    }
+
+    /// `table` を `create_sql` の定義で作り直す。呼び出し側が外部キーを切り、
+    /// transaction を張っていること。
+    ///
+    /// 仮の表を作って写し、元の表を消してから改名する (元の表を先に改名すると、
+    /// 子の表の REFERENCES が改名先に書き換わる)。rowid は external content の
+    /// FTS が参照するので値のまま写す。元の表の index と trigger は DROP で
+    /// 消えるので、控えて作り直す。
+    fn rebuild_table_with_create_sql(
+        conn: &Connection,
+        table: &str,
+        create_sql: &str,
+    ) -> anyhow::Result<()> {
+        let body_start = create_sql
+            .find('(')
+            .ok_or_else(|| anyhow::anyhow!("{table}: CREATE TABLE has no column list"))?;
+        let columns = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .map(|column| format!("\"{column}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // 自動の index は sql が NULL で、仮の表の定義から作り直される。
+        // tbl_name は定義に書いた綴りのまま残るので、大文字小文字を区別せずに拾う。
+        let dependents = table_rebuild_dependents(conn, table)?;
+        let rebuilt = format!("{table}__check_rebuild");
+        conn.execute_batch(&format!(
+            "CREATE TABLE \"{rebuilt}\" {body};
+             INSERT INTO \"{rebuilt}\" (rowid, {columns}) SELECT rowid, {columns} FROM \"{table}\";
+             DROP TABLE \"{table}\";
+             ALTER TABLE \"{rebuilt}\" RENAME TO \"{table}\";",
+            body = &create_sql[body_start..],
+        ))?;
+        for sql in dependents {
+            conn.execute_batch(&sql)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn migrate_post_effect_typo_categories(conn: &Connection) -> anyhow::Result<()> {
         let runs_sql: Option<String> = conn
             .query_row(
@@ -9577,10 +9704,7 @@ impl Database {
             return Ok(());
         }
 
-        // schema_version を bump して次の statement で sqlite が schema を読み直すよう促す
-        let current_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-
-        conn.pragma_update(None, "writable_schema", true)?;
+        let mut rewrites = Vec::new();
 
         if runs_needs {
             if let Some(old) = runs_sql {
@@ -9589,11 +9713,7 @@ impl Database {
                     "'consistency','intra_scene_consistency','typo_detection')",
                 );
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_runs'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_runs", new));
                 } else {
                     tracing::warn!(
                         "post_effect_runs CHECK constraint not in expected form; skipping typo_detection migration"
@@ -9609,11 +9729,7 @@ impl Database {
                     "'foreshadow_anchor','theme_anchor','typo_anchor')",
                 );
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_annotations'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_annotations", new));
                 } else {
                     tracing::warn!(
                         "post_effect_annotations CHECK constraint not in expected form; skipping typo_anchor migration"
@@ -9622,9 +9738,6 @@ impl Database {
             }
         }
 
-        conn.pragma_update(None, "schema_version", current_version + 1)?;
-        conn.pragma_update(None, "writable_schema", false)?;
-
         let mut checks = Vec::new();
         if runs_needs {
             checks.push(("post_effect_runs", "typo_detection"));
@@ -9632,7 +9745,7 @@ impl Database {
         if anns_needs {
             checks.push(("post_effect_annotations", "typo_anchor"));
         }
-        Self::verify_post_effect_category_migration(conn, &checks, "typo CHECK widening")?;
+        Self::rebuild_post_effect_tables(conn, &rewrites, &checks, "typo CHECK widening")?;
 
         Ok(())
     }
@@ -9665,19 +9778,13 @@ impl Database {
             return Ok(());
         }
 
-        let current_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-
-        conn.pragma_update(None, "writable_schema", true)?;
+        let mut rewrites = Vec::new();
 
         if runs_needs {
             if let Some(old) = runs_sql {
                 let new = old.replace("'typo_detection')", "'typo_detection','intent_drift')");
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_runs'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_runs", new));
                 } else {
                     tracing::warn!(
                         "post_effect_runs CHECK constraint not in expected form; skipping intent_drift migration"
@@ -9690,11 +9797,7 @@ impl Database {
             if let Some(old) = anns_sql {
                 let new = old.replace("'typo_anchor')", "'typo_anchor','intent_anchor')");
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_annotations'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_annotations", new));
                 } else {
                     tracing::warn!(
                         "post_effect_annotations CHECK constraint not in expected form; skipping intent_anchor migration"
@@ -9703,9 +9806,6 @@ impl Database {
             }
         }
 
-        conn.pragma_update(None, "schema_version", current_version + 1)?;
-        conn.pragma_update(None, "writable_schema", false)?;
-
         let mut checks = Vec::new();
         if runs_needs {
             checks.push(("post_effect_runs", "intent_drift"));
@@ -9713,7 +9813,7 @@ impl Database {
         if anns_needs {
             checks.push(("post_effect_annotations", "intent_anchor"));
         }
-        Self::verify_post_effect_category_migration(conn, &checks, "intent CHECK widening")?;
+        Self::rebuild_post_effect_tables(conn, &rewrites, &checks, "intent CHECK widening")?;
 
         Ok(())
     }
@@ -9750,19 +9850,13 @@ impl Database {
             return Ok(());
         }
 
-        let current_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-
-        conn.pragma_update(None, "writable_schema", true)?;
+        let mut rewrites = Vec::new();
 
         if runs_needs {
             if let Some(old) = runs_sql {
                 let new = old.replace("'intent_drift')", "'intent_drift','timeline_consistency')");
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_runs'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_runs", new));
                 } else {
                     tracing::warn!(
                         "post_effect_runs CHECK constraint not in expected form; skipping timeline_consistency migration"
@@ -9775,11 +9869,7 @@ impl Database {
             if let Some(old) = anns_sql {
                 let new = old.replace("'intent_anchor')", "'intent_anchor','timeline_anchor')");
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_annotations'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_annotations", new));
                 } else {
                     tracing::warn!(
                         "post_effect_annotations CHECK constraint not in expected form; skipping timeline_anchor migration"
@@ -9788,9 +9878,6 @@ impl Database {
             }
         }
 
-        conn.pragma_update(None, "schema_version", current_version + 1)?;
-        conn.pragma_update(None, "writable_schema", false)?;
-
         let mut checks = Vec::new();
         if runs_needs {
             checks.push(("post_effect_runs", "timeline_consistency"));
@@ -9798,7 +9885,7 @@ impl Database {
         if anns_needs {
             checks.push(("post_effect_annotations", "timeline_anchor"));
         }
-        Self::verify_post_effect_category_migration(conn, &checks, "timeline CHECK widening")?;
+        Self::rebuild_post_effect_tables(conn, &rewrites, &checks, "timeline CHECK widening")?;
 
         Ok(())
     }
@@ -9837,9 +9924,7 @@ impl Database {
             return Ok(());
         }
 
-        let current_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-
-        conn.pragma_update(None, "writable_schema", true)?;
+        let mut rewrites = Vec::new();
 
         if runs_needs {
             if let Some(old) = runs_sql {
@@ -9848,11 +9933,7 @@ impl Database {
                     "'timeline_consistency','impact_review')",
                 );
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_runs'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_runs", new));
                 } else {
                     tracing::warn!(
                         "post_effect_runs CHECK constraint not in expected form; skipping impact_review migration"
@@ -9868,11 +9949,7 @@ impl Database {
                     "'timeline_anchor','impact_review_anchor')",
                 );
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_annotations'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_annotations", new));
                 } else {
                     tracing::warn!(
                         "post_effect_annotations CHECK constraint not in expected form; skipping impact_review_anchor migration"
@@ -9881,9 +9958,6 @@ impl Database {
             }
         }
 
-        conn.pragma_update(None, "schema_version", current_version + 1)?;
-        conn.pragma_update(None, "writable_schema", false)?;
-
         let mut checks = Vec::new();
         if runs_needs {
             checks.push(("post_effect_runs", "impact_review"));
@@ -9891,7 +9965,7 @@ impl Database {
         if anns_needs {
             checks.push(("post_effect_annotations", "impact_review_anchor"));
         }
-        Self::verify_post_effect_category_migration(conn, &checks, "impact_review CHECK widening")?;
+        Self::rebuild_post_effect_tables(conn, &rewrites, &checks, "impact_review CHECK widening")?;
 
         Ok(())
     }
@@ -10053,6 +10127,32 @@ impl Database {
     pub(super) fn migrate_ai_usage_cache_tokens(conn: &Connection) -> anyhow::Result<()> {
         Self::add_column_if_missing(conn, "ai_usage", "cache_read_tokens", "INTEGER")?;
         Self::add_column_if_missing(conn, "ai_usage", "cache_write_tokens", "INTEGER")?;
+        Ok(())
+    }
+
+    fn ensure_legacy_codex_fts(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts USING fts5(
+                name, aliases, summary, tags_cache, content,
+                content=codex_entries, content_rowid=rowid, tokenize='trigram'
+             );
+             CREATE TRIGGER IF NOT EXISTS codex_fts_ai AFTER INSERT ON codex_entries BEGIN
+                INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content)
+                VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, ''));
+             END;
+             CREATE TRIGGER IF NOT EXISTS codex_fts_ad AFTER DELETE ON codex_entries BEGIN
+                INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content)
+                VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, ''));
+             END;
+             CREATE TRIGGER IF NOT EXISTS codex_fts_au AFTER UPDATE ON codex_entries
+              WHEN old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content
+             BEGIN
+                INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content)
+                VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, ''));
+                INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content)
+                VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, ''));
+             END;",
+        )?;
         Ok(())
     }
 
@@ -10947,6 +11047,19 @@ impl Database {
 }
 
 #[cfg(test)]
+pub(crate) fn drop_clock_trigger_for_full_migration(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch("DROP TRIGGER grimodex_clock_codex_state_changes_au")?;
+    assert!(!has_current_schema_checkpoint_invariants(conn)?);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn strip_author_column_for_test(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")?;
+    Ok(())
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -10965,6 +11078,593 @@ mod tests {
         Arc,
     };
     use std::time::{Duration, Instant};
+
+    fn sqlite_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt =
+            conn.prepare("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")?;
+        let objects = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(objects)
+    }
+
+    fn codex_state_v55() -> anyhow::Result<Database> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE codex_state_changes;
+                 DROP TABLE codex_state_captures;
+                 PRAGMA user_version = 55;",
+            )?;
+            assert!(has_v55_schema_checkpoint_invariants(conn)?);
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    fn assert_empty_v56(conn: &Connection) -> anyhow::Result<()> {
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+            56
+        );
+        assert!(has_current_schema_checkpoint_invariants(conn)?);
+        for table in ["codex_state_changes", "codex_state_captures"] {
+            assert!(!conn
+                .prepare(&format!("SELECT 1 FROM {table}"))?
+                .exists([])?);
+            let triggers = conn
+                .prepare(
+                    "SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=?1
+                 AND name GLOB 'grimodex_clock_*' ORDER BY name",
+                )?
+                .query_map([table], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(triggers.len(), 3);
+            for event in ["DELETE", "INSERT", "UPDATE"] {
+                assert!(triggers
+                    .iter()
+                    .any(|sql| sql.contains(&format!("AFTER {event} ON"))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_state_v56_reopen_is_read_only_and_requires_all_clocks() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(assert_empty_v56)?;
+        db.with_conn(|conn| Ok(conn.execute_batch("PRAGMA query_only=ON")?))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA query_only=OFF; DROP TRIGGER grimodex_clock_codex_state_changes_au",
+            )?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(assert_empty_v56)
+    }
+
+    #[test]
+    fn a_version_56_db_without_the_author_column_takes_the_differential_upgrade(
+    ) -> anyhow::Result<()> {
+        fn assert_untouched(conn: &Connection) -> anyhow::Result<()> {
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?,
+                56
+            );
+            let (mode, payoffs): (Option<String>, i64) = conn.query_row(
+                "SELECT context_mode,
+                        (SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f')
+                   FROM tree_nodes WHERE id = 'note'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(mode, None);
+            assert_eq!(payoffs, 0);
+            Ok(())
+        }
+
+        for migrate in [Database::migrate, Database::migrate_for_restore_preflight] {
+            let path = temp_database_path("author-reveal-v56");
+            let db = Database::new(&path)?;
+            db.migrate()?;
+            let before = db.with_conn(|conn| {
+                strip_author_column_for_test(conn)?;
+                conn.execute_batch(
+                    "INSERT INTO projects (id) VALUES ('p');
+                     INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+                     VALUES ('note', 'p', 'note', 'a0', NULL), ('scene', 'p', 'scene', 'a1', NULL);
+                     INSERT INTO foreshadows (id, project_id, title, payoff_scene_id,
+                         payoff_from_pos, payoff_to_pos, created_at, updated_at)
+                     VALUES ('f', 'p', '伏線', 'scene', 1, 2, 1, 1);",
+                )?;
+                assert!(has_v56_checkpoint_invariants_without_author_column(conn)?);
+                assert!(!has_current_schema_checkpoint_invariants(conn)?);
+                assert_untouched(conn)?;
+                Ok(conn.total_changes())
+            })?;
+            migrate(&db)?;
+            db.with_conn(|conn| {
+                assert_untouched(conn)?;
+                assert_eq!(conn.total_changes(), before, "旧データ修復を再実行しない");
+                assert!(has_current_schema_checkpoint_invariants(conn)?);
+                Ok(())
+            })?;
+            drop(db);
+            std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preflight_preserves_note_and_payoff_rows_on_healthy_v56() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        for (kind, order) in [("note", "a0"), ("scene", "a1")] {
+            crate::domain_writes::tree_node_create(
+                &db,
+                serde_json::from_value(json!({
+                    "projectId": "default-project", "id": kind, "nodeType": kind,
+                    "title": kind, "sortOrder": order, "origin": "human",
+                    "requestId": kind, "eventUid": kind, "sessionId": "session"
+                }))?,
+            )?;
+        }
+        crate::foreshadow::create(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": "default-project", "id": "f", "title": "伏線", "origin": "human",
+                "requestId": "create-f", "eventUid": "create-f", "sessionId": "session",
+                "payoffSceneId": "scene", "payoffFromPos": 1, "payoffToPos": 2
+            }))?,
+        )?;
+        let rows = || {
+            [
+                "SELECT * FROM tree_nodes WHERE id = 'note'",
+                "SELECT * FROM foreshadows WHERE id = 'f'",
+                "SELECT COUNT(*) AS count FROM foreshadow_payoffs",
+            ]
+            .map(|sql| db.execute(sql, &[], "all").expect("read rows"))
+        };
+        let before = rows();
+        assert_eq!(before[0][0]["context_mode"], serde_json::Value::Null);
+        assert_eq!(before[1][0]["payoff_scene_id"], "scene");
+        assert_eq!(before[2][0]["count"], 0);
+        let changes = db.with_conn(|conn| {
+            assert_empty_v56(conn)?;
+            Ok(conn.total_changes())
+        })?;
+        db.migrate_for_restore_preflight()?;
+        assert_eq!(rows(), before);
+        db.with_conn(|conn| {
+            assert_eq!(conn.total_changes(), changes);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn restore_preflight_repairs_missing_context_mode_on_current_schema() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE tree_nodes DROP COLUMN context_mode")?;
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate_for_restore_preflight()?;
+        db.with_conn(|conn| {
+            conn.prepare("SELECT context_mode FROM tree_nodes")?;
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn restore_preflight_repairs_a_missing_clock_trigger_on_current_schema() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER grimodex_clock_codex_state_changes_au")?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate_for_restore_preflight()?;
+        db.with_conn(assert_empty_v56)
+    }
+
+    #[test]
+    fn restore_preflight_rejects_a_future_schema() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            Ok(conn.pragma_update(None, "user_version", grimodex_core::SCHEMA_VERSION + 1)?)
+        })?;
+        let error = db
+            .migrate_for_restore_preflight()
+            .expect_err("future schema");
+        assert!(error.to_string().contains("newer than supported version"));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preflight_recovers_running_post_effect_on_current_schema() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO post_effect_runs
+                    (id, project_id, effect_type, scope_type, model, prompt_version, status)
+                 VALUES ('review', 'default-project', 'review', 'project', 'model', 'v1', 'running')",
+            )?;
+            assert_empty_v56(conn)
+        })?;
+        db.migrate_for_restore_preflight()?;
+        db.with_conn(|conn| {
+            let status: String = conn.query_row(
+                "SELECT status FROM post_effect_runs WHERE id = 'review'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, "failed");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_unhealthy_version_56_db_without_the_author_column_takes_the_full_migration() -> anyhow::Result<()> {
+        // 列の無い版 56 でも、codex 状態の表が健全でなければ差分移行に入らず、全移行で検査する。
+        // 全移行だけが書く context_mode の補修で判別する。
+        let path = temp_database_path("author-reveal-v56-unhealthy");
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            strip_author_column_for_test(conn)?;
+            conn.execute_batch(
+                "DROP TABLE codex_state_captures;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+                 VALUES ('note', 'p', 'note', 'a0', NULL);",
+            )?;
+            assert!(!has_v56_checkpoint_invariants_without_author_column(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            let mode: Option<String> = conn.query_row(
+                "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(mode.as_deref(), Some("mentioned"));
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        drop(db);
+        std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn codex_state_v55_upgrade_preserves_existing_rows_indexes_and_pending_dirty(
+    ) -> anyhow::Result<()> {
+        for restore in [false, true] {
+            let db = codex_state_v55()?;
+            let before = db.with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO projects(id, language) VALUES ('p', 'en');
+                     INSERT INTO codex_entries(id, project_id, type, name) VALUES ('e','p','character','original');",
+                )?;
+                crate::codex_fts::flush_codex_fts_dirty(conn)?;
+                conn.execute_batch("UPDATE codex_entries SET name='pending' WHERE id='e'")?;
+                Ok(conn.total_changes())
+            })?;
+            if restore {
+                db.migrate_for_restore_preflight()?;
+            } else {
+                db.migrate()?;
+            }
+            db.with_conn(|conn| {
+                assert_empty_v56(conn)?;
+                assert_eq!(conn.total_changes(), before, "旧データ修復を再実行しない");
+                for (table, column, value) in [
+                    ("codex_entries", "name", "pending"),
+                    ("codex_fts", "name", "original"),
+                    ("codex_fts_en", "name", "original"),
+                    ("codex_fts_dirty", "entry_id", "e"),
+                ] {
+                    let rows = conn
+                        .prepare(&format!("SELECT {column} FROM {table}"))?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    assert_eq!(rows, [value], "{table}");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_state_v55_upgrade_rolls_back_and_retries() -> anyhow::Result<()> {
+        #[derive(Clone, Copy)]
+        enum Failure {
+            Shape,
+            Clock,
+            Stamp,
+        }
+        for failure in [Failure::Shape, Failure::Clock, Failure::Stamp] {
+            let db = codex_state_v55()?;
+            let before = db.with_conn_mut(|conn| {
+                if matches!(failure, Failure::Shape) {
+                    conn.execute_batch(
+                        "CREATE TABLE codex_state_captures(old TEXT);
+                                        INSERT INTO codex_state_captures VALUES ('keep')",
+                    )?;
+                    crate::write_clock::install_write_clock_in_tx(conn)?;
+                }
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    match (failure, ctx.action) {
+                        (
+                            Failure::Clock,
+                            AuthAction::CreateTrigger {
+                                trigger_name: "grimodex_clock_codex_state_changes_au",
+                                ..
+                            },
+                        )
+                        | (
+                            Failure::Stamp,
+                            AuthAction::Pragma {
+                                pragma_name: "user_version",
+                                pragma_value: Some("56"),
+                            },
+                        ) => Authorization::Deny,
+                        _ => Authorization::Allow,
+                    }
+                }))?;
+                sqlite_schema_objects(conn)
+            })?;
+            let error = db.migrate().expect_err("移行途中の失敗");
+            if matches!(failure, Failure::Shape) {
+                assert!(error.to_string().contains("schema invariants"), "{error:#}");
+            } else {
+                assert_eq!(
+                    error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(|e| e.sqlite_error_code()),
+                    Some(ErrorCode::AuthorizationForStatementDenied),
+                    "{error:#}"
+                );
+            }
+            db.with_conn_mut(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                assert!(conn.is_autocommit());
+                assert_eq!(
+                    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                    55
+                );
+                assert_eq!(sqlite_schema_objects(conn)?, before);
+                if matches!(failure, Failure::Shape) {
+                    assert!(conn
+                        .prepare("SELECT 1 FROM codex_state_captures WHERE old='keep'")?
+                        .exists([])?);
+                    conn.execute_batch("DROP TABLE codex_state_captures")?;
+                }
+                Ok(())
+            })?;
+            db.migrate()?;
+            db.with_conn(assert_empty_v56)?;
+        }
+        Ok(())
+    }
+
+    fn codex_fts_populated_v54() -> anyhow::Result<Database> {
+        codex_fts_populated_v54_at(std::path::Path::new(":memory:"))
+    }
+
+    fn codex_fts_populated_v54_at(path: &std::path::Path) -> anyhow::Result<Database> {
+        let db = Database::new(path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            if conn
+                .prepare("SELECT 1 FROM pragma_table_info('codex_fts') WHERE name='entry_id'")?
+                .exists([])?
+            {
+                conn.execute_batch(
+                    "DROP TRIGGER codex_fts_dirty_ai;
+                     DROP TRIGGER codex_fts_dirty_au;
+                     DROP TRIGGER codex_fts_dirty_ad;
+                     DROP TRIGGER codex_fts_dirty_project_language;
+                     DROP TABLE codex_fts_dirty;
+                     DROP TABLE codex_fts;
+                     DROP TABLE codex_fts_en;
+                     CREATE VIRTUAL TABLE codex_fts USING fts5(
+                       name, aliases, summary, tags_cache, content=codex_entries,
+                       content_rowid=rowid, tokenize='trigram');",
+                )?;
+                Database::migrate_codex_fts_add_content(conn)?;
+                Database::ensure_en_fts(conn)?;
+                crate::write_clock::install_write_clock_in_tx(conn)?;
+            }
+            conn.execute_batch(
+                "DROP TABLE codex_state_changes;
+                 DROP TABLE codex_state_captures;
+                 PRAGMA user_version = 54;
+                 INSERT INTO projects(id, language) VALUES ('ja-test', 'ja'), ('en-test', 'en-US');
+                 INSERT INTO codex_entries(id, project_id, type, name) VALUES
+                     ('ja-entry', 'ja-test', 'character', '検索テスト'),
+                     ('en-entry', 'en-test', 'character', 'connected');",
+            )?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    fn codex_fts_assert_v56(conn: &Connection) -> anyhow::Result<()> {
+        assert_empty_v56(conn)?;
+        assert!(!crate::codex_fts::codex_fts_pending(conn)?);
+        Ok(())
+    }
+
+    #[test]
+    fn healthy_v53_and_v54_gain_the_author_reveal_column_on_reopen() -> anyhow::Result<()> {
+        for version in [53, 54] {
+            let path = temp_database_path("author-reveal");
+            codex_fts_populated_v54_at(&path)?.with_conn(|conn| {
+                if version == 53 {
+                    conn.execute_batch(
+                        "DROP TABLE narrative_structure_health_changes;
+                         DROP TABLE narrative_structure_health_findings;
+                         PRAGMA user_version = 53;",
+                    )?;
+                }
+                strip_author_column_for_test(conn)
+            })?;
+            let db = Database::new(&path)?;
+            db.with_conn(|conn| {
+                assert_eq!(
+                    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                    version
+                );
+                if version == 53 {
+                    assert!(has_v53_common_invariants(conn)?);
+                } else {
+                    assert!(has_v54_schema_checkpoint_invariants(conn)?);
+                }
+                Ok(())
+            })?;
+            db.migrate()?;
+            db.with_conn(assert_empty_v56)?;
+            drop(db);
+            std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_fts_seed_migrates_to_v56() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(include_str!("../../../../scripts/schema-seed-ja.sql"))?;
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(codex_fts_assert_v56)
+    }
+
+    #[test]
+    fn codex_fts_v53_v54_migrate_and_v56_reopen_preserves_schema() -> anyhow::Result<()> {
+        for (version, restore) in [(53, false), (53, true), (54, false), (54, true)] {
+            let db = codex_fts_populated_v54()?;
+            db.with_conn(|conn| {
+                if version == 53 {
+                    conn.execute_batch(
+                        "DROP TABLE narrative_structure_health_changes;
+                                        DROP TABLE narrative_structure_health_findings;
+                                        PRAGMA user_version = 53;",
+                    )?;
+                    assert!(
+                        grimodex_core::workspace_schema::has_v53_schema_checkpoint_invariants(
+                            conn
+                        )?
+                    );
+                } else {
+                    assert!(has_v54_schema_checkpoint_invariants(conn)?);
+                }
+                conn.execute_batch(
+                    "INSERT INTO codex_entries(id, project_id, type, name) VALUES
+                       ('ja-alt', 'ja-test', 'character', '検索テスト 別の項目'),
+                       ('en-alt', 'en-test', 'character', 'connected example with other words');",
+                )?;
+                Ok(())
+            })?;
+            let matches = |base_key: &str, index_key: &str| -> anyhow::Result<Vec<Vec<String>>> {
+                db.with_conn(|conn| {
+                    [("codex_fts", "検索テ"), ("codex_fts_en", "connect")]
+                        .into_iter()
+                        .map(|(table, query)| {
+                            Ok(conn
+                                .prepare(&format!(
+                                    "SELECT e.id FROM {table} JOIN codex_entries e
+                                 ON e.{base_key} = {table}.{index_key} WHERE {table} MATCH ?1
+                                 ORDER BY rank"
+                                ))?
+                                .query_map([query], |row| row.get(0))?
+                                .collect::<rusqlite::Result<_>>()?)
+                        })
+                        .collect()
+                })
+            };
+            let expected = matches("rowid", "rowid")?;
+            assert_eq!(expected, [["ja-entry", "ja-alt"], ["en-entry", "en-alt"]]);
+            if restore {
+                db.migrate_for_restore_preflight()?;
+            } else {
+                db.migrate()?;
+            }
+            db.with_conn(codex_fts_assert_v56)?;
+            assert_eq!(matches("id", "entry_id")?, expected);
+            let before = db.with_conn(sqlite_schema_objects)?;
+            db.migrate()?;
+            assert_eq!(db.with_conn(sqlite_schema_objects)?, before);
+            db.with_conn_mut(|conn| {
+                drop_clock_trigger_for_full_migration(conn)?;
+                conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                    AuthAction::CreateTrigger { trigger_name, .. }
+                        if LEGACY_CODEX_FTS_TRIGGERS.contains(&trigger_name) =>
+                    {
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                }))?;
+                Ok(())
+            })?;
+            // A final schema comparison alone would miss temporary recreation of old triggers.
+            db.migrate_for_restore_preflight()?;
+            assert_eq!(db.with_conn(sqlite_schema_objects)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_fts_v54_migration_rolls_back_on_failure() -> anyhow::Result<()> {
+        let db = codex_fts_populated_v54()?;
+        let before = db.with_conn(sqlite_schema_objects)?;
+        db.with_conn_mut(|conn| {
+            conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::CreateTrigger {
+                    table_name: "codex_fts_dirty",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+            Ok(())
+        })?;
+        let error = db
+            .migrate()
+            .expect_err("fail when installing the new table's write clock");
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)
+        );
+        db.with_conn_mut(|conn| {
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+            assert!(conn.is_autocommit());
+            assert_eq!(
+                conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?,
+                54
+            );
+            assert_eq!(sqlite_schema_objects(conn)?, before);
+            let hits: i64 = conn.query_row(
+                "SELECT count(*) FROM codex_fts_en WHERE codex_fts_en MATCH 'connect'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(hits, 1);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(codex_fts_assert_v56)
+    }
 
     #[test]
     fn scene_ref_markers_gate_forced_restore_migration_and_retry_at_a_new_contract(
@@ -11032,7 +11732,7 @@ mod tests {
                     conn,
                     required + 2
                 )?);
-                Ok(())
+                drop_clock_trigger_for_full_migration(conn)
             })?;
             db.migrate_for_restore_preflight()?;
             assert_eq!(
@@ -11396,7 +12096,7 @@ mod tests {
                  VALUES ('custom-project', 'Custom project', 'en')",
                 [],
             )?;
-            Ok(())
+            drop_clock_trigger_for_full_migration(conn)
         })
         .expect("seed custom-only project");
 
@@ -12047,6 +12747,8 @@ mod tests {
 
         db.migrate()
             .expect("ordinary current migration must retain the missing row");
+        db.with_conn(drop_clock_trigger_for_full_migration)
+            .expect("prepare full migration");
         db.migrate_for_restore_preflight()
             .expect("current restore preflight must retain the missing row");
 
@@ -13358,9 +14060,67 @@ mod tests {
                 grimodex_core::workspace_schema::has_v4_checkpoint_invariants(conn)?,
                 "runtime policy singleton must exist after migration"
             );
+            // 版 3 で開いた作業場は Schema 4 より前なので、行は manual-apply で作り直される。
+            assert_eq!(
+                crate::narrative_runtime_policy::load_narrative_runtime_policy(conn).runtime_mode,
+                crate::narrative_runtime_policy::NarrativeRuntimeMode::ManualApply,
+                "a schema 3 workspace seeds manual-apply when its policy row is recreated"
+            );
             Ok(())
         })
         .expect("verify schema 4 policy restore");
+    }
+
+    #[test]
+    fn policy_seed_mode_follows_the_opened_schema_version_through_migrate() {
+        use crate::narrative_runtime_policy::{
+            load_narrative_runtime_policy, NarrativeRuntimeMode,
+        };
+        // 行の初期値は開く前の user_version で決まる。境目は 3 と 4（POLICY_INTRODUCED_SCHEMA_VERSION）。
+        // 版 1 と 3 は manual-apply、4 と現在の版は review-only で作り直される。
+        let cases = [
+            (1_i32, NarrativeRuntimeMode::ManualApply),
+            (3, NarrativeRuntimeMode::ManualApply),
+            (4, NarrativeRuntimeMode::ReviewOnly),
+            (
+                grimodex_core::SCHEMA_VERSION,
+                NarrativeRuntimeMode::ReviewOnly,
+            ),
+        ];
+        for (opened_version, expected) in cases {
+            let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
+            db.migrate().expect("create current schema");
+            db.with_conn(|conn| {
+                conn.execute("DELETE FROM narrative_runtime_policy", [])?;
+                conn.pragma_update(None, "user_version", opened_version)?;
+                Ok(())
+            })
+            .expect("simulate a workspace opened at this version without a policy row");
+
+            db.migrate()
+                .expect("full migration must recreate the runtime policy row");
+            db.with_conn(|conn| {
+                let version: i32 =
+                    conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                assert_eq!(version, grimodex_core::SCHEMA_VERSION);
+                let rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_runtime_policy WHERE singleton_id = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(
+                    rows, 1,
+                    "opened at {opened_version}: the row must be recreated"
+                );
+                assert_eq!(
+                    load_narrative_runtime_policy(conn).runtime_mode,
+                    expected,
+                    "opened at {opened_version}"
+                );
+                Ok(())
+            })
+            .expect("verify the seeded policy row");
+        }
     }
 
     #[test]
@@ -13962,6 +14722,122 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    /// 製品と同じ防御設定の接続に、typo より前の形の post_effect の 2 表と 1 行ずつを置く。
+    fn open_legacy_post_effect_db_defensive(extra_sql: &str) -> Database {
+        let db = Database::new(std::path::Path::new(":memory:")).unwrap();
+        let legacy = open_legacy_post_effect_db();
+        let definitions: Vec<String> = legacy
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        db.with_conn(|conn| {
+            for definition in &definitions {
+                conn.execute_batch(definition)?;
+            }
+            conn.execute_batch(
+                "INSERT INTO post_effect_runs
+                   (id, project_id, effect_type, scope_type, model, prompt_version)
+                 VALUES ('r1','p1','review','project','m','v');
+                 INSERT INTO post_effect_annotations (id, project_id, run_id, category, content)
+                 VALUES ('a1','p1','r1','review','x');",
+            )?;
+            conn.execute_batch(extra_sql)?;
+            Ok(())
+        })
+        .unwrap();
+        db
+    }
+
+    fn post_effect_state(conn: &Connection) -> (Vec<String>, i64) {
+        let definitions = conn
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap();
+        let rows = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM post_effect_runs)
+                      + (SELECT count(*) FROM post_effect_annotations)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (definitions, rows)
+    }
+
+    #[test]
+    fn post_effect_category_rebuild_rolls_back_when_verification_fails() {
+        // 親の無い子の行があると、作り直した後の foreign_key_check が失敗する。
+        let db = open_legacy_post_effect_db_defensive(
+            "CREATE TABLE parents (id TEXT PRIMARY KEY);
+             DROP TABLE post_effect_runs;
+             CREATE TABLE post_effect_runs (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES parents(id),
+                 effect_type TEXT NOT NULL
+                   CHECK(effect_type IN ('review','pseudo_comment','meta_structure','consistency','intra_scene_consistency'))
+             );
+             PRAGMA foreign_keys=OFF;
+             INSERT INTO post_effect_runs VALUES ('r1','missing','review');
+             PRAGMA foreign_keys=ON;",
+        );
+        db.with_conn(|conn| {
+            let before = post_effect_state(conn);
+            let error = Database::migrate_post_effect_typo_categories(conn).unwrap_err();
+            assert!(error.to_string().contains("foreign_key_check"), "{error}");
+            assert_eq!(post_effect_state(conn), before);
+            assert!(conn.is_autocommit());
+            let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+            assert_eq!(foreign_keys, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn post_effect_category_rebuild_refuses_an_open_transaction() {
+        // transaction の中では外部キーを切れないので、DROP の前に止める。
+        let db = open_legacy_post_effect_db_defensive(
+            "CREATE UNIQUE INDEX legacy_runs_uniq
+               ON post_effect_runs(project_id, effect_type) WHERE status = 'running';
+             CREATE TRIGGER legacy_annotations_ad AFTER DELETE ON \"POST_EFFECT_ANNOTATIONS\"
+             BEGIN SELECT 1; END;",
+        );
+        db.with_conn(|conn| {
+            let before = post_effect_state(conn);
+            let dependents = || -> rusqlite::Result<Vec<String>> {
+                conn.prepare(
+                    "SELECT sql FROM sqlite_master
+                     WHERE type IN ('index','trigger') AND sql IS NOT NULL ORDER BY name",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect()
+            };
+            let dependents_before = dependents()?;
+            assert_eq!(dependents_before.len(), 2);
+            conn.execute_batch("BEGIN")?;
+            let error = Database::migrate_post_effect_typo_categories(conn).unwrap_err();
+            assert!(error.to_string().contains("autocommit"), "{error}");
+            assert_eq!(post_effect_state(conn), before);
+            conn.execute_batch("ROLLBACK")?;
+
+            Database::migrate_post_effect_typo_categories(conn)?;
+            let (definitions, rows) = post_effect_state(conn);
+            assert!(definitions.iter().any(|sql| sql.contains("typo_detection")));
+            assert!(definitions.iter().any(|sql| sql.contains("typo_anchor")));
+            assert_eq!(rows, before.1);
+            // 作り直した表の index と trigger は、定義の文のまま戻る。
+            assert_eq!(dependents()?, dependents_before);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

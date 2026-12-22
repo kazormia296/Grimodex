@@ -2,13 +2,25 @@ import { useTranslation } from "react-i18next";
 import type { CodexEntityReviewProposal } from "./codexStructureExtractionStore";
 import { isSafeForCodexEntityBulkApprove } from "./codexStructureExtractionStore";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
-import { localizeBlockedReason } from "./extraction/blockedReasons";
+import {
+  BLOCKED_REASON_IDENTITY_RULE_EXCLUDED,
+  BLOCKED_REASON_LEARNED_RULE_CHANGED,
+  localizeBlockedReason,
+} from "./extraction/blockedReasons";
+import "./identityCorrection/learnedRulesTranslations";
+import {
+  isLearnedRuleChangeBlocked,
+  isLearnedRuleConflictShown,
+} from "./extraction/learnedRuleChange";
+import type { ProposalSceneNote } from "./extraction/proposalSceneNotes";
 
 export interface CodexEntityProposalCardProps {
   readonly proposal: CodexEntityReviewProposal;
   readonly selected?: boolean;
   /** 結び先 Entry の名前（既存への結び付けのとき）。無ければ不透明な ref を出す。 */
   readonly targetName?: string;
+  /** 同じ名前の提案が複数ある時の、場面の注記（一覧の行で見分けるため）。 */
+  readonly sceneNote?: ProposalSceneNote;
   readonly onSelect?: () => void;
   readonly onDecide?: (
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
@@ -16,10 +28,17 @@ export interface CodexEntityProposalCardProps {
 }
 
 function statusGlyph(proposal: CodexEntityReviewProposal): string {
-  if (proposal.applicability === "blocked") return "⊘";
-  if (proposal.status === "approved") return "☑";
+  // 適用できない提案と覚えた規則が変わった提案も、拒否・保留した後はその判断の印を出す。
   if (proposal.status === "rejected") return "☒";
   if (proposal.status === "deferred" || proposal.status === "held") return "…";
+  if (proposal.applicability === "blocked") return "⊘";
+  if (
+    isLearnedRuleChangeBlocked(proposal) &&
+    proposal.status === "unreviewed"
+  ) {
+    return "⊘";
+  }
+  if (proposal.status === "approved") return "☑";
   return "□";
 }
 
@@ -45,13 +64,26 @@ export function CodexEntityProposalCard({
   proposal,
   selected = false,
   targetName,
+  sceneNote,
   onSelect,
   onDecide,
 }: CodexEntityProposalCardProps) {
   const { t } = useTranslation();
   const blocked = proposal.applicability === "blocked";
   const applied = Boolean(proposal.application);
+  const ruleChanged = isLearnedRuleChangeBlocked(proposal);
+  const ruleConflict = isLearnedRuleConflictShown(proposal);
+  // 結び付けが未解決の提案は、承認はできないが拒否と保留はできる。
+  const unresolvedBinding =
+    proposal.proposal.payload.binding.kind === "unresolved";
+  // 覚えた「別人」の規則で候補が変わり、まとめて承認から外れた確認待ちの提案。
+  const ruleChangedCandidates =
+    proposal.identityRuleExclusionApplied === true &&
+    proposal.status === "unreviewed" &&
+    !applied &&
+    !ruleChanged;
   const safeHint =
+    !ruleChanged &&
     !blocked &&
     !applied &&
     proposal.status === "unreviewed" &&
@@ -86,10 +118,54 @@ export function CodexEntityProposalCard({
               t("codex.structureReview.entityCard.unresolved"),
             )}
           </span>
+          {sceneNote && (
+            <span
+              className="block truncate text-[10px] text-muted-foreground"
+              data-testid="codex-entity-scene-note"
+            >
+              {sceneNote.more > 0
+                ? t("codex.structureReview.entityCard.sceneMore", {
+                    title: sceneNote.title,
+                    count: sceneNote.more,
+                  })
+                : t("codex.structureReview.entityCard.sceneOne", {
+                    title: sceneNote.title,
+                  })}
+            </span>
+          )}
           {blocked && (
             <span className="block text-[10px] text-amber-700 dark:text-amber-400">
               {localizeBlockedReason(proposal.blockedReason, t) ??
                 t("codex.structureReview.entityCard.needsResolution")}
+            </span>
+          )}
+          {ruleChanged && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-rule-changed-note"
+            >
+              {localizeBlockedReason(
+                proposal.identityRuleExcluded
+                  ? BLOCKED_REASON_IDENTITY_RULE_EXCLUDED
+                  : BLOCKED_REASON_LEARNED_RULE_CHANGED,
+                t,
+              )}
+            </span>
+          )}
+          {ruleChangedCandidates && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-rule-candidates-note"
+            >
+              {t("codex.structureReview.entityCard.ruleChangedCandidates")}
+            </span>
+          )}
+          {ruleConflict && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-rule-conflict-note"
+            >
+              {t("codex.structureReview.entityCard.ruleConflict")}
             </span>
           )}
           {applied && (
@@ -125,16 +201,18 @@ export function CodexEntityProposalCard({
         </span>
       </button>
 
-      {!blocked && !applied && (
+      {(!blocked || unresolvedBinding) && !applied && (
         <div className="flex flex-wrap gap-1 pl-6">
-          <button
-            type="button"
-            className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-            disabled={proposal.status === "approved"}
-            onClick={() => onDecide?.("approved")}
-          >
-            {t("codex.structureReview.entityCard.approve")}
-          </button>
+          {!blocked && (
+            <button
+              type="button"
+              className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
+              disabled={ruleChanged || proposal.status === "approved"}
+              onClick={() => onDecide?.("approved")}
+            >
+              {t("codex.structureReview.entityCard.approve")}
+            </button>
+          )}
           <button
             type="button"
             className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"

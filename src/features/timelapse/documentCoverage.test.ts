@@ -5,6 +5,9 @@ const { invokeMock, dbSelectMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   dbSelectMock: vi.fn(),
 }));
+vi.mock("./appendAuthority", () => ({
+  captureAppendAuthority: vi.fn(async () => "1"),
+}));
 
 vi.mock("@/lib/tauri", () => ({ invoke: invokeMock }));
 vi.mock("@/db/client", () => ({ db: { select: dbSelectMock } }));
@@ -73,7 +76,10 @@ describe("document coverage and replacement fences", () => {
 
   async function bind(projectId = "project-1"): Promise<void> {
     publishCurrentProjectId(projectId);
-    await initRecorderForProject(projectId);
+    await initRecorderForProject(
+      projectId,
+      "/workspace/document-coverage-test.gdx",
+    );
   }
 
   function step(

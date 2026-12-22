@@ -6,7 +6,10 @@ import {
   type TimelapseDocumentRef,
   type TimelapseOwnSaveCapture,
 } from "./documentCoverage";
-import { runAfterTimelapseGenesis } from "./genesisBarrier";
+import {
+  captureTimelapseDegradedWrite,
+  runAfterTimelapseGenesis,
+} from "./genesisBarrier";
 import { flushStrict } from "./recorder";
 
 export type { TimelapseDocumentIdentity } from "./documentCoverage";
@@ -20,6 +23,7 @@ export interface TimelapseBodyWriteInput {
   /** Exact body string sent to Native and covered by the returned digest. */
   content: string;
   preexistingDraft?: boolean;
+  allowDegraded?: true;
 }
 
 export interface TimelapseBodyWriteCallbacks<TCommit, TResult> {
@@ -64,15 +68,22 @@ export function runTimelapseBodyWrite<TCommit, TResult>(
     runAfterTimelapseGenesis(
       input.projectId,
       async () => {
+        const notify = captureTimelapseDegradedWrite(input.projectId);
         await flushStrict();
         const committed = await callbacks.commit(undefined);
         const didCommit = callbacks.didCommit?.(committed) ?? true;
-        if (didCommit) fence.commit();
+        if (didCommit) {
+          fence.commit();
+          notify?.();
+        }
         const projected = await callbacks.project(committed);
         releaseFence();
         return projected;
       },
-      input.preexistingDraft ? { preexistingDraft: true } : undefined,
+      {
+        preexistingDraft: input.preexistingDraft,
+        allowDegraded: input.allowDegraded,
+      },
     ),
   );
 
@@ -97,6 +108,7 @@ export function runTimelapseBodyReplacement<TCommit, TResult>(
   callbacks: Omit<TimelapseBodyWriteCallbacks<TCommit, TResult>, "commit"> & {
     commit(): Promise<TCommit>;
   },
+  options?: { allowDegraded?: true },
 ): Promise<TResult> {
   const fence = acquireTimelapseReplacementFence({
     projectId: input.projectId,
@@ -113,18 +125,34 @@ export function runTimelapseBodyReplacement<TCommit, TResult>(
     runAfterTimelapseGenesis(
       input.projectId,
       async () => {
+        const notify = captureTimelapseDegradedWrite(input.projectId);
         await flushStrict();
         const committed = await callbacks.commit();
-        if (callbacks.didCommit?.(committed) ?? true) fence.commit();
+        if (callbacks.didCommit?.(committed) ?? true) {
+          fence.commit();
+          notify?.();
+        }
         const projected = await callbacks.project(committed);
         release();
         return projected;
       },
-      input.preexistingDraft ? { preexistingDraft: true } : undefined,
+      {
+        preexistingDraft: input.preexistingDraft,
+        allowDegraded: options?.allowDegraded,
+      },
     ),
   );
 
   return task.finally(release);
+}
+
+export function runOrdinaryTimelapseBodyReplacement<TCommit, TResult>(
+  input: TimelapseBodyReplacementInput,
+  callbacks: Omit<TimelapseBodyWriteCallbacks<TCommit, TResult>, "commit"> & {
+    commit(): Promise<TCommit>;
+  },
+): Promise<TResult> {
+  return runTimelapseBodyReplacement(input, callbacks, { allowDegraded: true });
 }
 
 export interface TimelapseEditorBodyWriteInput {
@@ -132,6 +160,7 @@ export interface TimelapseEditorBodyWriteInput {
   /** 正準の文書 identity。hold の key になる。 */
   documentIdentity: TimelapseDocumentIdentity;
   preexistingDraft?: boolean;
+  allowDegraded?: true;
   /**
    * 呼び手が content の捕捉と同じ同期区間で開いた hold（codex／snippet、EAR-12）。
    * 引き取った後の release はこの関数が行う。ここに届かなかった経路の release は
@@ -173,17 +202,24 @@ export function runTimelapseEditorBodyWrite<TCommit, TResult>(
     runAfterTimelapseGenesis(
       input.projectId,
       async () => {
+        const notify = captureTimelapseDegradedWrite(input.projectId);
         let committed: TCommit;
         try {
           await flushStrict();
           committed = await callbacks.commit();
-          if (callbacks.didCommit?.(committed) ?? true) capture.commit();
+          if (callbacks.didCommit?.(committed) ?? true) {
+            capture.commit();
+            notify?.();
+          }
         } finally {
           capture.release();
         }
         return callbacks.project(committed);
       },
-      input.preexistingDraft ? { preexistingDraft: true } : undefined,
+      {
+        preexistingDraft: input.preexistingDraft,
+        allowDegraded: input.allowDegraded,
+      },
     ),
   );
 
@@ -198,12 +234,27 @@ export function runTimelapseEditorBodyWrite<TCommit, TResult>(
  * the body module so production callers never reach for the low-level await
  * helper directly.
  */
-export function runTimelapseMutation<T>(
+export function runOrdinaryTimelapseMutation<T>(
   projectId: string,
   operation: () => Promise<T>,
-  options?: { preexistingDraft?: boolean },
+  {
+    didCommit,
+    ...options
+  }: { preexistingDraft?: boolean; didCommit?: (result: T) => boolean } = {},
 ): Promise<T> {
-  return runAfterTimelapseGenesis(projectId, operation, options);
+  return runAfterTimelapseGenesis(
+    projectId,
+    async () => {
+      const notify = captureTimelapseDegradedWrite(projectId);
+      const result = await operation();
+      if (notify && (didCommit?.(result) ?? true)) notify();
+      return result;
+    },
+    {
+      ...options,
+      allowDegraded: true,
+    },
+  );
 }
 
 const projectBodyTails = new Map<string, Promise<unknown>>();

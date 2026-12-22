@@ -1,7 +1,8 @@
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-use super::project_row_exists;
+use super::{project_row_exists, restore_sticky_list_in_tx};
+use crate::editor_stickies;
 use crate::narrative_extraction::{
     change_feed::{narrative_object_key, narrative_snapshot_digest, NarrativeChangeEventInput},
     collect_phase_snapshot,
@@ -121,6 +122,20 @@ pub(super) fn restore_in_tx(
         )?;
         if let Some(details) = phase.get("detailOverrides") {
             restore_values_in_tx(conn, project_id, &id, details, broken_links)?;
+        }
+        let document_key = format!(
+            "codex:{}:phase:{}",
+            editor_stickies::encode_component(entry_id),
+            editor_stickies::encode_component(&id),
+        );
+        if restore_sticky_list_in_tx(
+            conn,
+            project_id,
+            &format!("{item_id}:phase{index}"),
+            &document_key,
+            phase.get("stickies"),
+        )? {
+            add_broken_link(broken_links, "stickies");
         }
         // The normal phase writer uses this same persisted shape for its before digest.
         let snapshot = collect_phase_snapshot(conn, &id)?;

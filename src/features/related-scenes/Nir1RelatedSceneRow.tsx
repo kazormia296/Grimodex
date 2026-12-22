@@ -1,8 +1,12 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { openEditorDocument } from "@/application/editor/openEditorDocument";
+import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { requestSceneChunkJump } from "@/features/semantic-search/sceneChunkJump";
 import { requestNir1EvidenceNavigation } from "./nir1EvidenceNavigation";
+import { relatedRuleSceneEligibility } from "./mergeRelatedRuleScenes";
 import type { RelatedScene } from "./selectRelatedScenes";
 import type { Nir1AdmittedScene } from "./nir1RelatedScenesResult";
 import type { Nir1RelatedScenesFetchResult } from "./nir1RelatedScenesFetchTypes";
@@ -10,6 +14,7 @@ import type { Nir1RelatedScenesFetchResult } from "./nir1RelatedScenesFetchTypes
 interface Props {
   readonly sceneId: string;
   readonly sceneTitle: string;
+  readonly synopsis?: string;
   readonly rank?: number;
   readonly raw?: RelatedScene;
   readonly ir?: Nir1AdmittedScene;
@@ -21,6 +26,7 @@ interface Props {
 export function Nir1RelatedSceneRow({
   sceneId,
   sceneTitle,
+  synopsis,
   rank,
   raw,
   ir,
@@ -37,10 +43,31 @@ export function Nir1RelatedSceneRow({
       );
   };
   const openScene = () => {
-    if (!useTreeStore.getState().nodes.some((node) => node.id === sceneId))
-      return;
+    const { nodes, activeSceneId } = useTreeStore.getState();
+    if (!nodes.some((node) => node.id === sceneId)) return;
     if (raw) requestSceneChunkJump(sceneId, raw.chunkText);
-    else openEvidence();
+    else if (synopsis !== undefined) {
+      if (
+        !activeSceneId ||
+        activeSceneId !== fetch.origin?.querySceneId ||
+        !relatedRuleSceneEligibility(
+          nodes,
+          usePhaseStore.getState().resolutionMode,
+          activeSceneId,
+        )({ sceneId })
+      )
+        return;
+      openEditorDocument(
+        {
+          target: { kind: "scene", documentId: sceneId },
+          mode: "pinned",
+          revealEditor: true,
+          focusEditor: false,
+          syncSceneContext: true,
+        },
+        defaultEditorNavigationPorts,
+      );
+    } else openEvidence();
   };
   return (
     <div
@@ -57,15 +84,17 @@ export function Nir1RelatedSceneRow({
           <span className="flex-1 truncate text-xs font-medium text-foreground">
             {sceneTitle || t("relatedScenes.untitled")}
           </span>
-          <span className="shrink-0 rounded bg-primary/10 px-1 py-0.5 text-[10px] font-medium text-primary">
-            {rank === undefined && raw
-              ? `${Math.round(raw.score * 100)}%`
-              : t("relatedScenes.rank", { rank })}
-          </span>
+          {synopsis === undefined && (
+            <span className="shrink-0 rounded bg-primary/10 px-1 py-0.5 text-[10px] font-medium text-primary">
+              {rank === undefined && raw
+                ? `${Math.round(raw.score * 100)}%`
+                : t("relatedScenes.rank", { rank })}
+            </span>
+          )}
         </span>
-        {raw && (
+        {(raw || synopsis) && (
           <span className="line-clamp-2 text-[11px] text-muted-foreground">
-            {raw.chunkText}
+            {raw?.chunkText ?? synopsis}
           </span>
         )}
       </button>

@@ -81,7 +81,10 @@ const REPO_ROOT = path.resolve(
 // SCHEMA_VERSION 51 extends the closed Mastra parts with Run-owned steps.
 // The in-version change adds change_events.scene_ref and its capture trigger.
 // The existing Native-owned change_events table keeps the same concern matrix.
-export const EXPECTED_SCHEMA_VERSION = 51;
+// SCHEMA_VERSION 53 adds the cannot-link-surface rule kind (DR-M3-50).
+// v55 は Codex の自前 FTS と dirty 表を追加する。公開経路は増えない。
+// v56 は Native 専用の Codex 状態履歴と写しを追加する。公開経路は増えない。
+export const EXPECTED_SCHEMA_VERSION = 56;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,
@@ -1582,23 +1585,43 @@ export function validateObjectIdentityDeclarations(declarations, producerRegistr
     producerRegistry?.entries?.map((entry) => entry?.id).filter(isNonEmptyString) ?? [],
   );
   const declaredProducerIds = new Set();
+  const materialKinds = new Set();
+  const keyPrefixes = new Set();
+  const keyPattern = /^([a-z][a-z0-9-]*:)\{[a-z][a-z0-9_]*\}$/;
+  const formatValue = (value) =>
+    typeof value === "string" ? value : JSON.stringify(value);
   for (const entry of declarations.entries) {
     const producerId = entry?.producerId;
-    if (!isNonEmptyString(producerId)) continue;
-    if (declaredProducerIds.has(producerId)) {
-      errors.push(`narrative object identity declarations duplicate producerId: ${producerId}`);
+    if (isNonEmptyString(producerId)) {
+      if (declaredProducerIds.has(producerId)) {
+        errors.push(`narrative object identity declarations duplicate producerId: ${producerId}`);
+      }
+      declaredProducerIds.add(producerId);
+      if (!producerIds.has(producerId)) {
+        errors.push(`narrative object identity declarations reference unknown producerId: ${producerId}`);
+      }
     }
-    declaredProducerIds.add(producerId);
-    if (!producerIds.has(producerId)) {
-      errors.push(`narrative object identity declarations reference unknown producerId: ${producerId}`);
-    }
-    const materialKinds = new Set();
-    for (const object of Array.isArray(entry.objects) ? entry.objects : []) {
+    for (const object of Array.isArray(entry?.objects) ? entry.objects : []) {
+      const keyTemplate = object?.keyTemplate;
+      const prefix = isNonEmptyString(keyTemplate)
+        ? keyPattern.exec(keyTemplate)?.[1]
+        : undefined;
+      if (!prefix) {
+        errors.push(
+          `narrative object identity declarations invalid keyTemplate ${formatValue(keyTemplate)} for producerId: ${formatValue(producerId)}`,
+        );
+      } else if (keyPrefixes.has(prefix)) {
+        errors.push(
+          `narrative object identity declarations duplicate key prefix ${prefix} for producerId: ${formatValue(producerId)}`,
+        );
+      } else {
+        keyPrefixes.add(prefix);
+      }
       const materialKind = object?.materialKind;
       if (!isNonEmptyString(materialKind)) continue;
       if (materialKinds.has(materialKind)) {
         errors.push(
-          `narrative object identity declarations duplicate materialKind ${materialKind} for producerId: ${producerId}`,
+          `narrative object identity declarations duplicate materialKind ${materialKind} for producerId: ${formatValue(producerId)}`,
         );
       }
       materialKinds.add(materialKind);

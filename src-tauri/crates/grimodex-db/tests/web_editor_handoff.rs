@@ -14,6 +14,13 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RUST_ONLY_BROWSER_TABLES: &[&str] = &[
+    "session_work_task_links",
+    "session_work_tasks",
+    "session_work_plans",
+    "narrative_structure_health_changes",
+    "narrative_structure_health_findings",
+    "codex_state_changes",
+    "codex_state_captures",
     "chat_message_chunks",
     "event_chunks",
     "fts_meta",
@@ -669,6 +676,70 @@ fn rejects_native_mastra_turn_admission_and_private_steps_before_publishing() {
             "{error}"
         );
         assert!(error.contains(table), "{error}");
+        assert_eq!(unpublished_workspace_count(&root), 0);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn accepts_empty_codex_state_tables() {
+    let root = temp_dir("empty-codex-state");
+    let source = mutate_browser_database(&root.join("source"), "project", "Book", |conn| {
+        conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)
+    });
+    import_web_editor_workspace(
+        &settings_path(&root),
+        &handoff_json(&source, "project", "Book"),
+    )
+    .expect("empty Native tables carry no state");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rejects_native_only_rows_before_publishing() {
+    let root = temp_dir("native-session-work");
+    for (supplied, canonical, code) in [
+        ("CODEX_STATE_CHANGES", "codex_state_changes", "CODEX_STATE"),
+        (
+            "codex_state_captures",
+            "codex_state_captures",
+            "CODEX_STATE",
+        ),
+        ("session_work_plans", "session_work_plans", "SESSION_WORK"),
+        ("session_work_tasks", "session_work_tasks", "SESSION_WORK"),
+        (
+            "SESSION_WORK_TASK_LINKS",
+            "session_work_task_links",
+            "SESSION_WORK",
+        ),
+        (
+            "NARRATIVE_STRUCTURE_HEALTH_FINDINGS",
+            "narrative_structure_health_findings",
+            "STRUCTURE_HEALTH",
+        ),
+        (
+            "narrative_structure_health_changes",
+            "narrative_structure_health_changes",
+            "STRUCTURE_HEALTH",
+        ),
+    ] {
+        let source = mutate_browser_database(&root.join(supplied), "project", "Book", |conn| {
+            conn.execute_batch(&format!(
+                "CREATE TABLE {supplied}(payload TEXT);
+                 INSERT INTO {supplied} VALUES ('untrusted');"
+            ))
+        });
+        let error = import_web_editor_workspace(
+            &settings_path(&root),
+            &handoff_json(&source, "project", "Book"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(&format!("{code}_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"))
+                && error.contains(canonical),
+            "{error}"
+        );
         assert_eq!(unpublished_workspace_count(&root), 0);
     }
     std::fs::remove_dir_all(root).unwrap();

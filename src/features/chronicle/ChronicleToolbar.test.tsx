@@ -22,6 +22,8 @@ function makeProps(
     creating: false,
     onNew: vi.fn(),
     onExtract: vi.fn(),
+    onShowRemovedApprovals: vi.fn(),
+    removedApprovalCount: null,
     onSaveCalendar: vi.fn(),
     onToggleLock: vi.fn(),
     onGotoConflict: vi.fn(),
@@ -60,6 +62,29 @@ describe("ChronicleToolbar", () => {
 
     resolveSave?.();
     await waitFor(() => expect(queryByRole("dialog")).toBeNull());
+  });
+
+  it("承認が外れた提案は、件数が分かって 1 件以上の時だけ数を出す", () => {
+    for (const unknownOrNone of [null, 0]) {
+      const view = render(
+        <ChronicleToolbar
+          {...makeProps({ removedApprovalCount: unknownOrNone })}
+        />,
+      );
+      expect(view.queryByTestId("toolbar-removed-approvals-count")).toBeNull();
+      view.unmount();
+    }
+    const onShowRemovedApprovals = vi.fn();
+    const view = render(
+      <ChronicleToolbar
+        {...makeProps({ removedApprovalCount: 3, onShowRemovedApprovals })}
+      />,
+    );
+    expect(
+      view.getByTestId("toolbar-removed-approvals-count").textContent,
+    ).toBe("3");
+    fireEvent.click(view.getByTestId("toolbar-removed-approvals"));
+    expect(onShowRemovedApprovals).toHaveBeenCalledTimes(1);
   });
 
   it("密度ボタンにアイコンが付く（従来テキストのみ→アイコン追加）", () => {

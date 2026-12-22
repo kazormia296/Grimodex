@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import type { CodexEntry } from "@/features/codex/api";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { EntryIcon } from "./EntryIcon";
 import { TagPill } from "./TagPill";
 
@@ -52,6 +53,7 @@ export function EntryCardBody({
   searchQuery?: string;
 }) {
   const cachedTags = parseTags(entry.tagsCache);
+  const summary = summaryPlain(entry.summary ?? "");
   return (
     <>
       <div className="flex items-center gap-2 overflow-hidden">
@@ -81,9 +83,9 @@ export function EntryCardBody({
           </div>
         )}
       </div>
-      {entry.summary && (
+      {summary && (
         <p className="mt-0.5 truncate text-xs text-muted-foreground">
-          {entry.summary}
+          {summary}
         </p>
       )}
     </>

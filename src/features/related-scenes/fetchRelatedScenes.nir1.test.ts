@@ -99,6 +99,7 @@ const admitted: Nir1AdmittedScene = {
 const beginResponse = (): RelatedScenesBeginResponse => ({
   status: "raw-ready",
   denseHits: hits,
+  ruleScenes: [],
   snapshot: {
     queryBinding: "query-a",
     originalSnapshotUsable: true,
@@ -196,6 +197,55 @@ afterEach(() => {
 });
 
 describe("NIR1 production fetch orchestration", () => {
+  it("carries only rule scenes that pass the Raw past-scene predicate", async () => {
+    const rule = { sceneId: "b", sceneTitle: "Kavor", synopsis: "Norel" };
+    h.begin.mockResolvedValue({
+      ...beginResponse(),
+      ruleScenes: [rule, { ...rule, sceneId: "current" }],
+    });
+    const result = await fetchHybrid();
+    expect(result.ruleScenes).toEqual([rule]);
+    expect(result.rawScenes.map(({ sceneId }) => sceneId)).toEqual(["a", "b"]);
+    expect(result.result.scenes.some(({ sceneId }) => sceneId === "ir")).toBe(
+      true,
+    );
+  });
+
+  it.each(
+    ([undefined, "entity-seed"] as const).flatMap((graphSeedEntityId) =>
+      (["abort", "generation", "project", "scene"] as const).map((change) => ({
+        graphSeedEntityId,
+        change,
+      })),
+    ),
+  )(
+    "drops late rule rows after $change with seed $graphSeedEntityId",
+    async ({ change, graphSeedEntityId }) => {
+      const begin = deferred<RelatedScenesBeginResponse>();
+      h.begin.mockReturnValueOnce(begin.promise);
+      let current = true;
+      const controller = new AbortController();
+      const pending = fetchHybrid({
+        signal: controller.signal,
+        isCurrent: () => current,
+        graphSeedEntityId,
+      });
+      await drain();
+      expect(h.begin).toHaveBeenCalledOnce();
+      if (change === "abort") controller.abort();
+      else if (change === "generation") current = false;
+      else if (change === "project") h.projectId = "p2";
+      else useTreeStore.setState({ activeSceneId: "a" });
+      begin.resolve({
+        ...beginResponse(),
+        ...(graphSeedEntityId ? { graph: { status: "pending" } } : {}),
+        ruleScenes: [{ sceneId: "b", sceneTitle: "Kavor", synopsis: "Norel" }],
+      });
+      expect((await pending).ruleScenes).toEqual([]);
+      expect(h.graphContinue).not.toHaveBeenCalled();
+    },
+  );
+
   it("does not load or invoke a query already aborted at fetch entry", async () => {
     const controller = new AbortController();
     controller.abort();
@@ -624,7 +674,8 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
   });
 
   it("sends the seed to begin and waits once, with the Raw R IDs, after Raw is selected", async () => {
-    h.begin.mockResolvedValue(pendingBegin());
+    const rule = { sceneId: "ir", sceneTitle: "Kavor", synopsis: "Norel" };
+    h.begin.mockResolvedValue({ ...pendingBegin(), ruleScenes: [rule] });
     h.graphContinue.mockResolvedValue(graphWire());
     const response = await fetchHybrid(seeded());
     expect(h.begin.mock.calls[0][0]).toMatchObject({
@@ -634,6 +685,7 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
       "a",
       "b",
     ]);
+    expect(response.ruleScenes).toEqual([rule]);
     expect(response.graphOutcome).toBe("graph-ready");
     expect(response.graph).toEqual({
       queryBinding: "query-a",

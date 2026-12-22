@@ -52,8 +52,8 @@ export function ChapterCellMenu({
           type="button"
           className="block w-full px-3 py-1.5 text-left text-xs hover:bg-accent"
           onClick={() => {
-            onAddSceneWithEntry();
             onClose();
+            onAddSceneWithEntry();
           }}
         >
           Add scene to {chapterName} (with @{entryName})
@@ -63,8 +63,8 @@ export function ChapterCellMenu({
         type="button"
         className="block w-full px-3 py-1.5 text-left text-xs hover:bg-accent"
         onClick={() => {
-          onAddSceneNoEntry();
           onClose();
+          onAddSceneNoEntry();
         }}
       >
         Add scene to {chapterName} (no association)

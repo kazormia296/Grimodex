@@ -7,6 +7,7 @@
  */
 
 import type { TreeNodeData } from "@/features/tree/treeStore";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
 import {
   buildNovelFile,
@@ -260,7 +261,10 @@ export function generateNovelExport(input: GenerateNovelExportInput): string {
         .map(sanitizeCharBookTag)
         .filter((t) => t.length > 0);
       const descLines = pmDocToNovelLines(entry.contentJson, ctx);
-      const desc = descLines.length > 0 ? descLines.join("\n") : entry.summary;
+      const desc =
+        descLines.length > 0
+          ? descLines.join("\n")
+          : summaryPlain(entry.summary);
       return { tags, content: wrapCharBookBrackets(sanitizeNovelText(desc)) };
     })
     .filter((e) => e.tags.length > 0);

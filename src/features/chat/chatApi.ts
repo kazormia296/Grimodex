@@ -41,6 +41,10 @@ import type { TurnToolProtocol } from "@/features/ai-context/finalizeTurnPayload
 import type { AiProvider } from "./types";
 import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { isRetryCompatibleMetadata } from "./chatMessageRetryCompat";
+import {
+  assistantContentConditions,
+  type AssistantReservationOptions,
+} from "./chatAssistantConflict";
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 import type { AiAuditTransportContext } from "@/features/ai-audit/transportContext";
 import type { SingleShotAuditContext } from "./singleShotTransport";
@@ -509,7 +513,7 @@ export async function addMessage(
   sessionId: string,
   role: MessageRole,
   content: string,
-  extra?: {
+  extra?: AssistantReservationOptions & {
     id?: string;
     model?: string;
     tokensIn?: number;
@@ -520,10 +524,6 @@ export async function addMessage(
     createdAt?: string;
     /** 保存を再試行するときは、先に予約したタイムラプスの記録を二重に取らない。 */
     recordTimelapse?: boolean;
-    /** 同じ会話の未確定の出典行（空の本文、metadata なし）だけ更新する。 */
-    replaceReservedAssistant?: boolean;
-    /** 再開の起点の時刻が一致するときだけ空の出典行を更新する。 */
-    requireReservedAssistantCreatedAt?: boolean;
   },
 ): Promise<ChatMessage> {
   const id = extra?.id ?? crypto.randomUUID();
@@ -556,9 +556,9 @@ export async function addMessage(
           setWhere: and(
             eq(chatMessages.sessionId, sessionId),
             eq(chatMessages.role, "assistant"),
-            eq(chatMessages.content, ""),
-            isNull(chatMessages.metadata),
-            extra.requireReservedAssistantCreatedAt
+            ...assistantContentConditions(extra.replacePartialAssistant),
+            extra.requireReservedAssistantCreatedAt ||
+              extra.replacePartialAssistant
               ? eq(chatMessages.createdAt, values.createdAt)
               : undefined,
           ),
@@ -998,26 +998,22 @@ export async function pinCodexEntry(
     // Older releases persisted current-input mentions in the same unique row
     // with pinSource=chat_mention. Promote that row atomically when the user
     // explicitly chooses Spotlight instead of silently ignoring the insert.
-    const conflictTarget =
+    const entityColumn =
       type === "snippet"
-        ? [chatSessionPinnedCodex.sessionId, chatSessionPinnedCodex.snippetId]
-        : [
-            chatSessionPinnedCodex.sessionId,
-            chatSessionPinnedCodex.codexEntryId,
-          ];
+        ? chatSessionPinnedCodex.snippetId
+        : chatSessionPinnedCodex.codexEntryId;
     await insert.onConflictDoUpdate({
-      target: conflictTarget,
+      target: [chatSessionPinnedCodex.sessionId, entityColumn],
       // The normalized pin table uses partial UNIQUE indexes so nullable
       // polymorphic columns can coexist. SQLite only matches an UPSERT target
       // when its predicate matches the index predicate exactly.
-      targetWhere:
-        type === "snippet"
-          ? isNotNull(chatSessionPinnedCodex.snippetId)
-          : isNotNull(chatSessionPinnedCodex.codexEntryId),
+      targetWhere: isNotNull(entityColumn),
       set: {
         pinSource: "manual",
         withChildren: withChildren ? 1 : 0,
       },
+      // 手動のピンは書き換えない（「子項目も含める」を外さない）。
+      setWhere: eq(chatSessionPinnedCodex.pinSource, "chat_mention"),
     });
   } else {
     await insert.onConflictDoNothing();

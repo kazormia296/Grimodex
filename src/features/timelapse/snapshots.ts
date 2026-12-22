@@ -2,7 +2,7 @@ import { db } from "@/db/client";
 import { stateSnapshots } from "@/db/schema";
 import { invoke } from "@/lib/tauri";
 import { getTimelapseResetSequence } from "@/features/settings/api";
-import { and, desc, eq, gte, lte } from "drizzle-orm";
+import { and, asc, desc, eq, gte, lte, sql } from "drizzle-orm";
 import type { GenesisBaselineKind } from "./baselineSnapshots";
 
 /**
@@ -254,22 +254,64 @@ export async function loadLatestSnapshot(opts: {
     .limit(1);
   const row = rows[0];
   if (!row) return null;
-  // Payload is plain JSON TEXT (encoding 'json'). Fall back to the raw string
-  // if it somehow isn't valid JSON.
-  let payload: unknown;
-  try {
-    payload = JSON.parse(row.payload);
-  } catch {
-    payload = row.payload;
-  }
   return {
     domain: row.domain,
     entityType: row.entityType,
     entityId: row.entityId,
     anchorSequence: row.anchorSequence,
     anchorTimestamp: row.anchorTimestamp,
-    payload,
+    payload: decodeSnapshotPayload(row.payload),
   };
+}
+
+function decodeSnapshotPayload(payload: string): unknown {
+  try {
+    return JSON.parse(payload);
+  } catch {
+    return payload;
+  }
+}
+
+const REPLAY_SNAPSHOT_PAGE_SIZE = 32;
+
+export async function* readReplaySnapshots(opts: {
+  projectId: string;
+  domain: string;
+  entityId: string;
+}): AsyncGenerator<Pick<DecodedSnapshot, "anchorSequence" | "payload">> {
+  const resetSequence = await getTimelapseResetSequence(opts.projectId);
+  const { id, projectId, domain, entityId, anchorSequence, payload } =
+    stateSnapshots;
+  const scope = and(
+    eq(projectId, opts.projectId),
+    eq(domain, opts.domain),
+    eq(entityId, opts.entityId),
+    gte(anchorSequence, resetSequence),
+  );
+  let after: { anchorSequence: number; id: number } | undefined;
+  while (true) {
+    const rows = await db
+      .select({ id, anchorSequence, payload })
+      .from(stateSnapshots)
+      .where(
+        and(
+          scope,
+          after &&
+            sql`(${anchorSequence}, ${id}) > (${after.anchorSequence}, ${after.id})`,
+        ),
+      )
+      .orderBy(asc(anchorSequence), asc(id))
+      .limit(REPLAY_SNAPSHOT_PAGE_SIZE);
+    for (const row of rows) {
+      yield {
+        anchorSequence: row.anchorSequence,
+        payload: decodeSnapshotPayload(row.payload),
+      };
+    }
+    if (rows.length < REPLAY_SNAPSHOT_PAGE_SIZE) return;
+    const last = rows[rows.length - 1];
+    after = { anchorSequence: last.anchorSequence, id: last.id };
+  }
 }
 
 /**

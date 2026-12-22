@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,11 +24,13 @@ import {
   type ChroniclePatchOptions,
   type ChronicleWriteOptions,
   type ChronicleCommandPorts,
+  applyParticipantChange,
+  type ParticipantChange,
 } from "@/application/chronicle/chronicleCommands";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useChronicleStore } from "./chronicleStore";
-import type { EventRow } from "./api";
+import { listEventParticipantsForProject, type EventRow } from "./api";
 // 手動 CRUD は tracked-write（undo/Linter 連動・surface="manual"）経由で書き込む。
 import {
   uiCreateEvent,
@@ -111,11 +114,23 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import type { SlotPanelProps } from "@/features/layout/layoutTypes";
+import { useRemovedApprovalCount } from "./useRemovedApprovalCount";
+import { isEventVersionMismatch } from "@/features/editor/document/centralSaveConflict";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
 // 重いので、初めて開くときに読み込む。
 const ChronicleExtractDialog = lazy(() =>
   import("./ChronicleExtractDialog").then((module) => ({
     default: module.ChronicleExtractDialog,
+  })),
+);
+const ChronicleReapproveAllDialog = lazy(() =>
+  import("./ChronicleReapproveAllDialog").then((module) => ({
+    default: module.ChronicleReapproveAllDialog,
   })),
 );
 
@@ -288,6 +303,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const eventVersionScopeRef = useRef<string | null>(scopeKey);
   const eventVersionsRef = useRef(new Map<string, number>());
   const eventWriteChainsRef = useRef(new Map<string, Promise<unknown>>());
+  // 出来事の欄ごとの「最後に保存が確定した値」と、未確定の書込みの数。
+  // 連続した保存が失敗しても、未確定の選択を巻き戻し先にしないために使う。
+  const pendingEventFieldsRef = useRef(
+    new Map<string, { confirmed: unknown; count: number; lastSeq: number }>(),
+  );
   const bulkDateWriteChainsRef = useRef(new Map<string, Promise<void>>());
 
   if (eventVersionScopeRef.current !== scopeKey) {
@@ -304,6 +324,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       eventId: string,
       suggestedBaseVersion: number | undefined,
       write: (baseVersion: number) => Promise<T>,
+      resolveBaseVersion?: () => Promise<number>,
     ): Promise<T> => {
       const writeScopeKey = scopeKey;
       const chainKey = `${writeScopeKey ?? ""}\u0000${eventId}`;
@@ -313,8 +334,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         .catch(() => undefined)
         .then(async () => {
           const knownVersion = eventVersionsRef.current.get(eventId);
-          const baseVersion =
-            knownVersion === undefined
+          // 書く側が版を読み直す時は、知っている版との大きい方にしない。
+          const baseVersion = resolveBaseVersion
+            ? await resolveBaseVersion()
+            : knownVersion === undefined
               ? suggestedBaseVersion
               : suggestedBaseVersion === undefined
                 ? knownVersion
@@ -359,6 +382,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             input.eventId,
             input.baseVersion,
             async (baseVersion) => {
+              options?.onBaseVersion?.(baseVersion);
               const result = await uiUpdateEvent(
                 {
                   ...(input as Parameters<typeof uiUpdateEvent>[0]),
@@ -385,6 +409,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               );
               return result;
             },
+            options?.resolveBaseVersion,
           ),
         delete: (eventId, options) =>
           enqueueEventAggregateWrite(
@@ -394,20 +419,26 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           ),
         addRelation: uiAddEventRelation,
         removeRelation: uiRemoveEventRelation,
-        setParticipants: (eventId, codexEntryIds, options) =>
+        changeParticipants: (eventId, change, options) =>
           enqueueEventAggregateWrite(
             eventId,
             options?.baseVersion,
             async (baseVersion) => {
-              const result = await uiSetEventParticipants(
+              if (!projectId) throw new Error("project is not open");
+              // この読みは書き込みと同じ順番待ちの中にあり、前の操作の保存が反映されている。
+              const current = await listEventParticipantsForProject(projectId, [
                 eventId,
-                codexEntryIds,
-                {
-                  ...options,
-                  baseVersion,
-                  suppressDocumentNotification: true,
-                },
+              ]);
+              const next = applyParticipantChange(
+                current.map((row) => row.codexEntryId),
+                change,
               );
+              if (!next) return { version: baseVersion };
+              const result = await uiSetEventParticipants(eventId, next, {
+                ...options,
+                baseVersion,
+                suppressDocumentNotification: true,
+              });
               announcePersistedBinding(
                 { kind: "chronicle-event", id: eventId },
                 documentVersionOriginRef.current,
@@ -435,6 +466,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       },
     }),
     [
+      projectId,
       enqueueEventAggregateWrite,
       updateNodeTitle,
       updateSynopsis,
@@ -445,6 +477,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
 
   const [reloadKey, setReloadKey] = useState(0);
+  const [approvalsRevision, setApprovalsRevision] = useState(0);
   const resetViewportForProjectRef = useRef<(projectId: string | null) => void>(
     () => undefined,
   );
@@ -512,6 +545,16 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     scopeKey !== null && snapshotScopeKey === scopeKey;
   const chronicleInteractive =
     isActive && chronicleSnapshotOwned && isSnapshotFresh;
+  // 同じ作品の読み直しの間も詳細画面は残す（外すと、打っている欄が作り直されて文が消える）。
+  const chronicleInspectorLive =
+    chronicleInteractive ||
+    (isActive && chronicleSnapshotOwned && queryStatus === "refreshing");
+  const removedApprovalCount = useRemovedApprovalCount(
+    projectId,
+    chronicleInteractive,
+    events,
+    `${revisionCounter}:${reloadKey}:${approvalsRevision}`,
+  );
 
   const latestEventsRef = useRef<EventRow[]>(events);
   latestEventsRef.current = events;
@@ -535,6 +578,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [setEvents],
   );
 
+  const inspectorOwnerRef = useRef<{ id: string } | null>(null);
   const patchRealEvent = useCallback(
     async (
       id: string,
@@ -543,6 +587,24 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     ) => {
       const before = latestEventsRef.current.find((event) => event.id === id);
       if (!before) return;
+      // 欄ごとに、未確定の書込みが無い時の値（＝確定値）を覚える。未確定の間は覚え直さない。
+      const fieldEntries = (Object.keys(patch) as (keyof EventRow)[]).map(
+        (key) => {
+          const entryKey = `${id}\u0000${String(key)}`;
+          let entry = pendingEventFieldsRef.current.get(entryKey);
+          if (!entry) {
+            entry = { confirmed: before[key], count: 0, lastSeq: 0 };
+            pendingEventFieldsRef.current.set(entryKey, entry);
+          }
+          entry.count += 1;
+          entry.lastSeq += 1;
+          return { key, entryKey, entry, seq: entry.lastSeq };
+        },
+      );
+      const workspaceAtStart = getCurrentWorkspaceIdentity();
+      const inspectorAtStart = inspectorOwnerRef.current;
+      const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
+      let attemptedBase: number | undefined;
       mutateEvents((current) =>
         current.map((event) =>
           event.id === id ? { ...event, ...patch } : event,
@@ -554,12 +616,16 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           patch,
           chronicleCommandPorts,
           {
+            ...options,
             baseVersion: options?.baseVersion ?? before.version,
-            ...(options?.preexistingDraft === true
-              ? { preexistingDraft: true }
-              : {}),
+            onBaseVersion: (version) => {
+              attemptedBase = version;
+            },
           },
         );
+        for (const field of fieldEntries) {
+          field.entry.confirmed = patch[field.key];
+        }
         if (result) {
           mutateEvents((current) =>
             current.map((event) =>
@@ -574,14 +640,51 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         }
         return result;
       } catch (error) {
+        // 欄ごとに、その欄の最後の操作（通し番号が最新）だけを巻き戻す。
+        // 後から同じ欄の別の操作が続いていれば、その操作の値が正しく、古い失敗では戻さない。
+        const latestFields = fieldEntries.filter(
+          (field) => field.entry.lastSeq === field.seq,
+        );
+        const restorable = Object.fromEntries(
+          latestFields.map((field) => [field.key, patch[field.key]]),
+        ) as Partial<EventRow>;
+        // 巻き戻し先は、画面の未確定の値ではなく、最後に保存が確定した値。
+        const confirmedBefore: EventRow = {
+          ...before,
+          ...Object.fromEntries(
+            latestFields.map((field) => [field.key, field.entry.confirmed]),
+          ),
+        };
         mutateEvents((current) =>
           current.map((event) =>
             event.id === id
-              ? rollbackOptimisticEventPatch(event, before, patch)
+              ? rollbackOptimisticEventPatch(event, confirmedBefore, restorable)
               : event,
           ),
         );
-        if (!notifyIfWorkspaceQuarantined(error)) {
+        if (
+          options?.propagateFailure &&
+          attemptedBase !== undefined &&
+          isEventVersionMismatch(error, id, attemptedBase) &&
+          workspaceAtStart &&
+          isCurrentWorkspaceIdentity(workspaceAtStart) &&
+          inspectorAtStart?.id === id &&
+          inspectorOwnerRef.current === inspectorAtStart &&
+          useChronicleStore.getState().selectedEventId === id &&
+          !replayingAtStart &&
+          !useGlobalHistoryStore.getState().isReplaying
+        ) {
+          useExternalWriteStore.getState().pushConflict({
+            documentKey: { kind: "chronicle-event", id },
+            sceneId: id,
+            domain: "event",
+            opType: "event.update",
+            entityId: id,
+          });
+        } else if (
+          !(error instanceof AlreadyNotifiedSaveError) &&
+          !notifyIfWorkspaceQuarantined(error)
+        ) {
           toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
         }
         if (options?.propagateFailure) {
@@ -591,6 +694,13 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                 error instanceof Error ? error.message : String(error),
                 { cause: error },
               );
+        }
+      } finally {
+        for (const field of fieldEntries) {
+          field.entry.count -= 1;
+          if (field.entry.count === 0) {
+            pendingEventFieldsRef.current.delete(field.entryKey);
+          }
         }
       }
     },
@@ -607,6 +717,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const [extractOpen, setExtractOpen] = useState(false);
   // 一度開いたら mount したままにする（閉じる動きと Run 投影の復元のため）。
   const [extractMounted, setExtractMounted] = useState(false);
+  const [removedApprovalsOpen, setRemovedApprovalsOpen] = useState(false);
+  const [removedApprovalsMounted, setRemovedApprovalsMounted] = useState(false);
   // インスペクタ高さ（上端グリップでリサイズ。選択をまたいで保持）。
   const [inspectorWidth, setInspectorWidth] = useState(360);
   // 「レーンを追加」で増やす空の未割当レーン群（id）。出来事を入れると laneGroup で永続。
@@ -649,6 +761,20 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         .map((e) => ({ id: e.id, name: e.name })),
     [entries],
   );
+  // 作者の開示場面の候補。ゴミ箱の場面は選べない（既存の開示の候補は変えない）。
+  const authorRevealScenes = useMemo(() => {
+    const order = computeGlobalSceneOrder(nodes);
+    // 読む順に載る場面だけ（祖先がゴミ箱の場面は読む順に入らないため、候補にも出さない）。
+    return nodes
+      .filter((n) => n.nodeType === "scene" && !n.archivedAt && order.has(n.id))
+      .map((n) => ({
+        id: n.id,
+        title: n.title,
+        pos: order.get(n.id) ?? Number.POSITIVE_INFINITY,
+      }))
+      .sort((a, b) => a.pos - b.pos)
+      .map(({ id, title }) => ({ id, title }));
+  }, [nodes]);
   const scenes = useMemo(() => {
     const order = computeGlobalSceneOrder(nodes);
     return nodes
@@ -668,6 +794,27 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   }, [nodes]);
 
   const refresh = useCallback(() => setReloadKey((k) => k + 1), []);
+  const showRemovedApprovals = useCallback(() => {
+    setRemovedApprovalsMounted(true);
+    setRemovedApprovalsOpen(true);
+  }, []);
+  // Approvals can change inside the extraction dialog, so re-count on close.
+  const handleExtractOpenChange = useCallback((open: boolean) => {
+    setExtractOpen(open);
+    if (!open) setApprovalsRevision((revision) => revision + 1);
+  }, []);
+  // The list belongs to one project; a switch closes it instead of re-pointing.
+  useEffect(() => setRemovedApprovalsOpen(false), [projectId]);
+  // SRD/1 RA7 (4): the extraction review on screen re-reads after approvals.
+  const handleReapproved = useCallback(() => {
+    setApprovalsRevision((revision) => revision + 1);
+    if (!extractMounted) return;
+    void import("./chronicleExtractionApi")
+      .then((api) => api.refreshChronicleRedecideState())
+      .catch((error) => {
+        console.warn("chronicle: redecide state refresh failed", error);
+      });
+  }, [extractMounted]);
 
   // codex レーン順を per-project でロード（projectSettings）。
   useEffect(() => {
@@ -1037,6 +1184,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     return new Set(selectedEventIds.filter((id) => existing.has(id)));
   }, [renderEvents, selectedEventIds]);
   const multiCount = selectedIdSet.size;
+  const inspectorEventId =
+    showInspector && chronicleInspectorLive && multiCount <= 1
+      ? selected?.id
+      : undefined;
+  useLayoutEffect(() => {
+    if (!inspectorEventId) return;
+    inspectorOwnerRef.current = { id: inspectorEventId };
+    return () => {
+      inspectorOwnerRef.current = null;
+    };
+  }, [inspectorEventId, scopeKey]);
 
   const activeLaneKey = useMemo(() => {
     if (!selected) return null;
@@ -1904,6 +2062,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           ...(options?.preexistingDraft === true
             ? { preexistingDraft: true }
             : {}),
+          ...(options?.resolveBaseVersion
+            ? { resolveBaseVersion: options.resolveBaseVersion }
+            : {}),
         },
       );
       if (!result) throw new Error("Chronicle detail save returned no version");
@@ -2116,13 +2277,13 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     () => (selected ? (participantsByEvent.get(selected.id) ?? []) : []),
     [selected, participantsByEvent],
   );
-  const handleSetParticipants = useCallback(
-    async (codexEntryIds: string[]) => {
+  const handleChangeParticipants = useCallback(
+    async (change: ParticipantChange) => {
       if (!selected || !projectId || isSceneEventId(selected.id)) return;
       try {
-        const result = await chronicleCommandPorts.event.setParticipants(
+        const result = await chronicleCommandPorts.event.changeParticipants(
           selected.id,
-          codexEntryIds,
+          change,
           { baseVersion: selected.version },
         );
         mutateEvents((current) =>
@@ -2225,6 +2386,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           setExtractMounted(true);
           setExtractOpen(true);
         }}
+        onShowRemovedApprovals={showRemovedApprovals}
+        removedApprovalCount={removedApprovalCount}
         onSaveCalendar={saveCalendar}
         onToggleLock={toggleLock}
         onGotoConflict={handleGotoConflict}
@@ -2364,7 +2527,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           />
         )}
         {showInspector &&
-          chronicleInteractive &&
+          chronicleInspectorLive &&
           selected &&
           multiCount <= 1 && (
             <ChronicleInspector
@@ -2374,6 +2537,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               laneOptions={laneOptions}
               locations={locations}
               scenes={scenes}
+              authorRevealScenes={authorRevealScenes}
               calendar={cal}
               conflicts={conflicts.filter((c) => c.eventId === selected.id)}
               ageConflicts={ageConflicts.filter(
@@ -2397,7 +2561,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               allEvents={events}
               causeIds={selectedCauseIds}
               participantIds={selectedParticipants}
-              onSetParticipants={handleSetParticipants}
+              onChangeParticipants={handleChangeParticipants}
               onAddCause={handleAddCause}
               onRemoveCause={handleRemoveCause}
               onStamp={handleStamp}
@@ -2493,10 +2657,21 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         <Suspense fallback={null}>
           <ChronicleExtractDialog
             open={extractOpen}
-            onOpenChange={setExtractOpen}
+            onOpenChange={handleExtractOpenChange}
             onImported={refresh}
             scope={chronicleScope}
             isActive={isActive && workspaceReady}
+            onShowRemovedApprovals={showRemovedApprovals}
+          />
+        </Suspense>
+      )}
+      {removedApprovalsMounted && (
+        <Suspense fallback={null}>
+          <ChronicleReapproveAllDialog
+            open={removedApprovalsOpen && isActive && workspaceReady}
+            onOpenChange={setRemovedApprovalsOpen}
+            projectId={projectId}
+            onApproved={handleReapproved}
           />
         </Suspense>
       )}

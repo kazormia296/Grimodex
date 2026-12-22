@@ -11,9 +11,11 @@ import {
 } from "../db/schema.js";
 import type { CodexTextForAi } from "../features/codex/context/codexAiVisibility.js";
 import {
+  codexToolRow,
   dropHiddenCodexRows,
   resolveCodexAiVisibility,
   resolveCodexAiVisibilityWithDetails,
+  type CodexExposureContext,
 } from "./codexVisibility.js";
 import { requireCoreProjectId } from "./readContext.js";
 import type { CoreToolResult } from "./toolResult.js";
@@ -121,7 +123,7 @@ export function assembleCodexEntry(
 }
 
 export async function getCodexEntry(
-  ctx: CoreCodexEntryContext,
+  ctx: CoreCodexEntryContext & CodexExposureContext,
   params: Record<string, unknown>,
   includeSourceBasis = false,
 ): Promise<CoreToolResult> {
@@ -143,6 +145,7 @@ export async function getCodexEntry(
   );
   const [entry] = await db.select().from(codexEntries).where(entryScope);
   if (!entry) return entryNotFound();
+  ctx.exposure?.read([entry]);
 
   const sceneId = ctx.getTreeState().activeSceneId;
   const { texts } = await resolveCodexAiVisibilityWithDetails(ctx, {
@@ -204,7 +207,7 @@ export async function getCodexEntry(
       id: codexEntries.id,
       name: codexEntries.name,
       type: codexEntries.type,
-      summary: codexEntries.summary,
+      storedSummary: codexEntries.summary,
       ...(includeSourceBasis && { version: codexEntries.version }),
     })
     .from(codexEntries)
@@ -214,7 +217,7 @@ export async function getCodexEntry(
         includeSourceBasis ? eq(codexEntries.projectId, projectId) : undefined,
       ),
     );
-  const children = await dropHiddenCodexRows(ctx, childRows, {
+  const children = await dropHiddenCodexRows(ctx, childRows.map(codexToolRow), {
     projectId,
     sceneId: ctx.getTreeState().activeSceneId,
   });

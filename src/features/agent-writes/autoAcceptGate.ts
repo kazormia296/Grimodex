@@ -20,6 +20,22 @@ export function isHeadlessAppliable(
   return false;
 }
 
+const unapplied = new Set<string>();
+
+/**
+ * この起動で自動適用が入れられなかった行の印。行は未確定のまま残るので、場面を
+ * 開いた時の抑止（自動適用が拾うから隠す）から外し、差分で扱えるようにする。
+ * 再起動の後は印が無く、project を開いた時の取り込みがもう一度試す。
+ */
+export function setAutoApplyUnapplied(stagingId: string, value: boolean): void {
+  if (value) unapplied.add(stagingId);
+  else unapplied.delete(stagingId);
+}
+
+export function isAutoApplyUnapplied(stagingId: string): boolean {
+  return unapplied.has(stagingId);
+}
+
 /**
  * DB 由来 proposal の stale 判定: propose 時点の base_version
  * (prose_staging.base_version) と現在の tree_nodes.version の不一致。

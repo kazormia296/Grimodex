@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "./api";
 import {
   getEntryScanText,
@@ -37,6 +38,15 @@ describe("getEntryScanText", () => {
   beforeEach(() => {
     _clearCodexCrossMentionCaches();
     vi.mocked(extractPlainText).mockClear();
+  });
+
+  it("scans the plain text of a document summary, not its JSON", () => {
+    const entry = makeEntry({
+      id: "e1",
+      name: "テスト項目",
+      summary: summaryDocFromPlain("一行目\n二行目"),
+    });
+    expect(getEntryScanText(entry)).toBe("一行目\n二行目\nplain:{}");
   });
 
   it("caches plain text by updatedAt stamp", () => {

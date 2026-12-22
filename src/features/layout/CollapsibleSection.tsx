@@ -45,7 +45,7 @@ export function CollapsibleSection({
           type="button"
           onClick={onToggle}
           aria-expanded={open}
-          className="flex flex-1 items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground hover:text-foreground"
+          className="flex min-w-0 flex-1 items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground hover:text-foreground"
         >
           <ChevronRight
             className={cn(

@@ -5,20 +5,19 @@ import { getEditorExtensions } from "@/features/editor/extensions";
 import { loadSceneFull } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
-import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
+import {
+  handOffSceneVersion,
+  readOpenSceneBodies,
+} from "@/features/editor/sceneVersionHandoff";
 import { agentAcceptProseStage } from "@/features/agent-writes/prose";
 import { useTreeStore } from "@/features/tree/treeStore";
-import {
-  useSceneContentStore,
-  hasLiveContentSubscriber,
-} from "@/features/editor/sceneContentStore";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import type { PendingProseProposal } from "@/features/agent-writes/proseStagingStore";
-
-// Sentinel source-group for setLiveContent: out of band of every real editor
-// group (panes use 0/1), so no open editor filters our resync out as "its own".
-const RESYNC_GROUP = -1;
+import { isElectron } from "@/lib/shell";
+import { IpcInvokeError } from "@/lib/tauri";
 
 export type AutoApplySkipReason =
   | "unsupported-mode"
@@ -28,7 +27,10 @@ export type AutoApplySkipReason =
   | "content-unparseable"
   | "anchor-not-found"
   | "anchor-ambiguous"
+  | "inline-ai-pending"
   | "stale-base-version"
+  | "already-finalized"
+  | "deferred"
   | "authority-changed";
 
 export interface AutoApplyOutcome {
@@ -107,6 +109,16 @@ function buildDoc(schema: Schema, raw: string): ProseMirrorNode | null {
   return empty;
 }
 
+/** 版の食い違いで拒まれた時を含めて、本文を書く回数の上限。 */
+const WRITE_ATTEMPTS = 3;
+
+/** Core が適用を拒んだ応答だけで、確定済みの判定や当て直しを行う。 */
+const isRejectedProseApply = (error: unknown): error is IpcInvokeError =>
+  error instanceof IpcInvokeError &&
+  error.command === "agent_apply_prose_stage" &&
+  error.outcome === "failed" &&
+  error.cause === undefined;
+
 /**
  * Apply a *proposed* prose-staging row to the scene body off-screen (no mounted
  * editor) and finalize the staging row. This is the headless analogue of the
@@ -122,11 +134,12 @@ function buildDoc(schema: Schema, raw: string): ProseMirrorNode | null {
  * range) can't be reconstructed headlessly, so those rows are left `proposed`
  * for a human to review in the diff UI.
  *
- * Ordering note: the staging row is finalized (`accepted`) BEFORE the body
- * write. This trades a recoverable lost-write (write fails after the flip → the
- * agent can re-propose) against the far worse runaway duplication that a
- * write-first ordering would cause if the flip kept failing and the still-
- * `proposed` row were re-applied on every poll.
+ * Ordering note: in Electron the body write and the `accepted` flip are one
+ * transaction, so a row is `accepted` only when its body was written; any
+ * refusal or failure leaves it `proposed` for the manual diff review, and a row
+ * someone else finalized refuses the write (no double insert). The browser
+ * fallback has no such transaction and keeps finalizing BEFORE the write: a
+ * write-first order there would re-apply a still-`proposed` row.
  */
 export async function autoApplyProseProposal(
   proposal: PendingProseProposal,
@@ -155,23 +168,20 @@ export async function autoApplyProseProposal(
 
   const schema = getDocSchema();
   // Flush any pending debounced autosave BEFORE reading the DB: if the scene is
-  // open with unsaved live edits, appending to the stale DB body and resyncing
-  // (below) would silently drop the user's latest typing. saveScene is a no-op
+  // open with unsaved live edits, appending to the stale DB body could discard
+  // the user's latest typing. saveScene is a no-op
   // when no editor is mounted (the scene cannot be dirty then).
-  if (!isAuthoritative()) {
-    return { applied: false, reason: "authority-changed" };
-  }
-  await saveScene(sceneId);
-  if (!isAuthoritative()) {
-    return { applied: false, reason: "authority-changed" };
-  }
   // 本文・未配置ビート・版は 1 回の読みで取る。未配置ビートは読んだ値をそのまま
-  // 書き戻す（画面の置き場は、読み込んでいない場面では空）。
-  const {
-    content: raw,
-    unplacedBeatsDoc,
-    version,
-  } = await loadSceneFull(sceneId);
+  // 書き戻す（画面の置き場は、読み込んでいない場面では空）。権限が失効したら null。
+  const readScene = async () => {
+    await saveScene(sceneId);
+    return isAuthoritative() ? loadSceneFull(sceneId) : null;
+  };
+  if (!isAuthoritative()) {
+    return { applied: false, reason: "authority-changed" };
+  }
+  let read = await readScene();
+  if (!read) return { applied: false, reason: "authority-changed" };
 
   // Stale 検知: propose 時点の tree_nodes.version (prose_staging.base_version)
   // と現在の version を突き合わせる。saveSceneContent が本文書き込みごとに
@@ -187,21 +197,22 @@ export async function autoApplyProseProposal(
   //  - 直前の saveScene() flush は dirty ゲート付き (editorSaveRegistry の
   //    dirtyGatedSaveHandler) で、未保存編集があるときだけ保存 + bump する。
   //    dirty な open シーンはここでブロックされ手動レビューに落ち、clean な
-  //    open シーンは no-op flush → version 不変 → 自動適用 + live resync
-  //    (下の hasLiveContentSubscriber) が走る。externalWriteFeed の既存
+  //    open シーンは no-op flush → version 不変 → 自動適用と版の引継ぎが走る。externalWriteFeed の既存
   //    ポリシー「dirty なら conflict / clean なら自動反映」と同じ。
   //  - AI 適用自身も saveSceneContent 経由で bump するので、1 件目の適用前に
   //    propose された 2 件目は base が古くなりブロックされる。
+  //  - この比較は確定の前の 1 回だけ。比較の後に入った書込みで本文の書込みが
+  //    拒まれた時は、読み直した本文に当て直す。
   // baseVersion の無い proposal (in-app 直接 enqueue = diff UI 専用) は比較
   // 不能なので従来動作を維持する。
   if (proposal.baseVersion !== undefined) {
     if (!isAuthoritative()) {
       return { applied: false, reason: "authority-changed" };
     }
-    if (version !== proposal.baseVersion) {
+    if (read.version !== proposal.baseVersion) {
       console.warn(
         `[autoApplyProse] stale base_version for scene ${sceneId}: ` +
-          `proposed at v${proposal.baseVersion}, scene is now v${version}; ` +
+          `proposed at v${proposal.baseVersion}, scene is now v${read.version}; ` +
           "leaving proposal for manual review",
       );
       useExternalWriteStore.getState().pushConflict({
@@ -215,87 +226,134 @@ export async function autoApplyProseProposal(
     }
   }
 
-  const doc = buildDoc(schema, raw);
-  // Fail safe: never replace unreadable-but-present prose with an empty doc.
-  if (!doc) return { applied: false, reason: "content-unparseable" };
+  // 読んだ本文に提案を足した次の本文を作る。当て直しでは読み直した本文に作り直す。
+  const plan = (raw: string) => {
+    const doc = buildDoc(schema, raw);
+    // Fail safe: never replace unreadable-but-present prose with an empty doc.
+    if (!doc) return { reason: "content-unparseable" } as const;
 
-  // Resolve the insertion position: end-of-doc for append, or the anchored
-  // block boundary for a content-anchored insert (fail safe on 0/multiple
-  // matches — never guess where to splice an unattended write).
-  let insertPos: number;
-  if (anchored) {
-    const resolved = resolveAnchorInsertPos(
-      doc,
-      anchorText!,
-      proposal.anchorPosition ?? "after",
+    // Resolve the insertion position: end-of-doc for append, or the anchored
+    // block boundary for a content-anchored insert (fail safe on 0/multiple
+    // matches — never guess where to splice an unattended write).
+    let insertPos: number;
+    if (anchored) {
+      const resolved = resolveAnchorInsertPos(
+        doc,
+        anchorText!,
+        proposal.anchorPosition ?? "after",
+      );
+      if ("error" in resolved) return { reason: resolved.error };
+      insertPos = resolved.pos;
+    } else {
+      insertPos = doc.content.size;
+    }
+
+    // Build the prose as new paragraph node(s) with the `authorship`
+    // (source='ai') mark BAKED INTO the text nodes. Marking by node construction —
+    // rather than insertText + an addMark range — guarantees the mark covers
+    // exactly the inserted text (an inserted position can remap, making a
+    // `pos+text.length` range off by one). Splitting on "\n" turns a
+    // multi-paragraph draft into real paragraphs.
+    const paragraphType = schema.nodes["paragraph"];
+    if (!paragraphType) throw new Error("schema is missing a paragraph node");
+    // model is unknown for an external MCP/agent write, so it is left null (honest
+    // provenance) rather than spoofing a model id.
+    const authorship = schema.marks["authorship"];
+    const marks = authorship
+      ? [authorship.create({ source: "ai", model: null, traceId: null })]
+      : [];
+    const paragraphs = text
+      .split("\n")
+      .map((line) =>
+        paragraphType.create(null, line ? schema.text(line, marks) : null),
+      );
+
+    const state = EditorState.create({ schema, doc });
+    const tr = state.tr;
+    tr.insert(insertPos, paragraphs);
+    return { tr, nextDoc: state.apply(tr).doc };
+  };
+  let next = plan(read.content);
+  if ("reason" in next) return { applied: false, reason: next.reason! };
+
+  const hasPendingInlineAi = () => {
+    const inlineAi = useInlineAiStore.getState();
+    // linear の editor は文書の登録が無いので、この場面を表示中の editor かでも見る。
+    return (
+      inlineAi.status !== "idle" &&
+      (inlineAi.activeDocumentKey === encodeDocumentKey(documentKey) ||
+        readOpenSceneBodies(sceneId).some(
+          ({ editor }) => editor === inlineAi.activeEditor,
+        ))
     );
-    if ("error" in resolved) return { applied: false, reason: resolved.error };
-    insertPos = resolved.pos;
-  } else {
-    insertPos = doc.content.size;
-  }
-
-  // Build the prose as new paragraph node(s) with the `authorship`
-  // (source='ai') mark BAKED INTO the text nodes. Marking by node construction —
-  // rather than insertText + an addMark range — guarantees the mark covers
-  // exactly the inserted text (an inserted position can remap, making a
-  // `pos+text.length` range off by one). Splitting on "\n" turns a
-  // multi-paragraph draft into real paragraphs.
-  const paragraphType = schema.nodes["paragraph"];
-  if (!paragraphType) throw new Error("schema is missing a paragraph node");
-  // model is unknown for an external MCP/agent write, so it is left null (honest
-  // provenance) rather than spoofing a model id.
-  const authorship = schema.marks["authorship"];
-  const marks = authorship
-    ? [authorship.create({ source: "ai", model: null, traceId: null })]
-    : [];
-  const paragraphs = text
-    .split("\n")
-    .map((line) =>
-      paragraphType.create(null, line ? schema.text(line, marks) : null),
-    );
-
-  const state = EditorState.create({ schema, doc });
-  const tr = state.tr;
-  tr.insert(insertPos, paragraphs);
-  const nextDoc = state.apply(tr).doc;
-
-  // Finalize first (cross-poll dedup guard — see ordering note above).
+  };
   if (!isAuthoritative()) {
     return { applied: false, reason: "authority-changed" };
   }
-  await agentAcceptProseStage(stagingId);
-
-  if (!isAuthoritative()) {
-    return { applied: false, reason: "authority-changed" };
+  if (hasPendingInlineAi()) {
+    return { applied: false, reason: "inline-ai-pending" };
+  }
+  // Electron は本文と確定を同じ transaction で書く（see ordering note above）。
+  const atomic = isElectron();
+  if (!atomic) {
+    await agentAcceptProseStage(stagingId);
+    if (!isAuthoritative()) {
+      return { applied: false, reason: "authority-changed" };
+    }
   }
   // A live editor emits replay steps from onTransaction. This headless path
   // instead hands them to the Native body writer so body + canonical doc.step
   // + Narrative Change Feed are one atomic SQLite transaction.
-  // 版（baseVersion）は付けない。提案の確定が書込みより先なので、版で拒まれると
-  // 「確定済みなのに未反映」になる。
-  const persisted = await persistSceneBody(sceneId, nextDoc, {
-    origin: "ai-apply",
-    timelapseSteps: tr.steps.map((step) => step.toJSON()),
-    unplacedBeatsDoc,
-  });
-  // linear の画面は、下の写しでは版が進まない。本文と版を一緒に引き継ぐ。
-  handOffSceneVersion(sceneId, {
-    from: version,
-    to: persisted.contentVersion,
-    content: nextDoc.toJSON(),
-    unplacedBeatsDoc,
-  });
-
-  // If any live editor shows this scene (tab pane or linear-mode block),
-  // mirror the persisted doc into it so its next autosave does not clobber
-  // this write (lost-update guard). Subscriber check, NOT a tab-list check:
-  // linear-mode editors have no tab.
-  if (hasLiveContentSubscriber(documentKey)) {
-    useSceneContentStore
-      .getState()
-      .setLiveContent(documentKey, nextDoc.toJSON(), RESYNC_GROUP);
+  // 読んだ版を条件に書く（条件を外すと、読みと書きの間の書込みが消える）。
+  // Electron で版の条件を拒まれた時は何も書かれていないので、読み直して当て直す。
+  let persisted;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      persisted = await persistSceneBody(sceneId, next.nextDoc, {
+        origin: "ai-apply",
+        timelapseSteps: next.tr.steps.map((step) => step.toJSON()),
+        unplacedBeatsDoc: read.unplacedBeatsDoc,
+        baseVersion: read.version,
+        ...(atomic && { proseStagingId: stagingId }),
+      });
+      break;
+    } catch (error) {
+      if (!atomic || !isRejectedProseApply(error)) throw error;
+      if (error.message.includes("prose staging entry is deferred")) {
+        return { applied: false, reason: "deferred" };
+      }
+      // ほかの適用や手動の採用・破棄が先に確定した。何も書かれていない。
+      if (error.message.includes("not in proposed status")) {
+        return { applied: false, reason: "already-finalized" };
+      }
+      if (
+        attempt >= WRITE_ATTEMPTS ||
+        !/scene content conflict/i.test(error.message)
+      ) {
+        throw error;
+      }
+    }
+    read = await readScene();
+    if (!read) return { applied: false, reason: "authority-changed" };
+    next = plan(read.content);
+    if ("reason" in next) return { applied: false, reason: next.reason! };
+    if (!isAuthoritative()) {
+      return { applied: false, reason: "authority-changed" };
+    }
+    if (hasPendingInlineAi()) {
+      return { applied: false, reason: "inline-ai-pending" };
+    }
   }
+  if (!isAuthoritative()) {
+    return { applied: false, reason: "authority-changed" };
+  }
+  handOffSceneVersion(sceneId, {
+    from: read.version,
+    to: persisted.contentVersion,
+    contentJson: persisted.contentJson,
+    unplacedBeatsDoc: read.unplacedBeatsDoc,
+    foreshadowRows: persisted.foreshadowRows,
+  });
 
   return { applied: true };
 }

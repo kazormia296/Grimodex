@@ -8,7 +8,10 @@
  */
 export class CodexVersionConflictError extends Error {
   readonly entryId: string;
-  constructor(entryId: string) {
+  constructor(
+    entryId: string,
+    readonly nativeMismatch = false,
+  ) {
     super(`Codex entry '${entryId}' version conflict`);
     this.name = "CodexVersionConflictError";
     this.entryId = entryId;

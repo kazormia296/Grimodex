@@ -1,16 +1,22 @@
 import type { WindowCloseRequestedEvent } from "@/lib/windowControls";
+import type { CloseControl } from "@/types/grimodex-bridge.d.ts";
+import { prepareDiscard } from "@/lib/closePreparation";
 import {
   isAuthorityBlockingLifecycleIdle,
   waitForAuthorityBlockingLifecycleIdle,
   type QuiescenceLease,
 } from "./quiescenceLease";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
+import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import {
   clearQuiescenceDiagnostics,
   publishCloseQuiescenceDiagnostics,
   type ClosePhase,
 } from "./quiescenceDiagnostics";
-import { confirmStopActiveTurn } from "./chatStopConfirm";
+import {
+  confirmStopActiveTurn,
+  useChatStopConfirmStore,
+} from "./chatStopConfirm";
 import {
   StrictQuiescenceError,
   type QuiescenceFailure,
@@ -21,237 +27,288 @@ export interface CloseQuiescenceController {
   retry: () => void;
   cancel: () => void;
   discardAndClose: () => void;
+  isDiscarding: () => boolean;
+  allowDiscardUnload: (canUnload?: boolean) => boolean;
+  commitDiscardOnPageHide: () => void;
 }
 
 interface CloseQuiescenceOptions {
   hasImmediateVeto: () => boolean;
-  flush: () => Promise<void>;
-  close: () => Promise<void>;
+  flush: (
+    dependencies: undefined,
+    options: { signal: AbortSignal },
+  ) => Promise<void>;
+  close: (control?: CloseControl) => Promise<void>;
+  discard?: () => void;
+  capture?: (discard: boolean) => () => boolean;
+  onSelectionEnd?: () => void;
   onFailure: (error: unknown, closePhase: ClosePhase) => void;
-  /**
-   * 静止の lease を取る前の確認。true なら続け、false ならこの終了の要求を取りやめる。
-   * 省略時は生成中の応答の中断の確認（confirmStopActiveTurn）。
-   */
   confirmClose?: () => true | Promise<boolean>;
 }
 
 export function createCloseQuiescenceController(
   options: CloseQuiescenceOptions,
 ): CloseQuiescenceController {
-  let approved = false;
-  let inFlight: Promise<void> | null = null;
   let lease: QuiescenceLease | null = null;
   let generation = 0;
-  let waitAbortController: AbortController | null = null;
-  let closePhase: ClosePhase = "genesis-prelude";
+  let waiting: AbortController | undefined;
   let confirming = false;
+  let failed = false;
+  let lastId = 0;
+  let ticket:
+    | {
+        requestId: number;
+        phase: "request" | "saving" | "final" | "answered";
+        discard?: boolean;
+        check?: () => boolean;
+      }
+    | undefined;
 
-  const ensureLease = async (
-    signal?: AbortSignal,
-  ): Promise<QuiescenceLease> => {
-    if (lease) return lease;
-    const acquired = await acquireQuiescenceLeaseAfterTimelapseGenesis(
-      "window-close",
-      { signal },
-    );
-    if (lease) {
-      acquired.release();
-      return lease;
-    }
-    lease = acquired;
-    return acquired;
-  };
+  // 番号のない従来のシェルだけが再 close と pagehide を使う。
+  let approved = false;
+  let discardPhase: "requested" | "allowed" | "unloading" | "vetoed" | null =
+    null;
+  let nativeCloseRequested = false;
+  let nativeVetoPassed = false;
 
-  const releaseLease = (
+  function releaseLease(
     disposition: "resume" | "renderer-teardown" = "resume",
-  ): void => {
+  ) {
     lease?.release({ disposition });
     lease = null;
-  };
+  }
 
-  const notifyFailure = (error: unknown, phase: ClosePhase): void => {
-    // Diagnostics are strictly best-effort. In particular, `instanceof` and
-    // property reads can cross a rejected IPC/Proxy boundary and must never
-    // prevent the existing failure dialog from opening with the original
-    // error object.
+  function reset() {
+    const electron = !!ticket;
+    ticket = undefined;
+    generation++;
+    waiting?.abort();
+    waiting = undefined;
+    if (electron && confirming) {
+      const question = useChatStopConfirmStore.getState().request;
+      if (question?.kind === "close") question.answer(false);
+    }
+    confirming = failed = false;
+    releaseLease(approved && !discardPhase ? "renderer-teardown" : "resume");
+    approved = nativeCloseRequested = false;
+    discardPhase = null;
+    if (electron) options.onSelectionEnd?.();
+  }
+
+  function cancel() {
+    if (ticket?.phase === "answered") return;
+    const requestId = ticket?.requestId;
+    reset();
+    if (requestId)
+      void options.close({ requestId, phase: "cancel" }).catch(() => {});
+  }
+
+  function notifyFailure(error: unknown, phase: ClosePhase) {
+    // Diagnostics are best-effort: a rejected IPC/Proxy value can throw even
+    // on instanceof or property reads. Preserve the original dialog error.
     let failures: readonly QuiescenceFailure[] | undefined;
     try {
-      let isStrictFailure = false;
-      try {
-        isStrictFailure = error instanceof StrictQuiescenceError;
-      } catch {
-        isStrictFailure = false;
-      }
-      if (isStrictFailure) {
-        try {
-          failures = (error as StrictQuiescenceError).failures;
-        } catch {
-          failures = undefined;
-        }
-      }
+      if (error instanceof StrictQuiescenceError) failures = error.failures;
     } catch {
-      failures = undefined;
+      /* diagnostics only */
     }
     try {
-      publishCloseQuiescenceDiagnostics(phase, error, failures);
+      publishCloseQuiescenceDiagnostics(phase, error, failures, generation);
     } catch {
-      // A diagnostics failure must not change retry/cancel/discard behavior.
+      /* diagnostics only */
     }
     options.onFailure(error, phase);
-  };
+  }
 
-  const runClose = async (attempt: number): Promise<void> => {
-    if (attempt !== generation) return;
-    approved = true;
-    await options.close();
-    if (attempt === generation) releaseLease("renderer-teardown");
-  };
-
-  const start = (): void => {
-    if (approved || inFlight || options.hasImmediateVeto()) return;
+  function start(discard = false) {
+    if (waiting || approved) return;
+    if (options.hasImmediateVeto()) {
+      if (ticket) cancel();
+      return;
+    }
     clearQuiescenceDiagnostics();
     const attempt = ++generation;
-    const abortController = new AbortController();
-    const leaseReady = ensureLease(abortController.signal);
-    waitAbortController = abortController;
-    const runAttempt = async (): Promise<void> => {
-      closePhase = "genesis-prelude";
-      const activeLease = await leaseReady;
-      if (attempt !== generation) {
-        if (lease === activeLease) releaseLease();
-        else activeLease.release();
+    const abort = new AbortController();
+    waiting = abort;
+    if (ticket) ticket.discard = discard;
+    failed = false;
+    let phase: ClosePhase = "genesis-prelude";
+    async function run() {
+      const selected = ticket && discard ? options.capture?.(true) : undefined;
+      if (!lease) {
+        const acquired = await acquireQuiescenceLeaseAfterTimelapseGenesis(
+          "window-close",
+          { signal: abort.signal, allowDegraded: true },
+        );
+        if (attempt !== generation) return acquired.release();
+        lease = acquired;
+      }
+      const degradation = getTimelapseGenesisDegradation();
+      if (degradation)
+        publishCloseQuiescenceDiagnostics(phase, degradation, [], attempt);
+      phase = discard ? "authority-quiescence" : "strict-quiescence";
+      // A retry may need reads that the previous attempt sealed.
+      lease.openTargetReadPhase();
+      while (attempt === generation && !isAuthorityBlockingLifecycleIdle()) {
+        await waitForAuthorityBlockingLifecycleIdle(abort.signal);
+      }
+      if (attempt !== generation) return;
+      if (!discard) await options.flush(undefined, { signal: abort.signal });
+      if (attempt !== generation) return;
+      const prepared =
+        ticket && discard ? await prepareDiscard(abort.signal) : undefined;
+      // No await between observing idle and sealing the read barrier.
+      while (attempt === generation && !isAuthorityBlockingLifecycleIdle()) {
+        await waitForAuthorityBlockingLifecycleIdle(abort.signal);
+      }
+      if (attempt !== generation) return;
+      lease.sealReadsForAuthorityCommit();
+      phase = "native-close";
+      if (ticket) {
+        const sameDrafts = selected ?? options.capture?.(false);
+        ticket.check = () =>
+          !!lease &&
+          isAuthorityBlockingLifecycleIdle() &&
+          !options.hasImmediateVeto() &&
+          !!sameDrafts?.() &&
+          (!prepared || prepared());
+        ticket.phase = "final";
+        await options.close({
+          requestId: ticket.requestId,
+          phase: "continue",
+          discard,
+        });
+        // The invoke receipt is not a close receipt. Keep admission sealed.
         return;
       }
-      closePhase = "strict-quiescence";
-      // A failed close leaves its authority barrier sealed. Re-open the
-      // controlled read phase so retry can run persistence and so an existing
-      // Project/Workspace lifecycle or destructive data operation can finish.
-      activeLease.openTargetReadPhase();
-      // Re-check synchronously after each wake-up and invoke flush in the same
-      // microtask that observes idle. A lifecycle scheduled after the close
-      // request but before this attempt runs is therefore included as well.
-      while (attempt === generation && !isAuthorityBlockingLifecycleIdle()) {
-        await waitForAuthorityBlockingLifecycleIdle(abortController.signal);
-      }
-      if (attempt !== generation) return;
-      await options.flush();
-      if (attempt !== generation) return;
-
-      // An authority-blocking lifecycle can be scheduled while the async
-      // flush is draining. Wait once more before closing so its native work
-      // cannot be cut off by renderer teardown.
-      while (attempt === generation && !isAuthorityBlockingLifecycleIdle()) {
-        await waitForAuthorityBlockingLifecycleIdle(abortController.signal);
-      }
-      if (attempt !== generation) return;
-      // No await may occur between the final idle observation and sealing:
-      // this is the authority-commit point that prevents an old-scope read
-      // from entering while the renderer is being torn down.
-      lease?.sealReadsForAuthorityCommit();
-      closePhase = "native-close";
-      await runClose(attempt);
-    };
-    const run = Promise.resolve()
-      .then(runAttempt)
+      if (discard) discardPhase = nativeVetoPassed ? "allowed" : "requested";
+      approved = true;
+      await options.close();
+      if (!discard && attempt === generation) releaseLease("renderer-teardown");
+    }
+    void run()
       .catch((error: unknown) => {
         if (attempt !== generation) return;
-        approved = false;
-        // Failure UI may offer an immediate retry. Release the single-flight
-        // promise before notifying React so that action cannot be ignored. The
-        // shared lifecycle lease itself remains held until retry, cancel, or a
-        // successful close.
-        if (inFlight === run) inFlight = null;
-        notifyFailure(error, closePhase);
+        if (
+          ticket &&
+          (discard || ticket.phase === "final" || ticket.phase === "answered")
+        )
+          return cancel();
+        approved = nativeCloseRequested = false;
+        discardPhase = null;
+        // Release single-flight before showing the retry dialog; keep the lease.
+        waiting = undefined;
+        failed = true;
+        notifyFailure(error, phase);
       })
       .finally(() => {
-        if (inFlight === run) inFlight = null;
-        if (waitAbortController === abortController) {
-          waitAbortController = null;
-        }
+        if (!ticket && waiting === abort) waiting = undefined;
       });
-    inFlight = run;
-  };
+  }
+
+  function confirm() {
+    const decision = (
+      options.confirmClose ??
+      (() => confirmStopActiveTurn("close", "window_close"))
+    )();
+    if (decision === true) return start();
+    confirming = true;
+    const asked = generation;
+    void decision
+      .catch(() => false)
+      .then((ok) => {
+        if (asked !== generation) return;
+        confirming = false;
+        if (ok && !options.hasImmediateVeto()) start();
+        else if (ticket) cancel();
+      });
+  }
 
   return {
     handleCloseRequest(event) {
-      if (approved) return;
-      // Reply to Electron/Tauri synchronously. This cancels Electron's 1.5s
-      // fallback timer; persistence may then take as long as required.
-      event.preventDefault();
-      if (inFlight || confirming || options.hasImmediateVeto()) return;
-      const decision = (
-        options.confirmClose ??
-        (() => confirmStopActiveTurn("close", "window_close"))
-      )();
-      if (decision === true) {
-        start();
-        return;
-      }
-      confirming = true;
-      const asked = generation;
-      void decision
-        .then((ok) => {
-          // 確認の間に cancel／retry が起きていれば、この要求では閉じない。
-          if (ok && asked === generation) start();
-        })
-        .finally(() => {
-          confirming = false;
-        });
-    },
-    retry: start,
-    cancel() {
-      // During real Electron teardown the page can unmount before the close
-      // IPC promise settles. Preserve the approved-close disposition so that
-      // cleanup cannot briefly restart cancelled background work.
-      const disposition = approved ? "renderer-teardown" : "resume";
-      generation++;
-      approved = false;
-      waitAbortController?.abort();
-      waitAbortController = null;
-      releaseLease(disposition);
-    },
-    discardAndClose() {
-      if (inFlight) return;
-      clearQuiescenceDiagnostics();
-      const attempt = ++generation;
-      const abortController = new AbortController();
-      const leaseReady = ensureLease(abortController.signal);
-      waitAbortController = abortController;
-      const runDiscard = async (): Promise<void> => {
-        closePhase = "genesis-prelude";
-        const activeLease = await leaseReady;
-        if (attempt !== generation) {
-          if (lease === activeLease) releaseLease();
-          else activeLease.release();
+      const message = event.request;
+      if (message) {
+        const { requestId, phase } = message;
+        if (phase === "cancel") {
+          lastId = Math.max(lastId, requestId);
+          if (ticket?.requestId === requestId) reset();
           return;
         }
-        closePhase = "authority-quiescence";
-        activeLease.openTargetReadPhase();
-        while (attempt === generation && !isAuthorityBlockingLifecycleIdle()) {
-          await waitForAuthorityBlockingLifecycleIdle(abortController.signal);
+        if (phase === "request" && requestId > lastId) {
+          lastId = requestId;
+          if (ticket) reset();
+          if (options.hasImmediateVeto()) return event.preventDefault();
+          ticket = { requestId, phase };
+          return;
         }
-        if (attempt !== generation) return;
-        lease?.sealReadsForAuthorityCommit();
-        closePhase = "native-close";
-        await runClose(attempt);
-      };
-      const run = Promise.resolve()
-        .then(runDiscard)
-        .catch((error: unknown) => {
-          if (attempt !== generation) return;
-          approved = false;
-          if (inFlight === run) inFlight = null;
-          // Keep the lease so the failure dialog can retry/cancel without an
-          // edit entering between an explicit discard and the next close.
-          notifyFailure(error, closePhase);
-        })
-        .finally(() => {
-          if (inFlight === run) inFlight = null;
-          if (waitAbortController === abortController) {
-            waitAbortController = null;
+        if (requestId !== ticket?.requestId) return event.preventDefault();
+        if (
+          phase === "continue" &&
+          ticket.phase === "request" &&
+          !options.hasImmediateVeto()
+        ) {
+          ticket.phase = "saving";
+          return confirm();
+        }
+        if (
+          message.phase === "final" &&
+          ticket.phase === "final" &&
+          ticket.discard === message.discard
+        ) {
+          const owner = ticket;
+          if (ticket.check?.() && owner === ticket) {
+            ticket.phase = "answered";
+            options.onSelectionEnd?.();
+            return;
           }
-        });
-      inFlight = run;
+        }
+        return event.preventDefault();
+      }
+      if (approved) {
+        nativeCloseRequested = true;
+        if (discardPhase === "requested") discardPhase = "allowed";
+        return;
+      }
+      event.preventDefault();
+      if (!lastId && !waiting && !confirming && !options.hasImmediateVeto())
+        confirm();
+    },
+    retry() {
+      if (lastId && !failed) return;
+      if (discardPhase) cancel();
+      start();
+    },
+    cancel,
+    discardAndClose() {
+      if (lastId && !failed) return;
+      if (discardPhase) {
+        approved = nativeCloseRequested = false;
+        discardPhase = null;
+      }
+      start(true);
+    },
+    isDiscarding: () => ticket?.discard === true,
+    allowDiscardUnload(canUnload = true) {
+      if (lastId) return false;
+      if (nativeCloseRequested) nativeVetoPassed = true;
+      nativeCloseRequested = false;
+      if (
+        discardPhase === "unloading" ||
+        (discardPhase === "allowed" && !canUnload)
+      )
+        discardPhase = "vetoed";
+      if (discardPhase !== "allowed") return false;
+      discardPhase = "unloading";
+      return true;
+    },
+    commitDiscardOnPageHide() {
+      if (lastId || discardPhase !== "unloading") return;
+      discardPhase = null;
+      try {
+        options.discard?.();
+      } finally {
+        releaseLease("renderer-teardown");
+      }
     },
   };
 }

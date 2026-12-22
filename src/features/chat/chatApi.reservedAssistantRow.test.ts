@@ -95,6 +95,77 @@ it("再開時に別の時刻の予約行を更新しない", async () => {
   ]);
 });
 
+const partialOptions = {
+  id: ASSISTANT_ID,
+  createdAt: ASSISTANT_AT,
+  recordTimelapse: false,
+  replaceReservedAssistant: true,
+  replacePartialAssistant: true,
+};
+
+it.each([
+  ["空の予約行", "", undefined],
+  ["満了の印", "途中", '{"stop_reason":"approval_timeout"}'],
+  ["再開の印", "途中", '{"resuming":true}'],
+  ["数値の再開印", "途中", '{"resuming":1}'],
+] as const)("batch 確定は %s を更新する", async (_, content, metadata) => {
+  await addMessage(SESSION_ID, "assistant", content, {
+    ...partialOptions,
+    metadata,
+  });
+  await addMessage(SESSION_ID, "assistant", "確定", {
+    ...partialOptions,
+    metadata: '{"tool_calls":[]}',
+  });
+  await expect(listMessages(SESSION_ID)).resolves.toMatchObject([
+    { id: ASSISTANT_ID, content: "確定", metadata: '{"tool_calls":[]}' },
+  ]);
+});
+
+it.each([
+  { label: "完全保存", metadata: '{"tool_calls":[]}' },
+  { label: "不正 JSON", metadata: '{"resuming":true' },
+  { label: "配列", metadata: '[{"resuming":true}]' },
+  { label: "文字列の再開印", metadata: '{"resuming":"1"}' },
+  { label: "別の停止理由", metadata: '{"stop_reason":"user_stop"}' },
+  { label: "作者の Stop の印だけ", metadata: '{"stopped":true}' },
+  {
+    label: "別 session",
+    metadata: '{"resuming":true}',
+    sessionId: OTHER_SESSION_ID,
+  },
+  { label: "別 createdAt", metadata: '{"resuming":true}', createdAt: USER_AT },
+  { label: "user 行", metadata: '{"resuming":true}', role: "user" as const },
+  {
+    label: "予約行の置き換え指定なし",
+    metadata: '{"resuming":true}',
+    extra: { replaceReservedAssistant: false },
+  },
+  {
+    label: "部分保存の置き換え指定なし",
+    metadata: '{"resuming":true}',
+    extra: { replacePartialAssistant: false },
+  },
+])(
+  "batch 確定は $label を上書きしない",
+  async ({ metadata, role, sessionId, createdAt, extra }) => {
+    const original = await addMessage(
+      SESSION_ID,
+      role ?? "assistant",
+      "元の本文",
+      { ...partialOptions, metadata },
+    );
+    await expect(
+      addMessage(sessionId ?? SESSION_ID, "assistant", "確定", {
+        ...partialOptions,
+        createdAt: createdAt ?? ASSISTANT_AT,
+        ...extra,
+      }),
+    ).rejects.toThrow(/collision/);
+    await expect(listMessages(SESSION_ID)).resolves.toEqual([original]);
+  },
+);
+
 describe("assistant row reserved before a source-bearing write tool", () => {
   it("lets a snippet reference the reserved row as its source, and refuses an unsaved id", async () => {
     // 保存前の id は FK で拒否される（再現）。

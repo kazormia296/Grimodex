@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { HISTORY_DROPPED_TOAST_ID } from "./notifyHistoryDropped";
 
 const h = vi.hoisted(() => ({
   reloadTree: vi.fn().mockResolvedValue(undefined),
@@ -8,6 +11,7 @@ const h = vi.hoisted(() => ({
   bumpChronicle: vi.fn(),
   loadPlot: vi.fn().mockResolvedValue(undefined),
   loadLabels: vi.fn().mockResolvedValue(undefined),
+  loadProjects: vi.fn().mockResolvedValue(undefined),
   dirtyTabs: new Set<string>(),
   // When true, the mocked drizzle query rejects like a stalled db_execute
   // (e.g. blocked behind the native save dialog during timelapse export).
@@ -43,6 +47,7 @@ vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: {
     getState: () => ({
       reloadTreeOrThrow: h.reloadTree,
+      nodes: [{ id: "scene-file", sourceUri: "external-root://root/a.md" }],
     }),
   },
 }));
@@ -165,6 +170,7 @@ describe("externalWriteFeed fan-out", () => {
       bumpChronicleRevision: () => h.bumpChronicle(),
       reloadPlotThreads: (projectId) => h.loadPlot(projectId),
       reloadLabels: (projectId) => h.loadLabels(projectId),
+      reloadProjects: () => h.loadProjects(),
     });
     h.reloadTree.mockClear();
     h.loadCodex.mockClear();
@@ -173,6 +179,7 @@ describe("externalWriteFeed fan-out", () => {
     h.bumpChronicle.mockClear();
     h.loadPlot.mockClear();
     h.loadLabels.mockClear();
+    h.loadProjects.mockClear();
     h.dirtyTabs = new Set();
     useExternalWriteStore.getState().clear();
     useGlobalHistoryStore.getState().clear();
@@ -366,6 +373,21 @@ describe("externalWriteFeed fan-out", () => {
     ).toEqual(["codex"]);
   });
 
+  it("ほかの窓の作品の保存で、作品の一覧を読み直す", async () => {
+    await processExternalEventsForTest(
+      [
+        ev({
+          domain: "project",
+          opType: "project.meta.update",
+          entityType: "project",
+          entityId: "p1",
+        }),
+      ],
+      "p1",
+    );
+    expect(h.loadProjects).toHaveBeenCalledOnce();
+  });
+
   it("reloads labels on labels domain events", async () => {
     await processExternalEventsForTest(
       [ev({ domain: "labels", opType: "label.create" })],
@@ -398,6 +420,26 @@ describe("externalWriteFeed fan-out", () => {
         })
       ],
     ).toBeUndefined();
+  });
+
+  it("結び付けた場面は、file の key へ読み直しを知らせる", async () => {
+    await processExternalEventsForTest(
+      [
+        ev({
+          domain: "editor",
+          sceneId: "scene-file",
+          entityType: "scene",
+          entityId: "scene-file",
+          opType: "body.update",
+        }),
+      ],
+      "p1",
+    );
+    expect(
+      useExternalWriteStore.getState().reloadNonce[
+        editorStateKey({ kind: "tree", id: "scene-file", storage: "file" })
+      ],
+    ).toBeDefined();
   });
 
   it("bumps reload nonce for clean editor scene", async () => {
@@ -809,12 +851,41 @@ describe("externalWriteFeed pollTick resilience", () => {
     expect(getExternalWriteCursorForTest()).toBe(0);
   });
 
+  it("作品の一覧を読めない回は位置を進めず、次の回でもう一度扱う", async () => {
+    registerExternalWriteProjectors({
+      reloadForeshadows: (projectId) => h.loadForeshadows(projectId),
+      bumpChronicleRevision: () => h.bumpChronicle(),
+      reloadPlotThreads: (projectId) => h.loadPlot(projectId),
+      reloadLabels: (projectId) => h.loadLabels(projectId),
+      reloadProjects: () => h.loadProjects(),
+    });
+    await processExternalEventsForTest([], "p1");
+    h.loadProjects.mockClear();
+    h.loadProjects.mockRejectedValueOnce(new Error("not reloaded"));
+    const row = ev({
+      sequence: 3,
+      domain: "project",
+      entityType: "project",
+      entityId: "p1",
+    });
+
+    h.dbResponses.push([row]);
+    await pollExternalWritesForTest();
+    expect(getExternalWriteCursorForTest()).toBe(0);
+
+    h.dbResponses.push([row]);
+    await pollExternalWritesForTest();
+    expect(h.loadProjects).toHaveBeenCalledTimes(2);
+    expect(getExternalWriteCursorForTest()).toBe(3);
+  });
+
   it("skips an identity-correction row without blocking later feed updates", async () => {
     registerExternalWriteProjectors({
       reloadForeshadows: (projectId) => h.loadForeshadows(projectId),
       bumpChronicleRevision: () => h.bumpChronicle(),
       reloadPlotThreads: (projectId) => h.loadPlot(projectId),
       reloadLabels: (projectId) => h.loadLabels(projectId),
+      reloadProjects: () => h.loadProjects(),
     });
     await processExternalEventsForTest([], "p1");
     h.loadCodex.mockClear();
@@ -1040,6 +1111,20 @@ describe("undo version-conflict surfacing (registered handler)", () => {
       redo: async () => {},
     });
   }
+
+  it("帯を出す時も、段が外れた知らせを一緒に出す", async () => {
+    const warning = vi.spyOn(toast, "warning");
+    h.dirtyTabs.add("entry-1");
+    pushConflicting("entry-1");
+    await useGlobalHistoryStore.getState().undo();
+
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("history.droppedByConflict", { label: "stale" }),
+      { id: HISTORY_DROPPED_TOAST_ID },
+    );
+    warning.mockRestore();
+  });
 
   it("pushes a conflict banner when the entity's tab is dirty", async () => {
     h.dirtyTabs.add("entry-1");

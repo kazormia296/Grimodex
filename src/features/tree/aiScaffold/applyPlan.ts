@@ -9,18 +9,29 @@
  * exact request identity so retries are idempotent.
  */
 import i18next from "i18next";
+import { toast } from "sonner";
 import { invoke } from "@/lib/tauri";
+import { rootCause } from "@/lib/debugLog";
+import { hasPendingOrFailedAutoSaveForEntity } from "@/hooks/useAutoSave";
 import { createPendingCreateRequestRegistry } from "@/lib/pendingCreateRequestRegistry";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  acquireHistoryReplayHold,
+  useGlobalHistoryStore,
+} from "@/store/globalHistoryStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "../treeStore";
-import { validateAiTreePlan, type ValidationError } from "./validate";
+import {
+  collectDescendants,
+  collectOutlineDescendants,
+  validateAiTreePlan,
+  type ValidationError,
+} from "./validate";
 import { assignNodePlacements } from "./placement";
 import type { AiTreePlan, ApplyContext, ApplyResult } from "./types";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
-import { runTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 import {
   createOwnerStickyMemory,
   treeStickyKeys,
@@ -112,20 +123,77 @@ function readNativeTreePlanReceipt(value: unknown): NativeTreePlanReceipt {
   return receipt as NativeTreePlanReceipt;
 }
 
+const UNDO_CONTENT_ADDED = "AI_TREE_PLAN_UNDO_CONTENT_ADDED:";
+
+/** 理由を 1 回知らせる。投げた error は、この段だけを履歴から外す版の衝突になる。 */
+function refuseUndoForAddedContent(message: string): Error {
+  toast.error(i18next.t("aiTree.undoContentAdded"));
+  return Object.assign(new Error(message), { historyNoticeHandled: true });
+}
+
 export async function applyAiTreePlan(
   plan: AiTreePlan,
   ctx: ApplyContext,
 ): Promise<ApplyResult> {
-  return runTreeTopologyMutation(() => applyAiTreePlanWithAuthority(plan, ctx));
+  return applyAndRecord(plan, ctx, "ai_tree_plan_apply");
+}
+
+export async function applyAiTreeDialogPlan(
+  plan: AiTreePlan,
+  ctx: ApplyContext,
+): Promise<ApplyResult> {
+  return applyAndRecord(plan, ctx, "ai_tree_dialog_apply");
+}
+
+type InitialCommand = "ai_tree_plan_apply" | "ai_tree_dialog_apply";
+
+async function applyAndRecord(
+  plan: AiTreePlan,
+  ctx: ApplyContext,
+  initialCommand: InitialCommand,
+): Promise<ApplyResult> {
+  // 先行する再生も木の変更枠を使う。枠の外で待ち、履歴登録まで次の再生を止める。
+  const release = await acquireHistoryReplayHold();
+  try {
+    return await runTreeTopologyMutation(() =>
+      applyAiTreePlanWithAuthority(plan, ctx, initialCommand),
+    );
+  } finally {
+    release();
+  }
+}
+
+function validateCurrentTree(
+  plan: AiTreePlan,
+  ctx: ApplyContext,
+  initialCommand: InitialCommand,
+) {
+  const nodes = useTreeStore.getState().nodes;
+  // 生成時と現在の両方で編集できる対象に限る。要求の署名には元の scope を使う。
+  let scope = ctx.scope;
+  if (scope.editableIds.size) {
+    const current =
+      initialCommand === "ai_tree_dialog_apply"
+        ? collectOutlineDescendants(nodes, scope.rootRef)
+        : collectDescendants(nodes, scope.rootRef);
+    scope = {
+      ...scope,
+      editableIds: new Set(
+        [...scope.editableIds].filter((id) => current.has(id)),
+      ),
+    };
+  }
+  const v = validateAiTreePlan(plan, nodes, ctx.projectId, scope);
+  if (!v.ok) throw new AiTreePlanError(v.errors);
+  return { nodes, v };
 }
 
 async function applyAiTreePlanWithAuthority(
   plan: AiTreePlan,
   ctx: ApplyContext,
+  initialCommand: InitialCommand,
 ): Promise<ApplyResult> {
-  const nodes = useTreeStore.getState().nodes;
-  const v = validateAiTreePlan(plan, nodes, ctx.projectId, ctx.scope);
-  if (!v.ok) throw new AiTreePlanError(v.errors);
+  const { nodes, v } = validateCurrentTree(plan, ctx, initialCommand);
 
   // A deterministic placeholder pass proves that every placement is resolvable
   // before reserving a durable request identity. No Native call can have run at
@@ -196,7 +264,7 @@ async function applyAiTreePlanWithAuthority(
   // Initial retries can outlive this function invocation. Preserve both the
   // request/event identity and every created domain ID until Native confirms
   // success or explicitly reports a definite failure.
-  const initialSignature = initialTreePlanSignature(plan, ctx);
+  const initialSignature = `${initialCommand}:${initialTreePlanSignature(plan, ctx)}`;
   const initialRequest = pendingInitialTreePlanAttempts.acquire(
     initialSignature,
     initialSignature,
@@ -272,7 +340,7 @@ async function applyAiTreePlanWithAuthority(
     createPendingCreateRequestRegistry<Record<string, unknown>>();
 
   const runForwardBatch = async () => {
-    return runTimelapseMutation(ctx.projectId, async () => {
+    return runOrdinaryTimelapseMutation(ctx.projectId, async () => {
       const redo = originalMaintenanceTransactionId !== null;
       const updates = updateTemplates.map((update) => {
         const baseVersion = currentVersions.get(update.id);
@@ -370,9 +438,20 @@ async function applyAiTreePlanWithAuthority(
         writesAuthorityProtectedField:
           authorityContext.writesAuthorityProtectedField,
       });
+      if (!redo) {
+        try {
+          validateCurrentTree(plan, ctx, initialCommand);
+        } catch (error) {
+          pendingInitialTreePlanAttempts.release(initialRequest);
+          throw error;
+        }
+      }
       let nativeResponseReceived = false;
       try {
-        const rawReceipt = await invoke("ai_tree_plan_apply", { payload });
+        const rawReceipt = await invoke(
+          redo ? "ai_tree_plan_apply" : initialCommand,
+          { payload },
+        );
         nativeResponseReceived = true;
         const receipt = readNativeTreePlanReceipt(rawReceipt);
         if (!redo) {
@@ -400,7 +479,7 @@ async function applyAiTreePlanWithAuthority(
   };
 
   const runUndoBatch = async () => {
-    return runTimelapseMutation(ctx.projectId, async () => {
+    return runOrdinaryTimelapseMutation(ctx.projectId, async () => {
       if (!originalMaintenanceTransactionId || !originalUndoJournalId) {
         throw new Error("AI tree plan Native lineage is unavailable");
       }
@@ -411,6 +490,15 @@ async function applyAiTreePlanWithAuthority(
         }
         return { id, version };
       });
+      // 打った直後の本文はまだ DB に無く、Native の判定には見えない。作った node を消すと
+      // 失われるので、未保存・保存中・保存失敗の仕事があれば呼ばずに断る。
+      if (
+        createdIds.some((id) => hasPendingOrFailedAutoSaveForEntity("tree", id))
+      ) {
+        throw refuseUndoForAddedContent(
+          `${UNDO_CONTENT_ADDED} version conflict: unsaved edit`,
+        );
+      }
       const undoRequest = undoRequests.acquire("undo", "undo", (requestId) => {
         const authorityContext = createCanonicalWriteContext(
           "undo",
@@ -452,6 +540,10 @@ async function applyAiTreePlanWithAuthority(
         if (!nativeResponseReceived && isDefiniteIpcFailure(error)) {
           undoRequests.release(undoRequest);
         }
+        const message = rootCause(error);
+        if (message.includes(UNDO_CONTENT_ADDED)) {
+          throw refuseUndoForAddedContent(message);
+        }
         throw error;
       }
       await resyncTree();
@@ -466,12 +558,8 @@ async function applyAiTreePlanWithAuthority(
   // ── forward 適用 ─────────────────────────────────────────────────
   await runForwardBatch();
 
-  // Domain更新 + change_event + undo_journal + Change Feed は Native writer で同一 tx 済み。
-  // reload の成否に依存せず composite undo push を必ず行う(M1)。
-
-  // ── 単一 composite undo を push(redo は forward を直接再実行=二重 push 回避) ──
   if (!useGlobalHistoryStore.getState().isReplaying) {
-    // 作った node は undo で削除され、後で貼った付箋も cascade で消える。
+    // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。
     const stickies = createOwnerStickyMemory(ctx.projectId);
     useGlobalHistoryStore.getState().push({
       kind: "scenes",

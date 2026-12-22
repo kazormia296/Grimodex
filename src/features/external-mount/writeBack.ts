@@ -2,7 +2,8 @@ import { updateNode } from "@/features/tree/api";
 import { parseSourceUri } from "./sourceUri";
 import { pmJsonToMarkdown } from "./markdownBridge";
 import * as mountApi from "./api";
-import { useExternalRootStore } from "./externalRootStore";
+import { rememberDiskContent } from "./diskContentBaseline";
+import { hasReloadConflict, useExternalRootStore } from "./externalRootStore";
 import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
 import {
   createQuiescenceProviderId,
@@ -24,6 +25,7 @@ const failedWrites = new Map<
   string,
   { draft: WriteBackDraft; error: unknown }
 >();
+let draftGeneration = 0;
 const DEBOUNCE_MS = 500;
 const MAX_STRICT_DRAIN_ROUNDS = 50;
 
@@ -32,6 +34,7 @@ export function scheduleWriteBack(
   sourceUri: string,
   pmJson: string,
 ): void {
+  draftGeneration++;
   const existing = scheduledWrites.get(sceneId);
   if (existing) clearTimeout(existing.timer);
   failedWrites.delete(sceneId);
@@ -62,6 +65,7 @@ function hasPendingWriteBackForScenes(sceneIds: ReadonlySet<string>): boolean {
  * version without an older local write completing afterwards.
  */
 export async function cancelWriteBack(sceneId: string): Promise<void> {
+  if (hasPendingWriteBack(sceneId)) draftGeneration++;
   for (let round = 0; round < MAX_STRICT_DRAIN_ROUNDS; round++) {
     const scheduled = scheduledWrites.get(sceneId);
     if (scheduled) {
@@ -90,10 +94,16 @@ async function flushWriteBack(
 ): Promise<void> {
   const parsed = parseSourceUri(sourceUri);
   if (!parsed) return;
+  // 競合に答える前は書かない。下書きは失敗の置き場に残り、終了もここで止まる。
+  if (hasReloadConflict(sceneId)) {
+    throw new Error("External write-back is waiting for the reload conflict");
+  }
 
   const markdown = pmJsonToMarkdown(pmJson);
   useExternalRootStore.getState().mutePath(parsed.rootId, parsed.relPath);
+  rememberDiskContent(sceneId, sourceUri, markdown, true);
   await mountApi.writeExternalFile(parsed.rootId, parsed.relPath, markdown);
+  rememberDiskContent(sceneId, sourceUri, markdown);
   // persistSceneBody commits this exact snapshot to the DB before scheduling
   // OUT. Rewriting it after the slower disk await lets an old disk write land
   // after a newer editor save and roll the DB back. OUT therefore owns only
@@ -239,6 +249,7 @@ registerQuiescenceProvider({
   id: createQuiescenceProviderId("external-file-write-back"),
   stage: "external-write-back",
   flush: flushAllWriteBacksStrict,
+  generation: () => draftGeneration,
   recovery: () =>
     [...failedWrites.entries()].map(([sceneId, { draft }]) => ({
       kind: "external-write-back",

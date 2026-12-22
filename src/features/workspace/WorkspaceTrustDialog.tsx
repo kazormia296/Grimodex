@@ -20,6 +20,7 @@ export function WorkspaceTrustDialog() {
   return (
     <AnimatedOverlay
       open={!!pendingTrustPath}
+      data-blocking-confirm="workspace-switch"
       onClose={cancelTrust}
       backdropClassName="bg-background/80 backdrop-blur-sm"
       className="mx-4 w-full max-w-md rounded-lg border border-border bg-background p-6 shadow-lg"

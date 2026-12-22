@@ -326,7 +326,10 @@ export function DataCategory() {
               {isVacuuming ? t("settings.data.running") : "VACUUM"}
             </button>
           </div>
-          <div className="flex items-center justify-between">
+          <div
+            className="flex items-center justify-between"
+            data-blocking-confirm={confirmClear ? "data-delete" : undefined}
+          >
             <div>
               <span className="text-sm">{t("settings.data.clearChat")}</span>
               <p className="text-xs text-muted-foreground">

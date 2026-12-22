@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createBrowserMock } from "@/lib/browser-mock";
+import {
+  bytesToHex,
+  computeEventHash,
+  GENESIS_HASH,
+} from "@/features/timelapse/hashChain";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
@@ -122,6 +127,69 @@ describe("legacy AI evidence collection", () => {
           (artifact) => artifact.rowCount === 0 && artifact.jsonl === "",
         ),
       ).toBe(true);
+    } finally {
+      browser.close();
+    }
+  });
+
+  it("exports a deleted scene id as sceneId without exposing sceneRef", async () => {
+    const browser = await createBrowserMock({
+      allowProtectedWriterTestFixtures: true,
+    });
+    invokeMock.mockImplementation((command, args) =>
+      browser.invoke(command as string, args as Record<string, unknown>),
+    );
+    try {
+      await browser.invoke("db_execute", {
+        sql: "INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('gone', 'default-project', 'scene')",
+        params: [],
+        method: "run",
+      });
+      const body = {
+        projectId: "default-project",
+        sceneId: "gone",
+        domain: "editor",
+        opType: "step",
+        entityType: null,
+        entityId: null,
+        payload: "{}",
+        sessionId: "s",
+        sequence: 1,
+        timestamp: 1700000000001,
+        prevHash: GENESIS_HASH,
+      };
+      await browser.invoke("db_execute", {
+        sql: "INSERT INTO change_events (project_id, scene_id, domain, op_type, entity_type, entity_id, payload, session_id, sequence, timestamp, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params: [
+          body.projectId,
+          body.sceneId,
+          body.domain,
+          body.opType,
+          body.entityType,
+          body.entityId,
+          body.payload,
+          body.sessionId,
+          body.sequence,
+          body.timestamp,
+          bytesToHex(GENESIS_HASH),
+          bytesToHex(await computeEventHash(body)),
+        ],
+        method: "run",
+      });
+      await browser.invoke("db_execute", {
+        sql: "DELETE FROM tree_nodes WHERE id = 'gone'",
+        params: [],
+        method: "run",
+      });
+      const collection = await loadLegacyEvidence("default-project", {
+        assertWorkspaceUnchanged: () => undefined,
+      });
+      const artifact = collection.artifacts.find(
+        (item) => item.sourceTable === "change_events",
+      )!;
+      const [row] = artifactRows(artifact.jsonl);
+      expect(row?.sceneId).toBe("gone");
+      expect(row).not.toHaveProperty("sceneRef");
     } finally {
       browser.close();
     }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   NAPI_COMMANDS,
   type NapiBackendLike,
@@ -96,6 +96,35 @@ const SAMPLES: Samples = {
 };
 
 describe("DA-2b typed writer wrapper types", () => {
+  it.each(["beginResume", "clearResuming"] as const)(
+    "%s の renderer 型と Main の契約が一致する",
+    async (kind) => {
+      const payload: TypedWriterCommands["chat_message_metadata_record"]["payload"] =
+        {
+          ...scope,
+          kind,
+          sessionId: "s1",
+          messageId: "m1",
+        };
+      const chatMessageMetadataRecord = vi.fn(async () => '{"updated":1}');
+      const backend = {
+        chatMessageMetadataRecord,
+      } as unknown as NapiBackendLike;
+      const result: TypedWriterCommands["chat_message_metadata_record"]["result"] =
+        { updated: 1 };
+      await expect(
+        NAPI_COMMANDS.chat_message_metadata_record.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+      ).resolves.toEqual(result);
+      expect(chatMessageMetadataRecord).toHaveBeenCalledExactlyOnceWith(
+        payload,
+      );
+    },
+  );
+
   it.each(Object.keys(SAMPLES) as Array<keyof TypedWriterCommands>)(
     "%s: Main accepts the renderer's payload unchanged and answers the typed result",
     async (command) => {

@@ -13,18 +13,18 @@ const AI_AUTHOR_EVENT_DELETE_ENABLED: bool = false;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Tool {
+pub(crate) enum Tool {
     UpdateEvent,
     DeleteEvent,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProbeRequest {
-    project_id: String,
-    tool: Tool,
-    event_id: String,
-    payload: Map<String, Value>,
+pub(crate) struct ProbeRequest {
+    pub(crate) project_id: String,
+    pub(crate) tool: Tool,
+    pub(crate) event_id: String,
+    pub(crate) payload: Map<String, Value>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -80,7 +80,9 @@ pub fn agent_event_write_probe(db: &Database, request: Value) -> AgentEventWrite
     })
 }
 
-fn parse_effective_payload(request: &ProbeRequest) -> anyhow::Result<AgentEventUpdatePayload> {
+pub(crate) fn parse_effective_payload(
+    request: &ProbeRequest,
+) -> anyhow::Result<AgentEventUpdatePayload> {
     let mut payload = request.payload.clone();
     for (key, id) in [
         ("projectId", &request.project_id),

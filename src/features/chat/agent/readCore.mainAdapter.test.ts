@@ -74,7 +74,14 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
 import { invoke } from "@/lib/tauri";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import * as contextBuilder from "@/features/chat/contextBuilder";
+import { formatToolResult } from "@/../electron/main/mastra/agentLoopRules";
 import { createMainReadDb } from "@/../electron/main/mastraRead/db";
+import {
+  createMainO200kTokenizer,
+  resolveMainTokenizerAssetPaths,
+} from "@/../electron/main/mastraRead/o200kTokenizer";
+import { createTurnReadBindings } from "@/../electron/main/mastraTurnReadBindings";
 import {
   createMainTypedReads,
   type MainTypedReadsBackend,
@@ -126,12 +133,18 @@ import {
 } from "@/../electron/shared/readDomain/core/codexVisibility";
 import { resolveCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
 import { readForeshadowListWithLabelsWire } from "@/features/foreshadow/api";
-import { executeTool } from "./toolExecutors";
+import { executeReadOnlyTool, executeTool } from "./toolExecutors";
+import { formatAgentLoopToolResult } from "./agentLoopResume";
 import { LEGACY_CHRONICLE_READ_CONTEXT } from "./chronicleReadContext";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { CODEX_ENTRY_SEED } from "./__fixtures__/codexEntrySeed";
 import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
 import { listCodexMatchTargets } from "@/features/codex/api";
+import {
+  getSharedCodexNameRows,
+  getSharedCodexNames,
+  invalidateChronicleToolCache,
+} from "./chronicleToolCache";
 import {
   LEGACY_READ_CANNED_CODEX_HITS,
   LEGACY_READ_CANNED_EVENT_HITS,
@@ -657,6 +670,140 @@ describe("共有 core の伏線 2 本が main の経路で読むもの（PR-5b�
  * 空の入力で ctx を作り、core が何も読まずに止まることを見る。
  */
 describe("共有 core の年表 4 本（main の DB adapter と turn の入力の上）が、PR-0 の golden と同じ結果を返す", () => {
+  it.each([
+    ["list_events", {}],
+    ["get_character_timeline", { codexId: "c-aria" }],
+  ] as const)(
+    "%s fits both loop formatters and matches the Main binding",
+    async (name, params) => {
+      const projectId = "p-main";
+      const currentSceneId = "n-s3";
+      setLegacyReadWorkspaceIdentity();
+      await seedLegacyReadFixture();
+      await setLegacyReadWorld({ projectId, activeSceneId: currentSceneId });
+      const tokenizer = createMainO200kTokenizer(
+        resolveMainTokenizerAssetPaths({
+          isPackaged: false,
+          resourcesPath: "",
+          mainDir: resolve("dist-electron"),
+        }),
+      );
+      await tokenizer.ensureReady();
+      const count = tokenizer.countTokens;
+      const countSpy = vi
+        .spyOn(contextBuilder, "countTokens")
+        .mockImplementation(count);
+      try {
+        const full = await executeTool(name, "uncapped", params);
+        for (const resultTokenCap of [full.tokensUsed - 1, full.tokensUsed]) {
+          const tokenBudget = resultTokenCap * 4 + 3;
+          const request: Parameters<
+            typeof createTurnReadBindings
+          >[0]["request"] = {
+            turnId: "chronicle-budget",
+            chatSessionId: "session",
+            writerSessionId: "writer",
+            chatMessageId: "message",
+            projectId,
+            currentSceneId,
+            messages: [],
+            route: {
+              provider: "anthropic",
+              model: null,
+              endpointId: null,
+              apiVariant: null,
+              expectedOllamaEndpoint: null,
+              thinking: null,
+              effort: null,
+              reasoningEnabled: null,
+              reasoningEffort: null,
+              webSearch: null,
+            },
+            systemCacheSegments: null,
+            systemVolatileTail: null,
+            fullyInjectedIds: [],
+            tools: [name],
+            loop: {
+              tokenBudget,
+              language: "ja",
+              maxToolCalls: 10,
+              maxUserQuestions: 8,
+              contextWindow: 8_000,
+              requestMaxOutputTokens: 1_024,
+              fallbackSystem: "",
+              controlMessages: {
+                callLimitMessage: "calls",
+                tokenBudgetMessage: "tokens",
+                userQuestionLimitMessage: "questions",
+              },
+            },
+          };
+          const main = await createTurnReadBindings({
+            backend: backend as NapiBackendLike,
+            identity: IDENTITY,
+            hooks: {},
+            request,
+            projectId,
+            currentSceneId,
+            tokenizer,
+            toolDefinitions: [{ name, description: name }],
+            resultTokenCap,
+          });
+          try {
+            const bindingResult = await main.bindings[0]!.execute(params, {
+              toolCallId: "main",
+              signal: new AbortController().signal,
+            });
+            const renderer = await executeTool(
+              name,
+              "renderer",
+              params,
+              undefined,
+              {
+                currentSceneId,
+                resultTokenCap,
+              },
+            );
+            const research = await executeReadOnlyTool(
+              name,
+              "renderer",
+              params,
+              { currentSceneId, resultTokenCap },
+            );
+            expect(research).toEqual(renderer);
+            const rendererCut = formatAgentLoopToolResult(
+              renderer,
+              tokenBudget,
+              count,
+            );
+            const mainCut = formatToolResult(bindingResult, tokenBudget, count);
+            expect(rendererCut.content).toBe(JSON.stringify(renderer.content));
+            expect(mainCut.content).toBe(rendererCut.content);
+            expect(mainCut.content).not.toContain("[truncated");
+            expect(bindingResult.tokensUsed).toBe(renderer.tokensUsed);
+            expect(bindingResult.summary).toBe(renderer.summary);
+            if (resultTokenCap < full.tokensUsed) {
+              expect(renderer.content).toHaveProperty("omitted");
+              expect(renderer.content).toHaveProperty(
+                "events.0.id",
+                expect.any(String),
+              );
+              expect(renderer.tokensUsed).toBeLessThanOrEqual(
+                Math.floor(resultTokenCap * 0.95),
+              );
+            } else {
+              expect(rendererCut.content).toBe(JSON.stringify(full.content));
+            }
+          } finally {
+            main.clear();
+          }
+        }
+      } finally {
+        countSpy.mockRestore();
+      }
+    },
+  );
+
   it("対象は golden を持つ 4 本で、CORE_READ_TOOL_NAMES とは別の表", () => {
     expect([...CHRONICLE_READ_TOOL_NAMES].sort()).toEqual([
       "get_character_timeline",
@@ -744,9 +891,10 @@ describe("共有 core の年表 4 本（main の DB adapter と turn の入力�
     });
   }
 
-  it("Codex 名の Map：main の 2 列の select が、renderer の listCodexMatchTargets 由来の Map（chronicleToolCache の codexNamesLoader と同じ作り方）と、同じ key・値・順になる（hidden の entry も含む）", async () => {
+  it("名前・版の投影は両側で一致し、名前 Map の key・値・順は従来どおり（hidden も含む）", async () => {
     setLegacyReadWorkspaceIdentity();
     await seedLegacyReadFixture();
+    invalidateChronicleToolCache();
     const projectIds = new Set(
       CHRONICLE_READ_TOOL_NAMES.flatMap((tool) =>
         goldenOf(tool).map((c) => c.world.projectId),
@@ -762,8 +910,17 @@ describe("共有 core の年表 4 本（main の DB adapter と turn の入力�
         ),
       );
       const main = await readCodexNames(mainDb, projectId);
-      expect([...main.entries()], projectId).toEqual([...legacy.entries()]);
-      named += main.size;
+      const rendererNames = await getSharedCodexNames(projectId);
+      expect([...rendererNames.entries()], projectId).toEqual([
+        ...legacy.entries(),
+      ]);
+      expect([...main.names.entries()], projectId).toEqual([
+        ...legacy.entries(),
+      ]);
+      expect(await getSharedCodexNameRows(projectId), projectId).toEqual(
+        main.rows,
+      );
+      named += main.names.size;
     }
     expect(named).toBeGreaterThan(0);
   });
@@ -1057,7 +1214,8 @@ describe("共有 core の search_events（main の DB adapter・turn の入力�
     expect(idsOf(first)).toContain("ev-meet");
     await executors.search_events({ query: "魔術" });
     expect(countFrom("events")).toBe(2); // hit がある検索ごとに、dense の後で出来事を読む
-    expect(countFrom("scene_events")).toBe(0);
+    expect(countFrom("scene_events")).toBe(2);
+    expect(countFrom("project_calendar")).toBe(2);
 
     const update = (secret: number, reveal: string | null) =>
       invoke("db_execute", {
@@ -1266,11 +1424,21 @@ describe("Codex の hidden 判定（main の DB adapter と turn の入力の上
         getUiLanguage: () => "ja",
       }).ctx;
 
-      const legacy =
-        await LEGACY_CHRONICLE_READ_CONTEXT.chronicle.listHiddenCodexIds(
-          "p-main",
-          ids,
-        );
+      const renderer = LEGACY_CHRONICLE_READ_CONTEXT.chronicle;
+      const rendererReadTables = () =>
+        legacyReadInvokeBridge
+          .calls("db_execute")
+          .map(({ args }) => /from "([a-z_]+)"/u.exec(String(args?.sql))?.[1]);
+      legacyReadInvokeBridge.reset();
+      const legacy = await renderer.listHiddenCodexIds("p-main", ids);
+      const legacyTables = rendererReadTables();
+      legacyReadInvokeBridge.reset();
+      const rendererRecorded = await renderer.listHiddenCodexIdsWithEvidence(
+        "p-main",
+        ids,
+      );
+      expect(rendererReadTables()).toEqual(legacyTables);
+      expect(legacyTables).toEqual(["codex_entries", "codex_entry_phases"]);
       const main = await read.chronicle.listHiddenCodexIds("p-main", ids);
       expect([...main].sort()).toEqual([...legacy].sort());
       // N1: c-aria の hidden Phase は base の可視性を変えない。
@@ -1280,7 +1448,25 @@ describe("Codex の hidden 判定（main の DB adapter と turn の入力の上
 
       sent.length = 0;
       await read.chronicle.listHiddenCodexIds("p-main", ids);
-      await read.chronicle.listHiddenCodexIds("p-main", ids);
+      const mainRecorded = await read.chronicle.listHiddenCodexIdsWithEvidence(
+        "p-main",
+        ids,
+      );
+      expect(mainRecorded.hidden).toEqual(main);
+      expect(rendererRecorded.hidden).toEqual(legacy);
+      const phaseEvidence = (result: typeof mainRecorded) => {
+        const released = result.evidence?.texts.get("c-released");
+        expect(released).toMatchObject({ released: true });
+        expect(released?.appliedPhaseIds?.length).toBeGreaterThan(0);
+        return released?.appliedPhaseIds?.map((id) => {
+          const phase = result.evidence?.phases.find((p) => p.id === id);
+          expect(phase?.version).toEqual(expect.any(Number));
+          return { id, version: phase?.version };
+        });
+      };
+      expect(phaseEvidence(mainRecorded)).toEqual(
+        phaseEvidence(rendererRecorded),
+      );
       expect(
         sent.filter((statement) =>
           /from\s+"codex_entries"/iu.test(statement.sql),
@@ -1291,7 +1477,25 @@ describe("Codex の hidden 判定（main の DB adapter と turn の入力の上
           /from\s+"codex_entry_phases"/iu.test(statement.sql),
         ),
       ).toHaveLength(2);
+      await expect(
+        read.chronicle.listHiddenCodexIdsWithEvidence("p-other", ["x-c-aria"]),
+      ).rejects.toThrow(/different project/u);
+
+      legacyReadInvokeBridge.setOnCall(({ args }) => {
+        if (/from "codex_entry_phases"/u.test(String(args?.sql))) {
+          usePhaseStore.setState(({ projectEpoch }) => ({
+            projectEpoch: projectEpoch + 1,
+          }));
+        }
+      });
+      const switched = await renderer.listHiddenCodexIdsWithEvidence(
+        "p-main",
+        ids,
+      );
+      expect(switched.hidden).toEqual(new Set(ids));
+      expect(switched.evidence).toBeUndefined();
     } finally {
+      legacyReadInvokeBridge.setOnCall(null);
       await invoke("db_execute", {
         sql: "DELETE FROM codex_entry_phases WHERE id = ?",
         params: [phaseId],
@@ -1507,7 +1711,7 @@ describe("共有 core の Codex の 4 本（main の DB adapter・turn の入力
   });
 
   for (const tool of toolsWithRecordedCalls) {
-    it(`${tool}：golden の全 case で結果が byte 一致し、送った呼出しの列（db_execute の sql・params・method、fts・dense の引数、その順）が legacy の fixture と一致する`, async () => {
+    it(`${tool}：golden の全 case で結果が byte 一致し、送った呼出しの列（db_execute の sql・params・method、fts・dense の引数、その順）が呼出しの fixture と一致する`, async () => {
       setLegacyReadWorkspaceIdentity();
       await seedLegacyReadFixture();
       const cases = goldenOf(tool);
@@ -1578,7 +1782,7 @@ describe("共有 core の Codex の 4 本（main の DB adapter・turn の入力
           content: golden.result.content,
         });
         expect(JSON.stringify(actual.content), label).toBe(golden.contentJson);
-        // 送った呼出しの列：legacy の fixture と同じ（sql・params・method・順）。dense の workspace は turn の identity。
+        // 送った呼出しの列：呼出しの fixture と同じ（A10b の LIKE 2 本を含む）。dense の workspace は turn の identity。
         expect(callLog, label).toEqual(
           expectedCalls.map((call) =>
             call["cmd"] === "codex_semantic_search"

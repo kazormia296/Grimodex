@@ -93,7 +93,7 @@ export function WebEditorAiCategory() {
   const needsKey = browserProviderRequiresApiKey(provider);
   async function persist(next: AiSettings) {
     setLocalSettings(next);
-    await saveSettings(next);
+    return saveSettings(next);
   }
 
   async function selectProvider(nextProvider: AiProvider) {
@@ -123,7 +123,7 @@ export function WebEditorAiCategory() {
         ? { ...endpoint, apiVariant: null }
         : endpoint,
     );
-    await persist(
+    return persist(
       applyEndpointsToSettings(localSettings!, browserEndpoints, activeId),
     );
   }
@@ -183,9 +183,7 @@ export function WebEditorAiCategory() {
           <OpenaiCompatibleEndpointsManager
             endpoints={localSettings.openaiCompatibleEndpoints ?? []}
             activeId={localSettings.activeOpenaiCompatibleEndpointId ?? null}
-            onChange={(endpoints, activeId) =>
-              void changeCompatibleEndpoints(endpoints, activeId)
-            }
+            onChange={changeCompatibleEndpoints}
           />
         )}
 

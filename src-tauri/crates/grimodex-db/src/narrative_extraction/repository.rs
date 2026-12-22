@@ -33,6 +33,7 @@ use super::nir1_entity_relation::{
     NIR1_ENTITY_RELATION_REVISION_ORIGIN, NIR1_ENTITY_RELATION_SET_KIND,
 };
 use super::nir1_entity_relation_index::GraphWorkControl;
+use super::phase_operations::ensure_patch_phase_in_project;
 use super::publish_runtime::publish_complete_runless_freshness_in_tx;
 use super::restore_rebuild::evaluate_edge_from_db;
 use super::semantic_epoch::get_current_epoch;
@@ -396,43 +397,6 @@ pub(crate) fn ensure_proposal_not_applied(
         applied == 0,
         "NEX_PROPOSAL_ALREADY_APPLIED: proposal '{proposal_id}'"
     );
-    Ok(())
-}
-
-/// Reject mutations that could reopen a current Chronicle v2 ProposalSet
-/// after its atomic Apply. A rejected Decision is the sole exception and is
-/// handled by `append_decision_on_conn`: it lets workspaces produced by older
-/// partial-Apply builds terminalize their unapplied remainder instead of
-/// leaving a permanently resumable review.
-pub(crate) fn ensure_current_chronicle_proposal_set_unconsumed(
-    conn: &Connection,
-    proposal_id: &str,
-) -> anyhow::Result<()> {
-    let set_context: Option<(String, String, i64)> = conn
-        .query_row(
-            "SELECT proposal_set.run_id, proposal_set.project_id,
-                    (SELECT COUNT(*)
-                       FROM narrative_proposal_applications application
-                       JOIN narrative_proposals sibling
-                         ON sibling.id = application.proposal_id
-                      WHERE sibling.proposal_set_id = proposal.proposal_set_id)
-               FROM narrative_proposals proposal
-               JOIN narrative_proposal_sets proposal_set
-                 ON proposal_set.id = proposal.proposal_set_id
-              WHERE proposal.id = ?1",
-            params![proposal_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((run_id, project_id, set_application_count)) = set_context {
-        if set_application_count > 0
-            && current_chronicle_run_spec_for_run(conn, &project_id, &run_id)?
-        {
-            anyhow::bail!(
-                "NEX_CHRONICLE_APPLY_SET_CONSUMED: current Chronicle ProposalSet already owns {set_application_count} Application row(s)"
-            );
-        }
-    }
     Ok(())
 }
 
@@ -2142,8 +2106,8 @@ pub(crate) struct VerifiedChronicleRevisionReviewAuthority {
     run_id: String,
 }
 
-/// Verify the Snapshot/catalog authority once per Decision or Commit coverage
-/// transaction. Commit coverage may inspect many approved/rejected Proposals;
+/// Verify the Snapshot/catalog authority once per Decision or Commit review
+/// transaction. A Commit may select many approved Proposals;
 /// parsing and hashing the complete Snapshot for every row would hold the
 /// `BEGIN IMMEDIATE` lock for O(P * snapshotBytes).
 pub(crate) fn load_verified_chronicle_revision_review_authority(
@@ -2207,10 +2171,8 @@ pub(crate) fn load_verified_chronicle_revision_review_authority(
 /// `none`.
 ///
 /// Any raw title change from the sealed plan is classified conservatively as
-/// probable-duplicate. Native deliberately does not reinterpret unchanged
-/// titles with a second Unicode normalizer: renderer/Native lowercasing cannot
-/// be assumed byte-for-byte equivalent, while the sealed plan already owns the
-/// unchanged title's match result.
+/// probable-duplicate. Unchanged titles retain the sealed match result here.
+/// Prepare and Apply separately check the live catalog for title matches.
 pub(crate) fn current_chronicle_revision_requires_probable_duplicate_review(
     conn: &Connection,
     authority: &VerifiedChronicleRevisionReviewAuthority,
@@ -4682,7 +4644,10 @@ pub fn get_run_review_bundle(
     run_id: String,
     project_id: String,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    // One read transaction, as the scene read is: the candidates, `application`
+    // and the latest decisions all come from the same committed version.
+    db.with_read_transaction(|conn| {
+        let conn: &Connection = conn;
         ensure_run_project(conn, &run_id, &project_id)?;
         let current_chronicle_spec =
             current_chronicle_run_spec_for_run(conn, &project_id, &run_id)?;
@@ -4878,9 +4843,17 @@ pub fn get_run_review_bundle(
                   ORDER BY p.created_at ASC, p.id ASC"
             };
             let mut proposal_stmt = conn.prepare(proposal_query)?;
-            let rows: Vec<Value> = proposal_stmt
-                .query_map(params![proposal_set_id], row_to_proposal_value)?
-                .collect::<Result<_, _>>()?;
+            // Only the current Chronicle hints read the envelope. Other rows drop it
+            // here and keep just the schema version that the proposal value carries.
+            let mut rows: Vec<Value> = Vec::new();
+            let mut envelopes: Vec<Value> = Vec::new();
+            for row in proposal_stmt.query_map(params![proposal_set_id], row_to_proposal_value)? {
+                let (proposal, envelope) = row?;
+                rows.push(proposal);
+                if current_chronicle_spec {
+                    envelopes.push(envelope);
+                }
+            }
 
             if current_chronicle_spec {
                 let persisted_count: i64 = conn.query_row(
@@ -4909,9 +4882,22 @@ pub fn get_run_review_bundle(
                         )
                     })?;
                 }
+                // Hints are advisory. A failed lookup must not block resume or review.
+                let hints = super::chronicle_event_hints::bundle_event_hints(
+                    conn, &project_id, &run_id, &rows, &envelopes,
+                )
+                .unwrap_or_else(|_| vec![Vec::new(); rows.len()]);
+                for (proposal, events) in rows.iter_mut().zip(hints) {
+                    proposal["existingEvents"] = json!(events);
+                }
+                // The candidates are computed: release the envelopes before the
+                // per-proposal reads.
+                drop(envelopes);
+                #[cfg(test)]
+                super::review_bundle_snapshot_tests::after_candidates_before_application_reads();
             }
 
-            for mut proposal in rows {
+            for proposal in &mut rows {
                 let proposal_id = proposal
                     .get("proposalId")
                     .and_then(Value::as_str)
@@ -4957,8 +4943,16 @@ pub fn get_run_review_bundle(
                     obj.insert("latestDecision".to_string(), json!(latest_decision));
                     obj.insert("application".to_string(), json!(application));
                 }
-                proposals.push(proposal);
             }
+
+            super::identity_correction_review_flags::attach_identity_correction_review_flags(
+                conn,
+                &project_id,
+                proposal_set_id,
+                &set["summaryJson"],
+                &mut rows,
+            )?;
+            proposals.extend(rows);
         }
 
         // Native's bulk-approval judgement (BAO/1), computed from stored values
@@ -5300,6 +5294,7 @@ fn insert_proposal_seed(
             envelope,
         )?;
     }
+    ensure_patch_phase_in_project(conn, project_id, &seed.kind, &seed.payload_json)?;
     let origin_kind = if validated_envelope.is_some() {
         ORIGIN_ENVELOPED
     } else {
@@ -5670,7 +5665,9 @@ pub fn append_revision_with_control(
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             control.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
-            append_revision_on_conn(conn, &payload, control)
+            let revision = append_revision_on_conn(conn, &payload, control)?;
+            super::codex_relation_review::reopen_after_entity_rebind(conn, &payload, control)?;
+            Ok(revision)
         })
     })
 }
@@ -5695,7 +5692,6 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
     catalog_tokens: Option<&mut CatalogTokenMemo>,
 ) -> anyhow::Result<Value> {
     ensure_proposal_not_applied(conn, &payload.proposal_id)?;
-    ensure_current_chronicle_proposal_set_unconsumed(conn, &payload.proposal_id)?;
     let payload_json = serde_json::to_string(&payload.payload_json)?;
     let revision_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -5706,13 +5702,14 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
 
     ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
     let (
-        proposal_set_id,
+        set_kind,
+        proposal_kind,
         current_revision_id,
         current_origin_kind,
         current_envelope_json,
         current_envelope_digest,
-    ): (String, String, String, Option<String>, Option<String>) = conn.query_row(
-        "SELECT p.proposal_set_id, p.current_revision_id,
+    ) = conn.query_row(
+        "SELECT s.set_kind, p.kind, p.current_revision_id,
                 r.origin_kind, r.reconciliation_envelope_json,
                 r.reconciliation_envelope_digest
            FROM narrative_proposals p
@@ -5724,21 +5721,51 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
         params![payload.proposal_id, payload.run_id, payload.project_id],
         |row| {
             Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         },
     )?;
-    let _ = proposal_set_id;
     anyhow::ensure!(
         current_revision_id == payload.expected_current_revision_id,
         "NEX_PROPOSAL_REVISION_CONFLICT: expected current revision '{}', found '{}'",
         payload.expected_current_revision_id,
         current_revision_id
     );
+    ensure_patch_phase_in_project(
+        conn,
+        &payload.project_id,
+        &proposal_kind,
+        &payload.payload_json,
+    )?;
+    if set_kind == CHRONICLE_PROPOSAL_SET_KIND {
+        // The Event lookups read the stored JSON through SQLite, so compare what they
+        // read: the JSON type and the `json_extract` value, which keeps object key
+        // order. `null` and a missing key are the same.
+        let same_event_id: bool = conn.query_row(
+            "WITH body AS (
+               SELECT CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END
+                        AS old_body,
+                      ?1 AS new_body
+                 FROM narrative_proposal_revisions
+                WHERE id = ?2 AND proposal_id = ?3)
+             SELECT COALESCE(json_type(old_body, '$.eventId'), 'null')
+                      = COALESCE(json_type(new_body, '$.eventId'), 'null')
+                AND json_extract(old_body, '$.eventId') IS json_extract(new_body, '$.eventId')
+               FROM body",
+            params![payload_json, current_revision_id, payload.proposal_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            same_event_id,
+            "NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED: proposal '{}' must keep its eventId",
+            payload.proposal_id
+        );
+    }
 
     let current_is_v2 = current_origin_kind == ORIGIN_ENVELOPED
         && current_envelope_json
@@ -5961,6 +5988,16 @@ fn append_decision_with_actor(
     db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
+            if payload.decision == "approved" {
+                super::identity_correction_review_flags::ensure_binding_can_be_approved(
+                    conn,
+                    &payload.project_id,
+                    &payload.run_id,
+                    &payload.proposal_id,
+                    &payload.revision_id,
+                    None,
+                )?;
+            }
             append_decision_on_conn(conn, &payload, &actor)
         })
     })
@@ -5969,7 +6006,7 @@ fn append_decision_with_actor(
 /// Append a decision on an existing connection/transaction.
 /// Callers own the surrounding `with_immediate_transaction` so this can be
 /// composed atomically with a preceding revision (see `revise_and_decide`).
-fn append_decision_on_conn(
+pub(super) fn append_decision_on_conn(
     conn: &Connection,
     payload: &AppendDecisionPayload,
     actor: &TrustedDecisionActor,
@@ -5986,9 +6023,6 @@ fn append_decision_on_conn_with_reuse(
     let proposal_status = map_decision_to_status(&payload.decision)?;
     ensure_nir1_entity_relation_decision_is_appendable(conn, payload)?;
     ensure_proposal_not_applied(conn, &payload.proposal_id)?;
-    if proposal_status != "rejected" {
-        ensure_current_chronicle_proposal_set_unconsumed(conn, &payload.proposal_id)?;
-    }
     let decision_value = payload
         .decision_json
         .clone()
@@ -6038,6 +6072,21 @@ fn append_decision_on_conn_with_reuse(
         "NEX_PROPOSAL_REVISION_MISMATCH: decision revision '{}' is not current",
         payload.revision_id
     );
+    if payload.decision == "deferred" && decision_value["reason"] == "already-satisfied" {
+        let declined: Option<bool> = conn.query_row(
+            "SELECT d.decision IN ('rejected', 'held') OR
+                    (d.decision = 'deferred' AND json_extract(d.decision_json, '$.reason') IS NOT 'already-satisfied')
+               FROM narrative_proposal_decisions d JOIN narrative_proposals p ON p.id = d.proposal_id
+              WHERE p.id = ?1 AND p.kind = 'codex.relation.create' AND d.revision_id = ?2
+              ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
+            params![payload.proposal_id, payload.revision_id],
+            |row| row.get(0),
+        ).optional()?;
+        anyhow::ensure!(
+            declined != Some(true),
+            "Cannot mark a declined Relation already-satisfied"
+        );
+    }
     let authority = derive_decision_authority(
         actor,
         &payload.project_id,
@@ -6330,6 +6379,46 @@ fn validate_current_chronicle_decision_against_plan(
     decision_value: &Value,
     reuse: Option<&ChronicleDecisionReuse<'_>>,
 ) -> anyhow::Result<()> {
+    const INVALID: &str = "NEX_CHRONICLE_EXISTING_EVENT_INVALID";
+    const DIFFERENT: &str = "NEX_CHRONICLE_DIFFERENT_EVENT_INVALID";
+    let answer = if let Some(value) = decision_value.get("differentEventIds") {
+        anyhow::ensure!(
+            proposal_status == "approved"
+                && decision_value["probableDuplicateChoice"] == "create-as-new"
+                && decision_value.get("existingEventId").is_none(),
+            "{DIFFERENT}: differentEventIds requires a create-as-new approval"
+        );
+        let values = value
+            .as_array()
+            .filter(|ids| ids.len() <= 3)
+            .with_context(|| format!("{DIFFERENT}: expected an array of 0-3 event IDs"))?;
+        let mut ids = HashSet::new();
+        for value in values {
+            let id = value.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("{DIFFERENT}: event IDs must be non-empty strings")
+            })?;
+            anyhow::ensure!(ids.insert(id), "{DIFFERENT}: duplicate event ID");
+        }
+        Some((DIFFERENT, ids))
+    } else if let Some(value) = decision_value.get("existingEventId") {
+        anyhow::ensure!(
+            proposal_status == "rejected"
+                && decision_value["probableDuplicateChoice"] == "skip-as-same",
+            "{INVALID}: existingEventId requires a skip-as-same rejection"
+        );
+        let id = value.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
+            anyhow::anyhow!("{INVALID}: existingEventId must be a non-empty string")
+        })?;
+        Some((INVALID, HashSet::from([id])))
+    } else {
+        None
+    };
+    let reject_answer = |reason: &str| {
+        if let Some((code, _)) = &answer {
+            anyhow::bail!("{code}: {reason}");
+        }
+        Ok(())
+    };
     let context: Option<(String, String, String, String)> = conn
         .query_row(
             "SELECT proposal_set.project_id, proposal_set.run_id,
@@ -6343,14 +6432,14 @@ fn validate_current_chronicle_decision_against_plan(
         )
         .optional()?;
     let Some((project_id, run_id, proposal_set_id, proposal_key)) = context else {
-        return Ok(());
+        return reject_answer("missing Proposal");
     };
-    anyhow::ensure!(
-        project_id == payload.project_id && run_id == payload.run_id,
-        "proposal revision mismatch for run/project"
-    );
+    if project_id != payload.project_id || run_id != payload.run_id {
+        reject_answer("wrong run/project")?;
+        anyhow::bail!("proposal revision mismatch for run/project");
+    }
     if !current_chronicle_run_spec_for_run(conn, &project_id, &run_id)? {
-        return Ok(());
+        return reject_answer("not a current Chronicle Run");
     }
     // Reused authority: the sealed plan roster was verified in full once by the
     // caller (see `ChronicleDecisionReuse`); the lookup of this Proposal's own
@@ -6411,6 +6500,25 @@ fn validate_current_chronicle_decision_against_plan(
             &payload.revision_id,
             &plan_authority.planned_title,
         )?;
+    if let Some((code, mut pending)) = answer {
+        if let Some(candidates) = plan_authority.match_value["candidates"].as_array() {
+            for id in candidates.iter().filter_map(Value::as_str) {
+                if pending.remove(id) {
+                    let live: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE project_id = ?1 AND id = ?2)",
+                        params![project_id, id],
+                        |row| row.get(0),
+                    )?;
+                    anyhow::ensure!(live, "{code}: not a live candidate in this project");
+                }
+            }
+        }
+        anyhow::ensure!(
+            pending.is_empty()
+                || super::chronicle_event_hints::matches_event_hints(conn, payload, pending)?,
+            "{code}: not a live candidate in this project"
+        );
+    }
     let requires_probable_duplicate_choice =
         match_status == "probable-duplicate" || current_revision_requires_probable_duplicate_review;
     if !requires_probable_duplicate_choice {
@@ -6506,6 +6614,16 @@ fn revise_and_decide_with_actor(
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             validation_owner.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
+            if payload.decision == "approved" {
+                super::identity_correction_review_flags::ensure_binding_can_be_approved(
+                    conn,
+                    &payload.project_id,
+                    &payload.run_id,
+                    &payload.proposal_id,
+                    &payload.expected_current_revision_id,
+                    Some(&payload.payload_json),
+                )?;
+            }
             let revision_payload = AppendRevisionPayload {
                 run_id: payload.run_id.clone(),
                 project_id: payload.project_id.clone(),
@@ -6675,13 +6793,12 @@ fn row_to_proposal_set_value(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn row_to_proposal_value(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let envelope_json = row.get::<_, Option<String>>(11)?;
-    let envelope_schema_version = envelope_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<Value>(json).ok())
-        .and_then(|envelope| envelope_schema_version(&envelope));
-    Ok(json!({
+fn row_to_proposal_value(row: &Row<'_>) -> rusqlite::Result<(Value, Value)> {
+    let envelope = row
+        .get::<_, Option<String>>(11)?
+        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+        .unwrap_or(Value::Null);
+    let proposal = json!({
         "proposalId": row.get::<_, String>("id")?,
         "proposalSetId": row.get::<_, String>("proposal_set_id")?,
         "proposalKey": row.get::<_, String>("proposal_key")?,
@@ -6691,10 +6808,11 @@ fn row_to_proposal_value(row: &Row<'_>) -> rusqlite::Result<Value> {
         "currentRevisionId": row.get::<_, Option<String>>("current_revision_id")?,
         "originKind": row.get::<_, Option<String>>("origin_kind")?,
         "reconciliationEnvelopeDigest": row.get::<_, Option<String>>("reconciliation_envelope_digest")?,
-        "reconciliationEnvelopeSchemaVersion": envelope_schema_version,
+        "reconciliationEnvelopeSchemaVersion": envelope_schema_version(&envelope),
         "createdAt": row.get::<_, String>("created_at")?,
         "updatedAt": row.get::<_, String>("updated_at")?,
-    }))
+    });
+    Ok((proposal, envelope))
 }
 
 fn row_to_decision_value(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -7157,6 +7275,361 @@ mod unit_tests {
         })
         .expect("seed project");
         db
+    }
+
+    fn phase_revision_db() -> anyhow::Result<Database> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('proj-1', 'P1'), ('proj-2', 'P2');
+                 INSERT INTO codex_entries (id, project_id)
+                 VALUES ('entry-1', 'proj-1'), ('entry-2', 'proj-2');
+                 INSERT INTO codex_entry_phases (id, entry_id, version, label)
+                 VALUES ('phase-1', 'entry-1', 3, 'A'), ('phase-2', 'entry-2', 5, 'B');
+                 INSERT INTO narrative_extraction_runs
+                    (id, project_id, surface_path_id, scope_json, spec_json, spec_digest, status, created_at)
+                 VALUES ('run-1', 'proj-1', 'codex.extract', '{}', '{}', 'test', 'running', datetime('now'));",
+            )?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    fn phase_patch(phase_id: &str) -> Value {
+        let version = if phase_id == "phase-2" { 5 } else { 3 };
+        json!({ "phaseId": phase_id, "baseVersion": version, "detailOverrides": [] })
+    }
+
+    fn phase_patch_forms(payload: Value) -> [(&'static str, Value); 2] {
+        let envelope = json!({
+            "version": 1, "reviewPayload": {},
+            "compiledOperation": { "kind": "codex.phase.patch", "payload": payload }
+        });
+        [("codex", envelope), ("codex.phase.patch", payload)]
+    }
+
+    fn phase_revision_fixture(kind: &str, stored: &Value) -> anyhow::Result<Database> {
+        let db = phase_revision_db()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO narrative_proposal_sets
+                    (id, run_id, project_id, set_kind, created_at, updated_at)
+                 VALUES ('set-1', 'run-1', 'proj-1', 'codex', datetime('now'), datetime('now'))",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_proposals
+                    (id, proposal_set_id, proposal_key, kind, payload_json, current_revision_id, created_at, updated_at)
+                 VALUES ('prop-1', 'set-1', 'key-1', ?1, ?2, 'rev-1', datetime('now'), datetime('now'))",
+                params![kind, stored.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_proposal_revisions
+                    (id, proposal_id, revision_number, payload_json, created_at, created_by)
+                 VALUES ('rev-1', 'prop-1', 1, ?1, datetime('now'), 'system')",
+                [stored.to_string()],
+            )?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    fn phase_append_payload(payload_json: Value) -> AppendRevisionPayload {
+        AppendRevisionPayload {
+            project_id: "proj-1".into(),
+            run_id: "run-1".into(),
+            proposal_id: "prop-1".into(),
+            expected_current_revision_id: "rev-1".into(),
+            payload_json,
+            created_by: None,
+            reconciliation_envelope: None,
+            inherit_reconciliation_envelope: None,
+        }
+    }
+
+    fn phase_revision_state(db: &Database) -> anyhow::Result<(i64, String)> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM narrative_proposal_revisions WHERE proposal_id = p.id),
+                        p.current_revision_id FROM narrative_proposals p WHERE p.id = 'prop-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+    }
+
+    fn assert_phase_append_not_found(phase_id: &str) -> anyhow::Result<()> {
+        for (kind, payload) in phase_patch_forms(phase_patch(phase_id)) {
+            let db = phase_revision_fixture(kind, &phase_patch("phase-1"))?;
+            let err = append_revision(&db, phase_append_payload(payload)).expect_err(kind);
+            assert_eq!(
+                err.to_string(),
+                format!("codex phase '{phase_id}' not found")
+            );
+            assert_eq!(phase_revision_state(&db)?, (1, "rev-1".into()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revision_append_patch_phase_missing_from_project_reports_not_found() -> anyhow::Result<()> {
+        assert_phase_append_not_found("phase-2")
+    }
+
+    #[test]
+    fn revision_append_patch_phase_missing_reports_not_found() -> anyhow::Result<()> {
+        assert_phase_append_not_found("phase-missing")
+    }
+
+    #[test]
+    fn revision_append_patch_phase_in_project_is_accepted() -> anyhow::Result<()> {
+        for (kind, payload) in phase_patch_forms(phase_patch("phase-1")) {
+            let db = phase_revision_fixture(kind, &phase_patch("phase-1"))?;
+            let saved = append_revision(&db, phase_append_payload(payload))?;
+            let (count, current) = phase_revision_state(&db)?;
+            assert_eq!(count, 2);
+            assert_eq!(saved["revisionId"], current);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revision_append_without_phase_operation_is_unchanged() -> anyhow::Result<()> {
+        for compiled in [
+            None,
+            Some(Value::Null),
+            Some(json!({ "kind": "codex.entry.create" })),
+            Some(json!({ "kind": "codex.relation.create", "payload": {} })),
+        ] {
+            let db = phase_revision_fixture("codex.phase.patch", &phase_patch("phase-1"))?;
+            let mut payload = json!({ "version": 1, "reviewPayload": {} });
+            if let Some(op) = compiled {
+                payload["compiledOperation"] = op;
+            }
+            append_revision(&db, phase_append_payload(payload))?;
+            assert_eq!(phase_revision_state(&db)?.0, 2);
+        }
+        let db = phase_revision_fixture("codex.phase.bind", &json!({}))?;
+        append_revision(&db, phase_append_payload(phase_patch("phase-2")))?;
+        assert_eq!(phase_revision_state(&db)?.0, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn revision_append_patch_payload_unreadable_is_refused() -> anyhow::Result<()> {
+        let missing = json!({
+            "version": 1, "reviewPayload": null, "compiledOperation": { "kind": "codex.phase.patch" }
+        });
+        let [envelope, plain] = phase_patch_forms(json!({}));
+        for (kind, payload) in [
+            ("codex", missing),
+            envelope,
+            plain,
+            ("codex.phase.patch", json!({ "version": 1 })),
+            (
+                "codex.phase.patch",
+                json!({ "version": 2, "reviewPayload": {} }),
+            ),
+        ] {
+            let db = phase_revision_fixture(kind, &phase_patch("phase-1"))?;
+            let err = append_revision(&db, phase_append_payload(payload)).expect_err(kind);
+            assert!(err
+                .to_string()
+                .starts_with("invalid codex.phase.patch payload:"));
+            assert_eq!(phase_revision_state(&db)?, (1, "rev-1".into()));
+        }
+        Ok(())
+    }
+
+    fn phase_proposal_set(items: Vec<(&str, Value)>) -> SaveProposalSetPayload {
+        SaveProposalSetPayload {
+            project_id: "proj-1".into(),
+            run_id: "run-1".into(),
+            proposal_set_id: Some("set-1".into()),
+            set_kind: "codex".into(),
+            summary_json: None,
+            proposals: items
+                .into_iter()
+                .enumerate()
+                .map(|(index, (kind, payload_json))| ProposalSeed {
+                    proposal_id: None,
+                    proposal_key: format!("key-{index}"),
+                    kind: kind.into(),
+                    payload_json,
+                    reconciliation_envelope: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn assert_phase_save_not_found(phase_id: &str) -> anyhow::Result<()> {
+        for item in phase_patch_forms(phase_patch(phase_id)) {
+            let db = phase_revision_db()?;
+            let err = save_proposal_set(&db, phase_proposal_set(vec![item])).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("codex phase '{phase_id}' not found")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn save_proposal_set_patch_phase_outside_project_reports_not_found() -> anyhow::Result<()> {
+        assert_phase_save_not_found("phase-2")
+    }
+
+    #[test]
+    fn save_proposal_set_patch_phase_missing_reports_not_found() -> anyhow::Result<()> {
+        assert_phase_save_not_found("phase-missing")
+    }
+
+    #[test]
+    fn save_proposal_set_patch_phase_in_project_is_saved() -> anyhow::Result<()> {
+        let db = phase_revision_db()?;
+        let items = phase_patch_forms(phase_patch("phase-1"));
+        let saved = save_proposal_set(&db, phase_proposal_set(items.into()))?;
+        assert_eq!(saved["proposals"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn save_proposal_set_patch_refusal_writes_nothing_else() -> anyhow::Result<()> {
+        let db = phase_revision_db()?;
+        let set = phase_proposal_set(vec![
+            ("codex.phase.patch", phase_patch("phase-1")),
+            ("codex.phase.patch", phase_patch("phase-2")),
+        ]);
+        let err = save_proposal_set(&db, set).unwrap_err();
+        assert_eq!(err.to_string(), "codex phase 'phase-2' not found");
+        db.with_conn(|conn| {
+            let counts: (i64, i64, i64) = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM narrative_proposal_sets),
+                        (SELECT COUNT(*) FROM narrative_proposals),
+                        (SELECT COUNT(*) FROM narrative_proposal_revisions)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(counts, (0, 0, 0));
+            Ok(())
+        })
+    }
+
+    /// A bare patch payload whose proposal kind has an `@` suffix. Commit reads
+    /// the base kind (the part before `@`), so the append and save checks must
+    /// judge these payloads as well.
+    const PATCH_AT_SUFFIX_KIND: &str = "codex.phase.patch@1";
+
+    fn assert_append_at_suffix_not_found(phase_id: &str) -> anyhow::Result<()> {
+        let db = phase_revision_fixture(PATCH_AT_SUFFIX_KIND, &phase_patch("phase-1"))?;
+        let payload = phase_append_payload(phase_patch(phase_id));
+        let err = append_revision(&db, payload).expect_err(PATCH_AT_SUFFIX_KIND);
+        assert_eq!(
+            err.to_string(),
+            format!("codex phase '{phase_id}' not found")
+        );
+        assert_eq!(phase_revision_state(&db)?, (1, "rev-1".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn append_at_suffix_phase_outside_project_reports_not_found() -> anyhow::Result<()> {
+        assert_append_at_suffix_not_found("phase-2")
+    }
+
+    #[test]
+    fn append_at_suffix_phase_missing_reports_not_found() -> anyhow::Result<()> {
+        assert_append_at_suffix_not_found("phase-missing")
+    }
+
+    #[test]
+    fn append_at_suffix_phase_in_project_is_accepted() -> anyhow::Result<()> {
+        let db = phase_revision_fixture(PATCH_AT_SUFFIX_KIND, &phase_patch("phase-1"))?;
+        let payload = phase_append_payload(phase_patch("phase-1"));
+        let saved = append_revision(&db, payload)?;
+        let (count, current) = phase_revision_state(&db)?;
+        assert_eq!(count, 2);
+        assert_eq!(saved["revisionId"], current);
+        Ok(())
+    }
+
+    #[test]
+    fn append_at_suffix_payload_unreadable_is_refused() -> anyhow::Result<()> {
+        for payload in [json!({}), json!({ "version": 1 })] {
+            let db = phase_revision_fixture(PATCH_AT_SUFFIX_KIND, &phase_patch("phase-1"))?;
+            let err = append_revision(&db, phase_append_payload(payload))
+                .expect_err(PATCH_AT_SUFFIX_KIND);
+            assert!(err
+                .to_string()
+                .starts_with("invalid codex.phase.patch payload:"));
+            assert_eq!(phase_revision_state(&db)?, (1, "rev-1".into()));
+        }
+        Ok(())
+    }
+
+    fn assert_save_at_suffix_not_found(phase_id: &str) -> anyhow::Result<()> {
+        let db = phase_revision_db()?;
+        let items = vec![(PATCH_AT_SUFFIX_KIND, phase_patch(phase_id))];
+        let err = save_proposal_set(&db, phase_proposal_set(items)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("codex phase '{phase_id}' not found")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn save_at_suffix_phase_outside_project_reports_not_found() -> anyhow::Result<()> {
+        assert_save_at_suffix_not_found("phase-2")
+    }
+
+    #[test]
+    fn save_at_suffix_phase_missing_reports_not_found() -> anyhow::Result<()> {
+        assert_save_at_suffix_not_found("phase-missing")
+    }
+
+    #[test]
+    fn save_at_suffix_phase_in_project_is_saved() -> anyhow::Result<()> {
+        let db = phase_revision_db()?;
+        let items = vec![(PATCH_AT_SUFFIX_KIND, phase_patch("phase-1"))];
+        let saved = save_proposal_set(&db, phase_proposal_set(items))?;
+        assert_eq!(saved["proposals"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn save_at_suffix_refusal_writes_nothing_else() -> anyhow::Result<()> {
+        let db = phase_revision_db()?;
+        let set = phase_proposal_set(vec![
+            (PATCH_AT_SUFFIX_KIND, phase_patch("phase-1")),
+            (PATCH_AT_SUFFIX_KIND, phase_patch("phase-2")),
+        ]);
+        let err = save_proposal_set(&db, set).unwrap_err();
+        assert_eq!(err.to_string(), "codex phase 'phase-2' not found");
+        db.with_conn(|conn| {
+            let counts: (i64, i64, i64) = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM narrative_proposal_sets),
+                        (SELECT COUNT(*) FROM narrative_proposals),
+                        (SELECT COUNT(*) FROM narrative_proposal_revisions)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(counts, (0, 0, 0));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn revision_stored_outside_project_patch_still_readable() -> anyhow::Result<()> {
+        for (kind, payload) in phase_patch_forms(phase_patch("phase-2")) {
+            let db = phase_revision_fixture(kind, &payload)?;
+            let bundle = get_run_review_bundle(&db, "run-1".into(), "proj-1".into())?;
+            let proposal = &bundle["proposals"][0];
+            assert_eq!(proposal["currentRevisionId"], "rev-1");
+            assert_eq!(proposal["originKind"], ORIGIN_LEGACY_UNBOUND);
+            assert_eq!(proposal["payloadJson"], payload);
+        }
+        Ok(())
     }
 
     fn insert_automatic_run_for_api_test(db: &Database, run_id: &str, run_kind: &str) {
@@ -7950,6 +8423,16 @@ mod unit_tests {
         db: &Database,
         run_id: &str,
     ) -> (String, String, String) {
+        seed_terminal_current_chronicle_proposal_approved_by(db, run_id, append_decision)
+    }
+
+    /// Seeds a terminal current Chronicle Proposal and approves its current
+    /// revision through `approve`, which is either decision writer.
+    fn seed_terminal_current_chronicle_proposal_approved_by(
+        db: &Database,
+        run_id: &str,
+        approve: fn(&Database, AppendDecisionPayload) -> anyhow::Result<Value>,
+    ) -> (String, String, String) {
         let catalog = json!({
             "kind": CHRONICLE_EXISTING_EVENTS_CATALOG_KIND,
             "events": [],
@@ -7976,7 +8459,7 @@ mod unit_tests {
             snapshot_output,
         );
         let (task_id, attempt_id) = claim_current_plan(db, run_id);
-        let proposal = valid_chronicle_proposal("event:catalog-guard", "Catalog guard proposal");
+        let proposal = valid_chronicle_proposal("event:catalog-guard", "Café guard proposal");
         finish_task(
             db,
             current_plan_finish_payload(
@@ -8001,7 +8484,200 @@ mod unit_tests {
                 .map_err(Into::into)
             })
             .expect("read terminal current Proposal/Revision");
-        append_decision(
+        approve(
+            db,
+            AppendDecisionPayload {
+                run_id: run_id.to_string(),
+                project_id: "project-1".to_string(),
+                proposal_id: proposal_id.clone(),
+                revision_id: revision_id.clone(),
+                decision: "approved".to_string(),
+                decision_json: None,
+                created_by: Some("catalog-guard-test".to_string()),
+            },
+        )
+        .expect("approve current Chronicle catalog-guard Proposal");
+        (proposal_set_id, proposal_id, revision_id)
+    }
+
+    /// The chronicle proposal of the Envelope-bound fixtures. Its evidence points
+    /// at the Snapshot document the Run really holds (`D000001`).
+    fn bound_chronicle_proposal_payload(event_id: &str, title: &str) -> Value {
+        let mut payload = valid_chronicle_proposal(event_id, title);
+        payload["evidenceDocumentRefs"] = json!(["D000001"]);
+        payload["disclosure"]["revealDocumentRef"] = json!("D000001");
+        payload
+    }
+
+    /// The Native operation that the bound proposal compiles to. Its scene link
+    /// comes from the Snapshot document `D000001` (origin `scene-1`, version 0).
+    fn bound_chronicle_operation_payload(proposal: &Value) -> Value {
+        json!({
+            "eventId": proposal["eventId"],
+            "title": proposal["title"],
+            "note": proposal["note"],
+            "kind": "generic",
+            "precision": "unknown",
+            "placement": { "mode": "append-tail", "afterOrdinal": null },
+            "secret": false,
+            "revealSceneId": null,
+            "evidenceSceneLinks": [{
+                "sceneId": "scene-1",
+                "expectedSceneVersion": 0,
+                "evidenceAnchorIds": ["anchor:one"],
+            }],
+            "detail": null,
+            "primaryCodexId": null,
+            "locationCodexId": null,
+            "participants": [],
+            "startTime": null,
+            "endTime": null,
+            "startGranularity": "none",
+            "endGranularity": "none",
+            "semanticType": proposal["semanticType"],
+        })
+    }
+
+    /// A sealed-shape Envelope whose evidence set names the proposal's anchor and
+    /// the Snapshot document `D000001`.
+    fn bound_chronicle_envelope(run_id: &str, task_id: &str, revision_token: &str) -> Value {
+        use super::super::commit::digest_plan;
+        use sha2::{Digest as _, Sha256};
+        let source_key = format!("snapshot:{run_id}");
+        let read_set = json!([{
+            "inputRef": source_key,
+            "kind": "snapshot-document",
+            "revisionToken": revision_token,
+        }]);
+        let quote = "sealed evidence 0";
+        json!({
+            "schemaVersion": 1,
+            "runId": run_id,
+            "taskId": task_id,
+            "reconcilerId": "test.reconciler",
+            "reconcilerVersion": "1.0.0",
+            "proposalSchemaId": "narrative.test",
+            "proposalSchemaVersion": "1",
+            "sourceBasis": [{
+                "sourceKind": "snapshot-document",
+                "sourceKey": source_key,
+                "revisionToken": revision_token,
+            }],
+            "evidenceSet": [{
+                "evidenceRef": "anchor:one",
+                "documentRef": "D000001",
+                "sourceKey": source_key,
+                "revisionToken": revision_token,
+                "quote": quote,
+                "quoteDigest": format!("sha256:{}", hex::encode(Sha256::digest(quote.as_bytes()))),
+            }],
+            "readSet": read_set,
+            "readSetDigest": format!("sha256:{}", digest_plan(&read_set)),
+            "changeKind": "add",
+        })
+    }
+
+    fn bound_chronicle_prepare_payload(
+        run_id: &str,
+        proposal_set_id: &str,
+        proposal_id: &str,
+        revision_id: &str,
+        request_id: &str,
+    ) -> PrepareCommitPayload {
+        let mut prepare = current_catalog_guard_prepare_payload(
+            run_id,
+            proposal_set_id,
+            proposal_id,
+            revision_id,
+            request_id,
+        );
+        prepare.operations[0].payload = bound_chronicle_operation_payload(
+            &bound_chronicle_proposal_payload("event:catalog-guard", "Café guard proposal"),
+        );
+        prepare
+    }
+
+    /// Seeds a terminal current Chronicle Proposal whose revision is bound to a
+    /// sealed Envelope, then records `approve` as the latest Decision.
+    fn seed_bound_current_chronicle_proposal_approved_by(
+        db: &Database,
+        run_id: &str,
+        approve: fn(&Database, AppendDecisionPayload) -> anyhow::Result<Value>,
+    ) -> (String, String, String) {
+        let catalog = json!({
+            "kind": CHRONICLE_EXISTING_EVENTS_CATALOG_KIND,
+            "events": [],
+        });
+        let create_payload = current_chronicle_candidate_payload(run_id, "project-1", &catalog);
+        let snapshot_digest = create_payload
+            .snapshot_digest
+            .clone()
+            .expect("catalog-guard fixture Snapshot digest");
+        create_run(db, create_payload).expect("create current Chronicle catalog-guard Run");
+        let snapshot_payload = test_candidate_snapshot_payload(&snapshot_digest, Some(&catalog));
+        let snapshot_output =
+            test_candidate_snapshot_output(run_id, "project-1", &snapshot_payload);
+        complete_candidate_task_with_artifact(
+            db,
+            run_id,
+            "source.snapshot@1",
+            "source.snapshot@1",
+            snapshot_payload,
+            snapshot_output,
+        );
+        let (task_id, attempt_id) = claim_current_plan(db, run_id);
+        let proposal = valid_chronicle_proposal("event:catalog-guard", "Café guard proposal");
+        finish_task(
+            db,
+            current_plan_finish_payload(
+                run_id,
+                &task_id,
+                &attempt_id,
+                vec![proposal.clone()],
+                Some(vec![proposal]),
+            ),
+        )
+        .expect("terminalize current Chronicle ProposalSet");
+        let proposal_set_id = chronicle_plan_proposal_set_id(run_id, &task_id);
+        let (proposal_id, planned_revision_id): (String, String) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id, current_revision_id
+                       FROM narrative_proposals
+                      WHERE proposal_set_id = ?1",
+                    params![proposal_set_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read terminal current Proposal/Revision");
+        seed_scene(db, "scene-1");
+        let bound = append_revision(
+            db,
+            AppendRevisionPayload {
+                run_id: run_id.to_string(),
+                project_id: "project-1".to_string(),
+                proposal_id: proposal_id.clone(),
+                payload_json: bound_chronicle_proposal_payload(
+                    "event:catalog-guard",
+                    "Café guard proposal",
+                ),
+                expected_current_revision_id: planned_revision_id,
+                created_by: Some("catalog-guard-test".to_string()),
+                reconciliation_envelope: Some(bound_chronicle_envelope(
+                    run_id,
+                    &task_id,
+                    &snapshot_digest,
+                )),
+                inherit_reconciliation_envelope: None,
+            },
+        )
+        .expect("bind current Chronicle revision to its Envelope");
+        let revision_id = bound["revisionId"]
+            .as_str()
+            .expect("bound revision id")
+            .to_string();
+        approve(
             db,
             AppendDecisionPayload {
                 run_id: run_id.to_string(),
@@ -8026,7 +8702,7 @@ mod unit_tests {
     ) -> PrepareCommitPayload {
         let operation = CommitOperation {
             kind: "chronicle.event.create".to_string(),
-            payload: valid_chronicle_proposal("event:catalog-guard", "Catalog guard proposal"),
+            payload: valid_chronicle_proposal("event:catalog-guard", "Café guard proposal"),
             proposal_id: proposal_id.to_string(),
             revision_id: revision_id.to_string(),
         };
@@ -8049,12 +8725,12 @@ mod unit_tests {
         }
     }
 
-    fn insert_live_catalog_drift_event(db: &Database, event_id: &str) {
+    fn insert_live_catalog_duplicate(db: &Database, event_id: &str) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO events (id, project_id, title, ordinal, version)
-                 VALUES (?1, 'project-1', '宿舎が砲撃される', 'a1', 0)",
-                params![event_id],
+                 VALUES (?1, 'project-1', ?2, 'a1', 0)",
+                params![event_id, "\u{feff}  CAFE\u{301} GUARD PROPOSAL\u{85}"],
             )?;
             Ok(())
         })
@@ -9592,7 +10268,7 @@ mod unit_tests {
             &revision_id,
             "request-prepare-catalog-drift",
         );
-        insert_live_catalog_drift_event(&db, "event:prepare-live-addition");
+        insert_live_catalog_duplicate(&db, "event:prepare-live-addition");
 
         let before: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9610,12 +10286,12 @@ mod unit_tests {
             })
             .expect("read pre-Prepare DML state");
         let error = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
-            .expect_err("stale match-existing catalog must block Prepare");
-        assert!(
-            error
-                .to_string()
-                .contains("NEX_CHRONICLE_RESUME_LIVE_CATALOG_DRIFT"),
-            "unexpected Prepare rejection: {error:#}"
+            .expect_err("a new title match must block Prepare");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED: Proposal '{proposal_id}' revision '{revision_id}' requires create-as-new approval"
+            ),
         );
         let after: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9633,7 +10309,96 @@ mod unit_tests {
             })
             .expect("read rejected Prepare DML state");
         assert_eq!(after, before);
-        assert_eq!(after.1, 0, "Prepare drift must not create a Commit row");
+        assert_eq!(after.1, 0, "duplicate review must precede Commit creation");
+    }
+
+    #[test]
+    fn current_chronicle_prepare_refuses_an_approval_made_by_automation() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-prepare-automated-approval";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_bound_current_chronicle_proposal_approved_by(&db, run_id, append_decision);
+        let prepare = bound_chronicle_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-prepare-automated-approval",
+        );
+        let error = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect_err("an automated approval must not authorize Prepare");
+        assert_eq!(
+            error.to_string(),
+            "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human"
+        );
+    }
+
+    #[test]
+    fn current_chronicle_prepare_accepts_an_approval_made_by_a_human() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-prepare-human-approval";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_bound_current_chronicle_proposal_approved_by(&db, run_id, append_human_decision);
+        let prepare = bound_chronicle_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-prepare-human-approval",
+        );
+        super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect("a human approval must authorize Prepare");
+    }
+
+    #[test]
+    fn current_chronicle_apply_refuses_an_automated_approval_added_after_prepare() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-apply-automated-after-prepare";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_bound_current_chronicle_proposal_approved_by(&db, run_id, append_human_decision);
+        let prepare = bound_chronicle_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-apply-automated-after-prepare",
+        );
+        let prepared = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect("a human approval must authorize Prepare");
+        append_decision(
+            &db,
+            AppendDecisionPayload {
+                run_id: run_id.to_string(),
+                project_id: "project-1".to_string(),
+                proposal_id: proposal_id.clone(),
+                revision_id: revision_id.clone(),
+                decision: "approved".to_string(),
+                decision_json: None,
+                created_by: Some("catalog-guard-test".to_string()),
+            },
+        )
+        .expect("record an automated approval after Prepare");
+        let error = super::super::commit::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: "project-1".to_string(),
+                prepared_commit_id: prepared["preparedCommitId"]
+                    .as_str()
+                    .expect("prepared commit id")
+                    .to_string(),
+                request_id: "request-apply-automated-after-prepare".to_string(),
+                session_id: "catalog-guard-session".to_string(),
+                expected_version: Some(0),
+            },
+        )
+        .expect_err("an automated approval after Prepare must not authorize Apply");
+        assert_eq!(
+            error.to_string(),
+            "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human"
+        );
     }
 
     #[test]
@@ -9687,7 +10452,7 @@ mod unit_tests {
             Ok(())
         })
         .expect("seed a durable prepared Commit before catalog drift");
-        insert_live_catalog_drift_event(&db, "event:apply-live-addition");
+        insert_live_catalog_duplicate(&db, "event:apply-live-addition");
 
         let before: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9716,12 +10481,12 @@ mod unit_tests {
                 expected_version: Some(0),
             },
         )
-        .expect_err("catalog drift between Prepare and Apply must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("NEX_CHRONICLE_RESUME_LIVE_CATALOG_DRIFT"),
-            "unexpected Apply rejection: {error:#}"
+        .expect_err("a title match added between Prepare and Apply must be rejected");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED: Proposal '{proposal_id}' revision '{revision_id}' requires create-as-new approval"
+            ),
         );
         let after: (i64, i64, i64, String) = db
             .with_conn(|conn| {
@@ -9749,7 +10514,7 @@ mod unit_tests {
         assert_eq!((after.0, after.1, after.2), before);
         assert_eq!(
             after.3, "invalidated",
-            "catalog drift terminalizes only the Commit audit row"
+            "duplicate review failure terminalizes only the Commit audit row"
         );
     }
 
@@ -9782,10 +10547,9 @@ mod unit_tests {
             Ok(())
         })
         .expect("seed already-applied Chronicle Commit receipt");
-        // A successful Chronicle Apply normally changes the Event Catalog
-        // itself. Lost-response replay must return its sealed receipt instead
-        // of reinterpreting that expected post-Apply change as pre-Apply drift.
-        insert_live_catalog_drift_event(&db, "event:original-apply");
+        // The Event created by Apply can itself be a title match. Replay still
+        // returns the sealed receipt before any live duplicate review.
+        insert_live_catalog_duplicate(&db, "event:original-apply");
 
         let replay = super::super::commit::narrative_extraction_apply_commit(
             &db,

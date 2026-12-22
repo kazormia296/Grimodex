@@ -29,6 +29,38 @@ describe("effectiveRevealSceneId", () => {
     expect(effectiveRevealSceneId(e, se, ORDER)).toBe("s3");
   });
 
+  it("the author field wins over the old field", () => {
+    const e = { id: "e1", revealSceneId: "s3", authorRevealSceneId: "s1" };
+    expect(effectiveRevealSceneId(e, [], ORDER)).toBe("s1");
+  });
+
+  it("an empty or null author field falls back to the old field", () => {
+    expect(
+      effectiveRevealSceneId(
+        { id: "e1", revealSceneId: "s3", authorRevealSceneId: "" },
+        [],
+        ORDER,
+      ),
+    ).toBe("s3");
+    expect(
+      effectiveRevealSceneId(
+        { id: "e1", revealSceneId: "s3", authorRevealSceneId: null },
+        [],
+        ORDER,
+      ),
+    ).toBe("s3");
+  });
+
+  it("an author field alone, with the old field null, is the anchor", () => {
+    expect(
+      effectiveRevealSceneId(
+        { id: "e1", revealSceneId: null, authorRevealSceneId: "s1" },
+        [],
+        ORDER,
+      ),
+    ).toBe("s1");
+  });
+
   it("auto-derives the reading-order-min stamped scene (not insert order)", () => {
     const e = { id: "e1", revealSceneId: null };
     // inserted s3 first, then s1 — reading-order min is s1.

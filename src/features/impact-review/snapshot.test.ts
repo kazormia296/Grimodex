@@ -1,10 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { saveBaseline } from "./baseline";
 
 const { mockInvoke } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
 }));
 
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
+vi.mock("@/features/timelapse/recorder", () => ({
+  recordChangeEvent: vi.fn(),
+}));
 
 import { buildCodexSnapshot } from "./snapshot";
 import { createBrowserMock } from "@/lib/browser-mock";
@@ -87,6 +92,55 @@ beforeEach(() => {
 });
 
 describe("buildCodexSnapshot", () => {
+  it("平文と文書の概要は同じ baseline の概要と内容 hash になる", async () => {
+    const build = async (encode: (value: string) => string) => {
+      mockInvoke.mockResolvedValueOnce({
+        rows: [
+          proxyRow({
+            kind: "entry",
+            projectId: "project-1",
+            entryType: "character",
+            entryName: "テスト項目",
+            contextMode: "mentioned",
+            sourceLineage: "lineage",
+            sourceSeq: "1",
+            summary: encode("テストの概要"),
+            content: "{}",
+          }),
+          proxyRow({
+            kind: "phase",
+            phaseId: "phase-1",
+            phaseSummary: encode("一行目"),
+          }),
+          proxyRow({
+            kind: "phase",
+            phaseId: "phase-2",
+            phaseSummary: encode(""),
+          }),
+        ],
+      });
+      const result = await buildCodexSnapshot("entry-1");
+      if (!result) throw new Error("Expected a Codex snapshot");
+      mockInvoke.mockResolvedValueOnce({ rows: [{ entryId: "entry-1" }] });
+      const hash = await saveBaseline(
+        result.projectId,
+        "entry-1",
+        result.snapshot,
+      );
+      return { snapshot: result.snapshot, hash };
+    };
+
+    const plain = await build((value) => value);
+    const document = await build(summaryDocFromPlain);
+
+    expect(document.hash).toBe(plain.hash);
+    expect(document.snapshot).toEqual(plain.snapshot);
+    expect(document.snapshot.summary).toBe("テストの概要");
+    expect(document.snapshot.phases).toMatchObject([
+      { phaseId: "phase-1", summary: "一行目" },
+    ]);
+  });
+
   it("runs the atomic snapshot query against the browser mock connection", async () => {
     const browser = await createBrowserMock({
       allowProtectedWriterTestFixtures: true,

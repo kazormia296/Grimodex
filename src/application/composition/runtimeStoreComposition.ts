@@ -19,6 +19,7 @@ import { useChronicleStore } from "@/features/chronicle/chronicleStore";
 import { useForeshadowStore } from "@/features/foreshadow/foreshadowStore";
 import { useLabelStore } from "@/features/labels/labelStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import { reloadProjectListOrThrow } from "@/features/project/reloadProjectList";
 import {
   registerWorkspaceHydrationDependencies,
   type WorkspaceHydrationDependencies,
@@ -72,6 +73,7 @@ const externalWriteProjectors: ExternalWriteProjectors = {
   reloadPlotThreads: (projectId) =>
     usePlotThreadStore.getState().load(projectId),
   reloadLabels: (projectId) => useLabelStore.getState().load(projectId),
+  reloadProjects: reloadProjectListOrThrow,
 };
 
 registerWorkspaceHydrationDependencies(workspaceHydrationDependencies);

@@ -1,4 +1,7 @@
 import { invoke, isTauri } from "@/lib/tauri";
+import { db } from "@/db/client";
+import { treeNodes, codexEntries } from "@/db/schema";
+import { and, eq } from "drizzle-orm";
 // isElectron は @/lib/tauri の re-export ではなく実体（@/lib/shell）から
 // import する。既存テストが `vi.mock("@/lib/tauri")` を部分 factory で当てて
 // も undefined 呼び出しにならないため（panelWindow.ts の supportsPanelWindows
@@ -13,7 +16,7 @@ import type {
   TrashPayload,
 } from "./types";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
-import { runTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 /**
@@ -97,6 +100,19 @@ export async function listTrashItems(
   return rows.map(normalizeTrashItem);
 }
 
+export async function originExists(data: TrashItemInput) {
+  if (data.originSceneId && data.originCodexId) return; // 両方ある入力は確認しない
+  const sceneId = data.originSceneId ?? null;
+  const id = sceneId ?? data.originCodexId ?? null;
+  if (id === null) return;
+  const table = sceneId === null ? codexEntries : treeNodes;
+  const rows = await db
+    .select({ id: table.id })
+    .from(table)
+    .where(and(eq(table.projectId, data.projectId), eq(table.id, id)));
+  return rows.length > 0;
+}
+
 export async function createTrashItem(
   input: TrashItemInput,
   options: {
@@ -129,7 +145,7 @@ export async function createTrashItem(
       ? {}
       : { deletedAt: options.deletedAt }),
   };
-  return runTimelapseMutation(
+  return runOrdinaryTimelapseMutation(
     input.projectId,
     async () => {
       const created = await invoke<unknown>("trash_bin_create", { payload });
@@ -164,7 +180,7 @@ export async function restoreStructuralTrashItem(
       "trash_bin_restore: native shell (tauri/electron) required",
     );
   }
-  return runTimelapseMutation(item.projectId, () =>
+  return runOrdinaryTimelapseMutation(item.projectId, () =>
     invoke<RestoreStructuralTrashResult>("trash_bin_restore", {
       payload: {
         requestId: options.requestId ?? `trash-restore:${item.id}`,
@@ -181,14 +197,14 @@ export async function restoreStructuralTrashItem(
 
 export async function deleteTrashItem(id: string): Promise<void> {
   if (!supportsTrashBin()) return;
-  await runTimelapseMutation(getCurrentProjectId(), () =>
+  await runOrdinaryTimelapseMutation(getCurrentProjectId(), () =>
     invoke("trash_bin_delete", { id }),
   );
 }
 
 export async function clearAllTrashItems(projectId: string): Promise<void> {
   if (!supportsTrashBin()) return;
-  await runTimelapseMutation(projectId, () =>
+  await runOrdinaryTimelapseMutation(projectId, () =>
     invoke("trash_bin_clear_all", { projectId }),
   );
 }
@@ -199,11 +215,14 @@ export async function pruneTrashItems(
   maxCount = 10_000,
 ): Promise<number> {
   if (!supportsTrashBin()) return 0;
-  return runTimelapseMutation(projectId, () =>
-    invoke<number>("trash_bin_prune", {
-      projectId,
-      retentionDays,
-      maxCount,
-    }),
+  return runOrdinaryTimelapseMutation(
+    projectId,
+    () =>
+      invoke<number>("trash_bin_prune", {
+        projectId,
+        retentionDays,
+        maxCount,
+      }),
+    { didCommit: (count) => count > 0 },
   );
 }

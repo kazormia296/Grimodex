@@ -54,7 +54,7 @@ fn 照会(db: &Database) -> ToolCommitEvidence {
 fn 要求id(tool: &str) -> String {
     format!(
         "agent-tool:{}",
-        hex::encode(Sha256::digest(format!("{tool}\0p\0{CALL}")))
+        hex::encode(Sha256::digest(format!("{tool}\0p\0{EXECUTION_ID}\0{CALL}")))
     )
 }
 

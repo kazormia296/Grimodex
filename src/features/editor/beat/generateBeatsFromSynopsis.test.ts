@@ -4,6 +4,8 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 type ListenHandler = (payload: unknown) => void;
 const listeners = new Map<string, ListenHandler>();
 const invokeMock = vi.fn();
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
 const auditMocks = vi.hoisted(() => ({
   begin: vi.fn(async (input: Record<string, unknown>) => ({
     ...input,
@@ -44,7 +46,7 @@ vi.mock("@/lib/tauri", () => ({
 const addBeatMock = vi.fn();
 vi.mock("@/features/editor/beat/unplacedBeatsStore", () => ({
   useUnplacedBeatsStore: {
-    getState: () => ({ addBeat: addBeatMock }),
+    getState: () => ({ addBeat: addBeatMock, getBeats: () => [] }),
   },
 }));
 
@@ -73,9 +75,29 @@ vi.mock("@/features/tree/treeStore", () => ({
   },
 }));
 
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+    ensurePromptsForLanguage: async (lang: string) => {
+      if (englishPrompts.unloaded && lang === "en") {
+        throw new Error("英語の指示文を読めない（試験）");
+      }
+      return actual.ensurePromptsForLanguage(lang);
+    },
+  };
+});
+
 vi.mock("@/features/project/api", () => ({
   getProject: vi.fn(() => Promise.resolve({ language: "ja" })),
 }));
+import { getProject } from "@/features/project/api";
+import i18next from "@/lib/i18n";
 
 vi.mock("@/features/workspace/store", () => ({
   useWorkspaceStore: {
@@ -128,6 +150,24 @@ describe("generateBeatsFromSynopsis", () => {
     invokeMock.mockResolvedValue(undefined);
     addBeatMock.mockReset();
     seedWritableProject();
+  });
+
+  it("除外ノートの要旨からはビートを提案しない", async () => {
+    const { toast } = await import("sonner");
+    const info = vi.spyOn(toast, "info");
+    getNode.mockResolvedValueOnce({ nodeType: "note", contextMode: "hidden" });
+    const onStart = vi.fn();
+    const onDone = vi.fn();
+    await generateBeatsFromSynopsis("scene-1", { onStart, onDone });
+    expect(onDone).toHaveBeenCalledOnce();
+    expect(onStart).not.toHaveBeenCalled();
+    expect(
+      invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+    ).toBe(false);
+    expect(info).toHaveBeenCalledWith(expect.any(String), {
+      id: "inlineAi.noteHidden",
+    });
+    info.mockRestore();
   });
 
   it("本文の提案がオフの作品では AI を呼ばず、ビートを足さない", async () => {
@@ -202,6 +242,24 @@ describe("generateBeatsFromSynopsis", () => {
       content: [{ type: "text", text: "友人との別れの会話" }],
     });
     expect(onDone).toHaveBeenCalledOnce();
+  });
+
+  it("英語の作品で指示文の読込に失敗したら、送らずに onError で止まる", async () => {
+    vi.mocked(getProject).mockResolvedValueOnce({ language: "en" } as never);
+    englishPrompts.unloaded = true;
+    const onError = vi.fn();
+    try {
+      await generateBeatsFromSynopsis("scene-1", { onError });
+      expect(onError).toHaveBeenCalledWith(
+        i18next.t("chat.englishPromptsUnavailable"),
+      );
+      expect(
+        invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+      ).toBe(false);
+      expect(addBeatMock).not.toHaveBeenCalled();
+    } finally {
+      englishPrompts.unloaded = false;
+    }
   });
 
   it("synopsis が空の場合は何もしない（存在しないシーンIDで確認）", async () => {

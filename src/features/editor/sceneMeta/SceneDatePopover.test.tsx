@@ -1,0 +1,61 @@
+// @vitest-environment happy-dom
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { TreeNodeData } from "@/features/tree/treeStore";
+
+// 入力欄（EventDateFields）は popover を開いた時に読み込む（起動時の JS から外すため）。
+// factory が走る回数で「いつ読み込まれたか」を数える。
+const { evaluated, updateChronicleDate } = vi.hoisted(() => ({
+  evaluated: { count: 0 },
+  updateChronicleDate: vi.fn(),
+}));
+vi.mock("@/features/chronicle/EventDateFields", async (importOriginal) => {
+  evaluated.count += 1;
+  return importOriginal();
+});
+vi.mock("@/features/chronicle/useProjectCalendar", () => ({
+  useProjectCalendar: () => ({ calendar: null }),
+}));
+vi.mock("@/features/tree/treeStore", () => ({
+  useTreeStore: (
+    selector: (state: {
+      updateChronicleDate: typeof updateChronicleDate;
+    }) => unknown,
+  ) => selector({ updateChronicleDate }),
+}));
+
+import { SceneDatePopover } from "./SceneDatePopover";
+
+const node = {
+  id: "scene-1",
+  projectId: "project-1",
+  chronicleStartTime: null,
+  chronicleStartMinute: null,
+  chronicleStartGranularity: "none",
+  chronicleEndTime: null,
+  chronicleEndMinute: null,
+  chronicleEndGranularity: "none",
+  chroniclePrecision: "exact",
+} as unknown as TreeNodeData;
+
+describe("SceneDatePopover の入力欄の読み込み", () => {
+  it("開くまで読み込まず、開くと入力欄が出る。確度の 3 ボタンは最初から出ている", async () => {
+    const trigger = document.createElement("button");
+    document.body.append(trigger);
+    const triggerRef = { current: trigger };
+    const props = { onClose: vi.fn(), triggerRef, node };
+
+    const { rerender } = render(<SceneDatePopover open={false} {...props} />);
+    expect(evaluated.count).toBe(0);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    rerender(<SceneDatePopover open {...props} />);
+    // 入力欄は chunk を読み込んだ後に出る。
+    expect(
+      await screen.findByLabelText(/startGranularity|開始の粒度/),
+    ).toBeTruthy();
+    expect(evaluated.count).toBe(1);
+    // 確度の 3 ボタンは入力欄を待たずに操作できる。
+    expect(screen.getAllByRole("radio")).toHaveLength(3);
+  });
+});

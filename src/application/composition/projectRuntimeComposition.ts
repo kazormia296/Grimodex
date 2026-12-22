@@ -1,10 +1,13 @@
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { debugLog } from "@/lib/debugLog";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import type {
   ProjectBackgroundActivation,
   ProjectRuntimePort,
 } from "@/application/project/projectRuntime";
+import { reloadProjectListEventually } from "@/features/project/reloadProjectList";
 
 async function initializeTimelapse({
   projectId,
@@ -12,7 +15,7 @@ async function initializeTimelapse({
   canStart,
   isMutationCurrent,
 }: ProjectBackgroundActivation): Promise<void> {
-  if (!canStart()) return;
+  if (!canStart() || getTimelapseGenesisDegradation(projectId)) return;
   const workspaceIdentity = getCurrentWorkspaceIdentity();
   const expectedWorkspacePath =
     providedWorkspacePath ?? workspaceIdentity?.path;
@@ -29,7 +32,10 @@ async function initializeTimelapse({
 
   recorder.setRecorderEnabled(enabled);
   if (!isMutationCurrent()) return;
-  const bound = await recorder.initRecorderForProject(projectId);
+  const bound = await recorder.initRecorderForProject(
+    projectId,
+    expectedWorkspacePath,
+  );
   if (!isMutationCurrent()) return;
 
   if (!enabled || !bound) return;
@@ -56,7 +62,24 @@ async function startExternalWriteFeed({
   const feed = await import("@/features/concurrency/externalWriteFeed");
   if (!canStart()) return;
 
-  await feed.startExternalWriteFeed(projectId);
+  const wasDegraded = Boolean(getTimelapseGenesisDegradation(projectId));
+  try {
+    await feed.startExternalWriteFeed(projectId);
+  } catch (error) {
+    if (!wasDegraded && !getTimelapseGenesisDegradation(projectId)) throw error;
+    debugLog.warn(
+      "externalWriteFeed",
+      "cursor read failed during degraded timelapse",
+    );
+    return;
+  } finally {
+    // 受け口は今の末尾から読み始める。この作品を開いていなかった間のほかの窓の
+    // 保存（AI 使用方針など）は、ここで一覧を読み直して取り込む。開始に失敗した
+    // 時も読み直す。
+    if (isMutationCurrent()) {
+      void reloadProjectListEventually(isMutationCurrent);
+    }
+  }
   if (!isMutationCurrent()) {
     feed.stopExternalWriteFeed();
     return;

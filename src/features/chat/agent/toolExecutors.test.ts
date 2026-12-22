@@ -178,6 +178,7 @@ import {
   READ_ONLY_TOOL_NAMES,
 } from "./toolDefinitions";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { invalidateChronicleToolCache } from "./chronicleToolCache";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 
@@ -340,6 +341,24 @@ describe("executeTool — propose_scene_body staging", () => {
     });
     expect(mockInvoke).not.toHaveBeenCalled();
     expect(result.error).toBeUndefined();
+  });
+
+  it("passes no requestId to the proposal writer without a grant", async () => {
+    mockAgentProposeSceneBody.mockClear().mockResolvedValue({
+      stagingId: "stage-1",
+      sceneId: "scene-1",
+      status: "proposed",
+    });
+    const result = await executeTool("propose_scene_body", "call-proposal", {
+      sceneId: "scene-1",
+      text: "New prose",
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(mockAgentProposeSceneBody.mock.calls).toHaveLength(1);
+    expect(
+      mockAgentProposeSceneBody.mock.calls[0]![0].requestId,
+    ).toBeUndefined();
   });
 });
 
@@ -845,6 +864,7 @@ describe("Codex and Snippet rich-text write executors", () => {
 describe("durable mutation tool request identity", () => {
   beforeEach(() => {
     mockAgentCreateCodexEntry.mockReset();
+    mockAgentUpdateCodexEntry.mockReset();
     mockAgentCreateSnippet.mockReset();
     mockAgentCreateForeshadow.mockReset();
     mockAgentUpdateForeshadow.mockReset();
@@ -858,6 +878,39 @@ describe("durable mutation tool request identity", () => {
     mockAgentRemoveEventRelation.mockReset();
     mockProjectId.mockReset();
     mockProjectId.mockReturnValue("project-1");
+  });
+
+  it("pins the requestId to the execution in the write grant", async ({
+    onTestFinished,
+  }) => {
+    publishCurrentProjectId("project-1");
+    onTestFinished(() => publishCurrentProjectId(null));
+    mockTreeProjectId.mockReturnValue("project-1");
+    mockDbRows.mockReturnValue([
+      { id: "entry-1", contextMode: "mentioned", summary: null },
+    ]);
+    mockAgentUpdateCodexEntry.mockResolvedValue({
+      id: "entry-1",
+      name: "Entry",
+      type: "character",
+    });
+    const params = { id: "entry-1", summary: "Updated" };
+    for (const executionId of ["execution-1", "execution-2", "execution-1"]) {
+      const result = await executeTool("update_codex_entry", "call_0", params, {
+        ...mainGrant,
+        executionId,
+      });
+      expect(result.error).toBeUndefined();
+    }
+    const [first, second, retry] = mockAgentUpdateCodexEntry.mock.calls.map(
+      ([input]) => input.requestId,
+    );
+    expect(first).toBe(
+      "agent-tool:763406301eddfbfe121db81bb17b852e35295620f01e8d785c0e4a9c40c7fe40",
+    );
+    expect(second).toMatch(/^agent-tool:[0-9a-f]{64}$/);
+    expect(second).not.toBe(first);
+    expect(retry).toBe(first);
   });
 
   it("derives one stable, tool-scoped requestId from the same toolCallId", async () => {
@@ -1283,17 +1336,14 @@ describe("search_codex hybrid fusion (段階3)", () => {
     mockInvoke.mockReset();
     mockTreeProjectId.mockReset();
     mockTreeProjectId.mockReturnValue("proj-A");
-  });
-
-  it("fuses dense and sparse results", async () => {
-    // どの select にも同じ行が返る。core の判定（entries の select）が読む contextMode を持たせ、
-    // dense の hit（e-dense）も DB に在る行にする（DB に無い id は hidden に数えて落ちる）。
+    // 同じ行で sparse の保存値（storedSummary）と dense の照合用の summary を返す。
     mockDbRows.mockReturnValue([
       {
         id: "e-sparse",
         name: "SparseHit",
         type: "location",
         summary: "s",
+        storedSummary: "s",
         contextMode: "mentioned",
       },
       {
@@ -1301,9 +1351,13 @@ describe("search_codex hybrid fusion (段階3)", () => {
         name: "DenseHit",
         type: "character",
         summary: "d",
+        storedSummary: "d",
         contextMode: "mentioned",
       },
     ]);
+  });
+
+  it("fuses dense and sparse results", async () => {
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === "codex_semantic_search") {
         return Promise.resolve([
@@ -1338,24 +1392,6 @@ describe("search_codex hybrid fusion (段階3)", () => {
   });
 
   it("falls back to sparse-only when dense search rejects", async () => {
-    // どの select にも同じ行が返る。core の判定（entries の select）が読む contextMode を持たせ、
-    // dense の hit（e-dense）も DB に在る行にする（DB に無い id は hidden に数えて落ちる）。
-    mockDbRows.mockReturnValue([
-      {
-        id: "e-sparse",
-        name: "SparseHit",
-        type: "location",
-        summary: "s",
-        contextMode: "mentioned",
-      },
-      {
-        id: "e-dense",
-        name: "DenseHit",
-        type: "character",
-        summary: "d",
-        contextMode: "mentioned",
-      },
-    ]);
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === "codex_semantic_search") {
         return Promise.reject(new Error("semantic-embedding disabled"));

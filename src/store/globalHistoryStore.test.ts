@@ -1,7 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import i18next from "i18next";
+import { toast } from "sonner";
 import {
+  acquireHistoryReplayHold,
   useGlobalHistoryStore,
+  setHistoryDropHandler,
   setHistoryReplayGuard,
+  setUndoConflictHandler,
+  type HistoryCommand,
 } from "./globalHistoryStore";
 import { PhaseVersionConflictError } from "@/features/codex/phaseOcc";
 import {
@@ -505,6 +511,74 @@ describe("useGlobalHistoryStore", () => {
     expect(state.isReplaying).toBe(false);
   });
 
+  it.each(["undo", "redo"] as const)(
+    "%s drops only a Codex step refused for added content and notifies once",
+    async (direction) => {
+      const notify = vi.spyOn(toast, "error").mockReturnValue("");
+      const translate = vi.spyOn(i18next, "t").mockReturnValue("Added content");
+      const conflict = vi.fn();
+      setUndoConflictHandler(conflict);
+      const dropped = vi.fn();
+      setHistoryDropHandler(dropped);
+      let entry: { detail: string } | null = { detail: "Added" };
+      const remove = async () => {
+        if (entry?.detail) {
+          throw Object.assign(
+            new Error("CODEX_HISTORY_CONTENT_ADDED: refused"),
+            {
+              code: "CODEX_HISTORY_CONTENT_ADDED",
+            },
+          );
+        }
+        entry = null;
+      };
+      const previous = {
+        kind: "scenes" as const,
+        label: "previous",
+        undo: vi.fn(async () => {}),
+        redo: vi.fn(async () => {}),
+      };
+      const refused = {
+        kind: "codex" as const,
+        label: "refused",
+        retainOnVersionConflict: true,
+        undo: direction === "undo" ? remove : async () => {},
+        redo: direction === "redo" ? remove : async () => {},
+      };
+      const following = { ...previous, label: "following" };
+      try {
+        useGlobalHistoryStore.setState({
+          past: direction === "undo" ? [previous, refused] : [previous],
+          future: direction === "redo" ? [refused, following] : [following],
+          canUndo: true,
+          canRedo: true,
+        });
+        await useGlobalHistoryStore.getState()[direction]();
+        expect(useGlobalHistoryStore.getState().past).toEqual([previous]);
+        expect(useGlobalHistoryStore.getState().future).toEqual([following]);
+        expect(entry).toEqual({ detail: "Added" });
+        expect(translate).toHaveBeenCalledExactlyOnceWith(
+          direction === "undo"
+            ? "codex.history.createUndoContentAdded"
+            : "codex.history.deleteRedoContentAdded",
+        );
+        expect(notify).toHaveBeenCalledExactlyOnceWith("Added content");
+        expect(conflict).not.toHaveBeenCalled();
+        // 版の衝突の知らせは重ねない。
+        expect(dropped).not.toHaveBeenCalled();
+        expect(previous.undo).not.toHaveBeenCalled();
+        await useGlobalHistoryStore.getState().undo();
+        expect(previous.undo).toHaveBeenCalledTimes(1);
+        expect(notify).toHaveBeenCalledTimes(1);
+      } finally {
+        setUndoConflictHandler(null);
+        setHistoryDropHandler(null);
+        translate.mockRestore();
+        notify.mockRestore();
+      }
+    },
+  );
+
   it("undo while already replaying is a no-op", async () => {
     let undoCount = 0;
     useGlobalHistoryStore.getState().push({
@@ -666,6 +740,68 @@ describe("useGlobalHistoryStore", () => {
     expect(after.canRedo).toBe(before.canRedo);
     expect(after.isReplaying).toBe(false);
     lease.release();
+  });
+
+  it("全員が保持を解除するまで両スタックを動かさず、同じ解除は二度数えない", async () => {
+    const { push, undo, redo } = useGlobalHistoryStore.getState();
+    const firstUndo = vi.fn(async () => {});
+    const nextRedo = vi.fn(async () => {});
+    push({ kind: "scenes", label: "A", undo: firstUndo, redo: async () => {} });
+    push({ kind: "scenes", label: "B", undo: async () => {}, redo: nextRedo });
+    await undo();
+    const before = useGlobalHistoryStore.getState();
+    const first = acquireHistoryReplayHold();
+    await undo(); // 再生中でなければ、取得を呼んだ同期区間から止まる。
+    const releaseFirst = await first;
+    const releaseSecond = await acquireHistoryReplayHold();
+    releaseFirst();
+    releaseFirst();
+    try {
+      await undo();
+      await redo();
+      expect(firstUndo).not.toHaveBeenCalled();
+      expect(nextRedo).not.toHaveBeenCalled();
+      expect(useGlobalHistoryStore.getState()).toBe(before);
+    } finally {
+      releaseSecond();
+    }
+    await redo();
+    await undo();
+    await undo();
+    expect(firstUndo).toHaveBeenCalledOnce();
+    expect(nextRedo).toHaveBeenCalledOnce();
+  });
+
+  it("先行 undo が終わるまで取得は解決せず、解決直後の同期 undo も止める", async () => {
+    const { push, undo } = useGlobalHistoryStore.getState();
+    const earlier = vi.fn(async () => {});
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    push({ kind: "scenes", label: "A", undo: earlier, redo: async () => {} });
+    push({ kind: "scenes", label: "B", undo: () => gate, redo: vi.fn() });
+    const replay = undo();
+    const acquired = vi.fn();
+    let pending;
+    try {
+      pending = acquireHistoryReplayHold().then((release) => {
+        acquired();
+        const blocked = undo();
+        release();
+        return blocked;
+      });
+      await Promise.resolve();
+      expect(acquired).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await replay;
+    }
+    await pending;
+    expect(acquired).toHaveBeenCalledOnce();
+    expect(earlier).not.toHaveBeenCalled();
+    await undo();
+    expect(earlier).toHaveBeenCalledOnce();
   });
 
   it("exposes an in-flight replay to strict quiescence", async () => {
@@ -1001,5 +1137,247 @@ describe("useGlobalHistoryStore", () => {
       expect(s.past).toHaveLength(1);
       expect(s.past[0].label).toBe("outer");
     });
+  });
+});
+
+describe("版の衝突で段が外れた時の知らせ", () => {
+  const dropped = vi.fn();
+  const history = () => useGlobalHistoryStore.getState();
+  const conflict = () => {
+    throw new Error(
+      "codex entry 'e' version 2 conflict during journal restore",
+    );
+  };
+  const step = (over: Partial<HistoryCommand> = {}): HistoryCommand => ({
+    kind: "codex",
+    label: "step",
+    entityId: "e",
+    undo: async () => {},
+    redo: async () => {},
+    ...over,
+  });
+
+  beforeEach(() => {
+    _resetQuiescenceLeasesForTests();
+    __resetChatNavigationGuardForTests();
+    history().clear();
+    dropped.mockReset();
+    setHistoryDropHandler(dropped);
+  });
+
+  afterEach(() => {
+    setHistoryDropHandler(null);
+    history().clear();
+  });
+
+  it("元に戻すが版の衝突で外れると、その段を 1 回知らせる", async () => {
+    const command = step({ undo: async () => conflict() });
+    history().push(command);
+    await history().undo();
+    expect(dropped).toHaveBeenCalledTimes(1);
+    expect(dropped).toHaveBeenCalledWith(command);
+    expect(history().past).toEqual([]);
+  });
+
+  it("やり直しが版の衝突で外れても知らせる", async () => {
+    const command = step({ redo: async () => conflict() });
+    history().push(command);
+    await history().undo();
+    expect(dropped).not.toHaveBeenCalled();
+    await history().redo();
+    expect(dropped).toHaveBeenCalledTimes(1);
+    expect(dropped).toHaveBeenCalledWith(command);
+  });
+
+  it("続けて外れる段は、外れるたびに知らせる", async () => {
+    history().push(step({ label: "a", undo: async () => conflict() }));
+    history().push(step({ label: "b", undo: async () => conflict() }));
+    await history().undo();
+    await history().undo();
+    expect(dropped.mock.calls.map(([cmd]) => cmd.label)).toEqual(["b", "a"]);
+  });
+
+  it("元に戻す・やり直しが通った時は知らせない", async () => {
+    history().push(step());
+    await history().undo();
+    await history().redo();
+    expect(dropped).not.toHaveBeenCalled();
+  });
+
+  it("結果が分からず段を残す時は知らせない", async () => {
+    history().push(
+      step({
+        undo: async () => {
+          throw Object.assign(new Error("version conflict"), {
+            outcome: "failed",
+          });
+        },
+      }),
+    );
+    history().push(
+      step({
+        undo: async () => {
+          throw Object.assign(new Error("reply was lost"), {
+            outcome: "unknown",
+          });
+        },
+      }),
+    );
+    await expect(history().undo()).rejects.toThrow("reply was lost");
+    expect(history().past).toHaveLength(2);
+    expect(dropped).not.toHaveBeenCalled();
+  });
+
+  it("Native が承認を取り消せず段を残す時は知らせない", async () => {
+    history().push(
+      step({
+        undo: async () => {
+          throw new IpcInvokeError("history_replay", {
+            code: "NEX_EXISTENCE_SYNC_FAILED",
+            message: "NEX_EXISTENCE_SYNC_FAILED: version conflict",
+            retryable: true,
+            outcome: "failed",
+          });
+        },
+      }),
+    );
+    await expect(history().undo()).rejects.toThrow();
+    expect(history().past).toHaveLength(1);
+    expect(dropped).not.toHaveBeenCalled();
+  });
+
+  it("衝突しても残る段は知らせない", async () => {
+    history().push(
+      step({ retainOnVersionConflict: true, undo: async () => conflict() }),
+    );
+    await history().undo();
+    expect(history().past).toHaveLength(1);
+    expect(dropped).not.toHaveBeenCalled();
+  });
+
+  it.each(["undo", "redo"] as const)(
+    "残る段でも、%s の再生中に外の書込みが除いていれば知らせる",
+    async (direction) => {
+      history().push(
+        step({
+          retainOnVersionConflict: true,
+          [direction]: async () => {
+            history().invalidateForEntity("codex", "e");
+            conflict();
+          },
+        }),
+      );
+      if (direction === "redo") await history().undo();
+      await history()[direction]();
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([]);
+      expect(dropped).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("残る段は、やり直しの衝突でも知らせない", async () => {
+    history().push(
+      step({ retainOnVersionConflict: true, redo: async () => conflict() }),
+    );
+    await history().undo();
+    await history().redo();
+    expect(history().future).toHaveLength(1);
+    expect(dropped).not.toHaveBeenCalled();
+  });
+
+  it.each(["undo", "redo"] as const)(
+    "段が自分で知らせた衝突は、%s で段を外すが共通の知らせも帯も出さない",
+    async (direction) => {
+      const surfaced = vi.fn();
+      setUndoConflictHandler(surfaced);
+      history().push(
+        step({
+          [direction]: async () => {
+            throw Object.assign(new Error("tree plan version conflict"), {
+              historyNoticeHandled: true,
+            });
+          },
+        }),
+      );
+      if (direction === "redo") await history().undo();
+      await history()[direction]();
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([]);
+      expect(dropped).not.toHaveBeenCalled();
+      expect(surfaced).not.toHaveBeenCalled();
+      setUndoConflictHandler(null);
+    },
+  );
+
+  it.each(["undo", "redo"] as const)(
+    "帯だけを止める衝突は、%s で段を外し、共通の知らせは出して帯は出さない",
+    async (direction) => {
+      const surfaced = vi.fn();
+      setUndoConflictHandler(surfaced);
+      const command = step({
+        [direction]: async () => {
+          throw Object.assign(new Error("field version conflict"), {
+            historyConflictSurfaceSkipped: true,
+          });
+        },
+      });
+      history().push(command);
+      if (direction === "redo") await history().undo();
+      await history()[direction]();
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([]);
+      expect(dropped).toHaveBeenCalledExactlyOnceWith(command);
+      expect(surfaced).not.toHaveBeenCalled();
+      setUndoConflictHandler(null);
+    },
+  );
+
+  it("印の無い衝突は、今までどおり帯の処理を呼ぶ", async () => {
+    const surfaced = vi.fn();
+    setUndoConflictHandler(surfaced);
+    const command = step({ undo: async () => conflict() });
+    history().push(command);
+    await history().undo();
+    expect(surfaced).toHaveBeenCalledExactlyOnceWith(command);
+    setUndoConflictHandler(null);
+  });
+
+  it("版の衝突でない失敗では知らせない", async () => {
+    history().push(
+      step({
+        undo: async () => {
+          throw new Error("disk full");
+        },
+      }),
+    );
+    await expect(history().undo()).rejects.toThrow("disk full");
+    expect(dropped).not.toHaveBeenCalled();
+  });
+
+  it("再生中に履歴が全部消された時は知らせない", async () => {
+    history().push(
+      step({
+        undo: async () => {
+          history().clear();
+          conflict();
+        },
+      }),
+    );
+    await history().undo();
+    expect(dropped).not.toHaveBeenCalled();
+  });
+
+  it("再生中に外の書込みが段を除いていても、衝突なら知らせる", async () => {
+    history().push(
+      step({
+        undo: async () => {
+          history().invalidateForEntity("codex", "e");
+          conflict();
+        },
+      }),
+    );
+    await history().undo();
+    expect(history().past).toEqual([]);
+    expect(dropped).toHaveBeenCalledTimes(1);
   });
 });

@@ -25,6 +25,7 @@ import type {
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { bindInlineAiPrompt } from "./inlineAi/inlineAiPhaseBody";
+import { blockEnglishAb, buildAbMessages } from "./inlineAi/abSubmit";
 import { buildInlineAiContextForPane } from "@/features/editor/inlineAi/buildInlineAiContextForPane";
 import {
   captureEditorSendSnapshot,
@@ -88,15 +89,8 @@ import {
   computeTypewriterScrollLeft,
   verticalColumnCenterX,
 } from "@/features/editor/useTypewriterScroll";
-import {
-  rollbackInlineAiSession,
-  useInlineAiDiff,
-} from "@/features/editor/inlineAi/useInlineAiDiff";
-import { useAgentProseStaging } from "@/features/editor/inlineAi/useAgentProseStaging";
-import {
-  buildSystemPrompt as buildInlineSystemPrompt,
-  buildUserPrompt as buildInlineUserPrompt,
-} from "@/features/editor/inlineAi/inlineAiApi";
+import { rollbackInlineAiSession } from "@/features/editor/inlineAi/useInlineAiDiff";
+import { useEditorPaneInlineAi } from "./inlineAi/useEditorPaneInlineAi";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
   isSceneDisplayedInGroup,
@@ -617,6 +611,8 @@ export function EditorPane({
     persistedBindingHandlerRef,
     handleKeepExternalEdit,
     handleReloadExternalEdit,
+    stagedProseReloadRef,
+    ...inlineAiSave
   } = useEditorPaneSave({
     documentSession,
     activeLoadedDocumentKey,
@@ -641,11 +637,11 @@ export function EditorPane({
   );
   const togglePanel = useLayoutStore((s) => s.togglePanel);
 
-  const canEditCodexSemanticLink =
+  const isDatabaseScene =
     contentType === "scene" &&
     activeNode?.nodeType === "scene" &&
-    !isFileBacked &&
-    !readOnly;
+    !isFileBacked;
+  const canEditCodexSemanticLink = isDatabaseScene && !readOnly;
   const treeNodeType = activeNode?.nodeType === "note" ? "note" : "scene";
 
   const editor = useEditorPaneTipTap({
@@ -721,6 +717,7 @@ export function EditorPane({
   const mountedEditor =
     editorViewReady && isEditorViewReady(editor) ? editor : null;
   /** Mutating UI/global insertion may target only a successfully loaded body. */
+  // 詳細欄の生成にも、切替先の読み込みが済むまで再利用中の editor を渡さない。
   const loadedMountedEditor = inputProjectionReady ? mountedEditor : null;
   const writableMountedEditor = editorWritable ? loadedMountedEditor : null;
   useLayoutEffect(() => {
@@ -902,22 +899,21 @@ export function EditorPane({
   }, [mountedEditor]);
 
   // Register the primary editor in global store (for ChatPanel inserts).
+  // The right group of a split registers into its own slot.
   // Standalone mounts (Codex panel wide mode, identified by phaseIdOverride)
   // are NOT the primary scene editor and must not claim this slot — otherwise
   // two groupIndex=0 panes fight over it and chat inserts misroute.
   const setGlobalEditor = useEditorStore((s) => s.setEditor);
+  const setRightEditor = useEditorStore((s) => s.setRightEditor);
   useLayoutEffect(() => {
-    if (groupIndex !== 0 || phaseIdOverride !== undefined) return;
-    if (writableMountedEditor) {
-      setGlobalEditor(loadedMountedEditor);
-    } else {
-      setGlobalEditor(null);
-    }
-    return () => setGlobalEditor(null);
+    if (phaseIdOverride !== undefined) return;
+    const register = groupIndex === 0 ? setGlobalEditor : setRightEditor;
+    register(writableMountedEditor);
+    return () => register(null);
   }, [
-    loadedMountedEditor,
     writableMountedEditor,
     setGlobalEditor,
+    setRightEditor,
     groupIndex,
     phaseIdOverride,
   ]);
@@ -1290,39 +1286,31 @@ export function EditorPane({
       };
     }
   }, [verticalMode]);
-  const inlineAiDiff = useInlineAiDiff(
-    dbNativeEditor,
-    groupIndex,
-    inlineAiProjection,
-    usesSplitSceneInlineAi ? sceneDocumentKey : null,
-  );
-  const { generate, retry, showProvidedText } = inlineAiDiff;
-  // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを
-  // 所有するペイン (activeEditor === このペインの editor) でだけ Toolbar を出す。
-  const inlineAiOwnerEditor = useInlineAiStore((s) => s.activeEditor);
-  const isInlineAiOwner =
-    inlineAiOwnerEditor != null && inlineAiOwnerEditor === editor;
-  const { acceptWithStaging, rejectWithStaging } = useAgentProseStaging(
+  const inlineAi = useEditorPaneInlineAi({
+    editor,
     dbNativeEditor,
     nodeId,
-    inlineAiDiff,
-    usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
-  );
-  // inline-AI がこのペインで生成/プレビュー中 (非 idle = 未 accept のテキスト
-  // が doc に入っている) は、arm 済みの autosave タイマーも解除する。
-  // onUpdate の gate は「新規 schedule の抑止」しかせず、直前の編集で arm
-  // 済みのタイマーは発火して未 accept のプレビュー本文ごと persist して
-  // しまう (無帰属 AI テキストの焼き込み + version bump)。accept/reject で
-  // idle に戻ると reset+dispatch の onUpdate が改めて schedule するので、
-  // ここで消した「打鍵分の保存」は取りこぼされない。
-  // saveLatestFn 側でも同じ owner 判定を行うため、unmount flush / workspace
-  // quiesce を含む全てのこのペイン経由の保存入口でプレビューを拒否する。
-  const inlineAiStatus = useInlineAiStore((s) => s.status);
-  useEffect(() => {
-    if (inlineAiStatus !== "idle" && inlineAiOwnerEditor === editor) {
-      cancel();
-    }
-  }, [inlineAiStatus, inlineAiOwnerEditor, editor, cancel]);
+    groupIndex,
+    inlineAiProjection,
+    splitSceneKey: usesSplitSceneInlineAi ? sceneDocumentKey : null,
+    stagingGroup:
+      usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
+    isDatabaseScene,
+    prepareSave: inlineAiSave.prepareSave,
+    captureSave: mutationGate.captureSave,
+    persistStagedProse: inlineAiSave.persistStagedProse,
+    reloadStagedProse: inlineAiSave.reloadStagedProse,
+    cancel,
+    isDirtyRef,
+    schedule,
+  });
+  const {
+    generate,
+    retry,
+    showProvidedText,
+    acceptWithStaging,
+    rejectWithStaging,
+  } = inlineAi;
   useEffect(() => {
     if (hasExternalConflict) pause();
     else resume();
@@ -1470,6 +1458,7 @@ export function EditorPane({
     phaseResolutionMode,
     activeDocumentStateKey,
     externalReloadNonce,
+    stagedProseReloadRef,
     inputTargetProjectionKey,
     effectiveInputScopeKey,
     editorRef,
@@ -1520,7 +1509,7 @@ export function EditorPane({
     loadedDocumentKeyRef,
     editorInstanceIdRef,
     mutationGate,
-    loadFailure,
+    loadFailure: loadFailure?.choice ? null : loadFailure,
     flush,
     setChronicleEventTitle,
   });
@@ -1625,6 +1614,8 @@ export function EditorPane({
         return;
       }
       const lang = getCurrentProjectLanguage();
+      // 英語の作品の指示文が読めなければ、判定や送信の前に止めて知らせる。
+      if (blockEnglishAb(lang)) return;
       // hidden（AI に秘匿）の Codex を除く判定が DB を引くので非同期。送信時点の
       // 選択・文書・projection を控え、判定の間に変わっていたら今の状態で 1 回だけ
       // 作り直す（別の文書へ移ったときは送らない）。適用先の範囲は context を作った
@@ -1652,16 +1643,7 @@ export function EditorPane({
           inputProjectionKeyRef.current === snapshot.projectionKey,
         run: (context, snapshot) => {
           const { from, to, projectionKey, doc: documentSnapshot } = snapshot;
-          const messages: AbInlineState["messages"] = [
-            {
-              role: "system",
-              content: buildInlineSystemPrompt(command, context, lang),
-            },
-            {
-              role: "user",
-              content: buildInlineUserPrompt(command, context, lang),
-            },
-          ];
+          const messages = buildAbMessages(command, context, lang);
           const isReplace = command.mode === "replace" && from !== to;
           bindInlineAiPrompt(messages, loadedDocumentKeyRef.current);
           setAbInline({
@@ -1815,7 +1797,7 @@ export function EditorPane({
           onPanelLayoutChanged={handlePanelLayoutChanged}
           contentAreaProps={editorContentAreaProps}
           sceneId={nodeId}
-          editor={editor}
+          editor={loadedMountedEditor}
           setMentionPopup={setMentionPopupState}
           beatDragDrop={beatDragDrop}
         />
@@ -1845,9 +1827,11 @@ export function EditorPane({
           onAdoptAb={handleAdoptAb}
           onAccept={acceptWithStaging}
           onReject={rejectWithStaging}
+          onDefer={inlineAi.deferWithStaging}
+          inlineAiApplying={inlineAi.isApplyingStagedProse}
           onRetry={retry}
           anchorRef={editorContainerRef}
-          isInlineAiOwner={isInlineAiOwner}
+          isInlineAiOwner={inlineAi.isInlineAiOwner}
           mentionPopup={mentionPopup}
           mentionIndex={mentionIndex}
           onMentionSelect={handleMentionSelect}
@@ -1881,7 +1865,7 @@ export function EditorPane({
       >
         <SceneMetaPanel
           sceneId={nodeId}
-          editor={editor}
+          editor={loadedMountedEditor}
           setMentionPopup={setMentionPopupState}
           embeddedInPhoneSheet
         />

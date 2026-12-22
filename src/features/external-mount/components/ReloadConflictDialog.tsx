@@ -14,13 +14,9 @@ export function ReloadConflictDialog() {
   const pendingCount = useExternalRootStore((s) => s.conflicts.length);
 
   return (
-    <Dialog
-      open={conflict != null}
-      onOpenChange={(open) => {
-        if (!open) useExternalRootStore.getState().shiftConflict();
-      }}
-    >
-      <DialogContent className="max-w-md">
+    // 答えるまで閉じない（閉じて捨てると、次の書き戻しが外の本文を消す）。
+    <Dialog open={conflict != null}>
+      <DialogContent className="max-w-md" showClose={false}>
         <DialogHeader>
           <DialogTitle>{t("externalMount.conflictTitle")}</DialogTitle>
         </DialogHeader>

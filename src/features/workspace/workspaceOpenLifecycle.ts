@@ -1,11 +1,18 @@
 import i18next from "@/lib/i18n";
-import { invoke } from "@/lib/tauri";
+import { invoke, isUnsettledSaveError } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import { toast } from "sonner";
 import {
+  beginSwitchAttempt,
+  notifySwitchFailure,
+} from "@/application/lifecycle/switchBlockedNotice";
+import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
+import { workspaceOpenErrorText } from "./workspaceOpenErrorText";
+import {
   beginWorkspaceSwitch,
   endWorkspaceSwitch,
+  invalidateWorkspaceBindingForLifecycle,
 } from "@/features/timelapse/recorder";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
 import {
@@ -21,16 +28,27 @@ import {
 import { setImeExportRefreshPaused } from "@/features/ime/scheduler";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { type QuiescenceLease } from "@/application/lifecycle/quiescenceLease";
-import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { guardInlineAiBeforeLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { clearRetainedEditorRecoveryDraftsForScopeChange } from "@/features/editor/editorSaveRegistry";
 import {
   acquireWorkspaceProjectLoadLease,
   type WorkspaceProjectLoadLease,
 } from "@/features/project/projectLoadGate";
 import { hydrateWorkspaceStores } from "@/application/workspace/workspaceHydration";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getCurrentProjectId,
+  getLoadedProjectId,
+  subscribeCurrentProjectChange,
+} from "@/application/project/currentProjectAuthority";
 import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspaceScheduleQuiescence";
 import type { GlobalSettings } from "@/lib/globalSettings/GlobalSettings";
+import {
+  describeSwitchError,
+  describeSwitchErrorKind,
+  isLifecycleTraceEnabled,
+  reportWorkspaceSwitchFailure,
+  type LifecycleInterruptionKind,
+} from "@/application/lifecycle/lifecycleTrace";
 import {
   beginWorkspaceOpenTrace,
   getActiveWorkspaceOpenTrace,
@@ -55,7 +73,9 @@ import type { WorkspaceState } from "./workspaceState";
 import {
   beginExplicitWorkspaceHydration,
   cancelExplicitWorkspaceHydration,
+  captureSaveRefusalScope,
   isExplicitWorkspaceHydrationCurrent,
+  isSameLifecycleBinding,
   noteExplicitWorkspaceHydration,
   resolveExplicitWorkspaceHydrationReadyProof,
 } from "./workspaceLifecycleProjection";
@@ -84,14 +104,16 @@ export function createWorkspaceOpenHandler(
       toast.info(i18next.t("workspace.openInProgress"));
       return "in-progress";
     }
+    const attempt = beginSwitchAttempt();
     const trace =
       getActiveWorkspaceOpenTrace() ?? beginWorkspaceOpenTrace(source);
-    if (guardInlineAiPending()) {
+    if (guardInlineAiBeforeLeave()) {
       trace.fail();
       return "blocked";
     }
     openWorkspaceInFlight = true;
-    const previousWorkspaceHydrated = get().workspaceHydrated;
+    const previous = get();
+    const previousWorkspaceHydrated = previous.workspaceHydrated;
     const previousImeWorkspaceIdentity = getCurrentImeWorkspaceIdentity();
     const previousProjectId = getCurrentProjectId();
     let swapDone = false;
@@ -102,16 +124,31 @@ export function createWorkspaceOpenHandler(
     let projectLoadLease: WorkspaceProjectLoadLease | null = null;
     let quiescenceLease: QuiescenceLease | null = null;
     let nativeOpenRequested = false;
+    let panelCloseBlocked = false;
+    let blocked: Error | undefined;
+    const scope = captureSaveRefusalScope(get, getLoadedProjectId);
+    // 照合点の間に元の作品へ戻っても、交替した時点で当回の対象を失う。
+    const stopWatchingProject = subscribeCurrentProjectChange(scope);
+    let saveRefused = false;
+    // Whether the replacement scope hydrated, and the error an open threw (if any).
+    let switchHydrated = false;
+    let openThrew: { readonly error: unknown } | null = null;
+    // 生成中の応答の中断を断られた時は、lease も native の open も始まっていないので報告しない。
+    let openDeclined = false;
+    // The interruption that ends the hydration, named just before its throw (for errorKind).
+    let interruption: LifecycleInterruptionKind | null = null;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
       const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
       if (stopDecision !== true && !(await stopDecision)) {
+        openDeclined = true;
         trace.fail();
         return "blocked";
       }
       quiescenceLease = await acquireQuiescenceLeaseAfterTimelapseGenesis(
         "workspace-open",
         {
+          allowDegraded: true,
           transition: createWorkspaceOpenTransition(
             {
               workspacePath: get().activeWorkspacePath,
@@ -138,11 +175,19 @@ export function createWorkspaceOpenHandler(
       // Exclude new Project loads, invalidate every load bound to the old DB,
       // and await the complete load operation before quiescing/switching. The
       // lease remains held through initCurrentProject + identity publication.
+      // The gate's two marks are for the journey only: both are made, or neither, by the opt-in.
+      const gateMarks = isLifecycleTraceEnabled();
+      if (gateMarks) {
+        performance.mark("grimodex.workspaceOpen.gate.enter");
+      }
       projectLoadLease = await runWorkspaceOpenTraceStep(
         trace,
         "project-load-gate",
         () => acquireWorkspaceProjectLoadLease(invalidateWorkspaceProjectLoads),
       );
+      if (gateMarks) {
+        performance.mark("grimodex.workspaceOpen.gate.exit");
+      }
       // DB コマンドの async 化 (M3) で save と open_workspace が並行しうる。
       // swap を跨いだ in-flight write が旧 workspace の内容を新 workspace の
       // DB に落とさないよう、切替前に書き込みを静止させる:
@@ -159,6 +204,7 @@ export function createWorkspaceOpenHandler(
       // have now settled. Keep the old identity published until this point so
       // an interrupted create/update can complete or roll back against the
       // database it actually owns; only the native swap window is unbound.
+      scope("before-unbind");
       setCurrentImeWorkspaceIdentity(null);
       // 切替開始 (r5 状態機械): recorder のキュー破棄 + 束縛無効化。切替中の
       // flush 再試行が open 完了後に新 workspace の hash chain へ旧イベントを
@@ -185,9 +231,27 @@ export function createWorkspaceOpenHandler(
         void compositionReady.catch(() => undefined);
         nativeOpenRequested = true;
         const nativeOpenOutcome = applyNativeOpenOutcome(
-          await runWorkspaceOpenTraceStep(trace, "native-ipc", () =>
-            invoke<NativeWorkspaceOpenResult>("open_workspace", { path }),
-          ),
+          await runWorkspaceOpenTraceStep(trace, "native-ipc", async () => {
+            const before = get();
+            scope();
+            try {
+              return await invoke<NativeWorkspaceOpenResult>("open_workspace", {
+                path,
+              });
+            } catch (error) {
+              if (isUnsettledSaveError(error, "open_workspace")) {
+                saveRefused = true;
+                scope(error);
+              } else if (isPanelWindowsStillOpenError(error)) {
+                panelCloseBlocked = true;
+                // 静止の前に控えた束縛と、見えている lifecycle が同じ時だけ、境界の前とみなす。
+                nativeOpenRequested = ![before, get()].every((state) =>
+                  isSameLifecycleBinding(previous, state),
+                );
+              }
+              throw error;
+            }
+          }),
           path,
         );
         if (nativeOpenOutcome.kind === "not-admitted") {
@@ -195,6 +259,21 @@ export function createWorkspaceOpenHandler(
           // concurrent owner may still be draining/replacing the workspace,
           // so never restore hydration, IME, recorder, or the old binding.
           swapDone = true;
+          cancelExplicitWorkspaceHydration(true);
+          invalidateWorkspaceBindingForLifecycle();
+          // この open の前の identity か、完了済み open の identity と一致する IME identity は外す
+          // （保存拒否の照合不能の枝と同じ条件）。
+          const { completedOpen } = scope();
+          const restoredIdentity = getCurrentImeWorkspaceIdentity();
+          if (
+            (restoredIdentity?.path === previous.activeWorkspacePath &&
+              restoredIdentity.openRevision ===
+                previous.workspaceOpenRevision) ||
+            (completedOpen &&
+              restoredIdentity?.path === completedOpen.workspacePath &&
+              restoredIdentity.openRevision === completedOpen.openRevision)
+          )
+            setCurrentImeWorkspaceIdentity(null);
           set({
             view: "launcher",
             workspaceSwitchInProgress: false,
@@ -250,6 +329,8 @@ export function createWorkspaceOpenHandler(
         // before the IPC boundary may restore the old recorder binding;
         // admitted/unknown Native failures must remain fail-closed until the
         // lifecycle snapshot proves an exact Unchanged result.
+        // 別窓が閉じず Main が Native の前に断った時は、境界の前の失敗に当たる。
+        if (saveRefused) nativeOpenRequested = !scope().valid;
         endWorkspaceSwitch({
           restoreBinding: !swapDone && !nativeOpenRequested,
         });
@@ -313,6 +394,7 @@ export function createWorkspaceOpenHandler(
         hydrationEvidence &&
         !isExplicitWorkspaceHydrationCurrent(hydrationEvidence)
       ) {
+        interruption = "superseded";
         throw new Error(
           "Workspace hydration was superseded before authority publication",
         );
@@ -345,6 +427,7 @@ export function createWorkspaceOpenHandler(
               lifecycle.workspaceLifecycleActivation !== "ready" ||
               lifecycle.workspaceLifecycleBindingToken !== ready.bindingToken))
         ) {
+          interruption = "lifecycle_changed";
           throw new Error(
             "Native lifecycle changed before explicit workspace hydration completed",
           );
@@ -379,16 +462,61 @@ export function createWorkspaceOpenHandler(
       // post-swap hydration failures keep them available to the RecoveryShell.
       clearRetainedEditorRecoveryDraftsForScopeChange();
       quiescenceLease.transition?.advance("new-scope-hydrated");
+      switchHydrated = true;
       authorityPublishSpan.finish();
       return "opened";
     } catch (e) {
       trace.fail();
+      openThrew = { error: e };
+      if (saveRefused) {
+        const { attached, same, valid, completedOpen } = scope();
+        const error = i18next.t("workspace.switchBlockedBySave");
+        const state = get();
+        const explain = attached && !state.error;
+        if (valid) {
+          setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
+          set({ workspaceHydrated: true });
+        } else if (state.view !== "recovery") {
+          // 再 Open 後も Ready 未着なら status は回復時のまま。実際の回復画面だけを残す。
+          // Ready が切替印を下ろしても、当回の lease は finally まで残る。
+          cancelExplicitWorkspaceHydration(true);
+          invalidateWorkspaceBindingForLifecycle();
+          const identity = getCurrentImeWorkspaceIdentity();
+          if (
+            (identity?.path === previous.activeWorkspacePath &&
+              identity.openRevision === previous.workspaceOpenRevision) ||
+            (completedOpen &&
+              identity?.path === completedOpen.workspacePath &&
+              identity.openRevision === completedOpen.openRevision)
+          )
+            setCurrentImeWorkspaceIdentity(null);
+          // Native 未発行の切替先を回復画面の再試行先にしない。
+          set({
+            view: "launcher",
+            activeWorkspacePath: null,
+            activeWorkspaceId: null,
+            activeWorkspaceName: null,
+            ...(explain && { error }),
+            workspaceHydrated: false,
+            workspaceSwitchInProgress:
+              state.workspaceLifecycleStatus === "transition",
+            recoveryShell: null,
+          });
+        }
+        if (same && (valid || explain)) toast.error(error);
+        return "failed";
+      }
       cancelExplicitWorkspaceHydration();
       // open 失敗時も recorder への命令的な復帰はしない (r5)。束縛の扱いは
       // swap を括る endWorkspaceSwitch({restoreBinding}) が一元的に決めた。
       // swap 後の後続処理の失敗では束縛は無効のまま = 次の正規 rebind まで
       // イベントは warn 付きで破棄される (誤束縛での混入より安全側)。
-      const error = e instanceof Error ? e.message : String(e);
+      const error = panelCloseBlocked
+        ? i18next.t("workspace.switchBlockedByPanelWindow")
+        : e instanceof Error
+          ? e.message
+          : String(e);
+      if (panelCloseBlocked) toast.error(error);
       if (swapDone && openResult && targetOpenRevision !== null) {
         // Native authority has already changed. Publish the target session's
         // metadata even though hydration failed, so every renderer guard sees
@@ -440,12 +568,57 @@ export function createWorkspaceOpenHandler(
           workspaceHydrated: previousWorkspaceHydrated,
           ...(get().view === "loading" ? { view: "launcher" as const } : {}),
         });
+        // 執筆画面には `error` を出す場所が無いので、ここで知らせる。
+        // 別窓を閉じられなかった中止は、上で専用の文を出し済み。
+        if (!panelCloseBlocked && get().view === "editor") {
+          if (e instanceof Error && e.name === "StrictQuiescenceError") {
+            blocked = e;
+          } else {
+            toast.error(workspaceOpenErrorText(error, (key) => i18next.t(key)));
+          }
+        }
       }
       if (!swapDone && !nativeOpenRequested && previousWorkspaceHydrated) {
         setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
       }
       return "failed";
     } finally {
+      // Every exit that did not hydrate is reported once, for the journey only, except a
+      // refusal to stop the running reply (no open began then). With the gate closed
+      // nothing here is evaluated, and a failing report never changes the open's result.
+      if (!switchHydrated && !openDeclined && isLifecycleTraceEnabled()) {
+        try {
+          reportWorkspaceSwitchFailure(
+            createWorkspaceOpenTransition(
+              {
+                workspacePath: previous.activeWorkspacePath,
+                workspaceOpenRevision: previous.workspaceOpenRevision,
+                projectId: previousProjectId,
+              },
+              path,
+            ),
+            {
+              outcome: openThrew === null ? "returned" : "threw",
+              ...describeSwitchError(openThrew?.error),
+              errorKind:
+                openThrew === null
+                  ? null
+                  : describeSwitchErrorKind(openThrew.error, interruption),
+              view: get().view,
+              switchInProgress: get().workspaceSwitchInProgress,
+              leaseAcquired: quiescenceLease !== null,
+              projectLoadGateAcquired: projectLoadLease !== null,
+              nativeOpenRequested,
+              swapDone,
+              saveRefused,
+              panelCloseBlocked,
+            },
+          );
+        } catch {
+          // Observability must never change the open's result.
+        }
+      }
+      stopWatchingProject();
       projectLoadLease?.release();
       quiescenceLease?.release();
       if (
@@ -458,6 +631,16 @@ export function createWorkspaceOpenHandler(
         setImeExportRefreshPaused(false);
       }
       openWorkspaceInFlight = false;
+      if (blocked) {
+        // lease の解除で入力欄の参加者が戻ってから、知らせの写しを取る。
+        await Promise.resolve();
+        notifySwitchFailure(
+          blocked,
+          i18next.t("autoSave.unresolvedChanges"),
+          () => get().openWorkspace(path, source),
+          attempt,
+        );
+      }
     }
   };
 }

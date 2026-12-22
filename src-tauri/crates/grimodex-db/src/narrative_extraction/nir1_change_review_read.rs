@@ -9,6 +9,7 @@ use grimodex_core::narrative_identity_diff::{
     diff_identity_objects, IdentityDiffChange, IdentityDiffObject,
 };
 use grimodex_core::narrative_nir1::EntityRelationBundle;
+use grimodex_core::narrative_object_identity::ObjectIdentityKind;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -313,7 +314,7 @@ fn read_previous_identity_objects(
 fn evidence_by_identity(bundle: &EntityRelationBundle) -> HashMap<String, Vec<EvidenceRecord>> {
     let entities = bundle.entities.iter().map(|entity| {
         (
-            format!("codex:{}", entity.entity_id),
+            ObjectIdentityKind::Entity.key(&entity.entity_id),
             entity
                 .evidence
                 .iter()
@@ -327,10 +328,12 @@ fn evidence_by_identity(bundle: &EntityRelationBundle) -> HashMap<String, Vec<Ev
         )
     });
     // Relations store evidence IDs only; the typed bundle contains no Evidence bodies to compare.
-    let relations = bundle
-        .relations
-        .iter()
-        .map(|relation| (format!("codex-relation:{}", relation.edge_id), Vec::new()));
+    let relations = bundle.relations.iter().map(|relation| {
+        (
+            ObjectIdentityKind::Relation.key(&relation.edge_id),
+            Vec::new(),
+        )
+    });
     entities.chain(relations).collect()
 }
 
@@ -951,6 +954,9 @@ mod tests {
             "codex:nir1-alice",
             "codex:missing",
             "codex-relation:nir1-edge",
+            "codex-phase:nir1-alice",
+            "codex-state-change:nir1-alice",
+            "unknown:nir1-alice",
         ] {
             let (changes, withheld) = db.with_read_transaction(|conn| {
                 evidence_changes_for_object(conn, "default-project", identity, &evidence, &evidence)

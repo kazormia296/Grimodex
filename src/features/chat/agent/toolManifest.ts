@@ -25,6 +25,7 @@ export interface AgentToolManifestEntry {
   requiredPolicy: string | null;
   allowedChannels: readonly string[];
   requiresUserConfirmation: boolean;
+  confirmationResolver?: "field-authority";
 }
 
 export function validateAgentToolManifest(

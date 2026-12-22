@@ -3,6 +3,9 @@ import { getSchema } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { EditorState } from "@tiptap/pm/state";
 import { describe, expect, it } from "vitest";
+import { GeneratedProseBlockNode } from "@/features/editor/GeneratedProseBlockNode";
+import { SceneBeatNode } from "@/features/editor/SceneBeatNode";
+import { SceneBreakNode } from "@/features/editor/SceneBreakNode";
 import { replayEditorSteps, type ReplayEvent } from "./replayEngine";
 import { buildReplayStart } from "./replayStart";
 
@@ -76,6 +79,39 @@ describe("buildReplayStart snapshot payload compatibility", () => {
         },
       ],
     });
+  });
+
+  it.each([
+    ["sceneBreak", '<div class="scene-break">* * *</div>', ""],
+    [
+      "sceneBeat",
+      '<div data-type="scene-beat" class="scene-beat">Beat</div>',
+      "Beat",
+    ],
+    [
+      "generatedProseBlock",
+      '<div data-type="generated-prose-block" class="generated-prose-block"><p>Prose</p></div>',
+      "Prose",
+    ],
+  ])("decodes a legacy editor div for %s", (nodeName, html, text) => {
+    const editorSchema = getSchema([
+      StarterKit,
+      SceneBreakNode,
+      SceneBeatNode,
+      GeneratedProseBlockNode,
+    ]);
+    const { initialDoc } = buildReplayStart(editorSchema, [], snapshot(html));
+    expect(initialDoc.firstChild?.type.name).toBe(nodeName);
+    expect(initialDoc.textContent).toBe(text);
+  });
+
+  it.each([
+    "<div>literal</div>",
+    '<div class="scene-break-example">literal</div>',
+    `<div title='class="scene-break"'>literal</div>`,
+  ])("keeps an unrecognized leading div literal (%s)", (text) => {
+    const { initialDoc } = buildReplayStart(schema, [], snapshot(text));
+    expect(initialDoc.textContent).toBe(text);
   });
 
   it("treats legacy plain text as text rather than markup", () => {

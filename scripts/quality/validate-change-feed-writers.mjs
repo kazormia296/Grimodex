@@ -250,6 +250,8 @@ const ELECTRON_MUTATING_ROUTES = [
   "agent_write_bundle",
   "agent_propose_scene_body",
   "agent_accept_prose_stage",
+  "agent_apply_prose_stage",
+  "agent_revert_prose_stage",
   "agent_discard_prose_stage",
   "agent_apply_undo_journal",
   "agent_foreshadow_create",
@@ -338,6 +340,7 @@ const MATRIX_ADDRESSING = new Set(["independent-key", "aggregate-path"]);
 
 export const KNOWN_CHANGE_FEED_ROUTES = Object.freeze([
   ...pairedElectronRoutes(ELECTRON_MUTATING_ROUTES),
+  { surface: "electron-ipc", name: "ai_tree_dialog_apply" },
   ...MCP_MUTATING_ROUTES.map((name) => ({ surface: "mcp-tool", name })),
   { surface: "internal", name: "apply_commit" },
 ]);
@@ -731,7 +734,10 @@ function validateRoutes(operation, repoRoot, errors, routeOwners, sourceCache) {
       .map((route) => route.name),
   );
   for (const name of ipcNames) {
-    if (!napiNames.has(name)) {
+    // The dialog and the tool share the same Native writer in this operation.
+    const nativeName =
+      name === "ai_tree_dialog_apply" ? "ai_tree_plan_apply" : name;
+    if (!napiNames.has(nativeName)) {
       errors.push(
         `${label} Electron IPC route ${name} has no paired N-API route`,
       );

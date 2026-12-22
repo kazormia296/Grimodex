@@ -1,9 +1,13 @@
 import * as chatApi from "@/features/chat/chatApi";
+import { cliFailureText } from "@/features/chat/cliFailureText";
+// 失敗の文の識別子と訳は、初期の経路で登録する（遅延側から読むと chunk が割れて、動的 import の一覧が増えるため）。
+import "@/features/chat/cliFailureTranslations";
 import { aiFailureText } from "@/features/profile-egress/profileEgressAiStop";
 import i18next from "@/lib/i18n";
 import { rootCause } from "@/lib/debugLog";
 import { isD2aEgressDenied } from "@/lib/tauri";
 import type { ProjectContext } from "@/features/chat/contextBuilder";
+import { isCodexContextReadError } from "@/features/chat/context/codexContextReadError";
 import { isTruncatedStopReason } from "@/features/chat/agent/agentTypes";
 import type { CodexAppItem } from "@/features/chat/codexAppApi";
 import { useAiSettingsStore } from "@/features/chat/store";
@@ -16,6 +20,23 @@ import { readDocumentRuntimeTarget } from "@/runtime/runtimeDocumentTarget";
 
 /** 429（レート制限）で streaming 送信を自動リトライする最大回数。 */
 export const MAX_RATE_LIMIT_RETRIES = 3;
+
+export function turnFailure(error: unknown) {
+  if (isCodexContextReadError(error)) {
+    return { kind: "context" as const, msg: i18next.t("common.error") };
+  }
+  return {
+    kind: classifyError(error),
+    msg: error instanceof Error ? error.message : String(error),
+  };
+}
+
+export function chatFailure(error: unknown) {
+  const { kind, msg } = turnFailure(error);
+  if (kind === "context") return { msg, fixed: null, kind };
+  const fixed = cliFailureText(msg);
+  return { msg, fixed, kind: fixed ? null : kind };
+}
 
 export function classifyError(
   e: unknown,
@@ -52,6 +73,7 @@ export function aiFailureToastText(key: string, message: string): string {
  * DR-DA2B-R5). Any other error keeps its message.
  */
 export function turnErrorText(error: unknown): string {
+  if (isCodexContextReadError(error)) return i18next.t("common.error");
   if (isD2aEgressDenied(error)) return rootCause(error);
   return error instanceof Error ? error.message : String(error);
 }

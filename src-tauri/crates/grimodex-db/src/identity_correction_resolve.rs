@@ -21,6 +21,15 @@ pub struct ResolveSurfacesResult {
 #[serde(rename_all = "camelCase")]
 pub struct SurfaceResolution {
     pub by_scene: Vec<SceneResolution>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_entries: Vec<ExcludedEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcludedEntry {
+    pub entry_id: String,
+    pub rule_revision_id: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -75,75 +84,106 @@ struct Rule {
     revision_id: String,
     scope: RuleScope,
     scene_id: Option<String>,
-    surface_key: String,
     entry_id: String,
     target: TargetEntry,
+    excludes_entry: bool,
 }
 
-/// Resolves only surface-binding rules. Results are positionally aligned with inputs and their
+/// Current surface rules for one project, loaded for a single read request.
+pub struct SurfaceRules {
+    by_surface: HashMap<String, Vec<Rule>>,
+}
+
+impl SurfaceRules {
+    pub fn load(conn: &Connection, project_id: &str) -> anyhow::Result<Self> {
+        let mut statement = conn.prepare(
+            "SELECT revision.id,
+                    revision.scope_kind,
+                    revision.scope_scene_id,
+                    revision.surface_text,
+                    revision.entry_id,
+                    target.project_id AS target_project_id,
+                    revision.kind
+               FROM identity_correction_rule_revisions revision
+               LEFT JOIN codex_entries target ON target.id = revision.entry_id
+              WHERE revision.project_id = ?1
+                AND revision.state = 'active'
+                AND revision.kind IN ('must-link-surface', 'cannot-link-surface')
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM identity_correction_rule_revisions successor
+                     WHERE successor.project_id = revision.project_id
+                       AND successor.supersedes_revision_id = revision.id
+                )
+              ORDER BY revision.id",
+        )?;
+        let rows = statement.query_map(params![project_id], |row| {
+            let scope_kind: String = row.get(1)?;
+            let target_project_id: Option<String> = row.get(5)?;
+            let revision_id = row.get(0)?;
+            let scene_id = row.get(2)?;
+            let surface_key = normalize_surface(&row.get::<_, String>(3)?);
+            Ok((
+                surface_key,
+                Rule {
+                    revision_id,
+                    scope: if scope_kind == "exact" {
+                        RuleScope::Scene
+                    } else {
+                        RuleScope::Project
+                    },
+                    scene_id,
+                    entry_id: row.get(4)?,
+                    target: match target_project_id.as_deref() {
+                        None => TargetEntry::Deleted,
+                        Some(target_project) if target_project == project_id => {
+                            TargetEntry::Present
+                        }
+                        Some(_) => TargetEntry::OtherProject,
+                    },
+                    excludes_entry: row.get::<_, String>(6)? == "cannot-link-surface",
+                },
+            ))
+        })?;
+
+        let mut by_surface: HashMap<String, Vec<Rule>> = HashMap::new();
+        for row in rows {
+            let (surface_key, rule) = row?;
+            by_surface.entry(surface_key).or_default().push(rule);
+        }
+        Ok(Self { by_surface })
+    }
+
+    /// Resolve positive rules only. The caller verifies that a supplied scene belongs to the project.
+    pub fn resolve_binding(&self, surface: &str, scene_id: Option<&str>) -> BindingResolution {
+        resolve_binding(self.matching(surface).iter(), scene_id, |_| {})
+    }
+
+    pub(crate) fn surface_keys(&self) -> impl Iterator<Item = &str> {
+        self.by_surface.keys().map(String::as_str)
+    }
+
+    fn matching(&self, surface: &str) -> &[Rule] {
+        self.by_surface
+            .get(&normalize_surface(surface))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+/// Resolves surface bindings and exclusions. Results are positionally aligned with inputs and their
 /// scene IDs; stored surface text and reasons remain inside the native database layer.
 pub fn resolve_surfaces(
     conn: &Connection,
     project_id: &str,
     inputs: &[SurfaceInput],
 ) -> anyhow::Result<ResolveSurfacesResult> {
-    let mut statement = conn.prepare(
-        "SELECT revision.id,
-                revision.scope_kind,
-                revision.scope_scene_id,
-                revision.surface_text,
-                revision.entry_id,
-                target.project_id AS target_project_id
-           FROM identity_correction_rule_revisions revision
-           LEFT JOIN codex_entries target ON target.id = revision.entry_id
-          WHERE revision.project_id = ?1
-            AND revision.state = 'active'
-            AND revision.kind = 'must-link-surface'
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM identity_correction_rule_revisions successor
-                 WHERE successor.project_id = revision.project_id
-                   AND successor.supersedes_revision_id = revision.id
-            )
-          ORDER BY revision.id",
-    )?;
-    let rules = statement
-        .query_map(params![project_id], |row| {
-            let scope_kind: String = row.get(1)?;
-            let target_project_id: Option<String> = row.get(5)?;
-            Ok(Rule {
-                revision_id: row.get(0)?,
-                scope: if scope_kind == "exact" {
-                    RuleScope::Scene
-                } else {
-                    RuleScope::Project
-                },
-                scene_id: row.get(2)?,
-                surface_key: normalize_surface(&row.get::<_, String>(3)?),
-                entry_id: row.get(4)?,
-                target: match target_project_id.as_deref() {
-                    None => TargetEntry::Deleted,
-                    Some(target_project) if target_project == project_id => TargetEntry::Present,
-                    Some(_) => TargetEntry::OtherProject,
-                },
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut rules_by_surface: HashMap<&str, Vec<&Rule>> = HashMap::new();
-    for rule in &rules {
-        rules_by_surface
-            .entry(rule.surface_key.as_str())
-            .or_default()
-            .push(rule);
-    }
-
+    let rules = SurfaceRules::load(conn, project_id)?;
     let mut deleted_rule_ids = BTreeSet::new();
     let mut other_project_rule_ids = BTreeSet::new();
     let mut resolutions = Vec::with_capacity(inputs.len());
 
     for input in inputs {
-        let surface_key = normalize_surface(&input.surface);
         let contexts: Vec<Option<&str>> = if input.scene_ids.is_empty() {
             vec![None]
         } else {
@@ -154,73 +194,46 @@ pub fn resolve_surfaces(
                 .collect()
         };
         let mut by_scene = Vec::with_capacity(contexts.len());
-        let surface_rules = rules_by_surface
-            .get(surface_key.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let surface_rules = rules.matching(&input.surface);
+        let mut excluded_entry_ids = BTreeSet::new();
+        let excluded_entries = surface_rules
+            .iter()
+            .filter(|rule| {
+                rule.excludes_entry
+                    && rule.target == TargetEntry::Present
+                    && excluded_entry_ids.insert(rule.entry_id.as_str())
+            })
+            .map(|rule| ExcludedEntry {
+                entry_id: rule.entry_id.clone(),
+                rule_revision_id: rule.revision_id.clone(),
+            })
+            .collect();
 
         for scene_id in contexts {
-            let mut candidates = Vec::new();
-            // A scene exception overrides the project rule even when its target
-            // is gone: the scene then stays unbound instead of falling back.
-            let mut scene_exception = false;
-            for &rule in surface_rules
-                .iter()
-                .filter(|rule| applies_to_scene(rule, scene_id))
-            {
-                scene_exception |= rule.scope == RuleScope::Scene;
-                match rule.target {
-                    TargetEntry::Present => candidates.push(rule),
+            let outcome = resolve_binding(
+                surface_rules
+                    .iter()
+                    .filter(|rule| !excluded_entry_ids.contains(rule.entry_id.as_str())),
+                scene_id,
+                |rule| match rule.target {
                     TargetEntry::Deleted => {
                         deleted_rule_ids.insert(rule.revision_id.as_str());
                     }
                     TargetEntry::OtherProject => {
                         other_project_rule_ids.insert(rule.revision_id.as_str());
                     }
-                }
-            }
-
-            if scene_exception {
-                candidates.retain(|rule| rule.scope == RuleScope::Scene);
-            }
-            let outcome = if candidates.is_empty() {
-                BindingResolution::None
-            } else {
-                let entries = candidates
-                    .iter()
-                    .map(|rule| rule.entry_id.as_str())
-                    .collect::<BTreeSet<_>>();
-                if entries.len() > 1 {
-                    let mut rule_revision_ids = candidates
-                        .iter()
-                        .map(|rule| rule.revision_id.clone())
-                        .collect::<Vec<_>>();
-                    rule_revision_ids.sort();
-                    BindingResolution::Conflict { rule_revision_ids }
-                } else if let Some(rule) = candidates
-                    .iter()
-                    .min_by_key(|rule| rule.revision_id.as_str())
-                {
-                    BindingResolution::Bound {
-                        entry_id: rule.entry_id.clone(),
-                        rule_revision_id: rule.revision_id.clone(),
-                        scope: if scene_exception {
-                            BindingScope::Scene
-                        } else {
-                            BindingScope::Project
-                        },
-                    }
-                } else {
-                    BindingResolution::None
-                }
-            };
-
+                    TargetEntry::Present => {}
+                },
+            );
             by_scene.push(SceneResolution {
                 scene_id: scene_id.map(str::to_owned),
                 outcome,
             });
         }
-        resolutions.push(SurfaceResolution { by_scene });
+        resolutions.push(SurfaceResolution {
+            by_scene,
+            excluded_entries,
+        });
     }
 
     Ok(ResolveSurfacesResult {
@@ -230,6 +243,60 @@ pub fn resolve_surfaces(
             other_project_entry: other_project_rule_ids.len(),
         },
     })
+}
+
+fn resolve_binding<'a>(
+    rules: impl Iterator<Item = &'a Rule>,
+    scene_id: Option<&str>,
+    mut on_unmatched: impl FnMut(&'a Rule),
+) -> BindingResolution {
+    let mut candidates = Vec::new();
+    // A scene exception overrides the project rule even when its target
+    // is gone: the scene then stays unbound instead of falling back.
+    let mut scene_exception = false;
+    for rule in rules.filter(|rule| !rule.excludes_entry && applies_to_scene(rule, scene_id)) {
+        scene_exception |= rule.scope == RuleScope::Scene;
+        if rule.target == TargetEntry::Present {
+            candidates.push(rule);
+        } else {
+            on_unmatched(rule);
+        }
+    }
+
+    if scene_exception {
+        candidates.retain(|rule| rule.scope == RuleScope::Scene);
+    }
+    if candidates.is_empty() {
+        BindingResolution::None
+    } else {
+        let entries = candidates
+            .iter()
+            .map(|rule| rule.entry_id.as_str())
+            .collect::<BTreeSet<_>>();
+        if entries.len() > 1 {
+            let mut rule_revision_ids = candidates
+                .iter()
+                .map(|rule| rule.revision_id.clone())
+                .collect::<Vec<_>>();
+            rule_revision_ids.sort();
+            BindingResolution::Conflict { rule_revision_ids }
+        } else if let Some(rule) = candidates
+            .iter()
+            .min_by_key(|rule| rule.revision_id.as_str())
+        {
+            BindingResolution::Bound {
+                entry_id: rule.entry_id.clone(),
+                rule_revision_id: rule.revision_id.clone(),
+                scope: if scene_exception {
+                    BindingScope::Scene
+                } else {
+                    BindingScope::Project
+                },
+            }
+        } else {
+            BindingResolution::None
+        }
+    }
 }
 
 fn applies_to_scene(rule: &Rule, scene_id: Option<&str>) -> bool {
@@ -254,21 +321,14 @@ pub(crate) fn normalize_surface(surface: &str) -> String {
         .collect()
 }
 
-fn is_ecmascript_trim_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0009}'..='\u{000D}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
-    )
+pub(crate) const ECMASCRIPT_TRIM_CHARS: &str = concat!(
+    "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{00A0}\u{1680}",
+    "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}",
+    "\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}",
+);
+
+pub(crate) fn is_ecmascript_trim_char(ch: char) -> bool {
+    ECMASCRIPT_TRIM_CHARS.contains(ch)
 }
 
 #[cfg(test)]
@@ -379,6 +439,189 @@ mod tests {
             surface: surface.to_owned(),
             scene_ids: scene_ids.iter().map(|scene| (*scene).to_owned()).collect(),
         }
+    }
+
+    #[test]
+    fn surface_exclusions_match_normalized_current_rules_and_keep_scene_bindings() {
+        let db = test_db();
+        seed_projects(&db);
+        db.with_conn(|conn| {
+            let exclusion = |id, surface, entry_id| RuleFixture {
+                kind: "cannot-link-surface",
+                ..rule(id, surface, entry_id)
+            };
+            insert_rule(conn, exclusion("live", "  CAFé ", "entry-a"));
+            insert_rule(conn, exclusion("missing", "Café", "missing-entry"));
+            insert_rule(conn, exclusion("foreign-target", "Café", "entry-foreign"));
+            insert_rule(
+                conn,
+                RuleFixture {
+                    project_id: "q",
+                    ..exclusion("foreign", "Café", "entry-foreign")
+                },
+            );
+            insert_rule(
+                conn,
+                RuleFixture {
+                    state: "retired",
+                    ..exclusion("retired", "Café", "entry-b")
+                },
+            );
+            insert_rule(conn, exclusion("old", "Café", "entry-b"));
+            insert_rule(
+                conn,
+                RuleFixture {
+                    rule_id: "old",
+                    revision_no: 2,
+                    supersedes: Some("old"),
+                    ..exclusion("new", "Renamed", "entry-b")
+                },
+            );
+            insert_rule(
+                conn,
+                RuleFixture {
+                    scope_kind: "exact",
+                    scene_id: Some("scene-a"),
+                    ..rule("scene-rule", "Café", "entry-b")
+                },
+            );
+
+            let result = resolve_surfaces(
+                conn,
+                "p",
+                &[
+                    input("Cafe\u{301}", &["scene-a", "scene-b"]),
+                    input("Renamed", &[]),
+                    input("Other", &[]),
+                ],
+            )?;
+            let first = &result.resolutions[0];
+            assert_eq!(first.excluded_entries.len(), 1);
+            assert_eq!(first.excluded_entries[0].entry_id, "entry-a");
+            assert_eq!(first.excluded_entries[0].rule_revision_id, "live");
+            assert!(matches!(
+                &first.by_scene[0].outcome,
+                BindingResolution::Bound { entry_id, scope: BindingScope::Scene, .. }
+                    if entry_id == "entry-b"
+            ));
+            assert!(matches!(first.by_scene[1].outcome, BindingResolution::None));
+            assert_eq!(
+                result.resolutions[1].excluded_entries[0].rule_revision_id,
+                "new"
+            );
+            assert!(result.resolutions[2].excluded_entries.is_empty());
+            let wire = serde_json::to_value(result)?;
+            assert_eq!(
+                wire["resolutions"][0]["excludedEntries"],
+                serde_json::json!([{"entryId": "entry-a", "ruleRevisionId": "live"}])
+            );
+            Ok(())
+        })
+        .expect("resolve current surface exclusions");
+    }
+
+    #[test]
+    fn surface_exclusions_override_positive_rules_for_the_same_entry() {
+        let db = test_db();
+        seed_projects(&db);
+        db.with_conn(|conn| {
+            insert_rule(
+                conn,
+                RuleFixture {
+                    kind: "cannot-link-surface",
+                    ..rule("exclude-project", "Mira", "entry-a")
+                },
+            );
+            insert_rule(conn, rule("bind-project", "Mira", "entry-a"));
+            insert_rule(
+                conn,
+                RuleFixture {
+                    kind: "cannot-link-surface",
+                    ..rule("exclude-scene", "Ren", "entry-a")
+                },
+            );
+            insert_rule(
+                conn,
+                RuleFixture {
+                    scope_kind: "exact",
+                    scene_id: Some("scene-a"),
+                    ..rule("bind-scene", "Ren", "entry-a")
+                },
+            );
+            insert_rule(conn, rule("bind-other-project-wide", "Ren", "entry-b"));
+
+            let result = resolve_surfaces(
+                conn,
+                "p",
+                &[input("Mira", &[]), input("Ren", &["scene-a", "scene-b"])],
+            )?;
+            let project = &result.resolutions[0];
+            assert_eq!(project.excluded_entries[0].entry_id, "entry-a");
+            assert!(matches!(
+                project.by_scene[0].outcome,
+                BindingResolution::None
+            ));
+            let scene = &result.resolutions[1];
+            assert_eq!(scene.excluded_entries[0].entry_id, "entry-a");
+            for resolution in &scene.by_scene {
+                assert!(matches!(
+                    &resolution.outcome,
+                    BindingResolution::Bound { entry_id, scope: BindingScope::Project, .. }
+                        if entry_id == "entry-b"
+                ));
+            }
+            Ok(())
+        })
+        .expect("ignore positive rules for excluded entries");
+    }
+
+    #[test]
+    fn surface_exclusions_include_the_seventeenth_entry_and_are_unique_per_entry() {
+        let db = test_db();
+        seed_projects(&db);
+        db.with_conn(|conn| {
+            for n in 0..17 {
+                let entry = format!("entry-{n:02}");
+                let revision = format!("exclude-{n:02}");
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, type, name)
+                     VALUES (?1, 'p', 'character', ?2)",
+                    params![entry, if n == 16 { "Mira" } else { "Other" }],
+                )?;
+                insert_rule(
+                    conn,
+                    RuleFixture {
+                        kind: "cannot-link-surface",
+                        ..rule(&revision, "Mira", &entry)
+                    },
+                );
+            }
+            insert_rule(
+                conn,
+                RuleFixture {
+                    kind: "cannot-link-surface",
+                    ..rule("exclude-00-duplicate", "MIRA", "entry-00")
+                },
+            );
+            let result = resolve_surfaces(conn, "p", &[input("Mira", &[])])?;
+            let resolution = &result.resolutions[0];
+            let entries = &resolution.excluded_entries;
+            assert_eq!(entries.len(), 17);
+            assert_eq!(entries[0].rule_revision_id, "exclude-00");
+            let exact_entry: String = conn.query_row(
+                "SELECT id FROM codex_entries WHERE project_id = 'p' AND name = 'Mira'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(entries[16].entry_id, exact_entry);
+            assert_eq!(entries[16].rule_revision_id, "exclude-16");
+            assert!(matches!(
+                resolution.by_scene[0].outcome,
+                BindingResolution::None
+            ));
+            Ok(())
+        })
+        .expect("resolve all seventeen unique excluded entries");
     }
 
     #[test]

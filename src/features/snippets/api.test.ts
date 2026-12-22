@@ -9,20 +9,21 @@ const snippetApiHarness = vi.hoisted(() => ({
     select: vi.fn(),
   },
   invoke: vi.fn(),
-  runTimelapseBodyReplacement: vi.fn(),
+  runOrdinaryTimelapseBodyReplacement: vi.fn(),
   runTimelapseBodyWrite: vi.fn(),
   runTimelapseEditorBodyWrite: vi.fn(),
-  runTimelapseMutation: vi.fn(),
+  runOrdinaryTimelapseMutation: vi.fn(),
   persisted: undefined as Record<string, unknown> | undefined,
 }));
 
 vi.mock("@/db/client", () => ({ db: snippetApiHarness.db }));
 vi.mock("@/lib/tauri", () => ({ invoke: snippetApiHarness.invoke }));
 vi.mock("@/features/timelapse/bodyWriteMode", () => ({
-  runTimelapseBodyReplacement: snippetApiHarness.runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement:
+    snippetApiHarness.runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite: snippetApiHarness.runTimelapseBodyWrite,
   runTimelapseEditorBodyWrite: snippetApiHarness.runTimelapseEditorBodyWrite,
-  runTimelapseMutation: snippetApiHarness.runTimelapseMutation,
+  runOrdinaryTimelapseMutation: snippetApiHarness.runOrdinaryTimelapseMutation,
 }));
 
 import { updateSnippet } from "./api";
@@ -162,7 +163,7 @@ function configureSnippetUpdateHarness(): void {
       };
     },
   );
-  snippetApiHarness.runTimelapseBodyReplacement.mockImplementation(
+  snippetApiHarness.runOrdinaryTimelapseBodyReplacement.mockImplementation(
     async (
       _input: unknown,
       callbacks: {
@@ -189,7 +190,7 @@ function configureSnippetUpdateHarness(): void {
       },
     ) => callbacks.project(await callbacks.commit()),
   );
-  snippetApiHarness.runTimelapseMutation.mockImplementation(
+  snippetApiHarness.runOrdinaryTimelapseMutation.mockImplementation(
     async (_projectId: string, operation: () => Promise<unknown>) =>
       operation(),
   );
@@ -209,7 +210,9 @@ describe("snippet update timelapse admission", () => {
       { baseVersion: 4, preexistingDraft: true },
     );
 
-    expect(snippetApiHarness.runTimelapseBodyReplacement).toHaveBeenCalledWith(
+    expect(
+      snippetApiHarness.runOrdinaryTimelapseBodyReplacement,
+    ).toHaveBeenCalledWith(
       expect.objectContaining({
         projectId: "project-1",
         preexistingDraft: true,
@@ -226,10 +229,10 @@ describe("snippet update timelapse admission", () => {
       { baseVersion: 4, preexistingDraft: true },
     );
 
-    expect(snippetApiHarness.runTimelapseMutation).toHaveBeenCalledWith(
+    expect(snippetApiHarness.runOrdinaryTimelapseMutation).toHaveBeenCalledWith(
       "project-1",
       expect.any(Function),
-      { preexistingDraft: true },
+      { preexistingDraft: true, didCommit: expect.any(Function) },
     );
   });
 
@@ -241,7 +244,8 @@ describe("snippet update timelapse admission", () => {
       { baseVersion: 4 },
     );
 
-    const [input] = snippetApiHarness.runTimelapseBodyReplacement.mock.calls[0];
+    const [input] =
+      snippetApiHarness.runOrdinaryTimelapseBodyReplacement.mock.calls[0];
     expect(input).not.toHaveProperty("preexistingDraft");
   });
 
@@ -253,10 +257,10 @@ describe("snippet update timelapse admission", () => {
       { baseVersion: 4 },
     );
 
-    expect(snippetApiHarness.runTimelapseMutation).toHaveBeenCalledWith(
+    expect(snippetApiHarness.runOrdinaryTimelapseMutation).toHaveBeenCalledWith(
       "project-1",
       expect.any(Function),
-      undefined,
+      { didCommit: expect.any(Function) },
     );
   });
 });
@@ -278,7 +282,7 @@ describe("snippet update の自分の autosave（EAR-12）", () => {
     );
 
     expect(
-      snippetApiHarness.runTimelapseBodyReplacement,
+      snippetApiHarness.runOrdinaryTimelapseBodyReplacement,
     ).not.toHaveBeenCalled();
     expect(snippetApiHarness.runTimelapseBodyWrite).not.toHaveBeenCalled();
     expect(snippetApiHarness.runTimelapseEditorBodyWrite).toHaveBeenCalledWith(
@@ -325,9 +329,9 @@ describe("snippet update の自分の autosave（EAR-12）", () => {
     expect(
       snippetApiHarness.runTimelapseEditorBodyWrite,
     ).not.toHaveBeenCalled();
-    expect(snippetApiHarness.runTimelapseBodyReplacement).toHaveBeenCalledTimes(
-      1,
-    );
+    expect(
+      snippetApiHarness.runOrdinaryTimelapseBodyReplacement,
+    ).toHaveBeenCalledTimes(1);
   });
 
   it("title だけの更新は ownSaveCapture があっても hold を使わない", async () => {
@@ -341,6 +345,8 @@ describe("snippet update の自分の autosave（EAR-12）", () => {
     expect(
       snippetApiHarness.runTimelapseEditorBodyWrite,
     ).not.toHaveBeenCalled();
-    expect(snippetApiHarness.runTimelapseMutation).toHaveBeenCalledTimes(1);
+    expect(
+      snippetApiHarness.runOrdinaryTimelapseMutation,
+    ).toHaveBeenCalledTimes(1);
   });
 });

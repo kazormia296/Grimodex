@@ -3,12 +3,14 @@ import { appSettings, projectSettings } from "@/db/schema";
 import { eq, and, like } from "drizzle-orm";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
 import { SCAN_IMPORT_STATE_KEY } from "@/features/import/scan/scanImportState";
+import { CODEX_PENDING_REAPPLY_SETTING_KEY } from "@/features/codex/identityCorrection/pendingReapplyKey";
 import { invoke } from "@/lib/tauri";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 export const NATIVE_OWNED_PROJECT_SETTING_ERROR =
   "NATIVE_OWNED_PROJECT_SETTING";
 export const TIMELAPSE_RESET_SEQUENCE_KEY = "timelapse.resetSequence";
+export const DEFERRED_PROSE_KEY_PREFIX = "editor.deferredProse.";
 
 function assertMutableProjectSettingKey(key: string): void {
   if (key === SCAN_IMPORT_STATE_KEY || key === TIMELAPSE_RESET_SEQUENCE_KEY) {
@@ -20,10 +22,17 @@ function assertMutableProjectSettingKey(key: string): void {
  * Keys we never surface in the timelapse: the recorder's own on/off control
  * (`timelapse.enabled`) would self-reference (it is written during the
  * OFF→ON re-arm), so recording it is noise. app_settings (global) are out of
- * scope entirely — only project_settings are recorded.
+ * scope entirely — only project_settings are recorded. The pending-reapply
+ * ledger of identity-correction retractions is a transient bookkeeping list of
+ * revision ids and is kept out of the change log as well.
  */
 function isRecordableProjectSettingKey(key: string): boolean {
-  return key !== "editor.tabState" && !key.startsWith("timelapse.");
+  return (
+    key !== "editor.tabState" &&
+    key !== CODEX_PENDING_REAPPLY_SETTING_KEY &&
+    !key.startsWith(DEFERRED_PROSE_KEY_PREFIX) &&
+    !key.startsWith("timelapse.")
+  );
 }
 
 function shortSettingValue(value: string): string {
@@ -190,5 +199,9 @@ export async function getAllProjectSettings(
     .select()
     .from(projectSettings)
     .where(eq(projectSettings.projectId, projectId));
-  return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  return Object.fromEntries(
+    rows
+      .filter(({ key }) => !key.startsWith(DEFERRED_PROSE_KEY_PREFIX))
+      .map(({ key, value }) => [key, value]),
+  );
 }

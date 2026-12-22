@@ -27,6 +27,18 @@ export const PRODUCT_JOURNEY_STREAM_GATE_DIR_ENV =
   "GRIMODEX_PRODUCT_JOURNEY_STREAM_GATE_DIR";
 export const PRODUCT_JOURNEY_CODEX_SWITCH_GATE = "release-codex-chat-switch";
 export const PRODUCT_JOURNEY_CODEX_SWITCH_PROMPT_PREFIX = "CODEX-CHAT-SWITCH-";
+export const PRODUCT_JOURNEY_FOLDER_SWITCH_GATE = "release-folder-chat-switch";
+export const PRODUCT_JOURNEY_SNIPPET_SWITCH_GATE =
+  "release-snippet-chat-switch";
+// chat の切替 journey の prompt の接頭辞と、その stream を止める gate の名前。
+const SCOPE_SWITCH_STREAM_GATES = [
+  [
+    PRODUCT_JOURNEY_CODEX_SWITCH_PROMPT_PREFIX,
+    PRODUCT_JOURNEY_CODEX_SWITCH_GATE,
+  ],
+  ["FOLDER-CHAT-SWITCH-", PRODUCT_JOURNEY_FOLDER_SWITCH_GATE],
+  ["SNIPPET-CHAT-SWITCH-", PRODUCT_JOURNEY_SNIPPET_SWITCH_GATE],
+] as const;
 const STREAM_GATE_POLL_MS = 50;
 const STREAM_GATE_MAX_WAIT_MS = 120_000;
 
@@ -296,22 +308,16 @@ export function wrapBackendForProductJourneyAi(
           delta: early,
           block_type: "text",
         });
-        if (
-          gateDir &&
-          path.isAbsolute(gateDir) &&
-          input.includes(PRODUCT_JOURNEY_CODEX_SWITCH_PROMPT_PREFIX)
-        ) {
+        const gateName =
+          SCOPE_SWITCH_STREAM_GATES.find(([prefix]) =>
+            input.includes(prefix),
+          )?.[1] ??
+          (isLifecycleSwitchPrompt(input)
+            ? `release-lifecycle-switch-${streamId}`
+            : null);
+        if (gateDir && path.isAbsolute(gateDir) && gateName) {
           await waitForStreamGate(
-            path.join(gateDir, PRODUCT_JOURNEY_CODEX_SWITCH_GATE),
-            () => stream.aborted,
-          );
-        } else if (
-          gateDir &&
-          path.isAbsolute(gateDir) &&
-          isLifecycleSwitchPrompt(input)
-        ) {
-          await waitForStreamGate(
-            path.join(gateDir, `release-lifecycle-switch-${streamId}`),
+            path.join(gateDir, gateName),
             () => stream.aborted,
           );
         } else {

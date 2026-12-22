@@ -250,7 +250,7 @@ function parseRunView(row: unknown, request: Scope) {
   };
 }
 
-type RunView = ReturnType<typeof parseRunView>;
+export type RunView = ReturnType<typeof parseRunView>;
 
 function projectOrigin(value: unknown, row: RunView) {
   if (!isRecord(value)) return;
@@ -271,7 +271,12 @@ function fixed(
 }
 
 type Plan =
-  | { next: "discard"; user: InterruptedUserMessage | null }
+  | {
+      next: "discard";
+      user: InterruptedUserMessage | null;
+      // 部分保存の assistant 行の参照。無ければ null（DR-A3R-12）。
+      assistant: InterruptedMessageRef | null;
+    }
   | {
       next: "finish_replay";
       user: InterruptedUserMessage | null;
@@ -286,11 +291,18 @@ function preservationContent({ user }: Plan) {
 
 type Classification = {
   phase: AgentRunInterruptedStatus["phase"];
+  resumeKind?: NonNullable<AgentRunInterruptedStatus["resumeKind"]>;
   reason: InterruptedReason | null;
   userMessageComplete: boolean | null;
   plan: Plan | "unavailable" | null;
   recoveryBlocked?: true;
 };
+
+type CanResumeBatch = (
+  reader: Reader,
+  request: Scope,
+  row: RunView,
+) => Promise<boolean | "injection_awaiting">;
 
 export function readyRead<T extends MastraAgentTurnInvokeContext>(
   command:
@@ -393,11 +405,11 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
   };
 }
 
-type Reader = ReturnType<typeof readyRead>;
+export type Reader = ReturnType<typeof readyRead>;
 
 export async function readPersistence(
   reader: Reader,
-  request: Scope,
+  request: Pick<Scope, "projectId" | "chatSessionId">,
   row: RunView,
   historyCut?: { historyCutMessageId: string; originUserCreatedAt?: string },
 ) {
@@ -419,7 +431,12 @@ export async function readPersistence(
     typeof result.userMessageComplete !== "boolean" ||
     typeof result.assistantMessageComplete !== "boolean" ||
     typeof result.assistantContentPresent !== "boolean" ||
-    (result.assistantContentPresent && !result.assistantMessageComplete) ||
+    (result.assistantPartial !== undefined &&
+      typeof result.assistantPartial !== "boolean") ||
+    (result.assistantPartial && result.assistantMessageComplete) ||
+    (result.assistantContentPresent &&
+      !result.assistantMessageComplete &&
+      !result.assistantPartial) ||
     (historyCut && typeof result.historyCutAllowed !== "boolean")
   )
     return unavailable();
@@ -427,6 +444,7 @@ export async function readPersistence(
     userMessageComplete: result.userMessageComplete,
     assistantMessageComplete: result.assistantMessageComplete,
     assistantContentPresent: result.assistantContentPresent,
+    assistantPartial: result.assistantPartial ?? false,
     historyCutAllowed: result.historyCutAllowed === true,
   };
 }
@@ -474,6 +492,7 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   )
     return unavailable();
   const { checkpoint } = result;
+  const ledger: readonly unknown[] = result.ledger;
   if (checkpoint.v !== 1) {
     if (isVersion(checkpoint.v)) return unavailable();
     return { ...unverifiedOrigin };
@@ -495,12 +514,13 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   return {
     origin,
     checkpoint,
+    ledger,
     digest: result.checkpointDigest,
     beforeResponse:
       checkpoint.phase === "awaiting_response" &&
       checkpoint.conversation.length === 0 &&
       checkpoint.question === null &&
-      result.ledger.length === 0 &&
+      ledger.length === 0 &&
       row.waitingFor === null,
   } as const;
 }
@@ -516,6 +536,7 @@ async function classify(
   reader: Reader,
   request: Scope,
   row: RunView,
+  canResumeBatch?: CanResumeBatch,
 ): Promise<Classification | undefined> {
   if (terminal(row.status) || row.route !== "legacy") return;
   if (row.status !== "interrupted") {
@@ -574,7 +595,8 @@ async function classify(
   }
 
   const evidence = await readPersistence(reader, request, row);
-  const { userMessageComplete, assistantContentPresent } = evidence;
+  const { userMessageComplete, assistantContentPresent, assistantPartial } =
+    evidence;
   const checkpoint =
     row.notResumableReason === "restored_from_copy"
       ? null
@@ -590,7 +612,13 @@ async function classify(
     plan:
       checkpoint && "originUnavailable" in checkpoint
         ? "unavailable"
-        : { next: "discard", user },
+        : {
+            next: "discard",
+            user,
+            assistant: assistantPartial
+              ? (checkpoint?.origin?.assistant ?? null)
+              : null,
+          },
   });
 
   if (!checkpoint)
@@ -605,7 +633,7 @@ async function classify(
     ? ({ kind: "interrupt", code: row.interruptReason } as const)
     : null;
 
-  if (assistantContentPresent)
+  if (assistantContentPresent && !assistantPartial)
     return discard("saved_pending_discard", interrupted, user);
   if (row.finalizingTargetStatus !== null)
     return discard("interrupted_during_save", interrupted, user);
@@ -623,11 +651,33 @@ async function classify(
       { kind: "blocked", code: row.resumeBlockDetail },
       user,
     );
-  return discard(
-    checkpoint.beforeResponse ? "resumable" : "not_resumable",
-    interrupted,
-    user,
-  );
+  // 部分保存の行は応答前の再開に使わない（claim の `beforeResponse` と同じ判定にそろえる。
+  // 台帳のある回の再開は `batch_resume` が別に扱う）。
+  if (checkpoint.beforeResponse && !assistantPartial)
+    return {
+      ...discard("resumable", interrupted, user),
+      resumeKind: "before_response",
+    };
+  if (row.ledgerEntryCount > 0 && canResumeBatch) {
+    try {
+      const candidate = await canResumeBatch(reader, request, row);
+      if (candidate === "injection_awaiting")
+        return discard("not_resumable", fixed(candidate), user);
+      if (candidate)
+        return {
+          ...discard("resumable", interrupted, user),
+          resumeKind: "batch_resume",
+        };
+    } catch (error) {
+      const { status } = failureValue(error, true);
+      if (status === "refused") throw error;
+      if (status === "conflict")
+        throw error instanceof ReadFailure ? error : new ReadFailure(status);
+      // unavailable は読めない候補と期限切れの両方に使われる。
+      reader.check();
+    }
+  }
+  return discard("not_resumable", interrupted, user);
 }
 
 async function checkUnchanged(reader: Reader, row: RunView) {
@@ -656,8 +706,9 @@ async function projectStatus(
   reader: Reader,
   request: Scope,
   row: RunView,
+  canResumeBatch?: CanResumeBatch,
 ): Promise<Status> {
-  const state = await classify(reader, request, row);
+  const state = await classify(reader, request, row, canResumeBatch);
   if (!state) {
     reader.check();
     return { status: "none" };
@@ -675,6 +726,7 @@ async function projectStatus(
     phase: state.phase,
     waitingFor: row.waitingFor,
     resumable: state.phase === "resumable",
+    resumeKind: state.resumeKind ?? null,
     contentAvailable: state.plan !== "unavailable" && state.plan?.user != null,
     savedPendingDiscard: state.phase === "saved_pending_discard",
     userMessageComplete,
@@ -709,6 +761,7 @@ export async function readInterruptedStatus(
   lifecycle: AgentRunLifecycle,
   getContext: Context,
   gate: CallerGate | undefined,
+  canResumeBatch?: CanResumeBatch,
 ): Promise<Status> {
   try {
     const reader = readyRead(
@@ -726,7 +779,7 @@ export async function readInterruptedStatus(
       reader.check();
       if (!run) return { status: "none" };
       const { view, activityAt } = run;
-      before = await projectStatus(reader, request, view);
+      before = await projectStatus(reader, request, view, canResumeBatch);
       reader.check();
       // SQLite の datetime('now') は UTC。本当の下限は Native が書込み時に判定する。
       const stale =
@@ -765,7 +818,7 @@ export async function readInterruptedStatus(
     try {
       const refreshed = await discoverRun(reader, request);
       const after = refreshed
-        ? await projectStatus(reader, request, refreshed.view)
+        ? await projectStatus(reader, request, refreshed.view, canResumeBatch)
         : ({ status: "none" } as const);
       reader.check();
       return after;
@@ -813,7 +866,12 @@ export async function readInterruptedContent(
     const { plan } = state;
     const message = preservationContent(plan);
     return plan.next === "discard"
-      ? { status: "found", next: "discard", assistantMessage: null, ...message }
+      ? {
+          status: "found",
+          next: "discard",
+          assistantMessage: plan.assistant,
+          ...message,
+        }
       : {
           status: "found",
           next: "finish_replay",

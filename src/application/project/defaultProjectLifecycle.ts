@@ -9,6 +9,7 @@ import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { proseRevertWatch } from "@/features/editor/inlineAi/proseRevertWatch";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { resetEditorStickyStoreForProject } from "@/features/editor/stickies/editorStickyStore";
@@ -117,7 +118,13 @@ const participants: readonly ProjectLifecycleParticipant[] = [
     id: "chronicle-selection",
     reset: () => useChronicleStore.getState().clearSelection(),
   },
-  { id: "inline-ai", reset: () => useInlineAiStore.getState().reset() },
+  {
+    id: "inline-ai",
+    reset: () => {
+      useInlineAiStore.getState().reset();
+      proseRevertWatch.clearAll();
+    },
+  },
   { id: "editor", reset: () => useEditorStore.getState().setEditor(null) },
   { id: "editor-stickies", reset: () => resetEditorStickyStoreForProject() },
   {

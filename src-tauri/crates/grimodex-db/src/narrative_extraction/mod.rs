@@ -2,6 +2,7 @@
 
 pub(crate) mod application_contributions;
 mod attention;
+pub mod author_declaration_reconcile;
 mod bulk_approval;
 mod reapproval;
 mod redecidable_proposals;
@@ -16,6 +17,9 @@ mod c2zc_canonical_cutover;
 pub mod c2zc_restore_fixture;
 pub mod change_feed;
 mod chronicle_approval_date;
+mod chronicle_duplicate_recheck;
+mod chronicle_event_hints;
+pub mod chronicle_event_origin;
 mod chronicle_operations;
 pub(crate) use chronicle_operations::next_project_event_ordinal;
 mod codex_carryover;
@@ -24,6 +28,7 @@ pub use codex_carryover::{
     CodexCarryoverSourceResult,
 };
 mod codex_operations;
+mod codex_relation_review;
 mod codex_snapshots;
 mod codex_undo;
 mod commit;
@@ -44,6 +49,7 @@ mod inbox_read_model;
 mod incremental_freshness;
 mod identity_correction_apply;
 mod identity_correction_reapply;
+mod identity_correction_review_flags;
 mod legacy_backfill;
 pub mod maintenance_contracts;
 mod maintenance_lifecycle;
@@ -199,11 +205,13 @@ pub use material_membership_root::{
 mod models;
 mod nir_feed_canonical;
 mod phase_operations;
+mod phase_review;
 mod phase_snapshots;
 mod phase_undo;
 mod plot_thread_operations;
 mod plot_thread_undo;
 mod project_scope_authority;
+pub(crate) use project_scope_authority::related_past_scene_ids;
 #[cfg(feature = "native-current-human-capture")]
 pub(crate) use project_scope_authority::PROJECT_SCOPE_AUTHORITY_SNAPSHOT;
 mod publish_runtime;
@@ -225,6 +233,8 @@ pub(crate) mod scene_scope_default_tests;
 pub mod scene_body_declaration;
 mod scene_scope_projection;
 mod scope_dependency_projection;
+#[cfg(test)]
+mod review_bundle_snapshot_tests;
 #[cfg(test)]
 mod scene_scope_projection_tests;
 #[cfg(test)]
@@ -529,7 +539,7 @@ pub(crate) use foreshadow_undo::{
     delete_snapshot_at_version, ensure_matches_snapshot as ensure_foreshadow_snapshot_matches,
     reapply_created_snapshot,
 };
-pub(crate) use phase_operations::collect_phase_snapshot;
+pub(crate) use phase_operations::{collect_phase_snapshot, ensure_phase_id_available};
 pub(crate) use semantic_bindings::collect_semantic_binding_snapshot;
 pub(crate) use temporal_snapshots::{
     collect_constraint_snapshot, collect_node_snapshot, collect_projection_snapshot,

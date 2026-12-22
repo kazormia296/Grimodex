@@ -54,6 +54,8 @@ export interface QuiescenceProvider {
   stage: QuiescenceProviderStage;
   flush: (options?: QuiescenceProviderFlushOptions) => Promise<void>;
   discard?: () => void;
+  /** 同値の別稿を区別する窓内の世代。回復ファイルには含めない。 */
+  generation?: () => number;
   recovery?: () => unknown | readonly unknown[];
 }
 
@@ -88,6 +90,11 @@ export class QuiescenceProviderStageError extends AggregateError {
 }
 
 const providers = new Map<string, QuiescenceProvider>();
+let revision = 0;
+
+export function captureQuiescenceProviderGenerations() {
+  return [revision, ...Array.from(providers.values(), (p) => p.generation?.())];
+}
 
 /**
  * Feature-owned persistence surfaces register themselves with the
@@ -108,17 +115,22 @@ export function registerQuiescenceProvider(
     throw new Error(`Duplicate quiescence provider registration: ${key}`);
   }
   providers.set(key, provider);
+  revision++;
   return () => {
-    if (providers.get(key) === provider) providers.delete(key);
+    if (providers.get(key) === provider) {
+      providers.delete(key);
+      revision++;
+    }
   };
 }
 
 export async function flushQuiescenceProviderStage(
   stage: QuiescenceProviderStage,
   options?: QuiescenceProviderFlushOptions,
+  only?: ReadonlySet<string>,
 ): Promise<void> {
   const selected = [...providers.values()].filter(
-    (provider) => provider.stage === stage,
+    (provider) => provider.stage === stage && (only?.has(provider.id) ?? true),
   );
   const results = await Promise.allSettled(
     selected.map((provider) => provider.flush(options)),
@@ -144,7 +156,7 @@ export function discardQuiescenceProviders(): void {
   for (const provider of providers.values()) provider.discard?.();
 }
 
-export function collectQuiescenceProviderRecovery(): unknown[] {
+export function collectQuiescenceProviderRecovery(strict = false): unknown[] {
   const recovery: unknown[] = [];
   for (const provider of providers.values()) {
     try {
@@ -152,7 +164,8 @@ export function collectQuiescenceProviderRecovery(): unknown[] {
       if (item === undefined || item === null) continue;
       if (Array.isArray(item)) recovery.push(...item);
       else recovery.push(item);
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       // Recovery is best-effort per provider; other drafts remain exportable.
     }
   }

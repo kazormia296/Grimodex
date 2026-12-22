@@ -12,6 +12,7 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 import {
   _resetDocumentSaveCoordinatorForTests,
+  acquireExclusiveDocumentMutationLease,
   runExclusiveDocumentMutation,
 } from "@/features/editor/document/documentSaveCoordinator";
 import {
@@ -412,7 +413,11 @@ describe("useLicenseEditableSync lifecycle barrier", () => {
     expect(source).toMatch(
       /const loadedMountedEditor = inputProjectionReady \? mountedEditor : null/,
     );
-    expect(source).toMatch(/setGlobalEditor\(loadedMountedEditor\)/);
+    // 左右どちらの区画も、読み込み済みで書けるエディタだけを登録する。
+    expect(source).toMatch(
+      /const writableMountedEditor = editorWritable \? loadedMountedEditor : null/,
+    );
+    expect(source).toMatch(/register\(writableMountedEditor\)/);
     expect(source).toMatch(
       /getEditor: \(\) =>[\s\S]{0,160}?editorWritableRef\.current[\s\S]{0,100}?inputProjectionReadyRef\.current[\s\S]{0,80}?editorRef\.current/,
     );
@@ -449,5 +454,49 @@ describe("useLicenseEditableSync lifecycle barrier", () => {
     expect(liveSyncSource).toMatch(
       /setIsDirtyRef\.current\(true\);[\s\S]{0,260}?setDocumentDirty\([\s\S]{0,120}?dirtyDocumentKey,[\s\S]{0,80}?true/,
     );
+  });
+});
+
+describe("useLicenseEditableSync と文書の排他の描き直し", () => {
+  afterEach(() => _resetDocumentSaveCoordinatorForTests());
+
+  const key = (id: string) => ({ kind: "tree", id, storage: "file" }) as const;
+
+  function observe(id: string) {
+    const documentKey = key(id);
+    const editor = {
+      isDestroyed: false,
+      setEditable: vi.fn(),
+    } as unknown as Editor;
+    let renders = 0;
+    const hook = renderHook(() => {
+      renders += 1;
+      return useLicenseEditableSync(editor, false, documentKey);
+    });
+    return { hook, renders: () => renders };
+  }
+
+  it("排他の中で描かれた画面は、解けたら描き直して書き込みを戻す", () => {
+    const scene = observe("scene-a");
+    let lease!: ReturnType<typeof acquireExclusiveDocumentMutationLease>;
+    act(() => {
+      lease = acquireExclusiveDocumentMutationLease(key("scene-a"));
+    });
+    act(() => scene.hook.rerender());
+    expect(scene.hook.result.current).toBe(true);
+    act(() => lease.release());
+    expect(scene.hook.result.current).toBe(false);
+  });
+
+  it("排他の中で描かれていない画面と、ほかの場面の画面は描き直さない", () => {
+    const same = observe("scene-a");
+    const other = observe("scene-b");
+    const before = [same.renders(), other.renders()];
+    let lease!: ReturnType<typeof acquireExclusiveDocumentMutationLease>;
+    act(() => {
+      lease = acquireExclusiveDocumentMutationLease(key("scene-a"));
+    });
+    act(() => lease.release());
+    expect([same.renders(), other.renders()]).toEqual(before);
   });
 });

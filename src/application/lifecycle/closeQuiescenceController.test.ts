@@ -22,6 +22,7 @@ import { enqueueIpc, resetIpcQueueForTests } from "@/lib/ipcQueue";
 import {
   _resetTimelapseGenesisBarriersForTests,
   beginTimelapseGenesisBarrier,
+  registerTimelapseGenesisRetry,
 } from "@/features/timelapse/genesisBarrier";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
@@ -238,8 +239,61 @@ describe("createCloseQuiescenceController", () => {
       {
         closePhase: "genesis-prelude",
         errorName: "TimelapseGenesisBarrierError",
+        causeCode: "Error",
+        closeAttemptId: 1,
       },
     ]);
+  });
+
+  it("retries genesis that fails during the first close and flushes in that attempt", async () => {
+    const projectId = "project-genesis-failure";
+    publishCurrentProjectId(projectId);
+    const genesis = beginTimelapseGenesisBarrier(projectId);
+    const retry = vi.fn(async () => {
+      const error = Object.assign(new Error("private title and path"), {
+        code: "IPC_BACKEND_UNAVAILABLE",
+      });
+      beginTimelapseGenesisBarrier(projectId).fail(error, 42);
+      throw error;
+    });
+    const unregister = registerTimelapseGenesisRetry(
+      retry,
+      () => import("@/features/timelapse/recorder"),
+    );
+    const close = vi.fn(async () => {});
+    const onFailure = vi.fn();
+    const flush = vi.fn(async () => {
+      expect(retry).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      await flushStrictQuiescence();
+    });
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush,
+      close,
+      onFailure,
+    });
+    try {
+      controller.handleCloseRequest({ preventDefault: vi.fn() });
+      expect(retry).not.toHaveBeenCalled();
+      genesis.fail(new Error("first failure"), 42);
+      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      expect(flush).toHaveBeenCalledOnce();
+      expect(onFailure).not.toHaveBeenCalled();
+      expect(getQuiescenceDiagnostics()).toMatchObject([
+        {
+          causeCode: "IPC_BACKEND_UNAVAILABLE",
+          genesisGeneration: 42,
+          closeAttemptId: 1,
+        },
+      ]);
+      expect(JSON.stringify(getQuiescenceDiagnostics())).not.toContain(
+        "private title and path",
+      );
+    } finally {
+      unregister();
+      controller.cancel();
+    }
   });
 
   it("labels a successful native close as renderer teardown", async () => {
@@ -627,7 +681,11 @@ describe("createCloseQuiescenceController", () => {
     await vi.waitFor(() => expect(strictFailure).toHaveBeenCalledOnce());
     expect(strictFailure.mock.calls[0]?.[1]).toBe("strict-quiescence");
     expect(getQuiescenceDiagnostics()).toEqual([
-      { closePhase: "strict-quiescence", errorName: "Error" },
+      {
+        closePhase: "strict-quiescence",
+        errorName: "Error",
+        closeAttemptId: 1,
+      },
     ]);
     strictController.cancel();
 
@@ -676,7 +734,11 @@ describe("createCloseQuiescenceController", () => {
     expect(failure.mock.calls[0]?.[0]).toBe(revoked.proxy);
     expect(failure.mock.calls[0]?.[1]).toBe("strict-quiescence");
     expect(getQuiescenceDiagnostics()).toEqual([
-      { closePhase: "strict-quiescence", errorName: "UnknownError" },
+      {
+        closePhase: "strict-quiescence",
+        errorName: "UnknownError",
+        closeAttemptId: 1,
+      },
     ]);
   });
 
@@ -697,6 +759,27 @@ describe("createCloseQuiescenceController", () => {
     expect(canScheduleQuiescenceMutation()).toBe(true);
   });
 
+  it("leaves the window and draft alone when inline AI vetoes discard", async () => {
+    const close = vi.fn(async () => {});
+    const discard = vi.fn();
+    const flush = vi.fn(async () => {});
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => true,
+      flush,
+      close,
+      discard,
+      onFailure: vi.fn(),
+    });
+
+    controller.discardAndClose();
+    expect(canScheduleQuiescenceMutation()).toBe(true);
+    await Promise.resolve();
+    expect(close).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+    expect(controller.allowDiscardUnload()).toBe(false);
+  });
+
   it("holds the lease through explicit discard and releases after close", async () => {
     let release!: () => void;
     const closeGate = new Promise<void>((resolve) => {
@@ -704,10 +787,12 @@ describe("createCloseQuiescenceController", () => {
     });
     const close = vi.fn(() => closeGate);
     const onFailure = vi.fn();
+    const discard = vi.fn();
     const controller = createCloseQuiescenceController({
       hasImmediateVeto: () => false,
       flush: vi.fn().mockRejectedValue(new Error("disk full")),
       close,
+      discard,
       onFailure,
     });
     controller.handleCloseRequest({ preventDefault: vi.fn() });
@@ -722,8 +807,69 @@ describe("createCloseQuiescenceController", () => {
     workspaceLease.release();
     await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(isQuiescenceLeaseActive()).toBe(true);
+    expect(discard).not.toHaveBeenCalled();
 
     release();
-    await vi.waitFor(() => expect(isQuiescenceLeaseActive()).toBe(false));
+    await closeGate;
+    expect(isQuiescenceLeaseActive()).toBe(true);
+    const veto = vi.fn();
+    controller.handleCloseRequest({ preventDefault: veto });
+    expect(veto).not.toHaveBeenCalled();
+    expect(controller.allowDiscardUnload()).toBe(true);
+    expect(discard).not.toHaveBeenCalled();
+    controller.commitDiscardOnPageHide();
+    expect(discard).toHaveBeenCalledOnce();
+    expect(isQuiescenceLeaseActive()).toBe(false);
+    expect(isRendererTeardownStarted()).toBe(true);
   });
+
+  it.each([
+    "IPC failure",
+    "Main veto",
+    "unload veto",
+    "inline AI veto",
+  ] as const)(
+    "keeps drafts available after a discard attempt with %s",
+    async (failure) => {
+      let draft: string | null = "unsaved";
+      const onFailure = vi.fn();
+      const close = vi.fn(async () => {
+        if (failure === "IPC failure") throw new Error("native close failed");
+        if (failure === "unload veto") {
+          controller.handleCloseRequest({ preventDefault: vi.fn() });
+          expect(controller.allowDiscardUnload()).toBe(true);
+        }
+        if (failure === "inline AI veto") {
+          controller.handleCloseRequest({ preventDefault: vi.fn() });
+          expect(controller.allowDiscardUnload(false)).toBe(false);
+        }
+      });
+      const controller = createCloseQuiescenceController({
+        hasImmediateVeto: () => false,
+        flush: vi.fn(async () => {}),
+        close,
+        onFailure,
+        discard: () => {
+          draft = null;
+        },
+      });
+      controller.discardAndClose();
+      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      if (failure === "IPC failure") {
+        await vi.waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
+        expect(controller.allowDiscardUnload()).toBe(false);
+      }
+      if (failure === "Main veto")
+        expect(controller.allowDiscardUnload()).toBe(false);
+      if (failure === "unload veto" || failure === "inline AI veto") {
+        expect(controller.allowDiscardUnload()).toBe(false);
+        controller.commitDiscardOnPageHide();
+      }
+      expect(draft).toBe("unsaved");
+      controller.cancel();
+      controller.commitDiscardOnPageHide();
+      expect(draft).toBe("unsaved");
+      expect(canScheduleQuiescenceMutation()).toBe(true);
+    },
+  );
 });

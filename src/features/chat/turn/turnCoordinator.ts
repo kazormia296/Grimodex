@@ -48,6 +48,7 @@ export interface TurnControl {
   transportStarted: boolean;
   aborted: boolean;
   stopCause?: ChatStopCause;
+  stopReason?: "approval_timeout";
   /** Hold admission until captured authority is kept/cancelled or prior authority retired. */
   preTransportAdmissionPending: boolean;
   phase: TurnPhase;
@@ -117,7 +118,7 @@ export interface TurnCoordinator {
   current(): TurnControl | null;
   isCurrent(control: TurnControl): boolean;
   transition(control: TurnControl, phase: TurnPhase): boolean;
-  abort(control?: TurnControl): boolean;
+  abort(control?: TurnControl, reason?: TurnControl["stopReason"]): boolean;
   release(
     control: TurnControl,
     finalPhase?: Extract<TurnPhase, "completed" | "failed">,
@@ -159,10 +160,11 @@ export function createTurnCoordinator(): TurnCoordinator {
       return true;
     },
 
-    abort(control) {
+    abort(control, reason) {
       const target = control ?? active;
       if (!target || active !== target || isTerminal(target.phase))
         return false;
+      if (reason) target.stopReason ??= reason;
       target.aborted = true;
       target.phase = "aborted";
       target.abortController.abort();

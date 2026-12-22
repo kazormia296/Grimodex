@@ -29,6 +29,7 @@ import {
   buildCodexNameMap,
 } from "./foreshadowSerializer";
 import { serializeChatSession } from "./chatSerializer";
+import { readSessionTasks } from "./sessionTasksReader";
 import { serializeSnippets } from "./snippetSerializer";
 import { serializeMapBoard, assignBoardSlugs } from "./mapSerializer";
 import { slugifyTitle } from "./slug";
@@ -46,6 +47,7 @@ export interface BuildArchiveInput {
   projectId: string;
   settings: ZipExportSettings;
   onProgress?: (progress: BuildArchiveProgress) => void;
+  onNotice?: (notice: { kind: "session_tasks_omitted" }) => void;
 }
 
 function toTreeNodeData(row: typeof treeNodes.$inferSelect): TreeNodeData {
@@ -231,9 +233,21 @@ export async function buildArchive(
       .from(chatSessions)
       .where(eq(chatSessions.projectId, projectId));
     report("chats", 0, sessionRows.length);
+    const tasks = await readSessionTasks(projectId);
+    if (tasks.kind === "denied")
+      input.onNotice?.({ kind: "session_tasks_omitted" });
 
+    const sessionsWithPlans = new Set<string>();
     for (let i = 0; i < sessionRows.length; i++) {
       const sessionRow = sessionRows[i];
+      const plans =
+        tasks.kind === "ok" ? tasks.bySession.get(sessionRow.id) : undefined;
+      if (plans) {
+        // Distinct stored IDs can be the same string after the Native TEXT read.
+        if (sessionsWithPlans.has(sessionRow.id))
+          throw new Error("Invalid session_work_plans row");
+        sessionsWithPlans.add(sessionRow.id);
+      }
       const session = {
         id: sessionRow.id,
         projectId: sessionRow.projectId,
@@ -261,6 +275,7 @@ export async function buildArchive(
         summaries,
         pinnedCodex,
         pinnedSnippets,
+        plans,
       );
 
       const dir =
@@ -278,6 +293,9 @@ export async function buildArchive(
       );
       report("chats", i + 1, sessionRows.length);
     }
+    // A session may have appeared between the session and plan reads.
+    if (tasks.kind === "ok" && sessionsWithPlans.size !== tasks.bySession.size)
+      throw new Error("Invalid session_work_plans row");
   }
 
   if (settings.includeMaps) {

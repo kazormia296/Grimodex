@@ -1,9 +1,12 @@
 import {
   assertCoreProjectId,
+  type ChronicleCodexVisibility,
   type CoreCodexDetailData,
   type CoreCodexVisibilityPorts,
   type CorePhaseState,
+  type CoreTreeState,
 } from "../../mastraRead/ports.js";
+import { summaryPlainOrNull } from "../../summaryDocument.js";
 import type {
   CodexEntryPhase,
   CodexPhaseDetailOverride,
@@ -18,6 +21,35 @@ import {
   type ResolvableCodexContextEntry,
 } from "../features/codex/context/resolvedCodexContext.js";
 import { readCodexVisibilityEntries } from "./codexReaders.js";
+import type {
+  CodexExposureContext,
+  CodexExposureTool,
+} from "./codexToolExposure.js";
+import type { CoreReadExecutor } from "./toolResult.js";
+
+export type { CodexExposureContext } from "./codexToolExposure.js";
+
+export function codexExposureExecutor<
+  T extends CoreCodexVisibilityPorts & { getTreeState(): CoreTreeState },
+>(ctx: T, run: CodexExposureTool<T>): CoreReadExecutor {
+  return async (params, includeSourceBasis, includeExposure) => {
+    if (includeExposure) {
+      const { projectId } = ctx.getTreeState();
+      const epoch = ctx.getProjectEpoch?.();
+      const { recordCodexToolExposure } =
+        await import("./codexToolExposure.js");
+      return recordCodexToolExposure(
+        ctx,
+        run,
+        params,
+        includeSourceBasis,
+        projectId,
+        epoch,
+      );
+    }
+    return run(ctx, params, includeSourceBasis);
+  };
+}
 
 /**
  * Which Codex entries the AI may see, over the read core's ports (Mastra
@@ -72,7 +104,8 @@ export interface CodexAiVisibilityResult {
 
 type VisibilityEntry = ResolvableCodexContextEntry;
 
-interface CoreResolution extends CodexAiVisibilityResult {
+interface CoreResolution
+  extends CodexAiVisibilityResult, Pick<ChronicleCodexVisibility, "evidence"> {
   readonly phases: CodexEntryPhase[];
   readonly state?: CorePhaseState;
   readonly decision?: CodexAiVisibility<VisibilityEntry>;
@@ -86,15 +119,19 @@ interface CoreResolution extends CodexAiVisibilityResult {
  * order and mode.
  */
 async function resolveCore(
-  deps: CoreCodexVisibilityPorts,
+  deps: CoreCodexVisibilityPorts & CodexExposureContext,
   request: CodexAiVisibilityRequest,
+  includeEvidence = false,
 ): Promise<CoreResolution> {
   assertCoreProjectId(request.projectId);
   const ids = [...new Set(request.entryIds)];
   const hidden = new Set<string>();
   const texts = new Map<string, CodexTextForAi>();
   const phases: CodexEntryPhase[] = [];
-  if (ids.length === 0) return { hidden, texts, phases };
+  const evidence = includeEvidence
+    ? { rows: [] as { id: string; version?: number }[], texts, phases }
+    : undefined;
+  if (ids.length === 0) return { hidden, texts, phases, evidence };
   // The epoch is noted here, before the first read, as the renderer's `resolveCodexForAi` does
   // (DR-MP4-41 (b)); only a live store has one (`getProjectEpoch`, PR-8b).
   const startEpoch = deps.getProjectEpoch?.();
@@ -107,7 +144,10 @@ async function resolveCore(
       request.projectId,
       chunk,
       request.withContent === true,
+      !!deps.exposure || includeEvidence,
     );
+    deps.exposure?.read(rows);
+    evidence?.rows.push(...rows.map(({ id, version }) => ({ id, version })));
     for (const row of rows) {
       found.add(row.id);
       entries.push({
@@ -119,7 +159,7 @@ async function resolveCore(
     }
   }
   for (const id of ids) if (!found.has(id)) hidden.add(id);
-  if (entries.length === 0) return { hidden, texts, phases };
+  if (entries.length === 0) return { hidden, texts, phases, evidence };
 
   for (const chunk of chunks(entries.map((entry) => entry.id))) {
     phases.push(...(await deps.codex.listPhases(chunk)));
@@ -141,10 +181,12 @@ async function resolveCore(
     sceneId: request.sceneId,
     sceneTimeIndex: state.sceneTimeIndex,
     resolutionMode: state.resolutionMode,
+    includeExposure: !!deps.exposure || includeEvidence,
   });
+  deps.exposure?.visible(decision.texts, phases);
   for (const id of decision.hidden) hidden.add(id);
   for (const [id, text] of decision.texts) texts.set(id, text);
-  return { hidden, texts, phases, state, decision };
+  return { hidden, texts, phases, state, decision, evidence };
 }
 
 /** Codex の可視性を共有 core で解決する。既存 caller の結果と順序は変えない。 */
@@ -228,14 +270,29 @@ export async function listHiddenCodexIds(
   return (await resolveCodexAiVisibility(deps, request)).hidden;
 }
 
+/** Same visibility read, with versions and applied phases for Chronicle's output refs. */
+export async function listHiddenCodexIdsWithEvidence(
+  deps: CoreCodexVisibilityPorts,
+  request: Omit<CodexAiVisibilityRequest, "withContent">,
+): Promise<ChronicleCodexVisibility> {
+  const { hidden, evidence } = await resolveCore(deps, request, true);
+  return { hidden, evidence };
+}
+
+export function codexToolRow<T extends { storedSummary: string | null }>({
+  storedSummary,
+  ...fields
+}: T) {
+  return { ...fields, summary: summaryPlainOrNull(storedSummary) };
+}
+
 /**
  * `resolveCodexAiVisibility` over `rows`: hidden rows are dropped and the order is
- * kept. A row that has a `summary` and was released by a phase (hidden at base)
- * gets the summary after phase resolution, so it does not carry the base text the
- * author hid. Nothing is read for an empty list.
+ * kept. Result rows already carry display text; a released phase replaces it.
+ * Nothing is read for an empty list.
  */
 export async function dropHiddenCodexRows<T extends { id: string }>(
-  deps: CoreCodexVisibilityPorts,
+  deps: CoreCodexVisibilityPorts & CodexExposureContext,
   rows: readonly T[],
   options: {
     readonly projectId: string;
@@ -243,6 +300,7 @@ export async function dropHiddenCodexRows<T extends { id: string }>(
   },
 ): Promise<T[]> {
   if (rows.length === 0) return [];
+  deps.exposure?.read(rows);
   const { hidden, texts } = await resolveCodexAiVisibility(deps, {
     entryIds: rows.map((row) => row.id),
     projectId: options.projectId,

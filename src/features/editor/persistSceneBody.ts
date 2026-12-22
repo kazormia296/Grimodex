@@ -6,8 +6,13 @@ import {
   recordSerializedByteCounter,
 } from "@/lib/perfLog";
 import { countSceneBodyChars } from "@/features/editor/charCountForBody";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import {
+  beatDocFromJson,
+  beatDocOf,
+  recordUnplacedBeatBasis,
+} from "@/features/editor/beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import {
   saveSceneContentInner,
   type DerivedPreviews,
@@ -30,13 +35,23 @@ import { extractBeatPovOverrides } from "@/features/editor/beat/extractBeatPovOv
 import { upsertSceneBeatPovOverrides } from "@/features/editor/beat/beatPovCacheApi";
 import { useChatStore } from "@/features/chat/chatStore";
 import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import { isElectron } from "@/lib/shell";
 import {
   deriveSceneAiRatio,
   deriveSceneBodySnapshot,
 } from "./sceneBodySnapshot";
-import { saveSceneBodyBundle } from "./sceneBodyBundleApi";
+import {
+  applyProseStageWithSceneBody,
+  revertProseStageWithSceneBody,
+  saveSceneBodyBundle,
+  type SaveSceneBodyBundlePayload,
+} from "./sceneBodyBundleApi";
+import {
+  saveSceneBodyBundleWithRetry,
+  type SceneBodyBaseline,
+} from "./sceneBodySaveRetry";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
 import { listCodexMatchTargets } from "@/features/codex/api";
 import { recordBodyMentionScans } from "@/features/codex/bodyMentionIndexState";
@@ -55,17 +70,18 @@ import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
-import { isIpcLifecycleCancellation } from "@/lib/tauri";
+import { IpcInvokeError, isIpcLifecycleCancellation } from "@/lib/tauri";
 import { scheduleEditorAnalysisTask } from "@/lib/editorAnalysisScheduler";
 import {
   getRecorderSessionId,
   recordChangeEvent,
 } from "@/features/timelapse/recorder";
+import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import {
-  runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
   runTimelapseEditorBodyWrite,
-  runTimelapseMutation,
+  runOrdinaryTimelapseMutation,
   type TimelapseDocumentIdentity,
 } from "@/features/timelapse/bodyWriteMode";
 import type {
@@ -85,12 +101,15 @@ export interface PersistedSceneBody {
   contentJson: string;
   contentVersion: number;
   contentUpdatedAt: string;
+  rebasedBaseVersion?: number;
+  proseReverted?: true;
   foreshadowRows: ForeshadowRow[];
 }
 
 export interface PersistSceneBodyOptions {
   /** Loaded scene version for editor OCC; omit for authoritative headless writes. */
   baseVersion?: number;
+  sceneBodyBaseline?: SceneBodyBaseline;
   /** Maintenance provenance for the Native Change Feed transaction. */
   origin?: "human" | "ai-apply";
   /**
@@ -114,21 +133,53 @@ export interface PersistSceneBodyOptions {
    */
   writer?: "editor-autosave";
   /**
-   * 書き戻す未配置ビート（`tree_nodes.unplaced_beats_doc` の値そのもの）。画面を
-   * 持たない書き手が、本文と同じ読みで取った値を渡す。渡した時は画面の共有の
-   * 置き場を読まない（読み込んでいない場面の置き場は空で、列を丸ごと置き換えると
-   * 消える）。省略する editor の保存は置き場から取る。
+   * 書き戻す未配置ビート（`tree_nodes.unplaced_beats_doc` の値そのもの）。列を丸ごと
+   * 置き換えるので、呼び手が必ず渡す。editor の保存は呼ぶ時点の共有の置き場から、
+   * 画面を持たない書き手は本文と同じ読みから取る（読み込んでいない場面の置き場は空）。
    */
-  unplacedBeatsDoc?: string;
+  unplacedBeatsDoc: string;
+  /**
+   * この本文が当てた提案（`prose_staging`）の id。Electron の経路だけが見る。
+   * 渡すと、本文と提案の確定を同じ transaction で書く（`baseVersion` が要る）。
+   */
+  proseStagingId?: string;
+  proseRevertStagingId?: string;
+  beforeStagedProseSend?: () => void;
+}
+
+async function revertSceneBody(
+  stagingId: string,
+  body: SaveSceneBodyBundlePayload & { origin: "human"; baseVersion: number },
+) {
+  try {
+    return {
+      ...(await revertProseStageWithSceneBody(stagingId, body)),
+      proseReverted: true as const,
+    };
+  } catch (error) {
+    // Do not retry a transport rejection: the revert may already have committed.
+    if (
+      error instanceof IpcInvokeError &&
+      (error.outcome !== "failed" || error.cause !== undefined)
+    )
+      throw error;
+    const message = rootCause(error);
+    if (
+      isVersionConflictError(error) ||
+      /scene content conflict|FORESHADOW_VERSION_MISMATCH/.test(message) ||
+      !/staging entry is not in accepted status|deferred/.test(message)
+    )
+      throw error;
+    return saveSceneBodyBundle(body);
+  }
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
-function previewOfUnplacedBeatsDoc(unplacedBeatsDoc: string): string | null {
+function previewOfUnplacedBeatsDoc(unplacedBeatsDoc: string) {
   try {
-    const preview = extractUnplacedBeatPreview(JSON.parse(unplacedBeatsDoc));
-    return preview === "[]" ? null : preview;
+    return buildUnplacedBeatPreview(JSON.parse(unplacedBeatsDoc));
   } catch {
-    return null;
+    return buildUnplacedBeatPreview([]);
   }
 }
 
@@ -390,14 +441,9 @@ registerQuiescenceProvider({
 export async function persistSceneBody(
   id: string,
   doc: ProseMirrorNode,
-  options: PersistSceneBodyOptions = {},
+  options: PersistSceneBodyOptions,
 ): Promise<PersistedSceneBody> {
-  const explicitBeatsDoc = options.unplacedBeatsDoc;
-  const beats =
-    explicitBeatsDoc === undefined
-      ? useUnplacedBeatsStore.getState().getBeats(id)
-      : [];
-  const projectId = useTreeStore.getState().projectId;
+  const { projectId } = useTreeStore.getState();
   const workspaceIdentity = getCurrentWorkspaceIdentity();
 
   const fileBackedUri = useTreeStore
@@ -405,6 +451,14 @@ export async function persistSceneBody(
     .nodes.find((n) => n.id === id)?.sourceUri;
   const isFileBacked = !!fileBackedUri && isFileBackedNode(fileBackedUri);
   const useNativeBundle = isElectron();
+  // 書く列が、書く時点の置き場と同じ時だけ、書いた列を基点にする（W10a-1 の R5）。
+  // DB の値をそのまま運ぶ書込み（自動反映）は、置き場と違えば基点にしない。
+  const writtenBasis = beatDocFromJson(options.unplacedBeatsDoc);
+  const basisOnSuccess =
+    writtenBasis !== null &&
+    writtenBasis === beatDocOf(useUnplacedBeatsStore.getState().getBeats(id))
+      ? writtenBasis
+      : null;
 
   let nativeSnapshot: ReturnType<typeof deriveSceneBodySnapshot> | null = null;
   let charCount: number;
@@ -413,11 +467,9 @@ export async function persistSceneBody(
   if (useNativeBundle) {
     markStart("editor.coreSave.deriveSnapshot");
     nativeSnapshot = {
-      ...deriveSceneBodySnapshot(doc, beats, !isFileBacked),
-      ...(explicitBeatsDoc !== undefined && {
-        unplacedBeatsDoc: explicitBeatsDoc,
-        unplacedBeatPreview: previewOfUnplacedBeatsDoc(explicitBeatsDoc),
-      }),
+      ...deriveSceneBodySnapshot(doc, [], !isFileBacked),
+      unplacedBeatsDoc: options.unplacedBeatsDoc,
+      ...previewOfUnplacedBeatsDoc(options.unplacedBeatsDoc),
     };
     markEnd("editor.coreSave.deriveSnapshot");
     charCount = nativeSnapshot.charCount;
@@ -429,7 +481,7 @@ export async function persistSceneBody(
     markStart("editor.coreSave.countChars");
     charCount = countSceneBodyChars(doc);
     markEnd("editor.coreSave.countChars");
-    unplacedBeatsDoc = explicitBeatsDoc ?? JSON.stringify(beats);
+    unplacedBeatsDoc = options.unplacedBeatsDoc;
     markStart("editor.coreSave.getJSON");
     sceneJsonStr = JSON.stringify(doc.toJSON());
     markEnd("editor.coreSave.getJSON");
@@ -454,13 +506,21 @@ export async function persistSceneBody(
       // bundle and the browser fallback. Native must not independently sample
       // wall clock time after the JS monotonic clock has advanced past it.
       const contentUpdatedAt = nextTreeNodeMutationTimestamp();
-      let previews: DerivedPreviews;
+      const timelapseSteps = getTimelapseGenesisDegradation(projectId)
+        ? undefined
+        : options.timelapseSteps;
+      let previews: DerivedPreviews & {
+        rebasedBaseVersion?: number;
+        proseReverted?: true;
+      };
       let foreshadowRows: ForeshadowRow[] = [];
       if (nativeSnapshot) {
         recordCounter("editor.coreSave.domainIpc");
         const requestId = crypto.randomUUID();
-        const bundledPreviews = await saveSceneBodyBundle({
-          ...nativeSnapshot,
+        // 番号は renderer の一覧専用。保存用の payload には含めない。
+        const { unplacedBeatIds, ...snapshot } = nativeSnapshot;
+        const payload: SaveSceneBodyBundlePayload = {
+          ...snapshot,
           foreshadowBaseVersions: {
             ...getSceneForeshadowBaseVersions(id, doc),
             ...nativeSnapshot.foreshadowBaseVersions,
@@ -471,21 +531,41 @@ export async function persistSceneBody(
           sessionId: getRecorderSessionId(),
           eventUid: requestId,
           origin: options.origin ?? "human",
-          ...(options.timelapseSteps !== undefined && {
-            timelapseSteps: options.timelapseSteps,
-          }),
+          ...(timelapseSteps !== undefined && { timelapseSteps }),
           ...(coverage ? { timelapseDocStepCoverage: coverage } : {}),
           includeSidecars: !isFileBacked,
           updatedAt: contentUpdatedAt,
           ...(options.baseVersion !== undefined && {
             baseVersion: options.baseVersion,
           }),
-        });
+        };
+        options.beforeStagedProseSend?.();
+        const bundledPreviews =
+          options.proseStagingId !== undefined
+            ? await applyProseStageWithSceneBody(
+                options.proseStagingId,
+                payload,
+              )
+            : options.proseRevertStagingId &&
+                !isFileBacked &&
+                payload.baseVersion !== undefined
+              ? await revertSceneBody(options.proseRevertStagingId, {
+                  ...payload,
+                  origin: "human",
+                  baseVersion: payload.baseVersion,
+                })
+              : options.sceneBodyBaseline
+                ? await saveSceneBodyBundleWithRetry(
+                    payload,
+                    options.sceneBodyBaseline,
+                    workspaceIdentity,
+                  )
+                : await saveSceneBodyBundle(payload);
         recordCounter(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,
         );
-        previews = bundledPreviews;
+        previews = { ...bundledPreviews, unplacedBeatIds };
         foreshadowRows = bundledPreviews.foreshadowRows;
       } else {
         previews = await saveSceneContentInner(id, {
@@ -500,7 +580,7 @@ export async function persistSceneBody(
         // The Web Editor compatibility path has no Native transaction that can
         // adopt replay steps. Preserve its existing replay behavior after the
         // fallback domain write; Electron never takes this non-atomic branch.
-        if (options.timelapseSteps !== undefined) {
+        if (timelapseSteps !== undefined) {
           recordChangeEvent({
             domain: "editor",
             opType: "doc.step",
@@ -508,9 +588,13 @@ export async function persistSceneBody(
             sceneId: id,
             entityType: "scene",
             entityId: id,
-            payload: { steps: options.timelapseSteps },
+            payload: { steps: timelapseSteps },
           });
         }
+      }
+      // 書いた列を基点にする（W10a-1 の R5）。書いた列が、書く時点の置き場と同じ時だけ。
+      if (basisOnSuccess !== null) {
+        recordUnplacedBeatBasis(id, previews.contentVersion, basisOnSuccess);
       }
       markEnd("editor.coreSave.invokeSave");
       // Publish immediately after the authoritative content commit, before
@@ -599,9 +683,14 @@ export async function persistSceneBody(
       entityId: id,
       storage: isFileBacked ? "file" : "database",
     };
+  // The author's diff already blocks editing while its replay steps are committed.
+  const isManualProseApply =
+    options.proseStagingId !== undefined &&
+    options.writer === "editor-autosave" &&
+    options.origin !== "ai-apply";
   const committedScene = nativeSnapshot
-    ? options.timelapseSteps !== undefined
-      ? runTimelapseBodyReplacement(
+    ? options.timelapseSteps !== undefined && !isManualProseApply
+      ? runOrdinaryTimelapseBodyReplacement(
           {
             projectId,
             documentIdentity,
@@ -617,6 +706,7 @@ export async function persistSceneBody(
         ? runTimelapseEditorBodyWrite(
             {
               projectId,
+              allowDegraded: true,
               documentIdentity,
               ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
             },
@@ -629,6 +719,7 @@ export async function persistSceneBody(
           ? runTimelapseBodyWrite(
               {
                 projectId,
+                allowDegraded: true,
                 coverageReceipt: options.timelapseDocument,
                 documentIdentity,
                 content: sceneJsonStr,
@@ -639,7 +730,7 @@ export async function persistSceneBody(
                 project: async (committed) => committed,
               },
             )
-          : runTimelapseBodyReplacement(
+          : runOrdinaryTimelapseBodyReplacement(
               {
                 projectId,
                 documentIdentity,
@@ -650,7 +741,7 @@ export async function persistSceneBody(
                 project: async (committed) => committed,
               },
             )
-    : runTimelapseMutation(
+    : runOrdinaryTimelapseMutation(
         projectId,
         () => commitScene(undefined),
         options.preexistingDraft ? { preexistingDraft: true } : undefined,
@@ -658,8 +749,11 @@ export async function persistSceneBody(
   const {
     placedBeatPreview,
     unplacedBeatPreview,
+    unplacedBeatIds,
     contentVersion,
     contentUpdatedAt,
+    rebasedBaseVersion,
+    proseReverted,
     foreshadowRows,
   } = await committedScene;
   if (fileBackedUri && isFileBacked) {
@@ -706,6 +800,7 @@ export async function persistSceneBody(
     useTreeStore.getState().setNodePreview(id, {
       placed: placedBeatPreview ?? null,
       unplaced: unplacedBeatPreview ?? null,
+      unplacedBeatIds,
     });
     markEnd("editor.coreSave.treeMirror");
     // Deferred body-mention scan — does not block the save response
@@ -737,6 +832,8 @@ export async function persistSceneBody(
     contentJson: sceneJsonStr,
     contentVersion,
     contentUpdatedAt,
+    ...(rebasedBaseVersion !== undefined && { rebasedBaseVersion }),
+    ...(proseReverted && { proseReverted }),
     foreshadowRows,
   };
 }

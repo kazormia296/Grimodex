@@ -1,9 +1,13 @@
 import type { Editor } from "@tiptap/core";
-import { assertInlineAiPhaseBodyCanSend } from "./inlineAiPhaseBody";
+import {
+  assertInlineAiNoteCanSend,
+  assertInlineAiPhaseBodyCanSend,
+} from "./inlineAiPhaseBody";
 import type { DocumentKey } from "../document/documentKey";
 import type { InlineAiContext } from "./inlineAiTypes";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 
 /** カーソル前後の抽出文字数（バイト換算ではなく PM 位置単位） */
 const CURSOR_BEFORE_CHARS = 500;
@@ -112,6 +116,9 @@ export async function buildInlineAiContextForSend(
     projectId,
     sceneId,
   });
+  const treeId =
+    documentKey?.kind === "tree" ? documentKey.id : !documentKey && sceneId;
+  if (treeId) await assertInlineAiNoteCanSend(treeId);
   assertInlineAiPhaseBodyCanSend(documentKey);
   return {
     ...base,
@@ -135,9 +142,9 @@ function buildCodexSummaries(
   for (const entry of entries) {
     if (!idSet.has(entry.id)) continue;
     const summary = (
-      (resolvedSummaries?.has(entry.id)
-        ? resolvedSummaries.get(entry.id)
-        : entry.summary) ?? ""
+      resolvedSummaries?.has(entry.id)
+        ? (resolvedSummaries.get(entry.id) ?? "")
+        : summaryPlain(entry.summary ?? "")
     ).trim();
     if (!summary) continue;
     const line = `- ${entry.name}: ${summary}`;

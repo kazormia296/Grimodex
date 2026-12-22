@@ -1,3 +1,4 @@
+import { summaryPlain, summaryPlainOrNull } from "../../../summaryDocument.js";
 import type { TreeNodeData } from "../tree/types.js";
 import type {
   CodexEntryPhase,
@@ -26,6 +27,7 @@ export type {
 };
 
 export interface ResolvedCodexState {
+  /** 表示用の平文。保存値として解析し直さない。 */
   summary: string | null;
   content: string;
   contextMode: string;
@@ -112,7 +114,7 @@ export function resolveCodexState(
 ): ResolvedCodexState {
   // Base stateから初期化
   const state: ResolvedCodexState = {
-    summary: entry.summary,
+    summary: summaryPlainOrNull(entry.summary),
     content: entry.content,
     contextMode: entry.contextMode,
     detailValues: new Map(baseDetails),
@@ -130,7 +132,7 @@ export function resolveCodexState(
 
     // summaryOverrideがnon-null → summaryを上書き
     if (phase.summaryOverride !== null) {
-      state.summary = phase.summaryOverride;
+      state.summary = summaryPlain(phase.summaryOverride);
     }
 
     // contentOverrideがnon-null → contentを上書き
@@ -244,6 +246,7 @@ function isAiVisibleMode(mode: string): boolean {
  * Phases は anchor シーン順にソート済みである前提。
  */
 export function computePhaseExposureBreakdown(input: {
+  /** Display text, including an unsaved Base draft. */
   baseSummary: string | null;
   baseContextMode: string;
   phases: CodexEntryPhase[];
@@ -265,7 +268,7 @@ export function computePhaseExposureBreakdown(input: {
       currentMode = phase.contextModeOverride;
     }
     if (phase.summaryOverride !== null) {
-      currentSummary = phase.summaryOverride;
+      currentSummary = summaryPlain(phase.summaryOverride);
     }
     if (isAiVisibleMode(currentMode)) {
       aiVisible++;
@@ -311,7 +314,7 @@ export function formatTimelineContext(
     lines.push(isEn ? "## Changes" : "## 変遷");
     for (const phase of phases) {
       lines.push(
-        `- [${phase.label}] @ ${phase.anchorTitle}: ${phase.summaryOverride ?? (isEn ? "(no change)" : "(変更なし)")}`,
+        `- [${phase.label}] @ ${phase.anchorTitle}: ${summaryPlainOrNull(phase.summaryOverride) ?? (isEn ? "(no change)" : "(変更なし)")}`,
       );
     }
   }

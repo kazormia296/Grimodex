@@ -14,6 +14,7 @@ import { CollapsibleSection } from "@/features/layout/CollapsibleSection";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { debugLog } from "@/lib/debugLog";
 import { isElectron } from "@/lib/tauri";
+import { mergeRelatedRuleScenes } from "./mergeRelatedRuleScenes";
 import { Nir1RelatedSceneRow } from "./Nir1RelatedSceneRow";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import { isNir1GraphUiEnabled } from "./nir1GraphAvailability";
@@ -276,32 +277,38 @@ function baseRows(
   loading: boolean,
   t: (key: string, options?: Record<string, unknown>) => string,
 ): ReactNode {
-  const result = fetch?.result;
-  return !fetch || !result?.scenes.length ? (
-    <p className="px-3 py-2 text-[11px] text-muted-foreground">
-      {t(loading ? "relatedScenes.loading" : "relatedScenes.empty")}
-    </p>
-  ) : result.kind === "raw" ? (
-    result.scenes.map((raw) => (
-      <Nir1RelatedSceneRow
-        key={raw.sceneId}
-        sceneId={raw.sceneId}
-        sceneTitle={raw.sceneTitle}
-        raw={raw}
-        fetch={fetch}
-      />
-    ))
-  ) : (
-    result.scenes.map((scene) => (
-      <Nir1RelatedSceneRow
-        key={scene.sceneId}
-        sceneId={scene.sceneId}
-        sceneTitle={scene.sceneTitle}
-        rank={scene.rank1}
-        raw={scene.kind !== "ir" ? scene.raw : undefined}
-        ir={scene.kind !== "raw" ? scene.ir : undefined}
-        fetch={fetch}
-      />
-    ))
+  const { rows, ruleRows } = mergeRelatedRuleScenes<
+    Nir1RelatedScenesFetchResult["result"]["scenes"][number]
+  >(fetch?.result.scenes ?? [], fetch?.ruleScenes);
+  if (!fetch || (!rows.length && !ruleRows.length)) {
+    return (
+      <p className="px-3 py-2 text-[11px] text-muted-foreground">
+        {t(loading ? "relatedScenes.loading" : "relatedScenes.empty")}
+      </p>
+    );
+  }
+  return (
+    <>
+      {rows.map((scene) => (
+        <Nir1RelatedSceneRow
+          key={scene.sceneId}
+          sceneId={scene.sceneId}
+          sceneTitle={scene.sceneTitle}
+          rank={"kind" in scene ? scene.rank1 : undefined}
+          raw={
+            "kind" in scene
+              ? scene.kind === "ir"
+                ? undefined
+                : scene.raw
+              : scene
+          }
+          ir={"kind" in scene && scene.kind !== "raw" ? scene.ir : undefined}
+          fetch={fetch}
+        />
+      ))}
+      {ruleRows.map((row) => (
+        <Nir1RelatedSceneRow key={row.sceneId} {...row} fetch={fetch} />
+      ))}
+    </>
   );
 }

@@ -71,6 +71,12 @@ tag の変更、同じ id・version の作り直しも別の印にする）が�
 - Rust：新しい関数が ReadSet の resolver と同じ印を返し、空・前後に空白のある projectId を拒むこと。
 - IPC 契約：正常系、payload・binding の不正、backend の不在。
 
+## DR-CSX-2 既存項目の一覧を AI に渡す配線は、hidden の扱いを決めてから行う
+
+### 決定
+
+- Codex 構造抽出の既存項目の名前・別名を AI に渡す配線は、AI から除外（hidden）の項目の扱いを決めるまで行わない。
+
 ## 記録：一括承認の可否の live と restore の違い（直すかは別に判断）
 
 restore の経路（`rebuildEntityFromNative`）は、Entity の safety を作るときに

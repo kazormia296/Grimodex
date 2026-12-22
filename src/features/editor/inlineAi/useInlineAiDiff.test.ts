@@ -9,6 +9,8 @@ import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 // useInlineAiDiff は chunk を受けたら editor に挿入するが、テスト側では
 // accept()/reject() の純粋な doc 変形だけを検証したいため、
 // 挿入はストアの startGeneration → setGeneratedRange を直接叩く。
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
 vi.mock("./inlineAiApi", () => ({
   generateInlineAi: vi.fn(),
 }));
@@ -256,6 +258,141 @@ describe("useInlineAiDiff", () => {
     );
   });
 
+  it.each(["Esc", "書込不可", "文書変更"])(
+    "送信準備中の%sでは送らない",
+    async (action) => {
+      const editor = makeEditor("<p>本文</p>");
+      const projection = {
+        keyRef: { current: "n" },
+        readyRef: { current: true },
+        writableRef: { current: true },
+        documentKeyRef: {
+          current: {
+            kind: "tree",
+            storage: "database",
+            id: "n",
+          } as DocumentKey,
+        },
+      };
+      const { result, unmount } = renderHook(() =>
+        useInlineAiDiff(editor, null, projection),
+      );
+      hookUnmounts.push(unmount);
+      getNode.mockImplementationOnce(async () => {
+        if (action === "Esc") result.current.rejectOrAbort();
+        else if (action === "書込不可") projection.writableRef.current = false;
+        else projection.keyRef.current = "next";
+      });
+      await act(() =>
+        result.current.generate(
+          {
+            id: "continue",
+            label: "Continue",
+            description: "",
+            mode: "insert",
+            needsSelection: false,
+          },
+          {
+            projectTitle: "",
+            sceneTitle: "",
+            sceneText: "本文",
+            codexSummaries: "",
+          },
+        ),
+      );
+      expect(generateInlineAi).not.toHaveBeenCalled();
+      expect(useInlineAiStore.getState().status).toBe(
+        action === "Esc" ? "diffShown" : "idle",
+      );
+      expect(insertGenerationLogMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["hidden", "error", "retry", "mentioned", "always", "suppress"])(
+    "ノートのインライン生成は保存された設定に従う: %s",
+    async (mode) => {
+      const { toast } = await import("sonner");
+      const { useTreeStore } = await import("@/features/tree/treeStore");
+      const { makeNodeData } = await import("@/test-utils/nodeFixture");
+      const node = makeNodeData({
+        id: "n",
+        nodeType: "note",
+        contextMode: "always",
+      });
+      useTreeStore.setState({ nodes: [node] });
+      const info = vi.spyOn(toast, "info");
+      const editor = makeEditor("<p>本文</p>");
+      const projection = {
+        keyRef: { current: "tree:database:n" },
+        readyRef: { current: true },
+        documentKeyRef: {
+          current: {
+            kind: "tree",
+            storage: "database",
+            id: "n",
+          } as DocumentKey,
+        },
+      };
+      const { result, unmount } = renderHook(() =>
+        useInlineAiDiff(editor, null, projection),
+      );
+      hookUnmounts.push(unmount);
+      if (mode === "error") getNode.mockRejectedValueOnce(new Error());
+      else
+        getNode.mockResolvedValue({
+          ...node,
+          contextMode: mode === "retry" ? "always" : mode,
+        });
+      vi.mocked(generateInlineAi).mockResolvedValue({
+        text: "",
+        model: "test",
+        stopReason: "end_turn",
+        promptText: "本文",
+      });
+      try {
+        await act(() =>
+          result.current.generate(
+            {
+              id: "continue",
+              label: "Continue",
+              description: "",
+              mode: "insert",
+              needsSelection: false,
+            },
+            {
+              projectTitle: "",
+              sceneTitle: "",
+              sceneText: "本文",
+              codexSummaries: "",
+            },
+          ),
+        );
+        const blocked = mode === "error" || mode === "hidden";
+        expect(generateInlineAi).toHaveBeenCalledTimes(blocked ? 0 : 1);
+        if (mode === "retry") {
+          getNode.mockResolvedValue({ ...node, contextMode: "hidden" });
+          vi.useFakeTimers();
+          await act(async () => {
+            await result.current.retry();
+            await vi.runAllTimersAsync();
+          });
+          expect(generateInlineAi).toHaveBeenCalledTimes(1);
+        }
+        if (blocked || mode === "retry") {
+          expect(info).toHaveBeenCalledWith(expect.any(String), {
+            id: "inlineAi.noteHidden",
+          });
+          expect(useInlineAiStore.getState().status).toBe("idle");
+          expect(editor.getText()).toBe("本文");
+        }
+      } finally {
+        vi.useRealTimers();
+        info.mockRestore();
+        getNode.mockReset();
+      }
+    },
+  );
+
   it("公開 Phase を hidden に変えた後は再試行で保持済み本文を送らない", async () => {
     const editor = makeEditor("<p>Phase body</p>");
     const projection = {
@@ -422,5 +559,102 @@ describe("useInlineAiDiff", () => {
       ["本文。", false],
       ["追加の文。", true],
     ]);
+  });
+});
+
+describe("useInlineAiDiff：確定の取り消し", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useInlineAiStore.getState().reset();
+    useTreeStore.setState({ activeSceneId: "scene-1", projectId: "project-1" });
+    useProjectStore.setState({ currentProjectId: null, projects: [] });
+    seedWritableProject();
+  });
+
+  afterEach(() => {
+    hookUnmounts.splice(0).forEach((unmount) => unmount());
+    createdEditors.splice(0).forEach((editor) => {
+      if (!editor.isDestroyed) editor.destroy();
+    });
+  });
+
+  /** 生成した文を履歴に残さず入れ、ストアに「挿入済みの範囲」として覚えさせる。 */
+  function generateAt(editor: Editor, pos: number, text: string) {
+    useInlineAiStore.getState().startGeneration({
+      commandId: "continue",
+      mode: "insert",
+      originalRange: null,
+      originalText: "",
+      insertPos: pos,
+      abortController: new AbortController(),
+    });
+    useInlineAiStore.getState().appendChunk(text);
+    editor.view.dispatch(
+      editor.state.tr
+        .insertText(text, pos)
+        .setMeta("inlineAiInsert", true)
+        .setMeta("programmaticInsert", true)
+        .setMeta("addToHistory", false),
+    );
+    useInlineAiStore
+      .getState()
+      .setGeneratedRange({ from: pos, to: pos + text.length });
+    useInlineAiStore.getState().finishGeneration("claude-sonnet-4-6");
+  }
+
+  it("範囲の文字が生成した文と同じなら、取り消し 1 回で確定の前に戻る", () => {
+    const editor = makeEditor("<p>作者の文。</p>");
+    const { result } = renderInlineAiDiffHook(editor);
+    generateAt(editor, 6, "生成");
+
+    act(() => result.current.accept());
+    expect(getText(editor)).toBe("作者の文。生成");
+    expect(findAuthorshipAt(editor, 7)?.source).toBe("ai");
+
+    act(() => {
+      editor.commands.undo();
+    });
+    expect(getText(editor)).toBe("作者の文。");
+    act(() => {
+      editor.commands.redo();
+    });
+    expect(getText(editor)).toBe("作者の文。生成");
+    expect(findAuthorshipAt(editor, 7)?.source).toBe("ai");
+  });
+
+  it("別の書き込みで範囲が動いて文字が違う時は、取り消しても作者の文を失わない", () => {
+    const editor = makeEditor("<p>作者の文。</p>");
+    const { result } = renderInlineAiDiffHook(editor);
+    generateAt(editor, 6, "生成");
+    // 生成の途中で、範囲の前に別の書き込み（ビートの追記など）が入り、範囲が動く。
+    editor.view.dispatch(
+      editor.state.tr
+        .insertText("前", 1)
+        .setMeta("programmaticInsert", true)
+        .setMeta("addToHistory", false),
+    );
+    expect(getText(editor)).toBe("前作者の文。生成");
+
+    act(() => result.current.accept());
+    act(() => {
+      editor.commands.undo();
+    });
+
+    expect(getText(editor)).toBe("前作者の文。生成");
+  });
+
+  it("段落の外への挿入で範囲が 1 つずれても、取り消しで文を失わない", () => {
+    const editor = makeEditor("<p>作者の文。</p>");
+    const { result } = renderInlineAiDiffHook(editor);
+    // 先頭（段落の外）への挿入は段落が作られ、挿入した範囲は文字数より後ろまで及ぶ。
+    generateAt(editor, 0, "生成");
+    expect(getText(editor)).toBe("生成\n作者の文。");
+
+    act(() => result.current.accept());
+    act(() => {
+      editor.commands.undo();
+    });
+
+    expect(getText(editor)).toBe("生成\n作者の文。");
   });
 });

@@ -1,10 +1,25 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
-import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import type {
+  AgentRunCheckpointCounters,
+  AgentRunCheckpointCut,
+} from "../shared/agentRunCheckpointWire.js";
+import { parseAgentRunCheckpointRequest } from "../shared/agentRunCheckpointWire.js";
+import {
+  AGENT_RUN_RESUME_ACK_DEADLINE_MS,
+  AGENT_RUN_RESUME_ACK_REPLY_MS,
+  deriveCheckpointByteCap,
+} from "../shared/agentRunLimits.js";
+import loopCheckpoint from "../shared/__fixtures__/agentLoopCheckpoint.json" with { type: "json" };
+import { deferred } from "../test-fixtures/deferred.js";
+import * as checkpointModule from "./agentRunCheckpoint.js";
+import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunLedgerEntry,
   AgentRunState,
+  OpenResumeApproval,
+  ResumeApproval,
 } from "./agentRunRecorderPort.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
@@ -97,6 +112,7 @@ function fixture(
   readTurnPersistence?: Parameters<
     typeof createAgentRunRecorder
   >[0]["readTurnPersistence"],
+  approvalRuns?: Parameters<typeof createAgentRunRecorder>[0]["approvalRuns"],
 ) {
   let enabled = true;
   const rows = new Map<string, RunRow>();
@@ -266,6 +282,7 @@ function fixture(
     toolInputDigest,
     newRunId: () => `run-${++count}`,
     readTurnPersistence,
+    approvalRuns,
     logger: { warn },
   });
   async function recordedRun(
@@ -294,6 +311,378 @@ function fixture(
 function switchResponse(id: string) {
   return { ...response, operationId: id, chatSessionId: id, executionId: id };
 }
+
+describe("再開 ACK の executionId 登録", () => {
+  const pendingApproval = {
+    interaction: {
+      interactionId: approval.interactionId,
+      executionId: approval.executionId,
+      version: 2,
+      toolCallId: approval.toolCallId,
+      toolName: approval.toolName,
+      argsDigest: approval.argsDigest,
+      targetBasis: approval.targetBasis,
+    },
+    ledgerEntry: {
+      executionId: approval.executionId,
+      toolCallId: approval.toolCallId,
+      name: approval.toolName,
+      canonicalArgs: {},
+      argsDigest: approval.argsDigest,
+      chatMessageId: response.chatMessageId,
+      mainOwnedProvenanceId: "",
+      model: response.model,
+      capabilityState: "awaiting_approval",
+      executionState: "pending",
+    },
+  } satisfies ResumeApproval;
+
+  function resumeFixture() {
+    const approvalRuns = {
+      close: vi.fn(),
+      closeSender: vi.fn(),
+      closeAll: vi.fn(),
+    };
+    const f = fixture(undefined, approvalRuns);
+    onTestFinished(() => f.recorder.forgetAll());
+    const initial =
+      checkpointModule.buildInitialAgentRunCheckpoint(checkpointTurn);
+    if (!initial) throw new Error("expected checkpoint");
+    const { checkpoint } = initial;
+    function adopt(
+      runId: string,
+      operationId: string,
+      claimAt = performance.now(),
+      options: { status?: "waiting_approval"; approval?: ResumeApproval } = {},
+    ) {
+      const expectedVersion = f.rows.get(runId)?.version ?? 1;
+      const key = { ...turn, operationId, chatSessionId: runId };
+      f.rows.set(runId, {
+        ...key,
+        runId,
+        ownedByCaller: true,
+        version: expectedVersion + 1,
+        status: options.status ?? "running",
+      });
+      f.recorder.openInterruptedRun().adoptResume(
+        {
+          ...key,
+          runId,
+          expectedVersion,
+          requestId: operationId,
+          ...options,
+        },
+        "fingerprint",
+        { value: checkpoint, step: 2 },
+        claimAt,
+        turn,
+        undefined,
+        response.executionId,
+      );
+      return { senderId: key.senderId, operationId, projectId: key.projectId };
+    }
+    return {
+      backend: f.backend,
+      recorder: f.recorder,
+      rows: f.rows,
+      approvalRuns,
+      adopt,
+      resolve: () => f.recorder.resolveRun(resolveInput),
+    };
+  }
+
+  it("waiting_approval の ACK は印を保存し、timer を解除する", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const f = resumeFixture();
+    const runId = "waiting-run";
+    const key = f.adopt(runId, "resume", undefined, {
+      status: "waiting_approval",
+    });
+    const openApproval = vi.fn<OpenResumeApproval>().mockResolvedValue({
+      kind: "opened",
+    });
+
+    await expect(
+      f.recorder.acknowledgeResume(key, true, openApproval),
+    ).resolves.toBe(true);
+    expect(f.backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+    expect(openApproval).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(AGENT_RUN_RESUME_ACK_DEADLINE_MS);
+    expect(f.backend.agentRunInterrupt).not.toHaveBeenCalled();
+    expect(f.rows.get(runId)?.status).toBe("waiting_approval");
+  });
+
+  it("waiting_approval の ACK が届かなければ実状態を使って中断する", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const f = resumeFixture();
+    const runId = "waiting-run";
+    f.adopt(runId, "resume", undefined, { status: "waiting_approval" });
+
+    await vi.advanceTimersByTimeAsync(AGENT_RUN_RESUME_ACK_DEADLINE_MS);
+    expect(f.backend.agentRunInterrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ runId, expectedStatus: "waiting_approval" }),
+    );
+    expect(f.rows.get(runId)?.status).toBe("interrupted");
+  });
+
+  it("二重 ACK は列の外の段 8 と、その後の印の保存を共有する", async () => {
+    const f = resumeFixture();
+    const runId = "waiting-run";
+    const key = f.adopt(runId, "resume", undefined, {
+      status: "waiting_approval",
+      approval: pendingApproval,
+    });
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    onTestFinished(() => release.resolve());
+    const order: string[] = [];
+    const openApproval = vi.fn<OpenResumeApproval>(async () => {
+      const handle = f.resolve();
+      if (handle.kind !== "recorded") throw new Error("expected recorded Run");
+      await handle.transact(async (version) => ({
+        runId,
+        version,
+        status: "waiting_approval",
+      }));
+      order.push("open");
+      entered.resolve();
+      await release.promise;
+      return { kind: "opened" };
+    });
+    f.backend.agentRunWriteCheckpoint.mockImplementationOnce(async () => {
+      order.push("checkpoint");
+      return "null";
+    });
+
+    const first = f.recorder.acknowledgeResume(key, true, openApproval);
+    await Promise.race([entered.promise, first]);
+    expect(order).toEqual(["open"]);
+    const replay = f.recorder.acknowledgeResume(key, true, openApproval);
+    release.resolve();
+
+    await expect(Promise.all([first, replay])).resolves.toEqual([true, true]);
+    await expect(
+      f.recorder.acknowledgeResume(key, true, openApproval),
+    ).resolves.toBe(true);
+    expect(openApproval).toHaveBeenCalledExactlyOnceWith({
+      runId,
+      ...pendingApproval,
+    });
+    expect(order).toEqual(["open", "checkpoint"]);
+    expect(f.approvalRuns.close).not.toHaveBeenCalled();
+  });
+
+  it.each(["unavailable", "superseded", "例外", "配線なし"] as const)(
+    "段 8 が %s なら印を書かず、Interaction を残して中断する",
+    async (scenario) => {
+      const f = resumeFixture();
+      const runId = "waiting-run";
+      const key = f.adopt(runId, "resume", undefined, {
+        status: "waiting_approval",
+        approval: pendingApproval,
+      });
+      const openApproval =
+        scenario === "配線なし"
+          ? undefined
+          : vi.fn<OpenResumeApproval>(async () => {
+              if (scenario === "例外") throw new Error("open failed");
+              return { kind: scenario };
+            });
+
+      await expect(
+        f.recorder.acknowledgeResume(key, true, openApproval),
+      ).resolves.toBe(false);
+      expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+      expect(f.backend.agentRunInvalidateApproval).not.toHaveBeenCalled();
+      expect(f.approvalRuns.close).not.toHaveBeenCalled();
+      expect(f.rows.get(runId)?.status).toBe("interrupted");
+      expect(f.resolve()).toEqual({ kind: "unrecorded" });
+      const next = f.adopt("another-run", "next");
+      await expect(f.recorder.acknowledgeResume(next, true)).resolves.toBe(
+        true,
+      );
+      expect(f.resolve()).toMatchObject({
+        kind: "recorded",
+        runId: "another-run",
+      });
+    },
+  );
+
+  it.each(["印の保存に失敗", "返事の期限切れ", "通知の列で待って期限切れ"])(
+    "段 8 が opened を返した後に %s なら待ちを閉じて中断する",
+    async (scenario) => {
+      const f = resumeFixture();
+      const runId = "waiting-run";
+      const key = f.adopt(runId, "resume", undefined, {
+        status: "waiting_approval",
+        approval: pendingApproval,
+      });
+      const beganAt = performance.now();
+      const now = vi.spyOn(performance, "now").mockReturnValue(beganAt);
+      onTestFinished(() => {
+        now.mockRestore();
+      });
+      const expired = scenario !== "印の保存に失敗";
+      const routeDeadlineAt =
+        scenario === "通知の列で待って期限切れ" ? beganAt + 100 : undefined;
+      const openApproval = vi.fn<OpenResumeApproval>(async () => {
+        const replyBy =
+          routeDeadlineAt ?? beganAt + AGENT_RUN_RESUME_ACK_REPLY_MS;
+        if (expired) now.mockReturnValue(replyBy + 1);
+        return { kind: "opened" };
+      });
+      f.backend.agentRunWriteCheckpoint.mockRejectedValueOnce(
+        new Error("checkpoint failed"),
+      );
+
+      await expect(
+        f.recorder.acknowledgeResume(
+          { ...key, routeDeadlineAt },
+          true,
+          openApproval,
+        ),
+      ).resolves.toBe(false);
+      expect(f.backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(
+        expired ? 0 : 1,
+      );
+      expect(f.approvalRuns.close).toHaveBeenCalledExactlyOnceWith(
+        key,
+        "interrupted",
+      );
+      expect(f.approvalRuns.close.mock.invocationCallOrder[0]).toBeLessThan(
+        f.backend.agentRunInterrupt.mock.invocationCallOrder[0],
+      );
+      expect(f.backend.agentRunInvalidateApproval).not.toHaveBeenCalled();
+      expect(f.rows.get(runId)?.status).toBe("interrupted");
+      expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    },
+  );
+
+  it("初回 ACK で登録し、再 ACK では同じ登録を使う", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const f = resumeFixture();
+    const key = f.adopt("resumed-run", "resume");
+    const openApproval = vi.fn<OpenResumeApproval>();
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    expect(await f.recorder.acknowledgeResume(key, true, openApproval)).toBe(
+      true,
+    );
+    expect(openApproval).not.toHaveBeenCalled();
+    const handle = f.resolve();
+    expect(handle).toMatchObject({ kind: "recorded", runId: "resumed-run" });
+    if (handle.kind !== "recorded") throw new Error("expected recorded Run");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await f.recorder.acknowledgeResume(key, true)).toBe(true);
+    expect(handle.isCurrent()).toBe(true);
+    expect(f.resolve()).toMatchObject({
+      kind: "recorded",
+      runId: "resumed-run",
+    });
+  });
+
+  it("同じ回が予約した executionId は ACK 成功時に recorded になる", async () => {
+    const f = resumeFixture();
+    const runId = "resumed-run";
+    const key = f.adopt(runId, "resume");
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    onTestFinished(() => release.resolve());
+    f.backend.agentRunAppendToolCalls.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      return "null";
+    });
+    const append = f.recorder.appendToolCalls(runId, [
+      {
+        executionId: response.executionId,
+        toolCallId: approval.toolCallId,
+        name: approval.toolName,
+        argsDigest: approval.argsDigest,
+        canonicalArgs: {},
+        chatMessageId: response.chatMessageId,
+        mainOwnedProvenanceId: "",
+        model: response.model,
+        capabilityState: "not_issued",
+        executionState: "pending",
+      },
+    ]);
+    await entered.promise;
+    const ack = f.recorder.acknowledgeResume(key, true);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    release.resolve();
+    await append;
+    await expect(ack).resolves.toBe(true);
+    expect(f.resolve()).toMatchObject({ kind: "recorded", runId });
+  });
+
+  it.each(["provider 制限", "期限切れ"])(
+    "%s の ACK では登録しない",
+    async (reason) => {
+      const f = resumeFixture();
+      const expired = reason === "期限切れ";
+      const key = f.adopt(
+        "denied-run",
+        "denied",
+        expired ? performance.now() - 16_000 : undefined,
+      );
+      expect(await f.recorder.acknowledgeResume(key, expired)).toBe(false);
+      expect(f.resolve()).toEqual({ kind: "unrecorded" });
+
+      const allowed = f.adopt("allowed-run", "allowed");
+      expect(await f.recorder.acknowledgeResume(allowed, true)).toBe(true);
+      expect(f.resolve()).toMatchObject({
+        kind: "recorded",
+        runId: "allowed-run",
+      });
+    },
+  );
+
+  it("別の回と executionId が衝突したら、以後の ACK でも unrecorded のまま", async () => {
+    const f = resumeFixture();
+    const first = f.adopt("first-run", "first");
+    expect(await f.recorder.acknowledgeResume(first, true)).toBe(true);
+    expect(f.resolve()).toMatchObject({ kind: "recorded", runId: "first-run" });
+    const second = f.adopt("second-run", "second");
+    expect(await f.recorder.acknowledgeResume(second, true)).toBe(true);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    const third = f.adopt("third-run", "third");
+    expect(await f.recorder.acknowledgeResume(third, true)).toBe(true);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+  });
+
+  it("中断で解決できなくなり、再 claim で古い登録を外す", async () => {
+    const f = resumeFixture();
+    const first = f.adopt("resumed-run", "first");
+    expect(await f.recorder.acknowledgeResume(first, true)).toBe(true);
+    const handle = f.resolve();
+    if (handle.kind !== "recorded") throw new Error("expected recorded Run");
+    expect(handle.isCurrent()).toBe(true);
+
+    await expect(
+      f.recorder.interruptSender(turn.senderId, "renderer_lost"),
+    ).resolves.toEqual([]);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    const next = f.adopt("resumed-run", "next");
+    expect(handle.isCurrent()).toBe(false);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    expect(await f.recorder.acknowledgeResume(next, true)).toBe(true);
+    expect(f.resolve()).toMatchObject({
+      kind: "recorded",
+      runId: "resumed-run",
+    });
+    expect(handle.isCurrent()).toBe(false);
+  });
+});
 
 describe("応答直後のチェックポイント", () => {
   const text = { type: "text", content: "本文の固有マーカー b933d4" };
@@ -683,6 +1072,721 @@ describe("応答直後のチェックポイント", () => {
         expectedStatus: "waiting_user",
         reason: "checkpoint_write_failed",
       });
+    },
+  );
+});
+
+describe("途中経過のチェックポイント", () => {
+  const batch = {
+    ...response,
+    toolUses: [
+      { id: "ask", name: "ask_user", input: {} },
+      { id: "search", name: "search_events", input: {} },
+      { id: "ask-next", name: "ask_user", input: {} },
+    ],
+  };
+  const question = {
+    kind: "question",
+    toolUseId: "ask",
+    spec: {
+      questions: [
+        { question: "質問", kind: "text", options: [], allowFreeText: true },
+      ],
+    },
+  } satisfies AgentRunCheckpointCut;
+  const answer = {
+    kind: "tool_result",
+    toolUseId: "ask",
+    content: "回答\ud800",
+    summary: "要約\udc00",
+    isError: false,
+    tokensUsed: 3,
+  } satisfies AgentRunCheckpointCut;
+  const exposureItem = {
+    entryId: "entry",
+    entryVersion: 1,
+    appliedPhases: [{ phaseId: "phase", phaseVersion: 2 }],
+    released: false,
+  };
+  const injection = {
+    kind: "injection" as const,
+    items: [exposureItem],
+    unrecorded: false,
+  };
+  const search = {
+    ...answer,
+    toolUseId: "search",
+    content: JSON.stringify({
+      chronicleIr: {
+        items: [{ statement: "非保存の記述", quote: "非保存の引用" }],
+      },
+    }),
+    summary: "1 件",
+  };
+  const counters: AgentRunCheckpointCounters = {
+    totalCalls: 2,
+    userQuestionCalls: 3,
+    totalTokens: 10,
+    limitMessageInserted: true,
+    limitReason: "limit_calls",
+    research: { callCount: 5 },
+    uiOperations: { attempts: 6 },
+    ir: { calls: 7, chars: 8 },
+    tokensIn: 9,
+    tokensOut: 10,
+    cost: 11,
+  };
+  const count = (
+    changes: Partial<AgentRunCheckpointCounters> = {},
+  ): AgentRunCheckpointCut => ({
+    kind: "counters",
+    counters: { ...counters, ...changes },
+  });
+
+  async function startBatch() {
+    const f = fixture();
+    await f.recorder.start(checkpointTurn);
+    expect(await f.recorder.recordResponse(batch)).toBe("recorded");
+    return f;
+  }
+
+  it.each([
+    { totalCalls: 1, userQuestionCalls: 3, accepted: false },
+    { totalCalls: 2, userQuestionCalls: 2, accepted: false },
+    { totalCalls: 2, userQuestionCalls: 3, accepted: true },
+  ])(
+    "台帳で adopt した回の結果と計数を照合する（%j）",
+    async ({ totalCalls, userQuestionCalls, accepted }) => {
+      const live = await startBatch();
+      for (const cut of [
+        answer,
+        search,
+        { ...answer, toolUseId: "ask-next" },
+        count({ totalCalls: 1, userQuestionCalls: 2 }),
+      ]) {
+        expect(await live.recorder.recordCheckpointCut(turn, cut)).toBe(
+          "recorded",
+        );
+      }
+      expect(
+        await live.recorder.recordResponse({
+          ...batch,
+          executionId: "last",
+          toolUses: batch.toolUses.slice(0, 2),
+        }),
+      ).toBe("recorded");
+      const { runId, step, checkpoint } = live.backend.agentRunWriteCheckpoint
+        .mock.lastCall![0] as {
+        runId: string;
+        step: number;
+        checkpoint: AgentRunCheckpointV1;
+      };
+      expect(checkpoint.conversation.at(-1)?.executionId).toBe("last");
+      const ledger = live.backend.agentRunAppendToolCalls.mock.calls.flatMap(
+        ([payload]) => (payload as { entries: AgentRunLedgerEntry[] }).entries,
+      );
+      const resumed = fixture();
+      onTestFinished(() => resumed.recorder.forgetAll());
+      const resumedTurn = { ...turn, operationId: "resumed" };
+      const expectedVersion = 1;
+      resumed.rows.set(runId, {
+        ...live.rows.get(runId)!,
+        version: expectedVersion + 1,
+      });
+      resumed.recorder
+        .openInterruptedRun()
+        .adoptResume(
+          { ...resumedTurn, runId, expectedVersion, requestId: "request" },
+          "fingerprint",
+          { value: checkpoint, step },
+          performance.now(),
+          turn,
+          ledger,
+        );
+      expect(await resumed.recorder.acknowledgeResume(resumedTurn, true)).toBe(
+        true,
+      );
+      resumed.backend.agentRunWriteCheckpoint.mockClear();
+
+      const batches: (checkpointModule.AgentRunCheckpointBatch | undefined)[] =
+        [];
+      const buildCut = checkpointModule.buildAgentRunCutCheckpoint;
+      const cutBuilder = vi
+        .spyOn(checkpointModule, "buildAgentRunCutCheckpoint")
+        .mockImplementation((value, currentBatch, cut) => {
+          batches.push(structuredClone(currentBatch));
+          return buildCut(value, currentBatch, cut);
+        });
+      onTestFinished(() => {
+        cutBuilder.mockRestore();
+      });
+      await live.recorder.recordCheckpointCut(turn, search);
+      expect(
+        await resumed.recorder.recordCheckpointCut(resumedTurn, search),
+      ).toBe("recorded");
+      expect(batches[0]).toBeDefined();
+      expect(batches[1]).toStrictEqual(batches[0]);
+      expect(
+        resumed.backend.agentRunWriteCheckpoint,
+      ).toHaveBeenCalledExactlyOnceWith({
+        ...(live.backend.agentRunWriteCheckpoint.mock.lastCall![0] as object),
+        step: step + 2,
+      });
+      expect(
+        await resumed.recorder.recordCheckpointCut(resumedTurn, answer),
+      ).toBe("recorded");
+      expect(resumed.backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(2);
+
+      resumed.backend.agentRunWriteCheckpoint.mockClear();
+      expect(
+        await resumed.recorder.recordCheckpointCut(
+          resumedTurn,
+          count({ totalCalls, userQuestionCalls }),
+        ),
+      ).toBe("recorded");
+      if (accepted) {
+        expect(resumed.backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+        expect(resumed.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+      } else {
+        expect(resumed.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+        expect(
+          resumed.backend.agentRunMarkNotResumable,
+        ).toHaveBeenCalledExactlyOnceWith({
+          runId,
+          expectedStatus: "running",
+          reason: "checkpoint_write_failed",
+        });
+      }
+    },
+  );
+
+  it("応答前から注入の和集合と欠けた印を保存し、再送で step を進めない", async () => {
+    const { recorder, backend } = fixture();
+    await recorder.start(checkpointTurn);
+    const variants = [
+      { ...exposureItem, entryId: "other" },
+      { ...exposureItem, entryVersion: 2 },
+      { ...exposureItem, appliedPhases: [] },
+      { ...exposureItem, released: true },
+    ];
+    for (const cut of [
+      { ...injection, items: [] },
+      { ...injection, items: [exposureItem, exposureItem] },
+      { ...injection, items: [...variants, exposureItem] },
+      { ...injection, items: [], unrecorded: true },
+      { ...injection, items: [...variants].reverse() },
+    ]) {
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+    }
+    expect(
+      backend.agentRunWriteCheckpoint.mock.calls.map(([write]) => write),
+    ).toMatchObject([
+      {
+        step: 2,
+        checkpoint: {
+          conversation: [],
+          injection: { items: [], unrecorded: false },
+        },
+      },
+      {
+        step: 3,
+        checkpoint: {
+          conversation: [],
+          injection: { items: [exposureItem], unrecorded: false },
+        },
+      },
+      {
+        step: 4,
+        checkpoint: {
+          conversation: [],
+          injection: { items: [exposureItem, ...variants], unrecorded: false },
+        },
+      },
+      {
+        step: 5,
+        checkpoint: {
+          conversation: [],
+          injection: { items: [exposureItem, ...variants], unrecorded: true },
+        },
+      },
+    ]);
+    expect(await recorder.recordResponse(batch)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step: 6,
+        checkpoint: expect.objectContaining({
+          injection: { items: [exposureItem, ...variants], unrecorded: true },
+        }),
+      }),
+    );
+    expect(await recorder.recordCheckpointCut(turn, search)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step: 7,
+        checkpoint: expect.objectContaining({
+          injection: { items: [exposureItem, ...variants], unrecorded: true },
+        }),
+      }),
+    );
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it("結果の basis と露出の欄なし・空・ありを区別して保存する", async () => {
+    const { recorder, backend } = await startBatch();
+    const basis = [
+      { sourceKind: "codex_entry", sourceId: "entry", version: "1" },
+    ] as const;
+    const last = {
+      ...answer,
+      toolUseId: "ask-next",
+      basis: [...basis],
+      exposure: [exposureItem],
+    };
+    for (const cut of [
+      search,
+      { ...answer, basis: [], exposure: [] },
+      last,
+      last,
+    ]) {
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+    }
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(4);
+    const write = backend.agentRunWriteCheckpoint.mock.lastCall?.[0] as
+      | { checkpoint: AgentRunCheckpointV1 }
+      | undefined;
+    const saved = write?.checkpoint;
+    expect(saved).not.toHaveProperty("injection");
+    const results = saved?.conversation[0].results;
+    expect(results?.[0]).not.toHaveProperty("basis");
+    expect(results?.[0]).not.toHaveProperty("exposure");
+    expect(results?.[1]).toMatchObject({ basis: [], exposure: [] });
+    expect(results?.[2]).toMatchObject({ basis, exposure: [exposureItem] });
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "中断なし", resume: false },
+    { label: "バッチの途中から再開", resume: true },
+  ])(
+    "agent loop の応答と途中経過をすべて記録する ($label)",
+    async ({ resume }) => {
+      const { recorder, backend } = fixture();
+      await recorder.start({
+        ...checkpointTurn,
+        w0: { ...checkpointTurn.w0, limits: loopCheckpoint.limits },
+      });
+      async function recordCuts(
+        cuts: (typeof loopCheckpoint.turns)[number]["cuts"],
+      ) {
+        for (const cut of cuts) {
+          if (
+            cut.kind === "tool_result" &&
+            cut.toolUseId === question.toolUseId
+          ) {
+            expect(await recorder.recordCheckpointCut(turn, question)).toBe(
+              "recorded",
+            );
+          }
+          const request = parseAgentRunCheckpointRequest({
+            operationId: turn.operationId,
+            projectId: turn.projectId,
+            expectedWorkspacePath: "/workspace",
+            cut:
+              cut.kind === "counters"
+                ? {
+                    kind: cut.kind,
+                    counters: {
+                      ...cut.counters,
+                      research: { callCount: 0 },
+                      uiOperations: { attempts: 0 },
+                      ir: { calls: 0, chars: 0 },
+                    },
+                  }
+                : cut,
+          });
+          if (!request)
+            throw new Error("agent loop の cut が wire の形式に合わない");
+          expect(await recorder.recordCheckpointCut(turn, request.cut)).toBe(
+            "recorded",
+          );
+        }
+      }
+      let writes = 0;
+      for (const [index, item] of loopCheckpoint.turns.entries()) {
+        expect(
+          await recorder.recordResponse({
+            ...response,
+            executionId: `loop-${index}`,
+            toolUses: item.toolUses,
+            responseBlocks: [
+              { type: "text", content: item.text },
+              ...item.thinkingBlocks.map(({ thinking, signature }) => ({
+                type: "thinking",
+                content: thinking,
+                signature,
+              })),
+            ],
+          }),
+        ).toBe("recorded");
+        writes += 1 + item.cuts.length;
+        if (item.toolUses.some(({ id }) => id === question.toolUseId)) writes++;
+        if (resume && index === loopCheckpoint.resumeAfter.turnIndex) {
+          const { cutCount } = loopCheckpoint.resumeAfter;
+          await recordCuts(item.cuts.slice(0, cutCount));
+          expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(
+            writes - item.cuts.length + cutCount,
+          );
+          await recordCuts(item.cuts.slice(cutCount));
+        } else {
+          await recordCuts(item.cuts);
+        }
+      }
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(writes);
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          checkpoint: expect.objectContaining({ phase: "terminal" }),
+        }),
+      );
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    },
+  );
+
+  it("W1 と同じ列で質問、回答、結果、計数を書き、再送では step を進めない", async () => {
+    const { recorder, backend } = fixture();
+    const w1 = defer();
+    backend.agentRunWriteCheckpoint.mockImplementationOnce(async () => {
+      await w1.promise;
+      return "null";
+    });
+    await recorder.start(checkpointTurn);
+    const recording = recorder.recordResponse(batch);
+    await vi.waitFor(() =>
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce(),
+    );
+    const pending = recorder.recordCheckpointCut(turn, question);
+    w1.release();
+    expect(await recording).toBe("recorded");
+    expect(await pending).toBe("recorded");
+    for (const cut of [
+      question,
+      {
+        ...question,
+        spec: {
+          questions: [{ ...question.spec.questions[0], header: undefined }],
+        },
+      },
+      search,
+      search,
+      answer,
+      answer,
+      question,
+      { ...answer, toolUseId: "ask-next" },
+      count(),
+    ]) {
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+    }
+    const writes = backend.agentRunWriteCheckpoint.mock.calls.map(
+      ([write]) => write,
+    );
+    expect(writes).toMatchObject([
+      { step: 2, checkpoint: { phase: "batch", question: null } },
+      {
+        step: 3,
+        checkpoint: {
+          phase: "question",
+          question: { toolUseId: question.toolUseId, spec: question.spec },
+        },
+      },
+      {
+        step: 4,
+        checkpoint: {
+          phase: "question",
+          question: { toolUseId: question.toolUseId, spec: question.spec },
+        },
+      },
+      { step: 5, checkpoint: { phase: "batch", question: null } },
+      { step: 6, checkpoint: { phase: "batch", question: null } },
+      {
+        step: 7,
+        checkpoint: {
+          phase: "awaiting_response",
+          question: null,
+          counters,
+          conversation: [
+            {
+              toolUseIds: ["ask", "search", "ask-next"],
+              results: [
+                {
+                  toolUseId: "search",
+                  contentOmitted: true,
+                  summary: "1 件",
+                  isError: false,
+                  tokensUsed: 3,
+                },
+                {
+                  toolUseId: "ask",
+                  content: "回答�",
+                  summary: "要約�",
+                  isError: false,
+                  tokensUsed: 3,
+                },
+                { toolUseId: "ask-next", content: "回答�" },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+    const payload = JSON.stringify(writes);
+    expect(payload).not.toContain("非保存の記述");
+    expect(payload).not.toContain("非保存の引用");
+    expect(payload).not.toContain("chronicleIr");
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it("次の応答で質問を消し、終端の計数を保存しても phase を維持する", async () => {
+    const { recorder, backend } = await startBatch();
+    expect(await recorder.recordCheckpointCut(turn, question)).toBe("recorded");
+    expect(
+      await recorder.recordResponse({
+        ...batch,
+        executionId: "last",
+        toolUses: [],
+      }),
+    ).toBe("recorded");
+    expect(await recorder.recordCheckpointCut(turn, count())).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step: 5,
+        checkpoint: expect.objectContaining({
+          phase: "terminal",
+          question: null,
+          counters,
+        }),
+      }),
+    );
+  });
+
+  const otherQuestion: AgentRunCheckpointCut = {
+    ...question,
+    spec: {
+      questions: [{ ...question.spec.questions[0], question: "別の質問" }],
+    },
+  };
+  it.each([
+    ["未知の結果 ID", [], { ...answer, toolUseId: "unknown" }],
+    ["内容が違う結果の再送", [answer], { ...answer, content: "別の回答" }],
+    ["basis が違う結果の再送", [answer], { ...answer, basis: [] }],
+    ["露出が違う結果の再送", [answer], { ...answer, exposure: [] }],
+    [
+      "省いた本文が違う結果の再送",
+      [search],
+      { ...search, content: "別の本文" },
+    ],
+    ["未知の質問 ID", [], { ...question, toolUseId: "unknown" }],
+    ["質問を出さない tool", [], { ...question, toolUseId: "search" }],
+    ["別の質問", [question], { ...question, toolUseId: "ask-next" }],
+    ["同じ ID に異なる質問", [question], otherQuestion],
+    ["そろわない結果", [answer, search], count()],
+    [
+      "byte 上限を超えた結果",
+      [],
+      {
+        ...answer,
+        content: "x".repeat(
+          deriveCheckpointByteCap(checkpointTurn.w0.limits.tokenBudget),
+        ),
+      },
+    ],
+  ] as const)(
+    "%s では再開不可を記録し、後続の checkpoint を書かない",
+    async (_name, previous, cut) => {
+      const { recorder, backend } = await startBatch();
+      for (const item of previous) {
+        expect(await recorder.recordCheckpointCut(turn, item)).toBe("recorded");
+      }
+      backend.agentRunWriteCheckpoint.mockClear();
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+        runId: "run-1",
+        expectedStatus: "running",
+        reason: "checkpoint_write_failed",
+      });
+      expect(await recorder.recordCheckpointCut(turn, answer)).toBe(
+        "unrecorded",
+      );
+      expect(
+        await recorder.recordResponse({
+          ...batch,
+          executionId: "last",
+          toolUses: [],
+        }),
+      ).toBe("recorded");
+      expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["totalCalls", { totalCalls: 1 }],
+    ["userQuestionCalls", { userQuestionCalls: 2 }],
+    ["totalTokens", { totalTokens: 9 }],
+    ["limitMessageInserted", { limitMessageInserted: false }],
+    ["limitReason", { limitReason: null }],
+    ["research.callCount", { research: { callCount: 4 } }],
+    ["uiOperations.attempts", { uiOperations: { attempts: 5 } }],
+    ["ir.calls", { ir: { ...counters.ir, calls: 6 } }],
+    ["ir.chars", { ir: { ...counters.ir, chars: 7 } }],
+    ["tokensIn", { tokensIn: null }],
+    ["tokensOut", { tokensOut: 9 }],
+    ["cost", { cost: 10 }],
+  ] satisfies [string, Partial<AgentRunCheckpointCounters>][])(
+    "%s が減った計数は書かない",
+    async (_name, changes) => {
+      const { recorder, backend } = await startBatch();
+      for (const cut of [
+        answer,
+        search,
+        { ...answer, toolUseId: "ask-next" },
+        count(),
+      ]) {
+        expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+      }
+      backend.agentRunWriteCheckpoint.mockClear();
+      expect(await recorder.recordCheckpointCut(turn, count(changes))).toBe(
+        "recorded",
+      );
+      expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([{ totalCalls: 0 }, { userQuestionCalls: 1 }])(
+    "前の応答も含めた tool_use の数を下回る計数は書かない（%j）",
+    async (changes) => {
+      const { backend, recorder } = await startBatch();
+      for (const cut of [
+        answer,
+        search,
+        { ...answer, toolUseId: "ask-next" },
+      ]) {
+        expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+      }
+      expect(
+        await recorder.recordResponse({
+          ...batch,
+          executionId: "last",
+          toolUses: [],
+        }),
+      ).toBe("recorded");
+      backend.agentRunWriteCheckpoint.mockClear();
+      expect(await recorder.recordCheckpointCut(turn, count(changes))).toBe(
+        "recorded",
+      );
+      expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ["前の応答", "search"],
+    ["名前が曖昧な呼出し", "read"],
+  ])("%s の ID への本文は保存しない", async (_name, toolUseId) => {
+    const { recorder, backend } = await startBatch();
+    expect(
+      await recorder.recordResponse({
+        ...batch,
+        executionId: "next",
+        toolUses: [
+          { id: "read", name: "search_events", input: {} },
+          { id: "read", name: "get_scene", input: {} },
+        ],
+      }),
+    ).toBe("marked_not_resumable");
+    backend.agentRunMarkNotResumable.mockClear();
+    backend.agentRunWriteCheckpoint.mockClear();
+    expect(
+      await recorder.recordCheckpointCut(turn, { ...search, toolUseId }),
+    ).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-1",
+      expectedStatus: "running",
+      reason: "checkpoint_write_failed",
+    });
+  });
+
+  it("列に入った後で静止が始まれば、途中経過は書かない", async () => {
+    const { recorder, backend } = fixture();
+    const w1 = defer();
+    backend.agentRunWriteCheckpoint.mockImplementationOnce(async () => {
+      await w1.promise;
+      return "null";
+    });
+    await recorder.start(checkpointTurn);
+    const recording = recorder.recordResponse(batch);
+    await vi.waitFor(() =>
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce(),
+    );
+    const pending = recorder.recordCheckpointCut(turn, question);
+    const quiescing = recorder.quiesce();
+    w1.release();
+    expect(await recording).toBe("recorded");
+    expect(await pending).toBe("unrecorded");
+    await quiescing;
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["旗が閉じた", "not_recording"],
+    ["静止中", "unrecorded"],
+    ["Run がない", "unrecorded"],
+    ["project が違う", "unrecorded"],
+    ["終端済み", "unrecorded"],
+    ["checkpoint がない", "unrecorded"],
+  ] as const)("%s ときは Native に触れない", async (scenario, expected) => {
+    const { backend, recorder, disable } = fixture();
+    if (scenario !== "Run がない")
+      await recorder.start(
+        scenario === "checkpoint がない" ? turn : checkpointTurn,
+      );
+    if (scenario === "終端済み")
+      await recorder.finishWithoutMessages(turn, "user_stop");
+    if (scenario === "静止中") await recorder.quiesce();
+    if (scenario === "旗が閉じた") disable();
+    for (const method of Object.values(backend)) method.mockClear();
+    const key =
+      scenario === "project が違う" ? { ...turn, projectId: "other" } : turn;
+    expect(await recorder.recordCheckpointCut(key, question)).toBe(expected);
+    expect(
+      await recorder.recordCheckpointCut(key, { ...injection, items: [] }),
+    ).toBe(expected);
+    for (const method of Object.values(backend))
+      expect(method).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["AGENT_RUN_CHECKPOINT_CANCELLED", false, false],
+    ["AGENT_RUN_TERMINAL", false, false],
+    ["WORKSPACE_SWITCHING: private path", false, false],
+    ["AGENT_RUN_VERSION_OR_STATUS_MISMATCH", true, true],
+    ["AGENT_RUN_CHECKPOINT_STEP_MISMATCH", true, true],
+    ["AGENT_RUN_VERSION_OR_STATUS_MISMATCH", true, false, "interrupted"],
+    ["private Native failure", false, true],
+  ] as const)(
+    "途中経過の Native エラー %s は W1 と同じ扱いにする（照合 %s、印 %s、状態 %s）",
+    async (code, read, mark, status?: AgentRunState["status"]) => {
+      const { recorder, backend, rows, warn } = await startBatch();
+      rows.set("run-1", { ...rows.get("run-1")!, status: status ?? "running" });
+      backend.agentRunWriteCheckpoint.mockRejectedValueOnce(new Error(code));
+      expect(await recorder.recordCheckpointCut(turn, answer)).toBe("recorded");
+      expect(backend.agentRunGetStatus).toHaveBeenCalledTimes(Number(read));
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledTimes(
+        Number(mark),
+      );
+      // W1 と同じく runId とコードだけを残し、Native の文言や本文は出さない。
+      for (const [line] of warn.mock.calls)
+        expect(line).toMatch(/^run-1 [A-Z_]+$/u);
     },
   );
 });
@@ -1210,6 +2314,59 @@ describe("AgentRun recorder", () => {
         [expect.objectContaining({ runId: "leftover" })],
       ]);
       expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
+    });
+
+    it("skips a resuming Run through claim cleanup and recovers it afterward", async () => {
+      const setup = fixture();
+      const { backend, recorder, rows } = setup;
+      const run = owned("resuming");
+      const other = owned("leftover");
+      listOwned(setup, run, other);
+      const port = recorder.openInterruptedRun();
+      const cleaning = defer();
+      const releaseCleanup = defer();
+      backend.agentRunGetStatus.mockImplementationOnce(async () => {
+        cleaning.release();
+        await releaseCleanup.promise;
+        return JSON.stringify(rows.get(run.runId));
+      });
+      const work = port.enqueueResume(run.runId, async () => {
+        try {
+          throw new Error("resume failed");
+        } finally {
+          // A newer version leaves the Run for recovery to interrupt.
+          await port.interruptClaim(
+            {
+              runId: run.runId,
+              projectId: run.projectId,
+              chatSessionId: run.chatSessionId,
+              operationId: run.turnId,
+              requestId: "resume-request",
+              expectedVersion: run.version - 2,
+              senderId: turn.senderId,
+            },
+            () => true,
+          );
+        }
+      });
+      const rejected = expect(work).rejects.toThrow("resume failed");
+      await cleaning.promise;
+      try {
+        await expect(recorder.recoverWorkspace(input)).resolves.toMatchObject({
+          kind: "done",
+          ownLeftovers: [{ runId: other.runId, outcome: "interrupted" }],
+        });
+      } finally {
+        releaseCleanup.release();
+        await rejected;
+      }
+
+      listOwned(setup, run);
+      await expect(recorder.recoverWorkspace(input)).resolves.toMatchObject({
+        kind: "done",
+        ownLeftovers: [{ runId: run.runId, outcome: "interrupted" }],
+      });
+      expect(rows.get(run.runId)?.status).toBe("interrupted");
     });
 
     it("leaves an owned Run with a tracked runId untouched", async () => {

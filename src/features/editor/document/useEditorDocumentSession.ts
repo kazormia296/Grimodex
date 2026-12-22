@@ -1,50 +1,38 @@
-import { useRef, useState } from "react";
-import {
-  createEditorMutationGate,
-  type EditorMutationGate,
-} from "./mutationGate";
+import { useRef, useState, useSyncExternalStore } from "react";
+import { createPaneSessionBinding } from "@/features/editor/sceneSession/paneSessionBinding";
+import type { EditorMutationGate } from "./mutationGate";
+import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
 
 export interface EditorDocumentSession {
   mutationGate: EditorMutationGate;
+  sceneBodyBaselineRef: React.RefObject<SceneBodyBaseline | null>;
   isDirty: boolean;
   isSaving: boolean;
   loadedPhaseId: string | null;
-  isDirtyRef: React.MutableRefObject<boolean>;
+  isDirtyRef: { readonly current: boolean };
   setDirtyRef: React.MutableRefObject<(dirty: boolean) => void>;
   setSaving: (saving: boolean) => void;
   setLoadedPhaseId: (phaseId: string | null) => void;
 }
 
-/**
- * React-facing session state. The mutation rules themselves stay in the
- * non-React EditorMutationGate so async save/load behavior remains directly
- * testable.
- */
+/** 画面ごとに独立した session を持ち、その状態を購読する。 */
 export function useEditorDocumentSession(): EditorDocumentSession {
-  const [isDirty, setIsDirty] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
-  const [loadedPhaseId, setLoadedPhaseId] = useState<string | null>(null);
-  const mutationGateRef = useRef<EditorMutationGate | null>(null);
-  if (mutationGateRef.current === null) {
-    mutationGateRef.current = createEditorMutationGate();
-  }
-  const mutationGate = mutationGateRef.current;
-  const isDirtyRef = useRef(false);
-  const setDirtyRef = useRef<(dirty: boolean) => void>(() => {});
-  setDirtyRef.current = (dirty: boolean) => {
-    if (dirty) mutationGate.markEdited();
-    isDirtyRef.current = dirty;
-    setIsDirty(dirty);
-  };
+  const [pane] = useState(createPaneSessionBinding);
+  const sceneBodyBaselineRef = useRef<SceneBodyBaseline | null>(null);
+  const { isDirty, isSaving, loadedPhaseId } = useSyncExternalStore(
+    pane.subscribe,
+    pane.getState,
+  );
 
   return {
-    mutationGate,
+    mutationGate: pane.mutationGate,
+    sceneBodyBaselineRef,
     isDirty,
     isSaving,
     loadedPhaseId,
-    isDirtyRef,
-    setDirtyRef,
-    setSaving: setIsSaving,
-    setLoadedPhaseId,
+    isDirtyRef: pane.isDirtyRef,
+    setDirtyRef: pane.setDirtyRef,
+    setSaving: pane.setSaving,
+    setLoadedPhaseId: pane.setLoadedPhaseId,
   };
 }

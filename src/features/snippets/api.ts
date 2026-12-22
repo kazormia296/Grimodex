@@ -1,7 +1,8 @@
+import { attachWrittenVersion } from "@/features/codex/writtenVersion";
 import { db } from "@/db/client";
 import { snippets } from "@/db/schema";
 import { eq, and, sql, desc } from "drizzle-orm";
-import { invoke } from "@/lib/tauri";
+import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { SnippetVersionConflictError } from "./occ";
 import { chatPersistenceDeletionGuard } from "@/lib/chatPersistenceDeletionGuard";
 import {
@@ -16,10 +17,10 @@ import {
   type CanonicalWriteReceipt,
 } from "@/features/native-writes/writeContext";
 import {
-  runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
   runTimelapseEditorBodyWrite,
-  runTimelapseMutation,
+  runOrdinaryTimelapseMutation,
 } from "@/features/timelapse/bodyWriteMode";
 import type {
   TimelapseCoverageProof,
@@ -118,7 +119,7 @@ export async function createSnippet(
       undoJournalId: result.undoJournalId,
     });
   };
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     {
       projectId: data.projectId,
       documentIdentity: {
@@ -196,8 +197,19 @@ export async function updateSnippet(
         },
       });
     } catch (error) {
-      if (String(error).toLowerCase().includes("version conflict")) {
-        throw new SnippetVersionConflictError(id);
+      const message = String(error);
+      if (message.toLowerCase().includes("version conflict")) {
+        const prefix = `Snippet '${id}' version conflict: expected ${baseVersion} but database has `;
+        const actualVersion = message.slice(prefix.length);
+        throw new SnippetVersionConflictError(
+          id,
+          error instanceof IpcInvokeError &&
+            error.code === "UNKNOWN" &&
+            Number.isInteger(baseVersion) &&
+            message.startsWith(prefix) &&
+            /^-?\d+$/.test(actualVersion) &&
+            Number(actualVersion) !== baseVersion,
+        );
       }
       throw error;
     }
@@ -209,11 +221,15 @@ export async function updateSnippet(
     if (!committed) return undefined;
     const updated = await getSnippet(projectId, id);
     if (!updated) return undefined;
-    return attachWriteReceipt(updated, {
-      changeEventUid: committed.result.changeEventUid,
-      maintenanceTransactionId: committed.result.maintenanceTransactionId,
-      undoJournalId: committed.result.undoJournalId,
-    });
+    // 読み直した行の版は間の外の書込みを含みうるので、書いた版を添える。
+    return attachWriteReceipt(
+      attachWrittenVersion(updated, committed.result.version),
+      {
+        changeEventUid: committed.result.changeEventUid,
+        maintenanceTransactionId: committed.result.maintenanceTransactionId,
+        undoJournalId: committed.result.undoJournalId,
+      },
+    );
   };
   const documentIdentity = {
     projectId,
@@ -225,6 +241,7 @@ export async function updateSnippet(
     return runTimelapseEditorBodyWrite(
       {
         projectId,
+        allowDegraded: true,
         documentIdentity,
         capture: opts.ownSaveCapture,
         ...(opts.preexistingDraft ? { preexistingDraft: true } : {}),
@@ -241,6 +258,7 @@ export async function updateSnippet(
       ? runTimelapseBodyWrite(
           {
             projectId,
+            allowDegraded: true,
             coverageReceipt: opts.timelapseDocument,
             documentIdentity,
             content: data.content,
@@ -252,7 +270,7 @@ export async function updateSnippet(
             project,
           },
         )
-      : runTimelapseBodyReplacement(
+      : runOrdinaryTimelapseBodyReplacement(
           {
             projectId,
             documentIdentity,
@@ -266,10 +284,13 @@ export async function updateSnippet(
         );
     return write;
   }
-  return runTimelapseMutation(
+  return runOrdinaryTimelapseMutation(
     projectId,
     async () => project(await commit(undefined)),
-    opts?.preexistingDraft ? { preexistingDraft: true } : undefined,
+    {
+      ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
+      didCommit: (updated) => updated !== undefined,
+    },
   );
 }
 
@@ -281,7 +302,7 @@ export async function deleteSnippet(
   const deletionAuthority = tryAcquireChatAnchorDeletionLease();
   if (!deletionAuthority) throw new ChatAnchorDeletionBlockedError();
   try {
-    return await runTimelapseMutation(projectId, async () => {
+    const remove = async () => {
       chatPersistenceDeletionGuard.assertDeletionAllowed();
       const existing = await getSnippet(projectId, id);
       const baseVersion = opts?.baseVersion ?? existing?.version;
@@ -302,6 +323,9 @@ export async function deleteSnippet(
         maintenanceTransactionId: result.maintenanceTransactionId,
         undoJournalId: result.undoJournalId,
       };
+    };
+    return await runOrdinaryTimelapseMutation(projectId, remove, {
+      didCommit: (receipt) => receipt !== undefined,
     });
   } finally {
     deletionAuthority.release();

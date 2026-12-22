@@ -22,6 +22,7 @@ import {
   useTabStore,
   type GroupIndex,
   type TabContentType,
+  type TabEntry,
 } from "./tabStore";
 
 const DOCUMENT_KIND: Record<TabContentType, DocumentKey["kind"]> = {
@@ -69,14 +70,18 @@ export interface TabMove {
   fromGroup: GroupIndex;
   toGroup: GroupIndex;
   insertIndex?: number;
-  /** 移す先の面がまだ無い時に作る向き。 */
+  /** 右へ移す時の分割の向き。 */
   createDirection?: "right" | "below";
 }
 
 /** `onMoved` は移した後に呼ぶ（保存できずに移さない時は呼ばない）。 */
 export function moveTabAfterSave(move: TabMove, onMoved: () => void): void {
   const { nodeId, fromGroup, toGroup } = move;
+  const isBlockedByLinearMode = () =>
+    toGroup === 1 && useTabStore.getState().isLinearMode;
+  if (isBlockedByLinearMode()) return;
   const apply = () => {
+    if (isBlockedByLinearMode()) return;
     useTabStore
       .getState()
       .moveTabBetweenGroups(
@@ -103,16 +108,96 @@ export function moveTabAfterSave(move: TabMove, onMoved: () => void): void {
     apply();
     return;
   }
-  void saveBeforeMove(nodeId, tab.contentType).then(
-    () => {
-      // 保存を待つ間に閉じた・移したタブは動かさない。
-      if (sourceTab()) apply();
-    },
-    (error: unknown) => {
-      debugLog.warn("TabMove", "save before move failed", errorDetail(error));
-      toast.error(i18next.t("editor.tab.moveSaveFailed"), {
-        id: "tab-move-save-failed",
-      });
-    },
+  void saveBeforeMove(nodeId, tab.contentType).then(() => {
+    // 保存を待つ間に閉じた・移したタブは動かさない。
+    if (sourceTab()) apply();
+  }, notifyMoveSaveFailed);
+}
+
+function notifyMoveSaveFailed(error: unknown) {
+  debugLog.warn("TabMove", "save before move failed", errorDetail(error));
+  toast.error(i18next.t("editor.tab.moveSaveFailed"), {
+    id: "tab-move-save-failed",
+  });
+}
+
+export function openInSecondaryAfterSave(
+  nodeId: string,
+  direction?: "right" | "below",
+  onOpened?: () => void,
+): void {
+  const state = useTabStore.getState();
+  if (state.isLinearMode) return;
+  const finish = () => {
+    const current = useTabStore.getState();
+    if (
+      current.secondaryGroupOpen &&
+      current.secondaryActiveTabId === nodeId &&
+      current.activeGroupIndex === 1
+    )
+      onOpened?.();
+  };
+  if (state.tabs.some((tab) => tab.nodeId === nodeId)) {
+    moveTabAfterSave(
+      { nodeId, fromGroup: 0, toGroup: 1, createDirection: direction },
+      finish,
+    );
+    return;
+  }
+  if (direction) state.openInSecondaryGroupDirectional(nodeId, direction);
+  else state.openInSecondaryGroup(nodeId);
+  finish();
+}
+
+let pendingMerge: TabEntry[] | undefined;
+
+export function mergeSecondaryAfterSave(onMerged: () => void): void {
+  const { secondaryTabs, secondaryGroupOpen } = useTabStore.getState();
+  if (!secondaryGroupOpen || pendingMerge === secondaryTabs) return;
+  const isCurrentGroup = () => {
+    const state = useTabStore.getState();
+    return state.secondaryGroupOpen && state.secondaryTabs === secondaryTabs;
+  };
+  const merge = () => {
+    useTabStore.getState().closeSecondaryGroup();
+    if (!useTabStore.getState().secondaryGroupOpen) onMerged();
+  };
+  const unsaved = secondaryTabs.filter(({ nodeId, contentType }) =>
+    needsSave(nodeId, contentType),
   );
+  if (unsaved.length === 0) {
+    merge();
+    return;
+  }
+  pendingMerge = secondaryTabs;
+  void Promise.allSettled(
+    unsaved.map(({ nodeId, contentType }) =>
+      saveBeforeMove(nodeId, contentType),
+    ),
+  )
+    .then((results) => {
+      if (!isCurrentGroup()) return;
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed) {
+        notifyMoveSaveFailed(failed.reason);
+        return;
+      }
+      if (
+        secondaryTabs.some(
+          ({ nodeId, contentType }) =>
+            hasUnsavedPane(nodeId) ||
+            hasPendingOrFailedAutoSaveForEntity(
+              DOCUMENT_KIND[contentType],
+              nodeId,
+            ),
+        )
+      ) {
+        notifyMoveSaveFailed(new Error("a tab changed while saving the group"));
+        return;
+      }
+      merge();
+    })
+    .finally(() => {
+      if (pendingMerge === secondaryTabs) pendingMerge = undefined;
+    });
 }

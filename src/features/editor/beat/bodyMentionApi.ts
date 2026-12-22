@@ -1,12 +1,18 @@
 import { db } from "@/db/client";
-import { sceneCodexMentions } from "@/db/schema";
-import { and, eq, notInArray } from "drizzle-orm";
+import { sceneCodexMentions, treeNodes } from "@/db/schema";
+import { and, eq, exists, notInArray, sql, type SQL } from "drizzle-orm";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
 import { markStart, markEnd } from "@/lib/perfLog";
 import { getCodexSemanticLinkEntryIds } from "@/features/codex/semanticLinks";
+
+/** 走査が読んだ本文の版。指定すると、その版が最新の時だけ行を書く。 */
+export interface SceneBodyRevision {
+  version: number;
+  updatedAt: string;
+}
 
 /**
  * Scan the scene body for automatic mentions and explicit semantic links.
@@ -22,6 +28,10 @@ export async function upsertSceneBodyMentions(
   sceneId: string,
   docJsonStr: string,
   allEntries: CodexMatchTarget[],
+  assertCanWrite?: () => void,
+  onlyAt?: SceneBodyRevision,
+  /** onlyAt と併せて指定する。項目の組が変わっていれば何も書かない。 */
+  matcherGuard?: SQL,
 ): Promise<void> {
   if (allEntries.length === 0) return;
 
@@ -52,19 +62,53 @@ export async function upsertSceneBodyMentions(
     })),
   ];
 
+  // 版の確認と書き込みを 1 つの文にする。分けると、間の保存で古い行が残る。
+  const atRevision = onlyAt
+    ? exists(
+        db
+          .select({ id: treeNodes.id })
+          .from(treeNodes)
+          .where(
+            and(
+              eq(treeNodes.id, sceneId),
+              eq(treeNodes.version, onlyAt.version),
+              eq(treeNodes.updatedAt, onlyAt.updatedAt),
+              matcherGuard,
+            ),
+          ),
+      )
+    : undefined;
+
   if (rows.length > 0) {
+    assertCanWrite?.();
     markStart("bodyMention.dbInsert");
-    await db
-      .insert(sceneCodexMentions)
-      .values(rows)
-      .onConflictDoUpdate({
-        target: [
-          sceneCodexMentions.sceneId,
-          sceneCodexMentions.codexEntryId,
-          sceneCodexMentions.source,
-        ],
-        set: { role: "mentioned" },
-      });
+    if (atRevision) {
+      const values = sql.join(
+        rows.map(
+          (row) => sql`(${row.sceneId}, ${row.codexEntryId}, ${row.source})`,
+        ),
+        sql`, `,
+      );
+      await db.run(sql`
+        INSERT INTO ${sceneCodexMentions} (scene_id, codex_entry_id, source, role)
+        SELECT column1, column2, column3, 'mentioned' FROM (VALUES ${values})
+        WHERE ${atRevision}
+        ON CONFLICT (scene_id, codex_entry_id, source)
+        DO UPDATE SET role = 'mentioned'
+      `);
+    } else {
+      await db
+        .insert(sceneCodexMentions)
+        .values(rows)
+        .onConflictDoUpdate({
+          target: [
+            sceneCodexMentions.sceneId,
+            sceneCodexMentions.codexEntryId,
+            sceneCodexMentions.source,
+          ],
+          set: { role: "mentioned" },
+        });
+    }
     markEnd("bodyMention.dbInsert");
   }
 
@@ -77,7 +121,10 @@ export async function upsertSceneBodyMentions(
       ids.length === 0
         ? baseCondition
         : and(baseCondition, notInArray(sceneCodexMentions.codexEntryId, ids));
-    await db.delete(sceneCodexMentions).where(condition);
+    assertCanWrite?.();
+    await db
+      .delete(sceneCodexMentions)
+      .where(atRevision ? and(condition, atRevision) : condition);
   };
 
   markStart("bodyMention.dbDelete");

@@ -1153,6 +1153,100 @@ describe("projectSnapshotApi", () => {
     expect(idx("events")).toBeLessThan(idx("event_relations"));
   });
 
+  it("a structured snapshot saved before the author column restores through apply without adding the author key", async () => {
+    const { invoke } = await import("@/lib/tauri");
+    const now = new Date().toISOString();
+    type Rows<T> = { rows: T[] };
+    const run = (sql: string, params: (string | number | null)[] = []) =>
+      invoke("db_execute", { sql, params, method: "run" });
+    const all = <T>(sql: string, params: (string | number | null)[] = []) =>
+      invoke("db_execute", { sql, params, method: "all" }) as Promise<Rows<T>>;
+
+    await run(`CREATE TABLE IF NOT EXISTS events (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      title TEXT NOT NULL DEFAULT '',
+      note TEXT,
+      ordinal TEXT NOT NULL DEFAULT 'a0',
+      primary_codex_id TEXT,
+      location_codex_id TEXT,
+      start_time INTEGER,
+      end_time INTEGER,
+      precision TEXT NOT NULL DEFAULT 'exact',
+      kind TEXT NOT NULL DEFAULT 'generic',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    const cols = await all<{ name: string }>(
+      "SELECT name FROM pragma_table_info('events')",
+    );
+    if (!cols.rows.some((c) => c.name === "author_reveal_scene_id")) {
+      await run(
+        "ALTER TABLE events ADD COLUMN author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+      );
+    }
+    await run("DELETE FROM scene_events");
+    await run("DELETE FROM events");
+    await seedScene('{"type":"doc","content":[]}', {
+      id: "s1",
+      sortOrder: "a0",
+    });
+    await run(
+      "INSERT INTO events (id, project_id, title, ordinal, precision, kind, created_at, updated_at, author_reveal_scene_id) VALUES (?,?,?,?,?,?,?,?,?)",
+      ["e-old", PROJECT_ID, "旧形式", "a0", "exact", "generic", now, now, "s1"],
+    );
+
+    const snap = await createProjectSnapshot({ name: "pre-author-column" });
+
+    // 作者の欄の追加より前に保存したスナップショットを再現する：保存済みの events 行からキーを消す。
+    const eventsAux = await all<{ payload_json: string }>(
+      "SELECT payload_json FROM project_snapshot_aux WHERE snapshot_id = ? AND scope = 'events'",
+      [snap.id],
+    );
+    const legacyPayload = JSON.parse(eventsAux.rows[0]!.payload_json) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(legacyPayload.rows.length).toBeGreaterThan(0);
+    for (const row of legacyPayload.rows) {
+      delete row.author_reveal_scene_id;
+    }
+    await run(
+      "UPDATE project_snapshot_aux SET payload_json = ? WHERE snapshot_id = ? AND scope = 'events'",
+      [JSON.stringify(legacyPayload), snap.id],
+    );
+
+    await run("DELETE FROM events WHERE project_id = ?", [PROJECT_ID]);
+
+    // apply まで実際に流す。照合（保存行と計画の一致）が通り、復元が完了すること。
+    const applySpy = vi.spyOn(
+      snapshotNative,
+      "applyNativeProjectSnapshotRestore",
+    );
+    await expect(
+      restoreProjectSnapshot(snap.id, "pre-author-column", {
+        scopes: new Set(["body", "codex"]),
+      }),
+    ).resolves.toBeDefined();
+    expect(applySpy).toHaveBeenCalledOnce();
+    // 計画の events 行に作者のキーを足していないこと（保存行と一致させるため）。
+    const plannedEvent = applySpy.mock.calls[0]![0].inserts.find(
+      (insert) => insert.table === "events",
+    );
+    expect(Object.hasOwn(plannedEvent!.row, "author_reveal_scene_id")).toBe(
+      false,
+    );
+
+    const restored = await all<{
+      id: string;
+      author_reveal_scene_id: string | null;
+    }>("SELECT id, author_reveal_scene_id FROM events WHERE project_id = ?", [
+      PROJECT_ID,
+    ]);
+    expect(restored.rows).toEqual([
+      { id: "e-old", author_reveal_scene_id: null },
+    ]);
+  });
+
   it("body+codex restore brings back Chronicle events, scene links, relations and calendar (regression)", async () => {
     const { invoke } = await import("@/lib/tauri");
     const { db } = await import("@/db/client");

@@ -1,5 +1,7 @@
 //! Atomic undo / redo for narrative apply commits (Chronicle + Codex).
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -10,10 +12,13 @@ use super::change_feed::{
     events_from_journal_entities, journal_op_kind_is_bind, transaction_id_for_source_event,
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeOrigin,
 };
+use super::chronicle_duplicate_recheck::LiveChronicleTitles;
+use super::codex_snapshots::summary_for_replay;
 use super::codex_undo::{
-    delete_codex_relation_checked, ensure_patch_pre_redo_matches_before,
+    delete_codex_relation_checked, ensure_codex_summary_record,
+    ensure_patch_pre_redo_matches_before, journal_recorded, live_codex_entry_record,
     reapply_codex_entry_create_snapshot, reapply_codex_relation_snapshot,
-    restore_codex_entry_patch, undo_created_codex_entry,
+    restore_codex_entry_patch, restore_codex_summary_record, undo_created_codex_entry,
 };
 use super::commit::{load_commit_by_id, CommitRow};
 use super::detail_operations::collect_detail_value_snapshot;
@@ -23,6 +28,7 @@ use super::nir_feed_canonical::{
     current_state, events_with_canonical_state, transitions_from_applied_states, FeedTransition,
 };
 use super::phase_operations::collect_phase_snapshot;
+use super::phase_snapshots::phase_version_in_project;
 use super::phase_undo::{
     reapply_detail_value_create_snapshot, reapply_phase_create_snapshot,
     reapply_semantic_binding_create_snapshot, restore_detail_value_patch, restore_phase_patch,
@@ -34,7 +40,7 @@ use super::plot_thread_undo::{
     reapply_plot_thread_create_snapshot, restore_plot_thread_patch, undo_created_plot_branch,
     undo_created_plot_marker, undo_created_plot_thread,
 };
-use super::repository::validate_current_chronicle_live_catalog;
+use super::repository::current_chronicle_run_spec_for_run;
 use super::semantic_bindings::collect_semantic_binding_snapshot;
 use super::temporal_projections::collect_projection_snapshot;
 use super::task_leases::with_immediate_transaction;
@@ -122,7 +128,8 @@ fn mutate_commit(
 
     db.with_conn_mut(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        with_immediate_transaction(conn, |conn| {
+        let mut check_surfaces = false;
+        let receipt = with_immediate_transaction(conn, |conn| {
             let commit = resolve_commit(conn, payload)?;
             let request_hash = payload_fingerprint(
                 direction.idempotency_domain(),
@@ -147,6 +154,10 @@ fn mutate_commit(
             }
             let (journal_id, journal_after) = load_journal_after(conn, &commit.commit_id)?;
             let entities = journal_entities(&journal_after)?;
+            check_surfaces = entities.iter().any(|entity| {
+                entity["entityKind"] == "codex_entry"
+                    && !entity["opKind"].as_str().is_some_and(journal_op_kind_is_bind)
+            });
             let application_ids =
                 application_ids_for_commit(conn, &payload.project_id, &commit.commit_id)?;
             let parsed_receipt = commit
@@ -158,7 +169,7 @@ fn mutate_commit(
                 .cloned()
                 .unwrap_or(Value::Null);
 
-            match direction {
+            let receipt = match direction {
                 UndoDirection::Undo => {
                     anyhow::ensure!(
                         commit.status == STATUS_APPLIED || commit.status == STATUS_REDONE,
@@ -242,7 +253,8 @@ fn mutate_commit(
                             .and_then(Value::as_str)
                             .unwrap_or("create");
                         if kind == "codex_entry" && op_kind == "patch" {
-                            let live = collect_codex_entry_snapshot(conn, id)?;
+                            let live =
+                                live_codex_entry_record(conn, id, journal_recorded(entity))?;
                             let live_version = live
                                 .get("version")
                                 .and_then(Value::as_i64)
@@ -422,7 +434,7 @@ fn mutate_commit(
                         &payload.project_id,
                         &receipt,
                     )?;
-                    Ok(receipt)
+                    receipt
                 }
                 UndoDirection::Redo => {
                     anyhow::ensure!(
@@ -431,25 +443,15 @@ fn mutate_commit(
                         commit.status
                     );
 
-                    // Undo removes Event creates made by the original
-                    // Chronicle Apply, so an unchanged workspace is once
-                    // again byte-identical to the Run's sealed match catalog.
-                    // Recheck that catalog under this Redo transaction before
-                    // restoring any journal entity. This blocks a different-id
-                    // duplicate added after Undo while preserving a legitimate
-                    // Redo of the original Event.
-                    if let Some(run_id) = commit.run_id.as_deref() {
-                        validate_current_chronicle_live_catalog(
-                            conn,
-                            &payload.project_id,
-                            run_id,
-                        )?;
-                    }
-
                     // Preflight: current state must still match the post-Undo expectation
                     // before we re-apply after-snapshots (especially patch summary/aliases).
                     for entity in &entities {
                         preflight_redo_entity(conn, &payload.project_id, entity)?;
+                    }
+                    if let Some(run_id) = commit.run_id.as_deref() {
+                        if current_chronicle_run_spec_for_run(conn, &payload.project_id, run_id)? {
+                            preflight_chronicle_redo_events(conn, &payload.project_id, &entities)?;
+                        }
                     }
 
                     let mut restored = Vec::new();
@@ -498,10 +500,7 @@ fn mutate_commit(
                                     )?;
                                     let aliases =
                                         snapshot.get("aliases").cloned().unwrap_or(Value::Null);
-                                    let summary = snapshot
-                                        .get("summary")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
+                                    let summary = summary_for_replay(&snapshot);
                                     let aliases_sql = match &aliases {
                                         Value::Null => None,
                                         Value::String(s) => Some(s.clone()),
@@ -535,8 +534,18 @@ fn mutate_commit(
                                         updated == 1,
                                         "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' redo patch conflict"
                                     );
+                                    let recorded = journal_recorded(entity);
+                                    if recorded {
+                                        restore_codex_summary_record(
+                                            conn,
+                                            &payload.project_id,
+                                            entity_id,
+                                            entity.get("beforeSnapshot"),
+                                            &snapshot,
+                                        )?;
+                                    }
                                     let live_snapshot =
-                                        collect_codex_entry_snapshot(conn, entity_id)?;
+                                        live_codex_entry_record(conn, entity_id, recorded)?;
                                     (next, live_snapshot)
                                 } else if journal_op_kind_is_bind(op_kind) {
                                     // bind は Entry を書かない。journal の行は元の
@@ -612,80 +621,22 @@ fn mutate_commit(
                                     .and_then(Value::as_str)
                                     .unwrap_or("create");
                                 if op_kind == "patch" {
-                                    let live_version: i64 = conn.query_row(
-                                        "SELECT version FROM codex_entry_phases WHERE id = ?1",
-                                        params![entity_id],
-                                        |row| row.get(0),
+                                    let next = reapply_phase_patch(
+                                        conn,
+                                        &payload.project_id,
+                                        entity_id,
+                                        &snapshot,
+                                        &now,
                                     )?;
-                                    let label = snapshot
-                                        .get("label")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    let summary =
-                                        snapshot.get("summaryOverride").and_then(Value::as_str);
-                                    let content =
-                                        snapshot.get("contentOverride").and_then(Value::as_str);
-                                    let context_mode = snapshot
-                                        .get("contextModeOverride")
-                                        .and_then(Value::as_str);
-                                    let next = live_version
-                                        .checked_add(1)
-                                        .ok_or_else(|| {
-                                            anyhow::anyhow!("phase version overflow during redo")
-                                        })?;
-                                    let updated = conn.execute(
-                                        "UPDATE codex_entry_phases
-                                            SET label = ?1,
-                                                summary_override = ?2,
-                                                content_override = ?3,
-                                                context_mode_override = ?4,
-                                                version = ?5,
-                                                updated_at = ?6
-                                          WHERE id = ?7 AND version = ?8",
-                                        params![
-                                            label,
-                                            summary,
-                                            content,
-                                            context_mode,
-                                            next,
-                                            now,
-                                            entity_id,
-                                            live_version
-                                        ],
-                                    )?;
-                                    anyhow::ensure!(
-                                        updated == 1,
-                                        "NEX_COMMIT_PHASE_EDITED: phase '{entity_id}' redo conflict"
-                                    );
-                                    conn.execute(
-                                        "DELETE FROM codex_phase_detail_overrides WHERE phase_id = ?1",
-                                        params![entity_id],
-                                    )?;
-                                    if let Some(overrides) = snapshot
-                                        .get("detailOverrides")
-                                        .and_then(Value::as_array)
-                                    {
-                                        for item in overrides {
-                                            let definition_id = item
-                                                .get("definitionId")
-                                                .and_then(Value::as_str)
-                                                .ok_or_else(|| {
-                                                    anyhow::anyhow!("override missing definitionId")
-                                                })?;
-                                            let value = item.get("value").and_then(Value::as_str);
-                                            conn.execute(
-                                                "INSERT INTO codex_phase_detail_overrides
-                                                    (phase_id, definition_id, value)
-                                                 VALUES (?1, ?2, ?3)",
-                                                params![entity_id, definition_id, value],
-                                            )?;
-                                        }
-                                    }
                                     let live_snapshot = collect_phase_snapshot(conn, entity_id)?;
                                     (next, live_snapshot)
                                 } else {
-                                    let replay_version =
-                                        reapply_phase_create_snapshot(conn, &snapshot, &now)?;
+                                    let replay_version = reapply_phase_create_snapshot(
+                                        conn,
+                                        &payload.project_id,
+                                        &snapshot,
+                                        &now,
+                                    )?;
                                     let live_snapshot = collect_phase_snapshot(conn, entity_id)?;
                                     (replay_version, live_snapshot)
                                 }
@@ -1090,10 +1041,16 @@ fn mutate_commit(
                         &payload.project_id,
                         &receipt,
                     )?;
-                    Ok(receipt)
+                    receipt
                 }
-            }
-        })
+            };
+            crate::codex_fts::flush_codex_fts_before_commit(conn);
+            Ok(receipt)
+        })?;
+        if check_surfaces {
+            db.check_same_surfaces_after_commit(conn, &payload.project_id);
+        }
+        Ok(receipt)
     })
 }
 
@@ -1111,6 +1068,71 @@ fn record_canonical_states_after(
         }
     }
     Ok(())
+}
+
+pub(super) fn reapply_phase_patch(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entity_id: &str,
+    snapshot: &Value,
+    now: &str,
+) -> anyhow::Result<i64> {
+    let live_version = phase_version_in_project(conn, entity_id, project_id)?;
+    let label = snapshot.get("label").and_then(Value::as_str).unwrap_or("");
+    let summary = snapshot.get("summaryOverride").and_then(Value::as_str);
+    let content = snapshot.get("contentOverride").and_then(Value::as_str);
+    let context_mode = snapshot.get("contextModeOverride").and_then(Value::as_str);
+    let next = live_version
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("phase version overflow during redo"))?;
+    let updated = conn.execute(
+        "UPDATE codex_entry_phases
+            SET label = ?1,
+                summary_override = ?2,
+                content_override = ?3,
+                context_mode_override = ?4,
+                version = ?5,
+                updated_at = ?6
+          WHERE id = ?7 AND version = ?8
+            AND EXISTS (
+                SELECT 1 FROM codex_entries AS e
+                 WHERE e.id = codex_entry_phases.entry_id AND e.project_id = ?9
+            )",
+        params![
+            label,
+            summary,
+            content,
+            context_mode,
+            next,
+            now,
+            entity_id,
+            live_version,
+            project_id
+        ],
+    )?;
+    anyhow::ensure!(
+        updated == 1,
+        "NEX_COMMIT_PHASE_EDITED: phase '{entity_id}' redo conflict"
+    );
+    conn.execute(
+        "DELETE FROM codex_phase_detail_overrides WHERE phase_id = ?1",
+        params![entity_id],
+    )?;
+    if let Some(overrides) = snapshot.get("detailOverrides").and_then(Value::as_array) {
+        for item in overrides {
+            let definition_id = item
+                .get("definitionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("override missing definitionId"))?;
+            let value = item.get("value").and_then(Value::as_str);
+            conn.execute(
+                "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+                 VALUES (?1, ?2, ?3)",
+                params![entity_id, definition_id, value],
+            )?;
+        }
+    }
+    Ok(next)
 }
 
 fn preflight_undo_entity(
@@ -1159,6 +1181,18 @@ fn preflight_undo_entity(
                         "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' was modified after commit"
                     );
                 }
+                if journal_recorded(entity) {
+                    let record = entity
+                        .get("snapshot")
+                        .ok_or_else(|| anyhow::anyhow!("journal entity missing snapshot"))?;
+                    ensure_codex_summary_record(
+                        conn,
+                        project_id,
+                        entity_id,
+                        expected_version,
+                        record,
+                    )?;
+                }
             } else {
                 let expected = entity
                     .get("snapshot")
@@ -1171,6 +1205,9 @@ fn preflight_undo_entity(
                     anyhow::bail!(
                         "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' was modified after commit"
                     );
+                }
+                if let Some(version) = expected_version.filter(|_| journal_recorded(entity)) {
+                    ensure_codex_summary_record(conn, project_id, entity_id, version, &expected)?;
                 }
             }
         }
@@ -1204,11 +1241,7 @@ fn preflight_undo_entity(
         }
         "codex_phase" => {
             let expected_version = entity.get("version").and_then(Value::as_i64).unwrap_or(0);
-            let live_version: i64 = conn.query_row(
-                "SELECT version FROM codex_entry_phases WHERE id = ?1",
-                params![entity_id],
-                |row| row.get(0),
-            )?;
+            let live_version = phase_version_in_project(conn, entity_id, project_id)?;
             if live_version != expected_version {
                 anyhow::bail!(
                     "NEX_COMMIT_PHASE_EDITED: phase '{entity_id}' was modified after commit"
@@ -1400,6 +1433,52 @@ fn preflight_undo_entity(
     Ok(())
 }
 
+fn preflight_chronicle_redo_events(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entities: &[Value],
+) -> anyhow::Result<()> {
+    let events: Vec<_> = entities
+        .iter()
+        .filter(|entity| entity["entityKind"].as_str() == Some("event"))
+        .collect();
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut titles = LiveChronicleTitles::default();
+    let mut ordinals = HashSet::new();
+    let mut statement = conn.prepare("SELECT title, ordinal FROM events WHERE project_id = ?1")?;
+    let mut rows = statement.query([project_id])?;
+    while let Some(row) = rows.next()? {
+        titles.insert(&row.get::<_, String>(0)?);
+        ordinals.insert(row.get::<_, String>(1)?);
+    }
+
+    // Match the defaults in apply_event_snapshot.
+    for entity in &events {
+        let title = entity["snapshot"]["eventData"]["title"]
+            .as_str()
+            .unwrap_or("");
+        anyhow::ensure!(
+            !titles.contains(title),
+            "NEX_CHRONICLE_REDO_DUPLICATE_EVENT: event '{}' matches a live title",
+            entity_id(entity)?
+        );
+    }
+    // The preceding per-entity preflight already ruled out the same ID.
+    for entity in events {
+        let ordinal = entity["snapshot"]["eventData"]["ordinal"]
+            .as_str()
+            .unwrap_or("a0");
+        anyhow::ensure!(
+            !ordinals.contains(ordinal),
+            "NEX_ORDER_NEIGHBOR_CHANGED: event '{}' has an occupied ordinal",
+            entity_id(entity)?
+        );
+    }
+    Ok(())
+}
+
 fn preflight_redo_entity(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -1444,6 +1523,13 @@ fn preflight_redo_entity(
                     .ok_or_else(|| anyhow::anyhow!("patch journal missing beforeSnapshot"))?;
                 let live = collect_codex_entry_snapshot(conn, entity_id)?;
                 ensure_patch_pre_redo_matches_before(&live, &before, entity_id)?;
+                if journal_recorded(entity) {
+                    let version = entity
+                        .get("version")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| anyhow::anyhow!("journal patch missing version"))?;
+                    ensure_codex_summary_record(conn, project_id, entity_id, version, &before)?;
+                }
             } else {
                 let exists: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM codex_entries WHERE id = ?1 AND project_id = ?2",
@@ -1557,6 +1643,15 @@ fn undo_one_entity(
                     expected_after_version,
                     now,
                 )?;
+                if journal_recorded(entity) {
+                    restore_codex_summary_record(
+                        conn,
+                        project_id,
+                        entity_id,
+                        entity.get("snapshot"),
+                        &before,
+                    )?;
+                }
             } else {
                 let expected_version = entity
                     .get("version")
@@ -1599,10 +1694,17 @@ fn undo_one_entity(
                     .ok_or_else(|| anyhow::anyhow!("phase patch journal missing beforeSnapshot"))?;
                 let expected_after_version =
                     entity.get("version").and_then(Value::as_i64).unwrap_or(0);
-                restore_phase_patch(conn, entity_id, &before, expected_after_version, now)?;
+                restore_phase_patch(
+                    conn,
+                    project_id,
+                    entity_id,
+                    &before,
+                    expected_after_version,
+                    now,
+                )?;
             } else {
                 let expected_version = entity.get("version").and_then(Value::as_i64).unwrap_or(0);
-                undo_created_phase(conn, entity_id, expected_version)?;
+                undo_created_phase(conn, project_id, entity_id, expected_version)?;
             }
         }
         "codex_semantic_binding" => {

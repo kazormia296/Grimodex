@@ -21,6 +21,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import type { CodexEntry } from "@/features/codex/api";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   buildBeatCodexSummaries,
   buildBeatContextForGeneration,
@@ -196,6 +197,22 @@ describe("buildBeatCodexSummaries", () => {
       [makeEntry("a", "A", "  "), makeEntry("b", "B", "概要B")],
     );
     expect(out).toBe("- B: 概要B");
+  });
+
+  it("base は保存値から読み、Phase の平文と明示空はそのまま使う", () => {
+    const out = buildBeatCodexSummaries(
+      ["a", "b", "c"],
+      [
+        makeEntry("a", "A", summaryDocFromPlain('{"type":"doc"}')),
+        makeEntry("b", "B", "base"),
+        makeEntry("c", "C", "base"),
+      ],
+      new Map([
+        ["b", " <甲>\n\n乙 "],
+        ["c", ""],
+      ]),
+    );
+    expect(out).toBe('- A: {"type":"doc"}\n- B: <甲>\n\n乙');
   });
 
   it("合計 3000 字を超える行は打ち切る (inline AI と同水準の cap)", () => {

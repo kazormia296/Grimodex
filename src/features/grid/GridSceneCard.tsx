@@ -1,4 +1,11 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  memo,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
 import { GripVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -10,13 +17,23 @@ import {
   prepareUnplacedBeatsForGrid,
   saveUnplacedBeatDraftFromGrid,
 } from "@/features/editor/beat/addUnplacedBeatFromGrid";
+import { withGridBeatWriteNotice } from "@/features/editor/beat/gridBeatWriteNotice";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { cn } from "@/lib/utils";
 import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 import { markStart, markEnd, recordMark } from "@/lib/perfLog";
+import {
+  BeatRowRevision,
+  refreshBeatRowFirst,
+  watchBeatCard,
+} from "./beatRowRefresh";
+import { flushSync } from "react-dom";
 import { GridCardHeader } from "./GridCardHeader";
-import { GridCardBody } from "./GridCardBody";
+import { GridCardBody, useGridBeatRead } from "./GridCardBody";
+import { useGridBeatPreviewIds } from "@/features/editor/beat/useGridBeatPreviewIds";
+import { gridBeatScope } from "@/features/editor/inlineAi/inlineAiPeerGuard";
+import { blockGridBeatEditing } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { GridCardChips } from "./GridCardChips";
 import { GridCardLabelBar } from "./GridCardLabelBar";
 import { GridCardPovChips } from "./GridCardPovChips";
@@ -26,10 +43,17 @@ import { GridSceneCardContextMenu } from "./GridSceneCardContextMenu";
 import { sceneDraggableId, sceneDroppableId } from "./gridDndUtils";
 import type { GridDisplaySettings } from "./gridStore";
 import { useGridStore } from "./gridStore";
-import { useGridVirtualRowEditing } from "./gridVirtualEditingStore";
+import {
+  beginGridVirtualRowEditing,
+  useGridVirtualRowEditing,
+} from "./gridVirtualEditingStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
+import {
+  useGridBeatConflicts,
+  useGridBeatDraft,
+} from "@/features/editor/beat/gridBeatMutationQueue";
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 
 interface Props {
@@ -52,6 +76,9 @@ interface Props {
   flatOrder?: string[];
 }
 
+// 追加欄を開く前の一覧の読み直しを待つ上限（ms）。過ぎたら読み直しなしで開く（待ちで追加が遅れないように）。
+const BEAT_ROW_REFRESH_WAIT_MS = 1000;
+
 function GridSceneCardImpl({
   scene,
   display,
@@ -71,10 +98,23 @@ function GridSceneCardImpl({
   const [beatDraft, setBeatDraft] = useState("");
   const beatInputRef = useRef<HTMLTextAreaElement>(null);
   const addingBeatRef = useRef(false);
+  // 追加欄の保存が失敗した印。欄がアンマウントされた後の静止点で、書込みを拒むために使う。
+  const addFailureRef = useRef<{ error: unknown } | null>(null);
+  // 押してから欄を開く（または止める・取り消す）まで、追加を一本に保つ同期の印（見た目は変えない）。
+  const addRequestRef = useRef(false);
   const mountedRef = useRef(true);
-  const beatPrepareInFlightRef = useRef<ReturnType<
-    typeof prepareUnplacedBeatsForGrid
-  > | null>(null);
+  const revision = useContext(BeatRowRevision);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scene.nodeType === "scene" && cardRef.current && revision !== null)
+      return watchBeatCard(
+        cardRef.current,
+        scene.id,
+        scene.projectId,
+        revision,
+      );
+  }, [scene.id, scene.nodeType, scene.projectId, revision]);
+  const beginBeatRead = useGridBeatRead(scene.id);
   const beatController = useLatestValueDraftController(
     `grid-add-beat:${scene.id}`,
     { beatId: "", text: "" },
@@ -82,12 +122,25 @@ function GridSceneCardImpl({
       if (!draft.beatId) {
         throw new Error(`Grid add Beat target is unavailable: ${scene.id}`);
       }
-      await saveUnplacedBeatDraftFromGrid(scene.id, draft.beatId, draft.text);
+      await withGridBeatWriteNotice(scene.id, () =>
+        saveUnplacedBeatDraftFromGrid(scene.id, draft.beatId, draft.text),
+      );
     },
     (left, right) => left.beatId === right.beatId && left.text === right.text,
   );
+  const field = useGridBeatDraft(scene.id, beatController, addingBeat);
   const isEditing = bodyEditing || titleEditing;
   useGridVirtualRowEditing(scene.id, isEditing || addingBeat);
+  // 追加の読込みの後の確認で、この窓のカードの本文・題名の編集中を読むための写し（コミット後に更新する）。
+  const ownEditingRef = useRef(false);
+  useLayoutEffect(() => {
+    ownEditingRef.current = isEditing;
+  }, [isEditing]);
+  // 追加の読み直しの後の確認で、今の場面を読むための写し（コミット後に更新する）。
+  const sceneIdRef = useRef(scene.id);
+  useLayoutEffect(() => {
+    sceneIdRef.current = scene.id;
+  }, [scene.id]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -101,6 +154,11 @@ function GridSceneCardImpl({
   );
   const deleteNode = useTreeStore((s) => s.deleteNode);
   const preview = useNodeBeatPreview(scene.id);
+  useGridBeatPreviewIds(
+    scene.id,
+    scene.projectId,
+    display.showBeats ? preview : null,
+  );
 
   const isSelected = useGridStore((s) => s.selectedSceneIds.has(scene.id));
   const isRevealed = useGridStore((s) => s.revealedSceneId === scene.id);
@@ -120,8 +178,10 @@ function GridSceneCardImpl({
       if (needsConfirm && onRequestDeleteConfirm) {
         onRequestDeleteConfirm([scene.id]);
       } else {
-        clearSelection();
-        void deleteNode(scene.id);
+        // 取りやめた時（確認のキャンセル）は選択を外さない。
+        void deleteNode(scene.id).then((done) => {
+          if (done) clearSelection();
+        });
       }
     }
   }
@@ -160,37 +220,87 @@ function GridSceneCardImpl({
   function startAddingBeat() {
     if (
       addingBeatRef.current ||
-      beatPrepareInFlightRef.current ||
+      addRequestRef.current ||
       bodyEditing ||
       titleEditing ||
       beatController.dirty
     ) {
       return;
     }
-    const preparation = prepareUnplacedBeatsForGrid(scene.id);
-    beatPrepareInFlightRef.current = preparation;
-    void preparation
+    // 押した時に同期の印を立てる。待ちの間の二度押しで、二本目の待ちを作らないため（見た目は変えない）。
+    // 欄を開いた後・条件で止めた後・取り消した後・読込みを始められなかった後に外す。
+    addRequestRef.current = true;
+    const sceneId = scene.id;
+    const scope = gridBeatScope();
+    // 開く前に、見えている一覧を一度読み直す（W10r-2）。受け手が無い・見えていない時は、そのまま進む。
+    // 読み直しが時間切れまでに終わらなければ、読み直しなしで進む（待ちで追加が遅れないように）。
+    // 自分の準備中の印より前に置く（準備中の印で、この読み直しが除かれないように）。
+    // 読み直しの同期の例外は、読み直しなしとして次へ進める（この押下の同期の印が外れたまま残らないように）。
+    const refreshed = Promise.resolve()
+      .then(() => refreshBeatRowFirst(sceneId))
+      .catch(() => undefined);
+    const timedOut = new Promise<void>((resolve) => {
+      setTimeout(resolve, BEAT_ROW_REFRESH_WAIT_MS);
+    });
+    void Promise.race([refreshed, timedOut])
       .then(() => {
+        // 読み直しの間に、場面・作業場・この窓の仕事が変わりうるので、開く条件を取り直す。
+        // 追加欄の印と、この窓のカードの本文・題名の編集中の写しを読む（他のカードの編集は追加を止めない）。
         if (
           !mountedRef.current ||
-          beatPrepareInFlightRef.current !== preparation ||
-          !canScheduleQuiescenceMutation()
+          sceneIdRef.current !== sceneId ||
+          gridBeatScope() !== scope ||
+          addingBeatRef.current ||
+          ownEditingRef.current
         ) {
+          addRequestRef.current = false;
           return;
         }
-        addingBeatRef.current = true;
-        beatController.reset({ beatId: crypto.randomUUID(), text: "" });
-        setAddingBeat(true);
-        setBeatDraft("");
+        // 準備中は、この場面の行を編集中として止める（準備が終わるまで、この場面の一覧の反映は受けない）。読込みが終わるか取り消されたら、
+        // どちらか早い方で一度だけ外す。取り消された遅い読込みが、新しい追加を塞がないように。
+        let preparingReleased = false;
+        const releasePreparing = beginGridVirtualRowEditing(sceneId);
+        const releaseOnce = () => {
+          if (preparingReleased) return;
+          preparingReleased = true;
+          releasePreparing();
+          // 取り消された後や、欄を開いた後に、同期の印を外す（開いた欄は addingBeatRef が止める）。
+          addRequestRef.current = false;
+        };
+        const read = beginBeatRead(releaseOnce);
+        if (!read) {
+          releaseOnce();
+          return;
+        }
+        void prepareUnplacedBeatsForGrid(sceneId)
+          .then(() => {
+            if (
+              !mountedRef.current ||
+              !read.current() ||
+              !canScheduleQuiescenceMutation()
+            ) {
+              return;
+            }
+            addingBeatRef.current = true;
+            beatController.reset({ beatId: crypto.randomUUID(), text: "" });
+            // 追加欄を先に描いてから準備中の保持を外す。間に一覧を替える読込みが入らないように。
+            flushSync(() => {
+              setAddingBeat(true);
+              setBeatDraft("");
+            });
+          })
+          .catch(() => {
+            // Do not open an editor whose aggregate could not be hydrated. Treating
+            // an unavailable/malformed row as empty could overwrite existing Beats.
+          })
+          .finally(() => {
+            releaseOnce();
+            read.finish();
+          });
       })
       .catch(() => {
-        // Do not open an editor whose aggregate could not be hydrated. Treating
-        // an unavailable/malformed row as empty could overwrite existing Beats.
-      })
-      .finally(() => {
-        if (beatPrepareInFlightRef.current === preparation) {
-          beatPrepareInFlightRef.current = null;
-        }
+        // 例外で止まっても同期の印を外す。外れないと、このカードの追加が開かなくなる。
+        addRequestRef.current = false;
       });
   }
 
@@ -198,7 +308,14 @@ function GridSceneCardImpl({
     options?: QuiescenceParticipantFlushOptions,
   ): Promise<void> {
     if (!addingBeatRef.current) return;
-    await beatController.save(options);
+    // 保存に失敗したら、その印を付ける。閉じた後の静止点で、この印があれば書込みを拒む。
+    try {
+      await beatController.save(options).finally(field.settled);
+    } catch (error) {
+      addFailureRef.current = { error };
+      throw error;
+    }
+    addFailureRef.current = null;
     addingBeatRef.current = false;
     if (mountedRef.current) {
       setAddingBeat(false);
@@ -206,10 +323,23 @@ function GridSceneCardImpl({
     }
   }
 
+  // 参加者からの flush（静止点・アンマウント時の背景の書込み）。欄がアンマウントされた後に、
+  // 保存に失敗した文は書かずに拒む。拒まれた文は参加者を外さず、回収の対象にする。
+  // 欄が開いたままなら、印があっても今のとおり再試行する。
+  function flushBeat(
+    options?: QuiescenceParticipantFlushOptions,
+  ): Promise<void> {
+    const failure = addFailureRef.current;
+    if (failure && !mountedRef.current) return Promise.reject(failure.error);
+    return commitBeat(options);
+  }
+
   function cancelBeat() {
     if (!addingBeatRef.current) return;
     const current = beatController.latestValue;
     beatController.reset({ ...current, text: "" });
+    field.cancel();
+    addFailureRef.current = null;
     addingBeatRef.current = false;
     if (mountedRef.current) {
       setAddingBeat(false);
@@ -222,7 +352,8 @@ function GridSceneCardImpl({
     scope: { kind: "tree-node", entityId: scene.id },
     enabled: addingBeat,
     isDirty: () => addingBeatRef.current && beatController.dirty,
-    flush: commitBeat,
+    generation: () => beatController.generation,
+    flush: flushBeat,
     discard: cancelBeat,
     recovery: () =>
       addingBeatRef.current
@@ -345,6 +476,7 @@ function GridSceneCardImpl({
   const __renderResult = (
     <div
       ref={(node) => {
+        cardRef.current = node;
         setDragRef(node);
         setDropRef(node);
       }}
@@ -420,6 +552,7 @@ function GridSceneCardImpl({
             nodeId={scene.id}
             synopsis={scene.synopsis}
             unplacedBeatPreview={preview.unplaced}
+            unplacedBeatIds={preview.unplacedBeatIds}
             placedBeatPreview={preview.placed}
             showSynopsis={display.showSynopsis}
             showBeats={display.showBeats}
@@ -442,15 +575,27 @@ function GridSceneCardImpl({
                   "Beat を入力… (Enter で確定 / Shift+Enter で改行)",
                 )}
                 value={beatDraft}
+                onCompositionStart={(e) => {
+                  if (blockGridBeatEditing(scene.id)) e.preventDefault();
+                  else field.composition.onCompositionStart();
+                }}
+                onCompositionEnd={field.composition.onCompositionEnd}
                 onChange={(e) => {
+                  if (blockGridBeatEditing(scene.id)) return;
                   beatController.markDirty({
                     ...beatController.latestValue,
                     text: e.target.value,
                   });
+                  field.update();
                   setBeatDraft(e.target.value);
                 }}
                 onKeyDown={handleBeatKeyDown}
-                onBlur={() => void commitBeat().catch(() => {})}
+                onBlur={() => {
+                  // 解決欄が出ている稿は blur で保存しない。再試行は解決欄・Enter・静止点だけ。
+                  if (useGridBeatConflicts.getState().has(beatController))
+                    return;
+                  void commitBeat().catch(() => {});
+                }}
                 title={t(
                   "grid.card.beatEditHint",
                   "Enter で確定、Shift+Enter で改行、Esc で取消",

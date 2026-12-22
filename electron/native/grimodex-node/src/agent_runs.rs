@@ -1287,6 +1287,14 @@ impl Backend {
         run_memory_payload(env, &self.state, payload, db_runs::read_turn_persistence)
     }
 
+    #[napi(
+        ts_args_type = "payload: { projectId: string; chatSessionId: string; runId: string }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_read_interactions(&self, env: Env, payload: Value) -> Result<JsObject> {
+        run_memory_payload(env, &self.state, payload, db_runs::read_run_interactions)
+    }
+
     /// Returns JSON null or the session's unfinished run status with `ownedByCaller`.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_get_unfinished_for_session(

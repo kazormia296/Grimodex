@@ -8,10 +8,11 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import type { ChatMessage } from "../chatTypes";
+import { parseChatMessageMetadata, type ChatMessage } from "../chatTypes";
 import { stripToolProtocol } from "../toolProtocol";
 import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import { useQuiescenceLeaseActive } from "@/application/lifecycle/useQuiescenceLeaseActive";
+import "./messageStopReasonTranslations";
 
 interface AccessibleChatTranscriptDialogProps {
   messages: readonly ChatMessage[];
@@ -74,21 +75,34 @@ export function AccessibleChatTranscriptDialog({
           className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-2"
           aria-label={t("chat.transcript.listLabel")}
         >
-          {messages.map((message) => (
-            <li
-              key={message.id}
-              className="rounded-md border border-border p-3"
-            >
-              <h3 className="mb-1 text-xs font-medium text-muted-foreground">
-                {t(roleLabelKey(message.role))}
-              </h3>
-              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-                {message.role === "assistant"
-                  ? stripToolProtocol(message.content)
-                  : message.content}
-              </p>
-            </li>
-          ))}
+          {messages.map((message) => {
+            const isAssistant = message.role === "assistant";
+            const content = isAssistant
+              ? stripToolProtocol(message.content)
+              : message.content;
+            const approvalTimedOut =
+              isAssistant &&
+              parseChatMessageMetadata(message.metadata).stop_reason ===
+                "approval_timeout";
+
+            return (
+              <li
+                key={message.id}
+                className="rounded-md border border-border p-3"
+              >
+                <h3 className="mb-1 text-xs font-medium text-muted-foreground">
+                  {t(roleLabelKey(message.role))}
+                </h3>
+                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                  {approvalTimedOut
+                    ? [content, t("chat.messageBadge.approvalTimeout")]
+                        .filter(Boolean)
+                        .join("\n")
+                    : content}
+                </p>
+              </li>
+            );
+          })}
         </ol>
       </DialogContent>
     </Dialog>

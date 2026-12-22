@@ -230,6 +230,8 @@ describe("EditorContextMenu の断片 picker", () => {
         null,
         undefined,
         "msg-1",
+        // 右クリックした区画のエディタを渡す。
+        editor,
       );
       const inserted = ((editor.getJSON() as JSONContent).content ?? []).map(
         (block) => (block.content ?? []).map((n) => n.text).join(""),

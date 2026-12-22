@@ -1,0 +1,266 @@
+use rusqlite::{params, OptionalExtension, Transaction};
+
+use super::read::require_task_and_plan;
+use super::write::{
+    finish_task, immediate, is_finished, raise_expects_write, require_active, require_plan_chat,
+    validate_id,
+};
+use super::{
+    evidence_from_links, is_valid_effect_outcome, transition, DoneBy, LinkKind, LinkOutcome,
+    PlanStatus, Result, SessionPlan, SessionTask, SessionWorkError, ToolEffect, TransitionActor,
+    WorkTaskCompletionEvidence, WorkTaskStatus,
+};
+use crate::Database;
+
+const MAX_LINKS_PER_GROUP: i64 = 500;
+
+// Missing or unfamiliar tool effects consume the completion evidence budget.
+const COMPLETION_LINK: &str = "kind = 'tool_call' AND coalesce(effect NOT IN ('read', 'ui'), 1)";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkRecord {
+    Recorded,
+    Unchanged,
+    Skipped,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn main_record_task_link(
+    db: &Database,
+    project_id: &str,
+    chat_session_id: &str,
+    task_id: &str,
+    kind: LinkKind,
+    ref_id: &str,
+    effect: Option<ToolEffect>,
+    outcome: Option<LinkOutcome>,
+) -> Result<LinkRecord> {
+    validate_id(task_id)?;
+    validate_id(ref_id)?;
+    let effect_value = effect.map(ToolEffect::as_str);
+    if (kind == LinkKind::ToolCall) != effect.is_some()
+        || !is_valid_effect_outcome(effect_value, outcome.map(LinkOutcome::as_str))
+    {
+        return Err(SessionWorkError::InvalidInput);
+    }
+    immediate(db, |tx| {
+        let (mut task, plan) = require_task_and_plan(tx, project_id, task_id)?;
+        require_plan_chat(&plan, chat_session_id)?;
+        if let Some((stored_effect, stored_outcome)) = find_link(tx, task_id, kind, ref_id)? {
+            if stored_effect.as_deref() != effect_value {
+                return Err(SessionWorkError::Conflict);
+            }
+            if !update_outcome(
+                tx,
+                task_id,
+                kind,
+                ref_id,
+                stored_outcome.as_deref(),
+                outcome,
+            )? {
+                return Ok(LinkRecord::Unchanged);
+            }
+        } else {
+            if matches!(
+                effect,
+                Some(ToolEffect::Stage | ToolEffect::Mutate | ToolEffect::Destructive)
+            ) && matches!(outcome, Some(LinkOutcome::Confirmed | LinkOutcome::Applied))
+            {
+                return Err(SessionWorkError::ReceiptMissing);
+            }
+            require_active(&plan)?;
+            if is_finished(task.status) {
+                return Err(SessionWorkError::TaskFinished);
+            }
+            let completion_link = kind == LinkKind::ToolCall
+                && !matches!(effect, Some(ToolEffect::Read | ToolEffect::Ui));
+            let count: i64 = tx.query_row(
+                &format!(
+                    "SELECT count(*) FROM session_work_task_links
+                     WHERE task_id = ?1 AND ({COMPLETION_LINK}) = ?2"
+                ),
+                params![task_id, completion_link],
+                |row| row.get(0),
+            )?;
+            if count >= MAX_LINKS_PER_GROUP {
+                return if completion_link {
+                    Err(SessionWorkError::Limit)
+                } else {
+                    Ok(LinkRecord::Skipped)
+                };
+            }
+            tx.execute(
+                "INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    task_id,
+                    kind.as_str(),
+                    ref_id,
+                    effect_value,
+                    outcome.map(LinkOutcome::as_str)
+                ],
+            )?;
+        }
+
+        if kind == LinkKind::ToolCall
+            && matches!(effect, Some(ToolEffect::Mutate | ToolEffect::Destructive))
+            && !task.expects_write
+        {
+            raise_expects_write(tx, &task)?;
+            task.expects_write = true;
+        }
+        if outcome.is_some() {
+            complete_review_if_eligible(tx, &task, &plan)?;
+        }
+        Ok(LinkRecord::Recorded)
+    })
+}
+
+pub fn main_complete_applied_proposal(
+    db: &Database,
+    project_id: &str,
+    task_id: &str,
+    ref_id: &str,
+) -> Result<()> {
+    validate_id(task_id)?;
+    validate_id(ref_id)?;
+    immediate(db, |tx| {
+        // Proposal application may run without a chat session ID.
+        let (task, plan) = require_task_and_plan(tx, project_id, task_id)?;
+        let kind = LinkKind::ToolCall;
+        let (_, outcome) = find_link(tx, task_id, kind, ref_id)?
+            .filter(|(effect, _)| effect.as_deref() == Some(ToolEffect::Stage.as_str()))
+            .ok_or(SessionWorkError::NotFound)?;
+        update_outcome(
+            tx,
+            task_id,
+            kind,
+            ref_id,
+            outcome.as_deref(),
+            Some(LinkOutcome::Applied),
+        )?;
+
+        complete_review_if_eligible(tx, &task, &plan)
+    })
+}
+
+fn complete_review_if_eligible(
+    tx: &Transaction<'_>,
+    task: &SessionTask,
+    plan: &SessionPlan,
+) -> Result<()> {
+    if plan.status == PlanStatus::Active
+        && task.status == WorkTaskStatus::Review
+        && completion_evidence(tx, &task.task_id)?.permits_main_completion(task)
+    {
+        finish_task(
+            tx,
+            task,
+            plan,
+            WorkTaskStatus::Done,
+            None,
+            Some(DoneBy::Main),
+        )?;
+    }
+    Ok(())
+}
+
+fn find_link(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    kind: LinkKind,
+    ref_id: &str,
+) -> Result<Option<(Option<String>, Option<String>)>> {
+    Ok(tx
+        .query_row(
+            "SELECT effect, outcome FROM session_work_task_links
+             WHERE task_id = ?1 AND kind = ?2 AND ref_id = ?3",
+            params![task_id, kind.as_str(), ref_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn update_outcome(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    kind: LinkKind,
+    ref_id: &str,
+    stored: Option<&str>,
+    outcome: Option<LinkOutcome>,
+) -> Result<bool> {
+    use LinkOutcome::{Applied, Confirmed, Failed, Pending, PendingApproval, Proposed, Rejected};
+
+    let next = outcome.map(LinkOutcome::as_str);
+    if outcome.is_none() || stored == next {
+        return Ok(false);
+    }
+    if matches!(
+        stored.and_then(LinkOutcome::parse),
+        Some(Confirmed | Rejected | Failed | Applied)
+    ) {
+        if matches!(outcome, Some(Pending | PendingApproval | Proposed)) {
+            return Ok(false);
+        }
+        return Err(SessionWorkError::Conflict);
+    }
+    tx.execute(
+        "UPDATE session_work_task_links SET outcome = ?1, updated_at = datetime('now')
+         WHERE task_id = ?2 AND kind = ?3 AND ref_id = ?4",
+        params![next, task_id, kind.as_str(), ref_id],
+    )?;
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CompletionEvidence {
+    pub evidence: WorkTaskCompletionEvidence,
+    pub at_limit: bool,
+}
+
+impl CompletionEvidence {
+    pub fn permits_main_completion(self, task: &SessionTask) -> bool {
+        !self.at_limit
+            && transition(
+                WorkTaskStatus::Review,
+                TransitionActor::Main,
+                WorkTaskStatus::Done,
+                task.criterion.as_deref(),
+                task.expects_write,
+                Some(self.evidence),
+            )
+            .is_ok()
+    }
+}
+
+pub(super) fn completion_evidence(
+    tx: &Transaction<'_>,
+    task_id: &str,
+) -> Result<CompletionEvidence> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT effect, outcome FROM session_work_task_links
+         WHERE task_id = ?1 AND {COMPLETION_LINK} ORDER BY ref_id LIMIT ?2"
+    ))?;
+    let links = stmt
+        .query_map(params![task_id, MAX_LINKS_PER_GROUP], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let facts = links
+        .iter()
+        .map(|(effect, outcome)| {
+            (
+                LinkKind::ToolCall.as_str(),
+                effect.as_deref(),
+                outcome.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(CompletionEvidence {
+        evidence: evidence_from_links(&facts),
+        at_limit: links.len() == MAX_LINKS_PER_GROUP as usize,
+    })
+}

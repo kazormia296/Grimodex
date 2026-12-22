@@ -28,7 +28,7 @@ import {
 } from "./tabMotion";
 import { UnsavedDialog } from "./UnsavedDialog";
 import { discardDocumentInGroup, saveScene } from "./editorSaveRegistry";
-import { moveTabAfterSave } from "./moveTabAfterSave";
+import { mergeSecondaryAfterSave, moveTabAfterSave } from "./moveTabAfterSave";
 import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
 import type { GroupIndex, TabEntry } from "./tabStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
@@ -93,7 +93,6 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
   const primaryActiveTabId = useTabStore((s) => s.activeTabId);
   const secondaryTabs = useTabStore((s) => s.secondaryTabs);
   const secondaryActiveTabId = useTabStore((s) => s.secondaryActiveTabId);
-  const isSyncedScene = useTabStore((s) => s.isSyncedScene);
   const dirtyTabIds = useEditorSessionStore((s) => s.dirtyDocumentIds);
 
   const nodes = useTreeStore((s) => s.nodes);
@@ -133,11 +132,9 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
     y: number;
   } | null>(null);
 
-  // Unsaved-changes dialog state for X / middle-click / secondary-group close
+  // Unsaved-changes dialog state for individual tab close.
   const [pendingClose, setPendingClose] = useState<{
     nodeIds: string[];
-    /** true when the secondary group panel itself should close after the tabs close */
-    closeSecondaryGroupAfter?: boolean;
   } | null>(null);
 
   // Split dropdown state (primary group only)
@@ -215,14 +212,11 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
     }
   }
 
-  function executeClose(nodeIds: string[], closeSecondaryGroupAfter = false) {
+  function executeClose(nodeIds: string[]) {
     const store = useTabStore.getState();
     for (const id of nodeIds) {
       if (isPrimary) store.closeTab(id);
       else store.closeSecondaryTab(id);
-    }
-    if (closeSecondaryGroupAfter) {
-      useTabStore.getState().closeSecondaryGroup();
     }
     const { activeTabId: newActiveId, secondaryTabs: remaining } =
       useTabStore.getState();
@@ -256,19 +250,13 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
   }
 
   function handleCloseSecondaryGroup() {
-    const tabsInGroup = useTabStore.getState().secondaryTabs;
-    const dirty = useEditorSessionStore.getState().dirtyDocumentIds;
-    const dirtyIds = tabsInGroup
-      .map((t) => t.nodeId)
-      .filter((id) => dirty.has(id));
-    if (dirtyIds.length > 0) {
-      setPendingClose({
-        nodeIds: tabsInGroup.map((t) => t.nodeId),
-        closeSecondaryGroupAfter: true,
-      });
-      return;
-    }
-    useTabStore.getState().closeSecondaryGroup();
+    mergeSecondaryAfterSave(() => {
+      const { tabs, activeTabId } = useTabStore.getState();
+      const active = tabs.find((tab) => tab.nodeId === activeTabId);
+      if (active?.contentType === "scene") {
+        useTreeStore.getState().setActiveScene(active.nodeId);
+      }
+    });
   }
 
   function handleTabDoubleClick(nodeId: string, isPreview: boolean) {
@@ -427,7 +415,6 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
               resolutionMode,
               activeSceneId,
             );
-            const synced = isSyncedScene(tab.nodeId);
             const isDirty = dirtyTabIds.has(tab.nodeId);
             const isDropLeft =
               dropTarget?.nodeId === tab.nodeId && dropTarget.side === "left";
@@ -490,12 +477,6 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
                     side={isDropLeft ? "left" : isDropRight ? "right" : null}
                     reduced={reduced}
                   />
-                  {synced && (
-                    <span
-                      className="mr-0.5 h-1.5 w-1.5 flex-shrink-0 rounded-full bg-primary/70"
-                      title={t("editor.tabBar.syncedIndicator")}
-                    />
-                  )}
                   {node?.nodeType === "note" && (
                     <StickyNote
                       className="mr-1 h-3 w-3 shrink-0 text-teal-500"
@@ -760,9 +741,9 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
             pendingClose.nodeIds.filter((id) => dirtyTabIds.has(id)).length
           }
           onSaveAndClose={() => {
-            const { nodeIds, closeSecondaryGroupAfter } = pendingClose;
+            const { nodeIds } = pendingClose;
             Promise.all(nodeIds.map((id) => saveScene(id)))
-              .then(() => executeClose(nodeIds, closeSecondaryGroupAfter))
+              .then(() => executeClose(nodeIds))
               .catch(console.error);
             setPendingClose(null);
           }}
@@ -770,10 +751,7 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
             for (const id of pendingClose.nodeIds) {
               discardDocumentInGroup(id, groupIndex);
             }
-            executeClose(
-              pendingClose.nodeIds,
-              pendingClose.closeSecondaryGroupAfter,
-            );
+            executeClose(pendingClose.nodeIds);
             setPendingClose(null);
           }}
           onCancel={() => setPendingClose(null)}

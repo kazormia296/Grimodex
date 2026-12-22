@@ -388,7 +388,7 @@ fn only_the_native_existence_writer_can_append_after_apply() {
         + start;
     assert_eq!(
         hex::encode(Sha256::digest(&source.as_bytes()[start..end])),
-        "a47bd72dc0a5d379a248eccaff9fafe3493b481f366f985fc1b3c410ea4e2b4a"
+        "8993ffbe51ec916446ec82638952e4d438ebb12bf912ed4fad6c36fe6240ee65"
     );
     // Which production functions append decisions at all is pinned by
     // `proposal_decision_writer_inventory` (narrative_scope_storage_authority).
@@ -405,7 +405,6 @@ fn only_the_native_existence_writer_can_append_after_apply() {
     assert_eq!(writer.matches(insertion).count(), 1);
     for check in [
         "ensure_proposal_not_applied",
-        "ensure_current_chronicle_proposal_set_unconsumed",
         "validate_current_chronicle_decision_against_plan",
     ] {
         assert!(source[start..end].contains(check));
@@ -884,6 +883,18 @@ fn assert_reapproval_skip(result: &Value, proposal: &str, reason: &str) {
 }
 
 #[test]
+fn reapproval_accepts_exactly_the_limit() -> anyhow::Result<()> {
+    let db = human_import()?;
+    let at_limit: Vec<Value> = (0..200)
+        .map(|i| json!({"proposalId":format!("p{i}"),"revisionId":"r"}))
+        .collect();
+    let payload = serde_json::from_value(json!({"projectId":PROJECT,"targets":at_limit}))?;
+    let result = narrative_extraction_reapprove_applied_proposals(&db, payload, &mut || false)?;
+    assert_eq!(result["skipped"].as_array().expect("skipped").len(), 200);
+    Ok(())
+}
+
+#[test]
 fn reapproval_invalid_requests_write_nothing() -> anyhow::Result<()> {
     let db = human_import()?;
     let journal = screen_delete(&db, &["event-one"], false)?;
@@ -898,7 +909,7 @@ fn reapproval_invalid_requests_write_nothing() -> anyhow::Result<()> {
         assert!(serde_json::from_value::<ReapproveAppliedProposalsPayload>(invalid).is_err());
     }
     let mut too_many = vec![item.clone()];
-    too_many.extend((0..4096).map(|i| json!({"proposalId":format!("p{i}"),"revisionId":"r"})));
+    too_many.extend((0..200).map(|i| json!({"proposalId":format!("p{i}"),"revisionId":"r"})));
     for (project, targets) in [
         (PROJECT, json!([])),
         (PROJECT, json!(too_many)),

@@ -11,7 +11,8 @@ import {
 } from "@/features/editor/document/documentKey";
 
 interface Face {
-  handler: () => Promise<void>;
+  /** true は中央で本文の選択が必要なことを示す。 */
+  handler: (draftOnly?: true) => Promise<boolean | void>;
   wide: boolean;
   unsaved: () => boolean;
 }
@@ -21,7 +22,7 @@ const faces = new Map<string, Face[]>();
 /** `unsaved` は呼ぶ時点の状態を返すこと。戻り値は登録の解除。 */
 export function registerStandaloneKeepMine(
   documentKey: DocumentKey,
-  handler: () => Promise<void>,
+  handler: Face["handler"],
   wide = false,
   unsaved: () => boolean = () => false,
 ): () => void {
@@ -38,9 +39,11 @@ export function registerStandaloneKeepMine(
 /** その本文を持つ中央が無ければ何もしない。 */
 export async function keepMineInStandaloneEditor(
   documentKey: DocumentKey,
-): Promise<void> {
+  draftOnly?: boolean,
+): Promise<boolean | void> {
   const all = faces.get(encodeDocumentKey(documentKey)) ?? [];
   const dirty = all.filter((it) => it.unsaved());
   const pool = dirty.length > 0 ? dirty : all;
-  await (pool.filter((it) => it.wide).at(-1) ?? pool.at(-1))?.handler();
+  const face = pool.filter((it) => it.wide).at(-1) ?? pool.at(-1);
+  return draftOnly ? face?.handler(true) : face?.handler();
 }

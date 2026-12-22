@@ -6,8 +6,18 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type { CodexEntry } from "../api";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getCodexEntry } from "../api";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { useCodexStore } from "../codexStore";
@@ -25,6 +35,7 @@ import {
 } from "@/hooks/useAutoSave";
 import { isWorkspaceQuarantinedError } from "@/features/concurrency/workspaceQuarantined";
 import { CodexDetailContent } from "./CodexDetailContent";
+import { createCodexDraftBase } from "./codexDraftRestore";
 import { prepareRenamePropagation } from "../rename/renameEngine";
 import {
   createEditorInstanceId,
@@ -175,6 +186,7 @@ vi.mock("./DetailsTab", () => ({
         value={props.summary}
         onChange={(event) => props.onSummaryChange(event.currentTarget.value)}
       />
+      <output data-testid="stored-summary">{props.entry.summary}</output>
       <output data-testid="draft-content">{props.entry.content}</output>
     </div>
   ),
@@ -187,11 +199,13 @@ vi.mock("./CodexEditLockBanner", () => ({
 vi.mock("./RelationsTab", () => ({ RelationsTab: () => null }));
 vi.mock("./TrackingTab", () => ({
   TrackingTab: (props: {
+    contextMode: string;
     onEstimateReadings: () => void;
     estimateBlockedHidden?: boolean;
     estimatingReadings?: boolean;
   }) => (
     <button
+      data-context-mode={props.contextMode}
       data-testid="estimate-readings"
       data-estimating={String(props.estimatingReadings ?? false)}
       data-blocked-hidden={String(props.estimateBlockedHidden ?? false)}
@@ -203,7 +217,11 @@ vi.mock("./TrackingTab", () => ({
 }));
 vi.mock("./MentionsTab", () => ({ MentionsTab: () => null }));
 vi.mock("./ResearchTab", () => ({ ResearchTab: () => null }));
-vi.mock("./TimelineTab", () => ({ TimelineTab: () => null }));
+vi.mock("./TimelineTab", () => ({
+  TimelineTab: ({ baseSummary }: { baseSummary: string }) => (
+    <output data-testid="timeline-base">{baseSummary}</output>
+  ),
+}));
 vi.mock("./ForeshadowTab", () => ({ ForeshadowTab: () => null }));
 vi.mock("./ConsistencyTab", () => ({ ConsistencyTab: () => null }));
 
@@ -265,6 +283,24 @@ describe("CodexDetailContent draft integrity", () => {
     });
     mockGetCodexEntry.mockResolvedValue(INITIAL_ENTRY);
   });
+
+  it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
+    "編集欄は平文、保存行は生値のままで、表示だけでは保存しない (%s)",
+    (plain) => {
+      const summary = plain === null ? null : summaryDocFromPlain(plain);
+      render(
+        <CodexDetailContent
+          entry={{ ...INITIAL_ENTRY, summary }}
+          onDelete={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId("draft-summary")).toHaveValue(plain ?? "");
+      expect(screen.getByTestId("stored-summary").textContent).toBe(
+        summary ?? "",
+      );
+      expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
+    },
+  );
 
   it("詳細タブの『タイムラインを開く』は timeline タブへの切り替えを通知する（DR-MP4-46、Q-G3）", () => {
     const onTabChange = vi.fn();
@@ -556,6 +592,27 @@ describe("CodexDetailContent draft integrity", () => {
     expect(hasUnresolvedEditorChanges()).toBe(true);
   });
 
+  it("AI への出し方の表示は、他の場所の変更に追従する", () => {
+    const view = render(
+      <CodexDetailContent
+        entry={INITIAL_ENTRY}
+        onDelete={vi.fn()}
+        initialTab="tracking"
+      />,
+    );
+    const shown = () =>
+      screen.getByTestId("estimate-readings").getAttribute("data-context-mode");
+    expect(shown()).toBe("mentioned");
+    view.rerender(
+      <CodexDetailContent
+        entry={{ ...INITIAL_ENTRY, contextMode: "hidden", version: 2 }}
+        onDelete={vi.fn()}
+        initialTab="tracking"
+      />,
+    );
+    expect(shown()).toBe("hidden");
+  });
+
   it("initializes a fresh draft when the document identity changes", async () => {
     const { rerender } = render(
       <CodexDetailContent entry={INITIAL_ENTRY} onDelete={vi.fn()} />,
@@ -568,7 +625,7 @@ describe("CodexDetailContent draft integrity", () => {
       ...INITIAL_ENTRY,
       id: "codex-2",
       name: "Next entry",
-      summary: "Next summary",
+      summary: summaryDocFromPlain("Next summary"),
       content: "next-content",
       aliases: JSON.stringify(["next-alias"]),
       version: 4,
@@ -579,10 +636,137 @@ describe("CodexDetailContent draft integrity", () => {
       expect(screen.getByTestId("draft-name")).toHaveValue("Next entry"),
     );
     expect(screen.getByTestId("draft-summary")).toHaveValue("Next summary");
+    expect(screen.getByTestId("stored-summary").textContent).toBe(
+      nextEntry.summary,
+    );
     expect(screen.getByTestId("draft-content")).toHaveTextContent(
       "next-content",
     );
     expect(screen.getByTestId("draft-aliases")).toHaveTextContent("next-alias");
+  });
+
+  it("読み直した概要の改行と文書形式だけが変わっても下書きの復元で競合しない", async () => {
+    const entry = { ...INITIAL_ENTRY, id: "base-summary-reload" };
+    const open = () =>
+      render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    const view = open();
+    mockGetCodexEntry.mockResolvedValue({ ...entry, summary: "甲\r\n乙" });
+    await act(async () => {
+      useExternalWriteStore.getState().bumpReloadNonce({
+        kind: "codex",
+        id: entry.id,
+        phaseId: null,
+      });
+    });
+    const field = screen.getByTestId("draft-summary");
+    expect(field).toHaveValue("甲\n乙");
+    fireEvent.change(field, { target: { value: "下書き" } });
+    const write = vi.mocked(useCodexStore.getState().updateText);
+    write.mockResolvedValueOnce({ persisted: false });
+    await act(async () => view.unmount());
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+
+    mockGetCodexEntry.mockResolvedValue({
+      ...entry,
+      summary: summaryDocFromPlain("甲\n乙"),
+    });
+    open();
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId("draft-summary")).toHaveValue("下書き");
+    expect(write.mock.calls[1][1]).toEqual({ summary: "下書き" });
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
+  });
+
+  it("土台は読み込み時だけ平文化し、送った文書風の文字列はそのまま比べる", async () => {
+    const plain = '{"type":"doc"}';
+    const entry = { ...INITIAL_ENTRY, summary: summaryDocFromPlain(plain) };
+    const base = createCodexDraftBase(entry, {
+      kind: "codex",
+      id: entry.id,
+      phaseId: null,
+    });
+    expect(base.saved.summary).toBe(plain);
+    base.load({ summary: "甲\r\n乙" }, ["summary"]);
+    expect(base.saved.summary).toBe("甲\n乙");
+    expect(base.same("summary", "甲\r乙")).toBe(true);
+    base.restored.add("summary");
+    mockGetCodexEntry.mockResolvedValue(entry);
+    await expect(
+      base.assertStillBased({ summary: plain }),
+    ).resolves.toBeUndefined();
+    base.wrote({ summary: plain });
+    expect(base.saved.summary).toBe(plain);
+    expect(base.same("summary", plain)).toBe(true);
+    expect(base.restored.has("summary")).toBe(false);
+  });
+
+  it("文書に見える文を保存してもタイムラインへは平文のまま渡す", async () => {
+    const plain = '{"type":"doc"}';
+    const entry = { ...INITIAL_ENTRY, summary: summaryDocFromPlain(plain) };
+    const view = render(
+      <CodexDetailContent entry={entry} onDelete={vi.fn()} />,
+    );
+    const field = screen.getByTestId("draft-summary");
+    fireEvent.change(field, { target: { value: "途中" } });
+    fireEvent.change(field, { target: { value: plain } });
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(field).toHaveValue(plain);
+    view.rerender(
+      <CodexDetailContent
+        entry={entry}
+        activeTab="timeline"
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("timeline-base").textContent).toBe(plain);
+  });
+
+  it("CRLF の概要を LF の入力に戻して保持しても手元の変更に数えない", async () => {
+    const entry = { ...INITIAL_ENTRY, summary: "甲\r\n乙" };
+    mockGetCodexEntry.mockResolvedValue({
+      ...entry,
+      summary: "外の変更",
+      version: 2,
+    });
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    const field = screen.getByTestId("draft-summary");
+    fireEvent.change(field, { target: { value: "途中" } });
+    fireEvent.change(field, { target: { value: "甲\n乙" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("keep-mine"));
+    });
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(mockGetCodexEntry).toHaveBeenCalledOnce();
+    expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
+  });
+
+  it("「保持」で入力前に戻した概要を、他の版へのローカル変更に数えない", async () => {
+    const entry = {
+      ...INITIAL_ENTRY,
+      summary: summaryDocFromPlain('{"type":"doc"}'),
+    };
+    mockGetCodexEntry.mockResolvedValue({
+      ...entry,
+      summary: "外の変更",
+      version: 2,
+    });
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    const field = screen.getByTestId<HTMLTextAreaElement>("draft-summary");
+    const initial = field.value;
+    fireEvent.change(field, { target: { value: `${initial}甲` } });
+    fireEvent.change(field, { target: { value: initial } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("keep-mine"));
+    });
+    expect(mockGetCodexEntry).toHaveBeenCalledOnce();
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
   });
 
   it("keeps a failed structural patch dirty after a text save and rebases it on Keep Mine", async () => {
@@ -653,6 +837,35 @@ describe("CodexDetailContent draft integrity", () => {
     discardAllAutoSaves();
   });
 
+  it.each(["読取前", "読取中"])(
+    "%sの場所切替で旧下書きに別の場所の本文を取り込まない",
+    async (when) => {
+      setCurrentWorkspaceIdentity({ path: "/a", openRevision: 1 });
+      onTestFinished(() => setCurrentWorkspaceIdentity(null));
+      const switchWorkspace = () =>
+        setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+      mockGetCodexEntry.mockImplementation(async () => {
+        if (when === "読取中") switchWorkspace();
+        return { ...INITIAL_ENTRY, content: "other-content" };
+      });
+      render(<CodexDetailContent entry={INITIAL_ENTRY} onDelete={vi.fn()} />);
+      if (when === "読取前") switchWorkspace();
+      await act(async () => {
+        useExternalWriteStore.getState().bumpReloadNonce({
+          kind: "codex",
+          id: INITIAL_ENTRY.id,
+          phaseId: null,
+        });
+      });
+      expect(mockGetCodexEntry).toHaveBeenCalledTimes(
+        when === "読取前" ? 0 : 1,
+      );
+      expect(screen.getByTestId("draft-content")).toHaveTextContent(
+        "initial-content",
+      );
+    },
+  );
+
   it("discards a pending structural patch only after persisted reload succeeds", async () => {
     const update = vi.fn(async () => ({ persisted: false, version: 0 }));
     useCodexStore.setState({ update });
@@ -670,6 +883,16 @@ describe("CodexDetailContent draft integrity", () => {
     fireEvent.click(screen.getByTestId("change-type"));
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
 
+    // 実際の帯は、衝突が登録されている時だけ出る（差し替えた帯は常に出るので足す）。
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: { kind: "codex", id: INITIAL_ENTRY.id, phaseId: null },
+        sceneId: INITIAL_ENTRY.id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: INITIAL_ENTRY.id,
+      });
+    });
     fireEvent.click(screen.getByTestId("reload"));
     act(() => {
       useExternalWriteStore.getState().bumpReloadNonce({

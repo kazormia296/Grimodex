@@ -4,6 +4,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
 import { listen } from "@/lib/tauri";
+import { registerDiscardPreparation } from "@/lib/closePreparation";
 import { clearImeExports, refreshImeExport, setActiveImeProject } from "./api";
 import { isJapaneseProjectLanguage } from "./language";
 import {
@@ -64,6 +65,7 @@ export function useImeExportSync(): void {
   const panel = isPanelWindow();
   const activeRef = useRef<ActiveImeProject | null>(null);
   const operationSequenceRef = useRef(0);
+  const closing = useRef(false);
   const clearBarrierRef = useRef<Promise<void>>(Promise.resolve());
 
   const workspaceIdentity = useMemo<ImeWorkspaceIdentity | null>(
@@ -163,6 +165,7 @@ export function useImeExportSync(): void {
   useEffect(() => {
     if (panel) return;
     const activateFocusedProject = () => {
+      if (closing.current) return;
       const active = activeRef.current;
       const sequence = ++operationSequenceRef.current;
       if (!active) {
@@ -187,11 +190,40 @@ export function useImeExportSync(): void {
         }
       });
     };
-    const clearOnClose = () => {
+    const deactivate = () => {
       operationSequenceRef.current += 1;
       cancelScheduledImeExports();
-      void setActiveImeProject(null).catch(() => {});
+      return setActiveImeProject(null);
     };
+    const clearOnClose = () => {
+      void deactivate().catch(() => {});
+    };
+    const unregister = registerDiscardPreparation(async (signal) => {
+      const active = activeRef.current;
+      closing.current = true;
+      const clearing = deactivate();
+      const sequence = operationSequenceRef.current;
+      const same = () => {
+        const identity = getCurrentImeWorkspaceIdentity();
+        return (
+          sequence === operationSequenceRef.current &&
+          (!active ||
+            (sameActiveProject(activeRef.current, active) &&
+              identity?.path === active.path &&
+              identity.openRevision === active.openRevision))
+        );
+      };
+      signal.addEventListener(
+        "abort",
+        () => {
+          closing.current = false;
+          if (active?.japanese && same()) activateFocusedProject();
+        },
+        { once: true },
+      );
+      const status = await clearing;
+      return () => status.activeProjectId === null && same();
+    });
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") activateFocusedProject();
     };
@@ -200,6 +232,7 @@ export function useImeExportSync(): void {
     window.addEventListener("pagehide", clearOnClose);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      unregister();
       window.removeEventListener("focus", activateFocusedProject);
       window.removeEventListener("pagehide", clearOnClose);
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -237,9 +270,9 @@ export function useImeExportSync(): void {
           }
           return;
         }
-        // Opening a panel reuses the shared Backend and performs a same-path
-        // native reopen. The swap barrier deliberately deactivates state.json;
-        // the main renderer must restore its current pointer afterward.
+        // A same-path native reopen deliberately deactivates state.json at the
+        // swap barrier; the main renderer must restore its current pointer
+        // afterward. (Panel windows no longer reopen Native: DR-JF-14.)
         if (
           payload?.reason !== "restore" &&
           payload?.path === workspacePath &&
@@ -247,7 +280,7 @@ export function useImeExportSync(): void {
           workspaceHydrated
         ) {
           const active = activeRef.current;
-          if (!active) return;
+          if (!active || closing.current) return;
           const identity = workspaceIdentityOf(active);
           const sequence = ++operationSequenceRef.current;
           void clearBarrierRef.current

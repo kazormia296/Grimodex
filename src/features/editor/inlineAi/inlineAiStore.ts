@@ -6,6 +6,7 @@ import { getEditorDocumentKey } from "./editorDocumentRegistry";
 import type { EncodedDocumentKey } from "../document/documentKey";
 
 interface InlineAiStoreState extends InlineAiState {
+  stagedProseUncertain: boolean;
   /**
    * ストリーミング中の中止制御用 AbortController。
    * 永続化対象外（store は persist していない）。
@@ -56,6 +57,17 @@ interface InlineAiStoreState extends InlineAiState {
   reset: () => void;
 }
 
+export function hasNoInlineAiPreview({
+  generatedText,
+  generatedRange,
+}: InlineAiState) {
+  // 提供文と下書きのプレビューは範囲だけを記録する。
+  return (
+    generatedText === "" &&
+    (!generatedRange || generatedRange.from >= generatedRange.to)
+  );
+}
+
 const INITIAL_STATE: InlineAiState = {
   sessionId: null,
   status: "idle",
@@ -74,6 +86,7 @@ const INITIAL_STATE: InlineAiState = {
 
 export const useInlineAiStore = create<InlineAiStoreState>()((set, get) => ({
   ...INITIAL_STATE,
+  stagedProseUncertain: false,
   abortController: null,
   activeEditor: null,
   activeDocumentKey: null,
@@ -152,6 +165,7 @@ export const useInlineAiStore = create<InlineAiStoreState>()((set, get) => ({
     ac?.abort();
     set({
       ...INITIAL_STATE,
+      stagedProseUncertain: false,
       abortController: null,
       activeEditor: null,
       activeDocumentKey: null,

@@ -12,7 +12,8 @@ export type ResumeExposureItem = {
   entryId: string;
   entryVersion: number;
   /**
-   * 記録を作る側（5-3d）が、露出した内容の畳み込みで適用された Phase の全件（resolveCodexState の appliedPhaseIds）を入れる。
+   * released の項目だけ、判定で適用された Phase の全件（resolveCodexState の appliedPhaseIds）を入れる。
+   * released でない項目は空の配列。
    * モードだけを公開に上書きして項目を解除した Phase など、要約・本文・詳細に寄与しない Phase も含める。
    * 解除を担った Phase が後で hidden になると、その解除が外れ、基本設定の内容を露出した回かどうかの判定が変わるため。
    */
@@ -39,6 +40,7 @@ export interface ResumeJudgeEntry extends ResolvableCodexContextEntry {
 export interface ResumeJudgeNow {
   entries: readonly ResumeJudgeEntry[];
   phases: readonly CodexEntryPhase[];
+  trashedHiddenEntryIds?: ReadonlySet<string>;
   sceneTimeIndex: SceneTimeIndex;
   resolutionMode: CodexResolutionState;
 }
@@ -110,18 +112,28 @@ export function judgeResume(
     if ("available" in now) {
       return { kind: now.available === false ? "unavailable" : "unverifiable" };
     }
+    const { trashedHiddenEntryIds } = now;
     if (
       exposure?.complete !== true ||
       !Array.isArray(exposure.items) ||
       !isNullableText(exposure.anchorSceneId) ||
       !Array.isArray(now.entries) ||
-      !Array.isArray(now.phases)
+      !Array.isArray(now.phases) ||
+      (trashedHiddenEntryIds !== undefined &&
+        !(trashedHiddenEntryIds instanceof Set))
     ) {
       return { kind: "unverifiable" };
+    }
+    for (const id of trashedHiddenEntryIds ?? []) {
+      if (!isId(id)) return { kind: "unverifiable" };
     }
     const items: readonly ResumeExposureItem[] = exposure.items;
     for (const item of items) {
       if (!isValidExposureItem(item)) return { kind: "unverifiable" };
+    }
+    // 他の項目が「判定できない」でも、呼び手が markHidden できるように先に見る。
+    if (items.some(({ entryId }) => trashedHiddenEntryIds?.has(entryId))) {
+      return { kind: "blocked_hidden" };
     }
 
     const entries = new Map<string, ResumeJudgeEntry>();

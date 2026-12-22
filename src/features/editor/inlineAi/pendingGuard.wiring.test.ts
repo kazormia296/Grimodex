@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("sonner", () => ({ toast: { info: vi.fn() } }));
@@ -92,5 +94,21 @@ describe("pending guard wiring — layoutStore.setEditorOpen", () => {
     setPending(true);
     useLayoutStore.getState().setEditorOpen(true);
     expect(useLayoutStore.getState().layout.center.editorOpen).toBe(true);
+  });
+});
+
+describe("終了と作品の切り替えの入口（ソース invariant）", () => {
+  it.each([
+    "../../project/ProjectMenu.tsx",
+    "../../project/projectStore.ts",
+    "../../workspace/workspaceOpenLifecycle.ts",
+    "../../../components/WindowControls.tsx",
+    "../../../application/bootstrap/ApplicationBootstrapHost.tsx",
+    "../../../application/bootstrap/closeUnload.ts",
+  ])("%s は成否不明の差分を通す守りを使う", (file) => {
+    // 反映の成否を確かめられない間も、利用者は閉じるか切り替えられる。
+    const src = readFileSync(resolve(__dirname, file), "utf-8");
+    expect(src).toMatch(/guardInlineAiBeforeLeave|isInlineAiBlockingLeave/);
+    expect(src).not.toMatch(/guardInlineAiPending|isInlineAiPending/);
   });
 });

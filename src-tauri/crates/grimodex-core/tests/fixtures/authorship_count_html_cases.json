@@ -1,0 +1,913 @@
+{
+  "cases": [
+    {
+      "name": "mixed:plain-text",
+      "value": "テストの本文😀",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 8,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "mixed:empty",
+      "value": "",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "mixed:plain-less-than",
+      "value": "a < b &amp;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 11,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "mixed:html-leading-unicode-whitespace",
+      "value": "　\t<span data-authorship=\"ai\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 3,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "mixed:bom-is-not-unicode-whitespace",
+      "value": "﻿<p>&amp;</p>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 13,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "mixed:literal-leading-less-than",
+      "value": "< 1 &amp;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 5,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "mixed:doc-json",
+      "value": " \t{\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"😀\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"m\"}}]}]}],\"type\":\"doc\"}",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m": 2
+        }
+      }
+    },
+    {
+      "name": "mixed:doc-without-content",
+      "value": "{\"type\":\"doc\"}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "mixed:non-doc-json",
+      "value": "{\"type\":\"paragraph\"}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 20,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:empty",
+      "value": "",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:span-free",
+      "value": "<p>テスト</p>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 3,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:literal-less-than",
+      "value": "< 1 a < b <3 </? <",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 18,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:human",
+      "value": "<span data-authorship=\"human\">本文</span>",
+      "expected": {
+        "human": 2,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:ai-with-model",
+      "value": "<span data-authorship=\"ai\" model=\"m\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m": 1
+        }
+      }
+    },
+    {
+      "name": "html:unknown",
+      "value": "<span data-authorship=\"unknown\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 1,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:empty-source",
+      "value": "<span data-authorship=\"\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:invalid-source",
+      "value": "<span data-authorship=\"x\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:source-value-case-sensitive",
+      "value": "<span data-authorship=\"AI\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:absent-source",
+      "value": "<span model=\"m\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:model-missing",
+      "value": "<span data-authorship=\"ai\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "html:model-empty",
+      "value": "<span data-authorship=\"ai\" model=\"\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "html:model-with-references",
+      "value": "<span data-authorship=\"&#97;i\" model=\"m&amp;&#x1F600;&nbsp;\">本文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m&😀 ": 2
+        }
+      }
+    },
+    {
+      "name": "html:model-with-invalid-reference",
+      "value": "<span data-authorship=\"ai\" model=\"&foo;&#0;\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "&foo;�": 1
+        }
+      }
+    },
+    {
+      "name": "html:model-reference-not-recursive",
+      "value": "<span data-authorship=\"ai\" model=\"&amp;lt;\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "&lt;": 1
+        }
+      }
+    },
+    {
+      "name": "html:model-prototype-key",
+      "value": "<span data-authorship=\"ai\" model=\"__proto__\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__proto__": 1
+        }
+      }
+    },
+    {
+      "name": "html:model-shared",
+      "value": "<span data-authorship=\"ai\" model=\"m\">文</span><span data-authorship=\"ai\" model=\"m\">本文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 3,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m": 3
+        }
+      }
+    },
+    {
+      "name": "html:model-distinct",
+      "value": "<span data-authorship=\"ai\" model=\"m\">文</span><span data-authorship=\"ai\" model=\"n\">本文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 3,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m": 1,
+          "n": 2
+        }
+      }
+    },
+    {
+      "name": "html:empty-ai-span",
+      "value": "<span data-authorship=\"ai\" model=\"m\"></span>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:nested-inner-overrides",
+      "value": "<span data-authorship=\"ai\" model=\"m\">前<span data-authorship=\"human\">本文</span>後</span>外",
+      "expected": {
+        "human": 2,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {
+          "m": 2
+        }
+      }
+    },
+    {
+      "name": "html:nested-inherits-model",
+      "value": "<span data-authorship=\"ai\" model=\"m\">前<span model=\"n\">本文</span>後</span>",
+      "expected": {
+        "human": 0,
+        "ai": 4,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m": 4
+        }
+      }
+    },
+    {
+      "name": "html:nested-valueless-overrides",
+      "value": "<span data-authorship=\"human\">前<span data-authorship>文</span>後</span>",
+      "expected": {
+        "human": 2,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:extra-span-end",
+      "value": "</span><span data-authorship=\"human\">文</span></span>外",
+      "expected": {
+        "human": 1,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:unclosed-span",
+      "value": "<span data-authorship=\"ai\">本文",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 2
+        }
+      }
+    },
+    {
+      "name": "html:non-span-tags-in-span",
+      "value": "<span data-authorship=\"ai\"><strong>文</strong><code>本文</code><br>後</span>",
+      "expected": {
+        "human": 0,
+        "ai": 4,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 4
+        }
+      }
+    },
+    {
+      "name": "html:pre-code-ai",
+      "value": "<pre><code><span data-authorship=\"ai\">一行目\n二行目</span></code></pre>",
+      "expected": {
+        "human": 0,
+        "ai": 7,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 7
+        }
+      }
+    },
+    {
+      "name": "html:single-quoted",
+      "value": "<span data-authorship='ai' model='m'>文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m": 1
+        }
+      }
+    },
+    {
+      "name": "html:unquoted",
+      "value": "<span data-authorship=ai model=m>文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m": 1
+        }
+      }
+    },
+    {
+      "name": "html:unquoted-keeps-slash",
+      "value": "<span data-authorship=ai model=m/>文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "m/": 1
+        }
+      }
+    },
+    {
+      "name": "html:quoted-greater-than",
+      "value": "<span data-authorship=\"ai\" model=\"a>b\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "a>b": 1
+        }
+      }
+    },
+    {
+      "name": "html:attribute-spacing-and-case",
+      "value": "<SPAN\tDATA-AUTHORSHIP \n= \r\"ai\" MODEL\t=\f\"m\">文</sPaN>外",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {
+          "m": 1
+        }
+      }
+    },
+    {
+      "name": "html:duplicate-source-uses-first",
+      "value": "<span DATA-AUTHORSHIP=\"human\" data-authorship=\"ai\">文</span>",
+      "expected": {
+        "human": 1,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:duplicate-model-uses-first",
+      "value": "<span data-authorship=\"ai\" model model=\"m\">文</span>",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "html:self-closing-span-is-pushed",
+      "value": "<span data-authorship=\"ai\"/>文</span>外",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "html:tag-name-digits-and-hyphen",
+      "value": "<span-1 data-authorship=\"ai\">文</span-1>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:entity-amp",
+      "value": "&amp;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:entity-lt",
+      "value": "&lt;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:entity-gt",
+      "value": "&gt;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:entity-quot",
+      "value": "&quot;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:entity-apos",
+      "value": "&apos;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:entity-nbsp",
+      "value": "&nbsp;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-decimal",
+      "value": "&#65;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-hex",
+      "value": "&#x41;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-uppercase-x",
+      "value": "&#X41;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-supplementary",
+      "value": "&#x1F600;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-max-allowed-digits",
+      "value": "&#1114111;&#x10FFFF;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 4,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-zero",
+      "value": "&#0;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-surrogate",
+      "value": "&#xD800;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-out-of-range",
+      "value": "&#x110000;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-too-many-digits",
+      "value": "&#00000065;&#x0000041;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 22,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-missing-digits",
+      "value": "&#;&#x;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 7,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:numeric-sign-not-allowed",
+      "value": "&#-1;&#x+1;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 11,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:invalid-empty-reference",
+      "value": "&;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:invalid-named-reference",
+      "value": "&foo;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 5,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:invalid-entity-no-semicolon",
+      "value": "&amp",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 4,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:invalid-hex-reference",
+      "value": "&#xyz;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 6,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:named-reference-case-sensitive",
+      "value": "&AMP;",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 5,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:invalid-entity-keeps-scanning",
+      "value": "&bad&amp;<br>文",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 6,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:reference-not-a-tag",
+      "value": "&lt;p&gt;文",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 4,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:comment",
+      "value": "前<!-- ai <span> -->後",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:unfinished-comment",
+      "value": "前<!-- ai",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:doctype",
+      "value": "<!DOCTYPE>文",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:processing-instruction",
+      "value": "<?x?>文",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:unterminated-declaration",
+      "value": "前<!DOCTYPE",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:unterminated-end-tag",
+      "value": "<span data-authorship=\"ai\">文</span text",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "html:unterminated-quoted-tag",
+      "value": "前<span data-authorship=\"ai",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:unterminated-unquoted-tag",
+      "value": "前<span data-authorship=ai",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:ai-emoji-and-japanese",
+      "value": "<span data-authorship=\"ai\">😀テスト</span>",
+      "expected": {
+        "human": 0,
+        "ai": 5,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 5
+        }
+      }
+    },
+    {
+      "name": "html:whitespace-is-preserved",
+      "value": "\t <p> A\r\n B </p>\n",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 10,
+        "aiByModel": {}
+      }
+    }
+  ]
+}

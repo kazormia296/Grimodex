@@ -49,6 +49,7 @@ import {
   updateSessionTitle,
   updateSessionTitleIfAutomatic,
 } from "./chatHistoryApi";
+import { recordMessageResumeMark } from "./chatTypedWrites";
 
 const WORKSPACE = { path: "/workspaces/novel", openRevision: 3 };
 const NOW = new Date("2026-10-24T09:00:00.000Z");
@@ -280,6 +281,41 @@ describe("CW typed writers in the restricted generic-SQL shape", () => {
       ],
     ]);
     expect(scheduleIndex).toHaveBeenCalledWith("m2");
+  });
+
+  it("再開印を同じ assistant 行に書いて外し、再索引を起動しない", async () => {
+    const scope = {
+      expectedWorkspacePath: WORKSPACE.path,
+      projectId: "default-project",
+      sessionId: "s1",
+    };
+    const sql = "UPDATE chat_messages SET metadata = ? WHERE id = 'm2'";
+    const timeout =
+      '{"stopped":true,"stop_reason":"approval_timeout","thinking_blocks":["t"]}';
+    await typed.invoke("db_execute", { sql, params: [timeout], method: "run" });
+    await legacySql(sql, [timeout]);
+    for (const [kind, metadata] of [
+      [
+        "beginResume",
+        '{"stopped":true,"thinking_blocks":["t"],"resuming":true}',
+      ],
+      ["clearResuming", '{"stopped":true,"thinking_blocks":["t"]}'],
+    ] as const) {
+      await expect(recordMessageResumeMark(scope, "m2", kind)).resolves.toEqual(
+        { updated: 1 },
+      );
+      expect(typedCalls().at(-1)).toEqual([
+        "chat_message_metadata_record",
+        { payload: { ...scope, messageId: "m2", kind } },
+      ]);
+      await legacySql(sql, [metadata]);
+      expect(await dump(typed)).toEqual(await dump(legacy));
+      await expect(recordMessageResumeMark(scope, "m2", kind)).rejects.toThrow(
+        "CHAT_WRITE_REFUSED:not-applicable",
+      );
+      expect(await dump(typed)).toEqual(await dump(legacy));
+    }
+    expect(scheduleIndex).not.toHaveBeenCalled();
   });
 
   it("needs the open workspace and sends nothing without it", async () => {

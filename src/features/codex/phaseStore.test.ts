@@ -1,5 +1,7 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { usePhaseStore } from "./phaseStore";
+import { PhaseVersionConflictError } from "./phaseOcc";
+import { attachWrittenVersion } from "./writtenVersion";
 
 vi.mock("./phaseApi", () => ({
   listPhasesByEntry: vi.fn(),
@@ -192,6 +194,77 @@ describe("phaseStore", () => {
         ]),
       );
     });
+
+    it("先に出した読み込みが後に返っても、古い行に戻さない", async () => {
+      const older = deferred<CodexEntryPhase[]>();
+      const newer = { ...mockPhase, summaryOverride: "外の要約", version: 1 };
+      mockListPhasesByEntry
+        .mockReturnValueOnce(older.promise)
+        .mockResolvedValueOnce([newer]);
+      mockListDetailOverridesByPhaseIds.mockResolvedValue([]);
+
+      const first = usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      await usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      older.resolve([mockPhase]);
+      await first;
+
+      expect(usePhaseStore.getState().phasesByEntry["entry-1"]).toEqual([
+        newer,
+      ]);
+    });
+
+    it("後に出した読み込みが失敗した時は、先の応答を使う", async () => {
+      const older = deferred<CodexEntryPhase[]>();
+      mockListPhasesByEntry
+        .mockReturnValueOnce(older.promise)
+        .mockRejectedValueOnce(new Error("read failed"));
+      mockListDetailOverridesByPhaseIds.mockResolvedValue([]);
+
+      const first = usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      await usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      older.resolve([mockPhase]);
+      await first;
+
+      expect(usePhaseStore.getState().phasesByEntry["entry-1"]).toEqual([
+        mockPhase,
+      ]);
+    });
+
+    it("読み込みの後に保存が済んだら、後に着く古い応答で戻さない", async () => {
+      const older = deferred<CodexEntryPhase[]>();
+      const saved = {
+        ...mockPhase,
+        summaryOverride: "保存した要約",
+        version: 1,
+      };
+      usePhaseStore.setState({ phasesByEntry: { "entry-1": [mockPhase] } });
+      mockListPhasesByEntry
+        .mockReturnValueOnce(older.promise)
+        .mockResolvedValue([saved]);
+      mockListDetailOverridesByPhaseIds.mockResolvedValue([]);
+      mockUpdatePhase.mockResolvedValue(saved);
+
+      const load = usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      await usePhaseStore
+        .getState()
+        .updatePhase(
+          "phase-1",
+          { summaryOverride: "保存した要約" },
+          { baseVersion: 0 },
+        );
+      older.resolve([mockPhase]);
+      await load;
+
+      expect(usePhaseStore.getState().phasesByEntry["entry-1"]).toEqual([
+        saved,
+      ]);
+      await vi.waitFor(() =>
+        expect(mockListPhasesByEntry).toHaveBeenCalledTimes(2),
+      );
+      expect(usePhaseStore.getState().phasesByEntry["entry-1"]).toEqual([
+        saved,
+      ]);
+    });
   });
 
   describe("createPhase", () => {
@@ -322,6 +395,89 @@ describe("phaseStore", () => {
     });
   });
 
+  describe("作成と削除の取り消しは、書込みの直後に入った外の変更を消さない", () => {
+    // 実物の API は書いた後に行を読み直すので、返る行は外の変更を含みうる。
+    let row: CodexEntryPhase | undefined;
+    let afterWrite: (() => void) | null = null;
+    const hideOutside = () => {
+      row = {
+        ...row!,
+        contextModeOverride: "hidden",
+        version: row!.version + 1,
+      };
+    };
+    const create = () =>
+      usePhaseStore.getState().createPhase({
+        entryId: "entry-1",
+        anchorNodeId: "scene-1",
+        label: "作った段階",
+      });
+    const replay = (direction: "undo" | "redo") =>
+      useGlobalHistoryStore.getState()[direction]();
+
+    beforeEach(() => {
+      row = undefined;
+      afterWrite = null;
+      mockCreatePhase.mockImplementation(async (data) => {
+        row = { ...mockPhase, ...data, version: data.version ?? 0 };
+        const written = row.version;
+        afterWrite?.();
+        afterWrite = null;
+        return attachWrittenVersion({ ...row }, written);
+      });
+      mockDeletePhase.mockImplementation(async (_id, opts) => {
+        if (!row) return false;
+        if (
+          opts?.expectedVersion !== undefined &&
+          opts.expectedVersion !== row.version
+        ) {
+          throw new PhaseVersionConflictError(row.id);
+        }
+        row = undefined;
+        return true;
+      });
+    });
+
+    afterEach(() => {
+      mockCreatePhase.mockReset();
+      mockDeletePhase.mockReset();
+    });
+
+    it("作成の直後に外が変えた段階を、Undo が消さない", async () => {
+      afterWrite = hideOutside;
+      await create();
+      await replay("undo");
+      expect(row?.contextModeOverride).toBe("hidden");
+    });
+
+    it("作成の Redo の直後に外が変えた段階を、次の Undo が消さない", async () => {
+      await create();
+      await replay("undo");
+      afterWrite = hideOutside;
+      await replay("redo");
+      await replay("undo");
+      expect(row?.contextModeOverride).toBe("hidden");
+    });
+
+    it("削除の Undo の直後に外が変えた段階を、Redo が消さない", async () => {
+      const phase = await create();
+      await usePhaseStore.getState().deletePhase(phase.id);
+      afterWrite = hideOutside;
+      await replay("undo");
+      await replay("redo");
+      expect(row?.contextModeOverride).toBe("hidden");
+    });
+
+    it("間に何も無ければ作成と削除の Undo／Redo は通る", async () => {
+      const phase = await create();
+      await usePhaseStore.getState().deletePhase(phase.id);
+      await replay("undo");
+      expect(row).toBeDefined();
+      await replay("redo");
+      expect(row).toBeUndefined();
+    });
+  });
+
   describe("updatePhase の失敗の cause", () => {
     it("quarantine の拒否は onFailure に元の error を渡し、sticky の案内を 1 つだけ出す", async () => {
       const { toast } = await import("sonner");
@@ -359,6 +515,36 @@ describe("phaseStore", () => {
         toastSpy.mockRestore();
       }
     });
+
+    it.each([false, true])(
+      "版の競合は呼び手に通知を任せた場合だけ toast を出さない（委任: %s）",
+      async (delegate) => {
+        const { toast } = await import("sonner");
+        const { default: i18next } = await import("@/lib/i18n");
+        const notify = vi.spyOn(toast, "error").mockImplementation(() => 0);
+        try {
+          const conflict = new PhaseVersionConflictError(mockPhase.id);
+          mockUpdatePhase.mockRejectedValueOnce(conflict);
+          const onConflict = vi.fn();
+          const result = await usePhaseStore.getState().updatePhase(
+            mockPhase.id,
+            { label: "x" },
+            {
+              baseVersion: 1,
+              onConflict,
+              ...(delegate ? { callerNotifiesConflict: true } : {}),
+            },
+          );
+          expect(result).toBeNull();
+          expect(onConflict).toHaveBeenCalledExactlyOnceWith(conflict);
+          expect(notify.mock.calls).toEqual(
+            delegate ? [] : [[i18next.t("phase.editConflict")]],
+          );
+        } finally {
+          notify.mockRestore();
+        }
+      },
+    );
 
     it("衝突（PhaseVersionConflictError）では onFailure を呼ばない", async () => {
       const { toast } = await import("sonner");
@@ -459,7 +645,6 @@ describe("phaseStore", () => {
           id: "entry-1",
           phaseId: "phase-1",
         },
-        retainOnVersionConflict: true,
       });
     });
 
@@ -600,7 +785,7 @@ describe("phaseStore", () => {
       );
     });
 
-    it("履歴 undo の OCC 衝突時はコマンドを保持する", async () => {
+    it("履歴 undo の OCC 衝突時はコマンドを外す", async () => {
       const { PhaseVersionConflictError } = await import("./phaseOcc");
       usePhaseStore.setState({
         phasesByEntry: { "entry-1": [{ ...mockPhase, version: 2 }] },
@@ -616,7 +801,6 @@ describe("phaseStore", () => {
       await usePhaseStore
         .getState()
         .updatePhase("phase-1", { label: "更新済み" });
-      const command = useGlobalHistoryStore.getState().past.at(-1);
 
       await useGlobalHistoryStore.getState().undo();
 
@@ -625,7 +809,7 @@ describe("phaseStore", () => {
         { label: mockPhase.label },
         { baseVersion: 3 },
       );
-      expect(useGlobalHistoryStore.getState().past).toEqual([command]);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
       expect(useGlobalHistoryStore.getState().future).toEqual([]);
     });
   });

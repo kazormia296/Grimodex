@@ -1,4 +1,9 @@
+// @vitest-environment happy-dom
 import { describe, expect, it, vi } from "vitest";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { ForeshadowPayoffMark } from "@/features/foreshadow/marks/ForeshadowPayoffMark";
+import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import {
   applySceneSidecars,
   loadSceneSidecars,
@@ -57,6 +62,55 @@ describe("loadSceneSidecars", () => {
 });
 
 describe("applySceneSidecars", () => {
+  it.each(["note", "scene"] as const)(
+    "projects stored foreshadow positions onto a %s",
+    async () => {
+      const editor = new Editor({
+        extensions: [StarterKit, ForeshadowSetupMark, ForeshadowPayoffMark],
+        content:
+          '<p><span data-foreshadow-setup data-fs-setup-id="setup-1" data-fs-id="fs-1">旧位置</span>新位置<span data-foreshadow-payoff data-fp-id="fs-2">追加分</span></p>',
+      });
+
+      try {
+        const sidecars = await loadSceneSidecars("node-1", "project-1", {
+          loadAuthorshipSpans: vi.fn().mockResolvedValue([]),
+          loadForeshadowAnchors: vi.fn().mockResolvedValue([
+            {
+              from: 4,
+              to: 7,
+              markName: "foreshadowSetup",
+              attrs: {
+                setupId: "setup-1",
+                foreshadowId: "fs-1",
+                baseVersion: 2,
+              },
+            },
+          ]),
+          listAnnotationsForScene: vi
+            .fn()
+            .mockResolvedValue({ annotations: [] }),
+        });
+
+        applySceneSidecars(editor, "node-1", sidecars, () => false);
+
+        const { doc } = editor.state;
+        expect(
+          doc.rangeHasMark(1, 4, editor.schema.marks.foreshadowSetup),
+        ).toBe(false);
+        expect(doc.nodeAt(4)?.marks[0]?.attrs).toEqual({
+          setupId: "setup-1",
+          foreshadowId: "fs-1",
+          baseVersion: 2,
+        });
+        expect(
+          doc.rangeHasMark(7, 10, editor.schema.marks.foreshadowPayoff),
+        ).toBe(false);
+      } finally {
+        editor.destroy();
+      }
+    },
+  );
+
   it("does not dispatch editor marks after cancellation", () => {
     const editor = {
       schema: { marks: {} },
@@ -78,7 +132,7 @@ describe("applySceneSidecars", () => {
     expect(editor.chain).not.toHaveBeenCalled();
   });
 
-  it("does not apply a denied foreshadow read as an empty mark projection", () => {
+  it("fails closed for a denied foreshadow read", () => {
     const editor = {
       schema: { marks: {} },
       chain: vi.fn(),

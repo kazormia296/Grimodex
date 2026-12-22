@@ -6,10 +6,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * 「結果を 1 byte も変えない」の証拠になる（DR-MP4-38）。
  *
  * 固定するもの：
- * - renderer の legacy 候補経路（scope あり・旗 false）の読取り順：dense → events → sceneEvents → reading order。
+ * - renderer の legacy 候補経路（scope あり・旗 false）の読取り順：dense → events → sceneEvents → 暦 → reading order。
  * - hit の扱い：DB に無い id・重複 id は素通し、順序を保ち、secret の hit も limit まで返す。
  * - limit の表（dense に渡る fetchLimit を含む。0 < x < 1 でも dense は呼ぶ）、query の検査（空は何も読まない）。
- * - dense の失敗は warn して `[]`（握りの後も events・sceneEvents・reading order は読む）。
+ * - dense の失敗は warn して `[]`（握りの後も events・sceneEvents・暦・reading order は読む）。
  * - 結果の形（key 順・tokensUsed）と、score が null の hit（f32 の NaN の写し）。
  *
  * 固定しないもの（移す前後で値が変わる）：`getState` の呼出し回数（空 query の 0 回だけ固定する）、
@@ -76,6 +76,13 @@ vi.mock("../contextBuilder", () => ({
   countTokens: (s: string) => h.countTokens(s),
 }));
 vi.mock("@/db/client", () => ({ db: {} }));
+vi.mock("@/features/chronicle/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/chronicle/api")>()),
+  getProjectCalendar: async () => {
+    h.log.push("calendar");
+    return null;
+  },
+}));
 vi.mock("@/features/tree/api", () => ({ loadSceneContent: vi.fn() }));
 vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
   extractPlainText: vi.fn(),
@@ -237,9 +244,15 @@ describe("renderer の legacy 候補読み（旗 false・scope あり）", () =>
     expect(idsOf(result)).toEqual(["sec", "pub"]);
   });
 
-  it("呼び順は dense → events → sceneEvents → reading order", async () => {
+  it("呼び順は dense → events → sceneEvents → 暦 → reading order", async () => {
     await search({ query: "q" });
-    expect(h.log).toEqual(["dense", "events", "sceneEvents", "readingOrder"]);
+    expect(h.log).toEqual([
+      "dense",
+      "events",
+      "sceneEvents",
+      "calendar",
+      "readingOrder",
+    ]);
   });
 
   it("project が falsy（空文字・null・undefined）なら No active project（dense も読まない）", async () => {
@@ -312,25 +325,30 @@ describe("scope の境界", () => {
   });
 });
 
-it("turn の scene を dense await の間に切り替えても reveal は開始時のまま", async () => {
-  h.tree.nodes = ["s0", "s1", "s2", "s3"].map((id) => ({ id, title: id }));
-  h.events = [row("sec", true, "s2")];
-  h.hits = [hit("sec")];
-  h.tree.activeSceneId = "s0";
-  h.semantic.mockImplementation(async () => {
-    h.tree.activeSceneId = "s3";
-    return h.hits;
-  });
-  const context = { currentSceneId: h.tree.activeSceneId };
+it.each([undefined, LEGACY_SCOPE])(
+  "dense の処理中に場面を切り替えても position と reveal は開始時の場面を使う（scope %j）",
+  async (scope) => {
+    h.tree.nodes = ["s0", "s1", "s2", "s3"].map((id) => ({ id, title: id }));
+    h.events = [row("sec", true, "s2")];
+    h.sceneEvents = [{ sceneId: "s0", eventId: "sec" }];
+    h.hits = [hit("sec")];
+    h.tree.activeSceneId = "s0";
+    h.semantic.mockImplementation(async () => {
+      h.tree.activeSceneId = "s3";
+      return h.hits;
+    });
+    const context = { scope, currentSceneId: h.tree.activeSceneId };
 
-  const result = await search({ query: "q" }, context);
+    const result = await search({ query: "q" }, context);
 
-  expect(
-    (
-      result.content as Array<{ revealScene?: { revealedToReader: boolean } }>
-    )[0]?.revealScene,
-  ).toEqual({ id: "s2", title: "s2", revealedToReader: false });
-});
+    expect(result.content).toMatchObject([
+      {
+        position: "current",
+        revealScene: { id: "s2", title: "s2", revealedToReader: false },
+      },
+    ]);
+  },
+);
 
 describe("hit の扱い", () => {
   it("DB に無い id（他 project の id）と重複 id と secret hit を順序どおり返す", async () => {
@@ -444,7 +462,7 @@ describe("dense の握り", () => {
     ["Error", () => new Error("dense unavailable")],
     ["文字列", () => "unavailable"],
   ])(
-    "%s で reject しても [] と 0 events found になり、debugLog.warn が 1 回呼ばれ、events・sceneEvents・reading order は読む",
+    "%s で reject しても [] と 0 events found になり、debugLog.warn が 1 回呼ばれ、events・sceneEvents・暦・reading order は読む",
     async (_label, make) => {
       const failure = make();
       const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
@@ -467,6 +485,7 @@ describe("dense の握り", () => {
           "dense",
           "events",
           "sceneEvents",
+          "calendar",
           "readingOrder",
         ]);
       } finally {
@@ -477,7 +496,7 @@ describe("dense の握り", () => {
 });
 
 describe("結果の形", () => {
-  it("content の key 順は eventId・title・kind・score で、余計な key は落とし、tokensUsed は JSON の長さ", async () => {
+  it("content の key 順が共有経路と揃い、余計な key を落とし、tokensUsed は JSON の長さになる", async () => {
     h.hits = [
       { ...hit("pub", 0.5), extra: "dropped" },
       { eventId: "x", title: "t", kind: "birth", score: 0.25, rank: 1 },
@@ -486,8 +505,8 @@ describe("結果の形", () => {
     expect(result.name).toBe("search_events");
     const content = result.content as Array<Record<string, unknown>>;
     expect(content.map((c) => Object.keys(c))).toEqual([
-      ["eventId", "title", "kind", "score"],
-      ["eventId", "title", "kind", "score"],
+      ["eventId", "title", "kind", "score", "precision", "position"],
+      ["eventId", "title", "kind", "score", "precision", "position"],
     ]);
     expect(result.tokensUsed).toBe(JSON.stringify(content).length);
     expect(h.countTokens).toHaveBeenCalledWith(JSON.stringify(content));
@@ -498,7 +517,14 @@ describe("結果の形", () => {
     h.hits = [hit("pub", null)];
     const result = await search({ query: "q" });
     expect(result.content).toEqual([
-      { eventId: "pub", title: "title pub", kind: "generic", score: null },
+      {
+        eventId: "pub",
+        title: "title pub",
+        kind: "generic",
+        score: null,
+        precision: "unknown",
+        position: "unknown",
+      },
     ]);
     expect(JSON.stringify(result.content)).toContain('"score":null');
   });

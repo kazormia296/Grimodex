@@ -1241,6 +1241,21 @@ mod tool_route_tests {
     }
 
     #[test]
+    fn structure_health_decision_is_not_an_mcp_tool() {
+        // The decision write (narrative_structure_health_decide) is reachable only through the
+        // Electron human-direct route. No standalone tool may expose the structure-health path.
+        let names: Vec<String> = GrimodexServer::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.contains("structure_health")),
+            "no standalone MCP tool may expose the structure-health decision path"
+        );
+    }
+
+    #[test]
     fn tool_inventory_matches_every_router_tool_exactly() {
         let ledger_names: HashSet<&str> = PROFILE_TOOL_LEDGER
             .iter()

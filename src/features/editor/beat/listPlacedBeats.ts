@@ -30,16 +30,8 @@ type JsonNode = {
 };
 
 function mentionToText(attrs: Record<string, unknown> | undefined): string {
-  // renderHTML と同じ展開規則: `@${label ?? id}`（label は挿入時に焼き込まれた
-  // 表示名、欠損時は entry id にフォールバック）。
-  const a = attrs ?? {};
-  const label =
-    typeof a.label === "string" && a.label
-      ? a.label
-      : typeof a.id === "string"
-        ? a.id
-        : "";
-  return `@${label}`;
+  const label = attrs?.label;
+  return typeof label === "string" && label !== "" ? `@${label}` : "";
 }
 
 /**

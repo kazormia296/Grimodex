@@ -382,6 +382,33 @@ function nativeSettings(initialSettings = defaultSettings()) {
 }
 
 describe("OpenAI 互換キーの origin 結び付け", () => {
+  it("保存時の接続先を同じ列で照合し、古い画面・省略・削除済みを拒む", async () => {
+    const h = nativeSettings();
+    const args = { provider: COMPAT, endpointId: "default" };
+    const saveKey = (expectedOrigin?: string, key = "fake-stored-key") =>
+      dispatchInvoke("save_api_key", { ...args, expectedOrigin, key }, h.deps);
+    expect((await saveKey(ORIGINAL_URL)).ok).toBe(true);
+    expect((await h.saveSettings(defaultSettings(CHANGED_URL))).ok).toBe(true);
+    expect((await saveKey(CHANGED_URL)).ok).toBe(true);
+    const saved = readKeyFile();
+    const refusal = {
+      ok: false,
+      error: "AI_KEY_DESTINATION_CHANGED",
+      errorInfo: { code: "AI_KEY_DESTINATION_CHANGED" },
+    };
+    expect(await saveKey(ORIGINAL_URL, "fake-rejected-key")).toMatchObject(
+      refusal,
+    );
+    expect(await saveKey()).toMatchObject(refusal);
+    expect(await saveKey("file:///fake")).toMatchObject(refusal);
+    expect(JSON.stringify(readKeyFile()) === JSON.stringify(saved)).toBe(true);
+    expect((await saveKey(CHANGED_URL)).ok).toBe(true);
+    const deletion = h.saveSettings(compatibleSettings([]));
+    const staleKey = saveKey(CHANGED_URL);
+    expect((await deletion).ok).toBe(true);
+    expect(await staleKey).toMatchObject(refusal);
+  });
+
   it.each([
     ["host", CHANGED_URL],
     ["scheme", "http://trusted.example/v1"],
@@ -389,7 +416,11 @@ describe("OpenAI 互換キーの origin 結び付け", () => {
   ])("%s が変わるとキーを引けず、元に戻すと引ける", async (_part, url) => {
     const h = nativeSettings();
     const args = { provider: COMPAT, endpointId: "default" };
-    await h.shell.save_api_key({ ...args, key: "fake-origin-key" });
+    await h.shell.save_api_key({
+      ...args,
+      expectedOrigin: ORIGINAL_URL,
+      key: "fake-origin-key",
+    });
     expect(await h.saveSettings(defaultSettings(url))).toEqual({
       ok: true,
       value: null,
@@ -415,7 +446,11 @@ describe("OpenAI 互換キーの origin 結び付け", () => {
   it("path、host の大文字、既定ポートの表記が変わっても同じ origin で引ける", async () => {
     const h = nativeSettings();
     const args = { provider: COMPAT, endpointId: "default" };
-    await h.shell.save_api_key({ ...args, key: "fake-same-origin" });
+    await h.shell.save_api_key({
+      ...args,
+      expectedOrigin: ORIGINAL_URL,
+      key: "fake-same-origin",
+    });
     const changedPath = defaultSettings(
       "HTTPS://TRUSTED.EXAMPLE:443/other/path",
     );
@@ -431,6 +466,7 @@ describe("OpenAI 互換キーの origin 結び付け", () => {
     const args = { provider: COMPAT, endpointId: "default" };
     await h.shell.save_api_key({
       ...args,
+      expectedOrigin: ORIGINAL_URL,
       key: "fake-snapshot-key",
       origin: CHANGED_URL,
       baseUrl: CHANGED_URL,
@@ -467,6 +503,7 @@ describe("OpenAI 互換キーの origin 結び付け", () => {
     await h.shell.save_api_key({
       provider: COMPAT,
       endpointId: firstId,
+      expectedOrigin: ORIGINAL_URL,
       key: "fake-a",
     });
     expect(
@@ -475,6 +512,7 @@ describe("OpenAI 互換キーの origin 結び付け", () => {
     await h.shell.save_api_key({
       provider: COMPAT,
       endpointId: secondId,
+      expectedOrigin: CHANGED_URL,
       key: "fake-b",
     });
     expect(h.secrets.getApiKeyForRequest(settings, COMPAT, firstId)).toBe(
@@ -501,8 +539,12 @@ describe("OpenAI 互換キーの origin 結び付け", () => {
       const h = nativeSettings(settings);
       const args = { provider: COMPAT, endpointId: "default" };
       await expect(
-        h.shell.save_api_key({ ...args, key: "fake-invalid" }),
-      ).rejects.toThrow(/origin/);
+        h.shell.save_api_key({
+          ...args,
+          expectedOrigin: ORIGINAL_URL,
+          key: "fake-invalid",
+        }),
+      ).rejects.toThrow("AI_KEY_DESTINATION_CHANGED");
       expect(await h.shell.has_api_key(args)).toBe(false);
       expect(
         h.secrets.resolveApiKeyForRequest(settings, COMPAT, "default"),
@@ -521,14 +563,23 @@ describe("OpenAI 互換キーの origin 結び付け", () => {
       ]);
     const h = nativeSettings(settings(ORIGINAL_URL));
     const args = { provider: COMPAT, endpointId: "default" };
-    await h.shell.save_api_key({ ...args, key: "fake-first" });
+    await h.shell.save_api_key({
+      ...args,
+      expectedOrigin: ORIGINAL_URL,
+      key: "fake-first",
+    });
     await h.shell.save_api_key({
       ...args,
       endpointId: "other",
+      expectedOrigin: ORIGINAL_URL,
       key: "fake-other",
     });
     await h.saveSettings(settings(CHANGED_URL));
-    await h.shell.save_api_key({ ...args, key: "fake-second" });
+    await h.shell.save_api_key({
+      ...args,
+      expectedOrigin: CHANGED_URL,
+      key: "fake-second",
+    });
     writeLegacyKeys({
       default: "fake-old",
       "grimodex-user": "fake-older",
@@ -577,7 +628,11 @@ describe("OpenAI 互換キーの origin 結び付け", () => {
         baseUrl: ORIGINAL_URL,
         url: ORIGINAL_URL,
       };
-      await h.shell.save_api_key({ ...args, key: "fake-for-native" });
+      await h.shell.save_api_key({
+        ...args,
+        expectedOrigin: ORIGINAL_URL,
+        key: "fake-for-native",
+      });
       expect(await dispatchInvoke(cmd, request, h.deps)).toMatchObject({
         ok: true,
       });

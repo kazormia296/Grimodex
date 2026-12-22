@@ -1,0 +1,278 @@
+import { parseAgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
+import {
+  AGENT_RUN_LEDGER_MAX_BYTES,
+  deriveCheckpointByteCap,
+} from "../shared/agentRunLimits.js";
+import {
+  AGENT_RUN_FIXED_TEXT_KEYS,
+  FIXED_TEXT_MAX_BYTES,
+  isAgentRunResumeBatch,
+  type AgentRunFixedTexts,
+  type AgentRunResumeRequests,
+} from "../shared/agentRunResumeWire.js";
+import type { NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  bindAdoptedCreateDigest,
+  fixedCreateCallIds,
+} from "./agentRunAdoptedCreateDigest.js";
+import { readAgentRunInteractionStates } from "./agentRunInteractions.js";
+import {
+  readInterruptedOrigin,
+  readPersistence,
+  unavailable,
+  type Reader,
+  type RunView,
+} from "./agentRunInterrupted.js";
+import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
+import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
+import type { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import {
+  matchFixedTextLocale,
+  toBatchFixedTexts,
+} from "./agentRunResumeFixedTexts.js";
+import { canonicalJson, sha256Hex } from "./mainGrant.js";
+
+type Request = Pick<
+  AgentRunResumeRequests["agent_run_resume"],
+  "projectId" | "chatSessionId" | "runId" | "fixedTexts"
+>;
+type Backend = Pick<NapiBackendLike, "dbExecute" | "agentRunReadInteractions">;
+type Checkpoint = Parameters<typeof assembleBatchResume>[1]["checkpoint"];
+
+function stop(
+  reason:
+    | "missing_fixed_texts"
+    | "invalid_fixed_texts"
+    | "waiting"
+    | "pending"
+    | "ineligible_view"
+    | "assistant_persisted"
+    | "unsupported_checkpoint"
+    | "invalid_adopted_checkpoint"
+    | "records_incomplete",
+) {
+  return { kind: "stop" as const, reason, markHidden: false };
+}
+
+export async function readBatchResumeCandidate(
+  reader: Reader,
+  request: Request,
+  view: RunView,
+  backend: Backend,
+) {
+  if (!request.fixedTexts) return stop("missing_fixed_texts");
+  const texts = matchFixedTextLocale(request.fixedTexts);
+  if (!texts) return stop("invalid_fixed_texts");
+  return readCandidate(reader, request, view, backend, texts);
+}
+
+// 照会専用。上限長で batch と採用 checkpoint の両方を測り、その中身は返さない。
+const estimateText = "x".repeat(FIXED_TEXT_MAX_BYTES);
+const estimateTexts = Object.fromEntries(
+  AGENT_RUN_FIXED_TEXT_KEYS.map((key) => [key, estimateText]),
+) as AgentRunFixedTexts;
+
+export async function readBatchResumeStatus(
+  reader: Reader,
+  scope: Omit<Request, "fixedTexts" | "runId">,
+  view: RunView,
+  backend: Backend,
+): Promise<boolean | "injection_awaiting"> {
+  const result = await readBatchResumeBeforeClaim(view, () =>
+    readCandidate(
+      reader,
+      { ...scope, runId: view.runId },
+      view,
+      backend,
+      estimateTexts,
+    ),
+  );
+  if (result.kind === "stop" && result.reason === "injection_awaiting")
+    return result.reason;
+  return result.kind === "candidate";
+}
+
+async function readCandidate(
+  reader: Reader,
+  request: Omit<Request, "fixedTexts">,
+  view: RunView,
+  backend: Backend,
+  texts: AgentRunFixedTexts,
+) {
+  // 状態は view の run、承認の状態は要求の run から読むので、食い違いは読まずに拒む。
+  if (view.runId !== request.runId) return unavailable();
+  if (
+    !view.resumable ||
+    view.route !== "legacy" ||
+    view.checkpointStep < 1 ||
+    view.finalizingTargetStatus !== null ||
+    view.ledgerEntryCount <= 0 ||
+    (view.waitingFor !== null && view.waitingFor !== "approval")
+  )
+    return stop("ineligible_view");
+
+  const saved = await readPersistence(reader, request, view);
+  // 満了・再開中の部分保存は batch_resume で続けられる（DR-A3R-26）。
+  if (saved.assistantMessageComplete) return stop("assistant_persisted");
+  const state = await readInterruptedOrigin(reader, view);
+  if (!state.checkpoint) return unavailable();
+  const { origin, checkpoint, digest } = state;
+  if (
+    (checkpoint.phase !== "awaiting_response" &&
+      checkpoint.phase !== "batch" &&
+      checkpoint.phase !== "approval") ||
+    checkpoint.question !== null
+  )
+    return stop("unsupported_checkpoint");
+
+  const w0 = parseAgentRunStartW0({
+    userCreatedAt: origin.user.createdAt,
+    assistantCreatedAt: origin.assistant.createdAt,
+    turn: checkpoint.turn,
+    limits: checkpoint.limits,
+  });
+  if (!w0) return unavailable();
+  const ledger = parseAgentRunLedger(state.ledger);
+  if (!ledger) return unavailable();
+
+  // 固定文の形だけでは出所が分からない。採用行があれば run とその call も digest に照合する。
+  const verifiedCheckpoint = checkpoint as Checkpoint;
+  const calls = fixedCreateCallIds(verifiedCheckpoint, ledger);
+  const plainDigest = sha256Hex(canonicalJson(checkpoint));
+  if (bindAdoptedCreateDigest(plainDigest, request.runId, calls) !== digest) {
+    if (calls.length && plainDigest === digest)
+      return stop("records_incomplete");
+    return unavailable();
+  }
+  let interactionStateOf:
+    | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
+    | undefined;
+  // 組み立てと現在値の読み口は、読み取り道具の依存（Temporal など）を持つ。起動時の
+  // main に含めないよう、使う時に読み込む（mastraTurnOwner.bundle.test.ts の守り）。
+  const { assembleBatchResume: assemble } =
+    await import("./agentRunResumeAssemble.js");
+  const assembled = await assemble(
+    {
+      readCurrent: async (input) =>
+        (await import("./agentRunResumeNow.js")).readResumeCurrent(
+          {
+            identity: reader.context.callerIdentity,
+            dbExecute: (...args) =>
+              reader.read(() => backend.dbExecute(...args)),
+            read: async (start) => {
+              reader.check();
+              try {
+                return await start();
+              } finally {
+                reader.check();
+              }
+            },
+          },
+          input,
+        ),
+      readInteractionStates: async () =>
+        (interactionStateOf = await readAgentRunInteractionStates(
+          {
+            agentRunReadInteractions: async (scope) =>
+              JSON.stringify(
+                await reader.read(() => {
+                  if (!backend.agentRunReadInteractions) return unavailable();
+                  return backend.agentRunReadInteractions(scope);
+                }),
+              ),
+          },
+          request,
+        )),
+    },
+    {
+      projectId: request.projectId,
+      checkpoint: verifiedCheckpoint,
+      adoptedCreateIds: new Set(calls),
+      ledger,
+      fixedTexts: toBatchFixedTexts(texts),
+      maxBytes:
+        deriveCheckpointByteCap(w0.limits.tokenBudget) +
+        AGENT_RUN_LEDGER_MAX_BYTES,
+    },
+  );
+  if (assembled.kind === "stop") return assembled;
+  // claim の前に main で形を確かめる（DR-A3R-13 の 3）。
+  if (!isAgentRunResumeBatch(assembled.batch)) return unavailable();
+  // 承認の決着は書込みの実行順が来てから。それより前の子送信は waiting_approval では許されない。
+  const last = assembled.batch.turns.at(-1);
+  if (view.waitingFor === "approval" && last) {
+    const done = new Set(last.results.map(({ toolUseId }) => toolUseId));
+    for (const { id, name } of last.toolUses) {
+      if (id === assembled.reissueCardToolCallId) break;
+      if (name === "run_research" && !done.has(id)) return stop("pending");
+    }
+  }
+  const adopted = buildAdoptedBatchCheckpoint(
+    verifiedCheckpoint,
+    assembled.batch,
+  );
+  if (!adopted) return stop("invalid_adopted_checkpoint");
+  if (!interactionStateOf) return unavailable();
+  const states = interactionStateOf;
+  return {
+    kind: "candidate" as const,
+    adopted,
+    ledger,
+    step: view.checkpointStep,
+    // execute と reissue_card はどちらも batch に結果を残さないので、承認の状態は別に持つ。
+    interactionStates: ledger.map(({ toolCallId }) => states(toolCallId)),
+    pending: [view.pendingId, view.pendingVersion] as const,
+    digest,
+    batch: assembled.batch,
+    adoptedCreateIds: assembled.adoptedCreateIds,
+    hasReissueCard: assembled.hasReissueCard,
+    reissueCardToolCallId: assembled.reissueCardToolCallId,
+    strippedToolCallIds: assembled.strippedToolCallIds,
+  };
+}
+
+export type BatchResumeCandidate = Extract<
+  Awaited<ReturnType<typeof readBatchResumeCandidate>>,
+  { kind: "candidate" }
+>;
+
+export async function readBatchResumeBeforeClaim(
+  view: RunView,
+  readCandidate: () => ReturnType<typeof readBatchResumeCandidate>,
+) {
+  if (view.waitingFor !== null && view.waitingFor !== "approval")
+    return stop("waiting");
+  const result = await readCandidate();
+  if (result.kind !== "candidate") return result;
+  const [id, version] = result.pending;
+  const matches =
+    view.waitingFor === "approval"
+      ? result.hasReissueCard &&
+        result.reissueCardToolCallId !== null &&
+        id !== null &&
+        version !== null
+      : id === null && version === null;
+  return matches ? result : stop("pending");
+}
+
+export function isSameBatchCandidate(
+  a: BatchResumeCandidate,
+  b: BatchResumeCandidate,
+): boolean {
+  const aStrips = new Set(a.strippedToolCallIds);
+  const bStrips = new Set(b.strippedToolCallIds);
+  return (
+    a.step === b.step &&
+    a.digest === b.digest &&
+    a.hasReissueCard === b.hasReissueCard &&
+    a.reissueCardToolCallId === b.reissueCardToolCallId &&
+    canonicalJson(a.batch) === canonicalJson(b.batch) &&
+    canonicalJson(a.adopted) === canonicalJson(b.adopted) &&
+    canonicalJson(a.adoptedCreateIds) === canonicalJson(b.adoptedCreateIds) &&
+    canonicalJson(a.ledger) === canonicalJson(b.ledger) &&
+    canonicalJson(a.interactionStates) === canonicalJson(b.interactionStates) &&
+    canonicalJson(a.pending) === canonicalJson(b.pending) &&
+    aStrips.size === bStrips.size &&
+    [...aStrips].every((id) => bStrips.has(id))
+  );
+}

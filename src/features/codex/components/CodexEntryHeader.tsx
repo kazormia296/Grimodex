@@ -1,4 +1,4 @@
-import { useCallback, useRef, type ReactNode } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BookOpen,
@@ -18,7 +18,7 @@ import { codexNameFontStyle } from "./codexNameFont";
 import { AliasesChip } from "./AliasesChip";
 import { AliasesField } from "./AliasesField";
 import { EntryHeroAvatar } from "./EntryHeroAvatar";
-import { TagSelector } from "./TagSelector";
+import { TagSelector, type TagsChangeHandler } from "./TagSelector";
 import { TagsChip } from "./TagsChip";
 import { TypeBadge } from "./TypeBadge";
 import { ChipSkeletonList } from "@/components/ui/skeleton-patterns";
@@ -56,7 +56,7 @@ interface CodexEntryHeaderProps {
   onIconChange: (icon: string | null) => void;
   onAliasesChange: (aliases: string[]) => void;
   onOpenReadings: () => void;
-  onTagsChange: (tags: CodexTag[]) => void;
+  onTagsChange: TagsChangeHandler;
   /** Slot for top-right utility buttons (e.g. history / delete). */
   topActions?: ReactNode;
   /** Slot for top-left utility button (e.g. back). */
@@ -137,6 +137,7 @@ export function CodexEntryHeader({
 
   const tagsFit = useFitsInline();
   const aliasesFit = useFitsInline();
+  const [editingAliasesInline, setEditingAliasesInline] = useState<boolean>();
 
   return (
     <div className="shrink-0 px-7 pt-3">
@@ -203,14 +204,31 @@ export function CodexEntryHeader({
           />
 
           {/* Aliases row — individual chips if they fit, otherwise grouped chip */}
-          <div ref={aliasesFit.containerRef} className="relative mt-1 min-w-0">
+          <div
+            ref={aliasesFit.containerRef}
+            className="relative mt-1 min-w-0"
+            onFocusCapture={({ target }) => {
+              if (target.matches('[data-testid="aliases-input"]')) {
+                setEditingAliasesInline(aliasesFit.fits);
+              }
+            }}
+            onBlurCapture={() => setEditingAliasesInline(undefined)}
+            onKeyDownCapture={({ key, nativeEvent }) => {
+              if (
+                !nativeEvent.isComposing &&
+                (key === "Enter" || key === "Escape")
+              ) {
+                setEditingAliasesInline(undefined);
+              }
+            }}
+          >
             <AliasesMeasure
               ref={aliasesFit.measureRef}
               label={t("codex.aliasesLabel")}
               aliases={aliases}
               addLabel={t("codex.addAlias")}
             />
-            {aliasesFit.fits ? (
+            {(editingAliasesInline ?? aliasesFit.fits) ? (
               <AliasesField
                 label={t("codex.aliasesLabel")}
                 aliases={aliases}
@@ -239,6 +257,7 @@ export function CodexEntryHeader({
                 />
                 {tagsFit.fits ? (
                   <TagSelector
+                    entityKind="codex"
                     entryId={entry.id}
                     entryType={type}
                     selectedTags={selectedTags}
@@ -246,6 +265,7 @@ export function CodexEntryHeader({
                   />
                 ) : (
                   <TagsChip
+                    entityKind="codex"
                     entryId={entry.id}
                     entryType={type}
                     selectedTags={selectedTags}

@@ -13,11 +13,11 @@ const source = readFileSync(
 describe("UI 操作の上限の配線（chatTurnStoreActions）", () => {
   it("runAgentLoop へ渡す executeTool を、ターンの中で withUiOperationLimit に包む", () => {
     expect(source).toMatch(
-      /executeTool: withUiOperationLimit\(guardedExecuteTool\),/u,
+      /const executeWithUiLimit =\s*withUiOperationLimit\(guardedExecuteTool\);\s*agentLoopResult = await runAgentLoop\(/u,
     );
-    // 包むのは 1 箇所だけ。module 直下で作ると全ターンで数が共有されるので、ターン内で呼ぶ。
+    expect(source).toMatch(/executeTool: executeWithUiLimit,/u);
+    // ターンの外で試行数を共有しないよう、ループの直前で 1 回だけ包む。
     expect(source.match(/withUiOperationLimit\(/gu)).toHaveLength(1);
-    expect(source).not.toMatch(/^const \w+ = withUiOperationLimit/mu);
     // 上限なしの guardedExecuteTool を直接渡す経路が残っていない。
     expect(source).not.toMatch(/executeTool: guardedExecuteTool,/u);
   });

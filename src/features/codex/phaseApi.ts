@@ -3,11 +3,13 @@ import {
   codexEntries,
   codexEntryPhases,
   codexPhaseDetailOverrides,
+  codexDetailDefinitions,
   type CodexEntryPhase,
   type CodexPhaseDetailOverride,
 } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
+import { attachWrittenVersion } from "./writtenVersion";
 import {
   clearImpactBaselinePhaseDeletion,
   markImpactBaselinePhasesRestricted,
@@ -19,7 +21,8 @@ import {
   createCanonicalWriteContext,
   type CanonicalWriteContext,
 } from "@/features/native-writes/writeContext";
-import { runTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 
 export type { CodexEntryPhase, CodexPhaseDetailOverride };
 
@@ -103,15 +106,39 @@ type CreatePhaseData = {
   updatedAt?: string;
 };
 
+/** 欄の定義が今もある独自項目だけを返す（段階の削除の取り消しで使う）。 */
+export async function filterOverridesWithDefinition<
+  T extends { definitionId: string },
+>(overrides: T[]): Promise<T[]> {
+  const rows = await db
+    .select({ id: codexDetailDefinitions.id })
+    .from(codexDetailDefinitions)
+    .where(
+      inArray(
+        codexDetailDefinitions.id,
+        overrides.map((override) => override.definitionId),
+      ),
+    );
+  const existing = new Set(rows.map((row) => row.id));
+  return overrides.filter((override) => existing.has(override.definitionId));
+}
+
 export async function createPhase(
   data: CreatePhaseData,
-  options: { writeContext?: CanonicalWriteContext } = {},
+  options: {
+    writeContext?: CanonicalWriteContext;
+    /** Only the scan import passes this (see `runScanStagingMutation`). */
+    scanStagingImport?: boolean;
+  } = {},
 ): Promise<CodexEntryPhase> {
   let projectId = await resolveEntryProjectId(data.entryId);
   if (!projectId) {
     throw new Error(`Codex entry '${data.entryId}' not found`);
   }
-  return runTimelapseMutation(projectId, async () => {
+  const run = options.scanStagingImport
+    ? runScanStagingMutation
+    : runOrdinaryTimelapseMutation;
+  return run(projectId, async () => {
     if (Object.prototype.hasOwnProperty.call(data, "contentOverride")) {
       const recheckedProjectId = await resolveEntryProjectId(data.entryId);
       if (!recheckedProjectId || recheckedProjectId !== projectId) {
@@ -129,8 +156,9 @@ export async function createPhase(
     }
     const createdAt = data.createdAt ?? new Date().toISOString();
     let rows: CodexEntryPhase[];
+    let written: { version?: number } | null | undefined;
     try {
-      await invoke("codex_mutate", {
+      written = await invoke<{ version?: number } | null>("codex_mutate", {
         payload: {
           operation: "phase.create",
           projectId,
@@ -146,6 +174,7 @@ export async function createPhase(
           version: data.version ?? 0,
           createdAt,
           detailOverrides: [],
+          ...(options.scanStagingImport ? { requireScanStaging: true } : {}),
         },
       });
       const created = await getPhase(data.id);
@@ -169,7 +198,7 @@ export async function createPhase(
         () => {},
       );
     }
-    return created;
+    return attachWrittenVersion(created, written?.version);
   });
 }
 
@@ -201,7 +230,7 @@ export async function updatePhase(
       .limit(1)
   )[0]?.projectId;
   if (!projectId) return undefined;
-  return runTimelapseMutation(
+  return runOrdinaryTimelapseMutation(
     projectId,
     async () => {
       if (data.contentOverride !== undefined) {
@@ -213,8 +242,9 @@ export async function updatePhase(
         // null is inherited and therefore not proof of visibility.
         await markImpactBaselinePhasesRestricted(current.entryId);
       }
+      let written: { version?: number } | null | undefined;
       try {
-        await invoke("codex_mutate", {
+        written = await invoke<{ version?: number } | null>("codex_mutate", {
           payload: {
             operation: "phase.update",
             projectId,
@@ -239,7 +269,7 @@ export async function updatePhase(
         });
       } catch (error) {
         if (String(error).toLowerCase().includes("version conflict")) {
-          throw new PhaseVersionConflictError(id);
+          throw new PhaseVersionConflictError(id, error);
         }
         throw error;
       }
@@ -251,9 +281,12 @@ export async function updatePhase(
           () => {},
         );
       }
-      return updated;
+      return attachWrittenVersion(updated, written?.version);
     },
-    opts.preexistingDraft ? { preexistingDraft: true } : undefined,
+    {
+      ...(opts.preexistingDraft ? { preexistingDraft: true } : {}),
+      didCommit: (updated) => updated !== undefined,
+    },
   );
 }
 
@@ -285,7 +318,7 @@ export async function deletePhase(
   }
   const projectId = await resolveEntryProjectId(phase.entryId);
   if (!projectId) return false;
-  return runTimelapseMutation(projectId, async () => {
+  return runOrdinaryTimelapseMutation(projectId, async () => {
     try {
       await invoke("codex_mutate", {
         payload: {
@@ -343,6 +376,7 @@ export type PhaseDetailOverrideExactAfter = {
 export type PatchPhaseAggregateInput = {
   phaseId: string;
   baseVersion: number;
+  preexistingDraft?: boolean;
   label?: string;
   anchorNodeId?: string | null;
   summary?: string | null;
@@ -372,7 +406,7 @@ export async function patchPhaseAggregate(
   if (!projectId) {
     throw new Error(`Codex entry '${current.entryId}' not found`);
   }
-  return runTimelapseMutation(projectId, async () => {
+  const patch = async () => {
     if (Object.prototype.hasOwnProperty.call(input, "content")) {
       const rechecked = await getPhase(input.phaseId);
       if (!rechecked) {
@@ -453,7 +487,12 @@ export async function patchPhaseAggregate(
     }
 
     return { phase, overrides };
-  });
+  };
+  return runOrdinaryTimelapseMutation(
+    projectId,
+    patch,
+    input.preexistingDraft ? { preexistingDraft: true } : undefined,
+  );
 }
 
 /**

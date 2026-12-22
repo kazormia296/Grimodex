@@ -1,3 +1,4 @@
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
 
 /** スコアリングが読む最小列 (M10: icon/notes なしの projection 行も受ける)。 */
@@ -38,7 +39,7 @@ function scoreCandidate(
   const textLen = extractTextLen(entry.content);
   if (textLen < MIN_TEXT_LEN) return 0;
   let score = 1;
-  if (!entry.summary?.trim()) score += 2;
+  if (!summaryPlainOrNull(entry.summary)?.trim()) score += 2;
   if (isDetected) score += 1;
   return score;
 }

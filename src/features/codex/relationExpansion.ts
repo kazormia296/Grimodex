@@ -1,3 +1,4 @@
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexContext } from "@/features/chat/contextBuilder";
 import type { CodexEntry } from "./api";
 import type { CodexRelationRow } from "./codexRelationApi";
@@ -117,7 +118,7 @@ export function expandCodexRelationsBFS(
     const entry = entryById.get(cur.id);
     if (!entry) continue;
 
-    const summary = entry.summary ?? "";
+    const summary = summaryPlain(entry.summary ?? "");
     results.push({
       id: entry.id,
       type: entry.type,

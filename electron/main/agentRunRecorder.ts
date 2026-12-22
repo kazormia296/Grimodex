@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { AgentRunCheckpointCut } from "../shared/agentRunCheckpointWire.js";
 import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
+import { AGENT_RUN_RESUME_ACK_DEADLINE_MS } from "../shared/agentRunLimits.js";
 import {
   isAgentRunReadRecord,
   isAgentRunReadVersion,
@@ -14,8 +16,20 @@ import {
 } from "../shared/agentRunTypes.js";
 import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  buildAgentRunAdoptBatch,
+  type AgentRunAdoptLedger,
+} from "./agentRunAdoptBatch.js";
+import { bindAdoptedCreateDigest } from "./agentRunAdoptedCreateDigest.js";
+import {
+  releaseApprovalWaits,
+  type AgentRunApprovalWaits,
+} from "./agentRunApprovalWaits.js";
+import {
+  buildAgentRunCutCheckpoint,
   buildAgentRunResponseCheckpoint,
   buildInitialAgentRunCheckpoint,
+  prepareAgentRunCheckpoint,
+  type AgentRunCheckpointBatch,
   type AgentRunCheckpointV1,
 } from "./agentRunCheckpoint.js";
 import {
@@ -28,8 +42,15 @@ import type {
   AgentRunResolution,
   AgentRunResolver,
   AgentRunState,
+  OpenResumeApproval,
   PendingApproval,
+  ResumeApproval,
 } from "./agentRunRecorderPort.js";
+import {
+  isResumeAckStatus,
+  recordResumeAck,
+  type ResumeAck,
+} from "./agentRunResumeAck.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 
@@ -57,6 +78,7 @@ type RunBackend = Required<
 type InterruptedReadBackend = Pick<
   NapiBackendLike,
   | "agentRunGetRunView"
+  | "agentRunGetPendingApproval"
   | "agentRunReadResumeState"
   | "agentRunReadTurnPersistence"
   | "agentRunReadFinalizingOrigin"
@@ -68,12 +90,15 @@ type ResumeClaim = {
   expectedVersion: number;
   requestId: string;
 };
-type ResumeAdoption = RunBinding & ResumeClaim;
+type ResumeAdoption = RunBinding &
+  ResumeClaim & {
+    status?: "running" | "waiting_approval";
+    approval?: ResumeApproval;
+  };
 type ResumeEndpoint = Pick<StartInput, "providerId" | "endpointHash">;
 type ResumeGate =
   | { kind: "allowed" }
   | { kind: "blocked"; detail: AgentRunResumeBlockReason };
-const RESUME_ACK_DEADLINE_MS = 15_000;
 
 interface InterruptedRunScope {
   isCurrent(): boolean;
@@ -84,7 +109,10 @@ interface InterruptedRunScope {
   enqueueClose<T>(runId: string, work: () => Promise<T>): Promise<T>;
   enqueueResume<T>(runId: string, work: () => Promise<T>): Promise<T>;
   claim(input: ResumeClaim, gate: ResumeGate): Promise<unknown>;
-  markHidden(runId: string, status: "interrupted" | "running"): Promise<void>;
+  markHidden(
+    runId: string,
+    status: "interrupted" | "running" | "waiting_approval",
+  ): Promise<void>;
   interruptClaim(
     input: ResumeAdoption,
     sameWorkspace: () => boolean,
@@ -99,6 +127,8 @@ interface InterruptedRunScope {
     checkpoint: NonNullable<TrackedRun["checkpoint"]>,
     claimAt: number,
     endpoint: ResumeEndpoint,
+    ledger?: AgentRunAdoptLedger,
+    executionId?: string,
   ): void;
   close(
     input: { runId: string; version: number } & (
@@ -234,12 +264,17 @@ interface TrackedRun {
   mastraMemoryTurn: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
-  checkpoint?: { value: AgentRunCheckpointV1; step: number };
+  checkpoint?: {
+    value: AgentRunCheckpointV1;
+    step: number;
+    batch?: AgentRunCheckpointBatch;
+    adoptedCreateIds?: readonly string[];
+  };
   issuedProvenance: Map<string, string>;
   dirty: boolean;
   pendingTransitions: number;
   interruptRequested?: boolean;
-  resumeAck?: { deadlineAt: number; timer?: ReturnType<typeof setTimeout> };
+  resumeAck?: ResumeAck;
 }
 
 interface Operation {
@@ -279,6 +314,7 @@ function createWorkspace() {
     tails: new Map<string, Promise<void>>(),
     pending: new Set<Promise<unknown>>(),
     pendingResumes: 0,
+    resumingRuns: new Set<string>(),
     resumeCleanup: new Map<
       string,
       { senderId: number; retry(): Promise<void> }
@@ -312,8 +348,9 @@ interface AgentRunRecorder
   start(input: StartInput): Promise<StartResult>;
   openInterruptedRun(): InterruptedRunScope;
   acknowledgeResume(
-    key: LifecycleKey,
+    key: RunKey & { projectId: string; routeDeadlineAt?: number },
     providerAllowed: boolean,
+    openApproval?: OpenResumeApproval,
   ): Promise<boolean>;
   hasPendingResume(): boolean;
   prepareResumeSend(
@@ -323,6 +360,10 @@ interface AgentRunRecorder
     minActivityAgeSecs: number;
   }): Promise<WorkspaceRecovery>;
   recordResponse(input: ResponseInput): Promise<ResponseResult>;
+  recordCheckpointCut(
+    key: RunKey & { projectId: string },
+    cut: AgentRunCheckpointCut,
+  ): Promise<"recorded" | "unrecorded" | "not_recording">;
   recordSubagentExecution(input: ExecutionInput): Promise<void>;
   beginFinalizing(
     key: LifecycleKey,
@@ -355,6 +396,8 @@ interface RecorderDeps {
   readTurnPersistence?(key: TurnPersistenceKey): Promise<TurnPersistence>;
   logger?: { warn(message: string): void };
   heartbeatIntervalMs?: number;
+  /** 承認の待ちを持つ側。main 起点の中断で、状態を変える前に解く。 */
+  approvalRuns?: AgentRunApprovalWaits;
 }
 
 const terminalStatuses = new Set<AgentRunStatus>([
@@ -382,6 +425,7 @@ export function createAgentRunRecorder({
   readTurnPersistence,
   logger,
   heartbeatIntervalMs = AGENT_RUN_HEARTBEAT_INTERVAL_MS,
+  approvalRuns,
 }: RecorderDeps): AgentRunRecorder {
   let workspace = createWorkspace();
   const transactions = new AsyncLocalStorage<Transaction>();
@@ -509,7 +553,7 @@ export function createAgentRunRecorder({
     }
     const { runId, version, status } = state;
     run.state = { runId, version, status };
-    if (status !== "running") clearTimeout(run.resumeAck?.timer);
+    if (!isResumeAckStatus(status)) clearTimeout(run.resumeAck?.timer);
     if (!activeStatuses.has(status)) run.checkpoint = undefined;
     return state;
   }
@@ -835,7 +879,7 @@ export function createAgentRunRecorder({
     input: ResponseInput,
   ) {
     const current = run.checkpoint;
-    const { runId, status } = run.state;
+    const { status } = run.state;
     if (!current || scope !== workspace || !activeStatuses.has(status)) return;
     const recorded = current.value.conversation.find(
       ({ executionId }) => executionId === input.executionId,
@@ -850,38 +894,88 @@ export function createAgentRunRecorder({
       return;
     }
 
-    // 応答が一つでも欠けたら、後続の応答で会話を上書きしない。
-    run.checkpoint = undefined;
+    const tools: AgentRunCheckpointBatch["tools"] = new Map();
+    let userQuestionCalls = 0;
+    for (const { id, name } of input.toolUses) {
+      if (name === "ask_user") userQuestionCalls += 1;
+      // 同じ ID の tool が複数あれば、結果をどの呼出しに結ぶか確定できない。
+      tools.set(id, tools.has(id) || !name ? undefined : { name });
+    }
+    await writeCheckpoint(
+      scope,
+      run,
+      current.step,
+      () =>
+        recorded
+          ? undefined
+          : buildAgentRunResponseCheckpoint(current.value, input),
+      {
+        tools,
+        totalCalls:
+          (current.batch?.totalCalls ?? 0) +
+          input.toolUses.length -
+          userQuestionCalls,
+        userQuestionCalls:
+          (current.batch?.userQuestionCalls ?? 0) + userQuestionCalls,
+      },
+    );
+  }
 
+  async function writeCheckpoint(
+    scope: Workspace,
+    run: TrackedRun,
+    previousStep: number,
+    build: () => ReturnType<typeof buildAgentRunCutCheckpoint>,
+    batch: AgentRunCheckpointBatch | undefined,
+  ): Promise<boolean | "injection_generation_mismatch"> {
+    const { runId, status } = run.state;
     let expectedStatus = status;
-    const step = current.step + 1;
+    const step = previousStep + 1;
     try {
-      const next = recorded
-        ? undefined
-        : buildAgentRunResponseCheckpoint(current.value, input);
+      const next = build();
+      if (next === "injection_generation_mismatch") return next;
+      if (next === null) return false;
+      // 切れ目が一つでも欠けたら、後続の切れ目で上書きしない。
+      const adoptedCreateIds = run.checkpoint?.adoptedCreateIds;
+      run.checkpoint = undefined;
       if (next) {
         await native(
           scope,
           "agentRunWriteCheckpoint",
-          { runId, step, ...next },
+          {
+            runId,
+            step,
+            ...next,
+            digest: bindAdoptedCreateDigest(
+              next.digest,
+              runId,
+              adoptedCreateIds,
+            ),
+          },
           runId,
         );
-        run.checkpoint = { value: next.checkpoint, step };
-        return;
+        run.checkpoint = {
+          value: next.checkpoint,
+          step,
+          batch,
+          adoptedCreateIds,
+        };
+        return true;
       }
     } catch (error) {
+      run.checkpoint = undefined;
       const code = error instanceof Error ? error.message : undefined;
       if (
         code === "AGENT_RUN_CHECKPOINT_CANCELLED" ||
         code === "AGENT_RUN_TERMINAL"
       )
-        return;
+        return false;
       if (
         code === "AGENT_RUN_VERSION_OR_STATUS_MISMATCH" ||
         code === "AGENT_RUN_CHECKPOINT_STEP_MISMATCH"
       ) {
         const state = await readStatus(scope, runId).catch(() => undefined);
-        if (state && !activeStatuses.has(state.status)) return;
+        if (state && !activeStatuses.has(state.status)) return false;
         expectedStatus = state?.status ?? status;
       }
     }
@@ -897,6 +991,7 @@ export function createAgentRunRecorder({
       },
       runId,
     ).catch(() => undefined);
+    return false;
   }
 
   async function lifecycle(
@@ -1043,6 +1138,7 @@ export function createAgentRunRecorder({
   }
 
   function interruptForSwitch(scope: Workspace, reason: InterruptReason) {
+    releaseApprovalWaits(() => approvalRuns?.closeAll());
     scope.switching ??= quiesce(scope)
       .then(() => {
         if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
@@ -1184,6 +1280,7 @@ export function createAgentRunRecorder({
         // Native can list a new Run before start registers its runId.
         if (
           scope.runs.has(runId) ||
+          scope.resumingRuns.has(runId) ||
           [...scope.operations.values()].some(
             ({ binding }) =>
               binding.chatSessionId === run.chatSessionId &&
@@ -1289,7 +1386,14 @@ export function createAgentRunRecorder({
         enqueueResume(runId, work) {
           assertAdmission(scope);
           scope.pendingResumes++;
-          return enqueue(scope, runId, work).finally(() => {
+          return enqueue(scope, runId, async () => {
+            scope.resumingRuns.add(runId);
+            try {
+              return await work();
+            } finally {
+              scope.resumingRuns.delete(runId);
+            }
+          }).finally(() => {
             scope.pendingResumes--;
           });
         },
@@ -1371,14 +1475,22 @@ export function createAgentRunRecorder({
             !run.interruptRequested &&
             !run.dirty &&
             run.pendingTransitions === 0 &&
-            run.state.status === "running" &&
+            isResumeAckStatus(run.state.status) &&
             run.state.runId === input.runId &&
             run.state.version === input.expectedVersion + 1 &&
             op.startFingerprint === fingerprint
             ? "replay"
             : "conflict";
         },
-        adoptResume(input, fingerprint, checkpoint, claimAt, endpoint) {
+        adoptResume(
+          input,
+          fingerprint,
+          checkpoint,
+          claimAt,
+          endpoint,
+          ledger,
+          executionId,
+        ) {
           assertAdmission(scope);
           const {
             runId,
@@ -1387,6 +1499,8 @@ export function createAgentRunRecorder({
             operationId,
             projectId,
             chatSessionId,
+            status = "running",
+            approval,
           } = input;
           const key = operationKey(input);
           if (scope.operations.has(key))
@@ -1410,26 +1524,31 @@ export function createAgentRunRecorder({
           const run: TrackedRun = {
             binding,
             mastraMemoryTurn: false,
-            state: { runId, version: expectedVersion + 1, status: "running" },
+            state: { runId, version: expectedVersion + 1, status },
             persistenceKey: {
               projectId,
               chatSessionId,
               userMessageId: user.id,
               assistantMessageId: assistant.id,
             },
-            checkpoint,
+            checkpoint: ledger
+              ? {
+                  ...checkpoint,
+                  batch: buildAgentRunAdoptBatch(checkpoint.value, ledger),
+                }
+              : checkpoint,
             issuedProvenance: new Map(),
             dirty: false,
             pendingTransitions: 0,
           };
-          const deadlineAt = claimAt + RESUME_ACK_DEADLINE_MS;
+          const deadlineAt = claimAt + AGENT_RUN_RESUME_ACK_DEADLINE_MS;
           const timer = setTimeout(
             () => {
               if (
                 scope !== workspace ||
                 scope.quiescing ||
                 scope.runs.get(runId) !== run ||
-                run.state.status !== "running" ||
+                !isResumeAckStatus(run.state.status) ||
                 run.interruptRequested
               )
                 return;
@@ -1451,7 +1570,7 @@ export function createAgentRunRecorder({
             Math.max(0, deadlineAt - performance.now()),
           );
           timer.unref();
-          run.resumeAck = { deadlineAt, timer };
+          run.resumeAck = { deadlineAt, timer, executionId, approval };
           scope.runs.set(runId, run);
           scope.operations.set(key, {
             binding,
@@ -1551,20 +1670,28 @@ export function createAgentRunRecorder({
       };
     },
 
-    async acknowledgeResume(key, providerAllowed) {
-      if (!isEnabled() || workspace.quiescing) return false;
-      const run = workspace.operations.get(operationKey(key))?.run;
+    async acknowledgeResume(key, providerAllowed, openApproval) {
+      const scope = workspace;
+      if (!isEnabled() || scope.quiescing) return false;
+      const run = scope.operations.get(operationKey(key))?.run;
       const ack = run?.resumeAck;
-      if (
-        !ack ||
-        run.binding.projectId !== key.projectId ||
-        run.state.status !== "running" ||
-        run.interruptRequested ||
-        run.dirty ||
-        run.pendingTransitions > 0
-      )
-        return false;
+      if (!ack || run.binding.projectId !== key.projectId) return false;
+      if (providerAllowed && ack.pending) return ack.pending;
+      const { runId, version } = run.state;
+      const isLive = () =>
+        scope === workspace &&
+        isEnabled() &&
+        scope.runs.get(runId) === run &&
+        isResumeAckStatus(run.state.status);
+      const canAcknowledge = () =>
+        isLive() &&
+        run.state.version === version &&
+        !scope.quiescing &&
+        !run.interruptRequested &&
+        !run.dirty &&
+        run.pendingTransitions === 0;
       if (!providerAllowed) {
+        if (!canAcknowledge()) return false;
         await lifecycle(
           key,
           (scope, run) => interruptRun(scope, run, "renderer_lost"),
@@ -1572,11 +1699,72 @@ export function createAgentRunRecorder({
         );
         return false;
       }
-      if (ack.timer === undefined) return true;
-      if (performance.now() >= ack.deadlineAt) return false;
-      clearTimeout(ack.timer);
-      ack.timer = undefined;
-      return true;
+      if (ack.result !== undefined) return ack.result && canAcknowledge();
+      const { executionId } = ack;
+      const { executions } = scope;
+      const { senderId, operationId, projectId, routeDeadlineAt } = key;
+      let registeredExecution: ExecutionBinding | undefined;
+      ack.pending = recordResumeAck({
+        ack,
+        runId,
+        routeDeadlineAt,
+        openApproval,
+        canAcknowledge,
+        enqueue: (work) => enqueue(scope, runId, work),
+        registerExecution() {
+          if (executionId === undefined) return;
+          const existing = executions.get(executionId);
+          if (existing === undefined || existing?.run === run) {
+            registeredExecution = existing ?? { run, recorded: true };
+            registeredExecution.recorded = true;
+            executions.set(executionId, registeredExecution);
+          } else if (existing !== null) {
+            executions.set(executionId, null);
+          }
+        },
+        async persist() {
+          const current = run.checkpoint;
+          if (!current) return false;
+          return (
+            (await writeCheckpoint(
+              scope,
+              run,
+              current.step,
+              () => prepareAgentRunCheckpoint(current.value),
+              current.batch,
+            )) === true
+          );
+        },
+        closeApproval: () =>
+          approvalRuns?.close(
+            { senderId, operationId, projectId },
+            "interrupted",
+          ),
+        async interrupt() {
+          if (
+            executionId !== undefined &&
+            registeredExecution &&
+            executions.get(executionId) === registeredExecution
+          )
+            executions.delete(executionId);
+          // 先に積まれた停止と切り替えには、その経路の中断理由を使わせる。
+          await enqueue(scope, runId, async () => {
+            if (isLive() && !scope.switching) {
+              try {
+                await interruptRun(scope, run, "renderer_lost");
+              } catch {
+                await prepare(scope, run);
+                if (isLive()) await interruptRun(scope, run, "renderer_lost");
+              }
+            }
+          });
+        },
+      }).then((result) => {
+        ack.result = result;
+        ack.pending = undefined;
+        return result;
+      });
+      return ack.pending;
     },
 
     recoverWorkspace,
@@ -1795,6 +1983,49 @@ export function createAgentRunRecorder({
       }
     },
 
+    async recordCheckpointCut(key, cut) {
+      if (!isEnabled()) return "not_recording";
+      const scope = workspace;
+      if (scope.quiescing) return "unrecorded";
+      try {
+        return await byOperation(
+          scope,
+          key,
+          async (run) => {
+            if (
+              scope.quiescing ||
+              run.resumeAck?.timer !== undefined ||
+              !run.checkpoint ||
+              !activeStatuses.has(run.state.status)
+            )
+              return "unrecorded";
+            await prepare(scope, run);
+            const current = run.checkpoint;
+            if (
+              scope.quiescing ||
+              !current ||
+              !activeStatuses.has(run.state.status)
+            )
+              return "unrecorded";
+            const result = await writeCheckpoint(
+              scope,
+              run,
+              current.step,
+              () =>
+                buildAgentRunCutCheckpoint(current.value, current.batch, cut),
+              current.batch,
+            );
+            return result === "injection_generation_mismatch"
+              ? "unrecorded"
+              : "recorded";
+          },
+          "unchecked",
+        );
+      } catch {
+        return "unrecorded";
+      }
+    },
+
     async recordSubagentExecution(input) {
       const scope = workspace;
       if (!scope.quiescing && !isEnabled()) return;
@@ -1865,10 +2096,12 @@ export function createAgentRunRecorder({
     },
 
     interruptAll(reason) {
+      releaseApprovalWaits(() => approvalRuns?.closeAll());
       return interruptAdmitted(reason);
     },
 
     interruptSender(senderId, reason) {
+      releaseApprovalWaits(() => approvalRuns?.closeSender(senderId));
       return interruptAdmitted(reason, senderId);
     },
 

@@ -1,10 +1,16 @@
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
-import { codexEntries } from "@/db/schema";
-import { eq, and, inArray } from "drizzle-orm";
-import { invoke } from "@/lib/tauri";
+import {
+  codexEntries,
+  codexEntryPhases,
+  type CodexEntryPhase,
+} from "@/db/schema";
+import { eq, and, inArray, sql } from "drizzle-orm";
+import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
+import { attachWrittenVersion } from "./writtenVersion";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { markImpactBaselinePhasesRestricted } from "./impactBaselineVisibility";
 import type { CodexEntryType } from "./codexMatchTargets";
@@ -27,11 +33,12 @@ import {
   type CanonicalWriteReceipt,
 } from "@/features/native-writes/writeContext";
 import {
-  runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
   runTimelapseEditorBodyWrite,
-  runTimelapseMutation,
+  runOrdinaryTimelapseMutation,
 } from "@/features/timelapse/bodyWriteMode";
+import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 import type {
   TimelapseCoverageProof,
   TimelapseDocumentRef,
@@ -183,6 +190,39 @@ export async function listCodexContextMetadata(
     .where(type ? and(scope, eq(codexEntries.type, type)) : scope);
 }
 
+export async function listCodexContextSnapshot(projectId: string): Promise<{
+  entries: CodexContextMetadataEntry[];
+  phases: CodexEntryPhase[];
+}> {
+  const p = codexEntryPhases;
+  const rows = await db
+    .select({
+      entry: codexContextMetadataSelection(),
+      phase: {
+        entryId: p.entryId,
+        id: sql<string>`${p.id}`.as("phase_id"),
+        anchorNodeId: p.anchorNodeId,
+        label: p.label,
+        summaryOverride: p.summaryOverride,
+        contextModeOverride: p.contextModeOverride,
+        createdAt: sql<string>`${p.createdAt}`.as("phase_created_at"),
+        updatedAt: sql<string>`${p.updatedAt}`.as("phase_updated_at"),
+        version: sql<number>`${p.version}`.as("phase_version"),
+      },
+    })
+    .from(codexEntries)
+    .leftJoin(p, eq(p.entryId, codexEntries.id))
+    .where(eq(codexEntries.projectId, projectId))
+    .orderBy(p.createdAt);
+  const entries = new Map<string, CodexContextMetadataEntry>();
+  const phases: CodexEntryPhase[] = [];
+  for (const { entry, phase } of rows) {
+    entries.set(entry.id, entry);
+    if (phase) phases.push({ ...phase, contentOverride: null });
+  }
+  return { entries: [...entries.values()], phases };
+}
+
 /**
  * AI 文脈の本文 materialize 用 projection。候補選抜後の ID だけを読み込む。
  * 戻り順は呼び出し元の ids 順に揃える。
@@ -280,6 +320,8 @@ export async function createCodexEntry(
   opts?: {
     suppressImeExport?: boolean;
     writeContext?: CanonicalWriteContext;
+    /** Only the scan import passes this (see `runScanStagingMutation`). */
+    scanStagingImport?: boolean;
   },
 ): Promise<CodexEntryWriteResult> {
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
@@ -313,6 +355,7 @@ export async function createCodexEntry(
         chatMessageId: null,
         traceId: null,
         authorshipSpans: [],
+        ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
       },
     });
     const created = await getCodexEntry(data.projectId, result.entityId);
@@ -326,10 +369,13 @@ export async function createCodexEntry(
       undoJournalId: result.undoJournalId,
     });
   };
-  if (data.content === undefined) {
-    return runTimelapseMutation(data.projectId, write);
+  if (opts?.scanStagingImport) {
+    return runScanStagingMutation(data.projectId, write);
   }
-  return runTimelapseBodyReplacement(
+  if (data.content === undefined) {
+    return runOrdinaryTimelapseMutation(data.projectId, write);
+  }
+  return runOrdinaryTimelapseBodyReplacement(
     {
       projectId: data.projectId,
       documentIdentity: {
@@ -373,7 +419,10 @@ function codexUpdateCanonicalPayload(
     if (diff) diffs.content = diff;
   }
   if (data.summary !== undefined) {
-    const diff = computeBodyDiff(current.summary ?? "", data.summary ?? "");
+    const diff = computeBodyDiff(
+      summaryDisplay(current.summary),
+      summaryDisplay(data.summary),
+    );
     if (diff) diffs.summary = diff;
   }
   return Object.keys(diffs).length > 0 ? { fields, diffs } : { fields };
@@ -383,6 +432,8 @@ interface CodexEntryUpdateOptions {
   baseVersion?: number;
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
+  /** Only the scan import passes this (see `runScanStagingMutation`). */
+  scanStagingImport?: boolean;
   /** Opaque proof source issued by the loaded TipTap document. */
   timelapseDocument?: TimelapseDocumentRef;
   /** Draft was admitted before a lifecycle lease began draining autosaves. */
@@ -450,10 +501,16 @@ async function commitCodexEntryUpdate(
         surface: "manual",
         entryId: id,
         baseVersion,
+        ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
         ...(data.type !== undefined ? { typeSlug: data.type } : {}),
         ...(data.name !== undefined ? { name: nativeNullable(data.name) } : {}),
         ...(data.summary !== undefined
-          ? { summary: nativeNullable(data.summary) }
+          ? {
+              summary:
+                writeContext.authorityRoute === "history-replay"
+                  ? data.summary
+                  : nativeNullable(data.summary),
+            }
           : {}),
         ...(data.content !== undefined
           ? {
@@ -494,8 +551,18 @@ async function commitCodexEntryUpdate(
       },
     });
   } catch (error) {
-    if (String(error).toLowerCase().includes("version conflict")) {
-      throw new CodexVersionConflictError(id);
+    const message = String(error);
+    if (message.toLowerCase().includes("version conflict")) {
+      const prefix = `Codex entry '${id}' version conflict: expected ${baseVersion} but database has `;
+      const actualVersion = message.slice(prefix.length);
+      throw new CodexVersionConflictError(
+        id,
+        message.startsWith(prefix) &&
+          /^-?\d+$/.test(actualVersion) &&
+          actualVersion !== String(baseVersion) &&
+          error instanceof IpcInvokeError &&
+          error.code === "UNKNOWN",
+      );
     }
     throw error;
   }
@@ -527,9 +594,10 @@ async function projectCodexEntryUpdate(
     void enqueueRescan(id);
   }
 
-  // 段階3: 埋め込み対象 (name/aliases/summary/content) が変わったら再 index。
-  // notes/icon/contextMode 等のみの更新では発火しない (埋め込みに影響しない)。
+  // 埋め込み対象 (name/aliases/summary/content) または索引に保存する種別の更新で再索引する。
+  // notes/icon/contextMode 等のみの更新では発火しない。
   if (
+    data.type !== undefined ||
     data.name !== undefined ||
     data.aliases !== undefined ||
     data.summary !== undefined ||
@@ -541,11 +609,14 @@ async function projectCodexEntryUpdate(
   if (affectsImeExport(data) && !opts?.suppressImeExport)
     scheduleImeExportRefresh(projectId);
 
-  return attachWriteReceipt(updated, {
-    changeEventUid: committed.result.changeEventUid,
-    maintenanceTransactionId: committed.result.maintenanceTransactionId,
-    undoJournalId: committed.result.undoJournalId,
-  });
+  return attachWriteReceipt(
+    attachWrittenVersion(updated, committed.result.version),
+    {
+      changeEventUid: committed.result.changeEventUid,
+      maintenanceTransactionId: committed.result.maintenanceTransactionId,
+      undoJournalId: committed.result.undoJournalId,
+    },
+  );
 }
 
 export function updateCodexEntry(
@@ -559,10 +630,17 @@ export function updateCodexEntry(
   const project = (committed: CodexUpdateCommit | null) =>
     projectCodexEntryUpdate(projectId, id, data, opts, committed);
 
+  if (opts?.scanStagingImport) {
+    return runScanStagingMutation(projectId, async () =>
+      project(await commit(undefined)),
+    );
+  }
+
   if (data.content !== undefined && opts?.ownSaveCapture) {
     return runTimelapseEditorBodyWrite(
       {
         projectId,
+        allowDegraded: true,
         documentIdentity: {
           projectId,
           domain: "codex",
@@ -584,6 +662,7 @@ export function updateCodexEntry(
     return runTimelapseBodyWrite(
       {
         projectId,
+        allowDegraded: true,
         content: data.content ?? "",
         documentIdentity: {
           projectId,
@@ -604,10 +683,13 @@ export function updateCodexEntry(
     );
   }
 
-  return runTimelapseMutation(
+  return runOrdinaryTimelapseMutation(
     projectId,
     async () => project(await commit(undefined)),
-    opts?.preexistingDraft ? { preexistingDraft: true } : undefined,
+    {
+      ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
+      didCommit: (updated) => updated !== undefined,
+    },
   );
 }
 
@@ -619,7 +701,7 @@ export async function deleteCodexEntry(
   const deletionAuthority = tryAcquireChatAnchorDeletionLease();
   if (!deletionAuthority) throw new ChatAnchorDeletionBlockedError();
   try {
-    return await runTimelapseMutation(projectId, async () => {
+    const remove = async () => {
       chatPersistenceDeletionGuard.assertDeletionAllowed();
       const existing = await getCodexEntry(projectId, id);
       const baseVersion = opts?.baseVersion ?? existing?.version;
@@ -645,6 +727,9 @@ export async function deleteCodexEntry(
         maintenanceTransactionId: result.maintenanceTransactionId,
         undoJournalId: result.undoJournalId,
       };
+    };
+    return await runOrdinaryTimelapseMutation(projectId, remove, {
+      didCommit: (receipt) => receipt !== undefined,
     });
   } finally {
     deletionAuthority.release();

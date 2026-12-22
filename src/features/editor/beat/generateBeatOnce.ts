@@ -1,8 +1,11 @@
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import i18next from "@/lib/i18n";
+import { englishPromptsPending, loadEnglishPrompts } from "@/prompts/index";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
 import {
   insertGenerationLog,
   serializePromptMessages,
@@ -10,10 +13,23 @@ import {
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
+import { beatEditorOwner, placeBeatAtEnd } from "./beatOperations";
+import { documentKeyForEditor } from "../document/documentKey";
+import { isGridBeatMutationRunning } from "./gridBeatMutationQueue";
+import {
+  bindInlineAiPrompt,
+  InlineAiPhaseBodyBlockedError,
+} from "../inlineAi/inlineAiPhaseBody";
+import { type UnplacedBeat, useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { buildBeatMessages } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
-import { appendBeatChunk, ensureGeneratedBlock } from "./insertBeatStream";
+import {
+  appendBeatChunk,
+  beginBeatStream,
+  ensureGeneratedBlock,
+} from "./insertBeatStream";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import {
   aiAuditContextForOperation,
   assertAiOperationAuthorityCurrent,
@@ -29,10 +45,35 @@ const DEFAULT_MODEL = "claude-sonnet-4-6";
  */
 export async function generateBeatOnce(
   editor: Editor,
-  beatId: string,
+  target: string | UnplacedBeat,
   sceneId: string,
 ): Promise<void> {
-  if (isEditorLockedByInlineAiPeer(editor)) return;
+  const current = beatEditorOwner(editor, sceneId);
+  if (!current || (await blockHiddenNote(sceneId)) || !current()) return;
+  // 英語の作品の指示文が読めなければ、本文へ置く前に止める（置いた後で生成だけ止まらないように）。
+  if (englishPromptsPending(useSettingsStore.getState().projectLanguage)) {
+    void loadEnglishPrompts().catch(() => undefined);
+    toast.error(i18next.t("chat.englishPromptsUnavailable"));
+    return;
+  }
+  const beatId = typeof target === "string" ? target : target.id;
+  if (typeof target !== "string") {
+    const beat = useUnplacedBeatsStore
+      .getState()
+      .getBeats(sceneId)
+      .find(({ id }) => id === beatId);
+    // 保存値の読みの間に Grid の保存が始まったら、仮の文を本文へ持ち出さない。
+    if (
+      !beat ||
+      isGridBeatMutationRunning(sceneId) ||
+      !placeBeatAtEnd(editor, sceneId, beat)
+    )
+      return;
+  }
+  if (isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return;
+  }
   // On-demand body prose generation — gate on bodyWrite like its sibling
   // useBeatGeneration.ts (the hook path). This fire-and-forget entry was the
   // one Beat path missing the gate.
@@ -71,7 +112,8 @@ export async function generateBeatOnce(
     auditAuthority,
     useTreeStore.getState().projectId,
   );
-  if (!ensureGeneratedBlock(editor, beatId)) return;
+  if (!current()) return;
+  bindInlineAiPrompt(messages, documentKeyForEditor("scene", sceneId));
 
   const traceId = auditAuthority.operationId;
   // One timestamp for the whole generation so streamed chunks share an identical
@@ -83,11 +125,21 @@ export async function generateBeatOnce(
   // from the .then handler instead of leaking listeners.
   let cleanup: (() => void) | null = null;
   let released = false;
+  const endStream = beginBeatStream(editor);
   const release = () => {
+    if (released) return;
     released = true;
+    editor.off("destroy", release);
+    endStream();
     cleanup?.();
     cleanup = null;
   };
+  const reportError = (message: string, cause?: unknown) => {
+    if (released) return;
+    release();
+    if (!(cause instanceof InlineAiPhaseBodyBlockedError)) toast.error(message);
+  };
+  editor.on("destroy", release);
 
   try {
     const c = await sendInlineAiStream(
@@ -97,16 +149,25 @@ export async function generateBeatOnce(
         pathId: "beat_generation",
       },
       {
+        onDispatch: () => {
+          if (released || !current()) return false;
+          return !!ensureGeneratedBlock(editor, beatId) && current();
+        },
         onTextDelta: (delta) => {
           if (released) return;
-          const ok = appendBeatChunk(editor, beatId, delta, {
-            model: beatModel ?? DEFAULT_MODEL,
-            traceId,
-            timestamp: generatedAt,
-          });
-          if (!ok) release();
+          try {
+            const ok = appendBeatChunk(editor, beatId, delta, {
+              model: beatModel ?? DEFAULT_MODEL,
+              traceId,
+              timestamp: generatedAt,
+            });
+            if (!ok) release();
+          } catch (error) {
+            reportError(error instanceof Error ? error.message : String(error));
+          }
         },
         onDone: (info) => {
+          if (released) return;
           release();
           // N4: Beat 生成 (one-shot) の usage を台帳に記録する。
           void recordAiUsage({
@@ -132,17 +193,13 @@ export async function generateBeatOnce(
             console.warn("beat generation log failed", err);
           });
         },
-        onError: (message) => {
-          release();
-          toast.error(message);
-        },
+        onError: reportError,
       },
       beatModel ? { model: beatModel } : undefined,
     );
     if (released) c();
     else cleanup = c;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    toast.error(msg);
+    reportError(err instanceof Error ? err.message : String(err), err);
   }
 }

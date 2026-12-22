@@ -8,7 +8,6 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import { toast } from "sonner";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
 import type {
@@ -36,6 +35,7 @@ import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import type { DeleteConfirmToken } from "@/features/tree/deleteConfirmGate";
 import {
   getCurrentProjectId,
   useProjectStore,
@@ -212,7 +212,7 @@ function ConnectedSceneSurface() {
   const nodes = useTreeStore((state) => state.nodes);
   const activeSceneId = useTreeStore((state) => state.activeSceneId);
   const createNode = useTreeStore((state) => state.createNode);
-  const deleteNode = useTreeStore((state) => state.deleteNode);
+  const deleteNodes = useTreeStore((state) => state.deleteNodes);
   const moveNode = useTreeStore((state) => state.moveNode);
   const active = useCompactNavigationStore(
     (state) => state.activeSurface === "scenes",
@@ -229,7 +229,12 @@ function ConnectedSceneSurface() {
     [nodes],
   );
 
-  const onSceneAction = (sceneId: string, action: PhoneSceneAction): void => {
+  const onSceneAction = (
+    sceneId: string,
+    action: PhoneSceneAction,
+    confirmed?: DeleteConfirmToken,
+    projectId?: string,
+  ): void => {
     const scene = nodes.find((node) => node.id === sceneId);
     if (!scene) return;
     const siblings = nodes
@@ -237,7 +242,8 @@ function ConnectedSceneSurface() {
       .sort((left, right) => left.sortOrder.localeCompare(right.sortOrder));
     const index = siblings.findIndex((node) => node.id === sceneId);
     if (action === "delete") {
-      runPhoneSceneMutation(deleteNode(sceneId));
+      // 確認は場面の操作の確認ダイアログで済んでいる（その確定の印を渡す）。
+      runPhoneSceneMutation(deleteNodes([sceneId], { confirmed, projectId }));
       return;
     }
     if (action === "move-up" && index > 0) {
@@ -319,7 +325,8 @@ function ConnectedCodexSurface() {
         id: entry.id,
         name: entry.name,
         type: entry.type,
-        summary: entry.summary ?? undefined,
+        version: entry.version,
+        summary: entry.summary,
       })),
     [visibleEntries],
   );
@@ -343,9 +350,12 @@ function ConnectedCodexSurface() {
         clearPendingEntry();
         setSelectedEntry(null);
       }}
-      onSaveEntry={async (entryId, edits) => {
-        if (!canEditEntry(entryId)) return false;
-        return saveTypeAndSummary(entryId, edits);
+      onLoadEntry={async (entryId) =>
+        projectId ? getCodexEntry(projectId, entryId) : undefined
+      }
+      onSaveEntry={async (entryId, edits, seen, keep) => {
+        if (!canEditEntry(entryId)) return { status: "failed" };
+        return saveTypeAndSummary(entryId, edits, seen, keep);
       }}
       readOnly={!canEditSelected}
     />
@@ -599,11 +609,8 @@ function ConnectedAiSurface({
       }
       hideComposer={chatGate.presentation === "hidden"}
       onOpenSettings={onOpenSettings}
-      onSend={
-        AGENT_RUN_NOTIFY_ENABLED
-          ? (text, onAccepted) =>
-              void sendMessage(text, undefined, { _onAccepted: onAccepted })
-          : (text) => void sendMessage(text)
+      onSend={(text, _onAccepted, _onCliNoResponse) =>
+        void sendMessage(text, undefined, { _onAccepted, _onCliNoResponse })
       }
     />
   );

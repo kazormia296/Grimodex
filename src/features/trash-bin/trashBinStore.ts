@@ -110,6 +110,7 @@ const inFlightFlushes = new Map<string, Promise<void>>();
 const pendingAuthorities = new Map<string, MutationAuthority>();
 const MAX_PENDING_DRAIN_ROUNDS = 50;
 let trashLoadGeneration = 0;
+let draftGeneration = 0;
 
 function getActiveTrashProjectId(): string {
   return useTrashBinStore.getState().activeProjectId ?? "";
@@ -144,6 +145,7 @@ function removePendingCapture(tempId: string): void {
 }
 
 function discardPendingTrashCaptures(): void {
+  if (useTrashBinStore.getState().pendingQueue.length) draftGeneration++;
   for (const tempId of flushTimers.keys()) clearFlushTimer(tempId);
   pendingAuthorities.clear();
   useTrashBinStore.setState({ pendingQueue: [] });
@@ -161,6 +163,7 @@ export const useTrashBinStore = create<TrashBinStore>()((set, get) => ({
   setCapturing: (value) => set({ isCapturing: value }),
 
   resetForProject: (projectId) => {
+    if (get().pendingQueue.length) draftGeneration++;
     trashLoadGeneration++;
     for (const tempId of flushTimers.keys()) clearFlushTimer(tempId);
     pendingAuthorities.clear();
@@ -227,6 +230,7 @@ export const useTrashBinStore = create<TrashBinStore>()((set, get) => ({
       originSceneId: data.originSceneId,
       originCodexId: data.originCodexId,
     };
+    draftGeneration++;
     pendingAuthorities.set(tempId, authority);
     set((state) => ({
       pendingQueue: [
@@ -267,6 +271,7 @@ export const useTrashBinStore = create<TrashBinStore>()((set, get) => ({
           remaining.push(p);
         }
       }
+      if (cancelled) draftGeneration++;
       return { pendingQueue: remaining };
     });
     return cancelled;
@@ -422,15 +427,26 @@ async function performFlushPending(
       ? [...((data.payload as TextFragmentPayload).text ?? "")].length
       : [...data.previewText].length;
 
-  const created = await trashApi.createTrashItem(data, {
+  const create = trashApi.createTrashItem(data, {
     charCount,
     isInteresting,
     id: target.tempId,
     ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
   });
-
   // Remove only after the durable create resolves. A rejection remains queued
   // so the lifecycle can veto the scope change and retry without data loss.
+  // The one exception: a failure whose origin row is confirmed gone in the DB
+  // (the scene was deleted before the delayed capture was saved) is dropped,
+  // exactly as ON DELETE CASCADE would have removed it had it been saved first.
+  const created = await create.catch(async (error: unknown) => {
+    const exists = await trashApi.originExists(data).catch(() => undefined);
+    if (exists !== false || !isCurrentMutationAuthority(authority)) throw error;
+    if (pendingAuthorities.get(tempId) !== authority) return;
+    removePendingCapture(tempId);
+    debugLog.warn("TrashBinStore", "元が消えた保留を破棄（1 件）");
+  });
+  if (!created) return;
+
   removePendingCapture(tempId);
   if (
     !isCreateResultEntityPresent(created) ||
@@ -465,6 +481,7 @@ function flushPending(
  * Forces every delayed capture to durable storage before a destructive
  * Project/Workspace/window boundary. A failed create stays queued and rejects
  * the boundary; it is retried only by a later strict-quiescence attempt.
+ * (A capture whose origin row is confirmed gone in the DB is dropped instead.)
  */
 export async function flushPendingTrashItemsStrict(
   options: QuiescenceProviderFlushOptions = {},
@@ -511,6 +528,7 @@ registerQuiescenceProvider({
   stage: "scoped-mutations",
   flush: flushPendingTrashItemsStrict,
   discard: discardPendingTrashCaptures,
+  generation: () => draftGeneration,
   recovery: () =>
     useTrashBinStore.getState().pendingQueue.map((pending) => ({
       kind: "trash-bin-pending",

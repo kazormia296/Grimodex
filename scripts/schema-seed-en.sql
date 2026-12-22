@@ -706,11 +706,45 @@ CREATE INDEX IF NOT EXISTS idx_trash_project_kind_deleted
     ON trash_items(project_id, kind, deleted_at DESC);
 
 -- FTS5 full-text search indexes
-CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts USING fts5(
-    name, aliases, summary, tags_cache,
-    content=codex_entries, content_rowid=rowid,
-    tokenize='trigram'
+CREATE VIRTUAL TABLE codex_fts USING fts5(
+    name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='trigram'
 );
+
+CREATE VIRTUAL TABLE codex_fts_en USING fts5(
+    name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='porter unicode61'
+);
+
+CREATE TABLE codex_fts_dirty (entry_id TEXT PRIMARY KEY) WITHOUT ROWID;
+
+CREATE TRIGGER codex_fts_dirty_ai AFTER INSERT ON codex_entries BEGIN
+    INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT NEW.id
+    WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = NEW.id);
+END;
+
+CREATE TRIGGER codex_fts_dirty_au AFTER UPDATE ON codex_entries
+WHEN OLD.name IS NOT NEW.name OR OLD.aliases IS NOT NEW.aliases
+  OR OLD.summary IS NOT NEW.summary OR OLD.tags_cache IS NOT NEW.tags_cache
+  OR OLD.content IS NOT NEW.content OR OLD.project_id IS NOT NEW.project_id
+BEGIN
+    INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT OLD.id
+    WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = OLD.id);
+    INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT NEW.id
+    WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = NEW.id);
+END;
+
+CREATE TRIGGER codex_fts_dirty_ad AFTER DELETE ON codex_entries BEGIN
+    INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT OLD.id
+    WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = OLD.id);
+END;
+
+CREATE TRIGGER codex_fts_dirty_project_language AFTER UPDATE OF language ON projects
+WHEN OLD.language IS NOT NEW.language
+BEGIN
+    INSERT OR IGNORE INTO codex_fts_dirty(entry_id)
+    SELECT e.id FROM codex_entries e WHERE e.project_id = NEW.id
+      AND NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = e.id);
+END;
+
 CREATE VIRTUAL TABLE IF NOT EXISTS snippets_fts USING fts5(
     title, content, tags_cache,
     content=snippets, content_rowid=rowid,
@@ -726,24 +760,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS tree_nodes_fts USING fts5(
     content=tree_nodes, content_rowid=rowid,
     tokenize='trigram'
 );
-
-CREATE TRIGGER IF NOT EXISTS codex_fts_ai AFTER INSERT ON codex_entries BEGIN
-    INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache)
-    VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''));
-END;
-CREATE TRIGGER IF NOT EXISTS codex_fts_ad AFTER DELETE ON codex_entries BEGIN
-    INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache)
-    VALUES ('delete', old.rowid, COALESCE(old.name,''), COALESCE(old.aliases,''), COALESCE(old.summary,''), COALESCE(old.tags_cache,''));
-END;
-CREATE TRIGGER IF NOT EXISTS codex_fts_au AFTER UPDATE ON codex_entries
-  WHEN old.name IS NOT new.name OR old.aliases IS NOT new.aliases
-    OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache
-BEGIN
-    INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache)
-    VALUES ('delete', old.rowid, COALESCE(old.name,''), COALESCE(old.aliases,''), COALESCE(old.summary,''), COALESCE(old.tags_cache,''));
-    INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache)
-    VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''));
-END;
 
 CREATE TRIGGER IF NOT EXISTS snippets_fts_ai AFTER INSERT ON snippets BEGIN
     INSERT INTO snippets_fts(rowid, title, content, tags_cache)

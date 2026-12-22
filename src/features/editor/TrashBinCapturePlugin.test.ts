@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
+import { Plugin } from "@tiptap/pm/state";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import {
   createTrashBinCapturePlugin,
@@ -364,6 +365,25 @@ describe("TrashBinCapturePlugin", () => {
         return true;
       })
       .run();
+    vi.advanceTimersByTime(600);
+    expect(pendingTexts()).toEqual([]);
+    editor.destroy();
+  });
+
+  it("META_SKIP は同じ操作で構造を直す後続 transaction にも効く", () => {
+    vi.useFakeTimers();
+    const editor = createTestEditor("<p>あいうえお</p>", {
+      kind: "scene",
+      id: "s1",
+    });
+    editor.registerPlugin(
+      new Plugin({
+        appendTransaction: ([root], _oldState, state) =>
+          root.getMeta(META_SKIP) ? state.tr.delete(1, 3) : null,
+      }),
+    );
+    editor.view.dispatch(editor.state.tr.setMeta(META_SKIP, true));
+    expect(editor.state.doc.textContent).toBe("うえお");
     vi.advanceTimersByTime(600);
     expect(pendingTexts()).toEqual([]);
     editor.destroy();

@@ -1,4 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { layoutFor } from "./layouts";
 import type { LayoutUserEdge } from "./layouts/types";
 import { posToNodeKey } from "./layouts/posToNodeKey";
@@ -253,6 +254,34 @@ export function buildMapEdgesFromData(input: {
         .filter((e): e is Edge => e !== null)
     : [];
 
+  const groups = new Map<string, Edge[]>();
+  for (const edge of user) {
+    const { source, target } = edge;
+    if (source === target) continue;
+    const key = JSON.stringify(
+      source < target ? [source, target] : [target, source],
+    );
+    const group = groups.get(key);
+    if (group) group.push(edge);
+    else groups.set(key, [edge]);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const base = group.some((edge) => edge.data?.backwardLabel) ? 64 : 32;
+    const spacing = Math.min(base, 128 / (group.length - 1));
+    group.forEach((edge, i) => {
+      if (!edge.data) return;
+      // 曲げない中央の線も、空のラベル欄は表示しない。
+      edge.data.inParallelGroup = true;
+      const offset = (i - (group.length - 1) / 2) * spacing;
+      // 組の基準方向から、各線の source → target の法線に直す。
+      if (offset !== 0) {
+        edge.data.bend = edge.source < edge.target ? offset : -offset;
+      }
+    });
+  }
+
   return [...derived, ...user];
 }
 
@@ -375,7 +404,7 @@ export function buildMapNodesFromData(input: BoardToReactFlowInput): Node[] {
           data: {
             name: e.name,
             type: e.type,
-            summary: e.summary ?? "",
+            summary: summaryPlain(e.summary ?? ""),
             color: "#534AB7",
             tagsCache: e.tagsCache ?? null,
             icon: e.icon ?? null,

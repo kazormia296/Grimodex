@@ -1,5 +1,11 @@
+import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
-import { loadSceneContent, loadSceneContents } from "@/features/tree/api";
+import {
+  getNode,
+  loadSceneContent,
+  loadSceneContents,
+} from "@/features/tree/api";
+import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import { db } from "@/db/client";
 import {
   createReadExecutors,
@@ -11,7 +17,11 @@ import {
 } from "@/../electron/shared/readDomain/core/codexReadExecutors";
 import { LEGACY_CODEX_READ_CONTEXT } from "./codexReadContext";
 import { createCodexEntryExecutors } from "@/../electron/shared/readDomain/core/codexEntryExecutors";
-import { LEGACY_CODEX_ENTRY_CONTEXT } from "./codexEntryReadContext";
+import {
+  canResolveCodexEntry,
+  codexEntryContext,
+  LEGACY_CODEX_ENTRY_CONTEXT,
+} from "./codexEntryReadContext";
 import {
   CoreProjectRequiredError,
   type CoreReadContext,
@@ -19,9 +29,11 @@ import {
 import { countTokens } from "../contextBuilder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
+  type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import {
   readForeshadowListWithLabelsWire,
@@ -53,9 +65,15 @@ import { UNSUPPORTED_FORESHADOW_SECRET_ERROR } from "./toolWriteInputError";
 import {
   agentCreateCodexEntry,
   agentUpdateCodexEntry,
+  type CodexWriteCommit,
 } from "@/features/agent-writes/codex";
+import { getCodexEntryVersion } from "@/features/codex/version";
 import { agentCreateSnippet } from "@/features/agent-writes/snippet";
 import { agentMarkdownToProseMirrorJson } from "@/features/agent-writes/richTextInput";
+import {
+  agentToolRequestIdInput,
+  type AgentToolRequestIdInput,
+} from "@/../electron/shared/agentToolRequestId";
 import { normalizeMastraAgentWriteInput } from "@/../electron/shared/agentWriteNormalization";
 import {
   agentCreateForeshadow,
@@ -71,10 +89,13 @@ import {
 import {
   chronicleSearchExecutor,
   denseEventHitsOrEmpty,
+  LEGACY_CHRONICLE_SEARCH_CONTEXT,
 } from "./chronicleSearchPort";
 import {
+  chronicleSearchMarks,
   eventSearchFetchLimit,
   eventSearchLimit,
+  type ChronicleSearchEntry,
 } from "@/../electron/shared/readDomain/core/chronicleSearchTools";
 import { agentApplyTreePlan } from "@/features/agent-writes/tree";
 import { agentProposeSceneBody } from "@/features/agent-writes/prose";
@@ -85,7 +106,6 @@ import {
   isEventBeforeOrAtScene,
   passesIrExclusionApproximation,
 } from "@/features/chronicle/chronicleReadingPosition";
-import { chronicleRevealMarks } from "@/../electron/shared/readDomain/features/chronicle/chronicleRevealMark";
 import {
   getSharedEvents,
   getSharedSceneEvents,
@@ -115,8 +135,8 @@ type ChronicleCandidates =
       readonly visible: readonly EventSearchHit[];
       /** △7 (4) の近似の規則（secret の event だけに掛かる）。 */
       readonly passesApproximation: (hit: EventSearchHit) => boolean;
-      /** 開示シーンの印（共有の core の search_events と同じ。DR-CPL-6）。 */
-      readonly revealOf: ReturnType<typeof chronicleRevealMarks>;
+      /** 確度・作中の位置・開示シーンの印（共有 core の search_events と同じ）。 */
+      readonly marksOf: ReturnType<typeof chronicleSearchMarks>["marksOf"];
     };
 
 async function chronicleCandidates(
@@ -161,6 +181,8 @@ async function chronicleCandidates(
 
   const allEvents = await getSharedEvents(projectId);
   const sceneEvents = await getSharedSceneEvents(projectId);
+  const calendarRow =
+    await LEGACY_CHRONICLE_SEARCH_CONTEXT.chronicle.getCalendar(projectId);
   const nodes = useTreeStore.getState().nodes;
   const readingOrder = getSharedReadingOrder(nodes);
   // scene pin が無い呼び手だけ、従来どおり await の後で今の Scene を読む。
@@ -176,7 +198,11 @@ async function chronicleCandidates(
           sceneEvents,
         }),
     );
-  const eventById = new Map(allEvents.map((e) => [e.id, e]));
+  const { eventById, marksOf } = chronicleSearchMarks(
+    visible,
+    { nodes, currentSceneId: currentSceneId || null, readingOrder },
+    { events: allEvents, sceneEvents, calendarRow },
+  );
   return {
     kind: "ready",
     query,
@@ -184,14 +210,7 @@ async function chronicleCandidates(
     currentSceneId,
     limit,
     visible,
-    revealOf: chronicleRevealMarks(
-      visible.flatMap((h) => eventById.get(h.eventId) ?? []),
-      () => ({
-        nodes,
-        currentSceneId: currentSceneId || null,
-        readingOrder,
-      }),
-    ),
+    marksOf,
     // 行が見つからない hit は近似の対象外として扱う。
     passesApproximation: (h) =>
       passesIrExclusionApproximation(
@@ -200,17 +219,6 @@ async function chronicleCandidates(
         { readingOrder, sceneEvents },
       ),
   };
-}
-
-/** search_events が model に返す年表の 1 件（今の形のまま）。 */
-interface ChronicleEntry {
-  eventId: string;
-  title: string;
-  kind: string;
-  score: number;
-  revealScene?: ReturnType<
-    ReturnType<typeof chronicleRevealMarks>
-  >["revealScene"];
 }
 
 /**
@@ -234,14 +242,14 @@ function chronicleCandidateIds(hits: readonly EventSearchHit[]): string[] {
 function chronicleEntries(
   hits: readonly EventSearchHit[],
   limit: number,
-  revealOf: ReturnType<typeof chronicleRevealMarks>,
-): ChronicleEntry[] {
+  marksOf: ReturnType<typeof chronicleSearchMarks>["marksOf"],
+): ChronicleSearchEntry[] {
   return hits.slice(0, limit).map((h) => ({
     eventId: h.eventId,
     title: h.title,
     kind: h.kind,
     score: h.score,
-    ...revealOf(h.eventId),
+    ...marksOf(h.eventId),
   }));
 }
 
@@ -273,7 +281,7 @@ async function searchEvents(
     CHAT_AGENT_IR_ENABLED && context?.scope
       ? candidates.visible.filter(candidates.passesApproximation)
       : candidates.visible;
-  const content = chronicleEntries(pool, candidates.limit, candidates.revealOf);
+  const content = chronicleEntries(pool, candidates.limit, candidates.marksOf);
   const json = JSON.stringify(content);
   return {
     name: "search_events",
@@ -362,20 +370,20 @@ async function searchEventsWithIr(
   );
   // 空の query・project 無しは、年表の側の応答（空の配列）のまま返す。
   if (candidates.kind === "empty") return candidates.result;
-  const { query, projectId, currentSceneId, visible, revealOf } = candidates;
+  const { query, projectId, currentSceneId, visible, marksOf } = candidates;
   // 0 < limit < 1 の小数は年表では 0 件になるが、IR には 1 件分の枠を残す（空の available を避ける）。
   const yearLimit = candidates.limit;
   const limit = Math.max(1, yearLimit);
-  const withoutApproximation = chronicleEntries(visible, yearLimit, revealOf);
+  const withoutApproximation = chronicleEntries(visible, yearLimit, marksOf);
   const approximated = () =>
     chronicleEntries(
       visible.filter(candidates.passesApproximation),
       yearLimit,
-      revealOf,
+      marksOf,
     );
   const rest = { tokenCap: ir.tokenCap, countTokens };
 
-  let fitted: ChatIrToolContentResult<ChronicleEntry>;
+  let fitted: ChatIrToolContentResult<ChronicleSearchEntry>;
   // 暫定の年表（近似の前）で測る。近似後の年表が大きくなる場合もある。Native を呼ばない場合も
   // 近似は適用し、失うのは Native の 1 回（回数と ledger の枠）だけ。
   if (precheckChatIrContent({ events: withoutApproximation, ...rest })) {
@@ -383,7 +391,7 @@ async function searchEventsWithIr(
     fitted = capExceededResult(approximated(), ir.tokenCap, countTokens, false);
   } else {
     let outcome: ChatIrOutcomeShape;
-    let events: readonly ChronicleEntry[];
+    let events: readonly ChronicleSearchEntry[];
     let eventIds: Readonly<Record<string, string>> = {};
     if (
       ir.counter.calls >= CHAT_IR_MAX_CALLS_PER_TURN ||
@@ -430,7 +438,7 @@ async function searchEventsWithIr(
         events = chronicleEntries(
           visible.filter((hit) => !gone.has(hit.eventId)),
           yearLimit,
-          revealOf,
+          marksOf,
         );
       } else if (
         answer.status === "query-invalid" ||
@@ -493,10 +501,78 @@ function optionalMarkdownBody(value: unknown): string | undefined {
   return agentMarkdownToProseMirrorJson(value);
 }
 
+function isCurrentToolOwner(
+  owner: MutationAuthority,
+  loadedProjectId?: string | null,
+): boolean {
+  return (
+    isCurrentMutationAuthority(owner) &&
+    (loadedProjectId === undefined || getLoadedProjectId() === loadedProjectId)
+  );
+}
+
+function isCurrentCodexOwner(
+  owner?: MutationAuthority,
+): owner is MutationAuthority {
+  return (
+    !!owner?.projectId.trim() &&
+    !!owner.workspacePath?.trim() &&
+    owner.workspaceOpenRevision !== null &&
+    Number.isSafeInteger(owner.workspaceOpenRevision) &&
+    owner.workspaceOpenRevision >= 0 &&
+    isCurrentToolOwner(owner, owner.projectId)
+  );
+}
+
+async function confirmCodexWrite(
+  id: string,
+  commit: CodexWriteCommit,
+  owner?: MutationAuthority,
+): Promise<string> {
+  if (
+    !isCurrentCodexOwner(owner) ||
+    commit.entityId !== id ||
+    !Number.isSafeInteger(commit.version) ||
+    commit.version <= 0
+  ) {
+    throw new Error(i18next.t("common.error"));
+  }
+  // Read after the writer releases its fence. Missing (0) and rejection cannot confirm a commit.
+  const version = await getCodexEntryVersion(owner.projectId, id).catch(
+    () => 0,
+  );
+  if (version !== commit.version || !isCurrentCodexOwner(owner)) {
+    throw new Error(i18next.t("common.error"));
+  }
+  return id;
+}
+
+function codexWriteFailure(
+  name: "create_codex_entry" | "update_codex_entry",
+  e: unknown,
+  recordReceipt: boolean,
+): Omit<ToolResult, "toolCallId"> {
+  const error = recordReceipt
+    ? i18next.t("common.error")
+    : e instanceof Error
+      ? e.message
+      : String(e);
+  return {
+    name,
+    content: null,
+    // summary も checkpoint に保存されるため、記録時は画面専用の理由を使わない。
+    summary: recordReceipt ? error : toolFailureScreenText(e, error),
+    tokensUsed: 0,
+    error,
+  };
+}
+
 async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const type = String(params["type"] ?? "").trim();
   const name = String(params["name"] ?? "").trim();
@@ -509,6 +585,7 @@ async function createCodexEntryTool(
       error: "type and name are required",
     };
   }
+  const recordReceipt = context?.includeSourceBasis === true;
   try {
     const normalized = normalizeMastraAgentWriteInput(
       "create_codex_entry",
@@ -517,7 +594,7 @@ async function createCodexEntryTool(
     if (!requestId) {
       throw new Error("create_codex_entry request identity is missing");
     }
-    const entry = await agentCreateCodexEntry(
+    const result = await agentCreateCodexEntry(
       {
         requestId,
         type,
@@ -540,24 +617,30 @@ async function createCodexEntryTool(
             mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
           }
         : undefined,
+      recordReceipt,
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
+    let content: { id: string; name: string; type: string };
+    const recorded = "entityId" in result;
+    if (recorded) {
+      const id = await confirmCodexWrite(
+        `codex-entry:${requestId}`,
+        result,
+        owner,
+      );
+      content = { id, name, type };
+    } else {
+      content = { id: result.id, name: result.name, type: result.type };
+    }
     const json = JSON.stringify(content);
     return {
       name: "create_codex_entry",
       content,
-      summary: `Created codex entry '${entry.name}' (${entry.type})`,
+      summary: `Created codex entry '${content.name}' (${content.type})`,
       tokensUsed: countTokens(json),
+      ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      name: "create_codex_entry",
-      content: null,
-      summary: toolFailureScreenText(e, msg),
-      tokensUsed: 0,
-      error: msg,
-    };
+    return codexWriteFailure("create_codex_entry", e, recordReceipt);
   } finally {
     // DB 書込成功後に store 再ロード等で throw しても stale 化しないよう finally で破棄。
     invalidateChronicleToolCache();
@@ -568,6 +651,8 @@ async function updateCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const id = String(params["id"] ?? "").trim();
   if (!id) {
@@ -579,11 +664,27 @@ async function updateCodexEntryTool(
       error: "id is required",
     };
   }
+  const recordReceipt = context?.includeSourceBasis === true;
   try {
     const normalized = normalizeMastraAgentWriteInput(
       "update_codex_entry",
       params,
     );
+    if (!isCurrentCodexOwner(owner)) throw new Error("Entry not found");
+    const baseVersion = await getCodexEntryVersion(owner.projectId, id).catch(
+      () => null,
+    );
+    const resolved =
+      baseVersion !== null &&
+      isCurrentCodexOwner(owner) &&
+      (await canResolveCodexEntry(
+        owner.projectId,
+        turnSceneId(context),
+        id,
+      ).catch(() => false));
+    if (!resolved || !isCurrentCodexOwner(owner)) {
+      throw new Error("Entry not found");
+    }
     const entry = await agentUpdateCodexEntry(
       {
         requestId,
@@ -603,6 +704,7 @@ async function updateCodexEntryTool(
       },
       authorization?.chatMessageId,
       {
+        baseVersion,
         writeOpts: authorization
           ? {
               agentAuthorityCapability: authorization.capability,
@@ -613,24 +715,23 @@ async function updateCodexEntryTool(
             }
           : undefined,
       },
+      recordReceipt,
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
-    const json = JSON.stringify(content);
+    const recorded = "entityId" in entry;
+    const content = recorded
+      ? { id: await confirmCodexWrite(id, entry, owner) }
+      : { id: entry.id, name: entry.name, type: entry.type };
     return {
       name: "update_codex_entry",
       content,
-      summary: `Updated codex entry '${entry.name}'`,
-      tokensUsed: countTokens(json),
+      summary: recorded
+        ? `Updated codex entry ${id}`
+        : `Updated codex entry '${entry.name}'`,
+      tokensUsed: countTokens(JSON.stringify(content)),
+      ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      name: "update_codex_entry",
-      content: null,
-      summary: toolFailureScreenText(e, msg),
-      tokensUsed: 0,
-      error: msg,
-    };
+    return codexWriteFailure("update_codex_entry", e, recordReceipt);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -645,6 +746,7 @@ type Executor = (
   requestId?: string,
   authorization?: AgentToolAuthorization,
   context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ) => Promise<Omit<ToolResult, "toolCallId">>;
 
 // ---------------------------------------------------------------------------
@@ -664,6 +766,11 @@ const LEGACY_READ_CONTEXT: CoreReadContext = {
   body: {
     barrier: "pending-writes-awaited",
     readSceneBody: (sceneId) => loadSceneContent(sceneId),
+    readSceneWithVersion: async (sceneId) => {
+      await awaitPendingSceneContentWrite(sceneId);
+      const row = await getNode(sceneId);
+      return row && { ...row, content: row.content ?? "" };
+    },
     // 一括読みの失敗は空の Map に握る（移す前の `loadSceneContents(...).catch(...)` と同じ。
     // get_thread_scenes は空の excerpt で成功する）。握るのは legacy の port の側で、
     // core は port の error をそのまま伝える（DR-MP4-32b。main の port は握らない）。
@@ -709,9 +816,10 @@ const LEGACY_NO_PROJECT_CONTENT: Record<CoreReadToolName, () => unknown> = {
 
 function coreReadExecutor(name: CoreReadToolName): Executor {
   const run = CORE_READ_EXECUTORS[name];
-  return async (params) => {
+  return async (params, _requestId, _authorization, context) => {
     try {
-      return await run(params);
+      // 版を返さない tool の executor は、2 つ目の引数を受けない。
+      return await run(params, context?.includeSourceBasis);
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {
@@ -770,7 +878,11 @@ function codexReadExecutor(name: CodexReadToolName): Executor {
         : CORE_CODEX_EXECUTORS
     )[name];
     try {
-      return await run(params);
+      return await run(
+        params,
+        context?.includeSourceBasis,
+        context?.includeSourceBasis,
+      );
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {
@@ -785,26 +897,21 @@ function codexReadExecutor(name: CodexReadToolName): Executor {
   };
 }
 
-/** `get_codex_entry` は turn scene と store の project を既存の読取規則のまま渡す。 */
+/** `get_codex_entry` は回の場面と store の作品を項目の読取 context に渡す。 */
 function codexEntryExecutor(): Executor {
   return async (params, _requestId, _authorization, context) => {
-    const currentSceneId = turnSceneId(context);
-    let scopedTreeState: ReturnType<typeof useTreeStore.getState> | undefined;
-    const run =
-      currentSceneId !== undefined
-        ? createCodexEntryExecutors({
-            ...LEGACY_CODEX_ENTRY_CONTEXT,
-            getTreeState: () => {
-              scopedTreeState ??= useTreeStore.getState();
-              return {
-                ...scopedTreeState,
-                activeSceneId: currentSceneId,
-              };
-            },
-          }).get_codex_entry
-        : CORE_CODEX_ENTRY_EXECUTORS.get_codex_entry;
+    const ctx = codexEntryContext(turnSceneId(context));
+    const run = (
+      ctx === LEGACY_CODEX_ENTRY_CONTEXT
+        ? CORE_CODEX_ENTRY_EXECUTORS
+        : createCodexEntryExecutors(ctx)
+    ).get_codex_entry;
     try {
-      return await run(params);
+      return await run(
+        params,
+        context?.includeSourceBasis,
+        context?.includeSourceBasis,
+      );
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {
@@ -1299,28 +1406,48 @@ const DURABLE_MUTATION_TOOLS: ReadonlySet<string> = new Set([
   "propose_scene_body",
 ]);
 
-/**
- * 出典の会話（`source_chat_message_id`、`chat_messages` への検証／FK）に実行中の
- * assistant message を使う書き込み tool。実行の前にその行が保存されている必要がある。
- */
-export const SOURCE_CHAT_MESSAGE_TOOLS: ReadonlySet<string> = new Set([
-  "create_codex_entry",
-  "create_snippet",
-]);
+export { SOURCE_CHAT_MESSAGE_TOOLS } from "./sourceChatMessageTools";
 
 async function toolMutationRequestId(
-  toolName: string,
-  toolCallId: string,
-  projectId: string,
+  input: AgentToolRequestIdInput,
 ): Promise<string> {
-  const bytes = new TextEncoder().encode(
-    `${toolName}\0${projectId}\0${toolCallId}`,
-  );
+  const bytes = new TextEncoder().encode(agentToolRequestIdInput(input));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hex = Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
   return `agent-tool:${hex}`;
+}
+
+async function executorError(
+  name: string,
+  toolCallId: string,
+  e: unknown,
+  recording?: boolean,
+): Promise<ToolResult> {
+  let redact = false;
+  if (READ_ONLY_EXECUTORS[name]) {
+    const { AGENT_RUN_NOTIFY_ENABLED } =
+      await import("@/application/chat/agentRunNotifyAvailability");
+    // Native の例外にも SQL が入り得る。通知時は例外を調べず、文字列化もしない。
+    redact =
+      AGENT_RUN_NOTIFY_ENABLED ||
+      // 通知なしで記録だけを指定した呼び手には従来の保護を残す。
+      (recording === true && e instanceof Error && "query" in e);
+  }
+  const msg = redact
+    ? i18next.t("common.error")
+    : e instanceof Error
+      ? e.message
+      : String(e);
+  return {
+    toolCallId,
+    name,
+    content: null,
+    summary: `Error: ${msg}`,
+    tokensUsed: 0,
+    error: msg,
+  };
 }
 
 /** Execute a named tool and return a ToolResult (always succeeds — errors are wrapped). */
@@ -1352,16 +1479,27 @@ export async function executeTool(
     const mutationAuthority = DURABLE_MUTATION_TOOLS.has(name)
       ? captureMutationAuthority(getCurrentProjectId(), getCurrentProjectId)
       : null;
-    const requestId = mutationAuthority
-      ? await toolMutationRequestId(
-          name,
-          toolCallId,
-          mutationAuthority.projectId,
-        )
-      : undefined;
+    // An unloaded project and the real default-project share the legacy write ID.
+    const codexProjectId =
+      name === "update_codex_entry" ||
+      (name === "create_codex_entry" && context?.includeSourceBasis === true)
+        ? getLoadedProjectId()
+        : undefined;
+    const requestId =
+      mutationAuthority && authorization?.executionId
+        ? await toolMutationRequestId({
+            toolName: name,
+            projectId: mutationAuthority.projectId,
+            executionId: authorization.executionId,
+            toolCallId,
+          })
+        : undefined;
     // SHA-256 yields before the domain writer captures its own Project. Do not
     // let a pre-switch tool call resume against a replacement Project/Workspace.
-    if (mutationAuthority && !isCurrentMutationAuthority(mutationAuthority)) {
+    if (
+      mutationAuthority &&
+      !isCurrentToolOwner(mutationAuthority, codexProjectId)
+    ) {
       throw new Error("agent tool mutation authority changed");
     }
     const result = await executor(
@@ -1369,18 +1507,13 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
+      mutationAuthority && codexProjectId === mutationAuthority.projectId
+        ? mutationAuthority
+        : undefined,
     );
     return { toolCallId, ...result };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      toolCallId,
-      name,
-      content: null,
-      summary: `Error: ${msg}`,
-      tokensUsed: 0,
-      error: msg,
-    };
+    return executorError(name, toolCallId, e, context?.includeSourceBasis);
   }
 }
 
@@ -1414,14 +1547,6 @@ export async function executeReadOnlyTool(
     const result = await executor(params, undefined, undefined, context);
     return { toolCallId, ...result };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      toolCallId,
-      name,
-      content: null,
-      summary: `Error: ${msg}`,
-      tokensUsed: 0,
-      error: msg,
-    };
+    return executorError(name, toolCallId, e, context?.includeSourceBasis);
   }
 }

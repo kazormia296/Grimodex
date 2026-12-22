@@ -10,6 +10,7 @@ import {
   runAgentLoop,
   type AgentLoopResult,
 } from "@/features/chat/agent/agentLoop";
+import { rebuildAgentToolCallRecords } from "@/features/chat/agent/agentLoopResume";
 import {
   getAgentToolCallBudgetForContext,
   getToolTokenBudgetForContext,
@@ -27,7 +28,12 @@ import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { invokeAgentRunResume } from "@/lib/agentRunResumeApi";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
-import { getPromptCatalog } from "@/prompts";
+import {
+  englishPromptsPending,
+  getAgentControlPrompts,
+  loadEnglishPrompts,
+} from "@/prompts";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
 import type { InterruptedConversation } from "./agentRunInterruptionStore";
 import {
@@ -52,6 +58,16 @@ import {
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { watchMastraTurnAuthority } from "./mastraTurnAuthorityWatcher";
+import {
+  beginPartialAssistantResume,
+  clearAssistantResuming,
+  isPartialAssistant,
+  prepareBatchResume,
+  previousAssistantText,
+  withResumeMarkCleanup,
+} from "./chatAgentResumeBatch";
+import { mergeResumeToolCalls } from "./chatAgentResumeToolCalls";
+import { readResumeFixedTexts } from "./chatAgentResumeFixedTexts";
 
 const noop = async () => {};
 
@@ -93,7 +109,7 @@ export async function resumeAgentRun(
 ): Promise<"resume_unknown" | "route_unsupported" | undefined> {
   const {
     aiFailureToastText,
-    classifyError,
+    chatFailure,
     fetchRequiredProjectContext,
     ChatTurnPersistenceError,
     createTurnRecovery,
@@ -166,9 +182,9 @@ export async function resumeAgentRun(
         state.threadFocusOverride?.threadId
     );
   };
-  const canContinue = () =>
+  const canContinue = (preexistingDraft = false) =>
     sameProjection() &&
-    canScheduleQuiescenceMutation() &&
+    canScheduleQuiescenceMutation({ preexistingDraft }) &&
     !isWriteRestrictedByLicense() &&
     getAiFeatureBlockReason("chat", { refreshMissingProject: false }) ===
       null &&
@@ -198,6 +214,13 @@ export async function resumeAgentRun(
       ? undefined
       : "resume_unknown";
   };
+  // 英語の作品の指示文が読めていなければ、run を取る（claim）より前に止める。
+  // 言語は設定の側で見る（DB の言語は claim の後でしか読めない）。
+  if (englishPromptsPending(useSettingsStore.getState().projectLanguage)) {
+    void loadEnglishPrompts().catch(() => undefined);
+    toast.error(i18next.t("chat.englishPromptsUnavailable"));
+    return;
+  }
   if (!canContinue() || !coordinator.claim(control)) return;
 
   const check = () => {
@@ -223,6 +246,9 @@ export async function resumeAgentRun(
   try {
     set({ isStreaming: true, agentProgress: null, agentContinuation: null });
     if (shouldAbortTurn()) return;
+    // 中断の前の道具の応答を組み直す回だけが、固定の結果の文を使う。
+    const fixedTexts =
+      run.resumeKind === "batch_resume" ? readResumeFixedTexts() : undefined;
     const claim = await invokeAgentRunResume({
       ...selection.request,
       operationId,
@@ -232,6 +258,7 @@ export async function resumeAgentRun(
       provider: route.provider,
       model: route.model,
       endpointId: route.endpointId,
+      ...(fixedTexts && { fixedTexts }),
     });
     if (claim === "error") return await closeBeforeAck();
     if (claim === "unavailable") return "resume_unknown";
@@ -259,19 +286,30 @@ export async function resumeAgentRun(
       return await closeBeforeAck();
     }
 
-    const { userMessage: origin, assistantMessage: reply, turn } = claim.bundle;
+    const {
+      userMessage: origin,
+      assistantMessage: reply,
+      turn,
+      batch,
+    } = claim.bundle;
+    const batchResume = run.resumeKind === "batch_resume";
     const liveControl = createControl(origin.id, reply.id);
     // ACK 済みの回は、準備中の Stop でも通常の agent と同じ保存の出口を使う。
     liveControl.transportStarted = true;
     coordinator.release(control);
     coordinator.claim(liveControl);
     control = liveControl;
-    const agentRun = adoptTurnAgentRun({
+    const runHooks = adoptTurnAgentRun({
       ...scope,
       chatSessionId,
       assistantMessageId: reply.id,
     });
-    adopted = agentRun;
+    adopted = runHooks;
+
+    if (batchResume !== (batch !== undefined)) {
+      await runHooks.closed("abandoned");
+      return;
+    }
 
     const stored = await chatApi.listMessages(chatSessionId);
     const storedUser = stored.find(({ id }) => id === origin.id);
@@ -287,8 +325,8 @@ export async function resumeAgentRun(
       (message.sessionId === chatSessionId &&
         message.role === "assistant" &&
         message.createdAt === reply.createdAt &&
-        !message.content &&
-        message.metadata == null);
+        ((!message.content && message.metadata == null) ||
+          (batchResume && isPartialAssistant(message.metadata))));
     const liveOrigin = get().messages.find(({ id }) => id === origin.id);
     const liveReply = get().messages.find(({ id }) => id === reply.id);
     if (
@@ -299,13 +337,50 @@ export async function resumeAgentRun(
       !validAssistant(storedAssistant) ||
       !validAssistant(liveReply)
     ) {
-      await agentRun.closed("abandoned");
+      await runHooks.closed("abandoned");
       return;
     }
+    const partial =
+      batchResume &&
+      storedAssistant &&
+      isPartialAssistant(storedAssistant.metadata)
+        ? storedAssistant
+        : undefined;
+    const resumeScope = {
+      expectedWorkspacePath,
+      projectId,
+      sessionId: chatSessionId,
+    };
+    let savedPartialReply = partial;
+    const agentRun = partial
+      ? {
+          ...runHooks,
+          closed: withResumeMarkCleanup(
+            (word) => runHooks.closed(word),
+            async () => {
+              if (
+                savedPartialReply &&
+                (await clearAssistantResuming(resumeScope, reply.id))
+              ) {
+                const metadata = parseMetadataRecord(
+                  savedPartialReply.metadata,
+                );
+                delete metadata.resuming;
+                savedPartialReply = {
+                  ...savedPartialReply,
+                  metadata: JSON.stringify(metadata),
+                };
+              }
+            },
+          ),
+        }
+      : runHooks;
+    adopted = agentRun;
     const canSaveAuthorStop = () =>
       control.stopCause === "author_stop" &&
       coordinator.isCurrent(control) &&
       canContinue();
+    const approvalTimedOut = () => control.stopReason === "approval_timeout";
     if (shouldAbortTurn() && !canSaveAuthorStop()) {
       await agentRun.closed(interruptWord());
       return;
@@ -331,11 +406,22 @@ export async function resumeAgentRun(
       content: origin.content,
       metadata: userMetadata,
     };
+    const resumedToolCalls = batch
+      ? mergeResumeToolCalls(
+          rebuildAgentToolCallRecords(batch.turns),
+          partial?.metadata,
+        )
+      : undefined;
     const assistantMessage: ChatMessage = {
       ...reply,
       sessionId: chatSessionId,
       role: "assistant",
-      content: "",
+      content: batch
+        ? previousAssistantText(storedAssistant?.content, batch)
+        : "",
+      ...(resumedToolCalls && {
+        metadata: JSON.stringify({ tool_calls: resumedToolCalls }),
+      }),
     };
     const originOrder = (left: ChatMessage, right: ChatMessage) =>
       left.createdAt < right.createdAt
@@ -351,21 +437,43 @@ export async function resumeAgentRun(
           originOrder,
         ),
       }));
-    let savedPartialReply: ChatMessage | undefined;
     restoreRows = () => {
       if (!sameProjection()) return;
       putRows(
-        [liveOrigin, savedPartialReply ?? liveReply].filter(
-          (row) => row !== undefined,
-        ),
+        [
+          batchResume ? storedUser : liveOrigin,
+          savedPartialReply ?? (batchResume ? storedAssistant : liveReply),
+        ].filter((row) => row !== undefined),
       );
     };
+    if (partial) {
+      try {
+        const metadata = await beginPartialAssistantResume(
+          resumeScope,
+          reply.id,
+          partial.metadata,
+        );
+        savedPartialReply = { ...partial, metadata };
+      } catch (error) {
+        debugLog.warn(
+          "ChatStore",
+          "begin assistant resume",
+          errorDetail(error),
+        );
+        await agentRun.closed("abandoned");
+        return;
+      }
+      if (shouldAbortTurn() && !canSaveAuthorStop()) {
+        await agentRun.closed(interruptWord());
+        return;
+      }
+    }
     putRows([userMessage, assistantMessage]);
 
     const tools = state.sessionAgentToolsSnapshot ?? snapshotAgentTools();
     let prepared: Awaited<ReturnType<typeof prepareChatContext>> | undefined;
     let result: AgentLoopResult | undefined;
-    let observedText = "";
+    let observedText = assistantMessage.content;
     let promptSnapshot = "";
     let totalTokens: number | null = null;
     let parentAuditExecutionId: string | null = null;
@@ -374,7 +482,11 @@ export async function resumeAgentRun(
     const assistantRow = createAssistantRowReservation({
       chatApi,
       message: assistantMessage,
-      resume: { alreadyReserved: storedAssistant !== undefined },
+      resume: {
+        alreadyReserved: storedAssistant !== undefined,
+        replacePartial: partial !== undefined,
+        persistUnreservedFailure: () => Boolean(resumedToolCalls?.length),
+      },
       getSessionId: () => chatSessionId,
       getMessages: () => get().messages,
       assertCurrent: assertTurnAuthority,
@@ -382,6 +494,7 @@ export async function resumeAgentRun(
       debugLog,
       errorDetail,
     });
+    if (batch) assistantRow.observeText(observedText);
     const batcher = createAgentTextBatcher((text) => {
       if (shouldAbortTurn()) return;
       set((current) => ({
@@ -441,21 +554,41 @@ export async function resumeAgentRun(
           allowSceneRecallSeedFallback: false,
         });
         assertTurnAuthority();
+        const { injectionExposure } = prepared;
+        if (injectionExposure) {
+          agentRun.checkpoint({
+            kind: "injection",
+            ...injectionExposure,
+            generation: claim.version,
+          });
+        }
         promptSnapshot = prepared.prompt;
         totalTokens = prepared.totalTokens;
-        const tokenBudget = getToolTokenBudgetForContext(route.contextWindow);
-        const maxToolCalls = getAgentToolCallBudgetForContext(
-          route.contextWindow,
-        );
-        const agentControl = getPromptCatalog(language).agentControl;
+        const agentControl = getAgentControlPrompts(language);
+        const currentLimits = {
+          tokenBudget: getToolTokenBudgetForContext(route.contextWindow),
+          maxToolCalls: getAgentToolCallBudgetForContext(route.contextWindow),
+        };
+        const continuation =
+          batch &&
+          prepareBatchResume(
+            batch,
+            currentLimits,
+            agentControl,
+            resumedToolCalls,
+          );
+        const { tokenBudget, maxToolCalls } = continuation ?? currentLimits;
+        parentAuditExecutionId = continuation?.parentAuditExecutionId ?? null;
+        const { activeSceneId, effectiveSceneId } = turn;
         const toolContext = createChatTurnToolContext({
           executeTool,
           executeReadOnlyTool,
           enabled: true,
           projectId,
           workspacePath: expectedWorkspacePath,
-          currentSceneId: turn.activeSceneId ?? "",
+          sceneOrigin: { activeSceneId, effectiveSceneId },
           tokenBudget,
+          initialIrCounts: continuation?.ir,
           assertTurnAuthority,
         });
         const handleAskUserTool = createAskUserToolHandler({
@@ -467,7 +600,7 @@ export async function resumeAgentRun(
         const runResearchSubagent = createChatResearchSubagentHandler({
           set,
           sendAgentMessage: chatApi.sendAgentMessage,
-          executeReadOnlyTool: toolContext.executeReadOnlyTool,
+          research: toolContext.research,
           recordAiUsage,
           assertTurnAuthority,
           isCurrentTurn: () => coordinator.isCurrent(control),
@@ -492,6 +625,7 @@ export async function resumeAgentRun(
           thinkingParams: route.thinking,
           tokenBudget,
           parentMaxToolCalls: maxToolCalls,
+          initialCallCount: continuation?.research.callCount,
           systemPrompt: agentControl.researchSubagentSystem,
           limitMessage: agentControl.researchLimitMessage,
         });
@@ -503,13 +637,31 @@ export async function resumeAgentRun(
           beforeExecute: assistantRow.before,
           fullyInjectedIds: new Set(prepared.fullyInjectedIds),
           chatMessageId: reply.id,
+          approval: {
+            projectId,
+            getConversationId: () => chatSessionId,
+            getExecutionId: () => parentAuditExecutionId,
+            getSignal: () => control.abortController.signal,
+            abortTurn: (why) => void coordinator.abort(control, why),
+          },
         });
+        const executeWithUiLimit = withUiOperationLimit(
+          guardedExecuteTool,
+          continuation?.uiOperations.attempts,
+        );
         const prompt = prepared.prompt;
+        const messages = buildAgentPayloadMessages({
+          systemPrompt: prompt,
+          history,
+          content: origin.content,
+        });
         result = await runAgentLoop({
-          messages: buildAgentPayloadMessages({
-            systemPrompt: prompt,
-            history,
-            content: origin.content,
+          messages: continuation
+            ? messages.concat(continuation.messages)
+            : messages,
+          ...(continuation && {
+            resume: continuation.resume,
+            maxUserQuestions: continuation.maxUserQuestions,
           }),
           tools,
           tokenBudget,
@@ -563,27 +715,57 @@ export async function resumeAgentRun(
               drift = value;
             },
           }),
-          executeTool: withUiOperationLimit(guardedExecuteTool),
+          executeTool: executeWithUiLimit,
+          onCheckpoint: (cut) =>
+            agentRun.checkpoint(
+              cut,
+              cut.kind === "counters"
+                ? [
+                    runResearchSubagent.callCount(),
+                    executeWithUiLimit.attempts(),
+                    toolContext.irCounts(),
+                  ]
+                : undefined,
+            ),
           onProgress: (agentProgress) => {
             if (!shouldAbortTurn()) set({ agentProgress });
           },
-          onToolComplete: toolContext.attachUsedIds,
+          onToolComplete: (record) => {
+            toolContext.attachUsedIds(record);
+            if (!resumedToolCalls || shouldAbortTurn()) return;
+            resumedToolCalls.push(record);
+            const metadata = JSON.stringify({ tool_calls: resumedToolCalls });
+            set((current) => ({
+              messages: current.messages.map((message) =>
+                message.id === reply.id && message.role === "assistant"
+                  ? { ...message, metadata }
+                  : message,
+              ),
+            }));
+          },
           onTextChunk: (text) => {
             if (shouldAbortTurn()) return;
-            observedText += observedText ? `\n\n${text}` : text;
-            batcher.push(text);
+            const delta = observedText ? `\n\n${text}` : text;
+            observedText += delta;
+            if (batch) assistantRow.observeText(delta);
+            batcher.push(batch ? delta : text);
           },
         });
       }
     } catch (error) {
-      if (!canSaveAuthorStop()) {
-        if (!shouldAbortTurn() && observedText) {
+      if (!canSaveAuthorStop() && !approvalTimedOut()) {
+        if (
+          !shouldAbortTurn() &&
+          (observedText || resumedToolCalls?.length) &&
+          (!batchResume || failureWord(error) !== "abandoned")
+        ) {
           batcher.flush();
-          savedPartialReply = await assistantRow.finalizeAfterFailure(
-            error,
-            error instanceof Error ? error.message : String(error),
-            route.model,
-          );
+          savedPartialReply =
+            (await assistantRow.finalizeAfterFailure(
+              error,
+              dependencies.support.turnFailure(error).msg,
+              route.model,
+            )) ?? savedPartialReply;
         }
         throw error;
       }
@@ -593,6 +775,62 @@ export async function resumeAgentRun(
       turnRuntime.clearPendingDeltaFlusherIf(batcher.flush);
     }
 
+    const createRecovery = () =>
+      createTurnRecovery({
+        runtime: turnRuntime,
+        turnId: operationId,
+        workspaceIdentity: selection.workspace,
+        projectId,
+        userMessage,
+        userMessageAlreadySaved: storedUser !== undefined,
+        content: origin.content,
+        chatApi,
+        get,
+        set,
+        isCapturedWorkspaceCurrent: sameConversation,
+        isCapturedProjectCurrent: sameConversation,
+        isCurrentTurn: () => coordinator.isCurrent(control),
+        isAborted: () => control.aborted,
+        transportStarted: () => control.transportStarted,
+        isAgentPath: true,
+        transport: "http",
+        getSessionId: () => chatSessionId,
+        chatScope: state.chatScope,
+        scopeAnchorId: state.scopeAnchorId,
+        assistantMessage: resumedToolCalls
+          ? {
+              ...assistantMessage,
+              metadata: JSON.stringify({ tool_calls: resumedToolCalls }),
+            }
+          : assistantMessage,
+        getObservedResponseText: () => observedText,
+        model: route.model,
+        routeModel: route.model,
+        isAiFeatureBlockedByPolicy,
+        isWriteRestrictedByLicense,
+        chatFailure,
+        aiFailureToastText,
+        toast,
+        i18next,
+        debugLog,
+        errorDetail,
+        agentRun,
+      });
+
+    if (approvalTimedOut() && coordinator.isCurrent(control) && canContinue()) {
+      const recovery = createRecovery();
+      saving = true;
+      await recovery.persistApprovalTimedOutReply({
+        assistantRow,
+        // 登録済みの保存は lifecycle 中も元の会話の権限で再試行できる。
+        canPersist: () => canContinue(true),
+        showReply: (message) => {
+          savedPartialReply = message;
+          restoreRows?.();
+        },
+      });
+      return;
+    }
     const word = canSaveAuthorStop()
       ? "author_stop"
       : shouldAbortTurn() || !result
@@ -604,7 +842,7 @@ export async function resumeAgentRun(
     }
     const citations = sanitizeCitations(result?.citations ?? []);
     const metadata = JSON.stringify({
-      tool_calls: result?.toolCallRecords ?? [],
+      tool_calls: resumedToolCalls ?? result?.toolCallRecords ?? [],
       ...(word === "author_stop" ? { stopped: true } : {}),
       ...(result?.outputTruncated ? { output_truncated: true } : {}),
       ...(result?.finalThinkingBlocks.length
@@ -621,47 +859,17 @@ export async function resumeAgentRun(
       tokensIn: result?.tokensIn,
       tokensOut: result?.tokensOut,
     };
+    const hasResumedToolCalls = Boolean(resumedToolCalls?.length);
     putRows(
-      observedText || assistantRow.reserved || result?.outputTruncated
+      observedText ||
+        assistantRow.reserved ||
+        result?.outputTruncated ||
+        hasResumedToolCalls
         ? [userMessage, lastMessage]
         : [userMessage],
     );
     coordinator.transition(control, "persisting");
-    const recovery = createTurnRecovery({
-      runtime: turnRuntime,
-      turnId: operationId,
-      workspaceIdentity: selection.workspace,
-      projectId,
-      userMessage,
-      userMessageAlreadySaved: storedUser !== undefined,
-      content: origin.content,
-      chatApi,
-      get,
-      set,
-      isCapturedWorkspaceCurrent: sameConversation,
-      isCapturedProjectCurrent: sameConversation,
-      isCurrentTurn: () => coordinator.isCurrent(control),
-      isAborted: () => control.aborted,
-      transportStarted: () => control.transportStarted,
-      isAgentPath: true,
-      transport: "http",
-      getSessionId: () => chatSessionId,
-      chatScope: state.chatScope,
-      scopeAnchorId: state.scopeAnchorId,
-      assistantMessage,
-      getObservedResponseText: () => observedText,
-      model: route.model,
-      routeModel: route.model,
-      isAiFeatureBlockedByPolicy,
-      isWriteRestrictedByLicense,
-      classifyError,
-      aiFailureToastText,
-      toast,
-      i18next,
-      debugLog,
-      errorDetail,
-      agentRun,
-    });
+    const recovery = createRecovery();
     saving = true;
     await recovery.persistAgentTurn({
       sessionId: chatSessionId,
@@ -677,6 +885,7 @@ export async function resumeAgentRun(
       agentTokensIn: result?.tokensIn ?? null,
       agentTokensOut: result?.tokensOut ?? null,
       metadata,
+      hasToolCalls: hasResumedToolCalls,
       outputTruncated: result?.outputTruncated ?? false,
       terminalWord: word,
       commitAssistantReplacement: noop,

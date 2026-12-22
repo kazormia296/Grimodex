@@ -12,6 +12,7 @@ export const paneMockState = {
   editors: [] as unknown[],
   autoSaveDelay: 600_000,
   sceneMetaPanelOpen: false,
+  Ribbon: null as typeof import("./EditorPaneRibbon").EditorPaneRibbon | null,
   toasts: [] as string[],
   /** 通知に渡した id（無ければ null）。toasts と同じ順。 */
   toastIds: [] as (string | null)[],
@@ -188,7 +189,12 @@ vi.mock("@/features/editor/useLinearInlineAi", () => ({
 }));
 vi.mock("@/features/editor/Toolbar", () => ({ Toolbar: () => null }));
 vi.mock("@/features/editor/EditorPaneRibbon", () => ({
-  EditorPaneRibbon: () => null,
+  EditorPaneRibbon: (
+    props: Parameters<typeof import("./EditorPaneRibbon").EditorPaneRibbon>[0],
+  ) => {
+    const Ribbon = paneMockState.Ribbon;
+    return Ribbon ? <Ribbon {...props} /> : null;
+  },
 }));
 vi.mock("@/features/editor/EditorPaneViewport", () => ({
   EditorPaneViewport: (props: {

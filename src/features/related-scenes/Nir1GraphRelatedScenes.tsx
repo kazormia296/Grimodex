@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import { debugLog } from "@/lib/debugLog";
+import { mergeRelatedRuleScenes } from "./mergeRelatedRuleScenes";
 import { Nir1RelatedSceneRow } from "./Nir1RelatedSceneRow";
 import { requestNir1EvidenceNavigation } from "./nir1EvidenceNavigation";
 import { Nir1GraphPathEvidence, Nir1GraphText } from "./Nir1GraphPathEvidence";
@@ -120,6 +121,10 @@ export default function Nir1GraphRelatedScenes({ fetch, querySceneId }: Props) {
       }),
     [fetch, querySceneId],
   );
+  const { rows, ruleRows } = mergeRelatedRuleScenes(
+    fusion.rows,
+    fetch.ruleScenes,
+  );
   const { attachments } = fusion.dropped;
   useEffect(() => {
     if (attachments > 0)
@@ -151,12 +156,12 @@ export default function Nir1GraphRelatedScenes({ fetch, querySceneId }: Props) {
           {t("relatedScenes.graph.restartRequired")}
         </p>
       )}
-      {fusion.rows.length === 0 ? (
+      {rows.length === 0 && ruleRows.length === 0 ? (
         <p className="px-3 py-2 text-[11px] text-muted-foreground">
           {t("relatedScenes.empty")}
         </p>
       ) : (
-        fusion.rows.map((row) =>
+        rows.map((row) =>
           row.kind === "graph-only" ? (
             <GraphOnlyRow key={row.sceneId} row={row} fetch={fetch} />
           ) : (
@@ -179,6 +184,9 @@ export default function Nir1GraphRelatedScenes({ fetch, querySceneId }: Props) {
           ),
         )
       )}
+      {ruleRows.map((row) => (
+        <Nir1RelatedSceneRow key={row.sceneId} {...row} fetch={fetch} />
+      ))}
     </>
   );
 }

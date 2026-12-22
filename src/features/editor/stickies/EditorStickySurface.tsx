@@ -11,6 +11,7 @@ import {
 } from "react";
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useCurrentProjectId } from "@/features/project/projectStore";
 import {
@@ -315,7 +316,7 @@ export function EditorStickySurface({
       const snapshot = { ...deleted, documentKey: document };
       useGlobalHistoryStore.getState().push({
         kind: "editor",
-        label: "Editor付箋を削除",
+        label: i18next.t("history.stickies.deleted"),
         entityId: sticky.id,
         documentKey: document,
         async undo() {

@@ -207,7 +207,11 @@ import { LinearSceneBlock } from "./LinearSceneBlock";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
-import { announcePersistedBinding, saveScene } from "./editorSaveRegistry";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  announcePersistedBinding,
+  saveScene,
+} from "./editorSaveRegistry";
 import {
   COMPOSITION_QUIET_MS,
   hasPendingForeshadowRefresh,
@@ -305,6 +309,9 @@ function installBridge() {
       },
     ) => {
       if (cmd === "db_execute") return { ok: true, value: { rows: [] } };
+      if (cmd === "narrative_extraction_capture_workspace_binding") {
+        return { ok: true, value: { authorityInstanceId: "1" } };
+      }
       if (cmd === "timelapse_append_batch") {
         for (const event of args?.events ?? []) {
           h.seq += 1;
@@ -453,6 +460,7 @@ afterEach(async () => {
   cleanup();
   await nextFrame();
   _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetTimelapseBodyWriteTailsForTests();
   _resetRecorderForTests();
   delete (window as unknown as { grimodex?: unknown }).grimodex;
@@ -949,7 +957,7 @@ describe("(h) mark 更新の dispatch の扱い（guard の要否の実測、Edi
   it("(3) mark 更新の dispatch は doc.step として履歴に記録され、再生が editor の最終 doc（更新後の baseVersion を含む）と一致する", async () => {
     installBridge();
     setRecorderEnabled(true);
-    await initRecorderForProject(PROJECT_ID);
+    await initRecorderForProject(PROJECT_ID, "/workspace/browser-test.gdx");
     const { editor } = await mountSurface("pane");
     editor.commands.focus("start");
     await nextFrame();

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // DA-2b M (TASK: "拒否のとき … foreshadowStore … が以前と同じ"; DR-DA2B-R3):
 // when the version writer refuses the adoption's revision
@@ -13,33 +13,18 @@ const {
   mockSaveForeshadowAnchors,
   mockSaveSceneContent,
   invokeMock,
-  mockEditor,
+  editorRef,
 } = vi.hoisted(() => {
-  const mockEditor = {
-    state: {
-      selection: { from: 10 },
-      doc: { type: "doc" },
-    },
-    chain: vi.fn(),
-    getJSON: vi.fn().mockReturnValue({ type: "doc", content: [] }),
+  const editorRef: { current: import("@tiptap/core").Editor | null } = {
+    current: null,
   };
-  const chainResult = {
-    command: vi.fn().mockReturnThis(),
-    insertContentAt: vi.fn().mockReturnThis(),
-    setTextSelection: vi.fn().mockReturnThis(),
-    setMark: vi.fn().mockReturnThis(),
-    run: vi.fn(),
-  };
-  mockEditor.chain.mockReturnValue(chainResult);
-
   return {
     mockCreateForeshadowSetup: vi.fn(),
     mockSaveForeshadowAnchors: vi.fn().mockResolvedValue([]),
-    mockSaveSceneContent: vi.fn().mockResolvedValue(undefined),
+    mockSaveSceneContent: vi.fn().mockResolvedValue({ contentVersion: 1 }),
     invokeMock: vi.fn(),
     mockLoadSetups: vi.fn().mockResolvedValue(undefined),
-    mockEditor,
-    chainResult,
+    editorRef,
   };
 });
 
@@ -54,12 +39,18 @@ vi.mock("./api", async (importOriginal) => {
   };
 });
 
-vi.mock("./saveAnchors", () => ({
+vi.mock("./saveAnchors", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./saveAnchors")>()),
   saveForeshadowAnchors: mockSaveForeshadowAnchors,
 }));
 
 vi.mock("@/features/tree/api", () => ({
   saveSceneContent: mockSaveSceneContent,
+  loadSceneFull: vi.fn().mockResolvedValue({
+    projectId: "p-1",
+    version: 0,
+    unplacedBeatsDoc: "[]",
+  }),
   loadSceneContent: vi.fn().mockResolvedValue(null),
   loadSceneContents: vi.fn().mockResolvedValue(new Map()),
 }));
@@ -78,7 +69,7 @@ vi.mock("sonner", () => ({
 
 vi.mock("@/features/editor/editorStore", () => ({
   useEditorStore: {
-    getState: () => ({ editor: mockEditor }),
+    getState: () => ({ editor: editorRef.current }),
   },
 }));
 
@@ -106,6 +97,26 @@ vi.mock("drizzle-orm", () => ({
 
 import { toast } from "sonner";
 import { useForeshadowStore } from "./foreshadowStore";
+import { createBodyTestEditor } from "./foreshadowBody.testSupport";
+import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+
+let unsubscribe: () => void;
+beforeEach(() => {
+  publishCurrentProjectId("p-1");
+  const editor = createBodyTestEditor();
+  editorRef.current = editor;
+  unsubscribe = onSceneVersionHandoff(
+    "scene-ai",
+    () => {},
+    () => ({ editor, version: 0, dirty: false }),
+  );
+});
+afterEach(() => {
+  unsubscribe();
+  editorRef.current?.destroy();
+  editorRef.current = null;
+});
 
 function makeForeshadowItem(version = 0) {
   return {

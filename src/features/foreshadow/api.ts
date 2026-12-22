@@ -7,9 +7,15 @@ import { blockIfUnlicensed } from "@/features/license/gate";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { invoke } from "@/lib/tauri";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
-import { getPromptCatalog } from "@/prompts/index";
+import {
+  englishPromptsPending,
+  ensurePromptsForLanguage,
+  getPromptCatalog,
+} from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -715,11 +721,14 @@ export async function getSceneForeshadowContext(
       .select({
         foreshadowId: foreshadowSetups.foreshadowId,
         sceneTitle: treeNodes.title,
+        nodeType: treeNodes.nodeType,
+        contextMode: treeNodes.contextMode,
       })
       .from(foreshadowSetups)
       .innerJoin(treeNodes, eq(foreshadowSetups.sceneId, treeNodes.id))
       .where(inArray(foreshadowSetups.foreshadowId, payoffIds));
     for (const row of setupSceneRows) {
+      if (isNoteHiddenFromAi(row)) continue;
       if (!(row.foreshadowId in setupSceneByForeshadow)) {
         setupSceneByForeshadow[row.foreshadowId] = row.sceneTitle;
       }
@@ -862,6 +871,7 @@ export async function deleteForeshadow(
 export async function createForeshadowSetup(
   data: Omit<NewForeshadowSetup, "createdAt" | "updatedAt">,
   baseVersion: number,
+  requestId = data.id,
 ): Promise<{ setup: ForeshadowSetupRow; foreshadow: ForeshadowRow }> {
   const projectId = getCurrentProjectId();
   const foreshadow = normalizeForeshadowRow(
@@ -874,7 +884,7 @@ export async function createForeshadowSetup(
             ? { authorityRoute: "interactive-agent-command" as const }
             : {}),
         },
-        data.id,
+        requestId,
       ),
       id: data.id,
       projectId,
@@ -1268,7 +1278,9 @@ export async function detectRelatedCodex(
     const entry = byId.get(m.id);
     if (!entry) continue;
     const summary = (
-      (summaries.has(entry.id) ? summaries.get(entry.id) : entry.summary) ?? ""
+      summaries.has(entry.id)
+        ? (summaries.get(entry.id) ?? "")
+        : summaryPlain(entry.summary ?? "")
     ).trim();
     if (!summary) continue;
     const line = `- ${entry.name}: ${summary}`;
@@ -1305,6 +1317,7 @@ export async function proposePastSetups(
     // ignore
   }
   const _lang = _project?.language ?? "ja";
+  if (englishPromptsPending(_lang)) await ensurePromptsForLanguage(_lang);
 
   const sceneSummary = req.pastScenes
     .slice(0, 30)
@@ -1380,6 +1393,8 @@ export async function evaluateSetupStrength(
   } catch {
     // ignore
   }
+  if (englishPromptsPending(_project?.language ?? "ja"))
+    await ensurePromptsForLanguage(_project?.language ?? "ja");
   const prompt = getPromptCatalog(
     _project?.language ?? "ja",
   ).foreshadow.buildEvaluateSetupStrengthPrompt({
@@ -1470,6 +1485,8 @@ export async function auditChapter(
     // ignore
   }
   const _auditLang = _auditProject?.language ?? "ja";
+  if (englishPromptsPending(_auditLang))
+    await ensurePromptsForLanguage(_auditLang);
 
   const nonEmptyScenes = req.scenes.filter((s) => s.bodyText.trim().length > 0);
   if (nonEmptyScenes.length === 0) return [];

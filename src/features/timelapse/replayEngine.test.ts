@@ -306,6 +306,49 @@ describe("createReplayCursor", () => {
     editor.destroy();
   });
 
+  it.each([true, false])(
+    "handles a partially applied event with keepLastDocOnFailure=%s",
+    (keepLastDocOnFailure) => {
+      const editor = makeEditor("<p>x</p>");
+      const step = (pos: number, text: string) => ({
+        stepType: "replace",
+        from: pos,
+        to: pos,
+        slice: { content: [{ type: "text", text }] },
+      });
+      const events: ReplayEvent[] = [
+        {
+          sequence: 1,
+          domain: "editor",
+          opType: "doc.step",
+          payload: JSON.stringify({ steps: [step(2, "y")] }),
+        },
+        {
+          sequence: 2,
+          domain: "editor",
+          opType: "doc.step",
+          payload: JSON.stringify({ steps: [step(3, "z"), step(99, "!")] }),
+        },
+      ];
+      const cursor = createReplayCursor(
+        editor.schema,
+        editor.state.doc,
+        events,
+        keepLastDocOnFailure ? { keepLastDocOnFailure } : undefined,
+      );
+      cursor.applyUntil(1);
+      expect(cursor.doc.textContent).toBe("xy");
+      expect(cursor.applyNext()).toBe(false);
+      expect(cursor.doc.textContent).toBe(keepLastDocOnFailure ? "xy" : "xyz");
+      expect(cursor.appliedSteps).toBe(keepLastDocOnFailure ? 1 : 2);
+      expect(cursor.focusPos).toBe(keepLastDocOnFailure ? 3 : 4);
+      expect(cursor.failure?.failedAt).toBe(
+        keepLastDocOnFailure ? undefined : 2,
+      );
+      editor.destroy();
+    },
+  );
+
   it("failure halts the cursor", () => {
     const editor = makeEditor("<p>x</p>");
     const cursor = createReplayCursor(editor.schema, editor.state.doc, [

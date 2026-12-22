@@ -8,6 +8,8 @@ import {
   flushQuiescenceParticipantsForScopes,
 } from "./quiescenceParticipants";
 import {
+  _resetMountedDraftsForTests,
+  findMountedDraft,
   useQuiescentDraftParticipant,
   type QuiescentDraftParticipantOptions,
 } from "./useQuiescentDraftParticipant";
@@ -227,5 +229,52 @@ describe("useQuiescentDraftParticipant", () => {
     ]);
     expect(persistB).not.toHaveBeenCalled();
     expect(collectQuiescenceParticipantRecovery()).toEqual([]);
+  });
+});
+
+describe("findMountedDraft", () => {
+  afterEach(() => {
+    _resetMountedDraftsForTests();
+    _resetQuiescenceParticipantsForTests();
+  });
+
+  const draft = (
+    id: string,
+    options: { generation?: number; dirty?: boolean } = {},
+  ) => ({
+    id,
+    enabled: true,
+    isDirty: () => options.dirty ?? true,
+    generation: () => options.generation ?? 1,
+    flush: vi.fn().mockResolvedValue(undefined),
+    discard: vi.fn(),
+    recovery: () => ({ text: id }),
+  });
+
+  it("一致する参加者が無ければ undefined を返す", () => {
+    expect(findMountedDraft("draft-x", 1)).toBeUndefined();
+  });
+
+  it("世代と dirty が合う参加者が 1 件なら返し、外れたら返さない", () => {
+    const { unmount } = renderHook(() =>
+      useQuiescentDraftParticipant(draft("draft-x")),
+    );
+    expect(findMountedDraft("draft-x", 1)).toBeDefined();
+    expect(findMountedDraft("draft-x", 2)).toBeUndefined();
+    unmount();
+    expect(findMountedDraft("draft-x", 1)).toBeUndefined();
+  });
+
+  it("同じ id・世代・dirty の参加者が 2 件なら undefined を返す", () => {
+    renderHook(() => useQuiescentDraftParticipant(draft("draft-x")));
+    renderHook(() => useQuiescentDraftParticipant(draft("draft-x")));
+    expect(findMountedDraft("draft-x", 1)).toBeUndefined();
+  });
+
+  it("dirty でない参加者は数えない", () => {
+    renderHook(() =>
+      useQuiescentDraftParticipant(draft("draft-x", { dirty: false })),
+    );
+    expect(findMountedDraft("draft-x", 1)).toBeUndefined();
   });
 });

@@ -87,7 +87,8 @@ export function buildBenchmarkConfiguration(options) {
     retry: 0,
     collectPss: options.collectPss ?? false,
     sampleIntervalMs,
-    timeoutMs: DEFAULT_TIMEOUT_MS,
+    // 問182で承認: hosted の browser は成功時も最大291秒かかり、300秒での時間切れが発生した。
+    timeoutMs: options.suite === "browser" ? 420_000 : DEFAULT_TIMEOUT_MS,
   };
 }
 
@@ -1310,6 +1311,7 @@ async function main() {
     try {
       preflight = await preflightVitestReport(vitestReportPath);
       const measured = await measureCommand(command.executable, measuredArgs, {
+        timeoutMs: report.configuration.timeoutMs,
         sampleIntervalMs: options.sampleIntervalMs,
         collectPss: options.collectPss ?? false,
       });

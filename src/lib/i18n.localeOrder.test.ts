@@ -12,11 +12,39 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
   install: () => Promise<void>;
 }> = [
   {
+    file: "features/chronicle/chronicleChangeTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chronicle/chronicleChangeTranslations")
+      ).ensureChronicleChangeTranslations(),
+  },
+  {
+    file: "features/codex/stateHistoryI18n.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/stateHistoryI18n")
+      ).ensureStateHistoryTranslations(),
+  },
+  {
+    file: "features/editor/beat/gridBeatWriteNoticeI18n.ts",
+    install: async () =>
+      (
+        await import("@/features/editor/beat/gridBeatWriteNoticeI18n")
+      ).ensureGridBeatWriteNoticeTranslations(),
+  },
+  {
     file: "application/chat/agentRunInterruptTranslations.ts",
     install: async () =>
       (
         await import("@/application/chat/agentRunInterruptTranslations")
       ).ensureAgentRunInterruptTranslations(),
+  },
+  {
+    file: "features/export/zipExport/sessionTasksNoticeText.ts",
+    install: async () =>
+      (
+        await import("@/features/export/zipExport/sessionTasksNoticeText")
+      ).ensureSessionTasksNoticeTranslations(),
   },
   {
     file: "features/import/chatImportNotice.ts",
@@ -73,6 +101,20 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureBodyDeclarationTranslations(),
   },
   {
+    file: "features/chronicle/chronicleActionResultText.ts",
+    install: async () =>
+      (
+        await import("@/features/chronicle/chronicleActionResultText")
+      ).ensureChronicleActionResultTranslations(),
+  },
+  {
+    file: "features/editor/sceneMeta/sceneInterpretationTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/editor/sceneMeta/sceneInterpretationTranslations")
+      ).ensureSceneInterpretationTranslations(),
+  },
+  {
     file: "features/chat/outputTruncationTranslations.ts",
     install: async () =>
       (
@@ -80,11 +122,45 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureOutputTruncationTranslations(),
   },
   {
+    file: "features/codex/identityCorrection/learnedRulesTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/identityCorrection/learnedRulesTranslations")
+      ).ensureLearnedRulesTranslations(),
+  },
+  {
     file: "application/lifecycle/chatStopConfirmTranslations.ts",
     install: async () =>
       (
         await import("@/application/lifecycle/chatStopConfirmTranslations")
       ).ensureChatStopConfirmTranslations(),
+  },
+  {
+    file: "features/chat/cliFailureTranslations.ts",
+    install: async () => {
+      await import("@/features/chat/cliFailureTranslations");
+    },
+  },
+  {
+    file: "features/chat/components/agentApproval/agentApprovalTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chat/components/agentApproval/agentApprovalTranslations")
+      ).ensureAgentApprovalTranslations(),
+  },
+  {
+    file: "features/chat/components/messageStopReasonTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chat/components/messageStopReasonTranslations")
+      ).ensureMessageStopReasonTranslations(),
+  },
+  {
+    file: "features/narrative-extraction/maintenance-ui/structureHealthRecountTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/narrative-extraction/maintenance-ui/structureHealthRecountTranslations")
+      ).ensureStructureHealthRecountTranslations(),
   },
 ];
 

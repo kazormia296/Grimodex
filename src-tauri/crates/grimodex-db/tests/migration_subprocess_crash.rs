@@ -73,6 +73,17 @@ fn subprocess_crash_at_migration_stages_recovers_on_next_open() {
             "killed crash harness should not exit successfully"
         );
 
+        let staging_files = || {
+            fs::read_dir(&workspace)
+                .expect("list workspace")
+                .map(|entry| entry.expect("workspace entry").path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("grimodex.db.migration-"))
+                })
+                .collect::<Vec<_>>()
+        };
         let version_after_kill = live_user_version(&workspace);
         if stage.live_may_already_be_replaced {
             assert!(
@@ -83,10 +94,41 @@ fn subprocess_crash_at_migration_stages_recovers_on_next_open() {
             );
         } else {
             assert_eq!(version_after_kill, LAST_PUBLIC_RELEASE_SCHEMA_VERSION);
+            let files = staging_files();
+            let [staged] = files.as_slice() else {
+                panic!("expected one staged image after {}: {files:?}", stage.label);
+            };
+            assert!(staged.is_file());
+            let id = staged
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("grimodex.db.migration-"))
+                .expect("staging name");
+            assert_eq!(
+                uuid::Uuid::parse_str(id).expect("staging UUID").to_string(),
+                id
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = staged
+                    .metadata()
+                    .expect("staged metadata")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o077, 0, "private until the next migration");
+            }
         }
 
         let reopen = migration_supervisor::open_or_migrate_workspace_db(&workspace)
             .expect("parent reopen after child crash should not error");
+        if !stage.live_may_already_be_replaced {
+            assert!(
+                matches!(reopen, WorkspaceOpenDbOutcome::Migrated { .. }),
+                "{reopen:?}"
+            );
+            assert!(staging_files().is_empty(), "orphan after {}", stage.label);
+        }
         match reopen {
             WorkspaceOpenDbOutcome::Ready {
                 from_schema,

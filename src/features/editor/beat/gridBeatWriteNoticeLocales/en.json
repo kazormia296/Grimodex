@@ -1,0 +1,8 @@
+{
+  "gridBeatWriteNotice": {
+    "changedElsewhere": "The Beat was changed in another window or by another action, or could not be found, so it was not saved. Reopen the scene and try again.",
+    "placed": "This Beat is already placed in the scene body, so it cannot be changed here.",
+    "sceneUnavailable": "This scene was not found or is archived, so the Beat was not saved.",
+    "dataUnreadable": "The saved data could not be read, so the Beat was not saved. Please try again."
+  }
+}

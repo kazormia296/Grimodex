@@ -1,6 +1,7 @@
 import type {
   ChatContextPreparationInput,
   ChatContextPreparationSnapshot,
+  PreparedChatContext,
 } from "./chatContextPreparation";
 import type { ContextWindowUsage } from "@/features/ai-context/contextWindowUsage";
 import type { RecallPromoteSuggestion } from "@/features/chat/chatRecallPromote";
@@ -332,6 +333,7 @@ export interface ChatState {
       _rateLimitRetry?: number;
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;
+      _onCliNoResponse?: (sessionId: string) => boolean;
     },
   ) => Promise<void>;
   buildPromptForCopy: (
@@ -425,6 +427,7 @@ export interface ChatState {
     cacheSegments?: string[];
     volatileTail?: string;
     fullyInjectedIds: string[];
+    injectionExposure?: PreparedChatContext["injectionExposure"];
     contextWindowUsage: ContextWindowUsage | null;
   } | null>;
   clearMessages: () => void;

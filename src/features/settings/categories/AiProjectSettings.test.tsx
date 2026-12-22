@@ -19,6 +19,7 @@ const projectState = vi.hoisted(() => ({
   language: "ja",
   aiPolicy: null as string | null,
   updateField: vi.fn(),
+  updateAiPolicy: vi.fn(),
 }));
 
 vi.mock("react-i18next", () => ({
@@ -39,6 +40,7 @@ vi.mock("../hooks/useProjectSettings", () => ({
     },
     isLoading: false,
     updateField: projectState.updateField,
+    updateAiPolicy: projectState.updateAiPolicy,
   }),
 }));
 
@@ -64,6 +66,7 @@ beforeEach(() => {
   projectState.language = "ja";
   projectState.aiPolicy = null;
   projectState.updateField.mockReset();
+  projectState.updateAiPolicy.mockReset();
 });
 
 function renderSettings(target: "electron" | "web" = "electron") {
@@ -159,9 +162,13 @@ describe("AiProjectSettings damaged AI policy", () => {
     expect(select.value).toBe("custom");
 
     fireEvent.change(select, { target: { value: "full" } });
-    expect(projectState.updateField).toHaveBeenCalledWith(
-      "aiPolicy",
-      expect.stringContaining('"preset":"full"'),
-    );
+    // プリセットの選び直しは、5 つ全部を指定する。
+    expect(projectState.updateAiPolicy).toHaveBeenCalledWith({
+      chat: true,
+      bodyWrite: true,
+      analysis: true,
+      structureWrite: true,
+      knowledgeWrite: true,
+    });
   });
 });

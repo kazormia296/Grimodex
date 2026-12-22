@@ -49,7 +49,11 @@ import { invalidateChronicleToolCache } from "./chronicleToolCache";
 bindLegacyReadHarnessPorts({
   executeRun: (sql, params) =>
     invoke("db_execute", { sql, params, method: "run" }),
-  setTreeState: (state) => useTreeStore.setState(state),
+  setTreeState: (state) =>
+    useTreeStore.setState({
+      ...state,
+      hydratedProjectId: state.projectId || null,
+    }),
   setPhaseState: (state) => usePhaseStore.setState(state),
 });
 
@@ -117,6 +121,61 @@ describe("年表 4 本の legacy の特性（移す前に通し、移した後�
     legacyReadInvokeBridge.reset();
   });
 
+  it("get_chronicle_state：初期状態と読み込み済みの default-project を区別する", async () => {
+    const previous = useTreeStore.getState();
+    const initial = useTreeStore.getInitialState();
+    expect(initial).toMatchObject({
+      projectId: "default-project",
+      hydratedProjectId: null,
+      activeSceneId: "",
+      nodes: [],
+    });
+    const read = (includeSourceBasis: boolean) =>
+      executeTool("get_chronicle_state", "c", {}, undefined, {
+        includeSourceBasis,
+      });
+    try {
+      useTreeStore.setState(initial);
+      const plain = await read(false);
+      expect(plain.summary).toBe("No sceneId and no active scene");
+      expect(plain).not.toHaveProperty("exposure");
+      expect(await read(true)).toStrictEqual(plain);
+
+      const beforeLoad = read(true);
+      useTreeStore.setState({ hydratedProjectId: initial.projectId });
+      expect(await beforeLoad).toStrictEqual(plain);
+      expect(await read(true)).toStrictEqual({ ...plain, exposure: [] });
+
+      const beforeUnload = read(true);
+      useTreeStore.setState({ hydratedProjectId: null });
+      expect(await beforeUnload).toStrictEqual(plain);
+    } finally {
+      useTreeStore.setState(previous);
+    }
+  });
+
+  it.each(["codex_entries", "codex_entry_phases"])(
+    "get_chronicle_state：%s の読みが失敗したら露出欄のないエラー結果を返す",
+    async (table) => {
+      await setLegacyReadWorld(MAIN_S3);
+      const hook = onFirstRead(table, () => {
+        throw new Error("read failed");
+      });
+      const result = await executeTool(
+        "get_chronicle_state",
+        "c",
+        {},
+        undefined,
+        {
+          includeSourceBasis: true,
+        },
+      );
+      expect(hook.fired()).toBe(true);
+      expect(result.error).toBeDefined();
+      expect(result).not.toHaveProperty("exposure");
+    },
+  );
+
   describe("store の読取り位置", () => {
     it("get_event_detail：現在の場面は events の読みの後で読む（events の最中に n-s3 へ切り替えると戦争が見える）", async () => {
       await setLegacyReadWorld(MAIN_S1);
@@ -182,7 +241,7 @@ describe("年表 4 本の legacy の特性（移す前に通し、移した後�
       expect(switched.content.events.map((e) => e.id)).toContain("ev-war");
     });
 
-    it("get_character_timeline：scene_events を読まず secret な出来事を返す", async () => {
+    it("get_character_timeline：scene_events 読みの最中に場面が切り替わっても secret な出来事を返す", async () => {
       await setLegacyReadWorld(MAIN_S1);
       const hook = onFirstRead("scene_events", () =>
         useTreeStore.setState({ activeSceneId: "n-s3" }),
@@ -191,9 +250,34 @@ describe("年表 4 本の legacy の特性（移す前に通し、移した後�
         "get_character_timeline",
         { codexId: "c-mage" },
       );
-      expect(hook.fired()).toBe(false);
+      expect(hook.fired()).toBe(true);
       expect(found.content.events.map((e) => e.id)).toContain("ev-war");
     });
+
+    it.each([
+      ["list_events", {}],
+      ["get_event_detail", { eventId: "ev-meet" }],
+      ["get_character_timeline", { codexId: "c-mage" }],
+    ] as const)(
+      "%s の位置は発言時に固定した場面を使う",
+      async (tool, params) => {
+        await setLegacyReadWorld(MAIN_S1);
+        const context = {
+          currentSceneId: useTreeStore.getState().activeSceneId,
+        };
+        const baseline = await run(tool, params, context);
+        await setLegacyReadWorld(MAIN_S1);
+        const hook = onFirstRead("events", () =>
+          useTreeStore.setState({ activeSceneId: "n-s3" }),
+        );
+        const switched = await run(tool, params, context);
+        expect(hook.fired()).toBe(true);
+        expect(switched.content).toMatchObject({
+          currentScene: { id: "n-s1" },
+        });
+        expect(switched).toEqual(baseline);
+      },
+    );
 
     it("get_chronicle_state：sceneId は最初の await の前に決める（activeSceneId を最初の読みの最中に変えても結果は変わらない）", async () => {
       await setLegacyReadWorld(MAIN_S3);

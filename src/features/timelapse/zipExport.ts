@@ -45,6 +45,7 @@ export interface ChainJsonEvent {
 export function eventsToChainJson(
   events: readonly ChangeEvent[],
 ): ChainJsonEvent[] {
+  // Callers must supply events whose sceneId uses the hashed projection.
   return events.map((ev) => ({
     sequence: ev.sequence,
     timestamp: ev.timestamp,

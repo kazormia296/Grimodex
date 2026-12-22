@@ -523,6 +523,10 @@ describe("SnippetDetailContent — autosave flush on unmount", () => {
         { kind: "snippet", id: "snippet-1" },
         createEditorInstanceId("peer"),
         { kind: "snippet", id: "snippet-1", loadedVersion: 4 },
+        undefined,
+        undefined,
+        undefined,
+        3,
       );
     });
     expect(getByTestId("snippet-detail-title")).toHaveValue("peer title");

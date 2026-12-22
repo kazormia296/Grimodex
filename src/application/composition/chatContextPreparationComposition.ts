@@ -1,3 +1,9 @@
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type {
+  InjectionExposureEvidence,
+  InjectionPromptRender,
+} from "@/features/chat/context/agentRunInjectionExposure";
+import { releasedCodexResolution } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import i18next from "@/lib/i18n";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { markEnd, markStart } from "@/lib/perfLog";
@@ -59,6 +65,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
 import {
   getNode,
+  listNodes,
   loadSceneContent,
   loadSceneContents,
   loadScenesFull,
@@ -66,6 +73,7 @@ import {
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import {
   listCodexContextMetadata,
+  listCodexContextSnapshot,
   listCodexEntriesForContext,
   listCodexEntriesForContextByIds,
   type CodexContextEntry,
@@ -80,6 +88,10 @@ import {
   listPhasesByEntryIds,
 } from "@/features/codex/phaseApi";
 import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
+import {
+  canExposeResolvedCodexIdentity,
+  isCodexContextModeHiddenFromAi,
+} from "@/features/codex/context/codexVisibilityPolicy";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   computeGlobalSceneOrder,
@@ -127,15 +139,26 @@ import { computeSceneThreadContext } from "@/features/plot-threads/sceneThreadTr
 import {
   getSceneForeshadowContext,
   listOpenForeshadowsForContext,
+  type SceneForeshadowContext,
 } from "@/features/foreshadow/api";
 import { listNodeLabels } from "@/features/labels/labelApi";
-import { getPromptCatalog } from "@/prompts/index";
+import { getAgentControlPrompts } from "@/prompts/index";
 
 const PLOT_THREAD_MAX_MARKERS = 24;
 
+/** 送る前に採った、場面の組み立ての入力（同期の値だけ）。 */
+interface CapturedSceneSource {
+  projectId: string;
+  sceneId: string;
+  treeNodes: TreeNodeData[];
+  temporalResolution: CapturedNonSceneContext["temporalResolution"];
+  plotThreads: PlotThreadCapture | undefined;
+  unplacedBeats: UnplacedBeat[];
+}
+
 interface CapturedSceneContext {
   request: Pick<SceneTurnContextRequest, "map" | "activeTab" | "settings">;
-  sourceDeps: SceneContextSourceDeps;
+  source: CapturedSceneSource;
 }
 
 interface CapturedNonSceneContext {
@@ -249,32 +272,150 @@ function cloneTemporalResolution(): CapturedNonSceneContext["temporalResolution"
   };
 }
 
+/** AI から除外されたノートか（hidden と未知の値）。場面以外の node は対象外。 */
+function isHiddenNoteNode(node: {
+  nodeType: string;
+  contextMode?: string | null;
+}): boolean {
+  return (
+    node.nodeType === "note" &&
+    isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned")
+  );
+}
+
+/** AI に渡さないノートの ID と、その題。題は伏線の仕掛け先の照合に使う。 */
+interface HiddenNotes {
+  ids: Set<string>;
+  titles: Set<string>;
+}
+
+/**
+ * 送る前に保存の扱いを 1 回読み、AI に渡さないノートの ID と題を返す。画面の木の
+ * 値も見て、どちらかが除外なら除外とする。保存の一覧が読めない時、または保存に
+ * 無いノートは、除外として扱う。題は保存の行の題を使い、保存の行が無い時だけ
+ * 画面の題で代える。
+ */
+async function resolveHiddenNoteIds(
+  projectId: string,
+  screenNodes: readonly TreeNodeData[],
+): Promise<HiddenNotes> {
+  const notes = screenNodes.filter((node) => node.nodeType === "note");
+  const result: HiddenNotes = { ids: new Set(), titles: new Set() };
+  if (notes.length === 0) return result;
+  let savedById: Map<
+    string,
+    { nodeType: string; title: string; contextMode?: string | null }
+  > | null;
+  try {
+    const rows = await listNodes(projectId);
+    savedById = new Map(rows.map((row) => [row.id, row] as const));
+  } catch {
+    savedById = null;
+  }
+  for (const node of notes) {
+    const saved = savedById?.get(node.id);
+    const excluded =
+      !saved ||
+      saved.nodeType !== "note" ||
+      isHiddenNoteNode(saved) ||
+      isHiddenNoteNode(node);
+    if (!excluded) continue;
+    result.ids.add(node.id);
+    const title = saved ? saved.title : node.title;
+    if (title) result.titles.add(title);
+  }
+  return result;
+}
+
+/**
+ * 除外されたノートの中身を木から消す。題・要旨・意図・時期・本文・別名は空にし、
+ * contextMode は hidden に固定する。木の形（親子・順序）は残す。
+ */
+function redactHiddenNoteNodes(
+  treeNodes: readonly TreeNodeData[],
+  hiddenNoteIds: ReadonlySet<string>,
+): TreeNodeData[] {
+  if (hiddenNoteIds.size === 0) return [...treeNodes];
+  return treeNodes.map((node) =>
+    hiddenNoteIds.has(node.id)
+      ? {
+          ...node,
+          title: "",
+          synopsis: null,
+          intent: null,
+          storyTimeLabel: null,
+          content: "",
+          aliases: null,
+          excludedAliases: null,
+          charCount: 0,
+          contextMode: "hidden",
+        }
+      : node,
+  );
+}
+
+function excludedSceneContext(sceneId: string): SceneContext {
+  return {
+    id: sceneId,
+    title: "",
+    synopsis: undefined,
+    intent: undefined,
+    content: "",
+    contentJson: "",
+    storyTimeLabel: null,
+  };
+}
+
+interface SceneContextLoad {
+  scene: SceneContext;
+  excluded: boolean;
+}
+
+/**
+ * 今の場面の中身を、保存の値で読む。除外のノートは中身を読まず、空の場面を返す。
+ * 保存が読めない・無い時、画面で既知のノートは除外として空で返す。それ以外は
+ * 従来どおり null（送信の失敗）にする。
+ */
 async function fetchSceneContext(
   sceneId: string,
   expectedProjectId: string,
-): Promise<SceneContext | null> {
+  screenNode: TreeNodeData | undefined,
+): Promise<SceneContextLoad | null> {
   let node: Awaited<ReturnType<typeof getNode>>;
-  let content: Awaited<ReturnType<typeof loadSceneContent>>;
   try {
-    [node, content] = await Promise.all([
-      getNode(sceneId),
-      loadSceneContent(sceneId),
-    ]);
+    node = await getNode(sceneId);
   } catch {
+    node = undefined;
+  }
+  if (!node) {
+    if (screenNode?.nodeType === "note") {
+      return { scene: excludedSceneContext(sceneId), excluded: true };
+    }
     return null;
   }
-  if (!node) return null;
   if (node.projectId && node.projectId !== expectedProjectId) {
     throw new Error("scene context project mismatch");
   }
+  if (isHiddenNoteNode(node) || (screenNode && isHiddenNoteNode(screenNode))) {
+    return { scene: excludedSceneContext(sceneId), excluded: true };
+  }
+  let content: Awaited<ReturnType<typeof loadSceneContent>>;
+  try {
+    content = await loadSceneContent(sceneId);
+  } catch {
+    return null;
+  }
   return {
-    id: node.id,
-    title: node.title,
-    synopsis: node.synopsis ?? undefined,
-    intent: node.intent ?? undefined,
-    content: prosemirrorToText(content ?? ""),
-    contentJson: content ?? "",
-    storyTimeLabel: node.storyTimeLabel ?? null,
+    scene: {
+      id: node.id,
+      title: node.title,
+      synopsis: node.synopsis ?? undefined,
+      intent: node.intent ?? undefined,
+      content: prosemirrorToText(content ?? ""),
+      contentJson: content ?? "",
+      storyTimeLabel: node.storyTimeLabel ?? null,
+    },
+    excluded: false,
   };
 }
 
@@ -304,7 +445,7 @@ function buildPublicWebSearchSystemPrompt(input: {
   commandInstruction?: string;
   useHermes: boolean;
 }): string {
-  const control = getPromptCatalog(input.language).agentControl;
+  const control = getAgentControlPrompts(input.language);
   const instruction = input.useHermes
     ? control.webSearchInstructionHermes
     : control.webSearchInstruction;
@@ -420,15 +561,36 @@ async function prepareCapturedScene(
   input: ChatContextPreparationInput,
   captured: CapturedSceneContext,
   authority: ChatContextPreparationAuthority,
+  exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   const sceneId = input.effectiveSceneId;
   if (!sceneId) throw new Error("scene context authority mismatch");
   await assertSessionProject(input);
-  const [scene, project] = await Promise.all([
-    fetchSceneContext(sceneId, input.projectId),
+  const screenNodes = captured.source.treeNodes;
+  const [hiddenNotes, sceneLoad, project] = await Promise.all([
+    resolveHiddenNoteIds(input.projectId, screenNodes),
+    fetchSceneContext(
+      sceneId,
+      input.projectId,
+      screenNodes.find((node) => node.id === sceneId),
+    ),
     fetchRequiredProjectContext(input.projectId),
   ]);
-  if (!scene) throw new Error("required scene context is unavailable");
+  const { ids: hiddenNoteIds, titles: hiddenNoteTitles } = hiddenNotes;
+  if (!sceneLoad) throw new Error("required scene context is unavailable");
+  const sceneExcluded = sceneLoad.excluded || hiddenNoteIds.has(sceneId);
+  const scene = sceneExcluded ? excludedSceneContext(sceneId) : sceneLoad.scene;
+  const sourceDeps = createProductionSceneSourceDeps({
+    projectId: captured.source.projectId,
+    sceneId,
+    excludedSceneId: sceneExcluded ? sceneId : null,
+    treeNodes: redactHiddenNoteNodes(screenNodes, hiddenNoteIds),
+    temporalResolution: captured.source.temporalResolution,
+    plotThreads: captured.source.plotThreads,
+    hiddenNoteIds,
+    hiddenNoteTitles,
+    unplacedBeats: sceneExcluded ? [] : captured.source.unplacedBeats,
+  });
 
   const outgoing = input.outgoingUserMessage.trim();
   const latestUser = [...input.messages]
@@ -472,16 +634,20 @@ async function prepareCapturedScene(
     request,
     {
       scene: createDefaultContextPlannerDeps({
+        ...(AGENT_RUN_NOTIFY_ENABLED && exposure
+          ? { renderPrompt: exposure.renderPrompt }
+          : {}),
         collectRequiredSceneContext: (sourceRequest) =>
           collectSceneContext(
             sourceRequest,
             input.omitUnboundedConversationContext
               ? {
-                  ...captured.sourceDeps,
+                  ...sourceDeps,
                   listSummaries: async () => [],
                   fetchChatRecall: async () => [],
                 }
-              : captured.sourceDeps,
+              : sourceDeps,
+            AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
           ),
       }),
     },
@@ -497,8 +663,13 @@ async function prepareCapturedNonScene(
   input: ChatContextPreparationInput,
   captured: CapturedNonSceneContext,
   authority: ChatContextPreparationAuthority,
+  exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
+  const { ids: hiddenNoteIds } = await resolveHiddenNoteIds(
+    input.projectId,
+    captured.sourceSnapshot.treeNodes,
+  );
   const request = createNonSceneTurnContextRequest({
     requestId: input.requestId,
     purpose: input.purpose,
@@ -527,17 +698,26 @@ async function prepareCapturedNonScene(
     activeSceneId: input.activeSceneId,
     activeProjectId: input.activeProjectId,
     agentToolsAvailable: input.agentToolsAvailable,
-    sourceSnapshot: captured.sourceSnapshot,
+    sourceSnapshot: {
+      ...captured.sourceSnapshot,
+      treeNodes: redactHiddenNoteNodes(
+        captured.sourceSnapshot.treeNodes,
+        hiddenNoteIds,
+      ),
+    },
   });
   const result = await prepareTurn(
     request,
     {
       nonScene: createNonSceneContextPlannerDeps({
         ensureTokenizer,
-        renderPrompt: buildSystemPrompt,
+        renderPrompt:
+          (AGENT_RUN_NOTIFY_ENABLED && exposure?.renderPrompt) ||
+          buildSystemPrompt,
         source: createProductionNonSceneSourceDeps(
           request,
           captured.temporalResolution,
+          AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
         ),
       }),
     },
@@ -707,6 +887,7 @@ async function buildAggregatedScene(input: {
   allNodes?: TreeNodeData[];
   injectBeats: boolean;
   agentMode: boolean;
+  exposure?: InjectionExposureEvidence;
 }): Promise<{
   aggregatedScene: { id: string; title: string; content: string };
   aggregatedDetected: CodexContextEntry[];
@@ -833,8 +1014,13 @@ async function buildAggregatedScene(input: {
       ).catch(
         () => new Map<string, { content: string; unplacedBeatsDoc: string }>(),
       );
-      const resolveCharacterName = (id: string): string | null =>
-        allEntries.find((entry) => entry.id === id)?.name ?? null;
+      const resolveCharacterName = (id: string): string | null => {
+        const name = allEntries.find((entry) => entry.id === id)?.name ?? null;
+        if (AGENT_RUN_NOTIFY_ENABLED && name && input.exposure) {
+          input.exposure.aggregateBeatHasPov = true;
+        }
+        return name;
+      };
       for (const scene of descendants) {
         const { content, unplacedBeatsDoc } = loaded.get(scene.id) ?? {
           content: "",
@@ -893,15 +1079,18 @@ async function buildAggregatedScene(input: {
   };
 }
 
-async function loadMapBoardMarkdown(
-  allEntries: Array<Pick<CodexContextEntry, "id" | "name">>,
-  selection: {
-    enabled: boolean;
-    boardId: string | null;
-    activeBoardId: string | null;
+export async function loadMapBoardMarkdown(
+  eligibleEntries: readonly Pick<CodexContextEntry, "id" | "name">[],
+  selection: SceneTurnContextRequest["map"] & {
     projectId: string;
-    treeNodes: readonly TreeNodeData[];
+    treeNodes: readonly Pick<TreeNodeData, "id" | "title" | "contextMode">[];
+    effectiveIndexEntries: readonly Pick<
+      CodexContextEntry,
+      "id" | "name" | "aliases" | "parentId"
+    >[];
+    excludedAutoIds: ReadonlySet<string>;
   },
+  exposure?: InjectionExposureEvidence,
 ): Promise<string | undefined> {
   if (!selection.enabled) return undefined;
   const boardId = selection.boardId ?? selection.activeBoardId;
@@ -918,11 +1107,49 @@ async function loadMapBoardMarkdown(
       ]);
     if (!board || board.projectId !== selection.projectId) return undefined;
 
-    const treeNodesById = new Map(
-      selection.treeNodes.map((node) => [node.id, node] as const),
+    const endpointIds = new Set(
+      edges.flatMap((edge) => [edge.fromPositionId, edge.toPositionId]),
     );
+    const treeEndpointIds = new Set<string>();
+    for (const pos of positions) {
+      if (
+        (pos.nodeRefType === "scene" || pos.nodeRefType === "note") &&
+        pos.treeNodeId &&
+        endpointIds.has(pos.id)
+      ) {
+        treeEndpointIds.add(pos.treeNodeId);
+      }
+    }
+    const treeTitles = new Map<string, string>();
+    if (treeEndpointIds.size > 0) {
+      const canReference = (node: Pick<TreeNodeData, "contextMode">) =>
+        canExposeResolvedCodexIdentity(
+          node.contextMode ?? "mentioned",
+          "map-reference",
+        );
+      const allowedAtCapture = new Set<string>();
+      for (const node of selection.treeNodes) {
+        if (
+          treeEndpointIds.has(node.id) &&
+          !selection.excludedAutoIds.has(node.id) &&
+          canReference(node)
+        ) {
+          allowedAtCapture.add(node.id);
+        }
+      }
+      const savedNodes = await listNodes(selection.projectId).catch(() => []);
+      for (const node of savedNodes) {
+        if (
+          node.projectId === selection.projectId &&
+          allowedAtCapture.has(node.id) &&
+          canReference(node)
+        ) {
+          treeTitles.set(node.id, node.title);
+        }
+      }
+    }
     const codexById = new Map(
-      allEntries.map((entry) => [entry.id, entry] as const),
+      eligibleEntries.map((entry) => [entry.id, entry] as const),
     );
     const aiBranchById = new Map(
       aiBranches.map((branch) => [branch.id, branch] as const),
@@ -943,12 +1170,9 @@ async function loadMapBoardMarkdown(
     ): ResolvedLabel | null => {
       if (position.nodeRefType === "scene" || position.nodeRefType === "note") {
         if (!position.treeNodeId) return null;
-        const node = treeNodesById.get(position.treeNodeId);
-        if (!node) return null;
-        return {
-          kind: position.nodeRefType,
-          title: node.title || "(untitled)",
-        };
+        const title = treeTitles.get(position.treeNodeId);
+        if (title === undefined) return null;
+        return { kind: position.nodeRefType, title: title || "(untitled)" };
       }
       if (position.nodeRefType === "codex") {
         if (!position.codexEntryId) return null;
@@ -983,6 +1207,17 @@ async function loadMapBoardMarkdown(
       frames,
       positions,
       resolveLabel,
+      frameCodex: {
+        entries: selection.effectiveIndexEntries,
+        eligibleById: codexById,
+      },
+      ...(AGENT_RUN_NOTIFY_ENABLED && exposure
+        ? {
+            onCodexEdge: () => {
+              exposure.mapHasCodex = true;
+            },
+          }
+        : {}),
     });
   } catch {
     return undefined;
@@ -998,6 +1233,7 @@ export async function buildChronicleSnapshotTextForScene(
   sceneCodexIds: string[],
   mentionedCodexIds: string[],
   enabled: boolean,
+  exposure?: InjectionExposureEvidence,
 ): Promise<string | undefined> {
   if (!enabled) return undefined;
   const events = await listEvents(projectId);
@@ -1053,22 +1289,39 @@ export async function buildChronicleSnapshotTextForScene(
       return undefined;
     }
   }
-  return assembleChronicleSnapshotText(
-    dropHiddenCodexFromChronicleInput(args, hidden),
-  );
+  const visible = dropHiddenCodexFromChronicleInput(args, hidden);
+  if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
+    // 人物選定で落ちる候補も含めて、Codex が出た可能性を残す。
+    exposure.chronicleHasCodex = Boolean(
+      visible.sceneCodexIds?.length ||
+      visible.mentionedCodexIds?.length ||
+      visible.participants.length ||
+      visible.events.some((event) => event.primaryCodexId),
+    );
+  }
+  return assembleChronicleSnapshotText(visible);
 }
 
-function snapshotPlotThreadScenes(
+/**
+ * 場面の結びを、送る前に採る（同期）。マーカーは node の ID を残し、題は送る
+ * 時に木から引く。除外のノートのマーカーは、送る時に落とす。
+ */
+interface PlotThreadCapture {
+  unnamed: string;
+  threads: Array<{
+    threadName: string;
+    currentPhases: string[];
+    markers: Array<{ nodeId: string; phaseLabel: string }>;
+  }>;
+}
+
+function capturePlotThreadMemberships(
   sceneId: string,
-  treeNodes: readonly TreeNodeData[],
-): BuildSystemPromptInput["plotThreadScenes"] {
+): PlotThreadCapture | undefined {
   const plotState = usePlotThreadStore.getState();
   const memberships = computeSceneThreadContext(plotState.links, sceneId);
   if (memberships.length === 0) return undefined;
 
-  const titleById = new Map(
-    treeNodes.map((node) => [node.id, node.title] as const),
-  );
   const threadById = new Map(
     plotState.threads.map((thread) => [thread.id, thread] as const),
   );
@@ -1078,27 +1331,68 @@ function snapshotPlotThreadScenes(
     (PLOT_PHASE_TYPES as readonly string[]).indexOf(phase);
   const unnamed = i18next.t("plotThread.unnamed", "（無名）");
 
-  return [...memberships]
-    .sort((left, right) =>
-      cmpKeys(
-        threadById.get(left.threadId)?.sortOrder ?? "",
-        threadById.get(right.threadId)?.sortOrder ?? "",
-      ),
-    )
-    .map((membership) => ({
-      threadName: threadById.get(membership.threadId)?.name?.trim() || unnamed,
-      currentPhases: membership.currentPhases.map(phaseLabel),
-      markers: [...membership.others]
-        .sort(
-          (left, right) =>
-            phaseRank(left.phaseType) - phaseRank(right.phaseType),
-        )
-        .slice(0, PLOT_THREAD_MAX_MARKERS)
-        .map((other) => ({
-          title: titleById.get(other.nodeId) ?? unnamed,
-          phaseLabel: phaseLabel(other.phaseType),
-        })),
-    }));
+  return {
+    unnamed,
+    threads: [...memberships]
+      .sort((left, right) =>
+        cmpKeys(
+          threadById.get(left.threadId)?.sortOrder ?? "",
+          threadById.get(right.threadId)?.sortOrder ?? "",
+        ),
+      )
+      .map((membership) => ({
+        threadName:
+          threadById.get(membership.threadId)?.name?.trim() || unnamed,
+        currentPhases: membership.currentPhases.map(phaseLabel),
+        markers: [...membership.others]
+          .sort(
+            (left, right) =>
+              phaseRank(left.phaseType) - phaseRank(right.phaseType),
+          )
+          .map((other) => ({
+            nodeId: other.nodeId,
+            phaseLabel: phaseLabel(other.phaseType),
+          })),
+      })),
+  };
+}
+
+function buildPlotThreadScenes(
+  capture: PlotThreadCapture | undefined,
+  treeNodes: readonly TreeNodeData[],
+  hiddenNoteIds: ReadonlySet<string>,
+): BuildSystemPromptInput["plotThreadScenes"] {
+  if (!capture) return undefined;
+  const titleById = new Map(
+    treeNodes.map((node) => [node.id, node.title] as const),
+  );
+  return capture.threads.map((thread) => ({
+    threadName: thread.threadName,
+    currentPhases: thread.currentPhases,
+    markers: thread.markers
+      .filter((marker) => !hiddenNoteIds.has(marker.nodeId))
+      .slice(0, PLOT_THREAD_MAX_MARKERS)
+      .map((marker) => ({
+        title: titleById.get(marker.nodeId) ?? capture.unnamed,
+        phaseLabel: marker.phaseLabel,
+      })),
+  }));
+}
+
+/** 除外のノートの題が、今の場面の伏線の仕掛け先として出ないようにする。 */
+function withoutHiddenSetupTitles(
+  foreshadow: SceneForeshadowContext,
+  hiddenTitles: ReadonlySet<string>,
+): SceneForeshadowContext {
+  if (hiddenTitles.size === 0) return foreshadow;
+  return {
+    ...foreshadow,
+    payoffs: foreshadow.payoffs.map((payoff) =>
+      payoff.setupSceneTitle && hiddenTitles.has(payoff.setupSceneTitle)
+        ? { ...payoff, setupSceneTitle: null }
+        : payoff,
+    ),
+  };
 }
 
 function captureTreeNodes(
@@ -1122,14 +1416,29 @@ function captureTreeNodes(
 function createProductionSceneSourceDeps(input: {
   projectId: string;
   sceneId: string;
+  /** 今の場面が「AI から除外」のノートなら、その ID。それ以外は null。 */
+  excludedSceneId: string | null;
+  /** 送る前に、除外のノートの中身を消した木。 */
   treeNodes: TreeNodeData[];
   temporalResolution: CapturedNonSceneContext["temporalResolution"];
-  plotThreadScenes: BuildSystemPromptInput["plotThreadScenes"];
+  plotThreads: PlotThreadCapture | undefined;
+  hiddenNoteIds: ReadonlySet<string>;
+  /** 除外のノートの保存の題。伏線の仕掛け先と照合して、出さないために使う。 */
+  hiddenNoteTitles: ReadonlySet<string>;
   unplacedBeats: UnplacedBeat[];
 }): SceneContextSourceDeps {
+  const plotThreadScenes =
+    input.excludedSceneId === null
+      ? buildPlotThreadScenes(
+          input.plotThreads,
+          input.treeNodes,
+          input.hiddenNoteIds,
+        )
+      : undefined;
   return createSceneContextSourceDeps({
     listCodexEntries: listCodexEntriesForContext,
     listCodexContextMetadata,
+    listCodexContextSnapshot,
     listCodexEntriesByIds: listCodexEntriesForContextByIds,
     listTreeNodes: (projectId) =>
       projectId === input.projectId ? input.treeNodes : [],
@@ -1151,8 +1460,18 @@ function createProductionSceneSourceDeps(input: {
     getUnplacedBeats: (sceneId) =>
       sceneId === input.sceneId ? input.unplacedBeats : [],
     listSummaries: chatApi.listSummaries,
-    listNodeLabels,
-    getSceneForeshadow: getSceneForeshadowContext,
+    // 除外のノートのラベルと伏線は、そのノートに付いた情報なので送らない。
+    listNodeLabels: (nodeId) =>
+      nodeId === input.excludedSceneId
+        ? Promise.resolve([])
+        : listNodeLabels(nodeId),
+    getSceneForeshadow: async (sceneId) =>
+      sceneId === input.excludedSceneId
+        ? { setups: [], payoffs: [] }
+        : withoutHiddenSetupTitles(
+            await getSceneForeshadowContext(sceneId),
+            input.hiddenNoteTitles,
+          ),
     listOpenForeshadows: listOpenForeshadowsForContext,
     fetchSemanticRecall,
     fetchChatRecall,
@@ -1161,20 +1480,24 @@ function createProductionSceneSourceDeps(input: {
         ? loadMentionedScenes([...ids], currentSceneId, input.treeNodes)
         : Promise.resolve([]),
     listCodexRelations,
-    loadMapBoardMarkdown: (request, entries) =>
-      loadMapBoardMarkdown(entries, {
-        enabled: request.map.enabled,
-        boardId: request.map.boardId,
-        activeBoardId: request.map.activeBoardId,
-        projectId: request.projectId,
-        treeNodes: input.treeNodes,
-      }),
+    loadMapBoardMarkdown: (request, entries, visibility, exposure) =>
+      loadMapBoardMarkdown(
+        entries,
+        {
+          ...request.map,
+          ...visibility,
+          projectId: request.projectId,
+          treeNodes: input.treeNodes,
+        },
+        exposure,
+      ),
     buildChronicleSnapshot: ({
       request,
       language,
       codexNames,
       sceneCodexIds,
       mentionedCodexIds,
+      exposure,
     }) =>
       buildChronicleSnapshotTextForScene(
         request.projectId,
@@ -1185,10 +1508,11 @@ function createProductionSceneSourceDeps(input: {
         sceneCodexIds,
         mentionedCodexIds,
         request.settings.chronicleEnabled,
+        exposure,
       ),
     buildPlotThreadScenes: (projectId, sceneId) =>
       projectId === input.projectId && sceneId === input.sceneId
-        ? input.plotThreadScenes
+        ? plotThreadScenes
         : undefined,
     markStart,
     markEnd,
@@ -1202,7 +1526,7 @@ function captureSceneContext(
   if (!sceneId) throw new Error("scene context authority mismatch");
   const treeNodes = captureTreeNodes(input.projectId, false);
   const temporalResolution = cloneTemporalResolution();
-  const plotThreadScenes = snapshotPlotThreadScenes(sceneId, treeNodes);
+  const plotThreads = capturePlotThreadMemberships(sceneId);
   const unplacedBeats = useUnplacedBeatsStore
     .getState()
     .getBeats(sceneId)
@@ -1216,25 +1540,30 @@ function captureSceneContext(
       activeTab: focusedContextTab(),
       settings: contextSettings(),
     },
-    sourceDeps: createProductionSceneSourceDeps({
+    source: {
       projectId: input.projectId,
       sceneId,
       treeNodes,
       temporalResolution,
-      plotThreadScenes,
+      plotThreads,
       unplacedBeats,
-    }),
+    },
   };
 }
 
 function createProductionNonSceneSourceDeps(
   request: NonSceneTurnContextRequest,
   temporalResolution: CapturedNonSceneContext["temporalResolution"],
+  exposure?: InjectionExposureEvidence,
 ): NonSceneContextSourceDeps {
   return createNonSceneContextSourceDeps({
+    ...(AGENT_RUN_NOTIFY_ENABLED && exposure
+      ? { injectionExposure: exposure }
+      : {}),
     fetchProjectContext: fetchRequiredProjectContext,
     listCodexEntries: listCodexEntriesForContext,
     listCodexContextMetadata,
+    listCodexContextSnapshot,
     listCodexEntriesByIds: listCodexEntriesForContextByIds,
     getTemporalResolution: (projectId) => {
       if (projectId !== request.projectId) {
@@ -1258,18 +1587,24 @@ function createProductionNonSceneSourceDeps(
       );
     },
     getSnippet,
-    buildAggregatedScene,
+    buildAggregatedScene:
+      AGENT_RUN_NOTIFY_ENABLED && exposure
+        ? (input) => buildAggregatedScene({ ...input, exposure })
+        : buildAggregatedScene,
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
     listContextDetails: listContextDetailsByEntryIds,
-    loadMapBoardMarkdown: (sourceRequest, entries) =>
-      loadMapBoardMarkdown(entries, {
-        enabled: sourceRequest.map.enabled,
-        boardId: sourceRequest.map.boardId,
-        activeBoardId: sourceRequest.map.activeBoardId,
-        projectId: sourceRequest.projectId,
-        treeNodes: sourceRequest.sourceSnapshot.treeNodes,
-      }),
+    loadMapBoardMarkdown: (sourceRequest, entries, visibility) =>
+      loadMapBoardMarkdown(
+        entries,
+        {
+          ...sourceRequest.map,
+          ...visibility,
+          projectId: sourceRequest.projectId,
+          treeNodes: sourceRequest.sourceSnapshot.treeNodes,
+        },
+        exposure,
+      ),
   });
 }
 
@@ -1380,6 +1715,45 @@ function resolveCapturedSnapshot(
   return resolved;
 }
 
+type TrackedInjection = {
+  evidence: InjectionExposureEvidence;
+  renderPrompt: typeof buildSystemPrompt;
+  lastRender?: InjectionPromptRender;
+};
+
+function trackInjection(): TrackedInjection {
+  const evidence: InjectionExposureEvidence = {
+    basis: new Map(),
+    children: new Map(),
+    referenceDetails: new Set(),
+    read(entries, resolved, phases) {
+      for (const entry of entries) {
+        const state = resolved.get(entry.id);
+        evidence.basis.set(entry.id, {
+          entryVersion: entry.version,
+          released:
+            releasedCodexResolution(entry.contextMode, state) !== undefined,
+          appliedPhases: (state?.appliedPhaseIds ?? []).map((phaseId) => ({
+            phaseId,
+            phaseVersion: phases
+              .get(entry.id)
+              ?.find((phase) => phase.id === phaseId)?.version,
+          })),
+        });
+      }
+    },
+  };
+  const tracked: TrackedInjection = {
+    evidence,
+    renderPrompt(input) {
+      const result = buildSystemPrompt(input);
+      tracked.lastRender = { input, result };
+      return result;
+    },
+  };
+  return tracked;
+}
+
 export const chatContextPreparationComposition: ChatContextPreparationPort = {
   capture: capturePreparationSnapshot,
   prepare(input, snapshot) {
@@ -1387,14 +1761,45 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
     if (captured.kind === "public-web") {
       return preparePublicWebContext(input, captured.authority);
     }
-    if (captured.kind === "scene") {
-      return prepareCapturedScene(input, captured.captured, captured.authority);
+    const exposure =
+      AGENT_RUN_NOTIFY_ENABLED && input.purpose === "send"
+        ? trackInjection()
+        : undefined;
+    const prepared =
+      captured.kind === "scene"
+        ? prepareCapturedScene(
+            input,
+            captured.captured,
+            captured.authority,
+            exposure,
+          )
+        : prepareCapturedNonScene(
+            input,
+            captured.captured,
+            captured.authority,
+            exposure,
+          );
+    if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
+      return prepared.then(async (result) => {
+        try {
+          const { collectInjectionExposure } =
+            await import("@/features/chat/context/agentRunInjectionExposure");
+          return {
+            ...result,
+            injectionExposure: collectInjectionExposure(
+              exposure.evidence,
+              exposure.lastRender,
+            ),
+          };
+        } catch {
+          return {
+            ...result,
+            injectionExposure: { items: [], unrecorded: true },
+          };
+        }
+      });
     }
-    return prepareCapturedNonScene(
-      input,
-      captured.captured,
-      captured.authority,
-    );
+    return prepared;
   },
   isAuthorityCurrent,
 };

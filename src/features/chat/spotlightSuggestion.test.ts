@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { computeSpotlightCandidates, _internals } from "./spotlightSuggestion";
 import type { CodexEntry } from "@/features/codex/api";
 
@@ -133,6 +134,15 @@ describe("computeSpotlightCandidates", () => {
     });
     const candidates = computeSpotlightCandidates([], [e], new Set());
     expect(Array.from(candidates)).toEqual(["promoted"]);
+  });
+
+  it("includes a candidate whose document summary has an empty paragraph", () => {
+    const e = entry({
+      id: "empty-summary",
+      content: doc(LONG_TEXT),
+      summary: summaryDocFromPlain(""),
+    });
+    expect([...computeSpotlightCandidates([], [e], new Set())]).toEqual([e.id]);
   });
 
   it("ranks higher score first when capping", () => {

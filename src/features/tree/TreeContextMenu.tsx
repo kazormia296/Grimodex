@@ -54,7 +54,7 @@ interface TreeContextMenuProps {
  */
 export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
   const { t } = useTranslation();
-  const { deleteNode, setStatus, createNode } = useTreeStore();
+  const { deleteNodes, setStatus, createNode } = useTreeStore();
   const selectedIds = useTreeStore((s) => s.selectedIds);
   const allNodes = useTreeStore((s) => s.nodes);
   const allLabels = useLabelStore((s) => s.labels);
@@ -90,18 +90,12 @@ export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
   );
 
   async function handleToggleLabel(labelId: string) {
-    const hasLabel = assignedLabelIds.includes(labelId);
-    const labelStore = useLabelStore.getState();
+    // 手元の一覧からは作らず、今回の 1 件の付け外しだけを書く。
+    const changes = assignedLabelIds.includes(labelId)
+      ? { remove: [labelId] }
+      : { add: [labelId] };
     for (const id of targetIds) {
-      const current = labelStore.nodeLabels[id] ?? [];
-      const next = hasLabel
-        ? current.filter((x) => x !== labelId)
-        : current.includes(labelId)
-          ? current
-          : [...current, labelId];
-      if (next !== current) {
-        await labelStore.setNodeLabels(id, next);
-      }
+      await useLabelStore.getState().changeNodeLabels(id, changes);
     }
   }
 
@@ -112,9 +106,8 @@ export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
   }
 
   async function handleDelete() {
-    for (const id of targetIds) {
-      await deleteNode(id).catch(() => {});
-    }
+    // 対象を一括で、ゲートに 1 回だけ確かめる（件数 0 なら確認なし）。
+    await deleteNodes(targetIds).catch(() => {});
   }
 
   const isScene = node.nodeType === "scene";

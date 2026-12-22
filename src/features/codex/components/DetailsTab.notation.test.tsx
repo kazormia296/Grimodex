@@ -59,6 +59,11 @@ const state = vi.hoisted(() => ({
   },
 }));
 
+vi.mock("../phaseApi", () => ({
+  getPhase: async (id: string) =>
+    id === state.phase.id ? state.phase : undefined,
+}));
+
 vi.mock("../phaseStore", () => ({
   usePhaseStore: Object.assign(
     (selector: (value: unknown) => unknown) => selector(state.phaseState),
@@ -69,6 +74,8 @@ vi.mock("../phaseStore", () => ({
 vi.mock("../codexStore", () => {
   const codexState = {
     entries: [],
+    selectedEntry: null,
+    completionTargets: [],
     previewPhaseByEntry: {},
     setPreviewPhase: () => {},
   };
@@ -125,6 +132,7 @@ function setPhaseContent(contentOverride: string) {
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
+  state.phase = phase;
   state.phaseState = {
     phasesByEntry: { "entry-1": [phase] },
     detailOverrides: {},
@@ -165,6 +173,8 @@ async function openAndType(contentOverride: string) {
   render(
     <DetailsTab
       entry={entry}
+      summaryOwner={{ projectId: entry.projectId, workspace: null }}
+      draftContextModeRef={{ current: entry.contextMode }}
       summary={entry.summary ?? ""}
       onSummaryChange={vi.fn()}
       onContentChange={onContentChange}

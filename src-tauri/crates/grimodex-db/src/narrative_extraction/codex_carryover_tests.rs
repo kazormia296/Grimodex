@@ -727,6 +727,237 @@ fn counts_fields_by_revision_author_and_compares_with_the_immediately_prior_revi
 }
 
 #[test]
+fn rule_revisions_update_only_the_binding_key_until_an_edit_is_recorded() {
+    let db = fixture(|conn| {
+        target_run(conn, "run", NEW, true)?;
+        let x = create_new(Value::Null);
+        let y = bind_existing("K0002", &[], json!({"kind":"leave"}));
+        let z = unresolved(&["K0001", "K0002"]);
+
+        entity(conn, "run", "rule-y", OLD, &payload("Rule", x.clone()))?;
+        revision(
+            conn,
+            "rule-y",
+            2,
+            "identity-correction-extraction",
+            &payload("Rule", y.clone()),
+        )?;
+        decide(
+            conn,
+            "rule-y",
+            2,
+            (NEW, "rule-y"),
+            "rejected",
+            "human",
+            json!({}),
+        )?;
+
+        entity(
+            conn,
+            "run",
+            "rule-reapply",
+            OLD,
+            &payload("Reapply", x.clone()),
+        )?;
+        revision(
+            conn,
+            "rule-reapply",
+            2,
+            "identity-correction-extraction",
+            &payload("Reapply", y.clone()),
+        )?;
+        revision(
+            conn,
+            "rule-reapply",
+            3,
+            "identity-correction-reapply",
+            &payload("Reapply", x.clone()),
+        )?;
+        decide(
+            conn,
+            "rule-reapply",
+            3,
+            (NEW, "reapply"),
+            "rejected",
+            "human",
+            json!({}),
+        )?;
+
+        entity(
+            conn,
+            "run",
+            "rule-author-binding",
+            OLD,
+            &payload("Edit", x.clone()),
+        )?;
+        revision(
+            conn,
+            "rule-author-binding",
+            2,
+            "identity-correction-extraction",
+            &payload("Edit", y.clone()),
+        )?;
+        revision(
+            conn,
+            "rule-author-binding",
+            3,
+            RESOLVE,
+            &payload("Edit", z.clone()),
+        )?;
+        decide(
+            conn,
+            "rule-author-binding",
+            3,
+            (NEW, "author-binding"),
+            "rejected",
+            "human",
+            json!({}),
+        )?;
+
+        entity(
+            conn,
+            "run",
+            "rule-author-then-system",
+            OLD,
+            &payload("Author", x.clone()),
+        )?;
+        revision(
+            conn,
+            "rule-author-then-system",
+            2,
+            "identity-correction-extraction",
+            &payload("Author", y.clone()),
+        )?;
+        revision(
+            conn,
+            "rule-author-then-system",
+            3,
+            DIALOG,
+            &payload("Author edit", y.clone()),
+        )?;
+        revision(
+            conn,
+            "rule-author-then-system",
+            4,
+            "identity-correction-reapply",
+            &payload("Author edit", x.clone()),
+        )?;
+        decide(
+            conn,
+            "rule-author-then-system",
+            4,
+            (NEW, "author-system"),
+            "rejected",
+            "human",
+            json!({}),
+        )?;
+
+        for (id, binding) in [("sibling-rule", x.clone()), ("sibling-x", x.clone())] {
+            entity(conn, "run", id, OLD, &payload("Sibling", binding.clone()))?;
+            if id == "sibling-rule" {
+                revision(
+                    conn,
+                    id,
+                    2,
+                    "identity-correction-extraction",
+                    &payload(
+                        "Sibling",
+                        bind_existing("K0002", &[], json!({"kind":"leave"})),
+                    ),
+                )?;
+            }
+            let revision_number = if id == "sibling-rule" { 2 } else { 1 };
+            decide(
+                conn,
+                id,
+                revision_number,
+                (NEW, id),
+                "rejected",
+                "human",
+                json!({}),
+            )?;
+        }
+        Ok(())
+    });
+
+    let result = output(&db);
+    let by_id: HashMap<_, _> = result["judgments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|judgment| (judgment["source"]["proposalId"].as_str().unwrap(), judgment))
+        .collect();
+    assert_eq!(by_id["rule-y"]["key"]["binding"]["entryId"], "entry-a");
+    assert_eq!(
+        by_id["rule-reapply"]["key"]["binding"],
+        json!({"kind":"create-new"})
+    );
+    assert_eq!(
+        by_id["rule-author-binding"]["key"]["binding"]["entryId"],
+        "entry-a"
+    );
+    assert_eq!(
+        by_id["rule-author-binding"]["edits"]["binding"],
+        json!({"kind":"unresolved","entryIds":["entry-a","entry-z"]})
+    );
+    assert_eq!(
+        by_id["rule-author-then-system"]["key"]["binding"]["entryId"],
+        "entry-a"
+    );
+    assert_ne!(
+        by_id["sibling-rule"]["key"]["binding"],
+        by_id["sibling-x"]["key"]["binding"]
+    );
+}
+
+#[test]
+fn reverted_rule_child_deduplicates_with_an_unchanged_sibling_key() {
+    let db = fixture(|conn| {
+        target_run(conn, "run", NEW, true)?;
+        let x = create_new(Value::Null);
+        let y = bind_existing("K0002", &[], json!({"kind":"leave"}));
+        entity(conn, "run", "a-returned", OLD, &payload("Same", x.clone()))?;
+        revision(
+            conn,
+            "a-returned",
+            2,
+            "identity-correction-extraction",
+            &payload("Same", y),
+        )?;
+        revision(
+            conn,
+            "a-returned",
+            3,
+            "identity-correction-reapply",
+            &payload("Same", x.clone()),
+        )?;
+        decide(
+            conn,
+            "a-returned",
+            3,
+            (NEW, "returned"),
+            "rejected",
+            "human",
+            json!({}),
+        )?;
+
+        entity(conn, "run", "b-unchanged", OLD, &payload("Same", x))?;
+        decide(
+            conn,
+            "b-unchanged",
+            1,
+            (NEW, "unchanged"),
+            "rejected",
+            "human",
+            json!({}),
+        )
+    });
+
+    let result = output(&db);
+    assert_eq!(proposal_ids(&result), ["a-returned"]);
+}
+
+#[test]
 fn deduplicates_resolved_keys_skips_nonjudgments_and_shadows_unreturnable_edits() {
     let db = fixture(|conn| {
         target_run(conn, "old", OLD, true)?;

@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import {
@@ -22,6 +24,7 @@ import {
 } from "../editorSaveRegistry";
 import { useEditorSessionStore } from "../editorSessionStore";
 import { useTabStore } from "../tabStore";
+import * as documents from "./editorDocumentRegistry";
 import { registerEditorDocument } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
 import {
@@ -398,6 +401,152 @@ describe("split inline-AI start", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])(
+    "分割で表示後に決着しても同じ提案を再表示しない（保持=%s）",
+    async (priority) => {
+      const { editor } = openPane();
+      openPane();
+      useTabStore.setState({
+        tabs: [tab],
+        secondaryTabs: [tab],
+        activeTabId: key.id,
+        secondaryActiveTabId: key.id,
+        secondaryGroupOpen: true,
+        activeGroupIndex: 0,
+      });
+      // tabStore は重複タブを正規化するため、同じ場面が両面に見える条件を固定する。
+      vi.spyOn(documents, "isSceneDisplayedInBothGroups").mockReturnValue(true);
+      let finish!: (shown: boolean) => void;
+      const showProvidedText = vi.fn(() => {
+        useInlineAiStore.setState({
+          status: "diffShown",
+          stagingId: "split",
+          activeEditor: editor,
+        });
+        return new Promise<boolean>((resolve) => {
+          finish = resolve;
+        });
+      });
+      const diff = {
+        showProvidedText,
+        accept: vi.fn(),
+        rejectOrAbort: vi.fn(),
+        getActiveStagingId: () => null,
+      };
+      const hook = renderHook(() =>
+        useAgentProseStaging(editor, key.id, diff, 0),
+      );
+      cleanup.push(hook.unmount);
+      const state = useProseStagingStore.getState;
+      const scope = {
+        sceneId: key.id,
+        documentKey: encodeDocumentKey(key),
+        projectionKey: null,
+        groupIndex: 0 as const,
+      };
+      const proposal = {
+        sceneId: key.id,
+        stagingId: "split",
+        mode: "append",
+        text: "追加",
+      } as const;
+      await act(async () => {
+        if (priority) {
+          const hold = acquireReproposalPriority(scope, "split")!;
+          hold.handOff(proposal, scope, state().resurfaceNonce);
+        } else state().enqueue(proposal);
+      });
+      await act(async () => {});
+      expect(showProvidedText).toHaveBeenCalledOnce();
+      if (!priority) expect(state().pending).toBe(proposal);
+      await act(async () => finish(true));
+      expect(state().pending).toBeNull();
+      expect(state().reproposalHold).toBeNull();
+      await act(async () => useInlineAiStore.getState().reset());
+      expect(showProvidedText).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("StrictMode で同じペインが再取得した保持を初回の cleanup で解かない", () => {
+    const { editor } = openPane();
+    const state = useProseStagingStore.getState;
+    const acquire = () =>
+      acquireReproposalPriority(
+        {
+          sceneId: key.id,
+          documentKey: encodeDocumentKey(key),
+          projectionKey: null,
+          groupIndex: 0,
+        },
+        "single",
+      )!;
+    const first = acquire();
+    const leave = vi.spyOn(first, "leave");
+    const hook = renderHook(
+      () => {
+        const diff = useInlineAiDiff(editor, 0, undefined, key);
+        useAgentProseStaging(editor, key.id, diff, 0);
+        useLayoutEffect(() => {
+          if (!state().reproposalHold) acquire();
+        }, []);
+      },
+      { reactStrictMode: true },
+    );
+    const second = state().reproposalHold!;
+    expect(second.token).not.toBe(first.token);
+    const [owner] = leave.mock.calls[0];
+    expect(owner.awaiting).toBe(second);
+    first.leave(owner);
+    expect(state().reproposalHold).toBe(second);
+    hook.unmount();
+    expect(state().reproposalHold).toBeNull();
+    expect(state().lastReleaseReason).toBe("left-scene");
+  });
+
+  it.each([true, false])(
+    "単画面の表示の決着で解き、別ペインの cleanup では解かない（成功=%s）",
+    async (started) => {
+      const { editor } = openPane();
+      const other = openPane();
+      const scope = {
+        sceneId: key.id,
+        documentKey: encodeDocumentKey(key),
+        projectionKey: null,
+        groupIndex: 0 as const,
+      };
+      const diff = {
+        showProvidedText: vi.fn(async () => started),
+        accept: vi.fn(),
+        rejectOrAbort: vi.fn(),
+        getActiveStagingId: () => null,
+      };
+      const state = useProseStagingStore.getState;
+      const hook = renderHook(() =>
+        useAgentProseStaging(editor, key.id, diff, 0),
+      );
+      cleanup.push(hook.unmount);
+      const sibling = renderHook(() =>
+        useAgentProseStaging(other.editor, key.id, diff, 1),
+      );
+      await act(async () => {
+        acquireReproposalPriority(scope, "single");
+      });
+      sibling.unmount();
+      expect(state().reproposalHold).not.toBeNull();
+      await act(async () =>
+        state().enqueue({
+          stagingId: "single",
+          sceneId: key.id,
+          mode: "append",
+          text: "追加",
+        }),
+      );
+      expect(diff.showProvidedText).toHaveBeenCalledOnce();
+      expect(state().lastReleaseReason).toBe(started ? "shown" : "show-failed");
+      expect(state().reproposalHold).toBeNull();
+    },
+  );
+
   it("drops a replace proposal that could not start, so it cannot reappear", async () => {
     const primary = openPane();
     const secondary = openPane(
@@ -450,69 +599,6 @@ describe("split inline-AI start", () => {
     expect(primary.editor.getText()).toBe("本文");
     expect(secondary.editor.getText()).toBe("本文も本文");
   });
-
-  it.each(["save recovery", "document change"] as const)(
-    "retries a failed split proposal only after %s",
-    async (recovery) => {
-      const primary = openPane();
-      const secondary = openPane(
-        vi.fn(async () => {}).mockRejectedValueOnce(new Error("save failed")),
-      );
-      if (recovery === "save recovery") {
-        useEditorSessionStore.getState().setDocumentDirty(key, true);
-      }
-      useTabStore.setState({
-        tabs: [tab],
-        secondaryTabs: [tab],
-        activeTabId: key.id,
-        secondaryActiveTabId: key.id,
-        secondaryGroupOpen: true,
-        activeGroupIndex: 1,
-      });
-      const primaryHook = renderHook(() => {
-        const diff = useInlineAiDiff(primary.editor, 0, undefined, key);
-        return useAgentProseStaging(primary.editor, key.id, diff, 0);
-      });
-      cleanup.push(primaryHook.unmount);
-      const recipient = renderHook(() => {
-        const diff = useInlineAiDiff(secondary.editor, 1, undefined, key);
-        return useAgentProseStaging(secondary.editor, key.id, diff, 1);
-      });
-      cleanup.push(recipient.unmount);
-      const proposal = {
-        stagingId: "proposal",
-        sceneId: key.id,
-        text: "追加",
-        mode: "append",
-      } as const;
-      vi.spyOn(toast, "error").mockImplementation(() => "");
-      await act(async () => useProseStagingStore.getState().enqueue(proposal));
-      expect(primary.save).toHaveBeenCalledOnce();
-      expect(secondary.save).toHaveBeenCalledOnce();
-      expect(useInlineAiStore.getState().status).toBe("idle");
-      expect(useProseStagingStore.getState().pending).toBe(proposal);
-      expect(toast.error).not.toHaveBeenCalled();
-
-      await act(async () => {
-        secondary.editor.commands.setTextSelection(2);
-      });
-      expect(secondary.save).toHaveBeenCalledOnce();
-      await act(async () => {
-        if (recovery === "save recovery") {
-          useEditorSessionStore.getState().setDocumentDirty(key, false);
-        } else {
-          secondary.editor.commands.setContent("<p>変更した本文</p>");
-        }
-      });
-      await waitFor(() =>
-        expect(useProseStagingStore.getState().pending).toBeNull(),
-      );
-      expect(secondary.save).toHaveBeenCalledTimes(2);
-      expect(useInlineAiStore.getState().activeEditor).toBe(secondary.editor);
-      expect(secondary.editor.getText()).toContain("追加");
-      expect(primary.editor.getText()).toBe("本文");
-    },
-  );
 });
 
 it("routes staging to the active group only when that group displays the scene", () => {

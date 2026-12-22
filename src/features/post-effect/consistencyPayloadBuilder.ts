@@ -17,10 +17,7 @@ import {
   listPhasesByEntryIds,
   listDetailOverridesByPhaseIds,
 } from "@/features/codex/phaseApi";
-import {
-  canIncludeResolvedCodexContext,
-  materializeResolvedCodexContext,
-} from "@/features/codex/context/resolvedCodexContext";
+import { canIncludeResolvedCodexContext } from "@/features/codex/context/resolvedCodexContext";
 import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import {
   closeResolvedCodexForUnresolvableScene,
@@ -303,7 +300,7 @@ async function buildCodexPayload(
   };
   const effectiveEntries = allEntries.map((entry) => {
     const resolved = resolvedContexts.resolvedById.get(entry.id);
-    return resolved ? materializeResolvedCodexContext(entry, resolved) : entry;
+    return resolved ? { ...entry, contextMode: resolved.contextMode } : entry;
   });
   const effectiveById = new Map(
     effectiveEntries.map((entry) => [entry.id, entry]),

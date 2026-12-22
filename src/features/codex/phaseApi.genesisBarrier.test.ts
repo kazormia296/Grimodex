@@ -66,6 +66,7 @@ import {
   beginTimelapseGenesisBarrier,
 } from "@/features/timelapse/genesisBarrier";
 import { createPhase, patchPhaseAggregate, updatePhase } from "./phaseApi";
+import { writtenVersionOf } from "./writtenVersion";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -241,5 +242,31 @@ describe("Phase creation/aggregate genesis barrier", () => {
     genesis.complete();
     await patch;
     expect(mocks.invoke).toHaveBeenCalledOnce();
+  });
+});
+
+describe("書込みが返した版を、読み直した行の版とは別に添える", () => {
+  // 読み直しの行は 5。書込みが作ったのは 4 で、間に外の書込みが入っている。
+  it("作成", async () => {
+    mocks.invoke.mockResolvedValue({ version: 4 });
+    const created = await createPhase({
+      id: "phase-1",
+      entryId: "entry-1",
+      label: "段階",
+    });
+    expect(created.version).toBe(5);
+    expect(writtenVersionOf(created)).toBe(4);
+    expect(Object.keys(created)).not.toContain("__writtenVersion");
+  });
+
+  it("更新", async () => {
+    mocks.invoke.mockResolvedValue({ version: 4 });
+    const updated = await updatePhase(
+      "phase-1",
+      { label: "改めた名前" },
+      { baseVersion: 3 },
+    );
+    expect(updated?.version).toBe(5);
+    expect(writtenVersionOf(updated!)).toBe(4);
   });
 });

@@ -1,11 +1,16 @@
-import { runAgentLoop } from "@/features/chat/agent/agentLoop";
-import { writeGrantFailure } from "@/features/chat/agent/toolWriteAuthorization";
+import i18next from "i18next";
+import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
+import {
+  PROTECTED_TOOLS,
+  writeGrantFailure,
+} from "@/features/chat/agent/toolWriteAuthorization";
 import {
   getResearchSubagentTools,
   RESEARCH_SUBAGENT_TOOL,
 } from "@/features/chat/agent/toolDefinitions";
 import type {
   AgentMessagePayload,
+  AgentToolAuthorization,
   ToolResult,
 } from "@/features/chat/agent/agentTypes";
 import type { ThinkingParams } from "@/features/chat/agent/modelLimits";
@@ -18,6 +23,15 @@ import {
   type InputTokenRouteSnapshot,
 } from "@/features/ai-usage/inputTokenDrift";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import type { resolveModelForPath } from "@/features/chat/modelRouting";
+import type { QuestionCut } from "./agentRunCheckpointSend";
+import { AGENT_APPROVAL_ENABLED } from "./agentApprovalAvailability";
+import type {
+  ApprovalGateOutcome,
+  ApprovalGateTurn,
+} from "./agentApprovalGate";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import { createResearchExposureUnion } from "./researchExposure";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import {
@@ -51,10 +65,47 @@ type ResearchTransportOverride = {
   endpointId?: string | null;
 };
 
+export function resolveResearchTransportOverride(
+  turnRoute: ResolvedChatTurnRoute | null,
+  xprov: ResearchTransportOverride | null,
+  agentRole: ResearchTransportOverride | undefined,
+  provider: Parameters<typeof resolveModelForPath>[2],
+  resolveModel: typeof resolveModelForPath,
+): ResearchTransportOverride {
+  return {
+    model:
+      turnRoute?.model ??
+      (xprov
+        ? xprov.model
+        : (agentRole?.model ??
+          resolveModel("agent_research_subagent", undefined, provider))),
+    provider: turnRoute
+      ? turnRoute.providerOverride
+      : (xprov?.provider ?? agentRole?.provider ?? null),
+    endpointId: turnRoute
+      ? turnRoute.endpointId
+      : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
+  };
+}
+
+type DispatchResearchSubagent = (
+  name: string,
+  toolCallId: string,
+  params: Record<string, unknown>,
+) => Promise<ToolResult> | null;
+
+interface ResearchTools {
+  sceneOrigin: {
+    activeSceneId: string | null;
+    effectiveSceneId: string | null;
+  };
+  executeReadOnlyTool: ExecuteReadOnlyTool;
+}
+
 interface ChatResearchSubagentOptions {
   set: ChatStoreSet;
   sendAgentMessage: SendAgentMessage;
-  executeReadOnlyTool: ExecuteReadOnlyTool;
+  research: ResearchTools;
   recordAiUsage: RecordAiUsage;
   assertTurnAuthority: () => void;
   isCurrentTurn: () => boolean;
@@ -75,6 +126,7 @@ interface ChatResearchSubagentOptions {
   thinkingParams: ThinkingParams;
   tokenBudget: number;
   parentMaxToolCalls: number;
+  initialCallCount?: number;
   systemPrompt: string;
   limitMessage: string;
 }
@@ -83,7 +135,10 @@ interface ChatResearchSubagentOptions {
 export function createChatResearchSubagentHandler({
   set,
   sendAgentMessage,
-  executeReadOnlyTool,
+  research: {
+    executeReadOnlyTool,
+    sceneOrigin: { activeSceneId, effectiveSceneId },
+  },
   recordAiUsage,
   assertTurnAuthority,
   isCurrentTurn,
@@ -104,10 +159,11 @@ export function createChatResearchSubagentHandler({
   thinkingParams,
   tokenBudget,
   parentMaxToolCalls,
+  initialCallCount = 0,
   systemPrompt,
   limitMessage,
 }: ChatResearchSubagentOptions) {
-  let callCount = 0;
+  let callCount = initialCallCount;
   const maxCalls = 4;
 
   const run = async (
@@ -139,18 +195,26 @@ export function createChatResearchSubagentHandler({
     }
     callCount++;
     const childTokenBudget = Math.max(2_000, Math.floor(tokenBudget * 0.5));
+    const resultTokenCap = Math.max(
+      1,
+      Math.floor(childTokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
+    );
     const childMaxCalls = Math.max(3, Math.floor(parentMaxToolCalls / 2));
     const childMessages: AgentMessagePayload[] = [
       { role: "system", content: systemPrompt },
       { role: "user", content: task },
     ];
+    const union = AGENT_RUN_NOTIFY_ENABLED
+      ? createResearchExposureUnion(activeSceneId, effectiveSceneId)
+      : undefined;
     let researchInputTokenDrift = createInputTokenDriftTotals();
     let researchAuditExecutionId = getParentAuditExecutionId();
     let childResult: Awaited<ReturnType<typeof runAgentLoop>>;
     try {
+      const tools = getResearchSubagentTools();
       childResult = await runAgentLoop({
         messages: childMessages,
-        tools: getResearchSubagentTools(),
+        tools,
         tokenBudget: childTokenBudget,
         maxToolCalls: childMaxCalls,
         shouldAbort: shouldAbortTurn,
@@ -212,20 +276,41 @@ export function createChatResearchSubagentHandler({
         },
         executeTool: async (name, toolCallId, params) => {
           assertTurnAuthority();
-          return executeReadOnlyTool(name, toolCallId, params);
+          if (!union)
+            return executeReadOnlyTool(name, toolCallId, params, {
+              resultTokenCap,
+            });
+          const result = await executeReadOnlyTool(name, toolCallId, params, {
+            resultTokenCap,
+            // get_scene は版を求めると本文の書込み待ち後に題名も読み直す。
+            ...(union.needsExposure(name) && { includeSourceBasis: true }),
+          });
+          union.add(name, result);
+          return result;
         },
         onProgress: (progress) => {
           if (isCurrentTurn()) set({ subAgentProgress: progress });
         },
         onTextChunk: () => {},
       });
+      // 宣言外の道具はループが executeTool の手前で拒否するため、露出欄がない。
+      if (union) {
+        for (const { name } of childResult.toolCallRecords) {
+          if (!tools.some((tool) => tool.name === name)) union.add(name, {});
+        }
+      }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const redact = AGENT_RUN_NOTIFY_ENABLED;
+      const msg = redact
+        ? i18next.t("common.error")
+        : error instanceof Error
+          ? error.message
+          : String(error);
       return {
         toolCallId,
         name: RESEARCH_SUBAGENT_TOOL,
         content: null,
-        summary: `Research sub-agent failed: ${msg}`,
+        summary: redact ? msg : `Research sub-agent failed: ${msg}`,
         tokensUsed: 0,
         error: msg,
       };
@@ -269,14 +354,12 @@ export function createChatResearchSubagentHandler({
       content,
       summary: `Research sub-agent completed (${childResult.toolCallRecords.length} read calls)`,
       tokensUsed: countTokens(JSON.stringify(content)),
+      ...union?.finish(),
     };
   };
-  return (
-    name: string,
-    toolCallId: string,
-    params: Record<string, unknown>,
-  ): Promise<ToolResult> | null =>
+  const dispatch: DispatchResearchSubagent = (name, toolCallId, params) =>
     name === RESEARCH_SUBAGENT_TOOL ? run(toolCallId, params) : null;
+  return Object.assign(dispatch, { callCount: () => callCount });
 }
 
 export function createAskUserToolHandler(input: {
@@ -284,6 +367,7 @@ export function createAskUserToolHandler(input: {
   runtime: ChatUserQuestionRuntime;
   getSessionId: () => string | null;
   dismissNote: string;
+  checkpoint?: (cut: QuestionCut) => void;
 }) {
   return (
     name: string,
@@ -298,6 +382,7 @@ export function createAskUserToolHandler(input: {
         "ask_user requires a non-empty questions[] array.",
       );
     }
+    input.checkpoint?.({ kind: "question", toolUseId: toolCallId, spec });
     return new Promise<ToolResult>((resolve) => {
       input.runtime.register(resolve);
       input.set({
@@ -330,6 +415,7 @@ export function alreadyInjectedCodexEntryResult(
     content,
     summary: "Already injected (short-circuited)",
     tokensUsed: countTokens(JSON.stringify(content)),
+    ...(AGENT_RUN_NOTIFY_ENABLED ? { exposure: [] } : {}),
   };
 }
 
@@ -341,9 +427,10 @@ export function alreadyInjectedCodexEntryResult(
  */
 export function createUiOperationLimitHandler(
   maxOperations: number = MAX_UI_OPERATIONS_PER_TURN,
+  initialAttempts = 0,
 ) {
-  let attempts = 0;
-  return (name: string, toolCallId: string): ToolResult | null => {
+  let attempts = initialAttempts;
+  const limit = (name: string, toolCallId: string): ToolResult | null => {
     if (!UI_OPERATION_TOOL_NAMES.includes(name)) return null;
     attempts += 1;
     if (attempts <= maxOperations) return null;
@@ -357,6 +444,7 @@ export function createUiOperationLimitHandler(
       error: msg,
     };
   };
+  return Object.assign(limit, { attempts: () => attempts });
 }
 
 /**
@@ -369,14 +457,15 @@ export function withUiOperationLimit<
     toolCallId: string,
     ...rest: never[]
   ) => Promise<ToolResult>,
->(execute: Execute): Execute {
-  const limit = createUiOperationLimitHandler();
-  return ((name: string, toolCallId: string, ...rest: never[]) => {
+>(execute: Execute, initialAttempts?: number) {
+  const limit = createUiOperationLimitHandler(undefined, initialAttempts);
+  const guarded = (name: string, toolCallId: string, ...rest: never[]) => {
     const limited = limit(name, toolCallId);
     return limited
       ? Promise.resolve(limited)
       : execute(name, toolCallId, ...rest);
-  }) as Execute;
+  };
+  return Object.assign(guarded as Execute, { attempts: limit.attempts });
 }
 
 /**
@@ -387,6 +476,22 @@ export function withUiOperationLimit<
 const AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO = 0.25;
 
 /**
+ * 承認の関門は、旗が開いていて承認の対象の書き換えが来た時にだけ読み込む。読み込めなければ
+ * 許可なしで通し、今の「許可が無い」案内で断る（書き換えは行わない）。
+ */
+async function runApprovalGateLazily(
+  input: Parameters<typeof import("./agentApprovalGate").runApprovalGate>[0],
+): Promise<ApprovalGateOutcome> {
+  let gate: typeof import("./agentApprovalGate");
+  try {
+    gate = await import("./agentApprovalGate");
+  } catch {
+    return { kind: "pass" };
+  }
+  return gate.runApprovalGate(input);
+}
+
+/**
  * ターンの `executeTool`。authority を最初に確かめ、ask_user・run_research・既に
  * system prompt へ全文を入れた Codex entry の 3 つをここで横取りし、残りを注入された
  * `executeTool` へ渡す。書き込みの権限がこの turn の assistant message に結び付いているか、行の予約前に確かめる。
@@ -395,7 +500,7 @@ export function createGuardedExecuteTool(input: {
   executeTool: ExecuteTool;
   assertTurnAuthority: () => void;
   handleAskUserTool: ReturnType<typeof createAskUserToolHandler>;
-  runResearchSubagent: ReturnType<typeof createChatResearchSubagentHandler>;
+  runResearchSubagent: DispatchResearchSubagent;
   /**
    * 実行の直前の段（出典に使う書き込み tool の assistant 行を確保する。#940）。
    * 結果を返したら、その結果で tool を終える（実行しない）。
@@ -407,6 +512,8 @@ export function createGuardedExecuteTool(input: {
   ) => Promise<ToolResult | null>;
   fullyInjectedIds: ReadonlySet<string>;
   chatMessageId: string;
+  /** 承認の関門が使う turn の値。渡さなければ関門は動かない。 */
+  approval?: Omit<ApprovalGateTurn, "assertTurnAuthority">;
 }): ExecuteTool {
   const {
     executeTool,
@@ -416,6 +523,7 @@ export function createGuardedExecuteTool(input: {
     beforeExecute,
     fullyInjectedIds,
     chatMessageId,
+    approval,
   } = input;
   return async (name, toolCallId, params, authorization) => {
     assertTurnAuthority();
@@ -430,17 +538,32 @@ export function createGuardedExecuteTool(input: {
       fullyInjectedIds,
     );
     if (injectedEntryResult) return injectedEntryResult;
+    // AI の書き換えは、作者が承認カードで承認した後にだけ許可を得て実行する（A2）。
+    // 旗が閉じている間と、応答に許可が付いている呼び出しは、何もせず今の経路を通る。
+    let grant: AgentToolAuthorization | undefined = authorization;
+    if (
+      AGENT_APPROVAL_ENABLED &&
+      approval &&
+      !authorization &&
+      PROTECTED_TOOLS.has(name)
+    ) {
+      const outcome = await runApprovalGateLazily({
+        name,
+        toolCallId,
+        turn: { ...approval, assertTurnAuthority },
+      });
+      if (outcome.kind === "result") return outcome.result;
+      if (outcome.kind === "granted") grant = outcome.authorization;
+    }
     const denied = writeGrantFailure(
       name,
       toolCallId,
       params,
-      authorization,
+      grant,
       chatMessageId,
     );
     if (denied) return denied;
-    const boundAuthorization = authorization
-      ? { ...authorization, chatMessageId }
-      : undefined;
+    const boundAuthorization = grant ? { ...grant, chatMessageId } : undefined;
     const failed = await beforeExecute(name, toolCallId, !!boundAuthorization);
     if (failed) return failed;
     return boundAuthorization
@@ -459,10 +582,10 @@ interface UsedIdsRecord {
  * ターンの開始時に 1 回作る、tool に渡す文脈（S1-B PR-B2）。
  *
  * `currentSceneId` は IR の gate と独立して turn の開始時に固定する。
- * IR が無効、または private Agent でない送信では scene だけを束ねる。
+ * IR が無効、または private Agent でない送信では scene と結果上限を束ねる。
  *
- * IR が有効なとき：main には `{ currentSceneId, scope, ir }`、sub-agent には
- * `{ currentSceneId, scope }` を渡す（IR は sub-agent に構造で渡さない）。
+ * IR が有効なときはさらに scope と ir を渡す（IR は sub-agent に構造で渡さない）。
+ * sub-agent は子ループの結果上限を渡す。
  * `scope.currentSceneId` は turn 開始時の値で、tool の中では store を読み直さない。
  * `usedIds` は tool call の `params` object を鍵にして持ち、`onToolComplete` の先頭で
  * `attachUsedIds(record)` が record へ写す。
@@ -473,24 +596,41 @@ export function createChatTurnToolContext(input: {
   enabled: boolean;
   projectId: string;
   workspacePath: string | null;
-  currentSceneId: string;
+  sceneOrigin: ResearchTools["sceneOrigin"];
   tokenBudget: number;
+  initialIrCounts?: ChatIrCapability["counter"];
   assertTurnAuthority: () => void;
 }): {
   executeTool: ExecuteTool;
-  executeReadOnlyTool: ExecuteReadOnlyTool;
+  research: ResearchTools;
   attachUsedIds: (record: UsedIdsRecord) => void;
+  irCounts: () => ChatIrCapability["counter"];
 } {
-  const currentSceneId = input.currentSceneId || null;
+  const currentSceneId = input.sceneOrigin.activeSceneId || null;
+  const resultTokenCap = Math.max(
+    1,
+    Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
+  );
+  const counter = { chars: 0, calls: 0, ...input.initialIrCounts };
   if (!CHAT_AGENT_IR_ENABLED || !input.enabled) {
     return {
       executeTool: (name, toolCallId, params, authorization) =>
         input.executeTool(name, toolCallId, params, authorization, {
           currentSceneId,
+          resultTokenCap,
+          ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
         }),
-      executeReadOnlyTool: (name, toolCallId, params) =>
-        input.executeReadOnlyTool(name, toolCallId, params, { currentSceneId }),
+      research: {
+        sceneOrigin: input.sceneOrigin,
+        executeReadOnlyTool: (name, toolCallId, params, capContext) =>
+          input.executeReadOnlyTool(name, toolCallId, params, {
+            ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+            ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
+            currentSceneId,
+          }),
+      },
       attachUsedIds: () => {},
+      irCounts: () => ({ ...counter }),
     };
   }
   const scope: ChatTurnToolScope = {
@@ -500,11 +640,8 @@ export function createChatTurnToolContext(input: {
   const used = new WeakMap<object, ChatIrUsedIds>();
   const ir: ChatIrCapability = {
     workspacePath: input.workspacePath,
-    tokenCap: Math.max(
-      1,
-      Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
-    ),
-    counter: { chars: 0, calls: 0 },
+    tokenCap: resultTokenCap,
+    counter,
     assertCurrent: input.assertTurnAuthority,
     noteUsedIds: (key, revisionIds, eventIds) => {
       used.set(key, {
@@ -516,14 +653,25 @@ export function createChatTurnToolContext(input: {
   };
   const { executeTool, executeReadOnlyTool } = input;
   return {
+    irCounts: () => ({ ...ir.counter }),
     executeTool: (name, toolCallId, params, authorization) =>
       executeTool(name, toolCallId, params, authorization, {
         currentSceneId,
+        resultTokenCap,
         scope,
         ir,
+        ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
       }),
-    executeReadOnlyTool: (name, toolCallId, params) =>
-      executeReadOnlyTool(name, toolCallId, params, { currentSceneId, scope }),
+    research: {
+      sceneOrigin: input.sceneOrigin,
+      executeReadOnlyTool: (name, toolCallId, params, capContext) =>
+        executeReadOnlyTool(name, toolCallId, params, {
+          ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+          ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
+          currentSceneId,
+          scope,
+        }),
+    },
     attachUsedIds: (record) => {
       const note = used.get(record.params);
       if (note) record.usedIds = note;

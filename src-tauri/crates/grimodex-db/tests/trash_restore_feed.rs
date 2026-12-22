@@ -1,6 +1,8 @@
 //! ゴミ箱から復元した項目を、通常の書き手で更新・削除できることを保証する。
 //! 復元直後の書き込みが変更台帳に拒否されず成功することを、操作ごとに検証する。
 
+#[path = "support/codex_fts.rs"]
+mod codex_fts;
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
@@ -97,6 +99,20 @@ fn restore_codex_entry(db: &Database) -> String {
         "codex-entry",
         json!({ "originalId": "old-entry", "name": "Restored", "category": "character" }),
     )
+}
+
+#[test]
+fn trash_codex_restore_flushes_both_indexes() -> anyhow::Result<()> {
+    let db = db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE projects SET language='en' WHERE id=?1",
+            [PROJECT_ID],
+        )?;
+        Ok(())
+    })?;
+    restore_codex_entry(&db);
+    codex_fts::assert_writer_fts(&db, "trash Codex restore", None)
 }
 
 fn codex_write_context(request_id: &str) -> RendererCanonicalWriteContext {
@@ -315,6 +331,60 @@ fn restored_grid_chapter_can_be_deleted() {
     let id = restore_grid_chapter(&db);
     tree_node_delete(&db, tree_delete_payload(&id))
         .expect("author can delete the restored Grid chapter");
+}
+
+#[test]
+fn map_codex_writers_flush_both_indexes() -> anyhow::Result<()> {
+    let db = db();
+    db.with_conn(|conn| {
+        conn.execute("UPDATE projects SET language='en' WHERE id=?1", [PROJECT_ID])?;
+        conn.execute_batch(
+            "INSERT INTO map_boards(id, project_id, title) VALUES ('fts-board', 'default-project', 'Board');
+             INSERT INTO map_frames(id, board_id, title, x, y, width, height)
+                  VALUES ('fts-frame', 'fts-board', 'Synthetic frame', 0, 0, 400, 300);",
+        )?;
+        Ok(())
+    })?;
+    let sticky = restore(
+        &db,
+        "fts-sticky",
+        "map-sticky",
+        json!({
+            "boardId": "fts-board", "x": 1.0, "y": 2.0, "title": "Synthetic sticky", "body": "{}"
+        }),
+    );
+    let position: String = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT id FROM map_node_positions WHERE sticky_id=?1",
+            [&sticky],
+            |row| row.get(0),
+        )?)
+    })?;
+    for (kind, fields) in [
+        (
+            "promote-sticky",
+            json!({"targetType": "codex", "newEntityId": "promoted-entry",
+            "body": "{}", "stickyId": sticky, "positionId": position}),
+        ),
+        (
+            "extract-frame-to-codex",
+            json!({"codexId": "frame-entry", "content": "{}", "frameId": "fts-frame",
+            "positions": [{"id": "frame-position", "boardId": "fts-board", "nodeRefType": "codex",
+                "codexEntryId": "frame-entry", "x": 0, "y": 0, "pinned": 0, "zIndex": 0,
+                "createdAt": "now", "updatedAt": "now"}]}),
+        ),
+    ] {
+        let mut wire = json!({"kind": kind, "requestId": kind, "eventUid": kind,
+            "origin": "human", "sessionId": "session-1", "projectId": PROJECT_ID,
+            "boardId": "fts-board", "codexType": "character", "title": kind,
+            "createdAt": "now", "updatedAt": "now"});
+        wire.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        map_writes::apply_map_write(&db, serde_json::from_value(wire)?)?;
+        codex_fts::assert_writer_fts(&db, kind, None)?;
+    }
+    Ok(())
 }
 
 // 復元した付箋を、Map の昇格（付箋の削除を伴う）で snippet にできる。付箋の復元の台帳の key は

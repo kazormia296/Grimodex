@@ -24,9 +24,30 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
+  AI_KEY_DESTINATION_CHANGED,
+  AI_SETTINGS_CONFLICT,
+} from "./aiSettingsRoute.js";
+import { saveAiSettings } from "./aiSettingsSave.js";
+import {
+  RELATED_RULE_SCENE_LIMITS,
+  type RelatedRuleScene,
+  type RelatedScenesBeginResponse,
+} from "./relatedScenesSearchWire.js";
+import {
   containsAgentSettingKey,
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
+import {
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_CHANGED_EVENT,
+  AGENT_APPROVAL_GET_COMMAND,
+} from "./agentApprovalChannel.js";
+import type {
+  AgentApprovalAnswerResult,
+  AgentApprovalBeginResult,
+  AgentApprovalGetResult,
+} from "./agentApprovalWire.js";
 import {
   AGENT_RUN_CHECKPOINT_COMMAND,
   type AgentRunCheckpointResponse,
@@ -43,6 +64,12 @@ import {
   isAuthorMemorySettingChange,
   type AuthorMemorySettingChange,
 } from "./authorMemorySettings.js";
+import {
+  assertNoHumanApprovalInRequest,
+  assertNoHumanApprovalKey,
+  MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
+  readMainEventUpdateApproval,
+} from "./humanApprovalGuard.js";
 import { MODEL_CAPABILITY_SNAPSHOT_COMMAND } from "./modelCapabilitySnapshotWire.js";
 import {
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
@@ -62,7 +89,11 @@ import {
 import { parseWorkspaceRestoreOutcome } from "./workspaceRestoreOutcome.js";
 
 export type IpcErrorCode =
+  | typeof AI_SETTINGS_CONFLICT
+  | typeof AI_KEY_DESTINATION_CHANGED
   | "WORKSPACE_SWITCHING"
+  | "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE"
+  | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
   | "WORKSPACE_SAFE_MODE"
   | "NO_WORKSPACE_OPEN"
@@ -182,6 +213,14 @@ export class WireErrorValue extends Error {
   }
 }
 
+// Electron main attaches the approval it issued with these (DR-AWA-11-3).
+export {
+  attachMainEventUpdateApproval,
+  MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
+  readMainEventUpdateApproval,
+  type AgentEventUpdateApproval,
+} from "./humanApprovalGuard.js";
+
 /**
  * 未知コマンドの安定マーカー（§4.3）。renderer 側の debugLog 集計
  * （A6 fail-soft 監査 / Phase 3 の優先順位付け実測データ）が前方一致で拾う。
@@ -222,8 +261,21 @@ export function classifyKnownIpcError(
     message,
     outcome: "failed" as const,
   };
+  if (
+    message === AI_SETTINGS_CONFLICT ||
+    message === AI_KEY_DESTINATION_CHANGED
+  ) {
+    return { ...base, code: message, retryable: false };
+  }
   if (message.includes("WORKSPACE_SWITCHING")) {
     return { ...base, code: "WORKSPACE_SWITCHING", retryable: true };
+  }
+  if (message.includes("TIMELAPSE_APPEND_AUTHORITY_CHANGED")) {
+    return {
+      ...base,
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+      retryable: false,
+    };
   }
   // Held until restart: retrying cannot clear it, unlike a workspace switch.
   if (message.includes("WORKSPACE_QUARANTINED")) {
@@ -281,13 +333,13 @@ export const IPC = {
   windowControl: "grim:window-control",
   /** main → renderer: resize / maximize 状態変化の通知（main 側配線は S6）。 */
   windowResized: "grim:window-resized",
-  /** main → renderer: close veto プロトコル（§6.4。main 側配線は S6）。 */
+  /** main → preload: 終了の問い合わせ（CloseRequest）。 */
   closeRequested: "grim:close-requested",
-  /** renderer → main: close veto の応答（payload: { veto: boolean }）。 */
+  /** preload → main: 同じ問い合わせへの応答（CloseReply）。 */
   closeReply: "grim:close-reply",
   /**
    * renderer → main: onCloseRequested ハンドラ登録数の通知（payload: number）。
-   * §6.4 手順 4（ハンドラ未登録の窓 — 起動直後など — は即 close）の判定に使う。
+   * 未登録や担当の交替では終了を通さない。
    */
   closeHandlerChanged: "grim:close-handler-changed",
   dialogOpenFolder: "grim:dialog-open-folder",
@@ -306,6 +358,44 @@ export const IPC = {
   panelFocus: "grim:panel-focus-by-label",
   panelExists: "grim:panel-exists-by-label",
 } as const;
+
+export type CloseRequest =
+  | { requestId: number; phase: "request" | "continue" | "cancel" }
+  | { requestId: number; phase: "final"; discard: boolean };
+export type CloseReply = CloseRequest & { veto: boolean };
+export type CloseControl =
+  | { requestId: number; phase: "continue"; discard: boolean }
+  | { requestId: number; phase: "cancel" };
+
+function isCloseMessage(value: unknown, control: boolean): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const message = value as Record<string, unknown>;
+  const { requestId, phase } = message;
+  const keys = Object.keys(message);
+  const needsChoice = phase === (control ? "continue" : "final");
+  return (
+    keys.includes("requestId") &&
+    typeof requestId === "number" &&
+    Number.isSafeInteger(requestId) &&
+    requestId > 0 &&
+    keys.includes("phase") &&
+    (phase === "cancel" ||
+      phase === "continue" ||
+      (!control && (phase === "request" || phase === "final"))) &&
+    (control || (keys.includes("veto") && typeof message.veto === "boolean")) &&
+    (!needsChoice ||
+      (keys.includes("discard") && typeof message.discard === "boolean")) &&
+    keys.length === (control ? 2 : 3) + Number(needsChoice)
+  );
+}
+
+export function isCloseReply(value: unknown): value is CloseReply {
+  return isCloseMessage(value, false);
+}
+
+export function isCloseControl(value: unknown): value is CloseControl {
+  return isCloseMessage(value, true);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // イベントチャネル allowlist（列挙制、§5.4）
@@ -426,6 +516,7 @@ export function parseMastraAgentWriteCompletedEvent(
 }
 
 export const MAIN_EVENT_CHANNEL_ALLOWLIST = [
+  AGENT_APPROVAL_CHANGED_EVENT,
   MASTRA_AGENT_TURN_QUESTION_EVENT,
   MASTRA_AGENT_WRITE_COMPLETED_EVENT,
   // Mastra agent turn progress is a numeric / identifier-only main event.
@@ -604,6 +695,10 @@ export interface IdentityCorrectionSurfaceResolution {
     readonly sceneId: string | null;
     readonly outcome: IdentityCorrectionSurfaceOutcome;
   }[];
+  readonly excludedEntries?: readonly {
+    readonly entryId: string;
+    readonly ruleRevisionId: string;
+  }[];
 }
 
 export interface IdentityCorrectionSurfaceResolveResult {
@@ -627,10 +722,13 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   readonly surface: string;
   readonly sceneIds: readonly string[];
   readonly ruleRevisionIds: readonly string[];
+  /** Additional exclusions when the same proposal also has a binding-rule outcome. */
+  readonly excludedRuleRevisionIds?: readonly string[];
   readonly outcome: IdentityCorrectionExtractionApplyOutcome;
   readonly reasonCode:
     | "rule-bound"
     | "already-bound"
+    | "surface-entry-excluded"
     | "rule-conflict"
     | "scene-split";
   readonly payloadJson?: Readonly<Record<string, unknown>>;
@@ -638,6 +736,20 @@ export interface IdentityCorrectionExtractionApplyItemInput {
     readonly parentRevisionId: string;
     readonly expectedEnvelopeDigest: string;
   };
+}
+
+/** Identity correction fields on Codex Entity rows in the Native review bundle. */
+export interface CodexEntityIdentityReviewFlags {
+  /** The canonical name from the proposal's first revision. */
+  readonly identityOriginSurface?: string;
+  /** The current binding was chosen by a learned rule. */
+  readonly identityRuleBound?: boolean;
+  /** A learned rule has changed since the current binding was chosen. */
+  readonly identityRuleChanged?: boolean;
+  /** A current negative rule excludes the existing entry for this surface. */
+  readonly identityRuleExcluded?: boolean;
+  /** A negative rule previously filtered candidates for this proposal. */
+  readonly identityRuleExclusionApplied?: boolean;
 }
 
 export interface IdentityCorrectionExtractionApplyRequest {
@@ -679,6 +791,7 @@ export interface IdentityCorrectionRuleReapplyPayload {
 export interface IdentityCorrectionRuleReapplyResult {
   readonly counts: {
     readonly bound: number;
+    readonly unbound: number;
     readonly restored: number;
     readonly unchanged: number;
     readonly conflict: number;
@@ -727,6 +840,11 @@ export interface NapiBackendLike {
   agentRunReadResumeState?(payload: unknown): Promise<string>;
   agentRunReadFinalizingOrigin?(payload: unknown): Promise<string>;
   agentRunReadTurnPersistence?(payload: unknown): Promise<string>;
+  agentRunReadInteractions?(payload: {
+    projectId: string;
+    chatSessionId: string;
+    runId: string;
+  }): Promise<string>;
   agentRunGetUnfinishedForSession?(payload: unknown): Promise<string>;
   /** Main-only D2a startup barrier; never registered in renderer IPC. */
   initializeProfileEgress?(): Promise<string>;
@@ -818,6 +936,10 @@ export interface NapiBackendLike {
   ): Promise<string>;
   lintTermDictionaryDelete?(projectId: string, id: string): Promise<void>;
   eventGetVersion?(projectId: string, eventId: string): Promise<string>;
+  chronicleEventRecordComparison?(
+    projectId: string,
+    eventId: string,
+  ): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
@@ -841,6 +963,8 @@ export interface NapiBackendLike {
   projectSnapshotApplyRestore?(payload: unknown): Promise<string>;
   revisionSceneRestore?(payload: unknown): Promise<string>;
   saveSceneBodyBundle?(payload: unknown): Promise<string>;
+  agentApplyProseStage?(payload: unknown): Promise<string>;
+  agentRevertProseStage?(payload: unknown): Promise<string>;
   runtimePerformanceSeed?(
     ownerToken: string,
     payload: unknown,
@@ -902,6 +1026,7 @@ export interface NapiBackendLike {
     projectId: string,
     sessionId: string,
     events: unknown,
+    expectedAuthorityInstanceId: string,
   ): Promise<string>;
   /** Optional so a stale native binding reports an explicit version-skew error. */
   timelapseGenesisBaselinesAppend?(
@@ -1054,8 +1179,25 @@ export interface NapiBackendLike {
   ): Promise<string>;
   segmentBunsetsu(text: string): Promise<string>;
   listSystemFonts(): Promise<string>;
-  codexRebuildMatcher(entries: unknown): Promise<void>;
-  codexMatchText(text: string, excludeEntryIds: string[]): Promise<string>;
+  /** 返り値は、その項目の組の照合器を指名する鍵。 */
+  codexRebuildMatcher(entries: unknown): Promise<string>;
+  /** 鍵の照合器が無い時は JSON の null（空配列ではない）。 */
+  codexMatchText(
+    text: string,
+    excludeEntryIds: string[],
+    matcherKey: string,
+  ): Promise<string>;
+  /**
+   * 履歴の一覧（DR-M3-68）。読み取りだけ。戻りは JSON（`{items, nextCursor}`）。
+   * Optional so an older native binding fails with an explicit version-skew marker.
+   */
+  codexStateHistoryList?(
+    projectId: string,
+    entryId: string,
+    includeDeleted: boolean,
+    limit: number,
+    cursor: string | null,
+  ): Promise<string>;
   extractCodexCandidates(
     projectId: string,
     minCount?: number | null,
@@ -1445,6 +1587,9 @@ export interface NapiBackendLike {
   agentForeshadowUpdate(payload: unknown): Promise<string>;
   agentEventCreate(payload: unknown): Promise<string>;
   agentEventUpdate(payload: unknown): Promise<string>;
+  agentEventCreatePreview?(payload: unknown): Promise<string>;
+  agentEventUpdatePreview?(payload: unknown): Promise<string>;
+  agentEventParticipantsPreview?(payload: unknown): Promise<string>;
   agentEventDelete(payload: unknown): Promise<string>;
   agentChronicleBulkMutate?(payload: unknown): Promise<string>;
   agentEventSetParticipants(payload: unknown): Promise<string>;
@@ -1533,6 +1678,11 @@ export interface NapiBackendLike {
   narrativeExtractionGetCommitStatus(payload: unknown): Promise<string>;
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
+  // Structure health: author decision
+  narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
+  // Structure health: author reads
+  narrativeStructureHealthList?(payload: unknown): Promise<string>;
+  narrativeStructureHealthDetail?(payload: unknown): Promise<string>;
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
   narrativeMaintenanceAttentionSet?(payload: unknown): Promise<string>;
   narrativeMaintenanceAttentionClear?(payload: unknown): Promise<string>;
@@ -1639,6 +1789,7 @@ export interface NapiBackendLike {
   // optional は旧 .node とのバージョンスキューを型境界で表すため。コマンド実行時は
   // requireNapiMethod が必ず存在確認し、欠落を明示エラーにする。
   saveAiSettings?(settings: unknown): Promise<void>;
+  setAsideBrokenAiSettings?(): boolean; // main が足す。Native には無い。
   sendInlineAiStream?(
     args: unknown,
     settings: unknown,
@@ -1706,6 +1857,20 @@ function requireString(args: CommandArgs, key: string, cmd: string): string {
   if (typeof value !== "string") {
     throw new Error(
       `invalid args \`${key}\` for command \`${cmd}\`: expected a string`,
+    );
+  }
+  return value;
+}
+
+function requireCanonicalPositiveDecimalString(
+  args: CommandArgs,
+  key: string,
+  cmd: string,
+): string {
+  const value = requireNonEmptyString(args, key, cmd);
+  if (!/^[1-9][0-9]*$/u.test(value)) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected a canonical positive decimal integer`,
     );
   }
   return value;
@@ -1896,9 +2061,9 @@ function requireReapproveAppliedProposalsPayload(
   };
   const projectId = exactString(payload, "projectId", "projectId");
   const rawTargets = requireArray(payload, "targets", command);
-  if (rawTargets.length < 1 || rawTargets.length > 4096) {
+  if (rawTargets.length < 1 || rawTargets.length > 200) {
     throw new Error(
-      `invalid args \`targets\` for command \`${command}\`: expected 1..4096 items`,
+      `invalid args \`targets\` for command \`${command}\`: expected 1..200 items`,
     );
   }
   const seenProposalIds = new Set<string>();
@@ -2198,6 +2363,167 @@ const NARRATIVE_MAINTENANCE_ATTENTION_DISPOSITIONS = new Set([
   "dismissed",
   "flagged",
 ]);
+
+// 判断の口（narrative_structure_health_decide）。人の操作の経路（Main が origin "human" から
+// authorityRoute "human-direct" を結ぶ）だけを通す。Main が結ぶ権限の項目は許し、判断の 6 項目
+// 以外の項目は拒む。Native へ渡すのは 6 項目だけ（Rust の DTO は未知の項目を拒む）。
+const STRUCTURE_HEALTH_DECIDE_MAIN_BOUND_KEYS = [
+  "origin",
+  "authorityRoute",
+  "authoritySessionId",
+  "caller",
+  "controls",
+  "eventUid",
+  "originalTransactionId",
+  "provenance",
+  "undoJournalId",
+  "writesAuthorityProtectedField",
+] as const;
+const STRUCTURE_HEALTH_DECIDE_DECISIONS: ReadonlySet<string> = new Set([
+  "snooze",
+  "confirm",
+  "dismiss",
+  "reopen",
+]);
+const STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES = 256;
+
+function requireStructureHealthDecidePayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_decide";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set<string>([
+    "projectId",
+    "findingId",
+    "expectedVersion",
+    "expectedLineage",
+    "decision",
+    "untilMs",
+    ...STRUCTURE_HEALTH_DECIDE_MAIN_BOUND_KEYS,
+  ]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  if (payload.origin !== "human" || payload.authorityRoute !== "human-direct") {
+    throw new Error(
+      `invalid authority route for command \`${command}\`: only human-direct writes are allowed`,
+    );
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const findingId = requireString(payload, "findingId", command);
+  if (!/^[0-9a-f]{64}$/.test(findingId)) {
+    throw new Error(
+      `invalid args \`findingId\` for command \`${command}\`: expected 64 lowercase hex digits`,
+    );
+  }
+  const expectedVersion = requireNonNegativeSafeInteger(
+    payload,
+    "expectedVersion",
+    command,
+  );
+  const expectedLineage = requireNonEmptyString(
+    payload,
+    "expectedLineage",
+    command,
+  );
+  const decision = requireString(payload, "decision", command);
+  if (!STRUCTURE_HEALTH_DECIDE_DECISIONS.has(decision)) {
+    throw new Error(
+      `invalid args \`decision\` for command \`${command}\`: expected snooze|confirm|dismiss|reopen`,
+    );
+  }
+  const encoder = new TextEncoder();
+  for (const [key, value] of [
+    ["projectId", projectId],
+    ["expectedLineage", expectedLineage],
+  ] as const) {
+    if (
+      encoder.encode(value).length >
+      STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES
+    ) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: too long`,
+      );
+    }
+  }
+  const result: CommandArgs = {
+    projectId,
+    findingId,
+    expectedVersion,
+    expectedLineage,
+    decision,
+  };
+  if (decision === "snooze") {
+    const untilMs = requireSafeInteger(payload, "untilMs", command);
+    if (untilMs <= 0) {
+      throw new Error(
+        `invalid args \`untilMs\` for command \`${command}\`: expected a positive safe integer`,
+      );
+    }
+    result.untilMs = untilMs;
+  } else if (payload.untilMs !== undefined && payload.untilMs !== null) {
+    throw new Error(
+      `invalid args \`untilMs\` for command \`${command}\`: only snooze takes a deadline`,
+    );
+  }
+  return result;
+}
+
+function requireStructureHealthListPayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_list";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "limit", "after"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const limit = requireSafeInteger(payload, "limit", command);
+  if (limit < 1 || limit > 200) {
+    throw new Error(
+      `invalid args \`limit\` for command \`${command}\`: expected an integer from 1 to 200`,
+    );
+  }
+  const result: CommandArgs = { projectId, limit };
+  if (payload.after !== undefined && payload.after !== null) {
+    const after = requireString(payload, "after", command);
+    if (!/^[0-9a-f]{64}$/.test(after)) {
+      throw new Error(
+        `invalid args \`after\` for command \`${command}\`: expected 64 lowercase hex digits`,
+      );
+    }
+    result.after = after;
+  } else if (payload.after === null) {
+    result.after = null;
+  }
+  return result;
+}
+
+function requireStructureHealthDetailPayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_detail";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "findingId"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const findingId = requireString(payload, "findingId", command);
+  if (!/^[0-9a-f]{64}$/.test(findingId)) {
+    throw new Error(
+      `invalid args \`findingId\` for command \`${command}\`: expected 64 lowercase hex digits`,
+    );
+  }
+  return { projectId, findingId };
+}
 
 function requireNarrativeMaintenanceAttentionSetPayload(
   args: CommandArgs,
@@ -2845,6 +3171,7 @@ function requireIdentityCorrectionExtractionApply(
         "surface",
         "sceneIds",
         "ruleRevisionIds",
+        "excludedRuleRevisionIds",
         "outcome",
         "reasonCode",
         "payloadJson",
@@ -2883,30 +3210,59 @@ function requireIdentityCorrectionExtractionApply(
       );
     }
     const ruleRevisionIds = requireArray(item, "ruleRevisionIds", command);
-    if (ruleRevisionIds.length < 1 || ruleRevisionIds.length > 16) {
+    const excludedRuleRevisionIds = Object.hasOwn(
+      item,
+      "excludedRuleRevisionIds",
+    )
+      ? requireArray(item, "excludedRuleRevisionIds", command)
+      : undefined;
+    if (
+      ruleRevisionIds.length < 1 ||
+      ruleRevisionIds.length + (excludedRuleRevisionIds?.length ?? 0) > 16
+    ) {
       throw new Error(
         `invalid args \`${key}.ruleRevisionIds\` for command \`${command}\`: expected 1 to 16 ids`,
       );
     }
-    const normalizedRuleRevisionIds = ruleRevisionIds.map(
-      (ruleRevisionId, ruleIndex) => {
+    const seenRuleRevisionIds = new Set<string>();
+    const normalizeRuleRevisionIds = (ids: readonly unknown[], field: string) =>
+      ids.map((ruleRevisionId, ruleIndex) => {
         if (typeof ruleRevisionId !== "string" || ruleRevisionId.length === 0) {
           throw new Error(
-            `invalid args \`${key}.ruleRevisionIds[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
+            `invalid args \`${key}.${field}[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
           );
         }
+        if (seenRuleRevisionIds.has(ruleRevisionId)) {
+          throw new Error(
+            `invalid args \`${key}.${field}\` for command \`${command}\`: duplicate rule revision ID`,
+          );
+        }
+        seenRuleRevisionIds.add(ruleRevisionId);
         return ruleRevisionId;
-      },
+      });
+    const normalizedRuleRevisionIds = normalizeRuleRevisionIds(
+      ruleRevisionIds,
+      "ruleRevisionIds",
     );
+    const normalizedExclusions = excludedRuleRevisionIds && {
+      excludedRuleRevisionIds: normalizeRuleRevisionIds(
+        excludedRuleRevisionIds,
+        "excludedRuleRevisionIds",
+      ),
+    };
 
     const outcome = requireString(item, "outcome", command);
+    const reasonCode = requireString(item, "reasonCode", command);
     let expectedReasonCode: IdentityCorrectionExtractionApplyItemInput["reasonCode"];
     switch (outcome) {
       case "applied":
         expectedReasonCode = "rule-bound";
         break;
       case "unchanged":
-        expectedReasonCode = "already-bound";
+        expectedReasonCode =
+          reasonCode === "surface-entry-excluded"
+            ? "surface-entry-excluded"
+            : "already-bound";
         break;
       case "conflict":
         expectedReasonCode = "rule-conflict";
@@ -2923,10 +3279,14 @@ function requireIdentityCorrectionExtractionApply(
           `invalid args \`${key}.outcome\` for command \`${command}\`: unsupported outcome`,
         );
     }
-    const reasonCode = requireString(item, "reasonCode", command);
     if (expectedReasonCode !== reasonCode) {
       throw new Error(
         `invalid args \`${key}.reasonCode\` for command \`${command}\`: does not match outcome`,
+      );
+    }
+    if (reasonCode === "surface-entry-excluded" && normalizedExclusions) {
+      throw new Error(
+        `invalid args \`${key}.excludedRuleRevisionIds\` for command \`${command}\`: use ruleRevisionIds for surface-entry-excluded`,
       );
     }
 
@@ -2985,6 +3345,7 @@ function requireIdentityCorrectionExtractionApply(
         surface,
         sceneIds,
         ruleRevisionIds: normalizedRuleRevisionIds,
+        ...normalizedExclusions,
         outcome,
         reasonCode: expectedReasonCode,
         payloadJson,
@@ -3005,6 +3366,7 @@ function requireIdentityCorrectionExtractionApply(
       surface,
       sceneIds,
       ruleRevisionIds: normalizedRuleRevisionIds,
+      ...normalizedExclusions,
       outcome,
       reasonCode: expectedReasonCode,
     };
@@ -3266,6 +3628,87 @@ function requireSafeInteger(
   if (!Number.isSafeInteger(value)) {
     throw new Error(
       `invalid args \`${key}\` for command \`${command}\`: expected a safe integer`,
+    );
+  }
+  return value;
+}
+
+/**
+ * 契約の空白の符号位置（src/features/narrative-semantic-core/contracts/
+ * contractString.ts と grimodex-core の contract_string と同じ 26 個）。
+ * electron/shared は src を実行時に import しないので写しを置き、試験で突き合わせる。
+ */
+const CONTRACT_WHITESPACE_CODE_POINTS: ReadonlySet<number> = new Set([
+  0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x0085, 0x00a0, 0x1680,
+  0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
+  0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+]);
+
+/**
+ * 履歴の id の規則（grimodex-core の `valid_state_id` と同じ）。空でなく、両端に
+ * 契約の空白が無く、UTF-8 で 256 バイト以下で、Cc の制御文字と lone surrogate
+ * （Rust の文字列にできない）を含まない。
+ */
+function isValidStateId(value: string): boolean {
+  const characters = Array.from(value);
+  const isWhitespace = (character: string) =>
+    CONTRACT_WHITESPACE_CODE_POINTS.has(character.codePointAt(0) ?? -1);
+  return (
+    characters.some((character) => !isWhitespace(character)) &&
+    !isWhitespace(characters[0]) &&
+    !isWhitespace(characters[characters.length - 1]) &&
+    new TextEncoder().encode(value).length <= 256 &&
+    !/[\p{Cc}\p{Cs}]/u.test(value)
+  );
+}
+
+function requireStateId(args: CommandArgs, key: string, cmd: string): string {
+  const value = requireString(args, key, cmd);
+  if (!isValidStateId(value)) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected a valid state id`,
+    );
+  }
+  return value;
+}
+
+/** 範囲内の安全な整数だけを受け、丸めない（0・範囲外・小数・文字列は拒否）。 */
+function requireIntegerInRange(
+  args: CommandArgs,
+  key: string,
+  min: number,
+  max: number,
+  cmd: string,
+): number {
+  const value = args[key];
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected an integer from ${min} to ${max}`,
+    );
+  }
+  return value;
+}
+
+/** null、または UTF-8 で maxBytes 以下の文字列。キーの欠落は拒否する。 */
+function requireNullableUtf8String(
+  args: CommandArgs,
+  key: string,
+  maxBytes: number,
+  cmd: string,
+): string | null {
+  const value = requirePresent(args, key, cmd);
+  if (value === null) return null;
+  if (
+    typeof value !== "string" ||
+    new TextEncoder().encode(value).length > maxBytes
+  ) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected null or a string of at most ${maxBytes} UTF-8 bytes`,
     );
   }
   return value;
@@ -4341,6 +4784,42 @@ function requireNullableStringField(
   return value;
 }
 
+/** A scan import's write into its own unpublished project; Native verifies it. */
+function requireScanStagingFlag(
+  payload: CommandArgs,
+  command: string,
+): CommandArgs {
+  if (
+    Object.hasOwn(payload, "requireScanStaging") &&
+    typeof payload.requireScanStaging !== "boolean"
+  ) {
+    throw new Error(
+      `invalid args \`requireScanStaging\` for command \`${command}\`: expected a boolean`,
+    );
+  }
+  return payload;
+}
+
+function hasScanStagingKey(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  return Object.entries(value).some(
+    ([key, item]) => key === "requireScanStaging" || hasScanStagingKey(item),
+  );
+}
+
+/** Agent commands take no scan import flag, at any depth. */
+function refuseScanStagingFlag(
+  payload: CommandArgs,
+  command: string,
+): CommandArgs {
+  if (hasScanStagingKey(payload)) {
+    throw new Error(
+      `invalid args \`requireScanStaging\` for command \`${command}\`: not accepted`,
+    );
+  }
+  return payload;
+}
+
 function requireCanonicalWriterIdentity(
   args: CommandArgs,
   command: string,
@@ -4753,25 +5232,27 @@ function requireTimelapseDocStepCoverage(
     | "codex_update"
     | "snippet_update"
     | "save_scene_body_bundle"
+    | "agent_apply_prose_stage"
+    | "agent_revert_prose_stage"
     | "tree_node_patch",
 ): void {
   if (!Object.hasOwn(payload, "timelapseDocStepCoverage")) return;
+  const isSceneBodyBundle =
+    command === "save_scene_body_bundle" ||
+    command === "agent_apply_prose_stage" ||
+    command === "agent_revert_prose_stage";
   const contentPayload =
     command === "tree_node_patch"
       ? requireRecord(payload, "patch", command)
       : payload;
-  const contentKey =
-    command === "save_scene_body_bundle" ? "contentJson" : "content";
+  const contentKey = isSceneBodyBundle ? "contentJson" : "content";
   if (!Object.hasOwn(contentPayload, contentKey)) {
     throw new Error(
       `invalid args \`timelapseDocStepCoverage\` for command \`${command}\`: coverage requires content`,
     );
   }
   requireString(contentPayload, contentKey, command);
-  if (
-    command === "save_scene_body_bundle" &&
-    Object.hasOwn(payload, "timelapseSteps")
-  ) {
+  if (isSceneBodyBundle && Object.hasOwn(payload, "timelapseSteps")) {
     throw new Error(
       `invalid args \`timelapseDocStepCoverage\` for command \`${command}\`: coverage cannot be combined with timelapseSteps`,
     );
@@ -5133,15 +5614,24 @@ function requireProjectDeletePayload(args: CommandArgs): CommandArgs {
   return payload;
 }
 
-function requireAiTreePlanApplyPayload(args: CommandArgs): CommandArgs {
-  const command = "ai_tree_plan_apply";
+function requireAiTreePlanApplyPayload(
+  args: CommandArgs,
+  command: "ai_tree_plan_apply" | "ai_tree_dialog_apply",
+): CommandArgs {
   const rawPayload = requireRecord(args, "payload", command);
   const redo = requireBoolean(rawPayload, "redo", command);
-  const payload = Object.hasOwn(rawPayload, "authorityRoute")
-    ? requireCanonicalWriterIdentity(args, command, [
-        redo ? "history-replay" : "interactive-agent-command",
-      ])
-    : rawPayload;
+  const dialog = command === "ai_tree_dialog_apply";
+  if (dialog && redo) {
+    throw new Error(
+      `invalid args \`redo\` for command \`${command}\`: expected false`,
+    );
+  }
+  const payload =
+    dialog || Object.hasOwn(rawPayload, "authorityRoute")
+      ? requireCanonicalWriterIdentity(args, command, [
+          redo ? "history-replay" : "interactive-agent-command",
+        ])
+      : rawPayload;
   const interactiveAgentTreePlan =
     !redo && payload.authorityRoute === "interactive-agent-command";
   for (const key of [
@@ -5456,7 +5946,7 @@ function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
   if (Object.hasOwn(payload, "restoreState")) {
     requireTreeNodeRestoreState(payload, command);
   }
-  return payload;
+  return requireScanStagingFlag(payload, command);
 }
 
 function requireTreeNodeDeletePayload(args: CommandArgs): CommandArgs {
@@ -5483,6 +5973,41 @@ function requireTreeNodePatchPayload(args: CommandArgs): CommandArgs {
   requireNonEmptyString(payload, "nodeId", command);
   requireNonEmptyString(payload, "updatedAt", command);
   const patch = requireRecord(payload, "patch", command);
+  if (Object.hasOwn(payload, "expectedFields")) {
+    const fields = requireRecord(payload, "expectedFields", command);
+    for (const [field, value] of Object.entries(fields)) {
+      if (field === "sceneIncarnationId") {
+        requireBoolean(fields, "liveSceneFileBacked", command);
+        continue;
+      }
+      if (field === "liveSceneFileBacked") {
+        requireNonEmptyString(fields, "sceneIncarnationId", command);
+        if (
+          typeof value !== "boolean" ||
+          !Object.hasOwn(payload, "baseVersion") ||
+          payload.bumpVersion !== true ||
+          Object.keys(patch).length !== 2 ||
+          !Array.isArray(
+            parseWire(requireString(patch, "unplacedBeatsDoc", command)),
+          )
+        ) {
+          throw new Error(
+            `invalid args \`expectedFields.${field}\` for command \`${command}\`: expected a boolean on a versioned beats-only patch`,
+          );
+        }
+        requireNullableStringField(patch, "unplacedBeatPreview", command);
+        continue;
+      }
+      if (
+        !["title", "synopsis", "intent"].includes(field) ||
+        (typeof value !== "string" && value !== null)
+      ) {
+        throw new Error(
+          `invalid args \`expectedFields.${field}\` for command \`${command}\`: expected title, synopsis, or intent with a string or null value`,
+        );
+      }
+    }
+  }
   requireTimelapseDocStepCoverage(payload, command);
   requireBoolean(payload, "bumpVersion", command);
   if (Object.hasOwn(payload, "baseVersion")) {
@@ -5712,6 +6237,25 @@ function requireMapWritePayload(args: CommandArgs): CommandArgs {
       requireNonEmptyString(payload, "branchId", command);
       for (const key of ["spanIds", "stickyPositionIds", "stickyIds"]) {
         requireMapWriteStringArray(payload, key, command);
+      }
+      if (replay) {
+        if (payload.stickies == null || payload.edges == null) {
+          throw new Error("version conflict: missing Map erase expectations");
+        }
+        for (const value of requireSnapshotRows(payload, "stickies", command)) {
+          const sticky = value as CommandArgs;
+          requireNonEmptyString(sticky, "id", command);
+          requireNullableStringField(sticky, "title", command);
+          requireString(sticky, "body", command);
+        }
+        for (const value of requireSnapshotRows(payload, "edges", command)) {
+          const edge = value as CommandArgs;
+          for (const key of ["id", "fromPositionId", "toPositionId"]) {
+            requireNonEmptyString(edge, key, command);
+          }
+          requireNullableStringField(edge, "forwardLabel", command);
+          requireNullableStringField(edge, "backwardLabel", command);
+        }
       }
       break;
     case "extract-frame-to-codex":
@@ -6650,9 +7194,13 @@ function requireNullableSceneBundleString(
   }
 }
 
-function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
-  const command = "save_scene_body_bundle";
-  const payload = requireRecord(args, "payload", command);
+function requireSceneBodyBundlePayload(
+  payload: CommandArgs,
+  command:
+    | "save_scene_body_bundle"
+    | "agent_apply_prose_stage"
+    | "agent_revert_prose_stage",
+): CommandArgs {
   for (const key of [
     "sceneId",
     "projectId",
@@ -6753,8 +7301,10 @@ function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
     const setup = requireSceneBundleRecord(item, prefix, command);
     requireString(setup, "id", command);
     requireString(setup, "foreshadowId", command);
-    const baseVersion = requireSafeInteger(setup, "baseVersion", command);
-    if (baseVersion < 0) {
+    if (
+      setup.baseVersion != null &&
+      requireSafeInteger(setup, "baseVersion", command) < 0
+    ) {
       throw new Error(
         `invalid args \`${prefix}.baseVersion\` for command \`${command}\`: expected a non-negative safe integer`,
       );
@@ -6765,8 +7315,10 @@ function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
     const prefix = `foreshadowPayoffs[${index}]`;
     const payoff = requireSceneBundleRecord(item, prefix, command);
     requireString(payoff, "foreshadowId", command);
-    const baseVersion = requireSafeInteger(payoff, "baseVersion", command);
-    if (baseVersion < 0) {
+    if (
+      payoff.baseVersion != null &&
+      requireSafeInteger(payoff, "baseVersion", command) < 0
+    ) {
       throw new Error(
         `invalid args \`${prefix}.baseVersion\` for command \`${command}\`: expected a non-negative safe integer`,
       );
@@ -6799,6 +7351,66 @@ function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
       );
     }
   });
+  return payload;
+}
+
+function requireProseStageBodyPayload(
+  args: CommandArgs,
+  command: "agent_apply_prose_stage" | "agent_revert_prose_stage",
+): CommandArgs {
+  const payload = requireRecord(args, "payload", command);
+  if (
+    requireNonEmptyString(payload, "stagingId", command).trim().length === 0
+  ) {
+    throw new Error(
+      `invalid args \`stagingId\` for command \`${command}\`: expected a non-empty string`,
+    );
+  }
+  const body = requireSceneBodyBundlePayload(
+    requireRecord(payload, "body", command),
+    command,
+  );
+  requirePresent(body, "baseVersion", command);
+  // 出どころは上の共通の検査が human／ai-apply に限る（作者の反映は human）。
+  if (command === "agent_revert_prose_stage") {
+    requireExactKeys(args, ["payload"], command);
+    requireExactKeys(payload, ["stagingId", "body"], command);
+    requireExactKeys(
+      body,
+      [
+        "sceneId",
+        "projectId",
+        "requestId",
+        "sessionId",
+        "eventUid",
+        "origin",
+        "timelapseSteps",
+        "timelapseDocStepCoverage",
+        "includeSidecars",
+        "baseVersion",
+        "updatedAt",
+        "contentJson",
+        "charCount",
+        "placedBeatPreview",
+        "unplacedBeatsDoc",
+        "unplacedBeatPreview",
+        "authorshipSpans",
+        "foreshadowSetups",
+        "foreshadowPayoffs",
+        "foreshadowBaseVersions",
+        "annotationAnchors",
+        "beatMentions",
+        "beatPovOverrides",
+        "docContentSize",
+      ],
+      command,
+    );
+    if (body.origin !== "human") {
+      throw new Error(
+        `invalid args \`origin\` for command \`${command}\`: expected human`,
+      );
+    }
+  }
   return payload;
 }
 
@@ -6893,6 +7505,18 @@ function requireEventMutationPayload(
     );
   }
   return payload;
+}
+
+/**
+ * 作者の開示の場面は、作者の画面（event_update の human-direct）だけが書ける。
+ * 作成や AI の更新の payload にこの鍵が来たら、値（null・空文字を含む）によらず拒む。
+ */
+function assertNoAuthorRevealKey(payload: CommandArgs, cmd: string): void {
+  if (Object.hasOwn(payload, "authorRevealSceneId")) {
+    throw new Error(
+      `invalid args \`authorRevealSceneId\` for command \`${cmd}\`: only the author's screen can set it`,
+    );
+  }
 }
 
 function requireNarrativeCommitReplayPayload(
@@ -7977,6 +8601,36 @@ function requireChatAgentIrSelectRequest(args: CommandArgs) {
     currentSceneId: requireNonEmptyString(args, "currentSceneId", command),
     chronicleEventIds: [...(chronicleEventIds as readonly string[])],
   };
+}
+
+function isRelatedRuleScene(value: unknown): value is RelatedRuleScene {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<RelatedRuleScene>;
+  return (
+    Object.keys(row).length === 3 &&
+    typeof row.sceneId === "string" &&
+    row.sceneId.trim().length > 0 &&
+    row.sceneId.length <= RELATED_RULE_SCENE_LIMITS.sceneId &&
+    typeof row.sceneTitle === "string" &&
+    row.sceneTitle.length <= RELATED_RULE_SCENE_LIMITS.sceneTitle &&
+    typeof row.synopsis === "string" &&
+    row.synopsis.length <= RELATED_RULE_SCENE_LIMITS.synopsis
+  );
+}
+
+function parseRelatedScenesBeginResponse(json: string): unknown {
+  const value = parseWire(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const { ruleScenes } = value as { ruleScenes?: unknown };
+  const rows: RelatedScenesBeginResponse["ruleScenes"] =
+    Array.isArray(ruleScenes) &&
+    ruleScenes.length <= RELATED_RULE_SCENE_LIMITS.count &&
+    ruleScenes.every(isRelatedRuleScene)
+      ? ruleScenes
+      : [];
+  return { ...value, ruleScenes: rows };
 }
 
 function requireRelatedScenesBeginRequest(args: CommandArgs) {
@@ -9845,11 +10499,25 @@ function requireChatMessageMetadataRecordPayload(
   args: CommandArgs,
 ): CommandArgs {
   const command = "chat_message_metadata_record";
-  const payload = requireD2bPayload(
-    args,
-    ["expectedWorkspacePath", "projectId", "messageId", "patch"],
-    command,
-  );
+  requireExactKeys(args, ["payload"], command);
+  const payload = requireRecord(args, "payload", command);
+  const scopeKeys = ["expectedWorkspacePath", "projectId", "messageId"];
+  if (Object.hasOwn(payload, "kind")) {
+    requireExactKeys(payload, [...scopeKeys, "sessionId", "kind"], command);
+    return {
+      kind: requireD2bEnum(
+        payload,
+        "kind",
+        ["beginResume", "clearResuming"],
+        command,
+      ),
+      expectedWorkspacePath: requireD2bWorkspacePath(payload, command),
+      projectId: requireD2bId(payload, "projectId", command),
+      sessionId: requireD2bId(payload, "sessionId", command),
+      messageId: requireD2bId(payload, "messageId", command),
+    };
+  }
+  requireExactKeys(payload, [...scopeKeys, "patch"], command);
   const patch = requireRecord(payload, "patch", command);
   const keys = Object.keys(patch);
   for (const key of keys) {
@@ -10333,6 +11001,23 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
+  // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
+  // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
+  chronicle_event_record_comparison: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chronicleEventRecordComparison,
+          "chronicleEventRecordComparison",
+        )(
+          // 識別子の検査は、履歴の id の規則と同じものを意図して共有する。
+          requireStateId(a, "projectId", "chronicle_event_record_comparison"),
+          requireStateId(a, "eventId", "chronicle_event_record_comparison"),
+        ),
+      ),
+  },
   event_set_participants: {
     run: async (b, a) =>
       parseWire(
@@ -10443,6 +11128,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       return null;
     },
   },
+  ai_tree_dialog_apply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.aiTreePlanApply,
+          "aiTreePlanApply",
+        )(requireAiTreePlanApplyPayload(a, "ai_tree_dialog_apply")),
+      ),
+  },
   ai_tree_plan_apply: {
     run: async (b, a) =>
       parseWire(
@@ -10450,7 +11145,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.aiTreePlanApply,
           "aiTreePlanApply",
-        )(requireAiTreePlanApplyPayload(a)),
+        )(requireAiTreePlanApplyPayload(a, "ai_tree_plan_apply")),
       ),
   },
   ai_tree_plan_undo: {
@@ -10576,7 +11271,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.saveSceneBodyBundle,
           "saveSceneBodyBundle",
-        )(requireSceneBodyBundlePayload(a)),
+        )(
+          requireSceneBodyBundlePayload(
+            requireRecord(a, "payload", "save_scene_body_bundle"),
+            "save_scene_body_bundle",
+          ),
+        ),
       ),
   },
   runtime_performance_seed: {
@@ -10717,6 +11417,11 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           requireString(a, "projectId", "timelapse_append_batch"),
           requireString(a, "sessionId", "timelapse_append_batch"),
           requirePublicTimelapseAppendEvents(a, "timelapse_append_batch"),
+          requireCanonicalPositiveDecimalString(
+            a,
+            "expectedAuthorityInstanceId",
+            "timelapse_append_batch",
+          ),
         ),
       ),
   },
@@ -11112,13 +11817,10 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   //   codex_rebuild_matcher(entries: Vec<MatchEntry>) — {entries} を素通し
   //   codex_match_text(text, exclude_entry_ids) — camelCase excludeEntryIds
   codex_rebuild_matcher: {
-    // unit 返りコマンドは null を resolve（ワイヤ同形）
-    run: async (b, a) => {
-      await b.codexRebuildMatcher(
+    run: async (b, a) =>
+      b.codexRebuildMatcher(
         requirePresent(a, "entries", "codex_rebuild_matcher"),
-      );
-      return null;
-    },
+      ),
   },
   codex_match_text: {
     run: async (b, a) => {
@@ -11130,7 +11832,45 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await b.codexMatchText(
           requireString(a, "text", "codex_match_text"),
           excludeIds,
+          requireString(a, "matcherKey", "codex_match_text"),
         ),
+      );
+    },
+  },
+  // 履歴の一覧（DR-M3-68、I2）。読み取りだけ。画面からは呼ばない（製品未接続）。
+  // 引数を先に検査してから、version skew を requireNapiMethod で明示エラーにする。
+  codex_state_history_list: {
+    run: async (b, a) => {
+      const projectId = requireStateId(
+        a,
+        "projectId",
+        "codex_state_history_list",
+      );
+      const entryId = requireStateId(a, "entryId", "codex_state_history_list");
+      const includeDeleted = requireBoolean(
+        a,
+        "includeDeleted",
+        "codex_state_history_list",
+      );
+      const limit = requireIntegerInRange(
+        a,
+        "limit",
+        1,
+        100,
+        "codex_state_history_list",
+      );
+      const cursor = requireNullableUtf8String(
+        a,
+        "cursor",
+        4096,
+        "codex_state_history_list",
+      );
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.codexStateHistoryList,
+          "codexStateHistoryList",
+        )(projectId, entryId, includeDeleted, limit, cursor),
       );
     },
   },
@@ -11208,7 +11948,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   related_scenes_begin: {
     run: async (b, a) =>
-      parseWire(
+      parseRelatedScenesBeginResponse(
         await callPublicationEntry1(
           requireNapiMethod(b, b.relatedScenesBegin, "relatedScenesBegin"),
           requireRelatedScenesBeginRequest(a),
@@ -12187,9 +12927,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexCreate(
-          requireCanonicalWriterIdentity(a, "agent_codex_create", [
-            "interactive-agent-command",
-          ]),
+          refuseScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "agent_codex_create", [
+              "interactive-agent-command",
+            ]),
+            "agent_codex_create",
+          ),
         ),
       ),
   },
@@ -12197,9 +12940,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexUpdate(
-          requireCanonicalWriterIdentity(a, "agent_codex_update", [
-            "interactive-agent-command",
-          ]),
+          refuseScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "agent_codex_update", [
+              "interactive-agent-command",
+            ]),
+            "agent_codex_update",
+          ),
         ),
       ),
   },
@@ -12221,12 +12967,15 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.codexCreate,
           "codexCreate",
         )(
-          requireCanonicalWriterIdentity(a, "codex_create", [
-            "human-direct",
-            "import-apply",
-            "history-replay",
-            "restore-or-migration",
-          ]),
+          requireScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "codex_create", [
+              "human-direct",
+              "import-apply",
+              "history-replay",
+              "restore-or-migration",
+            ]),
+            "codex_create",
+          ),
         ),
       ),
   },
@@ -12239,6 +12988,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "restore-or-migration",
       ]);
       requireTimelapseDocStepCoverage(payload, "codex_update");
+      requireScanStagingFlag(payload, "codex_update");
       return parseWire(
         await requireNapiMethod(b, b.codexUpdate, "codexUpdate")(payload),
       );
@@ -12265,9 +13015,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexMutate(
-          requireCanonicalWriterIdentity(a, "agent_codex_mutate", [
-            "interactive-agent-command",
-          ]),
+          refuseScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "agent_codex_mutate", [
+              "interactive-agent-command",
+            ]),
+            "agent_codex_mutate",
+          ),
         ),
       ),
   },
@@ -12279,10 +13032,13 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.codexMutate,
           "codexMutate",
         )(
-          requireCanonicalWriterIdentity(
-            a,
+          requireScanStagingFlag(
+            requireCanonicalWriterIdentity(
+              a,
+              "codex_mutate",
+              RENDERER_CHRONICLE_AUTHORITY_ROUTES,
+            ),
             "codex_mutate",
-            RENDERER_CHRONICLE_AUTHORITY_ROUTES,
           ),
         ),
       ),
@@ -12337,6 +13093,26 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  agent_apply_prose_stage: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.agentApplyProseStage,
+          "agentApplyProseStage",
+        )(requireProseStageBodyPayload(a, "agent_apply_prose_stage")),
+      ),
+  },
+  agent_revert_prose_stage: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.agentRevertProseStage,
+          "agentRevertProseStage",
+        )(requireProseStageBodyPayload(a, "agent_revert_prose_stage")),
+      ),
+  },
   agent_discard_prose_stage: {
     run: async (b, a) =>
       parseWire(
@@ -12362,52 +13138,54 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       ),
   },
   agent_event_create: {
-    run: async (b, a) =>
-      parseWire(
-        await b.agentEventCreate(
-          requireAgentChroniclePayload(a, "agent_event_create"),
-        ),
-      ),
+    run: async (b, a) => {
+      const payload = requireAgentChroniclePayload(a, "agent_event_create");
+      assertNoAuthorRevealKey(payload, "agent_event_create");
+      return parseWire(await b.agentEventCreate(payload));
+    },
   },
   event_create: {
-    run: async (b, a) =>
-      parseWire(
-        await requireNapiMethod(
-          b,
-          b.eventCreate,
-          "eventCreate",
-        )(
-          requireAgentChroniclePayload(
-            a,
-            "event_create",
-            RENDERER_CHRONICLE_AUTHORITY_ROUTES,
-          ),
-        ),
-      ),
+    run: async (b, a) => {
+      const payload = requireAgentChroniclePayload(
+        a,
+        "event_create",
+        RENDERER_CHRONICLE_AUTHORITY_ROUTES,
+      );
+      assertNoAuthorRevealKey(payload, "event_create");
+      return parseWire(
+        await requireNapiMethod(b, b.eventCreate, "eventCreate")(payload),
+      );
+    },
   },
   agent_event_update: {
-    run: async (b, a) =>
-      parseWire(
+    run: async (b, a) => {
+      assertNoHumanApprovalInRequest(a);
+      const payload = requireEventMutationPayload(a, "agent_event_update");
+      assertNoAuthorRevealKey(payload, "agent_event_update");
+      assertNoHumanApprovalKey(payload);
+      const approval = readMainEventUpdateApproval(a, payload.projectId);
+      return parseWire(
         await b.agentEventUpdate(
-          requireEventMutationPayload(a, "agent_event_update"),
+          approval ? { ...payload, humanApproval: approval } : payload,
         ),
-      ),
+      );
+    },
   },
   event_update: {
-    run: async (b, a) =>
-      parseWire(
-        await requireNapiMethod(
-          b,
-          b.eventUpdate,
-          "eventUpdate",
-        )(
-          requireEventMutationPayload(
-            a,
-            "event_update",
-            RENDERER_CHRONICLE_AUTHORITY_ROUTES,
-          ),
-        ),
-      ),
+    run: async (b, a) => {
+      assertNoHumanApprovalInRequest(a);
+      if (Object.hasOwn(a, MAIN_EVENT_UPDATE_APPROVAL_SIDECAR))
+        throw new Error("IPC_INVALID_REQUEST: Unsupported request fields");
+      const payload = requireEventMutationPayload(
+        a,
+        "event_update",
+        RENDERER_CHRONICLE_AUTHORITY_ROUTES,
+      );
+      assertNoHumanApprovalKey(payload);
+      return parseWire(
+        await requireNapiMethod(b, b.eventUpdate, "eventUpdate")(payload),
+      );
+    },
   },
   agent_event_delete: {
     run: async (b, a) =>
@@ -12950,6 +13728,38 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // Structure health: author decision
+  narrative_structure_health_decide: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthDecide,
+          "narrativeStructureHealthDecide",
+        )(requireStructureHealthDecidePayload(a)),
+      ),
+  },
+  /** unrecordedCount：読める項目が2つ以上ある表記のうち、まだ有効な注意の記録が無いものの数。読み取りの時に数え、保存しない。注意の一覧（findings）の件数とは別。 */
+  narrative_structure_health_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthList,
+          "narrativeStructureHealthList",
+        )(requireStructureHealthListPayload(a)),
+      ),
+  },
+  narrative_structure_health_detail: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthDetail,
+          "narrativeStructureHealthDetail",
+        )(requireStructureHealthDetailPayload(a)),
+      ),
+  },
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
   narrative_maintenance_attention_set: {
     run: async (b, a) =>
@@ -13486,14 +14296,14 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   // AI Phase 3b。inline/agent/test は必須キー規則、models だけoptional lookup。
   save_ai_settings: {
-    run: async (b, a) => {
-      await requireNapiMethod(
-        b,
-        b.saveAiSettings,
-        "saveAiSettings",
-      )(requirePresent(a, "settings", "save_ai_settings"));
-      return null;
-    },
+    run: (b, a) =>
+      saveAiSettings(
+        requirePresent(a, "settings", "save_ai_settings"),
+        a.before,
+        () => b.getAiSettings(),
+        requireNapiMethod(b, b.saveAiSettings, "saveAiSettings"),
+        () => b.setAsideBrokenAiSettings?.(),
+      ),
   },
   send_inline_ai_stream: {
     run: async (b, a, d) => {
@@ -13842,6 +14652,15 @@ function restoreLintWireError(e: unknown): unknown {
  */
 export type ShellCommandHandlers = Readonly<
   Record<string, (args: CommandArgs) => Promise<unknown>> & {
+    [AGENT_APPROVAL_BEGIN_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalBeginResult>;
+    [AGENT_APPROVAL_ANSWER_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalAnswerResult>;
+    [AGENT_APPROVAL_GET_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalGetResult>;
     [AGENT_RUN_CHECKPOINT_COMMAND]?: (
       args: unknown,
     ) => Promise<AgentRunCheckpointResponse>;
@@ -13937,6 +14756,9 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   "agent_run_interrupted_content" satisfies AgentRunResumeCommand,
   "agent_run_close_after_preserve" satisfies AgentRunResumeCommand,
   "agent_run_resume" satisfies AgentRunResumeCommand,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
   // Mastra agent turn (MP-3b, DR-MP3-4): a start that settles when the turn
   // does, and its cancel. Both are Main-owned; the route is closed in every
   // product launch (`mastraAgentTurnGate.ts`) and never reaches Native.
@@ -13998,6 +14820,7 @@ export async function dispatchInvoke(
   deps: DispatchDeps,
 ): Promise<Envelope> {
   try {
+    assertNoHumanApprovalInRequest(args);
     if (Object.hasOwn(NAPI_COMMANDS, cmd)) {
       if (!deps.backend) {
         return failureEnvelope(`${IPC_BACKEND_UNAVAILABLE_MARKER} ${cmd}`);

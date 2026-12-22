@@ -17,7 +17,7 @@ import {
 import {
   executeTool,
   executeReadOnlyTool,
-} from "@/features/chat/agent/toolExecutors";
+} from "@/features/chat/agent/toolExecutorsLazy";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import {
@@ -25,8 +25,8 @@ import {
   getLoadedProjectId,
 } from "@/application/project/currentProjectAuthority";
 import { getTreeProjectId } from "@/features/tree/treeProjection";
-import { getPromptCatalog } from "@/prompts/index";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { chatEnglishPrompts } from "./chatEnglishPrompts";
 import {
   getChatApiVariant,
   isTurnSendConditionUnchanged,
@@ -97,7 +97,7 @@ export function createConfiguredChatTurnStoreActions(
     resolveModelForPath,
     resolveRolePathConfig,
     getChatApiVariant,
-    getPromptCatalog,
+    englishPrompts: chatEnglishPrompts,
     debugLog,
     errorDetail,
     toast,

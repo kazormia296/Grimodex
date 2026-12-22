@@ -11,13 +11,19 @@ import {
   deleteProjectSetting,
   getSetting,
   getProjectSetting,
+  getAllProjectSettings,
   NATIVE_OWNED_PROJECT_SETTING_ERROR,
   setSetting,
   setProjectSetting,
   getSettingsByPrefix,
   deleteSetting,
 } from "./api";
+import {
+  isProseDeferred,
+  markProseDeferred,
+} from "@/features/agent-writes/proseDeferral";
 import { SCAN_IMPORT_STATE_KEY } from "@/features/import/scan/scanImportState";
+import { CODEX_PENDING_REAPPLY_SETTING_KEY } from "@/features/codex/identityCorrection/pendingReapplyKey";
 
 // Uses the browser-mock DB (in-memory SQLite via sql.js)
 
@@ -31,6 +37,22 @@ beforeEach(async () => {
 });
 
 describe("settings api", () => {
+  it("提案の印は個別に取得できるが、履歴と既定値に渡す一括取得には出ない", async () => {
+    const key = "editor.deferredProse.stage-1";
+    await markProseDeferred("stage-1");
+    expect(await getProjectSetting("default-project", key)).toBe("1");
+    expect(await isProseDeferred("default-project", "stage-1")).toBe(true);
+    expect(await isProseDeferred("project-b", "stage-1")).toBe(false);
+    expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+
+    await setProjectSetting("default-project", "export.format", "docx");
+    expect(await getAllProjectSettings("default-project")).toEqual({
+      "export.format": "docx",
+    });
+    mockRecordChangeEvent.mockClear();
+    await deleteProjectSetting("default-project", key);
+    expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+  });
   it("returns null for missing key", async () => {
     expect(await getSetting("no.such.key")).toBeNull();
   });
@@ -77,6 +99,29 @@ describe("settings api", () => {
 
     await deleteProjectSetting("default-project", "editor.tabState");
     expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+  });
+
+  it("keeps the identity-correction pending-reapply ledger out of the timelapse change log", async () => {
+    await setProjectSetting(
+      "default-project",
+      CODEX_PENDING_REAPPLY_SETTING_KEY,
+      '["rev-1"]',
+    );
+    expect(
+      await getProjectSetting(
+        "default-project",
+        CODEX_PENDING_REAPPLY_SETTING_KEY,
+      ),
+    ).toBe('["rev-1"]');
+    await deleteProjectSetting(
+      "default-project",
+      CODEX_PENDING_REAPPLY_SETTING_KEY,
+    );
+    expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+
+    // 他の作品設定は、これまでどおり記録する。
+    await setProjectSetting("default-project", "editor.fontSize", "20");
+    expect(mockRecordChangeEvent).toHaveBeenCalledTimes(1);
   });
 
   it("rejects direct mutation of the Native-owned Scan state key before DB or event writes", async () => {

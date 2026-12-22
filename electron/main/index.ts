@@ -12,12 +12,14 @@ import { randomUUID } from "node:crypto";
 
 import { BrowserWindow, app, dialog, safeStorage, webContents } from "electron";
 
+import { setAsideBrokenAiSettings } from "./aiSettingsBroken.js";
 import {
   getBackend,
   getBackendConstructionFailure,
   initBackend,
 } from "./backend.js";
 import { createCliAiManager } from "./cliAi.js";
+import { isolatedCodexHome } from "./codexAppServer/isolatedHome.js";
 import { createCodexAppServerManager } from "./codexAppServer/manager.js";
 import { readPersistedCodexAppServerSettings } from "./codexAppServer/persistedSettings.js";
 import { createRuntimeThreadBindingStore } from "./codexAppServer/threadBindingStore.js";
@@ -47,7 +49,7 @@ import {
   nir1LocalGenerationLaunchFromApp,
   registerIpcRouter,
 } from "./ipc.js";
-import type { CommandArgs } from "./ipc.js";
+import type { CommandArgs, LegacyRunRecording } from "./ipc.js";
 import { createMastraAgentLoader } from "./mastraAgentLoader.js";
 import {
   createMainO200kTokenizer,
@@ -123,9 +125,27 @@ import { createVivliostyleManager } from "./vivliostyle.js";
 import {
   createMainWindow,
   getWindow,
+  panelWindowControl,
   resetWindowTitles,
   setWindowTitleLock,
 } from "./windows.js";
+import {
+  createAgentApprovalRuns,
+  type AgentApprovalRunsChange,
+} from "./agentApprovalRuns.js";
+import { createLegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
+import { createAgentApprovalResume } from "./agentApprovalResume.js";
+import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
+import {
+  createAgentApprovalChangedHandler,
+  createAgentApprovalIpcWiring,
+} from "./agentApprovalWiring.js";
+import {
+  createProductAgentRunRecording,
+  type ProductAgentRunRecording,
+} from "./agentRunRecordingFactory.js";
+import { createPanelWorkspaceFollow } from "./panelWorkspaceFollow.js";
+import { parseWorkspaceLifecycleView } from "./workspaceLifecycleView.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import {
@@ -410,6 +430,7 @@ if (!gotSingleInstanceLock) {
     const backend = guardAiSettingsSave(
       modelCapability.backend,
       migrateKeyOrigins,
+      () => setAsideBrokenAiSettings(configuredUserDataDir),
     );
     // Packaged Linux copies the MCP binary out of a transient AppImage mount.
     // Resolution is lazy and singleflight so it cannot delay first window paint.
@@ -436,6 +457,7 @@ if (!gotSingleInstanceLock) {
     // CLI AI（バッチ3c）: active child / abort / process-tree kill を invoke を跨いで
     // 共有する単一 manager。イベントは固定 cli:stream-* を全窓へ配信する。
     const cliAi = createCliAiManager(broadcastBackendEvent, {
+      chatLaunchBaseDir: configuredUserDataDir,
       // 自動検出外のpathはrendererの文字列だけでは信頼しない。ユーザーがpathを
       // 見た上でnative dialogを明示許可した場合だけ、session allowlistへ入れる。
       authorizeExecutable: async (kind, executable, identity) => {
@@ -468,7 +490,7 @@ if (!gotSingleInstanceLock) {
         : undefined,
       threadBindings: createRuntimeThreadBindingStore(backend),
       appVersion: app.getVersion(),
-      codexHomeDir: path.join(configuredUserDataDir, "codex-app-server"),
+      codexHomeDir: isolatedCodexHome(configuredUserDataDir),
       getConfiguredExecutable: async () =>
         (await readPersistedCodexAppServerSettings(backend)).binaryPath,
       authorizeExecutable: async ({ executable, sha256 }) => {
@@ -669,6 +691,7 @@ if (!gotSingleInstanceLock) {
           writer,
           identity as MainIssuedCallerIdentity,
           deferActivation,
+          { issuer: "mastra" },
         ),
       agentAuthorityRequestId,
       bindWriteCapability: consumeAndBindAgentAuthorityCapability,
@@ -702,6 +725,78 @@ if (!gotSingleInstanceLock) {
         () => vivliostyle.disposeAll(),
       );
     }
+    // DR-A3-23 / DR 5-4b-2: the recording of agent runs stays closed until the
+    // author approves enabling it together with the other flags of the release
+    // candidate. Closed, no recorder, egress participant or timer is created
+    // and the shutdown step below does nothing.
+    const AGENT_RUN_RECORDING_ENABLED = false;
+    // A3 の記録の旗と 3-4② がそろってから開ける。
+    const LEGACY_AGENT_APPROVAL_ENABLED = false;
+    // Gate A2's approval waits: one instance, shared by the recording and the
+    // approval wiring. The change sink is plugged in by the wiring; until then
+    // the waits are empty and nothing is reported.
+    const agentApprovalChangedSink: {
+      current?: (change: AgentApprovalRunsChange) => void;
+    } = {};
+    const agentApprovalRuns = createAgentApprovalRuns({
+      onChanged: (change) => agentApprovalChangedSink.current?.(change),
+    });
+    const agentApprovalWaits = createAgentApprovalWaits();
+    agentApprovalChangedSink.current = createAgentApprovalChangedHandler({
+      runs: agentApprovalRuns,
+      waits: agentApprovalWaits,
+      send: sendMainEventToWindow,
+    });
+    const agentApprovalWiring = createAgentApprovalIpcWiring({
+      runs: agentApprovalRuns,
+      waits: agentApprovalWaits,
+      legacyApprovalEnabled: LEGACY_AGENT_APPROVAL_ENABLED,
+    });
+    // The flag is decided here, not inside the factory: closed, the factory is
+    // never called. The modules stay in the bundle (the bundler does not fold
+    // the constant); DR 5-4b-2 records the main.cjs byte count.
+    const agentRunRecording: ProductAgentRunRecording =
+      AGENT_RUN_RECORDING_ENABLED
+        ? createProductAgentRunRecording({
+            backend,
+            profile: profileEgress,
+            approvalRuns: agentApprovalRuns,
+          })
+        : {
+            legacyRunRecording: { enabled: false },
+            shutdown: async () => undefined,
+          };
+    // 閉じている間は、記録の組み立てが返した値をそのまま router へ渡す。
+    const { legacyRunRecording: recording, approvalRecorder } =
+      agentRunRecording;
+    const legacyRunRecording: LegacyRunRecording =
+      LEGACY_AGENT_APPROVAL_ENABLED &&
+      backend &&
+      recording.enabled &&
+      approvalRecorder
+        ? {
+            ...recording,
+            approvalHold: createLegacyAgentApprovalHold({
+              backend,
+              profile: profileEgress,
+              recorder: approvalRecorder,
+              runs: agentApprovalRuns,
+              waits: agentApprovalWaits,
+            }),
+            ...(recording.lifecycle && {
+              lifecycle: {
+                ...recording.lifecycle,
+                approvalResume: createAgentApprovalResume({
+                  backend,
+                  profile: profileEgress,
+                  recorder: approvalRecorder,
+                  runs: agentApprovalRuns,
+                  waits: agentApprovalWaits,
+                }),
+              },
+            }),
+          }
+        : recording;
     // DA-2 (DR-DA2-17, DR-DA2-18): the activation's notices. Stage 2 resets
     // every window title to the product name and ends the streams in flight
     // with a typed terminal; every change reaches every window as a closed
@@ -822,6 +917,11 @@ if (!gotSingleInstanceLock) {
           freshnessResult,
           mastraResult,
         ])
+          // The recorded runs end after the renderer and the Mastra turns have
+          // finished their notices and before Native shuts down (DR 5-4b-2).
+          // Bounded, idempotent, never rejects. It is not in `complete`: that
+          // starts at once, in parallel, and would end the runs too early.
+          .then(() => agentRunRecording.shutdown())
           .then(() => backend?.shutdownWorkspaceLifecycle?.())
           .then(
             () => undefined,
@@ -979,8 +1079,23 @@ if (!gotSingleInstanceLock) {
       aiStreamTerminals,
       mastraAgentTurnLaunch,
       mastraTurnOwner,
-      // DR-A3-23: keep recording closed until PR 5 and the author approves enabling it.
-      { enabled: false },
+      legacyRunRecording,
+      undefined,
+      createPanelWorkspaceFollow({
+        windows: panelWindowControl,
+        readLifecycle: async () => {
+          const raw = await backend?.getWorkspaceLifecycleView?.();
+          return raw === undefined ? null : parseWorkspaceLifecycleView(raw);
+        },
+        readTrustedWorkspaces: async () => {
+          const raw = await backend?.getGlobalSettings?.();
+          const settings: unknown = raw === undefined ? null : JSON.parse(raw);
+          const trusted = (settings as { trustedWorkspaces?: unknown } | null)
+            ?.trustedWorkspaces;
+          return Array.isArray(trusted) ? trusted : [];
+        },
+      }),
+      agentApprovalWiring,
     );
     // TSFn 配線（backend.onEvent → 全窓 broadcast）を含む（§7.1、S7）。
     // 登録時に flush される backend:ready は窓生成前のため renderer には

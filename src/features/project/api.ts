@@ -6,6 +6,7 @@ import {
   SCAN_IMPORT_STAGING,
 } from "@/features/import/scan/scanImportState";
 import { invoke } from "@/lib/tauri";
+import { nextProjectVersion, noteOwnProjectWrite } from "./projectVersion";
 import {
   cancelScheduledImeExports,
   scheduleImeExportRefresh,
@@ -108,11 +109,23 @@ export async function updateProject(
       | "phaseResolutionMode"
     >
   >,
-  options?: { suppressImeExport?: boolean },
+  options?: {
+    suppressImeExport?: boolean;
+    /**
+     * AI 使用方針を、直前に読んだ保存値とその版から作る。下の `baseUpdatedAt` の照合
+     * （保存側の取引の中）が通るので、読んでから書くまでに挟まった保存は消えない。
+     */
+    rebaseAiPolicy?: (stored: Project["aiPolicy"], version: string) => string;
+  },
 ): Promise<Project | undefined> {
   const current = await getProject(id);
   if (!current) return undefined;
-  const updatedAt = new Date().toISOString();
+  const rebased = options?.rebaseAiPolicy?.(
+    current.aiPolicy,
+    current.updatedAt,
+  );
+  // 版は必ず先へ進める。同じ時刻や時計の戻りで、ほかの窓が読んだ版が残らない。
+  const updatedAt = nextProjectVersion(current.updatedAt);
   const result = await invoke<
     Project & { __writeReceipt: CanonicalWriteReceipt }
   >("project_patch", {
@@ -121,10 +134,11 @@ export async function updateProject(
       projectId: id,
       baseUpdatedAt: current.updatedAt,
       updatedAt,
-      patch: data,
+      patch: rebased === undefined ? data : { ...data, aiPolicy: rebased },
     },
   });
   const { __writeReceipt: _receipt, ...project } = result;
+  noteOwnProjectWrite(id, current.updatedAt, updatedAt);
   // A language switch re-routes which FTS tables a project's content lives in;
   // rebuild the English (_en) index so search stays consistent. Best-effort.
   if (data.language !== undefined) {

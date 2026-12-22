@@ -9,9 +9,8 @@ import { SettingTextarea } from "../components/SettingTextarea";
 import {
   getAiPolicyClassification,
   parseAiPolicy,
-  serializeAiPolicy,
 } from "@/features/ai-policy/parse";
-import { expandPreset, inferPreset } from "@/features/ai-policy/preset";
+import { expandPreset } from "@/features/ai-policy/preset";
 import type { AiFeature, AiPolicyPreset } from "@/features/ai-policy/types";
 import { resolveSemanticRerankerCapability } from "@/features/chat/semanticRerankerMode";
 import { useRuntimeCapabilities } from "@/runtime/runtimeCapabilitiesContext";
@@ -40,7 +39,8 @@ const Nir1LocalDisclosure = /* @__PURE__ */ lazy(() =>
 
 export function AiProjectSettings() {
   const { t } = useTranslation();
-  const { project, isLoading, updateField } = useProjectSettings();
+  const { project, isLoading, updateField, updateAiPolicy } =
+    useProjectSettings();
   const runtimeCapabilities = useRuntimeCapabilities();
   const autoAcceptBody = useSettingBoolean("ai.autoAcceptBodyProposals", false);
   const semanticRecall = useSettingBoolean("ai.semanticRecall", true);
@@ -65,19 +65,14 @@ export function AiProjectSettings() {
     !hybridRecall.value ||
     !rerankerCapability.available;
 
+  // 丸ごとの値は送らない。手元の表示が古いと、ほかの窓でオフにした項目が戻る。
   const handlePresetChange = (preset: AiPolicyPreset) => {
     if (preset === "custom") return;
-    const toggles = expandPreset(preset);
-    updateField("aiPolicy", serializeAiPolicy({ preset, toggles }));
+    updateAiPolicy(expandPreset(preset));
   };
 
   const handleToggleChange = (feature: AiFeature, checked: boolean) => {
-    const newToggles = { ...currentPolicy.toggles, [feature]: checked };
-    const newPreset = inferPreset(newToggles);
-    updateField(
-      "aiPolicy",
-      serializeAiPolicy({ preset: newPreset, toggles: newToggles }),
-    );
+    updateAiPolicy({ [feature]: checked });
   };
 
   return (

@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 
 import {
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
+} from "../shared/agentApprovalChannel.js";
+import {
   NAPI_COMMANDS,
   type CommandArgs,
   type NapiBackendLike,
@@ -167,7 +172,7 @@ export type D2aRoute =
 
 /**
  * `own-data-read` (K3/2): typed reads of the author's own data that publish
- * nothing outside the profile.  46 commands, each checked by K3/2 to have no
+ * nothing outside the profile.  51 commands, each checked by K3/2 to have no
  * write in its function body.  A command belongs here, in `DENIED_COMMANDS`,
  * in `INTERNAL_COMMANDS`, in the license ledger or in the typed-result
  * ledger, never two; adding or removing a command here needs a new draftRef.
@@ -183,10 +188,11 @@ const OWN_DATA_READ_COMMANDS = [
   "codex_semantic_search",
   "events_semantic_search",
   "chat_message_search",
-  // Codex analysis (3)
+  // Codex analysis (4; codex_state_history_list is DR-M3-68, read only)
   "codex_match_text",
   "extract_codex_candidates",
   "extract_codex_entity_seeds",
+  "codex_state_history_list",
   // Foreshadows (9)
   "foreshadow_list_with_labels",
   "foreshadow_list_open_for_context",
@@ -233,6 +239,11 @@ const OWN_DATA_READ_COMMANDS = [
   "narrative_maintenance_health_summary",
   "narrative_maintenance_stale_proposal_count",
   "narrative_maintenance_stale_proposal_scenes",
+  // Chronicle record comparison (1; chronicle_event_record_comparison is DR-SRA1-S6-9, read only)
+  "chronicle_event_record_comparison",
+  // Structure health reads (2; DR-M3-70, read only)
+  "narrative_structure_health_list",
+  "narrative_structure_health_detail",
 ] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
 
 /**
@@ -359,6 +370,11 @@ const INTERNAL_COMMANDS = new Set([
   "abort_inline_ai_stream",
   "abort_post_effect_run",
   "agent_accept_prose_stage",
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
+  "agent_apply_prose_stage",
+  "agent_revert_prose_stage",
   "agent_apply_undo_journal",
   "agent_chronicle_bulk_mutate",
   "agent_codex_create",
@@ -387,6 +403,7 @@ const INTERNAL_COMMANDS = new Set([
   "agent_snippet_create",
   "agent_write_bundle",
   "ai_audit_append_batch",
+  "ai_tree_dialog_apply",
   "ai_tree_plan_apply",
   "ai_tree_plan_undo",
   "authorship_replace_lane",
@@ -1042,6 +1059,17 @@ export interface ProfileEgressGate {
   observeWorkspaceLifecycleResult?(payload: unknown): void;
   /** Trusted successful Native Open result plus the main-validated target. */
   observeWorkspaceOpenResult?(payload: unknown, workspacePath: string): void;
+  /**
+   * Main-only: the Ready workspace the gate already trusts, read synchronously
+   * for the AgentRun recording (A3 5-4b). Never exposed to the renderer.
+   */
+  readTrustedWorkspaceBinding?(): TrustedWorkspaceBinding | null;
+}
+
+/** The Ready workspace target and Native binding token the gate trusts. */
+export interface TrustedWorkspaceBinding {
+  readonly workspaceId: string;
+  readonly bindingToken: string;
 }
 
 /**
@@ -1059,6 +1087,7 @@ export interface ProductProfileEgressGate extends ProfileEgressGate {
     consumed: ConsumedProfileActivation,
   ): Promise<ProfileEgressStatusView>;
   noteAppQuitting(): void;
+  readTrustedWorkspaceBinding(): TrustedWorkspaceBinding | null;
 }
 
 interface ReadyWorkspaceBinding {
@@ -1137,6 +1166,32 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
   private pendingOpenedWorkspaceBinding: ReadyWorkspaceBinding | null = null;
   private readonly identities = new Map<number, MainIssuedCallerIdentity>();
   private readonly registrationErrors = new Map<number, string>();
+
+  /**
+   * Non-null only at a terminal Ready observation whose binding token and
+   * target agree with the last Ready proof. Transition, recovery-required,
+   * closed and a restore that has not been proven unchanged return null, so a
+   * caller that compares against it fails closed.
+   */
+  readTrustedWorkspaceBinding(): TrustedWorkspaceBinding | null {
+    const ready = this.lastReadyWorkspaceBinding;
+    if (
+      ready === null ||
+      this.workspaceId === null ||
+      this.recoveryWorkspaceId !== null ||
+      this.lifecycleStatus !== "ready" ||
+      this.lifecycleActivation !== "ready" ||
+      this.lifecycleBindingToken === null ||
+      ready.bindingToken !== this.lifecycleBindingToken ||
+      ready.workspaceId !== this.workspaceId
+    ) {
+      return null;
+    }
+    return {
+      workspaceId: this.workspaceId,
+      bindingToken: this.lifecycleBindingToken,
+    };
+  }
 
   get restricted(): boolean {
     return this._restricted;

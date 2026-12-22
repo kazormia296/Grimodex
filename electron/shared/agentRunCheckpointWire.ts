@@ -5,7 +5,13 @@ import {
   readRequiredFields,
   type AgentRunNotifyRequest,
 } from "./agentRunLifecycleWire.js";
-import { AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES } from "./agentRunLimits.js";
+import {
+  AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES,
+  MAX_APPLIED_PHASES,
+  MAX_EXPOSURE_ITEMS,
+} from "./agentRunLimits.js";
+import type { ResumeExposureItem } from "./agentRunResumeJudge.js";
+import type { AnalysisReadBasisEntryV1 } from "./agentRunTypes.js";
 
 export const AGENT_RUN_CHECKPOINT_COMMAND = "agent_run_checkpoint";
 
@@ -31,6 +37,24 @@ interface CheckpointQuestion {
   allowFreeText: boolean;
 }
 
+const BASIS_SOURCE_KINDS = [
+  "tree_node",
+  "codex_entry",
+  "codex_detail_definition",
+  "codex_detail_value",
+] as const;
+type BasisSourceKind = (typeof BASIS_SOURCE_KINDS)[number];
+type CheckpointBasisEntry = Extract<
+  AnalysisReadBasisEntryV1,
+  { version: string }
+> & {
+  sourceKind: BasisSourceKind;
+};
+export type CheckpointExposureItem = Omit<
+  ResumeExposureItem,
+  "source" | "toolCallId"
+>;
+
 export type AgentRunCheckpointCut =
   | {
       kind: "tool_result";
@@ -39,6 +63,14 @@ export type AgentRunCheckpointCut =
       isError: boolean;
       summary: string;
       tokensUsed: number;
+      basis?: readonly CheckpointBasisEntry[];
+      exposure?: readonly CheckpointExposureItem[];
+    }
+  | {
+      kind: "injection";
+      items: readonly CheckpointExposureItem[];
+      unrecorded: boolean;
+      generation?: number;
     }
   | { kind: "counters"; counters: AgentRunCheckpointCounters }
   | {
@@ -53,7 +85,7 @@ export type AgentRunCheckpointRequest = Pick<
 > & { cut: AgentRunCheckpointCut };
 
 export type AgentRunCheckpointResponse = {
-  status: "recorded" | "not_recording" | "invalid" | "refused";
+  status: "recorded" | "unrecorded" | "not_recording" | "invalid" | "refused";
 };
 
 const COUNTER_KEYS = [
@@ -70,13 +102,17 @@ const COUNTER_KEYS = [
   "cost",
 ] as const;
 const QUESTION_KEYS = ["question", "kind", "options", "allowFreeText"];
+// 章の一覧や型ごとの一覧は件数の上限が無いので、実質の制限は要求の byte 上限に任せる。
+const MAX_BASIS_ENTRIES = 8192;
 const utf8 = new TextEncoder();
 
 function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function readCounters(value: unknown): AgentRunCheckpointCounters | undefined {
+export function readCounters(
+  value: unknown,
+): AgentRunCheckpointCounters | undefined {
   const fields = readRequiredFields(value, COUNTER_KEYS);
   if (!fields) return;
   const {
@@ -134,11 +170,12 @@ function readCounters(value: unknown): AgentRunCheckpointCounters | undefined {
 function readArray<T>(
   value: unknown,
   readItem: (item: unknown) => T | undefined,
+  maxItems = AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES,
 ): T[] | undefined {
   if (
     !Array.isArray(value) ||
     Object.getPrototypeOf(value) !== Array.prototype ||
-    value.length > AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES ||
+    value.length > maxItems ||
     Reflect.ownKeys(value).length !== value.length + 1
   )
     return;
@@ -155,6 +192,76 @@ function readArray<T>(
 }
 
 type CheckText = (value: unknown) => value is string;
+
+function isBasisSourceKind(value: unknown): value is BasisSourceKind {
+  return BASIS_SOURCE_KINDS.some((kind) => kind === value);
+}
+
+function readBasisEntry(
+  value: unknown,
+  checkText: CheckText,
+): CheckpointBasisEntry | undefined {
+  const fields = readRequiredFields(value, [
+    "sourceKind",
+    "sourceId",
+    "version",
+  ]);
+  if (!fields) return;
+  const { sourceKind, sourceId, version } = fields;
+  if (
+    isBasisSourceKind(sourceKind) &&
+    isBoundedId(sourceId) &&
+    checkText(sourceId) &&
+    checkText(version) &&
+    /^[0-9]+$/u.test(version) &&
+    isCount(Number(version))
+  )
+    return { sourceKind, sourceId, version };
+}
+
+function readExposureItems(
+  value: unknown,
+  checkText: CheckText,
+): CheckpointExposureItem[] | undefined {
+  return readArray(
+    value,
+    (item) => {
+      const fields = readRequiredFields(item, [
+        "entryId",
+        "entryVersion",
+        "appliedPhases",
+        "released",
+      ]);
+      if (!fields) return;
+      const { entryId, entryVersion, released } = fields;
+      if (
+        !isBoundedId(entryId) ||
+        !checkText(entryId) ||
+        !isCount(entryVersion) ||
+        typeof released !== "boolean"
+      )
+        return;
+      const appliedPhases = readArray(
+        fields.appliedPhases,
+        (phase) => {
+          const fields = readRequiredFields(phase, ["phaseId", "phaseVersion"]);
+          if (!fields) return;
+          const { phaseId, phaseVersion } = fields;
+          if (
+            isBoundedId(phaseId) &&
+            checkText(phaseId) &&
+            isCount(phaseVersion)
+          )
+            return { phaseId, phaseVersion };
+        },
+        MAX_APPLIED_PHASES,
+      );
+      if (appliedPhases)
+        return { entryId, entryVersion, appliedPhases, released };
+    },
+    MAX_EXPOSURE_ITEMS,
+  );
+}
 
 function readQuestion(
   value: unknown,
@@ -201,6 +308,8 @@ function readCut(
   const kind: unknown = Object.getOwnPropertyDescriptor(value, "kind")?.value;
   switch (kind) {
     case "tool_result": {
+      const hasBasis = Object.hasOwn(value, "basis");
+      const hasExposure = Object.hasOwn(value, "exposure");
       const fields = readRequiredFields(value, [
         "kind",
         "toolUseId",
@@ -208,17 +317,60 @@ function readCut(
         "isError",
         "summary",
         "tokensUsed",
+        ...(hasBasis ? ["basis"] : []),
+        ...(hasExposure ? ["exposure"] : []),
       ]);
       if (!fields) return;
       const { toolUseId, content, isError, summary, tokensUsed } = fields;
       if (
-        isBoundedId(toolUseId) &&
-        checkText(content) &&
-        typeof isError === "boolean" &&
-        checkText(summary) &&
-        isCount(tokensUsed)
+        !isBoundedId(toolUseId) ||
+        !checkText(content) ||
+        typeof isError !== "boolean" ||
+        !checkText(summary) ||
+        !isCount(tokensUsed)
       )
-        return { kind, toolUseId, content, isError, summary, tokensUsed };
+        return;
+      const basis = hasBasis
+        ? readArray(
+            fields.basis,
+            (item) => readBasisEntry(item, checkText),
+            MAX_BASIS_ENTRIES,
+          )
+        : undefined;
+      const exposure = hasExposure
+        ? readExposureItems(fields.exposure, checkText)
+        : undefined;
+      if ((hasBasis && !basis) || (hasExposure && !exposure)) return;
+      return {
+        kind,
+        toolUseId,
+        content,
+        isError,
+        summary,
+        tokensUsed,
+        ...(basis ? { basis } : {}),
+        ...(exposure ? { exposure } : {}),
+      };
+    }
+    case "injection": {
+      const hasGeneration = Object.hasOwn(value, "generation");
+      const fields = readRequiredFields(
+        value,
+        hasGeneration
+          ? ["kind", "items", "unrecorded", "generation"]
+          : ["kind", "items", "unrecorded"],
+      );
+      if (!fields || typeof fields.unrecorded !== "boolean") return;
+      const { generation } = fields;
+      if (hasGeneration && !isCount(generation)) return;
+      const items = readExposureItems(fields.items, checkText);
+      if (items)
+        return {
+          kind,
+          items,
+          unrecorded: fields.unrecorded,
+          ...(typeof generation === "number" ? { generation } : {}),
+        };
       return;
     }
     case "counters": {

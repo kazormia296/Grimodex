@@ -5,13 +5,16 @@ import path from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
+import type { AgentApprovalCard } from "../shared/agentApprovalWire.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { generateNKeysBetween } from "../shared/readDomain/features/tree/fractionalIndex.js";
+import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import {
   createAgentApprovalExchange,
   type AgentApprovalExchangeDependencies,
   type AgentApprovalRequest,
   type AgentApprovalRunHandle,
+  type AgentApprovalTarget,
 } from "./agentApprovalExchange.js";
 import {
   AGENT_APPROVAL_PROTECTED_TOOLS,
@@ -146,6 +149,18 @@ function withoutExpectedKind(expected: AgentApprovalExpected) {
   return nativeExpected;
 }
 
+function buildCard(
+  toolName: string,
+  modelInput: Record<string, unknown>,
+  target: AgentApprovalTarget | null,
+) {
+  if (!target?.cardFacts) throw new Error(`missing card facts for ${toolName}`);
+  const result = buildAgentApprovalCard(toolName, modelInput, target.cardFacts);
+  expect(result.kind, toolName).toBe("card");
+  if (result.kind !== "card") throw new Error(`missing card for ${toolName}`);
+  return result.card;
+}
+
 async function expectVersionConflict(
   attempt: Promise<unknown>,
   snapshot: () => Promise<unknown>,
@@ -209,24 +224,245 @@ async function startWorkspace(): Promise<{
 }
 
 describe("agent approval target reader through the real Native addon", () => {
+  it("shows the values written by all three event tools", async () => {
+    const { backend, projectId, readDb } = await startWorkspace();
+    const readRows = async (sql: string, params: unknown[]) =>
+      (await readDb(sql, params, "all")).rows;
+    const readTarget = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend },
+    });
+    const read = (toolName: string, modelInput: Record<string, unknown>) =>
+      readTarget({ projectId, toolName, modelInput });
+    const context = (action: string) => ({
+      ...agentWriteContext(
+        projectId,
+        `agent-tool:approval-event-preview-${action}`,
+      ),
+      surface: "in-app-agent",
+    });
+    const [scene] = await readRows(
+      "SELECT id, title FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' ORDER BY id LIMIT 1",
+      [projectId],
+    );
+    const sceneId = scene?.[0];
+    if (typeof sceneId !== "string") throw new Error("missing fixture scene");
+    const [initialEntry, replacementEntry] = await Promise.all(
+      ["initial", "replacement"].map(async (name) =>
+        writerResult<{ entityId: string }>(
+          await backend.agentCodexCreate({
+            ...context(name),
+            entryId: `approval-event-${name}-${projectId}`,
+            typeSlug: "character",
+            name,
+            summary: null,
+            content: "{}",
+            authorshipSpans: [],
+          }),
+        ),
+      ),
+    );
+    const initialId = initialEntry!.entityId;
+    const replacementId = replacementEntry!.entityId;
+    const eventId = `approval-event-preview-${projectId}`;
+    const params = [projectId, eventId];
+    const participantRows = () =>
+      readRows(
+        `SELECT p.codex_entry_id, p.role FROM event_participants AS p
+        JOIN events AS e ON e.id = p.event_id WHERE e.project_id = ? AND e.id = ?
+        ORDER BY p.codex_entry_id`,
+        params,
+      );
+    const eventColumns = {
+      title: "title",
+      note: "note",
+      kind: "kind",
+      precision: "precision",
+      startGranularity: "start_granularity",
+      endGranularity: "end_granularity",
+      startTime: "start_time",
+      endTime: "end_time",
+      startMinute: "start_minute",
+      endMinute: "end_minute",
+      primaryCodexId: "primary_codex_id",
+      locationCodexId: "location_codex_id",
+      revealSceneId: "reveal_scene_id",
+    };
+    const eventRows = () =>
+      readRows(
+        `SELECT ${Object.values(eventColumns).join(", ")} FROM events WHERE project_id = ? AND id = ?`,
+        params,
+      );
+    const storedEvent = async () => {
+      const [row] = await eventRows();
+      if (!row) throw new Error("missing stored event");
+      return Object.fromEntries(
+        Object.keys(eventColumns).map((key, index) => [key, row[index]]),
+      );
+    };
+    const cardAfter = (card: ReturnType<typeof buildCard>) => {
+      if (card.layout !== "fields") throw new Error("expected event fields");
+      return Object.fromEntries(
+        card.fields.map(({ field, after }) => {
+          let value: unknown = null;
+          if (after?.kind === "text") value = after.text;
+          if (after?.kind === "number") value = after.value;
+          if (after?.kind === "refs") {
+            const ids = after.refs.map(({ id }) => id);
+            value =
+              field === "participantCodexIds" || field === "sceneIds"
+                ? ids
+                : ids[0];
+          }
+          return [field, value];
+        }),
+      );
+    };
+
+    const createInput = {
+      title: "  Previewed event  ",
+      note: "Event note",
+      startTime: 12,
+      startMinute: 60,
+      endTime: 13,
+      endMinute: 120,
+      precision: "exact",
+      primaryCodexId: initialId,
+      revealSceneId: sceneId,
+      participantCodexIds: [initialId, initialId],
+      sceneIds: [sceneId],
+    };
+    const createCard = buildCard(
+      "create_event",
+      createInput,
+      await read("create_event", createInput),
+    );
+    expect(await eventRows()).toEqual([]);
+    await backend.agentEventCreate({
+      ...context("create"),
+      ...createInput,
+      eventId,
+      title: createInput.title.trim(),
+      detail: null,
+      laneGroup: null,
+      locationCodexId: null,
+      kind: "generic",
+    });
+    const sceneLinks = await readRows(
+      `SELECT l.scene_id FROM scene_events AS l JOIN events AS e ON e.id = l.event_id
+        WHERE e.project_id = ? AND e.id = ? ORDER BY l.scene_id`,
+      params,
+    );
+    const beforeUpdate = await storedEvent();
+    expect(cardAfter(createCard)).toEqual({
+      ...Object.fromEntries(
+        Object.entries(beforeUpdate).filter(([, value]) => value !== null),
+      ),
+      participantCodexIds: (await participantRows()).map(([id]) => id),
+      sceneIds: sceneLinks.map(([id]) => id),
+    });
+    expect(createCard).toMatchObject({
+      fields: expect.arrayContaining([
+        {
+          field: "revealSceneId",
+          before: null,
+          after: { kind: "refs", refs: [{ id: sceneId, label: scene?.[1] }] },
+        },
+      ]),
+    });
+
+    const updateInput = {
+      eventId,
+      title: "Updated event",
+      note: "",
+      revealSceneId: "",
+      primaryCodexId: replacementId,
+      startGranularity: "day",
+      endGranularity: "none",
+    };
+    const updateTarget = await read("update_event", updateInput);
+    const updateCard = buildCard("update_event", updateInput, updateTarget);
+    expect(await storedEvent()).toEqual(beforeUpdate);
+    await backend.agentEventUpdate({
+      ...context("update"),
+      ...updateInput,
+      baseVersion: updateTarget?.baseVersions?.[0]?.version,
+    });
+    const afterUpdate = await storedEvent();
+    expect(afterUpdate).not.toEqual(beforeUpdate);
+    expect(cardAfter(updateCard)).toEqual(
+      Object.fromEntries(
+        Object.entries(afterUpdate).filter(
+          ([key, value]) => value !== beforeUpdate[key],
+        ),
+      ),
+    );
+    expect(updateCard).toMatchObject({
+      fields: expect.arrayContaining([
+        {
+          field: "primaryCodexId",
+          before: { kind: "refs", refs: [{ id: initialId, label: "initial" }] },
+          after: {
+            kind: "refs",
+            refs: [{ id: replacementId, label: "replacement" }],
+          },
+        },
+      ]),
+    });
+
+    const participantsInput = { eventId, codexEntryIds: [replacementId] };
+    const participantsTarget = await read(
+      "set_event_participants",
+      participantsInput,
+    );
+    const participantsCard = buildCard(
+      "set_event_participants",
+      participantsInput,
+      participantsTarget,
+    );
+    if (participantsCard.layout !== "participants")
+      throw new Error("expected event participants");
+    expect(await participantRows()).toEqual([[initialId, null]]);
+    await backend.agentEventSetParticipants({
+      ...context("participants"),
+      ...participantsInput,
+      baseVersion: participantsTarget?.baseVersions?.[0]?.version,
+    });
+    expect(participantsCard.after).toEqual([
+      {
+        entry: { id: replacementId, label: "replacement" },
+        role: null,
+        retained: false,
+      },
+    ]);
+    expect(
+      participantsCard.after.map(({ entry, role }) => [entry.id, role]),
+    ).toEqual(await participantRows());
+  });
+
   it("matches Native rows and writers, then reaches pending in the real exchange", async () => {
     const ws = await startWorkspace();
     const { backend, projectId, readDb } = ws;
     const readRows = async (sql: string, params: unknown[] = []) =>
       (await readDb(sql, params, "all")).rows;
-    const readTarget = createAgentApprovalTargetReader({ readDb });
+    // 製品の配線と同じく予告の口を渡す（参加者の hash は予告の `before` から作る）。
+    const readTarget = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend },
+    });
     let requestNumber = 0;
     const requestId = (name: string) =>
       `agent-tool:approval-target-${name}-${++requestNumber}`;
 
     const sceneId = `approval-target-scene-${projectId}`;
     const parentRows = await readRows(
-      "SELECT id FROM tree_nodes WHERE project_id = ? AND node_type = 'folder' ORDER BY id LIMIT 1",
+      "SELECT id, title FROM tree_nodes WHERE project_id = ? AND node_type = 'folder' ORDER BY id LIMIT 1",
       [projectId],
     );
     const parentId = parentRows[0]?.[0];
     if (typeof parentId !== "string")
       throw new Error("sample workspace has no folder for the scene fixture");
+    const parentTitle = parentRows[0]?.[1];
     const siblingRows = await readRows(
       "SELECT sort_order FROM tree_nodes WHERE project_id = ? AND parent_id = ? ORDER BY sort_order",
       [projectId, parentId],
@@ -371,8 +607,15 @@ describe("agent approval target reader through the real Native addon", () => {
       [...AGENT_APPROVAL_PROTECTED_TOOLS].sort(),
     );
 
+    const cardLayouts: Partial<Record<string, AgentApprovalCard["layout"]>> = {
+      delete_event: "delete",
+      stamp_scene_event: "scene_link",
+      add_event_relation: "event_relation",
+      apply_ai_tree_plan: "tree",
+    };
     for (const toolName of AGENT_APPROVAL_PROTECTED_TOOLS) {
       const modelInput = modelInputs[toolName]!;
+      const layout = cardLayouts[toolName];
       const observedTarget = await readTarget({
         projectId,
         toolName,
@@ -436,6 +679,7 @@ describe("agent approval target reader through the real Native addon", () => {
         isPolicyAllowed: () => true,
         inputDigest: () => "digest",
         readTarget,
+        buildCard: layout === undefined ? undefined : buildAgentApprovalCard,
         prepareCapability: () => null,
         onPending: () => {
           pendingSeen = true;
@@ -448,6 +692,16 @@ describe("agent approval target reader through the real Native addon", () => {
       await vi.waitFor(() => expect(pendingSeen, toolName).toBe(true), {
         timeout: 30_000,
       });
+      if (layout !== undefined) {
+        expect(
+          exchange.getAwaiting({
+            senderId: request.senderId,
+            projectId,
+            interactionId,
+          }),
+          toolName,
+        ).toMatchObject({ kind: "awaiting", card: { layout, toolName } });
+      }
       expect(port.readInteraction(interactionId)?.status).toBe("pending");
       expect(
         port.readToolCall(runId, {
@@ -490,6 +744,19 @@ describe("agent approval target reader through the real Native addon", () => {
       projectId,
       toolName: "stamp_scene_event",
       modelInput: { sceneId, eventId: cause.entityId },
+    });
+    expect(
+      buildCard(
+        "stamp_scene_event",
+        modelInputs.stamp_scene_event!,
+        staleStamp,
+      ),
+    ).toEqual({
+      layout: "scene_link",
+      toolName: "stamp_scene_event",
+      scene: { id: sceneId, label: sceneTitle },
+      event: { id: cause.entityId, label: "Approval target cause" },
+      linkedBefore: false,
     });
     expect(staleStamp?.expected?.kind).toBe("scene_event_link");
     if (
@@ -550,6 +817,84 @@ describe("agent approval target reader through the real Native addon", () => {
     });
     expect(afterLink?.baseVersions).toEqual(beforeLink.baseVersions);
     expect(afterLink?.basis).not.toEqual(beforeLink.basis);
+    const [eventBefore] = await readRows(
+      `SELECT title, note, kind, precision, start_granularity, end_granularity,
+        start_time, end_time, start_minute, end_minute,
+        primary_codex_id, location_codex_id, reveal_scene_id
+        FROM events WHERE project_id = ? AND id = ?`,
+      [projectId, cause.entityId],
+    );
+    const [
+      title,
+      note,
+      kind,
+      precision,
+      startGranularity,
+      endGranularity,
+      startTime,
+      endTime,
+      startMinute,
+      endMinute,
+      primaryCodexId,
+      locationCodexId,
+      revealSceneId,
+    ] = eventBefore!;
+    const before = {
+      title,
+      note,
+      kind,
+      precision,
+      startGranularity,
+      endGranularity,
+      startTime,
+      endTime,
+      startMinute,
+      endMinute,
+      primaryCodexId,
+      locationCodexId,
+      revealSceneId,
+    };
+    expect(afterLink?.cardFacts?.eventDelete).toEqual({
+      eventTitle: title,
+      before,
+      participants: [{ codexEntryId: codexEntry.entityId, role: null }],
+      sceneIds: [sceneId],
+      relations: [],
+      complete: true,
+    });
+    const entryRef = {
+      id: codexEntry.entityId,
+      label: "Approval target character",
+    };
+    const sceneRef = { id: sceneId, label: sceneTitle };
+    const deletionCard = buildCard(
+      "delete_event",
+      { eventId: cause.entityId },
+      afterLink,
+    );
+    expect(deletionCard).toEqual({
+      layout: "delete",
+      toolName: "delete_event",
+      target: { id: cause.entityId, label: title },
+      fields: Object.entries(before).flatMap(([field, value]) => {
+        if (value === null) return [];
+        const beforeValue =
+          field === "primaryCodexId" || field === "locationCodexId"
+            ? { kind: "refs", refs: [entryRef] }
+            : field === "revealSceneId"
+              ? { kind: "refs", refs: [sceneRef] }
+              : typeof value === "number"
+                ? { kind: "number", value }
+                : { kind: "text", text: value };
+        return [{ field, before: beforeValue, after: null }];
+      }),
+      removals: {
+        participants: [{ entry: entryRef, role: null }],
+        scenes: [sceneRef],
+        relations: [],
+        complete: true,
+      },
+    });
     await expect(
       backend.agentEventDelete({
         ...agentWriteContext(projectId, requestId("delete-stale-children")),
@@ -564,6 +909,19 @@ describe("agent approval target reader through the real Native addon", () => {
       projectId,
       toolName: "unstamp_scene_event",
       modelInput: { sceneId, eventId: cause.entityId },
+    });
+    expect(
+      buildCard(
+        "unstamp_scene_event",
+        modelInputs.unstamp_scene_event!,
+        staleUnstamp,
+      ),
+    ).toEqual({
+      layout: "scene_link",
+      toolName: "unstamp_scene_event",
+      scene: sceneRef,
+      event: { id: cause.entityId, label: "Changed before stale stamp" },
+      linkedBefore: true,
     });
     if (
       !staleUnstamp?.expected ||
@@ -637,6 +995,15 @@ describe("agent approval target reader through the real Native addon", () => {
         effectEventId: effect.entityId,
       },
     });
+    expect(
+      buildCard("add_event_relation", modelInputs.add_event_relation!, add),
+    ).toEqual({
+      layout: "event_relation",
+      toolName: "add_event_relation",
+      cause: { id: cause.entityId, label: "Changed before stale relation add" },
+      effect: { id: effect.entityId, label: "Approval target effect" },
+      relatedBefore: false,
+    });
     if (!add?.expected || add.expected.kind !== "event_relation")
       throw new Error("missing event relation expectation for add");
     await backend.agentEventRelationAdd({
@@ -692,6 +1059,22 @@ describe("agent approval target reader through the real Native addon", () => {
         causeEventId: cause.entityId,
         effectEventId: effect.entityId,
       },
+    });
+    expect(
+      buildCard(
+        "remove_event_relation",
+        modelInputs.remove_event_relation!,
+        remove,
+      ),
+    ).toEqual({
+      layout: "event_relation",
+      toolName: "remove_event_relation",
+      cause: { id: cause.entityId, label: "Changed before stale relation add" },
+      effect: {
+        id: effect.entityId,
+        label: "Changed before stale relation remove",
+      },
+      relatedBefore: true,
     });
     if (!remove?.expected || remove.expected.kind !== "event_relation")
       throw new Error("missing event relation expectation for remove");
@@ -765,6 +1148,47 @@ describe("agent approval target reader through the real Native addon", () => {
       projectId,
       toolName: "apply_ai_tree_plan",
       modelInput: treeModelInput,
+    });
+    const renameChange = {
+      op: "rename",
+      node: sceneRef,
+      titleBefore: sceneTitle,
+      titleAfter: rename.title,
+    };
+    expect(buildCard("apply_ai_tree_plan", treeModelInput, treeTarget)).toEqual(
+      {
+        layout: "tree",
+        toolName: "apply_ai_tree_plan",
+        changes: [renameChange],
+      },
+    );
+    const moveAndRename = {
+      ops: [{ op: "move", nodeId: sceneId, newParentRef: null }, rename],
+    };
+    const moveTarget = await readTarget({
+      projectId,
+      toolName: "apply_ai_tree_plan",
+      modelInput: moveAndRename,
+    });
+    expect(moveTarget?.cardFacts?.treeNodes).toEqual(
+      new Map([
+        [sceneId, { title: sceneTitle, parentId }],
+        [parentId, { title: parentTitle, parentId: null }],
+      ]),
+    );
+    expect(buildCard("apply_ai_tree_plan", moveAndRename, moveTarget)).toEqual({
+      layout: "tree",
+      toolName: "apply_ai_tree_plan",
+      changes: [
+        {
+          op: "move",
+          node: sceneRef,
+          fromParent: { id: parentId, label: parentTitle },
+          toParent: null,
+          position: { kind: "last" },
+        },
+        renameChange,
+      ],
     });
     expect(treeTarget).not.toBeNull();
     if (!treeTarget?.baseVersions)

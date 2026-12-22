@@ -421,6 +421,18 @@ export function EditForeshadowDialog({
                 {t("foreshadow.edit.unsetAnchor")}
               </button>
             </div>
+          ) : item?.payoffSceneId ? (
+            <div className="space-y-1">
+              <span className="text-xs text-foreground">
+                {payoffLabel ?? item.payoffSceneId}
+              </span>
+              <p
+                data-testid="edit-foreshadow-payoff-mark-missing"
+                className="text-[11px] text-muted-foreground"
+              >
+                {t("foreshadow.panel.payoffMarkMissing")}
+              </p>
+            </div>
           ) : (
             <span className="text-xs text-muted-foreground">
               {t("foreshadow.edit.payoffAnchorNone")}

@@ -27,7 +27,7 @@ vi.mock("@/lib/tauri", () => ({
 
 // close ガード（インライン AI pending）はこのテストの関心外 — 常に非ブロック
 vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
-  guardInlineAiPending: () => false,
+  guardInlineAiBeforeLeave: () => false,
 }));
 
 type ResizedCallback = () => void;

@@ -37,10 +37,10 @@ import {
   captureNarrativeExtractionWorkspaceBinding,
   narrativeExtractionChronicleBulkApprove,
   narrativeExtractionGetRunReviewBundle,
-  narrativeExtractionReapproveAppliedProposals,
   narrativeExtractionIsRunResumableForReview,
   type ChronicleBlockedDiscardExpectation,
   type ChronicleBulkApproval,
+  type ChronicleBulkApproveResult,
   type ChronicleTaskResumeCandidate,
   type GetRunReviewBundleResult,
   type RedecideStatus,
@@ -49,10 +49,20 @@ import {
   type ReviewBundleProposalApplication,
 } from "@/application/narrative-extraction/nativeApi";
 import {
+  CHRONICLE_BULK_APPROVE_MAX_TARGETS,
+  reapproveInChunks,
+  type ReapproveInChunksResult,
+} from "./chronicleReapproveAll";
+import {
+  captureMutationAuthority,
   isCurrentMutationAuthority,
   runAuthoritativeMutation,
   type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
+import {
+  getCurrentProjectId,
+  getLoadedProjectId,
+} from "@/application/project/currentProjectAuthority";
 import { compileCreateChronicleEventOperation } from "./extraction/compiler";
 import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
 import type { ResolvedEvidenceAnchor } from "@/features/narrative-extraction/evidence/types";
@@ -69,7 +79,6 @@ import {
   emptyTaskCounts,
   isBulkApprovalTarget,
   isChronicleReapprovalTarget,
-  sameProjectionIdentity,
   selectChronicleProposalsForAtomicApply,
   useChronicleExtractionStore,
   type ChronicleExtractionCoverage,
@@ -83,6 +92,7 @@ import {
   type StartChronicleExtractionRequest,
 } from "./chronicleExtractionStore";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
+import { getChronicleSceneWriteEpoch } from "./chronicleSceneWriteEpoch";
 
 export type { StartChronicleExtractionRequest };
 
@@ -129,7 +139,6 @@ interface SnapshotArtifactPayload {
   };
 }
 
-let pendingRevisionSyncEpoch: number | null = null;
 const proposalSetIdByRunId = new Map<string, string>();
 const resumeInFlight = new Map<string, Promise<{ runId: string }>>();
 const discardInFlight = new Map<string, Promise<{ runId: string }>>();
@@ -151,7 +160,6 @@ function rememberProposalSetId(runId: string, proposalSetId: string): void {
 }
 
 export function resetChronicleExtractionApiCachesForTests(): void {
-  pendingRevisionSyncEpoch = null;
   proposalSetIdByRunId.clear();
   resumeInFlight.clear();
   discardInFlight.clear();
@@ -284,7 +292,7 @@ function assertCurrentChronicleProposalPayload(
   }
 }
 
-function plannedProposalKey(
+export function plannedProposalKey(
   planned: PlannedProposalArtifactRow,
   index: number,
 ): string {
@@ -309,6 +317,7 @@ function buildReviewProposalFromPlanned(args: {
   readonly probableDuplicateChoice?: ProbableDuplicateChoice | null;
   readonly application?: ReviewBundleProposalApplication | null;
   readonly redecide?: RedecideStatus | null;
+  readonly existingEvents?: ReviewBundleProposal["existingEvents"];
   readonly bulkApproval?: ChronicleBulkApproval | null;
 }): ChronicleReviewProposal {
   // Match/safety is computed against the immutable plan-time payload. A
@@ -369,6 +378,7 @@ function buildReviewProposalFromPlanned(args: {
     probableDuplicateChoice: args.probableDuplicateChoice ?? null,
     application: args.application ?? null,
     redecide: args.redecide ?? null,
+    ...(args.existingEvents && { existingEvents: args.existingEvents }),
     bulkApproval: args.bulkApproval ?? null,
     blockedReason: fragmented
       ? "断片 Evidence のため適用不可（確認のみ）"
@@ -387,9 +397,17 @@ type SavedReviewSeed = {
   readonly probableDuplicateChoice?: ProbableDuplicateChoice | null;
   readonly application?: ReviewBundleProposalApplication | null;
   readonly redecide?: RedecideStatus | null;
+  readonly existingEvents?: ReviewBundleProposal["existingEvents"];
   /** Native's bulk-approval judgement, read with the review bundle (B3). */
   readonly bulkApproval?: ChronicleBulkApproval | null;
 };
+
+function cloneEventHints(proposal: ReviewBundleProposal) {
+  return proposal.existingEvents?.map(({ eventId, reasons }) => ({
+    eventId,
+    reasons: [...reasons],
+  }));
+}
 
 function cloneReviewApplication(
   application: ReviewBundleProposalApplication | null | undefined,
@@ -460,9 +478,11 @@ function savedSeedsFromBundle(
         payload,
         application: cloneReviewApplication(proposal.application),
         redecide: redecideFromBundle(proposal),
+        existingEvents: cloneEventHints(proposal),
         bulkApproval: cloneBulkApproval(proposal.bulkApproval),
         probableDuplicateChoice:
-          proposal.latestDecision?.revisionId === proposal.currentRevisionId
+          proposal.latestDecision?.proposalId === proposal.proposalId &&
+          proposal.latestDecision.revisionId === proposal.currentRevisionId
             ? probableDuplicateChoiceFromDecisionJson(
                 proposal.latestDecision.decisionJson,
               )
@@ -549,6 +569,7 @@ export function buildChronicleExtractionReviewProjection(args: {
         probableDuplicateChoice: seed.probableDuplicateChoice ?? null,
         application: seed.application ?? null,
         redecide: seed.redecide ?? null,
+        existingEvents: seed.existingEvents,
         bulkApproval: seed.bulkApproval ?? null,
       });
     },
@@ -1300,6 +1321,33 @@ function coverageFromRunJson(
   };
 }
 
+function captureChronicleReviewScope(scope?: {
+  readonly projectId: string;
+  readonly workspacePath?: string | null;
+  readonly openRevision?: number | null;
+}): () => boolean {
+  const { reviewGeneration } = useChronicleExtractionStore.getState();
+  const authority = captureMutationAuthority(
+    getCurrentProjectId(),
+    getCurrentProjectId,
+  );
+  const bound =
+    !scope ||
+    ((getLoadedProjectId() === null ||
+      authority.projectId === scope.projectId) &&
+      (authority.workspacePath === null ||
+        scope.workspacePath == null ||
+        authority.workspacePath === scope.workspacePath) &&
+      (authority.workspaceOpenRevision === null ||
+        scope.openRevision == null ||
+        authority.workspaceOpenRevision === scope.openRevision));
+  return () =>
+    bound &&
+    isCurrentMutationAuthority(authority) &&
+    useChronicleExtractionStore.getState().reviewGeneration ===
+      reviewGeneration;
+}
+
 /**
  * Return the in-memory review projection for a Run owned by the given project.
  * Foreign project/workspace runs are rejected (dialog scope isolation).
@@ -1312,6 +1360,7 @@ export async function getChronicleExtractionReview(
     readonly workspacePath?: string;
     readonly openRevision?: number;
   },
+  ownerIsCurrent: () => boolean = () => true,
 ): Promise<ChronicleExtractionReviewProjection> {
   const current = useChronicleExtractionStore.getState().projection;
   if (current && current.runId === runId) {
@@ -1341,8 +1390,18 @@ export async function getChronicleExtractionReview(
     throw new Error(`Chronicle extraction review not loaded for run ${runId}`);
   }
 
+  const scopeIsCurrent = captureChronicleReviewScope(scope);
+  const epoch = useChronicleExtractionStore.getState().bulkJudgementEpoch;
+  const isCurrent = () =>
+    scopeIsCurrent() &&
+    ownerIsCurrent() &&
+    useChronicleExtractionStore.getState().bulkJudgementEpoch === epoch;
   const runProjection = await getRun(runId, scope.projectId);
-  if (runProjection.run.surfacePathId !== CHRONICLE_EXTRACT_SURFACE_PATH) {
+  if (
+    runProjection.run.surfacePathId !== CHRONICLE_EXTRACT_SURFACE_PATH ||
+    runProjection.run.runId !== runId ||
+    runProjection.run.projectId !== scope.projectId
+  ) {
     throw new Error("Run is not a chronicle extraction surface");
   }
 
@@ -1360,13 +1419,18 @@ export async function getChronicleExtractionReview(
     );
   }
 
-  if (!bundle.proposalSet) {
+  if (
+    bundle.runId !== runId ||
+    bundle.projectId !== scope.projectId ||
+    !bundle.proposalSet ||
+    bundle.proposalSet.projectId !== scope.projectId ||
+    bundle.proposalSet.runId !== runId ||
+    bundle.proposalSet.setKind !== "chronicle.extract.review@1"
+  ) {
     throw new Error(
       `Chronicle extraction run ${runId} has no Native proposal set`,
     );
   }
-  rememberProposalSetId(runId, bundle.proposalSet.proposalSetId);
-
   const proposalArtifact =
     await loadInlineJsonArtifact<ProposalPlanArtifactPayload>(
       runId,
@@ -1455,7 +1519,10 @@ export async function getChronicleExtractionReview(
     titleBySceneId,
   });
 
-  useChronicleExtractionStore.getState().setProjection(projection);
+  if (isCurrent()) {
+    rememberProposalSetId(runId, bundle.proposalSet.proposalSetId);
+    useChronicleExtractionStore.getState().setProjection(projection);
+  }
   return projection;
 }
 
@@ -1463,11 +1530,37 @@ export async function getChronicleExtractionReview(
  * Restore the newest resumable Chronicle extraction review for a dialog scope.
  * Soft-fails (returns null) when Native ledger has no matching run.
  */
-export async function restoreChronicleExtractionReview(scope: {
-  readonly projectId: string;
-  readonly workspacePath: string;
-  readonly openRevision: number;
-}): Promise<ChronicleExtractionReviewProjection | null> {
+export async function restoreChronicleExtractionReview(
+  scope: {
+    readonly projectId: string;
+    readonly workspacePath: string;
+    readonly openRevision: number;
+  },
+  dialogIsCurrent: () => boolean = () => true,
+): Promise<ChronicleExtractionReviewProjection | null> {
+  const sceneWriteEpoch = getChronicleSceneWriteEpoch();
+  const scopeIsCurrent = captureChronicleReviewScope(scope);
+  const restored = await restoreChronicleReviewForScope(
+    scope,
+    () => scopeIsCurrent() && dialogIsCurrent(),
+  );
+  // Installing the restored projection advances the review generation.
+  if (
+    restored &&
+    sceneWriteEpoch !== getChronicleSceneWriteEpoch() &&
+    useChronicleExtractionStore.getState().projection === restored &&
+    dialogIsCurrent() &&
+    captureChronicleReviewScope(scope)()
+  ) {
+    await refreshChronicleReview(dialogIsCurrent);
+  }
+  return restored;
+}
+
+async function restoreChronicleReviewForScope(
+  scope: Parameters<typeof restoreChronicleExtractionReview>[0],
+  isCurrent: () => boolean,
+): Promise<ChronicleExtractionReviewProjection | null> {
   const current = useChronicleExtractionStore.getState().projection;
   if (
     current &&
@@ -1475,30 +1568,43 @@ export async function restoreChronicleExtractionReview(scope: {
     current.workspacePath === scope.workspacePath &&
     current.openRevision === scope.openRevision
   ) {
-    return current;
+    await refreshChronicleReview(isCurrent);
+    return isCurrent()
+      ? useChronicleExtractionStore.getState().projection
+      : null;
   }
 
-  try {
-    const resumable = await listResumableRuns({
-      projectId: scope.projectId,
-      surfacePathId: CHRONICLE_EXTRACT_SURFACE_PATH,
-      limit: 5,
-    });
-    for (const candidate of resumable) {
-      try {
-        return await getChronicleExtractionReview(candidate.run.runId, scope);
-      } catch (error) {
-        if (isChronicleReanalysisRequired(error)) throw error;
-        // Newer crashed runs without a durable ProposalSet must not hide
-        // older completed reviews that still hydrate.
-        continue;
-      }
+  const epoch = useChronicleExtractionStore.getState().bulkJudgementEpoch;
+  const canRestore = () =>
+    isCurrent() &&
+    useChronicleExtractionStore.getState().bulkJudgementEpoch === epoch;
+  if (!canRestore()) return null;
+  const resumable = await listResumableRuns({
+    projectId: scope.projectId,
+    surfacePathId: CHRONICLE_EXTRACT_SURFACE_PATH,
+    limit: 5,
+  });
+  let failure: unknown;
+  for (const candidate of resumable) {
+    if (!canRestore()) return null;
+    try {
+      const restored = await getChronicleExtractionReview(
+        candidate.run.runId,
+        scope,
+        canRestore,
+      );
+      return useChronicleExtractionStore.getState().projection === restored
+        ? restored
+        : null;
+    } catch (error) {
+      if (!canRestore()) return null;
+      if (isChronicleReanalysisRequired(error)) throw error;
+      // A newer unfinished Run does not hide an older usable review.
+      failure = error;
     }
-    return null;
-  } catch (error) {
-    if (isChronicleReanalysisRequired(error)) throw error;
-    return null;
   }
+  if (failure && canRestore()) throw failure;
+  return null;
 }
 
 /**
@@ -1753,39 +1859,26 @@ function chronicleProjectionIdentity(
   };
 }
 
-/**
- * One review-bundle read updates bulk judgements and decisions on applied rows.
- * After bulk approval, syncRevisions also restores new child revisions.
- * A failed read invalidates the judgements for the active projection.
- */
-export async function refreshChronicleBulkApprovalJudgements(
-  options: { readonly syncRevisions?: boolean } = {},
-): Promise<boolean> {
-  return (await readChronicleBulkApprovalJudgements(options)) !== "failed";
+/** Re-read the active Run in one bundle after a review operation. */
+export async function refreshChronicleBulkApprovalJudgements(): Promise<boolean> {
+  return (await refreshChronicleReview()) !== "failed";
 }
 
-/**
- * Three outcomes: "applied"; "superseded" (a newer read or local operation
- * already owns the screen, so this answer was dropped and the list is not
- * unknown); "failed" (the read failed, judgements are unknown).
- */
-async function readChronicleBulkApprovalJudgements(
-  options: { readonly syncRevisions?: boolean } = {},
+export async function refreshChronicleReview(
+  ownerIsCurrent: () => boolean = () => true,
 ): Promise<"applied" | "superseded" | "failed"> {
-  const projection = useChronicleExtractionStore.getState().projection;
+  const state = useChronicleExtractionStore.getState();
+  const projection = state.projection;
   if (!projection) return "failed";
+  if (!ownerIsCurrent()) return "superseded";
+  const projectionIsCurrent = captureChronicleReviewScope(projection);
+  if (!projectionIsCurrent()) return "superseded";
   const identity = chronicleProjectionIdentity(projection);
-  // A newer read, or a local operation that nulls a judgement, makes this
-  // answer stale: the store then drops it.
-  // A newer bundle read also finishes any revision sync it supersedes.
-  const syncRevisions =
-    options.syncRevisions ||
-    pendingRevisionSyncEpoch ===
-      useChronicleExtractionStore.getState().bulkJudgementEpoch;
-  const epoch = useChronicleExtractionStore
-    .getState()
-    .advanceBulkJudgementEpoch();
-  if (syncRevisions) pendingRevisionSyncEpoch = epoch;
+  const epoch = state.advanceBulkJudgementEpoch();
+  const isCurrent = () =>
+    ownerIsCurrent() &&
+    projectionIsCurrent() &&
+    useChronicleExtractionStore.getState().bulkJudgementEpoch === epoch;
   const adjustReads = (delta: number) =>
     useChronicleExtractionStore.setState((state) => ({
       bulkJudgementReads: Math.max(0, state.bulkJudgementReads + delta),
@@ -1796,69 +1889,73 @@ async function readChronicleBulkApprovalJudgements(
       runId: identity.runId,
       projectId: identity.projectId,
     });
+    if (!isCurrent()) return "superseded";
     if (
       bundle.runId !== identity.runId ||
       bundle.projectId !== identity.projectId ||
+      (bundle.proposalSet &&
+        bundle.proposalSet.proposalSetId !== projection.proposalSetId) ||
       !Array.isArray(bundle.proposals)
     ) {
       throw new Error("Native review bundle does not match the active Run");
     }
-    const latest = useChronicleExtractionStore.getState().projection;
-    const localById = new Map(
-      (latest?.proposals ?? []).map((item) => [item.proposalId, item] as const),
+    const nativeById = new Map(
+      bundle.proposals.map((row) => [row.proposalId, row] as const),
     );
-    const rows: ChronicleNativeReviewRow[] = bundle.proposals.map((native) => {
-      const bulkApproval = cloneBulkApproval(native.bulkApproval);
-      const appliedDecision = native.application
-        ? { status: native.status, redecide: redecideFromBundle(native) }
-        : undefined;
-      const local = localById.get(native.proposalId);
+    const rows: ChronicleNativeReviewRow[] = [];
+    for (const local of projection.proposals) {
+      const native = nativeById.get(local.proposalId);
+      if (local.applicability !== "applicable") continue;
       if (
-        syncRevisions &&
-        local?.application === null &&
-        native.currentRevisionId &&
-        native.currentRevisionId !== local.revisionId
+        !native?.currentRevisionId ||
+        native.proposalSetId !== projection.proposalSetId
       ) {
-        assertCurrentChronicleProposalPayload(native.payloadJson);
-        return {
-          proposalId: native.proposalId,
-          revisionId: native.currentRevisionId,
-          bulkApproval,
-          appliedDecision,
-          sync: {
-            revisionId: native.currentRevisionId,
-            status: native.status,
-            payload: native.payloadJson,
-            reconciliationEnvelopeDigest:
-              native.reconciliationEnvelopeDigest ?? null,
-            reconciliationEnvelopeSchemaVersion:
-              native.reconciliationEnvelopeSchemaVersion ?? null,
-          },
-        };
+        throw new Error("Native review bundle is missing an active proposal");
       }
-      return {
+      assertCurrentChronicleProposalPayload(native.payloadJson);
+      rows.push({
         proposalId: native.proposalId,
         revisionId: native.currentRevisionId,
-        appliedDecision,
-        bulkApproval,
-      };
-    });
+        bulkApproval: cloneBulkApproval(native.bulkApproval),
+        sync: {
+          revisionId: native.currentRevisionId,
+          status: native.status,
+          payload: native.payloadJson,
+          reconciliationEnvelopeDigest:
+            native.reconciliationEnvelopeDigest ?? null,
+          reconciliationEnvelopeSchemaVersion:
+            native.reconciliationEnvelopeSchemaVersion ?? null,
+          application: cloneReviewApplication(native.application),
+          redecide: redecideFromBundle(native),
+          existingEvents: cloneEventHints(native),
+          probableDuplicateChoice:
+            native.latestDecision?.proposalId === native.proposalId &&
+            native.latestDecision.revisionId === native.currentRevisionId
+              ? probableDuplicateChoiceFromDecisionJson(
+                  native.latestDecision.decisionJson,
+                )
+              : null,
+          match:
+            native.payloadJson.title === local.plannedTitle
+              ? local.plannedMatch
+              : rematchHumanTitleRevision(
+                  native.payloadJson.title,
+                  projection.existingEventsCatalog,
+                ),
+        },
+      });
+    }
     const applied = useChronicleExtractionStore
       .getState()
       .applyNativeReviewRows(identity, rows, epoch);
     return applied === "applied" ? "applied" : "superseded";
   } catch {
-    // A newer read (taken after this one started, hence after any write this
-    // read follows) owns the screen: its answer decides, not this failure.
-    if (useChronicleExtractionStore.getState().bulkJudgementEpoch !== epoch) {
-      return "superseded";
-    }
+    if (!isCurrent()) return "superseded";
     useChronicleExtractionStore
       .getState()
       .clearBulkApprovalJudgements(identity, epoch);
     return "failed";
   } finally {
-    if (pendingRevisionSyncEpoch === epoch) pendingRevisionSyncEpoch = null;
     adjustReads(-1);
   }
 }
@@ -2101,6 +2198,7 @@ export async function reviseChronicleProposal(args: {
   if (!projection) {
     throw new Error("No active chronicle extraction review");
   }
+  const isCurrent = captureChronicleReviewScope(projection);
   const current = projection.proposals.find(
     (item) => item.proposalId === args.proposalId,
   );
@@ -2170,6 +2268,7 @@ export async function reviseChronicleProposal(args: {
           }
         : undefined,
   });
+  if (!isCurrent()) return;
   useChronicleExtractionStore
     .getState()
     .reviseProposalFields(
@@ -2179,17 +2278,17 @@ export async function reviseChronicleProposal(args: {
       effectiveMatch,
       args.patch,
     );
-  await refreshChronicleBulkApprovalJudgements();
+  await refreshChronicleReview(isCurrent);
 }
 
-/** The command takes 1..4096 targets (Native: `BULK_APPROVE_MAX_TARGETS`). */
-export const CHRONICLE_BULK_APPROVE_MAX_TARGETS = 4096;
+export { CHRONICLE_BULK_APPROVE_MAX_TARGETS };
 
 export interface ChronicleBulkApproveOutcome {
   /** The Run the result belongs to; a different active Run must not show it. */
   readonly runId: string;
   /** Proposals approved with a Human-derived (unsealed) child revision. */
   readonly approved: number;
+  readonly approvedRows: ChronicleBulkApproveResult["approved"];
   /** Not (or no longer) targets, by Native's reason codes. */
   readonly skipped: readonly {
     readonly proposalId: string;
@@ -2208,6 +2307,11 @@ export interface ChronicleBulkApproveOutcome {
   readonly refreshed: boolean;
   /** Proposals still to decide one by one (unreviewed, held, deferred). */
   readonly remaining: number;
+  /**
+   * Unreviewed, applicable proposals whose reasons include Native's `candidate-events`
+   * (other reasons may be attached too), counted on the list read after the command.
+   */
+  readonly candidateEvents: number;
 }
 
 /**
@@ -2230,7 +2334,7 @@ export class ChronicleBulkApproveCommandError extends Error {
  * since the newer read owns the screen.
  */
 export async function refreshChronicleRedecideState(): Promise<boolean> {
-  return (await readChronicleBulkApprovalJudgements()) !== "failed";
+  return refreshChronicleBulkApprovalJudgements();
 }
 
 export interface ChronicleReapprovalOutcome {
@@ -2253,56 +2357,41 @@ export async function reapproveChronicleProposals(
   const projection = useChronicleExtractionStore.getState().projection;
   if (!projection) throw new Error("No active chronicle extraction review");
   const identity = chronicleProjectionIdentity(projection);
-  const isCurrent = () =>
-    sameProjectionIdentity(
-      useChronicleExtractionStore.getState().projection,
-      identity,
-    );
+  const isCurrent = captureChronicleReviewScope(projection);
   const requested = proposalIds && new Set(proposalIds);
   const targets = projection.proposals
     .filter(isChronicleReapprovalTarget)
     .filter(({ proposalId }) => !requested || requested.has(proposalId))
     .map(({ proposalId, revisionId }) => ({ proposalId, revisionId }));
-  let approved = 0;
-  let stopped = false;
-  const skipped: ChronicleReapprovalOutcome["skipped"][number][] = [];
-  const failed: ChronicleReapprovalOutcome["failed"][number][] = [];
+  let outcome: ReapproveInChunksResult;
   try {
-    for (
-      let i = 0;
-      i < targets.length;
-      i += CHRONICLE_BULK_APPROVE_MAX_TARGETS
-    ) {
-      if (!isCurrent()) {
-        stopped = true;
-        break;
-      }
-      const result = await narrativeExtractionReapproveAppliedProposals({
-        projectId: identity.projectId,
-        targets: targets.slice(i, i + CHRONICLE_BULK_APPROVE_MAX_TARGETS),
-      });
-      approved += result.approved.length;
-      for (const { proposalId, reasons } of result.skipped) {
-        if (reasons.includes("already-approved")) {
-          approved++;
-        } else {
-          for (const reason of reasons) skipped.push({ proposalId, reason });
-        }
-      }
-      failed.push(...result.failed);
-      if (result.stopped) {
-        stopped = true;
-        break;
-      }
-    }
+    outcome = await reapproveInChunks(identity.projectId, targets, isCurrent);
+    if ("error" in outcome) throw outcome.error;
   } catch (error) {
     throw new ChronicleBulkApproveCommandError(
       error,
-      await refreshChronicleRedecideState(),
+      (await refreshChronicleReview(isCurrent)) !== "failed",
     );
   }
-  const refreshed = await refreshChronicleRedecideState();
+  const refreshed = (await refreshChronicleReview(isCurrent)) !== "failed";
+  const { approved, skipped, failed, stopped } = outcome;
   return { approved, skipped, failed, stopped, refreshed };
+}
+
+/**
+ * Unreviewed, applicable proposals of this result whose reasons include Native's
+ * `candidate-events` (other reasons may be attached too); they are decided one by one.
+ */
+function countCandidateEventsProposals(runId: string): number {
+  const projection = useChronicleExtractionStore.getState().projection;
+  if (projection?.runId !== runId) return 0;
+  return projection.proposals.filter(
+    (proposal) =>
+      proposal.applicability === "applicable" &&
+      proposal.application === null &&
+      proposal.status === "unreviewed" &&
+      proposal.bulkApproval?.reasons.includes("candidate-events") === true,
+  ).length;
 }
 
 function countUndecidedProposals(runId: string): number {
@@ -2330,6 +2419,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
   const projection = useChronicleExtractionStore.getState().projection;
   if (!projection) throw new Error("No active chronicle extraction review");
   const identity = chronicleProjectionIdentity(projection);
+  const isCurrent = captureChronicleReviewScope(projection);
   const eligible = projection.proposals.filter(isBulkApprovalTarget);
   const sent = eligible.slice(0, CHRONICLE_BULK_APPROVE_MAX_TARGETS);
   const notSent = eligible.length - sent.length;
@@ -2337,14 +2427,17 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
     return {
       runId: identity.runId,
       approved: 0,
+      approvedRows: [],
       skipped: [],
       failed: [],
       stopped: false,
       notSent,
       refreshed: true,
       remaining: countUndecidedProposals(identity.runId),
+      candidateEvents: countCandidateEventsProposals(identity.runId),
     };
   }
+  useChronicleExtractionStore.getState().advanceBulkJudgementEpoch();
   let result: Awaited<
     ReturnType<typeof narrativeExtractionChronicleBulkApprove>
   >;
@@ -2360,15 +2453,12 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
   } catch (error) {
     // Whatever happened, the list may no longer match Native.
     const listRefreshed =
-      (await readChronicleBulkApprovalJudgements({ syncRevisions: true })) !==
-      "failed";
+      (await refreshChronicleReview(isCurrent)) !== "failed";
     throw new ChronicleBulkApproveCommandError(error, listRefreshed);
   }
   // "superseded": a read that started after this command wrote has already put
   // a newer list on screen. Only a real failure falls back to the response.
-  const outcome = await readChronicleBulkApprovalJudgements({
-    syncRevisions: true,
-  });
+  const outcome = await refreshChronicleReview(isCurrent);
   const refreshed = outcome !== "failed";
   if (!refreshed) {
     useChronicleExtractionStore
@@ -2378,6 +2468,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
   return {
     runId: identity.runId,
     approved: result.approved.length,
+    approvedRows: result.approved,
     skipped: result.skipped.map((item) => ({
       proposalId: item.proposalId,
       reasons: [...item.reasons],
@@ -2390,6 +2481,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
     notSent,
     refreshed,
     remaining: countUndecidedProposals(identity.runId),
+    candidateEvents: countCandidateEventsProposals(identity.runId),
   };
 }
 

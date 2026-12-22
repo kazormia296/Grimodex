@@ -9,6 +9,10 @@
  * 決定的に実測する。出力品質（benefit 軸）は scripts/eval-relation-injection.ts
  * のライブ harness 側で計測する。
  */
+import {
+  summaryPlain,
+  summaryPlainOrNull,
+} from "@/../electron/shared/summaryDocument";
 import type { CodexContext } from "@/features/chat/contextBuilder";
 import { expandCodexRelationsBFS } from "./relationExpansion";
 import { resolveCodexState } from "./phaseResolver";
@@ -57,7 +61,7 @@ export function resolveSummaryAtScene(
     corpus.resolutionMode,
     { foldForAi: true },
   );
-  return resolved.summary;
+  return summaryPlainOrNull(resolved.summary);
 }
 
 /** seed の直接の相手（depth1）エントリ ID 集合を relation から求める。 */
@@ -123,13 +127,15 @@ export function computeArmMetrics(
   // legacy のみ生 summary を注入する → そこだけ時点リークが起こりうる
   if (arm === "legacy") {
     for (const e of injected) {
-      const raw = corpus.entries.find((x) => x.id === e.id)?.summary ?? null;
+      const base = summaryPlain(
+        corpus.entries.find((x) => x.id === e.id)?.summary ?? "",
+      );
       const resolved = resolveSummaryAtScene(
         corpus,
         e.id,
         corpus.targetSceneId,
       );
-      if ((raw ?? "") !== (resolved ?? "")) {
+      if (base !== (resolved ?? "")) {
         phaseStaleCount += 1;
         staleEntryNames.push(e.name);
       }

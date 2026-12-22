@@ -18,7 +18,7 @@ import { getDocText } from "@/features/editor/RubyNode";
 
 const { mockLoadSceneFull, mockPersist, createdEditors } = vi.hoisted(() => ({
   mockLoadSceneFull: vi.fn(),
-  mockPersist: vi.fn().mockResolvedValue(undefined),
+  mockPersist: vi.fn().mockResolvedValue({ foreshadowRows: [] }),
   createdEditors: [] as unknown[],
 }));
 
@@ -74,7 +74,9 @@ vi.mock("@/features/editor/inlineAi/inlineAiApi", () => ({
 }));
 // fixed overlay の描画は本テストの関心外なので落とす。
 vi.mock("@/features/editor/inlineAi/InlineAIToolbar", () => ({
-  InlineAIToolbar: () => null,
+  InlineAIToolbar: ({ onAccept }: { onAccept: () => void }) => (
+    <button data-testid="ai-accept" onClick={onAccept} />
+  ),
 }));
 vi.mock("@/features/editor/inlineAi/InlineAIPalette", () => ({
   InlineAIPalette: () => null,
@@ -112,9 +114,15 @@ class StubResizeObserver {
 }
 vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
+import { flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { LinearSceneBlock } from "./LinearSceneBlock";
+import { rollbackInlineAiSession } from "./inlineAi/useInlineAiDiff";
 import { useLinearEditorStore } from "./linearEditorStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
+import { createEditorInputScopeKey } from "@/features/editor/editorInputReady";
+import { getCurrentProjectId } from "@/features/project/projectStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
 
 const CONTENT = JSON.stringify({
   type: "doc",
@@ -153,6 +161,15 @@ describe("LinearSceneBlock: 未 accept 生成テキストの unmount 焼き込�
     );
     await waitFor(() => {
       expect(getDocText(lastEditor().state.doc)).toContain("本文。");
+      // 本文が入った直後は書き込み権限がまだ無く、打鍵は守りの plugin に拒まれる。
+      const { state } = lastEditor();
+      const probe = state.tr.insertText("x", 1);
+      expect(
+        state.plugins.every(
+          (plugin) =>
+            plugin.spec.filterTransaction?.call(plugin, probe, state) ?? true,
+        ),
+      ).toBe(true);
     });
     return utils;
   }
@@ -160,6 +177,63 @@ describe("LinearSceneBlock: 未 accept 生成テキストの unmount 焼き込�
   function persistedAnyDocContaining(text: string): boolean {
     return mockPersist.mock.calls.some((c) => getDocText(c[1]).includes(text));
   }
+
+  it.each(["中止", "chunk", "範囲のみ", "生成文のみ"])(
+    "投影が違うセッションの巻き戻し後の自動保存: %s",
+    async (mode) => {
+      const { unmount } = await renderLoaded();
+      const ed = lastEditor();
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          ed.commands.insertContentAt(1, "打鍵");
+          useInlineAiStore.getState().startGeneration({
+            commandId: "continue",
+            mode: "insert",
+            originalRange: null,
+            originalText: "",
+            insertPos: 1,
+            abortController: new AbortController(),
+            activeEditor: ed,
+            projectionKey: "previous",
+          });
+        });
+        expect(ed.getText()).toContain("打鍵");
+        act(() => {
+          const ai = useInlineAiStore.getState();
+          if (mode === "中止") ai.abortGeneration("test");
+          else {
+            if (mode !== "範囲のみ") ai.appendChunk(AI_TEXT);
+            ed.view.dispatch(
+              ed.state.tr
+                .insertText(AI_TEXT, 1)
+                .setMeta("inlineAiInsert", true)
+                .setMeta("addToHistory", false),
+            );
+            if (mode !== "生成文のみ")
+              ai.setGeneratedRange({ from: 1, to: 1 + AI_TEXT.length });
+            ai.finishGeneration("test");
+          }
+          rollbackInlineAiSession(ed, {
+            keyRef: { current: "current" },
+            readyRef: { current: true },
+          });
+        });
+        expect(useInlineAiStore.getState().status).toBe("idle");
+        if (mode !== "中止") expect(ed.getText()).toContain(AI_TEXT);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        await act(flushAllAutoSaves);
+        expect(persistedAnyDocContaining(AI_TEXT)).toBe(false);
+        if (mode === "中止")
+          expect(persistedAnyDocContaining("打鍵")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+        unmount();
+      }
+    },
+  );
 
   it("生成中に挿入した未 accept テキストは autosave を arm せず unmount でも焼き込まれない", async () => {
     const { unmount } = await renderLoaded();
@@ -198,6 +272,88 @@ describe("LinearSceneBlock: 未 accept 生成テキストの unmount 焼き込�
     // chunk は autosave を arm しなかった → flush は未 accept テキストを
     // persistSceneBody へ焼き込まない (帰属破壊・本文消失の回帰ガード)。
     expect(persistedAnyDocContaining(AI_TEXT)).toBe(false);
+  });
+
+  it("反映は取り消し 1 回で戻り、差分の間は打てず、途中の本文を保存しない", async () => {
+    const { getByTestId, unmount } = await renderLoaded();
+    const ed = lastEditor();
+    act(() => {
+      ed.commands.insertContentAt(ed.state.doc.content.size - 1, "人の打鍵");
+    });
+    await act(flushAllAutoSaves);
+    const before = ed.getJSON();
+    act(() => {
+      // 書き換え：元の「本文」の後ろに、差分と同じ形で生成した文を入れる。
+      const workspace = useWorkspaceStore.getState();
+      useInlineAiStore.getState().startGeneration({
+        // 受け入れは、この画面の識別子を持つセッションだけを扱う。
+        projectionKey: JSON.stringify([
+          createEditorInputScopeKey({
+            projectId: getCurrentProjectId(),
+            workspacePath: workspace.activeWorkspacePath,
+            workspaceOpenRevision: workspace.workspaceOpenRevision,
+          }),
+          encodeDocumentKey({
+            kind: "tree",
+            id: "scene-0001",
+            storage: "database",
+          }),
+          0,
+        ]),
+        commandId: "rewrite",
+        mode: "replace",
+        originalRange: { from: 1, to: 3 },
+        originalText: "本文",
+        insertPos: null,
+        abortController: new AbortController(),
+        activeEditor: ed,
+      });
+      ed.view.dispatch(
+        ed.state.tr
+          .insertText(AI_TEXT, 3)
+          .setMeta("inlineAiInsert", true)
+          .setMeta("addToHistory", false),
+      );
+      useInlineAiStore.getState().appendChunk(AI_TEXT);
+      useInlineAiStore
+        .getState()
+        .setGeneratedRange({ from: 3, to: 3 + AI_TEXT.length });
+      useInlineAiStore.getState().finishGeneration("test-model");
+      useLinearEditorStore.getState().setInlineAiOwner("scene-0001");
+    });
+    const shown = ed.state.doc;
+    act(() => {
+      ed.commands.insertContent("打てない");
+    });
+    expect(ed.state.doc.eq(shown)).toBe(true);
+    mockPersist.mockClear();
+    const updates: unknown[] = [];
+    ed.on("update", () => updates.push(ed.getJSON()));
+
+    await act(async () => {
+      getByTestId("ai-accept").click();
+    });
+    const after = ed.getJSON();
+    expect(getDocText(ed.state.doc)).toBe(AI_TEXT + "。人の打鍵");
+    expect(updates).toEqual([after]);
+    expect(mockPersist).not.toHaveBeenCalled();
+    const persisted = async () => {
+      await act(flushAllAutoSaves);
+      return mockPersist.mock.lastCall?.[1].toJSON();
+    };
+    expect(await persisted()).toEqual(after);
+
+    act(() => {
+      ed.commands.undo();
+    });
+    expect(ed.getJSON()).toEqual(before);
+    expect(await persisted()).toEqual(before);
+    act(() => {
+      ed.commands.redo();
+    });
+    expect(ed.getJSON()).toEqual(after);
+    expect(await persisted()).toEqual(after);
+    unmount();
   });
 
   it("別エディタが AI セッション中でも、当シーンの通常編集は autosave される (owner-aware ゲート)", async () => {

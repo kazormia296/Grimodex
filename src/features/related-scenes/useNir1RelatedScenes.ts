@@ -4,6 +4,7 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { fetchRelatedPastScenes } from "./fetchRelatedScenes";
+import { relatedRuleSceneEligibility } from "./mergeRelatedRuleScenes";
 import {
   listenRelatedScenesGraphReady,
   listenRelatedScenesIndexReady,
@@ -317,7 +318,7 @@ export function useNir1RelatedScenes(enabled: boolean) {
             graphReadyDuringFetch.current = null;
           }
           const missedIndexReady = releaseHold();
-          if (disposed || current.current !== generation) {
+          if (!isCurrent() || abort.signal.aborted) {
             value.session?.release();
             return;
           }
@@ -445,5 +446,23 @@ export function useNir1RelatedScenes(enabled: boolean) {
     },
     [dropCarried],
   );
-  return { sceneId, fetch, loading };
+  const origin = fetch?.origin;
+  const showRuleScenes =
+    enabled &&
+    origin &&
+    origin.querySceneId === sceneId &&
+    origin.projectId === projectId &&
+    origin.workspacePath === workspace &&
+    origin.openRevision === openRevision;
+  let visibleFetch = fetch;
+  if (fetch?.ruleScenes?.length) {
+    const ruleScenes = showRuleScenes
+      ? fetch.ruleScenes.filter(
+          relatedRuleSceneEligibility(nodes, mode, origin.querySceneId),
+        )
+      : [];
+    if (ruleScenes.length !== fetch.ruleScenes.length)
+      visibleFetch = { ...fetch, ruleScenes };
+  }
+  return { sceneId, fetch: visibleFetch, loading };
 }

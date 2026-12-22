@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
@@ -10,17 +10,9 @@ const {
   mockSaveSceneContent,
   editorRef,
 } = vi.hoisted(() => {
-  const mockEditor = {
-    state: {
-      tr: {},
-      doc: { type: "doc" },
-    },
-    view: { dispatch: vi.fn() },
-    getJSON: vi.fn().mockReturnValue({ type: "doc", content: [] }),
+  const editorRef: { current: import("@tiptap/core").Editor | null } = {
+    current: null,
   };
-
-  // Mutable ref so individual tests can set editor to null
-  const editorRef = { current: mockEditor as typeof mockEditor | null };
 
   return {
     mockUpdateForeshadow: vi.fn(),
@@ -29,7 +21,7 @@ const {
       sceneInfoBySceneId: {},
     }),
     mockUnsetPayoffMarks: vi.fn(),
-    mockSaveSceneContent: vi.fn().mockResolvedValue(undefined),
+    mockSaveSceneContent: vi.fn().mockResolvedValue({ contentVersion: 1 }),
     editorRef,
   };
 });
@@ -45,13 +37,24 @@ vi.mock("./api", async (importOriginal) => {
   };
 });
 
-vi.mock("./saveAnchors", () => ({
-  unsetForeshadowPayoffMarksByForeshadowIds: mockUnsetPayoffMarks,
-  saveForeshadowAnchors: vi.fn().mockResolvedValue(undefined),
-}));
+vi.mock("./saveAnchors", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./saveAnchors")>();
+  return {
+    ...actual,
+    unsetForeshadowPayoffMarksByForeshadowIds:
+      mockUnsetPayoffMarks.mockImplementation(
+        actual.unsetForeshadowPayoffMarksByForeshadowIds,
+      ),
+  };
+});
 
 vi.mock("@/features/tree/api", () => ({
   saveSceneContent: mockSaveSceneContent,
+  loadSceneFull: vi.fn().mockResolvedValue({
+    projectId: "p-1",
+    version: 0,
+    unplacedBeatsDoc: "[]",
+  }),
   loadSceneContent: vi.fn().mockResolvedValue(null),
   loadSceneContents: vi.fn().mockResolvedValue(new Map()),
 }));
@@ -85,6 +88,9 @@ vi.mock("drizzle-orm", () => ({
 }));
 
 import { useForeshadowStore } from "./foreshadowStore";
+import { createBodyTestEditor } from "./foreshadowBody.testSupport";
+import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 function makeForeshadowRow(version = 0) {
   return {
@@ -107,23 +113,43 @@ function makeForeshadowRow(version = 0) {
 }
 
 describe("ForeshadowStore.update", () => {
+  let unsubscribe: () => void;
+  let destroy: () => void;
+  afterEach(() => {
+    unsubscribe();
+    destroy();
+    editorRef.current = null;
+  });
+
   beforeEach(() => {
     useGlobalHistoryStore.getState().clear();
     mockUpdateForeshadow.mockClear();
     mockListForeshadowsWithLabels.mockClear();
     mockUnsetPayoffMarks.mockClear();
     mockSaveSceneContent.mockClear();
-    mockUpdateForeshadow.mockResolvedValue(
-      attachNativeMutationMetadata(makeForeshadowRow(1), {
-        maintenanceTransactionId: "foreshadow-test-maintenance-1",
-        undoJournalId: "foreshadow-test-journal-1",
-      }),
+    publishCurrentProjectId("p-1");
+    mockUpdateForeshadow.mockImplementation(async (_id, patch) =>
+      attachNativeMutationMetadata(
+        { ...makeForeshadowRow(1), ...patch },
+        {
+          maintenanceTransactionId: "foreshadow-test-maintenance-1",
+          undoJournalId: "foreshadow-test-journal-1",
+        },
+      ),
     );
-    editorRef.current = {
-      state: { tr: {}, doc: { type: "doc" } },
-      view: { dispatch: vi.fn() },
-      getJSON: vi.fn().mockReturnValue({ type: "doc", content: [] }),
-    };
+    const editor = createBodyTestEditor();
+    editor
+      .chain()
+      .setTextSelection({ from: 1, to: 3 })
+      .setMark("foreshadowPayoff", { foreshadowId: "f-1", baseVersion: 0 })
+      .run();
+    editorRef.current = editor;
+    unsubscribe = onSceneVersionHandoff(
+      "scene-1",
+      () => {},
+      () => (editorRef.current ? { editor, version: 0, dirty: false } : null),
+    );
+    destroy = () => editor.destroy();
     useForeshadowStore.setState({
       items: [
         { ...makeForeshadowRow(), label: "seeded", setupCount: 0 } as const,
@@ -177,22 +203,18 @@ describe("ForeshadowStore.update", () => {
       .getState()
       .update("f-1", { payoffSceneId: null }, "p-1");
 
-    expect(mockUnsetPayoffMarks).toHaveBeenCalledOnce();
-    const [applyTr, ids] = mockUnsetPayoffMarks.mock.calls[0] as [
-      (fn: (tr: object) => void) => void,
-      string[],
-    ];
-    expect(ids).toEqual(["f-1"]);
-
-    // applyTr コールバックが dispatch を実行することを確認
-    const fakeFn = vi.fn();
-    applyTr(fakeFn);
-    expect(fakeFn).toHaveBeenCalledWith(editorRef.current!.state.tr);
-    expect(editorRef.current!.view.dispatch).toHaveBeenCalled();
-
+    expect(mockUnsetPayoffMarks).toHaveBeenCalledWith(expect.any(Function), [
+      "f-1",
+    ]);
     expect(mockSaveSceneContent).toHaveBeenCalledWith(
       "scene-1",
-      expect.any(String),
+      expect.objectContaining({
+        content: expect.not.stringContaining("foreshadowPayoff"),
+        baseVersion: 0,
+      }),
+    );
+    expect(JSON.stringify(editorRef.current!.getJSON())).toContain(
+      "foreshadowPayoff",
     );
   });
 

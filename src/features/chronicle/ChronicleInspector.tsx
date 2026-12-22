@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { ChronicleRecordComparisonSlot } from "./ChronicleRecordComparisonSlot";
 import {
   Trash2,
   AlertTriangle,
@@ -23,14 +24,22 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
-import { AlreadyNotifiedSaveError, useAutoSave } from "@/hooks/useAutoSave";
+import {
+  AlreadyNotifiedSaveError,
+  useAutoSave,
+  type AutoSaveSaveOptions,
+} from "@/hooks/useAutoSave";
+import { SaveDeferredError } from "@/features/editor/document/saveErrors";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { sceneIdFromEventId } from "./sceneEventAdapter";
-import type { ChronicleWriteOptions } from "@/application/chronicle/chronicleCommands";
+import type {
+  ChronicleWriteOptions,
+  ParticipantChange,
+} from "@/application/chronicle/chronicleCommands";
 
 // narrow（＝インスペクタ幅が狭い）ときに下部アクションのラベルを畳んでアイコンのみに
 // する。アクション行を `@container` にして各ラベル span に付ける（Tailwind v4 CQ・調整可）。
@@ -45,6 +54,8 @@ export interface ChronicleInspectorProps {
   /** 開示シーン候補（読む順のシーン）。hasDate=シーンに日時設定済み
    * （SceneLinkField が追加時に優先ダイアログを出すか判定する）。 */
   scenes?: { id: string; title: string; hasDate?: boolean }[];
+  /** 作者の開示場面の候補（ゴミ箱の外の場面）。省略時は scenes。 */
+  authorRevealScenes?: { id: string; title: string }[];
   calendar: ChronicleCalendar;
   conflicts?: SeasonConflict[];
   ageConflicts?: AgeConflict[];
@@ -95,7 +106,7 @@ export interface ChronicleInspectorProps {
   onWidthChange?: (w: number) => void;
   /** 参加レーン（追加の複数 Codex 所属）。primaryCodexId 以外の codexId。 */
   participantIds?: string[];
-  onSetParticipants?: (codexEntryIds: string[]) => void;
+  onChangeParticipants?: (change: ParticipantChange) => void;
 }
 
 const selectCls =
@@ -115,6 +126,7 @@ interface DraftTextFieldProps {
   multiline?: boolean;
   rows?: number;
   delayMs?: number;
+  onEditActivity?: () => void;
 }
 
 /**
@@ -134,16 +146,19 @@ export function DraftTextField({
   multiline = false,
   rows,
   delayMs = 500,
+  onEditActivity,
 }: DraftTextFieldProps) {
   const [draft, setDraft] = useState(value);
   const editorInstanceIdRef = useRef(createEditorInstanceId("chronicle-draft"));
   const editGenerationRef = useRef(0);
+  const composingRef = useRef(false);
   const pendingRef = useRef<{
     commit: (
       v: string,
       options?: ChronicleWriteOptions,
     ) => void | Promise<void>;
     value: string;
+    base: string;
   } | null>(null);
   // 外部更新（undo / 他ビュー編集）は未編集（pending なし）のときだけ取り込む。
   const lastValueRef = useRef(value);
@@ -155,6 +170,7 @@ export function DraftTextField({
         documentStateKey,
     ),
   );
+  const wasEventConflictedRef = useRef(false);
   const externalReloadNonce = useExternalWriteStore(
     (state) => state.reloadNonce[documentStateKey] ?? 0,
   );
@@ -164,13 +180,18 @@ export function DraftTextField({
     if (pendingRef.current == null) setDraft(value);
   }
   const persistPending = useCallback(
-    async (options?: ChronicleWriteOptions) => {
+    async (options?: AutoSaveSaveOptions) => {
       const p = pendingRef.current;
       if (!p) return;
+      // 変換中の読みは保存しない（背景の保存は少し後にやり直す）。
+      if (options?.background && composingRef.current) {
+        throw new SaveDeferredError();
+      }
       const generation = editGenerationRef.current;
+      const current = lastValueRef.current;
 
       // 打ち消し合って元の値へ戻った下書きは書き込まない（無駄な再取得を防ぐ）。
-      if (p.value === lastValueRef.current) {
+      if (p.value === current) {
         if (pendingRef.current === p) pendingRef.current = null;
         if (
           editGenerationRef.current === generation &&
@@ -181,6 +202,17 @@ export function DraftTextField({
             .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
         }
         return;
+      }
+
+      if (documentKey.kind === "chronicle-event" && p.base !== current) {
+        useExternalWriteStore.getState().pushConflict({
+          documentKey,
+          sceneId: documentKey.id,
+          domain: "event",
+          opType: "event.update",
+          entityId: documentKey.id,
+        });
+        throw new AlreadyNotifiedSaveError("Chronicle title changed");
       }
 
       try {
@@ -203,6 +235,8 @@ export function DraftTextField({
       }
 
       if (pendingRef.current === p) pendingRef.current = null;
+      else if (pendingRef.current?.base === p.base)
+        pendingRef.current.base = p.value;
       if (
         editGenerationRef.current === generation &&
         pendingRef.current === null
@@ -221,13 +255,22 @@ export function DraftTextField({
   );
   useEffect(() => {
     if (hasExternalConflict) pause();
-    else resume();
-  }, [hasExternalConflict, pause, resume]);
+    else {
+      if (wasEventConflictedRef.current && pendingRef.current) {
+        pendingRef.current.base = lastValueRef.current;
+        schedule();
+      }
+      resume();
+    }
+    wasEventConflictedRef.current =
+      hasExternalConflict && documentKey.kind === "chronicle-event";
+  }, [documentKey.kind, hasExternalConflict, pause, resume, schedule]);
   useEffect(() => {
     if (seenExternalReloadRef.current === externalReloadNonce) return;
     seenExternalReloadRef.current = externalReloadNonce;
     cancel();
     pendingRef.current = null;
+    composingRef.current = false;
     lastValueRef.current = value;
     setDraft(value);
     useEditorSessionStore
@@ -248,15 +291,25 @@ export function DraftTextField({
       useEditorSessionStore
         .getState()
         .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
-      pendingRef.current = { commit: onCommit, value: v };
+      const base = pendingRef.current?.base ?? lastValueRef.current;
+      pendingRef.current = { commit: onCommit, value: v, base };
       schedule();
     },
     [onCommit, schedule, documentKey],
   );
   const common = {
     value: draft,
+    onInput: onEditActivity,
     onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
       handleChange(e.target.value),
+    onCompositionStart: () => {
+      composingRef.current = true;
+      onEditActivity?.();
+    },
+    onCompositionEnd: () => {
+      composingRef.current = false;
+      if (pendingRef.current) schedule();
+    },
     onBlur: () => {
       void flush().catch(() => {
         // AutoSave owns logging and notification. The retained draft remains
@@ -288,6 +341,7 @@ export function ChronicleInspector({
   laneOptions,
   locations,
   scenes = [],
+  authorRevealScenes = scenes,
   calendar,
   conflicts,
   ageConflicts,
@@ -316,14 +370,21 @@ export function ChronicleInspector({
   width = 360,
   onWidthChange,
   participantIds = [],
-  onSetParticipants,
+  onChangeParticipants,
 }: ChronicleInspectorProps) {
   const { t } = useTranslation();
+  const titleActivityRef = useRef(0);
+  const readTitleActivity = useCallback(() => titleActivityRef.current, []);
   // 開示シーンの select の値。候補（scenes）に無い id（アーカイブ済みのシーンなど）が
   // 保存されているとき、option が無いと「指定なし」に見えて解除もできない。
   const revealSceneId = event.revealSceneId ?? "";
   const revealSceneMissing =
     revealSceneId !== "" && !scenes.some((s) => s.id === revealSceneId);
+  // 作者の開示場面。候補に無い id（後からゴミ箱に入れた場面など）は、見つからない表示にする。
+  const authorRevealSceneId = event.authorRevealSceneId ?? "";
+  const authorRevealSceneMissing =
+    authorRevealSceneId !== "" &&
+    !authorRevealScenes.some((s) => s.id === authorRevealSceneId);
   const inspectorDocumentKey = useMemo<DocumentKey>(
     () =>
       isScene
@@ -371,6 +432,12 @@ export function ChronicleInspector({
     (e) => e.id !== event.id && !causeIds.includes(e.id),
   );
   const lc = laneColorFor(event.primaryCodexId);
+  // 比較欄を読み直す目印。保存が確定して題・参加レーン・参照シーンが変わった時だけ変わる（打鍵中の下書きは含まない）。
+  const comparisonRevision = JSON.stringify([
+    event.title,
+    participantIds,
+    linkedSceneIds,
+  ]);
 
   return (
     <div
@@ -413,6 +480,13 @@ export function ChronicleInspector({
               key={`title-${event.id}`}
               value={event.title}
               documentKey={inspectorDocumentKey}
+              onEditActivity={
+                isScene
+                  ? undefined
+                  : () => {
+                      titleActivityRef.current += 1;
+                    }
+              }
               onCommit={(v, options) =>
                 (onPatchDraft ?? onPatch)({ title: v }, options)
               }
@@ -472,6 +546,14 @@ export function ChronicleInspector({
               )}
             </Banner>
           )}
+
+          <ChronicleRecordComparisonSlot
+            isScene={isScene}
+            eventId={event.id}
+            revision={comparisonRevision}
+            laneOptions={laneOptions}
+            scenes={scenes}
+          />
 
           {/* 横幅があれば2カラムに流すカードグリッド（間延び解消） */}
           <div
@@ -547,7 +629,7 @@ export function ChronicleInspector({
             </div>
 
             {/* 参加レーン（複数 Codex 所属＝マルチレーン描画）。event 専用。 */}
-            {!isScene && onSetParticipants && (
+            {!isScene && onChangeParticipants && (
               <div className="flex flex-col gap-1.5 rounded-xl border border-border bg-muted/30 px-3 py-2.5">
                 <span className="text-[11px] text-muted-foreground">
                   {t("chronicle.participants", "参加レーン（複数所属）")}
@@ -562,11 +644,7 @@ export function ChronicleInspector({
                         t("chronicle.unnamed", "（無名）")}
                       <button
                         type="button"
-                        onClick={() =>
-                          onSetParticipants(
-                            participantIds.filter((x) => x !== cid),
-                          )
-                        }
+                        onClick={() => onChangeParticipants({ remove: cid })}
                         aria-label={t("chronicle.removeParticipant", "外す")}
                         className="text-muted-foreground hover:text-foreground"
                       >
@@ -579,7 +657,7 @@ export function ChronicleInspector({
                       value={null}
                       options={participantAddOptions}
                       onChange={(id) => {
-                        if (id) onSetParticipants([...participantIds, id]);
+                        if (id) onChangeParticipants({ add: id });
                       }}
                       ariaLabel={t(
                         "chronicle.addParticipant",
@@ -707,6 +785,11 @@ export function ChronicleInspector({
                       onPatch({ revealSceneId: e.target.value })
                     }
                     aria-label={t("chronicle.revealSceneLabel", "開示シーン")}
+                    aria-describedby={
+                      authorRevealSceneId !== ""
+                        ? `chronicle-reveal-overridden-${event.id}`
+                        : undefined
+                    }
                     className={selectCls}
                   >
                     <option value="">
@@ -731,6 +814,64 @@ export function ChronicleInspector({
                     {t(
                       "chronicle.revealSceneDesc",
                       "選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
+                    )}
+                  </span>
+                  {authorRevealSceneId !== "" && (
+                    <span
+                      id={`chronicle-reveal-overridden-${event.id}`}
+                      className="min-w-40 flex-1 text-[11px] text-muted-foreground"
+                    >
+                      {t(
+                        "chronicle.revealSceneOverriddenNote",
+                        "作者の開示場面が選ばれているため、この欄は AI に使われません。",
+                      )}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* 作者の開示場面。人の画面の入力だけが送る。候補はゴミ箱の外の場面。 */}
+            {!isScene && (
+              <div className="flex flex-col gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("chronicle.authorRevealLabel", "作者の開示場面")}
+                  </span>
+                  <select
+                    value={authorRevealSceneId}
+                    onChange={(e) =>
+                      // 空文字＝解除（NULL に戻す）。
+                      onPatch({ authorRevealSceneId: e.target.value })
+                    }
+                    aria-label={t(
+                      "chronicle.authorRevealLabel",
+                      "作者の開示場面",
+                    )}
+                    className={selectCls}
+                  >
+                    <option value="">
+                      {t("chronicle.revealSceneNone", "指定なし")}
+                    </option>
+                    {authorRevealSceneMissing && (
+                      <option value={authorRevealSceneId}>
+                        {t(
+                          "chronicle.revealSceneMissing",
+                          "（見つからないシーン）",
+                        )}
+                      </option>
+                    )}
+                    {authorRevealScenes.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.title ||
+                          t("chronicle.untitledScene", "無題のシーン")}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="min-w-40 flex-1 text-[11px] text-muted-foreground">
+                    {t(
+                      "chronicle.authorRevealDesc",
+                      "作者が決める、読者にこの出来事を明かす場面。選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。「開示シーン」より優先され、解除すると「開示シーン」が使われます。「開示シーン」は、作者の開示場面が選ばれている間も選べます。ゴミ箱の場面は選べません。",
                     )}
                   </span>
                 </div>
@@ -765,10 +906,12 @@ export function ChronicleInspector({
             <ChronicleDetailField
               key={`detail-${event.id}`}
               event={event}
+              readTitleActivity={readTitleActivity}
               onResolveExternalVersion={onResolveExternalVersion}
               onPatchDetail={
                 onPatchDetail ??
-                (async (detail) => {
+                (async (detail, _baseVersion, options) => {
+                  await options?.resolveBaseVersion?.();
                   await onPatch({ detail });
                   return { version: event.version };
                 })

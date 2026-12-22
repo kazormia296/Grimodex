@@ -1,6 +1,13 @@
-import { listen } from "@/lib/tauri";
-import { setCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
-import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
+import { listen, type IpcInvokeError } from "@/lib/tauri";
+import {
+  getCurrentImeWorkspaceIdentity,
+  isCurrentImeWorkspaceIdentity,
+  setCurrentImeWorkspaceIdentity,
+} from "@/features/ime/workspaceScope";
+import {
+  getProjectLoadGeneration,
+  invalidateWorkspaceProjectLoads,
+} from "@/application/project/workspaceProjectCommands";
 import {
   invalidateWorkspaceBindingForLifecycle,
   pauseWorkspaceBindingForLifecycle,
@@ -151,7 +158,9 @@ function applyProjection(
   // Native's terminal Open proof can overtake its queued notifications.
   // None of those older observations can invalidate the pending new owner.
   if (
-    pendingExplicitWorkspaceHydration?.phase === "pending" &&
+    pendingExplicitWorkspaceHydration &&
+    (pendingExplicitWorkspaceHydration.phase === "pending" ||
+      view.status === "ready") &&
     view.revision < pendingExplicitWorkspaceHydration.lifecycleRevision
   )
     return;
@@ -458,6 +467,101 @@ export function applyWorkspaceLifecycleProjectionForTest(
  * a Ready proof may arrive after Transition, or it may arrive before a stale
  * Transition event. The revision gate makes the latter event inert.
  */
+/**
+ * 同じ束縛かを、token・状態と、画面が持つ scope（path と open revision）で見る。
+ * lifecycle の revision だけの更新は同じ束縛（上の `sameReadyBinding` と同じ扱い）。ただし切替の
+ * 待ちの間は、同じ通知でも投影が画面の scope を落とすので、その時は同じとみなさない。
+ * token が無い時は手掛かりが revision だけなので、revision も比べる。
+ * Native を呼ぶ前に断られた操作の後に、旧い束縛を続けてよいかの判定に使う。
+ */
+export function isSameLifecycleBinding(
+  left: WorkspaceState,
+  right: WorkspaceState,
+): boolean {
+  return (
+    left.workspaceLifecycleBindingToken ===
+      right.workspaceLifecycleBindingToken &&
+    left.workspaceLifecycleStatus === right.workspaceLifecycleStatus &&
+    left.workspaceLifecycleActivation === right.workspaceLifecycleActivation &&
+    left.activeWorkspacePath === right.activeWorkspacePath &&
+    left.workspaceOpenRevision === right.workspaceOpenRevision &&
+    (!!left.workspaceLifecycleBindingToken ||
+      left.workspaceLifecycleRevision === right.workspaceLifecycleRevision)
+  );
+}
+
+/** 静止前から当回の invoke・拒否受信・復帰まで、一度でも外れた照合は戻さない。 */
+export function captureSaveRefusalScope(
+  get: WorkspaceGetter,
+  project: () => string | null,
+) {
+  const old = get();
+  // 一般失敗で画面の path が変わっても、前回の完了証明は後着 Ready で再公開され得る。
+  const completedOpen =
+    pendingExplicitWorkspaceHydration?.phase === "complete"
+      ? pendingExplicitWorkspaceHydration
+      : null;
+  const identity = getCurrentImeWorkspaceIdentity();
+  const page = globalThis.document;
+  const id = project();
+  // 当回の作品 load lease が旧読込を無効にする 1 回だけを許す。
+  const expectedGeneration = getProjectLoadGeneration() + 1;
+  let attached = true;
+  let same = true;
+  let valid = !!(
+    id &&
+    page &&
+    old.view === "editor" &&
+    old.workspaceHydrated &&
+    !old.workspaceSwitchInProgress &&
+    old.activeWorkspaceId &&
+    old.activeWorkspacePath &&
+    identity?.path === old.activeWorkspacePath &&
+    identity.openRevision === old.workspaceOpenRevision &&
+    old.workspaceLifecycleStatus === "ready" &&
+    old.workspaceLifecycleActivation === "ready" &&
+    old.workspaceLifecycleBindingToken
+  );
+  return (checkpoint?: "before-unbind" | IpcInvokeError) => {
+    const state = get();
+    const sameGeneration = getProjectLoadGeneration() === expectedGeneration;
+    // 作品の読込前も、Ready の束縛が替わった窓に旧案内を出さない。
+    const replacedBeforeLoad =
+      !id &&
+      old.workspaceLifecycleStatus === "ready" &&
+      state.workspaceLifecycleStatus === "ready" &&
+      old.workspaceLifecycleBindingToken !==
+        state.workspaceLifecycleBindingToken;
+    attached &&=
+      !replacedBeforeLoad &&
+      id === project() &&
+      (!id || sameGeneration) &&
+      page === globalThis.document &&
+      old.recoveryShell === state.recoveryShell &&
+      old.activeWorkspaceId === state.activeWorkspaceId &&
+      old.activeWorkspacePath === state.activeWorkspacePath &&
+      old.workspaceOpenRevision === state.workspaceOpenRevision;
+    same &&=
+      attached &&
+      sameGeneration &&
+      old.view === state.view &&
+      state.workspaceSwitchInProgress &&
+      !state.workspaceHydrated &&
+      isSameLifecycleBinding(old, state);
+    valid &&= same;
+    if (checkpoint === "before-unbind") {
+      valid &&= !!identity && isCurrentImeWorkspaceIdentity(identity);
+    } else {
+      valid &&= !getCurrentImeWorkspaceIdentity();
+      if (checkpoint)
+        valid &&=
+          checkpoint.details?.bindingToken ===
+          old.workspaceLifecycleBindingToken;
+    }
+    return { attached, same, valid, completedOpen };
+  };
+}
+
 export function applyWorkspaceLifecycleUnchangedProof(
   get: WorkspaceGetter,
   set: WorkspaceSetter,
@@ -596,8 +700,9 @@ export function isExplicitWorkspaceHydrationCurrent(
 }
 
 /** Drop an Open proof when the owned hydration fails or is superseded. */
-export function cancelExplicitWorkspaceHydration(): void {
-  if (pendingExplicitWorkspaceHydration?.phase === "pending") {
+export function cancelExplicitWorkspaceHydration(retire = false): void {
+  if (retire) lastReadyScope = null;
+  if (retire || pendingExplicitWorkspaceHydration?.phase === "pending") {
     pendingExplicitWorkspaceHydration = null;
   }
 }

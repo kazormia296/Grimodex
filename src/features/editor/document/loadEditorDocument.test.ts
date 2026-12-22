@@ -84,6 +84,11 @@ describe("loadEditorDocument", () => {
       },
       content: { type: "doc", content: [] },
       unplacedBeatsDoc: "[]",
+      sceneBodyBaseline: {
+        version: 12,
+        contentJson: '{"type":"doc","content":[]}',
+        unplacedBeatsDoc: "[]",
+      },
       projectId: "project-1",
     });
   });

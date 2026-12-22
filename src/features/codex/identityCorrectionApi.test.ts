@@ -103,7 +103,12 @@ describe("identityCorrectionApi", () => {
   it("maps surface resolution to the typed read command", async () => {
     const result = {
       resolutions: [
-        { byScene: [{ sceneId: "scene-1", outcome: { kind: "none" } }] },
+        {
+          byScene: [{ sceneId: "scene-1", outcome: { kind: "none" } }],
+          excludedEntries: [
+            { entryId: "entry-1", ruleRevisionId: "exclusion-1" },
+          ],
+        },
       ],
       unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
     } as const;

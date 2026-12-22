@@ -3,6 +3,7 @@
 // @ts-ignore — sql.js/dist/sql-asm.js has no dedicated type declarations
 import initSqlJs from "sql.js/dist/sql-asm.js";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
+import type { RelatedScenesBeginResponse } from "@/../electron/shared/relatedScenesSearchWire";
 import { sha256Hex } from "@grimodex/scan-contract";
 import type {
   GetRunReviewBundleResult,
@@ -73,6 +74,7 @@ import {
   seedBrowserTutorialProject,
   TUTORIAL_PROJECT_ID,
 } from "./browser-mock/tutorialSeed";
+import { seedSceneScopeBindings } from "./browser-mock/sceneScopeSeed";
 import {
   AI_AUDIT_JOURNAL_FORMAT_VERSION,
   type AiAuditJournalBatch,
@@ -157,8 +159,16 @@ type BrowserPlotBranchTransition = {
 const RUST_ONLY_BROWSER_TABLES = new Set([
   "agent_run_interactions",
   "agent_runs",
+  "session_work_plans",
+  "session_work_tasks",
+  "session_work_task_links",
+  "narrative_structure_health_findings",
+  "narrative_structure_health_changes",
+  "codex_state_changes",
+  "codex_state_captures",
   "fts_meta",
   "codex_fts",
+  "codex_fts_dirty",
   "codex_fts_en",
   "snippets_fts",
   "snippets_fts_en",
@@ -592,10 +602,13 @@ export interface BrowserAiAuthorizationRequest {
 }
 
 export interface BrowserMock {
-  invoke: <T = unknown>(
-    cmd: string,
-    args?: Record<string, unknown>,
-  ) => Promise<T>;
+  invoke: {
+    (
+      cmd: "related_scenes_begin",
+      args?: Record<string, unknown>,
+    ): Promise<RelatedScenesBeginResponse>;
+    <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  };
 }
 
 export interface PersistentBrowserMock extends BrowserMock {
@@ -1729,7 +1742,7 @@ const BROWSER_DOMAIN_MIGRATION_INDEXES = [
 
 function browserSchemaObjectExists(
   db: Database,
-  type: "table" | "index",
+  type: "table" | "index" | "trigger",
   name: string,
 ): boolean {
   const statement = db.prepare(
@@ -2128,6 +2141,24 @@ async function browserPayloadFingerprint(
 // database replays them on top of the canonical DDL; a persisted one runs
 // only the steps it is missing. `markDirty` fires once per applied step.
 function ensureBrowserSchema(db: Database, markDirty: () => void): void {
+  // HSR/1: a persisted database may predate the `scene_ref` column and its
+  // capture trigger. Existing rows are not backfilled here.
+  const changeEventColumns = browserTableColumns(db, "change_events");
+  if (changeEventColumns.length > 0) {
+    const contract = schemaContract as BrowserSchemaContract;
+    if (!changeEventColumns.includes("scene_ref")) {
+      const column = contract.tables.change_events.columns.scene_ref;
+      db.run(
+        `ALTER TABLE change_events ADD COLUMN scene_ref ${column.declaredType}`,
+      );
+      markDirty();
+    }
+    const trigger = "change_events_scene_ref_capture";
+    if (!browserSchemaObjectExists(db, "trigger", trigger)) {
+      db.run(contract.triggers[trigger]);
+      markDirty();
+    }
+  }
   const ledgerTableExists =
     db.exec(
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_requests'",
@@ -9252,7 +9283,7 @@ export async function createBrowserMock(
               primary_codex_id, lane_group, location_codex_id,
               start_time, end_time, start_minute, end_minute,
               start_granularity, end_granularity, precision, kind,
-              secret, reveal_scene_id, version, created_at, updated_at
+              secret, reveal_scene_id, author_reveal_scene_id, version, created_at, updated_at
          FROM events WHERE id = ? AND project_id = ?`,
       [eventId, projectId],
     );
@@ -9310,6 +9341,9 @@ export async function createBrowserMock(
         kind: String(row.kind),
         secret: Number(row.secret),
         revealSceneId: browserEventNullableString(row.reveal_scene_id),
+        authorRevealSceneId: browserEventNullableString(
+          row.author_reveal_scene_id,
+        ),
         version: Number(row.version),
         createdAt: String(row.created_at),
         updatedAt: String(row.updated_at),
@@ -9637,6 +9671,7 @@ export async function createBrowserMock(
       String(event.kind),
       Number(event.secret),
       (event.revealSceneId ?? null) as SqlValue,
+      (event.authorRevealSceneId ?? null) as SqlValue,
       targetVersion,
       now,
     ];
@@ -9665,6 +9700,14 @@ export async function createBrowserMock(
         event.revealSceneId,
         projectId,
         "reveal scene",
+      );
+    }
+    if (typeof event.authorRevealSceneId === "string") {
+      requireBrowserEventReference(
+        "tree_nodes",
+        event.authorRevealSceneId,
+        projectId,
+        "author reveal scene",
       );
     }
   }
@@ -9740,8 +9783,8 @@ export async function createBrowserMock(
           (id, project_id, title, note, detail, ordinal, primary_codex_id,
            lane_group, location_codex_id, start_time, end_time, start_minute,
            end_minute, start_granularity, end_granularity, precision, kind,
-           secret, reveal_scene_id, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           secret, reveal_scene_id, author_reveal_scene_id, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           String(event.id),
           projectId,
@@ -9757,7 +9800,7 @@ export async function createBrowserMock(
            lane_group = ?, location_codex_id = ?, start_time = ?, end_time = ?,
            start_minute = ?, end_minute = ?, start_granularity = ?,
            end_granularity = ?, precision = ?, kind = ?, secret = ?,
-           reveal_scene_id = ?, version = ?, updated_at = ?
+           reveal_scene_id = ?, author_reveal_scene_id = ?, version = ?, updated_at = ?
          WHERE id = ? AND project_id = ? AND version = ?`,
         [...values, String(event.id), projectId, expectedVersion],
       );
@@ -10654,6 +10697,7 @@ export async function createBrowserMock(
       kind: "kind",
       secret: "secret",
       revealSceneId: "reveal_scene_id",
+      authorRevealSceneId: "author_reveal_scene_id",
     };
     const changedFields = Object.keys(columns).filter(
       (key) => payload[key] !== undefined && payload[key] !== null,
@@ -10770,6 +10814,34 @@ export async function createBrowserMock(
             "reveal scene",
           );
         }
+        const authorSceneId = payload.authorRevealSceneId;
+        if (typeof authorSceneId === "string" && authorSceneId.length > 0) {
+          requireBrowserEventReference(
+            "tree_nodes",
+            authorSceneId,
+            identity.projectId,
+            "author reveal scene",
+          );
+          // Native の is_live_scene と同じく、未アーカイブのフォルダだけで根まで到達できること。
+          if (
+            identity.origin === "human" &&
+            !queryOne(
+              `WITH RECURSIVE live(parent_id) AS (
+                 SELECT parent_id FROM tree_nodes
+                  WHERE id = ? AND project_id = ? AND node_type = 'scene' AND archived_at IS NULL
+                 UNION
+                 SELECT parent.parent_id FROM tree_nodes parent
+                   JOIN live ON parent.id = live.parent_id
+                  WHERE parent.project_id = ? AND parent.node_type = 'folder' AND parent.archived_at IS NULL
+               ) SELECT 1 AS found FROM live WHERE parent_id IS NULL`,
+              [authorSceneId, identity.projectId, identity.projectId],
+            )
+          ) {
+            throw new Error(
+              `scene '${authorSceneId}' is not a live scene (archived, or under an archived folder) in project '${identity.projectId}'`,
+            );
+          }
+        }
 
         const sets = ["version = version + 1", "updated_at = ?"];
         const params: SqlValue[] = [now];
@@ -10778,6 +10850,7 @@ export async function createBrowserMock(
           "laneGroup",
           "locationCodexId",
           "revealSceneId",
+          "authorRevealSceneId",
         ]);
         for (const field of changedFields) {
           sets.push(`${columns[field]} = ?`);
@@ -15646,9 +15719,71 @@ export async function createBrowserMock(
   function handleChatMessageMetadataRecord(args: Record<string, unknown>) {
     const command = "chat_message_metadata_record";
     const payload = browserTypedPayload(command, args);
-    requiredBrowserString(command, payload, "expectedWorkspacePath");
+    const workspacePath = requiredBrowserString(
+      command,
+      payload,
+      "expectedWorkspacePath",
+    );
     const projectId = requiredBrowserString(command, payload, "projectId");
     const messageId = requiredBrowserString(command, payload, "messageId");
+    if (Object.hasOwn(payload, "kind")) {
+      const { kind } = payload;
+      const sessionId = requiredBrowserString(command, payload, "sessionId");
+      if (
+        (kind !== "beginResume" && kind !== "clearResuming") ||
+        Object.keys(args).length !== 1 ||
+        Object.keys(payload).some(
+          (key) =>
+            ![
+              "kind",
+              "expectedWorkspacePath",
+              "projectId",
+              "sessionId",
+              "messageId",
+            ].includes(key),
+        ) ||
+        workspacePath.length > 4096 ||
+        [projectId, sessionId, messageId].some((id) => id.length > 256)
+      ) {
+        throw new Error("CHAT_WRITE_REFUSED:invalid-request");
+      }
+      return browserTypedWrite(() => {
+        const row = queryOne(
+          `SELECT CASE
+                    WHEN m.metadata IS NULL THEN NULL
+                    WHEN typeof(m.metadata) <> 'text' OR instr(m.metadata, char(0)) > 0 OR NOT json_valid(m.metadata) THEN 0
+                    WHEN json_type(m.metadata) <> 'object' THEN 0
+                    ELSE NOT EXISTS (
+                      SELECT 1 FROM json_tree(m.metadata)
+                       WHERE typeof(key) = 'text'
+                       GROUP BY parent, key
+                      HAVING count(*) > 1 OR (path = '$' AND (
+                        instr(CAST(key AS BLOB), CAST('resuming' || char(0) AS BLOB)) = 1
+                        OR instr(CAST(key AS BLOB), CAST('stop_reason' || char(0) AS BLOB)) = 1
+                      ))
+                    ) END AS readable
+             FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id
+            WHERE m.id = ? AND m.session_id = ? AND s.project_id = ? AND m.role = 'assistant'`,
+          [messageId, sessionId, projectId],
+        );
+        if (!row) throw new Error("CHAT_WRITE_REFUSED:scope-mismatch");
+        if (row.readable === 0) {
+          throw new Error("CHAT_WRITE_REFUSED:metadata-unreadable");
+        }
+        const sql =
+          kind === "beginResume"
+            ? `UPDATE chat_messages
+                  SET metadata = json_set(json_remove(metadata, '$.stop_reason'), '$.resuming', json('true'))
+                WHERE id = ? AND json_extract(metadata, '$.stop_reason') = 'approval_timeout'
+                  AND NOT coalesce(json_extract(metadata, '$.resuming') = 1, 0)`
+            : `UPDATE chat_messages SET metadata = json_remove(metadata, '$.resuming')
+                WHERE id = ? AND json_extract(metadata, '$.resuming') = 1`;
+        db.run(sql, [messageId]);
+        const updated = db.getRowsModified();
+        if (updated === 0) throw new Error("CHAT_WRITE_REFUSED:not-applicable");
+        return { updated };
+      });
+    }
     const patch = payload.patch;
     if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
       throw new Error("CHAT_WRITE_REFUSED:invalid-request");
@@ -26833,6 +26968,10 @@ export async function createBrowserMock(
         if (db.getRowsModified() !== 1) {
           throw new Error(`tree node '${id}' was not created`);
         }
+        // 製品の作成と同じく、場面に scope の行（registry と binding）を入れる。Grid の書込みの読みが binding を要る。
+        if (nodeType === "scene") {
+          seedSceneScopeBindings(db, identity.projectId, [id], now);
+        }
         if (restoreState) {
           restoreBrowserTreeNodeState(id, identity.projectId, restoreState);
         }
@@ -28135,7 +28274,7 @@ export async function createBrowserMock(
       projectId.trim() !== projectId ||
       !Array.isArray(payload.targets) ||
       payload.targets.length < 1 ||
-      payload.targets.length > 4096
+      payload.targets.length > 200
     ) {
       throw new Error(command + ": invalid payload");
     }
@@ -28199,6 +28338,12 @@ export async function createBrowserMock(
     args: Record<string, unknown> = {},
   ): Promise<T> {
     switch (cmd) {
+      case "narrative_extraction_capture_workspace_binding":
+        return {
+          authorityId: "browser-mock-authority",
+          generation: 1,
+          authorityInstanceId: "1",
+        } as T;
       case "narrative_extraction_codex_carryover_source":
         // Native-less preview には前の解析の判断が無い。
         return { latestRunId: null, judgments: [], truncated: false } as T;
@@ -28219,6 +28364,9 @@ export async function createBrowserMock(
       }
       case "narrative_extraction_reapprove_applied_proposals":
         return reapproveMockRows(args) as T;
+      case "narrative_extraction_list_redecidable_proposals":
+        // The browser mock keeps no applied proposals to approve again.
+        return { items: [], total: 0, nextCursor: null, limit: 20 } as T;
       case "get_global_settings":
         return handleGetGlobalSettings() as T;
       case "save_global_settings":
@@ -28925,6 +29073,7 @@ export async function createBrowserMock(
         return "" as T;
       case "external_mount_scan":
         return { dirs: [], files: [] } as T;
+      // The browser cannot resolve or record project rules. Keep the read-failure fallback.
       case "identity_correction_rules_list":
       case "identity_correction_resolve_surfaces":
       case "identity_correction_extraction_apply":

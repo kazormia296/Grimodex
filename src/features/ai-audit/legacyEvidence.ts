@@ -854,7 +854,15 @@ const DRIZZLE_LEGACY_EVIDENCE_QUERY_SOURCE: LegacyEvidenceQuerySource = {
       }
       case "change_events": {
         const rows = await db
-          .select()
+          .select({
+            ...getTableColumns(changeEvents),
+            // Same expression as `hashedSceneId()` in timelapse/queryEvents.
+            // Importing it would split that module into a shared chunk and
+            // grow the startup graph.
+            sceneId: sql<
+              string | null
+            >`coalesce(${changeEvents.sceneId}, change_events.scene_ref)`,
+          })
           .from(changeEvents)
           .where(eq(changeEvents.projectId, projectId));
         return directRows(rows, (row) => row.projectId);

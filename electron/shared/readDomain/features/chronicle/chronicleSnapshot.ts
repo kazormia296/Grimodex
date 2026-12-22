@@ -1,4 +1,5 @@
 import {
+  chronicleSceneMarker,
   classifyEventRelation,
   compareChronicleEvents,
 } from "./chronicleOrder.js";
@@ -31,6 +32,7 @@ import type {
 // ───────── 出力上限（≤600 トークン gate の土台） ─────────
 const MAX_RECENT = 8;
 const MAX_OFFPAGE = 3;
+const MAX_LINKED_AFTER = 4;
 const MAX_CHARACTERS = 10;
 const TITLE_CAP = 40;
 const NOTE_CAP = 30;
@@ -179,19 +181,38 @@ export function deriveLastKnownLocation(
   participantEventIds: Set<string>,
   codexNames: Map<string, string>,
   calendar: ChronicleCalendar | null = null,
-  positionOf: PositionOf = snapshotPosition(anchor, calendar),
 ): string | null {
+  const ref = deriveLastKnownLocationRef(
+    characterId,
+    anchor,
+    events,
+    participantEventIds,
+    codexNames,
+    calendar,
+  );
+  return ref?.name ?? null;
+}
+
+export function deriveLastKnownLocationRef(
+  characterId: string,
+  anchor: ChronicleAnchor,
+  events: EventRow[],
+  participantEventIds: Set<string>,
+  codexNames: Map<string, string>,
+  calendar: ChronicleCalendar | null = null,
+): { codexId: string; name: string } | null {
   let best: EventRow | null = null;
   for (const e of events) {
     if (e.locationCodexId == null) continue;
-    if (!isKnown(positionOf(e))) continue;
+    if (!isKnown(classifyEventRelation(e, anchor, calendar))) continue;
     const involved =
       e.primaryCodexId === characterId || participantEventIds.has(e.id);
     if (!involved) continue;
     if (best == null || compareChronicleEvents(e, best, calendar) > 0) best = e;
   }
   if (!best || best.locationCodexId == null) return null;
-  return codexNames.get(best.locationCodexId) ?? null;
+  const name = codexNames.get(best.locationCodexId);
+  return name == null ? null : { codexId: best.locationCodexId, name };
 }
 
 // 粗い粒度（日より粗い＝厳密な日差にならない）。相対時間を「約」化する判定に使う。
@@ -219,6 +240,21 @@ function relTimeFor(
   );
 }
 
+function toSnapshotEvent(
+  e: EventRow,
+  relTime: string | null,
+  revealOf?: ReturnType<typeof chronicleRevealMarks>,
+): SnapshotEvent {
+  return {
+    eventId: e.id,
+    title: truncate(e.title, TITLE_CAP),
+    note: e.note ? truncate(e.note, NOTE_CAP) : null,
+    relTime,
+    precision: effectiveEventPrecision(e),
+    ...revealOf?.(e.id),
+  };
+}
+
 function deriveRecentEvents(
   anchor: ChronicleAnchor,
   events: EventRow[],
@@ -234,17 +270,32 @@ function deriveRecentEvents(
     )
     .sort((a, b) => compareChronicleEvents(b, a, calendar))
     .slice(0, MAX_RECENT)
-    .map((e) => ({
-      eventId: e.id,
-      title: truncate(e.title, TITLE_CAP),
-      note: e.note ? truncate(e.note, NOTE_CAP) : null,
-      relTime: relTimeFor(e, anchor, calendar, lang),
-      precision: effectiveEventPrecision(e),
-      ...revealOf(e.id),
-    }));
+    .map((e) =>
+      toSnapshotEvent(e, relTimeFor(e, anchor, calendar, lang), revealOf),
+    );
+}
+
+function pickLinkedAfterEvents(
+  events: readonly EventRow[],
+  calendar: ChronicleCalendar | null,
+  markOf: ReturnType<typeof chronicleSceneMarker>,
+): EventRow[] {
+  return events
+    .filter((e) => {
+      const { position, relation } = markOf(e);
+      return (
+        position === "current" &&
+        relation === "after" &&
+        effectiveEventPrecision(e) !== "unknown"
+      );
+    })
+    .sort((a, b) => compareChronicleEvents(a, b, calendar))
+    .slice(0, MAX_LINKED_AFTER);
 }
 
 function deriveUnresolvedCausal(
+  anchor: ChronicleAnchor,
+  calendar: ChronicleCalendar | null,
   positionOf: PositionOf,
   events: EventRow[],
   relations: EventRelationRow[],
@@ -256,7 +307,10 @@ function deriveUnresolvedCausal(
     const effect = byId.get(r.effectId);
     if (!cause || !effect) continue;
     // 原因は起きた（<=anchor）が結果は未到来（>anchor）。
-    if (isKnown(positionOf(cause)) && positionOf(effect) === "after") {
+    if (
+      isKnown(classifyEventRelation(cause, anchor, calendar)) &&
+      positionOf(effect) === "after"
+    ) {
       out.push({
         causeTitle: truncate(cause.title, TITLE_CAP),
         effectTitle: truncate(effect.title, TITLE_CAP),
@@ -295,14 +349,9 @@ function deriveOffpageEvents(
       );
     })
     .slice(0, MAX_OFFPAGE)
-    .map((e) => ({
-      eventId: e.id,
-      title: truncate(e.title, TITLE_CAP),
-      note: e.note ? truncate(e.note, NOTE_CAP) : null,
-      relTime: relTimeFor(e, anchor, calendar, lang),
-      precision: effectiveEventPrecision(e),
-      ...revealOf(e.id),
-    }));
+    .map((e) =>
+      toSnapshotEvent(e, relTimeFor(e, anchor, calendar, lang), revealOf),
+    );
 }
 
 /**
@@ -313,6 +362,13 @@ export function deriveChronicleSnapshot(
   input: ChronicleSnapshotInput,
   lang: string = "ja",
 ): ChronicleSnapshot {
+  return deriveChronicleSnapshotWithRefs(input, lang).snapshot;
+}
+
+export function deriveChronicleSnapshotWithRefs(
+  input: ChronicleSnapshotInput,
+  lang: string = "ja",
+): { snapshot: ChronicleSnapshot; locationCodexIds: string[] } {
   const { anchor, events, participants, relations, sceneEvents, calendar } =
     input;
 
@@ -348,6 +404,7 @@ export function deriveChronicleSnapshot(
     else participantsByCodex.set(p.codexEntryId, new Set([p.eventId]));
   }
 
+  const locationCodexIds: string[] = [];
   const characters: CharacterState[] = input.characterIds
     .slice(0, MAX_CHARACTERS)
     .map((cid) => {
@@ -357,21 +414,21 @@ export function deriveChronicleSnapshot(
         events,
         calendar,
       );
-      const location = deriveLastKnownLocation(
+      const location = deriveLastKnownLocationRef(
         cid,
         anchor,
         events,
         participantsByCodex.get(cid) ?? new Set(),
         input.codexNames,
         calendar,
-        positionOf,
       );
+      if (location) locationCodexIds.push(location.codexId);
       return {
         codexId: cid,
         name: input.codexNames.get(cid) ?? cid,
         status,
         age,
-        location,
+        location: location?.name ?? null,
       };
     });
 
@@ -380,7 +437,7 @@ export function deriveChronicleSnapshot(
   const revealOf: ReturnType<typeof chronicleRevealMarks> = revealView
     ? chronicleRevealMarks(events, () => revealView)
     : () => ({});
-  return {
+  const snapshot: ChronicleSnapshot = {
     time: {
       source: anchor.source,
       startTime: anchor.startTime,
@@ -396,7 +453,13 @@ export function deriveChronicleSnapshot(
       dateLang,
       revealOf,
     ),
-    unresolvedCausal: deriveUnresolvedCausal(positionOf, events, relations),
+    unresolvedCausal: deriveUnresolvedCausal(
+      anchor,
+      calendar,
+      positionOf,
+      events,
+      relations,
+    ),
     offpage: deriveOffpageEvents(
       anchor,
       events,
@@ -406,6 +469,7 @@ export function deriveChronicleSnapshot(
       revealOf,
     ),
   };
+  return { snapshot, locationCodexIds };
 }
 
 const MAX_PICK_CHARACTERS = 10;
@@ -488,7 +552,30 @@ export function assembleChronicleSnapshotText(args: {
     { ...args, anchor, characterIds },
     args.lang,
   );
-  const text = renderChronicleSnapshot(snapshot, args.lang);
+  const markOf = chronicleSceneMarker({
+    ...args,
+    sceneId: args.readingOrder.has(args.sceneId) ? args.sceneId : null,
+    anchor,
+  });
+  const selectedIds = new Set(snapshot.recentEvents.map((e) => e.eventId));
+  const concurrentIds = new Set(
+    args.events
+      .filter(
+        (e) => selectedIds.has(e.id) && markOf(e).position === "concurrent",
+      )
+      .map((e) => e.id),
+  );
+  const linkedAfter = pickLinkedAfterEvents(args.events, args.calendar, markOf);
+  const revealView = args.revealSceneView;
+  const revealOf = revealView
+    ? chronicleRevealMarks(linkedAfter, () => revealView)
+    : undefined;
+  const text = renderChronicleSnapshot(
+    snapshot,
+    args.lang,
+    concurrentIds,
+    linkedAfter.map((e) => toSnapshotEvent(e, null, revealOf)),
+  );
   return text.trim() ? text : undefined;
 }
 
@@ -496,6 +583,7 @@ export function assembleChronicleSnapshotText(args: {
 interface Labels {
   timeSeason: (season: string) => string;
   timeOrderOnly: string;
+  timeUndetermined: string;
   timeProxySuffix: string;
   precisionSuffix: (p: "approx" | "unknown") => string;
   charactersHeader: string;
@@ -503,9 +591,13 @@ interface Labels {
   age: (n: number) => string;
   location: (loc: string) => string;
   recentHeader: string;
+  concurrentHeader: string;
+  concurrentIntro: string;
   causalHeader: string;
   causalLine: (cause: string, effect: string) => string;
   offpageHeader: string;
+  linkedAfterHeader: string;
+  linkedAfterSuffix: string;
   unrevealedSuffix: string;
   unrevealedInstruction: string;
 }
@@ -514,6 +606,7 @@ const LABELS: Record<"ja" | "en", Labels> = {
   ja: {
     timeSeason: (s) => `作中時刻: ${s}`,
     timeOrderOnly: "作中時刻: 作中順序のみ（暦未設定）",
+    timeUndetermined: "作中時刻: 未確定",
     timeProxySuffix: "（近傍シーンから推定）",
     precisionSuffix: (p) =>
       p === "approx" ? "（日付はおおよそ）" : "（日付は不確実）",
@@ -521,10 +614,14 @@ const LABELS: Record<"ja" | "en", Labels> = {
     status: { alive: "存命", dead: "故人", unborn: "未誕生", unknown: "不明" },
     age: (n) => `${n}歳`,
     location: (loc) => `所在: ${loc}`,
-    recentHeader: "直近の出来事:",
+    recentHeader: "これまでの主な出来事:",
+    concurrentHeader: "同じ頃の出来事:",
+    concurrentIntro: "今の場面と同じ頃に進んでいる。前後は決められない。",
     causalHeader: "未回収の因果:",
     causalLine: (c, e) => `「${c}」→ いずれ「${e}」`,
     offpageHeader: "本文未描写の背景:",
+    linkedAfterHeader: "今の場面に結び付いた出来事:",
+    linkedAfterSuffix: "（この場面の日付より後）",
     unrevealedSuffix: "（読者にはまだ明かされていない）",
     unrevealedInstruction:
       "まだ明かされていない出来事は、本文で、読者が知っていることとして書かない。",
@@ -532,6 +629,7 @@ const LABELS: Record<"ja" | "en", Labels> = {
   en: {
     timeSeason: (s) => `Story time: ${s}`,
     timeOrderOnly: "Story time: narrative order only (no calendar)",
+    timeUndetermined: "Story time: not determined",
     timeProxySuffix: " (estimated from a nearby scene)",
     precisionSuffix: (p) =>
       p === "approx" ? " (date approximate)" : " (date uncertain)",
@@ -544,10 +642,15 @@ const LABELS: Record<"ja" | "en", Labels> = {
     },
     age: (n) => `age ${n}`,
     location: (loc) => `location: ${loc}`,
-    recentHeader: "Recent events:",
+    recentHeader: "Main events so far:",
+    concurrentHeader: "Events around the same time:",
+    concurrentIntro:
+      "These run around the same time as the current scene; their order cannot be determined.",
     causalHeader: "Unresolved causes:",
     causalLine: (c, e) => `"${c}" → will lead to "${e}"`,
     offpageHeader: "Off-page background:",
+    linkedAfterHeader: "Events linked to the current scene:",
+    linkedAfterSuffix: " (after this scene's date)",
     unrevealedSuffix: " (not yet revealed to readers)",
     unrevealedInstruction:
       "Do not write events not yet revealed to readers as if readers already knew them.",
@@ -577,6 +680,7 @@ interface RenderLevel {
   charDetail: boolean;
 }
 // 縮約の優先順（spec §C4: offpage → recent → 詳細 note → 相対時間 の順に削る）。
+// recent の枠は「同じ頃」と共有し、「同じ頃」の行から先に落ちる（M1a）。
 // 相対時間（時間距離）は note より整合性価値が高いので note の後に落とす。
 const RENDER_LEVELS: RenderLevel[] = [
   {
@@ -605,16 +709,23 @@ function renderAtLevel(
   snapshot: ChronicleSnapshot,
   L: Labels,
   o: RenderLevel,
+  concurrentIds: ReadonlySet<string> | undefined,
+  linkedAfter: readonly SnapshotEvent[],
 ): string {
   const lines: string[] = [];
   const precisionSuffix = (p: EventPrecision | null) =>
     p === "approx" || p === "unknown" ? L.precisionSuffix(p) : "";
-  const recent = snapshot.recentEvents.slice(0, o.recent);
+  // 直近の採用枠を共有し、縮約時は「同じ頃」の行から落とす。
+  const recent = snapshot.recentEvents
+    .filter((e) => !concurrentIds?.has(e.eventId))
+    .slice(0, o.recent);
+  const concurrent = snapshot.recentEvents
+    .filter((e) => concurrentIds?.has(e.eventId))
+    .slice(0, o.recent - recent.length);
   const offpage = snapshot.offpage.slice(0, o.offpage);
   const unrevealed = (e: SnapshotEvent) =>
     e.revealScene?.revealedToReader === false;
 
-  // 時刻（none は出さない）
   // 整形済み日付があればそれを基底に（proxy/precision suffix は従来通り付与）。
   // 無ければ season → 暦未設定なら順序のみ、の従来フォールバック。
   if (snapshot.time.source !== "none") {
@@ -639,8 +750,11 @@ function renderAtLevel(
   }
 
   // 出来事行: タイトル（相対時間）（note）。相対時間は note より前・先に消えない。
-  const eventLine = (e: SnapshotEvent): string =>
-    `- ${e.title}${o.dates && e.relTime ? `（${e.relTime}）` : ""}${
+  const eventLine = (
+    e: SnapshotEvent,
+    dateSuffix = o.dates && e.relTime ? `（${e.relTime}）` : "",
+  ): string =>
+    `- ${e.title}${dateSuffix}${
       o.notes && e.note ? `（${e.note}）` : ""
     }${precisionSuffix(e.precision)}${unrevealed(e) ? L.unrevealedSuffix : ""}`;
 
@@ -648,6 +762,13 @@ function renderAtLevel(
     lines.push(L.recentHeader);
     for (const e of recent) {
       lines.push(eventLine(e));
+    }
+  }
+
+  if (concurrent.length > 0) {
+    lines.push(L.concurrentHeader, L.concurrentIntro);
+    for (const e of concurrent) {
+      lines.push(eventLine(e, ""));
     }
   }
 
@@ -668,15 +789,30 @@ function renderAtLevel(
     }
   }
 
-  if (recent.some(unrevealed) || offpage.some(unrevealed))
+  if (linkedAfter.length > 0) {
+    lines.push(L.linkedAfterHeader);
+    for (const e of linkedAfter) {
+      lines.push(eventLine(e, L.linkedAfterSuffix));
+    }
+  }
+
+  if (snapshot.time.source === "none" && lines.length > 0)
+    lines.unshift(L.timeUndetermined);
+
+  if (
+    recent.some(unrevealed) ||
+    concurrent.some(unrevealed) ||
+    offpage.some(unrevealed) ||
+    linkedAfter.some(unrevealed)
+  )
     lines.unshift(L.unrevealedInstruction);
 
   return lines.join("\n");
 }
 
 /**
- * 構造化スナップショットを LLM 向けテキストへ（push の static 注入と pull の tool で共用）。
- * ≤600 トークンに収まる最初の詳細度を採用（超過時は offpage→recent→note の順に縮約）。
+ * 構造化スナップショットを自動注入用のテキストへ。
+ * ≤600 トークンに収まる最初の詳細度を採用。
  *
  * NOTE: ここの ≤600 は `estimateTokens`（heuristic）による soft-cap。実送信時の
  * 予算の正本は contextBuilder 側で、CHRONICLE レイヤは `trimChronicleText` により
@@ -686,11 +822,13 @@ function renderAtLevel(
 export function renderChronicleSnapshot(
   snapshot: ChronicleSnapshot,
   lang: string,
+  concurrentIds?: ReadonlySet<string>,
+  linkedAfter: readonly SnapshotEvent[] = [],
 ): string {
   const L = LABELS[lang === "en" ? "en" : "ja"];
   let out = "";
   for (const level of RENDER_LEVELS) {
-    out = renderAtLevel(snapshot, L, level);
+    out = renderAtLevel(snapshot, L, level, concurrentIds, linkedAfter);
     if (estimateTokens(out) <= RENDER_TOKEN_BUDGET) return out;
   }
   return out;

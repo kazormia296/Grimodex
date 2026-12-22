@@ -245,7 +245,8 @@ export function EditorContentArea({
                 )}
               </div>
             )}
-            {bodyHidden && (
+            {loadFailure?.choice}
+            {bodyHidden && !loadFailure?.choice && (
               <p role="alert" className="text-sm text-destructive">
                 {t("sceneLoad.failedNotice")}
               </p>
@@ -301,6 +302,15 @@ export function EditorContentArea({
                     {!bodyHidden && (
                       <EditorContextMenu
                         editor={editor}
+                        treeNodeId={
+                          documentKey
+                            ? documentKey.kind === "tree"
+                              ? documentKey.id
+                              : null
+                            : loadFailure
+                              ? sceneId
+                              : false
+                        }
                         containerRef={editorContainerRef}
                         toolbarActionsRef={toolbarActionsRef}
                         canEditCodexSemanticLink={canEditCodexSemanticLink}

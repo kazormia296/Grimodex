@@ -6,6 +6,8 @@
 //! transaction so domain mutation, Undo journal, canonical Change Event, and
 //! the maintenance feed commit or roll back together.
 
+use grimodex_core::state_change::valid_state_id;
+use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -370,9 +372,35 @@ fn latest_restore_marker_sequence(
     conn: &Connection,
     project_id: &str,
 ) -> anyhow::Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT t.source_change_event_sequence
+    latest_restore_sequence(conn, project_id, false)
+}
+
+pub(crate) fn latest_codex_restore_sequence(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<Option<i64>> {
+    latest_restore_sequence(conn, project_id, true)
+}
+
+fn latest_restore_sequence(
+    conn: &Connection,
+    project_id: &str,
+    codex_only: bool,
+) -> anyhow::Result<Option<i64>> {
+    use crate::project_snapshots::RestoreScope;
+
+    #[derive(Deserialize)]
+    struct RestorePayload {
+        scopes: Vec<RestoreScope>,
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT t.source_change_event_sequence,
+                CASE WHEN ?4 THEN (
+                    SELECT payload FROM change_events e
+                     WHERE e.project_id = t.project_id AND e.event_uid = t.source_change_event_uid
+                       AND e.sequence = t.source_change_event_sequence
+                ) END
                FROM narrative_change_transactions t
               WHERE t.project_id = ?1
                 AND t.origin = ?2
@@ -385,16 +413,26 @@ fn latest_restore_marker_sequence(
                        AND json_extract(m.object_key_json, '$.kind') = 'project'
                        AND json_extract(m.structural_impact_json, '$.event')
                            = 'project-restored')
-              ORDER BY t.source_change_event_sequence DESC
-              LIMIT 1",
-            params![
-                project_id,
-                NarrativeChangeOrigin::Restore.as_str(),
-                SNAPSHOT_RESTORE_SOURCE_DOMAIN
-            ],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?)
+              ORDER BY t.source_change_event_sequence DESC",
+    )?;
+    let mut markers = stmt.query(params![
+        project_id,
+        NarrativeChangeOrigin::Restore.as_str(),
+        SNAPSHOT_RESTORE_SOURCE_DOMAIN,
+        codex_only,
+    ])?;
+    while let Some(marker) = markers.next()? {
+        // 出典の補完だけは、元のイベントから Codex が対象外と分かる復元を飛ばす。
+        let payload: Option<String> = marker.get(1)?;
+        if payload.as_deref()
+            .and_then(|raw| serde_json::from_str::<RestorePayload>(raw).ok())
+            .is_some_and(|p| !p.scopes.is_empty() && !p.scopes.contains(&RestoreScope::Codex))
+        {
+            continue;
+        }
+        return Ok(Some(marker.get(0)?));
+    }
+    Ok(None)
 }
 
 /// True when the project has a snapshot restore whose canonical sequence is
@@ -1598,9 +1636,12 @@ pub(crate) fn canonical_scene_storage_with_admission(
 /// lazy-load re-anchoring path stays byte-for-byte consistent with the text
 /// impact digests computed here.
 pub(crate) fn scene_canonical_text(storage: &str) -> String {
-    let Ok(document) = serde_json::from_str::<Value>(storage) else {
-        return storage.to_string();
-    };
+    try_scene_canonical_text(storage).unwrap_or_else(|| storage.to_string())
+}
+
+/// Quote verification must not search the legacy storage fallback.
+pub(super) fn try_scene_canonical_text(storage: &str) -> Option<String> {
+    let document = serde_json::from_str::<Value>(storage).ok()?;
     let mut output = String::new();
     let result: Result<(), std::convert::Infallible> = collect_canonical_blocks(
         &document,
@@ -1612,7 +1653,7 @@ pub(crate) fn scene_canonical_text(storage: &str) -> String {
         &mut || Ok(()),
     );
     match result {
-        Ok(()) => output,
+        Ok(()) => Some(output),
         Err(never) => match never {},
     }
 }
@@ -2031,6 +2072,18 @@ pub(crate) fn validate_event(event: &NarrativeChangeEventInput) -> anyhow::Resul
             .ok_or_else(|| anyhow::anyhow!("objectKey.{required_identity} is required"))?,
         &format!("objectKey.{required_identity}"),
     )?;
+    // The feed stores the key verbatim. Never carry state or evidence alongside the id.
+    if kind == "codex-state-change" {
+        anyhow::ensure!(key.len() == 2, "unexpected codex-state-change key field");
+        // The changeId is a state history id: the contract the state history
+        // writer enforces (grimodex-core `valid_state_id`), not a per-language trim.
+        anyhow::ensure!(
+            key.get("changeId")
+                .and_then(Value::as_str)
+                .is_some_and(valid_state_id),
+            "objectKey.changeId is not a valid state change id"
+        );
+    }
     if let Some(import_object_key) = key.get("objectKey") {
         anyhow::ensure!(
             kind == "import-source",
@@ -2203,6 +2256,13 @@ fn ensure_feed_object_project_scope(
                JOIN codex_entries entry ON entry.id = phase.entry_id
               WHERE phase.id = ?1",
             identity("phaseId")?,
+        )),
+        "codex-state-change" => Some((
+            "SELECT entry.project_id
+               FROM codex_state_changes change
+               JOIN codex_entries entry ON entry.id = change.entry_id
+              WHERE change.change_id = ?1",
+            identity("changeId")?,
         )),
         "codex-detail-definition" => Some((
             "SELECT project_id FROM codex_detail_definitions WHERE id = ?1",
@@ -3625,6 +3685,8 @@ pub fn narrative_snapshot_digest(value: &Value) -> anyhow::Result<String> {
 }
 
 fn normalize_feed_snapshot(value: &mut Value) {
+    flatten_codex_summaries(value);
+
     let Some(object) = value.as_object_mut() else {
         return;
     };
@@ -3642,6 +3704,43 @@ fn normalize_feed_snapshot(value: &mut Value) {
         normalize_legacy_chronicle_minute(event_data, "endGranularity", "endMinute");
         normalize_legacy_chronicle_minute(event_data, "start_granularity", "start_minute");
         normalize_legacy_chronicle_minute(event_data, "end_granularity", "end_minute");
+    }
+}
+
+fn flatten_codex_summaries(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if object.contains_key("contextMode") {
+                flatten_summary(object.get_mut("summary"));
+            }
+            flatten_summary(object.get_mut("summaryOverride"));
+
+            // Restore snapshots also include raw SQL rows keyed by table and row identity.
+            if let Some(rows) = object.get_mut("rows").and_then(Value::as_object_mut) {
+                for (key, row) in rows {
+                    if key.starts_with("codex_entries:") {
+                        flatten_summary(row.get_mut("summary"));
+                    } else if key.starts_with("codex_entry_phases:") {
+                        flatten_summary(row.get_mut("summary_override"));
+                    }
+                }
+            }
+            for child in object.values_mut() {
+                flatten_codex_summaries(child);
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                flatten_codex_summaries(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn flatten_summary(value: Option<&mut Value>) {
+    if let Some(Value::String(summary)) = value {
+        *summary = summary_plain(summary);
     }
 }
 
@@ -3686,6 +3785,9 @@ pub fn narrative_object_key(entity_kind: &str, entity_id: &str) -> Value {
         "codex_relation" => json!({ "kind": "codex-relation", "relationId": entity_id }),
         "codex_phase" | "codex_entry_phase" => {
             json!({ "kind": "codex-phase", "phaseId": entity_id })
+        }
+        "codex_state_change" => {
+            json!({ "kind": "codex-state-change", "changeId": entity_id })
         }
         "codex_detail_definition" => {
             json!({ "kind": "codex-detail-definition", "definitionId": entity_id })
@@ -3768,6 +3870,7 @@ pub(crate) fn object_key_identity_field(kind: &str) -> anyhow::Result<&'static s
         "identity-correction-application" => "applicationId",
         "codex-relation" => "relationId",
         "codex-phase" => "phaseId",
+        "codex-state-change" => "changeId",
         "codex-detail-definition" => "definitionId",
         "codex-detail-value" => "valueId",
         "plot-thread" => "threadId",
@@ -4114,6 +4217,128 @@ mod tests {
     }
 
     #[test]
+    fn codex_state_change_key_round_trips_and_checks_the_parent_project() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id) VALUES ('p1'), ('p2');
+                 INSERT INTO codex_entries(id, project_id, type, name)
+                 VALUES ('entry', 'p1', 'character', 'entry');
+                 INSERT INTO codex_state_changes(change_id, entry_id, occurrence_key, version, state_json)
+                 VALUES ('change:1', 'entry', 'key', 1, 'not-json');",
+            )?;
+            let key = narrative_object_key("codex_state_change", "change:1");
+            assert_eq!(
+                key,
+                json!({"kind": "codex-state-change", "changeId": "change:1"})
+            );
+            let head = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+            assert_eq!(serde_json::from_str::<Value>(&head)?, key);
+            assert_eq!(
+                contribution_target_identity_from_object_key(conn, &key)?,
+                "codex-state-change:change:1"
+            );
+            let mut event: NarrativeChangeEventInput = serde_json::from_value(json!({
+                "objectKey": key, "changeKind": "metadata", "mutationKind": "update",
+                "beforeVersion": 1, "afterVersion": 2
+            }))?;
+            validate_event(&event)?;
+            ensure_feed_object_project_scope(conn, "p1", &event)?;
+            assert!(ensure_feed_object_project_scope(conn, "p2", &event).is_err());
+
+            event.mutation_kind = "delete".into();
+            event.after_version = None;
+            validate_event(&event)?;
+            assert!(ensure_feed_object_project_scope(conn, "p2", &event).is_err());
+            conn.execute(
+                "DELETE FROM codex_state_changes WHERE change_id = 'change:1'",
+                [],
+            )?;
+            ensure_feed_object_project_scope(conn, "p1", &event)?;
+            for mutation in ["create", "update", "restore"] {
+                event.mutation_kind = mutation.into();
+                event.before_version = (mutation == "update").then_some(1);
+                event.after_version = Some(2);
+                validate_event(&event)?;
+                assert!(ensure_feed_object_project_scope(conn, "p1", &event).is_err());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn codex_state_change_key_rejects_invalid_or_unknown_keys() -> anyhow::Result<()> {
+        for key in [
+            json!({"kind": "codex-state-change"}),
+            json!({"kind": "codex-state-change", "changeId": ""}),
+            json!({"kind": "codex-state-change", "changeId": " "}),
+            json!({"kind": "codex-state-change", "changeId": 1}),
+            json!({"kind": "codex-state-change", "changeId": "c", "extra": true}),
+            json!({"kind": "unknown", "changeId": "c"}),
+        ] {
+            let event = serde_json::from_value(json!({
+                "objectKey": key, "changeKind": "metadata", "mutationKind": "delete",
+                "beforeVersion": 1
+            }))?;
+            assert!(validate_event(&event).is_err());
+        }
+        Ok(())
+    }
+
+    /// The state history's id contract (`valid_state_id`). The Feed accepts and
+    /// refuses the same values as the TypeScript key check: U+FEFF and U+0085
+    /// alone, contract whitespace at either end, Cc controls, and the 256-byte
+    /// UTF-8 limit.
+    #[test]
+    fn codex_state_change_key_rejects_state_ids_the_contract_refuses() -> anyhow::Result<()> {
+        let event_for = |change_id: &str| -> anyhow::Result<NarrativeChangeEventInput> {
+            Ok(serde_json::from_value(json!({
+                "objectKey": {"kind": "codex-state-change", "changeId": change_id},
+                "changeKind": "metadata", "mutationKind": "delete", "beforeVersion": 1
+            }))?)
+        };
+        let refused = [
+            "\u{feff}".to_string(),
+            "\u{85}".to_string(),
+            " c".to_string(),
+            "c\u{feff}".to_string(),
+            "a\u{1}b".to_string(),
+            "a\tb".to_string(),
+            "\u{7f}".to_string(),
+            "a\u{85}b".to_string(),
+            "a".repeat(257),
+            "あ".repeat(86),
+        ];
+        let accepted = [
+            "change:1".to_string(),
+            "a".repeat(256),
+            "あ".repeat(85) + "a",
+            "a b".to_string(),
+            "a\u{feff}b".to_string(),
+        ];
+        let mut wrongly_accepted = Vec::new();
+        for change_id in &refused {
+            if validate_event(&event_for(change_id.as_str())?).is_ok() {
+                wrongly_accepted.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_accepted.is_empty(),
+            "refused state change ids were accepted: {wrongly_accepted:?}"
+        );
+        let mut wrongly_refused = Vec::new();
+        for change_id in &accepted {
+            if validate_event(&event_for(change_id.as_str())?).is_err() {
+                wrongly_refused.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_refused.is_empty(),
+            "valid state change ids were refused: {wrongly_refused:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_object_key_is_rejected() {
         let event = NarrativeChangeEventInput {
             object_key: Value::Null,
@@ -4180,6 +4405,179 @@ mod tests {
             narrative_snapshot_digest(&fixture).unwrap(),
             "sha256:c1f56a548e2a3ab4573fc13ad51436765db5616ebb773409d9eed7194d270a11"
         );
+    }
+
+    const SUMMARY: &str = "テストの概要\n二段落目";
+
+    fn codex_entry(summary: &str) -> Value {
+        json!({ "id": "entry-1", "summary": summary, "contextMode": "mentioned", "version": 1 })
+    }
+
+    fn codex_phase(summary: &str) -> Value {
+        json!({ "id": "phase-1", "entryId": "entry-1", "summaryOverride": summary })
+    }
+
+    fn nested_codex_entry(summary: &str) -> Value {
+        let mut entry = codex_entry(summary);
+        entry["phases"] = json!([codex_phase(summary)]);
+        entry
+    }
+
+    fn restore_state(summary: &str) -> Value {
+        json!({
+            r#"{"kind":"codex-entry","entryId":"entry-1"}"#: {
+                "objectKey": { "kind": "codex-entry", "entryId": "entry-1" },
+                "rows": { "codex_entries:entry-1": { "id": "entry-1", "summary": summary } },
+                "canonicalSnapshot": codex_entry(summary),
+                "version": 1,
+                "changeKind": "metadata",
+            },
+            r#"{"kind":"codex-phase","phaseId":"phase-1"}"#: {
+                "objectKey": { "kind": "codex-phase", "phaseId": "phase-1" },
+                "rows": { "codex_entry_phases:phase-1": { "id": "phase-1", "summary_override": summary } },
+                "canonicalSnapshot": codex_phase(summary),
+                "version": 0,
+                "changeKind": "metadata",
+            },
+        })
+    }
+
+    fn snapshot_hash(snapshot: &Value) -> String {
+        narrative_snapshot_digest(snapshot).unwrap()
+    }
+
+    use grimodex_core::summary_document::summary_doc_from_plain;
+
+    #[test]
+    fn plain_codex_snapshot_digests_are_stable() {
+        assert_eq!(
+            snapshot_hash(&codex_entry(SUMMARY)),
+            "sha256:56a4d83cfe299f89b9c13e060181635407275ff6dbd29ba44ed3768f388a3a19",
+        );
+        assert_eq!(
+            snapshot_hash(&codex_phase(SUMMARY)),
+            "sha256:5e65f0477529db0a66d3dc6df19ab426b1c7759e07be52694a27ab9215fa0c39",
+        );
+        assert_eq!(
+            snapshot_hash(&nested_codex_entry(SUMMARY)),
+            "sha256:190966f8c9ec231901636721178ce13b44d04fa8ece25f4533056fb26912b2d0",
+        );
+        assert_eq!(
+            snapshot_hash(&restore_state(SUMMARY)),
+            "sha256:5a73ebce386e722ea789eefa22ea72e7b0b2ceba83566572fe4fec1aa35eb4be",
+        );
+    }
+
+    #[test]
+    fn codex_entry_digest_is_independent_of_summary_storage() {
+        assert_eq!(
+            snapshot_hash(&codex_entry(&summary_doc_from_plain(SUMMARY))),
+            snapshot_hash(&codex_entry(SUMMARY)),
+        );
+    }
+
+    #[test]
+    fn codex_phase_digest_is_independent_of_summary_storage() {
+        assert_eq!(
+            snapshot_hash(&codex_phase(&summary_doc_from_plain(SUMMARY))),
+            snapshot_hash(&codex_phase(SUMMARY)),
+        );
+        let mut inherited = codex_phase("");
+        inherited["summaryOverride"] = Value::Null;
+        let empty_doc = codex_phase(&summary_doc_from_plain(""));
+        assert_eq!(snapshot_hash(&empty_doc), snapshot_hash(&codex_phase("")));
+        assert_ne!(snapshot_hash(&empty_doc), snapshot_hash(&inherited));
+    }
+
+    #[test]
+    fn nested_codex_phase_digest_is_independent_of_summary_storage() {
+        let plain = nested_codex_entry(SUMMARY);
+        let mut document = plain.clone();
+        document["phases"][0]["summaryOverride"] = json!(summary_doc_from_plain(SUMMARY));
+        assert_eq!(snapshot_hash(&document), snapshot_hash(&plain));
+    }
+
+    #[test]
+    fn codex_delete_journal_digest_normalizes_nested_entries_and_phases() {
+        let plain = json!({
+            "entry": codex_entry(SUMMARY),
+            "cascade": { "children": [nested_codex_entry(SUMMARY)], "phases": [codex_phase(SUMMARY)] },
+        });
+        for path in [
+            "/entry/summary",
+            "/cascade/children/0/summary",
+            "/cascade/phases/0/summaryOverride",
+        ] {
+            let mut document = plain.clone();
+            *document.pointer_mut(path).unwrap() = json!(summary_doc_from_plain(SUMMARY));
+            assert_eq!(snapshot_hash(&document), snapshot_hash(&plain), "{path}");
+        }
+    }
+
+    #[test]
+    fn restore_state_digest_normalizes_codex_sql_rows() {
+        assert_eq!(
+            snapshot_hash(&restore_state(&summary_doc_from_plain(SUMMARY))),
+            snapshot_hash(&restore_state(SUMMARY)),
+        );
+        let mut changed = restore_state(SUMMARY);
+        changed[r#"{"kind":"codex-entry","entryId":"entry-1"}"#]["rows"]["codex_entries:entry-1"]
+            ["summary"] = json!("別の概要");
+        assert_ne!(
+            snapshot_hash(&changed),
+            snapshot_hash(&restore_state(SUMMARY))
+        );
+    }
+
+    #[test]
+    fn digest_preserves_unrelated_summary_and_content() {
+        let doc = summary_doc_from_plain(SUMMARY);
+        let snapshot = json!({ "entry": { "summary": doc }, "summary": doc, "content": doc });
+        assert_eq!(snapshot_hash(&snapshot), digest_value(&snapshot).unwrap());
+        let codex = json!({ "summary": SUMMARY, "contextMode": "mentioned", "content": doc });
+        assert_eq!(snapshot_hash(&codex), digest_value(&codex).unwrap());
+    }
+
+    #[test]
+    fn restore_state_digest_preserves_unrelated_sql_rows() {
+        let doc = summary_doc_from_plain(SUMMARY);
+        let object_key = json!({ "kind": "component", "componentId": "project-snapshot:s1:codex" });
+        let row = json!({ "summary": doc, "summary_override": doc });
+        let state = json!({
+            (object_key.to_string()): {
+                "objectKey": object_key,
+                "rows": { "codex_entries_extra:unrelated": row },
+                "canonicalSnapshot": {
+                    "objectKey": object_key,
+                    "rows": [{ "identity": "codex_entries_extra:unrelated", "row": row }],
+                },
+                "version": null,
+                "changeKind": "metadata",
+            },
+        });
+        assert_eq!(snapshot_hash(&state), digest_value(&state).unwrap());
+    }
+
+    #[test]
+    fn codex_digest_distinguishes_different_summary_text() {
+        let other = "テストの概要\n別の段落";
+        let plain = snapshot_hash(&codex_entry(SUMMARY));
+        let document = snapshot_hash(&codex_entry(&summary_doc_from_plain(SUMMARY)));
+        assert_eq!(plain, document);
+        assert_ne!(plain, snapshot_hash(&codex_entry(other)));
+        assert_ne!(
+            document,
+            snapshot_hash(&codex_entry(&summary_doc_from_plain(other)))
+        );
+    }
+
+    #[test]
+    fn codex_digest_does_not_modify_the_input() {
+        let snapshot = nested_codex_entry(&summary_doc_from_plain(SUMMARY));
+        let original = snapshot.clone();
+        let digest = snapshot_hash(&snapshot);
+        assert_eq!(snapshot, original);
+        assert_eq!(digest, snapshot_hash(&nested_codex_entry(SUMMARY)));
     }
 
     #[test]

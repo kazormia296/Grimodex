@@ -1,4 +1,5 @@
 import type { TabContentType } from "@/features/editor/tabStore";
+import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
 
 /**
  * The document a surface intends to show. This is deliberately separate from
@@ -39,19 +40,10 @@ export type EditorDocumentIdentity =
   | { kind: "snippet"; id: string }
   | { kind: "chronicle-event"; id: string };
 
-export type LoadedEditorBinding =
-  | (Extract<EditorDocumentIdentity, { kind: "tree" }> & {
-      loadedVersion: number;
-    })
-  | (Extract<EditorDocumentIdentity, { kind: "codex" }> & {
-      loadedVersion: number;
-    })
-  | (Extract<EditorDocumentIdentity, { kind: "snippet" }> & {
-      loadedVersion: number;
-    })
-  | (Extract<EditorDocumentIdentity, { kind: "chronicle-event" }> & {
-      loadedVersion: number;
-    });
+export type LoadedEditorBinding = EditorDocumentIdentity & {
+  loadedVersion: number;
+  restoredFrom?: string;
+};
 
 export type EditorDocumentContent = string | Record<string, unknown>;
 
@@ -63,6 +55,7 @@ export interface LoadedEditorDocument {
   codexContentSourcePhaseId?: string | null;
   title?: string;
   unplacedBeatsDoc?: string;
+  sceneBodyBaseline?: SceneBodyBaseline;
   /** Present for tree documents so aggregate backfills retain project OCC. */
   projectId?: string;
 }

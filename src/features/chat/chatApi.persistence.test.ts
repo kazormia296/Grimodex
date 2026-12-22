@@ -99,6 +99,7 @@ vi.mock("@/db/client", async () => {
 });
 
 import { addMessage, listMessages } from "./chatApi";
+import { visibleChatRows } from "./chatMessageRows";
 
 describe("Chat message retry persistence with real SQLite", () => {
   beforeAll(() => {
@@ -137,5 +138,28 @@ describe("Chat message retry persistence with real SQLite", () => {
       { id: "user-2", role: "user", content: "question 2" },
       { id: "assistant-2", role: "assistant", content: "answer 2" },
     ]);
+  });
+
+  it("本文のない承認満了行を再試行しても重複せず、再読込後に一覧に残る", async () => {
+    const sessionId = "session-approval-timeout";
+    sqliteHarness.seedSession!(sessionId);
+    const metadata = JSON.stringify({
+      stopped: true,
+      stop_reason: "approval_timeout",
+    });
+    const options = {
+      id: "assistant-timeout",
+      metadata,
+      createdAt: "2026-07-30T00:00:00.001Z",
+      recordTimelapse: false,
+    };
+    await addMessage(sessionId, "assistant", "", options);
+    await addMessage(sessionId, "assistant", "", options);
+
+    sqliteHarness.reopen!();
+
+    expect(visibleChatRows(await listMessages(sessionId), false)).toMatchObject(
+      [{ id: options.id, role: "assistant", content: "", metadata }],
+    );
   });
 });

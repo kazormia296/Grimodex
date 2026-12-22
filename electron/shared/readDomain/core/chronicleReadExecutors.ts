@@ -1,6 +1,9 @@
-import type {
-  CoreChronicleReadContext,
-  CoreChronicleSearchContext,
+import {
+  assertCoreProjectId,
+  CoreProjectRequiredError,
+  type CoreChronicleReadContext,
+  type CoreChronicleSearchContext,
+  type CoreTreeState,
 } from "../../mastraRead/ports.js";
 import { searchEvents } from "./chronicleSearchTools.js";
 import {
@@ -29,6 +32,15 @@ export const CHRONICLE_READ_TOOL_NAMES = [
 
 export type ChronicleReadToolName = (typeof CHRONICLE_READ_TOOL_NAMES)[number];
 
+/** @internal Main は turn 固定。renderer だけが追加の世代と可視性の入力を持つ。 */
+export type ChronicleStateReadContext = CoreChronicleReadContext & {
+  isProjectHydrated?(tree: CoreTreeState): boolean;
+  readStateStamp?(): {
+    tree: CoreTreeState;
+    values: readonly unknown[];
+  };
+};
+
 /**
  * Builds the executors over the ports of one caller. Making them reads nothing
  * from the ports: every read happens when a tool runs. Every executor throws
@@ -36,13 +48,63 @@ export type ChronicleReadToolName = (typeof CHRONICLE_READ_TOOL_NAMES)[number];
  * anything (the renderer answers it with `No active project`).
  */
 export function createChronicleReadExecutors(
-  ctx: CoreChronicleReadContext,
+  ctx: ChronicleStateReadContext,
 ): Readonly<Record<ChronicleReadToolName, CoreReadExecutor>> {
+  const readStateStamp = () => {
+    const stamp = ctx.readStateStamp?.();
+    const tree = stamp?.tree ?? ctx.getTreeState();
+    const extra = stamp?.values ?? [];
+    const { projectId, activeSceneId, nodes } = tree;
+    return {
+      tree,
+      values: [projectId, activeSceneId, nodes, ctx.getUiLanguage(), ...extra],
+    };
+  };
+  const withExposure =
+    (run: typeof getChronicleState): CoreReadExecutor =>
+    async (params, _includeSourceBasis, includeExposure) => {
+      if (!includeExposure) return run(ctx, params);
+      // 印は記録の可否にだけ使い、後から読む Phase に開始時の索引を適用しない。
+      const start = readStateStamp();
+      const { projectId, activeSceneId } = start.tree;
+      assertCoreProjectId(projectId);
+      const state = run === getChronicleState;
+      const requested = state ? String(params["sceneId"] ?? "").trim() : "";
+      const input = state ? { sceneId: requested } : { ...params };
+      // 読みの前提を失ったら通常 port に戻し、後で復元されても記録を再開しない。
+      const admitted = (tree: CoreTreeState) =>
+        tree.projectId === projectId &&
+        tree.activeSceneId === activeSceneId &&
+        (ctx.isProjectHydrated?.(tree) ?? true) &&
+        (!requested ||
+          tree.nodes.some(
+            (n) =>
+              n.id === requested &&
+              n.nodeType === "scene" &&
+              n.archivedAt == null,
+          ));
+      if (!admitted(start.tree)) return run(ctx, input);
+      const { createCodexToolExposure } =
+        await import("./codexToolExposure.js");
+      const current = ctx.getTreeState();
+      if (current.projectId !== projectId) throw new CoreProjectRequiredError();
+      const { exposure, ...result } = await run(
+        ctx,
+        input,
+        admitted(current) ? createCodexToolExposure() : undefined,
+        admitted,
+      );
+      if (!exposure) return result;
+      const end = readStateStamp();
+      return start.values.every((value, i) => value === end.values[i])
+        ? { ...result, exposure }
+        : result;
+    };
   return Object.freeze({
-    list_events: (params) => listEvents(ctx, params),
-    get_event_detail: (params) => getEventDetail(ctx, params),
-    get_character_timeline: (params) => getCharacterTimeline(ctx, params),
-    get_chronicle_state: (params) => getChronicleState(ctx, params),
+    list_events: withExposure(listEvents),
+    get_event_detail: withExposure(getEventDetail),
+    get_character_timeline: withExposure(getCharacterTimeline),
+    get_chronicle_state: withExposure(getChronicleState),
   });
 }
 

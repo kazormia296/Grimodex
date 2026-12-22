@@ -1,13 +1,19 @@
-import type { LegacyRunRecording } from "./ipc.js";
+import type {
+  AgentAuthorityCapabilityGrant,
+  LegacyRunRecording,
+} from "./ipc.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
+import { MASTRA_AGENT_TOOL_ALLOWLIST } from "./mastra/agentRuntime.js";
 import { readFileSync } from "node:fs";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
-import { IPC } from "../shared/ipcContract.js";
+import { IPC, NAPI_COMMANDS } from "../shared/ipcContract.js";
+import { readSceneEditWrites } from "./sceneEditWrites.js";
+import { AGENT_APPROVAL_GET_COMMAND } from "../shared/agentApprovalChannel.js";
+import type { AgentApprovalIpcWiring } from "./agentApprovalIpc.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   createNarrativeMaintenanceScheduler,
@@ -31,6 +37,7 @@ import {
   AGENT_APPROVAL_CAPABILITY_TTL_MS,
   createAgentApprovalExchange,
 } from "./agentApprovalExchange.js";
+import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import * as agentLedgerSettle from "./agentLedgerSettle.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
@@ -39,6 +46,11 @@ import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { AgentRunResolver } from "./agentRunRecorderPort.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
+import type { AgentWireResponse } from "./mastra/agentWire.js";
+import {
+  createPanelWorkspaceFollow,
+  type PanelWorkspaceFollow,
+} from "./panelWorkspaceFollow.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<
@@ -53,6 +65,7 @@ const mocks = vi.hoisted(() => ({
   registerShellBridgeHandlers: vi.fn(),
   focusPanelWindow: vi.fn(),
   getWindow: vi.fn(),
+  senderDocument: vi.fn<() => symbol | undefined>(),
   hasPanelWindow: vi.fn(),
   openPanelWindow: vi.fn(),
 }));
@@ -83,6 +96,7 @@ vi.mock("./shellCommands.js", () => ({
 vi.mock("./windows.js", () => ({
   focusPanelWindow: mocks.focusPanelWindow,
   getWindow: mocks.getWindow,
+  senderDocument: mocks.senderDocument,
   hasPanelWindow: mocks.hasPanelWindow,
   openPanelWindow: mocks.openPanelWindow,
 }));
@@ -96,6 +110,7 @@ const {
   consumeAgentAuthorityCapability,
   consumeAndBindAgentAuthorityCapability,
   isAgentToolPolicyAllowed,
+  issueAgentAuthorityCapabilitiesForSender,
   prepareAgentAuthorityCapability,
   recordLegacyAgentResponse,
   recordRendererHistoryJournalForIpc,
@@ -223,9 +238,12 @@ async function issueAgentCapability(
       >;
     }
   ).agentAuthorityCapabilities?.["call-1"];
-  const requestId = `agent-tool:${createHash("sha256")
-    .update(`${toolName}\0p1\0call-1`)
-    .digest("hex")}`;
+  const requestId = agentAuthorityRequestId({
+    toolName,
+    projectId: "p1",
+    executionId,
+    toolCallId: "call-1",
+  });
   return { ...grant, requestId };
 }
 
@@ -282,7 +300,12 @@ function prepareApprovalCapability(
   prepared.activate();
   return {
     ...prepared.grant,
-    requestId: agentAuthorityRequestId(toolName, "p1", "call-1"),
+    requestId: agentAuthorityRequestId({
+      toolName,
+      projectId: "p1",
+      executionId: prepared.grant.executionId,
+      toolCallId: "call-1",
+    }),
   };
 }
 
@@ -398,62 +421,75 @@ describe("legacy の台帳更新", () => {
     const assertInvoke = vi.fn();
     const assertPlaintextPublication = vi.fn();
     const sender = { id: 715, isDestroyed: vi.fn(() => false) };
-    const recording = { enabled, recorder };
-    registerIpcRouter(
-      {
-        getAiSettings: async () =>
-          JSON.stringify({ provider: "openai", model: "gpt-test" }),
-        dbExecute,
-        getNarrativeMaintenanceWorkspaceBinding: workspaceBinding,
-        sendAgentMessage: async () =>
-          JSON.stringify({
-            blocks: [
-              { type: "tool_use", id: key.toolCallId, name: toolName, input },
-            ],
-          }),
-        [nativeMethod]: native,
-        agentRunReadToolCommitEvidence: evidence,
-      } as unknown as NapiBackendLike,
-      {},
-      {
-        resolveApiKeyForRequest: () => "test-key",
-        getApiKeyForRequest: () => null,
-      },
-      undefined,
-      undefined,
-      {
-        issueCallerIdentity: () => undefined,
-        isIssuedCallerIdentity: () => true,
-        assertInvoke,
-        assertPlaintextPublication,
-      } as unknown as Parameters<typeof registerIpcRouter>[5],
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      enabled
-        ? { ...recording, enabled: true }
-        : { ...recording, enabled: false },
-    );
-
-    const send = async () => {
-      const envelope = await invokeHandler()({ sender }, "send_agent_message", {
-        messages: [],
-        tools: [],
-        chatMessageId: "assistant-ledger",
-        auditContext: {
-          expectedWorkspacePath: "/tmp/workspace",
-          projectId: "p1",
-          operationId: "turn-ledger",
-          executionId: key.executionId,
-          parentExecutionId: null,
-          pathId: "chat_agent_main",
+    const backend = {
+      getAiSettings: async () =>
+        JSON.stringify({ provider: "openai", model: "gpt-test" }),
+      dbExecute,
+      getNarrativeMaintenanceWorkspaceBinding: workspaceBinding,
+      sendAgentMessage: async () =>
+        JSON.stringify({
+          blocks: [
+            { type: "tool_use", id: key.toolCallId, name: toolName, input },
+          ],
+        }),
+      [nativeMethod]: native,
+      agentRunReadToolCommitEvidence: evidence,
+    } as unknown as NapiBackendLike;
+    const register = (legacyApprovalEnabled = false) =>
+      registerIpcRouter(
+        backend,
+        {},
+        {
+          resolveApiKeyForRequest: () => "test-key",
+          getApiKeyForRequest: () => null,
         },
-      });
+        undefined,
+        undefined,
+        {
+          issueCallerIdentity: () => undefined,
+          isIssuedCallerIdentity: () => true,
+          assertInvoke,
+          assertPlaintextPublication,
+        } as unknown as Parameters<typeof registerIpcRouter>[5],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        enabled ? { enabled: true, recorder } : { enabled: false },
+        undefined,
+        undefined,
+        {
+          legacyApprovalEnabled,
+          begin: vi.fn(),
+          answer: vi.fn(),
+          get: vi.fn(),
+        },
+      );
+    register();
+
+    const sendArgs = {
+      messages: [],
+      tools: [],
+      chatMessageId: "assistant-ledger",
+      auditContext: {
+        expectedWorkspacePath: "/tmp/workspace",
+        projectId: "p1",
+        operationId: "turn-ledger",
+        executionId: key.executionId,
+        parentExecutionId: null,
+        pathId: "chat_agent_main",
+      },
+    };
+    const send = async () => {
+      const envelope = await invokeHandler()(
+        { sender },
+        "send_agent_message",
+        sendArgs,
+      );
       if (!envelope.ok) throw new Error(envelope.error);
       const value = envelope.value as {
         agentAuthorityCapabilities?: Record<
@@ -465,9 +501,42 @@ describe("legacy の台帳更新", () => {
       return (
         grant && {
           ...grant,
-          requestId: agentAuthorityRequestId(toolName, "p1", key.toolCallId),
+          requestId: agentAuthorityRequestId({
+            toolName,
+            projectId: "p1",
+            ...key,
+          }),
         }
       );
+    };
+    const issueWithoutLedger = async (options?: { issuer: "mastra" }) => {
+      const reply = {
+        blocks: [
+          { type: "tool_use", id: key.toolCallId, name: toolName, input },
+        ],
+      };
+      const issued = (await issueAgentAuthorityCapabilitiesForSender(
+        sender.id,
+        sendArgs,
+        reply,
+        backend,
+        undefined,
+        undefined,
+        options,
+      )) as {
+        agentAuthorityCapabilities: Record<
+          string,
+          AgentAuthorityCapabilityGrant
+        >;
+      };
+      return {
+        ...issued.agentAuthorityCapabilities[key.toolCallId],
+        requestId: agentAuthorityRequestId({
+          toolName,
+          projectId: "p1",
+          ...key,
+        }),
+      };
     };
     const command = AGENT_TOOL_COMMANDS[toolName]?.command ?? "db_execute";
     const run = (
@@ -495,12 +564,16 @@ describe("legacy の台帳更新", () => {
       assertPlaintextPublication,
       sender,
       isCurrent,
+      register,
       send,
+      issueWithoutLedger,
       run,
     };
   }
 
-  it.each([
+  const toolCases: ReadonlyArray<
+    [string, string, Record<string, unknown>, Record<string, unknown>?]
+  > = [
     [
       "create_codex_entry",
       "agentCodexCreate",
@@ -526,6 +599,12 @@ describe("legacy の台帳更新", () => {
       "agentEventUpdate",
       { eventId: "e", title: "出来事" },
       { eventId: "e", title: "出来事", baseVersion: 1 },
+    ],
+    [
+      "update_event",
+      "agentEventUpdate",
+      { eventId: "e", precision: "approx" },
+      { eventId: "e", precision: "approx", baseVersion: 1 },
     ],
     [
       "delete_event",
@@ -587,9 +666,107 @@ describe("legacy の台帳更新", () => {
       { sceneId: "s", text: "本文", mode: "append" },
       { sceneId: "s", proposedContent: "本文", mode: "append" },
     ],
-  ] satisfies ReadonlyArray<
-    [string, string, Record<string, unknown>, Record<string, unknown>?]
-  >)("%s の発行・消費・成功を順に書く", async (tool, method, input, wire?) => {
+  ];
+
+  function dialogPayload(synopsis: string | null = null) {
+    const [op] = treeInput.ops;
+    return {
+      projectId: "p1",
+      sessionId: "session",
+      requestId: "dialog-forward",
+      updatedAt: "2026-12-04T00:00:00.000Z",
+      model: null,
+      traceId: "dialog-trace",
+      kind: treeInput.kind,
+      ops: [{ ...op, synopsis }],
+      creates: [
+        {
+          id: "s",
+          tempId: op.tempId,
+          parentId: null,
+          synopsis,
+          nodeType: op.nodeType,
+          title: op.title,
+          sortOrder: "a0",
+        },
+      ],
+      updates: [],
+      redo: false,
+    };
+  }
+
+  it.each([
+    [false, true, null, false],
+    [true, false, "概要", false],
+    [true, false, null, true],
+    [true, true, "概要", true],
+  ] as const)(
+    "ダイアログの Main policy: structure=%s body=%s synopsis=%j",
+    async (structure, body, synopsis, allowed) => {
+      const f = fixture("apply_ai_tree_plan", treeInput, "aiTreePlanApply");
+      f.dbExecute.mockResolvedValue(policyRow(structure, body));
+      const result = await invokeHandler()(
+        { sender: f.sender },
+        "ai_tree_dialog_apply",
+        {
+          payload: dialogPayload(synopsis),
+        },
+      );
+      expect(result).toMatchObject(
+        allowed
+          ? { ok: true }
+          : { ok: false, error: "AGENT_TOOL_POLICY_DENIED" },
+      );
+      expect(f.calls).toEqual(allowed ? ["dispatch"] : []);
+      expect(f.recorder.resolveRun).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["unreadable", "closed"])(
+    "ダイアログの policy 読み取り中の失敗を拒む: %s",
+    async (failure) => {
+      const f = fixture("apply_ai_tree_plan", treeInput, "aiTreePlanApply");
+      f.dbExecute.mockImplementationOnce(async () => {
+        if (failure === "unreadable") throw new Error("unavailable");
+        f.sender.isDestroyed.mockReturnValue(true);
+        return policyRow(true, true);
+      });
+      expect(
+        await invokeHandler()({ sender: f.sender }, "ai_tree_dialog_apply", {
+          payload: dialogPayload(),
+        }),
+      ).toEqual({ ok: false, error: "AGENT_TOOL_POLICY_DENIED" });
+      expect(f.native).not.toHaveBeenCalled();
+    },
+  );
+
+  it("記録中もダイアログは許可を消費せず、agent の自称は拒む", async () => {
+    const f = fixture("apply_ai_tree_plan", treeInput, "aiTreePlanApply");
+    const grant = await f.send();
+    expect(grant?.capability).toBeTruthy();
+    const route = (cmd: string, payload: Record<string, unknown>) =>
+      invokeHandler()({ sender: f.sender }, cmd, { payload });
+    const payload = {
+      ...dialogPayload(),
+      origin: "ai-apply",
+      authorityRoute: "interactive-agent-command",
+      surface: "in-app-agent",
+    };
+    expect((await route("ai_tree_plan_apply", payload)).ok).toBe(false);
+    expect(
+      (
+        await route("ai_tree_dialog_apply", {
+          ...payload,
+          agentAuthorityCapability: grant!.capability,
+        })
+      ).ok,
+    ).toBe(true);
+    expect(f.calls).toEqual(["recordResponse", "issued", "dispatch"]);
+    const wire = toolCases.find(([name]) => name === "apply_ai_tree_plan")![3];
+    expect((await f.run(grant, wire)).ok).toBe(true);
+  });
+
+  it.each(toolCases)("%s の台帳遷移", async (tool, method, input, wire) => {
     const f = fixture(tool, input, method);
     const grant = await f.send();
     expect(grant?.capability).toEqual(expect.any(String));
@@ -637,6 +814,163 @@ describe("legacy の台帳更新", () => {
     ]);
     expect(f.evidence).not.toHaveBeenCalled();
   });
+
+  it.each(
+    [...AGENT_APPROVAL_PROTECTED_TOOLS, "propose_scene_body"].flatMap((tool) =>
+      [true, false].map((recording) => ({ tool, recording })),
+    ),
+  )(
+    "承認の旗が開くと $tool の旧 grant の扱いは記録の旗 ($recording) に依存しない",
+    async ({ tool, recording }) => {
+      const toolCase = toolCases.find(([name]) => name === tool);
+      if (!toolCase) throw new Error(`Missing tool fixture: ${tool}`);
+      const [, method, input] = toolCase;
+      const f = fixture(tool, input, method, recording);
+      f.register(true);
+      const grant = await f.send();
+      if (AGENT_APPROVAL_PROTECTED_TOOLS.has(tool)) {
+        expect(grant).toBeUndefined();
+        expect(f.recorder.updateToolCall).not.toHaveBeenCalled();
+      } else {
+        expect(grant?.capability).toEqual(expect.any(String));
+      }
+    },
+  );
+
+  it("保護対象の旧 grant は台帳の前で拒まれ、一度きりで消える", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    const invalid = await f.run(undefined);
+    expect(invalid).toMatchObject({ ok: false });
+    f.register(true);
+    expect(await f.run(grant)).toEqual(invalid);
+    f.register(false);
+    expect(await f.run(grant)).toEqual(invalid);
+    expect(f.calls).toEqual(["recordResponse", "issued"]);
+    expect(f.native).not.toHaveBeenCalled();
+    expect(await f.run(await f.send())).toMatchObject({ ok: true });
+  });
+
+  it("台帳がない場合も保護対象の旧 grant は Native の前で拒む", async () => {
+    const f = fixture(
+      defaultTool,
+      defaultInput,
+      "agentForeshadowCreate",
+      false,
+    );
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    f.register(true);
+    await expect(f.run(grant)).resolves.toMatchObject({ ok: false });
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it("直前の検査を持たない交換の grant は、承認の旗が開いていれば拒む", async () => {
+    const f = fixture(
+      defaultTool,
+      defaultInput,
+      "agentForeshadowCreate",
+      false,
+    );
+    const issue = () =>
+      prepareApprovalCapability(defaultTool, defaultInput, null, f.sender.id);
+    f.register(true);
+    await expect(f.run(issue())).resolves.toMatchObject({ ok: false });
+    expect(f.native).not.toHaveBeenCalled();
+    // 同じ形の grant は、旗が閉じていれば通る（拒む理由が旗の判定だけであることの対照）。
+    f.register(false);
+    expect(await f.run(issue())).toMatchObject({ ok: true });
+    expect(f.native).toHaveBeenCalledOnce();
+  });
+
+  const delegatedTools = new Set(["apply_ai_tree_plan", "propose_scene_body"]);
+  const delegatedCases = toolCases.filter(([tool]) => delegatedTools.has(tool));
+  const unavailable = { ok: false, error: "AGENT_LEDGER_RUN_UNAVAILABLE" };
+
+  it.each(delegatedCases)(
+    "Mastra が画面に委譲した %s は承認・記録が有効でも台帳を更新せず一度だけ通る",
+    async (tool, method, input, wire) => {
+      const f = fixture(tool, input, method);
+      f.register(true);
+      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      expect(await f.run(grant, wire)).toMatchObject({ ok: true });
+      expect(await f.run(grant, wire)).toMatchObject(unavailable);
+      expect(f.native).toHaveBeenCalledOnce();
+      expect(f.recorder.updateToolCall).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(delegatedCases)(
+    "Mastra が画面に委譲した %s は記録の有無によらず Native の前に受付を検査する",
+    async (tool, method, input, wire) => {
+      for (const enabled of [false, true]) {
+        const f = fixture(tool, input, method, enabled);
+        f.register(true);
+        const issue = () => f.issueWithoutLedger({ issuer: "mastra" });
+        expect(await f.run(await issue(), wire)).toMatchObject({ ok: true });
+        expect(f.assertInvoke).toHaveBeenCalledOnce();
+        expect(f.assertInvoke).toHaveBeenCalledBefore(f.native);
+        f.assertInvoke.mockImplementationOnce(() => {
+          throw new Error("受付を拒否");
+        });
+        expect(await f.run(await issue(), wire)).toMatchObject({
+          ok: false,
+          error: "受付を拒否",
+        });
+        expect(f.native).toHaveBeenCalledOnce();
+        expect(f.recorder.updateToolCall).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("画面が issuer を名乗っても台帳に束ねられていない木の適用は拒む", async () => {
+    const treeCase = toolCases.find(([name]) => name === "apply_ai_tree_plan");
+    if (!treeCase) throw new Error("Missing tree tool fixture");
+    const [tool, method, input, wire] = treeCase;
+    const f = fixture(tool, input, method);
+    const grant = await f.issueWithoutLedger();
+    expect(await f.run(grant, { ...wire, issuer: "mastra" })).toMatchObject(
+      unavailable,
+    );
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it.each(toolCases.filter(([tool]) => !delegatedTools.has(tool)))(
+    "Mastra 発行でも画面に委譲しない %s は台帳の入口で拒む",
+    async (tool, method, input, wire) => {
+      const f = fixture(tool, input, method);
+      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      expect(await f.run(grant, wire)).toMatchObject(unavailable);
+      expect(f.native).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(delegatedCases)(
+    "%s の command でも Mastra 発行の record が別の道具なら拒む",
+    (tool) => {
+      const f = fixture();
+      const settle = agentLedgerSettle.createAgentLedgerSettle(
+        f.recorder,
+        AGENT_TOOL_COMMANDS,
+        f.workspaceBinding,
+      );
+      const ledger = settle.beginInvoke(
+        AGENT_TOOL_COMMANDS[tool].command,
+        f.isCurrent,
+      );
+      if (!ledger) throw new Error(`Missing ledger: ${tool}`);
+      ledger.bindCapability({
+        ...key,
+        senderId: f.sender.id,
+        projectId: "p1",
+        mainOwnedProvenanceId: "provenance",
+        issuer: "mastra",
+        toolName: defaultTool,
+      });
+      expect(() => ledger.assertAdmitted({})).toThrow(unavailable.error);
+    },
+  );
 
   it("旗が閉じていると発行・書換えを通しても台帳に触らない", async () => {
     const createSettle = vi.spyOn(agentLedgerSettle, "createAgentLedgerSettle");
@@ -815,6 +1149,26 @@ describe("legacy の台帳更新", () => {
     ]);
   });
 
+  it.each([
+    ["値を変えた", { precision: "approx" }, { precision: "exact" }],
+    ["落とした", { precision: "approx" }, {}],
+    ["足した", {}, { precision: "exact" }],
+  ])(
+    "update_event の precision を%s書込みは dispatch しない",
+    async (_how, requested, sent) => {
+      const f = fixture(
+        "update_event",
+        { eventId: "e", title: "出来事", ...requested },
+        "agentEventUpdate",
+      );
+      const grant = await f.send();
+      expect(grant?.capability).toEqual(expect.any(String));
+      const wire = { eventId: "e", title: "出来事", baseVersion: 1, ...sent };
+      expect(await f.run(grant, wire)).toMatchObject({ ok: false });
+      expect(f.calls).toEqual(["recordResponse", "issued"]);
+    },
+  );
+
   it("同じ権限を同時に送っても消費と dispatch は一度だけ", async () => {
     const f = fixture();
     const grant = await f.send();
@@ -979,6 +1333,61 @@ describe("legacy の台帳更新", () => {
   );
 });
 
+describe("Gate A2 IPC router", () => {
+  const args = { projectId: "project", interactionId: "interaction" };
+  const event = { sender: { id: 27, isDestroyed: () => false } };
+
+  it("returns a closed result without wiring", async () => {
+    registerIpcRouter(null);
+    await expect(
+      invokeHandler()(event, AGENT_APPROVAL_GET_COMMAND, args),
+    ).resolves.toEqual({
+      ok: true,
+      value: { kind: "unavailable" },
+    });
+  });
+
+  it("round-trips a get through the injected wiring", async () => {
+    const value = {
+      kind: "closed",
+      interactionId: args.interactionId,
+      state: "rejected",
+    } as const;
+    const get = vi.fn<AgentApprovalIpcWiring["get"]>().mockResolvedValue(value);
+    registerIpcRouter(
+      null,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        begin: async () => ({ kind: "refused", reason: "unavailable" }),
+        answer: () => "unknown",
+        get,
+      },
+    );
+    await expect(
+      invokeHandler()(event, AGENT_APPROVAL_GET_COMMAND, args),
+    ).resolves.toEqual({ ok: true, value });
+    expect(get).toHaveBeenCalledExactlyOnceWith({
+      ...args,
+      senderId: event.sender.id,
+    });
+  });
+});
+
 describe("agent_run_notify IPC", () => {
   const recorder = {
     recordResponse: vi.fn(),
@@ -1139,7 +1548,8 @@ describe("AgentRun 再開・破棄の IPC", () => {
             ok: true,
             value: {
               status:
-                command === "agent_run_close_after_preserve"
+                command === "agent_run_close_after_preserve" ||
+                command === AGENT_RUN_CHECKPOINT_COMMAND
                   ? "not_recording"
                   : "invalid",
             },
@@ -1175,39 +1585,266 @@ describe("AgentRun 再開・破棄の IPC", () => {
     },
   );
 
-  it("agent_run_checkpoint は旗が開いていても依存を使わず記録しない", async () => {
-    const readDependency = vi.fn((): never => {
-      throw new Error("依存に触れた");
-    });
-    const event = {
-      get sender() {
-        return readDependency();
-      },
+  it.each([
+    ["送信元が違う", "refused", ["window", "identity", "issued"]],
+    ["認可で拒否", "refused", ["window", "identity", "issued", "gate"]],
+    [
+      "入力が不正",
+      "invalid",
+      ["window", "identity", "issued", "gate", "parse"],
+    ],
+    [
+      "入力検査が失敗",
+      "invalid",
+      ["window", "identity", "issued", "gate", "parse"],
+    ],
+    [
+      "workspace が違う",
+      "unrecorded",
+      ["window", "identity", "issued", "gate", "parse", "workspace"],
+    ],
+    [
+      "Run がない",
+      "unrecorded",
+      [
+        "window",
+        "identity",
+        "issued",
+        "gate",
+        "parse",
+        "workspace",
+        "recorder",
+      ],
+    ],
+    [
+      "書込みを受け付ける",
+      "recorded",
+      [
+        "window",
+        "identity",
+        "issued",
+        "gate",
+        "parse",
+        "workspace",
+        "recorder",
+      ],
+    ],
+    [
+      "記録器が拒絶",
+      "unrecorded",
+      [
+        "window",
+        "identity",
+        "issued",
+        "gate",
+        "parse",
+        "workspace",
+        "recorder",
+      ],
+    ],
+  ] as const)(
+    "agent_run_checkpoint は %s とき %s を返す",
+    async (scenario, status, order) => {
+      const calls: string[] = [];
+      const sender = { id: 7, isDestroyed: () => false };
+      const identity = { senderId: sender.id };
+      mocks.getWindow.mockImplementation(() => {
+        calls.push("window");
+        return { webContents: sender, isDestroyed: () => false };
+      });
+      const gate = await createProfileEgressGate(null);
+      vi.spyOn(gate, "issueCallerIdentity").mockImplementation(() => {
+        calls.push("identity");
+        return identity as ReturnType<typeof gate.issueCallerIdentity>;
+      });
+      vi.spyOn(gate, "isIssuedCallerIdentity").mockImplementation(() => {
+        calls.push("issued");
+        return scenario !== "送信元が違う";
+      });
+      const assertInvoke = vi
+        .spyOn(gate, "assertInvoke")
+        .mockImplementation(() => {
+          calls.push("gate");
+          if (scenario === "認可で拒否") throw new Error("秘密の認可情報");
+        });
+      const request = new Proxy(
+        scenario === "入力が不正"
+          ? { ...checkpoint, extra: "秘密の本文" }
+          : checkpoint,
+        {
+          ownKeys(target) {
+            calls.push("parse");
+            if (scenario === "入力検査が失敗") throw new Error("秘密の本文");
+            return Reflect.ownKeys(target);
+          },
+        },
+      );
+      const workspaceMatches = vi.fn(() => {
+        calls.push("workspace");
+        return scenario !== "workspace が違う";
+      });
+      const recordCheckpointCut = vi.fn(async () => {
+        calls.push("recorder");
+        if (scenario === "記録器が拒絶")
+          throw new Error("秘密の本文・パス・ID");
+        return scenario === "Run がない" ? "unrecorded" : "recorded";
+      });
+      const logging = (["warn", "error", "log", "debug"] as const).map(
+        (level) => vi.spyOn(console, level).mockImplementation(() => {}),
+      );
+      const recording: LegacyRunRecording = {
+        enabled: true,
+        recorder: {} as Extract<
+          LegacyRunRecording,
+          { enabled: true }
+        >["recorder"],
+        lifecycle: {
+          workspaceMatches,
+          recorder: { recordCheckpointCut },
+        } as unknown as AgentRunLifecycle,
+      };
+      try {
+        await expect(
+          dispatchAgentRunInvoke(
+            AGENT_RUN_CHECKPOINT_COMMAND,
+            request,
+            { sender } as Parameters<typeof dispatchAgentRunInvoke>[2],
+            recording,
+            gate,
+          ),
+        ).resolves.toEqual({ ok: true, value: { status } });
+        expect(calls).toEqual(order);
+        if (calls.includes("gate")) {
+          expect(assertInvoke).toHaveBeenCalledExactlyOnceWith(
+            AGENT_RUN_CHECKPOINT_COMMAND,
+            { callerIdentity: identity },
+          );
+        }
+        if (calls.includes("workspace")) {
+          expect(workspaceMatches).toHaveBeenCalledExactlyOnceWith(
+            scope.expectedWorkspacePath,
+          );
+        }
+        if (calls.includes("recorder")) {
+          expect(recordCheckpointCut).toHaveBeenCalledExactlyOnceWith(
+            {
+              senderId: sender.id,
+              operationId: operation.operationId,
+              projectId: operation.projectId,
+            },
+            checkpoint.cut,
+          );
+        }
+        for (const spy of logging) expect(spy).not.toHaveBeenCalled();
+      } finally {
+        for (const spy of logging) spy.mockRestore();
+      }
+    },
+  );
+});
+
+describe("プロット線の取り消し・やり直しの系譜", () => {
+  it.each([
+    ["plot_thread_update", "patch", "undo"],
+    ["plot_thread_link_update", "patch", "redo"],
+    ["plot_thread_branch_update", "patch", "undo"],
+    ["plot_thread_delete_snapshot", "payload", "redo"],
+  ] as const)(
+    "%s は画面の値を使わず main が id を作る",
+    (command, key, origin) => {
+      const bound = bindRendererAuthorityForIpc(
+        command,
+        { id: "row-1", [key]: { origin, undoJournalId: "renderer-value" } },
+        7,
+      )[key] as Record<string, unknown>;
+
+      expect(bound.origin).toBe(origin);
+      expect(bound.undoJournalId).toEqual(expect.any(String));
+      expect(bound.undoJournalId).not.toBe("renderer-value");
+      expect(bound).not.toHaveProperty("authorityRoute");
+    },
+  );
+
+  it("取り消しでない書込みは送られたまま渡す", () => {
+    const args = { payload: { origin: "human" } };
+    expect(bindRendererAuthorityForIpc("plot_thread_create", args, 7)).toBe(
+      args,
+    );
+  });
+});
+
+describe("AI tree dialog history", () => {
+  it("初回の journal を同じ sender の undo と redo で使える", async () => {
+    const receipt = {
+      undoJournalId: "dialog-journal",
+      maintenanceTransactionId: "tx",
     };
-    const recording: LegacyRunRecording = {
-      enabled: true,
-      get lifecycle() {
-        return readDependency();
-      },
-      get recorder() {
-        return readDependency();
-      },
+    const aiTreePlanApply = vi.fn(async () => JSON.stringify(receipt));
+    const aiTreePlanUndo = vi.fn(async () => JSON.stringify(receipt));
+    registerIpcRouter({
+      dbExecute: async () => policyRow(true, false),
+      aiTreePlanApply,
+      aiTreePlanUndo,
+    } as unknown as NapiBackendLike);
+    const route = (cmd: string, payload: Record<string, unknown>) =>
+      invokeHandler()({ sender: { id: 740 } }, cmd, { payload });
+    const common = {
+      projectId: "p1",
+      sessionId: "session",
+      updatedAt: "2026-12-04T00:00:00.000Z",
     };
-    for (const [request, status] of [
-      [checkpoint, "not_recording"],
-      [null, "invalid"],
-    ] as const) {
-      await expect(
-        dispatchAgentRunInvoke(
-          AGENT_RUN_CHECKPOINT_COMMAND,
-          request,
-          event,
-          recording,
-          undefined,
-        ),
-      ).resolves.toEqual({ ok: true, value: { status } });
-    }
-    expect(readDependency).not.toHaveBeenCalled();
+    const plan = {
+      ...common,
+      kind: "reorganize",
+      surface: "in-app-agent",
+      traceId: null,
+      model: null,
+      creates: [],
+      updates: [{ id: "s", title: "new", placement: null, baseVersion: 1 }],
+    };
+    const lineage = {
+      originalTransactionId: "tx",
+      undoJournalId: "dialog-journal",
+    };
+    const undo = {
+      ...common,
+      ...lineage,
+      requestId: "undo",
+      expectedVersions: [{ id: "s", version: 2 }],
+    };
+    expect((await route("ai_tree_plan_undo", undo)).ok).toBe(false);
+    expect(
+      await route("ai_tree_dialog_apply", {
+        ...plan,
+        requestId: "apply",
+        redo: false,
+        ops: [{ op: "rename", nodeId: "s", title: "new" }],
+      }),
+    ).toEqual({ ok: true, value: receipt });
+    expect((await route("ai_tree_plan_undo", undo)).ok).toBe(true);
+    expect(
+      (
+        await route("ai_tree_plan_apply", {
+          ...plan,
+          ...lineage,
+          requestId: "redo",
+          redo: true,
+          updates: [{ ...plan.updates[0], baseVersion: 3 }],
+        })
+      ).ok,
+    ).toBe(true);
+    expect(aiTreePlanUndo).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        authorityRoute: "history-replay",
+        origin: "undo",
+      }),
+    );
+    expect(aiTreePlanApply).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        authorityRoute: "history-replay",
+        origin: "redo",
+      }),
+    );
   });
 });
 
@@ -1432,6 +2069,165 @@ describe("Agent approval capability exchange helpers", () => {
     );
   });
 
+  it("scopes a reused toolCallId to its response and keeps the key on approval reissue", async () => {
+    const projectId = "project-1";
+    const toolName = "update_codex_entry";
+    const toolCallId = "call_0";
+    const sender = { id: 719, isDestroyed: () => false };
+    const modelInput = { id: "entry-1", summary: "Updated" };
+    const chatMessageId = "assistant-1";
+    const backend = {
+      dbExecute: vi.fn(async (sql: string) =>
+        sql.includes("FROM codex_entries")
+          ? nativeDbReadResult([
+              {
+                id: modelInput.id,
+                version: 4,
+                name: "Entry",
+                summary: "Previous",
+                content: "{}",
+                aliases: "[]",
+              },
+            ])
+          : policyRow(true, true),
+      ),
+    };
+    const response = {
+      blocks: [
+        { type: "tool_use", id: toolCallId, name: toolName, input: modelInput },
+      ],
+    };
+    const consume = (grant: AgentAuthorityCapabilityGrant, requestId: string) =>
+      consumeAgentAuthorityCapability(
+        "agent_codex_update",
+        agentCapabilityPayload(
+          { ...grant, requestId },
+          {
+            projectId,
+            toolCallId,
+            entryId: modelInput.id,
+            summary: modelInput.summary,
+            baseVersion: 4,
+          },
+        ),
+        sender.id,
+      );
+    const firstExecutionId = "execution-1";
+    const requestIds: string[] = [];
+    for (const executionId of [firstExecutionId, "execution-2"]) {
+      const result = (await issueAgentAuthorityCapabilitiesForSender(
+        sender.id,
+        {
+          chatMessageId,
+          auditContext: { projectId, executionId, pathId: "chat_agent_main" },
+        },
+        response,
+        backend as unknown as NapiBackendLike,
+      )) as AgentWireResponse;
+      const grant = result.agentAuthorityCapabilities?.[toolCallId];
+      expect(grant).toMatchObject({ executionId });
+      if (!grant) throw new Error("Expected a response capability");
+      const requestId = agentAuthorityRequestId({
+        toolName,
+        projectId,
+        executionId,
+        toolCallId,
+      });
+      requestIds.push(requestId);
+      expect(consume(grant, requestId)).toMatchObject({
+        executionId,
+        requestId,
+      });
+    }
+    const originalRequestId =
+      "agent-tool:763406301eddfbfe121db81bb17b852e35295620f01e8d785c0e4a9c40c7fe40";
+    expect(requestIds[0]).toBe(originalRequestId);
+    expect(requestIds[1]).not.toBe(originalRequestId);
+
+    const port = new FakeAgentRunApprovalPort();
+    const runId = "run-reissue";
+    port.createRunningRun(runId);
+    const call = {
+      senderId: sender.id,
+      toolName,
+      projectId,
+      executionId: firstExecutionId,
+      toolCallId,
+      chatMessageId,
+      model: "gpt-test",
+      modelInput,
+    };
+    await port.appendToolCalls(runId, [
+      {
+        ...call,
+        name: toolName,
+        canonicalArgs: modelInput,
+        argsDigest: agentToolInputDigest(toolName, modelInput)!,
+        mainOwnedProvenanceId: "",
+        capabilityState: "not_issued",
+        executionState: "pending",
+      },
+    ]);
+    const onPending = vi.fn();
+    const exchange = createMainAgentApprovalExchange(
+      {
+        backend,
+        projectId,
+        sender,
+        identity: {
+          senderId: sender.id,
+          profileId: "profile",
+          callerId: "caller",
+          callerEpoch: 1,
+          workspaceId: "workspace",
+          sessionId: "session",
+        },
+        profile: {
+          isIssuedCallerIdentity: () => true,
+          restricted: false,
+          activating: false,
+          unavailable: false,
+        },
+      },
+      {
+        port,
+        onPending,
+        setTimer: () => () => {},
+        newId: () => "approval-reissue",
+      },
+    );
+    const approve = await exchange.observeResponse(call);
+    if (!approve) throw new Error("Expected an observed Codex target");
+    const controller = new AbortController();
+    const pending = approve(
+      {
+        runId,
+        transact: (op) => op(port.readRun(runId).version),
+      },
+      controller.signal,
+    );
+    try {
+      await vi.waitFor(() => expect(onPending).toHaveBeenCalledOnce());
+      expect(
+        exchange.resolve({
+          ...call,
+          interactionId: "approval-reissue",
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      const result = await pending;
+      if (result.kind !== "approved")
+        throw new Error(`Expected approval, got ${result.kind}`);
+      expect(consume(result.grant, originalRequestId)).toMatchObject({
+        executionId: firstExecutionId,
+        requestId: originalRequestId,
+      });
+    } finally {
+      controller.abort();
+      await pending;
+    }
+  });
+
   it("activates exchange capabilities only on demand and enforces their 60-second one-shot TTL", () => {
     vi.useFakeTimers();
     expect(AGENT_APPROVAL_CAPABILITY_TTL_MS).toBe(60_000);
@@ -1459,11 +2255,12 @@ describe("Agent approval capability exchange helpers", () => {
       if (!prepared) throw new Error("test capability was not prepared");
       const grant = {
         ...prepared.grant,
-        requestId: agentAuthorityRequestId(
-          "create_foreshadow",
-          "p1",
+        requestId: agentAuthorityRequestId({
+          toolName: "create_foreshadow",
+          projectId: "p1",
+          executionId: prepared.grant.executionId,
           toolCallId,
-        ),
+        }),
       };
       return {
         prepared,
@@ -2003,11 +2800,7 @@ describe("Agent approval capability exchange helpers", () => {
     const payload = agentCapabilityPayload(
       {
         ...result.grant,
-        requestId: agentAuthorityRequestId(
-          "update_codex_entry",
-          "p1",
-          "call-stop",
-        ),
+        requestId: agentAuthorityRequestId(request),
       },
       {
         toolCallId: "call-stop",
@@ -2104,11 +2897,7 @@ describe("Agent approval capability exchange helpers", () => {
         agentCapabilityPayload(
           {
             ...failedResult.grant,
-            requestId: agentAuthorityRequestId(
-              "update_codex_entry",
-              "p1",
-              "call-failed",
-            ),
+            requestId: agentAuthorityRequestId(failedRequest),
           },
           {
             toolCallId: "call-failed",
@@ -2966,7 +3755,12 @@ describe("registerIpcRouter fail-soft logging", () => {
         "agent_foreshadow_create",
         agentCapabilityPayload(grant, {
           projectId: "p",
-          requestId: agentAuthorityRequestId("create_foreshadow", "p", "w"),
+          requestId: agentAuthorityRequestId({
+            toolName: "create_foreshadow",
+            projectId: "p",
+            executionId: "execution",
+            toolCallId: "w",
+          }),
           toolCallId: "w",
           title: "clue",
         }),
@@ -3244,9 +4038,12 @@ describe("registerIpcRouter fail-soft logging", () => {
       "get",
     );
 
-    const requestId = `agent-tool:${createHash("sha256")
-      .update("create_foreshadow\0p1\0call-1")
-      .digest("hex")}`;
+    const requestId = agentAuthorityRequestId({
+      toolName: "create_foreshadow",
+      projectId: "p1",
+      executionId: "execution-1",
+      toolCallId: "call-1",
+    });
     const firstGrant = (
       envelope.value as {
         agentAuthorityCapabilities: Record<
@@ -5286,6 +6083,171 @@ describe("registerIpcRouter fail-soft logging", () => {
   });
 });
 
+describe("registerIpcRouter 場面の実保存", () => {
+  const scene = { projectId: "p1", sceneId: "s1" };
+  const identity = {
+    projectId: scene.projectId,
+    origin: "human",
+    requestId: "request",
+    sessionId: "session",
+    eventUid: "event",
+    updatedAt: "2026-07-28T00:00:00.000Z",
+    baseVersion: 1,
+  };
+  const body = {
+    ...identity,
+    sceneId: scene.sceneId,
+    includeSidecars: true,
+    contentJson: '{"type":"doc"}',
+    charCount: 0,
+    docContentSize: 0,
+    unplacedBeatsDoc: "[]",
+    placedBeatPreview: null,
+    unplacedBeatPreview: null,
+    authorshipSpans: [],
+    foreshadowSetups: [],
+    foreshadowPayoffs: [],
+    foreshadowBaseVersions: {},
+    annotationAnchors: [],
+    beatMentions: [],
+    beatPovOverrides: [],
+  };
+  const stage = { stagingId: "stage", body };
+  const patch = {
+    ...identity,
+    nodeId: scene.sceneId,
+    bumpVersion: true,
+    patch: { unplacedBeatsDoc: "[]", unplacedBeatPreview: null },
+  };
+  const routes = [
+    ["tree_node_patch", "treeNodePatch", patch],
+    ["save_scene_body_bundle", "saveSceneBodyBundle", body],
+    ["agent_apply_prose_stage", "agentApplyProseStage", stage],
+    ["agent_revert_prose_stage", "agentRevertProseStage", stage],
+  ] as const;
+  const event = { sender: { id: 117 } };
+  const read = () => readSceneEditWrites("old");
+
+  async function setup(method: string) {
+    const gate = await createProfileEgressGate(null);
+    const binding = vi
+      .spyOn(gate, "readTrustedWorkspaceBinding")
+      .mockReturnValue({
+        workspaceId: "workspace",
+        bindingToken: "old",
+      });
+    mocks.senderDocument.mockReturnValue(Symbol());
+    const checking = vi.fn(read);
+    const check = vi.spyOn(gate, "assertInvoke").mockImplementation(checking);
+    const publish = vi
+      .spyOn(gate, "assertPlaintextPublication")
+      .mockImplementation(read);
+    let release!: (wire: string) => void;
+    const blocked = new Promise<string>((resolve) => (release = resolve));
+    const native = vi.fn(() => blocked);
+    const backend = { [method]: native } as unknown as NapiBackendLike;
+    registerIpcRouter(backend, {}, undefined, undefined, undefined, gate);
+    return { native, backend, release, checking, check, binding, publish };
+  }
+
+  it.each(routes)(
+    "%s: 検査中から Native の完了まで 1 件、返答前に 0 件",
+    async (cmd, method, payload) => {
+      const { native, backend, release, checking, publish } =
+        await setup(method);
+      const result = invokeHandler()(event, cmd, { payload });
+      expect(checking.mock.results[0].value).toMatchObject({
+        total: 1,
+        issued: 0,
+        unclassified: 1,
+      });
+      expect(native).toHaveBeenCalledOnce();
+      expect(native.mock.contexts[0]).toBe(backend);
+      expect(read()).toEqual({
+        total: 1,
+        issued: 1,
+        unclassified: 0,
+        unknown: 0,
+      });
+      expect(readSceneEditWrites("old", scene).total).toBe(1);
+      mocks.senderDocument.mockReturnValue(undefined);
+      await Promise.resolve();
+      expect(read().total).toBe(1);
+      release('{"saved":true}');
+      await expect(result).resolves.toEqual({
+        ok: true,
+        value: { saved: true },
+      });
+      expect(publish.mock.results[0].value).toMatchObject({ total: 0 });
+      expect(read().total).toBe(0);
+    },
+  );
+
+  it.each(routes)(
+    "%s: 引数の検査で拒否されると未発行を解放する",
+    async (cmd, method, payload) => {
+      const { native, checking } = await setup(method);
+      const invalid =
+        "body" in payload
+          ? { ...payload, body: { ...body, projectId: "" } }
+          : { ...payload, projectId: "" };
+      const result = await invokeHandler()(event, cmd, { payload: invalid });
+      expect(result).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("projectId"),
+      });
+      expect(checking.mock.results[0].value).toMatchObject({
+        total: 1,
+        issued: 0,
+      });
+      expect(native).not.toHaveBeenCalled();
+      expect(read().total).toBe(0);
+    },
+  );
+
+  it.each(["窓消滅", "再読込", "束縛交替"])(
+    "検査時の%sは再照合するが元の保存を捨てない",
+    async (change) => {
+      const { native, check, binding, release } = await setup(
+        "saveSceneBodyBundle",
+      );
+      check.mockImplementation(() => {
+        if (change === "束縛交替") {
+          binding.mockReturnValue({
+            workspaceId: "workspace",
+            bindingToken: "new",
+          });
+        } else {
+          mocks.senderDocument.mockReturnValue(
+            change === "窓消滅" ? undefined : Symbol(),
+          );
+        }
+      });
+      const result = invokeHandler()(event, "save_scene_body_bundle", {
+        payload: body,
+      });
+      expect(native).toHaveBeenCalledOnce();
+      expect(read()).toMatchObject({ total: 1, issued: 1, unknown: 1 });
+      expect(readSceneEditWrites("new").total).toBe(0);
+      release("{}");
+      await expect(result).resolves.toMatchObject({ ok: true });
+      expect(read().total).toBe(0);
+    },
+  );
+
+  it("置き場の配列を含まない patch は数えない", async () => {
+    const { native, release, checking } = await setup("treeNodePatch");
+    const result = invokeHandler()(event, "tree_node_patch", {
+      payload: { ...patch, patch: { title: "title" } },
+    });
+    expect(native).toHaveBeenCalledOnce();
+    expect(checking.mock.results[0].value).toMatchObject({ total: 0 });
+    expect(read().total).toBe(0);
+    release("{}");
+    await expect(result).resolves.toMatchObject({ ok: true });
+  });
+});
+
 describe("registerIpcRouter workspace-open main trace", () => {
   function backendWithOpenWorkspace(
     openWorkspace: (path: string) => Promise<string>,
@@ -5325,6 +6287,193 @@ describe("registerIpcRouter workspace-open main trace", () => {
       JSON.parse(value),
       "/target",
     );
+  });
+
+  it("answers a panel window without Native, maintenance quiescence or the open observation", async () => {
+    const openWorkspace = vi.fn(async () =>
+      JSON.stringify({ status: "ready" }),
+    );
+    const quiesceForWorkspaceSwitch = vi.fn(async () => {});
+    const answerPanel = vi.fn(async () => ({
+      ok: true as const,
+      value: { status: "ready" },
+    }));
+    const beginMainSwitch = vi.fn();
+    registerIpcRouter(
+      backendWithOpenWorkspace(openWorkspace),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { quiesceForWorkspaceSwitch },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { answerPanel, beginMainSwitch, afterSettingsSaved: vi.fn() },
+    );
+
+    const { BrowserWindow } = await import("electron");
+    const panelWindow = {} as InstanceType<typeof BrowserWindow>;
+    vi.mocked(BrowserWindow.fromWebContents).mockReturnValueOnce(panelWindow);
+
+    await expect(
+      invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
+    ).resolves.toEqual({ ok: true, value: { status: "ready" } });
+    // The sender's own window decides, not anything the renderer sent.
+    expect(answerPanel).toHaveBeenCalledExactlyOnceWith(
+      "open_workspace",
+      expect.objectContaining({ path: "/target" }),
+      panelWindow,
+    );
+    expect(beginMainSwitch).not.toHaveBeenCalled();
+    expect(quiesceForWorkspaceSwitch).not.toHaveBeenCalled();
+    expect(openWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("closes panels before any switch lease and settles them with Native's result", async () => {
+    const order: string[] = [];
+    const openWorkspace = vi.fn(async () => {
+      order.push("open");
+      return JSON.stringify({ status: "ready" });
+    });
+    const settle = vi.fn(async () => {
+      order.push("settle");
+    });
+    registerIpcRouter(
+      backendWithOpenWorkspace(openWorkspace),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        quiesceForWorkspaceSwitch: async () => {
+          order.push("quiesce");
+          return undefined as never;
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        answerPanel: async () => null,
+        beginMainSwitch: async () => {
+          order.push("close-panels");
+          return { blocked: false, settle };
+        },
+        afterSettingsSaved: vi.fn(),
+      },
+    );
+
+    await expect(
+      invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(order).toEqual(["close-panels", "quiesce", "open", "settle"]);
+    expect(settle).toHaveBeenCalledExactlyOnceWith({
+      command: "open_workspace",
+      path: "/target",
+      envelope: expect.objectContaining({ ok: true }),
+    });
+  });
+
+  it("still settles the closed panels when a switch lease cannot be acquired", async () => {
+    const openWorkspace = vi.fn(async () =>
+      JSON.stringify({ status: "ready" }),
+    );
+    const settle = vi.fn(async () => {});
+    registerIpcRouter(
+      backendWithOpenWorkspace(openWorkspace),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        quiesceForWorkspaceSwitch: async () => {
+          throw new Error("LEASE_FAILED");
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        answerPanel: async () => null,
+        beginMainSwitch: async () => ({ blocked: false, settle }),
+        afterSettingsSaved: vi.fn(),
+      },
+    );
+
+    await expect(
+      invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
+    ).resolves.toMatchObject({ ok: false });
+    expect(openWorkspace).not.toHaveBeenCalled();
+    expect(settle).toHaveBeenCalledExactlyOnceWith({
+      command: "open_workspace",
+      path: "/target",
+      envelope: expect.objectContaining({ ok: false }),
+    });
+  });
+
+  it("tells the panel follow after a successful settings save only", async () => {
+    const saveGlobalSettings = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("SAVE_FAILED"));
+    const afterSettingsSaved = vi.fn(async () => {});
+    registerIpcRouter(
+      {
+        getGlobalSettings: vi.fn(async () => JSON.stringify({})),
+        saveGlobalSettings,
+      } as unknown as NapiBackendLike,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        answerPanel: async () => null,
+        beginMainSwitch: vi.fn(),
+        afterSettingsSaved,
+      },
+    );
+    const save = () =>
+      invokeHandler()({ sender: {} }, "save_global_settings", {
+        settings: { trustedWorkspaces: ["/new"] },
+      });
+
+    await expect(save()).resolves.toMatchObject({ ok: true });
+    expect(afterSettingsSaved).toHaveBeenCalledOnce();
+    await expect(save()).resolves.toMatchObject({ ok: false });
+    expect(afterSettingsSaved).toHaveBeenCalledOnce();
   });
 
   it("waits for maintenance quiescence before swapping the native workspace", async () => {
@@ -5910,6 +7059,7 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
     dormantPorts = false,
     value = ready as unknown,
     failBeforeDispatch = false,
+    panelWorkspace = undefined as PanelWorkspaceFollow | undefined,
   } = {}) {
     const order: string[] = [];
     const resume = vi.fn(async (retired: boolean) => {
@@ -5991,6 +7141,12 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
       order.push("dispatch");
       return JSON.stringify(value);
     });
+    const restoreBackup = vi.fn(async () => JSON.stringify(value));
+    const restoreRecoveryCandidate = vi.fn(async () => {});
+    const maintenanceQuiesce = vi.fn(async () => ({
+      resume: maintenanceResume,
+    }));
+    const freshnessQuiesce = vi.fn(async () => ({ resume: freshnessResume }));
     const gate = await createProfileEgressGate(null);
     vi.spyOn(gate, "assertInvoke").mockImplementation(() => undefined);
     const observe = vi
@@ -5999,7 +7155,11 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
         order.push("observe");
       });
     registerIpcRouter(
-      { openWorkspace } as unknown as NapiBackendLike,
+      {
+        openWorkspace,
+        restoreBackup,
+        restoreRecoveryCandidate,
+      } as unknown as NapiBackendLike,
       {},
       undefined,
       undefined,
@@ -6007,23 +7167,30 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
       gate,
       undefined,
       {
-        quiesceForWorkspaceSwitch: async () => ({ resume: maintenanceResume }),
+        quiesceForWorkspaceSwitch: maintenanceQuiesce,
         reconcileRecoveryBeforeWorkspaceOpen: async () => {
           if (failBeforeDispatch) throw new Error("reconcile failed");
         },
       },
-      { quiesceForWorkspaceSwitch: async () => ({ resume: freshnessResume }) },
+      { quiesceForWorkspaceSwitch: freshnessQuiesce },
       undefined,
       undefined,
       undefined,
       undefined,
       mastra,
       recording,
+      undefined,
+      panelWorkspace,
     );
     return {
       invoke: () =>
         invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
       openWorkspace,
+      restoreBackup,
+      restoreRecoveryCandidate,
+      mastraQuiesce: mastra.quiesceForWorkspaceSwitch,
+      maintenanceQuiesce,
+      freshnessQuiesce,
       observe,
       order,
       recorder,
@@ -6032,6 +7199,78 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
       existingResumes: [mastraResume, maintenanceResume, freshnessResume],
     };
   }
+
+  it.each([
+    ["open_workspace", { path: "/target" }],
+    ["restore_backup", { fileName: "grimodex-20260711-120000.db" }],
+    ["restore_recovery_candidate", { candidateId: "rc_auto_1" }],
+  ] as const)(
+    "settles a panel-blocked %s without quiescing or dispatching Native",
+    async (command, args) => {
+      const settle = vi.fn(async () => {});
+      const t = await fixture({
+        panelWorkspace: {
+          answerPanel: async () => null,
+          beginMainSwitch: async () => ({ blocked: true, settle }),
+          afterSettingsSaved: vi.fn(),
+        },
+      });
+
+      const envelope = await invokeHandler()({ sender: {} }, command, args);
+      expect(envelope).toEqual({
+        ok: false,
+        error: expect.stringMatching(/^PANEL_WINDOWS_STILL_OPEN:/),
+      });
+      expect(settle).toHaveBeenCalledExactlyOnceWith({
+        command,
+        path: "path" in args ? args.path : undefined,
+        envelope,
+      });
+      expect(t.openWorkspace).not.toHaveBeenCalled();
+      expect(t.restoreBackup).not.toHaveBeenCalled();
+      expect(t.restoreRecoveryCandidate).not.toHaveBeenCalled();
+      expect(t.mastraQuiesce).not.toHaveBeenCalled();
+      expect(t.recorder.beginSwitch).not.toHaveBeenCalled();
+      expect(t.switching.currentBindingToken).not.toHaveBeenCalled();
+      expect(t.maintenanceQuiesce).not.toHaveBeenCalled();
+      expect(t.freshnessQuiesce).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["open_workspace", { path: "/target" }],
+    ["restore_backup", { fileName: "grimodex-20260711-120000.db" }],
+    ["restore_recovery_candidate", { candidateId: "rc_auto_1" }],
+  ] as const)(
+    "keeps Native untouched for %s when the real panel follow cannot close a window",
+    async (command, args) => {
+      const close = vi.fn(async () => false);
+      const t = await fixture({
+        panelWorkspace: createPanelWorkspaceFollow({
+          windows: {
+            panelLabelOf: () => null,
+            openLabels: () => ["panel-chat"],
+            close,
+            reopen: vi.fn(),
+          },
+          readLifecycle: async () => null,
+          readTrustedWorkspaces: async () => [],
+        }),
+      });
+
+      await expect(
+        invokeHandler()({ sender: {} }, command, args),
+      ).resolves.toEqual({
+        ok: false,
+        error: expect.stringMatching(/^PANEL_WINDOWS_STILL_OPEN:/),
+      });
+      expect(close).toHaveBeenCalledExactlyOnceWith("panel-chat", 10_000);
+      expect(t.openWorkspace).not.toHaveBeenCalled();
+      expect(t.restoreBackup).not.toHaveBeenCalled();
+      expect(t.restoreRecoveryCandidate).not.toHaveBeenCalled();
+      expect(t.maintenanceQuiesce).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     "leaves all recorder methods untouched with disabled recording (dormant ports: %s)",
@@ -8238,5 +9477,118 @@ describe("get_model_capability_snapshot（PR-C2、読み取り専用の typed IP
     } finally {
       temp.cleanup();
     }
+  });
+});
+
+describe("structure health decision: human-direct route only (A1)", () => {
+  const command = "narrative_structure_health_decide";
+  const fields = {
+    projectId: "project-a",
+    findingId: "0".repeat(64),
+    expectedVersion: 3,
+    expectedLineage: "lineage-a",
+    decision: "confirm",
+  };
+
+  it("binds only origin human to human-direct and refuses every other origin", () => {
+    const human = bindRendererAuthorityForIpc(
+      command,
+      { payload: { ...fields, origin: "human" } },
+      719,
+    ).payload as Record<string, unknown>;
+    expect(human.authorityRoute).toBe("human-direct");
+    expect(human.origin).toBe("human");
+
+    for (const origin of [
+      "ai-apply",
+      "import",
+      "undo",
+      "redo",
+      "restore",
+      "migration",
+      "",
+      undefined,
+    ]) {
+      const refused = bindRendererAuthorityForIpc(
+        command,
+        { payload: { ...fields, origin } },
+        719,
+      ).payload as Record<string, unknown>;
+      expect(refused.authorityRoute, `origin ${String(origin)}`).toBe("");
+    }
+  });
+
+  it("does not take a route the renderer names for itself", () => {
+    const forged = bindRendererAuthorityForIpc(
+      command,
+      {
+        payload: {
+          ...fields,
+          origin: "ai-apply",
+          authorityRoute: "human-direct",
+        },
+      },
+      719,
+    ).payload as Record<string, unknown>;
+    expect(forged.authorityRoute).toBe("");
+  });
+
+  it("is in no AI tool command and no AI tool allowlist", () => {
+    const agentCommands = Object.values(AGENT_TOOL_COMMANDS).map(
+      (definition) => definition.command,
+    );
+    expect(agentCommands).not.toContain(command);
+    const allowlist: readonly string[] = MASTRA_AGENT_TOOL_ALLOWLIST;
+    expect(allowlist).not.toContain(command);
+    expect(allowlist.some((name) => name.includes("structure_health"))).toBe(
+      false,
+    );
+    for (const toolName of allowlist) {
+      const mapped = AGENT_TOOL_COMMANDS[toolName]?.command;
+      expect(mapped, toolName).not.toBe(command);
+    }
+  });
+});
+
+describe("structure health decision: what Native receives after Main binds (A4·A6)", () => {
+  it("hands Native only the six decision fields, not the keys Main binds", async () => {
+    const command = "narrative_structure_health_decide";
+    const decide = vi.fn(async () => JSON.stringify({ outcome: "stale" }));
+    const backend = {
+      narrativeStructureHealthDecide: decide,
+    } as unknown as NapiBackendLike;
+    const bound = bindRendererAuthorityForIpc(
+      command,
+      {
+        payload: {
+          origin: "human",
+          projectId: "project-a",
+          findingId: "a".repeat(64),
+          expectedVersion: 3,
+          expectedLineage: "lineage-a",
+          decision: "snooze",
+          untilMs: 1_000_000,
+        },
+      },
+      719,
+    );
+    // Main adds keys such as the authority route and the journal id: the binding is not a copy.
+    expect(Object.keys(bound.payload as object).length).toBeGreaterThan(7);
+
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_decide.run(
+        backend,
+        bound,
+        {} as never,
+      ),
+    ).resolves.toEqual({ outcome: "stale" });
+    expect(decide).toHaveBeenCalledWith({
+      projectId: "project-a",
+      findingId: "a".repeat(64),
+      expectedVersion: 3,
+      expectedLineage: "lineage-a",
+      decision: "snooze",
+      untilMs: 1_000_000,
+    });
   });
 });

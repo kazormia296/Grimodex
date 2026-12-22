@@ -4,6 +4,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { getProject } from "@/features/project/api";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 // NOTE: findBeatById must come from "./insertBeatStream" — generateBeatOnce's
 // tests mock that module and assert the call goes through the mock.
@@ -58,9 +59,9 @@ export function buildBeatCodexSummaries(
   for (const entry of entries) {
     if (!idSet.has(entry.id)) continue;
     const summary = (
-      (resolvedSummaries?.has(entry.id)
-        ? resolvedSummaries.get(entry.id)
-        : entry.summary) ?? ""
+      resolvedSummaries?.has(entry.id)
+        ? (resolvedSummaries.get(entry.id) ?? "")
+        : summaryPlain(entry.summary ?? "")
     ).trim();
     if (!summary) continue;
     const line = `- ${entry.name}: ${summary}`;
@@ -126,9 +127,6 @@ export async function buildBeatContextForGeneration(
   const lang = project?.language ?? "ja";
 
   const povCharId = beatPov ?? node?.povCharacterId ?? null;
-  const povName = povCharId
-    ? (codexEntries.find((e) => e.id === povCharId)?.name ?? null)
-    : null;
 
   const sceneTextSoFar = doc.textBetween(0, beat.beatPos, "\n", " ");
 
@@ -149,6 +147,14 @@ export async function buildBeatContextForGeneration(
     codexEntries ?? [],
     visible.summaries,
   );
+
+  let povName: string | null = null;
+  if (povCharId) {
+    const pov = await visibleCodexForAi([povCharId], { projectId, sceneId });
+    if (pov.ids.includes(povCharId)) {
+      povName = codexEntries.find((e) => e.id === povCharId)?.name ?? null;
+    }
+  }
 
   return {
     ok: true,

@@ -331,7 +331,7 @@ fn x15_a_save_that_changes_a_foreshadow_dirties_the_graph_index() -> Result<()> 
     payload.foreshadow_setups = vec![SceneForeshadowSetupInput {
         id: "x15-setup".into(),
         foreshadow_id: "x15-foreshadow".into(),
-        base_version: 0,
+        base_version: Some(0),
         from_pos: 1,
         to_pos: 3,
     }];
@@ -1531,8 +1531,9 @@ fn feed_writers_in(files: &[(String, String)]) -> (BTreeMap<String, usize>, BTre
 /// narrative one; the bodies now call the private `*_with_mode_*` helpers).
 /// `change_feed.rs` is the writer's own file, kept here as a fixed number so a
 /// new entry or call inside it is noticed.
-const FEED_APPEND_CALLERS: [(&str, usize); 24] = [
+const FEED_APPEND_CALLERS: [(&str, usize); 25] = [
     ("agent_writes.rs", 4),
+    ("chat_source_unlink_feed.rs", 1),
     ("chronicle.rs", 2),
     ("chronicle_bulk.rs", 1),
     ("codex_writes.rs", 1),
@@ -1560,7 +1561,8 @@ const FEED_APPEND_CALLERS: [(&str, usize); 24] = [
 
 /// Files that can name a Scene feed object key, and why each can or cannot
 /// write a body-only transaction.
-const SCENE_KEY_BUILDER_FILES: [(&str, &str); 13] = [
+const SCENE_KEY_BUILDER_FILES: [(&str, &str); 15] = [
+    ("chat_source_unlink_feed.rs", "the source links a chat deletion clears: Codex entry and snippet keys only, never a Scene key"),
     ("chronicle_bulk.rs", "Chronicle date paths, outside P_body"),
     ("domain_writes.rs", "tree_node_patch and the Codex rename propagation: body-only for body fields (hook-tested); AI tree plan and folders name structural paths or component keys"),
     ("map_writes.rs", "promotes a sticky to a new Scene: mutation create"),
@@ -1570,6 +1572,7 @@ const SCENE_KEY_BUILDER_FILES: [(&str, &str); 13] = [
     ("narrative_extraction/nir_feed_canonical.rs", "reads the canonical state for the NIR commit's events (temporal Scene kinds: calendar or order, never content); no append"),
     ("plot_threads.rs", "plot markers and branches: not Scene keys"),
     ("project_snapshots.rs", "snapshot restore: origin restore"),
+    ("reference_cascade_feed.rs", "the rows a deletion changes by cascade: change kind association or metadata and no body path, never content"),
     ("revision_restore.rs", "body version restore: origin restore"),
     ("scene_body.rs", "the body save: body-only (hook-tested)"),
     ("trash_bin.rs", "restore from the trash: mutation restore"),

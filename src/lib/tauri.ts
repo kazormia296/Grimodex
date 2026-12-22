@@ -1,9 +1,11 @@
+import type { RelatedScenesBeginResponse } from "@/../electron/shared/relatedScenesSearchWire";
 import type { BrowserMock } from "./browser-mock";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { AGENT_RUN_CHECKPOINT_COMMAND as SharedAgentRunCheckpointCommand } from "@/../electron/shared/agentRunCheckpointWire";
 import type { AGENT_RUN_NOTIFY_COMMAND as SharedAgentRunNotifyCommand } from "@/../electron/shared/agentRunLifecycleWire";
 import type { AGENT_RUN_RESUME_COMMANDS } from "@/../electron/shared/agentRunResumeWire";
 import { enqueueIpc, enqueueTrackedMutationIpc } from "./ipcQueue";
+import { CODEX_HISTORY_CONTENT_ADDED } from "./ipcOutcome";
 import { electronBridge, isElectron } from "./shell";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import {
@@ -98,7 +100,11 @@ export function isD2aEgressDenied(error: unknown): boolean {
 const CHAT_AGENT_IR_TIMEOUT_MS = 20_000;
 
 export type IpcInvokeErrorCode =
+  | "AI_SETTINGS_CONFLICT"
+  | "AI_KEY_DESTINATION_CHANGED"
   | "WORKSPACE_SWITCHING"
+  | "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE"
+  | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
   | "NO_WORKSPACE_OPEN"
   | "RERANKER_BUSY"
@@ -111,6 +117,7 @@ export type IpcInvokeErrorCode =
   | "IPC_TIMEOUT"
   /** A history replay was rolled back because approvals could not be revoked. */
   | "NEX_EXISTENCE_SYNC_FAILED"
+  | typeof CODEX_HISTORY_CONTENT_ADDED
   | "UNKNOWN";
 
 export type IpcInvokeOutcome = "failed" | "unknown";
@@ -155,6 +162,19 @@ export class IpcInvokeError extends Error {
   }
 }
 
+export function isUnsettledSaveError(
+  error: unknown,
+  command: string,
+): error is IpcInvokeError {
+  return (
+    error instanceof IpcInvokeError &&
+    error.command === command &&
+    error.code === "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE" &&
+    error.outcome === "failed" &&
+    error.retryable === false
+  );
+}
+
 /**
  * Read/derived work rejected by a destructive lifecycle is cancellation, not
  * an application failure. Callers that own optional/background projections
@@ -193,11 +213,21 @@ function classifyLegacyIpcError(message: string): IpcInvokeFailureInfo {
   if (message.includes("WORKSPACE_SWITCHING")) {
     return { ...base, code: "WORKSPACE_SWITCHING", retryable: true };
   }
+  if (message.includes("TIMELAPSE_APPEND_AUTHORITY_CHANGED")) {
+    return {
+      ...base,
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+      retryable: false,
+    };
+  }
   if (message.includes("WORKSPACE_QUARANTINED")) {
     return { ...base, code: "WORKSPACE_QUARANTINED", retryable: false };
   }
   if (message.includes("NEX_EXISTENCE_SYNC_FAILED:")) {
     return { ...base, code: "NEX_EXISTENCE_SYNC_FAILED", retryable: true };
+  }
+  if (message.includes(`${CODEX_HISTORY_CONTENT_ADDED}:`)) {
+    return { ...base, code: CODEX_HISTORY_CONTENT_ADDED, retryable: false };
   }
   if (/No workspace is open/i.test(message)) {
     return { ...base, code: "NO_WORKSPACE_OPEN", retryable: true };
@@ -286,6 +316,10 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["nir1_entity_relation_revision_read_current", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_revision_restore", IPC_TIMEOUT_MS],
   ["nir1_change_review_read", IPC_TIMEOUT_MS],
+  // M3 D3 の履歴の一覧（読み取りだけ）。載せないと mutation 扱いになり、timeout が無く、
+  // 作品の切替・終了の静止を待たせる（src/lib/codexStateHistory.ts）。
+  ["codex_state_history_list", IPC_TIMEOUT_MS],
+  ["narrative_structure_health_list", IPC_TIMEOUT_MS],
   // chat IR (DR-CHATIR-S1-3): a read lane with a caller timeout. Left out, the
   // command would be a mutation: no timeout, and a hold on the workspace
   // switch and close quiescence. The route itself is closed (S1-A).
@@ -629,6 +663,15 @@ interface IpcDispatchGuard<T> {
   cancelledValue: T;
 }
 
+export function invoke(
+  cmd: "related_scenes_begin",
+  args?: Record<string, unknown>,
+): Promise<RelatedScenesBeginResponse>;
+export function invoke<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  guard?: IpcDispatchGuard<T>,
+): Promise<T>;
 export function invoke<T = unknown>(
   cmd: string,
   args?: Record<string, unknown>,

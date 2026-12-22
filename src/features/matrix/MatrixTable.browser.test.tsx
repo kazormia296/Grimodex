@@ -1,5 +1,5 @@
 /**
- * 実 Chromium で動かす Matrix の列ヘッダー横スクロール同期テスト。
+ * 実 Chromium で動かす Matrix の列ヘッダー横スクロール同期・章メニューのテスト。
  *
  * gate 対象 (4d947fbe "列ヘッダーを横スクロールに追従させ"): body を横スクロール
  * すると、別コンテナ(overflowX:hidden の headerRef)に居る列ヘッダーが scroll
@@ -22,7 +22,12 @@ vi.mock(
 );
 
 import { describe, it, expect, beforeEach } from "vitest";
-import { render, act } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { render, act, screen } from "@testing-library/react";
+import { userEvent } from "vitest/browser";
+import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
+import { makeNodeData } from "@/test-utils/nodeFixture";
+import { getBeatDraft } from "./beatDraft";
 import { MatrixTable } from "./MatrixTable";
 import { useMatrixStore } from "./matrixStore";
 import type { MatrixRow } from "./lib/deriveRows";
@@ -61,7 +66,9 @@ const settle = async () => {
   });
 };
 
-function renderMatrix() {
+function renderMatrix(
+  overrides: Partial<ComponentProps<typeof MatrixTable>> = {},
+) {
   return render(
     <div
       style={{
@@ -89,6 +96,7 @@ function renderMatrix() {
         onRenameNode={noop}
         onRevealInScenes={noop}
         onRevealInGrid={noop}
+        {...overrides}
       />
     </div>,
   );
@@ -171,6 +179,115 @@ beforeEach(() => {
     pinnedColumnIds: [],
     collapsedTypeSections: [],
     activeCustomSetId: null,
+  });
+});
+
+it.each([
+  ["header", "Add beat to this scene"],
+  ["cell", "Add beat (with @列1)"],
+])("W2d: %s の追加メニューからはまだ欄を開かない", async (target, label) => {
+  const onAddBeat = vi.fn(asyncNoop);
+  renderMatrix({ onAddBeat });
+  await settle();
+  const trigger =
+    target === "cell"
+      ? screen.getByTestId("mx-cell-0-1")
+      : screen.getByText("シーン0");
+  await act(() => userEvent.click(trigger, { button: "right" }));
+  const item = screen.getByRole("button", { name: label });
+  await act(() => userEvent.click(item, { position: { x: 10, y: 10 } }));
+  await settle();
+  expect(item).not.toBeInTheDocument();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(onAddBeat).not.toHaveBeenCalled();
+  const column = target === "cell" ? columns[1].key : null;
+  const field = JSON.stringify([gridBeatScope("s0"), column]);
+  expect(getBeatDraft(field)).toBeUndefined();
+});
+
+describe("MatrixTable 章メニュー (real Chromium)", () => {
+  const chapter = makeNodeData({
+    id: "ch1",
+    title: "第1章",
+    nodeType: "folder",
+  });
+
+  async function chooseItem(target: "cell" | "header", label: string) {
+    const onAddScene = vi.fn(asyncNoop);
+    const onRenameNode = vi.fn();
+    const onRevealInScenes = vi.fn();
+    renderMatrix({
+      rows: [{ node: chapter, depth: 0, isFolder: true }],
+      onAddScene,
+      onRenameNode,
+      onRevealInScenes,
+    });
+    await settle();
+    const trigger =
+      target === "cell"
+        ? screen.getByTestId("mx-cell-0-1")
+        : screen.getByText(chapter.title);
+    await act(() => userEvent.click(trigger, { button: "right" }));
+    const item = screen.getByRole("button", { name: label });
+    // 狭い viewport でもメニューの画面内にある部分をクリックする。
+    await act(() => userEvent.click(item, { position: { x: 10, y: 10 } }));
+    expect(item).not.toBeInTheDocument();
+    return { onAddScene, onRenameNode, onRevealInScenes };
+  }
+
+  it.each([
+    ["cell", "Add scene to 第1章 (with @列1)", "e1"],
+    ["cell", "Add scene to 第1章 (no association)", null],
+    ["header", "Add scene to 第1章", null],
+  ] as const)("%s: %s から入力して確定する", async (target, label, entryId) => {
+    const { onAddScene } = await chooseItem(target, label);
+    expect(onAddScene).not.toHaveBeenCalled();
+    const input = screen.getByRole("textbox");
+    expect(input).toBeVisible();
+    await act(() => userEvent.fill(input, "場面の概要"));
+    await act(() => userEvent.keyboard("{Enter}"));
+    expect(onAddScene).toHaveBeenCalledExactlyOnceWith(
+      "ch1",
+      entryId,
+      "場面の概要",
+    );
+    expect(input).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      "cell",
+      "Open chapter folder in Scenes panel",
+      "onRevealInScenes",
+      ["ch1"],
+    ],
+    ["header", "Show in Scenes panel", "onRevealInScenes", ["ch1"]],
+    ["header", "Rename chapter", "onRenameNode", ["ch1", "第1章"]],
+  ] as const)(
+    "%s: %s は入力欄を開かない",
+    async (target, label, action, args) => {
+      const callbacks = await chooseItem(target, label);
+      expect(callbacks[action]).toHaveBeenCalledExactlyOnceWith(...args);
+      expect(callbacks.onAddScene).not.toHaveBeenCalled();
+      expect(screen.queryByRole("textbox")).toBeNull();
+    },
+  );
+
+  it.each(["Collapse", "Expand"])("%s は入力欄を開かない", async (label) => {
+    const { toggleRowCollapsed } = useMatrixStore.getState();
+    const toggle = vi.fn(toggleRowCollapsed);
+    useMatrixStore.setState({
+      collapsedRowIds: new Set(label === "Expand" ? [chapter.id] : []),
+      toggleRowCollapsed: toggle,
+    });
+    try {
+      const { onAddScene } = await chooseItem("header", label);
+      expect(toggle).toHaveBeenCalledExactlyOnceWith(chapter.id);
+      expect(onAddScene).not.toHaveBeenCalled();
+      expect(screen.queryByRole("textbox")).toBeNull();
+    } finally {
+      act(() => useMatrixStore.setState({ toggleRowCollapsed }));
+    }
   });
 });
 
