@@ -2694,5 +2694,45 @@ describe("確定の後の取り消し", () => {
       await waitFor(() => expect(diff()).toBe(PROPOSAL));
       expect(applyButton()).toBeInstanceOf(HTMLButtonElement);
     });
+
+    it("並べ替えの途中に届いた置換は、並べ替えで本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      // 並べ替えの途中で本文の先頭に字が入り、置換の範囲（先頭の 2 字）がずれる。
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      // 捨てた時も出した時も保留は外れる。出さなかったことは、状態と画面で確かめる。
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
+    it("並べ替えの途中に届いた置換は、本文の順が変わらなければ、並べ替えが終わった次の変化で出す", async () => {
+      mode = "replace";
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    });
   });
 });

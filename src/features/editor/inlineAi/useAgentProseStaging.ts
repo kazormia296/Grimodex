@@ -436,6 +436,8 @@ export function useAgentProseStaging(
     let attempting = false;
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
+    // 並べ替えの途中に届いた置換の、届いた時の本文（並べ替えの後の比べ直しにだけ使う）。
+    let reorderBase: ProseMirrorNode | null = null;
     let waiting = false;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     const settle = (run: () => void) => {
@@ -519,7 +521,10 @@ export function useAgentProseStaging(
       if (attempting || cancelled) return;
       if (!isCurrent()) return hold?.release("scope-changed");
       // 並べ替えの途中（分割の相手の画面を含む）は出さない。終わった次の変化で改めて試みる。
+      // 置換は、途中で届いた時の本文を覚えておく。並べ替えで本文の順が変われば範囲が古い。
       if (isReorderActiveInSameDocument(editor)) {
+        if (originalRange && reorderBase === null)
+          reorderBase = editor.state.doc;
         wakeOnPeerReorder();
         return hold?.release("suppressed");
       }
@@ -529,6 +534,13 @@ export function useAgentProseStaging(
           (isBeatStreaming(editor) || (!isSplit && isEditorComposing(editor))))
       ) {
         return hold?.release("suppressed");
+      }
+      if (reorderBase !== null) {
+        // 並べ替えが終わった後の最初の試みで、届いた時の本文と比べる。違えば範囲が古いので、
+        // 既存の捨てる経路（置換の本文が動いた時）に乗せる。
+        replacementBase = reorderBase;
+        reorderBase = null;
+        if (replacementMoved()) return finish(false);
       }
       // dirty 解除は列の決着より早い。集約の成否にかかわらず一度だけ再照合し、
       // この継続から次の保存や列待ちは始めない。
