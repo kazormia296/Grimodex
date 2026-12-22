@@ -1971,21 +1971,21 @@ export function createMastraTurnOwner(
                   },
                 );
                 const rows = (JSON.parse(raw) as { rows?: unknown }).rows;
-                const row = Array.isArray(rows) ? rows[0] : undefined;
-                normalized.baseVersion =
-                  row &&
-                  typeof row === "object" &&
-                  typeof (row as Record<string, unknown>).version === "number"
-                    ? (row as Record<string, number>).version
-                    : 0;
-                const reads = await loadReadBindings();
-                resolved = await reads.canResolveCodexEntry(
-                  readContext,
-                  entryId,
-                  turnReadBindings?.codexEntry,
-                );
+                const version: unknown = Array.isArray(rows)
+                  ? rows[0]?.version
+                  : undefined;
+                if (typeof version === "number") {
+                  normalized.baseVersion = version;
+                  const reads = await loadReadBindings();
+                  resolved = await reads.canResolveCodexEntry(
+                    readContext,
+                    entryId,
+                    turnReadBindings?.codexEntry,
+                  );
+                }
               } catch {
-                resolved = false;
+                assertActionLive(turn);
+                throw new Error("MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
               }
               assertActionLive(turn);
               if (!resolved) throw new Error("Entry not found");

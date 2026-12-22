@@ -7583,16 +7583,19 @@ describe("MP-5 main-owned question holds", () => {
       expect(done).toBe(true);
     });
 
-    it("期限で Entry not found を返し、遅い答えまで読みを数える", async () => {
+    it("10 秒で確認不能を返し、遅い答えまで読みを数える", async () => {
       vi.useFakeTimers();
       const { h, started, answer, outcome, bind, writer } =
         await holdVersionRead();
-      await vi.advanceTimersByTimeAsync(MAIN_READ_CALLER_TIMEOUT_MS.db_execute);
-      const result = await Promise.race([
-        outcome,
-        Promise.resolve("still waiting"),
-      ]);
-      expect.soft(result).toBe("Error: Entry not found");
+      const result = () =>
+        Promise.race([outcome, Promise.resolve("still waiting")]);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect.soft(await result()).toBe("still waiting");
+      await vi.advanceTimersByTimeAsync(1);
+      expect
+        .soft(await result())
+        .toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+      expect.soft(bind).not.toHaveBeenCalled();
       expect.soft(writer).toHaveBeenCalledTimes(0);
       expect.soft(h.owner.readsInFlight()).toBe(1);
 
@@ -7602,6 +7605,28 @@ describe("MP-5 main-owned question holds", () => {
       expect(h.owner.readsInFlight()).toBe(0);
       expect.soft(bind).toHaveBeenCalledTimes(0);
       expect(writer).toHaveBeenCalledTimes(0);
+    });
+
+    it("版の読みが失敗した時は確認不能を返す", async () => {
+      const read = vi
+        .fn(codexFixture("mentioned"))
+        .mockRejectedValueOnce(new Error("MARK_VERSION"));
+      const { outcome, bind, writer, queries } = await runCodexUpdate(read);
+      expect(queries[0]?.sql).toContain("SELECT version FROM codex_entries");
+      expect(outcome).toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("版の行がない時は Entry not found を返す", async () => {
+      const read = vi
+        .fn(codexFixture("mentioned"))
+        .mockResolvedValueOnce(readAnswer());
+      const { outcome, bind, writer, queries } = await runCodexUpdate(read);
+      expect(queries[0]?.sql).toContain("SELECT version FROM codex_entries");
+      expect(outcome).toBe("Error: Entry not found");
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
     });
 
     it("版の応答時に利用者の停止を反映する", async () => {
@@ -7625,7 +7650,7 @@ describe("MP-5 main-owned question holds", () => {
     ["現在の段階で公開", "hidden", "mentioned", true],
     ["現在の段階が不明な mode", "mentioned", "unknown", false],
     ["作品にない項目", null, null, false],
-    ["読取失敗", "error", null, false],
+    ["公開判定の読みが失敗", "error", null, false],
   ] as const)("更新の対象の解決: %s", async (_, mode, override, found) => {
     const { writer, bind, outcome, queries } = await runCodexUpdate(
       codexFixture(mode, override),
@@ -7635,6 +7660,8 @@ describe("MP-5 main-owned question holds", () => {
     expect(writer).toHaveBeenCalledTimes(found ? 1 : 0);
     expect(bind).toHaveBeenCalledTimes(found ? 1 : 0);
     if (found) expect(outcome).toHaveProperty("text");
+    else if (mode === "error")
+      expect(outcome).toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
     else expect(outcome).toBe("Error: Entry not found");
     expect(JSON.stringify(outcome)).not.toContain("MARK_");
   });
