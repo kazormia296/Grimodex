@@ -39,6 +39,7 @@ import type { SaveSceneBodyBundlePayload } from "../sceneBodyBundleApi";
 import { repairTabGroups } from "../tabGroupInvariant";
 import { useTabStore } from "../tabStore";
 import { getSplitSceneEditors } from "./editorDocumentRegistry";
+import { isReorderActiveInEditor } from "../reorder/ReorderInteractionExtension";
 import { useAgentProseStaging } from "./useAgentProseStaging";
 import { useInlineAiDiff } from "./useInlineAiDiff";
 import { useInlineAiStore } from "./inlineAiStore";
@@ -1186,3 +1187,54 @@ it.each([
     }
   },
 );
+
+it("分割の保存を待つ間に並べ替えが始まったら、生成は始めない（並べ替えが終わった後で押せば始まる）", async () => {
+  const { pane } = await splitPane();
+  const save = gate();
+  vi.mocked(saveDocument).mockImplementationOnce(async () => {
+    await save.promise;
+  });
+  try {
+    await pressGenerate(pane.editor);
+    await waitFor(() => expect(saveDocument).toHaveBeenCalled());
+    pane.editor.view.dom.focus();
+    await userEvent.keyboard("{Alt>}{Shift>}");
+    expect(isReorderActiveInEditor(pane.editor)).toBe(true);
+    save.release();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(generateInlineAi).not.toHaveBeenCalled();
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    await userEvent.keyboard("{/Shift}{/Alt}");
+    expect(isReorderActiveInEditor(pane.editor)).toBe(false);
+    await pressGenerate(pane.editor);
+    await waitFor(() => expect(generateInlineAi).toHaveBeenCalledOnce());
+  } finally {
+    save.release();
+    await userEvent.keyboard("{/Shift}{/Alt}");
+  }
+});
+
+it("分割の保存を待つ間に、相手の画面で並べ替えが始まったら、生成は始めない", async () => {
+  const { pane } = await splitPane();
+  const peerEditor = getSplitSceneEditors(scope.documentKey).find(
+    (editor) => editor !== pane.editor,
+  )!;
+  const save = gate();
+  vi.mocked(saveDocument).mockImplementationOnce(async () => {
+    await save.promise;
+  });
+  try {
+    await pressGenerate(pane.editor);
+    await waitFor(() => expect(saveDocument).toHaveBeenCalled());
+    peerEditor.view.dom.focus();
+    await userEvent.keyboard("{Alt>}{Shift>}");
+    expect(isReorderActiveInEditor(peerEditor)).toBe(true);
+    save.release();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(generateInlineAi).not.toHaveBeenCalled();
+    expect(useInlineAiStore.getState().status).toBe("idle");
+  } finally {
+    save.release();
+    await userEvent.keyboard("{/Shift}{/Alt}");
+  }
+});

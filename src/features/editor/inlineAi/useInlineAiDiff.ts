@@ -67,6 +67,10 @@ import {
   settleReorderForInlineAi,
 } from "../reorder/ReorderInteractionExtension";
 import {
+  getEditorDocumentKey,
+  getSplitSceneEditors,
+} from "./editorDocumentRegistry";
+import {
   markDriftedInlineAiText,
   notifyInlineAiDrift,
   rangeHoldsText,
@@ -99,6 +103,13 @@ export interface ProvidedTextOptions {
   model?: string;
   isCurrent?: () => boolean;
   captureStagedBase?: (sessionId: string) => boolean;
+}
+
+/** 同じ本文を映す画面（分割の相手を含む）。自分の画面を先頭にする。 */
+function sameDocumentEditors(editor: Editor): Editor[] {
+  const key = getEditorDocumentKey(editor);
+  const peers = key ? getSplitSceneEditors(key) : [];
+  return [editor, ...peers.filter((peer) => peer !== editor)];
 }
 
 export interface InlineAiProjectionAuthority {
@@ -400,8 +411,12 @@ export function useInlineAiDiff(
         return;
       }
       // 並べ替えの途中（Alt+Shift・ドラッグ）は、今の順で確定してから生成を始める。
-      // 確定できなければ生成は始めない。
-      if (!settleReorderForInlineAi(editor)) return;
+      // 確定できなければ生成は始めない。分割では同じ本文の相手の画面も今の順で確定する。
+      // 相手の並べ替えが途中のままだと、生成の後でその画面の Undo が効かなくなる。
+      if (
+        !sameDocumentEditors(editor).every((ed) => settleReorderForInlineAi(ed))
+      )
+        return;
       const projectionKey = projection?.keyRef.current ?? null;
       const documentKey = projection?.documentKeyRef?.current;
       const sessionId = crypto.randomUUID();
@@ -428,7 +443,8 @@ export function useInlineAiDiff(
         if (splitKey) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
         // 分割の準備や保存を待つ間に並べ替えが始まっていれば、この生成は始めない。
-        if (isReorderActiveInEditor(editor)) return false;
+        if (sameDocumentEditors(editor).some(isReorderActiveInEditor))
+          return false;
         lastCallRef.current = {
           command,
           context,
@@ -1025,7 +1041,8 @@ export function useInlineAiDiff(
       const start = () => {
         if (splitKey && !fromStaging) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
-        if (isReorderActiveInEditor(editor)) return false;
+        if (sameDocumentEditors(editor).some(isReorderActiveInEditor))
+          return false;
         const insertPos =
           (silent || opts.captureStagedBase) && !originalRange
             ? opts.appendAtEnd
