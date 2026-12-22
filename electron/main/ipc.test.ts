@@ -105,6 +105,7 @@ const {
   applyMainOwnedAuthorshipMarks,
   AGENT_TOOL_COMMANDS,
   agentAuthorityRequestId,
+  agentAuthorityStagingIdFor,
   agentToolInputDigest,
   bindRendererAuthorityForIpc,
   consumeAgentAuthorityCapability,
@@ -4284,6 +4285,154 @@ describe("registerIpcRouter fail-soft logging", () => {
       714,
     ).payload;
     expect(bound).toMatchObject({ authorityRoute: "" });
+  });
+
+  it("replaces a renderer-supplied stagingId with the main-issued one (D47)", async () => {
+    const grant = await issueAgentCapability(
+      "propose_scene_body",
+      { sceneId: "scene-1", text: "from the model", mode: "append" },
+      721,
+    );
+    const issued = agentAuthorityStagingIdFor(grant.capability!, {
+      senderId: 721,
+      projectId: "p1",
+      toolCallId: "call-1",
+      executionId: grant.executionId!,
+    });
+    expect(issued).toEqual(expect.any(String));
+    expect(issued).not.toBe("stage-from-renderer");
+    const bound = bindRendererAuthorityForIpc(
+      "agent_propose_scene_body",
+      {
+        payload: agentCapabilityPayload(grant, {
+          sceneId: "scene-1",
+          proposedContent: "from the model",
+          mode: "append",
+          stagingId: "stage-from-renderer",
+        }),
+      },
+      721,
+    ).payload;
+    expect(bound).toMatchObject({
+      authorityRoute: "interactive-agent-command",
+      stagingId: issued,
+    });
+  });
+
+  it("keeps the proposal grant shape and gives no staging id to other tools (D47)", async () => {
+    const proposal = await issueAgentCapability(
+      "propose_scene_body",
+      { sceneId: "scene-1", text: "from the model", mode: "append" },
+      722,
+    );
+    expect(proposal).not.toHaveProperty("stagingId");
+    const other = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from the model" },
+      723,
+    );
+    expect(
+      agentAuthorityStagingIdFor(other.capability!, {
+        senderId: 723,
+        projectId: "p1",
+        toolCallId: "call-1",
+        executionId: other.executionId!,
+      }),
+    ).toBeNull();
+  });
+
+  it("does not return a proposal's staging id to another sender or execution (D47)", async () => {
+    const grant = await issueAgentCapability(
+      "propose_scene_body",
+      { sceneId: "scene-1", text: "from the model", mode: "append" },
+      724,
+    );
+    expect(
+      agentAuthorityStagingIdFor(grant.capability!, {
+        senderId: 725,
+        projectId: "p1",
+        toolCallId: "call-1",
+        executionId: grant.executionId!,
+      }),
+    ).toBeNull();
+    expect(
+      agentAuthorityStagingIdFor(grant.capability!, {
+        senderId: 724,
+        projectId: "p1",
+        toolCallId: "call-1",
+        executionId: "other-execution",
+      }),
+    ).toBeNull();
+    expect(
+      agentAuthorityStagingIdFor(grant.capability!, {
+        senderId: 724,
+        projectId: "p2",
+        toolCallId: "call-1",
+        executionId: grant.executionId!,
+      }),
+    ).toBeNull();
+    expect(
+      agentAuthorityStagingIdFor(grant.capability!, {
+        senderId: 724,
+        projectId: "p1",
+        toolCallId: "call-2",
+        executionId: grant.executionId!,
+      }),
+    ).toBeNull();
+  });
+
+  it("returns no proposal staging id once the grant is consumed or expired (D47)", async () => {
+    const consumed = await issueAgentCapability(
+      "propose_scene_body",
+      { sceneId: "scene-1", text: "from the model", mode: "append" },
+      726,
+    );
+    const consumedPayload = agentCapabilityPayload(consumed, {
+      sceneId: "scene-1",
+      proposedContent: "from the model",
+      mode: "append",
+      stagingId: "stage-from-renderer",
+    });
+    const expected = {
+      senderId: 726,
+      projectId: "p1",
+      toolCallId: "call-1",
+      executionId: consumed.executionId!,
+    };
+    expect(
+      agentAuthorityStagingIdFor(consumed.capability!, expected),
+    ).toEqual(expect.any(String));
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_propose_scene_body",
+        consumedPayload,
+        726,
+      ),
+    ).not.toBeNull();
+    expect(
+      agentAuthorityStagingIdFor(consumed.capability!, expected),
+    ).toBeNull();
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const expiring = await issueAgentCapability(
+        "propose_scene_body",
+        { sceneId: "scene-1", text: "from the model", mode: "append" },
+        727,
+      );
+      // The proposal grant lives for 5 minutes (AGENT_AUTHORITY_CAPABILITY_TTL_MS).
+      vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1);
+      expect(
+        agentAuthorityStagingIdFor(expiring.capability!, {
+          senderId: 727,
+          projectId: "p1",
+          toolCallId: "call-1",
+          executionId: expiring.executionId!,
+        }),
+      ).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([[], ["p1", "forged"], "invalid", 1, null])(
