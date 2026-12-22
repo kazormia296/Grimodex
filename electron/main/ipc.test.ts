@@ -967,7 +967,7 @@ describe("legacy の台帳更新", () => {
       async (tool, method, input, wire) => {
         const structure = tool === "apply_ai_tree_plan";
         for (const [row, allowed] of [
-          [policyRow(structure, true, !structure), true],
+          [policyRow(structure, false, !structure), true],
           [policyRow(!structure, true, structure), false],
           [nativeDbReadResult([{ ai_policy: null }]), false],
         ] as const) {
