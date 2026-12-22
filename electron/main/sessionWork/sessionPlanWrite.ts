@@ -25,7 +25,7 @@ import {
 
 /** AI に渡す説明（英語。D46：短く、grimodex-author の点検は PR の前）。 */
 export const SESSION_PLAN_UPDATE_DESCRIPTION =
-  "Change this conversation's task plan, one action per call. add_tasks adds tasks (title, expectsWrite, optional criterion). set_task_status sets a task's status (taskId, status, expectedTaskVersion = its get_session_plan version; optional statusReason). reorder_tasks reorders the plan (taskIds in the new order; expectedPlanVersion = the plan's version). raise_expects_write sets expectsWrite to true (taskId, expectedTaskVersion). Titles and criteria are fixed; tasks are never deleted. A task can be marked done only when its completion conditions are met; otherwise the call is refused.";
+  "Change this conversation's task plan, one action per call. add_tasks adds tasks (title, expectsWrite, optional criterion). set_task_status sets a task's status (taskId, status, expectedTaskVersion = its get_session_plan version; optional statusReason). reorder_tasks reorders the plan (taskIds in the new order; expectedPlanVersion = the plan's version). raise_expects_write sets expectsWrite to true (taskId, expectedTaskVersion). Titles and criteria are fixed; tasks are never deleted. Only the author marks a task done; an agent's done request moves the task to review.";
 
 const ACTIONS = [
   "add_tasks",
@@ -391,7 +391,8 @@ function planWrite(
         op: "set_task_status_agent",
         taskId: input.taskId,
         expectedTaskVersion: input.expectedTaskVersion,
-        status: input.status,
+        // 完了は作者だけが押す（問514）。AI の完了は確認待ちへ入れる。
+        status: input.status === "done" ? "review" : input.status,
         statusReason: input.statusReason,
       },
       summary: "task status set",

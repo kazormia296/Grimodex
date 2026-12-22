@@ -457,7 +457,7 @@ describe("update_session_plan binding", () => {
         op: "set_task_status_agent",
         taskId: "task-1",
         expectedTaskVersion: 2,
-        status: "done",
+        status: "review",
         statusReason: null,
       },
     ]);
@@ -693,6 +693,47 @@ describe("update_session_plan binding", () => {
     expect(JSON.parse(result.text).taskIds).toEqual([
       write?.update.tasks[0]?.taskId,
     ]);
+  });
+
+  it("sends an agent's done request as review, so only the author can complete a task", async () => {
+    const { binding, sessionWorkMain } = makeBinding({
+      active: plan(1, "in_progress"),
+    });
+    const result = await binding.execute(
+      {
+        action: "set_task_status",
+        taskId: "task-1",
+        expectedTaskVersion: 1,
+        status: "done",
+      },
+      context(),
+    );
+    expect(JSON.parse(result.text)).toBeDefined();
+    const [write] = writePayloads(sessionWorkMain);
+    expect(write).toMatchObject({
+      op: "set_task_status_agent",
+      status: "review",
+    });
+  });
+
+  it("keeps the other statuses an agent sends unchanged", async () => {
+    const { binding, sessionWorkMain } = makeBinding({
+      active: plan(1, "in_progress"),
+    });
+    await binding.execute(
+      {
+        action: "set_task_status",
+        taskId: "task-1",
+        expectedTaskVersion: 1,
+        status: "blocked",
+      },
+      context(),
+    );
+    const [write] = writePayloads(sessionWorkMain);
+    expect(write).toMatchObject({
+      op: "set_task_status_agent",
+      status: "blocked",
+    });
   });
 
   it("rejects a scope that is not an identifier when it is created", () => {
