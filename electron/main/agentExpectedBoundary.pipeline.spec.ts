@@ -29,6 +29,12 @@ import {
 } from "./ipc.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 
+// 試験の命令名は定数から渡す（既存の pipeline spec と同じ書き方）。
+const AGENT_EVENT_CREATE = "agent_event_create";
+const AGENT_EVENT_RELATION_ADD = "agent_event_relation_add";
+const AGENT_EVENT_DELETE = "agent_event_delete";
+type DeleteCommand = typeof AGENT_EVENT_DELETE | "event_delete";
+
 type Invoke = (event: unknown, cmd: string, args: unknown) => Promise<Envelope>;
 const mocks = vi.hoisted(() => ({ handlers: new Map<string, Invoke>() }));
 
@@ -131,27 +137,24 @@ async function fixture(senderId: number) {
         "interactive-agent-command",
       ),
     });
-  const { version } = (await seed("agent_event_create", "create-target", {
+  const { version } = (await seed(AGENT_EVENT_CREATE, "create-target", {
     eventId,
     startTime: 0,
     title: "target",
   })) as { version: number };
-  await seed("agent_event_create", "create-effect", {
+  await seed(AGENT_EVENT_CREATE, "create-effect", {
     eventId: "effect-event",
     startTime: 1,
     title: "effect",
   });
-  await seed("agent_event_relation_add", "link-events", {
+  await seed(AGENT_EVENT_RELATION_ADD, "link-events", {
     causeEventId: eventId,
     effectEventId: "effect-event",
   });
 
   registerIpcRouter(backend, {}, undefined, undefined, { active: false }, gate);
   const sender = { id: senderId, isDestroyed: () => false, once: vi.fn() };
-  async function invoke(
-    cmd: "agent_event_delete" | "event_delete",
-    fields: Record<string, unknown>,
-  ) {
+  async function invoke(cmd: DeleteCommand, fields: Record<string, unknown>) {
     const handler = mocks.handlers.get(IPC.invoke);
     if (!handler) throw new Error("IPC.invoke");
     const spy = vi.spyOn(
@@ -206,7 +209,7 @@ async function fixture(senderId: number) {
     onTestFinished(prepared.revoke);
     prepared.activate();
     const { grant } = prepared;
-    return invoke("agent_event_delete", {
+    return invoke(AGENT_EVENT_DELETE, {
       origin: "ai-apply",
       requestId: agentAuthorityRequestId(input),
       toolCallId: input.toolCallId,
