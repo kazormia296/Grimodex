@@ -559,7 +559,7 @@ describe("phone surfaces", () => {
     fireEvent.submit(screen.getByRole("button", { name: "Send" }));
     expect(onSend).toHaveBeenCalledWith(
       "hello",
-      undefined,
+      expect.any(Function),
       expect.any(Function),
     );
   });
@@ -591,7 +591,7 @@ describe("phone surfaces", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(onSend).toHaveBeenCalledWith(
       "keep this draft",
-      undefined,
+      expect.any(Function),
       expect.any(Function),
     );
   });
