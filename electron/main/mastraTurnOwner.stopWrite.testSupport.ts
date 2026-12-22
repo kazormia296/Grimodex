@@ -75,41 +75,49 @@ export function fixture(
   const context = {
     sender: Object.assign(new EventEmitter(), {
       id: 7,
-      isDestroyed: () => false,
+      isDestroyed: (): boolean => false,
     }),
     win: Object.assign(new EventEmitter(), {
       id: 70,
       webContents: {},
-      isDestroyed: () => false,
+      isDestroyed: (): boolean => false,
     }),
-    callerIdentity: { senderId: 7, workspaceId: "/fixture" },
+    callerIdentity: {
+      profileId: "profile",
+      callerId: "caller",
+      callerEpoch: 1,
+      senderId: 7,
+      workspaceId: "/fixture",
+      sessionId: "session",
+    },
   };
   let sends = 0;
   let written = 0;
   const writer = vi.fn(async () => JSON.stringify(records[written++]!.content));
   const delivery = deferred<MastraAgentTurnQuestionPayload>();
   const sendWriteCompleted = vi.fn(() => true);
+  const policyRow = (knowledgeWrite: boolean) =>
+    JSON.stringify({
+      __grimodexDbResultKind: "read",
+      rows: [
+        {
+          ai_policy: JSON.stringify({
+            preset: "full",
+            toggles: {
+              chat: true,
+              bodyWrite: true,
+              structureWrite: true,
+              knowledgeWrite,
+              analysis: true,
+            },
+          }),
+        },
+      ],
+    });
   const backend = {
     aiAuditAppendBatch: async () => "{}",
     getAiSettings: async () => '{"provider":"anthropic"}',
-    dbExecute: async () =>
-      JSON.stringify({
-        __grimodexDbResultKind: "read",
-        rows: [
-          {
-            ai_policy: JSON.stringify({
-              preset: "full",
-              toggles: {
-                chat: true,
-                bodyWrite: true,
-                structureWrite: true,
-                knowledgeWrite: true,
-                analysis: true,
-              },
-            }),
-          },
-        ],
-      }),
+    dbExecute: async () => policyRow(true),
     sendAgentMessage: async () => {
       const call = calls[sends++];
       return JSON.stringify(
@@ -146,23 +154,26 @@ export function fixture(
       { issuer: "mastra" },
     ),
   );
+  const profile = {
+    restricted: false,
+    unavailable: false,
+    activating: false,
+    isIssuedCallerIdentity: (identity: unknown) =>
+      identity === context.callerIdentity,
+  };
+  const bindWriteCapability = vi.fn(consumeAndBindAgentAuthorityCapability);
   const owner = createMastraTurnOwner({
     open: true,
     backend,
     appVersion: "test",
     tokenizer: createPerCodePointTokenizer(),
     secrets: { resolveApiKeyForRequest: () => "dummy" },
-    profile: {
-      restricted: false,
-      unavailable: false,
-      activating: false,
-      isIssuedCallerIdentity: (identity) => identity === context.callerIdentity,
-    },
+    profile,
     loadRuntime: () => import("./mastra/agentRuntime.js"),
     ...overrides,
     issueWriteCapabilities,
     agentAuthorityRequestId,
-    bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+    bindWriteCapability,
     sendWriteCompleted,
     sendQuestion: (_, question) => {
       delivery.resolve(question);
@@ -227,6 +238,9 @@ export function fixture(
   return {
     start,
     backend,
+    policyRow,
+    profile,
+    bindWriteCapability,
     issueWriteCapabilities,
     run,
     stop,

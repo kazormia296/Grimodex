@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX } from "../shared/mastraAgentTurnWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import {
@@ -43,6 +43,90 @@ const help = {
   name: "get_app_help",
   input: { id: "topic:layout.presets" },
 } as const;
+
+it.each([
+  "送信元",
+  "窓",
+  "workspace",
+  "profile",
+  "caller identity",
+  "上限超過",
+  "方針の拒否",
+])(
+  "書込みの方針を待つ間の変化（%s）で書き込まず、許可は再利用できない",
+  async (changed) => {
+    const h = fixture([writes[0]!]);
+    const pending = deferred<string>();
+    const entered = deferred<void>();
+    const dbExecute = vi
+      .fn(h.backend.dbExecute)
+      .mockReturnValueOnce(pending.promise);
+    h.bindWriteCapability.mockImplementationOnce((...args) => {
+      if (changed === "上限超過")
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      h.backend.dbExecute = dbExecute;
+      entered.resolve();
+      return consumeAndBindAgentAuthorityCapability(...args);
+    });
+    const started = h.start();
+    try {
+      await Promise.race([entered.promise, started]);
+      const args = h.bindWriteCapability.mock.calls[0]!;
+      expect(args[1].agentAuthorityCapability).toBeTruthy();
+      expect(dbExecute).toHaveBeenCalledExactlyOnceWith(
+        "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
+        [projectId],
+        "get",
+        JSON.stringify(h.context.callerIdentity),
+      );
+      if (changed === "送信元") h.context.sender.isDestroyed = () => true;
+      if (changed === "窓") h.context.win.isDestroyed = () => true;
+      if (changed === "workspace")
+        h.context.callerIdentity = {
+          ...h.context.callerIdentity,
+          workspaceId: "/second",
+        };
+      if (changed === "profile") h.profile.activating = true;
+      if (changed === "caller identity")
+        h.profile.isIssuedCallerIdentity = () => false;
+      if (changed === "上限超過") {
+        await vi.advanceTimersByTimeAsync(10_000);
+        vi.useRealTimers();
+      } else {
+        pending.resolve(h.policyRow(changed !== "方針の拒否"));
+      }
+      const denied = changed === "上限超過" || changed === "方針の拒否";
+      if (denied || changed === "窓") {
+        if (denied)
+          await expect(
+            h.bindWriteCapability.mock.results[0]!.value,
+          ).resolves.toBeNull();
+        await expect(started).resolves.toMatchObject({
+          status: "completed",
+          loopResult: {
+            toolCallRecords: [
+              {
+                resultSummary: denied
+                  ? "MASTRA_AGENT_WRITE_CAPABILITY_INVALID"
+                  : "MASTRA_AGENT_TURN_ABORTED: sender-gone",
+              },
+            ],
+          },
+        });
+      } else {
+        await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_ABORTED/);
+      }
+      pending.resolve(h.policyRow(true));
+      await expect(
+        consumeAndBindAgentAuthorityCapability(...args),
+      ).resolves.toBeNull();
+      expect(h.writer).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      pending.resolve("{}");
+    }
+  },
+);
 
 async function stopDuringWrite(
   h: ReturnType<typeof fixture>,
@@ -232,6 +316,8 @@ it.each(["before", "after", "none"])(
         updates: [],
       },
       h.context.sender.id,
+      h.backend,
+      h.context.callerIdentity,
     );
     expect(bound).not.toBeNull();
     const undoId = "undo-tree";
