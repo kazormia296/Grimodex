@@ -72,6 +72,11 @@ import {
   rangeHoldsText,
   stopInlineAiAfterDrift,
 } from "./inlineAiDrift";
+import {
+  type GeneratedInsertCursor,
+  insertGeneratedChunk,
+  startGeneratedInsertCursor,
+} from "./generatedInsertCursor";
 
 const SAVE_TIMEOUT_MS = 10_000;
 type SplitPriority = {
@@ -325,19 +330,27 @@ export function useInlineAiDiff(
    * `addToHistory:false` によって Undo スタックを汚染せず、Accept 時の
    * 1トランザクションのみが Undo 1 ステップになる。
    *
-   * 戻り値は挿入した内容の終わりの位置。段落の外（文書の末尾など）への挿入は
-   * 段落が作られ、`pos + chunk.length` より後ろになる。
+   * 戻り値は次の字を入れる位置と、生成文の範囲の終わり。段落の外（文書の末尾など）から
+   * 入った時は段落を作り、範囲の終わりはその閉じの後ろになる。
    */
   const insertChunkHistoryLess = useCallback(
-    (ed: Editor, pos: number, chunk: string): number => {
+    (
+      ed: Editor,
+      cursor: GeneratedInsertCursor,
+      chunk: string,
+    ): GeneratedInsertCursor => {
       const { tr } = ed.state;
-      tr.insertText(chunk, pos);
-      const insertedEnd = tr.mapping.map(pos, 1);
+      const next = insertGeneratedChunk(
+        tr,
+        cursor,
+        chunk,
+        ed.state.schema.nodes["paragraph"]!,
+      );
       tr.setMeta("addToHistory", false);
       tr.setMeta("inlineAiInsert", true);
       tr.setMeta("programmaticInsert", true);
       ed.view.dispatch(tr);
-      return insertedEnd;
+      return next;
     },
     [],
   );
@@ -620,7 +633,7 @@ export function useInlineAiDiff(
         // 付与を1トランザクションで行い、Undo は1ステップで戻せる。
         // 挿入モードでは従来通り選択位置（= 選択なしなら caret 位置）に挿入。
         const insertedFrom = isReplace ? (originalRange?.to ?? from) : from;
-        let insertedTo = insertedFrom;
+        let cursor = startGeneratedInsertCursor(insertedFrom);
 
         let project;
         try {
@@ -677,11 +690,10 @@ export function useInlineAiDiff(
               return;
             }
             useInlineAiStore.getState().appendChunk(chunk);
-            insertChunkHistoryLess(editor, insertedTo, chunk);
-            insertedTo += chunk.length;
+            cursor = insertChunkHistoryLess(editor, cursor, chunk);
             useInlineAiStore
               .getState()
-              .setGeneratedRange({ from: insertedFrom, to: insertedTo });
+              .setGeneratedRange({ from: insertedFrom, to: cursor.rangeEnd });
           },
           abortController.signal,
           lang,
@@ -720,7 +732,7 @@ export function useInlineAiDiff(
         if (useInlineAiStore.getState().status === "generating") {
           useInlineAiStore.getState().setGeneratedRange({
             from: insertedFrom,
-            to: insertedTo,
+            to: cursor.rangeEnd,
           });
           if (result.stopReason === "stopped") {
             useInlineAiStore.getState().abortGeneration(result.model);
@@ -1065,7 +1077,11 @@ export function useInlineAiDiff(
             return false;
           }
         } else if (text) {
-          insertedTo = insertChunkHistoryLess(editor, insertedFrom, text);
+          insertedTo = insertChunkHistoryLess(
+            editor,
+            startGeneratedInsertCursor(insertedFrom),
+            text,
+          ).rangeEnd;
         }
 
         useInlineAiStore.getState().setGeneratedRange({

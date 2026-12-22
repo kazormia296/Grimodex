@@ -31,6 +31,11 @@ import { useEditorStore } from "../editorStore";
 import { useTabStore } from "../tabStore";
 import { useLicenseStore } from "@/features/license/store";
 import { useInlineAiStore } from "./inlineAiStore";
+import { getInlineAiCommands } from "./inlineAiCommands";
+
+const REWRITE_COMMAND = getInlineAiCommands().find(
+  (cmd) => cmd.id === "rewrite",
+)!;
 
 const { generateInlineAi } = vi.hoisted(() => ({
   generateInlineAi: vi.fn(),
@@ -355,5 +360,66 @@ describe("生成文の範囲が本文と一致しない時の閉じ方（実 Edi
     for (const ch of GEN_CHUNK_1) {
       expect(authorshipAt(editor, posOf(editor, ch))).toBe("unknown");
     }
+  });
+});
+
+describe("全選択（Ctrl+A）の置換で、生成文を文書の末尾に入れる時（実 EditorPane）", () => {
+  // 全選択の範囲は本文の全体なので、生成文は元の段落の後ろに入る（段落の外への挿入）。
+  async function generateOverSelectAll(editor: Editor) {
+    editor.view.dom.focus();
+    await userEvent.keyboard("{Control>}a{/Control}");
+    expect(editor.state.selection.from, "前提: 全選択").toBe(0);
+    expect(editor.state.selection.to, "前提: 全選択").toBe(
+      editor.state.doc.content.size,
+    );
+    // 置換の指示（書き直し）を選び、送信の ▶ をマウスで押す（既定の指示は挿入の種類）。
+    await userEvent.keyboard("{Control>}{Shift>}[Space]{/Shift}{/Control}");
+    await screen.findByPlaceholderText(i18next.t("inlineAi.additionalPrompt"));
+    await userEvent.click(
+      screen.getByRole("button", { name: REWRITE_COMMAND.label }),
+    );
+    await userEvent.click(screen.getByText("▶"));
+    await waitFor(() => expect(generation).not.toBeNull());
+    expect(ai().mode, "前提: 置換で始まる").toBe("replace");
+    generation!.onChunk(GEN_CHUNK_1);
+    generation!.onChunk(GEN_CHUNK_2);
+    generation!.finish();
+    await waitFor(() => expect(ai().status).toBe("diffShown"));
+  }
+
+  it("2 つ目の chunk も 1 つ目の後ろに続き、生成文は 1 つの段落の中で続く", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    await generateOverSelectAll(editor);
+    expect(bodyText(editor), "生成文は続けて入る").toBe(
+      USER_TEXT + GEN_CHUNK_1 + GEN_CHUNK_2,
+    );
+    expect(editor.state.doc.childCount, "生成文は 1 つの段落").toBe(2);
+    const range = ai().generatedRange!;
+    expect(
+      editor.state.doc.textBetween(range.from, range.to, "", ""),
+      "範囲は生成文と一致する",
+    ).toBe(GEN_CHUNK_1 + GEN_CHUNK_2);
+  });
+
+  it("破棄（Esc）で、本文は元の文だけになり、空の段落は残らない", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    await generateOverSelectAll(editor);
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(ai().status).toBe("idle"));
+    expect(bodyText(editor)).toBe(USER_TEXT);
+    expect(editor.state.doc.childCount).toBe(1);
+  });
+
+  it("採用（Tab）で、置換の元の文は取り除かれ、生成文だけが AI の印で残る", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    await generateOverSelectAll(editor);
+    await userEvent.keyboard("{Tab}");
+    await waitFor(() => expect(ai().status).toBe("idle"));
+    expect(bodyText(editor)).toBe(GEN_CHUNK_1 + GEN_CHUNK_2);
+    expect(markedText(editor, "ai")).toBe(GEN_CHUNK_1 + GEN_CHUNK_2);
+    expect(editor.state.doc.childCount).toBe(1);
   });
 });
