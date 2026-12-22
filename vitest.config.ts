@@ -26,7 +26,7 @@ export default defineConfig({
     globals: true,
     environment: "node",
     setupFiles: ["./src/test-setup.ts"],
-    include: ["src/**/*.test.{ts,tsx}"],
+    include: ["src/**/*.test.{ts,tsx}", "vite.startup-js-preload.test.ts"],
     exclude: ["src/**/*.browser.test.{ts,tsx}"],
     deps: {
       optimizer: {

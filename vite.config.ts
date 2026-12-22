@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { visualizer } from "rollup-plugin-visualizer";
 import path from "path";
+import { createStartupJsPreload } from "./vite.startup-js-preload";
 
 // @ts-expect-error process is a nodejs global
 const analyze = process.env.ANALYZE === "1";
@@ -51,6 +52,10 @@ function stripWoffFromFontsource() {
   };
 }
 
+// 起動時 JS の先読み一覧から、entry の静的 import の閉包（起動時に読込み済みの JS）を外す。
+// 閉包は build の結果から作る（vite.startup-js-preload.ts）。
+const startupJsPreload = createStartupJsPreload();
+
 // https://vite.dev/config/
 export default defineConfig(async ({ command, mode }) => {
   const webEditorOnly = mode === "web-editor";
@@ -81,6 +86,7 @@ export default defineConfig(async ({ command, mode }) => {
     cacheDir: path.resolve(__dirname, "node_modules/.vite", rendererTarget),
     plugins: [
       stripWoffFromFontsource(),
+      startupJsPreload.graphPlugin,
       react(),
       tailwindcss(),
       ...(analyze
@@ -137,6 +143,10 @@ export default defineConfig(async ({ command, mode }) => {
 
     // JS の chunk と entry の hash を 7 文字にして、起動 JS の byte を減らす（CSS と画像は既定のまま）。
     build: {
+      modulePreload: {
+        // 動的 import の先読み一覧から、起動時の閉包を外す。index.html の modulepreload と CSS は外さない。
+        resolveDependencies: startupJsPreload.resolveDependencies,
+      },
       rolldownOptions: {
         output: {
           chunkFileNames: "assets/[name]-[hash:7].js",
