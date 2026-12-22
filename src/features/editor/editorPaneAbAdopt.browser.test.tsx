@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useAiSettingsStore } from "@/features/chat/store";
@@ -40,6 +40,12 @@ const h = vi.hoisted(() => ({
   create: vi.fn(async () => ({ id: "record" })),
   afterSave: vi.fn(),
 }));
+// 遅延の画面を先に読み込み、最初の試験の待ちに初回の読込みを含めない。
+beforeAll(async () => {
+  await import("@/features/ab-test/AbInlineDialog");
+  await import("@/features/editor/inlineAi/InlineAIPalette");
+}, 30_000);
+
 vi.mock("./tabGroupInvariant", { spy: true });
 vi.mock("./editorSaveRegistry", async (original) => {
   const actual = await original<typeof import("./editorSaveRegistry")>();

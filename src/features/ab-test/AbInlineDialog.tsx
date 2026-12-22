@@ -39,7 +39,11 @@ interface AbInlineDialogProps {
   projectId: string;
   /** インライン AI のプロンプト messages (system + user)。generateInlineAi と同形。 */
   messages: AbMessage[];
-  /** 呼び出し側で差分の開始直前に候補を照合する。false なら画面を閉じない。 */
+  /**
+   * 採用された本文を呼び出し側で挿入する (editor へのアクセスは持たせない)。
+   * 差分の開始直前に isCurrent で候補を照合する。
+   * onAdopt が false を返すと画面を閉じない（差分を始められなかった）。
+   */
   onAdopt: (
     text: string,
     isCurrent: () => boolean,
