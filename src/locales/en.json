@@ -6598,7 +6598,7 @@
     "makeInterval": "Make interval",
     "revealSceneDesc": "Once chosen, the AI is told readers don't know this yet in earlier scenes.",
     "authorRevealLabel": "Author disclosure scene",
-    "authorRevealDesc": "The scene where you, the author, reveal this event to readers. Before it, the AI is told readers do not know yet. It takes priority over the reveal scene; clearing it makes the reveal scene apply again. Trashed scenes cannot be chosen.",
+    "authorRevealDesc": "The scene where you, the author, reveal this event to readers. Before it, the AI is told readers do not know yet. It takes priority over the reveal scene; clearing it makes the reveal scene apply again. The reveal scene can still be chosen while the author's reveal scene is set. Trashed scenes cannot be chosen.",
     "revealSceneOverriddenNote": "An author disclosure scene is chosen, so the AI does not use this field.",
     "selectHint": "Click an event to edit its details here.",
     "totalCount": "{{count}} total",
