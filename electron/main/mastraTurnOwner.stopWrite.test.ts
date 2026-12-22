@@ -81,6 +81,38 @@ async function workspaceGate(h: ReturnType<typeof fixture>) {
   return gate;
 }
 
+function holdPolicyRead(h: ReturnType<typeof fixture>, timeout = false) {
+  const pending = deferred<string>();
+  const entered = deferred<void>();
+  const dbExecute = vi
+    .fn(h.backend.dbExecute)
+    .mockReturnValueOnce(pending.promise);
+  h.bindWriteCapability.mockImplementationOnce((...args) => {
+    if (timeout) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    h.backend.dbExecute = dbExecute;
+    entered.resolve();
+    return consumeAndBindAgentAuthorityCapability(...args);
+  });
+  return { pending, entered, dbExecute };
+}
+
+it("書込みの方針を待つ間に同じ workspace の通知が届いても書込みを完了する", async () => {
+  const h = fixture([writes[0]!]);
+  const gate = await workspaceGate(h);
+  const { pending, entered, dbExecute } = holdPolicyRead(h);
+  const started = h.start();
+  try {
+    await Promise.race([entered.promise, started]);
+    expect(dbExecute).toHaveBeenCalledOnce();
+    gate.observeBackendEvent?.("workspace:opened", { path: "/first" });
+    pending.resolve(h.policyRow(true));
+    await expect(started).resolves.toMatchObject({ status: "completed" });
+    expect(h.writer).toHaveBeenCalledOnce();
+  } finally {
+    pending.resolve("{}");
+  }
+});
+
 it.each([
   "送信元",
   "窓",
@@ -94,18 +126,10 @@ it.each([
   async (changed) => {
     const h = fixture([writes[0]!]);
     const gate = changed === "workspace" ? await workspaceGate(h) : null;
-    const pending = deferred<string>();
-    const entered = deferred<void>();
-    const dbExecute = vi
-      .fn(h.backend.dbExecute)
-      .mockReturnValueOnce(pending.promise);
-    h.bindWriteCapability.mockImplementationOnce((...args) => {
-      if (changed === "上限超過")
-        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      h.backend.dbExecute = dbExecute;
-      entered.resolve();
-      return consumeAndBindAgentAuthorityCapability(...args);
-    });
+    const { pending, entered, dbExecute } = holdPolicyRead(
+      h,
+      changed === "上限超過",
+    );
     const started = h.start();
     try {
       await Promise.race([entered.promise, started]);
