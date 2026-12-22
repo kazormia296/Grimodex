@@ -1389,7 +1389,7 @@ fn check_phase_summary_replay(previous: Option<&str>) -> anyhow::Result<()> {
     let input = marked_phase_summary("青");
     let commit = apply_phase_summary(&db, previous, &input);
     let marked = normalize_summary_for_storage(&input, &SummaryOrigin::Unmarked, None);
-    let version = if previous.is_some() { 3 } else { 0 };
+    let mut version = if previous.is_some() { 3 } else { 0 };
     let applied = phase_summary_and_version(&db);
     assert_eq!(applied, (marked.clone(), version));
     let doc: Value = serde_json::from_str(&applied.0)?;
@@ -1403,7 +1403,11 @@ fn check_phase_summary_replay(previous: Option<&str>) -> anyhow::Result<()> {
         )?;
         assert_eq!(undone["status"], "undone");
         if let Some(previous) = previous {
-            assert_eq!(phase_summary_and_version(&db), (previous.to_owned(), 4));
+            assert_eq!(
+                phase_summary_and_version(&db),
+                (previous.to_owned(), version + 1)
+            );
+            version += 1;
         } else {
             assert_eq!(phase_rows(&db, "phase-existing"), 0);
         }
@@ -1412,7 +1416,9 @@ fn check_phase_summary_replay(previous: Option<&str>) -> anyhow::Result<()> {
             replay_payload(&commit, &format!("redo-{cycle}")),
         )?;
         assert_eq!(redone["status"], "redone");
-        assert_eq!(phase_summary_and_version(&db), applied);
+        // 概要は採用時と同じ、版は Undo 後より前へ進む（同じ版の番号を別の内容に使わない）。
+        version += 1;
+        assert_eq!(phase_summary_and_version(&db), (marked.clone(), version));
     }
     grimodex_db::codex_writes::agent_codex_mutate_impl(
         &db,
@@ -1435,6 +1441,43 @@ fn phase_summary_patch_undo_redo_then_edit() -> anyhow::Result<()> {
 #[test]
 fn phase_summary_legacy_to_same_text_marked_undo_redo() -> anyhow::Result<()> {
     check_phase_summary_replay(Some("青"))
+}
+
+/// Undo 後の版を控えた別の窓は、Redo と次の編集の後では、更新も削除もできない。
+#[test]
+fn phase_summary_redo_never_reuses_the_version_seen_after_undo() -> anyhow::Result<()> {
+    use grimodex_db::codex_writes::agent_codex_mutate_impl;
+    let db = migrated_db();
+    let previous = marked_phase_summary("赤");
+    let commit = apply_phase_summary(&db, Some(&previous), &marked_phase_summary("青"));
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(&commit, "undo"))?;
+    let (_, stale) = phase_summary_and_version(&db);
+    narrative_extraction::narrative_extraction_redo_commit(&db, replay_payload(&commit, "redo"))?;
+    let (_, redone) = phase_summary_and_version(&db);
+    agent_codex_mutate_impl(&db, phase_update_payload("edit-after-redo", redone))?;
+    let live = phase_summary_and_version(&db);
+
+    let update = agent_codex_mutate_impl(&db, phase_update_payload("stale-update", stale));
+    assert!(update.is_err(), "a stale window must not update the phase");
+    let delete = agent_codex_mutate_impl(
+        &db,
+        serde_json::from_value(json!({
+            "operation": "phase.delete",
+            "projectId": "project-1",
+            "requestId": "stale-delete",
+            "sessionId": "sess-phase",
+            "eventUid": "stale-delete-event",
+            "origin": "human",
+            "surface": "manual",
+            "phaseId": "phase-existing",
+            "expectedVersion": stale,
+        }))?,
+    );
+    assert!(delete.is_err(), "a stale window must not delete the phase");
+    assert_eq!(phase_summary_and_version(&db), live);
+    // 今の版なら同じ形の更新が通る（拒否の理由が版だけであること）。
+    agent_codex_mutate_impl(&db, phase_update_payload("current-update", live.1))?;
+    Ok(())
 }
 
 #[test]

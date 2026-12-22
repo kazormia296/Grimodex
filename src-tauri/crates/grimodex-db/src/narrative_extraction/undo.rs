@@ -1082,7 +1082,9 @@ pub(super) fn reapply_phase_patch(
     let summary = snapshot.get("summaryOverride").and_then(Value::as_str);
     let content = snapshot.get("contentOverride").and_then(Value::as_str);
     let context_mode = snapshot.get("contextModeOverride").and_then(Value::as_str);
-    let next = phase_snapshot_version(snapshot)?;
+    let next = live_version
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("phase version overflow during redo"))?;
     let updated = conn.execute(
         "UPDATE codex_entry_phases
             SET label = ?1,
