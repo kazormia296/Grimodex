@@ -74,6 +74,8 @@ const sent: string[] = [];
 let editor: Editor;
 let rows: phaseApi.CodexEntryPhase[];
 let busy: Promise<void> | undefined;
+// bridge の db_execute が返す行。未設定なら従来どおり何も返さない。
+let dbRows: Record<string, unknown>[] | undefined;
 
 function gate() {
   let release!: () => void;
@@ -102,6 +104,22 @@ function hide(id = "S") {
       p.id === id ? { ...p, contextModeOverride: "hidden" } : p,
     ),
   );
+}
+
+// drizzle は行の値を列の定義の順で受けるので、キーはその順に並べる。
+function dbRow(p: phaseApi.CodexEntryPhase) {
+  return {
+    id: p.id,
+    entry_id: p.entryId,
+    anchor_node_id: p.anchorNodeId,
+    label: p.label,
+    summary_override: p.summaryOverride,
+    content_override: p.contentOverride,
+    context_mode_override: p.contextModeOverride,
+    created_at: p.createdAt,
+    updated_at: p.updatedAt,
+    version: p.version,
+  };
 }
 
 function build(documentKey: DocumentKey = key) {
@@ -159,6 +177,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   listeners.clear();
   sent.length = 0;
+  dbRows = undefined;
   editor = new Editor({ extensions: [StarterKit], content: "<p>本文</p>" });
   useTreeStore.setState({ projectId: "project" });
   publishCurrentProjectId("project");
@@ -214,6 +233,8 @@ beforeEach(() => {
     },
     async invoke(cmd: string, args: { streamId: string }) {
       if (cmd === "busy_mutation") await busy;
+      if (cmd === "db_execute" && dbRows)
+        return { ok: true, value: { rows: dbRows } };
       if (cmd === stream) {
         sent.push(args.streamId);
         for (const [handler, event] of listeners) {
@@ -489,6 +510,34 @@ describe.each(["生成", "比較"])("%s", (path) => {
       expect(phaseApi.getPhase).not.toHaveBeenCalled();
     },
   );
+});
+
+it("準備の間に参照元を非表示にして保存しても、送信の直前の確認で止める", async () => {
+  // 準備の同期の区間で参照元を控えてから、待ちの間に非表示にして保存する。
+  const pending = build();
+  save();
+  hide();
+  await expect(pending).rejects.toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+});
+
+it("公開の参照元は、実際の DB の読みを通しても送れる", async () => {
+  vi.mocked(phaseApi.getPhase).mockRestore();
+  dbRows = rows.filter((p) => p.id === "S").map(dbRow);
+  const context = await build();
+  await generateInlineAi(command, context, vi.fn(), undefined, "ja", key);
+  expect(counts()).toMatchObject({
+    sent: 1,
+    complete: 1,
+    cancel: 0,
+    listeners: 0,
+  });
+  expect(vi.mocked(invoke).mock.calls).toContainEqual([
+    "db_execute",
+    expect.objectContaining({
+      sql: expect.stringContaining("codex_entry_phases"),
+      params: ["S"],
+    }),
+  ]);
 });
 
 it.each(["送信口", "dispatcher"])(
