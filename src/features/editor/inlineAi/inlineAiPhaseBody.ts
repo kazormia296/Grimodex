@@ -15,7 +15,11 @@ import {
   findEffectiveOverridePhase,
   resolveApplicablePhases,
 } from "@/features/codex/context/resolveApplicablePhases";
-import { getPhase } from "@/features/codex/phaseApi";
+import { getPhase, type CodexEntryPhase } from "@/features/codex/phaseApi";
+import {
+  isPhaseExclusionPending,
+  isPhaseUnverified,
+} from "@/features/codex/phaseExclusion";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   addInlineAiBodySources,
@@ -76,11 +80,11 @@ export function assertInlineAiPhaseBodyCanSend(
     .phasesByEntry[
       documentKey.id
     ]?.find(({ id }) => id === documentKey.phaseId);
-  if (!phase || isUnknownPhaseOverride(phase.contextModeOverride)) {
+  if (!phase || phaseBodyExcluded(phase)) {
+    if (phase?.contextModeOverride === "hidden") {
+      blockPhaseBody("inlineAi.phaseBodyHidden");
+    }
     blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
-  }
-  if (phase.contextModeOverride === "hidden") {
-    blockPhaseBody("inlineAi.phaseBodyHidden");
   }
   if (phase.contentOverride === null) {
     assertSourcesVisible(captureInlineAiBodySources(documentKey));
@@ -111,12 +115,20 @@ export function captureInlineAiBodySources(
   return ids.map((phaseId) => ({ entryId: documentKey.id, phaseId }));
 }
 
+function phaseBodyExcluded(phase: CodexEntryPhase): boolean {
+  return (
+    isHiddenOrUnknownPhaseOverride(phase.contextModeOverride) ||
+    isPhaseExclusionPending(phase.id) ||
+    isPhaseUnverified(phase.id)
+  );
+}
+
 function assertSourcesVisible(ids: ReturnType<typeof readInlineAiBodySources>) {
   for (const { entryId, phaseId } of ids ?? []) {
     const phase = usePhaseStore
       .getState()
       .phasesByEntry[entryId]?.find(({ id }) => id === phaseId);
-    if (!phase || isHiddenOrUnknownPhaseOverride(phase.contextModeOverride)) {
+    if (!phase || phaseBodyExcluded(phase)) {
       blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
     }
   }
