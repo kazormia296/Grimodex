@@ -15,6 +15,7 @@ export interface RelationPathToolRow extends RelationPathRow {
 export interface RelationPathToolInput {
   readonly args: { readonly startId: unknown; readonly endId: unknown };
   readonly relations: readonly RelationPathToolRow[];
+  /** 呼び手が hidden と suppress の両方を除いた集合を渡す。 */
   readonly allowedEntryIds: ReadonlySet<string>;
   readonly names: ReadonlyMap<string, string>;
 }
@@ -23,18 +24,28 @@ interface RelationPathToolHop {
   readonly fromName: string;
   readonly toName: string;
   readonly relations: readonly {
+    /** 保存行の to は from の〈表の名前〉。 */
     readonly label: string | null;
-    readonly reversed: boolean;
+    /** 保存行の from は to の〈裏の名前〉。 */
+    readonly inverseLabel: string | null;
+    /** 保存行の from → to に対する段の向き。対称なら常に symmetric。 */
+    readonly direction: "forward" | "reverse" | "symmetric";
   }[];
 }
 
 export type RelationPathToolResult =
   | { readonly kind: "invalid_args" }
   | { readonly kind: "not_found" }
-  | { readonly kind: "no_path" }
+  /** maxHops 段以内に通れる道がない。 */
+  | { readonly kind: "no_path"; readonly maxHops: number }
   | {
       readonly kind: "paths";
-      readonly paths: readonly (readonly RelationPathToolHop[])[];
+      readonly maxHops: number;
+      readonly paths: readonly {
+        /** 露出記録用。両端を含む道の順。 */
+        readonly entryIds: readonly string[];
+        readonly hops: readonly RelationPathToolHop[];
+      }[];
       /** 露出記録用。返した道を順にたどった最初の出現順。 */
       readonly entryIds: readonly string[];
       readonly pathLimitReached: boolean;
@@ -86,22 +97,33 @@ export function runRelationPathTool({
     direction: "ignore",
   });
   if (result.kind === "endpoint_unavailable") return { kind: "not_found" };
-  if (!result.paths.length) return { kind: "no_path" };
+  const { maxHops } = SEARCH_LIMITS;
+  if (!result.paths.length) return { kind: "no_path", maxHops };
 
   const entryIds = new Set<string>();
   const paths = result.paths.map((path) => {
     for (const id of path.entryIds) entryIds.add(id);
-    return path.hops.map(({ fromId, toId, relations }) => ({
-      fromName: names.get(fromId)!,
-      toName: names.get(toId)!,
-      relations: relations.map(({ relationId, reversed }) => {
-        const { label, inverseLabel } = rowsById.get(relationId)!;
-        return { label: reversed ? inverseLabel : label, reversed };
+    const hops = path.hops.map<RelationPathToolHop>(
+      ({ fromId, toId, relations }) => ({
+        fromName: names.get(fromId)!,
+        toName: names.get(toId)!,
+        relations: relations.map(({ relationId, reversed }) => {
+          const { label, inverseLabel, directionality } =
+            rowsById.get(relationId)!;
+          const directed = reversed ? "reverse" : "forward";
+          return {
+            label,
+            inverseLabel,
+            direction: directionality === "symmetric" ? "symmetric" : directed,
+          };
+        }),
       }),
-    }));
+    );
+    return { entryIds: path.entryIds, hops };
   });
   return {
     kind: "paths",
+    maxHops,
     paths,
     entryIds: [...entryIds],
     pathLimitReached: result.pathLimitReached,
