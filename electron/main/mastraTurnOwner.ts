@@ -2193,28 +2193,36 @@ export function createMastraTurnOwner(
               normalized.entryId = entryId;
               let resolved = false;
               try {
-                const raw = await backend.dbExecute(
-                  "SELECT version FROM codex_entries WHERE id = ? AND project_id = ? LIMIT 1",
-                  [entryId, turn.projectId],
-                  "get",
-                  JSON.stringify(turn.identity),
+                const raw = await runNativeRead(
+                  () =>
+                    backend.dbExecute(
+                      "SELECT version FROM codex_entries WHERE id = ? AND project_id = ? LIMIT 1",
+                      [entryId, turn.projectId],
+                      "get",
+                      JSON.stringify(turn.identity),
+                    ),
+                  {
+                    command: "db_execute",
+                    timeoutMs: MAIN_READ_CALLER_TIMEOUT_MS.db_execute,
+                    hooks: readHooksOf(turn),
+                  },
                 );
                 const rows = (JSON.parse(raw) as { rows?: unknown }).rows;
-                const row = Array.isArray(rows) ? rows[0] : undefined;
-                normalized.baseVersion =
-                  row &&
-                  typeof row === "object" &&
-                  typeof (row as Record<string, unknown>).version === "number"
-                    ? (row as Record<string, number>).version
-                    : 0;
-                const reads = await loadReadBindings();
-                resolved = await reads.canResolveCodexEntry(
-                  readContext,
-                  entryId,
-                  turnReadBindings?.codexEntry,
-                );
+                const version: unknown = Array.isArray(rows)
+                  ? rows[0]?.version
+                  : undefined;
+                if (typeof version === "number") {
+                  normalized.baseVersion = version;
+                  const reads = await loadReadBindings();
+                  resolved = await reads.canResolveCodexEntry(
+                    readContext,
+                    entryId,
+                    turnReadBindings?.codexEntry,
+                  );
+                }
               } catch {
-                resolved = false;
+                assertActionLive(turn);
+                throw new Error("MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
               }
               assertActionLive(turn);
               if (!resolved) throw new Error("Entry not found");
