@@ -187,6 +187,11 @@ function latestEditor(): TiptapEditor {
 }
 
 const savedRaw = () => h.saves.join("\n");
+/** 開始前の本文が 1 回の保存に 1 度だけ入っていることを確かめる。 */
+const expectTypedTextSavedOnce = () => {
+  expect(h.saves).toHaveLength(1);
+  expect(savedRaw().split("UNSAVED")).toHaveLength(2);
+};
 
 function installBridge() {
   (window as unknown as { grimodex: unknown }).grimodex = {
@@ -435,7 +440,7 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
 
     view.unmount();
     await sleep(AFTER_AUTOSAVE_WAIT_MS);
-    expect(savedRaw()).toContain("UNSAVED");
+    expectTypedTextSavedOnce();
     expect(savedRaw()).not.toContain("AI の生成文");
   });
 
@@ -447,7 +452,7 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
 
     view.unmount();
     await sleep(AFTER_AUTOSAVE_WAIT_MS);
-    expect(savedRaw()).toContain("UNSAVED");
+    expectTypedTextSavedOnce();
     expect(savedRaw()).not.toContain("AI の生成文");
   });
 
@@ -460,7 +465,7 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
 
     await narrowToPhone();
     await sleep(AFTER_AUTOSAVE_WAIT_MS);
-    expect(savedRaw()).toContain("UNSAVED");
+    expectTypedTextSavedOnce();
     expect(savedRaw()).not.toContain("AI の生成文");
   });
 
@@ -474,7 +479,7 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
 
     await narrowToPhone();
     await sleep(AFTER_AUTOSAVE_WAIT_MS);
-    expect(savedRaw()).toContain("UNSAVED");
+    expectTypedTextSavedOnce();
     expect(savedRaw()).not.toContain("AI の生成文");
   });
 
@@ -510,7 +515,7 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
 
     await finishToDiff();
     await sleep(AFTER_AUTOSAVE_WAIT_MS);
-    expect(savedRaw()).toContain("UNSAVED");
+    expectTypedTextSavedOnce();
     expect(savedRaw()).not.toContain("AI の生成文");
   });
 });

@@ -192,6 +192,7 @@ release は冪等で、**終了の証拠は `released === true`（`activeOwnSave
 
 ## 9. 未確認（実装時に確かめる）
 
+- 画面外にした行が DOM から外れた時点で、開始前に打った本文が保存済みかは未確認。
 - 実機の IME（変換中の遅延適用・延期・flush の composition の確定）。repo に IME の試験は無い。
 - 伏線 mark の dispatch の writable ref の更新時期（推測）。web 経路の追従保存が連鎖しないこと（version が変わらなければ止まる見込み）。
 - ~~`persistTextPatch` の content の確定点、`snippetStore.update` 前後に await が無いこと、project 段が窓内の入力を巻き戻さないこと。~~ **PR-4 で確認済み（EAR-17）：** 確定点は `persistTextPatch` の先頭（content は呼び手の `contentRef.current`）、`snippetStore.update` は `updateSnippet` を同期で呼ぶ。project 段が窓内の入力を戻さないことは実 Chromium の試験（`codexContentFocusAutosave`／`snippetContentFocusAutosave`）で確認。
