@@ -586,3 +586,75 @@ it.each(["公開の取り消し", "非表示のやり直し"])(
     expect(isPhaseUnverified("S")).toBe(false);
   },
 );
+
+function holdThenFailReadback() {
+  const entered = gate();
+  const hold = gate();
+  vi.mocked(api.updatePhase).mockImplementationOnce(async (id, patch, opts) => {
+    entered.open();
+    await hold.wait;
+    const fields = Object.fromEntries(
+      Object.entries(patch).filter(([, value]) => value !== undefined),
+    );
+    const written = commit(opts.baseVersion, fields);
+    throw new PhaseEntryWriteUnverifiedError(
+      id,
+      written.version,
+      new Error("読込失敗"),
+    );
+  });
+  return { entered: entered.wait, open: hold.open };
+}
+
+async function settle() {
+  for (let i = 0; i < 50; i++) await Promise.resolve();
+}
+
+// 書込みの途中に始めた読込みは、書込み前の行を控えたまま、確定後の読み直しの
+// 失敗の後に返す。出し直しの読込みは失敗させ、印と隠す行が残ることを見る。
+async function readLateAcrossFailedReadback(start: () => Promise<unknown>) {
+  const hold = holdThenFailReadback();
+  const done = start();
+  await hold.entered;
+  const late = gate();
+  vi.mocked(api.listPhasesByEntry)
+    .mockImplementationOnce(async () => {
+      const beforeWrite = [db];
+      await late.wait;
+      return beforeWrite;
+    })
+    .mockRejectedValue(new Error("読込失敗"));
+  const loading = store().loadPhasesForEntry("entry");
+  hold.open();
+  await done;
+  expect(isPhaseUnverified("S")).toBe(true);
+  expect(row()).toMatchObject(hidden);
+  late.open();
+  await loading;
+  await settle();
+  expect(isPhaseUnverified("S")).toBe(true);
+  expect(row()).toMatchObject({ ...hidden, version: db.version });
+  expectBlocked("phaseBodyHidden");
+}
+
+it("隠す向きの undo の書込みの途中に始めた読込みは、確定後の読み直しの失敗の後に返っても、隠す行と印を変えない", async () => {
+  await readLateAcrossFailedReadback(await prepare("公開の取り消し"));
+});
+
+it("隠す向きの updatePhase の書込みの途中に始めた読込みは、確定後の読み直しの失敗の後に返っても、隠す行と印を変えない", async () => {
+  await readLateAcrossFailedReadback(() => store().updatePhase("S", hidden));
+});
+
+it("一覧に無い Phase の確定後の読み直しが失敗した時も、確かめられない印を付けて null を返す", async () => {
+  usePhaseStore.setState({ phasesByEntry: {} });
+  failReadback();
+  const result = await store().updatePhase("S", hidden, {
+    baseVersion: db.version,
+  });
+  expect(result).toBeNull();
+  expect(isPhaseUnverified("S")).toBe(true);
+  expect(toast.error).not.toHaveBeenCalled();
+  expect(stacks()).toEqual([0, 0]);
+  show({ ...db, ...visible });
+  expectBlocked("phaseVisibilityUnavailable");
+});
