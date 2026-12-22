@@ -10,7 +10,10 @@ import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
 import { sendAgentMessage } from "@/features/chat/chatApi";
 import { debugLog } from "@/lib/debugLog";
 import * as tauri from "@/lib/tauri";
-import { createChatResearchSubagentHandler } from "./chatAgentToolHandlers";
+import {
+  alreadyInjectedCodexEntryResult,
+  createChatResearchSubagentHandler,
+} from "./chatAgentToolHandlers";
 
 const gate = vi.hoisted(() => ({ notify: false }));
 vi.mock("./agentRunNotifyAvailability", () => ({
@@ -215,6 +218,75 @@ it("停止の合図が立っていなければ、停止の名前の例外も記�
   expect(log.mock.calls.map((call) => call[1])).toEqual([
     "read_failed tool=run_research kind=Error",
   ]);
+});
+
+/** 文字列にできない引数。JSON から届く形（toString が関数でない）と、prototype のない循環する値。 */
+const unstringableArgs = [
+  ["toString が関数でないオブジェクト", () => ({ toString: 1 })],
+  [
+    "prototype のない循環する値",
+    () => {
+      const value: Record<string, unknown> = Object.create(null);
+      value["self"] = value;
+      return value;
+    },
+  ],
+] as const;
+
+it.each(unstringableArgs)(
+  "run_research の task が%sでも、固定文の返答で親の turn は続く",
+  async (_label, make) => {
+    const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+    const run = handler(vi.fn().mockRejectedValue(new Error("unused")));
+    const executeTool = vi.fn<AgentLoopOptions["executeTool"]>(
+      (name, id, args) => run(name, id, args)!,
+    );
+    const sendToLLM = vi
+      .fn<AgentLoopOptions["sendToLLM"]>()
+      .mockResolvedValueOnce({
+        blocks: [
+          {
+            type: "tool_use",
+            name: "run_research",
+            id: "child",
+            input: { task: make() },
+          },
+        ],
+        stopReason: "tool_use",
+      })
+      .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+    await runAgentLoop({
+      messages: [],
+      tools: AGENT_TOOLS,
+      tokenBudget: 8000,
+      sendToLLM,
+      executeTool,
+      onProgress: vi.fn(),
+      onTextChunk: vi.fn(),
+      callLimitMessage: "",
+      tokenBudgetMessage: "",
+    });
+    expect(sendToLLM.mock.calls[1]![0]).toContainEqual({
+      role: "tool_result",
+      toolUseId: "child",
+      content: `Error: ${failed}`,
+      isError: true,
+    });
+    expect(log.mock.calls.map((call) => call[1])).toEqual([
+      "read_failed tool=run_research kind=TypeError",
+    ]);
+  },
+);
+
+it("get_codex_entry の id が文字列にできない時は、注入済みの判定を null で返して道具の本体へ回す", () => {
+  expect(
+    alreadyInjectedCodexEntryResult(
+      "get_codex_entry",
+      "c",
+      { id: { toString: 1 } },
+      new Set(["x"]),
+    ),
+  ).toBeNull();
 });
 
 // 記録モジュールの差し替えは、この試験で最後に行う（後ろの試験へ残さない）。

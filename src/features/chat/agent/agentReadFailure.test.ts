@@ -337,3 +337,14 @@ it("静止でなければ、取消しの code の読みも記録は 1 行にな�
     "read_failed tool=get_scene kind=Error",
   ]);
 });
+
+it("get_codex_entry の id が文字列にできない時も、固定文の返答と記録 1 行で続く", async () => {
+  const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+  const result = await executeTool("get_codex_entry", "c", {
+    id: { toString: 1 },
+  });
+  expect(result).toMatchObject({ error: failed, summary: summary() });
+  expect(log.mock.calls.map((call) => call[1])).toEqual([
+    "read_failed tool=get_codex_entry kind=TypeError",
+  ]);
+});

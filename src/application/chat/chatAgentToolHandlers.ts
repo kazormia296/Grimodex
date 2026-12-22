@@ -197,7 +197,13 @@ export function createChatResearchSubagentHandler({
     toolCallId: string,
     params: Record<string, unknown>,
   ): Promise<ToolResult> => {
-    const task = String(params?.["task"] ?? "").trim();
+    let task: string;
+    try {
+      task = String(params?.["task"] ?? "").trim();
+    } catch (error) {
+      // 文字列にできない task も、読みの失敗と同じ固定文で返し、親の turn を続ける。
+      return researchFailure(toolCallId, error);
+    }
     if (!task) {
       const msg = "run_research requires a non-empty 'task'.";
       return {
@@ -418,7 +424,13 @@ export function alreadyInjectedCodexEntryResult(
   fullyInjectedIds: ReadonlySet<string>,
 ): ToolResult | null {
   if (name !== "get_codex_entry") return null;
-  const id = String(params?.["id"] ?? "");
+  let id: string;
+  try {
+    id = String(params?.["id"] ?? "");
+  } catch {
+    // 文字列にできない id は注入済みかどうかを判定できない。道具の本体へ回し、そこで固定文の返答にする。
+    return null;
+  }
   if (!id || !fullyInjectedIds.has(id)) return null;
   const note =
     "This entry is already fully injected in the system prompt — refer to the 登場キャラクター・設定情報 section above (id, aliases, summary, custom details, full body are all there). Do not call get_codex_entry on this id again.";
