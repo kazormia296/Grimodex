@@ -8,13 +8,18 @@ import {
 } from "./externalMountNetwork.js";
 import type { MountLocationDeps } from "./externalMountNetwork.js";
 
-const mount = (id: number, point: string, fsType: string): string => {
+const mount = (
+  id: number,
+  point: string,
+  fsType: string,
+  source = "source",
+): string => {
   const encoded = point
     .replace(/\\/g, "\\134")
     .replace(/ /g, "\\040")
     .replace(/\t/g, "\\011")
     .replace(/\n/g, "\\012");
-  return `${id} ${id - 1} 98:0 / ${encoded} rw - ${fsType} source rw`;
+  return `${id} ${id - 1} 98:0 / ${encoded} rw - ${fsType} ${source} rw`;
 };
 
 const linuxDeps = (mountInfo: string): MountLocationDeps => ({
@@ -87,6 +92,9 @@ describe("classifyMountLocation on Linux", () => {
       "fuse.gvfsd-fuse",
       "fuse.glusterfs",
       "fuse.curlftpfs",
+      "fuse.kio-fuse",
+      "fuse.ceph-fuse",
+      "fuse.ceph",
     ];
     const table = [
       mount(1, "/", "ext4"),
@@ -111,6 +119,99 @@ describe("classifyMountLocation on Linux", () => {
     }
     await expect(
       classifyMountLocation("/unknown-fuse/book.md", deps),
+    ).resolves.toBe("local");
+  });
+
+  it.each([
+    ["https", "https://dav.example.test/books"],
+    ["http", "http://dav.example.test/books"],
+    ["upper-case HTTPS", "HTTPS://dav.example.test/books"],
+    ["mixed-case Http", "Http://dav.example.test/books"],
+  ] as const)(
+    "treats a fuse mount with no subtype and an %s source as network (davfs2 shape)",
+    async (_label, source) => {
+      const deps = linuxDeps(mount(1, "/dav", "fuse", source));
+      await expect(classifyMountLocation("/dav/book.md", deps)).resolves.toBe(
+        "network",
+      );
+    },
+  );
+
+  it.each([
+    ["a source without the double slash", "https:/dav.example.test/books"],
+    [
+      "a source with a prefix before the scheme",
+      "x-https://dav.example.test/books",
+    ],
+    ["a non-URL source", "vault"],
+  ] as const)(
+    "keeps a fuse mount with no subtype local for %s",
+    async (_label, source) => {
+      const deps = linuxDeps(mount(1, "/vault", "fuse", source));
+      await expect(classifyMountLocation("/vault/book.md", deps)).resolves.toBe(
+        "local",
+      );
+    },
+  );
+
+  it("reads a row with an empty mount source without rejecting the table", async () => {
+    // mount 元が空の行は、空白が続く形で出る。その行だけを空の mount 元として読む。
+    const deps = linuxDeps(
+      [
+        mount(1, "/", "ext4"),
+        mount(2, "/empty-fuse", "fuse", ""),
+        mount(3, "/empty-nfs", "nfs4", ""),
+        mount(4, "/net", "nfs4"),
+      ].join("\n"),
+    );
+    await expect(classifyMountLocation("/a.md", deps)).resolves.toBe("local");
+    await expect(classifyMountLocation("/empty-fuse/b.md", deps)).resolves.toBe(
+      "local",
+    );
+    await expect(classifyMountLocation("/empty-nfs/c.md", deps)).resolves.toBe(
+      "network",
+    );
+    await expect(classifyMountLocation("/net/d.md", deps)).resolves.toBe(
+      "network",
+    );
+  });
+
+  it("keeps fuse types outside the network list local; the URL rule applies only to a fuse mount with no subtype", async () => {
+    const localTypes = [
+      "fuseblk",
+      "fuse.Example.AppImage",
+      "fuse.gocryptfs",
+      "fuse.encfs",
+      "fuse.cryfs",
+      "fuse.veracrypt",
+      "fuse.portal",
+      "fuse.mergerfs",
+    ];
+    const table = [
+      mount(1, "/", "ext4"),
+      ...localTypes.map((fsType, index) =>
+        mount(index + 2, `/local-${index}`, fsType),
+      ),
+      // URL による判定は、subtype の無い fuse（davfs2）の行だけに効く。
+      mount(20, "/blk-url", "fuseblk", "https://dav.example.test/books"),
+      mount(
+        21,
+        "/crypt-url",
+        "fuse.gocryptfs",
+        "https://dav.example.test/books",
+      ),
+    ].join("\n");
+    const deps = linuxDeps(table);
+    for (const [index] of localTypes.entries()) {
+      await expect(
+        classifyMountLocation(`/local-${index}/book.md`, deps),
+      ).resolves.toBe("local");
+    }
+    await expect(classifyMountLocation("/blk-url/book.md", deps)).resolves.toBe(
+      "local",
+    );
+    await expect(
+      classifyMountLocation("/crypt-url/book.md", deps),
     ).resolves.toBe("local");
   });
 
@@ -170,6 +271,10 @@ describe("classifyMountLocation on Linux", () => {
     ["empty table", ""],
     ["malformed table", "not mountinfo"],
     ["uninterpretable row", "1 2 3 / /mnt rw - ext4"],
+    [
+      "row with a source but no super options",
+      "1 0 98:0 / /mnt rw - ext4 /dev/x",
+    ],
     ["one bad row among good rows", `${mount(1, "/", "ext4")}\ngarbage`],
     ["no matching mount", mount(1, "/other", "ext4")],
   ] as const)("returns unknown for %s", async (_label, table) => {

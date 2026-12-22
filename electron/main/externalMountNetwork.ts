@@ -39,7 +39,19 @@ const NETWORK_FS_TYPES = new Set([
   "fuse.gvfsd-fuse",
   "fuse.glusterfs",
   "fuse.curlftpfs",
+  // KDE（Dolphin）の共有（kio-fuse）と、ceph-fuse の共有（fuse.ceph と、起動名から見込まれる
+  // fuse.ceph-fuse）。種類名はソースの読みによる（実機の mountinfo での表示は未確認）。
+  "fuse.kio-fuse",
+  "fuse.ceph-fuse",
+  "fuse.ceph",
 ]);
+
+/**
+ * 種類がちょうど `fuse`（subtype の無い fuse）で、mount 元が http(s) の URL の行を共有とする。davfs2 の
+ * mount がこの形になる（ソースの読み。実機の表示は未確認）。`fuse` を一覧に入れると subtype の無い
+ * fuse の mount がすべて network になるため、一覧ではなく mount 元で判定する。
+ */
+const URL_MOUNT_SOURCE = /^https?:\/\//i;
 
 function decodeMountPoint(value: string): string {
   return value.replace(/\\(040|011|012|134)/g, (_, code: string) => {
@@ -58,7 +70,11 @@ function decodeMountPoint(value: string): string {
   });
 }
 
-type Mount = readonly [mountPoint: string, fsType: string];
+/**
+ * mountinfo の 1 行。mountPoint は解読後の path、fsType は「-」の後の 1 番目、
+ * source は 2 番目（空のことがある）。
+ */
+type Mount = readonly [mountPoint: string, fsType: string, source: string];
 
 /** 解釈できない行が 1 つでもあれば null（表全体を unknown にする）。 */
 function parseMountInfo(mountInfo: string): Mount[] | null {
@@ -68,16 +84,18 @@ function parseMountInfo(mountInfo: string): Mount[] | null {
     const separator = line.indexOf(" - ");
     if (separator < 0) return null;
     const mountFields = line.slice(0, separator).trim().split(/\s+/);
+    // fstype・mount 元・super options は空白 1 つずつで区切られる。mount 元が空の行は空白が続くので、
+    // 連続する空白をまとめずに区切る。
     const fsFields = line
       .slice(separator + 3)
       .trim()
-      .split(/\s+/);
+      .split(" ");
     if (mountFields.length < 6 || fsFields.length < 3 || !fsFields[0]) {
       return null;
     }
     const mountPoint = decodeMountPoint(mountFields[4]);
     if (!mountPoint.startsWith("/")) return null;
-    mounts.push([mountPoint, fsFields[0]]);
+    mounts.push([mountPoint, fsFields[0], fsFields[1]]);
   }
   return mounts.length > 0 ? mounts : null;
 }
@@ -98,7 +116,7 @@ function classifyLinuxPath(
 ): MountLocation {
   if (!absPath.startsWith("/") || !mounts) return "unknown";
   let matched = false;
-  for (const [mountPoint, fsType] of mounts) {
+  for (const [mountPoint, fsType, source] of mounts) {
     if (
       mountPoint === "/" ||
       absPath === mountPoint ||
@@ -106,6 +124,7 @@ function classifyLinuxPath(
     ) {
       matched = true;
       if (NETWORK_FS_TYPES.has(fsType)) return "network";
+      if (fsType === "fuse" && URL_MOUNT_SOURCE.test(source)) return "network";
     }
   }
   return matched ? "local" : "unknown";
