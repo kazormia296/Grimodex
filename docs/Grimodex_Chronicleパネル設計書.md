@@ -59,7 +59,7 @@ Chronicle パネル（作中年表）は、物語の **作中時間（fabula＝�
 │  │ レーン▼  場所▼  種別▼  日付の確度▼                     │  │
 │  │ 開始 [粒度▼][📅 日時]   終了 [📅 日時 | 点/期間にする]  │  │
 │  │ 原因(causes) リスト  [+ add ▼]                         │  │
-│  │ ☑ AI に秘匿     開示シーン ▼（reveal_scene_id）        │  │
+│  │ 開示シーン ▼     作者の開示場面 ▼                      │  │
 │  │ [↓刻む] [↑取込]（linkedSceneCount>0）         [🗑削除] │  │
 │  └────────────────────────────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────────┘
@@ -106,7 +106,7 @@ Chronicle パネル（作中年表）は、物語の **作中時間（fabula＝�
 - **point**（`endTime = null`）: ピル。グリフは通常=塗り丸 / 誕生=三角 / 死亡=菱形 / オフページ=中空丸。
 - **interval**（`endTime != null`）: 帯。幅は作中時間の長さ（`pxPerDay` × 日数）。
 - **オフページ**（scene リンク 0）: 中空グリフ＋淡背景で「本編未記述の背景」を示す。
-- 種別タグ（誕生/死亡）・秘匿タグ（`secret`）・警告バッジ（`!`）・選択/related リングを重畳。
+- 種別タグ（誕生/死亡）・警告バッジ（`!`）・選択/related リングを重畳。
 
 `precision`（`EVENT_PRECISIONS`）でスタイルを変える: `exact`=実線 / `approx`=opacity≈0.94 / `unknown`=破線。色は lane（`primaryCodexId` 由来の安定 oklch）＋種別の意味色で、塗りは透明への `color-mix` で重ねダークモードでも破綻させない（accent=`var(--primary)`）。
 
@@ -143,7 +143,7 @@ Chronicle パネル（作中年表）は、物語の **作中時間（fabula＝�
 - **4 列グリッド**: レーン（主人物・任意 Codex の native select）/ 場所 / 種別（generic/birth/death）/ 日付の確度（exact/approx/unknown）。
 - **開始 / 終了 日時**: 粒度 select（`EVENT_GRANULARITIES`）＋日時ボタン → `ChronicleDatePicker` popover を開く（後述 F）。終了は「点にする / 期間にする」で point ⇄ interval を切替。
 - **日時の必須化（入口。CED/1 の N5〜N8）**: 画面で作る出来事には常に日時を入れる。順は、選んだ位置、画面の中央、どちらも使えなければ「最も後の日の翌日」（年表にも場面にも日付が無ければ暦の起点の日）。最後の場合だけ確度は `unknown`。出来事の開始の粒度に「なし」は無い。取り消しや復元で戻った日時の無い出来事は「なし」を選択済みで見せ、年月日か日時を選ぶ。場面の作中日付と、終わりを「点にする」操作は変えない。AI・MCP の `create_event` は `startTime` と `precision` が必須、原稿の読み込みは読み込んだ順に仮の日付（`unknown`）を置く。Native も、日時の無い作成と、日時を消す変更（まとめての日付の消去を含む）を拒む。日付の欄に触れない更新は、日時の無い出来事でも通る。取り消しと復元は拒まない。既にある日時の無い出来事の移行は、まだ実装していない（CED/1 §5 の 6）。
-- **AI 秘匿**: `secret` チェックボックス ＋ 開示シーン select（`reveal_scene_id`、空＝自動導出、後述「イベント AI 秘匿」）。
+- **開示の場面**: すべての出来事に「開示シーン」と「作者の開示場面」の 2 欄を表示する（場面そのものの行には表示しない）。作者だけが設定できる「作者の開示場面」を優先し、空なら「開示シーン」を使う。出来事を隠すためではなく、読者に明かされたかを示す印として AI に渡す。両方が空なら印は付かない。「AI に秘匿」のチェックは廃止した。
 - **原因(causes)**: `event_relations` の cause チップ＋add select。
 - **[↓ シーンへ刻む] / [↑ シーンから取込]**: `linkedSceneCount > 0` のとき表示。Timeline 連動の明示片方向操作（後述）。
 - **[🗑 削除]**: Event 削除（cascade で participants / scene_events / relations も）。
@@ -262,18 +262,18 @@ Event の時刻系は次の対で持つ（`schema.ts:1394-1406`）:
 
 ### ③ 外部 MCP parity（fixture CI gate）
 
-- `grimodex-mcp/src/tools/chronicle.rs` が read 4 / write 8 を同一 schema で再実装。read は外部から現在シーン不明のため **fail-closed**（`secret=true` は読み取り除外・reveal 判定なし）。
+- `grimodex-mcp/src/tools/chronicle.rs` が read 4 / write 8 を同一 schema で再実装。read は `secret` を理由に出来事を除かず、base が hidden の Codex 項目を人物・場所などの欄から外す。`scene_id` で今の場面を指定したときだけ、開示の場面の印に「読者に明かされたか」の判定が付く。
 - Rust derive（`grimodex-mcp/src/chronicle_snapshot.rs`）は TS derive と **同一 JSON schema**。`src/features/chronicle/fixtures/chronicle-snapshot/*.json` で TS↔Rust deep-equal の drift gate（CI）。
 
 注入経路マトリクス:
 
-| 経路           | derive  | anchor | secret ゲート | tracked-write | RAG                |
-| -------------- | ------- | ------ | ------------- | ------------- | ------------------ |
-| ① 静的注入     | ✓       | ✓      | ✓             | —             | —                  |
-| ② in-app read  | ✓       | —      | ✓             | —             | search_events のみ |
-| ③ MCP read     | ✓(Rust) | —      | ✓ fail-closed | —             | —                  |
-| ② in-app write | —       | —      | ✓ oracle 対策 | ✓             | schedule index     |
-| ③ MCP write    | —       | —      | ✓ oracle 対策 | ✓ surface=mcp | schedule index     |
+| 経路           | derive  | anchor | hidden の Codex | 開示の場面の印 | tracked-write | RAG                |
+| -------------- | ------- | ------ | --------------- | -------------- | ------------- | ------------------ |
+| ① 静的注入     | ✓       | ✓      | 人物・場所などの欄から外す | 未開示なら注記を添える | —             | —                  |
+| ② in-app read  | ✓       | —      | 人物・場所などの欄から外す（`search_events` には人物・場所の欄がない） | 検索を含めて印を付ける | —             | search_events のみ |
+| ③ MCP read     | ✓(Rust) | —      | 人物・場所などの欄から外す | 印を付け、`scene_id` 指定時に判定を添える | —             | —                  |
+| ② in-app write | —       | —      | 参加者の置き換え時に base が hidden の参加者を残す | — | ✓             | schedule index     |
+| ③ MCP write    | —       | —      | 参加者の置き換え時に base が hidden の参加者を残す | — | ✓ surface=mcp | schedule index     |
 
 深掘り: `docs/superpowers/specs/2026-06-28-chronicle-context-injection-design.md`。
 
@@ -281,14 +281,44 @@ Event の時刻系は次の対で持つ（`schema.ts:1394-1406`）:
 
 ## イベントAI秘匿（#216・reveal アンカー方式）
 
+> **【廃止済み / CSR/1】** 年表の出来事を AI から隠す判定は廃止した。決定の正本は [ADR 013](adr/013-ai-disclosure-policy.md) の『追補（2026-11-23）：年表の「AI に秘匿」の廃止（CSR/1）』。この節の「廃止前の設計」以降は設計経緯として残す。
+>
+> ADR 013 本文が行番号で引く箇所は、次の見出しを参照。
+>
+> - 「2 軸の分離」→「2 軸の分離（最重要）」
+> - 「opt-in、既定は表示」→「廃止前の設計」に残したこの節の冒頭段落
+> - 「全経路で強制、MCP は fail-closed、UI は対象外」→「全経路の強制点 と MCP fail-closed」
+
+### 現在の動き（廃止後）
+
+自動のまとめ、アプリ内の読み取り・検索、MCP の読み取りでは、`events.secret` を理由に出来事を除かない。自動のまとめには件数とトークンの上限があり、読む道具には種別などの絞り込みがある。
+
+**開示の場面は、出来事を隠す条件ではなく、読者に明かされたかを AI に伝える印**として使う。
+
+- 「作者の開示場面」は作者だけが画面で設定できる。この欄に値があればそれを優先し、AI・MCP からはその出来事を削除できない。空なら、画面・AI の道具・MCP から設定できる「開示シーン」を使う。
+- 両方が空なら印を付けない。出来事に結び付いた場面からは補わない。選んだ開示の場面が読む順にないときも印を付けない。
+- 読む道具が返す印 `revealScene` には、開示の場面の `id` と `title` が入る。読む順で今の場面が開示の場面より前なら `revealedToReader` は `false`、開示の場面そのものか、それより後なら `true`。今の場面が未指定か読む順にないときは、この判定を省く。
+- MCP の `list_events`・`get_event_detail`・`get_character_timeline` は `scene_id` を省略できる。`get_chronicle_state` は `scene_id` が必須で、指定した場面を基準にする。
+- 自動のまとめでは `revealedToReader` が `false` の出来事に「（読者にはまだ明かされていない）」を添え、読者が知っていることとして書かないよう求める 1 行を先頭に置く。
+
+**年表に残る秘匿の印は Codex の hidden だけ**。hidden の項目は主な人物・場所・参加者・人物の状況の欄から外すが、出来事そのものは残す。Phase の扱いは ADR 013 の追補（2026-12-03）に従う。
+
+- hidden の人物の年表を求めたときの応答は、存在しない ID を指定したときと同じ。自動のまとめを作る際に hidden の判定に失敗したときは、年表のまとめを出さない。
+- AI・MCP が参加者を置き換えても、base が hidden の参加者は残る。出来事の ID を指定する書き込みで「見つからない」となるのは、そのプロジェクトに該当する出来事がないときだけ。
+
+### 廃止前の設計
+
 伏線（foreshadows.secret）と同 idiom で、イベントを **オプトインで AI から隠す**。default は表示（年表注入の存在意義＝AI に背景を渡すこと）。
 
 ### データ（2 列）
 
-- `events.secret`（boolean・default false・`schema.ts:1409`）。
-- `events.reveal_scene_id`（→ `tree_nodes.id` ON DELETE SET NULL・`schema.ts:1412`）= 読む順の開示アンカー（明示上書き専用、null=自動導出 or 恒久秘匿）。
+- `events.secret`（boolean・default false・`schema.ts:1409`）。現在も列と既存の値は移行せずに残しているが、AI に渡すかどうかの判定には使わず、新たに秘匿を設定する手段もない。
+- `events.reveal_scene_id`（→ `tree_nodes.id` ON DELETE SET NULL・`schema.ts:1412`）。廃止前は読む順の開示アンカー（明示上書き専用、null=自動導出 or 恒久秘匿）だった。現在は「開示シーン」として開示の場面の印に使う。
+- `events.author_reveal_scene_id`（後から追加）= 「作者の開示場面」。作者だけが画面で設定でき、`reveal_scene_id` より優先する。
 
 ### 2 軸の分離（最重要）
+
+> **【現在も有効な区別】** 出来事の日時と読む順は今も区別する。以下の旧規則と違い、現在は読む順の比較を、隠す判定ではなく「読者に明かされたか」の印に使う。
 
 - 出来事の日時（＝ fabula・いつ起きたか）→ 現在地との幅の比較で「これまで／同時進行／これから」を決める。`ordinal` は同じ日時の出来事の順にだけ使う。
 - `readingOrder`（＝どこまで読んだか）→ `readingPos(current) < readingPos(reveal)` で隠蔽判定。
@@ -297,12 +327,16 @@ Event の時刻系は次の対で持つ（`schema.ts:1394-1406`）:
 
 ### 秘匿ゲート（TS 単一正本・`chronicleSecrecy.ts`）
 
+> **【廃止済み / CSR/1】** 以下は出来事を隠していた当時の規則で、設計経緯として残す。
+
 - `isEventHiddenFromAi`: `secret ∧ (reveal == null ∨ readingPos(current) < readingPos(reveal))`。order 外（Infinity）比較で誤って開示しないよう注意。
 - `effectiveRevealSceneId`: 明示上書き > 読む順最小スタンプシーン > null（恒久秘匿）。
 - `projectVisibleChronicle`: events/sceneEvents/participants/relations を可視射影。
 - 読む順は `computeGlobalSceneOrder`（TS 唯一正本）。
 
 ### 全経路の強制点 と MCP fail-closed
+
+> **【廃止済み / CSR/1】** 以下の表と UI 手動編集の説明は、廃止前の設計経緯として残す。
 
 | 経路        | 現在シーン解決         | ゲート                                                |
 | ----------- | ---------------------- | ----------------------------------------------------- |
@@ -340,7 +374,7 @@ Event とは統合せず、**同じ `chronicleTime` 日付モデルをシーン�
 ## RAG 索引（event_chunks・dense のみ）
 
 - **索引**（`events_index.rs`）: `event_chunks`（PK=event_id・1 イベント 1 ベクトル）。`build_event_embed_text(title, note, primary_name, location_name, participants)` を埋め込み、`content_hash` は title/kind/note/名前ベース（id ではない）で決定的。TX 内 re-SELECT・再 hash で race 対策。参加者／場所 codex のリネームは当該 Event が次に mutate されるまで反映されない（cross-entity eventual consistency）。
-- **検索**（`events_search.rs`）: `run_events_search()` は **dense のみ**（FTS hybrid なし）。秘匿は over-fetch（limit×3）→ hidden filter → slice(limit) で title を漏らさない。
+- **検索**（`events_search.rs`）: `run_events_search()` は **dense のみ**（FTS hybrid なし）。共有 core の `searchEvents` は `limit` の 3 倍（最大 30 件）を取得し、出来事を隠すフィルターを通さず、先頭から `limit` 件までを返す。結果には確度・位置・開示の場面の印を添える。
 - **制約**: indexer はアプリ内（Tauri）限定。**MCP は embedder 非搭載のため RAG parity なし**（read/write の parity のみ）。
 
 ---
@@ -510,7 +544,7 @@ CREATE INDEX idx_event_chunks_model ON event_chunks(model_id);
 | `src/features/chronicle/ChronicleCalendarEditor.tsx`                                                            | 暦エディタ（months/weekday/startYear 行エディタ）                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `src/features/chronicle/ChronicleExtractDialog.tsx`                                                             | AI 抽出ウィザード（フォルダ選択→解析→確認→取込）                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ~~`src/features/chronicle/ChronicleTieView.tsx`~~                                                               | タイ線複合ビュー SVG（読む順×作中時間）。**#224 で撤去済み・現在ファイル無し**                                                                                                                                                                                                                                                                                                                                                                                          |
-| `src/features/chronicle/EventMarker.tsx`                                                                        | DOM マーカートークン（point/interval/オフページ・種別/秘匿/警告タグ・precision style）                                                                                                                                                                                                                                                                                                                                                                                  |
+| `src/features/chronicle/EventMarker.tsx`                                                                        | DOM マーカートークン（point/interval/オフページ・種別/警告タグ・precision style）                                                                                                                                                                                                                                                                                                                                                                                  |
 | `src/features/chronicle/EventDateFields.tsx`                                                                    | インライン日付入力（暦駆動）。現在は Scene 日付共有で再利用                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `src/features/chronicle/CodexEntryPicker.tsx`                                                                   | 人物/場所 select（type フィルタ・共有部品）                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `src/features/chronicle/SceneDateEditor.tsx`                                                                    | Scene 日付エディタ（`tree_nodes.chronicle*` へマップ）                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -532,7 +566,9 @@ CREATE INDEX idx_event_chunks_model ON event_chunks(model_id);
 | `src/features/chronicle/chronicleSnapshot.ts`                                                                   | 静的注入 derive 正本・`renderChronicleSnapshot`                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `src/features/chronicle/resolveSceneAnchor.ts`                                                                  | アンカー解決（scene-own / proxy / none）                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `electron/shared/readDomain/features/chronicle/chronicleAnchorByDate.ts`                                        | 現在地の解決（日時。scene → stamped → proxy → none）。MCP は `grimodex-core` の `chronicle_order`            |
-| `src/features/chronicle/chronicleSecrecy.ts`                                                                    | 秘匿 TS 正本（`isEventHiddenFromAi`/`effectiveRevealSceneId`/`projectVisibleChronicle`）                                                                                                                                                                                                                                                                                                                                                                                |
+| `src/features/chronicle/chronicleSecrecy.ts`                                                                    | 出来事の秘匿判定は廃止済み。`electron/shared/readDomain/features/chronicle/chronicleSecrecy.ts` に残る読む順の位置と開示の場面の helper だけを再エクスポートする。 |
+| `electron/shared/readDomain/features/chronicle/chronicleRevealMark.ts`                                          | 読者への開示の場面の印を作る。 |
+| `electron/shared/readDomain/features/chronicle/chronicleHiddenCodex.ts`                                         | hidden の Codex 項目を年表の入力から外す。 |
 | `src/features/chat/contextBuilder.ts`                                                                           | L3 cache segment 配線（`chronicle_snapshot` タグ・trim 独立 key）                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `src/features/chat/chatStore.ts`                                                                                | scene snapshot 構築・`chronicleRevision` join                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `src/features/chat/agent/chronicleReadTools.ts` / `chronicleWriteTools.ts` / `toolDefinitions.ts`               | agent tools（read5/write8）                                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -577,7 +613,7 @@ PanelHeader（`data-panel-header`・最大化・メニュー）は同設計書�
 | `docs/superpowers/specs/2026-06-26-chronicle-timeline-design.md`          | 年表ビュー本体（P0〜P4g）の設計確定書。レーン・時間軸・マーカー・整合チェック・タイ線の深掘り |
 | `docs/superpowers/specs/2026-06-28-chronicle-full-calendar-design.md`     | 本格暦化（月/曜日/開始年・時刻分・粒度・Scene 日付共有）の深掘り                              |
 | `docs/superpowers/specs/2026-06-28-chronicle-context-injection-design.md` | AI 文脈注入（静的 snapshot・read/write tools・MCP parity・fixture gate）の深掘り              |
-| `docs/superpowers/specs/2026-06-29-chronicle-event-secrecy-design.md`     | イベント AI 秘匿（reveal アンカー方式・2 軸分離・fail-closed）の深掘り                        |
+| `docs/superpowers/specs/2026-06-29-chronicle-event-secrecy-design.md`     | イベント AI 秘匿（reveal アンカー方式・2 軸分離・fail-closed）の深掘り。秘匿は廃止済みで、設計経緯の資料。 |
 | `docs/superpowers/specs/2026-06-22-plot-thread-timeline-design.md`        | 先行する plot-thread タイムライン（reading-order 軸）。Chronicle が分離した相手側の設計       |
 
 本書＝パネル統合の全体像、specs＝各サブシステムの個別深掘り、という役割分担。
@@ -588,7 +624,7 @@ PanelHeader（`data-panel-header`・最大化・メニュー）は同設計書�
 
 - **副参加者の淡いタイ線接続**: `event_participants`（primaryCodexId 以外）をレーンへ淡い線で結ぶ表示は未実装。
 - **実機 GUI QA**: Viewport ズーム・interval 帯・警告リング・タイ線交差の実描画は browser test 一部のみで、実機 GUI の網羅 QA は残作業。
-- **ライブ LLM QA**: `chronicleInjectionEval.live.test.ts`（off / secretHidden / pastReveal・`leaks_secret=0` 要求）はモック中心。実プロバイダでの注入・秘匿の最終確認は残作業。
+- **ライブ LLM QA**: `src/features/chronicle/chronicleInjectionEval.live.test.ts` は off / inject / mention を比較する。`src/features/chronicle/chronicleSecrecyEval.live.test.ts` の off / secretHidden / pastReveal と `leaks_secret` は廃止前の秘匿を前提としているため、評価を作り直す必要がある。実プロバイダでの確認は残作業。
 - **MCP の RAG parity 無し**: MCP は embedder 非搭載のため `search_events`（dense）相当を提供できない（read/write parity のみ）。
 - **cross-entity eventual consistency**: 参加者／場所 codex のリネームは当該 Event を mutate するまで `event_chunks` に反映されない（許容済みの既知挙動）。
 - **暦ライト → 本格暦の移行**: 既存 DB は `add_column_if_missing`（CHECK 無し素 ALTER）で後方互換。CHECK 制約は新規作成 DB のみ。
@@ -600,6 +636,7 @@ PanelHeader（`data-panel-header`・最大化・メニュー）は同設計書�
 
 | 日付       | 内容                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-23 | 年表の「AI に秘匿」の廃止と、開示の場面の印・作者の開示場面・Codex の hidden の扱いを反映した。 |
 | 2026-11-26 | 前後の判定を裏の並びから日時に切り替えた（CED/1 の §5 の 5。K1〜K4a・C1〜C5・B1）。移行（§5 の 6）が入るまで、既にある日時の無い出来事は「不明」の扱い。 |
 | 2026-11-26 | 日時の必須化の入口（CED/1 の N5〜N8）を反映。画面で作る出来事に常に日時を入れ、出来事の開始の「なし」を外した。Native の入口の検査と、抽出の承認で入れる日時（§5 の 4）を反映した。 |
 | 2026-07-29 | **mixed dated / undated 軸を安定化**。日付設定済み Event が 1 件でもあれば calendar モードと実際の開始・終了日を維持し、日付未設定 Event は実日付範囲の後ろへ ordinal / id 順の描画専用 proxy で配置。proxy の横 drop は実日付として永続化し、横成分が縦成分を明確に上回らない drop では日付化しない。全件日付未設定の sequence 軸でも単独横 drop から実日付を設定できる。分単位の期間移動では両端を平行移動する。pan/zoom view・`axisMode`・`viewProjectId`・`viewWorkspacePath` を一体で保存し、旧 view、保存時と異なる座標ドメイン、別 Workspace / Project 所有の view は数値範囲に依存せず一度だけ再 fit する。同じ所有 scope / ドメインの意図的なデータ外 pan は保持する。Project 切替中は新しい Event snapshot が成功裏に到着するまで scene-event だけで fit を確定せず、pan / zoom も保存しない。全件日付未設定の場合だけ sequence モードへ切り替える。 |
