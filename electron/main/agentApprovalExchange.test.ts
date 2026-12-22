@@ -326,6 +326,239 @@ describe("reopening a saved approval", () => {
     };
   }
 
+  const title = { eventId: "event-1", path: "/title" };
+  const note = { eventId: "event-1", path: "/note" };
+  const preview = {
+    status: "preview",
+    classification: "needs-approval",
+    approvalFields: [title],
+    touchedFields: [title, note],
+    eventVersion: 7,
+    eventFingerprint: "event-fingerprint",
+    eventTitle: "Event",
+    plannedState: {
+      fields: [
+        { path: "/title", before: "Event", after: "Updated" },
+        { path: "/note", before: "Note", after: null },
+      ],
+    },
+  };
+  const eventTarget = (eventPreview: unknown): AgentApprovalTarget => ({
+    ...defaultTarget,
+    cardFacts: { refLabels: new Map(), eventPreview },
+  });
+  const allowedTarget = eventTarget({
+    ...preview,
+    classification: "allow",
+    approvalFields: [],
+  });
+  const updateCard = {
+    ...card,
+    fields: [
+      {
+        field: "title",
+        before: { kind: "text", text: "Event" },
+        after: { kind: "text", text: "Updated" },
+      },
+      { field: "note", before: { kind: "text", text: "Note" }, after: null },
+    ],
+  } satisfies AgentApprovalCard;
+
+  describe.each(["request", "reopen"])("出来事の承認 %s", (entry) => {
+    async function open(
+      target = eventTarget(preview),
+      shown: AgentApprovalCard = updateCard,
+    ) {
+      const readTarget = vi.fn(() => target);
+      const now = vi.fn(() => 1000);
+      const policy = vi.fn(() => true);
+      const options = {
+        readTarget,
+        now,
+        isPolicyAllowed: policy,
+        buildCard: () => ({ kind: "card", card: shown }) as const,
+      };
+      const saved = entry === "reopen" ? await savedApproval(options) : null;
+      const f = saved ?? makeFixture(options);
+      const decide = vi.spyOn(f.port, "decideApproval");
+      const openApproval = vi.spyOn(f.port, "openApproval");
+      const update = vi.spyOn(f.port, "updateToolCall");
+      const answer = {
+        ...query,
+        interactionId: entry === "reopen" ? "saved" : "interaction-1",
+        decision: "approved",
+      } as const;
+      let completion;
+      if (saved) {
+        const opened = await f.exchange.reopen(saved.input);
+        if (opened.kind !== "opened") throw new Error("expected an open card");
+        completion = opened.completion;
+      } else {
+        await f.appendToolCall();
+        completion = f.exchange.request(f.request);
+        await f.pendingEntered;
+      }
+      return {
+        ...f,
+        decide,
+        readTarget,
+        now,
+        policy,
+        openApproval,
+        update,
+        answer,
+        completion,
+      };
+    }
+
+    it("回答を受理した時計と表示した欄で一度だけ印を作る", async () => {
+      const f = await open();
+      const awaiting = f.exchange.getAwaiting(f.answer);
+      expect(awaiting?.card).toEqual(updateCard);
+      f.now.mockClear().mockReturnValue(2000);
+      f.policy.mockImplementationOnce(() => {
+        f.now.mockReturnValue(3000);
+        return true;
+      });
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      expect(f.now).toHaveBeenCalledOnce();
+      expect(f.exchange.resolve(f.answer)).toBe("unknown");
+      await expect(f.completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.decide).toHaveBeenCalledWith(
+        expect.objectContaining({ decision: "approved" }),
+      );
+      expect(f.activated).toHaveLength(1);
+      const prepare = vi.mocked(f.dependencies.prepareCapability);
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(prepare.mock.calls[0][2]).toStrictEqual({
+        approvalId: f.answer.interactionId,
+        operation: "event.update",
+        projectId: f.request.projectId,
+        eventId: "event-1",
+        approvedPaths: [title],
+        eventVersion: 7,
+        eventFingerprint: preview.eventFingerprint,
+        toolCallId: f.request.toolCallId,
+        approvedAt: 2000,
+      });
+      expect(
+        JSON.stringify([
+          f.openApproval.mock.calls,
+          f.openApproval.mock.settledResults,
+          f.update.mock.calls,
+          f.update.mock.settledResults,
+          vi.mocked(f.dependencies.onPending).mock.calls,
+          vi.mocked(f.dependencies.onPending).mock.results,
+          f.answer,
+          awaiting,
+        ]),
+      ).not.toContain(preview.eventFingerprint);
+    });
+
+    it.each([
+      [
+        "指紋の変更",
+        eventTarget({ ...preview, eventFingerprint: "different" }),
+      ],
+      [
+        "承認欄の追加",
+        eventTarget({ ...preview, approvalFields: [title, note] }),
+      ],
+      [
+        "触る欄の追加",
+        eventTarget({
+          ...preview,
+          touchedFields: [title, note, { ...title, path: "/kind" }],
+        }),
+      ],
+      ["カードの材料なし", defaultTarget],
+      ["下見なし", { ...defaultTarget, cardFacts: { refLabels: new Map() } }],
+      ["下見が null", eventTarget(null)],
+      [
+        "承認欄の表示なし",
+        eventTarget(preview),
+        { ...updateCard, fields: updateCard.fields.slice(1) },
+      ],
+      [
+        "項目以外のカード",
+        eventTarget(preview),
+        { layout: "tree", toolName: "apply_ai_tree_plan", changes: [] },
+      ],
+    ] as const)("回答時に無効にする：%s", async (...[, current, shown]) => {
+      const f = await open(eventTarget(preview), shown);
+      f.readTarget.mockReturnValueOnce(current);
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      const result = await f.completion;
+      expect(f.decide).not.toHaveBeenCalled();
+      expect(result).toEqual({ kind: "superseded" });
+      expect(f.port.readInteraction(f.answer.interactionId)?.status).toBe(
+        "superseded",
+      );
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+      expect(f.activated).toEqual([]);
+    });
+
+    it("承認の要らない下見には印を付けない", async () => {
+      const f = await open(allowedTarget);
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      await expect(f.completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.dependencies.prepareCapability).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.anything(),
+        null,
+      );
+    });
+
+    it("読み直しの間に中断すると承認を記録しない", async () => {
+      const f = await open();
+      f.readTarget.mockImplementationOnce(() => {
+        f.signal.abort();
+        return eventTarget(preview);
+      });
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      await expect(f.completion).resolves.toEqual({ kind: "aborted" });
+      expect(f.decide).not.toHaveBeenCalled();
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+    });
+  });
+
+  it("ほかの道具とカードのない更新には印を付けない", async () => {
+    for (const options of [
+      {},
+      {
+        toolName: "update_codex_entry",
+        input: { id: "entry", summary: "edit" },
+        target: {
+          ...defaultTarget,
+          baseVersions: [{ id: "entry", version: 7 }],
+        },
+        buildCard: () =>
+          ({
+            kind: "card",
+            card: { ...card, toolName: "update_codex_entry" },
+          }) as const,
+      },
+    ]) {
+      const f = makeFixture(options);
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      expect(
+        f.exchange.resolve({
+          ...query,
+          interactionId: "interaction-1",
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      await expect(completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.dependencies.prepareCapability).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.anything(),
+        null,
+      );
+    }
+  });
+
   it.each(["approved", "rejected"] as const)(
     "starts without recorder work and decides %s with the two saved versions",
     async (decision) => {
@@ -339,7 +572,7 @@ describe("reopening a saved approval", () => {
       ];
       const now = () => Date.parse("2026-12-08T01:00:00.000Z");
       const f = await savedApproval(
-        { target: { ...defaultTarget, basis }, now },
+        { target: { ...allowedTarget, basis }, now },
         [...basis].reverse(),
       );
       const decide = vi.spyOn(f.port, "decideApproval");
@@ -549,7 +782,7 @@ describe("reopening a saved approval", () => {
   });
 
   it("cannot grant approval with a replacement handle after the original handle becomes stale", async () => {
-    const f = await savedApproval();
+    const f = await savedApproval({ target: allowedTarget });
     const replacementUsed = vi.fn();
     const replacement: AgentApprovalRunHandle = {
       runId: f.input.run.runId,
@@ -1399,6 +1632,7 @@ describe("agent approval exchange", () => {
       expect(f.dependencies.prepareCapability).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ expected: empty }),
+        null,
       );
     });
 
@@ -1428,6 +1662,7 @@ describe("agent approval exchange", () => {
       expect(f.dependencies.prepareCapability).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ expected }),
+        null,
       );
     });
 

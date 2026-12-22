@@ -6,6 +6,7 @@ import {
 } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
+import { prepareAgentAuthorityCapability } from "./ipc.js";
 
 vi.mock("./agentApprovalExchange.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./agentApprovalExchange.js")>()),
@@ -85,6 +86,79 @@ it("reads awaiting cards from the exchange only while the owner is live", () => 
   sender.isDestroyed.mockReturnValue(true);
   expect(exchange.getAwaiting(query)).toBeNull();
   expect(getAwaiting).toHaveBeenCalledExactlyOnceWith(query);
+});
+
+it("承認の印がある時だけ許可の準備に渡す", () => {
+  const senderId = 42;
+  const projectId = "project";
+  const toolCallId = "call";
+  const eventId = "event";
+  createMainAgentApprovalExchange(
+    {
+      sender: { id: senderId, isDestroyed: () => false },
+      projectId,
+      profile: {
+        restricted: false,
+        activating: false,
+        unavailable: false,
+        isIssuedCallerIdentity: () => true,
+      },
+      identity: {
+        senderId,
+        workspaceId: "workspace",
+        profileId: "profile",
+        callerId: "caller",
+        callerEpoch: 1,
+        sessionId: "session",
+      },
+      backend: { dbExecute: vi.fn() },
+    },
+    {
+      port: new FakeAgentRunApprovalPort(),
+      onPending: vi.fn(),
+      newId: vi.fn(),
+      setTimer: vi.fn(),
+    },
+  );
+  const { prepareCapability } = vi
+    .mocked(createAgentApprovalExchange)
+    .mock.calls.at(-1)![0];
+  const request = {
+    senderId,
+    projectId,
+    toolCallId,
+    toolName: "update_event",
+    model: null,
+    executionId: "execution",
+    chatMessageId: "message",
+    modelInput: { eventId, title: "edit" },
+    observed: null,
+    run: { runId: "run", transact: vi.fn() },
+    signal: new AbortController().signal,
+  };
+  const target = {
+    summary: "event",
+    basis: null,
+    expected: null,
+    baseVersions: [{ id: eventId, version: 7 }],
+  };
+  const approval = {
+    approvalId: "approval",
+    operation: "event.update" as const,
+    projectId,
+    eventId,
+    approvedPaths: [{ eventId, path: "/title" }],
+    eventVersion: 7,
+    eventFingerprint: "fingerprint",
+    toolCallId,
+    approvedAt: 1234,
+  };
+  prepareCapability(request, target, approval);
+  prepareCapability(request, target, null);
+  const calls = vi.mocked(prepareAgentAuthorityCapability).mock.calls;
+  expect(calls).toHaveLength(2);
+  expect(calls[0][0].humanApproval).toStrictEqual(approval);
+  expect(calls[1][0]).not.toHaveProperty("humanApproval");
 });
 
 it.each([
