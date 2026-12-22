@@ -17,6 +17,10 @@ import {
   getCurrentProjectId,
   getCurrentProjectLanguage,
 } from "@/features/project/projectStore";
+import {
+  getCurrentWorkspaceIdentity,
+  isSameWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
@@ -392,6 +396,8 @@ export function CodexStructureExtractDialog({
     const projectId = getCurrentProjectId();
     if (!projectId || !projection || approvedCount === 0) return;
     const generation = generationRef.current;
+    // 押した時の作業場（path と開き直しの番号）。待った後に別の作業場へ替わっていれば、適用しない。
+    const pressedWorkspace = getCurrentWorkspaceIdentity();
     // 押した時に承認されていた項目（待った後に、外れていないかを比べる）と、その関係の名前の印。
     const pressedProjection =
       useCodexStructureExtractionStore.getState().projection;
@@ -405,10 +411,11 @@ export function CodexStructureExtractDialog({
       // 変換中の名前欄は送っていない。適用は、変換が終わって押し直してから行う。
       if (flushRelationDrafts() === "composing") return;
       const settlement = await settleRelationEdits({ includeDecisions: true });
-      // 待つ間に閉じた・フォルダを選び直した・作品を切り替えた時は、適用も知らせもしない（開き直して押し直す）。
+      // 待つ間に閉じた・フォルダを選び直した・作品を切り替えた・作業場が替わった時は、適用も知らせもしない（開き直して押し直す）。
       if (
         generationRef.current !== generation ||
-        getCurrentProjectId() !== projectId
+        getCurrentProjectId() !== projectId ||
+        !isSameWorkspaceIdentity(pressedWorkspace)
       ) {
         return;
       }

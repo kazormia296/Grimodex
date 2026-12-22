@@ -9,6 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
 import { createCodexRelationProposalFromHypothesis } from "@/features/narrative-extraction/proposals/createCodexRelationProposal";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
 import {
   decideCodexStructureProposal,
@@ -511,6 +512,33 @@ describe("関係の承認は、送信中の名前の直しが済んでから行�
       status: "approved",
       kind: "relation",
     });
+  });
+
+  // 作品の ID が同じでも、作業場（path・開き直しの番号）が替わったら、待ち明けに承認は書かない。
+  it("待つ間に作業場を切り替えたら、同じ作品 ID でも、待ち明けに承認は書かない", async () => {
+    setCurrentWorkspaceIdentity({ path: "/w1", openRevision: 1 });
+    try {
+      publishEmptyReview("run-1");
+      const save = deferred();
+      revise().mockImplementation(() => save.promise);
+      render(
+        reviewElement([relationReview({ id: "rel-1", forwardLabel: "師匠" })]),
+      );
+
+      fireEvent.change(forwardInput(), { target: { value: "仲間" } });
+      fireEvent.keyDown(forwardInput(), { key: "Enter" });
+      fireEvent.click(approveButton());
+      await flushAll();
+      expect(decide()).not.toHaveBeenCalled();
+
+      // 別の作業場に替わる（作品の ID は p1 のまま）。
+      setCurrentWorkspaceIdentity({ path: "/w2", openRevision: 2 });
+      save.resolve();
+      await flushAll();
+      expect(decide()).not.toHaveBeenCalled();
+    } finally {
+      setCurrentWorkspaceIdentity(null);
+    }
   });
 
   it("待つ間に二度押しされても、承認は 1 回だけ行う", async () => {

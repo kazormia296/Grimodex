@@ -3,6 +3,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  getCurrentWorkspaceIdentity,
+  isSameWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
 import {
   CodexRelationEditor,
@@ -182,6 +186,8 @@ export function CodexRelationProposalReview({
     const reviewRunId =
       useCodexStructureExtractionStore.getState().projection?.runId;
     const reviewProjectId = getCurrentProjectId();
+    // 押した時の作業場（path と開き直しの番号）。同じ作品 ID でも、作業場が替わっていれば承認しない。
+    const reviewWorkspace = getCurrentWorkspaceIdentity();
     updateApproving(new Set([...approvingRef.current, proposalId]));
     try {
       // 変換中の打ちかけは送っていない。承認は、変換が終わって押し直してから行う。
@@ -193,13 +199,14 @@ export function CodexRelationProposalReview({
       ]);
       // 後から押した判断が勝つ。送っていない承認は送らず、知らせもしない（印も残さない）。
       if (token.cancelled) return true;
-      // 待つ間に確認の画面（run）が変わった・作品を切り替えた時は、承認しない（知らせもしない）。
+      // 待つ間に確認の画面（run）が変わった・作品を切り替えた・作業場（path と開き直しの番号）が替わった時は、承認しない（知らせもしない）。
       // 画面を閉じた・関係の画面から外れた（別のタブへ切り替えた）だけでは、押した承認は送り切る
       // （基点は押した時点で送るので、その時も承認は残っていた）。
       if (
         useCodexStructureExtractionStore.getState().projection?.runId !==
           reviewRunId ||
-        getCurrentProjectId() !== reviewProjectId
+        getCurrentProjectId() !== reviewProjectId ||
+        !isSameWorkspaceIdentity(reviewWorkspace)
       ) {
         return false;
       }
