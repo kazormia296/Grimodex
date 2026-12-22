@@ -881,12 +881,11 @@ function MountedSceneBlock({
     }
   }, [editorWritable, sceneId]);
 
-  // 差分を持つブロックだけ保存を止め、生成文の挿入前に止まった場合だけ再予約する。
+  // 生成文の挿入前に終了し、未保存の編集がある場合だけ再予約する。
   const inlineAiStatus = useInlineAiStore((s) => s.status);
   const inlineAiOwnerEditor = useInlineAiStore((s) => s.activeEditor);
   useLayoutEffect(() => {
     if (inlineAiStatus !== "idle" && inlineAiOwnerEditor === editor) {
-      cancel();
       return useInlineAiStore.subscribe((ai, previous) => {
         if (
           ai.status === "idle" &&
@@ -897,7 +896,7 @@ function MountedSceneBlock({
           schedule();
       });
     }
-  }, [inlineAiStatus, inlineAiOwnerEditor, editor, cancel, schedule]);
+  }, [inlineAiStatus, inlineAiOwnerEditor, editor, schedule]);
 
   // contenteditable の accessible name。editorProps.attributes は生成時に固定
   // されるため、リネームに追従できるよう view.dom へ動的に付与する

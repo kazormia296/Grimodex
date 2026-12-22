@@ -837,11 +837,8 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
     );
   });
 
-  it("inline-AI がこのエディタで非 idle になったら armed 済み autosave を解除する", async () => {
-    // 生成/プレビューの実テキストが doc に入っている間、onUpdate の gate は
-    // 「新規 schedule の抑止」しかしない。直前の編集で arm 済みのタイマーが
-    // 発火すると、未 accept のプレビュー本文ごと persist される (無帰属 AI
-    // テキストの焼き込み)。非 idle 遷移で pending を cancel すること。
+  it("inline-AI の所有中は flush を拒否し、終了後に作者の稿を保存する", async () => {
+    // 保存の準備を経ず直接セッションを開始し、予約がある場合の保存側の判定を確認する。
     await renderLoaded();
     lastEditor().commands.insertContentAt(1, "編集"); // autosave を arm
     act(() => {
@@ -855,9 +852,14 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
         activeEditor: lastEditor(),
       });
     });
-    // cancel 済みなら flush は no-op (pending なし)
-    await autoSaveCtl.last!.flush();
+    await expect(autoSaveCtl.last!.flush()).rejects.toMatchObject({
+      name: "AlreadyNotifiedSaveError",
+    });
     expect(mockPersist).not.toHaveBeenCalled();
+    act(() => useInlineAiStore.getState().reset());
+    await autoSaveCtl.last!.flush();
+    expect(mockPersist).toHaveBeenCalledTimes(1);
+    expect(getDocText(mockPersist.mock.calls[0][1])).toContain("編集");
   });
 
   it("別エディタが inline-AI owner のときは自分の armed autosave を解除しない", async () => {
@@ -1084,6 +1086,7 @@ describe("LinearSceneBlock: スラッシュコマンド実行配線", () => {
   });
 
   it("引数不要の AI コマンドは generate を呼び、自シーンをオーナーに設定する", async () => {
+    inlineAiSpies.generate.mockReturnValueOnce(new Promise(() => {}));
     await renderLoaded({ isActive: true });
 
     dispatchSlashCommand({ id: "continue", mode: "insert" });
