@@ -2741,7 +2741,7 @@
       "manual": "Manual only",
       "manualDesc": "Only when explicitly selected via Spotlight/Codex scope",
       "hidden": "Exclude from AI",
-      "hiddenDesc": "Never inject into AI context"
+      "hiddenDesc": "This item itself is not added to the AI context. Content that came up in earlier conversations may remain and still reach the AI."
     },
     "readings": {
       "label": "Readings (furigana)",
