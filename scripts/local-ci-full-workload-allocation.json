@@ -41,7 +41,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "783427131e6c6d309d62ef4535535f28164d3ec88c134bc6b762ac31ddd0d6a7"
+      "sha256": "d8ec3a997f45fe162ef475f00ab6e3f366c3d2b7e9cdb1e6e8251b711322c36a"
     },
     {
       "path": "pnpm-lock.yaml",
@@ -85,7 +85,7 @@
     },
     {
       "path": "experiments/lfm25-encoder-phase0/uv.lock",
-      "sha256": "cecde8aa0bcbcc4e39714337a191dd97aac91375b1bedd64908f2b7969e27f52"
+      "sha256": "17b46d54a9a10bffa218c58266f10a63ea3fd0e94da86fa348397c47c422b199"
     },
     {
       "path": "scripts/nir1-c-query-worker-ci.sh",

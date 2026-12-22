@@ -942,7 +942,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.equal(workers.steps.length, 13);
   assert.deepEqual(workers.steps.slice(2, 4).map((step) => step.uses), [
     "dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8",
-    "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266",
+    "Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926",
   ]);
   assert.deepEqual(workers.steps[2].with, { toolchain: "stable" });
   assert.deepEqual(workers.steps[3].with, { workspaces: "src-tauri" });
@@ -2450,7 +2450,7 @@ test("native allocation connects only the existing compile consumer and preserve
     (r) => { r.stages["electron-native"].commands.push(r.stages["electron-native"].commands[0]); },
   ]) { const changed = structuredClone(registry); change(changed); assert.throws(() => nativePrerequisites(changed), /unchanged compile-only native Full tuple/u); }
   const ci = await readWorkflow(".github/workflows/ci.yml"), job = ci.jobs["electron-native"];
-  const cache = job.steps.find(({ uses }) => uses === "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266");
+  const cache = job.steps.find(({ uses }) => uses === "Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926");
   assert.deepEqual(cache.with, {
     workspaces: "src-tauri\nelectron/native/grimodex-node\n",
     key: "electron-native",

@@ -1,5 +1,5 @@
 import { strToU8, zipSync, type Zippable } from "fflate";
-import packageJson from "../../../package.json";
+import { version as packageVersion } from "../../../package.json";
 
 import {
   buildProjectAuthorshipReport,
@@ -986,7 +986,7 @@ export async function buildAiAuditBundle(
   const baseManifest: Omit<AiAuditBundleManifest, "files"> = {
     schema: AI_AUDIT_BUNDLE_SCHEMA,
     generatedAt,
-    appVersion: packageJson.version,
+    appVersion: packageVersion,
     exportConsistency: {
       applicationMutationAdmissionFrozen: hasFrozenReadBoundary,
       strictQuiescenceCompletedBeforeFirstRead: hasFrozenReadBoundary,
