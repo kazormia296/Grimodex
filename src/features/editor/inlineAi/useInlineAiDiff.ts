@@ -65,6 +65,13 @@ import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
 import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
 
 const SAVE_TIMEOUT_MS = 10_000;
+type SplitPriority = {
+  waiting(): boolean;
+  shown(): boolean;
+  release(
+    reason: "save-failed" | "scope-changed" | "suppressed" | "expired",
+  ): void;
+};
 export type PrepareInlineAiSave = (
   canSave: () => boolean,
 ) => ReturnType<AutoSave["prepare"]>;
@@ -205,7 +212,14 @@ export function useInlineAiDiff(
   splitSceneKey?: DocumentKey | null,
   prepareSave?: PrepareInlineAiSave,
 ) {
-  const prepareRef = useRef(prepareSave);
+  const prepareRef = useRef<
+    | (PrepareInlineAiSave & {
+        acquireSplit?: (
+          stop: (expired: boolean) => void,
+        ) => SplitPriority | "deferred" | undefined;
+      })
+    | undefined
+  >(prepareSave);
   const pendingStart = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
     prepareRef.current = prepareSave;
@@ -373,11 +387,25 @@ export function useInlineAiDiff(
         });
       };
       if (splitKey && inputSnapshot) {
+        if (pendingStart.current) return;
+        let hold: SplitPriority | undefined;
+        let waited = false;
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const stop = (expired = false) => {
+          if (cancelled) return;
+          cancelled = true;
+          clearTimeout(timer);
+          if (pendingStart.current === stop) pendingStart.current = null;
+          if (expired) toast.error(i18next.t("inlineAi.saveNotConfirmed"));
+        };
         const failure = await prepareSplitInlineAi(
           editor,
           splitKey,
           () =>
+            !cancelled &&
             currentEditor.current === editor &&
+            projection?.documentKeyRef?.current === documentKey &&
             isProjectionCurrent(projection, projectionKey) &&
             isProjectionWritable(projection),
           () =>
@@ -389,11 +417,42 @@ export function useInlineAiDiff(
               )) &&
             !isAiFeatureBlockedByPolicy("bodyWrite") &&
             !isWriteRestrictedByLicense(),
-          start,
+          // 保持中は通常生成を始めず、取消通知を受けたペインに表示を任せる。
+          () =>
+            hold?.waiting() ? "deferred" : !isBeatStreaming(editor) && start(),
+          () => {
+            if (hold) return true;
+            const priority = prepareRef.current?.acquireSplit?.(stop);
+            if (priority) {
+              waited = true;
+              pendingStart.current = stop;
+              timer ??= setTimeout(() => {
+                stop(true);
+                hold?.release("expired");
+              }, SAVE_TIMEOUT_MS);
+            }
+            if (priority === "deferred") return priority;
+            hold = priority;
+            return true;
+          },
+          () => {
+            waited = false;
+          },
         );
+        if (cancelled) return hold?.release("scope-changed");
+        stop();
         if (gridBusy) return;
         if (failure) {
-          notifySplitInlineAiFailure(failure);
+          hold?.release(
+            failure === "save"
+              ? "save-failed"
+              : failure === "changed"
+                ? "scope-changed"
+                : "suppressed",
+          );
+          // 再提示が保存の応答に先行すると、その差分自体が入力変更に見える。
+          if (!waited || (failure === "changed" && !hold?.shown()))
+            notifySplitInlineAiFailure(failure);
           return;
         }
         if (useInlineAiStore.getState().sessionId !== sessionId) return;

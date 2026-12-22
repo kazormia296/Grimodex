@@ -1035,7 +1035,16 @@ pub async fn delete_event(
         },
         Some(request_id),
     )
-    .map_err(internal_err)?;
+    .map_err(|error| {
+        if error.to_string().starts_with("EVENT_AUTHOR_REVEAL_DELETE_DENIED:") {
+            ErrorData::invalid_params(
+                "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen.",
+                None,
+            )
+        } else {
+            internal_err(error)
+        }
+    })?;
     ok_json(&outcome)
 }
 
@@ -3241,6 +3250,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(journal_count, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_event_with_author_scene_reports_invalid_params() {
+        for all_projects in [false, true] {
+            let server = make_server_with_scope(false, all_projects);
+            seed_scene(&server, "p1", "scene");
+            seed_event(&server, "p1", "e1", "Event", "a0");
+            server
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE events SET author_reveal_scene_id = 'scene' WHERE id = 'e1'",
+                    [],
+                )
+                .unwrap();
+            let error = delete_event(
+                &server,
+                EventIdParams {
+                    request_id: "delete".into(),
+                    event_id: "e1".into(),
+                    base_version: 0,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(error.message, "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen.");
+        }
     }
 
     #[tokio::test]

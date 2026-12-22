@@ -10814,16 +10814,33 @@ export async function createBrowserMock(
             "reveal scene",
           );
         }
-        if (
-          typeof payload.authorRevealSceneId === "string" &&
-          payload.authorRevealSceneId.length > 0
-        ) {
+        const authorSceneId = payload.authorRevealSceneId;
+        if (typeof authorSceneId === "string" && authorSceneId.length > 0) {
           requireBrowserEventReference(
             "tree_nodes",
-            payload.authorRevealSceneId,
+            authorSceneId,
             identity.projectId,
             "author reveal scene",
           );
+          // Native の is_live_scene と同じく、未アーカイブのフォルダだけで根まで到達できること。
+          if (
+            identity.origin === "human" &&
+            !queryOne(
+              `WITH RECURSIVE live(parent_id) AS (
+                 SELECT parent_id FROM tree_nodes
+                  WHERE id = ? AND project_id = ? AND node_type = 'scene' AND archived_at IS NULL
+                 UNION
+                 SELECT parent.parent_id FROM tree_nodes parent
+                   JOIN live ON parent.id = live.parent_id
+                  WHERE parent.project_id = ? AND parent.node_type = 'folder' AND parent.archived_at IS NULL
+               ) SELECT 1 AS found FROM live WHERE parent_id IS NULL`,
+              [authorSceneId, identity.projectId, identity.projectId],
+            )
+          ) {
+            throw new Error(
+              `scene '${authorSceneId}' is not a live scene (archived, or under an archived folder) in project '${identity.projectId}'`,
+            );
+          }
         }
 
         const sets = ["version = version + 1", "updated_at = ?"];

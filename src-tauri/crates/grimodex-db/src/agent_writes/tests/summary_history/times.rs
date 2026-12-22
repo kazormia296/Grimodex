@@ -3,7 +3,7 @@ use super::*;
 
 fn round_trip(delete_route: Option<bool>, ambiguous: bool) {
     let (db, project) = setup_with_body();
-    let a = agent_codex_update_impl(&db, patch(&project, 1, "旧式")).unwrap();
+    let a = legacy_update(&db, patch(&project, 1, "旧式"));
     make_legacy(&db);
     let mut edits = vec![a];
     if delete_route.is_none() {
@@ -17,7 +17,7 @@ fn round_trip(delete_route: Option<bool>, ambiguous: bool) {
     let version = edits.len() as i64 + 1;
     let mut next = patch(&project, version, if ambiguous { "旧式" } else { "新式" });
     next.authorship_spans.as_mut().unwrap()[0].timestamp = Some(OLD.into());
-    edits.push(agent_codex_update_impl(&db, next).unwrap());
+    edits.push(legacy_update(&db, next));
     let original = codex_root_and_spans(&db, ENTRY);
     if let Some(renderer) = delete_route {
         let deleted = delete(&db, &project, version + 1, renderer);
@@ -59,13 +59,13 @@ fn matching_times_require_the_same_summary_rows_in_the_same_order() {
     let mut spans = json!([span(Some(NEW)), second]);
     first.authorship_spans = Some(serde_json::from_value(spans.clone()).unwrap());
     first.authorship_span_lanes = Some(vec![Some("summary".into()); 2]);
-    let a = agent_codex_update_impl(&db, first.clone()).unwrap();
+    let a = legacy_update(&db, first.clone());
     make_legacy(&db);
     spans.as_array_mut().unwrap().reverse();
     spans[0]["timestamp"] = json!(OLD);
     first.base_version = 2;
     first.authorship_spans = Some(serde_json::from_value(spans).unwrap());
-    let b = agent_codex_update_impl(&db, first).unwrap();
+    let b = legacy_update(&db, first);
     for (edit, direction) in [(&b, "undo"), (&a, "undo"), (&a, "redo"), (&b, "redo")] {
         replay(&db, &project, edit, direction).unwrap();
     }

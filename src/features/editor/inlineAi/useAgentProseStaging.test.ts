@@ -11,8 +11,10 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   createEditorInstanceId,
   documentKeyForEditor,
+  encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
 import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import { acquireExclusiveDocumentMutationLease } from "../document/documentSaveCoordinator";
 import {
   registerExternalEditConflict,
   unregisterExternalEditConflict,
@@ -29,6 +31,7 @@ const h = vi.hoisted(() => ({
   enabled: false,
   stale: false,
   proposal: null as PendingProseProposal | null,
+  reads: [] as ReturnType<typeof useProseStagingStore.getState>[],
   enqueue: vi.fn(),
   clear: vi.fn(),
   loadLatestProposedProse: vi.fn(async () => h.proposal),
@@ -50,12 +53,17 @@ vi.mock("@/features/agent-writes/proseStagingStore", async (importOriginal) => {
     await importOriginal<
       typeof import("@/features/agent-writes/proseStagingStore")
     >();
-  const getState = () => ({
-    ...actual.useProseStagingStore.getState(),
-    clear: h.clear,
-    enqueue: h.enqueue,
-  });
+  const getState = () => {
+    const state = {
+      ...actual.useProseStagingStore.getState(),
+      clear: h.clear,
+      enqueue: h.enqueue,
+    };
+    h.reads.push(state);
+    return state;
+  };
   return {
+    ...actual,
     useProseStagingStore: Object.assign(
       (selector: (s: unknown) => unknown) => selector(getState()),
       {
@@ -116,7 +124,21 @@ vi.mock("@/features/editor/inlineAi/inlineAiStore", () => {
   };
 });
 
+import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
+import { REPROPOSAL_PRIORITY_MS } from "@/features/agent-writes/reproposalPriorityTiming";
 import { useAgentProseStaging } from "./useAgentProseStaging";
+
+it("保持なしの zen 切替では初読をやり直さない", async () => {
+  const { rerender } = renderHook(
+    (group: 0 | undefined) =>
+      useAgentProseStaging(null, "scene-1", diffApi, group),
+    { initialProps: 0 as 0 | undefined },
+  );
+  rerender(undefined);
+  rerender(0);
+  await flush();
+  expect(h.loadLatestProposedProse).toHaveBeenCalledOnce();
+});
 
 const diffApi = {
   showProvidedText: vi.fn(),
@@ -129,6 +151,7 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  h.reads.length = 0;
   h.enabled = false;
   h.stale = false;
   h.proposal = null;
@@ -511,6 +534,104 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     return { ...mount(), mount, proposal, resolve, reject, transaction };
   }
 
+  it.each(["失効", "保持の消失"])(
+    "%s で進行中の待ちを終了し、遅い決着では表示も再送もしない",
+    async (exit) => {
+      const { proposal, resolve, transaction } = start();
+      const hold = acquireReproposalPriority(
+        {
+          sceneId: proposal.sceneId,
+          documentKey: encodeDocumentKey(key),
+          projectionKey: null,
+          groupIndex: 0,
+        },
+        proposal.stagingId,
+      )!;
+      if (exit === "失効") hold.supersede();
+      else hold.release("scope-changed");
+      expect(pending()).toBeNull();
+      expect(vi.getTimerCount()).toBe(exit === "失効" ? 1 : 0);
+      dirty(false);
+      resolve();
+      transaction();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.saveDocument).toHaveBeenCalledOnce();
+      expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+      expect(h.toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  it("保持の期限が保存待ちより早ければ、失効した元要求の未確認通知を出さない", async () => {
+    acquireReproposalPriority(
+      {
+        sceneId: key.id,
+        documentKey: encodeDocumentKey(key),
+        projectionKey: null,
+        groupIndex: 0,
+      },
+      "waiting",
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const { resolve } = start();
+    await vi.advanceTimersByTimeAsync(REPROPOSAL_PRIORITY_MS - 100);
+    expect(useProseStagingStore.getState().lastReleaseReason).toBe("expired");
+    expect(pending()).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.toastError).not.toHaveBeenCalled();
+    expect(h.saveDocument).toHaveBeenCalledOnce();
+    expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+  });
+
+  it("editor が外れても場面の既定キーでなく投影中の文書の排他を待つ", () => {
+    const documentKey = documentKeyForEditor("scene", key.id, {
+      storage: "file",
+    });
+    const projection = {
+      keyRef: { current: "projection" },
+      readyRef: { current: true },
+      documentKeyRef: { current: documentKey },
+    };
+    const scope = {
+      sceneId: key.id,
+      documentKey: encodeDocumentKey(documentKey),
+      projectionKey: projection.keyRef.current,
+      groupIndex: 0 as const,
+    };
+    const lease = acquireExclusiveDocumentMutationLease(documentKey);
+    const state = useProseStagingStore.getState;
+    h.enqueue.mockImplementation((pending) =>
+      useProseStagingStore.setState({ pending }),
+    );
+    const hook = renderHook(() =>
+      useAgentProseStaging(null, key.id, diffApi, 0, undefined, projection),
+    );
+    const hold = acquireReproposalPriority(scope, "held")!;
+    const proposal = {
+      sceneId: key.id,
+      stagingId: "held",
+      text: "案",
+      mode: "insert",
+    } as const;
+    try {
+      expect(hold.handOff(proposal, scope, state().resurfaceNonce)).toEqual({
+        ok: true,
+      });
+      hook.rerender();
+      expect(state().reproposalHold).toBe(hold);
+      acquireExclusiveDocumentMutationLease(key).release();
+      expect(state().reproposalHold).toBe(hold);
+      lease.release();
+      expect(state().lastReleaseReason).toBe("lease-released");
+      expect(pending()?.stagingId).toBe("held");
+    } finally {
+      lease.release();
+      hook.unmount();
+    }
+  });
+
   it("T1 返らない保存は再入せず、10 秒で待ちを解き、同じ保存を再発行しない", async () => {
     const { proposal, transaction } = start();
     expect(h.saveDocument).toHaveBeenCalledExactlyOnceWith(
@@ -518,10 +639,12 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
       expect.any(Function),
       { prepare: true },
     );
-    const read = vi.spyOn(useProseStagingStore, "getState");
+    const before = useProseStagingStore.getState();
+    expect(before.reproposalHold).toBeNull();
+    const waiting = h.reads.length;
     transaction();
-    await vi.advanceTimersByTimeAsync(9_999);
-    expect(read).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(REPROPOSAL_PRIORITY_MS - 1);
+    expect(h.reads).toHaveLength(waiting);
     expect(pending()).toBe(proposal);
     expect(h.toastError).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
@@ -529,11 +652,11 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     expect(h.toastError).toHaveBeenCalledExactlyOnceWith(
       "inlineAi.proposalSaveNotConfirmed",
     );
-    read.mockClear();
+    const expired = h.reads.length;
     transaction();
     await vi.advanceTimersByTimeAsync(0);
-    // このストアの mock は再描画しないので、同じ effect が再び照合できる。
-    expect(read).toHaveBeenCalled();
+    // 再描画しない mock なので、同じ effect が一度だけ空の枠を照合する。
+    expect(h.reads.slice(expired)).toEqual([{ ...before, pending: null }]);
     expect(h.saveDocument).toHaveBeenCalledTimes(1);
     expect(diffApi.showProvidedText).not.toHaveBeenCalled();
   });
@@ -558,10 +681,10 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     expect(pending()).toBeNull();
     dirty(false);
     await vi.advanceTimersByTimeAsync(0);
-    const read = vi.spyOn(useProseStagingStore, "getState");
+    const expired = h.reads.length;
     resolve();
     await vi.advanceTimersByTimeAsync(0);
-    expect(read).not.toHaveBeenCalled();
+    expect(h.reads).toHaveLength(expired);
     expect(pending()).toBeNull();
     expect(h.clear).toHaveBeenCalledTimes(1);
     expect(h.toastError).toHaveBeenCalledTimes(1);
