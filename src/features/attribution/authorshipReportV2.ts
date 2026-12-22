@@ -1,0 +1,135 @@
+import {
+  authorshipTotal,
+  countJsonOrPlain,
+  type AuthorshipCounts,
+} from "@/../electron/shared/authorshipCount";
+import { countJsonHtmlOrPlain } from "@/../electron/shared/authorshipCountHtml";
+import type { AuthorshipTotals } from "./projectAuthorship";
+
+type SavedText = string | null;
+
+interface SceneInput {
+  id: string;
+  title: string;
+  content: SavedText;
+}
+
+export interface AuthorshipReportV2Input {
+  projectId: string;
+  projectTitle: string;
+  generatedAt: string;
+  chapters: readonly {
+    id: string;
+    title: string;
+    scenes: readonly SceneInput[];
+  }[];
+  unparentedScenes: readonly SceneInput[];
+  knowledge: {
+    codexContents: readonly SavedText[];
+    codexSummaries: readonly SavedText[];
+    snippets: readonly SavedText[];
+  };
+}
+
+type Totals = AuthorshipTotals & AuthorshipCounts;
+
+interface SceneReport {
+  id: string;
+  title: string;
+  totals: Totals;
+}
+
+export interface AuthorshipReportV2 {
+  schema: "grimodex/ai-use-authorship-report/v2";
+  basis: "authorship-mark";
+  unit: "utf16-code-unit";
+  scope: "body-text-only";
+  projectId: string;
+  projectTitle: string;
+  generatedAt: string;
+  totals: Totals;
+  chapters: {
+    id: string;
+    title: string;
+    totals: Totals;
+    scenes: SceneReport[];
+  }[];
+  unparentedScenes: SceneReport[];
+  knowledge: {
+    codexContent: Totals;
+    codexSummary: Totals;
+    snippets: Totals;
+  };
+}
+
+function sum<T>(
+  items: readonly (T | null)[],
+  count: (item: T) => AuthorshipCounts,
+): Totals {
+  const counts: AuthorshipCounts = {
+    human: 0,
+    ai: 0,
+    unknown: 0,
+    unmarked: 0,
+    aiByModel: Object.create(null) as Record<string, number>,
+  };
+  for (const item of items) {
+    if (item === null) continue;
+    const part = count(item);
+    counts.human += part.human;
+    counts.ai += part.ai;
+    counts.unknown += part.unknown;
+    counts.unmarked += part.unmarked;
+    for (const [model, length] of Object.entries(part.aiByModel)) {
+      if (length > 0)
+        counts.aiByModel[model] = (counts.aiByModel[model] ?? 0) + length;
+    }
+  }
+  const total = authorshipTotal(counts);
+  return {
+    ...counts,
+    total,
+    humanRatio: total === 0 ? 0 : (counts.human + counts.unmarked) / total,
+  };
+}
+
+function reportScene({ id, title, content }: SceneInput): SceneReport {
+  return { id, title, totals: sum([content], countJsonOrPlain) };
+}
+
+/**
+ * 列の既定値 "{}" は文書ではなく、そのまま渡すと印なしの2文字として数える。
+ * 空の本文を null で渡すかは、接続時に呼び手が決める。
+ */
+export function buildAuthorshipReportV2(
+  input: AuthorshipReportV2Input,
+): AuthorshipReportV2 {
+  const chapters = input.chapters.map(({ id, title, scenes }) => {
+    const reports = scenes.map(reportScene);
+    return {
+      id,
+      title,
+      totals: sum(reports, (s) => s.totals),
+      scenes: reports,
+    };
+  });
+  const unparentedScenes = input.unparentedScenes.map(reportScene);
+  const { codexContents, codexSummaries, snippets } = input.knowledge;
+  return {
+    schema: "grimodex/ai-use-authorship-report/v2",
+    basis: "authorship-mark",
+    unit: "utf16-code-unit",
+    scope: "body-text-only",
+    projectId: input.projectId,
+    projectTitle: input.projectTitle,
+    generatedAt: input.generatedAt,
+    totals: sum([...chapters, ...unparentedScenes], (entry) => entry.totals),
+    chapters,
+    unparentedScenes,
+    knowledge: {
+      codexContent: sum(codexContents, countJsonOrPlain),
+      codexSummary: sum(codexSummaries, countJsonOrPlain),
+      snippets: sum(snippets, countJsonHtmlOrPlain),
+    },
+  };
+}
