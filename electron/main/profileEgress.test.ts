@@ -554,6 +554,21 @@ describe("D2a profile egress gate", () => {
     };
     const result = { status: "ready", lifecycle: ready };
 
+    it("invalidates Native registrations on a workspace switch before issuing a caller identity", async () => {
+      const invalidateProfileEgressCallers = vi.fn();
+      const gate = await createProfileEgressGate({
+        ...backend(),
+        invalidateProfileEgressCallers,
+      });
+      gate.observeWorkspaceOpenResult?.(result, "/first");
+      expect(gate.readTrustedWorkspaceBinding?.()?.workspaceId).toBe("/first");
+      invalidateProfileEgressCallers.mockClear();
+
+      gate.observeBackendEvent?.("workspace:opened", { path: "/second" });
+      expect(invalidateProfileEgressCallers).toHaveBeenCalledOnce();
+      expect(gate.issueCallerIdentity(11).workspaceId).toBe("/second");
+    });
+
     it.each(["result-first", "opened-first", "events-first"])(
       "keeps new target readers alive for %s delivery",
       async (order) => {
