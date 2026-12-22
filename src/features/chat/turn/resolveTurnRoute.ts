@@ -8,6 +8,7 @@ import {
 } from "@/features/ai-context/outputBudget";
 import {
   buildThinkingParams,
+  getModelCapabilities,
   resolveModelCapabilities,
   type EffortLevel,
   type ModelCapabilities,
@@ -15,6 +16,7 @@ import {
   type ThinkingDisplay,
   type ThinkingParams,
 } from "../agent/modelLimits";
+import { getDynamicModelMeta } from "../agent/dynamicModelCaps";
 import { resolveToolProtocol } from "../toolProtocolParse";
 import { isAinoveristV1Model } from "../aiNovelist";
 import {
@@ -189,6 +191,21 @@ function resolveTransport(
     : "cli-exec";
 }
 
+function requiresOpenAiAgentResponses(
+  model: string,
+  thinkingEnabled: boolean,
+): boolean {
+  if (/^gpt-6(?:[.-]|$)/.test(model)) return true;
+  const minor = /^gpt-5[.-](\d{1,2})(?:-|$)/.exec(model);
+  return (
+    thinkingEnabled &&
+    minor !== null &&
+    Number(minor[1]) >= 4 &&
+    (getDynamicModelMeta("openai", model)?.reasoning ??
+      getModelCapabilities(model).supportsReasoning)
+  );
+}
+
 /**
  * Freeze the effective provider/model/variant/capabilities before context work.
  * Every downstream consumer receives this snapshot instead of re-reading stores.
@@ -240,7 +257,15 @@ export function resolveChatTurnRoute(
     source === "active" || selected?.provider == null
       ? (selected?.apiVariant ?? input.activeApiVariant ?? null)
       : (selected.apiVariant ?? null);
-  if (model === "openrouter/fusion") {
+  const thinkingEnabled =
+    input.thinkingEnabled ?? effectiveSettings.thinkingEnabled;
+  const reserveAgentReasoning =
+    input.surface === "agent" &&
+    provider === "openai" &&
+    requiresOpenAiAgentResponses(model, thinkingEnabled);
+  if (reserveAgentReasoning) {
+    apiVariant = "responses";
+  } else if (model === "openrouter/fusion") {
     apiVariant = null;
   } else if (apiVariant === null && provider === "openai-compatible") {
     apiVariant = resolvedEndpoint?.apiVariant ?? null;
@@ -256,7 +281,7 @@ export function resolveChatTurnRoute(
     model,
     input.taskEffort,
     input.thinkingDisplay ?? "summarized",
-    input.thinkingEnabled ?? effectiveSettings.thinkingEnabled,
+    thinkingEnabled,
     effectiveSettings,
     apiVariant,
     input.reasoningEffortOverride ??
@@ -267,6 +292,7 @@ export function resolveChatTurnRoute(
     provider,
     model,
     apiVariant,
+    reserveAgentReasoning,
     contextWindow: capabilities.contextWindow,
     modelMaxOutputTokens: capabilities.maxOutputTokens,
     defaultVisibleOutputTokens: capabilities.defaultVisibleOutputTokens,

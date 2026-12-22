@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { finalizeTurnPayload } from "@/features/ai-context/finalizeTurnPayload";
+import {
+  ContextWindowExceededError,
+  finalizeTurnPayload,
+  TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
+} from "@/features/ai-context/finalizeTurnPayload";
 import {
   __resetDynamicModelCapsForTests,
   registerDynamicModelCaps,
@@ -187,6 +191,160 @@ describe("resolveChatTurnRoute", () => {
       });
     }
   });
+
+  it.each([
+    // model, 思考オン, 思考オフ
+    ["gpt-6", true, true],
+    ["gpt-6-luna", true, true],
+    ["gpt-6.2-sol", true, true],
+    ["gpt-6.3-astra", true, true],
+    ["gpt-60", false, false],
+    ["gpt-5.4", true, false],
+    ["gpt-5.4-mini", true, false],
+    ["gpt-5.4-nano", true, false],
+    ["gpt-5.4-pro", true, false],
+    ["gpt-5-4", true, false],
+    ["gpt-5-4-mini-2026-03-17", true, false],
+    ["gpt-5.4-2026-03-05", true, false],
+    ["gpt-5.5", true, false],
+    ["gpt-5-10", true, false],
+    ["gpt-5.100", false, false],
+    ["gpt-5-2025-08-07", false, false],
+    ["gpt-5", false, false],
+    ["gpt-5-mini", false, false],
+    ["gpt-5.1", false, false],
+    ["gpt-5.2", false, false],
+    ["gpt-5.3", false, false],
+    ["gpt-5-pro", false, false],
+    ["gpt-5-chat", false, false],
+    ["o1", false, false],
+    ["o3", false, false],
+    ["o4-mini", false, false],
+  ] as const)(
+    "OpenAI の %s はモデルと思考設定で Agent の API を決める",
+    (model, on, off) => {
+      for (const thinkingEnabled of [true, false]) {
+        for (const source of ["active", "role", "composer"] as const) {
+          const candidate = { provider: "openai", model } as const;
+          const input = {
+            activeSettings: {
+              ...DEFAULT_AI_SETTINGS,
+              ...(source === "active"
+                ? candidate
+                : { provider: "anthropic" as const }),
+              thinkingEnabled: !thinkingEnabled,
+            },
+            activeApiVariant: null,
+            role: source === "role" ? candidate : null,
+            composer: source === "composer" ? candidate : null,
+            thinkingEnabled,
+            taskEffort: "medium" as const,
+          };
+          const route = resolveChatTurnRoute({ ...input, surface: "agent" });
+          expect(route.source).toBe(source);
+          expect(route.apiVariant).toBe(
+            (thinkingEnabled ? on : off) ? "responses" : null,
+          );
+          expect(
+            resolveChatTurnRoute({ ...input, surface: "chat" }).apiVariant,
+          ).toBeNull();
+        }
+      }
+    },
+  );
+
+  it("推論非対応の gpt-5.4 は思考設定がオンでも API を切り替えない", () => {
+    registerDynamicModelCaps("openai", [
+      { id: "gpt-5.4", name: "gpt-5.4", supportedParameters: ["tools"] },
+    ]);
+    const route = resolveChatTurnRoute({
+      surface: "agent",
+      activeSettings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai",
+        model: "gpt-5.4",
+      },
+      taskEffort: "medium",
+    });
+    expect(route.capabilities.supportsReasoning).toBe(false);
+    expect(route.apiVariant).toBeNull();
+  });
+
+  it.each(["openrouter", "openai-compatible", "sakana"] as const)(
+    "%s は gpt-6 名でも指定した API を保つ",
+    (provider) => {
+      const route = resolveChatTurnRoute({
+        surface: "agent",
+        activeSettings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider,
+          model: "gpt-6.2-sol",
+        },
+        activeApiVariant: null,
+        taskEffort: "medium",
+      });
+      expect(route.apiVariant).toBeNull();
+    },
+  );
+
+  it.each([null, "responses"] as const)(
+    "Responses 設定 %s で gpt-6 の Agent は 128k 以上の窓に推論分を予約する",
+    (activeApiVariant) => {
+      const model = "gpt-6.2-sol";
+      const resolve = (surface: "agent" | "chat", contextWindow: number) => {
+        setRegistryModelCaps({
+          models: {
+            [`openai/${model}`]: {
+              contextWindow,
+              maxOutputTokens: 64_000,
+              toolCall: true,
+              reasoning: true,
+            },
+          },
+        });
+        return resolveChatTurnRoute({
+          surface,
+          activeSettings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openai",
+            model,
+            modelApiVariant: activeApiVariant,
+            thinkingEnabled: false,
+          },
+          activeApiVariant,
+          taskEffort: "high",
+        });
+      };
+      expect(resolve("agent", 127_999).wireOutputTokens).toBe(4_096);
+      const chat = resolve("chat", 128_000);
+      expect(chat.apiVariant).toBe(activeApiVariant);
+      expect(chat.outputBudget.requestMaxOutputTokens).toBe(4_096);
+      const agent = resolve("agent", 128_000);
+      expect(agent.contextWindowSource).toBe("registry");
+      expect(agent.effectiveSettings.modelApiVariant).toBe(activeApiVariant);
+      expect(agent.thinking).toEqual({});
+      expect(agent.apiVariant).toBe("responses");
+      expect(agent.toolProtocol).toBe("native");
+      expect(agent.outputBudget).toMatchObject({
+        requestMaxOutputTokens: 32_000,
+        responseReservationTokens: 32_000,
+      });
+      const usage = (route: typeof agent, tokens: number) =>
+        finalizeTurnPayload(
+          {
+            route,
+            system: { fallback: "" },
+            messages: [],
+            renderedConversationPayloads: ["x".repeat(tokens)],
+            safetyMarginTokens: TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
+          },
+          (text) => text.length,
+        ).usage;
+      expect(usage(chat, 95_968).remainingTokens).toBe(27_904);
+      expect(usage(agent, 95_968).remainingTokens).toBe(0);
+      expect(() => usage(agent, 95_969)).toThrow(ContextWindowExceededError);
+    },
+  );
 
   it("uses the model visible-output capability instead of an OpenAI provider heuristic", () => {
     const route = resolveChatTurnRoute({

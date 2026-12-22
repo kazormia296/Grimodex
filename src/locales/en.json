@@ -1109,7 +1109,7 @@
       "allowStructuredTasks": "Allow automatic Codex extraction / synopsis generation",
       "structuredTasksLowAccuracyNote": "Leave this off if structured output (JSON) accuracy is poor.",
       "responsesApiLabel": "Use the Responses API (/v1/responses)",
-      "responsesApiDesc": "Call OpenAI-family or OpenRouter models via the Responses API instead of /chat/completions. Supports reasoning summaries and tool calls for reasoning models (o-series / gpt-5). When off, /chat/completions is used as before.",
+      "responsesApiDesc": "Call OpenAI-family or OpenRouter models via the Responses API instead of /chat/completions. Supports reasoning summaries and tool calls for reasoning models (o-series / gpt-5). When off, /chat/completions is used as before. When the AI uses tools with OpenAI gpt-5.4 or later and gpt-6 models, the Responses API is used even when this is off (for gpt-5 models, only while thinking is on).",
       "aiNovelistDescBefore": "Provider specialized for Japanese novels. You can issue an API key at ",
       "aiNovelistDescAfter": ".",
       "multilingualMode": "Multilingual mode",

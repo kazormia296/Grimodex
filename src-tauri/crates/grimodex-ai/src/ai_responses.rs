@@ -23,7 +23,7 @@
 //! 推論モデル(o系/gpt-5系)×ツールのマルチターン: `store:false` の推論モデルは
 //! 「function_call の直前に対応する reasoning アイテムが必須」(無いと HTTP 400)。
 //! 毎ターン全 input を再送する stateless 運用のため、`include:["reasoning.encrypted_content"]`
-//! で reasoning の暗号化状態を受け取り、`signature` に {id, encrypted_content} を載せて
+//! で reasoning の暗号化状態を受け取り、`signature` に {id, ec} と必要なら先行する呼び出し数を載せて
 //! 既存の thinking_blocks round-trip 経由で次ターンの input に reasoning アイテムとして
 //! echo する(build_agent_input / parse_output)。これにより Chat Completions と違い
 //! reasoning echo が必須な Responses でもツールエージェントが継続できる。
@@ -121,17 +121,19 @@ pub fn build_agent_input(messages: &[AgentMessage]) -> (String, Vec<Value>) {
                 tool_uses,
                 thinking_blocks,
             } => {
-                // store:false の推論モデルでは function_call の直前に対応する
-                // reasoning アイテムが必須。parse_output が signature に載せた
-                // {id, ec} を復元して reasoning アイテムを先頭に echo する
-                // (本文 → function_call より前に置く)。signature が当該 JSON 形で
-                // ない(非推論 / Anthropic 由来)ものは黙ってスキップ。
+                // Agent は thinking と tool_use を別々に渡すため、各呼び出しの前と末尾に分けて順序を戻す。
+                let mut reasoning = vec![Vec::new(); tool_uses.len() + 1];
                 for tb in thinking_blocks {
                     let Ok(meta) = serde_json::from_str::<Value>(&tb.signature) else {
                         continue;
                     };
                     if let (Some(id), Some(ec)) = (meta["id"].as_str(), meta["ec"].as_str()) {
-                        input.push(json!({
+                        let after_calls = meta["afterCalls"]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .unwrap_or(0)
+                            .min(tool_uses.len());
+                        reasoning[after_calls].push(json!({
                             "type": "reasoning",
                             "id": id,
                             "encrypted_content": ec,
@@ -139,16 +141,19 @@ pub fn build_agent_input(messages: &[AgentMessage]) -> (String, Vec<Value>) {
                         }));
                     }
                 }
-                if !content.is_empty() {
-                    input.push(json!({ "role": "assistant", "content": content }));
-                }
-                for tu in tool_uses {
-                    input.push(json!({
-                        "type": "function_call",
-                        "call_id": tu.id,
-                        "name": tu.name,
-                        "arguments": tu.input.to_string(),
-                    }));
+                for (index, items) in reasoning.into_iter().enumerate() {
+                    input.extend(items);
+                    if index == 0 && !content.is_empty() {
+                        input.push(json!({ "role": "assistant", "content": content }));
+                    }
+                    if let Some(tu) = tool_uses.get(index) {
+                        input.push(json!({
+                            "type": "function_call",
+                            "call_id": tu.id,
+                            "name": tu.name,
+                            "arguments": tu.input.to_string(),
+                        }));
+                    }
                 }
             }
             AgentMessage::ToolResult {
@@ -293,7 +298,11 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
                     let signature = match (item["id"].as_str(), item["encrypted_content"].as_str())
                     {
                         (Some(id), Some(ec)) if !ec.is_empty() => {
-                            Some(json!({ "id": id, "ec": ec }).to_string())
+                            let mut meta = json!({ "id": id, "ec": ec });
+                            if native_tool_uses > 0 {
+                                meta["afterCalls"] = json!(native_tool_uses);
+                            }
+                            Some(meta.to_string())
                         }
                         _ => None,
                     };

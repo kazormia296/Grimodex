@@ -24,6 +24,8 @@ export interface ResolveOutputBudgetPlanInput {
   defaultVisibleOutputTokens?: number;
   /** Model capability reservation when hidden reasoning shares the output cap. */
   defaultReasoningReservationTokens?: number;
+  /** Responses の道具経路で、明示的な thinking 指定がなくても推論分を予約する。 */
+  reserveAgentReasoning?: boolean;
   thinking?: ThinkingLike;
 }
 
@@ -156,6 +158,7 @@ export function resolveOutputBudgetPlan(
         : visibleOutputTokens;
   } else if (usesResponsesApi(input)) {
     const reasoningActive =
+      (input.reserveAgentReasoning && input.contextWindow >= 128_000) ||
       input.thinking?.reasoningEnabled === true ||
       (input.thinking?.reasoningEnabled === false &&
         supportsReasoningNone(input.model)) ||

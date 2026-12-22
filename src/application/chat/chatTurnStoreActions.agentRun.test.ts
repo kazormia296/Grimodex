@@ -16,6 +16,7 @@ import { executeTool } from "@/features/chat/agent/toolExecutors";
 import { useChatStore } from "@/features/chat/chatStore";
 import { setCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
 import { notifyAgentRun } from "@/lib/agentRunNotifyApi";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
@@ -26,6 +27,7 @@ const gate = vi.hoisted(() => ({
   enabled: true,
   runAgentLoop: vi.fn(),
 }));
+const invokeAgent = vi.hoisted(() => vi.fn());
 const invokeCheckpoint = vi.hoisted(() =>
   vi.fn<(request: unknown) => Promise<unknown>>(),
 );
@@ -42,10 +44,13 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/tauri")>();
   return {
     ...actual,
-    invoke: (...args: Parameters<typeof actual.invoke>) =>
-      args[0] === AGENT_RUN_CHECKPOINT_COMMAND
+    invoke: (...args: Parameters<typeof actual.invoke>) => {
+      if (args[0] === "send_agent_message") return invokeAgent(args[1]);
+      if (args[0] === "ai_audit_append_batch") return Promise.resolve();
+      return args[0] === AGENT_RUN_CHECKPOINT_COMMAND
         ? invokeCheckpoint(args[1])
-        : actual.invoke(...args),
+        : actual.invoke(...args);
+    },
   };
 });
 vi.mock("@/features/chat/agent/agentLoop", async (importOriginal) => {
@@ -179,6 +184,39 @@ function deferred() {
 }
 
 describe("AgentRun の開始から保存まで", () => {
+  it("OpenAI の gpt-5.4 で思考がオンの回は道具と Responses 指定を送る", async () => {
+    useAiSettingsStore.setState({
+      settings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai",
+        model: "gpt-5.4",
+        thinkingEnabled: true,
+        modelApiVariant: null,
+      },
+    });
+    vi.mocked(chatApi.sendAgentMessage).mockRestore();
+    invokeAgent.mockResolvedValueOnce(reply);
+    const workspace = useWorkspaceStore.getState().activeWorkspacePath;
+    useWorkspaceStore.setState({ activeWorkspacePath: "/workspace" });
+    try {
+      await useChatStore.getState().sendMessage("年表を読んで");
+      expect(invokeAgent).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          tools: expect.arrayContaining([
+            expect.objectContaining({ name: expect.any(String) }),
+          ]),
+          provider: "openai",
+          model: "gpt-5.4",
+          reasoningEnabled: true,
+          apiVariant: "responses",
+          requestMaxOutputTokens: 32_000,
+        }),
+      );
+    } finally {
+      useWorkspaceStore.setState({ activeWorkspacePath: workspace });
+    }
+  });
+
   it("passes the parent loop's result cap to the chronicle tool", async () => {
     vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce({
       blocks: [
