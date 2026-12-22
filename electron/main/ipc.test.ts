@@ -9,7 +9,6 @@ import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 
-import { deferred } from "../test-fixtures/deferred.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC, NAPI_COMMANDS } from "../shared/ipcContract.js";
 import {
