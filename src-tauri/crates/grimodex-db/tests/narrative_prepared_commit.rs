@@ -1504,7 +1504,10 @@ fn locked_field_invalidates_ai_apply_without_partial_mutation() -> anyhow::Resul
             |row| row.get(0),
         )?)
     })?;
-    assert_eq!(name, "AI changed");
+    assert_eq!(
+        grimodex_core::summary_document::summary_plain(&name),
+        "AI changed"
+    );
     Ok(())
 }
 
