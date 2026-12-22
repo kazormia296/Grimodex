@@ -198,3 +198,9 @@ release は冪等で、**終了の証拠は `released === true`（`activeOwnSave
 - codex／snippet の hold が重なるか：同じ instance の `saveFn` は `useAutoSave` の単一 drain（`useAutoSave.ts:357`）が直列に呼ぶので重ならない。別 instance（unmount の flush と新しい mount の保存）の間は重なりうるが、recorder の規則（最新の hold が step を受け release は FIFO、A12）と、release を writer の内側にも置く形で受ける（重なりの実機の確認はしていない）。
 - replay／export の実機の見え方（再生は最新の snapshot 以降の step だけを使うように読める。§8-7）。時刻と sequence の逆転を `frameProducer`／`exportTimelapse` が前提にしていないか。
 - 窓内の OFF→ON（墓標）の後、editor の accumulator が閉じるまで履歴が戻らないこと（既存の性質の延長。§8-3）。
+
+## 追補：連続表示のインライン AI の開始（判断）
+
+- **受け入れる形（B）：** 「自分の版を残す」（`schedule("keep")`）の直後 0 秒に押し、かつ自動保存の間隔が最大（10 秒）のときは、AI を始めず「本文の保存を確認できず、開始しなかった」と知らせる。押し直せば始まる。入力の直後・5 秒後・9 秒後と、間隔が 9 秒以下のときは始まる。
+- **守りを一本化した理由：** 所有中の保存を、保留中の自動保存の予約の状態に依存させないため。開始時の予約の取り消し（`cancel()`）は外し、押下時の保存の門（`prepareSave`）だけで本文の確定を判断する。
+- **早い保存の再検査の試験を作らない理由：** 保存の本体（`saveFn`）の `canSave` の再検査に届く窓は、押下時の確認と保存の開始の間の 1 マイクロタスクだけで、実 Chromium で決定的に作れない。この検査を外しても、確かめた試験は赤にならなかった。
