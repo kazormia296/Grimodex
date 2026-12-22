@@ -12,6 +12,7 @@
  *   残っていれば `ok: false`。走査できなければ null（観測できない＝証明にならない）。
  * - 直接の子の `exit`（`close` より先に来る）を見た後は、その pid に signal も `taskkill` も送らない（pid の再利用で無関係な
  *   process を殺しうる）。Windows の残存は CIM の走査で、POSIX は process group の消滅で確かめる。
+ * - Node に pidfd がなく、本体の再確認後の pid と wrapper の close 後の pgid は、pid_max を一周すると再利用されうる。
  * - 観測と kill の関数は `deps` で差し替えられる（試験が配線を確かめる）。
  */
 import { execFileSync, spawn } from "node:child_process";
@@ -119,26 +120,25 @@ export function processesUnder(
 }
 
 /** 残存の走査と違い、送信先の判定では exe を argv[0] で代用しない。 */
-function appChildPid({ pid, exeDir }, proc) {
-  const root = path.posix.resolve(exeDir) + "/";
-  let children;
+function appChildPids(pid, exeDir, proc) {
+  const root = exeDir + path.sep;
   try {
-    children = proc.children(pid);
+    const candidates = proc.children(pid).filter((child) => {
+      try {
+        if (!proc.exe(child).startsWith(root)) return false;
+        const cmdline = proc.cmdline(child);
+        return cmdline && !cmdline.includes("--type=");
+      } catch {
+        return false;
+      }
+    });
+    if (!candidates.length) return [];
+    // 全候補の exe と cmdline を読んでいる間に終了した pid は使わない。
+    const current = new Set(proc.children(pid));
+    return candidates.filter((child) => current.has(child));
   } catch {
-    return null;
+    return [];
   }
-  for (const child of children) {
-    try {
-      if (!proc.exe(child).startsWith(root)) continue;
-      const cmdline = proc.cmdline(child);
-      if (!cmdline || cmdline.includes("--type=")) continue;
-      // exe と cmdline を読んでいる間に終了した pid は使わない。
-      if (proc.children(pid).includes(child)) return child;
-    } catch {
-      // 読めない子、すでに消えた子は候補にしない。
-    }
-  }
-  return null;
 }
 
 /** POSIX の process group が残っているか（ESRCH で消えた。EPERM は残っている扱い） */
@@ -269,12 +269,24 @@ const defaultDeps = {
   taskkill,
 };
 
+const terminating = new WeakMap();
+
 /**
  * 終了させて証拠を返す。戻り値: { ok, steps, closed, groupGone, residual, forced }
  * ok は「close を見た」かつ「group が消えた（POSIX）」かつ「実行体の dir の下の process が 0」（`terminationProven`）。
  * deps（proc、now、sleep、groupAlive、processesUnder、killPid、killGroup、taskkill）は試験が差し替える。
  */
-export async function terminateOwned(
+export function terminateOwned(owner, options) {
+  const pending = terminating.get(owner);
+  if (pending) return pending;
+  const task = Promise.resolve()
+    .then(() => terminateOnce(owner, options))
+    .finally(() => terminating.delete(owner));
+  terminating.set(owner, task);
+  return task;
+}
+
+async function terminateOnce(
   owner,
   {
     graceMs = 15_000,
@@ -308,14 +320,24 @@ export async function terminateOwned(
     owner.platform === "linux" &&
     owner.child?.spawnargs?.[0] === process.execPath &&
     path.basename(owner.child.spawnargs[1] ?? "") === "local-ci-xvfb.mjs";
-  let appPid = null;
+  let realDir = null;
   if (viaXvfb && owner.exeDir) {
+    try {
+      realDir = fs.realpathSync(owner.exeDir);
+    } catch {
+      // 未解決の path は残存の走査にだけ使う。
+    }
+  }
+  let appPid = null;
+  if (realDir) {
     // wrapper に送ると本体が 500 ms で強制終了される。起動途中なら少し待つ。
     for (let attempt = 0; attempt < 20; attempt++) {
       if (attempt > 0) await use.sleep(50);
       if (!owner.isAlive() || rootExited()) break;
-      appPid = appChildPid(owner, use.proc);
-      if (appPid != null) break;
+      const candidates = appChildPids(owner.pid, realDir, use.proc);
+      if (candidates.length === 0) continue;
+      if (candidates.length === 1) appPid = candidates[0];
+      break;
     }
   }
   if (owner.isAlive() && !rootExited()) {
@@ -363,18 +385,18 @@ export async function terminateOwned(
     isClosed = await waitClosed(owner, forceMs);
   }
   // group と実行体の dir の下の process が消えるのを有限に待つ（close の後も孫が残りうる）。path で見つけた process は kill しない
+  const exeDir = realDir ?? owner.exeDir;
   const scan = () =>
-    owner.exeDir
-      ? use.processesUnder(owner.exeDir, owner.platform, { proc: use.proc })
+    exeDir
+      ? use.processesUnder(exeDir, owner.platform, { proc: use.proc })
       : null;
   let groupGone = posix ? !groupStillAlive() : null;
   let residual = scan();
-  const deadline = Date.now() + settleMs;
-  while (
-    (groupGone === false || (residual?.length ?? 0) > 0) &&
-    Date.now() < deadline
-  ) {
-    await sleep(250);
+  const deadline = use.now() + settleMs;
+  while (groupGone === false || (residual?.length ?? 0) > 0) {
+    const remaining = deadline - use.now();
+    if (!Number.isFinite(remaining) || remaining <= 0) break;
+    await use.sleep(Math.min(250, remaining));
     groupGone = posix ? !groupStillAlive() : null;
     residual = scan();
   }

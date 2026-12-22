@@ -202,9 +202,12 @@ function linuxWrapper(groupGoneAt = 0) {
   let killed = false;
   const { promise, resolve } = Promise.withResolvers();
   const wrapper = "/repo/scripts/local-ci-xvfb.mjs";
+  const exeDir = fs.realpathSync(process.cwd());
+  const app = path.join(exeDir, "grimodex");
   const owner = {
     ...closedOwner("linux"),
-    child: { spawnargs: [process.execPath, wrapper, "/opt/app/grimodex"] },
+    exeDir,
+    child: { spawnargs: [process.execPath, wrapper, app] },
     exited: promise,
     isAlive: () => !closed,
     closed: () => closed,
@@ -217,7 +220,7 @@ function linuxWrapper(groupGoneAt = 0) {
     proc: {
       list: () => [],
       children: (pid) => (pid === owner.pid ? [51] : []),
-      exe: () => "/opt/app/grimodex",
+      exe: () => app,
       cmdline: () => "grimodex\0--log-net-log=test\0",
     },
     now: () => now,
@@ -245,7 +248,7 @@ test("Linux wrapper: 再探索で見つけた直下の本体だけに SIGTERM �
     pid === owner.pid && deps.now() >= 50 ? [48, 49, 50, 51] : [];
   deps.proc.exe = (pid) => {
     if (pid === 48) throw new Error("EACCES");
-    return pid === 49 ? "/opt/application/x" : "/opt/app/grimodex";
+    return pid === 49 ? `${owner.exeDir}-other/x` : owner.child.spawnargs[2];
   };
   deps.proc.cmdline = (pid) =>
     pid === 50 ? "grimodex\0--type=utility\0" : "/opt/app/grimodex\0";
@@ -282,6 +285,117 @@ test("Linux wrapper: 本体を確認できなければ有限回で wrapper に�
   assert.deepEqual(calls, [...Array(19).fill(50), [owner.pid, "SIGTERM"]]);
   assert.deepEqual(result.steps, ["SIGTERM(pid)"]);
   assert.equal(result.ok, true);
+});
+
+test("Linux wrapper: 直下の本体候補が 2 つあれば wrapper に送る", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  deps.proc.children = () => [51, 52];
+  const result = await terminateOwned(owner, { deps });
+  assert.deepEqual(calls.filter(Array.isArray), [[owner.pid, "SIGTERM"]]);
+  assert.deepEqual(result.steps, ["SIGTERM(pid)"]);
+});
+
+test("Linux wrapper: cmdline が空の子には送らない", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  deps.proc.cmdline = () => "";
+  await terminateOwned(owner, { deps });
+  assert.deepEqual(calls.filter(Array.isArray), [[owner.pid, "SIGTERM"]]);
+});
+
+test("Linux wrapper: 送信直前の再読で消えた子には送らない", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  let reads = 0;
+  deps.proc.children = () => (++reads === 1 ? [51] : []);
+  await terminateOwned(owner, { deps });
+  assert.deepEqual(calls.filter(Array.isArray), [[owner.pid, "SIGTERM"]]);
+});
+
+test("別の node で起動した同名の local-ci-xvfb.mjs は wrapper とみなさない", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  owner.child.spawnargs[0] = path.join(owner.exeDir, "other", "node");
+  owner.child.spawnargs[1] = "/other/local-ci-xvfb.mjs";
+  await terminateOwned(owner, { deps });
+  assert.deepEqual(calls, [[owner.pid, "SIGTERM"]]);
+});
+
+function tempAppDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gps-app-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return fs.realpathSync(dir);
+}
+
+test(
+  "Linux wrapper: exeDir が symlink でも実パスで本体を選び、残存を見落とさない",
+  posixOnly,
+  async (t) => {
+    const { owner, deps, calls } = linuxWrapper();
+    const dir = tempAppDir(t);
+    const real = path.join(dir, "app");
+    fs.mkdirSync(real);
+    owner.exeDir = path.join(dir, "link");
+    fs.symlinkSync(real, owner.exeDir);
+    deps.proc.exe = () => path.join(real, "grimodex");
+    const other = process.pid + 1;
+    deps.proc.list = () => [String(other)];
+    const result = await terminateOwned(owner, { deps, settleMs: 0 });
+    assert.deepEqual(calls, [[51, "SIGTERM"]]);
+    assert.deepEqual(result.residual, [other]);
+    assert.equal(result.ok, false);
+  },
+);
+
+test("Linux wrapper: exeDir の解決に失敗したら wrapper に送り、元の path で走査する", async (t) => {
+  const { owner, deps, calls } = linuxWrapper();
+  owner.exeDir = path.join(tempAppDir(t), "missing");
+  deps.proc.exe = () => path.join(owner.exeDir, "grimodex");
+  const other = process.pid + 1;
+  deps.proc.list = () => [String(other)];
+  const result = await terminateOwned(owner, { deps, settleMs: 0 });
+  assert.deepEqual(calls, [[owner.pid, "SIGTERM"]]);
+  assert.deepEqual(result.residual, [other]);
+});
+
+test("Linux wrapper: 同じ owner の終了処理は進行中だけ共有し、終了未証明なら再試行できる", async () => {
+  const { owner, deps, calls, close } = linuxWrapper();
+  deps.killPid = (pid, signal) => {
+    calls.push([pid, signal]);
+    setTimeout(close, 0);
+  };
+  deps.processesUnder = () => null;
+  const first = terminateOwned(owner, { deps });
+  const second = terminateOwned(owner, { deps });
+  const [a, b] = await Promise.all([first, second]);
+  assert.deepEqual(calls, [[51, "SIGTERM"]]);
+  assert.equal(first, second);
+  assert.equal(a, b);
+  assert.equal(a.ok, false);
+  deps.processesUnder = () => [];
+  const retry = terminateOwned(owner, { deps });
+  assert.notEqual(retry, first);
+  assert.equal((await retry).ok, true);
+});
+
+test("終了処理が reject しても同じ owner で再試行できる", async () => {
+  const { owner, deps } = linuxWrapper();
+  deps.processesUnder = () => {
+    throw new Error("scan failed");
+  };
+  await assert.rejects(terminateOwned(owner, { deps }), /scan failed/);
+  deps.processesUnder = () => [];
+  assert.equal((await terminateOwned(owner, { deps })).ok, true);
+});
+
+test("残存確認はシステム時刻が後退しても単調時計の残り時間だけ待つ", async (t) => {
+  const { owner, deps, calls, close } = linuxWrapper();
+  close();
+  let wall = 60_000;
+  t.mock.method(Date, "now", () => (wall -= 1000));
+  let scans = 0;
+  deps.processesUnder = () => (++scans <= 3 ? [77] : []);
+  const result = await terminateOwned(owner, { deps, settleMs: 300 });
+  assert.deepEqual(calls, [250, 50]);
+  assert.deepEqual(result.residual, [77]);
+  assert.equal(result.ok, false);
 });
 
 test("Linux wrapper: 再探索の待機中に exit したら pid には送らない", async () => {
