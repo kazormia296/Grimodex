@@ -19,8 +19,22 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { strFromU8, unzipSync } from "fflate";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
+import {
+  buildAiAuditBeginEvents,
+  buildAiAuditCompletedEvents,
+  buildAiAuditDispatchedEvent,
+} from "../shared/aiAuditEvents.js";
 import type {
   MastraAgentTurnStartRequest,
   MastraAgentTurnStartResult,
@@ -62,6 +76,12 @@ vi.mock("./windows.js", () => ({
   focusPanelWindow: () => false,
   hasPanelWindow: () => false,
   openPanelWindow: () => undefined,
+}));
+
+// The renderer's writers load the recorder's own exports; only its session is fixed.
+vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getRecorderSessionId: () => "t-session",
 }));
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -509,6 +529,8 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     webContents: sender,
   });
   let native: NativeBackendInstance;
+  let gate: import("./profileEgress.js").ProfileEgressGate;
+  let owner: import("./mastraTurnOwner.js").MastraTurnOwner;
   let workspacePath: string;
   let sampleProjectId: string;
   let db: DatabaseSync;
@@ -519,6 +541,10 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
   ) => Promise<MastraAgentTurnStartResult>;
   let send: SendAgentMessage;
   let nativeWrites = 0;
+  /** Runs after Native saved the row and before the writer's caller hears of it. */
+  let afterSave: () => void = () => undefined;
+  /** Once armed, the policy reads with these ordinals are denied. */
+  let policy = { armed: false, seen: 0, deny: [] as readonly number[] };
 
   beforeAll(async () => {
     const seeded = await seededWorkspace();
@@ -583,14 +609,27 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
           return (...args: Parameters<SendAgentMessage>) => send(...args);
         const value = Reflect.get(target, name);
         if (name === "agentSnippetCreate" || name === "agentCodexCreate")
-          return (payload: unknown) => {
+          return async (payload: unknown) => {
             nativeWrites++;
-            return target[name](payload);
+            const saved: unknown = await target[name](payload);
+            afterSave();
+            return saved;
+          };
+        if (name === "dbExecute")
+          return async (...args: Parameters<NapiBackendLike["dbExecute"]>) => {
+            if (
+              policy.armed &&
+              args[0].startsWith("SELECT ai_policy") &&
+              policy.deny.includes(++policy.seen)
+            )
+              throw new Error("D2A_EGRESS_DENIED: db_execute: synthetic");
+            return target.dbExecute(...args);
           };
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    const owner = createMastraTurnOwner({
+    gate = seeded.gate;
+    owner = createMastraTurnOwner({
       open: openMastraAgentTurnGate({
         seam: parseMastraAgentTurnCiSeam(launch),
         isPackaged: false,
@@ -645,7 +684,10 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     registerIpcRouter(
       backend,
       {},
-      undefined,
+      {
+        resolveApiKeyForRequest: () => "synthetic",
+        getApiKeyForRequest: () => null,
+      },
       undefined,
       { active: false },
       seeded.gate,
@@ -659,12 +701,18 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       owner,
     );
   });
+  // Activating the profile is one way for this process, so the test that does it
+  // is kept last in this suite.
+  beforeEach(() => {
+    expect(gate.restricted, "a test after the activating one").toBe(false);
+  });
   afterAll(async () => {
     const { BrowserWindow } = await import("electron");
     vi.mocked(BrowserWindow.fromWebContents).mockReturnValue(null);
     vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([]);
     guard?.restore();
     db?.close();
+    delete (globalThis as Record<string, unknown>).window;
   });
 
   const writers = [
@@ -866,4 +914,721 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       expect(guard?.external()).toEqual([]);
     },
   );
+
+  // The renderer's own modules, through the config's `@` alias.
+  interface RendererModules {
+    "@/application/chat/chatTurnMastraEngine": {
+      createMastraTurnAttempt(
+        input: object,
+        runtime: object,
+        dependencies: object,
+        values: object,
+      ): {
+        preflight: Promise<boolean>;
+        run(context: object): Promise<{ kind: string }>;
+      } | null;
+    };
+    "@/lib/mastraAgentTurn": object;
+    "@/features/chat/agent/runAgentLoopLazy": {
+      runAgentLoop(options: object): Promise<{
+        toolCallRecords: { resultSummary: string }[];
+      }>;
+    };
+    "@/features/chat/agent/toolExecutors": { executeTool: unknown };
+    "@/features/project/projectStore": {
+      useProjectStore: { setState(state: object): void };
+    };
+  }
+  const renderer = <K extends keyof RendererModules>(specifier: K) =>
+    import(/* @vite-ignore */ specifier) as Promise<RendererModules[K]>;
+  const route = async (cmd: string, args: object) => {
+    const { IPC } = await import("../shared/ipcContract.js");
+    return (await mocks.handlers.get(IPC.invoke)!(
+      { sender },
+      cmd,
+      args,
+    )) as Envelope;
+  };
+  const sql = async (statement: string, params: string[], method = "run") =>
+    ok<{ rows: { value: unknown }[] }>(
+      await route("db_execute", { sql: statement, params, method }),
+    ).rows;
+  const noop = () => undefined;
+  const never = () => false;
+
+  /** Drives one send: the attempt, then the loop when the attempt returns a fallback. */
+  async function sendChat(
+    tool: "create_snippet" | "apply_ai_tree_plan",
+    prepare: () => void,
+    legacyDenials?: string[],
+  ) {
+    const projectId = randomUUID();
+    const chatSessionId = randomUUID();
+    const chatMessageId = randomUUID();
+    const turnId = randomUUID();
+    const now = new Date().toISOString();
+    const write = () => ({
+      projectId,
+      requestId: randomUUID(),
+      sessionId: "chat-send-fixture",
+      eventUid: randomUUID(),
+      origin: "human",
+      updatedAt: now,
+    });
+    await native.projectCreate!({
+      ...write(),
+      title: "Synthetic project",
+      createdAt: now,
+    });
+    const aiPolicy = JSON.stringify({
+      preset: "full",
+      toggles: {
+        chat: true,
+        bodyWrite: true,
+        analysis: true,
+        structureWrite: true,
+        knowledgeWrite: true,
+      },
+    });
+    await native.projectPatch!({
+      ...write(),
+      baseUpdatedAt: now,
+      patch: { aiPolicy },
+    });
+    await sql("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)", [
+      chatSessionId,
+      projectId,
+    ]);
+    await sql(
+      "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?, ?, 'assistant', '')",
+      [chatMessageId, chatSessionId],
+    );
+
+    // The preload's bridge onto Main's own handler; the screen answers a write
+    // request with a result that does not say whether it was applied.
+    (globalThis as Record<string, unknown>).window = {
+      grimodex: { invoke: route, listen: () => noop },
+    };
+    let requests = 0;
+    sender.send.mockImplementation((_channel, event, payload) => {
+      if (event !== "mastra:agent-turn-question") return;
+      requests++;
+      policy.armed = true;
+      void route("mastra_agent_turn_answer", {
+        requestId: payload.requestId,
+        result: {
+          toolCallId: payload.toolCallId,
+          name: payload.toolName,
+          content: null,
+          summary: "synthetic",
+          tokensUsed: 0,
+          error: "synthetic: no result",
+        },
+      });
+    });
+    const { useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    useProjectStore.setState({
+      currentProjectId: projectId,
+      projects: [{ id: projectId, title: "Synthetic project", aiPolicy }],
+    });
+
+    const input =
+      tool === "create_snippet"
+        ? writers[0].input
+        : { kind: "scaffold", ops: [] };
+    let sends = 0;
+    const provider: SendAgentMessage = async () =>
+      JSON.stringify(
+        ++sends === 1
+          ? {
+              blocks: [
+                { type: "tool_use", id: "call-write", name: tool, input },
+              ],
+              stopReason: "tool_use",
+            }
+          : {
+              blocks: [{ type: "text", content: "finished" }],
+              stopReason: "end_turn",
+            },
+      );
+    send = provider;
+    policy = { armed: false, seen: 0, deny: [] };
+    afterSave = noop;
+    prepare();
+
+    const base = startRequest();
+    const { createMastraTurnAttempt } = await renderer(
+      "@/application/chat/chatTurnMastraEngine",
+    );
+    // The chat admits no writer into a Main turn yet, so the admission names no
+    // tool and only the request carries the writer.
+    const attempt = createMastraTurnAttempt(
+      {
+        turnId,
+        provider: base.route.provider,
+        chatSessionId,
+        projectId,
+        activeSceneId: "",
+        tools: [],
+        userMessage: { role: "user", content: "", metadata: null },
+        toolProtocol: "native",
+        publicWebSearch: false,
+        cancelBeforeTransport: never,
+      },
+      {
+        claimMastraTurn: () => true,
+        hasActiveMastraTurn: never,
+        releaseMastraTurn: noop,
+      },
+      {
+        ...(await renderer("@/lib/mastraAgentTurn")),
+        listenMastraAgentTurnProgress: async () => noop,
+        registerMastraAgentTurnResponder: async () => noop,
+        reservePendingAiAuditExecution: noop,
+        completePendingAiAuditExecution: noop,
+        abandonPendingAiAuditExecution: noop,
+        awaitPendingSceneContentWrite: async () => undefined,
+        watchMastraTurnAuthority: () => noop,
+      },
+      {
+        debugLog: { warn: noop },
+        errorDetail: String,
+        defaultMaxUserQuestions: 8,
+      },
+    );
+    let ended: string;
+    let message = "";
+    try {
+      const result = await attempt!.run({
+        turnId,
+        chatSessionId,
+        projectId,
+        currentSceneId: null,
+        chatMessageId,
+        messages: base.messages,
+        route: {
+          ...base.route,
+          resolvedEndpointId: null,
+          resolvedOllamaEndpoint: null,
+          toolProtocol: "native",
+          thinking: {},
+          outputBudget: { requestMaxOutputTokens: 4096 },
+        },
+        systemCacheSegments: null,
+        systemVolatileTail: null,
+        fullyInjectedIds: [],
+        tokenBudget: 20_000,
+        maxToolCalls: 10,
+        contextWindow: 80_000,
+        language: "ja",
+        ...base.loop.controlMessages,
+        fallbackSystem: base.loop.fallbackSystem,
+        tools: [{ name: tool }],
+        signal: new AbortController().signal,
+        assertAuthority: noop,
+        checkRunningAuthority: noop,
+        transitionAgentRunning: noop,
+        isCurrentTurn: never,
+        cancelBeforeTransport: never,
+        onLegacyFallback: noop,
+      });
+      ended = result.kind;
+    } catch (error) {
+      ended = "failed";
+      message = (error as Error).message;
+    }
+
+    // Drives the loop for this send when the attempt returns a fallback.
+    policy = { armed: false, seen: 0, deny: [] };
+    afterSave = noop;
+    const records: string[] = [];
+    if (ended === "fallback" && tool === "create_snippet") {
+      sends = 0;
+      const { runAgentLoop } = await renderer(
+        "@/features/chat/agent/runAgentLoopLazy",
+      );
+      const { executeTool } = await renderer(
+        "@/features/chat/agent/toolExecutors",
+      );
+      const loop = await runAgentLoop({
+        messages: base.messages,
+        tools: [{ name: tool, description: "", parameters: {} }],
+        tokenBudget: 20_000,
+        maxToolCalls: 10,
+        ...base.loop.controlMessages,
+        sendToLLM: async (messages: unknown, tools: unknown) => {
+          const envelope = await route("send_agent_message", {
+            messages,
+            tools,
+            chatMessageId,
+            auditContext: {
+              projectId,
+              operationId: turnId,
+              expectedWorkspacePath: workspacePath,
+              executionId: randomUUID(),
+              parentExecutionId: null,
+              pathId: "chat_agent_main",
+            },
+          });
+          if (!envelope.ok && legacyDenials) {
+            legacyDenials.push(envelope.error);
+            return { blocks: [], stopReason: "end_turn" };
+          }
+          return ok(envelope);
+        },
+        executeTool,
+        onProgress: noop,
+        onTextChunk: noop,
+      });
+      records.push(...loop.toolCallRecords.map((row) => row.resultSummary));
+    }
+    sender.send.mockReset();
+    const count =
+      "SELECT count(*) AS value FROM snippets WHERE source_chat_message_id = ?";
+    const saved = legacyDenials
+      ? db.prepare(count).get(chatMessageId)
+      : (await sql(count, [chatMessageId], "all"))[0];
+    return { ended, message, snippets: saved!.value, requests, records };
+  }
+  const failed = {
+    ended: "failed",
+    message: expect.not.stringContaining("D2A_EGRESS_DENIED"),
+    records: [],
+  };
+
+  it("書込みを送った回は、次の送信の前の確認が断られたら、失敗として終わる", async () => {
+    const result = await sendChat("create_snippet", () => {
+      policy.deny = [1];
+      afterSave = () => {
+        policy.armed = true;
+      };
+    });
+    expect(result).toEqual({ ...failed, snippets: 1, requests: 0 });
+    expect(result.message).toContain("MASTRA_AGENT_TURN_FAILED");
+  });
+
+  it("書込みの結果を受け取れなかった回も、次の送信の前の確認が断られたら、失敗として終わる", async () => {
+    const result = await sendChat("create_snippet", () => {
+      policy.deny = [1];
+      afterSave = () => {
+        policy.armed = true;
+        throw new Error("synthetic: no result");
+      };
+    });
+    expect(result).toEqual({ ...failed, snippets: 1, requests: 0 });
+    expect(result.message).toContain("MASTRA_AGENT_TURN_FAILED");
+  });
+
+  it("画面へ書込みを依頼した回は、次の送信の前の確認が断られたら、失敗として終わる", async () => {
+    // 依頼の後の 1 回目の確認は画面の答えの受け取り、2 回目が次の送信の前。
+    const result = await sendChat("apply_ai_tree_plan", () => {
+      policy.deny = [2];
+    });
+    expect(result).toEqual({ ...failed, snippets: 0, requests: 1 });
+    expect(result.message).toContain("MASTRA_AGENT_TURN_FAILED");
+  });
+
+  it("書込みを送った回は、次の送信が断られたら、失敗として終わる", async () => {
+    const result = await sendChat("create_snippet", () => {
+      const inner = send;
+      let calls = 0;
+      send = async (...args) => {
+        if (++calls === 2) throw new Error("D2A_EGRESS_DENIED: synthetic");
+        return inner(...args);
+      };
+    });
+    expect(result).toEqual({ ...failed, snippets: 1, requests: 0 });
+    expect(result.message).toContain("MASTRA_AGENT_TURN_FAILED");
+  });
+
+  it("書込みを送ったかどうかは、回ごとに決まる", async () => {
+    expect(await sendChat("create_snippet", noop)).toMatchObject({
+      ended: "completed",
+      snippets: 1,
+    });
+    expect(
+      await sendChat("create_snippet", () => {
+        policy = { armed: true, seen: 0, deny: [1] };
+      }),
+    ).toMatchObject({ ended: "fallback", snippets: 1 });
+  });
+
+  it("書込みを送る前に断られた回は、今のとおり別の経路へ進み、書込みは 1 件になる", async () => {
+    expect(
+      await sendChat("create_snippet", () => {
+        policy = { armed: true, seen: 0, deny: [1] };
+      }),
+    ).toEqual({
+      ended: "fallback",
+      message: "",
+      snippets: 1,
+      requests: 0,
+      records: ["Created snippet 'Fixture snippet'"],
+    });
+  });
+
+  it("画面へ依頼する前に断られた回は、今のとおり別の経路へ進む", async () => {
+    // 1 回目の送信の前、許可の発行、依頼の前、次の送信の前の順に確認する。
+    expect(
+      await sendChat("apply_ai_tree_plan", () => {
+        policy = { armed: true, seen: 0, deny: [3, 4] };
+      }),
+    ).toMatchObject({ ended: "fallback", requests: 0 });
+  });
+
+  const seedProject = () => {
+    const ids = {
+      projectId: randomUUID(),
+      chatSessionId: randomUUID(),
+      chatMessageId: randomUUID(),
+      turnId: randomUUID(),
+    };
+    db.prepare(
+      "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+    ).run(ids.projectId, "Synthetic project", sampleProjectId);
+    db.prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)").run(
+      ids.chatSessionId,
+      ids.projectId,
+    );
+    db.prepare(
+      "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
+    ).run(ids.chatMessageId, ids.chatSessionId);
+    return ids;
+  };
+  const runTurn = async (ids: ReturnType<typeof seedProject>) => {
+    let count = 0;
+    send = async () =>
+      JSON.stringify(
+        ++count === 1
+          ? {
+              blocks: [
+                {
+                  type: "tool_use",
+                  id: "call-operation",
+                  name: "create_snippet",
+                  input: { title: "Operation snippet", content: "draft" },
+                },
+              ],
+              stopReason: "tool_use",
+            }
+          : {
+              blocks: [{ type: "text", content: "finished" }],
+              stopReason: "end_turn",
+            },
+      );
+    const answer = await invoke(
+      startRequest({
+        ...ids,
+        tools: ["create_snippet"],
+        loop: {
+          ...startRequest().loop,
+          tokenBudget: 20_000,
+          contextWindow: 80_000,
+        },
+      }),
+    );
+    expect(answer.status).toBe("completed");
+    expect(count).toBe(2);
+  };
+  type Row = StoredEvent & {
+    readonly operationId: string;
+    readonly sequence: number;
+  };
+  type Page = {
+    events: Row[];
+    highWaterSequence: number;
+    nextAfterSequence: number | null;
+  };
+  const readPage = async (
+    projectId: string | null,
+    options: {
+      afterSequence?: number;
+      highWaterSequence?: number;
+      limit?: number;
+    } = {},
+  ) =>
+    JSON.parse(
+      await native.aiAuditReadSnapshot(
+        workspacePath,
+        projectId,
+        options.afterSequence,
+        options.highWaterSequence,
+        options.limit,
+      ),
+    ) as Page;
+  const verify = async (
+    projectId: string | null,
+    options: { highWaterSequence?: number } = {},
+  ) =>
+    JSON.parse(
+      await native.aiAuditVerify(
+        workspacePath,
+        projectId,
+        options.highWaterSequence,
+      ),
+    ) as { ok: boolean; brokenAtSequence: number | null };
+  const checkPages = async (projectId: string, events: Row[]) => {
+    const limit = Math.ceil(events.length / 2);
+    const first = await readPage(projectId, { limit });
+    expect(first.events).toHaveLength(limit);
+    expect(first.nextAfterSequence).not.toBeNull();
+    const second = await readPage(projectId, {
+      afterSequence: first.nextAfterSequence!,
+      highWaterSequence: first.highWaterSequence,
+      limit,
+    });
+    expect([...first.events, ...second.events]).toEqual(events);
+    expect(await verify(projectId)).toMatchObject({ ok: true });
+  };
+  const appendOther = async (ids: ReturnType<typeof seedProject>) => {
+    const other = {
+      executionId: randomUUID(),
+      operationId: ids.turnId,
+      parentExecutionId: null,
+      pathId: "chat_agent_main",
+      appVersion: "0.0.0-test",
+    };
+    const now = Date.now();
+    for (const events of [
+      buildAiAuditBeginEvents(other, { request: { messages: [] } }, now),
+      [buildAiAuditDispatchedEvent(other, {}, now)],
+      buildAiAuditCompletedEvents(other, { response: {} }, now),
+    ])
+      await native.aiAuditAppendBatch(workspacePath, ids.projectId, events);
+    return other;
+  };
+  const mixedLedger = async () => {
+    const ids = seedProject();
+    const sink = createMainAgentAuditSink({
+      backend: native,
+      appVersion: "0.0.0-test",
+      projectId: ids.projectId,
+      expectedWorkspacePath: workspacePath,
+    });
+    const done = await sink.begin(REQUEST);
+    await sink.dispatched(done);
+    await sink.complete(done, {
+      response: {
+        blocks: [{ type: "text", content: "Done." }],
+        stopReason: "end_turn",
+        inputTokens: 1,
+        outputTokens: 1,
+      },
+      usage: {
+        inputTokens: 1,
+        outputTokens: 1,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        cost: null,
+        stopReason: "end_turn",
+      },
+    });
+    const failed = await sink.begin(REQUEST);
+    await sink.dispatched(failed);
+    await sink.fail(failed, new Error("provider said no"));
+    await runTurn(ids);
+    const other = await appendOther(ids);
+    return { ids, own: [done, failed], other };
+  };
+
+  it("操作 ID の違う実行が同じ記録に並んでも、読み・照合・集計が成り立つ", async () => {
+    const { ids, own, other } = await mixedLedger();
+    const all = await readPage(ids.projectId);
+    const operationOf = new Map<string, Set<string>>();
+    for (const row of all.events) {
+      const seen = operationOf.get(row.executionId) ?? new Set<string>();
+      seen.add(row.operationId);
+      operationOf.set(row.executionId, seen);
+    }
+    for (const seen of operationOf.values()) expect(seen.size).toBe(1);
+    const one = (executionId: string) => [...operationOf.get(executionId)!][0];
+    expect(one(own[0]!.executionId)).toBe(own[0]!.operationId);
+    expect(one(own[1]!.executionId)).toBe(own[0]!.operationId);
+    expect(own[0]!.operationId).not.toBe(ids.turnId);
+    const known = new Set([
+      ...own.map((h) => h.executionId),
+      other.executionId,
+    ]);
+    const turn = [...operationOf.keys()].filter((id) => !known.has(id));
+    expect(turn).toHaveLength(2);
+    expect(turn.map(one)).toEqual([ids.turnId, ids.turnId]);
+    expect(one(other.executionId)).toBe(ids.turnId);
+    await checkPages(ids.projectId, all.events);
+
+    const reader = "../../src/features/ai-audit/reportCoverage.ts";
+    const { calculateAiAuditCoverage } = await import(
+      /* @vite-ignore */ reader
+    );
+    expect(calculateAiAuditCoverage(all.events)).toMatchObject({
+      executionCount: 5,
+      multipleTerminalExecutionCount: 0,
+      postTerminalEventCount: 0,
+    });
+  });
+
+  const exportBundle = async (projectId: string) => {
+    const bundlePath = "../../src/features/ai-audit/exportBundle.ts";
+    const legacyPath = "../../src/features/ai-audit/legacyEvidence.ts";
+    const { buildAiAuditBundle, parseAiAuditJsonl } = await import(
+      /* @vite-ignore */ bundlePath
+    );
+    const { createEmptyLegacyEvidenceCollection } = await import(
+      /* @vite-ignore */ legacyPath
+    );
+    const totals = {
+      human: 0,
+      ai: 0,
+      unknown: 0,
+      unmarked: 0,
+      total: 0,
+      humanRatio: 0,
+    };
+    const report = {
+      projectId,
+      projectTitle: "Synthetic project",
+      generatedAt: "2026-12-22T00:00:00.000Z",
+      scope: "body-text-only",
+      totals,
+    };
+    const built = await buildAiAuditBundle(projectId, {
+      generatedAt: "2026-12-22T00:00:00.000Z",
+      dependencies: {
+        readSnapshot: readPage,
+        verifyChain: verify,
+        buildAuthorship: async () => ({
+          ...report,
+          chapters: [],
+          unparentedScenes: [],
+        }),
+        buildProvenance: async () => ({
+          ...report,
+          breakdown: {
+            chat: 0,
+            inlineAi: 0,
+            beat: 0,
+            orphanChat: 0,
+            unknownAi: 0,
+          },
+          orphanChatCount: 0,
+        }),
+        buildLegacyEvidence: async (id: string) =>
+          createEmptyLegacyEvidenceCollection(id),
+      },
+    });
+    const files = unzipSync(built.bytes);
+    return {
+      project: built.manifest.chains.project,
+      rows: parseAiAuditJsonl(strFromU8(files["ledger/project-events.jsonl"]!)),
+      summary: JSON.parse(strFromU8(files["reports/execution-summary.json"]!)),
+    };
+  };
+
+  it("操作 ID の違う実行が並ぶ記録を、値を変えずに書き出す", async () => {
+    const { ids } = await mixedLedger();
+    const exported = await exportBundle(ids.projectId);
+    const { events } = await readPage(ids.projectId);
+    expect(events.length).toBeGreaterThan(0);
+    expect(exported.rows).toEqual(events);
+    expect(exported.project.verification.status).toBe("verified");
+  });
+
+  // Main の実行が失敗で終わった後に、同じ操作 ID の別の実行が続く記録。
+  const failedThenOther = async () => {
+    const ids = seedProject();
+    const sent: AgentWireArgs[] = [];
+    send = async (request) => {
+      sent.push(request as AgentWireArgs);
+      throw new Error("D2A_EGRESS_DENIED: synthetic");
+    };
+    await expect(invoke(startRequest(ids))).rejects.toThrow(
+      /D2A_EGRESS_DENIED/,
+    );
+    expect(sent).toHaveLength(1);
+    const failed = sent[0]!.auditContext.executionId;
+    const other = await appendOther(ids);
+    const { events } = await readPage(ids.projectId);
+    expect(
+      events.map((row) => [row.operationId, row.executionId, row.eventType]),
+    ).toEqual([
+      [ids.turnId, failed, "execution.started"],
+      [ids.turnId, failed, "request.prepared"],
+      [ids.turnId, failed, "request.dispatched"],
+      [ids.turnId, failed, "execution.failed"],
+      [ids.turnId, other.executionId, "execution.started"],
+      [ids.turnId, other.executionId, "request.prepared"],
+      [ids.turnId, other.executionId, "request.dispatched"],
+      [ids.turnId, other.executionId, "response.completed"],
+      [ids.turnId, other.executionId, "execution.succeeded"],
+    ]);
+    return { ids, events };
+  };
+  const twoExecutions = {
+    executionCount: 2,
+    terminalExecutions: { "execution.failed": 1, "execution.succeeded": 1 },
+    ambiguousExecutionCount: 0,
+    multipleTerminalExecutionCount: 0,
+    postTerminalEventCount: 0,
+  };
+
+  it("同じ操作 ID を持つ 2 つの実行は、読み・照合・集計で別の実行になる", async () => {
+    const { ids, events } = await failedThenOther();
+    await checkPages(ids.projectId, events);
+    const reader = "../../src/features/ai-audit/reportCoverage.ts";
+    const { calculateAiAuditCoverage } = await import(
+      /* @vite-ignore */ reader
+    );
+    expect(calculateAiAuditCoverage(events)).toMatchObject(twoExecutions);
+  });
+
+  it("同じ操作 ID を持つ 2 つの実行は、書き出した ZIP でも別の実行になる", async () => {
+    const { ids, events } = await failedThenOther();
+    const exported = await exportBundle(ids.projectId);
+    expect(exported.rows).toEqual(events);
+    expect(exported.project.verification.status).toBe("verified");
+    expect(exported.project.coverage).toMatchObject(twoExecutions);
+    expect(exported.summary.chains.project.coverage).toMatchObject(
+      twoExecutions,
+    );
+  });
+
+  it("操作 ID を書き換えた行は、照合で見つかる", async () => {
+    const ids = seedProject();
+    await runTurn(ids);
+    expect(await verify(ids.projectId)).toMatchObject({ ok: true });
+    const target = (await readPage(ids.projectId)).events[2]!;
+    const write = (operationId: string) =>
+      db
+        .prepare(
+          "UPDATE ai_audit_events SET operation_id=? WHERE project_id=? AND sequence=?",
+        )
+        .run(operationId, ids.projectId, target.sequence).changes;
+    expect(write(randomUUID())).toBe(1);
+    expect(await verify(ids.projectId)).toMatchObject({
+      ok: false,
+      brokenAtSequence: target.sequence,
+    });
+    expect(write(target.operationId)).toBe(1);
+    expect(await verify(ids.projectId)).toMatchObject({ ok: true });
+  });
+
+  it("書込みを送った回は、終わりの再検査で断られた時、書込みは 1 件", async () => {
+    const { activateThroughMain } =
+      await import("./profileActivation.test.support.js");
+    const start = owner.start.bind(owner);
+    vi.spyOn(owner, "start").mockImplementationOnce(async (...args) => {
+      const result = await start(...args);
+      expect(result.status).toBe("completed");
+      expect(await activateThroughMain(native, gate)).toEqual({
+        status: "activated",
+      });
+      return result;
+    });
+    const denials: string[] = [];
+    const result = await sendChat("create_snippet", noop, denials);
+    expect(result).toMatchObject({ ended: "fallback", snippets: 1 });
+    expect(gate.restricted).toBe(true);
+    expect(denials).toEqual([expect.stringContaining("D2A_EGRESS_DENIED")]);
+  });
 });
