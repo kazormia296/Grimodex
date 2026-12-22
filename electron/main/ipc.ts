@@ -43,6 +43,8 @@ import {
 } from "./agentRunSwitchCoordinator.js";
 import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
+import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
+import { runNativeRead } from "./mastraRead/nativeCall.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -716,7 +718,12 @@ function recheckApprovedAgentPolicy(
   const token = payload.agentAuthorityCapability;
   const record = agentAuthorityCapabilities.get(token);
   if (
-    record?.origin !== "approval-exchange" ||
+    !record ||
+    !(
+      record.origin === "approval-exchange" ||
+      (record.issuer === "mastra" &&
+        AGENT_APPROVAL_PROTECTED_TOOLS.has(record.toolName))
+    ) ||
     record.command !== cmd ||
     record.senderId !== senderId ||
     record.projectId !== payload.projectId
@@ -733,12 +740,19 @@ function recheckApprovedAgentPolicy(
   } catch {
     return Promise.resolve(deny());
   }
-  return policyAllowsAgentTool(
-    backend,
-    record.projectId,
-    record.policy,
-    callerIdentity,
-    agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+  return runNativeRead(
+    () =>
+      policyAllowsAgentTool(
+        backend,
+        record.projectId,
+        record.policy,
+        callerIdentity,
+        agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+      ),
+    {
+      command: "db_execute",
+      timeoutMs: MAIN_READ_CALLER_TIMEOUT_MS.db_execute,
+    },
   ).then((allowed) => allowed || deny(), deny);
 }
 
