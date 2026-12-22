@@ -1435,6 +1435,54 @@ mod commit_undo_after_restore {
         )
     }
 
+    #[test]
+    fn undo_of_pre_restore_scene_chronicle_patch_is_refused_after_author_writes() {
+        let db = migrated_db();
+        let id = "scene-chronicle";
+        seed_scene(&db, id, "Scene");
+        snapshot_restore::seed_restore_prerequisites(&db, "project-1", RESTORE_SESSION);
+        snapshot_restore::snapshot(&db, "project-1", "before-chronicle");
+        let version = || -> i64 {
+            db.with_conn(|conn| {
+                Ok(
+                    conn.query_row("SELECT version FROM tree_nodes WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap()
+        };
+        let applied = apply_items(
+            &db,
+            "patch-chronicle",
+            &[chronicle_patch_item(id, version())],
+        );
+        let commit = applied["commitId"].as_str().unwrap();
+        let result = version();
+        assert_eq!(result, 1);
+        restore_body(&db, "restore-chronicle", "before-chronicle");
+        let restored = version();
+        for i in 0..result {
+            tree_node_patch(
+                &db,
+                serde_json::from_value(json!({
+                    "projectId":"project-1", "sessionId":"sess-author", "origin":"human",
+                    "requestId":format!("author-{i}"), "eventUid":format!("author-event-{i}"),
+                    "nodeId":id, "patch":{"title":format!("Author {i}")}, "baseVersion":version(),
+                    "bumpVersion":true, "updatedAt":"2026-11-22T00:00:00Z"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let edited = scene_state(&db, id);
+        let error =
+            undo_result(&db, commit, "undo-chronicle").expect_err("refuse the earlier patch");
+        assert_eq!(scene_state(&db, id), edited);
+        assert!(restored > result, "restored={restored}, undo={error:#}");
+        assert_eq!(version(), restored + result);
+    }
+
     fn scene_state(db: &Database, id: &str) -> String {
         db.with_conn(|conn| {
             Ok(conn.query_row(

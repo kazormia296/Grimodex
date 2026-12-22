@@ -4214,6 +4214,72 @@ fn a_restore_marker_alone_does_not_refuse_the_undo_or_redo_of_a_commit() {
     );
 }
 
+fn entry_version(db: &Database, id: &str) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT version FROM codex_entries WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn undo_of_a_patch_is_refused_by_the_feed_when_the_version_matches_but_the_content_differs() {
+    let db = migrated_db();
+    seed_existing_entry(&db, RECORD_ENTRY, 0);
+    record_set_raw_summary(&db, Value::Null);
+    let commit = record_chain_set(&db, "patch-head", 0, "編集");
+    let before = entry_state(&db, RECORD_ENTRY);
+    assert_eq!(entry_version(&db, RECORD_ENTRY), 1);
+    db.with_conn(|conn| {
+        let affected = conn.execute(
+            "UPDATE narrative_change_object_heads SET after_digest = 'different'
+              WHERE project_id = 'project-1' AND after_version = 1 AND event_id IN (
+                    SELECT id FROM narrative_change_events WHERE project_id = 'project-1'
+                      AND json_extract(object_key_json, '$.entryId') = ?1 AND after_version = 1)",
+            [RECORD_ENTRY],
+        )?;
+        assert_eq!(affected, 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_refused(
+        record_undo(&db, &commit, "undo-head"),
+        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        "undo with a different head digest",
+    );
+    assert_eq!(entry_state(&db, RECORD_ENTRY), before);
+}
+
+#[test]
+fn undo_of_pre_restore_codex_patch_is_refused_after_author_writes_reach_its_version() {
+    let db = migrated_db();
+    seed_existing_entry(&db, RECORD_ENTRY, 0);
+    record_set_raw_summary(&db, Value::Null);
+    snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
+    snapshot_restore::snapshot(&db, "project-1", "before-patch");
+    let commit = record_chain_set(&db, "patch-before-restore", 0, "編集");
+    let result = entry_version(&db, RECORD_ENTRY);
+    assert_eq!(result, 1);
+    restore_codex(&db, "restore-patch", "before-patch");
+    let restored = entry_version(&db, RECORD_ENTRY);
+    for i in 0..result {
+        product_codex_update(
+            &db,
+            RECORD_ENTRY,
+            entry_version(&db, RECORD_ENTRY),
+            &format!("作者{i}"),
+        );
+    }
+    let edited = entry_state(&db, RECORD_ENTRY);
+    let error = record_undo(&db, &commit, "undo-patch").expect_err("refuse the earlier patch");
+    assert_eq!(entry_state(&db, RECORD_ENTRY), edited);
+    assert!(restored > result, "restored={restored}, undo={error:#}");
+    assert_eq!(entry_version(&db, RECORD_ENTRY), restored + result);
+}
+
 fn entry_state(db: &Database, id: &str) -> String {
     db.with_conn(|conn| {
         Ok(conn
