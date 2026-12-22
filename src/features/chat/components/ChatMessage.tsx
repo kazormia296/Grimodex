@@ -53,6 +53,8 @@ interface ParsedMetadata {
   codex_items?: unknown[];
   codex_warnings?: string[];
   stop_reason?: unknown;
+  /** 利用者が生成を止めた応答（chatStoreSupport が保存する）。 */
+  stopped?: unknown;
   /** 応答が出力の上限などで途中で切れた。 */
   output_truncated?: boolean;
 }
@@ -130,6 +132,7 @@ function ChatMessageImpl({
     isAssistant && parsedMeta.stop_reason === "approval_timeout"
       ? parsedMeta.stop_reason
       : undefined;
+  const stopped = isAssistant && parsedMeta.stopped === true;
   const isSummary = "summary_id" in parsedMeta;
   // 一部モデルが本文に吐き出す擬似ツール記法 (<tool_call>/<tool_response>) を
   // 描画・コピー・挿入・履歴の全消費前に除去する。生は DB に保持（可逆）。
@@ -430,7 +433,11 @@ function ChatMessageImpl({
           </p>
         )}
         {(isAssistant || isUser) && (
-          <MessageBadge messageId={msg.id} stopReason={stopReason} />
+          <MessageBadge
+            messageId={msg.id}
+            stopped={stopped}
+            stopReason={stopReason}
+          />
         )}
       </div>
     </div>
