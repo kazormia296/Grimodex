@@ -624,8 +624,22 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
             typeof issueAgentAuthorityCapabilitiesForSender
           >[4],
           deferActivation,
+          { issuer: "mastra" },
         ),
-      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      bindWriteCapability: (...args) => {
+        const payload = args[1];
+        if (payload.toolCallId === "restrict-after-issue") {
+          expect(payload.agentAuthorityCapability).toBeTruthy();
+          expect(
+            db
+              .prepare(
+                "UPDATE projects SET ai_policy=json_set(ai_policy,'$.toggles.knowledgeWrite',json('false')) WHERE id=?",
+              )
+              .run(payload.projectId as string).changes,
+          ).toBe(1);
+        }
+        return consumeAndBindAgentAuthorityCapability(...args);
+      },
       agentAuthorityRequestId,
     });
     registerIpcRouter(
@@ -667,6 +681,72 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         "SELECT id,source_chat_message_id FROM codex_entries WHERE project_id=? AND name='Fixture character'",
     },
   ] as const;
+  it("発行後に knowledgeWrite が無効になると書込みと履歴を作らない", async () => {
+    const { name, input, query } = writers[0];
+    const projectId = randomUUID();
+    const chatSessionId = randomUUID();
+    const chatMessageId = randomUUID();
+    db.prepare(
+      "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+    ).run(projectId, "Synthetic project", sampleProjectId);
+    db.prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)").run(
+      chatSessionId,
+      projectId,
+    );
+    db.prepare(
+      "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
+    ).run(chatMessageId, chatSessionId);
+    const writesBefore = nativeWrites;
+    const sent: AgentWireArgs[] = [];
+    send = async (request) => {
+      sent.push(request as AgentWireArgs);
+      return JSON.stringify(
+        sent.length === 1
+          ? {
+              blocks: [
+                { type: "tool_use", id: "restrict-after-issue", name, input },
+              ],
+              stopReason: "tool_use",
+            }
+          : {
+              blocks: [{ type: "text", content: "finished" }],
+              stopReason: "end_turn",
+            },
+      );
+    };
+    const answer = await invoke(
+      startRequest({
+        projectId,
+        chatSessionId,
+        chatMessageId,
+        tools: [name],
+        loop: {
+          ...startRequest().loop,
+          tokenBudget: 20_000,
+          contextWindow: 80_000,
+        },
+      }),
+    );
+    expect(answer.status).toBe("completed");
+    expect(sent[1]?.messages).toContainEqual(
+      expect.objectContaining({
+        role: "tool_result",
+        toolUseId: "restrict-after-issue",
+        isError: true,
+        content: expect.stringContaining(
+          "MASTRA_AGENT_WRITE_CAPABILITY_INVALID",
+        ),
+      }),
+    );
+    expect(nativeWrites).toBe(writesBefore);
+    expect(db.prepare(query).all(projectId)).toEqual([]);
+    expect(
+      db
+        .prepare("SELECT id FROM undo_journal WHERE project_id=?")
+        .all(projectId),
+    ).toEqual([]);
+  });
+
   it.each([
     ...writers.flatMap((writer) =>
       [false, true].map((reserved) => ({

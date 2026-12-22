@@ -41,8 +41,6 @@ describe("release workflow boundary", () => {
       "src-tauri/tauri.conf.json",
       "src-tauri/crates/grimodex-semantic/src/spec.rs",
       "packaging/arch/PKGBUILD",
-      "README.md",
-      "docs/user-guide/ja/Install-and-update.md",
     ];
     for (const relativePath of distributionFiles) {
       const content = await readFile(path.join(repoRoot, relativePath), "utf8");
@@ -56,6 +54,24 @@ describe("release workflow boundary", () => {
     assert.match(electronBuilder, /owner:\s*kazormia296/);
     assert.match(electronBuilder, /repo:\s*GrimodexReleases/);
     assert.doesNotMatch(electronBuilder, /repo:\s*Grimodex-Releases/);
+  });
+
+  // The next distribution repository is not public yet. Point readers back to
+  // it in the same change that prepares its first public release.
+  it("keeps reader-facing download links on the repository that is public now", async () => {
+    for (const relativePath of [
+      "README.md",
+      "docs/user-guide/ja/About.md",
+      "docs/user-guide/ja/Home.md",
+      "docs/user-guide/ja/Install-and-update.md",
+    ]) {
+      const content = await readFile(path.join(repoRoot, relativePath), "utf8");
+      assert.match(
+        content,
+        /https:\/\/github\.com\/kazormia296\/Grimodex\/releases/,
+      );
+      assert.doesNotMatch(content, /kazormia296\/GrimodexReleases/);
+    }
   });
 
   it("freezes the existing Tauri v1 artifacts instead of retaining a mutable rebuild workflow", async () => {
