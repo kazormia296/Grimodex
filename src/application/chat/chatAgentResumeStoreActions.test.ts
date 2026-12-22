@@ -19,6 +19,7 @@ import {
 const mocks = vi.hoisted(() => ({
   enabled: true,
   restricted: false,
+  englishUnloaded: false,
   approvalEnabled: false,
   irEnabled: false,
   load: vi.fn(),
@@ -52,6 +53,17 @@ vi.mock("@/features/license/gate", async (original) => ({
   ...(await original<typeof import("@/features/license/gate")>()),
   isWriteRestrictedByLicense: () => mocks.restricted,
 }));
+// 英語の指示文の読込は、試験の準備で済んでいる。未読込の状態だけを、この試験の中で作る。
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      mocks.englishUnloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+  };
+});
 vi.mock("@/features/chat/chatApi", async (original) => ({
   ...(await original<typeof import("@/features/chat/chatApi")>()),
   listMessages: mocks.list,
@@ -419,6 +431,29 @@ it("ライセンス制限中は IPC を一度も呼ばない", async () => {
   await resume!();
   expect(mocks.invoke).not.toHaveBeenCalled();
   expect(mocks.load).not.toHaveBeenCalled();
+});
+
+it("英語の指示文が未読込なら、claim の前に止め、書込みの IPC も読込も起こさない", async () => {
+  const { resume } = await setup();
+  // setup の後に取る（beforeEach の resetModules の後の実体を、再開の処理と共有する）。
+  const { useSettingsStore } =
+    await import("@/features/settings/settingsStore");
+  mocks.invoke.mockClear();
+  mocks.englishUnloaded = true;
+  useSettingsStore.setState({ projectLanguage: "en" });
+  try {
+    await resume!();
+  } finally {
+    mocks.englishUnloaded = false;
+    useSettingsStore.setState({ projectLanguage: "ja" });
+  }
+  // 呼び出し側の状態確認（読み取り）と、再開の処理の遅延読込は守りより前にある。
+  // それ以外の IPC（通知・checkpoint など、run を取った後の書込み）は一つも出ない。
+  expect(
+    mocks.invoke.mock.calls.filter(
+      ([command]) => command !== "agent_run_interrupted_status",
+    ),
+  ).toEqual([]);
 });
 
 it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して保存する", async () => {

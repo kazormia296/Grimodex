@@ -174,21 +174,22 @@ function parentsFirst(nodes: readonly TreeNodeData[]): TreeNodeData[] {
 export async function deleteTreeSubtree(
   id: string,
   ports: DeleteTreeSubtreePorts,
-): Promise<void> {
-  if (ports.guardPending()) return;
+): Promise<boolean> {
+  if (ports.guardPending()) return false;
   const navigationAuthority = ports.tryAcquireNavigationAuthority();
-  if (!navigationAuthority) return;
+  if (!navigationAuthority) return false;
   try {
-    await deleteTreeSubtreeWithAuthority(id, ports);
+    return await deleteTreeSubtreeWithAuthority(id, ports);
   } finally {
     navigationAuthority.release();
   }
 }
 
+/** 削除できたら true。永続化に失敗したら false（画面の状態は変えない）。 */
 async function deleteTreeSubtreeWithAuthority(
   id: string,
   ports: DeleteTreeSubtreePorts,
-): Promise<void> {
+): Promise<boolean> {
   const nodes = [...ports.getNodes()];
   const targetIds = descendants(nodes, id);
   const deletedNodes = nodes.filter((node) => targetIds.has(node.id));
@@ -241,7 +242,7 @@ async function deleteTreeSubtreeWithAuthority(
     await ports.deletePersisted(id);
   } catch (error) {
     ports.notifyDeleteFailure(error);
-    return;
+    return false;
   }
   const successfullyDeleted = targetIds;
 
@@ -251,7 +252,7 @@ async function deleteTreeSubtreeWithAuthority(
     : previousActiveSceneId;
   ports.applyNodes(remaining, nextActive);
   ports.recomputeSceneOrder(remaining);
-  if (successfullyDeleted.size === 0) return;
+  if (successfullyDeleted.size === 0) return true;
 
   ports.recordChange({
     rootId: id,
@@ -283,7 +284,7 @@ async function deleteTreeSubtreeWithAuthority(
     }
   }
 
-  if (!trackHistory) return;
+  if (!trackHistory) return true;
   const restoredIds = new Set<string>();
   const restoredFields = new Map<string, TreeRestoredFields>();
   // The nodes an Undo puts back into the store. A Redo refreshes them, so an
@@ -456,4 +457,5 @@ async function deleteTreeSubtreeWithAuthority(
     },
   };
   ports.pushHistory(entry);
+  return true;
 }

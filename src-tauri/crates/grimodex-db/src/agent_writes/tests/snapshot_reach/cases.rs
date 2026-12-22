@@ -90,15 +90,53 @@ fn x1_and_two_more_new_deletes_ignore_both_sides_of_the_old_rename() {
     }
 }
 
+fn legacy_summary(r: &Run, receipt: &Value, raw: &str, id: &str, time: &str) {
+    r.0.with_conn(|conn| {
+        conn.execute(
+            "UPDATE codex_entries SET summary=?1 WHERE id=?2",
+            [raw, ENTRY],
+        )?;
+        conn.execute(
+            "INSERT INTO authorship_spans
+             (id,codex_entry_id,from_pos,to_pos,source,model,chat_msg_id,trace_id,timestamp)
+             VALUES (?1,?2,0,1,'ai','__lane_summary__',?3,?4,?5)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                ENTRY,
+                format!("{id}:message"),
+                format!("{id}:main"),
+                time
+            ],
+        )?;
+        let items = grimodex_core::snapshots::codex_span_items(conn, ENTRY, false, true)?;
+        assert_eq!(
+            conn.execute(
+                "UPDATE undo_journal SET after_json=json_set(after_json,
+             '$.summary',?1,'$.authorshipSpans',json(?2)) WHERE id=?3",
+                [
+                    raw,
+                    &items.to_string(),
+                    receipt["undoJournalId"].as_str().unwrap()
+                ]
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn new_summary_update_and_delete_round_trip() {
     let db = test_db();
     let r = Run::new(&db);
-    r.ai("first", T1, json!({"content":CODE,"summary":"甲"}));
+    let receipt = r.ai("first", T1, json!({"content":CODE,"summary":"甲"}));
+    legacy_summary(&r, &receipt, "甲", "first", T1);
     let first = r.save("first");
     r.ai("later", T2, json!({"summary":"乙"}));
     r.restore(&first);
     let fresh = r.ai("fresh", T3, json!({"summary":"丙"}));
+    legacy_summary(&r, &fresh, "丙", "fresh", T3);
     let written = r.spans();
     assert_eq!(written[1][5], "fresh:main");
     assert_eq!(written[1][6], T3);
@@ -124,11 +162,13 @@ fn new_summary_update_and_delete_round_trip() {
 fn manual_summary_and_name_replays_keep_the_recorded_summary() {
     let db = test_db();
     let r = Run::new(&db);
-    r.ai("first", T1, json!({"summary":"甲"}));
+    let receipt = r.ai("first", T1, json!({"summary":"甲"}));
+    legacy_summary(&r, &receipt, "甲", "first", T1);
     let first = r.save("first");
     r.ai("later", T2, json!({"summary":"乙"}));
     r.restore(&first);
     let patch = r.edit(json!({"typeSlug":"character","summary":"丙"}));
+    legacy_summary(&r, &patch, "丙", "first", T1);
     r.ui(json!({"summary":"甲"}), Undo, Some(&patch));
     assert_eq!(r.root()["summary"], "甲");
     r.ui(json!({"summary":"丙"}), Redo, Some(&patch));
@@ -175,7 +215,8 @@ fn missing_original_event_does_not_qualify_even_with_an_undo_transaction() {
 fn undo_without_recorded_time(saved_time: &str, post_restore_copy: bool) -> Value {
     let db = test_db();
     let r = Run::new(&db);
-    r.ai("first", T1, json!({"summary":"甲"}));
+    let receipt = r.ai("first", T1, json!({"summary":"甲"}));
+    legacy_summary(&r, &receipt, "甲", "first", T1);
     // 合成: 保存時の時刻だけを変え、復元後の旧形式の更新には時刻がない。
     db.with_conn(|c| {
         assert_eq!(c.execute("UPDATE authorship_spans SET timestamp=?1 WHERE codex_entry_id=?2",
@@ -192,6 +233,7 @@ fn undo_without_recorded_time(saved_time: &str, post_restore_copy: bool) -> Valu
         r.edit(json!({"name":"B"})); // 元時刻を控えずに版を進める。
     }
     let fresh = r.ai("fresh", T3, json!({"summary":"丙"}));
+    legacy_summary(&r, &fresh, "丙", "fresh", T3);
     db.with_conn(|c| {
         assert_eq!(c.execute(
             "UPDATE undo_journal SET before_json=json_remove(before_json,?1),

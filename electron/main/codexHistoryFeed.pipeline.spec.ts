@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -13,6 +14,7 @@ import {
   vi,
 } from "vitest";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+import { summaryPlain } from "../shared/summaryDocument.js";
 
 type Handler = (
   event: unknown,
@@ -83,6 +85,12 @@ vi.mock("sonner", () => ({
 function renderer(specifier: string): Promise<Record<string, any>> {
   return import(/* @vite-ignore */ specifier);
 }
+
+// 削除の確認ゲートを、許可の代役で登録する（この試験は削除の後の挙動を見る。確認の判断は別の試験で扱う）。
+beforeAll(async () => {
+  const gate = await renderer("@/features/tree/deleteConfirmGate");
+  gate.registerDeleteConfirmGate(async () => true);
+});
 
 const ADDON = path.join(
   path.resolve(__dirname, "..", ".."),
@@ -338,6 +346,22 @@ it("restores the stored summary even when replay sends display text", async () =
   expect(
     await codex().update(id, { summary: raw }, { baseVersion: 1 }),
   ).toMatchObject({ persisted: true });
+  // 別プロセスで旧形式の生値を項目と履歴の両方に置く。
+  execFileSync(process.execPath, [
+    "-e",
+    `const { DatabaseSync } = require("node:sqlite");
+     const [file, id, raw] = process.argv.slice(1);
+     const db = new DatabaseSync(file);
+     db.exec("PRAGMA busy_timeout = 10000; BEGIN IMMEDIATE");
+     const live = db.prepare("UPDATE codex_entries SET summary = ? WHERE id = ?").run(raw, id);
+     const journal = db.prepare("UPDATE undo_journal SET after_json = json_set(after_json, '$.summary', ?) WHERE entity_id = ? AND op_kind = 'update'").run(raw, id);
+     if (live.changes !== 1 || journal.changes !== 1) throw Error("summary fixture");
+     db.exec("COMMIT");
+     db.close();`,
+    path.join(root!, "workspace", "grimodex.db"),
+    id,
+    raw,
+  ]);
   await history().undo();
   expect(await read()).toEqual([{ summary: "" }]);
 
@@ -367,8 +391,16 @@ it("saves a Codex entry after undoing its type and summary change", async () => 
     [projectId],
   );
   const id = await createCodex("Type and summary", "Original summary");
-  const read = () =>
-    query("SELECT type, summary FROM codex_entries WHERE id = ?", [id]);
+  const read = async () => {
+    const rows = await query<{ type: string; summary: string }>(
+      "SELECT type, summary FROM codex_entries WHERE id = ?",
+      [id],
+    );
+    return rows.map(({ type, summary }) => ({
+      type,
+      summary: summaryPlain(summary),
+    }));
+  };
   const seen = codex().entries.find((entry) => entry.id === id)!;
   const edits = { type, summary: "New summary" };
   const saved = await codex().saveTypeAndSummary(id, edits, seen);

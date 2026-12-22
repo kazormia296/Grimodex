@@ -14,6 +14,9 @@ use grimodex_core::chronicle_time::{
     ChronicleTimestamp,
 };
 use grimodex_core::snapshots::codex_summary;
+use grimodex_core::summary_document::{
+    normalize_summary_for_storage, summary_plain, AiMarkAttrs, SummaryOrigin,
+};
 use grimodex_core::undo_journal::{
     advance_codex_replay_token, checked_codex_source, codex_journal_snapshot,
     codex_tag_links, load_undo_journal, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
@@ -54,6 +57,9 @@ mod codex_tag_history_tests;
 mod creation_feed_tests;
 #[cfg(test)]
 mod snippet_history_feed_tests;
+#[cfg(test)]
+#[path = "agent_writes/author_reveal_tests.rs"]
+mod author_reveal_tests;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2138,11 +2144,42 @@ fn ensure_mcp_replay_surface(
 const LANE_SUMMARY_MODEL: &str = "__lane_summary__";
 const LANE_CONTENT_MODEL: &str = "__lane_content__";
 
-fn lane_model(lane: Option<&str>, span_model: Option<&str>) -> Option<String> {
-    match lane {
-        Some("summary") => Some(LANE_SUMMARY_MODEL.to_string()),
-        Some("content") => Some(LANE_CONTENT_MODEL.to_string()),
-        _ => span_model.map(str::to_string),
+enum SummaryWriter {
+    Ai,
+    Unmarked,
+}
+
+impl SummaryWriter {
+    fn origin<'a>(
+        &self,
+        timestamp: &'a str,
+        model: Option<&'a str>,
+        chat_message_id: Option<&'a str>,
+        trace_id: Option<&'a str>,
+    ) -> SummaryOrigin<'a> {
+        match self {
+            Self::Unmarked => SummaryOrigin::Unmarked,
+            Self::Ai => SummaryOrigin::Ai(AiMarkAttrs {
+                timestamp,
+                model: model
+                    .filter(|m| !matches!(*m, "" | LANE_SUMMARY_MODEL | LANE_CONTENT_MODEL)),
+                chat_message_id: chat_message_id.filter(|id| !id.is_empty()),
+                trace_id: trace_id.filter(|id| !id.is_empty()),
+            }),
+        }
+    }
+}
+
+fn lane_model<'a>(
+    lanes: Option<&[Option<String>]>,
+    index: usize,
+    span: &'a AuthorshipSpanInput,
+    model: Option<&'a str>,
+) -> Option<&'a str> {
+    match lanes.and_then(|l| l.get(index)).and_then(Option::as_deref) {
+        Some("summary") => Some(LANE_SUMMARY_MODEL),
+        Some("content") => Some(LANE_CONTENT_MODEL),
+        _ => span.model.as_deref().or(model),
     }
 }
 
@@ -2194,10 +2231,11 @@ fn merge_codex_authorship_spans(
     }
     let now = chrono::Utc::now().to_rfc3339();
     for (i, span) in spans.iter().enumerate() {
-        let span_lane = lanes.and_then(|l| l.get(i)).and_then(|x| x.as_deref());
+        let resolved_model = lane_model(lanes, i, span, model);
+        if resolved_model == Some(LANE_SUMMARY_MODEL) {
+            continue;
+        }
         let span_id = uuid::Uuid::new_v4().to_string();
-        let resolved_model =
-            lane_model(span_lane, span.model.as_deref()).or_else(|| model.map(str::to_string));
         conn.execute(
             "INSERT INTO authorship_spans
              (id, codex_entry_id, from_pos, to_pos, source, model, chat_msg_id, trace_id, timestamp)
@@ -2555,7 +2593,7 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
 ) -> anyhow::Result<CodexEntryPatchTxResult> {
-    patch_codex_entry(conn, input, None)
+    patch_codex_entry(conn, input, None, SummaryWriter::Unmarked)
 }
 
 fn ensure_alias_storage_shape(field: &str, raw: &str) -> anyhow::Result<()> {
@@ -2571,6 +2609,7 @@ fn patch_codex_entry(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
     replay: Option<&Value>,
+    writer: SummaryWriter,
 ) -> anyhow::Result<CodexEntryPatchTxResult> {
     if input.aliases_and_empty_summary_only {
         anyhow::ensure!(
@@ -2579,8 +2618,9 @@ fn patch_codex_entry(
         );
     }
 
-    let (db_version, before_base): (i64, String) = conn.query_row(
-        "SELECT version, json_object(
+    let (db_version, current_summary, before_base): (i64, Option<String>, String) = conn
+        .query_row(
+            "SELECT version, summary, json_object(
             'id', id, 'projectId', project_id, 'type', type, 'name', name,
             'summary', summary, 'content', content, 'aliases', aliases,
             'excludedAliases', excluded_aliases, 'readings', readings,
@@ -2589,16 +2629,40 @@ fn patch_codex_entry(
             'sourceChatMessageId', source_chat_message_id, 'notes', notes,
             'createdAt', created_at, 'version', version
          ) FROM codex_entries WHERE id = ?1 AND project_id = ?2",
-        rusqlite::params![input.entry_id, input.project_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let record_time = input.write_undo_journal && input.authorship_spans.is_some_and(|spans| {
-        input.summary.is_some() || spans.iter().enumerate().any(|(i, span)| {
-            let lane = input.authorship_span_lanes.and_then(|l| l.get(i)).and_then(Option::as_deref);
-            let model = lane_model(lane, span.model.as_deref());
-            model.as_deref().or(input.model) == Some(LANE_SUMMARY_MODEL)
-        })
-    });
+            rusqlite::params![input.entry_id, input.project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let current = current_summary.as_deref();
+    let effective_summary = match input.summary {
+        None => None,
+        Some(value) if replay.is_some() => Some(value.to_owned()),
+        Some(_)
+            if input.summary_fill_if_empty
+                && !summary_plain(current.unwrap_or_default()).trim().is_empty() =>
+        {
+            None
+        }
+        Some(value) => {
+            let origin = writer.origin(
+                input.now,
+                input.model,
+                input.chat_message_id,
+                input.trace_id,
+            );
+            Some(normalize_summary_for_storage(value, &origin, current))
+        }
+    };
+    let update_summary =
+        replay.is_none() && effective_summary.is_some() && effective_summary != current_summary;
+    let record_time = input.write_undo_journal
+        && (update_summary
+            || input.authorship_spans.is_some_and(|spans| {
+                input.summary.is_some()
+                    || spans.iter().enumerate().any(|(i, span)| {
+                        lane_model(input.authorship_span_lanes, i, span, input.model)
+                            == Some(LANE_SUMMARY_MODEL)
+                    })
+            }));
     let before_json = grimodex_core::undo_journal::codex_update_before_snapshot(
         conn,
         input.entry_id,
@@ -2638,23 +2702,6 @@ fn patch_codex_entry(
         current_parent_id,
     )?;
 
-    let current_summary: Option<String> = conn.query_row(
-        "SELECT summary FROM codex_entries WHERE id = ?1 AND project_id = ?2",
-        rusqlite::params![input.entry_id, input.project_id],
-        |row| row.get(0),
-    )?;
-
-    let effective_summary = match input.summary {
-        Some(value) if input.summary_fill_if_empty => {
-            if current_summary.as_deref().unwrap_or("").trim().is_empty() {
-                Some(value)
-            } else {
-                None
-            }
-        }
-        other => other,
-    };
-
     // 履歴の再生（undo・redo）は保存済みの値をそのまま適用するので、別名の形を検査しない。
     // 検査は値が変わる通常の更新だけに掛ける（保存済みと同じ値は対象外）。
     if replay.is_none() {
@@ -2689,7 +2736,7 @@ fn patch_codex_entry(
         params.push(Box::new(name.to_string()));
         param_idx += 1;
     }
-    if let Some(summary) = effective_summary {
+    if let Some(summary) = effective_summary.as_deref() {
         sets.push(format!("summary = ?{param_idx}"));
         let raw = replay.map_or(Some(summary), codex_summary);
         params.push(Box::new(raw.map(str::to_owned)));
@@ -2770,6 +2817,13 @@ fn patch_codex_entry(
 
     let result_version = input.base_version + 1;
 
+    if update_summary {
+        conn.execute(
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL
+               AND detail_value_id IS NULL AND model = ?2",
+            rusqlite::params![input.entry_id, LANE_SUMMARY_MODEL],
+        )?;
+    }
     if let Some(spans) = input.authorship_spans {
         merge_codex_authorship_spans(
             conn,
@@ -2777,7 +2831,7 @@ fn patch_codex_entry(
             CodexSpanMerge {
                 spans,
                 lanes: input.authorship_span_lanes,
-                update_summary: effective_summary.is_some(),
+                update_summary,
                 update_content: input.content.is_some(),
                 model: input.model,
                 chat_msg_id: input.chat_message_id,
@@ -3895,7 +3949,7 @@ pub fn agent_codex_create_impl(
     payload: AgentCodexCreatePayload,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, None, None, false)
+    agent_codex_create_internal(db, payload, None, None, false, SummaryWriter::Ai)
 }
 
 pub fn agent_codex_create_with_tags_impl(
@@ -3904,7 +3958,7 @@ pub fn agent_codex_create_with_tags_impl(
     tags: Option<&[String]>,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, tags, None, false)
+    agent_codex_create_internal(db, payload, tags, None, false, SummaryWriter::Ai)
 }
 
 pub fn renderer_codex_create_impl(
@@ -3913,7 +3967,7 @@ pub fn renderer_codex_create_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_create_internal(db, payload, None, Some(context), false)
+    agent_codex_create_internal(db, payload, None, Some(context), false, SummaryWriter::Ai)
 }
 
 /// `codex_create` only. The AI tool command shares `renderer_codex_create_impl`
@@ -3934,7 +3988,14 @@ pub fn renderer_codex_create_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_create_internal(db, payload, None, Some(context), wire.require_scan_staging)
+    agent_codex_create_internal(
+        db,
+        payload,
+        None,
+        Some(context),
+        wire.require_scan_staging,
+        SummaryWriter::Unmarked,
+    )
 }
 
 fn commit_codex_write(
@@ -3957,6 +4018,7 @@ fn agent_codex_create_internal(
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
+    writer: SummaryWriter,
 ) -> anyhow::Result<Value> {
     let request_hash = match renderer_context.as_ref() {
         Some(context) => {
@@ -4105,6 +4167,17 @@ fn agent_codex_create_internal(
                     ensure_alias_storage_shape("excludedAliases", excluded_aliases)?;
                 }
             }
+            let summary = if replay {
+                String::new()
+            } else {
+                let origin = writer.origin(
+                    &now,
+                    payload.model.as_deref(),
+                    payload.chat_message_id.as_deref(),
+                    payload.trace_id.as_deref(),
+                );
+                normalize_summary_for_storage(&summary, &origin, None)
+            };
             check_surfaces = true;
             let mut created = apply_codex_entry_create_in_tx(
                 conn,
@@ -4117,7 +4190,7 @@ fn agent_codex_create_internal(
                     event_uid: &event_uid,
                     type_slug: &payload.type_slug,
                     name: &payload.name,
-                    summary: if replay { "" } else { &summary },
+                    summary: &summary,
                     content: &content,
                     aliases: aliases.as_deref(),
                     excluded_aliases: excluded_aliases.as_deref(),
@@ -4224,7 +4297,7 @@ pub fn agent_codex_update_impl(
     db: &Database,
     payload: AgentCodexUpdatePayload,
 ) -> anyhow::Result<Value> {
-    agent_codex_update_internal(db, payload, None, None, None, false)
+    agent_codex_update_internal(db, payload, None, None, None, false, SummaryWriter::Ai)
 }
 
 pub fn agent_codex_update_with_request_impl(
@@ -4233,7 +4306,15 @@ pub fn agent_codex_update_with_request_impl(
     request_id: Option<&str>,
     tags: Option<&[String]>,
 ) -> anyhow::Result<Value> {
-    agent_codex_update_internal(db, payload, request_id, tags, None, false)
+    agent_codex_update_internal(
+        db,
+        payload,
+        request_id,
+        tags,
+        None,
+        false,
+        SummaryWriter::Ai,
+    )
 }
 
 pub fn renderer_codex_update_impl(
@@ -4242,7 +4323,15 @@ pub fn renderer_codex_update_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_update_internal(db, payload, None, None, Some(context), false)
+    agent_codex_update_internal(
+        db,
+        payload,
+        None,
+        None,
+        Some(context),
+        false,
+        SummaryWriter::Ai,
+    )
 }
 
 /// `codex_update` only; see `RendererCodexCreateWire`.
@@ -4269,6 +4358,7 @@ pub fn renderer_codex_update_wire_impl(
         None,
         Some(context),
         wire.require_scan_staging,
+        SummaryWriter::Unmarked,
     )
 }
 
@@ -4279,6 +4369,7 @@ fn agent_codex_update_internal(
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
+    writer: SummaryWriter,
 ) -> anyhow::Result<Value> {
     let request_id = renderer_context
         .as_ref()
@@ -4442,6 +4533,7 @@ fn agent_codex_update_internal(
                     aliases_and_empty_summary_only: false,
                 },
                 replay.as_ref().map(|(_, target, _)| target),
+                writer,
             )?;
             if let Some((source, target, token)) = replay {
                 let previous_mode = patched.before_snapshot["contextMode"].as_str().unwrap_or("hidden");
@@ -7127,9 +7219,7 @@ pub struct AgentEventCreatePayload {
     pub scene_ids: Option<Vec<String>>,
 }
 
-/// Patch-style update. Each field is set-if-present (a missing field is left
-/// untouched). Clearing a nullable column to NULL is not expressible here —
-/// matches the codex update contract.
+/// Patch-style update: omitted fields stay unchanged; `""` clears supported fields to NULL.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEventUpdatePayload {
@@ -7161,6 +7251,10 @@ pub struct AgentEventUpdatePayload {
     pub secret: Option<bool>,
     /// 読む順の開示アンカー（set-if-present・空文字は NULL=自動導出へ戻す）。
     pub reveal_scene_id: Option<String>,
+    /// 作者が決める読者への開示の場面（問 480・485）。人の画面の経路だけが受理する。
+    /// 省略は「変えない」。空文字は NULL（解除）。送らない時は直列化しない（request hash を変えない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_reveal_scene_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -7413,13 +7507,21 @@ pub(crate) fn collect_event_snapshot(
             'endMinute', end_minute, 'startGranularity', start_granularity,
             'endGranularity', end_granularity, 'precision', precision, 'kind', kind,
             'secret', secret, 'revealSceneId', reveal_scene_id,
+            'authorRevealSceneId', author_reveal_scene_id,
             'version', version,
             'createdAt', created_at, 'updatedAt', updated_at
          ) FROM events WHERE id = ?1",
         rusqlite::params![event_id],
         |row| row.get(0),
     )?;
-    let event_data: Value = serde_json::from_str(&event_json)?;
+    let mut event_data: serde_json::Map<String, Value> = serde_json::from_str(&event_json)?;
+    // 未設定なら列追加前の journal と同じ鍵・並びを保つ。
+    if event_data
+        .get("authorRevealSceneId")
+        .is_some_and(Value::is_null)
+    {
+        event_data.shift_remove("authorRevealSceneId");
+    }
 
     let participants = {
         let mut stmt = conn.prepare(
@@ -7966,13 +8068,26 @@ pub(crate) fn apply_event_snapshot(
         None => None,
     };
 
+    // 作者の開示先は、同じ作品の場面として残っている場合だけ戻す。
+    let author_reveal_scene_id: Option<String> = match ed["authorRevealSceneId"].as_str() {
+        Some(sid) => {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
+                rusqlite::params![sid, project_id],
+                |r| r.get(0),
+            )?;
+            (n > 0).then(|| sid.to_string())
+        }
+        None => None,
+    };
+
     conn.execute(
         "INSERT INTO events
          (id, project_id, title, note, ordinal, primary_codex_id, lane_group, location_codex_id,
           start_time, end_time, start_minute, end_minute, start_granularity,
           end_granularity, precision, kind, secret, reveal_scene_id,
-          created_at, updated_at, detail, version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+          created_at, updated_at, detail, version, author_reveal_scene_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title, note = excluded.note, detail = excluded.detail,
             ordinal = excluded.ordinal,
@@ -7985,6 +8100,7 @@ pub(crate) fn apply_event_snapshot(
             end_granularity = excluded.end_granularity,
             precision = excluded.precision, kind = excluded.kind,
             secret = excluded.secret, reveal_scene_id = excluded.reveal_scene_id,
+            author_reveal_scene_id = excluded.author_reveal_scene_id,
             updated_at = excluded.updated_at, version = excluded.version",
         rusqlite::params![
             id,
@@ -8009,6 +8125,7 @@ pub(crate) fn apply_event_snapshot(
             ed["updatedAt"].as_str().unwrap_or(&now),
             ed["detail"].as_str(),
             restored_version,
+            author_reveal_scene_id,
         ],
     )?;
 
@@ -9060,6 +9177,22 @@ pub(crate) fn ensure_scene_in_project(
     Ok(())
 }
 
+/// 作者の開示の場面の新規設定にだけ使う。`ensure_scene_in_project` の拒否を保ったうえで、
+/// 場面自身と祖先（フォルダ）がアーカイブされていないことを `is_live_scene`（画面の読む順と同じ判定）で確かめる。
+/// 同じトランザクションの中で呼ぶ。undo・復元の経路と旧欄の検査は変えない（拒むだけを増やし、保存範囲は変えない）。
+pub(crate) fn ensure_live_scene_in_project(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> anyhow::Result<()> {
+    ensure_scene_in_project(conn, project_id, scene_id)?;
+    anyhow::ensure!(
+        crate::domain_writes::is_live_scene(conn, project_id, scene_id)?,
+        "scene '{scene_id}' is not a live scene (archived, or under an archived folder) in project '{project_id}'"
+    );
+    Ok(())
+}
+
 /// Keep the MCP project-scope check inside the Native transaction so a
 /// concurrent row change cannot race the tool-layer preflight.
 fn ensure_event_writable_for_surface(
@@ -9739,6 +9872,18 @@ fn derive_event_update_fields_with_snapshot(
         set_field("reveal_scene_id", "revealSceneId", value, false);
     }
 
+    // 作者の開示の場面は権限の一覧に載せず（統合 D-7）、SET 句へ直接入れる。権限の記録は作らない。
+    // 経路の検査は呼出し側（ensure_author_reveal_request_allowed）で済んでいる。
+    if let Some(ref requested) = payload.author_reveal_scene_id {
+        if requested.is_empty() {
+            sets.push("author_reveal_scene_id = NULL".to_string());
+        } else {
+            sets.push(format!("author_reveal_scene_id = ?{param_idx}"));
+            params.push(Box::new(requested.clone()));
+            param_idx += 1;
+        }
+    }
+
     let mut authority_paths = fields
         .iter()
         .map(|field| {
@@ -9971,6 +10116,25 @@ fn derive_interactive_event_update<'a>(
     Ok((derived, range, None))
 }
 
+/// 作者の開示の場面（`events.author_reveal_scene_id`）を書けるのは、人の画面の経路だけ（問 480・485）。
+/// 経路は main が command と origin から決め、renderer context で渡したもの（payload の自己申告では決まらない）。
+pub(crate) const AUTHOR_REVEAL_WRITE_ROUTE: &str = "human-direct";
+
+/// 非人の経路（AI・MCP・取り込み・承認・内部の呼出し）は、空文字を含む文字列を拒む。
+/// JSON の `null` は省略と同じく `Option<String>` の `None` になり、拒まず SET 句にも入れない。
+pub(crate) fn ensure_author_reveal_request_allowed(
+    route: &str,
+    requested: Option<&str>,
+) -> anyhow::Result<()> {
+    match requested {
+        None => Ok(()),
+        Some(_) if route == AUTHOR_REVEAL_WRITE_ROUTE => Ok(()),
+        Some(_) => anyhow::bail!(
+            "NEX_FIELD_AUTHORITY_DENIED: authorRevealSceneId is written only by the author's direct edit (route '{route}')"
+        ),
+    }
+}
+
 fn validate_event_update_references(
     conn: &rusqlite::Connection,
     payload: &AgentEventUpdatePayload,
@@ -10000,6 +10164,11 @@ fn validate_event_update_references(
         }
     }
     if let Some(scene_id) = payload.reveal_scene_id.as_deref() {
+        if !scene_id.is_empty() {
+            ensure_scene_in_project(conn, &payload.project_id, scene_id)?;
+        }
+    }
+    if let Some(scene_id) = payload.author_reveal_scene_id.as_deref() {
         if !scene_id.is_empty() {
             ensure_scene_in_project(conn, &payload.project_id, scene_id)?;
         }
@@ -10073,6 +10242,14 @@ fn agent_event_update_with_request_and_authority_impl(
         let request_id = request_id.ok_or_else(|| anyhow::anyhow!("requestId is required"))?;
         validate_renderer_chronicle_context(request_id, context)?;
     }
+    // 作者の開示の場面の経路（問 480・485）。renderer context があればその経路、無くて surface が mcp なら MCP、
+    // それ以外は内部の呼出し。非人の経路からの設定・解除はここで拒む。
+    let author_route = match renderer_context.as_ref() {
+        Some(context) => context.authority_route.as_str(),
+        None if payload.surface.as_deref() == Some("mcp") => "mcp",
+        None => "internal",
+    };
+    ensure_author_reveal_request_allowed(author_route, payload.author_reveal_scene_id.as_deref())?;
     let is_interactive = renderer_context
         .as_ref()
         .is_some_and(|context| context.authority_route == "interactive-agent-command");
@@ -10177,6 +10354,16 @@ fn agent_event_update_with_request_and_authority_impl(
                 );
             }
             let stored = &before["eventData"];
+            // 作者の欄の新規設定（人の画面の直接編集）だけ、生きた場面に限る。
+            if author_route == AUTHOR_REVEAL_WRITE_ROUTE {
+                if let Some(scene_id) = payload
+                    .author_reveal_scene_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                {
+                    ensure_live_scene_in_project(conn, &payload.project_id, scene_id)?;
+                }
+            }
             let (derived, canonical, repair) = if is_interactive {
                 validate_event_update_references(conn, &payload)?;
                 derive_interactive_event_update(conn, &payload, &current, stored)?
@@ -10211,16 +10398,16 @@ fn agent_event_update_with_request_and_authority_impl(
                 authority_paths,
                 ..
             } = derived;
+            let has_date_input = payload.precision.is_some()
+                || payload.start_granularity.is_some()
+                || payload.end_granularity.is_some()
+                || payload.start_time.is_some()
+                || payload.end_time.is_some()
+                || payload.start_minute.is_some()
+                || payload.end_minute.is_some();
             if payload.surface.as_deref() == Some("mcp")
                 && authority_paths.is_empty()
-                && !(repair.is_some()
-                    && (payload.precision.is_some()
-                        || payload.start_granularity.is_some()
-                        || payload.end_granularity.is_some()
-                        || payload.start_time.is_some()
-                        || payload.end_time.is_some()
-                        || payload.start_minute.is_some()
-                        || payload.end_minute.is_some()))
+                && !(repair.is_some() && has_date_input)
             {
                 anyhow::bail!("NEX_EVENT_UPDATE_NO_CHANGE: event update must change at least one field");
             }
@@ -10386,7 +10573,11 @@ fn agent_event_update_with_request_and_authority_impl(
             if let Some(repair) = repair {
                 repair.record_authority(conn, &payload.project_id, &payload.event_id, &now)?;
             }
-            if payload.surface.as_deref() == Some("manual") {
+            // 同値の日・分や補修時の日付は authority_paths に残らないので、入力の有無も見る。
+            let author_only = payload.author_reveal_scene_id.is_some()
+                && authority_paths.is_empty()
+                && !has_date_input;
+            if payload.surface.as_deref() == Some("manual") && !author_only {
                 // Keep existing manual ownership behavior outside generated or explicitly locked dates.
                 let mut protected = std::collections::HashSet::new();
                 if repair.is_none() {
@@ -10478,11 +10669,7 @@ pub fn agent_event_delete_with_authority_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     let request_id = context.request_id.clone();
-    let via = if context.authority_route == "interactive-agent-command" {
-        RemovedVia::AgentDelete
-    } else {
-        RemovedVia::ScreenDelete
-    };
+    let via = removed_via_for_authority_route(&context.authority_route);
     agent_event_delete_with_request_and_authority_impl(
         db,
         payload,
@@ -10490,6 +10677,35 @@ pub fn agent_event_delete_with_authority_impl(
         Some(context),
         via,
     )
+}
+
+/// 認可の経路から、削除の由来（RemovedVia）を決める。単体と一括で共用する。
+pub(crate) fn removed_via_for_authority_route(authority_route: &str) -> RemovedVia {
+    if authority_route == "interactive-agent-command" {
+        RemovedVia::AgentDelete
+    } else {
+        RemovedVia::ScreenDelete
+    }
+}
+
+pub(crate) fn ensure_event_delete_allowed(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    via: RemovedVia,
+) -> anyhow::Result<()> {
+    if !matches!(via, RemovedVia::AgentDelete | RemovedVia::McpDelete) {
+        return Ok(());
+    }
+    let scene: Option<String> = conn.query_row(
+        "SELECT author_reveal_scene_id FROM events WHERE id = ?1 AND project_id = ?2",
+        rusqlite::params![event_id, project_id],
+        |row| row.get(0),
+    )?;
+    if scene.is_some_and(|id| !id.trim().is_empty()) {
+        anyhow::bail!("EVENT_AUTHOR_REVEAL_DELETE_DENIED: author reveal scene is set");
+    }
+    Ok(())
 }
 
 fn agent_event_delete_with_request_and_authority_impl(
@@ -10567,6 +10783,8 @@ fn agent_event_delete_with_request_and_authority_impl(
                     current_version
                 );
             }
+
+            ensure_event_delete_allowed(conn, &payload.project_id, &payload.event_id, via)?;
 
             // Capture the full cascade snapshot BEFORE the DELETE fires the
             // ON DELETE CASCADE on participants / scene_events / relations.
@@ -12164,15 +12382,19 @@ pub(crate) mod tests {
         })
         .expect("remove generated Codex authority rows");
 
-        let version: i64 = db
-            .with_conn(|conn| {
+        let read_state = || -> (String, String, i64) {
+            db.with_conn(|conn| {
                 Ok(conn.query_row(
-                    "SELECT version FROM codex_entries WHERE id = 'legacy-update-entry'",
+                    "SELECT content, summary, version FROM codex_entries
+                      WHERE id = 'legacy-update-entry'",
                     [],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?)
             })
-            .expect("read legacy Codex version");
+            .expect("read legacy Codex state")
+        };
+        let before = read_state();
+        let version = before.2;
 
         let content_error = renderer_codex_update_impl(
             &db,
@@ -12244,19 +12466,11 @@ pub(crate) mod tests {
             .to_string()
             .contains("NEX_FIELD_AUTHORITY_DENIED"));
 
-        db.with_conn(|conn| {
-            let state: (String, String, i64) = conn.query_row(
-                "SELECT content, summary, version FROM codex_entries
-                  WHERE id = 'legacy-update-entry'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            assert_eq!(state.0, r#"{"name":"Legacy name"}"#);
-            assert_eq!(state.1, "Legacy name summary");
-            assert_eq!(state.2, version);
-            Ok(())
-        })
-        .expect("inspect unchanged Codex after denied updates");
+        let state = read_state();
+        assert_eq!(state.0, r#"{"name":"Legacy name"}"#);
+        assert_eq!(state.1, before.1);
+        assert_eq!(summary_plain(&state.1), "Legacy name summary");
+        assert_eq!(state.2, version);
     }
 
     #[test]
@@ -12676,7 +12890,11 @@ pub(crate) mod tests {
                 rusqlite::params![project_id, entry_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(state, (Some("AI summary".to_string()), "ai".to_string()));
+            assert_eq!(
+                state.0.as_deref().map(summary_plain).as_deref(),
+                Some("AI summary")
+            );
+            assert_eq!(state.1, "ai");
             Ok(())
         })
         .expect("inspect filled legacy summary");
@@ -18451,6 +18669,7 @@ pub(crate) mod tests {
             kind: None,
             secret: None,
             reveal_scene_id: None,
+            author_reveal_scene_id: None,
             human_approval: None,
         }
     }

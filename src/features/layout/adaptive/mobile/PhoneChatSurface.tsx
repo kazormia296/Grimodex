@@ -10,7 +10,6 @@ import {
   stageChatInputDraft,
 } from "@/features/chat/chatInputDraftStorage";
 import { useTranslation } from "react-i18next";
-import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 
 export interface PhoneChatMessage {
   id: string;
@@ -144,8 +143,7 @@ export function PhoneChatSurface({
       });
       return true;
     };
-    if (!AGENT_RUN_NOTIFY_ENABLED) accept();
-    onSend(text, AGENT_RUN_NOTIFY_ENABLED ? accept : undefined, restore);
+    onSend(text, accept, restore);
   };
   return (
     <section

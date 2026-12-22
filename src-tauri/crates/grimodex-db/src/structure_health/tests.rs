@@ -2488,7 +2488,6 @@ fn same_surface_check_runs_from_sample_seed_path() {
     );
 }
 
-#[cfg(feature = "test-failpoints")]
 fn create_project_through_writer(db: &Database, project_id: &str) -> Result<()> {
     crate::domain_writes::project_create(
         db,
@@ -3311,6 +3310,386 @@ fn same_surface_check_runs_from_snapshot_restore_changed_path() -> Result<()> {
         remaining, 0,
         "the restore did not remove the entry added after the snapshot"
     );
+    Ok(())
+}
+
+// Stage 6: what a restore of a work snapshot does to the same-surface findings.
+// These tests fix the current behaviour; they do not change the product code.
+
+fn snapshot_codex(db: &Database, project_id: &str, snapshot_id: &str) -> Result<()> {
+    let codex_rows = db.with_conn(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT json_object(
+                'snapshot_id', ?1, 'entry_id', id, 'type', type, 'name', name,
+                'parent_id', parent_id, 'aliases', aliases,
+                'excluded_aliases', excluded_aliases, 'summary', summary, 'icon', icon,
+                'context_mode', context_mode, 'children_budget', children_budget,
+                'notes', notes, 'body_version_id', NULL,
+                'created_at', created_at, 'updated_at', updated_at)
+             FROM codex_entries WHERE project_id = ?2 ORDER BY id",
+        )?;
+        let raws = statement
+            .query_map(params![snapshot_id, project_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = Vec::with_capacity(raws.len());
+        for raw in raws {
+            rows.push(serde_json::from_str::<crate::project_snapshots::RawRow>(
+                &raw,
+            )?);
+        }
+        Ok(rows)
+    })?;
+    crate::project_snapshots::create_project_snapshot(
+        db,
+        crate::project_snapshots::CreateProjectSnapshotPayload {
+            project_id: project_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            name: format!("Snapshot {snapshot_id}"),
+            description: None,
+            created_at: "2026-12-20T00:00:00.000Z".to_string(),
+            tree_rows: vec![],
+            codex_rows,
+            snippet_rows: vec![],
+            version_ids: vec![],
+        },
+    )
+    .expect("create the snapshot");
+    Ok(())
+}
+
+/// Restores a snapshot through the same plan and apply path the writer uses.
+/// Returns whether the restore was a net no-op.
+fn restore_codex_snapshot(
+    db: &Database,
+    project_id: &str,
+    snapshot_id: &str,
+    request_id: &str,
+    scopes: Vec<crate::project_snapshots::RestoreScope>,
+) -> Result<bool> {
+    use crate::project_snapshots::{
+        apply_project_snapshot_restore, build_canonical_restore_plan,
+        project_snapshot_restore_context, ApplyProjectSnapshotRestorePayload,
+    };
+    use std::collections::HashSet;
+    project_snapshot_restore_context(
+        db,
+        project_id.to_string(),
+        snapshot_id.to_string(),
+        scopes.clone(),
+    )
+    .expect("restore context");
+    let selected: HashSet<_> = scopes.iter().copied().collect();
+    let plan = db
+        .with_conn(|conn| build_canonical_restore_plan(conn, project_id, snapshot_id, &selected))
+        .expect("restore plan");
+    let result = apply_project_snapshot_restore(
+        db,
+        ApplyProjectSnapshotRestorePayload {
+            request_id: request_id.to_string(),
+            session_id: "health-test-session".to_string(),
+            project_id: project_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            scopes,
+            inserts: plan.inserts,
+        },
+    )
+    .expect("apply the snapshot restore");
+    Ok(result.no_op)
+}
+
+fn create_named_entry(db: &Database, project_id: &str, entry_id: &str, name: &str) -> Result<()> {
+    agent_codex_create_impl(
+        db,
+        serde_json::from_value(json!({
+            "requestId": format!("s6-create-{project_id}-{entry_id}"),
+            "entryId": entry_id,
+            "projectId": project_id,
+            "sessionId": "health-test-session",
+            "surface": "manual",
+            "typeSlug": "character",
+            "name": name,
+            "authorshipSpans": []
+        }))?,
+    )?;
+    Ok(())
+}
+
+fn rename_named_entry(db: &Database, project_id: &str, entry_id: &str, name: &str) -> Result<()> {
+    let version: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT version FROM codex_entries WHERE project_id = ?1 AND id = ?2",
+            params![project_id, entry_id],
+            |row| row.get(0),
+        )?)
+    })?;
+    crate::agent_writes::agent_codex_update_impl(
+        db,
+        serde_json::from_value(json!({
+            "requestId": format!("s6-rename-{project_id}-{entry_id}-{version}-{name}"),
+            "entryId": entry_id,
+            "projectId": project_id,
+            "sessionId": "health-test-session",
+            "surface": "manual",
+            "baseVersion": version,
+            "name": name,
+        }))?,
+    )?;
+    Ok(())
+}
+
+fn surface_finding_id(project_id: &str, surface: &str) -> Result<FindingId> {
+    Ok(
+        SubjectKey::new(project_id, HealthSubject::AmbiguousIdentity(surface))?
+            .finding_id(project_id),
+    )
+}
+
+fn surface_detail(db: &Database, project_id: &str, surface: &str) -> Result<HealthDetail> {
+    let id = surface_finding_id(project_id, surface)?;
+    db.with_conn(|conn| {
+        Ok(read_health_finding(conn, project_id, &id, 300)?.expect("finding exists"))
+    })
+}
+
+fn confirm_surface(db: &Database, project_id: &str, surface: &str) -> Result<()> {
+    let id = surface_finding_id(project_id, surface)?;
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let version = read_health_finding(&tx, project_id, &id, 100)?
+            .expect("present finding")
+            .finding
+            .version;
+        let lineage = read_db_clock(&tx)?.lineage;
+        assert_eq!(
+            apply_health_decision_in_tx(
+                &tx,
+                project_id,
+                &id,
+                version,
+                &lineage,
+                HealthDecision::Confirm,
+                101,
+            )?,
+            DecisionOutcome::Applied {
+                version: version + 1
+            }
+        );
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn snapshot_restore_keeps_a_decision_when_the_same_entries_come_back() -> Result<()> {
+    const P: &str = "project-s6-same";
+    const SNAP: &str = "snapshot-s6-same";
+    let db = fixture()?;
+    create_project_through_writer(&db, P)?;
+    create_named_entry(&db, P, "entry-s6-a1", "Lovar")?;
+    create_named_entry(&db, P, "entry-s6-a2", "Lovar")?;
+    snapshot_codex(&db, P, SNAP)?;
+    create_named_entry(&db, P, "entry-s6-later", "Zuvemi")?;
+    confirm_surface(&db, P, "Lovar")?;
+    let before = surface_detail(&db, P, "Lovar")?;
+    assert!(
+        before.finding.disposition.is_some(),
+        "the decision is recorded"
+    );
+    let no_op = restore_codex_snapshot(
+        &db,
+        P,
+        SNAP,
+        "s6-same-restore",
+        vec![crate::project_snapshots::RestoreScope::Codex],
+    )?;
+    assert!(
+        !no_op,
+        "the restore removes the entry added after the snapshot"
+    );
+    let after = surface_detail(&db, P, "Lovar")?;
+    assert_eq!(
+        after, before,
+        "the same members keep the finding, its version, and its decision"
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_restore_returns_a_decision_to_confirmation_when_the_matching_set_grows() -> Result<()> {
+    const P: &str = "project-s6-grow";
+    const SNAP: &str = "snapshot-s6-grow";
+    let db = fixture()?;
+    create_project_through_writer(&db, P)?;
+    create_named_entry(&db, P, "entry-s6-g1", "Lovar")?;
+    create_named_entry(&db, P, "entry-s6-g2", "Lovar")?;
+    create_named_entry(&db, P, "entry-s6-g3", "Lovar")?;
+    snapshot_codex(&db, P, SNAP)?;
+    rename_named_entry(&db, P, "entry-s6-g3", "Zuvemi")?;
+    confirm_surface(&db, P, "Lovar")?;
+    let before = surface_detail(&db, P, "Lovar")?;
+    assert!(
+        before.finding.disposition.is_some(),
+        "the decision is recorded"
+    );
+    let no_op = restore_codex_snapshot(
+        &db,
+        P,
+        SNAP,
+        "s6-grow-restore",
+        vec![crate::project_snapshots::RestoreScope::Codex],
+    )?;
+    assert!(!no_op, "the renamed entry comes back under its old name");
+    let after = surface_detail(&db, P, "Lovar")?;
+    assert_eq!(after.finding.state, "active");
+    assert_eq!(
+        after.finding.disposition, None,
+        "a grown matching set returns the finding to confirmation"
+    );
+    assert_eq!(after.finding.version, before.finding.version + 1);
+    assert_eq!(after.history[0].change_kind, "changed");
+    Ok(())
+}
+
+#[test]
+fn snapshot_restore_returns_a_decision_to_confirmation_when_the_matching_set_shrinks() -> Result<()>
+{
+    const P: &str = "project-s6-shrink";
+    const SNAP: &str = "snapshot-s6-shrink";
+    let db = fixture()?;
+    create_project_through_writer(&db, P)?;
+    create_named_entry(&db, P, "entry-s6-s1", "Lovar")?;
+    create_named_entry(&db, P, "entry-s6-s2", "Lovar")?;
+    snapshot_codex(&db, P, SNAP)?;
+    create_named_entry(&db, P, "entry-s6-s3", "Lovar")?;
+    confirm_surface(&db, P, "Lovar")?;
+    let before = surface_detail(&db, P, "Lovar")?;
+    assert!(
+        before.finding.disposition.is_some(),
+        "the decision is recorded"
+    );
+    let no_op = restore_codex_snapshot(
+        &db,
+        P,
+        SNAP,
+        "s6-shrink-restore",
+        vec![crate::project_snapshots::RestoreScope::Codex],
+    )?;
+    assert!(!no_op, "the entry added after the snapshot is removed");
+    let after = surface_detail(&db, P, "Lovar")?;
+    assert_eq!(
+        after.finding.disposition, None,
+        "a shrunk matching set returns the finding to confirmation"
+    );
+    assert_eq!(after.finding.version, before.finding.version + 1);
+    assert_eq!(after.history[0].change_kind, "changed");
+    Ok(())
+}
+
+#[test]
+fn snapshot_restore_does_not_bring_back_a_released_decision() -> Result<()> {
+    const P: &str = "project-s6-released";
+    const SNAP: &str = "snapshot-s6-released";
+    let db = fixture()?;
+    create_project_through_writer(&db, P)?;
+    create_named_entry(&db, P, "entry-s6-r1", "Lovar")?;
+    create_named_entry(&db, P, "entry-s6-r2", "Lovar")?;
+    snapshot_codex(&db, P, SNAP)?;
+    confirm_surface(&db, P, "Lovar")?;
+    rename_named_entry(&db, P, "entry-s6-r2", "Zuvemi")?;
+    let released = surface_detail(&db, P, "Lovar")?;
+    assert_eq!(released.finding.state, "resolved");
+    assert_eq!(released.finding.disposition, None);
+    let no_op = restore_codex_snapshot(
+        &db,
+        P,
+        SNAP,
+        "s6-released-restore",
+        vec![crate::project_snapshots::RestoreScope::Codex],
+    )?;
+    assert!(!no_op, "the renamed entry comes back under its old name");
+    let reopened = surface_detail(&db, P, "Lovar")?;
+    assert_eq!(reopened.finding.state, "active");
+    assert_eq!(
+        reopened.finding.disposition, None,
+        "the released decision does not come back"
+    );
+    assert_eq!(reopened.finding.version, released.finding.version + 1);
+    assert_eq!(reopened.history[0].change_kind, "recurred");
+    assert_eq!(reopened.history[1].change_kind, "resolved");
+    Ok(())
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_skips_snapshot_restore_without_codex_scope() -> Result<()> {
+    const P: &str = "project-s6-scope";
+    const SNAP: &str = "snapshot-s6-scope";
+    let db = fixture()?;
+    create_project_through_writer(&db, P)?;
+    snapshot_codex(&db, P, SNAP)?;
+    FAIL_SURFACE_CHECK.set(true);
+    restore_codex_snapshot(
+        &db,
+        P,
+        SNAP,
+        "s6-scope-restore",
+        vec![crate::project_snapshots::RestoreScope::Labels],
+    )?;
+    assert!(
+        FAIL_SURFACE_CHECK.get(),
+        "a restore without the Codex scope must not run the same-surface check"
+    );
+    FAIL_SURFACE_CHECK.set(false);
+    Ok(())
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_failure_keeps_snapshot_restore_and_recomputes_on_next_save() -> Result<()> {
+    const P: &str = "project-s6-fail";
+    const SNAP: &str = "snapshot-s6-fail";
+    let db = fixture()?;
+    create_project_through_writer(&db, P)?;
+    create_named_entry(&db, P, "entry-s6-f1", "Lovar")?;
+    create_named_entry(&db, P, "entry-s6-f2", "Lovar")?;
+    snapshot_codex(&db, P, SNAP)?;
+    rename_named_entry(&db, P, "entry-s6-f2", "Zuvemi")?;
+    assert_eq!(surface_detail(&db, P, "Lovar")?.finding.state, "resolved");
+    FAIL_SURFACE_CHECK.set(true);
+    let no_op = restore_codex_snapshot(
+        &db,
+        P,
+        SNAP,
+        "s6-fail-restore",
+        vec![crate::project_snapshots::RestoreScope::Codex],
+    )?;
+    assert!(!no_op, "the renamed entry comes back under its old name");
+    assert!(
+        !FAIL_SURFACE_CHECK.get(),
+        "the check ran and consumed the failpoint"
+    );
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM codex_entries WHERE project_id = ?1 AND name = 'Lovar'",
+            params![P],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(
+        restored, 2,
+        "the restore stays durable when the check fails"
+    );
+    assert_eq!(
+        surface_detail(&db, P, "Lovar")?.finding.state,
+        "resolved",
+        "the finding stays stale until the next save"
+    );
+    create_named_entry(&db, P, "entry-s6-f3", "Solo")?;
+    let recomputed = surface_detail(&db, P, "Lovar")?;
+    assert_eq!(recomputed.finding.state, "active");
+    assert_eq!(recomputed.history[0].change_kind, "recurred");
     Ok(())
 }
 

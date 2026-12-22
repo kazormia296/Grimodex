@@ -7507,6 +7507,18 @@ function requireEventMutationPayload(
   return payload;
 }
 
+/**
+ * 作者の開示の場面は、作者の画面（event_update の human-direct）だけが書ける。
+ * 作成や AI の更新の payload にこの鍵が来たら、値（null・空文字を含む）によらず拒む。
+ */
+function assertNoAuthorRevealKey(payload: CommandArgs, cmd: string): void {
+  if (Object.hasOwn(payload, "authorRevealSceneId")) {
+    throw new Error(
+      `invalid args \`authorRevealSceneId\` for command \`${cmd}\`: only the author's screen can set it`,
+    );
+  }
+}
+
 function requireNarrativeCommitReplayPayload(
   args: CommandArgs,
   cmd: string,
@@ -13126,33 +13138,30 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       ),
   },
   agent_event_create: {
-    run: async (b, a) =>
-      parseWire(
-        await b.agentEventCreate(
-          requireAgentChroniclePayload(a, "agent_event_create"),
-        ),
-      ),
+    run: async (b, a) => {
+      const payload = requireAgentChroniclePayload(a, "agent_event_create");
+      assertNoAuthorRevealKey(payload, "agent_event_create");
+      return parseWire(await b.agentEventCreate(payload));
+    },
   },
   event_create: {
-    run: async (b, a) =>
-      parseWire(
-        await requireNapiMethod(
-          b,
-          b.eventCreate,
-          "eventCreate",
-        )(
-          requireAgentChroniclePayload(
-            a,
-            "event_create",
-            RENDERER_CHRONICLE_AUTHORITY_ROUTES,
-          ),
-        ),
-      ),
+    run: async (b, a) => {
+      const payload = requireAgentChroniclePayload(
+        a,
+        "event_create",
+        RENDERER_CHRONICLE_AUTHORITY_ROUTES,
+      );
+      assertNoAuthorRevealKey(payload, "event_create");
+      return parseWire(
+        await requireNapiMethod(b, b.eventCreate, "eventCreate")(payload),
+      );
+    },
   },
   agent_event_update: {
     run: async (b, a) => {
       assertNoHumanApprovalInRequest(a);
       const payload = requireEventMutationPayload(a, "agent_event_update");
+      assertNoAuthorRevealKey(payload, "agent_event_update");
       assertNoHumanApprovalKey(payload);
       const approval = readMainEventUpdateApproval(a, payload.projectId);
       return parseWire(

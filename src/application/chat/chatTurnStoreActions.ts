@@ -48,7 +48,7 @@ import {
   ChatTurnPersistenceError,
   MAX_RATE_LIMIT_RETRIES,
   aiFailureToastText,
-  classifyError,
+  chatFailure,
   createAssistantReplacement,
   createAssistantRowReservation,
   createRetryableCompletedTurnPersistence,
@@ -60,7 +60,6 @@ import {
   streamAssistantMetadata,
   sendableHistory,
   turnErrorText,
-  turnFailure,
 } from "./chatStoreSupport";
 import { createTurnAgentRun } from "./agentRunTurnWiring";
 import {
@@ -115,7 +114,7 @@ import type {
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
-import type { getPromptCatalog } from "@/prompts/index";
+import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
 import type {
@@ -157,7 +156,7 @@ interface ChatTurnStoreActionDependencies {
   resolveModelForPath: typeof resolveModelForPath;
   resolveRolePathConfig: typeof resolveRolePathConfig;
   getChatApiVariant: typeof getChatApiVariant;
-  getPromptCatalog: typeof getPromptCatalog;
+  englishPrompts: ChatEnglishPromptPort;
   debugLog: typeof debugLog;
   errorDetail: typeof errorDetail;
   toast: typeof toast;
@@ -192,7 +191,7 @@ export function createChatTurnStoreActions(
     resolveModelForPath,
     resolveRolePathConfig,
     getChatApiVariant,
-    getPromptCatalog,
+    englishPrompts,
     debugLog,
     errorDetail,
     toast,
@@ -210,7 +209,7 @@ export function createChatTurnStoreActions(
   });
   return {
     sendMessage: async (content, commandInstruction, options) => {
-      if (!content.trim()) return;
+      if (!content.trim() || englishPrompts.guard()) return;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
       const turnCoordinator = turnRuntime.coordinator;
       const pendingCaptureWork = turnLifecycle.beforeSend(sendStopGeneration);
@@ -603,7 +602,7 @@ export function createChatTurnStoreActions(
         routeModel: turnRoute?.model,
         isAiFeatureBlockedByPolicy,
         isWriteRestrictedByLicense,
-        classifyError,
+        chatFailure,
         aiFailureToastText,
         toast,
         i18next,
@@ -861,9 +860,9 @@ export function createChatTurnStoreActions(
           // aliases が注入されているエントリ」に対して呼ばれた場合は、
           // executor (DB アクセス) を呼ばずスタブを返す。LLM はプロンプト
           // 指示に従わず再 fetch しがちなため、ランタイム側で受け止める。
-          const agentControl = getPromptCatalog(
+          const agentControl = englishPrompts.agentControl(
             projectCtx?.language ?? "ja",
-          ).agentControl;
+          );
           const toolContext = createChatTurnToolContext({
             executeTool,
             executeReadOnlyTool,
@@ -1314,7 +1313,7 @@ export function createChatTurnStoreActions(
               return;
             }
           }
-          const { kind, msg } = turnFailure(e);
+          const { msg, fixed, kind } = chatFailure(e);
           if (!transportStarted) removeOwnedTurnMessages();
           await assistantRow.finalizeAfterFailure(
             e,
@@ -1328,11 +1327,11 @@ export function createChatTurnStoreActions(
           } else if (kind === "network") {
             toast.error(i18next.t("chat.networkError"));
           } else {
-            toast.error(aiFailureToastText("chat.agentFailed", msg));
+            toast.error(fixed ?? aiFailureToastText("chat.agentFailed", msg));
           }
           const failedContextWindowUsage = contextWindowUsageFromError(e);
           set({
-            error: msg,
+            error: fixed ?? msg,
             ...(failedContextWindowUsage
               ? {
                   contextTokenCount: failedContextWindowUsage.inputTokens,
@@ -2231,7 +2230,8 @@ export function createChatTurnStoreActions(
           cancelBeforeTransport();
           return;
         }
-        const { kind, msg } = turnFailure(e);
+        // CLI の固定文は通常の失敗として入力を戻し、再送は予約しない。
+        const { msg, fixed, kind } = chatFailure(e);
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
@@ -2287,12 +2287,12 @@ export function createChatTurnStoreActions(
           toast.error(i18next.t("chat.networkError"));
         } else {
           // D-10 (a), DR-DA2-34: the activation's AI stop has a fixed reason.
-          toast.error(aiFailureToastText("chat.sendFailed", msg));
+          toast.error(fixed ?? aiFailureToastText("chat.sendFailed", msg));
         }
 
         const failedContextWindowUsage = contextWindowUsageFromError(e);
         set({
-          error: msg,
+          error: fixed ?? msg,
           ...(failedContextWindowUsage
             ? {
                 contextTokenCount: failedContextWindowUsage.inputTokens,

@@ -214,6 +214,14 @@ interface RendererModules {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
   "@/features/tree/api": TreeApiShape;
+  "@/features/tree/deleteConfirmGate": {
+    registerDeleteConfirmGate: (
+      gate: (request: {
+        ids: readonly string[];
+        projectId: string;
+      }) => Promise<boolean>,
+    ) => void;
+  };
   "@/features/tree/treeStore": {
     useTreeStore: {
       getState(): Record<
@@ -411,6 +419,12 @@ function renderer<K extends keyof RendererModules>(
 ): Promise<RendererModules[K]> {
   return import(/* @vite-ignore */ specifier) as Promise<RendererModules[K]>;
 }
+
+// 削除の確認ゲートを、許可の代役で登録する（この試験は削除の後の挙動を見る。確認の判断は別の試験で扱う）。
+beforeAll(async () => {
+  const gate = await renderer("@/features/tree/deleteConfirmGate");
+  gate.registerDeleteConfirmGate(async () => true);
+});
 
 /**
  * The part of the renderer's `src/features/tree/api.ts` this spec calls, with

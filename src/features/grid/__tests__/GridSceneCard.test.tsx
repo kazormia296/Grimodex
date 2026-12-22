@@ -30,6 +30,9 @@ const { mockEditUnplacedBeat, mockLoadBeatById } = vi.hoisted(() => ({
   mockEditUnplacedBeat: vi.fn(),
   mockLoadBeatById: vi.fn(),
 }));
+const { mockDeleteNode } = vi.hoisted(() => ({
+  mockDeleteNode: vi.fn(),
+}));
 const { mockToastError, mockToastInfo } = vi.hoisted(() => ({
   mockToastError: vi.fn(),
   mockToastInfo: vi.fn(),
@@ -63,6 +66,23 @@ vi.mock("@/features/editor/tabStore", () => ({
       openPreview: mockOpenPreview,
     })),
   },
+}));
+// 右クリックのメニューは押せる部品に替える（選んだ項目の削除を呼ぶ）。
+vi.mock("../GridSceneCardContextMenu", () => ({
+  GridSceneCardContextMenu: ({
+    children,
+    onDelete,
+  }: {
+    children: React.ReactNode;
+    onDelete: () => void;
+  }) => (
+    <>
+      {children}
+      <button type="button" onClick={() => onDelete()}>
+        試験の削除
+      </button>
+    </>
+  ),
 }));
 vi.mock("@/features/layout/layoutStore", () => ({
   useLayoutStore: { getState: vi.fn(() => ({ showPanel: vi.fn() })) },
@@ -109,13 +129,20 @@ vi.mock("@/features/tree/treeStore", () => ({
         sel: (s: {
           pendingRenameId: string | null;
           charCounts: Record<string, number>;
+          deleteNode: typeof mockDeleteNode;
         }) => unknown,
-      ) => sel({ pendingRenameId: null, charCounts: {} }),
+      ) =>
+        sel({
+          pendingRenameId: null,
+          charCounts: {},
+          deleteNode: mockDeleteNode,
+        }),
     ),
     {
       getState: vi.fn(() => ({
         pendingRenameId: null,
         charCounts: {},
+        deleteNode: mockDeleteNode,
         setPendingRenameId: vi.fn(),
         setActiveScene: mockSetActiveScene,
       })),
@@ -778,5 +805,53 @@ describe("GridSceneCard", () => {
       expect(btn.className).toContain("group-focus-within:opacity-100");
       expect(btn.className).toContain("focus-visible:opacity-100");
     });
+  });
+});
+
+describe("GridSceneCard single delete keeps the selection unless the scene was deleted", () => {
+  beforeEach(() => {
+    mockDeleteNode.mockReset();
+    // 木の店の読み（選択の関数）を、この試験の削除の関数で作り直す。
+    vi.mocked(useTreeStore).mockImplementation(((
+      sel: (state: unknown) => unknown,
+    ) =>
+      sel({
+        pendingRenameId: null,
+        charCounts: {},
+        deleteNode: mockDeleteNode,
+      })) as never);
+    useGridStore.getState().clearSelection();
+  });
+
+  it("keeps the selection when the delete did not happen", async () => {
+    mockDeleteNode.mockResolvedValue(false);
+    render(
+      <GridSceneCard
+        scene={makeScene({ charCount: 0, synopsis: null })}
+        display={DEFAULT_DISPLAY}
+      />,
+    );
+    act(() => useGridStore.getState().selectOnly("scene-1"));
+    fireEvent.click(screen.getByRole("button", { name: "試験の削除" }));
+    await waitFor(() => expect(mockDeleteNode).toHaveBeenCalledWith("scene-1"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(useGridStore.getState().selectedSceneIds.has("scene-1")).toBe(true);
+  });
+
+  it("clears the selection once the scene was deleted", async () => {
+    mockDeleteNode.mockResolvedValue(true);
+    render(
+      <GridSceneCard
+        scene={makeScene({ charCount: 0, synopsis: null })}
+        display={DEFAULT_DISPLAY}
+      />,
+    );
+    act(() => useGridStore.getState().selectOnly("scene-1"));
+    fireEvent.click(screen.getByRole("button", { name: "試験の削除" }));
+    await waitFor(() =>
+      expect(useGridStore.getState().selectedSceneIds.size).toBe(0),
+    );
   });
 });

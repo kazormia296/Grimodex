@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { buildCandidateJudgmentPromptJa } from "./ja/codexJudgment";
+import { buildCandidateJudgmentPromptJa } from "./ja/cj";
 import { buildCandidateJudgmentPromptEn } from "./en/codexJudgment";
-import type { CandidateJudgmentInput } from "./ja/codexJudgment";
+import type { CandidateJudgmentInput } from "./ja/cj";
 
 // 本文 (context) や surface は ユーザー本文由来の自由文。`[existingEntries]` の
 // ような行を含むと、生で挿入された場合にセクション境界を偽装できてしまう。

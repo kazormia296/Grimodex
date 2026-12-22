@@ -10,6 +10,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { CONFIRMED_IN_EXISTING_DIALOG } from "./deleteConfirmGate";
+import { revealNotice, type RevealCount } from "./deleteRevealText";
 
 interface DeleteConfirmDialogProps {
   ids: string[];
@@ -17,6 +19,10 @@ interface DeleteConfirmDialogProps {
   nodeMap: Record<string, TreeNodeData>;
   onCancel: () => void;
   onConfirm: () => void;
+  /** 開示場面にしている出来事の件数（確認を開く前に数えたもの）。無ければ行を出さない。 */
+  reveal?: RevealCount | null;
+  /** 確認を開いた時の作品。確定の時に今の作品と違えば消さない。 */
+  projectId: string;
 }
 
 /** Modal shown when deleting non-empty nodes (or folders containing them).
@@ -27,6 +33,8 @@ export function DeleteConfirmDialog({
   nodeMap,
   onCancel,
   onConfirm,
+  reveal,
+  projectId,
 }: DeleteConfirmDialogProps) {
   const { t } = useTranslation();
   const charCounts = useTreeStore((s) => s.charCounts);
@@ -49,11 +57,12 @@ export function DeleteConfirmDialog({
         if (!open) onCancel();
       }}
     >
-      <DialogContent className="max-w-xs">
+      <DialogContent className="max-w-xs" data-blocking-confirm="data-delete">
         <DialogHeader>
           <DialogTitle>{t("scenes.deleteConfirmTitle")}</DialogTitle>
           <DialogDescription>
             {t("scenes.deleteConfirmBody", { count })}
+            {revealNotice(reveal, t) ? <> {revealNotice(reveal, t)}</> : null}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
@@ -66,12 +75,13 @@ export function DeleteConfirmDialog({
             size="xs"
             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             onClick={() => {
-              ids
-                .reduce(
-                  (p, id) =>
-                    p.then(() => useTreeStore.getState().deleteNode(id)),
-                  Promise.resolve(),
-                )
+              // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
+              useTreeStore
+                .getState()
+                .deleteNodes(ids, {
+                  confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+                  projectId,
+                })
                 .catch(() => {});
               onConfirm();
             }}

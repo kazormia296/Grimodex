@@ -9283,7 +9283,7 @@ export async function createBrowserMock(
               primary_codex_id, lane_group, location_codex_id,
               start_time, end_time, start_minute, end_minute,
               start_granularity, end_granularity, precision, kind,
-              secret, reveal_scene_id, version, created_at, updated_at
+              secret, reveal_scene_id, author_reveal_scene_id, version, created_at, updated_at
          FROM events WHERE id = ? AND project_id = ?`,
       [eventId, projectId],
     );
@@ -9341,6 +9341,9 @@ export async function createBrowserMock(
         kind: String(row.kind),
         secret: Number(row.secret),
         revealSceneId: browserEventNullableString(row.reveal_scene_id),
+        authorRevealSceneId: browserEventNullableString(
+          row.author_reveal_scene_id,
+        ),
         version: Number(row.version),
         createdAt: String(row.created_at),
         updatedAt: String(row.updated_at),
@@ -9668,6 +9671,7 @@ export async function createBrowserMock(
       String(event.kind),
       Number(event.secret),
       (event.revealSceneId ?? null) as SqlValue,
+      (event.authorRevealSceneId ?? null) as SqlValue,
       targetVersion,
       now,
     ];
@@ -9696,6 +9700,14 @@ export async function createBrowserMock(
         event.revealSceneId,
         projectId,
         "reveal scene",
+      );
+    }
+    if (typeof event.authorRevealSceneId === "string") {
+      requireBrowserEventReference(
+        "tree_nodes",
+        event.authorRevealSceneId,
+        projectId,
+        "author reveal scene",
       );
     }
   }
@@ -9771,8 +9783,8 @@ export async function createBrowserMock(
           (id, project_id, title, note, detail, ordinal, primary_codex_id,
            lane_group, location_codex_id, start_time, end_time, start_minute,
            end_minute, start_granularity, end_granularity, precision, kind,
-           secret, reveal_scene_id, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           secret, reveal_scene_id, author_reveal_scene_id, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           String(event.id),
           projectId,
@@ -9788,7 +9800,7 @@ export async function createBrowserMock(
            lane_group = ?, location_codex_id = ?, start_time = ?, end_time = ?,
            start_minute = ?, end_minute = ?, start_granularity = ?,
            end_granularity = ?, precision = ?, kind = ?, secret = ?,
-           reveal_scene_id = ?, version = ?, updated_at = ?
+           reveal_scene_id = ?, author_reveal_scene_id = ?, version = ?, updated_at = ?
          WHERE id = ? AND project_id = ? AND version = ?`,
         [...values, String(event.id), projectId, expectedVersion],
       );
@@ -10685,6 +10697,7 @@ export async function createBrowserMock(
       kind: "kind",
       secret: "secret",
       revealSceneId: "reveal_scene_id",
+      authorRevealSceneId: "author_reveal_scene_id",
     };
     const changedFields = Object.keys(columns).filter(
       (key) => payload[key] !== undefined && payload[key] !== null,
@@ -10801,6 +10814,34 @@ export async function createBrowserMock(
             "reveal scene",
           );
         }
+        const authorSceneId = payload.authorRevealSceneId;
+        if (typeof authorSceneId === "string" && authorSceneId.length > 0) {
+          requireBrowserEventReference(
+            "tree_nodes",
+            authorSceneId,
+            identity.projectId,
+            "author reveal scene",
+          );
+          // Native の is_live_scene と同じく、未アーカイブのフォルダだけで根まで到達できること。
+          if (
+            identity.origin === "human" &&
+            !queryOne(
+              `WITH RECURSIVE live(parent_id) AS (
+                 SELECT parent_id FROM tree_nodes
+                  WHERE id = ? AND project_id = ? AND node_type = 'scene' AND archived_at IS NULL
+                 UNION
+                 SELECT parent.parent_id FROM tree_nodes parent
+                   JOIN live ON parent.id = live.parent_id
+                  WHERE parent.project_id = ? AND parent.node_type = 'folder' AND parent.archived_at IS NULL
+               ) SELECT 1 AS found FROM live WHERE parent_id IS NULL`,
+              [authorSceneId, identity.projectId, identity.projectId],
+            )
+          ) {
+            throw new Error(
+              `scene '${authorSceneId}' is not a live scene (archived, or under an archived folder) in project '${identity.projectId}'`,
+            );
+          }
+        }
 
         const sets = ["version = version + 1", "updated_at = ?"];
         const params: SqlValue[] = [now];
@@ -10809,6 +10850,7 @@ export async function createBrowserMock(
           "laneGroup",
           "locationCodexId",
           "revealSceneId",
+          "authorRevealSceneId",
         ]);
         for (const field of changedFields) {
           sets.push(`${columns[field]} = ?`);

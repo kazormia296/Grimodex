@@ -32,8 +32,7 @@ export async function moveScenesToChapter(
  * Delete multiple scenes. Each deletion is recorded individually in undo history.
  */
 export async function deleteScenes(sceneIds: string[]): Promise<void> {
-  const { deleteNode } = useTreeStore.getState();
-  for (const sceneId of sceneIds) {
-    await deleteNode(sceneId);
-  }
+  if (sceneIds.length === 0) return;
+  // 一括の削除は、ゲートで 1 回だけ確認する（件数 0 なら確認なし）。
+  await useTreeStore.getState().deleteNodes(sceneIds);
 }

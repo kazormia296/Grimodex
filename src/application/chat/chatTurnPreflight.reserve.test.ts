@@ -1,0 +1,225 @@
+// 公開 Web 検索の予約量（contextInputOverheadTokens の差）を固定する（試験だけ。動作は変えない）。
+// 予約量は、英語・日本語の webSearch 指示文の大きい方（Hermes の時は Hermes 版）の token 数。
+// 公開検索の判定だけを差し替え、残りの preflight は実物のまま動かす。
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChatMessage } from "@/features/chat/chatTypes";
+import { countTokens } from "@/features/chat/contextBuilder";
+import { EN_AGENT_CONTROL } from "@/prompts/en/agentControl";
+import { JA_AGENT_CONTROL } from "@/prompts/ja/agentControl";
+import { createChatTurnPreflight } from "./chatTurnPreflight";
+import { registerChatContextPreparation } from "./chatContextPreparation";
+import { resolveChatTurnRoutePolicy } from "./chatTurnRouting";
+import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
+import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+
+vi.mock("./chatTurnRouting", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./chatTurnRouting")>();
+  return {
+    ...actual,
+    resolveChatTurnRoutePolicy: vi.fn(actual.resolveChatTurnRoutePolicy),
+  };
+});
+
+vi.mock("@/features/chat/agent/agentPrivacy", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/chat/agent/agentPrivacy")>();
+  return {
+    ...actual,
+    resolveAgentPrivacyPlan: vi.fn(actual.resolveAgentPrivacyPlan),
+  };
+});
+
+vi.mock("@/features/chat/turn/resolveTurnRoute", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("@/features/chat/turn/resolveTurnRoute")
+    >();
+  return {
+    ...actual,
+    // 権限キーは route の protocol だけで決まる固定の値にする（比べる両側に同じ関数を使う）。
+    resolvedChatTurnRouteAuthorityKey: (route: ResolvedChatTurnRoute | null) =>
+      route ? `route:${route.toolProtocol}` : null,
+  };
+});
+
+const SCENE_STATE = {
+  isStreaming: false,
+  isLoadingSessions: false,
+  isLoadingMessages: false,
+  activeSceneId: "scene-1",
+  activeProjectId: "project-1",
+  activeSessionId: "session-1",
+  chatScope: "scene",
+  scopeAnchorId: null,
+  threadFocusOverride: null,
+  ragEnabled: true,
+  agentMode: false,
+  messages: [] as ChatMessage[],
+  sessions: [],
+  agentContinuation: null,
+  sessionAgentToolsSnapshot: null,
+  inputPinnedEntryIds: [] as string[],
+  excludedAutoEntryIds: [] as string[],
+  sessionStableCodexIds: [] as string[],
+  sessionStableContextInitialized: false,
+  includeBodies: false,
+  includeMapBoard: false,
+  mapBoardId: null,
+  _lastCachedModel: null,
+  error: null,
+};
+
+// 送信の前提（資格・権限・設定）は、いずれも通る値にする。
+function preflightPorts(route: ResolvedChatTurnRoute | null) {
+  const state = { ...SCENE_STATE };
+  const get = () => state;
+  const set = vi.fn();
+  const settings = {
+    provider: "openai",
+    model: "test-model",
+    thinkingEnabled: false,
+    reasoningEffortOverride: null,
+  };
+  const provider = {
+    getAiState: () => ({ settings, chatModelOverride: null }),
+    getChatApiVariant: () => undefined,
+    getCrossProviderChatOverride: () => null,
+    resolveRolePathConfig: () => undefined,
+    captureAgentAuthority: () => ({ authority: "test" }),
+    isSameAgentAuthority: () => true,
+    resolveRawAgentTarget: () => ({}),
+    resolveAgentTarget: () => ({}),
+    resolveConversationTarget: () => ({}),
+    resolveCurrentPreflightRoute: () => route,
+    resolveCurrentTurnPolicy: () => ({
+      route,
+      ragActive: true,
+      agentToolsSuppressed: false,
+      useAgentPath: false,
+      publicWebSearchPath: route !== undefined,
+    }),
+    refreshDynamicCapsForProvider: vi.fn(),
+  };
+  const runtime = {
+    claimSendPreflight: () => "claim-1",
+    releaseSendPreflight: vi.fn(),
+    isSendPreflightCurrent: () => true,
+    hasPendingSessionMutations: () => false,
+    getSessionMutationTail: async () => undefined,
+    getWorkspaceIdentity: () => null,
+    isWorkspaceCurrent: () => true,
+    getCurrentProjectId: () => "project-1",
+    blockIfPolicyOff: () => false,
+    blockIfUnlicensed: () => false,
+    snapshotAgentTools: () => [],
+    readSetting: (_key: string, defaultValue: string) => defaultValue,
+    translate: (key: string) => key,
+    notifyError: vi.fn(),
+    randomUuid: () => "00000000-0000-4000-8000-000000000000",
+    nowIso: () => "2026-01-01T00:00:00.000Z",
+  };
+  return {
+    ports: { get, set, provider, runtime } as unknown as Parameters<
+      typeof createChatTurnPreflight
+    >[0],
+  };
+}
+
+// 公開検索の判定を差し替える。publicWebSearchPath が偽なら、予約量は 0 になる。
+function setPublicWebSearch(
+  publicWebSearchPath: boolean,
+  route: ResolvedChatTurnRoute | null,
+): void {
+  vi.mocked(resolveChatTurnRoutePolicy).mockReturnValue({
+    route,
+    ragActive: true,
+    agentToolsSuppressed: false,
+    useAgentPath: false,
+    publicWebSearchPath,
+  });
+  vi.mocked(resolveAgentPrivacyPlan).mockImplementation(() => ({
+    contextMode: publicWebSearchPath ? "public-web" : "private",
+    includePrivateContext: !publicWebSearchPath,
+    includeConversationHistory: !publicWebSearchPath,
+    webSearchConfig: null,
+  }));
+}
+
+async function overheadFor(
+  publicWebSearchPath: boolean,
+  route: ResolvedChatTurnRoute | null,
+): Promise<number> {
+  setPublicWebSearch(publicWebSearchPath, route);
+  const { ports } = preflightPorts(route);
+  const decision = await createChatTurnPreflight(ports)({
+    content: "こんにちは",
+  });
+  expect(decision).not.toBeNull();
+  return decision!.contextInputOverheadTokens;
+}
+
+const HERMES_ROUTE = {
+  toolProtocol: "hermes",
+} as unknown as ResolvedChatTurnRoute;
+const NATIVE_ROUTE = {
+  toolProtocol: "native",
+} as unknown as ResolvedChatTurnRoute;
+
+// 予約量の期待値（静的な指示文に同じ式を当てたもの）。カタログの読込の仕組みに依らない。
+function expectedReserve(hermes: boolean): number {
+  const pick = (control: typeof JA_AGENT_CONTROL) =>
+    countTokens(
+      `\n\n${hermes ? control.webSearchInstructionHermes : control.webSearchInstruction}`,
+    );
+  return Math.max(pick(JA_AGENT_CONTROL), pick(EN_AGENT_CONTROL));
+}
+
+describe("公開 Web 検索の予約量（chatTurnPreflight）", () => {
+  // 送信の前段の文脈の準備は、この試験では実行しない（予約量の計算だけを見る）。
+  let restoreContextPreparation: () => void = () => undefined;
+  beforeEach(() => {
+    restoreContextPreparation = registerChatContextPreparation({
+      prepare: async () => {
+        throw new Error("not used by the reserve test");
+      },
+      isAuthorityCurrent: () => true,
+    });
+  });
+  afterEach(() => {
+    restoreContextPreparation();
+    vi.clearAllMocks();
+  });
+
+  it("公開検索でない時は、予約量を足さない", async () => {
+    const off = await overheadFor(false, NATIVE_ROUTE);
+    const offHermes = await overheadFor(false, HERMES_ROUTE);
+    expect(offHermes).toBe(off);
+  });
+
+  it("公開検索の時、予約量は ja と en の webSearchInstruction の大きい方", async () => {
+    const off = await overheadFor(false, NATIVE_ROUTE);
+    const on = await overheadFor(true, NATIVE_ROUTE);
+    expect(on - off).toBe(expectedReserve(false));
+  });
+
+  it("Hermes の時は webSearchInstructionHermes の大きい方", async () => {
+    const off = await overheadFor(false, HERMES_ROUTE);
+    const on = await overheadFor(true, HERMES_ROUTE);
+    expect(on - off).toBe(expectedReserve(true));
+  });
+
+  it("予約量の数値は固定値と一致する（基点で測った値）", async () => {
+    const off = await overheadFor(false, NATIVE_ROUTE);
+    const on = await overheadFor(true, NATIVE_ROUTE);
+    const offHermes = await overheadFor(false, HERMES_ROUTE);
+    const onHermes = await overheadFor(true, HERMES_ROUTE);
+    expect({
+      reserve: on - off,
+      reserveHermes: onHermes - offHermes,
+    }).toEqual(RESERVE_PINS);
+  });
+});
+
+// この試験の基点（application の送信コードは master と同じ）で測った予約量（token 数）。
+// PR-B の変更で値が変わったら、この試験が落ちる。
+const RESERVE_PINS = { reserve: 423, reserveHermes: 497 };

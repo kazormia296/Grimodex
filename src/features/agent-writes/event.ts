@@ -436,7 +436,7 @@ export async function agentCreateEvent(
   return { id: result.entityId, title: input.title ?? "" };
 }
 
-export interface AgentEventUpdateInput {
+interface EventUpdateBaseInput {
   eventId: string;
   /** Version observed when this editing session loaded the event. */
   baseVersion?: number;
@@ -460,8 +460,38 @@ export interface AgentEventUpdateInput {
   revealSceneId?: string | null;
 }
 
-export async function agentUpdateEvent(
+/**
+ * AI の経路の入力。作者の開示の場面は型の上で `undefined` のみ（値を持つ変数も渡せない）。
+ */
+export type AgentEventUpdateInput = EventUpdateBaseInput & {
+  authorRevealSceneId?: undefined;
+};
+
+/**
+ * 人の画面の経路だけが送る入力。作者の開示の場面（""=解除・undefined=未指定で不変）を持つ。
+ */
+export type HumanEventUpdateInput = EventUpdateBaseInput & {
+  authorRevealSceneId?: string | null;
+};
+
+/** AI の経路：作者の欄は型の上で渡せない。 */
+export function agentUpdateEvent(
   input: AgentEventUpdateInput,
+  opts?: TrackedWriteOpts,
+): Promise<AgentWriteResult> {
+  return writeEventUpdate(input, opts);
+}
+
+/** 人の画面の経路（作者の欄を含む）。 */
+export function humanUpdateEvent(
+  input: HumanEventUpdateInput,
+  opts?: TrackedWriteOpts,
+): Promise<AgentWriteResult> {
+  return writeEventUpdate(input, opts);
+}
+
+async function writeEventUpdate(
+  input: HumanEventUpdateInput,
   opts?: TrackedWriteOpts,
 ): Promise<AgentWriteResult> {
   const { eventId, baseVersion: suppliedBaseVersion, ...patch } = input;
@@ -636,13 +666,13 @@ export function uiCreateEvent(
 }
 
 export function uiUpdateEvent(
-  input: AgentEventUpdateInput,
+  input: HumanEventUpdateInput,
   options?: {
     suppressDocumentNotification?: boolean;
     preexistingDraft?: boolean;
   },
 ): Promise<AgentWriteResult> {
-  return agentUpdateEvent(input, {
+  return writeEventUpdate(input, {
     ...UI_WRITE_OPTS,
     requestId: crypto.randomUUID(),
     suppressDocumentNotification: options?.suppressDocumentNotification,

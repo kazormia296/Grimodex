@@ -11,7 +11,7 @@ import {
   JA_L1_TRIM_MARKERS,
   JA_L3_TRIM_MARKERS,
 } from "@/prompts/ja/chatSystem";
-import { getPromptCatalog } from "@/prompts/index";
+import { getChatSystemPrompts } from "@/prompts/index";
 import { recordMark } from "@/lib/perfLog";
 import type { IntraContextRelationEdge } from "@/features/codex/relationExpansion";
 import { selectContextItems } from "@/features/ai-context/budgetSelector";
@@ -1109,7 +1109,7 @@ export function trimToFit(
 function buildSystemPromptWithActiveTokenMode(
   input: BuildSystemPromptInput,
 ): SystemPromptResult {
-  const s = getPromptCatalog(input.lang ?? "ja").chatSystem;
+  const s = getChatSystemPrompts(input.lang ?? "ja");
   // 伏線ブロックのラベルは catalog (lang 対応) だが、括弧/引用符/件 のタイポグラフィは
   // 従来ハードコード日本語だった。en では straight quote / 半角括弧 / 件なし にする
   // (ja は byte 不変 = 既存プロンプトキャッシュ温存)。
@@ -2345,7 +2345,7 @@ export function buildStorySoFar(
     synopsis: scene.synopsis as string,
   }));
 
-  const s = getPromptCatalog(lang ?? "ja").chatSystem;
+  const s = getChatSystemPrompts(lang ?? "ja");
   // Trim oldest scenes first if token budget exceeded
   const header = s.headers.storySoFar;
   let kept = [...entries];

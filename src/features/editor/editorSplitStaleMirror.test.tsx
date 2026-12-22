@@ -3227,7 +3227,8 @@ describe("AI の差分を出している場面", () => {
         .generate({ id: "continue", mode: "insert" } as never, {} as never);
     });
     expect(useInlineAiStore.getState().status).toBe("diffShown");
-    expect(dbText()).toBe("start.");
+    // 差分を出す前に、押した時点の打鍵を保存する（U3a の門）。差分の文は入らない。
+    expect(dbText()).toBe("start.[L]");
 
     // タブバーのボタン（製品の入口）を押しても、画面も差分もそのまま。
     fireEvent.click(linearButton(view));
