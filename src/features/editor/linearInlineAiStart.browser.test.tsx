@@ -577,7 +577,7 @@ it("L11 「自分の版を残す」の直後の AI は前倒しで書かず、�
   expect(send).toHaveBeenCalledOnce();
 });
 
-it("伏線の印がある場面でも、本文の保存の後に連続表示の AI が始まる", async () => {
+it("保存の応答に伏線の行がある場面でも、本文の保存の後に連続表示の AI が始まる", async () => {
   foreshadowReply.rows = [{ id: "foreshadow-linear", version: 1 }];
   const errors = vi.spyOn(toast, "error");
   const { editor } = await mount();
