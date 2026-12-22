@@ -39,9 +39,11 @@ interface AbInlineDialogProps {
   projectId: string;
   /** インライン AI のプロンプト messages (system + user)。generateInlineAi と同形。 */
   messages: AbMessage[];
-  /** 採用された本文を呼び出し側で挿入する (editor へのアクセスは持たせない)。 */
-  /** false を返すと画面を閉じない（差分を始められなかった）。 */
-  onAdopt: (text: string) => void | boolean | Promise<boolean>;
+  /** 呼び出し側で差分の開始直前に候補を照合する。false なら画面を閉じない。 */
+  onAdopt: (
+    text: string,
+    isCurrent: () => boolean,
+  ) => void | boolean | Promise<boolean>;
 }
 
 /**
@@ -73,11 +75,12 @@ export function AbInlineDialog({
     () => createInlineAbDispatcher(projectId),
     [projectId],
   );
-  const { state, run, adopt, reset, invalidate } = useAbComparison({
-    surface: "inline",
-    projectId,
-    dispatch,
-  });
+  const { state, run, adopt, trackCandidate, reset, invalidate } =
+    useAbComparison({
+      surface: "inline",
+      projectId,
+      dispatch,
+    });
 
   const runnable = canRunComparison(slots);
   const hasResult = Object.values(state.results).some((r) => r !== null);
@@ -146,14 +149,22 @@ export function AbInlineDialog({
     }
   }, [run, messages, slots]);
 
+  const adopting = useRef(false);
   const handleAdopt = useCallback(
     async (slotId: string) => {
-      const text = await adopt(slotId);
-      if (text !== null) {
-        if ((await onAdopt(text)) !== false) onOpenChange(false);
+      if (adopting.current) return;
+      adopting.current = true;
+      try {
+        const isCandidateCurrent = trackCandidate(slotId);
+        const text = await adopt(slotId);
+        if (text === null || !isCandidateCurrent()) return;
+        if ((await onAdopt(text, isCandidateCurrent)) !== false)
+          onOpenChange(false);
+      } finally {
+        adopting.current = false;
       }
     },
-    [adopt, onAdopt, onOpenChange],
+    [adopt, trackCandidate, onAdopt, onOpenChange],
   );
 
   return (
