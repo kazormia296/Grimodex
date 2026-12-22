@@ -19,8 +19,14 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 
+import { strFromU8, unzipSync } from "fflate";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import {
+  buildAiAuditBeginEvents,
+  buildAiAuditCompletedEvents,
+  buildAiAuditDispatchedEvent,
+} from "../shared/aiAuditEvents.js";
 import type {
   MastraAgentTurnStartRequest,
   MastraAgentTurnStartResult,
@@ -866,4 +872,339 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       expect(guard?.external()).toEqual([]);
     },
   );
+
+  const seedProject = () => {
+    const ids = {
+      projectId: randomUUID(),
+      chatSessionId: randomUUID(),
+      chatMessageId: randomUUID(),
+      turnId: randomUUID(),
+    };
+    db.prepare(
+      "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+    ).run(ids.projectId, "Synthetic project", sampleProjectId);
+    db.prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)").run(
+      ids.chatSessionId,
+      ids.projectId,
+    );
+    db.prepare(
+      "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
+    ).run(ids.chatMessageId, ids.chatSessionId);
+    return ids;
+  };
+  const runTurn = async (ids: ReturnType<typeof seedProject>) => {
+    let count = 0;
+    send = async () =>
+      JSON.stringify(
+        ++count === 1
+          ? {
+              blocks: [
+                {
+                  type: "tool_use",
+                  id: "call-operation",
+                  name: "create_snippet",
+                  input: { title: "Operation snippet", content: "draft" },
+                },
+              ],
+              stopReason: "tool_use",
+            }
+          : {
+              blocks: [{ type: "text", content: "finished" }],
+              stopReason: "end_turn",
+            },
+      );
+    const answer = await invoke(
+      startRequest({
+        ...ids,
+        tools: ["create_snippet"],
+        loop: {
+          ...startRequest().loop,
+          tokenBudget: 20_000,
+          contextWindow: 80_000,
+        },
+      }),
+    );
+    expect(answer.status).toBe("completed");
+    expect(count).toBe(2);
+  };
+  type Row = StoredEvent & {
+    readonly operationId: string;
+    readonly sequence: number;
+  };
+  type Page = {
+    events: Row[];
+    highWaterSequence: number;
+    nextAfterSequence: number | null;
+  };
+  const readPage = async (
+    projectId: string | null,
+    options: {
+      afterSequence?: number;
+      highWaterSequence?: number;
+      limit?: number;
+    } = {},
+  ) =>
+    JSON.parse(
+      await native.aiAuditReadSnapshot(
+        workspacePath,
+        projectId,
+        options.afterSequence,
+        options.highWaterSequence,
+        options.limit,
+      ),
+    ) as Page;
+  const verify = async (
+    projectId: string | null,
+    options: { highWaterSequence?: number } = {},
+  ) =>
+    JSON.parse(
+      await native.aiAuditVerify(
+        workspacePath,
+        projectId,
+        options.highWaterSequence,
+      ),
+    ) as { ok: boolean; brokenAtSequence: number | null };
+  const checkPages = async (projectId: string, events: Row[]) => {
+    const limit = Math.ceil(events.length / 2);
+    const first = await readPage(projectId, { limit });
+    expect(first.events).toHaveLength(limit);
+    expect(first.nextAfterSequence).not.toBeNull();
+    const second = await readPage(projectId, {
+      afterSequence: first.nextAfterSequence!,
+      highWaterSequence: first.highWaterSequence,
+      limit,
+    });
+    expect([...first.events, ...second.events]).toEqual(events);
+    expect(await verify(projectId)).toMatchObject({ ok: true });
+  };
+  const appendOther = async (ids: ReturnType<typeof seedProject>) => {
+    const other = {
+      executionId: randomUUID(),
+      operationId: ids.turnId,
+      parentExecutionId: null,
+      pathId: "chat_agent_main",
+      appVersion: "0.0.0-test",
+    };
+    const now = Date.now();
+    for (const events of [
+      buildAiAuditBeginEvents(other, { request: { messages: [] } }, now),
+      [buildAiAuditDispatchedEvent(other, {}, now)],
+      buildAiAuditCompletedEvents(other, { response: {} }, now),
+    ])
+      await native.aiAuditAppendBatch(workspacePath, ids.projectId, events);
+    return other;
+  };
+  const mixedLedger = async () => {
+    const ids = seedProject();
+    const sink = createMainAgentAuditSink({
+      backend: native,
+      appVersion: "0.0.0-test",
+      projectId: ids.projectId,
+      expectedWorkspacePath: workspacePath,
+    });
+    const done = await sink.begin(REQUEST);
+    await sink.dispatched(done);
+    await sink.complete(done, {
+      response: {
+        blocks: [{ type: "text", content: "Done." }],
+        stopReason: "end_turn",
+        inputTokens: 1,
+        outputTokens: 1,
+      },
+      usage: {
+        inputTokens: 1,
+        outputTokens: 1,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        cost: null,
+        stopReason: "end_turn",
+      },
+    });
+    const failed = await sink.begin(REQUEST);
+    await sink.dispatched(failed);
+    await sink.fail(failed, new Error("provider said no"));
+    await runTurn(ids);
+    const other = await appendOther(ids);
+    return { ids, own: [done, failed], other };
+  };
+
+  it("操作 ID の違う実行が同じ記録に並んでも、読み・照合・集計が成り立つ", async () => {
+    const { ids, own, other } = await mixedLedger();
+    const all = await readPage(ids.projectId);
+    const operationOf = new Map<string, Set<string>>();
+    for (const row of all.events) {
+      const seen = operationOf.get(row.executionId) ?? new Set<string>();
+      seen.add(row.operationId);
+      operationOf.set(row.executionId, seen);
+    }
+    for (const seen of operationOf.values()) expect(seen.size).toBe(1);
+    const one = (executionId: string) => [...operationOf.get(executionId)!][0];
+    expect(one(own[0]!.executionId)).toBe(own[0]!.operationId);
+    expect(one(own[1]!.executionId)).toBe(own[0]!.operationId);
+    expect(own[0]!.operationId).not.toBe(ids.turnId);
+    const known = new Set([
+      ...own.map((h) => h.executionId),
+      other.executionId,
+    ]);
+    const turn = [...operationOf.keys()].filter((id) => !known.has(id));
+    expect(turn).toHaveLength(2);
+    expect(turn.map(one)).toEqual([ids.turnId, ids.turnId]);
+    expect(one(other.executionId)).toBe(ids.turnId);
+    await checkPages(ids.projectId, all.events);
+
+    const reader = "../../src/features/ai-audit/reportCoverage.ts";
+    const { calculateAiAuditCoverage } = await import(
+      /* @vite-ignore */ reader
+    );
+    expect(calculateAiAuditCoverage(all.events)).toMatchObject({
+      executionCount: 5,
+      multipleTerminalExecutionCount: 0,
+      postTerminalEventCount: 0,
+    });
+  });
+
+  const exportBundle = async (projectId: string) => {
+    const bundlePath = "../../src/features/ai-audit/exportBundle.ts";
+    const legacyPath = "../../src/features/ai-audit/legacyEvidence.ts";
+    const { buildAiAuditBundle, parseAiAuditJsonl } = await import(
+      /* @vite-ignore */ bundlePath
+    );
+    const { createEmptyLegacyEvidenceCollection } = await import(
+      /* @vite-ignore */ legacyPath
+    );
+    const totals = {
+      human: 0,
+      ai: 0,
+      unknown: 0,
+      unmarked: 0,
+      total: 0,
+      humanRatio: 0,
+    };
+    const report = {
+      projectId,
+      projectTitle: "Synthetic project",
+      generatedAt: "2026-12-22T00:00:00.000Z",
+      scope: "body-text-only",
+      totals,
+    };
+    const built = await buildAiAuditBundle(projectId, {
+      generatedAt: "2026-12-22T00:00:00.000Z",
+      dependencies: {
+        readSnapshot: readPage,
+        verifyChain: verify,
+        buildAuthorship: async () => ({
+          ...report,
+          chapters: [],
+          unparentedScenes: [],
+        }),
+        buildProvenance: async () => ({
+          ...report,
+          breakdown: {
+            chat: 0,
+            inlineAi: 0,
+            beat: 0,
+            orphanChat: 0,
+            unknownAi: 0,
+          },
+          orphanChatCount: 0,
+        }),
+        buildLegacyEvidence: async (id: string) =>
+          createEmptyLegacyEvidenceCollection(id),
+      },
+    });
+    const files = unzipSync(built.bytes);
+    return {
+      project: built.manifest.chains.project,
+      rows: parseAiAuditJsonl(strFromU8(files["ledger/project-events.jsonl"]!)),
+      summary: JSON.parse(strFromU8(files["reports/execution-summary.json"]!)),
+    };
+  };
+
+  it("操作 ID の違う実行が並ぶ記録を、値を変えずに書き出す", async () => {
+    const { ids } = await mixedLedger();
+    const exported = await exportBundle(ids.projectId);
+    const { events } = await readPage(ids.projectId);
+    expect(events.length).toBeGreaterThan(0);
+    expect(exported.rows).toEqual(events);
+    expect(exported.project.verification.status).toBe("verified");
+  });
+
+  // Main の実行が失敗で終わった後に、同じ操作 ID の別の実行が続く記録。
+  const failedThenOther = async () => {
+    const ids = seedProject();
+    const sent: AgentWireArgs[] = [];
+    send = async (request) => {
+      sent.push(request as AgentWireArgs);
+      throw new Error("D2A_EGRESS_DENIED: synthetic");
+    };
+    await expect(invoke(startRequest(ids))).rejects.toThrow(
+      /D2A_EGRESS_DENIED/,
+    );
+    expect(sent).toHaveLength(1);
+    const failed = sent[0]!.auditContext.executionId;
+    const other = await appendOther(ids);
+    const { events } = await readPage(ids.projectId);
+    expect(
+      events.map((row) => [row.operationId, row.executionId, row.eventType]),
+    ).toEqual([
+      [ids.turnId, failed, "execution.started"],
+      [ids.turnId, failed, "request.prepared"],
+      [ids.turnId, failed, "request.dispatched"],
+      [ids.turnId, failed, "execution.failed"],
+      [ids.turnId, other.executionId, "execution.started"],
+      [ids.turnId, other.executionId, "request.prepared"],
+      [ids.turnId, other.executionId, "request.dispatched"],
+      [ids.turnId, other.executionId, "response.completed"],
+      [ids.turnId, other.executionId, "execution.succeeded"],
+    ]);
+    return { ids, events };
+  };
+  const twoExecutions = {
+    executionCount: 2,
+    terminalExecutions: { "execution.failed": 1, "execution.succeeded": 1 },
+    ambiguousExecutionCount: 0,
+    multipleTerminalExecutionCount: 0,
+    postTerminalEventCount: 0,
+  };
+
+  it("同じ操作 ID を持つ 2 つの実行は、読み・照合・集計で別の実行になる", async () => {
+    const { ids, events } = await failedThenOther();
+    await checkPages(ids.projectId, events);
+    const reader = "../../src/features/ai-audit/reportCoverage.ts";
+    const { calculateAiAuditCoverage } = await import(
+      /* @vite-ignore */ reader
+    );
+    expect(calculateAiAuditCoverage(events)).toMatchObject(twoExecutions);
+  });
+
+  it("同じ操作 ID を持つ 2 つの実行は、書き出した ZIP でも別の実行になる", async () => {
+    const { ids, events } = await failedThenOther();
+    const exported = await exportBundle(ids.projectId);
+    expect(exported.rows).toEqual(events);
+    expect(exported.project.verification.status).toBe("verified");
+    expect(exported.project.coverage).toMatchObject(twoExecutions);
+    expect(exported.summary.chains.project.coverage).toMatchObject(
+      twoExecutions,
+    );
+  });
+
+  it("操作 ID を書き換えた行は、照合で見つかる", async () => {
+    const ids = seedProject();
+    await runTurn(ids);
+    expect(await verify(ids.projectId)).toMatchObject({ ok: true });
+    const target = (await readPage(ids.projectId)).events[2]!;
+    const write = (operationId: string) =>
+      db
+        .prepare(
+          "UPDATE ai_audit_events SET operation_id=? WHERE project_id=? AND sequence=?",
+        )
+        .run(operationId, ids.projectId, target.sequence).changes;
+    expect(write(randomUUID())).toBe(1);
+    expect(await verify(ids.projectId)).toMatchObject({
+      ok: false,
+      brokenAtSequence: target.sequence,
+    });
+    expect(write(target.operationId)).toBe(1);
+    expect(await verify(ids.projectId)).toMatchObject({ ok: true });
+  });
 });
