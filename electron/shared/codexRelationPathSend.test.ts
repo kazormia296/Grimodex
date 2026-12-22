@@ -222,6 +222,26 @@ describe("prepareRelationPathSend", () => {
     );
   });
 
+  it("番号は ID の順でなく道の順に振る（z から a への道で z が 1）", () => {
+    const selected = {
+      path: pathsFor([row("1", "a", "z", "知人")], "z", "a")[0],
+      entryNames: new Map([
+        ["a", "アキ"],
+        ["z", "アキ"],
+      ]),
+      entryTypeLabels: new Map([
+        ["a", "キャラクター"],
+        ["z", "キャラクター"],
+      ]),
+    };
+    expect(textFor(selected)).toBe(
+      "アキ（キャラクター・1）はアキ（キャラクター・2）の知人。",
+    );
+    expect(textFor({ ...selected, lang: "en" })).toBe(
+      "アキ (キャラクター 1) is アキ (キャラクター 2)'s 知人.",
+    );
+  });
+
   it("同名三項目のうちキャラクター二人だけに番号を付け、どの文でも同じ表記にする", () => {
     const selected = {
       ...twoHops,
@@ -240,12 +260,62 @@ describe("prepareRelationPathSend", () => {
     );
   });
 
+  it("同名・同種の組が二つあると、番号は組ごとに 1 から振り直す", () => {
+    const search = findRelationPaths({
+      relations,
+      allowedEntryIds: new Set(entryNames.keys()),
+      startId: "a",
+      endId: "s",
+      direction: "ignore",
+      maxHops: 3,
+      maxPaths: 10,
+      maxExpansions: 100,
+    });
+    if (search.kind !== "searched") throw new Error(search.kind);
+    const path = search.paths.find((p) => p.entryIds.join() === "a,h,z,s");
+    if (!path) throw new Error("a,h,z,s");
+    const selected = {
+      path,
+      entryNames: new Map(entryNames).set("z", "アキ").set("h", "ソラ"),
+      entryTypeLabels: new Map([
+        ["a", "キャラクター"],
+        ["h", "キャラクター"],
+        ["s", "キャラクター"],
+        ["z", "キャラクター"],
+      ]),
+      currentDecisions: new Map(decisions).set("h", "allowed"),
+    };
+    expect(textFor(selected)).toBe(
+      "ソラ（キャラクター・1）はアキ（キャラクター・1）の同僚。アキ（キャラクター・2）はソラ（キャラクター・1）の隣人。アキ（キャラクター・2）はソラ（キャラクター・2）の案内役。",
+    );
+    expect(textFor({ ...selected, lang: "en" })).toBe(
+      "ソラ (キャラクター 1) is アキ (キャラクター 1)'s 同僚. アキ (キャラクター 2) is ソラ (キャラクター 1)'s 隣人. アキ (キャラクター 2) is ソラ (キャラクター 2)'s 案内役.",
+    );
+  });
+
   it("道の外にしか同名項目がなければ種類の有無で文が変わらない", () => {
     const names = new Map(entryNames).set("h", "アキ");
     expect(textFor({ entryNames: names })).toBe(shown.text);
     expect(
       textFor({ entryNames: names, entryTypeLabels: differentTypes }),
     ).toBe(shown.text);
+  });
+
+  it("見分けの要らない項目は種類が無くても、道の上にあれば組み立てる", () => {
+    const selected = {
+      ...twoHops,
+      entryNames: new Map(entryNames).set("h", "アキ"),
+      entryTypeLabels: new Map([
+        ["a", "キャラクター"],
+        ["h", "場所"],
+      ]),
+    };
+    expect(textFor(selected)).toBe(
+      "ソラはアキ（キャラクター）の弟子。ソラとアキ（場所）は友人。",
+    );
+    expect(textFor({ ...selected, lang: "en" })).toBe(
+      "ソラ is アキ (キャラクター)'s 弟子. アキ (場所) is ソラ's 友人.",
+    );
   });
 
   it("道の外に同名・同種の項目と関係を足しても日英の文が変わらない", () => {
@@ -356,6 +426,31 @@ describe("prepareRelationPathSend", () => {
     ).toStrictEqual({ kind: "changed" });
   });
 
+  it.each([
+    [
+      "項目名の改名",
+      { entryNames: new Map(entryNames).set("z", "ゼ ン") },
+      shown,
+    ],
+    [
+      "関係名の改名",
+      { relationDisplays: new Map([["1", row("1", "a", "z", "知 人")]]) },
+      shown,
+    ],
+    [
+      "見せた文の空白の数",
+      { entryNames: new Map(entryNames).set("z", "ゼ ン") },
+      { decisions, text: "ゼ  ンはアキの知人。" },
+    ],
+  ])(
+    "見せた文と空白だけが違う (%s) なら changed を返す",
+    (_, change, previous) => {
+      expect(
+        prepareRelationPathSend({ ...input, ...change, shown: previous }),
+      ).toStrictEqual({ kind: "changed" });
+    },
+  );
+
   it("見せた後に関係名を変えると changed を返す", () => {
     expect(
       prepareRelationPathSend({
@@ -416,6 +511,24 @@ describe("prepareRelationPathSend", () => {
       }),
     ).toStrictEqual({ kind: "changed" });
   });
+
+  it.each(["allowed", "hidden"] as const)(
+    "見せた後に道の上の suppress が %s に変わると changed を返す",
+    (next) => {
+      const suppressedShown = {
+        decisions,
+        text: textFor({ path: suppressedPath }),
+      };
+      expect(
+        prepareRelationPathSend({
+          ...input,
+          path: suppressedPath,
+          shown: suppressedShown,
+          currentDecisions: new Map(decisions).set("s", next),
+        }),
+      ).toStrictEqual({ kind: "changed" });
+    },
+  );
 
   it("同じ入力では同じ文を返し、道の外の判定変更は影響しない", () => {
     const selected = { ...input, path: suppressedPath };
