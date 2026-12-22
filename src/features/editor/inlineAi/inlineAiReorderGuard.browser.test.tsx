@@ -10,6 +10,8 @@
  *   (c) 生成を始める前に進んでいた並べ替えは、確定した順のまま残る
  * 対照（AI なしのドラッグ）は順を変え、離した後も残る。
  * 生成 API の境界（generateInlineAi）だけ mock し、chunk・完了・失敗・中止は手で進める。
+ * 末尾の試験は、段落内の並べ替えの入口（文の入れ替えのコマンド 2 つと、横書きの Alt+Shift+矢印）も、
+ * 生成中は入れ替えず、文節の切り分けも頼まないことを確かめる。
  */
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
@@ -29,6 +31,10 @@ import { seedWritableProject } from "@/test-utils/writableProject";
 import { EditorPane } from "../EditorPane";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "../editorSaveRegistry";
 import { useEditorStore } from "../editorStore";
+import {
+  clearBunsetsuCache,
+  getBunsetsuUnitsForText,
+} from "../reorder/bunsetsuSegmenter";
 import { useReorderModifierStore } from "../reorder/reorderModifierStore";
 import { reorderUiKey } from "../reorder/reorderUiKey";
 import { useTabStore } from "../tabStore";
@@ -82,6 +88,8 @@ type Generation = {
   fail: (message: string) => void;
 };
 let generation: Generation | null = null;
+// grimodex の bridge に頼んだ command の名前（試験の中で数える）。
+const grimodexCommands: string[] = [];
 
 function startFakeGeneration() {
   generateInlineAi.mockImplementation(
@@ -114,6 +122,7 @@ function stubGrimodex() {
   vi.stubGlobal("grimodex", {
     shell: "electron",
     invoke: async (command: string, args?: Record<string, unknown>) => {
+      grimodexCommands.push(command);
       if (command === "db_execute") {
         const sql = String(args?.sql ?? "");
         if (
@@ -161,6 +170,14 @@ function stubGrimodex() {
             dbTransactionCount: 1,
           },
         };
+      // 文節の切り分けは、空の結果だと先読みが取り直しを続けるので、段落全体を 1 つの文節として返す。
+      if (command === "segment_bunsetsu") {
+        const text = String(args?.text ?? "");
+        return {
+          ok: true,
+          value: text ? [{ start: 0, end: text.length, surface: text }] : [],
+        };
+      }
       return {
         ok: true,
         value:
@@ -358,6 +375,7 @@ afterEach(() => {
   setCurrentWorkspaceIdentity(null);
   publishCurrentProjectId(null);
   generation = null;
+  grimodexCommands.length = 0;
   generateInlineAi.mockReset();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -522,5 +540,62 @@ describe("生成中・差分表示中の並べ替えと AI の終わり方（実
       .soft(userText(editor), "(c) 確定した順は終わった後も残る")
       .toBe(USER_REORDERED);
     expect(genChars(editor)).toBe(0);
+  });
+});
+
+describe("段落内の並べ替えの入口（ParagraphReorderExtension）も、生成中は入れ替えない（実 EditorPane）", () => {
+  it("入口・文の入れ替え上: 生成中はコマンドが入れ替えず false を返し、順は変わらない", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    await pressGenerate(editor);
+    expect(ai().status).toBe("generating");
+    // 2 文目（B）にキャレットを置くと、上へも下へも隣の文と入れ替えられる。
+    editor.commands.setTextSelection(posOf(editor, "二") + 1);
+    const swapped = editor.commands.swapUnitUpInner();
+    expect(swapped, "生成中は文を入れ替えない").toBe(false);
+    expect(userText(editor), "生成中は順が変わらない").toBe(USER_TEXT);
+    expect(genChars(editor)).toBe(0);
+  });
+
+  it("入口・文の入れ替え下: 生成中はコマンドが入れ替えず false を返し、順は変わらない", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    await pressGenerate(editor);
+    expect(ai().status).toBe("generating");
+    editor.commands.setTextSelection(posOf(editor, "二") + 1);
+    const swapped = editor.commands.swapUnitDownInner();
+    expect(swapped, "生成中は文を入れ替えない").toBe(false);
+    expect(userText(editor), "生成中は順が変わらない").toBe(USER_TEXT);
+    expect(genChars(editor)).toBe(0);
+  });
+
+  it("入口・横書きの矢印キー: 生成中は文節の切り分けを頼まず、順は変わらない", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    editor.commands.setReorderGranularity("bunsetsu");
+    await pressGenerate(editor);
+    expect(ai().status).toBe("generating");
+    editor.commands.setTextSelection(posOf(editor, "二") + 1);
+    editor.view.dom.focus();
+    // Alt+Shift を押したままにすると、文節の先読みが入り、この段落の文節が覚えられる。
+    await userEvent.keyboard("{Alt>}{Shift>}");
+    await waitFor(() =>
+      expect(
+        getBunsetsuUnitsForText(USER_TEXT),
+        "前提: 先読みが済む",
+      ).not.toBeNull(),
+    );
+    // 覚えを空にしてから矢印を押し、矢印の入口だけで文節の切り分けを頼むかを数える。
+    clearBunsetsuCache();
+    grimodexCommands.length = 0;
+    await userEvent.keyboard("{ArrowRight}");
+    // 文節の切り分けは非同期に頼まれうるので、少し待ってから数える。
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(
+      grimodexCommands.filter((command) => command === "segment_bunsetsu"),
+      "生成中は文節の切り分けを頼まない",
+    ).toEqual([]);
+    expect(userText(editor), "生成中は順が変わらない").toBe(USER_TEXT);
+    await userEvent.keyboard("{/Shift}{/Alt}");
   });
 });
