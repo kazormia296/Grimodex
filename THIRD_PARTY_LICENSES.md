@@ -13508,7 +13508,7 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 </details>
 
-### entities (8.0.0)
+### entities (9.0.0)
 
 - License: BSD-2-Clause
 - Repository: https://github.com/fb55/entities
@@ -18725,7 +18725,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ```
 </details>
 
-### parse5 (8.0.1)
+### parse5 (8.1.1)
 
 - License: MIT
 - Repository: git://github.com/inikulin/parse5
