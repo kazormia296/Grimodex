@@ -33,12 +33,15 @@ import { EditorPane } from "../EditorPane";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "../editorSaveRegistry";
 import { useEditorStore } from "../editorStore";
 import type { SaveSceneBodyBundlePayload } from "../sceneBodyBundleApi";
+import { repairTabGroups } from "../tabGroupInvariant";
 import { useTabStore } from "../tabStore";
+import { getSplitSceneEditors } from "./editorDocumentRegistry";
 import { useAgentProseStaging } from "./useAgentProseStaging";
 import { useInlineAiDiff } from "./useInlineAiDiff";
 import { useInlineAiStore } from "./inlineAiStore";
 import { proseRevertWatch } from "./proseRevertWatch";
 
+vi.mock("../tabGroupInvariant", { spy: true });
 vi.mock("@/features/agent-writes/prose", async (original) => ({
   ...(await original<typeof import("@/features/agent-writes/prose")>()),
   loadLatestProposedProse: vi.fn(),
@@ -158,6 +161,7 @@ afterEach(() => {
   prepareSaveCalled.mockClear();
   saveWait?.reply.release();
   saveWait = undefined;
+  vi.mocked(repairTabGroups).mockReset();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -223,7 +227,7 @@ const nextProposal = {
 const originalText = "窓が開いていた。";
 const projectId = "project-priority";
 
-async function acceptProposal() {
+async function acceptProposal(split = false) {
   const reply = gate();
   const requested = gate();
   const writes: string[] = [];
@@ -367,6 +371,7 @@ async function acceptProposal() {
       nodeId={scene.id}
       contentType="scene"
       groupIndex={0}
+      inputProjectionAuthority={split ? "workspace" : "standalone"}
       onFocus={() => {}}
     />,
   );
@@ -654,6 +659,61 @@ it.each([
     }
   },
 );
+
+it("同じ場面の分割表示で取消後の提案を一度表示する", async () => {
+  const pane = await acceptProposal(true);
+  // 同じ場面を両面に表示する条件だけを固定する。
+  vi.mocked(repairTabGroups).mockImplementation((_prev, next) => next);
+  act(() => {
+    useTabStore.setState({
+      secondaryTabs: useTabStore.getState().tabs,
+      secondaryActiveTabId: scope.sceneId,
+      secondaryGroupOpen: true,
+      activeGroupIndex: 0,
+    });
+  });
+  render(
+    <EditorPane
+      nodeId={scope.sceneId}
+      contentType="scene"
+      groupIndex={1}
+      inputProjectionAuthority="workspace"
+      onFocus={() => {}}
+    />,
+  );
+  await waitFor(() =>
+    expect(getSplitSceneEditors(scope.documentKey)).toHaveLength(2),
+  );
+  const read = gate();
+  load.mockImplementation(async () => {
+    await read.promise;
+    return nextProposal;
+  });
+  const shown: (string | null)[] = [];
+  const unsubscribe = useInlineAiStore.subscribe((next, previous) => {
+    if (next.status === "diffShown" && previous.status !== "diffShown")
+      shown.push(next.stagingId);
+  });
+  try {
+    await keyStart(pane.editor);
+    await pane.requested.promise;
+    expect(pane.holdsAtWrite).toEqual([undefined]);
+    await act(async () => pane.reply.release());
+    await waitFor(() => expect(shown).toEqual([null]));
+    await userEvent.keyboard("{Escape}");
+    await act(async () => read.release());
+    await waitFor(() => expect(shown).toEqual([null, nextProposal.stagingId]));
+    expect(state().reproposalHold).toBeNull();
+    expect(pane.writes).toEqual([
+      "agent_apply_prose_stage",
+      "agent_revert_prose_stage",
+    ]);
+  } finally {
+    pane.reply.release();
+    read.release();
+    unsubscribe();
+  }
+});
 
 it("別場面の保持中は保存済みの場面でも通常生成を待つ", async () => {
   const pane = await acceptProposal();
