@@ -177,7 +177,7 @@
 - main は、tool の呼出しを受け取った時点で、その呼出しを出した Run が進めている手順に結び付けて `links` に書く。子の Run は切り出した手順に固定する（`agent_runs.task_id`。親の Run が手順を移るときの記録は、呼出しごとの `links` が持つ）。`effect` は manifest から取る。
 - 手順を扱う tool（`get_session_plan`・`update_session_plan`・`request_task_grant`）は、結び付けの対象にしない。結び付けると、読むだけの手順まで書き換えや提案の扱いになるため。
 - `expects_write` を真にできるのは、手順を作るときの AI の申告、後からの AI と作者の操作、main（結び付いた呼出しに `mutate`・`destructive` があったとき）。真にした後、AI は下げられない。
-- AI が `done` にできる条件：
+- AI の `done` の要求（問514 の後の扱い。AI は完了しない。要求は確認待ち（`review`）に写す。完了は作者が押す。以下は旧い案の記録で、完了の条件として残す）：
   - `expects_write` が偽。
   - `expects_write` が真なら、結び付いた書き換えが 1 件以上確定していて、承認待ちや結果不明の呼出しが残っていない。
 - （起案時の案）`stage`（提案）だけで終わった手順は `review`。提案が本文に適用されたら（作者が「適用」を押しても、作品ごとの自動適用でも）、main が `done` にする。適用の経路に手順の参照を通すのは、Release B の実装に含める。
@@ -331,7 +331,7 @@
 | 条件（§7 の段 6 で将来行う合成試験） | 期待結果 |
 | --- | --- |
 | 合成の手順に進み具合と実行の記録がある。 | 手順の進み具合と実行の記録を別の情報として確認できる。 |
-| AI が合成の手順を `done` にする。 | 作者がその手順を完了から戻せる。 |
+| AI が合成の手順を `done` にしようとする。 | 手順は確認待ち（`review`）に入り、完了にはならない。作者が完了にする。（完了の取消しの扱いは、作者の完了の経路を作る段で確かめる） |
 | 合成の書き換えを適用して手順を `done` にした後、その書き換えを含まない作品のスナップショットを復元する。 | 手順は `done` のまま残るが、過去の適用や手順の完了を、今の作品にその書き換えが反映されている根拠として表示しない。 |
 
 ### DR-RB-10 旗と、開けるまでの段
@@ -356,7 +356,7 @@
 | 経路 | owner | 始まり | 停止・失効 | 失敗と再起動 |
 | --- | --- | --- | --- | --- |
 | plan・手順の書込み | main（typed N-API） | tool の呼出し、作者の操作 | Stop の後の tool の書込みは拒む | 版が違えば拒む。書けなければ AI に失敗を返し、手順の表示は前の状態のまま |
-| 呼出しと手順の結び付け | main の turn owner | 呼出しを受け取った時点 | turn の終端 | 書けない場合は、その手順を AI が `done` にできない |
+| 呼出しと手順の結び付け | main の turn owner | 呼出しを受け取った時点 | turn の終端 | 書けない場合は、その手順を確認待ちに入れない |
 | Task Grant | main（memory） | 作者の承認 | DR-RB-6 の失効 | 再起動で消える。復元しない |
 | 子の Run | main の turn owner | 手順が承認・質問の待ちに入る時点 | Stop・権限の失効で親子とも閉じる | 回収・破棄・終端の単位は A3 の担当と詰める。詰まるまで途中再開しない。（追補）Mastra の経路は、MP-9 と再入の実証が済むまで途中再開できない |
 | 自動の要約 | main の turn owner | 予算か文脈の残りが尽きる前 | Stop で止める | 失敗したら本文と手順を残して「続行」 |
@@ -429,7 +429,7 @@
   - `stamp_scene_event`・`unstamp_scene_event`・`set_event_participants`・`add_event_relation` を、どの項目の書き換えに数えるか。作成と書き換えが 1 回の呼出しに混じりうる `apply_ai_tree_plan` の扱い。
   - 前提の事実（2026-11-28 にコードを読んで確かめた）：承認の時点では、作る項目の ID に結べない。`create_codex_entry`・`create_snippet` の ID は main が tool の名前・project・toolCallId から作り、`create_event`・`create_foreshadow` は乱数で、どれも作成の呼出しが来てから決まる（`electron/main/ipc.ts` の `mainOwnedEntityId`・`agentAuthorityRequestId`。Mastra の経路も同じ `issueAgentAuthorityCapabilitiesForSender` を通る）。`apply_ai_tree_plan` の中の作成の ID は確かめていない。
 - （追補）次は起案者の案で、決定でも利用者の確認でもない（2026-11-28 に M4 の下書きの質問へ返したもの。DR-RB-2・3 の本文は変えていない）。実装の担当が決め、保存する形は実装の前に利用者に伺う（問 34）。
-  1. 提案は `mutate`・`destructive` でないので `expects_write` が真にならず、DR-RB-3 の文面では、提案を作っただけの手順を AI が `done` にできる。未適用の提案がある間は、`expects_write` に関わらず AI の `done` を拒む。
+  1. 提案は `mutate`・`destructive` でないので `expects_write` が真にならず、DR-RB-3 の文面では、提案を作っただけの手順を AI が `done` にできる。未適用の提案がある間は、`expects_write` に関わらず AI の `done` を拒む。（2026-12-22 の追補：AI の `done` は、問514 の決定で確認待ちに写す。上の文は旧い案）
   2. 戻り先は、`blocked`・`review` から `in_progress`、作者が戻す `done`・`cancelled` から `ready`。同じ状態への遷移は拒み、同じ要求の再送は書込みの層で扱う。
   3. main が `done` にするのは `review` から。提案の結び付きがあり、適用が 1 件以上で、未適用の提案・承認待ち・結果不明が 0 のとき。適用の確定は状態に関わらず記録し、`review` に入る時点でも評価する。
   4. `done_by` に main の値を足す。
