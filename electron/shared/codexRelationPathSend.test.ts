@@ -67,74 +67,236 @@ const decisions: RelationPathSendInput["currentDecisions"] = new Map([
 ]);
 const input: RelationPathSendInput = {
   path: directPath,
+  lang: "ja",
   entryNames,
+  entryTypeLabels: new Map(),
   relationDisplays: new Map(
     relations.map((relation) => [relation.id, relation]),
   ),
   shown: null,
   currentDecisions: decisions,
 };
-const shown = { decisions, text: "アキ — 知人（順向き）→ ゼン" };
+const shown = { decisions, text: "ゼンはアキの知人。" };
 
-function singleRelationText(
-  relation: ReturnType<typeof row>,
-  startId = "a",
-  endId = "s",
-) {
-  const result = prepareRelationPathSend({
-    ...input,
-    path: pathsFor([relation], startId, endId)[0],
-    relationDisplays: new Map([[relation.id, relation]]),
-  });
+function textFor(overrides: Partial<RelationPathSendInput>) {
+  const result = prepareRelationPathSend({ ...input, ...overrides });
   if (result.kind !== "ok") throw new Error(result.kind);
   return result.text;
 }
 
 describe("prepareRelationPathSend", () => {
-  it("アキからソラへ逆にたどるとき、裏の弟子と表の弟子を向きで区別する", () => {
-    const inverse = singleRelationText(row("1", "s", "a", "師匠", "弟子"));
-    const forward = singleRelationText(row("1", "s", "a", "弟子"));
-    expect(inverse).toBe("アキ — 弟子（順向き）→ ソラ");
-    expect(forward).toBe("アキ — 弟子（逆向き）→ ソラ");
-    expect(inverse).not.toBe(forward);
-  });
+  const symmetric = row("1", "s", "a", "友人", "親友", "symmetric");
+  it.each([
+    ["対称", symmetric, "a", "s", "アキとソラは友人。", "ソラ is アキ's 友人."],
+    [
+      "対称の反対側",
+      symmetric,
+      "s",
+      "a",
+      "ソラとアキは友人。",
+      "アキ is ソラ's 友人.",
+    ],
+    [
+      "保存の向き",
+      row("1", "a", "s", "師匠", "弟子"),
+      "a",
+      "s",
+      "ソラはアキの師匠。",
+      "ソラ is アキ's 師匠.",
+    ],
+    [
+      "逆で裏あり",
+      row("1", "s", "a", "師匠", "弟子"),
+      "a",
+      "s",
+      "ソラはアキの弟子。",
+      "ソラ is アキ's 弟子.",
+    ],
+    [
+      "逆で裏なし",
+      row("1", "s", "a", "弟子"),
+      "a",
+      "s",
+      "アキはソラの弟子。",
+      "アキ is ソラ's 弟子.",
+    ],
+  ] as const)(
+    "%s の関係を日英の一文にする",
+    (_, relation, start, end, ja, en) => {
+      const selected = {
+        path: pathsFor([relation], start, end)[0],
+        relationDisplays: new Map([[relation.id, relation]]),
+      };
+      expect(textFor(selected)).toBe(ja);
+      expect(textFor({ ...selected, lang: "en" })).toBe(en);
+    },
+  );
 
-  it("保存の向きでは裏の名前があっても表の名前を順向きで使う", () => {
-    expect(singleRelationText(row("1", "a", "s", "師匠", "弟子"))).toBe(
-      "アキ — 師匠（順向き）→ ソラ",
+  it.each(["", " \t　"])(
+    "逆で裏の名前が %j なら左右を入れ替える",
+    (inverse) => {
+      const relation = row("1", "s", "a", "師匠", inverse);
+      const selected = {
+        path: pathsFor([relation], "a", "s")[0],
+        relationDisplays: new Map([[relation.id, relation]]),
+      };
+      expect(textFor(selected)).toBe("アキはソラの師匠。");
+      expect(textFor({ ...selected, lang: "en" })).toBe("アキ is ソラ's 師匠.");
+    },
+  );
+
+  const example = [
+    row("1", "a", "s", "弟子"),
+    row("2", "s", "h", "友人", null, "symmetric"),
+  ];
+  const twoHops = {
+    path: pathsFor(example, "a", "h")[0],
+    relationDisplays: new Map(example.map((r) => [r.id, r])),
+    currentDecisions: new Map(decisions).set("h", "allowed"),
+  };
+
+  it("アキからソラを経てヒナへ、弟子と友人の文を段の順につなぐ", () => {
+    expect(textFor(twoHops)).toBe("ソラはアキの弟子。ソラとヒナは友人。");
+    expect(textFor({ ...twoHops, lang: "en" })).toBe(
+      "ソラ is アキ's 弟子. ヒナ is ソラ's 友人.",
     );
   });
 
-  it("対称ならどちら向きでも表の名前を使う", () => {
-    const relation = row("1", "s", "a", "友人", "親友", "symmetric");
-    expect(singleRelationText(relation)).toBe("アキ — 友人（対称）→ ソラ");
-    expect(singleRelationText(relation, "s", "a")).toBe(
-      "ソラ — 友人（対称）→ アキ",
-    );
-  });
-
-  it.each(["", " \t　"])("裏の名前が %j なら表の名前で補う", (inverse) => {
-    expect(singleRelationText(row("1", "s", "a", "師匠", inverse))).toBe(
-      "アキ — 師匠（逆向き）→ ソラ",
-    );
-  });
-
-  it("項目名と関係名の空白・改行・制御文字をまとめ、段ごとに一行にする", () => {
-    const result = prepareRelationPathSend({
-      ...input,
+  it("項目名と関係名の空白・改行・制御文字をまとめ、平行する関係も順に一文ずつ続ける", () => {
+    const selected = {
       path: suppressedPath,
       entryNames: new Map(entryNames).set("s", "　ソ\r\n \t\u0000ラ "),
       relationDisplays: new Map(input.relationDisplays)
         .set("4", row("4", "s", "a", "師匠", " 弟\n\u007f子　"))
         .set("6", row("6", "s", "z", "\t案内\u0085  役\r")),
-    });
-    if (result.kind !== "ok") throw new Error(result.kind);
-    const lines = result.text.split("\n");
-    expect(lines).toHaveLength(suppressedPath.hops.length);
-    expect(lines).toEqual([
-      "アキ — 弟 子（順向き）、友人（対称）、保護者（逆向き）→ ソ ラ",
-      "ソ ラ — 案内 役（順向き）→ ゼン",
-    ]);
+    };
+    expect(textFor(selected)).toBe(
+      "ソ ラはアキの弟 子。アキとソ ラは友人。アキはソ ラの保護者。ゼンはソ ラの案内 役。",
+    );
+    expect(textFor({ ...selected, lang: "en" })).toBe(
+      "ソ ラ is アキ's 弟 子. ソ ラ is アキ's 友人. アキ is ソ ラ's 保護者. ゼン is ソ ラ's 案内 役.",
+    );
+  });
+
+  const sameName = new Map(entryNames).set("z", "アキ");
+  const differentTypes = new Map([
+    ["a", "人物"],
+    ["z", "場所"],
+  ]);
+
+  it("同名で種類が違う二項目には種類だけを添える", () => {
+    expect(
+      textFor({ entryNames: sameName, entryTypeLabels: differentTypes }),
+    ).toBe("アキ（場所）はアキ（人物）の知人。");
+    expect(
+      textFor({
+        lang: "en",
+        entryNames: new Map([
+          ["a", "Aki"],
+          ["z", "Aki"],
+        ]),
+        entryTypeLabels: new Map([
+          ["a", "Character"],
+          ["z", "Place"],
+        ]),
+      }),
+    ).toBe("Aki (Place) is Aki (Character)'s 知人.");
+  });
+
+  it("空白をまとめると同名・同種になる二項目には道の順で番号を添える", () => {
+    const selected = {
+      entryNames: new Map([
+        ["z", " Aki\r\n　Kai"],
+        ["a", "Aki Kai"],
+      ]),
+      entryTypeLabels: new Map([
+        ["z", "Main Character"],
+        ["a", " Main\n\u0000 Character　"],
+      ]),
+    };
+    expect(textFor(selected)).toBe(
+      "Aki Kai（Main Character・2）はAki Kai（Main Character・1）の知人。",
+    );
+    expect(textFor({ ...selected, lang: "en" })).toBe(
+      "Aki Kai (Main Character 2) is Aki Kai (Main Character 1)'s 知人.",
+    );
+  });
+
+  it("同名三項目のうち人物二人だけに番号を付け、どの文でも同じ表記にする", () => {
+    const selected = {
+      ...twoHops,
+      entryNames: new Map(entryNames).set("s", "アキ").set("h", "アキ"),
+      entryTypeLabels: new Map([
+        ["h", "人物"],
+        ["s", "場所"],
+        ["a", "人物"],
+      ]),
+    };
+    expect(textFor(selected)).toBe(
+      "アキ（場所）はアキ（人物・1）の弟子。アキ（場所）とアキ（人物・2）は友人。",
+    );
+    expect(textFor({ ...selected, lang: "en" })).toBe(
+      "アキ (場所) is アキ (人物 1)'s 弟子. アキ (人物 2) is アキ (場所)'s 友人.",
+    );
+  });
+
+  it("道の外にしか同名項目がなければ種類の有無で文が変わらない", () => {
+    const names = new Map(entryNames).set("h", "アキ");
+    expect(textFor({ entryNames: names })).toBe(shown.text);
+    expect(
+      textFor({ entryNames: names, entryTypeLabels: differentTypes }),
+    ).toBe(shown.text);
+  });
+
+  it.each([
+    new Map([["a", "人物"]]),
+    new Map(differentTypes).set("z", ""),
+    new Map(differentTypes).set("z", " \r\n\u0000　"),
+  ])(
+    "同名で種類が無いか整形後に空なら missing_entry_type を返す (%#)",
+    (entryTypeLabels) => {
+      expect(
+        prepareRelationPathSend({
+          ...input,
+          entryNames: sameName,
+          entryTypeLabels,
+        }),
+      ).toStrictEqual({ kind: "blocked", reason: "missing_entry_type" });
+    },
+  );
+
+  it("見せた後に同名項目の種類だけを変えると changed を返す", () => {
+    const selected = {
+      ...input,
+      entryNames: sameName,
+      entryTypeLabels: differentTypes,
+    };
+    const shown = { decisions, text: textFor(selected) };
+    expect(prepareRelationPathSend({ ...selected, shown }).kind).toBe("ok");
+    expect(
+      prepareRelationPathSend({
+        ...selected,
+        shown,
+        entryTypeLabels: new Map(differentTypes).set("z", "組織"),
+      }),
+    ).toStrictEqual({ kind: "changed" });
+  });
+
+  it("hidden の道では同名でも項目名と種類を引かず、結果にも出さない", () => {
+    const names = new Map(sameName);
+    const types = new Map(differentTypes);
+    const getName = vi.spyOn(names, "get");
+    const getType = vi.spyOn(types, "get");
+    expect(
+      prepareRelationPathSend({
+        ...input,
+        path: hiddenPath,
+        entryNames: names,
+        entryTypeLabels: types,
+      }),
+    ).toStrictEqual({ kind: "blocked", reason: "hidden_entry" });
+    expect(getName).not.toHaveBeenCalled();
+    expect(getType).not.toHaveBeenCalled();
   });
 
   it("同じ盤面で hidden の道を拒み、suppress の道と通常の道を組み立てる", () => {
@@ -148,12 +310,12 @@ describe("prepareRelationPathSend", () => {
       prepareRelationPathSend({ ...input, path: suppressedPath }),
     ).toStrictEqual({
       kind: "ok",
-      text: "アキ — 弟子（順向き）、友人（対称）、保護者（逆向き）→ ソラ\nソラ — 案内役（順向き）→ ゼン",
+      text: "ソラはアキの弟子。アキとソラは友人。アキはソラの保護者。ゼンはソラの案内役。",
       entryIds: ["a", "s", "z"],
     });
     expect(prepareRelationPathSend(input)).toStrictEqual({
       kind: "ok",
-      text: "アキ — 知人（順向き）→ ゼン",
+      text: "ゼンはアキの知人。",
       entryIds: ["a", "z"],
     });
   });
