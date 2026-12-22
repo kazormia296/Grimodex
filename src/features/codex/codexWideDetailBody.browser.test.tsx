@@ -512,13 +512,12 @@ describe("概要欄でのキー操作と変換", () => {
     "Esc を消費せず Tab で移り、矢印と Delete は一覧に渡さない",
     async () => {
       const s = await open();
-      const event = new KeyboardEvent("keydown", {
-        key: "Escape",
-        cancelable: true,
-        bubbles: true,
-      });
-      s.field().dispatchEvent(event);
-      expect(event.defaultPrevented).toBe(false);
+      const keydown = vi.fn();
+      s.field().addEventListener("keydown", keydown, { once: true });
+      await userEvent.keyboard("{Escape}");
+      expect(keydown).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ key: "Escape", defaultPrevented: false }),
+      );
       await userEvent.keyboard("{ArrowUp}{ArrowDown}{Delete}");
       expect(useCodexStore.getState().selectedEntry?.id).toBe(s.id);
       expect(s.view.queryByRole("alertdialog")).toBeNull();

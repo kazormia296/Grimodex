@@ -4653,7 +4653,7 @@ describe("帯の「DB から再読み込み」と下書き", () => {
     await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
     expect(h.rows.get(d.a)).toEqual({
       ...outside,
-      summary: "外の要約＋打鍵",
+      summary: pmDoc("外の要約＋打鍵"),
       version: 2,
     });
     expect(h.saves).toMatchObject([{ fields: ["summary"], base: 1, ok: true }]);

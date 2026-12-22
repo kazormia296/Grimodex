@@ -22,6 +22,7 @@ import { updatePhase, type CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { DetailsTab } from "./DetailsTab";
 import { PhaseDialog } from "./PhaseDialog";
+import { summaryDraftFromPlain } from "./summaryDraft";
 
 vi.mock("./CodexContentEditor", () => ({ CodexContentEditor: () => null }));
 vi.mock("./DetailsSection", () => ({ DetailsSection: () => null }));
@@ -100,7 +101,7 @@ function details(summary = "Base", bodyReloadToken = 0) {
       entry={entry}
       summaryOwner={{ projectId: entry.projectId, workspace: null }}
       draftContextModeRef={{ current: entry.contextMode }}
-      summary={summary}
+      summary={summaryDraftFromPlain(summary)}
       onSummaryChange={vi.fn()}
       onContentChange={vi.fn()}
       bodyReloadToken={bodyReloadToken}
@@ -141,7 +142,7 @@ it("D1: Phase の切替と中央を閉じた後の読み直しでも平文を一
   expect(field()).toHaveValue("Q");
 });
 
-it("D2: 継承中は文書に見える Base の prop も変換しない", () => {
+it("D2: 継承中は Base の下書きに含まれる文書形の文字列をそのまま表示する", () => {
   showPhases({ ...phase, summaryOverride: null });
   render(details(jsonText));
   expect(field()).toHaveValue(jsonText);
