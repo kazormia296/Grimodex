@@ -3,14 +3,18 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import {
   COUNTS,
   exerciseSummary,
   summaryTraces,
 } from "../shared/authorDeclarationOutputs.testSupport.js";
 import { dispatchInvoke } from "../shared/ipcContract.js";
-import { buildCliInvocation, createNodeCliProcessRunner } from "./cliAi.js";
+import {
+  buildCliInvocation,
+  createCliAiManager,
+  createNodeCliProcessRunner,
+} from "./cliAi.js";
 import { createCodexAppServerManager } from "./codexAppServer/manager.js";
 import { CodexAppServerProcess } from "./codexAppServer/process.js";
 
@@ -19,9 +23,14 @@ const probe = spawnSync(
   ["-e", "process.stdout.write('probe')"],
   { encoding: "utf8", timeout: 5000 },
 );
-const test = it.skipIf(
-  !!probe.error || probe.status !== 0 || probe.stdout !== "probe",
-);
+const probeFailed =
+  !!probe.error || probe.status !== 0 || probe.stdout !== "probe";
+const test = it.skipIf(probeFailed && process.env.CI === undefined);
+beforeEach(() => {
+  if (probeFailed) {
+    throw probe.error ?? new Error(`Node probe failed (${probe.status})`);
+  }
+});
 const ECHO = `let stdin=''; process.stdin.setEncoding('utf8').on('data', c => stdin += c).on('end', () => process.stdout.write(JSON.stringify({ argv: process.argv.slice(1), stdin })));`;
 
 test.each([
@@ -33,9 +42,14 @@ test.each([
   "keeps the summary out of the %s %s",
   async (method, channel) => {
     const runner = createNodeCliProcessRunner();
+    const run = vi.spyOn(runner, "run");
+    const start = vi.spyOn(runner, "start");
+    const manager = createCliAiManager(vi.fn(), { runner });
     let stdout = "";
     try {
-      await exerciseSummary("project-1");
+      await exerciseSummary("project-1", { shell: manager.handlers });
+      expect(run).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
       expect(stdout).toBe("");
       const invocation = buildCliInvocation("claude", process.execPath, {
         model: "sample-model",
@@ -59,6 +73,7 @@ test.each([
         });
         expect((await child.completion).exitCode).toBe(0);
       }
+      expect(method === "run" ? run : start).toHaveBeenCalledOnce();
       const echo = JSON.parse(stdout);
       const text =
         channel === "arguments" ? JSON.stringify(echo.argv) : echo.stdin;
@@ -67,7 +82,7 @@ test.each([
       );
       expect(summaryTraces(text, COUNTS)).toEqual([]);
     } finally {
-      runner.disposeAll?.();
+      manager.disposeAll();
     }
   },
   20_000,
@@ -81,6 +96,19 @@ test("keeps the summary out of the app-server stdin", async () => {
   const fixture = fileURLToPath(
     new URL("../test-fixtures/fake-codex-app-server.mjs", import.meta.url),
   );
+  const spawnServer = vi.fn(() => {
+    const child = spawn(process.execPath, [fixture], {
+      cwd: root,
+      env: {},
+      stdio: "pipe",
+    });
+    const write = child.stdin.write.bind(child.stdin);
+    vi.spyOn(child.stdin, "write").mockImplementation((...args) => {
+      lines.push(String(args[0]));
+      return write(...args);
+    });
+    return child;
+  });
   const manager = createCodexAppServerManager({
     createProcess: () =>
       new CodexAppServerProcess({
@@ -102,19 +130,7 @@ test("keeps the summary out of the app-server stdin", async () => {
         isFile: async () => true,
         hashFile: async () => "sha256",
         authorizeExecutable: async () => true,
-        spawn: (() => {
-          const child = spawn(process.execPath, [fixture], {
-            cwd: root,
-            env: {},
-            stdio: "pipe",
-          });
-          const write = child.stdin.write.bind(child.stdin);
-          vi.spyOn(child.stdin, "write").mockImplementation((...args) => {
-            lines.push(String(args[0]));
-            return write(...args);
-          });
-          return child;
-        }) as never,
+        spawn: spawnServer as never,
       }),
     getWorkspacePath: async () => root,
     threadBindings: {
@@ -125,7 +141,8 @@ test("keeps the summary out of the app-server stdin", async () => {
     },
   });
   try {
-    await exerciseSummary("project-1");
+    await exerciseSummary("project-1", { shell: manager.handlers });
+    expect(spawnServer).not.toHaveBeenCalled();
     expect(lines).toHaveLength(0);
     const result = await dispatchInvoke(
       "codex_app_start_turn",
@@ -148,6 +165,7 @@ test("keeps the summary out of the app-server stdin", async () => {
         codexTurnId: expect.stringMatching(/^fake-turn-/u),
       },
     });
+    expect(spawnServer).toHaveBeenCalledOnce();
     expect(lines.find((line) => line.includes("turn/start"))).toContain(
       "PROCESS-SAMPLE",
     );

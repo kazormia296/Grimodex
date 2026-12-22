@@ -82,7 +82,7 @@ it.each(["observer", "reflector"] as const)(
         JSON.stringify({ insertedCount: 1 }),
       sendChatMessage,
     });
-    await exerciseSummary(projectId);
+    await exerciseSummary(projectId, { backend: h.backend });
     expect(sendChatMessage.mock.calls).toHaveLength(0);
     await h.run();
     expect(guard.external()).toEqual([]);

@@ -97,6 +97,16 @@ function checkSummary() {
   );
 }
 
+const agentPayload = JSON.parse(
+  readFileSync(
+    path.join(
+      root,
+      "src/features/chat/turn/fixtures/openaiNativeAgentPayload.json",
+    ),
+    "utf8",
+  ),
+);
+const streamEvents: { channel: string; payload: { streamId: string } }[] = [];
 const requests: string[] = [];
 const server = createServer(async (req, res) => {
   let body = "";
@@ -129,6 +139,11 @@ const server = createServer(async (req, res) => {
 });
 
 beforeAll(async () => {
+  backend.onEvent((channel, payload) => {
+    if (typeof channel === "string" && channel.includes(":stream-")) {
+      streamEvents.push({ channel, payload: JSON.parse(String(payload)) });
+    }
+  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -238,31 +253,57 @@ it.each([
         ? {
             resolvedToolProtocol: "native",
             webSearch: null,
-            tools: JSON.parse(
-              readFileSync(
-                path.join(
-                  root,
-                  "src/features/chat/turn/fixtures/openaiNativeAgentPayload.json",
-                ),
-                "utf8",
-              ),
-            ).input.tools,
+            tools: agentPayload.input.tools,
           }
         : {};
+    const streaming = kind === "streaming" || kind === "inline";
     const response = ok(
       await invoke(command, {
         messages,
         model: "mock-model",
         auditContext,
         ...agent,
-        ...(command.endsWith("stream") ? { streamId: executionId } : {}),
+        ...(streaming ? { streamId: executionId } : {}),
       }),
     );
-    if (command.endsWith("stream")) expect(response).toBeNull();
+    if (streaming) expect(response).toBeNull();
     else expect(JSON.stringify(response)).toContain("ok");
     expect(requests.length).toBeGreaterThan(0);
     expect(requests.join("\n")).toContain("POST /chat/completions");
     expect(requests.join("\n")).toContain(content);
     expect(summaryTraces(requests.join("\n"), [1543])).toEqual([]);
+    for (const request of requests) {
+      const body = JSON.parse(request.slice(request.indexOf("\n") + 1));
+      if (streaming) {
+        expect(body.stream).toBe(true);
+      } else {
+        expect(body).not.toHaveProperty("stream");
+      }
+      if (kind === "agent") {
+        expect(body.tools).toEqual(agentPayload.expected.tools);
+      } else {
+        expect(body).not.toHaveProperty("tools");
+      }
+    }
+    if (streaming) {
+      const prefix = kind === "inline" ? "inline-ai" : "chat";
+      const events = () =>
+        streamEvents.filter(({ payload }) => payload.streamId === executionId);
+      await vi.waitFor(() => expect(events()).toHaveLength(2));
+      expect(events()).toMatchObject([
+        {
+          channel: `${prefix}:stream-chunk`,
+          payload: { block_type: "text", delta: "ok" },
+        },
+        {
+          channel: `${prefix}:stream-done`,
+          payload: {
+            stop_reason: "end_turn",
+            input_tokens: 1,
+            output_tokens: 1,
+          },
+        },
+      ]);
+    }
   },
 );

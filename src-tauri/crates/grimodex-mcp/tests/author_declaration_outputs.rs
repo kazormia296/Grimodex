@@ -116,14 +116,16 @@ fn running_server_tool_response_excludes_the_summary() -> anyhow::Result<()> {
             server.request(id, "tools/call", json!({"name":name,"arguments":{}}))?;
         let result = &response["result"];
         assert_ne!(result["isError"], true);
-        assert!(result["content"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|block| block["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("Output project"))));
+        let content = result["content"].as_array().unwrap();
+        assert!(content.iter().any(|block| block["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Output project"))));
         responses.push(line);
+        for text in content.iter().filter_map(|block| block["text"].as_str()) {
+            if let Ok(value) = serde_json::from_str::<Value>(text) {
+                responses.push(value.to_string());
+            }
+        }
     }
     for response in responses {
         assert_eq!(traces(&response, 1543), Vec::<String>::new());

@@ -3,6 +3,7 @@ import {
   dispatchInvoke,
   type Envelope,
   type NapiBackendLike,
+  type ShellCommandHandlers,
 } from "./ipcContract.js";
 
 const COMMAND = "author_declaration_summary";
@@ -64,16 +65,17 @@ export function summaryTraces(
   ];
 }
 
-export async function exerciseSummary(projectId: string) {
-  const invoke = (authorDeclarationSummary: () => Promise<string>) =>
-    dispatchInvoke(
-      COMMAND,
-      { projectId },
-      {
-        backend: { authorDeclarationSummary } as unknown as NapiBackendLike,
-        shell: {},
-      },
-    );
+export async function exerciseSummary(
+  projectId: string,
+  {
+    backend = {} as NapiBackendLike,
+    shell = {},
+  }: { backend?: NapiBackendLike; shell?: ShellCommandHandlers },
+) {
+  const invoke = (authorDeclarationSummary: () => Promise<string>) => {
+    backend.authorDeclarationSummary = authorDeclarationSummary;
+    return dispatchInvoke(COMMAND, { projectId }, { backend, shell });
+  };
   const success = await invoke(async () => JSON.stringify(SUMMARY_SAMPLE));
   expect(success).toEqual({ ok: true, value: SUMMARY_SAMPLE });
   expect(summaryTraces(JSON.stringify(success), COUNTS)).toEqual(
