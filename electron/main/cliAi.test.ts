@@ -3638,7 +3638,8 @@ describe("createNodeCliProcessRunner", () => {
         timeoutMs: 10_000,
         maxOutputBytes: 1024,
         signal: controller.signal,
-        forceKillAfterMs: 500,
+        // 締切は forceKillAfterMs × 2 + 250。Windows は製品の既定（2,000 → 締切 4,250 ms）に合わせる。
+        forceKillAfterMs: process.platform === "win32" ? 2_000 : 500,
       },
     );
     await new Promise((resolve) => setTimeout(resolve, 100));
