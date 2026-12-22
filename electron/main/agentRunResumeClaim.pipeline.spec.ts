@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { closeSync, openSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { summaryPlain } from "../shared/summaryDocument.js";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -2046,15 +2047,19 @@ it.each([
       ok: true,
       value: { entityId: id, version },
     });
-    expect(
-      fixtureSql(live.file, {
-        sql: update
-          ? "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?"
-          : "SELECT name, version FROM codex_entries WHERE project_id = ? AND id = ?",
-        params: [projectId, id],
-        mode: "get",
-      }),
-    ).toEqual([update ? { summary: "S", version: 2 } : { name, version: 1 }]);
+    const rows = fixtureSql<{ summary: string; version: number }[]>(live.file, {
+      sql: update
+        ? "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?"
+        : "SELECT name, version FROM codex_entries WHERE project_id = ? AND id = ?",
+      params: [projectId, id],
+      mode: "get",
+    });
+    if (update) {
+      expect(rows).toMatchObject([{ version: 2 }]);
+      expect(summaryPlain(rows[0].summary)).toBe("S");
+    } else {
+      expect(rows).toEqual([{ name, version: 1 }]);
+    }
     expect(JSON.parse(live.snapshot().run.tool_call_ledger)).toContainEqual(
       expect.objectContaining({
         ...call,

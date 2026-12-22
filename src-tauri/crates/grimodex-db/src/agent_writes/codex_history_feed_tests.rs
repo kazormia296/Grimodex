@@ -158,7 +158,19 @@ fn codex_change_feed_after_digest_matches_current_document_summary() {
     let db = test_db();
     let summary = "テストの概要";
     let created = create_with_summary(&db, "Initial", Some(summary), None);
-    assert_eq!(entry(&db)["summary"], summary);
+    let stored = entry(&db);
+    assert_eq!(
+        grimodex_core::summary_document::summary_plain(stored["summary"].as_str().unwrap()),
+        summary
+    );
+    db.with_conn(|conn| {
+        conn.execute("UPDATE codex_entries SET summary=?1 WHERE id=?2", [summary, ENTRY])?;
+        conn.execute("UPDATE undo_journal SET after_json=json_set(after_json,'$.summary',?1) WHERE entity_id=?2", [summary, ENTRY])?;
+        Ok(())
+    }).unwrap();
+    let legacy = entry(&db);
+    assert_eq!(legacy["summary"], summary);
+    assert_feed(&db, &created, "create", None, Some(&legacy));
 
     let document = summary_doc_from_plain(summary);
     db.with_conn(|conn| {

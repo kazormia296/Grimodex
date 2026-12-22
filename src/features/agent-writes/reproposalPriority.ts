@@ -258,6 +258,7 @@ export function acquireReproposalPriority(
   let owner: StagingPane | undefined;
   let notified = false;
   let invalidated = false;
+  let sceneNonce = state().resurfaceNonce;
   const active = () => state().reproposalHold === hold;
   const release = (reason: ReproposalReleaseReason) => {
     if (active()) hold.release(reason);
@@ -269,7 +270,7 @@ export function acquireReproposalPriority(
     if (owner || !sameScope(scope, currentScope(pane))) return;
     owner = pane;
     pane.awaiting = hold;
-    pane.latest = state().resurfaceNonce;
+    pane.latest ??= state().resurfaceNonce;
     pane.late?.clear();
     const loaded = pane.projection?.documentKeyRef?.current;
     if (loaded && scope.documentKey !== encodeDocumentKey(key)) {
@@ -374,8 +375,7 @@ export function acquireReproposalPriority(
     },
     handOff(proposal, current, nonce) {
       if (!active() || !owner) return { ok: false, reason: "no-hold" };
-      if (nonce !== state().resurfaceNonce)
-        return { ok: false, reason: "stale-notice" };
+      if (nonce !== sceneNonce) return { ok: false, reason: "stale-notice" };
       if (!isReproposalPriorityHeld()) {
         release("expired");
         return { ok: false, reason: "expired" };
@@ -463,7 +463,13 @@ export function acquireReproposalPriority(
     subscribeQuiescenceLease(({ active }) => {
       if (!active) release("lease-released");
     }),
-    store.subscribe(({ pending }, previous) => {
+    store.subscribe((next, previous) => {
+      if (
+        next.resurfaceNonce !== previous.resurfaceNonce &&
+        next.resurfaceSceneId === sceneId
+      )
+        sceneNonce = next.resurfaceNonce;
+      const { pending } = next;
       if (
         pending &&
         pending !== previous.pending &&
