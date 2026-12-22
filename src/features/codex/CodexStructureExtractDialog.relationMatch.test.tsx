@@ -730,6 +730,221 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
     expect(toastMocks.warning).not.toHaveBeenCalled();
     expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
   });
+
+  // 同じ関係の判断は、後から押したものが最後になる（送っていない前の判断は送らない）。
+  // 試験は、最後に送った判断（DB に最後に残る判断）と、適用された関係の状態で見る。
+  it("承認のあとに却下を押すと、却下が最後の判断になり、適用には入らない", async () => {
+    publishReview("run-approve-then-reject", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    let appliedStatus: string | undefined;
+    applyMock.mockImplementationOnce(async () => {
+      appliedStatus = relationOf("rel-2")?.status;
+      return 1;
+    });
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    rejectRelation("rel-2");
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(lastDecisionSentFor("rel-2")).toBe("rejected");
+    expect(appliedStatus).not.toBe("approved");
+  });
+
+  it("承認のあとに保留を押すと、保留が最後の判断になり、適用には入らない", async () => {
+    publishReview("run-approve-then-defer", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    let appliedStatus: string | undefined;
+    applyMock.mockImplementationOnce(async () => {
+      appliedStatus = relationOf("rel-2")?.status;
+      return 1;
+    });
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    deferRelation("rel-2");
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(lastDecisionSentFor("rel-2")).toBe("deferred");
+    expect(appliedStatus).not.toBe("approved");
+  });
+
+  it("却下のあとに承認を押すと、承認が最後の判断になり、適用に入る", async () => {
+    publishReview("run-reject-then-approve", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    let appliedStatus: string | undefined;
+    applyMock.mockImplementationOnce(async () => {
+      appliedStatus = relationOf("rel-2")?.status;
+      return 2;
+    });
+    rejectRelation("rel-2");
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(lastDecisionSentFor("rel-2")).toBe("approved");
+    expect(appliedStatus).toBe("approved");
+  });
+
+  it("承認の送信が済む前に却下を押すと、却下は承認の応答のあとに送られ、適用は却下の結果を待つ", async () => {
+    publishReview("run-reject-during-approval", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const approval = deferredSend<{ revisionId: string }>();
+    reviseAndDecideAsHumanMock.mockReturnValueOnce(approval.promise);
+    let appliedStatus: string | undefined;
+    applyMock.mockImplementationOnce(async () => {
+      appliedStatus = relationOf("rel-2")?.status;
+      return 2;
+    });
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    await waitFor(() =>
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
+    );
+    rejectRelation("rel-2");
+    await settleTicks();
+    // 承認の応答が来る前は、却下を送らない（先に送ると、あとから届く承認が最後になる）。
+    expect(appendHumanDecisionMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      approval.resolve({ revisionId: "rev-rel-2-approved" });
+    });
+    await waitFor(() =>
+      expect(appendHumanDecisionMock).toHaveBeenCalledTimes(1),
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(lastDecisionSentFor("rel-2")).toBe("rejected");
+    expect(appliedStatus).not.toBe("approved");
+  });
+
+  it("名前の直しの送信中に承認し、そのあと却下すると、承認は送られず、却下が最後の判断になり、適用には入らない", async () => {
+    publishReview("run-name-pending-approve-reject", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const name = deferredSend<boolean>();
+    trackRelationEdit(name.promise);
+    let appliedStatus: string | undefined;
+    applyMock.mockImplementationOnce(async () => {
+      appliedStatus = relationOf("rel-2")?.status;
+      return 2;
+    });
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    rejectRelation("rel-2");
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await act(async () => {
+      name.resolve(true);
+    });
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    // 取り消した承認は送らない（名前の直しが済んでも、承認は出ない）。
+    expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+    expect(lastDecisionSentFor("rel-2")).toBe("rejected");
+    expect(appliedStatus).not.toBe("approved");
+  });
+
+  it("名前の直しの送信中に、一方の関係を承認し、別の関係を却下しても、承認は取り消されず、両方の判断がそれぞれ残る", async () => {
+    publishReview("run-two-relations-mixed", "revise", {
+      thirdRelation: true,
+    });
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const name = deferredSend<boolean>();
+    trackRelationEdit(name.promise);
+    let appliedStatuses: (string | undefined)[] = [];
+    applyMock.mockImplementationOnce(async () => {
+      appliedStatuses = [
+        relationOf("rel-2")?.status,
+        relationOf("rel-3")?.status,
+      ];
+      return 2;
+    });
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    rejectRelation("rel-3");
+    await waitFor(() =>
+      expect(appendHumanDecisionMock).toHaveBeenCalledTimes(1),
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await act(async () => {
+      name.resolve(true);
+    });
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1);
+    expect(
+      (reviseAndDecideAsHumanMock.mock.calls[0]?.[0] as { proposalId: string })
+        .proposalId,
+    ).toBe("rel-2");
+    expect(lastDecisionSentFor("rel-3")).toBe("rejected");
+    expect(appliedStatuses).toEqual(["approved", "rejected"]);
+  });
+
+  it("却下の送信が失敗したら、適用は行わない", async () => {
+    publishReview("run-reject-fails-apply", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    appendHumanDecisionMock.mockRejectedValueOnce(new Error("send failed"));
+    rejectRelation("rel-2");
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await waitFor(() => expect(toastMocks.error).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId("codex-structure-apply") as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
+  });
+  it("却下（☒）のまま適用すると、その関係は適用に入らない", async () => {
+    publishReview("run-rejected-then-apply", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    let appliedStatus: string | undefined;
+    applyMock.mockImplementationOnce(async () => {
+      appliedStatus = relationOf("rel-2")?.status;
+      return 1;
+    });
+    rejectRelation("rel-2");
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(lastDecisionSentFor("rel-2")).toBe("rejected");
+    expect(appliedStatus).toBe("rejected");
+  });
+
+  // 承認の待ちの最中に別のタブへ切り替えても、押した承認は送られる（基点では押した時に送られていた）。
+  it("名前の直しの送信中に承認を押し、そのあと別のタブへ切り替えても、承認は送られる", async () => {
+    publishReview("run-approve-then-tab-switch", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const name = deferredSend<boolean>();
+    trackRelationEdit(name.promise);
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    // 関係の画面を外す（人物のタブへ切り替える）。確認の画面は開いたまま。
+    fireEvent.click(screen.getByTestId("codex-structure-tab-entity"));
+    await act(async () => {
+      name.resolve(true);
+    });
+    await waitFor(() =>
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
+    );
+    expect(lastDecisionSentFor("rel-2")).toBe("approved");
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
 });
 
 type SendOutcome<T> = {
@@ -780,6 +995,40 @@ function renameRelationAsSaved(proposalId: string, forwardLabel: string): void {
         : item,
     ),
   });
+}
+
+/** 関係の「保留」を押す。 */
+function deferRelation(proposalId: string) {
+  const card = screen.getByTestId(`codex-relation-proposal-card-${proposalId}`);
+  fireEvent.click(within(card).getByRole("button", { name: "保留" }));
+}
+
+/**
+ * 関係の判断のうち、最後に送ったもの（DB に最後に残る判断）。
+ * 承認（reviseAndDecideAsHuman）と却下・保留（appendHumanDecision）の送信を、呼ばれた順で並べる。
+ */
+function lastDecisionSentFor(proposalId: string): string | undefined {
+  const sent: { readonly order: number; readonly decision: string }[] = [];
+  reviseAndDecideAsHumanMock.mock.calls.forEach((args, index) => {
+    const input = args[0] as { proposalId: string; decision: string };
+    if (input.proposalId === proposalId) {
+      sent.push({
+        order: reviseAndDecideAsHumanMock.mock.invocationCallOrder[index] ?? 0,
+        decision: input.decision,
+      });
+    }
+  });
+  appendHumanDecisionMock.mock.calls.forEach((args, index) => {
+    const input = args[0] as { proposalId: string; decision: string };
+    if (input.proposalId === proposalId) {
+      sent.push({
+        order: appendHumanDecisionMock.mock.invocationCallOrder[index] ?? 0,
+        decision: input.decision,
+      });
+    }
+  });
+  sent.sort((a, b) => a.order - b.order);
+  return sent[sent.length - 1]?.decision;
 }
 
 /** 送信の解決の後の段（マクロタスク）を、少し待って流しきる。 */

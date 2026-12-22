@@ -487,7 +487,8 @@ describe("関係の承認は、送信中の名前の直しが済んでから行�
     expect(forwardInput().disabled).toBe(true);
   });
 
-  it("待つ間に画面を閉じたら、待ちが明けても承認しない", async () => {
+  // 押した承認は、画面を閉じても送り切る（基点は押した時点で送っていたため、承認が消えない）。
+  it("待つ間に画面を閉じても、待ちが明けたら押した承認は送られる", async () => {
     publishEmptyReview("run-1");
     const save = deferred();
     revise().mockImplementation(() => save.promise);
@@ -504,7 +505,12 @@ describe("関係の承認は、送信中の名前の直しが済んでから行�
     view.unmount();
     save.resolve();
     await flushAll();
-    expect(decide()).not.toHaveBeenCalled();
+    expect(decide()).toHaveBeenCalledTimes(1);
+    expect(decide().mock.calls[0]?.[0]).toMatchObject({
+      proposalId: "rel-1",
+      status: "approved",
+      kind: "relation",
+    });
   });
 
   it("待つ間に二度押しされても、承認は 1 回だけ行う", async () => {

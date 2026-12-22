@@ -62,6 +62,61 @@ export function trackDecisionForApply(
 }
 
 /**
+ * 関係の判断（承認・却下・保留）の一つ。押した時に作る。
+ * 送る前（sent が false の間）は、同じ関係の後から押した判断で取り消せる。取り消された判断は送らない。
+ * 送ったあとは取り消さない（同じ提案の判断は api が押した順に直列に送るので、後の判断は前の応答のあとに届く）。
+ */
+export type RelationDecisionToken = {
+  /** 送る（呼び出しを始める）と true。ここから先は取り消さない。 */
+  sent: boolean;
+  /** 後から押した判断で取り消されると true。送らない。 */
+  cancelled: boolean;
+  /** 取り消された時に解決する（名前の直しの待ちを、すぐ抜けるため）。 */
+  readonly cancelledSignal: Promise<void>;
+  /** 送る前の判断を取り消す。送ったあとは何もしない。 */
+  readonly cancel: () => void;
+};
+
+/** 同じ関係（確認の画面ごと）の、いちばん新しい判断。 */
+const latestRelationDecision = new Map<string, RelationDecisionToken>();
+
+function relationDecisionKey(proposalId: string): string {
+  return `${currentRunId() ?? ""}\u0000${proposalId}`;
+}
+
+/**
+ * 関係の判断を押した時に作る。同じ関係の前の判断が、まだ送っていなければ取り消す。
+ * 別の関係の判断は取り消さない（単位は関係ごと）。
+ */
+export function beginRelationDecision(
+  proposalId: string,
+): RelationDecisionToken {
+  let resolveCancelled: () => void = () => {};
+  const cancelledSignal = new Promise<void>((resolve) => {
+    resolveCancelled = resolve;
+  });
+  const token: RelationDecisionToken = {
+    sent: false,
+    cancelled: false,
+    cancelledSignal,
+    cancel: () => {
+      if (token.sent || token.cancelled) return;
+      token.cancelled = true;
+      resolveCancelled();
+    },
+  };
+  const key = relationDecisionKey(proposalId);
+  latestRelationDecision.get(key)?.cancel();
+  latestRelationDecision.set(key, token);
+  return token;
+}
+
+/** 判断の送信を始める。ここから先は、後の判断で取り消さない。 */
+export function markRelationDecisionSent(token: RelationDecisionToken): void {
+  token.sent = true;
+}
+
+/**
  * 打ちかけを送り出した結果。composing は変換中で、まだ送っていない（変換が終わった時に送られる）。
  * 変換中の承認・適用は、送っていない打ちかけを残したまま進めない。
  */

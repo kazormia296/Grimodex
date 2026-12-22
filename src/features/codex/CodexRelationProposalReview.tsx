@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
@@ -12,10 +12,13 @@ import { CodexRelationProposalCard } from "./CodexRelationProposalCard";
 import { decideCodexStructureProposal } from "./codexStructureExtractionApi";
 import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
 import {
+  beginRelationDecision,
   flushRelationDrafts,
+  markRelationDecisionSent,
   settleRelationEdits,
   trackDecisionForApply,
   trackRelationEdit,
+  type RelationDecisionToken,
 } from "./relationEditQueue";
 import {
   reviseCodexStructureRelation,
@@ -138,8 +141,11 @@ export function CodexRelationProposalReview({
   const sendRelationDecision = (
     proposalId: string,
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
-  ): Promise<boolean> =>
-    decideCodexStructureProposal({
+    token: RelationDecisionToken,
+  ): Promise<boolean> => {
+    // ここから先は、後から押した判断で取り消さない（送信の呼び出しを始めたら送られる）。
+    markRelationDecisionSent(token);
+    return decideCodexStructureProposal({
       proposalId,
       status,
       kind: "relation",
@@ -150,6 +156,7 @@ export function CodexRelationProposalReview({
         return false;
       },
     );
+  };
 
   // 承認を送っている関係（送信中の名前の直しを待っている間）。同じ関係の承認は受けない。
   const [approvingIds, setApprovingIds] = useState<ReadonlySet<string>>(
@@ -160,14 +167,6 @@ export function CodexRelationProposalReview({
     approvingRef.current = next;
     setApprovingIds(next);
   };
-  // 画面を閉じた後に待ちが明けても、承認しない（閉じた後に知らないうちに承認しないため）。
-  const mountedRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   /**
    * 関係を承認する。名前欄の打ちかけを送り、送信中の直し（名前・端の入れ替え）が済むまで待ってから承認する
@@ -178,6 +177,8 @@ export function CodexRelationProposalReview({
   const approveRelation = async (proposalId: string): Promise<boolean> => {
     // 二度押しは、最初の承認の結果に任せる（ここでは決めない）。
     if (approvingRef.current.has(proposalId)) return true;
+    // 押した時の判断。送る前に、後から押した判断（却下・保留・承認）で取り消されうる。
+    const token = beginRelationDecision(proposalId);
     const reviewRunId =
       useCodexStructureExtractionStore.getState().projection?.runId;
     const reviewProjectId = getCurrentProjectId();
@@ -185,10 +186,17 @@ export function CodexRelationProposalReview({
     try {
       // 変換中の打ちかけは送っていない。承認は、変換が終わって押し直してから行う。
       if (flushRelationDrafts() === "composing") return false;
-      const settlement = await settleRelationEdits();
-      // 待つ間に画面を閉じた・確認の画面が変わった・作品を切り替えた時は、承認も知らせもしない。
+      // 名前の直しの待ち。後から押した判断で取り消されたら、待たずに抜ける（送らない）。
+      const settlement = await Promise.race([
+        settleRelationEdits(),
+        token.cancelledSignal.then(() => "cancelled" as const),
+      ]);
+      // 後から押した判断が勝つ。送っていない承認は送らず、知らせもしない（印も残さない）。
+      if (token.cancelled) return true;
+      // 待つ間に確認の画面（run）が変わった・作品を切り替えた時は、承認しない（知らせもしない）。
+      // 画面を閉じた・関係の画面から外れた（別のタブへ切り替えた）だけでは、押した承認は送り切る
+      // （基点は押した時点で送るので、その時も承認は残っていた）。
       if (
-        !mountedRef.current ||
         useCodexStructureExtractionStore.getState().projection?.runId !==
           reviewRunId ||
         getCurrentProjectId() !== reviewProjectId
@@ -204,7 +212,7 @@ export function CodexRelationProposalReview({
         }
         return false;
       }
-      return await sendRelationDecision(proposalId, "approved");
+      return await sendRelationDecision(proposalId, "approved", token);
     } catch (error) {
       reportSaveFailure(error);
       return false;
@@ -276,7 +284,11 @@ export function CodexRelationProposalReview({
                     return;
                   }
                   void trackDecisionForApply(
-                    sendRelationDecision(proposal.proposalId, status),
+                    sendRelationDecision(
+                      proposal.proposalId,
+                      status,
+                      beginRelationDecision(proposal.proposalId),
+                    ),
                   );
                 }}
               />
