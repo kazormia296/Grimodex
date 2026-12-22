@@ -1,10 +1,12 @@
 /**
- * 連続表示（LinearSceneBlock）で、開始前に打った本文が未保存のまま inline AI の生成中・差分表示の間に
- * 行が画面から外れたとき、保存の内容を実 Chromium で確かめる。
- * - 直接の unmount と、窓を 720px 未満へ狭めて連続表示の行が外れる場合。
- * - 実スクロール：アクティブで未保存の行は仮想化の固定（linearVirtualization.ts）で外れない。
+ * 連続表示（LinearSceneBlock）で inline AI を始める前に打った本文は、押下時の保存（prepare）で
+ * 保存に含まれる。AI の生成中・差分表示の間に行が描画から外れても、その本文は保存に含まれ、
+ * 生成文は保存に含まれないことを、実 Chromium で確かめる。
+ * - 直接の unmount。
+ * - 窓を 720px 未満へ狭め、連続表示（LinearEditorView）を外す。
+ * - 実スクロール。この harness では底へ動かしても全行が描画されたままで、行の外れは確かめない。
  *
- * 自動保存の間隔は製品の既定のまま（実経路）。前倒しの保存（prepare）も実経路で動く。
+ * 自動保存の間隔は製品の既定（2000ms）のまま。生成文の不在は、既定の間隔より長く待って確かめる。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, waitFor } from "@testing-library/react";
@@ -13,6 +15,8 @@ import type { Editor as TiptapEditor } from "@tiptap/core";
 
 const SCENE_ID = "scene-inline-unmount";
 const PROJECT_ID = "project-1";
+/** 既定の自動保存の間隔（2000ms）より長い待ち。この後に生成文が保存に入っていなければ、入らない。 */
+const AFTER_AUTOSAVE_WAIT_MS = 2600;
 
 const h = vi.hoisted(() => ({
   editors: [] as unknown[],
@@ -430,7 +434,7 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
     await typeAndStartGenerating(editor, pm);
 
     view.unmount();
-    await sleep(1500);
+    await sleep(AFTER_AUTOSAVE_WAIT_MS);
     expect(savedRaw()).toContain("UNSAVED");
     expect(savedRaw()).not.toContain("AI の生成文");
   });
@@ -442,7 +446,7 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
     await finishToDiff();
 
     view.unmount();
-    await sleep(1500);
+    await sleep(AFTER_AUTOSAVE_WAIT_MS);
     expect(savedRaw()).toContain("UNSAVED");
     expect(savedRaw()).not.toContain("AI の生成文");
   });
@@ -455,7 +459,7 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
     await typeAndStartGenerating(editor, pm);
 
     await narrowToPhone();
-    await sleep(1500);
+    await sleep(AFTER_AUTOSAVE_WAIT_MS);
     expect(savedRaw()).toContain("UNSAVED");
     expect(savedRaw()).not.toContain("AI の生成文");
   });
@@ -469,12 +473,12 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
     await finishToDiff();
 
     await narrowToPhone();
-    await sleep(1500);
+    await sleep(AFTER_AUTOSAVE_WAIT_MS);
     expect(savedRaw()).toContain("UNSAVED");
     expect(savedRaw()).not.toContain("AI の生成文");
   });
 
-  it("実スクロールの後も、アクティブな行は描画されたままで、開始前の本文は保存に含まれ、生成文は含まれない", async () => {
+  it("実スクロールの後も、開始前の本文は保存に含まれ、生成文は含まれない", async () => {
     installBridge();
     useTreeStore.setState({
       nodes: [SCENE, ...EXTRA_SCENES],
@@ -493,9 +497,9 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
     if (!editor) throw new Error("the first row has no editor");
     await typeAndStartGenerating(editor, pm);
 
+    // この harness では底へ動かしても全行が描画されたままで、行の外れはこの試験では確かめない。
     const scroller = await scrollToEnd(row);
     expect(scroller.scrollTop).toBeGreaterThan(0);
-    // 底へ動いた後に行が描き直されるまで待ち、固定された行がまだ残ることを見る。
     await waitFor(() =>
       expect(
         document.querySelector(
@@ -503,12 +507,9 @@ describe("連続表示：開始前の本文と inline AI の生成・差分表�
         ),
       ).not.toBeNull(),
     );
-    expect(
-      document.querySelector('[data-linear-virtual-row][data-index="0"]'),
-    ).not.toBeNull();
 
     await finishToDiff();
-    await sleep(1500);
+    await sleep(AFTER_AUTOSAVE_WAIT_MS);
     expect(savedRaw()).toContain("UNSAVED");
     expect(savedRaw()).not.toContain("AI の生成文");
   });
