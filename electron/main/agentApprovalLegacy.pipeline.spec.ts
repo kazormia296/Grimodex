@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
@@ -108,7 +109,11 @@ type NativeBackend = NapiBackendLike &
   Required<
     Pick<
       NapiBackendLike,
-      "openWorkspace" | "seedSampleWorkspace" | "shutdownWorkspaceLifecycle"
+      | "openWorkspace"
+      | "seedSampleWorkspace"
+      | "shutdownWorkspaceLifecycle"
+      | "agentRunGetStatus"
+      | "agentRunReadInteractions"
     >
   >;
 
@@ -140,19 +145,39 @@ const chatSessionId = "approval-chat";
 const proposedTitle = "北門の鍵";
 const originalTitle = "北門の手掛かり";
 const updatedTitle = "作者が直した伏線";
-type Tool =
-  | { name: "create_foreshadow"; input: { title: string } }
-  | {
-      name: "update_foreshadow";
-      input: { id: string; baseVersion: number; notes: string };
-    };
-const createTool: Tool = {
+interface Tool {
+  name:
+    | "create_foreshadow"
+    | "update_foreshadow"
+    | "create_event"
+    | "update_event"
+    | "set_event_participants";
+  input: Record<string, unknown>;
+  card: Record<string, unknown>;
+  fields(grant?: AgentApprovalGrant): Record<string, unknown>;
+}
+const createForeshadow = (title: string): Tool => ({
   name: "create_foreshadow",
-  input: { title: proposedTitle },
-};
+  input: { title },
+  card: {
+    layout: "fields",
+    toolName: "create_foreshadow",
+    target: null,
+    fields: [{ field: "title", after: { kind: "text", text: title } }],
+  },
+  fields: (grant) => ({ foreshadowId: grant?.expectedEntityId, title }),
+});
+const createTool = createForeshadow(proposedTitle);
 const updateTool = (id: string): Tool => ({
   name: "update_foreshadow",
   input: { id, baseVersion: 0, notes: proposedTitle },
+  card: {
+    layout: "fields",
+    toolName: "update_foreshadow",
+    target: { id, label: originalTitle },
+    fields: [{ field: "notes", after: { kind: "text", text: proposedTitle } }],
+  },
+  fields: () => ({ foreshadowId: id, baseVersion: 0, notes: proposedTitle }),
 });
 const waitMs = 5_000;
 const recorded = { ok: true, value: { status: "recorded" } };
@@ -268,18 +293,25 @@ async function openFixture() {
     ([channel]) => channel === IPC.invoke,
   )?.[1];
   if (!handler) throw new Error("IPC invoke was not registered");
-  const invoke = (command: string, args: unknown) =>
-    handler({ sender }, command, args);
-  await backend.dbExecute(
-    "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
-    [chatSessionId, projectId, "Approval"],
-    "run",
-  );
+  const replies: Envelope[] = [];
+  const invoke = async (command: string, args: unknown) => {
+    const reply = await handler({ sender }, command, args);
+    // Only the author's card may show participant names.
+    if (command !== AGENT_APPROVAL_GET_COMMAND) replies.push(reply);
+    return reply;
+  };
+  const openConversation = (id: string) =>
+    backend.dbExecute(
+      "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+      [id, projectId, "Approval"],
+      "run",
+    );
+  await openConversation(chatSessionId);
 
   const notify = (request: AgentRunNotifyRequest) =>
     invoke(AGENT_RUN_NOTIFY_COMMAND, request);
 
-  async function startTurn(tool: Tool = createTool) {
+  async function startTurn(tool: Tool = createTool, sessionId = chatSessionId) {
     const operationId = randomUUID();
     const userMessageId = `${operationId}-user`;
     const userMessage = "伏線を書いて。";
@@ -291,14 +323,23 @@ async function openFixture() {
       operationId,
       expectedWorkspacePath: workspacePath,
     };
-    const reply = { blocks: [{ type: "tool_use", id: toolCallId, ...tool }] };
+    const reply = {
+      blocks: [
+        {
+          type: "tool_use",
+          id: toolCallId,
+          name: tool.name,
+          input: tool.input,
+        },
+      ],
+    };
     providerReply = JSON.stringify(reply);
     changed.mockClear();
     await expect(
       notify({
         ...scope,
         event: "start",
-        chatSessionId,
+        chatSessionId: sessionId,
         userMessageId,
         assistantMessageId,
         userMessage,
@@ -373,26 +414,7 @@ async function openFixture() {
         interactionId: target.interactionId,
         chatMessageId: assistantMessageId,
         ...call,
-        card: {
-          layout: "fields",
-          toolName: tool.name,
-          target:
-            tool.name === "update_foreshadow"
-              ? { id: tool.input.id, label: originalTitle }
-              : null,
-          fields: [
-            {
-              field: tool.name === "update_foreshadow" ? "notes" : "title",
-              after: {
-                kind: "text",
-                text:
-                  tool.name === "update_foreshadow"
-                    ? tool.input.notes
-                    : tool.input.title,
-              },
-            },
-          ],
-        },
+        card: tool.card,
       });
       const result = async () => {
         const envelope = await raceDeadline(begin, waitMs);
@@ -402,8 +424,9 @@ async function openFixture() {
       return { target, get, answer, result };
     }
 
-    async function approve() {
-      const approval = await openApproval();
+    type Opened = Awaited<ReturnType<typeof openApproval>>;
+    async function approve(opened?: Opened) {
+      const approval = opened ?? (await openApproval());
       await expect(approval.answer("approved")).resolves.toEqual({
         ok: true,
         value: "accepted",
@@ -433,21 +456,19 @@ async function openFixture() {
             executionId,
             toolCallId,
           }),
-          ...(tool.name === "update_foreshadow"
-            ? {
-                foreshadowId: tool.input.id,
-                baseVersion: tool.input.baseVersion,
-                notes: tool.input.notes,
-              }
-            : {
-                foreshadowId: grant?.expectedEntityId,
-                title: tool.input.title,
-              }),
+          ...tool.fields(grant),
           chatMessageId: grant?.chatMessageId ?? assistantMessageId,
           ...call,
           mainOwnedProvenanceId: grant?.mainOwnedProvenanceId,
           agentAuthorityCapability: grant?.capability,
         },
+      });
+    const requestStop = () =>
+      notify({
+        ...scope,
+        event: "finalizing",
+        word: "author_stop",
+        assistantMessageId,
       });
     async function stopAsAuthor() {
       await expect(
@@ -463,10 +484,10 @@ async function openFixture() {
         "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES (?, ?, 'user', ?, NULL), (?, ?, 'assistant', '', ?)",
         [
           userMessageId,
-          chatSessionId,
+          sessionId,
           userMessage,
           assistantMessageId,
-          chatSessionId,
+          sessionId,
           JSON.stringify({ stopped: true }),
         ],
         "run",
@@ -474,6 +495,13 @@ async function openFixture() {
       await expect(notify({ ...scope, event: "finalized" })).resolves.toEqual(
         recorded,
       );
+    }
+    async function runId() {
+      const [run] = await rows<{ run_id: string }>(
+        "SELECT run_id FROM agent_runs WHERE project_id = ? AND origin_assistant_message_id = ?",
+        [projectId, assistantMessageId],
+      );
+      return run.run_id;
     }
     const runState = () =>
       rows<{
@@ -484,6 +512,35 @@ async function openFixture() {
         "SELECT status, terminal_reason, interrupt_reason FROM agent_runs WHERE project_id = ? AND origin_assistant_message_id = ?",
         [projectId, assistantMessageId],
       );
+    async function expectInterrupted(interactionId: string, reason: string) {
+      expect(await runState()).toEqual([
+        {
+          status: "interrupted",
+          terminal_reason: null,
+          interrupt_reason: reason,
+        },
+      ]);
+      expect(await interaction(interactionId)).toEqual([
+        { status: "pending", resolution: null },
+      ]);
+    }
+    async function expectClosed(
+      approval: Opened,
+      state: "suspended" | "unavailable",
+    ) {
+      const { interactionId } = approval.target;
+      await expect(approval.get()).resolves.toEqual({
+        ok: true,
+        value:
+          state === "unavailable"
+            ? { kind: state }
+            : { kind: "closed", interactionId, state },
+      });
+      await expect(approval.answer("approved")).resolves.toEqual({
+        ok: true,
+        value: "unknown",
+      });
+    }
     const close = (word: "project_switch" | "completed") =>
       expect(notify({ ...scope, event: "closed", word })).resolves.toEqual(
         recorded,
@@ -516,7 +573,11 @@ async function openFixture() {
       write,
       close,
       stopAsAuthor,
+      requestStop,
+      runId,
       runState,
+      expectInterrupted,
+      expectClosed,
       expectCommitted,
       getByCall,
     };
@@ -547,10 +608,7 @@ async function openFixture() {
     );
 
   async function createUpdateTarget() {
-    const turn = await startTurn({
-      name: "create_foreshadow",
-      input: { title: originalTitle },
-    });
+    const turn = await startTurn(createForeshadow(originalTitle));
     const grant = await turn.approve();
     if (!grant.expectedEntityId)
       throw new Error("create grant has no foreshadow id");
@@ -559,9 +617,74 @@ async function openFixture() {
     return grant.expectedEntityId;
   }
 
+  async function createCharacter({ id, name }: { id: string; name: string }) {
+    const requestId = randomUUID();
+    valueOf(
+      await invoke("codex_create", {
+        payload: {
+          projectId,
+          sessionId: "author-session",
+          requestId,
+          eventUid: requestId,
+          origin: "human",
+          entryId: id,
+          typeSlug: "character",
+          name,
+          surface: "manual",
+          authorshipSpans: [],
+          canonicalPayload: { type: "character", name, parentId: null },
+        },
+      }),
+    );
+  }
+
+  function hideEntry(id: string) {
+    // Keep node:sqlite and the Native addon in separate processes.
+    execFileSync(
+      process.execPath,
+      [
+        "--no-warnings",
+        "-e",
+        `const { DatabaseSync } = require("node:sqlite");
+         const db = new DatabaseSync(process.argv[1]);
+         const { changes } = db.prepare("UPDATE codex_entries SET context_mode = 'hidden' WHERE project_id = ? AND id = ?")
+           .run(process.argv[2], process.argv[3]);
+         db.close();
+         if (changes !== 1) throw new Error("Expected one hidden entry");`,
+        path.join(workspacePath, "grimodex.db"),
+        projectId,
+        id,
+      ],
+      { stdio: "inherit", timeout: waitMs },
+    );
+  }
+
+  async function expectNewConversationCommit() {
+    // The interrupted run still owns its conversation.
+    const id = randomUUID();
+    await openConversation(id);
+    const next = await startTurn(createTool, id);
+    const grant = await next.approve();
+    valueOf(await next.write(grant));
+    await next.expectCommitted(grant);
+  }
+
   return {
+    backend,
+    profile,
+    recording,
+    root,
+    workspacePath,
+    win,
+    rows,
+    changed,
+    replies,
     invoke,
     projectId,
+    openConversation,
+    createCharacter,
+    hideEntry,
+    expectNewConversationCommit,
     startTurn,
     createUpdateTarget,
     expectForeshadows,
@@ -748,4 +871,278 @@ it("closes lookups and answers for a finished or unknown interaction", async () 
       decision: "approved",
     }),
   ).resolves.toEqual({ ok: true, value: "unknown" });
+});
+
+it("creates an event, updates it and sets its participants through approval grants", async () => {
+  const fixture = await openFixture();
+  const { projectId, rows } = fixture;
+  const watch = { id: randomUUID(), name: "北の見張り" };
+  const guide = { id: randomUUID(), name: "南の案内人" };
+  await fixture.createCharacter(watch);
+  await fixture.createCharacter(guide);
+
+  const initial = {
+    title: "灯台の合図",
+    startTime: 12,
+    precision: "exact",
+    participantCodexIds: [watch.id],
+  };
+  const create = await fixture.startTurn({
+    name: "create_event",
+    input: initial,
+    card: {
+      layout: "fields",
+      toolName: "create_event",
+      target: null,
+      fields: expect.arrayContaining([
+        {
+          field: "title",
+          before: null,
+          after: { kind: "text", text: initial.title },
+        },
+      ]),
+    },
+    fields: () => initial,
+  });
+  const createGrant = await create.approve();
+  const eventId = createGrant.expectedEntityId;
+  if (!eventId) throw new Error("create grant has no event id");
+  expect(valueOf(await create.write(createGrant))).toMatchObject({
+    entityId: eventId,
+    version: 1,
+  });
+  expect(
+    await rows(
+      "SELECT id, start_time FROM events WHERE project_id = ? AND title = ?",
+      [projectId, initial.title],
+    ),
+  ).toEqual([{ id: eventId, start_time: 12 }]);
+  const participants = () =>
+    rows(
+      "SELECT codex_entry_id, role FROM event_participants WHERE event_id = ? ORDER BY codex_entry_id",
+      [eventId],
+    );
+  expect(await participants()).toEqual([
+    { codex_entry_id: watch.id, role: null },
+  ]);
+  await create.expectCommitted(createGrant);
+  await create.close("completed");
+
+  const edit = { eventId, title: "岬の合図" };
+  const update = await fixture.startTurn({
+    name: "update_event",
+    input: edit,
+    card: {
+      layout: "fields",
+      toolName: "update_event",
+      target: { id: eventId, label: initial.title },
+      fields: expect.arrayContaining([
+        {
+          field: "title",
+          before: { kind: "text", text: initial.title },
+          after: { kind: "text", text: edit.title },
+        },
+      ]),
+    },
+    // Main binds both writes to the approved version, not the caller's stale one.
+    fields: () => ({ ...edit, baseVersion: 0 }),
+  });
+  const updateGrant = await update.approve();
+  expect(valueOf(await update.write(updateGrant))).toMatchObject({
+    version: 2,
+  });
+  expect(
+    await rows("SELECT title FROM events WHERE project_id = ? AND id = ?", [
+      projectId,
+      eventId,
+    ]),
+  ).toEqual([{ title: edit.title }]);
+  await update.expectCommitted(updateGrant);
+  await update.close("completed");
+
+  fixture.hideEntry(watch.id);
+  const replacement = { eventId, codexEntryIds: [guide.id] };
+  const retained = { entry: { id: watch.id, label: watch.name }, role: null };
+  const set = await fixture.startTurn({
+    name: "set_event_participants",
+    input: replacement,
+    card: {
+      layout: "participants",
+      toolName: "set_event_participants",
+      event: { id: eventId, label: edit.title },
+      complete: true,
+      before: [retained],
+      after: expect.arrayContaining([
+        {
+          entry: { id: guide.id, label: guide.name },
+          role: null,
+          retained: false,
+        },
+        { ...retained, retained: true },
+      ]),
+    },
+    fields: () => ({ ...replacement, baseVersion: 0 }),
+  });
+  const approval = await set.openApproval();
+  async function expectNoParticipantNames() {
+    const interactions = await rows(
+      "SELECT * FROM agent_run_interactions WHERE chat_session_id = ?",
+      [chatSessionId],
+    );
+    const runs = await rows("SELECT * FROM agent_runs WHERE project_id = ?", [
+      projectId,
+    ]);
+    expect(interactions.length).toBeGreaterThan(0);
+    expect(runs.length).toBeGreaterThan(0);
+    const saved = JSON.stringify([
+      interactions,
+      runs,
+      fixture.changed.mock.calls,
+      fixture.replies,
+    ]);
+    expect(
+      [watch.name, guide.name].filter((name) => saved.includes(name)),
+    ).toEqual([]);
+  }
+  await expectNoParticipantNames();
+  const [pending] = await rows<{ request: string }>(
+    "SELECT request FROM agent_run_interactions WHERE interaction_id = ?",
+    [approval.target.interactionId],
+  );
+  expect(JSON.parse(pending.request)).toEqual({
+    v: 1,
+    tool: "set_event_participants",
+    count: 1,
+    targets: [{ kind: "event", id: eventId }],
+  });
+  const setGrant = await set.approve(approval);
+  expect(valueOf(await set.write(setGrant))).toMatchObject({ version: 3 });
+  expect(await participants()).toEqual(
+    [watch.id, guide.id]
+      .sort()
+      .map((id) => ({ codex_entry_id: id, role: null })),
+  );
+  await set.expectCommitted(setGrant);
+  await expectNoParticipantNames();
+});
+
+it("settles a pending approval without a grant when recording shuts down", async () => {
+  const fixture = await openFixture();
+  const turn = await fixture.startTurn();
+  const approval = await turn.openApproval();
+  expect(await turn.runState()).toEqual([
+    {
+      status: "waiting_approval",
+      terminal_reason: null,
+      interrupt_reason: null,
+    },
+  ]);
+  await fixture.recording.shutdown();
+  expect(await approval.result()).toEqual({ kind: "aborted" });
+  await turn.expectInterrupted(approval.target.interactionId, "app_shutdown");
+  await turn.expectClosed(approval, "suspended");
+  await expect(turn.write()).resolves.toMatchObject({ ok: false });
+  await fixture.expectForeshadows();
+});
+
+it.each([
+  { event: "reload" },
+  { event: "renderer exit" },
+  { event: "destroy" },
+] as const)(
+  "settles a pending approval without a grant on window $event",
+  async ({ event }) => {
+    const fixture = await openFixture();
+    const turn = await fixture.startTurn();
+    const approval = await turn.openApproval();
+    if (event === "reload") fixture.reload();
+    else if (event === "renderer exit")
+      fixture.win.webContents.emit("render-process-gone");
+    else fixture.win.destroy();
+    expect(await approval.result()).toEqual(
+      event === "destroy"
+        ? { kind: "refused", reason: "unavailable" }
+        : { kind: "aborted" },
+    );
+    await vi.waitFor(
+      () =>
+        turn.expectInterrupted(approval.target.interactionId, "renderer_lost"),
+      { timeout: waitMs },
+    );
+    await turn.expectClosed(
+      approval,
+      event === "destroy" ? "unavailable" : "suspended",
+    );
+    await fixture.expectForeshadows();
+    if (event !== "destroy") await fixture.expectNewConversationCommit();
+  },
+);
+
+it("settles a pending approval without a grant across a workspace switch and reopen", async () => {
+  const fixture = await openFixture();
+  const turn = await fixture.startTurn();
+  const approval = await turn.openApproval();
+  const opening = fixture.invoke("open_workspace", {
+    path: path.join(fixture.root, "second"),
+  });
+  expect(await approval.result()).toEqual({ kind: "aborted" });
+  expect(await opening).toMatchObject({ ok: true, value: { status: "ready" } });
+  await turn.expectClosed(approval, "suspended");
+  expect(
+    await fixture.invoke("open_workspace", { path: fixture.workspacePath }),
+  ).toMatchObject({ ok: true });
+  await turn.expectInterrupted(
+    approval.target.interactionId,
+    "workspace_switched",
+  );
+  await expect(turn.write()).resolves.toMatchObject({ ok: false });
+  await fixture.expectForeshadows();
+  await fixture.expectNewConversationCommit();
+});
+
+it("settles a pending approval without a grant when external sending is restricted", async () => {
+  const { activateThroughMain } =
+    await import("./profileActivation.test.support.js");
+  const fixture = await openFixture();
+  const create = vi.spyOn(fixture.backend, "agentForeshadowCreate");
+  await fixture.createUpdateTarget();
+  expect(create).toHaveBeenCalledTimes(1);
+  const turn = await fixture.startTurn();
+  const approval = await turn.openApproval();
+  const runId = await turn.runId();
+  expect(await activateThroughMain(fixture.backend, fixture.profile)).toEqual({
+    status: "activated",
+  });
+  expect
+    .soft(await approval.result())
+    .toEqual({ kind: "refused", reason: "unavailable" });
+  await turn.expectClosed(approval, "unavailable");
+  expect(
+    JSON.parse(await fixture.backend.agentRunGetStatus({ runId })),
+  ).toMatchObject({
+    status: "interrupted",
+    terminalReason: null,
+    interruptReason: "profile_switched",
+  });
+  expect(
+    JSON.parse(
+      await fixture.backend.agentRunReadInteractions({
+        projectId: fixture.projectId,
+        chatSessionId,
+        runId,
+      }),
+    ),
+  ).toMatchObject([
+    {
+      interactionId: approval.target.interactionId,
+      status: "pending",
+      resolution: null,
+    },
+  ]);
+  await expect(turn.requestStop()).resolves.toEqual({
+    ok: true,
+    value: { status: "unrecorded" },
+  });
+  await expect(turn.write()).resolves.toMatchObject({ ok: false });
+  expect(create).toHaveBeenCalledTimes(1);
 });
