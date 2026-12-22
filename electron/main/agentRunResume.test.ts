@@ -1291,6 +1291,112 @@ it("backend があっても台帳が空の応答前は before_response のまま
   expect(decide).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["応答の監査あり", false],
+  ["本文が空の返答を保存済み", false],
+  ["返答を部分保存", false],
+  ["監査も返答の保存もなし", true],
+] as const)("応答前の照会と再開が一致する：%s", async (condition, allowed) => {
+  const f = await fixture();
+  if (condition === "応答の監査あり") f.auditExecutionIds.push("response");
+  if (condition === "本文が空の返答を保存済み")
+    f.persistence.assistantMessageComplete = true;
+  if (condition === "返答を部分保存") {
+    f.persistence.assistantContentPresent = true;
+    f.persistence.assistantPartial = true;
+  }
+
+  const status = await f.status();
+  expect(f.backend.agentRunClaim).not.toHaveBeenCalled();
+  expect(f.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+  await expect(f.resume()).resolves.toMatchObject({
+    status: allowed ? "claimed" : "not_resumable",
+  });
+  expect(f.backend.agentRunClaim).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  expect(status).toMatchObject({
+    status: "found",
+    phase: allowed ? "resumable" : "not_resumable",
+    resumable: allowed,
+    resumeKind: allowed ? "before_response" : null,
+    contentAvailable: true,
+    reason: { kind: "interrupt", code: "app_shutdown" },
+  });
+});
+
+it("応答前の照会は送信の制限中に監査を読まず、再開は制限の理由を返す", async () => {
+  const f = await fixture();
+  f.auditExecutionIds.push("response");
+  f.gate.assertInvoke.mockImplementation((cmd) => {
+    if (cmd === "send_agent_message") throw new Error("制限中");
+  });
+  await expect(f.status()).resolves.toMatchObject({
+    phase: "resumable",
+    resumable: true,
+    resumeKind: "before_response",
+  });
+  expect(f.backend.dbExecute).not.toHaveBeenCalled();
+  await expect(f.resume()).resolves.toEqual({
+    status: "blocked",
+    reason: "profile_egress",
+  });
+});
+
+it.each(["読み込み失敗", "件数の型が不正"])(
+  "応答前の照会で監査の %s でも本文を取得できる",
+  async (condition) => {
+    const f = await fixture();
+    if (condition === "読み込み失敗")
+      f.backend.dbExecute.mockRejectedValueOnce(new Error("read failed"));
+    else
+      f.backend.dbExecute.mockResolvedValueOnce(
+        '{"rows":[{"audit_count":"0"}]}',
+      );
+    await expect(f.status()).resolves.toMatchObject({
+      status: "found",
+      phase: "not_resumable",
+      resumable: false,
+      resumeKind: null,
+      contentAvailable: true,
+      reason: { kind: "interrupt", code: "app_shutdown" },
+    });
+    expect(f.backend.dbExecute).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  ["版の変化", "unavailable"],
+  ["期限", "unavailable"],
+  ["workspace 切替", "refused"],
+  ["窓の破棄", "refused"],
+  ["権限の無効化", "refused"],
+] as const)(
+  "応答前の照会で監査を読む間の %s は %s",
+  async (condition, status) => {
+    const f = await fixture();
+    f.backend.dbExecute.mockImplementationOnce(async () => {
+      if (condition === "版の変化")
+        f.backend.agentRunGetRunView.mockImplementationOnce(async () =>
+          JSON.stringify({ ...f.row, version: f.row.version + 1 }),
+        );
+      if (condition === "workspace 切替") f.replaceBinding();
+      if (condition === "窓の破棄") f.sender.isDestroyed.mockReturnValue(true);
+      if (condition === "権限の無効化")
+        f.gate.isIssuedCallerIdentity.mockReturnValue(false);
+      if (condition === "期限") await new Promise(() => {});
+      return '{"rows":[{"audit_count":0}]}';
+    });
+    if (condition === "期限")
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "performance"],
+      });
+    const result = f.status();
+    if (condition === "期限") await vi.advanceTimersByTimeAsync(1_000);
+    await expect(result).resolves.toEqual({ status });
+    expect(f.backend.dbExecute).toHaveBeenCalledOnce();
+  },
+);
+
 it.each(["承認の形が不正", "承認の読み込み失敗", "digest が不一致"])(
   "候補の %s でも破棄の計画を返し、本文取得と破棄では判定しない",
   async (condition) => {
