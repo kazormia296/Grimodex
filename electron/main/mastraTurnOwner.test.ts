@@ -7414,7 +7414,7 @@ describe("MP-5 main-owned question holds", () => {
     };
   }
 
-  async function runCodexUpdate(
+  function startCodexUpdate(
     read: NapiBackendLike["dbExecute"],
     {
       id = "entry-1",
@@ -7437,7 +7437,7 @@ describe("MP-5 main-owned question holds", () => {
       }),
     );
     const bind = vi.fn(consumeAndBindAgentAuthorityCapability);
-    let outcome: unknown;
+    const toolResult = deferred<unknown>();
     let executing = false;
     let readSummary: string | undefined;
     const h = harness({
@@ -7467,9 +7467,10 @@ describe("MP-5 main-owned question holds", () => {
         const binding = turn.bindings?.find(
           (candidate) => candidate.name === name,
         );
-        outcome = await binding
+        const outcome = await binding
           ?.execute(input, { toolCallId: "call", signal: turn.signal })
           .catch((e: unknown) => String(e));
+        toolResult.resolve(outcome);
         const reader = turn.bindings?.find(
           (item) => item.name === "get_codex_entry",
         );
@@ -7482,18 +7483,141 @@ describe("MP-5 main-owned question holds", () => {
         }
       },
     });
-    const { context } = h.newContext();
-    await h.owner.start(
+    const { context, sender } = h.newContext();
+    const started = h.owner.start(
       context,
       startRequest(TURN_A, {
         tools: companion ? [companion, name] : [name],
       }),
     );
-    const queries = h.dbQueries.filter(({ sql }) =>
+    return {
+      h,
+      context,
+      sender,
+      started,
+      writer,
+      bind,
+      outcome: toolResult.promise,
+      get readSummary() {
+        return readSummary;
+      },
+    };
+  }
+
+  async function runCodexUpdate(...args: Parameters<typeof startCodexUpdate>) {
+    const update = startCodexUpdate(...args);
+    await update.started;
+    const queries = update.h.dbQueries.filter(({ sql }) =>
       sql.includes("codex_entries"),
     );
-    return { writer, bind, outcome, queries, readSummary };
+    return { ...update, outcome: await update.outcome, queries };
   }
+
+  describe("項目の更新前の版の読み", () => {
+    async function holdVersionRead() {
+      const reading = deferred<void>();
+      const native = deferred<string>();
+      const read = codexFixture("mentioned");
+      const update = startCodexUpdate((...args) => {
+        if (!args[0].includes("SELECT version FROM codex_entries")) {
+          return read(...args);
+        }
+        reading.resolve();
+        return native.promise;
+      });
+      await reading.promise;
+      return {
+        ...update,
+        answer: () => native.resolve(readAnswer([{ version: 7 }])),
+      };
+    }
+
+    it("強制終了後も答えが来るまで読みを数え、席を保つ", async () => {
+      const { h, sender, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+      sender.emit("destroyed");
+      await expect(started).rejects.toThrow(/ABORTED: sender-gone/);
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+      expect.soft(h.owner.slotsInUse()).toBe(1);
+
+      answer();
+      await expect(outcome).resolves.toMatch(/ABORTED: sender-gone/);
+      expect(h.owner.readsInFlight()).toBe(0);
+      expect(h.owner.slotsInUse()).toBe(0);
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("作業場の切替は版の読みが答えるまで待つ", async () => {
+      const { h, started, answer, outcome, writer } = await holdVersionRead();
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await expect(started).rejects.toThrow(/ABORTED: workspace-switch/);
+      await flush();
+      expect.soft(leased).toBe(false);
+
+      answer();
+      await (await lease).resume(false);
+      await outcome;
+      expect(leased).toBe(true);
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("終了は版の読みが答えるまで待つ", async () => {
+      const { h, started, answer, outcome } = await holdVersionRead();
+      let done = false;
+      const quit = h.owner.shutdown().then(() => {
+        done = true;
+      });
+      await expect(started).rejects.toThrow(/ABORTED: quit/);
+      await flush();
+      expect.soft(done).toBe(false);
+
+      answer();
+      await quit;
+      await outcome;
+      expect(done).toBe(true);
+    });
+
+    it("期限で Entry not found を返し、遅い答えまで読みを数える", async () => {
+      vi.useFakeTimers();
+      const { h, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      await vi.advanceTimersByTimeAsync(MAIN_READ_CALLER_TIMEOUT_MS.db_execute);
+      const result = await Promise.race([
+        outcome,
+        Promise.resolve("still waiting"),
+      ]);
+      expect.soft(result).toBe("Error: Entry not found");
+      expect.soft(writer).toHaveBeenCalledTimes(0);
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+
+      answer();
+      await started;
+      await flush();
+      expect(h.owner.readsInFlight()).toBe(0);
+      expect.soft(bind).toHaveBeenCalledTimes(0);
+      expect(writer).toHaveBeenCalledTimes(0);
+    });
+
+    it("版の応答時に利用者の停止を反映する", async () => {
+      const { h, context, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+        status: "ok",
+        found: true,
+      });
+      answer();
+      await expect(outcome).resolves.toMatch(/MASTRA_AGENT_TURN_CANCELLED/);
+      await started;
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+  });
 
   it.each([
     ["基本が非公開", "hidden", null, false],
