@@ -114,20 +114,30 @@ function markGeneratedCharsUnknown(
   info: { generatedText: string; staleRange: { from: number; to: number } },
   authorship: MarkType,
 ): boolean {
-  const want = info.generatedText;
+  // 字はコードポイント単位で比べる。UTF-16 の 1 単位ずつだと、上位サロゲートだけが
+  // 別の字と合い、対の半分にだけ印が付いてしまう。
+  const want = Array.from(info.generatedText);
   const size = tr.doc.content.size;
   const from = Math.max(0, Math.min(info.staleRange.from, size));
   const to = Math.max(from, Math.min(info.staleRange.to, size));
-  const limit = Math.min(size, to + want.length);
-  if (!want || limit <= from) return false;
-  const chars: Array<{ pos: number; char: string; marked: boolean }> = [];
+  const limit = Math.min(size, to + info.generatedText.length);
+  if (want.length === 0 || limit <= from) return false;
+  const chars: Array<{
+    pos: number;
+    char: string;
+    size: number;
+    marked: boolean;
+  }> = [];
   tr.doc.nodesBetween(from, limit, (node, pos) => {
     if (!node.isText || !node.text) return;
     const marked = node.marks.some((m) => m.type === authorship);
-    for (let i = 0; i < node.text.length; i++) {
-      const at = pos + i;
-      if (at >= from && at < limit) {
-        chars.push({ pos: at, char: node.text[i]!, marked });
+    let offset = 0;
+    for (const char of node.text) {
+      const at = pos + offset;
+      offset += char.length;
+      // 窓の端で対が切れる字は拾わない（窓の内に全部入る字だけを数える）。
+      if (at >= from && at + char.length <= limit) {
+        chars.push({ pos: at, char, size: char.length, marked });
       }
     }
   });
@@ -139,7 +149,7 @@ function markGeneratedCharsUnknown(
     if (c.char !== want[next]) continue;
     next += 1;
     if (c.marked) continue;
-    tr.addMark(c.pos, c.pos + 1, unknown);
+    tr.addMark(c.pos, c.pos + c.size, unknown);
     marked = true;
   }
   return marked;

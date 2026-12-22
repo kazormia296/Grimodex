@@ -145,3 +145,35 @@ describe("範囲が本文と一致しない時の帰属の印（markDriftedInlin
     expect(sourcesOf(tr.doc, "甲")).toEqual([null]);
   });
 });
+
+describe("字の単位で印を付け、サロゲート対を割らない（markDriftedInlineAiText）", () => {
+  it("生成文の字と同じ上位サロゲートを持つ画面外の字が隣にあっても、字の単位で不明の印を付け、対を割らない", () => {
+    // 段落 1 の 😁 と 😀 は上位サロゲートが同じ。生成文 😀 は段落 2 にもあるので一意に見つからない。
+    const doc = schema.node("doc", null, [
+      paragraph(["😁😀", null]),
+      paragraph(["😀", null]),
+    ]);
+    const tr = EditorState.create({ doc, schema }).tr;
+    expect(
+      markDriftedInlineAiText(tr, {
+        generatedText: "😀",
+        staleRange: { from: 1, to: 5 },
+        model: "test-model",
+        traceId: null,
+      }),
+    ).toBe(true);
+    const runs: Array<{ text: string; source: string | null }> = [];
+    tr.doc.child(0).forEach((node) => {
+      const mark = node.marks.find((m) => m.type === authorship);
+      runs.push({
+        text: node.text!,
+        source: (mark?.attrs.source as string | undefined) ?? null,
+      });
+    });
+    expect(runs).toEqual([
+      { text: "😁", source: null },
+      { text: "😀", source: "unknown" },
+    ]);
+    expect(tr.doc.child(1).firstChild?.marks ?? []).toEqual([]);
+  });
+});
