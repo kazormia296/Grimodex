@@ -7,11 +7,13 @@ import {
   AGENT_RUN_NOTIFY_COMMAND,
   type AgentRunNotifyRequest,
 } from "../shared/agentRunLifecycleWire.js";
+import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
 import {
   IPC,
   type Envelope,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import { AGENT_RUN_TAKEOVER_STALE_SECS } from "./agentRunHeartbeat.js";
 import {
   createNativeTurnPersistenceReader,
   createProductAgentRunRecording,
@@ -58,6 +60,8 @@ type NativeBackendInstance = NapiBackendLike &
       | "seedSampleWorkspace"
       | "shutdownWorkspaceLifecycle"
       | "getWorkspaceLifecycleView"
+      | "agentRunGetRunView"
+      | "agentRunInterrupt"
     >
   >;
 
@@ -440,6 +444,311 @@ describe("Native の保存の読み（createNativeTurnPersistenceReader）", () 
     await expect(read(key("a-text"))).resolves.toEqual({
       userMessageComplete: true,
       assistantMessageComplete: true,
+    });
+  });
+});
+
+describe("作業場の往復と回の持ち主（実 Native・実 gate、DR-A3-28）", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function setup() {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const product = await openProduct();
+    const { native, lifecycle, recorder, openedPath: a, projectId } = product;
+    product.bind("result-first");
+    const { path: b, projectId: otherProjectId } = JSON.parse(
+      await native.seedSampleWorkspace("ja", fixtureAiPolicy),
+    ) as { path: string; projectId: string };
+    expect(b).not.toBe(a);
+    expect(otherProjectId).toBe(projectId);
+
+    const sender = { id: 7, isDestroyed: () => false, once: vi.fn() };
+    ipc.getWindow.mockReturnValue({
+      id: 1,
+      isDestroyed: () => false,
+      webContents: sender,
+    });
+    registerIpcRouter(
+      native,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      product.gate,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      product.recording.legacyRunRecording,
+    );
+    const registration = ipc.handle.mock.calls.findLast(
+      ([name]) => name === IPC.invoke,
+    );
+    if (!registration) throw new Error("grim:invoke was not registered");
+    const [, invoke] = registration;
+
+    async function open(target: string) {
+      expect(
+        await invoke({ sender }, "open_workspace", { path: target }),
+      ).toMatchObject({
+        ok: true,
+        value: { status: expect.stringMatching(/^(ready|migrated)$/) },
+      });
+      expect(lifecycle.workspaceMatches(target)).toBe(true);
+      expect(lifecycle.workspaceMatches(target === a ? b : a)).toBe(false);
+    }
+
+    async function row(chatSessionId = "chat") {
+      const { rows } = JSON.parse(
+        await native.dbExecute(
+          "SELECT run_id, status, version, interrupt_reason, execution_owner FROM agent_runs WHERE chat_session_id = ?",
+          [chatSessionId],
+          "all",
+        ),
+      ) as {
+        rows: {
+          run_id: string;
+          status: string;
+          version: number;
+          interrupt_reason: string | null;
+          execution_owner: string;
+        }[];
+      };
+      expect(rows).toHaveLength(1);
+      return rows[0];
+    }
+
+    const notify = (request: AgentRunNotifyRequest) =>
+      invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, request);
+    async function start(expectedWorkspacePath: string, suffix = "") {
+      const chatSessionId = `chat${suffix}`;
+      await native.dbExecute(
+        "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+        [chatSessionId, projectId, "Chat"],
+        "run",
+      );
+      expect(
+        await notify({
+          projectId,
+          operationId: `turn${suffix}`,
+          expectedWorkspacePath,
+          event: "start",
+          chatSessionId,
+          userMessageId: `user${suffix}`,
+          assistantMessageId: `assistant${suffix}`,
+          userMessage: "依頼",
+          provider: "openrouter",
+          model: "anthropic/claude-sonnet-5",
+          w0: {
+            userCreatedAt: "2026-12-06T03:00:00.000Z",
+            assistantCreatedAt: "2026-12-06T03:00:00.001Z",
+            turn: {
+              activeSceneId: null,
+              effectiveSceneId: null,
+              mentionedSceneIds: [],
+              mentionedCodexIds: [],
+              commandInstruction: null,
+            },
+            limits: {
+              tokenBudget: 19_200,
+              maxToolCalls: 12,
+              maxUserQuestions: 8,
+            },
+          },
+        }),
+      ).toEqual({ ok: true, value: { status: "recorded" } });
+      const run = await row(chatSessionId);
+      expect(run).toEqual({
+        run_id: expect.any(String),
+        status: "running",
+        version: 0,
+        interrupt_reason: null,
+        execution_owner: expect.any(String),
+      });
+      return run;
+    }
+
+    const close = (expectedWorkspacePath: string) =>
+      notify({
+        projectId,
+        operationId: "turn",
+        expectedWorkspacePath,
+        event: "closed",
+        word: "workspace_switch",
+      });
+    const status = (expectedWorkspacePath: string) =>
+      invoke({ sender }, AGENT_RUN_RESUME_COMMANDS.interruptedStatus, {
+        projectId,
+        chatSessionId: "chat",
+        expectedWorkspacePath,
+      });
+    const view = async (runId: string) =>
+      JSON.parse(await native.agentRunGetRunView({ runId }));
+
+    async function rejectInterrupt<T>(action: () => Promise<T>) {
+      const spy = vi
+        .spyOn(native, "agentRunInterrupt")
+        .mockRejectedValue(new Error("interrupt refused"));
+      try {
+        const value = await action();
+        return { value, calls: [...spy.mock.calls] };
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    return {
+      a,
+      b,
+      native,
+      recorder,
+      rejectInterrupt,
+      warn,
+      open,
+      start,
+      close,
+      row,
+      status,
+      view,
+    };
+  }
+
+  it("開き替えの往復の後も、回は始めた作業場ごとに中断で残り、元の作業場で続けられる", async () => {
+    const { a, b, warn, open, start, close, row, status, view } = await setup();
+    const first = await start(a);
+    await open(b);
+    expect(await status(b)).toEqual({ ok: true, value: { status: "none" } });
+    const second = await start(b);
+    expect(second.run_id).not.toBe(first.run_id);
+
+    const unrecorded = { ok: true, value: { status: "unrecorded" } };
+    expect(await close(a)).toEqual(unrecorded);
+    expect(await row()).toEqual(second);
+
+    await open(a);
+    const interrupted = {
+      status: "interrupted",
+      version: 1,
+      interrupt_reason: "workspace_switched",
+    };
+    const reopened = await row();
+    expect(reopened).toEqual({ ...first, ...interrupted });
+    expect(await view(first.run_id)).toMatchObject({ ownedByCaller: false });
+    expect(await status(a)).toMatchObject({
+      ok: true,
+      value: {
+        status: "found",
+        runId: first.run_id,
+        version: 1,
+        runStatus: "interrupted",
+        phase: "resumable",
+        resumeKind: "before_response",
+        reason: { kind: "interrupt", code: "workspace_switched" },
+      },
+    });
+    expect(await close(a)).toEqual(unrecorded);
+    expect(await row()).toEqual(reopened);
+    const after = await start(a, "-after");
+    expect(after.execution_owner).not.toBe(first.execution_owner);
+
+    await open(b);
+    expect(await row()).toEqual({ ...second, ...interrupted });
+    expect(warn.mock.calls.map(([code]) => code)).not.toContainEqual(
+      expect.stringMatching(/^AGENT_RUN_SWITCH_/),
+    );
+  });
+
+  it("中断を書けなかった回は、元の作業場を開き直しても動いている回として扱わず、下限の後の回収で中断にする", async () => {
+    const fixture = await setup();
+    const { a, b, warn, open, start, row, view, status, recorder } = fixture;
+    const run = await start(a);
+    const runId = run.run_id;
+    const { calls } = await fixture.rejectInterrupt(() => open(b));
+    expect(calls).toContainEqual([
+      expect.objectContaining({ runId, reason: "workspace_switched" }),
+    ]);
+    expect(warn).toHaveBeenCalledWith("AGENT_RUN_SWITCH_UNSETTLED", 1);
+
+    // B で持ち主を作るのは、開いた時の自動回収だけにする。
+    await open(a);
+    expect(await row()).toEqual(run);
+    expect(await view(runId)).toMatchObject({ ownedByCaller: false });
+    expect(await status(a)).toMatchObject({
+      ok: true,
+      value: {
+        status: "found",
+        runId,
+        runStatus: "running",
+        phase: "waiting_for_recovery",
+        resumable: false,
+      },
+    });
+
+    expect(await recorder.recoverWorkspace({ minActivityAgeSecs: 0 })).toEqual({
+      kind: "done",
+      results: [{ runId, outcome: "interrupted" }],
+      ownLeftovers: [],
+      ownerFailures: 0,
+    });
+    expect(await row()).toEqual({
+      ...run,
+      status: "interrupted",
+      version: 1,
+      interrupt_reason: "app_shutdown",
+    });
+    expect(await status(a)).toMatchObject({
+      ok: true,
+      value: {
+        status: "found",
+        runId,
+        phase: "resumable",
+        resumeKind: "before_response",
+      },
+    });
+  });
+
+  it("間に記録の口を呼ばない往復では同じ持ち主の回として読み、記録器が手放した後は下限を待たずに中断する", async () => {
+    const { a, b, native, recorder, start, row, view, rejectInterrupt } =
+      await setup();
+    const run = await start(a);
+    const runId = run.run_id;
+    for (const target of [b, a]) {
+      const opened = JSON.parse(await native.openWorkspace(target));
+      expect(["ready", "migrated"]).toContain(opened.status);
+    }
+    expect(await row()).toEqual(run);
+    expect(await view(runId)).toMatchObject({ ownedByCaller: true });
+
+    const recovery = { minActivityAgeSecs: AGENT_RUN_TAKEOVER_STALE_SECS };
+    const noChanges = {
+      kind: "done",
+      results: [],
+      ownLeftovers: [],
+      ownerFailures: 0,
+    };
+    expect(await recorder.recoverWorkspace(recovery)).toEqual(noChanges);
+    expect(await row()).toEqual(run);
+
+    const { value: lease } = await rejectInterrupt(() =>
+      recorder.beginSwitch("workspace_switched"),
+    );
+    expect(lease.unsettled).toEqual([runId]);
+    await lease.resume(true);
+    expect(await recorder.recoverWorkspace(recovery)).toEqual({
+      ...noChanges,
+      ownLeftovers: [{ runId, outcome: "interrupted" }],
+    });
+    expect(await row()).toEqual({
+      ...run,
+      status: "interrupted",
+      version: 1,
+      interrupt_reason: "workspace_switched",
     });
   });
 });
