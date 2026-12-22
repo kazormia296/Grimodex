@@ -39,6 +39,8 @@ import {
 } from "./agentRunSwitchCoordinator.js";
 import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
+import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
+import { runNativeRead } from "./mastraRead/nativeCall.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -282,6 +284,11 @@ export interface AgentAuthorityCapabilityRecord {
   readonly issuer?: "mastra";
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
+  /**
+   * Main-issued staging id of a `propose_scene_body` capability (D47). The
+   * renderer and the model never supply it; bind replaces any payload value.
+   */
+  readonly stagingId?: string;
   readonly ledgerCall?: AgentLedgerCall;
   readonly issuedAt: number;
   readonly expiresAt: number;
@@ -518,6 +525,10 @@ export function prepareAgentAuthorityCapability(
     return null;
   }
   const token = randomUUID();
+  // D47: every proposal gets its staging id here, at issue time, so the owner can
+  // refer to the same id before the renderer runs. The grant shape is unchanged.
+  const stagingId =
+    input.toolName === "propose_scene_body" ? randomUUID() : null;
   const requestId = agentAuthorityRequestId(input);
   const expectedEntityId = mainOwnedEntityId(input.toolName, requestId);
   const mainOwnedProvenanceId = randomUUID();
@@ -529,6 +540,7 @@ export function prepareAgentAuthorityCapability(
     ...(expectedEntityId ? { expectedEntityId } : {}),
   };
   const record = {
+    ...(stagingId ? { stagingId } : {}),
     senderId: input.senderId,
     projectId: input.projectId,
     toolName: input.toolName,
@@ -586,6 +598,34 @@ function pruneAgentAuthorityCapabilities(now = Date.now()): void {
   for (const [token, record] of agentAuthorityCapabilities) {
     if (record.expiresAt <= now) agentAuthorityCapabilities.delete(token);
   }
+}
+
+/**
+ * Main-internal read of the staging id a proposal capability carries (D47).
+ * It does not consume the grant, and it returns the id only when the sender,
+ * project, tool call, and execution all match what the turn owner holds.
+ */
+export function agentAuthorityStagingIdFor(
+  capability: string,
+  expected: {
+    readonly senderId: number;
+    readonly projectId: string;
+    readonly toolCallId: string;
+    readonly executionId: string;
+  },
+): string | null {
+  pruneAgentAuthorityCapabilities();
+  const record = agentAuthorityCapabilities.get(capability);
+  if (!record || record.toolName !== "propose_scene_body") return null;
+  if (
+    record.senderId !== expected.senderId ||
+    record.projectId !== expected.projectId ||
+    record.toolCallId !== expected.toolCallId ||
+    record.executionId !== expected.executionId
+  ) {
+    return null;
+  }
+  return record.stagingId ?? null;
 }
 
 const UNREADABLE_POLICY_ROW = Symbol("unreadable-policy-row");
@@ -657,7 +697,12 @@ function recheckApprovedAgentPolicy(
   const token = payload.agentAuthorityCapability;
   const record = agentAuthorityCapabilities.get(token);
   if (
-    record?.origin !== "approval-exchange" ||
+    !record ||
+    !(
+      record.origin === "approval-exchange" ||
+      (record.issuer === "mastra" &&
+        AGENT_APPROVAL_PROTECTED_TOOLS.has(record.toolName))
+    ) ||
     record.command !== cmd ||
     record.senderId !== senderId ||
     record.projectId !== payload.projectId
@@ -674,12 +719,19 @@ function recheckApprovedAgentPolicy(
   } catch {
     return Promise.resolve(deny());
   }
-  return policyAllowsAgentTool(
-    backend,
-    record.projectId,
-    record.policy,
-    callerIdentity,
-    agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+  return runNativeRead(
+    () =>
+      policyAllowsAgentTool(
+        backend,
+        record.projectId,
+        record.policy,
+        callerIdentity,
+        agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+      ),
+    {
+      command: "db_execute",
+      timeoutMs: MAIN_READ_CALLER_TIMEOUT_MS.db_execute,
+    },
   ).then((allowed) => allowed || deny(), deny);
 }
 
@@ -1245,6 +1297,10 @@ function bindMainOwnedAgentMutation(
     bound.surface = "in-app-agent";
   }
   if (capability.toolName === "propose_scene_body") {
+    // D47: the staging id is main-issued for every proposal. A value from the
+    // renderer or the model is replaced; a record without one is refused.
+    if (!capability.stagingId) return null;
+    bound.stagingId = capability.stagingId;
     bound.sourceSurface = "in-app-agent";
   }
   bindMainOwnedRichTextFields(bound, capability);
