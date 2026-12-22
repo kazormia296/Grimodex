@@ -304,9 +304,13 @@ cursor is valid only when that value is zero. The cursor must otherwise be
 clean and acknowledged at the head. A wake selects at most one project in
 ascending project-id order, and any current-Epoch Freshness Run, regardless of
 status, suppresses minting another checkpoint. When the Feed head moves past the
-checkpoint before its publication, a closable Task (queued, or running with a readable
-expired lease) is closed as a contended Run in the same transaction that reserves the Feed
-range again and claims a normal batch; a NULL, unreadable, or valid lease is left alone.
+checkpoint before its publication, and the checkpoint is intact (the publication's
+validators pass) with its reservation in the current Epoch and its Run `running`, a
+closable Task (queued, or running with a readable expired lease) is closed as a
+contended Run in the same transaction that reserves the Feed range again and claims a
+normal batch. A running Task with a valid lease is left alone (the cycle reports Idle).
+A failed or cancelled Task, a NULL lease, or an unreadable expiry is neither closed nor
+waited on: nothing is written, and the STALE refusal of the head check decides it.
 
 The checkpoint binds the exact tagged Task input, Run spec, and Work Key using
 the same `sha256-canonical-json` input digest (with the Work Key carrying its
