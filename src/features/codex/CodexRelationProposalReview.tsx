@@ -14,6 +14,7 @@ import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
 import {
   flushRelationDrafts,
   settleRelationEdits,
+  trackDecisionForApply,
   trackRelationEdit,
 } from "./relationEditQueue";
 import {
@@ -131,25 +132,23 @@ export function CodexRelationProposalReview({
     );
 
   /**
-   * 関係の判断（承認・却下・保留）を送る。送信中は適用が待つ対象（trackRelationEdit）。
-   * 失敗は知らせて、false を返す（適用は、送信が済むまで待ってから、保存の結果で決まる）。
+   * 関係の判断（承認・却下・保留）を送る。適用が待つ対象にするのは、押した時の呼び手（trackDecisionForApply）。
+   * 失敗は知らせて、false を返す。
    */
   const sendRelationDecision = (
     proposalId: string,
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
   ): Promise<boolean> =>
-    trackRelationEdit(
-      decideCodexStructureProposal({
-        proposalId,
-        status,
-        kind: "relation",
-      }).then(
-        () => true,
-        (error: unknown) => {
-          reportSaveFailure(error);
-          return false;
-        },
-      ),
+    decideCodexStructureProposal({
+      proposalId,
+      status,
+      kind: "relation",
+    }).then(
+      () => true,
+      (error: unknown) => {
+        reportSaveFailure(error);
+        return false;
+      },
     );
 
   // 承認を送っている関係（送信中の名前の直しを待っている間）。同じ関係の承認は受けない。
@@ -171,18 +170,21 @@ export function CodexRelationProposalReview({
   }, []);
 
   /**
-   * 関係を承認する。名前欄の打ちかけを送り、送信中の直しが済むまで待ってから承認する
-   * （承認の内容は store の値で決まる）。保存に失敗したら承認しない（知らせは送った時に出ている）。
+   * 関係を承認する。名前欄の打ちかけを送り、送信中の直し（名前・端の入れ替え）が済むまで待ってから承認する
+   * （承認の内容は store の値で決まる）。ほかの関係の判断（承認・却下・保留）の送信は待たない。
+   * 結果は、承認を送った（または、待つ間に登録済みになって承認が要らない）時は true、送れなかった時は false。
+   * 押した時点から適用が待つ（呼び手が trackDecisionForApply で包む）。
    */
-  const approveRelation = async (proposalId: string) => {
-    if (approvingRef.current.has(proposalId)) return;
+  const approveRelation = async (proposalId: string): Promise<boolean> => {
+    // 二度押しは、最初の承認の結果に任せる（ここでは決めない）。
+    if (approvingRef.current.has(proposalId)) return true;
     const reviewRunId =
       useCodexStructureExtractionStore.getState().projection?.runId;
     const reviewProjectId = getCurrentProjectId();
     updateApproving(new Set([...approvingRef.current, proposalId]));
     try {
       // 変換中の打ちかけは送っていない。承認は、変換が終わって押し直してから行う。
-      if (flushRelationDrafts() === "composing") return;
+      if (flushRelationDrafts() === "composing") return false;
       const settlement = await settleRelationEdits();
       // 待つ間に画面を閉じた・確認の画面が変わった・作品を切り替えた時は、承認も知らせもしない。
       if (
@@ -191,20 +193,21 @@ export function CodexRelationProposalReview({
           reviewRunId ||
         getCurrentProjectId() !== reviewProjectId
       ) {
-        return;
+        return false;
       }
       // 待つ間の名前の保存で登録済みになった関係は、承認の必要がない。承認も知らせもしない。
-      if (isRelationSettled(proposalId, proposals)) return;
+      if (isRelationSettled(proposalId, proposals)) return true;
       if (settlement !== "saved") {
         // 保存の失敗の知らせは送った時に出ている。上限を超えた時は、ここで知らせる。
         if (settlement === "timeout") {
           toast.error(t("codex.structureReview.relationReview.saveFailed"));
         }
-        return;
+        return false;
       }
-      await sendRelationDecision(proposalId, "approved");
+      return await sendRelationDecision(proposalId, "approved");
     } catch (error) {
       reportSaveFailure(error);
+      return false;
     } finally {
       updateApproving(
         new Set([...approvingRef.current].filter((id) => id !== proposalId)),
@@ -265,11 +268,16 @@ export function CodexRelationProposalReview({
                 approving={approvingIds.has(proposal.proposalId)}
                 onDecide={(status) => {
                   if (!boundToStore) return;
+                  // 判断は押した時点から、適用が待つ（承認は直しの待ちの後に送られ、その間も適用は待つ）。
                   if (status === "approved") {
-                    void approveRelation(proposal.proposalId);
+                    void trackDecisionForApply(
+                      approveRelation(proposal.proposalId),
+                    );
                     return;
                   }
-                  void sendRelationDecision(proposal.proposalId, status);
+                  void trackDecisionForApply(
+                    sendRelationDecision(proposal.proposalId, status),
+                  );
                 }}
               />
             ))

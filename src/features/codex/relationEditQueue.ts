@@ -1,11 +1,14 @@
 /**
- * 関係の直し（名前・向き・端の入れ替え）の送信中を数える列。
+ * 関係の送信中を数える列。二つに分ける。
  *
- * 適用（関係の個別の承認・まとめての適用）は、いまの確認の画面（run）で送った直しが全部解決してから、
- * store の値で行う。待ちには上限があり、上限を超えた時は適用しない（送信中の直しは解決するまで残る）。
+ * - 直し（名前・向き・端の入れ替え）は trackRelationEdit。承認の待ちも、適用の待ちも数える。
+ * - 判断（承認・却下・保留）は trackDecisionForApply。適用だけが待つ。承認の待ちには入れない。
+ *   承認は、ほかの関係の判断の送信が済むのを待たない（待つと、判断の失敗で承認が黙って送られなくなる）。
+ *   また、承認が自分の待ちで自分を待つこともない。
+ *
+ * まとめての適用は、いまの確認の画面（run）で送った直しと判断が全部解決してから、store の値で行う。
+ * 待ちには上限があり、上限を超えた時は適用しない（送信中のものは解決するまで残る）。
  * 名前欄の打ちかけ（まだ送っていない分）は、登録された送り口で先に送り出す。
- *
- * 呼び方は「送り出す → 待つ → 適用する」の順。
  */
 
 import { useCodexStructureExtractionStore } from "./codexStructureExtractionStore";
@@ -19,22 +22,43 @@ type TrackedEdit = {
   readonly edit: Promise<boolean>;
 };
 
+/** 直し（名前・向き・端の入れ替え）の送信中。承認の待ちと、適用の待ちの両方が数える。 */
 const inFlight = new Set<TrackedEdit>();
+/** 判断（承認・却下・保留）の送信中。適用だけが待つ（承認の待ちは数えない）。 */
+const decisionsInFlight = new Set<TrackedEdit>();
 const draftFlushers = new Set<() => RelationDraftFlush>();
 
 function currentRunId(): string | null {
   return useCodexStructureExtractionStore.getState().projection?.runId ?? null;
 }
 
-/** 送った直し（成功は true、失敗は false）を、解決するまで送信中として数える。 */
-export function trackRelationEdit(edit: Promise<boolean>): Promise<boolean> {
+function track(
+  set: Set<TrackedEdit>,
+  edit: Promise<boolean>,
+): Promise<boolean> {
   const tracked: TrackedEdit = { runId: currentRunId(), edit };
-  inFlight.add(tracked);
+  set.add(tracked);
   const forget = () => {
-    inFlight.delete(tracked);
+    set.delete(tracked);
   };
   edit.then(forget, forget);
   return edit;
+}
+
+/** 送った直し（成功は true、失敗は false）を、解決するまで送信中として数える。 */
+export function trackRelationEdit(edit: Promise<boolean>): Promise<boolean> {
+  return track(inFlight, edit);
+}
+
+/**
+ * 判断（承認・却下・保留）を、押した時点から適用だけが待つ対象にする。
+ * 承認は、送る前に自分の関係の直しの待ちをする。その待ちはこの印には数えない（自分を待たないため）。
+ * 結果が false（送れなかった・失敗した）なら、待っていた適用は行わない。
+ */
+export function trackDecisionForApply(
+  decision: Promise<boolean>,
+): Promise<boolean> {
+  return track(decisionsInFlight, decision);
 }
 
 /**
@@ -71,10 +95,19 @@ export function flushRelationDrafts(): RelationDraftFlush {
  */
 export type RelationEditSettlement = "saved" | "failed" | "timeout";
 
+/** 待ちの範囲。判断も待つのは適用だけ（承認の待ちは直しだけを待つ）。 */
+export type RelationEditSettleOptions = {
+  /** 承認・却下・保留の送信も待つ（適用が使う）。 */
+  readonly includeDecisions?: boolean;
+};
+
 /**
- * いまの確認の画面で送った直しが全部解決するまで待つ（上限まで）。
+ * いまの確認の画面で送った直し（と、includeDecisions なら判断）が全部解決するまで待つ（上限まで）。
+ * 待つ間に増えた送信も、解決するまで拾う。
  */
-export async function settleRelationEdits(): Promise<RelationEditSettlement> {
+export async function settleRelationEdits(
+  options: RelationEditSettleOptions = {},
+): Promise<RelationEditSettlement> {
   const runId = currentRunId();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<"timeout">((resolve) => {
@@ -86,14 +119,19 @@ export async function settleRelationEdits(): Promise<RelationEditSettlement> {
   try {
     let allSaved = true;
     for (;;) {
-      const pending = [...inFlight].filter((item) => item.runId === runId);
+      const sets = options.includeDecisions
+        ? [inFlight, decisionsInFlight]
+        : [inFlight];
+      const pending = sets
+        .flatMap((set) => [...set])
+        .filter((item) => item.runId === runId);
       if (pending.length === 0) return allSaved ? "saved" : "failed";
       const outcome = await Promise.race([
         limit,
         Promise.all(pending.map((item) => item.edit.catch(() => false))),
       ]);
       if (outcome === "timeout") {
-        // 送信中の直しは残す。解決するまで、押し直した適用も上限まで待ってから止まる。
+        // 上限を超えた。送信中のものは残したまま返す（次に押した適用の待ちで、解決したものを拾う）。
         return "timeout";
       }
       if (outcome.includes(false)) allSaved = false;

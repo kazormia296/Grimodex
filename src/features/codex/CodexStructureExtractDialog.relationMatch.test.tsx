@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
@@ -18,9 +19,11 @@ import {
   buildCodexEntityProposalSafetyFlags,
   resetCodexStructureExtractionStoreForTests,
   useCodexStructureExtractionStore,
+  type CodexRelationReviewProposal,
 } from "./codexStructureExtractionStore";
 import { useCodexStore } from "./codexStore";
 import { buildCodexRelationSemanticKey } from "./extraction/relationVocabulary";
+import { trackRelationEdit } from "./relationEditQueue";
 
 /*
  * 画面の経路で、名前の直し・端の入れ替えが既存の関係に一致したあとの承認と適用を試験する。
@@ -164,12 +167,36 @@ function relationProposal(args: {
   return relation;
 }
 
+/** 三つ目の関係（ミナ → 同僚 → ヨル、承認できる）。二つの判断の並びを試すときだけ足す。 */
+function thirdRelationProposal(): CodexRelationReviewProposal {
+  return {
+    proposalId: "rel-3",
+    revisionId: "rev-rel-3",
+    proposalKey: "rel-key-3",
+    status: "unreviewed",
+    applicability: "applicable",
+    displayTitle: "ミナ → 同僚 → ヨル",
+    proposal: relationProposal({
+      logicalRef: "rel-3",
+      forwardLabel: "同僚",
+      inverseLabel: "同僚",
+    }),
+    evidence: [],
+    subjectLabel: "ミナ",
+    objectLabel: "ヨル",
+  };
+}
+
 /**
  * ミナ・ヨルは承認済み。rel-1 は「ミナ → 友人／師匠 → ヨル」で未審査。
  * 既存の関係が一つあり、rel-1 は直し（名前）か入れ替え（端）でそれに一致する。
  * rel-2（ミナ → 協力 → ヨル）は一致しないので、承認できる。
  */
-function publishReview(runId: string, scenario: Scenario): void {
+function publishReview(
+  runId: string,
+  scenario: Scenario,
+  options: { readonly thirdRelation?: boolean } = {},
+): void {
   // revise: 既存は「ミナ → 師匠 → ヨル」。rel-1 の名前を師匠にして一致させる。
   // swap:   既存は「ヨル → 師匠 → ミナ」。rel-1（ミナ → 師匠 → ヨル）の端を入れ替えて一致させる。
   const existing =
@@ -276,9 +303,10 @@ function publishReview(runId: string, scenario: Scenario): void {
         subjectLabel: "ミナ",
         objectLabel: "ヨル",
       },
+      ...(options.thirdRelation ? [thirdRelationProposal()] : []),
     ],
     entityCount: 2,
-    relationCount: 2,
+    relationCount: options.thirdRelation ? 3 : 2,
     baseDetailProposals: [],
     phaseProposals: [],
     baseDetailCount: 0,
@@ -453,10 +481,184 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
     await act(async () => {
       send.reject(new Error("send failed"));
     });
-    await settleTicks();
+    // 知らせと、適用ボタンの処理中の表示が解けるまで待ってから、適用されていないことを見る。
+    await waitFor(() => expect(toastMocks.error).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId("codex-structure-apply") as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
     expect(applyMock).not.toHaveBeenCalled();
     expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
     expect(relationOf("rel-2")?.status).not.toBe("approved");
+  });
+
+  it("名前の直しが送信中のまま承認し、そのまま適用を押しても、承認が済むまで適用は待ち、承認を含めて適用する", async () => {
+    publishReview("run-name-then-approve", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    // 名前の直しを送信中のままにする（承認は、この直しが済むのを待ってから送る）。
+    const name = deferredSend<boolean>();
+    trackRelationEdit(name.promise);
+    const approval = deferredSend<{ revisionId: string }>();
+    reviseAndDecideAsHumanMock.mockReturnValueOnce(approval.promise);
+
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    let approvedWhenApplied: string | undefined;
+    applyMock.mockImplementationOnce(async () => {
+      approvedWhenApplied = relationOf("rel-2")?.status;
+      return 1;
+    });
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+
+    await act(async () => {
+      name.resolve(true);
+    });
+    await waitFor(() =>
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
+    );
+    // 承認が送信中のあいだは、適用しない。
+    await settleTicks();
+    expect(applyMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      approval.resolve({ revisionId: "rev-rel-2-after-name" });
+    });
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(approvedWhenApplied).toBe("approved");
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it("承認が送信中のまま別の関係を承認して適用を押しても、両方が済むまで適用は待ち、両方を含めて適用する", async () => {
+    publishReview("run-two-approvals", "revise", { thirdRelation: true });
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const first = deferredSend<{ revisionId: string }>();
+    const second = deferredSend<{ revisionId: string }>();
+    reviseAndDecideAsHumanMock
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    await waitFor(() =>
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
+    );
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-3"));
+    let appliedStatuses: (string | undefined)[] = [];
+    applyMock.mockImplementationOnce(async () => {
+      appliedStatuses = [
+        relationOf("rel-2")?.status,
+        relationOf("rel-3")?.status,
+      ];
+      return 2;
+    });
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+
+    await act(async () => {
+      first.resolve({ revisionId: "rev-rel-2-held" });
+    });
+    await waitFor(() =>
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(2),
+    );
+    // 最初の承認が済んでも、後の承認が送信中のあいだは、適用しない。
+    await settleTicks();
+    expect(applyMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      second.resolve({ revisionId: "rev-rel-3-held" });
+    });
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(appliedStatuses).toEqual(["approved", "approved"]);
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it("別の関係の拒否の送信が失敗しても、その間に押した承認は送られ、適用は行わない", async () => {
+    publishReview("run-reject-fails", "revise", { thirdRelation: true });
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const rejection = deferredSend<object>();
+    appendHumanDecisionMock.mockReturnValueOnce(rejection.promise);
+    rejectRelation("rel-3");
+    await waitFor(() =>
+      expect(appendHumanDecisionMock).toHaveBeenCalledTimes(1),
+    );
+
+    // 拒否の送信を待たずに、承認は送られる（拒否の失敗で、承認が黙って落ちない）。
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await waitFor(() =>
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
+    );
+
+    await act(async () => {
+      rejection.reject(new Error("send failed"));
+    });
+    await waitFor(() => expect(toastMocks.error).toHaveBeenCalled());
+    await waitFor(() => expect(relationOf("rel-2")?.status).toBe("approved"));
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
+  });
+
+  it("拒否の送信を保留したまま適用を押すと、拒否が済むまで適用は待つ", async () => {
+    publishReview("run-held-reject", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const rejection = deferredSend<object>();
+    appendHumanDecisionMock.mockReturnValueOnce(rejection.promise);
+    rejectRelation("rel-2");
+    await waitFor(() =>
+      expect(appendHumanDecisionMock).toHaveBeenCalledTimes(1),
+    );
+
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await settleTicks();
+    expect(applyMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      rejection.resolve({});
+    });
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it("名前の直しが送信中のまま承認し、直しが失敗しても、承認は送られず、適用も行わない", async () => {
+    publishReview("run-name-fails", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const name = deferredSend<boolean>();
+    trackRelationEdit(name.promise);
+
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await act(async () => {
+      name.resolve(false);
+    });
+    await settleTicks();
+
+    expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+    expect(applyMock).not.toHaveBeenCalled();
+    // 承認は送られず、関係は未確認のまま。承認は押し直せる。
+    expect(relationOf("rel-2")?.status).toBe("unreviewed");
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByTestId(
+            "codex-relation-approve-rel-2",
+          ) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
   });
 });
 
@@ -475,6 +677,12 @@ function deferredSend<T>(): SendOutcome<T> {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/** 関係の「拒否」を押す（送信中のまま保留できる）。 */
+function rejectRelation(proposalId: string) {
+  const card = screen.getByTestId(`codex-relation-proposal-card-${proposalId}`);
+  fireEvent.click(within(card).getByRole("button", { name: "拒否" }));
 }
 
 /** 送信の解決の後の段（マクロタスク）を、少し待って流しきる。 */

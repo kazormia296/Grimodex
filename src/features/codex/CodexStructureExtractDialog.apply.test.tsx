@@ -491,9 +491,11 @@ describe("CodexStructureExtractDialog の適用", () => {
     await flushAll();
 
     edit.resolve(false);
-    await flushAll();
+    // 失敗の後、処理中の表示が解けるまで待ってから、適用されていないことを見る（確定前に見ない）。
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled(),
+    );
     expect(applyMock).not.toHaveBeenCalled();
-    expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled();
   });
 
   it("まとめての適用の前に、名前欄の打ちかけを送り出す", async () => {

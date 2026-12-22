@@ -346,7 +346,7 @@ export function CodexStructureExtractDialog({
       // （失敗の知らせは送った時に出ている。上限超えは、ここで知らせる）。待つ間は適用ボタンが処理中の表示になる。
       // 変換中の名前欄は送っていない。適用は、変換が終わって押し直してから行う。
       if (flushRelationDrafts() === "composing") return;
-      const settlement = await settleRelationEdits();
+      const settlement = await settleRelationEdits({ includeDecisions: true });
       // 待つ間に閉じた・フォルダを選び直した・作品を切り替えた時は、適用も知らせもしない（開き直して押し直す）。
       if (
         generationRef.current !== generation ||
