@@ -589,12 +589,10 @@ describe("AI audit bundle export", () => {
     expect(dependencies.buildProvenance).not.toHaveBeenCalled();
   });
 
-  it("keeps partial-observable paths audit-required without classifying observations as unregistered", async () => {
-    const partialEvent = {
-      ...event(1),
-      pathId: "semantic_search",
-    } satisfies AiAuditStoredEvent;
-    const dependencies: AiAuditBundleDependencies = {
+  function singleEventDependencies(
+    partialEvent: AiAuditStoredEvent,
+  ): AiAuditBundleDependencies {
+    return {
       ...emptyDependencies(),
       readSnapshot: vi.fn(async (projectId, options) => {
         if (projectId === null) {
@@ -626,7 +624,44 @@ describe("AI audit bundle export", () => {
         tailHash: projectId === null ? "0".repeat(64) : partialEvent.hash,
       })),
     };
+  }
 
+  it("distinguishes omitted reasoning ciphertext from a broken chain", async () => {
+    const limitation = "openai-reasoning-ciphertext-omitted";
+    const row = event(1);
+    const result = await buildAiAuditBundle("project-1", {
+      dependencies: singleEventDependencies({
+        ...row,
+        pathId: "chat_agent_main",
+        eventType: "response.completed",
+        payload: {
+          ...row.payload,
+          captureState: "partial",
+          limitations: [limitation],
+        },
+      }),
+    });
+    expect(result.manifest.integrityLimitations.verificationFailed).toBe(false);
+    expect(result.manifest.chains.project.coverage.captureStates.partial).toBe(
+      1,
+    );
+    expect(
+      result.manifest.captureContract.modelVisibleContentPreservation,
+    ).toMatchObject({
+      nonCompleteEventCount: 1,
+      note: expect.stringContaining(limitation),
+    });
+    const archive = unzipSync(result.bytes);
+    expect(strFromU8(archive["ledger/project-events.jsonl"])).toContain(
+      limitation,
+    );
+  });
+
+  it("keeps partial-observable paths audit-required without classifying observations as unregistered", async () => {
+    const dependencies = singleEventDependencies({
+      ...event(1),
+      pathId: "semantic_search",
+    });
     const result = await buildAiAuditBundle("project-1", { dependencies });
     const coverage = result.manifest.pathRegistryCoverage;
 

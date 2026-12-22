@@ -680,11 +680,10 @@ fn canonical_json_value(value: &Value) -> Value {
     }
 }
 
-fn enrich_payload_for_append(payload: &Value) -> anyhow::Result<Value> {
-    let mut enriched = payload
-        .as_object()
-        .context("payload must be a JSON object")?
-        .clone();
+fn canonical_payload_for_append(mut payload: Value) -> anyhow::Result<String> {
+    let enriched = payload
+        .as_object_mut()
+        .context("payload must be a JSON object")?;
     enriched.insert(
         "auditSchemaVersion".to_string(),
         Value::from(AI_AUDIT_SCHEMA_VERSION),
@@ -704,7 +703,7 @@ fn enrich_payload_for_append(payload: &Value) -> anyhow::Result<Value> {
         .unwrap_or("unknown")
         .to_string();
     enriched.insert("appVersion".to_string(), Value::String(app_version));
-    Ok(Value::Object(enriched))
+    canonical_stored_payload(&payload)
 }
 
 fn canonical_stored_payload(payload: &Value) -> anyhow::Result<String> {
@@ -712,10 +711,6 @@ fn canonical_stored_payload(payload: &Value) -> anyhow::Result<String> {
         .as_object()
         .context("payload must be a JSON object")?;
     serde_json::to_string(&canonical_json_value(payload)).context("serialize AI audit payload")
-}
-
-fn canonical_payload_for_append(payload: &Value) -> anyhow::Result<String> {
-    canonical_stored_payload(&enrich_payload_for_append(payload)?)
 }
 
 fn validate_stored_capture_contract(payload: &Value) -> anyhow::Result<()> {
@@ -1101,6 +1096,98 @@ fn validate_ai_audit_lifecycle_transition(
     Ok(())
 }
 
+const OMITTED_REASONING: &str = "[OMITTED:openai-reasoning-ciphertext]";
+const REASONING_LIMITATION: &str = "openai-reasoning-ciphertext-omitted";
+
+fn array_at<'a>(value: &'a mut Value, path: &str) -> &'a mut [Value] {
+    match value.pointer_mut(path) {
+        Some(Value::Array(items)) => items,
+        _ => &mut [],
+    }
+}
+
+fn omit_reasoning_signature(block: &mut Value) -> bool {
+    let Some(Value::String(signature)) = block.get_mut("signature") else {
+        return false;
+    };
+    // Responses の build_agent_input が再送する形式だけを対象にする。
+    let Ok(mut meta) = serde_json::from_str::<Value>(signature) else {
+        return false;
+    };
+    if !meta["id"].is_string() || !meta["ec"].is_string() {
+        return false;
+    }
+    meta["ec"] = Value::from(OMITTED_REASONING);
+    *signature = meta.to_string();
+    true
+}
+
+fn omit_thinking_signatures(blocks: &mut [Value]) -> bool {
+    let mut omitted = false;
+    for block in blocks {
+        if block["type"] == "thinking" {
+            omitted |= omit_reasoning_signature(block);
+        }
+    }
+    omitted
+}
+
+fn omit_body_reasoning(body: &mut Value) -> bool {
+    let mut omitted = false;
+    for item in array_at(body, "/input") {
+        if item["type"] == "reasoning" && item["encrypted_content"].is_string() {
+            item["encrypted_content"] = Value::from(OMITTED_REASONING);
+            omitted = true;
+        }
+    }
+    // Anthropic の最終 body では署名が assistant の content に移る。
+    for message in array_at(body, "/messages") {
+        if message["role"] == "assistant" {
+            omitted |= omit_thinking_signatures(array_at(message, "/content"));
+        }
+    }
+    omitted
+}
+
+fn omit_reasoning_ciphertext(payload: &mut Value) -> anyhow::Result<bool> {
+    let mut omitted = omit_thinking_signatures(array_at(payload, "/response/blocks"));
+    for message in array_at(payload, "/request/messages") {
+        for block in array_at(message, "/thinkingBlocks") {
+            omitted |= omit_reasoning_signature(block);
+        }
+    }
+    if let Some(body) = payload.pointer_mut("/request/body") {
+        if let Value::String(text) = body {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
+                if omit_body_reasoning(&mut parsed) {
+                    *text = parsed.to_string();
+                    omitted = true;
+                }
+            }
+        } else {
+            omitted |= omit_body_reasoning(body);
+        }
+    }
+    if omitted {
+        if payload["captureState"] == "complete" {
+            payload["captureState"] = Value::from("partial");
+        }
+        if payload.get("limitations").is_none() {
+            payload["limitations"] = Value::Array(Vec::new());
+        }
+        let limitations = payload["limitations"]
+            .as_array_mut()
+            .context("payload.limitations must be an array")?;
+        if !limitations
+            .iter()
+            .any(|value| value == REASONING_LIMITATION)
+        {
+            limitations.push(Value::from(REASONING_LIMITATION));
+        }
+    }
+    Ok(omitted)
+}
+
 pub(crate) fn append_ai_audit_events_in_transaction(
     conn: &Connection,
     project_id: Option<&str>,
@@ -1111,10 +1198,18 @@ pub(crate) fn append_ai_audit_events_in_transaction(
     let mut inserted_count = 0usize;
 
     for event in events {
-        validate_event(event)?;
-        let payload = canonical_payload_for_append(&event.payload)?;
+        let mut stored = event.clone();
+        let omitted = omit_reasoning_ciphertext(&mut stored.payload)?;
+        validate_event(&stored)?;
+        let payload = canonical_payload_for_append(stored.payload)?;
         let payload_sha256 = sha256_hex(payload.as_bytes());
         if let Some(existing) = existing_event_fingerprint(conn, &scope_id, &event.event_id)? {
+            // 省略前の行への再送でも、digest 以外の識別項目はすべて照合する。
+            let retry_digest = if omitted && existing.payload_sha256 != payload_sha256 {
+                sha256_hex(canonical_payload_for_append(event.payload.clone())?)
+            } else {
+                payload_sha256
+            };
             let expected = ExistingEventFingerprint {
                 execution_id: event.execution_id.clone(),
                 operation_id: event.operation_id.clone(),
@@ -1122,7 +1217,7 @@ pub(crate) fn append_ai_audit_events_in_transaction(
                 path_id: event.path_id.clone(),
                 event_type: event.event_type.clone(),
                 timestamp: event.timestamp,
-                payload_sha256: payload_sha256.clone(),
+                payload_sha256: retry_digest,
             };
             anyhow::ensure!(
                 existing == expected,

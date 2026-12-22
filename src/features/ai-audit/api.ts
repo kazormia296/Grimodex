@@ -203,7 +203,7 @@ async function beginInWorkspace(
   }
 }
 
-/** Resolve only after the exact request snapshot is durably committed. */
+/** Resolve after durable commit; native audit omits OpenAI reasoning ciphertext. */
 export async function beginAiAuditExecution(
   input: BeginAiAuditExecutionInput,
 ): Promise<AiAuditExecutionHandle> {
