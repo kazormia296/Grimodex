@@ -11172,15 +11172,18 @@ mod tests {
                 conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?,
                 56
             );
-            let (mode, payoffs): (Option<String>, i64) = conn.query_row(
+            let (mode, payoffs, role): (Option<String>, i64, String) = conn.query_row(
                 "SELECT context_mode,
-                        (SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f')
+                        (SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f'),
+                        (SELECT role FROM foreshadow_setups WHERE id = 's')
                    FROM tree_nodes WHERE id = 'note'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert_eq!(mode, None);
             assert_eq!(payoffs, 0);
+            // 空の role は全移行だけが直す。差分の移行を通った目印にする。
+            assert_eq!(role, "");
             Ok(())
         }
 
@@ -11191,13 +11194,15 @@ mod tests {
             db.with_conn(|conn| {
                 strip_author_column_for_test(conn)?;
                 conn.execute_batch(
-                    "DROP INDEX idx_tree_story_time;
-                     INSERT INTO projects (id) VALUES ('p');
+                    "INSERT INTO projects (id) VALUES ('p');
                      INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
                      VALUES ('note', 'p', 'note', 'a0', NULL), ('scene', 'p', 'scene', 'a1', NULL);
                      INSERT INTO foreshadows (id, project_id, title, payoff_scene_id,
                          payoff_from_pos, payoff_to_pos, created_at, updated_at)
-                     VALUES ('f', 'p', '伏線', 'scene', 1, 2, 1, 1);",
+                     VALUES ('f', 'p', '伏線', 'scene', 1, 2, 1, 1);
+                     INSERT INTO foreshadow_setups (id, foreshadow_id, scene_id, from_pos,
+                         to_pos, kind, role, semantic_key, created_at, updated_at)
+                     VALUES ('s', 'f', 'scene', 1, 2, 'plant', '', 's', 1, 1);",
                 )?;
                 assert!(has_v56_checkpoint_invariants_without_author_column(conn)?);
                 assert!(!has_current_schema_checkpoint_invariants(conn)?);
@@ -11206,7 +11211,6 @@ mod tests {
             migrate(&db)?;
             db.with_conn(|conn| {
                 assert_untouched(conn)?;
-                assert!(!has_tree_story_time_index(conn)?);
                 assert!(has_current_schema_checkpoint_invariants(conn)?);
                 Ok(())
             })?;
