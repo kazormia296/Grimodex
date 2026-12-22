@@ -520,6 +520,8 @@ export function useAgentProseStaging(
     const tryShow = (settled = false) => {
       if (attempting || cancelled) return;
       if (!isCurrent()) return hold?.release("scope-changed");
+      // 保存の待ちの後の比べ直しは、並べ替えの途中でも先に行う。待ちの間に本文の順が動いていれば範囲が古い。
+      if (settled && replacementMoved()) return finish(false);
       // 並べ替えの途中（分割の相手の画面を含む）は出さない。終わった次の変化で改めて試みる。
       // 置換は、途中で届いた時の本文を覚えておく。並べ替えで本文の順が変われば範囲が古い。
       if (isReorderActiveInSameDocument(editor)) {
@@ -545,7 +547,6 @@ export function useAgentProseStaging(
       // dirty 解除は列の決着より早い。集約の成否にかかわらず一度だけ再照合し、
       // この継続から次の保存や列待ちは始めない。
       const busy = stagedProse && hasPendingCoordinatedDocumentMutation(key);
-      if (settled && replacementMoved()) return finish(false);
       if (settled && (busy || hasUnsaved()))
         return hold?.release("save-failed");
       if (busy) {

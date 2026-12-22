@@ -2720,6 +2720,38 @@ describe("確定の後の取り消し", () => {
       expect(diff()).toBeNull();
     });
 
+    it("保存の待ちの間に並べ替えが始まり、待ちが終わっても並べ替えが続いていて本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      // 本文の保存の列が終わるまで、置換は保存の待ちで止まる。
+      const gate = deferred();
+      const holding = runCoordinatedDocumentSave(
+        documentKeyForEditor("scene", SCENE),
+        async () => {
+          await gate.promise;
+        },
+      );
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      // 待ちの間に並べ替えが始まり、本文の先頭に字が入る。並べ替えはまだ続いている。
+      reorderHarness.active = true;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      await act(async () => {
+        gate.release();
+        await holding;
+      });
+      // 置換は古い範囲に出さず、保留は外れる。
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
     it("並べ替えの途中に届いた置換は、本文の順が変わらなければ、並べ替えが終わった次の変化で出す", async () => {
       mode = "replace";
       reorderHarness.active = true;
