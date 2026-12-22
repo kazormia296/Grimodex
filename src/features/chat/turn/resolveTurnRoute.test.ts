@@ -207,6 +207,10 @@ describe("resolveChatTurnRoute", () => {
     ["gpt-5-4-mini-2026-03-17", true, false],
     ["gpt-5.4-2026-03-05", true, false],
     ["gpt-5.5", true, false],
+    ["gpt-5.6", true, true],
+    ["gpt-5.6-luna", true, true],
+    ["gpt-5.6-sol", true, true],
+    ["gpt-5.6-terra", true, true],
     ["gpt-5-10", true, false],
     ["gpt-5.100", false, false],
     ["gpt-5-2025-08-07", false, false],
@@ -249,6 +253,33 @@ describe("resolveChatTurnRoute", () => {
             resolveChatTurnRoute({ ...input, surface: "chat" }).apiVariant,
           ).toBeNull();
         }
+      }
+    },
+  );
+
+  it.each(["gpt-5.6", "gpt-5.6-sol"])(
+    "%s は保存値がオフでも Chat と同じ強さで推論を送る",
+    (model) => {
+      for (const override of [null, "low"] as const) {
+        const input = {
+          activeSettings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openai" as const,
+            model,
+            thinkingEnabled: false,
+            reasoningEffortOverride: override,
+          },
+          taskEffort: "medium" as const,
+        };
+        const chat = resolveChatTurnRoute({ ...input, surface: "chat" });
+        const agent = resolveChatTurnRoute({ ...input, surface: "agent" });
+        expect(chat.apiVariant).toBeNull();
+        expect(chat.thinking).toEqual({
+          reasoningEnabled: true,
+          reasoningEffort: override ?? "medium",
+        });
+        expect(agent.thinking).toEqual(chat.thinking);
+        expect(agent.apiVariant).toBe("responses");
       }
     },
   );
