@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, act, waitFor } from "@testing-library/react";
+import { DURATIONS } from "@/lib/animation";
 import type { PanelId } from "./panelIds";
 import { LayoutStoryPanelStub } from "./stories/LayoutStoryPanelStub";
 
@@ -404,6 +405,7 @@ describe("panel zoom geometry invariants (real Chromium)", () => {
     const cell = container.querySelector<HTMLElement>(
       '[data-zoom-cell="left"]',
     )!;
+    const maximizedAt = performance.now();
     maximize("scenes");
 
     // reveal 開始直後は対象セルに inline clip-path（First 矩形の inset）が乗る
@@ -412,8 +414,22 @@ describe("panel zoom geometry invariants (real Chromium)", () => {
 
     // 実際に進行する（開始値でスタックしない）。inset の 1値/4値構造
     // 不一致で文字列補間が discrete に落ちる回帰の gate。
-    await new Promise((r) => setTimeout(r, 100));
-    expect(cell.style.clipPath).not.toBe(startClip);
+    // 開始値から途中の inset へ進むまで待つ。空に戻るのは動きの長さ（DURATIONS.slow）が
+    // 過ぎてから。それより前に空になったら、途中を通らずに終わったことになる。
+    await waitFor(
+      () => {
+        const clip = cell.style.clipPath;
+        if (clip === "") {
+          expect(performance.now() - maximizedAt).toBeGreaterThanOrEqual(
+            DURATIONS.slow * 1000,
+          );
+        } else {
+          expect(clip).toContain("inset(");
+          expect(clip).not.toBe(startClip);
+        }
+      },
+      { timeout: 2000 },
+    );
 
     // アニメ完了で inline clip-path は除去される（残留 clip の禁止）
     await waitFor(() => expect(cell.style.clipPath).toBe(""), {

@@ -13,6 +13,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { page } from "vitest/browser";
@@ -105,17 +106,25 @@ describe("local generation disclosure geometry", () => {
         fireEvent.click(
           screen.getByText(i18n.t("nir1Local.disclosure.showAll") as string),
         );
-        await act(async () => {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        });
-        const rect = summary.getBoundingClientRect();
-        expect(rect.width).toBeGreaterThan(0);
-        expect(rect.left).toBeGreaterThanOrEqual(-EPSILON);
-        expect(rect.top).toBeGreaterThanOrEqual(-EPSILON);
-        expect(rect.right).toBeLessThanOrEqual(window.innerWidth + EPSILON);
-        expect(rect.bottom).toBeLessThanOrEqual(window.innerHeight + EPSILON);
-        expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
-          window.innerWidth,
+        await act(async () => {});
+        // 「全部見る」で伸びた吹き出しは、配置の計算が終わって画面の内へ置き直されるまで
+        // 画面の外に出たままのことがある。置き直した後の矩形が画面の内に収まるまで待ってから、
+        // 同じ検査をする。
+        await waitFor(
+          () => {
+            const rect = summary.getBoundingClientRect();
+            expect(rect.width).toBeGreaterThan(0);
+            expect(rect.left).toBeGreaterThanOrEqual(-EPSILON);
+            expect(rect.top).toBeGreaterThanOrEqual(-EPSILON);
+            expect(rect.right).toBeLessThanOrEqual(window.innerWidth + EPSILON);
+            expect(rect.bottom).toBeLessThanOrEqual(
+              window.innerHeight + EPSILON,
+            );
+            expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+              window.innerWidth,
+            );
+          },
+          { timeout: 2000 },
         );
         cleanup();
         anchor.remove();

@@ -6,7 +6,7 @@
  * 載ること（DR-PUBG-32-1 の未検証）を測る。wide／compact は今までどおり右下。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { page, userEvent } from "vitest/browser";
 import { toast } from "sonner";
 import i18n from "@/lib/i18n";
@@ -94,9 +94,30 @@ function Phone({
   );
 }
 
-async function settle() {
+/**
+ * トーストの出る動き（sonner の CSS transition）が終わるまで待つ。`data-mounted` は
+ * 出きった合図なので、これと組にする。組にしないと、動きが始まる前の「実行中が 0 件」で
+ * 通ってしまう。`expanded` のときは、展開の合図（`data-expanded`）も待つ。
+ */
+async function settle(expanded = false) {
   await act(async () => {});
-  await new Promise((r) => setTimeout(r, 650));
+  await waitFor(
+    () => {
+      const toasts = [...document.querySelectorAll("[data-sonner-toast]")];
+      expect(toasts.length).toBeGreaterThan(0);
+      for (const el of toasts) {
+        expect(el.getAttribute("data-mounted")).toBe("true");
+        if (expanded) {
+          expect(el.getAttribute("data-expanded")).toBe("true");
+        }
+        const running = el
+          .getAnimations({ subtree: true })
+          .filter((a) => a.playState === "running");
+        expect(running).toHaveLength(0);
+      }
+    },
+    { timeout: 3000 },
+  );
 }
 
 beforeEach(async () => {
@@ -150,7 +171,7 @@ describe("toast placement on the phone workspace (real Chromium)", () => {
       for (const expanded of [false, true]) {
         if (expanded) {
           await userEvent.hover(toasts[0]!);
-          await new Promise((r) => setTimeout(r, 500));
+          await settle(true);
         }
         toasts.forEach((el, index) => {
           const t = rectOf(el, `toast ${index}`);
@@ -249,10 +270,17 @@ describe("toast placement on the phone workspace (real Chromium)", () => {
     const wide = rectOf(document.querySelector("[data-sonner-toast]"), "wide");
     expect(wide.bottom).toBeGreaterThan(700);
     await page.viewport(360, 640);
-    await settle();
-    const phone = rectOf(
-      document.querySelector("[data-sonner-toast]"),
-      "phone",
+    // 幅を変えると、トーストは画面の上側へ移る。移った後の位置（上端が 120 未満）を待つ。
+    const phone = await waitFor(
+      () => {
+        const box = rectOf(
+          document.querySelector("[data-sonner-toast]"),
+          "phone",
+        );
+        expect(box.top).toBeLessThan(120);
+        return box;
+      },
+      { timeout: 3000 },
     );
     expect(phone.top).toBeLessThan(120);
   });
