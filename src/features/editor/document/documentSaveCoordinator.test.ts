@@ -232,3 +232,62 @@ describe("runCoordinatedDocumentSave", () => {
     expect(drained).toBe(true);
   });
 });
+
+describe("awaitCoordinatedDocumentMutationsForDocuments", () => {
+  beforeEach(_resetDocumentSaveCoordinatorForTests);
+
+  it("上限に達した待ちは専用の型で拒み、名前・本文・先行の失敗を保つ", async () => {
+    const {
+      awaitCoordinatedDocumentMutationsForDocuments,
+      DocumentQuiescenceLimitError,
+    } = await import("./documentSaveCoordinator");
+    const failure = new Error("save failed");
+    function queue(fail = false) {
+      let open!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const saved = runCoordinatedDocumentSave(key, async () => {
+        await gate;
+        if (fail) throw failure;
+      });
+      return async () => {
+        open();
+        if (fail) await expect(saved).rejects.toBe(failure);
+        else await saved;
+      };
+    }
+    let finish = queue();
+    const drain = awaitCoordinatedDocumentMutationsForDocuments([key]);
+    for (let round = 2; round <= 50; round++) {
+      const next = queue(round === 2);
+      await finish();
+      finish = next;
+    }
+    await finish();
+    const error = await drain.catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error).toMatchObject({
+      name: "AggregateError",
+      message: "Scoped document mutations did not reach quiescence",
+      errors: [failure],
+    });
+    expect(error).toBeInstanceOf(DocumentQuiescenceLimitError);
+  });
+
+  it("列が空になった後の失敗は上限の型にしない", async () => {
+    const { awaitCoordinatedDocumentMutationsForDocuments } =
+      await import("./documentSaveCoordinator");
+    const failure = new Error("save failed");
+    const saved = runCoordinatedDocumentSave(key, async () => {
+      throw failure;
+    });
+    const drain = awaitCoordinatedDocumentMutationsForDocuments([key]);
+    await expect(saved).rejects.toBe(failure);
+    await expect(drain).rejects.toMatchObject({
+      constructor: AggregateError,
+      message: "One or more scoped document mutations failed",
+      errors: [failure],
+    });
+  });
+});

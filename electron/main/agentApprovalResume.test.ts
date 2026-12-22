@@ -1,5 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_APPROVAL_CHANGED_EVENT } from "../shared/agentApprovalChannel.js";
+import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalResume } from "./agentApprovalResume.js";
@@ -183,6 +184,14 @@ async function fixture() {
 }
 
 describe("agentApprovalResume", () => {
+  it("再表示の交換に承認カードを作る関数を渡す", async () => {
+    const f = await fixture();
+    await expect(f.submit()).resolves.toEqual(opened);
+    expect(f.createExchange.mock.calls[0][1].buildCard).toBe(
+      buildAgentApprovalCard,
+    );
+  });
+
   it("opens the saved card and hands off approval once after begin", async () => {
     const f = await fixture();
     const prepareCapability = vi.spyOn(

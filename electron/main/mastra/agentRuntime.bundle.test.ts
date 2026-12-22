@@ -19,6 +19,10 @@ import {
 import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
 import { MASTRA_UI_TOOL_NAMES } from "../../shared/mastraUiToolDefinitions.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
+import {
+  SESSION_PLAN_READ_TOOL_NAME,
+  SESSION_PLAN_UPDATE_TOOL_NAME,
+} from "../../shared/sessionPlanTools.js";
 import { createPerCodePointTokenizer } from "../../shared/mastraRead/tokenizer.testSupport.js";
 import { createMastraAgentLoader } from "../mastraAgentLoader.js";
 import { createMastraEnvPin } from "../mastraEnv.js";
@@ -407,11 +411,16 @@ describe("the real Agent in the third bundle", () => {
 
 describe("the runtime tool allow-list (DR-MP3-14, layer 2)", () => {
   it("matches the M4 and MP-5 shared names, and a tool outside it is refused by name", () => {
+    // 手順の読み（get_session_plan）と書込み（update_session_plan）を足した。それ以外の並びは変えない。
     expect([...MASTRA_AGENT_TOOL_ALLOWLIST]).toEqual([
       ...M4_READ_TOOL_NAMES,
       ...MASTRA_UI_TOOL_NAMES,
+      SESSION_PLAN_READ_TOOL_NAME,
+      SESSION_PLAN_UPDATE_TOOL_NAME,
       ...MASTRA_AGENT_WRITE_TOOL_NAMES,
     ]);
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).toContain("get_session_plan");
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).toContain("update_session_plan");
     expect(
       MASTRA_AGENT_TOOL_ALLOWLIST.some((name) =>
         name.includes("identity_correction"),

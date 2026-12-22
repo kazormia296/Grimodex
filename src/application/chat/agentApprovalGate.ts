@@ -52,6 +52,8 @@ const defaultDeps: ApprovalGateDeps = {
 };
 
 type GateMessage =
+  | "eventFieldLocked"
+  | "eventNoChange"
   | "tooLarge"
   | "notOpened"
   | "notChecked"
@@ -179,6 +181,10 @@ export async function runApprovalGate(
     case "aborted":
       return aborted();
     case "refused":
+      if (decision.reason === "event_field_locked")
+        return failure("eventFieldLocked");
+      if (decision.reason === "event_no_change")
+        return failure("eventNoChange");
       if (
         decision.reason === "policy" ||
         decision.reason === "input_unsupported"

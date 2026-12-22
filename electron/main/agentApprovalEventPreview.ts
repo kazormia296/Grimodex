@@ -194,7 +194,18 @@ export async function readAgentApprovalEventPreview(
     hooks?.assertLive?.();
   }
 
-  if (!isRecord(preview) || preview.status !== "preview") return;
+  if (!isRecord(preview)) return;
+  if (toolName === "update_event" && preview.status === "no-change") {
+    return { refLabels: new Map(), updateRefusal: "event_no_change" };
+  }
+  if (preview.status !== "preview") return;
+  if (
+    toolName === "update_event" &&
+    preview.classification === "locked" &&
+    preview.eventVersion === event?.version
+  ) {
+    return { refLabels: new Map(), updateRefusal: "event_field_locked" };
+  }
   if (
     toolName !== "create_event" &&
     (preview.classification !== "allow" ||
