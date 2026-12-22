@@ -1,5 +1,6 @@
 //! Native-owned SessionTasks storage and rules.
 
+mod command;
 mod links;
 mod read;
 mod rules;
@@ -9,11 +10,14 @@ mod store_tests;
 mod tests;
 mod write;
 
+pub use command::session_work_main;
+pub(crate) use links::record_prose_outcome_in_tx;
 pub use links::{main_complete_applied_proposal, main_record_task_link, LinkRecord};
 pub use read::{
     list_project_plans, read_session_plan, SessionPlan, SessionTask, StoredLinkValue, TaskLink,
 };
 pub use rules::{assess_completion, evidence_from_links, is_valid_effect_outcome, transition};
+pub(crate) use write::validate_id;
 pub use write::{
     add_tasks, agent_raise_expects_write, agent_set_task_status, author_close_plan,
     author_delete_plan, author_delete_task, author_edit_task, author_set_task_status,
@@ -94,6 +98,7 @@ string_enum!(LinkOutcome {
     Unknown => "unknown",
     Proposed => "proposed",
     Applied => "applied",
+    Reverted => "reverted",
 });
 
 /// Facts about task-linked calls used to assess completion.

@@ -15,6 +15,11 @@ pub mod params;
 #[cfg(test)]
 mod mastra_wire_parity_tests;
 
+// build.rs と同じ一件ごとの検査を、試験でも読む（手順の効果 plan が名指しの 1 本だけに付くこと）。
+#[cfg(test)]
+#[path = "../tool_manifest_rules.rs"]
+mod tool_manifest_rules;
+
 include!(concat!(env!("OUT_DIR"), "/agent_tool_manifest.rs"));
 
 // チャット送信パラメータ準備の pure helper（Tauri / napi 共用）を crate root へ
@@ -7263,6 +7268,13 @@ mod tests {
     }
 
     #[test]
+    fn session_tasks_are_not_hermes_read_tools() {
+        for name in ["get_session_plan", "update_session_plan"] {
+            assert!(!HERMES_READ_ONLY_TOOL_NAMES.contains(&name));
+        }
+    }
+
+    #[test]
     fn hermes_allowed_tool_names_drops_mutating_tools() {
         let tool = |n: &str| AgentToolDef {
             name: n.to_string(),
@@ -7510,6 +7522,8 @@ mod tests {
             "update_codex_entry",
             "update_event",
             "update_foreshadow",
+            // 手順の道具（2026-12-20 の決定）。main が実行し、Hermes の本文の経路から遮断する。
+            "update_session_plan",
             "run_app_command",
             "apply_layout_preset",
         ];
@@ -8821,6 +8835,47 @@ mod tests {
         assert_eq!(body["system"][1]["text"], "latest-agent-state");
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "max");
+    }
+
+    #[test]
+    fn anthropic_agent_body_keeps_tool_input_schema_keywords_verbatim() {
+        // The session-plan update definition sends JSON Schema keywords (maxItems,
+        // nested additionalProperties). The TS side sends `inputSchema`; it must reach
+        // `input_schema` of the request body unchanged. Whether the API accepts these
+        // keywords needs a live call and is not checked here.
+        let settings = AiSettings::default();
+        let params = anthropic_audit_test_params(&settings, "claude-sonnet-4-6");
+        let messages = vec![AgentMessage::User {
+            content: "update the plan".to_string(),
+        }];
+        let input_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                        "type": "object",
+                        "properties": { "title": { "type": "string" } },
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }
+                },
+                "expectedPlanVersion": { "type": "integer", "minimum": 0 }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        });
+        let definition: AgentToolDef = serde_json::from_value(serde_json::json!({
+            "name": "update_session_plan",
+            "description": "Change the plan.",
+            "inputSchema": input_schema.clone(),
+        }))
+        .expect("the wire tool definition deserializes");
+        let body = build_anthropic_agent_body(&params, &messages, &[definition]);
+
+        assert_eq!(body["tools"][0]["name"], "update_session_plan");
+        assert_eq!(body["tools"][0]["input_schema"], input_schema);
     }
 
     #[test]

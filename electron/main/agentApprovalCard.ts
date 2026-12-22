@@ -51,11 +51,16 @@ export interface AgentApprovalForeshadowBefore {
   readonly abandoned: boolean;
 }
 
+export type AgentApprovalUpdateRefusal =
+  | "event_field_locked"
+  | "event_no_change";
+
 export type AgentApprovalCardFacts = {
   readonly refLabels: AgentApprovalRefLabels;
   readonly codexBefore?: AgentApprovalCodexBefore;
   readonly foreshadowBefore?: AgentApprovalForeshadowBefore;
   readonly eventPreview?: unknown;
+  readonly updateRefusal?: AgentApprovalUpdateRefusal;
   readonly eventDelete?: Omit<
     AgentApprovalEventDeleteCardFacts,
     "eventId" | "refLabels"
@@ -69,7 +74,10 @@ export type AgentApprovalCardResult =
   | { readonly kind: "card"; readonly card: AgentApprovalCard }
   | {
       readonly kind: "refused";
-      readonly reason: "input_unsupported" | "request_too_large";
+      readonly reason:
+        | "input_unsupported"
+        | "request_too_large"
+        | AgentApprovalUpdateRefusal;
     };
 
 type BeforeFields = Partial<

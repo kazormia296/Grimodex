@@ -97,6 +97,8 @@ export class StaleRetiredDocumentSaveError extends Error {
   }
 }
 
+export class DocumentQuiescenceLimitError extends AggregateError {}
+
 // 置き場は saveErrors.ts（useAutoSave が判別するため）。既存の import 先を保つ。
 export { DocumentMutationLeaseActiveError };
 
@@ -189,7 +191,7 @@ export async function awaitCoordinatedDocumentMutationsForDocuments(
       if (result.status === "rejected") failures.push(result.reason);
     }
   }
-  throw new AggregateError(
+  throw new DocumentQuiescenceLimitError(
     failures,
     "Scoped document mutations did not reach quiescence",
   );

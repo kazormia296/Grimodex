@@ -39,6 +39,8 @@ export type AgentApprovalRefusalReason =
   | "duplicate"
   | "policy"
   | "input_unsupported"
+  | "event_field_locked"
+  | "event_no_change"
   | "target_unreadable"
   | "target_changed"
   | "model_version_mismatch"
