@@ -963,15 +963,16 @@ describe("legacy の台帳更新", () => {
     }
 
     it.each(protectedCases)(
-      "%s は明示した許可で一度だけ束縛でき、SQL NULL では束縛できない（%s、%j）",
+      "%s は必要な軸の許可だけで一度束縛でき、その軸の拒否と SQL NULL では束縛できない（%s、%j）",
       async (tool, method, input, wire) => {
-        for (const allowed of [true, false]) {
+        const structure = tool === "apply_ai_tree_plan";
+        for (const [row, allowed] of [
+          [policyRow(structure, true, !structure), true],
+          [policyRow(!structure, true, structure), false],
+          [nativeDbReadResult([{ ai_policy: null }]), false],
+        ] as const) {
           const f = await direct([tool, method, input, wire]);
-          f.dbExecute.mockResolvedValueOnce(
-            allowed
-              ? policyRow(true, true)
-              : nativeDbReadResult([{ ai_policy: null }]),
-          );
+          f.dbExecute.mockResolvedValueOnce(row);
           const bound = await f.bind();
           if (allowed) expect(bound).not.toBeNull();
           else expect(bound).toBeNull();
