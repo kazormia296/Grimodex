@@ -137,13 +137,41 @@ export function useEditorPaneInlineAi({
           );
         }
       : undefined;
+  const acquireSplit = (stop: (expired: boolean) => void) => {
+    const hold = acquireForStart?.();
+    if (!hold || typeof hold === "string")
+      return hold === null ? "deferred" : hold;
+    // 後続の保持が解放理由を上書きする前に、この押下の終了だけを拾う。
+    let saved = false;
+    const unsubscribe = useProseStagingStore.subscribe((next) => {
+      if (next.reproposalHold === hold) return;
+      unsubscribe();
+      const reason = next.lastReleaseReason;
+      if (
+        reason === "left-scene" ||
+        reason === "scope-changed" ||
+        reason === "workspace-reset" ||
+        reason === "save-failed" ||
+        reason === "expired" ||
+        (saved && reason === "shown")
+      )
+        stop(reason === "expired");
+    });
+    return {
+      release: hold.release,
+      waiting() {
+        saved = true;
+        return !!useProseStagingStore.getState().reproposalHold;
+      },
+    };
+  };
   const inlineAiDiff = useInlineAiDiff(
     dbNativeEditor,
     groupIndex,
     inlineAiProjection,
     splitSceneKey,
     prepareSinglePaneStart &&
-      Object.assign(prepareSinglePaneStart, { acquireSplit: acquireForStart }),
+      Object.assign(prepareSinglePaneStart, { acquireSplit }),
   );
   const { generate, retry, showProvidedText } = inlineAiDiff;
   // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを

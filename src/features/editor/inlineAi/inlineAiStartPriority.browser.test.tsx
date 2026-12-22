@@ -665,33 +665,194 @@ it.each([
   },
 );
 
+async function splitPane() {
+  const pane = await acceptProposal(true);
+  // 同じ場面を両面に表示する条件だけを固定する。
+  vi.mocked(repairTabGroups).mockImplementation((_prev, next) => next);
+  act(() => {
+    useTabStore.setState({
+      secondaryTabs: useTabStore.getState().tabs,
+      secondaryActiveTabId: scope.sceneId,
+      secondaryGroupOpen: true,
+      activeGroupIndex: 0,
+    });
+  });
+  const peer = render(
+    <EditorPane
+      nodeId={scope.sceneId}
+      contentType="scene"
+      groupIndex={1}
+      inputProjectionAuthority="workspace"
+      onFocus={() => {}}
+    />,
+  );
+  await waitFor(() =>
+    expect(getSplitSceneEditors(scope.documentKey)).toHaveLength(2),
+  );
+  vi.mocked(saveDocument).mockClear();
+  return { pane, peer };
+}
+
+it.each(["解放", "開始元の離脱"])(
+  "分割の deferred は別場面の保持を待つ（%s）",
+  async (end) => {
+    const { pane } = await splitPane();
+    const sceneId = "other-scene";
+    const hold = acquireReproposalPriority(
+      {
+        ...scope,
+        sceneId,
+        documentKey: encodeDocumentKey(documentKeyForEditor("scene", sceneId)),
+      },
+      proposal.stagingId,
+    )!;
+    const error = vi.spyOn(toast, "error");
+    await pressGenerate(pane.editor);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(saveDocument).not.toHaveBeenCalled();
+    expect(generateInlineAi).not.toHaveBeenCalled();
+    if (end === "開始元の離脱") pane.unmount();
+    expect(state().reproposalHold).toBe(hold);
+    act(() => hold.release("normal-save"));
+    if (end === "解放") {
+      await waitFor(() => expect(generateInlineAi).toHaveBeenCalledOnce());
+      expect(saveDocument).toHaveBeenCalledOnce();
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(generateInlineAi).not.toHaveBeenCalled();
+      expect(saveDocument).not.toHaveBeenCalled();
+    }
+    expect(error).not.toHaveBeenCalled();
+    expect(pane.writes).toEqual(["agent_apply_prose_stage"]);
+  },
+);
+
+it.each([
+  "shown",
+  "no-target",
+  "load-failed",
+  "suppressed",
+  "superseded",
+  "normal-save",
+  "scope-changed",
+  "expired",
+] as const)(
+  "分割の保持終了: %s",
+  async (reason) => {
+    const { pane } = await splitPane();
+    const error = vi.spyOn(toast, "error");
+    const info = vi.spyOn(toast, "info");
+    const read = gate();
+    load
+      .mockResolvedValueOnce(nextProposal)
+      .mockImplementationOnce(async () => {
+        await read.promise;
+        if (reason === "load-failed") throw new Error("再読に失敗");
+        return reason === "shown" ? nextProposal : null;
+      });
+    try {
+      await keyStart(pane.editor);
+      await pane.requested.promise;
+      const hold = state().reproposalHold!;
+      await act(async () => pane.reply.release());
+      expect(state().reproposalHold).toBe(hold);
+      expect(generateInlineAi).not.toHaveBeenCalled();
+      if (reason === "superseded") {
+        act(() => state().enqueue({ ...proposal, sceneId: "other-scene" }));
+      } else if (
+        reason === "suppressed" ||
+        reason === "normal-save" ||
+        reason === "scope-changed"
+      ) {
+        act(() => hold.release(reason));
+      } else if (reason === "expired") {
+        await waitFor(() => expect(state().reproposalHold).toBeNull(), {
+          timeout: 11_000,
+        });
+      }
+      await act(async () => read.release());
+      await waitFor(() => expect(state().lastReleaseReason).toBe(reason));
+      expect(state().reproposalHold).toBeNull();
+      if (
+        reason === "shown" ||
+        reason === "scope-changed" ||
+        reason === "expired"
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect(generateInlineAi).not.toHaveBeenCalled();
+        if (reason === "shown")
+          expect(useInlineAiStore.getState().stagingId).toBe(
+            nextProposal.stagingId,
+          );
+      } else {
+        await waitFor(() => expect(generateInlineAi).toHaveBeenCalledOnce());
+        expect(useInlineAiStore.getState().activeEditor).toBe(pane.editor);
+        expect(useInlineAiStore.getState().stagingId).toBeNull();
+      }
+      if (reason === "expired")
+        expect(error).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("inlineAi.saveNotConfirmed"),
+        );
+      else expect(error).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+      if (reason !== "shown") expect(saveDocument).toHaveBeenCalledOnce();
+      expect(pane.writes).toEqual([
+        "agent_apply_prose_stage",
+        "agent_revert_prose_stage",
+      ]);
+    } finally {
+      pane.reply.release();
+      read.release();
+    }
+  },
+  15_000,
+);
+
+it("分割の保持終了: save-failed", async () => {
+  const { pane } = await splitPane();
+  vi.mocked(saveDocument).mockRejectedValueOnce(new Error("保存に失敗"));
+  await keyStart(pane.editor);
+  await waitFor(() => expect(state().lastReleaseReason).toBe("save-failed"));
+  expect(state().reproposalHold).toBeNull();
+  expect(generateInlineAi).not.toHaveBeenCalled();
+  expect(saveDocument).toHaveBeenCalledOnce();
+  expect(pane.writes).toEqual(["agent_apply_prose_stage"]);
+});
+
+it("分割の相手が離れても保持を再照合し、対象なしなら一度生成する", async () => {
+  const { pane, peer } = await splitPane();
+  const read = gate();
+  load.mockImplementationOnce(async () => {
+    await read.promise;
+    return null;
+  });
+  try {
+    await keyStart(pane.editor);
+    await pane.requested.promise;
+    const hold = state().reproposalHold!;
+    peer.unmount();
+    act(() => useTabStore.setState({ secondaryGroupOpen: false }));
+    await act(async () => pane.reply.release());
+    expect(state().reproposalHold).toBe(hold);
+    expect(generateInlineAi).not.toHaveBeenCalled();
+    await act(async () => read.release());
+    await waitFor(() => expect(generateInlineAi).toHaveBeenCalledOnce());
+    expect(state().lastReleaseReason).toBe("no-target");
+    expect(saveDocument).toHaveBeenCalledTimes(2);
+    expect(pane.writes).toEqual([
+      "agent_apply_prose_stage",
+      "agent_revert_prose_stage",
+    ]);
+  } finally {
+    pane.reply.release();
+    read.release();
+  }
+});
+
 it.each(["相手", "開始元"])(
   "同じ場面の分割表示で%sが離れたときの再提示",
   async (leaving) => {
-    const pane = await acceptProposal(true);
-    // 同じ場面を両面に表示する条件だけを固定する。
-    vi.mocked(repairTabGroups).mockImplementation((_prev, next) => next);
-    act(() => {
-      useTabStore.setState({
-        secondaryTabs: useTabStore.getState().tabs,
-        secondaryActiveTabId: scope.sceneId,
-        secondaryGroupOpen: true,
-        activeGroupIndex: 0,
-      });
-    });
-    const peer = render(
-      <EditorPane
-        nodeId={scope.sceneId}
-        contentType="scene"
-        groupIndex={1}
-        inputProjectionAuthority="workspace"
-        onFocus={() => {}}
-      />,
-    );
-    await waitFor(() =>
-      expect(getSplitSceneEditors(scope.documentKey)).toHaveLength(2),
-    );
-    vi.mocked(saveDocument).mockClear();
+    const { pane, peer } = await splitPane();
     const read = gate();
     load.mockImplementation(async () => {
       await read.promise;

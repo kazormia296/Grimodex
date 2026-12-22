@@ -66,7 +66,10 @@ import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
 
 const SAVE_TIMEOUT_MS = 10_000;
 type SplitPriority = {
-  release(reason: "save-failed" | "scope-changed" | "suppressed"): void;
+  waiting(): boolean;
+  release(
+    reason: "save-failed" | "scope-changed" | "suppressed" | "expired",
+  ): void;
 };
 export type PrepareInlineAiSave = (
   canSave: () => boolean,
@@ -210,7 +213,9 @@ export function useInlineAiDiff(
 ) {
   const prepareRef = useRef<
     | (PrepareInlineAiSave & {
-        acquireSplit?: () => SplitPriority | "deferred" | null | undefined;
+        acquireSplit?: (
+          stop: (expired: boolean) => void,
+        ) => SplitPriority | "deferred" | undefined;
       })
     | undefined
   >(prepareSave);
@@ -381,12 +386,24 @@ export function useInlineAiDiff(
         });
       };
       if (splitKey && inputSnapshot) {
+        if (pendingStart.current) return;
         let hold: SplitPriority | undefined;
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const stop = (expired = false) => {
+          if (cancelled) return;
+          cancelled = true;
+          clearTimeout(timer);
+          if (pendingStart.current === stop) pendingStart.current = null;
+          if (expired) toast.error(i18next.t("inlineAi.saveNotConfirmed"));
+        };
         const failure = await prepareSplitInlineAi(
           editor,
           splitKey,
           () =>
+            !cancelled &&
             currentEditor.current === editor &&
+            projection?.documentKeyRef?.current === documentKey &&
             isProjectionCurrent(projection, projectionKey) &&
             isProjectionWritable(projection),
           () =>
@@ -399,15 +416,25 @@ export function useInlineAiDiff(
             !isAiFeatureBlockedByPolicy("bodyWrite") &&
             !isWriteRestrictedByLicense(),
           // 保持中は通常生成を始めず、取消通知を受けたペインに表示を任せる。
-          () => !!hold || start(),
+          () =>
+            hold?.waiting() ? "deferred" : !isBeatStreaming(editor) && start(),
           () => {
             if (hold) return true;
-            const priority = prepareRef.current?.acquireSplit?.();
-            if (priority === "deferred" || priority === null) return false;
+            const priority = prepareRef.current?.acquireSplit?.(stop);
+            if (priority) {
+              pendingStart.current = stop;
+              timer ??= setTimeout(() => {
+                stop(true);
+                hold?.release("expired");
+              }, SAVE_TIMEOUT_MS);
+            }
+            if (priority === "deferred") return priority;
             hold = priority;
             return true;
           },
         );
+        if (cancelled) return hold?.release("scope-changed");
+        stop();
         if (gridBusy) return;
         if (failure) {
           hold?.release(
