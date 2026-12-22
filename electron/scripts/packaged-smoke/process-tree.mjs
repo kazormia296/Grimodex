@@ -52,16 +52,14 @@ const defaultExec = (command, args, options) =>
 export function processesUnder(
   dir,
   platform = process.platform,
-  { proc = defaultProc, exec = defaultExec, realDir } = {},
+  { proc = defaultProc, exec = defaultExec, realDir, currentDir } = {},
 ) {
   const root = path.resolve(dir);
+  const roots = [...new Set([root, realDir, currentDir].filter(Boolean))];
   const inside = (file) => {
     if (typeof file !== "string" || !file) return false;
     const resolved = path.resolve(file);
-    return (
-      resolved.startsWith(root + path.sep) ||
-      (realDir && resolved.startsWith(realDir + path.sep))
-    );
+    return roots.some((base) => resolved.startsWith(base + path.sep));
   };
   try {
     if (platform === "linux") {
@@ -342,6 +340,7 @@ async function terminateOnce(
       ? owner.hasExited()
       : owner.closed() != null;
   const { xvfb = xvfbPaths(owner) } = owner;
+  const currentDir = xvfb ? realPath(owner.exeDir) : null;
   let appPid = null;
   if (xvfb?.app && xvfb.realDir) {
     // wrapper は本体が SIGTERM から 500 ms 以内に終了しない場合に限り強制終了する。起動途中なら少し待つ。
@@ -406,6 +405,7 @@ async function terminateOnce(
       ? use.processesUnder(owner.exeDir, owner.platform, {
           proc: use.proc,
           realDir: xvfb?.realDir,
+          currentDir,
         })
       : null;
   let groupGone = posix ? !groupStillAlive() : null;

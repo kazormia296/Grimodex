@@ -394,6 +394,28 @@ test(
 );
 
 test(
+  "Linux wrapper: symlink の切り替え先は残存の走査に使い、SIGTERM の送り先には使わない",
+  posixOnly,
+  async (t) => {
+    const { owner, deps, calls } = linuxWrapper();
+    const app = symlinkApp(t, owner);
+    owner.xvfb = { app, realDir: path.dirname(app) };
+    const nextDir = tempAppDir(t);
+    fs.unlinkSync(owner.exeDir);
+    fs.symlinkSync(nextDir, owner.exeDir);
+    const nextApp = path.join(nextDir, "grimodex");
+    fs.writeFileSync(nextApp, "");
+    deps.proc.exe = () => nextApp;
+    const other = process.pid + 1;
+    deps.proc.list = () => [String(other)];
+    const result = await terminateOwned(owner, { deps, settleMs: 0 });
+    assert.deepEqual(calls.filter(Array.isArray), [[owner.pid, "SIGTERM"]]);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.residual, [other]);
+  },
+);
+
+test(
   "Linux wrapper: exe が EACCES でも argv[0] が起動時の symlink の path なら残存とする",
   posixOnly,
   async (t) => {
