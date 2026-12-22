@@ -327,6 +327,14 @@ pub(crate) fn restore_semantic_binding_patch(
     Ok(next_version)
 }
 
+/// Redo は Undo 後の OCC 版ではなく、採用時の写しの版を復元する。
+pub(super) fn phase_snapshot_version(snapshot: &Value) -> anyhow::Result<i64> {
+    snapshot
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow::anyhow!("phase snapshot missing version"))
+}
+
 pub(crate) fn reapply_phase_create_snapshot(
     conn: &Connection,
     project_id: &str,
@@ -348,10 +356,7 @@ pub(crate) fn reapply_phase_create_snapshot(
     let summary = snapshot.get("summaryOverride").and_then(Value::as_str);
     let content = snapshot.get("contentOverride").and_then(Value::as_str);
     let context_mode = snapshot.get("contextModeOverride").and_then(Value::as_str);
-    let previous_version = snapshot.get("version").and_then(Value::as_i64).unwrap_or(0);
-    let replay_version = previous_version
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("phase version overflow during redo"))?;
+    let replay_version = phase_snapshot_version(snapshot)?;
 
     conn.execute(
         "INSERT INTO codex_entry_phases
@@ -614,16 +619,14 @@ mod tests {
             assert_eq!(restored["version"], 4);
             reapply_phase_patch(conn, "proj-1", "phase-1", &original, "t")?;
             let patched = current()?;
-            assert_eq!(patched["label"], "A");
-            assert_eq!(patched["version"], 5);
-            undo_created_phase(conn, "proj-1", "phase-1", 5)?;
+            assert_eq!(patched, original);
+            undo_created_phase(conn, "proj-1", "phase-1", 3)?;
             assert!(!conn
                 .prepare("SELECT 1 FROM codex_entry_phases WHERE id = 'phase-1'")?
                 .exists([])?);
             reapply_phase_create_snapshot(conn, "proj-1", &patched, "t")?;
             let created = current()?;
-            assert_eq!(created["label"], "A");
-            assert_eq!(created["version"], 6);
+            assert_eq!(created, original);
             Ok(())
         })
     }

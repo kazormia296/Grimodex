@@ -1,5 +1,6 @@
 //! Phase create / aggregate patch operations for narrative apply commits.
 
+use grimodex_core::summary_document::{normalize_summary_for_storage, SummaryOrigin};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -228,6 +229,10 @@ pub(crate) fn apply_phase_create_in_tx(
         ensure_definition_in_project(conn, project_id, &item.definition_id)?;
     }
 
+    let summary = payload
+        .summary_override
+        .as_deref()
+        .map(|value| normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, None));
     // Extraction slice: never invent content/context overrides.
     conn.execute(
         "INSERT INTO codex_entry_phases
@@ -239,7 +244,7 @@ pub(crate) fn apply_phase_create_in_tx(
             entry_id,
             payload.anchor_node_id,
             payload.label,
-            payload.summary_override,
+            summary,
             now,
         ],
     )?;
@@ -298,7 +303,7 @@ pub(crate) fn apply_phase_patch_in_tx(
         project_id,
         payload,
         &live_label,
-        live_summary.as_deref(),
+        live_summary,
         next_version,
         now,
     )?;
@@ -324,14 +329,16 @@ fn update_phase_row(
     project_id: &str,
     payload: &CodexPhasePatchPayload,
     live_label: &str,
-    live_summary: Option<&str>,
+    live_summary: Option<String>,
     next_version: i64,
     now: &str,
 ) -> rusqlite::Result<usize> {
     let next_label = payload.label.as_deref().unwrap_or(live_label);
     let next_summary = match &payload.summary {
         PhaseSummaryPatch::Leave => live_summary,
-        PhaseSummaryPatch::Set { value } => value.as_deref(),
+        PhaseSummaryPatch::Set { value } => value.as_deref().map(|value| {
+            normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, live_summary.as_deref())
+        }),
     };
 
     conn.execute(
@@ -422,7 +429,7 @@ mod tests {
                 "phaseId": "phase-2", "baseVersion": 5, "label": "D",
                 "summary": { "kind": "set", "value": "S3" }, "detailOverrides": []
             }))?;
-            let updated = update_phase_row(conn, "proj-1", &patch, "B", Some("S2"), 6, "t")?;
+            let updated = update_phase_row(conn, "proj-1", &patch, "B", Some("S2".into()), 6, "t")?;
             assert_eq!(updated, 0);
             assert_eq!(collect_phase_snapshot(conn, "phase-2")?, before);
             Ok(())
@@ -441,8 +448,39 @@ mod tests {
             assert_eq!(updated, 1);
             let after = collect_phase_snapshot(conn, "phase-1")?;
             assert_eq!(after["label"], "D");
-            assert_eq!(after["summaryOverride"], "S3");
+            assert_eq!(
+                after["summaryOverride"],
+                grimodex_core::summary_document::summary_doc_from_plain("S3")
+            );
             assert_eq!(after["version"], 4);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn phase_summary_plain_resend_leave_empty_and_inherit() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            seed_phases(conn)?;
+            let marked = r#"{ "type":"doc", "content":[{"type":"paragraph","content":[{"type":"text","text":"A","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#;
+            let empty = r#"{"type":"doc","content":[]}"#;
+            for (current, summary, expected) in [
+                (marked, json!({"kind":"leave"}), json!(marked)),
+                (marked, json!({"kind":"set","value":"A"}), json!(marked)),
+                ("A", json!({"kind":"set","value":"A"}), json!("A")),
+                (empty, json!({"kind":"set","value":""}), json!("")),
+                (marked, json!({"kind":"set","value":empty}), json!("")),
+                (marked, json!({"kind":"set","value":null}), Value::Null),
+            ] {
+                conn.execute(
+                    "UPDATE codex_entry_phases SET summary_override = ?1, version = 3 WHERE id = 'phase-1'",
+                    [current],
+                )?;
+                let patch = parse_phase_patch_payload(&json!({
+                    "phaseId":"phase-1", "baseVersion":3, "summary":summary, "detailOverrides":[]
+                }))?;
+                let result = apply_phase_patch_in_tx(conn, "proj-1", &patch, "t")?;
+                assert_eq!(result.after_snapshot["summaryOverride"], expected);
+            }
             Ok(())
         })
     }

@@ -27,8 +27,8 @@ use super::models::UndoCommitPayload;
 use super::nir_feed_canonical::{
     current_state, events_with_canonical_state, transitions_from_applied_states, FeedTransition,
 };
-use super::phase_operations::collect_phase_snapshot;
-use super::phase_snapshots::phase_version_in_project;
+use super::phase_operations::{collect_phase_snapshot, ensure_phase_id_available};
+use super::phase_snapshots::{phase_snapshot_version, phase_version_in_project};
 use super::phase_undo::{
     reapply_detail_value_create_snapshot, reapply_phase_create_snapshot,
     reapply_semantic_binding_create_snapshot, restore_detail_value_patch, restore_phase_patch,
@@ -1082,9 +1082,7 @@ pub(super) fn reapply_phase_patch(
     let summary = snapshot.get("summaryOverride").and_then(Value::as_str);
     let content = snapshot.get("contentOverride").and_then(Value::as_str);
     let context_mode = snapshot.get("contextModeOverride").and_then(Value::as_str);
-    let next = live_version
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("phase version overflow during redo"))?;
+    let next = phase_snapshot_version(snapshot)?;
     let updated = conn.execute(
         "UPDATE codex_entry_phases
             SET label = ?1,
@@ -1540,6 +1538,39 @@ fn preflight_redo_entity(
                     exists == 0,
                     "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' still exists before redo"
                 );
+            }
+        }
+        "codex_phase" => {
+            let target = &entity["snapshot"];
+            anyhow::ensure!(
+                target["id"] == entity_id,
+                "phase journal snapshot id mismatch"
+            );
+            let expected_version = phase_snapshot_version(entity)?;
+            match entity
+                .get("opKind")
+                .and_then(Value::as_str)
+                .unwrap_or("create")
+            {
+                "create" => {
+                    anyhow::ensure!(
+                        phase_snapshot_version(target)? == expected_version,
+                        "phase create journal version mismatch"
+                    );
+                    ensure_phase_id_available(conn, entity_id)?;
+                }
+                "patch" => {
+                    // Undo 後の版と子を含む生の写しを照合する。Feed の digest は概要の mark を区別しない。
+                    let before = &entity["beforeSnapshot"];
+                    anyhow::ensure!(
+                        phase_version_in_project(conn, entity_id, project_id).optional()?
+                            == Some(expected_version)
+                            && collect_phase_snapshot(conn, entity_id)? == *before,
+                        "NEX_COMMIT_PHASE_EDITED: phase '{entity_id}' changed after undo"
+                    );
+                    super::phase_undo::ensure_no_external_phase_dependencies(conn, entity_id)?;
+                }
+                other => anyhow::bail!("unsupported phase journal operation '{other}'"),
             }
         }
         "codex_relation" => {
