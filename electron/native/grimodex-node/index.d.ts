@@ -1147,6 +1147,8 @@ export declare class Backend {
   snippetUpdate(payload: any): Promise<string>
   /** OCC-guarded canonical Snippet delete. */
   snippetDelete(payload: any): Promise<string>
+  /** main 専用。NAPI_COMMANDS に載せない。 */
+  sessionWorkMain(payload: any): Promise<string>
   agentProposeSceneBody(payload: any): Promise<string>
   agentAcceptProseStage(payload: any): Promise<string>
   agentDiscardProseStage(payload: any): Promise<string>

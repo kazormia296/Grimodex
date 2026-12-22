@@ -166,10 +166,20 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // H2 U4：起動 JS の gzip の CI の値 1,245,361 B（4000ad9fe。master 62df90997 の上）に、master dfe28936d の +23 B を足した
   // 1,245,384 B を候補とし、absoluteMax を候補＋30 B（1,245,414 B）、allowance を absoluteMax − baseline（50,214）に合わせた。raw は変えない。
   // H2 の累計 4,730 B → 6,361 B／28,000 B（問295）。CI は push 後に確かめ、超えたら超過分をまた足す。
+  // H2 U4s（分割表示の生成と再試行の優先、待機中の通知、保存後の相手ペインの入力の通知）：起動 JS の gzip 実測
+  // 1,245,781 B（候補 f0125fa6c、/tmp の作業場。基点 d17c294fc は CI の 1,245,378 B に一致）。上限 1,245,414 B の
+  // 超過分 367 B に余り 30 B を足した 397 B だけを allowance・absoluteMax の gzip に足す（absoluteMax は候補＋30 B＝
+  // 1,245,811 B、allowance は absoluteMax − baseline＝50,611）。raw は上限の内側（候補 3,898,477 B）で、変えない。
+  // H2 の累計 6,361 B → 6,758 B／28,000 B（問295）。CI は push 後に確かめ、超えたら超過分をまた足す。
   // 年表の作者の開示場面の削除の判定：起動 JS の gzip 実測 1,243,815 B（基点 1,243,783 B、増分 +32 B）。
   // 上限 1,243,791 B の超過分 24 B に余り 30 B を足した 54 B だけを allowance・absoluteMax の gzip に足す。raw は変えない。
   // 非 H2 の共有の累計 1,067 B → 1,121 B／4,096 B。
-  allowance: { rawBytes: 109_988, gzipBytes: 50_214 },
+  // 画面 4 の保持パネルの部品と文（ja／en の externalWrite.merge、PR 3）：起動 JS の gzip 実測 1,246,069 B
+  // （候補 46116f075、/tmp の作業場。基点 b7c2d2676 の実測 1,245,781 B）。上限 1,245,811 B の超過分 258 B に
+  // 余り 30 B を足した 288 B だけを allowance・absoluteMax の gzip に足す（absoluteMax は候補＋30 B＝1,246,099 B、
+  // allowance は absoluteMax − baseline＝50,899）。raw は上限の内側（候補 3,899,422 B）で、変えない。
+  // 非 H2 の共有の累計 1,121 B → 1,409 B／4,096 B。
+  allowance: { rawBytes: 109_988, gzipBytes: 50_899 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -215,7 +225,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
   // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
   // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
-  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_245_414 },
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_246_099 },
 };
 // 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
 // 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は

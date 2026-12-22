@@ -1,6 +1,7 @@
 import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
 
+import packageJson from "../../../package.json";
 import type { ProjectAuthorshipReport } from "@/features/attribution/projectAuthorship";
 import type { ProvenanceDisclosureReport } from "@/features/attribution/provenance";
 import {
@@ -179,6 +180,7 @@ describe("AI audit bundle export", () => {
     expect(projectEvents).toHaveLength(PROJECT_EVENT_COUNT);
     expect(projectEvents.at(-1)?.sequence).toBe(PROJECT_EVENT_COUNT);
     expect(strFromU8(archive["ledger/workspace-events.jsonl"])).toBe("");
+    expect(manifest.appVersion).toBe(packageJson.version);
     expect(manifest.chains.project).toMatchObject({
       scopeId: "project:project-1",
       highWaterSequence: PROJECT_EVENT_COUNT,

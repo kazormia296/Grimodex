@@ -1564,6 +1564,7 @@ export function createMastraTurnOwner(
       // Native's dispatch precondition checks the same scope the rows are in.
       projectId: request.projectId,
       chatMessageId: request.chatMessageId,
+      operationId: request.turnId,
       expectedWorkspacePath: workspacePath,
       randomUUID,
     });

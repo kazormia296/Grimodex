@@ -15725,6 +15725,28 @@ impl Backend {
         .await
     }
 
+    /// main 専用。NAPI_COMMANDS に載せない。
+    #[napi]
+    pub async fn session_work_main(&self, payload: serde_json::Value) -> Result<String> {
+        use grimodex_db::session_work::{session_work_main, SessionWorkError};
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _operation = state.begin_workspace_operation().map_err(AppError::Anyhow)?;
+            let mut payload = payload;
+            convert::normalize_integer_numbers(&mut payload);
+            with_db_state(&state.ws, |db| {
+                let response = session_work_main(db, payload).map_err(|error| match error {
+                    SessionWorkError::Database(_) => anyhow::anyhow!("database"),
+                    SessionWorkError::VersionConflict { .. } => anyhow::anyhow!("version-conflict"),
+                    other => anyhow::anyhow!(other.to_string()),
+                })?;
+                Ok(response.to_string())
+            })
+        })
+        .await
+    }
+
     #[napi]
     pub async fn agent_propose_scene_body(&self, payload: serde_json::Value) -> Result<String> {
         agent_write_cmd(
