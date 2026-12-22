@@ -391,7 +391,7 @@ function planWrite(
         op: "set_task_status_agent",
         taskId: input.taskId,
         expectedTaskVersion: input.expectedTaskVersion,
-        // 完了は作者だけが押す（問514）。AI の完了は確認待ちへ入れる。
+        // 完了は作者だけが押す。AI の完了は確認待ちへ入れる。
         status: input.status === "done" ? "review" : input.status,
         statusReason: input.statusReason,
       },
