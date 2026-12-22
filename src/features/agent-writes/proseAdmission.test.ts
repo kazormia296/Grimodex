@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { createProseAdmission, type ProseOwner } from "./proseAdmission";
+import {
+  createProseAdmission,
+  type AutoFacts,
+  type ProseOwner,
+} from "./proseAdmission";
 import { useProseStagingStore } from "./proseStagingStore";
 
 const owner = {
@@ -76,6 +80,10 @@ describe("prose admission", () => {
     expect(queue.update(retry, "checked")).toBeUndefined();
     expect(queue.release(display)).toBe(true);
     const later = queue.admit(owner, "scene", "id");
+    expect(later).toBeDefined();
+    expect(later!.attempt).toBeGreaterThan(display.attempt);
+    expect(queue.release(original)).toBe(false);
+    expect(queue.update(original, "checked")).toBeUndefined();
     expect(queue.release(display)).toBe(false);
     expect(queue.select(everyone)).toBe(later);
   });
@@ -603,5 +611,449 @@ describe("prose admission", () => {
     expect(queue.select(everyone)).toBeUndefined();
     expect(queue.reads()).toEqual([]);
     expect(queue.readMarks(owner, "scene", "id").readUnknown).toBe(false);
+  });
+});
+
+const auto: AutoFacts = {
+  enabled: true,
+  appliable: true,
+  deferred: false,
+  stale: false,
+  sourceAllowsAuto: true,
+};
+const noDecisionMarks = { inputSinceAdmission: false, unapplied: false };
+const noReadMarks = {
+  inputOverlap: false,
+  possibleReadOverlap: false,
+  readUnknown: false,
+};
+
+describe("prose decisions", () => {
+  it.each([
+    "enabled",
+    "appliable",
+    "deferred",
+    "stale",
+    "sourceAllowsAuto",
+  ] as const)(
+    "uses every automatic condition before choosing manual review (%s)",
+    (key) => {
+      const queue = createProseAdmission(() => owner);
+      const wait = queue.admit(owner, "s", "1")!;
+      const facts = { ...auto, [key]: !auto[key] };
+      expect(queue.decide(wait, auto)).toBe("auto");
+      expect(queue.decide(wait, facts)).toBe("read");
+      expect(queue.claimAuto(wait, facts)).toBeUndefined();
+      const checked = queue.update(wait, "checked")!;
+      expect(queue.decide(checked, facts)).toBe("manual");
+      expect(queue.claimAuto(checked, facts)).toBeUndefined();
+      const claim = queue.claimAuto(checked, auto)!;
+      expect(claim).toBeDefined();
+      expect(queue.recheckAuto(claim, facts)).toBe(false);
+      expect(queue.recheckAuto(claim, auto)).toBe(true);
+    },
+  );
+
+  it("keeps a waiting row manual after input in its scene", () => {
+    const queue = createProseAdmission(() => owner);
+    const row = rowRange("s", "1");
+    const wait = queue.admit(owner, "s", "1")!;
+    const other = queue.admit(owner, "other", "1")!;
+    queue.setSceneInputActive(owner, "s", true);
+    expect(queue.decide(wait, auto)).toBe("wait");
+    expect(queue.decide(other, auto)).toBe("auto");
+    queue.setSceneInputActive(owner, "s", false);
+    expect(queue.decide(wait, auto)).toBe("read");
+    const checked = queue.update(wait, "checked")!;
+    expect(queue.decide(checked, auto)).toBe("manual");
+    expect(queue.admit(owner, "s", "1")).toBe(checked);
+    expect(queue.decide(checked, auto)).toBe("manual");
+    const read = queue.beginRead(owner, row)!;
+    expect(queue.completeRead(read, row, [row])).toEqual([checked]);
+    expect(queue.decide(checked, auto)).toBe("manual");
+    expect(queue.release(checked)).toBe(true);
+    expect(queue.decide(queue.admit(owner, "s", "1")!, auto)).toBe("read");
+    expect(queue.decide(other, auto)).toBe("auto");
+  });
+
+  it("requires another row check when input ends after the last one", () => {
+    const queue = createProseAdmission(() => owner);
+    const facts = { ...auto, deferred: true };
+    let wait = queue.update(queue.admit(owner, "s", "1")!, "checked")!;
+    expect(queue.decide(wait, facts)).toBe("manual");
+    for (const during of [false, true]) {
+      queue.setSceneInputActive(owner, "s", true);
+      if (during) wait = queue.update(wait, "checked")!;
+      expect(queue.decide(wait, facts)).toBe("wait");
+      queue.setSceneInputActive(owner, "s", false);
+      expect(queue.decide(wait, facts)).toBe("read");
+      wait = queue.update(wait, "checked")!;
+      expect(queue.decide(wait, facts)).toBe("manual");
+    }
+    for (const change of ["newAttempt", "newDisplay", "release"] as const) {
+      const earlier = wait;
+      if (change === "release") {
+        expect(queue.release(wait)).toBe(true);
+        wait = queue.admit(owner, "s", "1")!;
+      } else {
+        wait = queue.update(wait, change)!;
+        expect(wait.checked).toBe(true);
+      }
+      expect(queue.decide(earlier, facts)).toBeUndefined();
+      expect(queue.decide(wait, facts)).toBe("read");
+      wait = queue.update(wait, "checked")!;
+      const read = queue.beginRead(owner, projectRange)!;
+      const [same] = queue.completeRead(read, projectRange, [
+        rowRange("s", "1"),
+      ])!;
+      expect(same).toBe(wait);
+      expect(queue.decide(same, facts)).toBe("manual");
+    }
+  });
+
+  it.each(["empty", "another row", "endRead", "failRead"])(
+    "keeps a possible read overlap after the pending read ends (%s)",
+    (end) => {
+      const queue = createProseAdmission(() => owner);
+      const read = queue.beginRead(owner, projectRange)!;
+      const early = queue.admit(owner, "s", "early")!;
+      queue.setSceneInputActive(owner, "s", true);
+      queue.setSceneInputActive(owner, "s", false);
+      const wait = queue.admit(owner, "s", "1")!;
+      const silent = queue.admit(owner, "s", "2")!;
+      expect(queue.decide(wait, auto)).toBe("read");
+      expect(queue.decide(early, auto)).toBe("read");
+      if (end === "endRead" || end === "failRead") {
+        expect(queue[end](read)).toBe(true);
+      } else {
+        const rows = end === "empty" ? [] : [rowRange("s", "3")];
+        expect(queue.completeRead(read, projectRange, rows)).toHaveLength(
+          rows.length,
+        );
+      }
+      for (const row of [wait, silent, early]) {
+        expect(
+          queue.readMarks(owner, "s", row.stagingId).possibleReadOverlap,
+        ).toBe(true);
+        expect(queue.decide(row, auto)).toBe("read");
+      }
+      if (end === "failRead") {
+        const later = queue.admit(owner, "s", "later")!;
+        expect(queue.readMarks(owner, "s", "later")).toEqual({
+          ...noReadMarks,
+          readUnknown: true,
+        });
+        expect(queue.decide(later, auto)).toBe("read");
+        expect(queue.finish(owner, "s", "later")).toBe(true);
+        expect(queue.decide(queue.admit(owner, "s", "later")!, auto)).toBe(
+          "read",
+        );
+      }
+    },
+  );
+
+  it.each(["no input", "another scene", "another row", "after input"])(
+    "leaves a row automatic when pending reads cannot overlap it (%s)",
+    (scope) => {
+      const queue = createProseAdmission(() => owner);
+      const scene = scope === "another scene" ? "other" : "s";
+      const input = () => {
+        queue.setSceneInputActive(owner, scene, true);
+        queue.setSceneInputActive(owner, scene, false);
+      };
+      if (scope === "after input") input();
+      const read = queue.beginRead(owner, projectRange)!;
+      if (scope === "another row")
+        expect(queue.narrowRead(read, [rowRange("s", "2")])).toBe(true);
+      if (scope === "another scene" || scope === "another row") input();
+      const wait = queue.admit(owner, "s", "1")!;
+      expect(queue.decide(wait, auto)).toBe("auto");
+      expect(queue.readMarks(owner, "s", "1")).toEqual(noReadMarks);
+    },
+  );
+
+  it("admits one automatic attempt for each row", () => {
+    const queue = createProseAdmission(() => owner);
+    for (const first of [0, 1]) {
+      const id = String(first);
+      const row = rowRange("s", id);
+      const read = queue.beginRead(owner, row)!;
+      const direct = queue.admit(owner, "s", id)!;
+      const [delivered] = queue.completeRead(read, row, [row])!;
+      const waits = [direct, delivered];
+      const claim = queue.claimAuto(waits[first], auto)!;
+      expect(claim).toBeDefined();
+      expect(claim.wait.attempt).toBeGreaterThan(direct.attempt);
+      expect(queue.claimAuto(waits[1 - first], auto)).toBeUndefined();
+      const selected = queue.select((wait) => wait.stagingId === id)!;
+      for (const current of [selected, queue.admit(owner, "s", id)!]) {
+        expect(current).toBe(claim.wait);
+        expect(queue.decide(current, auto)).toBe("running");
+        expect(queue.claimAuto(current, auto)).toBeUndefined();
+      }
+      expect(queue.recheckAuto({ ...claim }, auto)).toBe(false);
+      expect(queue.settleAuto({ ...claim }, "finished")).toBe(false);
+      expect(queue.recheckAuto(claim, auto)).toBe(true);
+    }
+  });
+
+  it("ignores the end of an earlier attempt", () => {
+    const queue = createProseAdmission(() => owner);
+    const wait = queue.admit(owner, "s", "1")!;
+    const first = queue.claimAuto(wait, auto)!;
+    expect(first).toBeDefined();
+    expect(queue.settleAuto(first, "released")).toBe(true);
+    const second = queue.claimAuto(first.wait, auto)!;
+    expect(second).toBeDefined();
+    for (const outcome of ["finished", "unapplied", "released"] as const) {
+      expect(queue.settleAuto(first, outcome)).toBe(false);
+      expect(queue.recheckAuto(second, auto)).toBe(true);
+      expect(queue.decisionMarks(owner, "s", "1").unapplied).toBe(false);
+    }
+    expect(queue.decide(wait, auto)).toBeUndefined();
+    expect(queue.decide(first.wait, auto)).toBeUndefined();
+  });
+
+  it.each([
+    ["neither", false, false],
+    ["input", true, false],
+    ["unapplied", false, true],
+    ["both", true, true],
+  ] as const)(
+    "keeps input and unapplied marks independent (%s)",
+    (_, inputSinceAdmission, unapplied) => {
+      const queue = createProseAdmission(() => owner);
+      const claim = queue.claimAuto(queue.admit(owner, "s", "1")!, auto)!;
+      expect(claim).toBeDefined();
+      expect(
+        queue.settleAuto(claim, unapplied ? "unapplied" : "released"),
+      ).toBe(true);
+      if (inputSinceAdmission) {
+        queue.setSceneInputActive(owner, "s", true);
+        queue.setSceneInputActive(owner, "s", false);
+      }
+      expect(queue.decisionMarks(owner, "s", "1")).toEqual({
+        inputSinceAdmission,
+        unapplied,
+      });
+      const manual = inputSinceAdmission || unapplied;
+      expect(queue.decide(claim.wait, auto)).toBe(manual ? "read" : "auto");
+      const checked = queue.update(claim.wait, "checked")!;
+      expect(queue.decide(checked, auto)).toBe(manual ? "manual" : "auto");
+    },
+  );
+
+  it.each(["active", "ended"])(
+    "ends an overlapped attempt without an unapplied mark (%s)",
+    (input) => {
+      const queue = createProseAdmission(() => owner);
+      const claim = queue.claimAuto(queue.admit(owner, "s", "1")!, auto)!;
+      expect(claim).toBeDefined();
+      const read = input === "active" && queue.beginRead(owner, projectRange)!;
+      queue.setSceneInputActive(owner, "s", true);
+      if (input === "ended") queue.setSceneInputActive(owner, "s", false);
+      expect(queue.recheckAuto(claim, auto)).toBe(false);
+      expect(queue.readMarks(owner, "s", "1").possibleReadOverlap).toBe(
+        input === "active",
+      );
+      if (read) expect(queue.endRead(read)).toBe(true);
+      expect(queue.decide(claim.wait, auto)).toBe("running");
+      expect(queue.settleAuto(claim, "unapplied")).toBe(true);
+      expect(queue.decisionMarks(owner, "s", "1")).toEqual({
+        inputSinceAdmission: true,
+        unapplied: false,
+      });
+      expect(queue.decide(claim.wait, auto)).toBe(
+        input === "ended" ? "read" : "wait",
+      );
+    },
+  );
+
+  it("keeps an unapplied row manual throughout the publication", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const claim = queue.claimAuto(queue.admit(owner, "s", "1")!, auto)!;
+    expect(claim).toBeDefined();
+    expect(queue.settleAuto(claim, "unapplied")).toBe(true);
+    const check = () => {
+      const wait = queue.select(everyone)!;
+      expect(queue.claimAuto(wait, auto)).toBeUndefined();
+      expect(queue.decisionMarks(owner, "s", "1").unapplied).toBe(true);
+      expect(queue.decide(wait, auto)).toBe(wait.checked ? "manual" : "read");
+    };
+    check();
+    const checked = queue.update(claim.wait, "checked")!;
+    expect(queue.admit(owner, "s", "1")).toBe(checked);
+    check();
+    const read = queue.beginRead(owner, projectRange)!;
+    expect(
+      queue.completeRead(read, projectRange, [rowRange("s", "1")]),
+    ).toEqual([checked]);
+    check();
+    expect(queue.release(checked)).toBe(true);
+    expect(queue.decisionMarks(owner, "s", "1").unapplied).toBe(true);
+    queue.admit(owner, "s", "1");
+    check();
+    current = null;
+    queue.discardStale();
+    expect(queue.decisionMarks(owner, "s", "1")).toEqual(noDecisionMarks);
+    current = { ...owner };
+    check();
+    queue.discardStale();
+    check();
+  });
+
+  it("starts the next publication without earlier marks or attempts", () => {
+    let current = owner;
+    const queue = createProseAdmission(() => current);
+    for (const next of [
+      { ...owner, publication: 2 },
+      { ...owner, projectId: "B", publication: 2 },
+      { ...owner, publication: 3 },
+      { ...owner, publication: 3, openRevision: 2 },
+    ]) {
+      const previous = current;
+      const old = queue.claimAuto(queue.admit(previous, "s", "1")!, auto)!;
+      expect(old).toBeDefined();
+      const other = queue.claimAuto(queue.admit(previous, "s", "2")!, auto)!;
+      expect(other).toBeDefined();
+      expect(queue.settleAuto(other, "unapplied")).toBe(true);
+      queue.setSceneInputActive(previous, "s", true);
+      current = next;
+      const fresh = queue.admit(current, "s", "1")!;
+      expect(queue.decide(fresh, auto)).toBe("auto");
+      expect(queue.decide(queue.admit(current, "s", "2")!, auto)).toBe("auto");
+      const claim = queue.claimAuto(fresh, auto)!;
+      expect(claim).toBeDefined();
+      for (const discard of [false, true]) {
+        if (discard) queue.discardStale();
+        expect(queue.decide(old.wait, auto)).toBeUndefined();
+        expect(queue.finish(previous, "s", "1")).toBe(false);
+        expect(queue.settleAuto(old, "unapplied")).toBe(false);
+        expect(queue.recheckAuto(claim, auto)).toBe(true);
+        expect(queue.decisionMarks(current, "s", "1")).toEqual(noDecisionMarks);
+      }
+      expect(queue.settleAuto(claim, "released")).toBe(true);
+    }
+  });
+
+  it("finishes a row for reads that started earlier", () => {
+    const queue = createProseAdmission(() => owner);
+    const row = rowRange("s", "1");
+    const other = rowRange("s", "2");
+    const before = queue.nextSequence(owner)!;
+    const claim = queue.claimAuto(queue.admit(owner, "s", "1")!, auto)!;
+    expect(claim).toBeDefined();
+    expect(queue.settleAuto(claim, "unapplied")).toBe(true);
+    const overlap = queue.beginRead(owner, row)!;
+    expect(overlap.start).toBe(before + 1);
+    const earlier = queue.beginRead(owner, projectRange)!;
+    queue.setSceneInputActive(owner, "s", true);
+    queue.setSceneInputActive(owner, "s", false);
+    expect(queue.completeRead(overlap, row, [row])).toEqual([claim.wait]);
+    expect(queue.readMarks(owner, "s", "1").inputOverlap).toBe(true);
+    expect(queue.decisionMarks(owner, "s", "1").unapplied).toBe(true);
+    expect(queue.finish(owner, "s", "1")).toBe(true);
+    expect(queue.select(everyone)).toBeUndefined();
+    expect(queue.readMarks(owner, "s", "1")).toEqual(noReadMarks);
+    expect(queue.decisionMarks(owner, "s", "1")).toEqual(noDecisionMarks);
+    expect(
+      queue.completeRead(earlier, projectRange, [row, other]),
+    ).toMatchObject([{ stagingId: "2" }]);
+    expect(queue.select((wait) => wait.stagingId === "1")).toBeUndefined();
+    expect(queue.readMarks(owner, "s", "1")).toEqual(noReadMarks);
+    const later = queue.beginRead(owner, row)!;
+    const [fresh] = queue.completeRead(later, row, [row])!;
+    expect(queue.decide(fresh, auto)).toBe("auto");
+    const boundary = queue.beginRead(owner, projectRange)!;
+    expect(queue.finish(owner, "s", "1")).toBe(true);
+    expect(queue.finish(owner, "s", "unseen")).toBe(true);
+    const direct = queue.admit(owner, "s", "1")!;
+    expect(queue.nextSequence(owner)).toBe(boundary.start + 1);
+    expect(
+      queue.completeRead(boundary, projectRange, [
+        row,
+        rowRange("s", "unseen"),
+      ]),
+    ).toEqual([]);
+    expect(queue.select((wait) => wait.stagingId === "1")).toBe(direct);
+    expect(queue.decisionMarks(owner, "s", "1")).toEqual(noDecisionMarks);
+    expect(queue.readMarks(owner, "s", "1")).toEqual(noReadMarks);
+    expect(queue.decide(direct, auto)).toBe("auto");
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it.each([
+    { outcome: "finished", input: "none" },
+    { outcome: "unapplied", input: "none" },
+    { outcome: "released", input: "active" },
+    { outcome: "released", input: "ended" },
+    { outcome: "unapplied", input: "ended" },
+  ] as const)(
+    "accepts attempt endings during a temporary unbind (%s)",
+    ({ outcome, input }) => {
+      let current: ProseOwner | null = owner;
+      const queue = createProseAdmission(() => current);
+      const claim = queue.claimAuto(queue.admit(owner, "s", "1")!, auto)!;
+      expect(claim).toBeDefined();
+      const other = queue.admit(owner, "s", "2")!;
+      const read = queue.beginRead(owner, projectRange)!;
+      current = null;
+      if (input !== "none") queue.setSceneInputActive(owner, "s", true);
+      if (input === "ended") queue.setSceneInputActive(owner, "s", false);
+      expect(queue.decide(claim.wait, auto)).toBeUndefined();
+      expect(queue.claimAuto(other, auto)).toBeUndefined();
+      expect(queue.recheckAuto(claim, auto)).toBe(false);
+      expect(queue.readMarks(owner, "s", "1")).toEqual(noReadMarks);
+      expect(queue.settleAuto(claim, outcome)).toBe(true);
+      expect(queue.decisionMarks(owner, "s", "1")).toEqual(noDecisionMarks);
+      expect(queue.endRead(read)).toBe(true);
+      current = owner;
+      if (outcome === "finished") {
+        expect(queue.select(everyone)).toBe(other);
+        expect(queue.decide(claim.wait, auto)).toBeUndefined();
+        expect(queue.claimAuto(claim.wait, auto)).toBeUndefined();
+        const fresh = queue.admit(owner, "s", "1")!;
+        expect(fresh.attempt).toBeGreaterThan(claim.wait.attempt);
+        expect(queue.decide(fresh, auto)).toBe("auto");
+      } else {
+        expect(queue.decisionMarks(owner, "s", "1")).toEqual({
+          inputSinceAdmission: input !== "none",
+          unapplied: outcome === "unapplied" && input === "none",
+        });
+        expect(queue.readMarks(owner, "s", "1").possibleReadOverlap).toBe(
+          input !== "none",
+        );
+        expect(queue.decide(claim.wait, auto)).toBe(
+          input === "active" ? "wait" : "read",
+        );
+      }
+    },
+  );
+
+  it("invalidates an open attempt when its row is finished elsewhere", () => {
+    const queue = createProseAdmission(() => owner);
+    const claim = queue.claimAuto(queue.admit(owner, "s", "1")!, auto)!;
+    expect(claim).toBeDefined();
+    expect(queue.recheckAuto(claim, auto)).toBe(true);
+    expect(queue.finish(owner, "s", "1")).toBe(true);
+    expect(queue.settleAuto(claim, "unapplied")).toBe(false);
+    expect(queue.recheckAuto(claim, auto)).toBe(false);
+    for (const change of ["release", "newAttempt", "newDisplay"] as const) {
+      const other = queue.claimAuto(queue.admit(owner, "s", change)!, auto)!;
+      expect(other).toBeDefined();
+      if (change === "release") expect(queue.release(other.wait)).toBe(true);
+      else expect(queue.update(other.wait, change)).toBeDefined();
+      expect(queue.recheckAuto(other, auto)).toBe(false);
+      if (change === "release") {
+        expect(queue.settleAuto(other, "released")).toBe(true);
+        expect(queue.select(everyone)).toBeUndefined();
+        continue;
+      }
+      const current = queue.admit(owner, "s", change)!;
+      expect(queue.decide(current, auto)).toBe("running");
+      expect(queue.settleAuto(other, "released")).toBe(true);
+      expect(queue.decide(current, auto)).toBe("auto");
+    }
   });
 });

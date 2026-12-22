@@ -4,9 +4,20 @@ import {
   createProseWaits,
   proseOwnerKey,
   type ProseOwner,
+  type ProseWait,
 } from "./proseStagingStore";
 
 export type { ProseOwner };
+export type AutoFacts = Readonly<{
+  enabled: boolean;
+  appliable: boolean;
+  deferred: boolean;
+  stale: boolean;
+  sourceAllowsAuto: boolean;
+}>;
+export type ProseDecision = "wait" | "running" | "read" | "manual" | "auto";
+export type AutoClaim = Readonly<{ wait: ProseWait }>;
+
 type ReadRange =
   | { kind: "project" }
   | { kind: "scene"; sceneId: string }
@@ -19,7 +30,19 @@ type ProseRead = Readonly<{
 }>;
 type ReadRow = { sceneId: string; stagingId: string };
 type ReadCoverage = { ranges: readonly ReadRange[]; settled: ReadRange[] };
-type ReadOverlap = { inputOverlap: boolean; possibleReadOverlap: boolean };
+type AdmittedRow = {
+  admitted: number;
+  wait: ProseWait | undefined;
+  checked?: { wait: ProseWait; sequence: number };
+  claim?: AutoClaim;
+  unapplied?: boolean;
+  inputOverlap?: boolean;
+  possibleReadOverlap?: boolean;
+};
+
+function rowKey({ sceneId, stagingId }: ReadRow) {
+  return JSON.stringify([sceneId, stagingId]);
+}
 
 function contains(outer: ReadRange, inner: ReadRange): boolean {
   if (outer.kind === "project") return true;
@@ -45,7 +68,9 @@ function covers(coverage: ReadCoverage, range: ReadRange): boolean {
 type PublicationReads = {
   sequence: number;
   input: Map<string, number | null>;
-  overlaps: Map<string, ReadOverlap>;
+  rows: Map<string, AdmittedRow>;
+  finished: Map<string, number>;
+  pendingRelease: ProseWait[];
   unknown: Map<string, ReadCoverage>;
 };
 
@@ -85,10 +110,20 @@ export function createProseAdmission(current = captureProseOwner) {
     return lastBoundKey;
   }
   const waits = createProseWaits(currentKey);
+  // An unbound finish can release its wait only after the same publication binds.
+  function resume() {
+    const key = currentKey();
+    const publication = key && publications.get(key);
+    if (publication && publication.pendingRelease.length) {
+      for (const wait of publication.pendingRelease) waits.release(wait);
+      publication.pendingRelease.length = 0;
+    }
+    return key;
+  }
   function publicationFor(
     owner: ProseOwner,
     allowUnbound = false,
-    boundKey = currentKey(),
+    boundKey = resume(),
   ) {
     const key = proseOwnerKey(owner);
     if (key !== (boundKey ?? (allowUnbound ? lastBoundKey : null))) return;
@@ -97,7 +132,9 @@ export function createProseAdmission(current = captureProseOwner) {
       publication = {
         sequence: 0,
         input: new Map(),
-        overlaps: new Map(),
+        rows: new Map(),
+        finished: new Map(),
+        pendingRelease: [],
         unknown: new Map(),
       };
       publications.set(key, publication);
@@ -123,11 +160,11 @@ export function createProseAdmission(current = captureProseOwner) {
   }
   function overlapsInput(
     publication: PublicationReads,
-    read: ProseRead,
+    start: number,
     sceneId: string,
   ) {
     const lastEnd = publication.input.get(sceneId);
-    return lastEnd === null || (lastEnd !== undefined && lastEnd > read.start);
+    return lastEnd === null || (lastEnd !== undefined && lastEnd > start);
   }
 
   function recordReadUnknown(
@@ -137,7 +174,7 @@ export function createProseAdmission(current = captureProseOwner) {
   ) {
     const ranges: ReadRange[] = [];
     for (const [sceneId] of publication.input) {
-      if (!overlapsInput(publication, read, sceneId)) continue;
+      if (!overlapsInput(publication, read.start, sceneId)) continue;
       const scene = { kind: "scene", sceneId } as const;
       if (covers(coverage, scene)) ranges.push(scene);
       else {
@@ -176,8 +213,187 @@ export function createProseAdmission(current = captureProseOwner) {
       endRead(read);
   }
 
+  function markPendingReads(
+    publication: PublicationReads,
+    row: AdmittedRow,
+    { sceneId, stagingId }: ReadRow,
+    source?: ProseRead,
+  ) {
+    if (row.possibleReadOverlap) return;
+    for (const [read, coverage] of reads) {
+      if (
+        read !== source &&
+        publications.get(proseOwnerKey(read.owner)) === publication &&
+        overlapsInput(publication, read.start, sceneId) &&
+        covers(coverage, { kind: "row", sceneId, stagingId })
+      ) {
+        row.possibleReadOverlap = true;
+        return;
+      }
+    }
+  }
+  function readUnknown(
+    publication: PublicationReads,
+    { sceneId, stagingId }: ReadRow,
+  ) {
+    const range = { kind: "row", sceneId, stagingId } as const;
+    for (const coverage of publication.unknown.values()) {
+      if (covers(coverage, range)) return true;
+    }
+    return false;
+  }
+  function admitRow(
+    publication: PublicationReads,
+    owner: ProseOwner,
+    { sceneId, stagingId }: ReadRow,
+    source?: ProseRead,
+  ) {
+    const wait = waits.admit(owner, sceneId, stagingId);
+    if (!wait) return;
+    const key = rowKey(wait);
+    let row = publication.rows.get(key);
+    if (!row) {
+      row = { admitted: publication.sequence, wait };
+      publication.rows.set(key, row);
+    }
+    row.wait = wait;
+    if (source && overlapsInput(publication, source.start, sceneId))
+      row.inputOverlap = true;
+    markPendingReads(publication, row, wait, source);
+    return wait;
+  }
+  function update(wait: ProseWait, change: Parameters<typeof waits.update>[1]) {
+    const publication = publicationFor(wait.owner);
+    const row = publication?.rows.get(rowKey(wait));
+    if (!publication || !row) return;
+    const next = waits.update(wait, change);
+    if (!next) return;
+    row.wait = next;
+    if (change === "checked")
+      row.checked = { wait: next, sequence: publication.sequence };
+    return next;
+  }
+  function hasOverlap(
+    publication: PublicationReads,
+    row: AdmittedRow,
+    wait: ProseWait,
+  ) {
+    markPendingReads(publication, row, wait);
+    return (
+      overlapsInput(publication, row.admitted, wait.sceneId) ||
+      row.inputOverlap ||
+      row.possibleReadOverlap ||
+      readUnknown(publication, wait)
+    );
+  }
+  function decision(
+    publication: PublicationReads | undefined,
+    wait: ProseWait,
+    facts: AutoFacts,
+    claim?: AutoClaim,
+  ): ProseDecision | undefined {
+    const row = publication?.rows.get(rowKey(wait));
+    if (
+      !publication ||
+      !row?.wait ||
+      row.wait.attempt !== wait.attempt ||
+      row.wait.display !== wait.display
+    )
+      return;
+    if (claim && row.claim !== claim) return;
+    if (row.claim && !claim) return "running";
+    const overlap = hasOverlap(publication, row, wait);
+    if (publication.input.get(wait.sceneId) === null) return "wait";
+    if (
+      !overlap &&
+      !row.unapplied &&
+      facts.enabled &&
+      facts.appliable &&
+      facts.sourceAllowsAuto &&
+      !facts.deferred &&
+      !facts.stale
+    )
+      return "auto";
+    // Only the wait returned by the latest check carries that check's sequence.
+    return row.checked?.wait === row.wait &&
+      !overlapsInput(publication, row.checked.sequence, wait.sceneId)
+      ? "manual"
+      : "read";
+  }
+  function finish(owner: ProseOwner, sceneId: string, stagingId: string) {
+    const publication = publicationFor(owner, true);
+    if (!publication) return false;
+    const key = rowKey({ sceneId, stagingId });
+    const wait = publication.rows.get(key)?.wait;
+    if (wait && !waits.release(wait)) publication.pendingRelease.push(wait);
+    publication.rows.delete(key);
+    publication.finished.set(key, publication.sequence);
+    return true;
+  }
+
   return {
-    ...waits,
+    admit(owner: ProseOwner, sceneId: string, stagingId: string) {
+      const publication = publicationFor(owner);
+      if (publication)
+        return admitRow(publication, owner, { sceneId, stagingId });
+    },
+    update,
+    release(wait: ProseWait) {
+      const row = publicationFor(wait.owner)?.rows.get(rowKey(wait));
+      if (!row || !waits.release(wait)) return false;
+      row.wait = undefined;
+      return true;
+    },
+    select(eligible: (row: ProseWait) => boolean) {
+      resume();
+      return waits.select(eligible);
+    },
+    /** Do not call when any fact (including deferral) could not be read. */
+    decide(wait: ProseWait, facts: AutoFacts) {
+      return decision(publicationFor(wait.owner), wait, facts);
+    },
+    claimAuto(wait: ProseWait, facts: AutoFacts): AutoClaim | undefined {
+      const publication = publicationFor(wait.owner);
+      if (!publication || decision(publication, wait, facts) !== "auto") return;
+      const next = update(wait, "newAttempt");
+      if (!next) return;
+      const claim = { wait: next };
+      publication.rows.get(rowKey(wait))!.claim = claim;
+      return claim;
+    },
+    recheckAuto(claim: AutoClaim, facts: AutoFacts) {
+      return (
+        decision(publicationFor(claim.wait.owner), claim.wait, facts, claim) ===
+        "auto"
+      );
+    },
+    settleAuto(
+      claim: AutoClaim,
+      outcome: "finished" | "unapplied" | "released",
+    ) {
+      const { wait } = claim;
+      const publication = publicationFor(wait.owner, true);
+      const row = publication?.rows.get(rowKey(wait));
+      if (!publication || row?.claim !== claim) return false;
+      const overlap = hasOverlap(publication, row, wait);
+      if (outcome === "finished")
+        return finish(wait.owner, wait.sceneId, wait.stagingId);
+      row.claim = undefined;
+      if (outcome === "unapplied" && !overlap) row.unapplied = true;
+      return true;
+    },
+    finish,
+    decisionMarks(owner: ProseOwner, sceneId: string, stagingId: string) {
+      const publication = publicationFor(owner);
+      const row = publication?.rows.get(rowKey({ sceneId, stagingId }));
+      return {
+        inputSinceAdmission:
+          !!publication &&
+          !!row &&
+          overlapsInput(publication, row.admitted, sceneId),
+        unapplied: !!row?.unapplied,
+      };
+    },
     nextSequence,
     setSceneInputActive(owner: ProseOwner, sceneId: string, active: boolean) {
       const publication = publicationFor(owner, true);
@@ -222,7 +438,7 @@ export function createProseAdmission(current = captureProseOwner) {
      * During unbind, `reads()` returns `[]`. The caller must reread the range after rebinding.
      */
     completeRead(read: ProseRead, range: ReadRange, rows: readonly ReadRow[]) {
-      const boundKey = currentKey();
+      const boundKey = resume();
       const coverage = reads.get(read);
       if (!coverage || !covers(coverage, range)) return;
       const delivered = rows.map(({ sceneId, stagingId }) => ({
@@ -242,26 +458,13 @@ export function createProseAdmission(current = captureProseOwner) {
         return;
       }
 
-      const otherReads = activeReads().filter((other) => other !== read);
-      const pendingRows = delivered.filter((row) => covers(coverage, row));
-      const admitted = pendingRows.map((row) => {
-        const { sceneId, stagingId } = row;
-        const key = JSON.stringify([sceneId, stagingId]);
-        const previous = publication.overlaps.get(key);
-        const inputOverlap =
-          !!previous?.inputOverlap || overlapsInput(publication, read, sceneId);
-        const possibleReadOverlap =
-          !!previous?.possibleReadOverlap ||
-          otherReads.some(
-            (other) =>
-              overlapsInput(publication, other, sceneId) &&
-              covers(reads.get(other)!, row),
-          );
-        if (inputOverlap || possibleReadOverlap) {
-          publication.overlaps.set(key, { inputOverlap, possibleReadOverlap });
-        }
-        return waits.admit(read.owner, sceneId, stagingId)!;
-      });
+      const admitted = delivered
+        .filter(
+          (row) =>
+            covers(coverage, row) &&
+            read.start > (publication.finished.get(rowKey(row)) ?? 0),
+        )
+        .map((row) => admitRow(publication, read.owner, row, read)!);
       settleRead(read, coverage, range);
       return admitted;
     },
@@ -269,18 +472,12 @@ export function createProseAdmission(current = captureProseOwner) {
       const key = proseOwnerKey(owner);
       const publication =
         key === currentKey() ? publications.get(key) : undefined;
-      const overlap = publication?.overlaps.get(
-        JSON.stringify([sceneId, stagingId]),
-      );
-      const row = { kind: "row", sceneId, stagingId } as const;
+      const row = { sceneId, stagingId };
+      const overlap = publication?.rows.get(rowKey(row));
       return {
         inputOverlap: overlap?.inputOverlap ?? false,
         possibleReadOverlap: overlap?.possibleReadOverlap ?? false,
-        readUnknown:
-          publication !== undefined &&
-          [...publication.unknown.values()].some((coverage) =>
-            covers(coverage, row),
-          ),
+        readUnknown: !!publication && readUnknown(publication, row),
       };
     },
     discardStale() {
