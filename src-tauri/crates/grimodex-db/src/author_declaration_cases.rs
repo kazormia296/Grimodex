@@ -229,3 +229,7 @@ case!(different_lone_surrogate, db, with_p("B", true, false), {
         }]
     );
 });
+
+mod answers {
+    include!("author_declaration_answer_tests.rs");
+}
