@@ -2262,7 +2262,7 @@ fn resume_moved_idle_checkpoint_in_tx(
         through_sequence_inclusive: active.through_sequence,
     };
     // Only a running Run is closed: the common transition table refuses
-    // `pending -> failed`, so a pending Run is left to the STALE refusal.
+    // `pending -> failed`, so a pending Run is left to the caller's branches.
     if active.run_status.as_deref() != Some("running")
         || !idle_checkpoint_is_intact_in_tx(conn, &identity)?
     {
