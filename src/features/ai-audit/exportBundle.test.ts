@@ -14,6 +14,7 @@ import {
 } from "./exportBundle";
 import {
   createEmptyLegacyEvidenceCollection,
+  loadLegacyEvidence,
   type LegacyEvidenceCollection,
 } from "./legacyEvidence";
 import type { AiAuditStoredEvent } from "./types";
@@ -465,6 +466,146 @@ describe("AI audit bundle export", () => {
     };
   }
 
+  const chatFile = "legacy-evidence/chat_messages.jsonl";
+  const generatedAt = "2026-08-03T03:00:00.000Z";
+  function bundleWithChatRows(rows: Record<string, unknown>[]) {
+    return buildAiAuditBundle("project-1", {
+      generatedAt,
+      dependencies: {
+        ...emptyDependencies(),
+        buildLegacyEvidence: (projectId, options) =>
+          loadLegacyEvidence(projectId, {
+            ...options,
+            querySource: {
+              async readTable(table) {
+                return table === "chat_messages"
+                  ? rows.map((row) => ({ scopeProjectId: projectId, row }))
+                  : [];
+              },
+            },
+          }),
+      },
+    });
+  }
+
+  it.each([
+    ` { "thinking_blocks": [{"signature":"anthropic-signature"}, {"signature":"{\\"id\\":1,\\"ec\\":\\"text\\"}"}] } `,
+    JSON.stringify({
+      thinking_blocks: [
+        { signature: { id: "object", ec: "visible" } },
+        { signature: '{"id":"s","ec":1}' },
+        { signature: '{"ec":"not-a-continuation"}' },
+      ],
+      tool_calls: [{ params: { signature: '{"id":"a","ec":"b"}' } }],
+    }),
+    JSON.stringify({
+      thinking_blocks: [null, { signature: "anthropic-signature" }],
+    }),
+    "null",
+    "not-json",
+  ])(
+    "控えのない会話は従来の全列の写しと ZIP の全バイトが一致する %#",
+    async (metadata) => {
+      const row = {
+        content: '{"id":"a","ec":"body"}',
+        id: "ordinary",
+        metadata,
+      };
+      const before = legacyEvidenceFixture();
+      const original = await buildAiAuditBundle("project-1", {
+        generatedAt,
+        dependencies: {
+          ...emptyDependencies(),
+          buildLegacyEvidence: async () => ({
+            ...before,
+            artifacts: before.artifacts.map((artifact) =>
+              artifact.file === chatFile
+                ? { ...artifact, jsonl: `${JSON.stringify(row)}\n` }
+                : artifact,
+            ),
+          }),
+        },
+      });
+      const { bytes } = await bundleWithChatRows([row]);
+      expect(bytes.byteLength).toBe(original.bytes.byteLength);
+      expect(bytes.every((byte, i) => byte === original.bytes[i])).toBe(true);
+    },
+  );
+
+  it("監査 ZIP の会話の署名だけから控えを除き、壊れた行でも書き出しを続ける", async () => {
+    const signature = { id: "rs", ec: "PRIVATE-1", afterCalls: 2, extra: 3 };
+    const content = '{"id":"x","ec":"visible"}';
+    const metadata = {
+      thinking_blocks: [
+        { thinking: "summary", signature: JSON.stringify(signature) },
+        { signature: "anthropic-signature" },
+        { signature: JSON.stringify({ id: "rs2", ec: "PRIVATE-2" }) },
+      ],
+      tool_calls: [{ params: { signature: content } }],
+    };
+    const row = { id: "ok", content, metadata: JSON.stringify(metadata) };
+    const result = await bundleWithChatRows([
+      row,
+      { id: "broken", metadata: row.metadata.slice(0, -1) },
+      {
+        id: "bad-shape",
+        metadata: JSON.stringify({
+          thinking_blocks: metadata.thinking_blocks[0],
+        }),
+      },
+      {
+        id: "truncated",
+        metadata: JSON.stringify({
+          thinking_blocks: [
+            { signature: '{"id":"rs","ec":"PRIVATE-3' },
+            { signature: '"id":"rs","ec":"PRIVATE-4"}' },
+          ],
+        }),
+      },
+    ]);
+    expect(row.metadata).toBe(JSON.stringify(metadata));
+    const archive = unzipSync(result.bytes);
+    for (const bytes of Object.values(archive)) {
+      expect(strFromU8(bytes)).not.toContain("PRIVATE-");
+    }
+    const lines = strFromU8(archive[chatFile]).trimEnd().split("\n");
+    expect(lines).toHaveLength(4);
+    const copy = lines
+      .map((line) => JSON.parse(line))
+      .find((r) => r.id === "ok");
+    expect(copy.content).toBe(content);
+    const omitted = "[OMITTED:openai-reasoning-ciphertext]";
+    expect(JSON.parse(copy.metadata)).toEqual({
+      ...metadata,
+      thinking_blocks: [
+        {
+          thinking: "summary",
+          signature: JSON.stringify({ ...signature, ec: omitted }),
+        },
+        metadata.thinking_blocks[1],
+        { signature: JSON.stringify({ id: "rs2", ec: omitted }) },
+      ],
+    });
+    expect(result.manifest.legacyEvidence.artifacts).toContainEqual(
+      expect.objectContaining({
+        file: chatFile,
+        captureClass: "partial",
+        limitations: expect.arrayContaining([
+          "openai-reasoning-ciphertext-omitted",
+        ]),
+      }),
+    );
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new Uint8Array(archive[chatFile]),
+    );
+    expect(result.manifest.files[chatFile].sha256).toBe(
+      Array.from(new Uint8Array(digest), (byte) =>
+        byte.toString(16).padStart(2, "0"),
+      ).join(""),
+    );
+  });
+
   it("records the renderer frozen-read proof without claiming a native atomic snapshot", async () => {
     const result = await runAiAuditExportBoundary(
       {
@@ -625,6 +766,79 @@ describe("AI audit bundle export", () => {
       })),
     };
   }
+
+  it("保存時の省略より前の回も書き出す写しだけを省略し、後続のハッシュをつなぐ", async () => {
+    const signature = JSON.stringify({ id: "rs", ec: "old-opaque" });
+    const visible = { signature: '{"id":"example","ec":"visible"}' };
+    const first: AiAuditStoredEvent = {
+      ...event(1),
+      payload: {
+        ...event(1).payload,
+        request: {
+          messages: [{ role: "assistant", thinkingBlocks: [{ signature }] }],
+          body: JSON.stringify({
+            input: [{ type: "reasoning", encrypted_content: "old-opaque" }],
+            messages: [
+              { role: "assistant", content: [{ type: "thinking", signature }] },
+            ],
+          }),
+        },
+        response: {
+          blocks: [
+            { type: "thinking", signature },
+            { type: "tool_use", input: visible },
+          ],
+        },
+      },
+    };
+    const last = event(2);
+    const dependencies = singleEventDependencies(first);
+    const result = await buildAiAuditBundle("project-1", {
+      generatedAt,
+      dependencies: {
+        ...dependencies,
+        readSnapshot: async (id, options) => {
+          const page = await dependencies.readSnapshot(id, options);
+          return id === null
+            ? page
+            : {
+                ...page,
+                highWaterSequence: 2,
+                highWaterHash: last.hash,
+                events: [first, last],
+              };
+        },
+        verifyChain: async (id, options) => ({
+          ...(await dependencies.verifyChain(id, options)),
+          tailHash: id === null ? "0".repeat(64) : last.hash,
+        }),
+      },
+    });
+    const jsonl = strFromU8(
+      unzipSync(result.bytes)["ledger/project-events.jsonl"],
+    );
+    expect(jsonl).not.toContain("old-opaque");
+    expect(JSON.stringify(first)).toContain("old-opaque");
+    const [copy, next] = parseAiAuditJsonl(jsonl);
+    expect(copy.payload).toMatchObject({
+      captureState: "partial",
+      limitations: ["openai-reasoning-ciphertext-omitted"],
+      response: {
+        blocks: [
+          { signature: expect.stringContaining("[OMITTED:") },
+          { input: visible },
+        ],
+      },
+    });
+    expect(copy.payloadSha256).not.toBe(first.payloadSha256);
+    expect(next.prevHash).toBe(copy.hash);
+    expect(next.hash).not.toBe(last.hash);
+    expect(result.manifest.chains.project).toMatchObject({
+      highWaterHash: last.hash,
+      verify: { ok: true, tailHash: last.hash },
+      exportedTailHash: next.hash,
+    });
+  });
 
   it("distinguishes omitted reasoning ciphertext from a broken chain", async () => {
     const limitation = "openai-reasoning-ciphertext-omitted";
