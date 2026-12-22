@@ -12355,15 +12355,19 @@ pub(crate) mod tests {
         })
         .expect("remove generated Codex authority rows");
 
-        let version: i64 = db
-            .with_conn(|conn| {
+        let read_state = || -> (String, String, i64) {
+            db.with_conn(|conn| {
                 Ok(conn.query_row(
-                    "SELECT version FROM codex_entries WHERE id = 'legacy-update-entry'",
+                    "SELECT content, summary, version FROM codex_entries
+                      WHERE id = 'legacy-update-entry'",
                     [],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?)
             })
-            .expect("read legacy Codex version");
+            .expect("read legacy Codex state")
+        };
+        let before = read_state();
+        let version = before.2;
 
         let content_error = renderer_codex_update_impl(
             &db,
@@ -12435,19 +12439,11 @@ pub(crate) mod tests {
             .to_string()
             .contains("NEX_FIELD_AUTHORITY_DENIED"));
 
-        db.with_conn(|conn| {
-            let state: (String, String, i64) = conn.query_row(
-                "SELECT content, summary, version FROM codex_entries
-                  WHERE id = 'legacy-update-entry'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            assert_eq!(state.0, r#"{"name":"Legacy name"}"#);
-            assert_eq!(state.1, "Legacy name summary");
-            assert_eq!(state.2, version);
-            Ok(())
-        })
-        .expect("inspect unchanged Codex after denied updates");
+        let state = read_state();
+        assert_eq!(state.0, r#"{"name":"Legacy name"}"#);
+        assert_eq!(state.1, before.1);
+        assert_eq!(summary_plain(&state.1), "Legacy name summary");
+        assert_eq!(state.2, version);
     }
 
     #[test]

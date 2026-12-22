@@ -1872,7 +1872,7 @@ fn nex_summary_record_alias_only_patch_never_writes_row_time() {
     assert_eq!(record_live_times(&db), [RECORD_TIME]);
 }
 
-// 版を上げず、概要の生値だけを整形の違い（平文は「補完」のまま）に変える。行も変える。
+// 平文は「補完」のまま、整形だけが異なる文書。
 const RECORD_FORMATTED_FILL: &str = r#"{ "content":[{"type":"paragraph","content":[{"type":"text","text":"補完"}]}],"type":"doc" }"#;
 
 fn record_raw_summary_set(db: &Database, raw: &str) {
@@ -1885,21 +1885,15 @@ fn record_raw_summary_set(db: &Database, raw: &str) {
 }
 
 #[test]
-fn nex_summary_record_refuses_undo_after_raw_summary_and_row_changed_without_version_bump() {
-    assert_eq!(summary_plain(RECORD_FORMATTED_FILL), "補完");
+fn nex_summary_record_refuses_first_undo_after_row_added_without_version_bump() {
     let db = migrated_db();
     record_seed_entry(&db);
     let commit = record_apply_fill(&db);
-    assert_ne!(
-        record_raw_summary(&db).as_deref(),
-        Some(RECORD_FORMATTED_FILL)
-    );
+    assert!(record_live_times(&db).is_empty());
     record_insert_row(&db, "after-fill", RECORD_TIME);
-    record_raw_summary_set(&db, RECORD_FORMATTED_FILL);
-    record_set_row_time(&db, RECORD_LATER);
     let state = record_state(&db, &commit);
-    let err = record_undo(&db, &commit, "record-undo-raw-refused")
-        .expect_err("a raw summary and a row changed without a version bump must refuse undo");
+    let err = record_undo(&db, &commit, "record-first-undo-refused")
+        .expect_err("a row added without a version bump must refuse the first undo");
     assert!(
         format!("{err:#}").contains("NEX_COMMIT_ENTRY_EDITED"),
         "{err:#}"
