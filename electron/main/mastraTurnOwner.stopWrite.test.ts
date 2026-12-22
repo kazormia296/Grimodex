@@ -103,7 +103,12 @@ it("書込みの方針を待つ間に同じ workspace の通知が届いても�
   const started = h.start();
   try {
     await Promise.race([entered.promise, started]);
-    expect(dbExecute).toHaveBeenCalledOnce();
+    expect(dbExecute).toHaveBeenCalledExactlyOnceWith(
+      "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
+      [projectId],
+      "get",
+      JSON.stringify(h.context.callerIdentity),
+    );
     gate.observeBackendEvent?.("workspace:opened", { path: "/first" });
     pending.resolve(h.policyRow(true));
     await expect(started).resolves.toMatchObject({ status: "completed" });
