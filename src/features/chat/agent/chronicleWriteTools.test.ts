@@ -1,4 +1,5 @@
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import { IpcInvokeError } from "@/lib/tauri";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const m = vi.hoisted(() => ({
@@ -268,6 +269,37 @@ describe("update/delete", () => {
       "approx",
     );
   });
+  const denial = "EVENT_AUTHOR_REVEAL_DELETE_DENIED: author scene is set";
+  it.each([
+    ["Error", new Error(denial)],
+    [
+      "IpcInvokeError",
+      new IpcInvokeError("agent_event_delete", {
+        code: "UNKNOWN",
+        message: denial,
+        retryable: false,
+        outcome: "failed",
+      }),
+    ],
+    ["接頭辞付き", new Error(`agent_event_delete: ${denial}`)],
+  ])("delete_event は明かす場面の削除拒否を案内する: %s", async (_, error) => {
+    m.agentDeleteEvent.mockRejectedValueOnce(error);
+    const result = await deleteEventTool({ eventId: "e1" }, "delete-request");
+    const message =
+      "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen.";
+    expect(result).toMatchObject({
+      error: message,
+      summary: message,
+      content: null,
+    });
+  });
+
+  it("delete_event は版の競合の文をそのまま返す", async () => {
+    m.agentDeleteEvent.mockRejectedValueOnce(new Error("version conflict"));
+    const result = await deleteEventTool({ eventId: "e1" }, "delete-request");
+    expect(result.error).toBe("version conflict");
+  });
+
   it("delete_event は agentDeleteEvent を呼ぶ", async () => {
     await deleteEventTool({ eventId: "e1" }, "event-delete-request");
     expect(m.agentDeleteEvent).toHaveBeenCalledWith("e1", {
