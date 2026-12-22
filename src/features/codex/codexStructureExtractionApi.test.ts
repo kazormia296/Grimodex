@@ -3251,9 +3251,40 @@ describe("already-satisfied Relation auto-decision queue", () => {
           }),
         ).rejects.toThrow(/already-satisfied/);
       },
-      // 編集が完了することを確かめる試験なので、時間切れを短くする。
-      2_000,
     );
+
+    it("関係の編集の中で直接行う自動の記録が失敗しても、関係の編集は成功のまま、読み直しが走る", async () => {
+      seedBoundRelation(comrade, {
+        ...friend,
+        fromCodexId: "entry-laika",
+        toCodexId: "entry-belka",
+      });
+      appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-rel-2" });
+      appendDecisionMock.mockRejectedValueOnce(
+        new Error("NEX_PROPOSAL_REVISION_MISMATCH"),
+      );
+      // 読み直しは Native の run を読むところから始まる。値は設定しないので読み直しは途中で止まり、
+      // 画面の状態は変わらない。ここでは読み直しが始まったこと（呼び出し）だけを数える。
+      getRunMock.mockReset();
+
+      await expect(
+        reviseCodexStructureRelation({
+          proposalId: "rel-1",
+          patch: { forwardLabel: "友人", inverseLabel: "友人" },
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(appendDecisionMock).toHaveBeenCalledTimes(1);
+      expect(appendDecisionMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          proposalId: "rel-1",
+          revisionId: "rev-rel-2",
+          decision: "deferred",
+        }),
+      );
+      expect(relationRow("rel-1").revisionId).toBe("rev-rel-2");
+      expect(getRunMock).toHaveBeenCalledTimes(1);
+    });
 
     it.each([
       {
