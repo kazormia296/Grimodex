@@ -143,22 +143,25 @@ export function useEditorPaneInlineAi({
       return hold === null ? "deferred" : hold;
     // 後続の保持が解放理由を上書きする前に、この押下の終了だけを拾う。
     let saved = false;
+    let shown = false;
     const unsubscribe = useProseStagingStore.subscribe((next) => {
       if (next.reproposalHold === hold) return;
       unsubscribe();
       const reason = next.lastReleaseReason;
+      shown = reason === "shown";
       if (
         reason === "left-scene" ||
         reason === "scope-changed" ||
         reason === "workspace-reset" ||
         reason === "save-failed" ||
         reason === "expired" ||
-        (saved && reason === "shown")
+        (saved && shown)
       )
         stop(reason === "expired");
     });
     return {
       release: hold.release,
+      shown: () => shown,
       waiting() {
         saved = true;
         return !!useProseStagingStore.getState().reproposalHold;

@@ -67,6 +67,7 @@ import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
 const SAVE_TIMEOUT_MS = 10_000;
 type SplitPriority = {
   waiting(): boolean;
+  shown(): boolean;
   release(
     reason: "save-failed" | "scope-changed" | "suppressed" | "expired",
   ): void;
@@ -388,6 +389,7 @@ export function useInlineAiDiff(
       if (splitKey && inputSnapshot) {
         if (pendingStart.current) return;
         let hold: SplitPriority | undefined;
+        let waited = false;
         let cancelled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const stop = (expired = false) => {
@@ -422,6 +424,7 @@ export function useInlineAiDiff(
             if (hold) return true;
             const priority = prepareRef.current?.acquireSplit?.(stop);
             if (priority) {
+              waited = true;
               pendingStart.current = stop;
               timer ??= setTimeout(() => {
                 stop(true);
@@ -444,7 +447,9 @@ export function useInlineAiDiff(
                 ? "scope-changed"
                 : "suppressed",
           );
-          notifySplitInlineAiFailure(failure);
+          // 再提示が保存の応答に先行すると、その差分自体が入力変更に見える。
+          if (!waited || (failure === "changed" && !hold?.shown()))
+            notifySplitInlineAiFailure(failure);
           return;
         }
         if (useInlineAiStore.getState().sessionId !== sessionId) return;

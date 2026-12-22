@@ -808,8 +808,131 @@ it.each([
   15_000,
 );
 
+it("分割で保持を取得しない通常の保存失敗は一度通知する", async () => {
+  const { pane } = await splitPane();
+  const error = vi.spyOn(toast, "error");
+  vi.mocked(saveDocument).mockRejectedValueOnce(new Error("保存に失敗"));
+  await pressGenerate(pane.editor);
+  await waitFor(() =>
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("inlineAi.splitStartFailed.save"),
+    ),
+  );
+  expect(generateInlineAi).not.toHaveBeenCalled();
+  expect(saveDocument).toHaveBeenCalledOnce();
+});
+
+it("分割で保持の解放待ちに選択を変えたら一度通知する", async () => {
+  const { pane } = await splitPane();
+  const error = vi.spyOn(toast, "error");
+  const read = gate();
+  load.mockImplementationOnce(async () => {
+    await read.promise;
+    return null;
+  });
+  try {
+    await keyStart(pane.editor);
+    await pane.requested.promise;
+    await act(async () => pane.reply.release());
+    expect(state().reproposalHold?.stagingId).toBe(nextProposal.stagingId);
+    act(() => {
+      pane.editor.commands.setTextSelection(
+        pane.editor.state.selection.from === 1 ? 2 : 1,
+      );
+    });
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("inlineAi.splitStartFailed.changed"),
+      ),
+    );
+    expect(state().reproposalHold).toBeNull();
+    expect(generateInlineAi).not.toHaveBeenCalled();
+    expect(saveDocument).toHaveBeenCalledOnce();
+  } finally {
+    pane.reply.release();
+    read.release();
+  }
+});
+
+it("分割で保存の決着より先に再提示しても開始側は通知しない", async () => {
+  const { pane } = await splitPane();
+  const error = vi.spyOn(toast, "error");
+  const info = vi.spyOn(toast, "info");
+  const saved = gate();
+  const reply = gate();
+  // 一度だけ開始側の応答を止め、実際の保存と再提示側の確認は通す。
+  vi.mocked(saveDocument).mockImplementationOnce(async (...args) => {
+    await saveDocument(...args);
+    saved.release();
+    await reply.promise;
+  });
+  const shown: (string | null)[] = [];
+  const unsubscribe = useInlineAiStore.subscribe((next, previous) => {
+    if (next.status === "diffShown" && previous.status !== "diffShown")
+      shown.push(next.stagingId);
+  });
+  load.mockResolvedValueOnce(nextProposal).mockImplementationOnce(async () => {
+    await saved.promise;
+    return nextProposal;
+  });
+  try {
+    await keyStart(pane.editor);
+    await pane.requested.promise;
+    await act(async () => pane.reply.release());
+    await waitFor(() => expect(state().lastReleaseReason).toBe("shown"));
+    expect(state().reproposalHold).toBeNull();
+    await act(async () => reply.release());
+    expect(shown).toEqual([nextProposal.stagingId]);
+    expect(pane.writes).toEqual([
+      "agent_apply_prose_stage",
+      "agent_revert_prose_stage",
+    ]);
+    expect(generateInlineAi).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(info).not.toHaveBeenCalled();
+  } finally {
+    pane.reply.release();
+    saved.release();
+    reply.release();
+    unsubscribe();
+  }
+});
+
+it("分割で保持の解放待ちに別の生成が始まっても通知しない", async () => {
+  const { pane } = await splitPane();
+  const error = vi.spyOn(toast, "error");
+  const info = vi.spyOn(toast, "info");
+  const read = gate();
+  load.mockResolvedValueOnce(nextProposal).mockImplementationOnce(async () => {
+    await read.promise;
+    return nextProposal;
+  });
+  try {
+    await keyStart(pane.editor);
+    await pane.requested.promise;
+    await act(async () => pane.reply.release());
+    expect(state().reproposalHold?.stagingId).toBe(nextProposal.stagingId);
+    await act(async () => {
+      useInlineAiStore.setState({ status: "generating", sessionId: "other" });
+      read.release();
+    });
+    await waitFor(() => expect(state().lastReleaseReason).toBe("suppressed"));
+    expect(state().reproposalHold).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(saveDocument).toHaveBeenCalledOnce();
+    expect(generateInlineAi).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(info).not.toHaveBeenCalled();
+  } finally {
+    pane.reply.release();
+    read.release();
+  }
+});
+
 it("分割の保持終了: save-failed", async () => {
   const { pane } = await splitPane();
+  const error = vi.spyOn(toast, "error");
+  const info = vi.spyOn(toast, "info");
   vi.mocked(saveDocument).mockRejectedValueOnce(new Error("保存に失敗"));
   await keyStart(pane.editor);
   await waitFor(() => expect(state().lastReleaseReason).toBe("save-failed"));
@@ -817,6 +940,8 @@ it("分割の保持終了: save-failed", async () => {
   expect(generateInlineAi).not.toHaveBeenCalled();
   expect(saveDocument).toHaveBeenCalledOnce();
   expect(pane.writes).toEqual(["agent_apply_prose_stage"]);
+  expect(error).not.toHaveBeenCalled();
+  expect(info).not.toHaveBeenCalled();
 });
 
 it("分割の相手が離れても保持を再照合し、対象なしなら一度生成する", async () => {
