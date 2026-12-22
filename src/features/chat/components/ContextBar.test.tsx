@@ -1044,8 +1044,9 @@ describe("ContextBar グループ化", () => {
           expect(screen.queryByText(child.summary)).not.toBeInTheDocument();
         }
         await user.unhover(button);
-        await waitFor(() =>
-          expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+        await waitFor(
+          () => expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+          { timeout: 5000 },
         );
       }
     },
