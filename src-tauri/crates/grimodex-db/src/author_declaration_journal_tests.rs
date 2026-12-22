@@ -384,6 +384,24 @@ case!(
     }
 );
 case!(
+    reverse_edge_with_path_to_creation,
+    db,
+    history(
+        3,
+        "C",
+        "N",
+        [
+            create(1, "A", "N"),
+            title(1, 4, "A", "A"),
+            title(4, 2, "A", "A"),
+            title(2, 3, "A", "C")
+        ]
+    ),
+    {
+        verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
+    }
+);
+case!(
     legacy_creation,
     db,
     history(0, "B", "N", [legacy(create(0, "B", "N"))]),
@@ -420,6 +438,31 @@ fn restored() -> anyhow::Result<Database> {
 }
 case!(restore_epoch, db, restored(), {
     verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
+});
+
+case!(restore_covers_edits_before_and_after, db, restored(), {
+    event(&db, "F", "D", &["s1"])?;
+    db.with_conn(|conn| {
+        let edits: (String, String) = conn.query_row(
+            "SELECT early.entity_id, late.entity_id FROM narrative_semantic_epochs e
+             JOIN undo_journal early ON early.project_id=e.project_id AND early.created_at<e.created_at
+             JOIN undo_journal late ON late.project_id=e.project_id AND late.created_at>e.created_at
+             WHERE e.reason='restore' AND early.op_kind='update' AND late.op_kind='update'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(edits, ("F".into(), "E".into()));
+        Ok(())
+    })?;
+    let input = check!(db,ZERO,None,fields_undeterminable:2);
+    assert_eq!(summary(&db, PROJECT)?["fieldsUndeterminable"], 2);
+    confirmed(
+        input,
+        &[
+            bound("E", HandMade, Undeterminable, Undeterminable),
+            bound("F", HandMade, Undeterminable, Undeterminable),
+        ],
+    );
 });
 
 fn marker(db: &Database, project: &str, sequence: Option<i64>) -> anyhow::Result<()> {
@@ -671,25 +714,13 @@ case!(
         verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
     }
 );
-case!(
-    simultaneous_creations,
-    db,
-    history(
-        1,
-        "B",
-        "N",
-        [
-            create(1, "B", "N"),
-            Entry {
-                surface: AGENT,
-                ..create(1, "B", "N")
-            }
-        ]
-    ),
-    {
-        verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
-    }
-);
+case!(simultaneous_creations, db, history(1, "B", "N", []), {
+    let mut agent = create(1, "B", "N");
+    agent.surface = AGENT;
+    insert(&db, "1", OLD, agent)?;
+    insert(&db, "0", OLD, create(1, "B", "N"))?;
+    verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
+});
 case!(
     placeholder_after_value,
     db,
@@ -712,6 +743,14 @@ case!(edit_event_identity, db, basic(), {
 });
 case!(edit_project_identity, db, basic(), {
     sql(&db,"UPDATE undo_journal SET after_json=json_set(after_json,'$.eventData.projectId','P2') WHERE op_kind='update'")?;
+    verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
+});
+case!(edit_before_event_identity, db, basic(), {
+    sql(&db,"UPDATE undo_journal SET before_json=json_set(before_json,'$.eventData.id','E2') WHERE op_kind='update'")?;
+    verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
+});
+case!(edit_before_project_identity, db, basic(), {
+    sql(&db,"UPDATE undo_journal SET before_json=json_set(before_json,'$.eventData.projectId','P2') WHERE op_kind='update'")?;
     verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
 });
 case!(numeric_before_note, db, basic(), {
@@ -913,6 +952,16 @@ case!(null_note, db, basic(), {
             before_json=json_set(before_json,'$.eventData.note',NULL)",
     )?;
     verify!(db, declaration_only, AuthorChanged, NotChanged);
+});
+case!(missing_after_note_with_null_before, db, basic(), {
+    sql(
+        &db,
+        "UPDATE events SET note=NULL;
+        UPDATE undo_journal SET after_json=json_set(after_json,'$.eventData.note',NULL) WHERE op_kind='create';
+        UPDATE undo_journal SET before_json=json_set(before_json,'$.eventData.note',NULL),
+            after_json=json_remove(after_json,'$.eventData.note') WHERE op_kind='update'",
+    )?;
+    verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
 });
 case!(edit_without_note_key, db, basic(), {
     sql(

@@ -246,6 +246,30 @@ case!(evidence_ab, db, split(&["s1", "s2"]), {
     check!(db,M,None,matched_confirmed:1);
 });
 
+case!(referenced_epoch_blob, db, with_p("Other", false, false), {
+    check!(db,X,None,declaration_only:1);
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.execute(
+                "UPDATE narrative_semantic_epochs SET created_at=x'01'
+                 WHERE id=(SELECT semantic_epoch_id FROM narrative_extraction_runs WHERE id='R')",
+                [],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    let input = check!(db, X, Some(Scene(BodyVersionMismatch)));
+    journal::response(&db, PROJECT, &[], Some("bodyVersionMismatch"))?;
+    assert_eq!(
+        input.scenes,
+        [SceneInput {
+            scene_id: "s1".into(),
+            extraction: ExtractionStatus::NotConfirmed(BodyVersionMismatch)
+        }]
+    );
+});
+
 case!(epoch_type_and_absence, db, with_p("Other", false, false), {
     sql(
         &db,
@@ -359,6 +383,37 @@ fn separate_artifacts() -> anyhow::Result<Database> {
 }
 case!(absent_artifact_per_run, db, separate_artifacts(), {
     sql(&db,"DELETE FROM narrative_extraction_artifacts WHERE run_id='R' AND artifact_kind='source.snapshot@1'")?;
+    db.with_conn(|conn| {
+        let error = load_verified_chronicle_snapshot_payload(conn, "R").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires exactly one current payload"),
+            "{error}"
+        );
+        Ok(())
+    })?;
+    independent_scene(&db, Unknown, "unknown")?;
+});
+case!(valid_snapshot_json_as_blob, db, separate_artifacts(), {
+    db.with_conn(|conn| {
+        load_verified_chronicle_snapshot_payload(conn, "R")?;
+        conn.execute(
+            "UPDATE narrative_extraction_artifacts SET payload_json=CAST(payload_json AS BLOB)
+             WHERE run_id='R' AND artifact_kind='source.snapshot@1'",
+            [],
+        )?;
+        let error = load_verified_chronicle_snapshot_payload(conn, "R").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::InvalidColumnType(
+                1,
+                _,
+                rusqlite::types::Type::Blob
+            ))
+        ));
+        Ok(())
+    })?;
     independent_scene(&db, Unknown, "unknown")?;
 });
 case!(blob_artifact_per_run, db, separate_artifacts(), {
