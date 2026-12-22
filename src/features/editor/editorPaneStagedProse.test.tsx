@@ -264,6 +264,9 @@ let revertGate: ReturnType<typeof deferred> | null;
 let bodyReads: number;
 let discards: number;
 let saveFault: "none" | "fail";
+// 本文の保存を、開けるまで止める。止まった回数を数える。
+let bodySaveGate: ReturnType<typeof deferred> | null = null;
+let bodySaveHeld = 0;
 let acceptGate: ReturnType<typeof deferred>;
 let proposalGate: ReturnType<typeof deferred>;
 let acceptRequests: string[];
@@ -348,6 +351,10 @@ function installBridge() {
           dbVersion: body.version,
           result: "pending",
         };
+        if (bodySaveGate) {
+          bodySaveHeld += 1;
+          await bodySaveGate.promise;
+        }
         saves.push(save);
         if (
           atomic &&
@@ -625,6 +632,8 @@ beforeEach(() => {
   staging = "proposed";
   mode = "insert";
   acceptFault = saveFault = "none";
+  bodySaveGate = null;
+  bodySaveHeld = 0;
   acceptGate = deferred();
   proposalGate = deferred();
   acceptRequests = [];
@@ -2745,6 +2754,46 @@ describe("確定の後の取り消し", () => {
         await holding;
       });
       // 置換は古い範囲に出さず、保留は外れる。
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
+    it("保存が終わる前に並べ替えが始まり、保存が失敗して始められなかった置換も、並べ替えで本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      // 本文の保存は開けるまで止める。
+      bodySaveGate = deferred();
+      render(<Workspace />);
+      // 保存が要るように、提案の届く前に本文の末尾へ字を足す（置換の範囲は動かない）。
+      await openScene(ORIGINAL, false, () => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(
+          editor.state.tr.insertText("。", editor.state.doc.content.size - 1),
+        );
+      });
+      await waitFor(() => expect(bodySaveHeld).toBe(1));
+
+      // 保存の待ちの間に並べ替えが始まる。
+      reorderHarness.active = true;
+      // 保存は失敗し、置換は始められないまま決着する。並べ替えはまだ続いている。
+      saveFault = "fail";
+      await act(async () => {
+        bodySaveGate!.release();
+      });
+      await waitFor(() => expect(saves[0]?.result).toBe("failed"));
+      saveFault = "none";
+      // 並べ替えの途中で、本文の先頭に字が入る。置換の範囲が古くなる。
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
       await waitFor(() =>
         expect(useProseStagingStore.getState().pending).toBeNull(),
       );

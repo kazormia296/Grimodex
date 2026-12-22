@@ -506,6 +506,8 @@ export function useAgentProseStaging(
         // 並べ替えの途中（分割の相手の画面を含む）で始められなかった時は失敗として覚えない。
         // 覚えると、本文が変わらない限り出し直されない。並べ替えの終わりで試し直す。
         if (isReorderActiveInSameDocument(editor)) {
+          // 試みの間に並べ替えが始まっていた時は tryShow が本文を覚えていないので、試みの基準を覚える。
+          reorderBase ??= replacementBase;
           wakeOnPeerReorder();
         } else {
           failedAttempt.current = {
