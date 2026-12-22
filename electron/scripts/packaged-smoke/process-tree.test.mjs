@@ -309,7 +309,7 @@ test("Linux wrapper: 本体が応答しなければ graceMs 後に group を強�
   assert.equal(result.ok, true);
 });
 
-test("Linux wrapper: 本体を確認できなければ有限回で wrapper に戻す", async () => {
+test("Linux wrapper: 本体を確認できなければ有限回で wrapper 宛てにする", async () => {
   const { owner, deps, calls } = linuxWrapper();
   deps.proc.cmdline = () => {
     throw new Error("ENOENT");
