@@ -101,6 +101,7 @@ export async function prepareSplitInlineAi(
   inputIsFresh: () => boolean,
   start: () => boolean | "deferred",
   beforeSave?: () => boolean | "deferred",
+  onDirtyRecheck?: () => void,
 ): Promise<StartFailure | null> {
   const encoded = encodeDocumentKey(key);
   const current = () =>
@@ -146,13 +147,14 @@ export async function prepareSplitInlineAi(
     const livePanes = getSplitSceneEditors(encoded);
     if (!current()) return "changed";
     if (!inputIsFresh()) return "changed";
+    const dirty = useEditorSessionStore.getState().isDocumentDirty(key);
     failure = splitInlineAiStartFailure({
       sameDocument:
         panes.length === livePanes.length &&
         panes.every((pane) => livePanes.includes(pane)),
       idle: idle(),
       composing: livePanes.some(isEditorComposing),
-      dirty: useEditorSessionStore.getState().isDocumentDirty(key),
+      dirty,
       pendingOrFailedAutoSave: hasPendingOrFailedAutoSaveForDocument(key),
     });
     // Publish the owner before either pane can accept another input event.
@@ -164,6 +166,7 @@ export async function prepareSplitInlineAi(
       await recheck();
       continue;
     }
+    if (saved && failure === "save" && dirty) onDirtyRecheck?.();
     if (failure === "busy" || (saved && failure === "save")) return failure;
     saved = undefined;
     attempt++;

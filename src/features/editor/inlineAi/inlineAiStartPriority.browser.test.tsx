@@ -854,6 +854,45 @@ it("分割で保持の解放待ちに選択を変えたら一度通知する", a
   }
 });
 
+it("分割で保存後の保持の解放待ちに相手ペインへ打鍵したら一度通知する", async () => {
+  const { pane } = await splitPane();
+  const peer = getSplitSceneEditors(scope.documentKey).find(
+    (editor) => editor !== pane.editor,
+  )!;
+  const error = vi.spyOn(toast, "error");
+  const read = gate();
+  load.mockImplementationOnce(async () => {
+    await read.promise;
+    return null;
+  });
+  try {
+    await keyStart(pane.editor);
+    await pane.requested.promise;
+    await act(async () => pane.reply.release());
+    expect(state().reproposalHold?.stagingId).toBe(nextProposal.stagingId);
+    peer.view.dom.focus();
+    // 打鍵が開始元へ写る次のフレームより先に、保存済みの両面を再照合する。
+    vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
+    await userEvent.keyboard("a");
+    expect(peer.state.doc.textContent).toContain("a");
+    expect(pane.editor.state.doc.textContent).toBe(originalText);
+    await waitFor(() => expect(state().lastReleaseReason).toBe("save-failed"));
+    expect(state().reproposalHold).toBeNull();
+    expect(generateInlineAi).not.toHaveBeenCalled();
+    expect(saveDocument).toHaveBeenCalledOnce();
+    expect(pane.writes).toEqual([
+      "agent_apply_prose_stage",
+      "agent_revert_prose_stage",
+    ]);
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("inlineAi.splitStartFailed.save"),
+    );
+  } finally {
+    pane.reply.release();
+    read.release();
+  }
+});
+
 it("分割で保存の決着より先に再提示しても開始側は通知しない", async () => {
   const { pane } = await splitPane();
   const error = vi.spyOn(toast, "error");

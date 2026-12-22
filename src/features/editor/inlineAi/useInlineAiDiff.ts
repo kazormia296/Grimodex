@@ -435,6 +435,9 @@ export function useInlineAiDiff(
             hold = priority;
             return true;
           },
+          () => {
+            waited = false;
+          },
         );
         if (cancelled) return hold?.release("scope-changed");
         stop();
