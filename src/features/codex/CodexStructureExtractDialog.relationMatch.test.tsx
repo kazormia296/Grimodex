@@ -1,5 +1,11 @@
 // @vitest-environment happy-dom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
@@ -398,4 +404,82 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
       });
     },
   );
+
+  it("承認の送信を保留したまま適用を押すと、承認が済むまで待ち、承認を含めて適用する", async () => {
+    publishReview("run-held-approve", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const send = deferredSend<{ revisionId: string }>();
+    reviseAndDecideAsHumanMock.mockReturnValueOnce(send.promise);
+
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    await waitFor(() =>
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
+    );
+    // 適用の呼び出しの時点で、承認が済んでいることを記録する（適用が成功すると画面の投影は消える）。
+    let approvedWhenApplied: string | undefined;
+    applyMock.mockImplementationOnce(async () => {
+      approvedWhenApplied = relationOf("rel-2")?.status;
+      return 1;
+    });
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await settleTicks();
+    expect(applyMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      send.resolve({ revisionId: "rev-rel-2-held" });
+    });
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(approvedWhenApplied).toBe("approved");
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it("承認の送信が失敗したら、保留していた適用は行わず、画面は開いたまま残る", async () => {
+    publishReview("run-failed-approve", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const send = deferredSend<{ revisionId: string }>();
+    reviseAndDecideAsHumanMock.mockReturnValueOnce(send.promise);
+
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    await waitFor(() =>
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await act(async () => {
+      send.reject(new Error("send failed"));
+    });
+    await settleTicks();
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
+    expect(relationOf("rel-2")?.status).not.toBe("approved");
+  });
 });
+
+type SendOutcome<T> = {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (reason: unknown) => void;
+};
+
+/** 承認の送信を、試験から解決・失敗させる（送信中のまま保留できる）。 */
+function deferredSend<T>(): SendOutcome<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** 送信の解決の後の段（マクロタスク）を、少し待って流しきる。 */
+function settleTicks() {
+  return act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+}

@@ -779,6 +779,58 @@ describe("CodexStructureExtractDialog の適用", () => {
     await flushAll();
     expect(applyMock).toHaveBeenCalledTimes(1);
   });
+
+  it("押した時の承認が外れ、別の項目が承認されて件数が同じでも、適用しない", async () => {
+    publishApprovedProjection();
+    const base = useCodexStructureExtractionStore.getState().projection;
+    if (!base) throw new Error("projection was not published");
+    const first = base.proposals[0];
+    const second = {
+      ...first,
+      proposalId: "c2",
+      revisionId: "rev-c2",
+      proposalKey: "key-c2",
+      status: "unreviewed" as const,
+      displayTitle: "ヨル",
+      proposal: createNewBindCodexEntityProposal(
+        {
+          narrativeEntityId: "ne-2",
+          canonicalName: "ヨル",
+          aliases: [],
+          coarseClass: "person",
+          typeResolution: { status: "resolved", typeRef: "T0001" },
+          binding: {
+            kind: "create-new",
+            entry: { name: "ヨル", aliases: [], summary: null },
+          },
+        },
+        { proposalId: "c2" },
+      ),
+    };
+    useCodexStructureExtractionStore
+      .getState()
+      .setProjection({ ...base, proposals: [first, second] });
+    const edit = deferred();
+    trackRelationEdit(edit.promise);
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+
+    // 待つ間に、押した時の承認（c1）が外れ、別の項目（c2）が承認される。承認数は 1 のまま。
+    const waiting = useCodexStructureExtractionStore.getState().projection;
+    if (!waiting) throw new Error("projection was cleared");
+    useCodexStructureExtractionStore.getState().setProjection({
+      ...waiting,
+      proposals: [
+        { ...first, status: "unreviewed" as const },
+        { ...second, status: "approved" as const },
+      ],
+    });
+    edit.resolve(true);
+    await flushAll();
+    expect(applyMock).not.toHaveBeenCalled();
+  });
 });
 
 /** 送った後の解決（複数の非同期の段）を、マクロタスクまで流しきる。 */

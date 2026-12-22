@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
 import {
@@ -129,6 +130,28 @@ export function CodexRelationProposalReview({
       ),
     );
 
+  /**
+   * 関係の判断（承認・却下・保留）を送る。送信中は適用が待つ対象（trackRelationEdit）。
+   * 失敗は知らせて、false を返す（適用は、送信が済むまで待ってから、保存の結果で決まる）。
+   */
+  const sendRelationDecision = (
+    proposalId: string,
+    status: Exclude<NarrativeProposalStatus, "unreviewed">,
+  ): Promise<boolean> =>
+    trackRelationEdit(
+      decideCodexStructureProposal({
+        proposalId,
+        status,
+        kind: "relation",
+      }).then(
+        () => true,
+        (error: unknown) => {
+          reportSaveFailure(error);
+          return false;
+        },
+      ),
+    );
+
   // 承認を送っている関係（送信中の名前の直しを待っている間）。同じ関係の承認は受けない。
   const [approvingIds, setApprovingIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -179,11 +202,7 @@ export function CodexRelationProposalReview({
         }
         return;
       }
-      await decideCodexStructureProposal({
-        proposalId,
-        status: "approved",
-        kind: "relation",
-      });
+      await sendRelationDecision(proposalId, "approved");
     } catch (error) {
       reportSaveFailure(error);
     } finally {
@@ -250,11 +269,7 @@ export function CodexRelationProposalReview({
                     void approveRelation(proposal.proposalId);
                     return;
                   }
-                  void decideCodexStructureProposal({
-                    proposalId: proposal.proposalId,
-                    status,
-                    kind: "relation",
-                  }).catch(reportSaveFailure);
+                  void sendRelationDecision(proposal.proposalId, status);
                 }}
               />
             ))
