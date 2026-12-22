@@ -20,7 +20,10 @@ import { getConfirmedGridBeat } from "@/features/editor/beat/unplacedBeatBasis";
 import { useGridStore } from "./gridStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
-import { useGridBeatDraft } from "@/features/editor/beat/gridBeatMutationQueue";
+import {
+  useGridBeatConflicts,
+  useGridBeatDraft,
+} from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   blockGridBeatEditing,
   gridBeatScope,
@@ -653,7 +656,11 @@ function BeatListItem({
             field.update();
             setDraft(e.target.value);
           }}
-          onBlur={() => void commit().catch(() => {})}
+          onBlur={() => {
+            // 解決欄が出ている稿は blur で保存しない。再試行は解決欄・Enter・静止点だけ。
+            if (useGridBeatConflicts.getState().has(draftController)) return;
+            void commit().catch(() => {});
+          }}
           onKeyDown={handleKeyDown}
           onClick={(e) => e.stopPropagation()}
           title={t(

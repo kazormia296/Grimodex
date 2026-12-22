@@ -688,6 +688,25 @@ describe("Codex App Server manager", () => {
     await preTurnManager.dispose();
   });
 
+  it("既知の CLI の識別子は、前置きを付けずに断りとして返す", async () => {
+    const manager = createCodexAppServerManager({
+      createProcess: () => {
+        throw new Error("CLI_CODEX_FEATURES_UNVERIFIED");
+      },
+      threadBindings: createBindings(),
+      getWorkspacePath: async () => TEST_WORKSPACE,
+    });
+
+    await expect(
+      manager.handlers.codex_app_start_turn(input("features-unverified")),
+    ).resolves.toEqual({
+      status: "rejected-before-turn",
+      code: "CODEX_APP_SERVER_PRE_TURN",
+      message: "CLI_CODEX_FEATURES_UNVERIFIED",
+    });
+    await manager.dispose();
+  });
+
   it("rejects stale renderer workspace paths before binding or thread mutation", async () => {
     const process = new FakeProcess();
     const bindings = createBindings();

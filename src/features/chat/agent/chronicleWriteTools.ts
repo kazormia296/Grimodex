@@ -300,7 +300,13 @@ export async function deleteEventTool(
     });
     return ok("delete_event", { id: eventId }, `Deleted event ${eventId}`);
   } catch (e) {
-    return failFrom("delete_event", e);
+    const message = e instanceof Error ? e.message : String(e);
+    return failFrom(
+      "delete_event",
+      message.includes("EVENT_AUTHOR_REVEAL_DELETE_DENIED")
+        ? "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen."
+        : e,
+    );
   } finally {
     invalidateChronicleToolCache();
   }

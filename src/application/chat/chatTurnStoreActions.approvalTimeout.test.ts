@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentApprovalBeginResult } from "@/../electron/shared/agentApprovalWire";
 import { getPendingAgentApproval } from "@/application/chat/agentApprovalRegistry";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 
 const { notify, checkpoint, executeTool, loadToolExecutors } = vi.hoisted(
   () => ({
@@ -47,6 +48,18 @@ vi.mock("@/features/project/api", async (original) => ({
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: async () => {},
 }));
+// 英語の指示文の未読込だけを、この試験の中で作る（読込は試験の準備で済んでいる）。
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+  };
+});
 
 const begin =
   vi.fn<typeof import("@/lib/agentApprovalApi").beginAgentApproval>();
@@ -189,6 +202,22 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   pendingCompletedTurnPersistence.discard({ kind: "all" });
+});
+
+it("英語の指示文が未読込なら、予約も通知もせず、送信を止める", async () => {
+  englishPrompts.unloaded = true;
+  useSettingsStore.setState({ projectLanguage: "en" });
+  const before = useChatStore.getState().messages;
+  try {
+    await useChatStore.getState().sendMessage("作成");
+  } finally {
+    englishPrompts.unloaded = false;
+    useSettingsStore.setState({ projectLanguage: "ja" });
+  }
+  expect(notify).not.toHaveBeenCalled();
+  expect(checkpoint).not.toHaveBeenCalled();
+  expect(useChatStore.getState().messages).toBe(before);
+  expect(useChatStore.getState().isStreaming).toBe(false);
 });
 
 function deferApproval() {

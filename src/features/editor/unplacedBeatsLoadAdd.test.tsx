@@ -34,10 +34,19 @@ import { setAiProviderReady } from "@/test-utils/aiProviderReady";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { addUnplacedBeatFromGrid } from "./beat/addUnplacedBeatFromGrid";
 import { unplaceBeat } from "./beat/beatOperations";
-import { beatDocOf, getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
+import {
+  beatDocOf,
+  beatDocOfList,
+  getUnplacedBeatBasis,
+  recordUnplacedBeatBasis,
+  retainedBeatsOf,
+} from "./beat/unplacedBeatBasis";
 import { generateBeatsFromSynopsis } from "./beat/generateBeatsFromSynopsis";
 import * as stream from "./beat/streamInlineAiText";
-import { isUnplacedBeatLoading } from "./beat/unplacedBeatLoad";
+import {
+  isUnplacedBeatLoading,
+  keepBeatsThroughLoad,
+} from "./beat/unplacedBeatLoad";
 import {
   type UnplacedBeat,
   useUnplacedBeatsStore,
@@ -47,9 +56,11 @@ import {
   createEditorInstanceId,
   encodeDocumentKey,
 } from "./document/documentKey";
+import * as sidecars from "./document/sceneSidecars";
 import { EditorPane } from "./EditorPane";
 import {
   clearRetainedEditorRecoveryDraft,
+  collectEditorRecoveryDrafts,
   draftScope,
   retainEditorRecoveryDraft,
 } from "./editorSaveRegistry";
@@ -596,7 +607,11 @@ async function openDraftChoice() {
     key,
     instance,
     { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
-    { scope: draftScope(projectId), version: 0 },
+    {
+      scope: draftScope(projectId),
+      version: 0,
+      beats: { readDoc: beatDocOfList([saved]), list: [saved] },
+    },
   );
   header();
   const view = render(pane("central"));
@@ -1094,7 +1109,11 @@ describe("central: 下書きを戻すか選ぶ画面の間の末尾への配置"
         key,
         createEditorInstanceId(),
         { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
-        { scope: draftScope(projectId), version: 0 },
+        {
+          scope: draftScope(projectId),
+          version: 0,
+          beats: { readDoc: beatDocOfList([saved]), list: [saved] },
+        },
       );
       const view = render(pane("central"));
       await screen.findByText(i18next.t(choice));
@@ -1257,3 +1276,281 @@ describe.each(["central", "linear"] as const)(
     });
   },
 );
+
+it("central: ノートの下書きはビートの組がなくても本文だけを戻せる", async () => {
+  const note = { ...scene, nodeType: "note" as const };
+  useTreeStore.setState({ nodes: [note, other] });
+  retainEditorRecoveryDraft(
+    key,
+    createEditorInstanceId(),
+    { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
+    { scope: draftScope(projectId), version: db.row.version },
+  );
+  const view = render(pane("central", note));
+  fireEvent.click(await screen.findByText(i18next.t("sceneLoad.restoreDraft")));
+  await ready(view.container, "draft");
+  expect(current()).toEqual([saved]);
+  await flush();
+  expect(docText(db.row.content)).toBe("draft");
+  expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([saved]);
+});
+
+describe("central: 保持の下書きの「戻す」は、読んだ一覧と揃う時だけ出し、本文と組で戻す", () => {
+  const extra: UnplacedBeat = {
+    id: "extra",
+    beatType: "free",
+    pov: null,
+    collapsed: false,
+    content: [{ type: "text", text: "extra" }],
+  };
+  // 退避の時点で、この窓が読んだ DB の列は [saved]。下書きの本文に置いた分を外した置き場は []。
+  const readDoc = beatDocOfList([saved]);
+  const pairedList: UnplacedBeat[] = [];
+
+  function retainDraft(
+    beats: { readDoc: string; list: UnplacedBeat[] } | null,
+  ) {
+    retainEditorRecoveryDraft(
+      key,
+      createEditorInstanceId(),
+      { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
+      { scope: draftScope(projectId), version: 0, beats },
+    );
+  }
+
+  function exportable() {
+    return collectEditorRecoveryDrafts().map((draft) => draft.plainText);
+  }
+
+  // 次の本文の読込み（読み直し）だけを失敗させる。それ以外の応答は通す。
+  function failNextContentSelect() {
+    const inner = window.grimodex!;
+    let failed = false;
+    vi.stubGlobal("grimodex", {
+      ...inner,
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        const sql = String(args?.sql);
+        if (
+          !failed &&
+          command === "db_execute" &&
+          sql.includes(`from "tree_nodes"`) &&
+          sql.includes(`"content"`)
+        ) {
+          failed = true;
+          throw new Error("reread failed");
+        }
+        return inner.invoke(command, args);
+      },
+    });
+    return () => failed;
+  }
+
+  it("(i) 版も一覧も読んだ時と同じなら「戻す」を出し、本文と置き場の列を組で戻して保存する", async () => {
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.restoreDraft")),
+    );
+    await ready(view.container, "draft");
+    expect(current()).toEqual(pairedList);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(docText(db.row.content)).toBe("draftx");
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(pairedList);
+    expect(db.row.version).toBe(1);
+  });
+
+  it("(iii) 一覧は同じでも版が進んでいれば「戻す」は出るが、保存は版の競合で止まり、DB の本文を黙って消さない", async () => {
+    db.row.content = doc("outside body");
+    db.row.version = 1;
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.restoreDraft")),
+    );
+    await ready(view.container, "draft");
+    append(editorIn(view.container), "x");
+    // 版の競合で保存は止まり、flush はその通知を返す（DB は変えない）。
+    await flush().catch(() => undefined);
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    expect(docText(db.row.content)).toBe("outside body");
+    expect(db.row.version).toBe(1);
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([saved]);
+  });
+
+  it.each([
+    {
+      case: "(ii) 版は同じでも一覧が違う",
+      version: 0,
+      body: "old body",
+      list: [saved, extra],
+    },
+    {
+      case: "(iv) 版も一覧も違う",
+      version: 1,
+      body: "outside body",
+      list: [saved, extra],
+    },
+  ])(
+    "$case なら「戻す」を出さず、保存済みを開き、下書きは書き出せる形で残す",
+    async ({ version, body, list }) => {
+      db.row.version = version;
+      db.row.content = doc(body);
+      db.row.unplacedBeatsDoc = JSON.stringify(list);
+      retainDraft({ readDoc, list: pairedList });
+      const view = render(pane("central"));
+      await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+      expect(
+        screen.queryByText(i18next.t("sceneLoad.restoreDraft")),
+      ).toBeNull();
+      fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
+      await ready(view.container, body);
+      await flush();
+      expect(db.bodyWrites()).toHaveLength(0);
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(list);
+      expect(exportable()).toContain("draft");
+    },
+  );
+
+  it("基点の無い下書き（照合できない）は、版と一覧が同じでも「戻す」を出さない", async () => {
+    retainDraft(null);
+    const view = render(pane("central"));
+    await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
+    await ready(view.container, "old body");
+    expect(exportable()).toContain("draft");
+  });
+
+  it("組の基点は、読んだ列があるときだけ作る", async () => {
+    expect(retainedBeatsOf(ID, pairedList)).toBeNull();
+    const view = render(pane("central"));
+    await ready(view.container);
+    expect(retainedBeatsOf(ID, current())).toEqual({
+      readDoc,
+      list: [saved],
+    });
+    view.unmount();
+  });
+
+  it("選ぶ画面の前に読込みで残した生成の行は、戻しても残り、本文に配置した行は二重にならない", async () => {
+    const generated: UnplacedBeat = {
+      ...extra,
+      id: "generated",
+      content: [{ type: "text", text: "generated" }],
+    };
+    useUnplacedBeatsStore.getState().addBeat(ID, generated);
+    const release = keepBeatsThroughLoad([generated]);
+    // 下書きの本文は saved を配置済みにしたので、組の列は空。
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    release();
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    await ready(view.container, "draft");
+    expect(current()).toEqual([generated]);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([generated]);
+    view.unmount();
+  });
+
+  it("「戻す」で置き場を戻しても、同じ場面の購読者（linear 側の未保存の印）へは通知しない", async () => {
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    let notified = 0;
+    const unsubscribe = useUnplacedBeatsStore.getState().subscribe(ID, () => {
+      notified += 1;
+    });
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    await ready(view.container, "draft");
+    unsubscribe();
+    expect(notified).toBe(0);
+    view.unmount();
+  });
+
+  it("「戻す」を押した後に基点が変わっていたら、保存済みを黙って開かず、選ぶ画面を出し直す", async () => {
+    retainDraft({ readDoc, list: pairedList });
+    const view = render(pane("central"));
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    // 選ぶ画面の間に、基点が別の列へ進んだ（この窓の別の読み書きの想定）。
+    recordUnplacedBeatBasis(ID, 0, beatDocOfList([extra]));
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    // やり直しの読込みが基点を読み直し、選ぶ画面を出し直す。本文は下書きに替わらない。
+    await waitFor(() => expect(getUnplacedBeatBasis(ID)?.doc).toBe(readDoc));
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    expect(view.container.querySelector(".tiptap")).not.toHaveTextContent(
+      "draft",
+    );
+    view.unmount();
+  });
+
+  it("読込みの間に置き場が変わったら、読み直しが終わるまで選ぶ画面を出さず、終わってから「戻す」を判定する", async () => {
+    // 前の読込みの基点は、下書きが読んだ列と同じ（DB の列は変えない）。組の列には extra を入れる。
+    recordUnplacedBeatBasis(ID, db.row.version, beatDocOf([saved]));
+    retainDraft({ readDoc, list: [extra] });
+    const applied = vi.spyOn(sidecars, "applySceneSidecars");
+    const first = holdSelect();
+    const view = render(pane("central"));
+    await first.held();
+    // 読んでいる間に置き場が変わる（extra が入る）。読込みは採らず、読み直しへ進む。
+    act(() => {
+      store().addBeat(ID, extra);
+    });
+    // 読み直しの本文の読込みを止める。
+    const again = holdSelect();
+    await first.release();
+    await again.held();
+    // 本文の付随情報を反映し、選択画面のモジュールを読み終えるまで待つ。
+    await waitFor(() => expect(applied).toHaveBeenCalled());
+    await act(() => vi.dynamicImportSettled());
+    // 読み直しが終わるまで、選ぶ画面を出さない（前の基点のまま判定しない）。
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    expect(screen.queryByText(i18next.t("sceneLoad.openSavedBody"))).toBeNull();
+    await again.release();
+    await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    await ready(view.container, "draft");
+    // 読み直した列（[saved]）に組の列（[extra]）を当てる。読み直しの前の置き場（extra を含む）で判定すると、extra は消える。
+    expect(current()).toEqual([extra]);
+    view.unmount();
+  });
+
+  it("読み直しが失敗したら、前の基点が読んだ列と同じでも「戻す」を出さず、保存済みを開く", async () => {
+    recordUnplacedBeatBasis(ID, db.row.version, beatDocOf([saved]));
+    retainDraft({ readDoc, list: pairedList });
+    const first = holdSelect();
+    const view = render(pane("central"));
+    await first.held();
+    act(() => {
+      store().addBeat(ID, extra);
+    });
+    const failed = failNextContentSelect();
+    await first.release();
+    await waitFor(() => expect(failed()).toBe(true));
+    await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
+    await ready(view.container, "old body");
+    expect(exportable()).toContain("draft");
+    view.unmount();
+  });
+
+  it("読み直した列が配列でなければ、前の基点が読んだ列と同じでも「戻す」を出さず、保存済みを開く", async () => {
+    recordUnplacedBeatBasis(ID, db.row.version, beatDocOf([saved]));
+    retainDraft({ readDoc, list: pairedList });
+    const first = holdSelect();
+    const view = render(pane("central"));
+    await first.held();
+    act(() => {
+      store().addBeat(ID, extra);
+    });
+    // 読み直しが読む列を、配列でない形にする（最初の読込みは前の列のまま）。
+    db.row.unplacedBeatsDoc = "{}";
+    await first.release();
+    await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    view.unmount();
+  });
+});

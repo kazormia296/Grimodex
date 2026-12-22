@@ -67,6 +67,25 @@ vi.mock("@/features/project/api", () => ({
   getProject: vi.fn(() => Promise.resolve({ language: "ja" })),
 }));
 
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+    ensurePromptsForLanguage: async (lang: string) => {
+      if (englishPrompts.unloaded && lang === "en") {
+        throw new Error("英語の指示文を読めない（試験）");
+      }
+      return actual.ensurePromptsForLanguage(lang);
+    },
+  };
+});
+import i18next from "@/lib/i18n";
+
 const insertGenerationLogMock = vi.fn();
 vi.mock("@/features/attribution/generationLogApi", () => ({
   insertGenerationLog: (...args: unknown[]) => insertGenerationLogMock(...args),
@@ -926,6 +945,30 @@ describe("useBeatGeneration", () => {
     expect(result.current.state.status).toBe("error");
     expect(invokeMock).not.toHaveBeenCalled();
     editor.destroy();
+  });
+
+  it("英語の作品で指示文の読込に失敗したら、送らずに画面のエラーで止まる", async () => {
+    vi.mocked(getProject).mockResolvedValueOnce({ language: "en" } as never);
+    englishPrompts.unloaded = true;
+    const editor = createEditorWithBeat("b1");
+    const { result } = renderHook(() =>
+      useBeatGeneration(editor, "b1", "scene-1"),
+    );
+    try {
+      await act(async () => {
+        await result.current.generate();
+      });
+      expect(result.current.state.status).toBe("error");
+      expect(result.current.state.error).toBe(
+        i18next.t("chat.englishPromptsUnavailable"),
+      );
+      expect(
+        invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+      ).toBe(false);
+    } finally {
+      englishPrompts.unloaded = false;
+      editor.destroy();
+    }
   });
 
   it("running a second generation after the first completes does not double-insert chunks", async () => {

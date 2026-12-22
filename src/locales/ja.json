@@ -2179,6 +2179,9 @@
     "sendCancelledScopeChanged": "送信先が変更されたため、下書きを保持したまま送信を中止しました。",
     "openSettings": "設定を開く",
     "deleteMessageFailed": "メッセージの削除に失敗しました",
+    "englishPromptsLanguageNotApplied": "英語の指示文を読み込めなかったため、執筆言語は変更しませんでした。もう一度お試しください。",
+    "englishPromptsUnavailable": "英語の指示文を読み込めていないため、この操作は行いませんでした。少し待ってからもう一度お試しください。",
+    "projectLanguageChangeInterrupted": "作品が切り替わったため、執筆言語は変更しませんでした。もう一度お試しください。",
     "linkedSessionReference": "前セッション「{{title}}」(ID: {{sessionId}}) を参照して新しいセッションを開始しました。",
     "extractedToCodex": "Codexに抽出しました",
     "scopeHint": {
@@ -2931,6 +2934,11 @@
     "searchResultCount_other": "検索結果 {{count}}件"
   },
   "grid": {
+    "beatDraftConflict": {
+      "message": "このビートを保存できませんでした。書きかけを確認してください。取り消す前に、必要な文をコピーできます。",
+      "retry": "もう一度保存する",
+      "discard": "この書きかけだけ取り消す"
+    },
     "empty": "章がありません。「章を追加」から始めましょう。",
     "header": {
       "chapterCount": "{{count}} 章",
@@ -4379,6 +4387,7 @@
       "save": "左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした"
     },
     "proposalApplyFailed": "反映できませんでした。本文は変わっていません。",
+    "proposalSaveNotConfirmed": "本文の保存を確認できず、提案を表示しませんでした。",
     "proposalApplyUnknown": "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。",
     "proposalApplyConflictRetry": "本文が更新されたため、読み直して提案を出し直しました。",
     "proposalApplyConflictReplace": "本文が更新されたため、提案を閉じました。提案は残っています。",
@@ -4389,6 +4398,7 @@
     "driftStoppedReplace": "本文が途中で変わったため、AI の差分の反映を止めました。元の文と生成した文が両方残っているので、確かめて整えてください。",
     "peerLocked": "AI の差分を表示している間は、こちらでは編集できません",
     "gridBeatPending": "グリッドのビート編集が終わっていません。保存または取り消しが完了してから、もう一度 AI をお試しください。",
+    "saveNotConfirmed": "本文の保存を確認できず、AI を開始しませんでした。保存を確認してから、もう一度お試しください。",
     "gridBeatLocked": "この場面の AI 編集が終わってから、もう一度ビートを編集してください。",
     "unplacedBeatsLocked": "AI の差分を表示している間は、左右どちらでも未配置ビートを編集できません",
     "additionalPrompt": "追加の指示（省略可）",
@@ -5275,7 +5285,33 @@
     "conflictBody": "別の AI セッションまたは MCP がこのコンテンツを変更しました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
     "retiredSaveBody": "前の画面で保存できていなかった変更が、いま保存されました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにその変更を上書きすることがあります。",
     "keepMine": "編集中の内容を保持",
-    "reload": "DB から再読み込み"
+    "reload": "DB から再読み込み",
+    "merge": {
+      "title": "保存されている内容と違いがあります",
+      "description": "残す内容を確かめてください。選ばれている内容のまま保存することもできます。",
+      "body": "本文",
+      "beats": "未配置ビート",
+      "groupBoth": "両方で変わった所",
+      "groupSaved": "保存されている側で変わった所（{{count}}）",
+      "groupMine": "この画面で変えた所（{{count}}）",
+      "thisScreen": "この画面",
+      "saved": "保存されている内容",
+      "none": "なし",
+      "deleted": "削除",
+      "placed": "本文に配置",
+      "paragraph": "段落",
+      "heading": "見出し",
+      "beat": "ビート",
+      "generated": "生成された文",
+      "metaOnly": "種類・視点が違います",
+      "markOnly": "文字は同じで、書式や印が違います",
+      "useMine": "この画面の内容",
+      "useSaved": "保存されている内容",
+      "keepBoth": "両方残す",
+      "undoNote": "合わせて保存すると、元に戻すではそれより前に戻れません。",
+      "apply": "この内容で保存",
+      "cancel": "やめる"
+    }
   },
   "externalMount": {
     "title": "外部 MD ルート",
@@ -5356,6 +5392,8 @@
     "filterPlaceholder": "フィルター...",
     "deleteConfirmTitle": "削除の確認",
     "deleteConfirmBody": "{{count}}件のシーンに本文またはsynopsisがあります。削除してもよいですか？",
+    "deleteRevealCount": "この場面を開示場面にしている出来事が {{count}} 件あります。削除すると、その出来事の開示の印が外れます。",
+    "deleteRevealUnknown": "この場面を開示場面にしている出来事があるかどうか確かめられませんでした。削除すると、その出来事の開示の印が外れる恐れがあります。",
     "empty": "シーンがありません。「＋」から最初のシーンを作成しましょう。"
   },
   "history": {
@@ -6518,6 +6556,9 @@
     "makePoint": "点にする",
     "makeInterval": "期間にする",
     "revealSceneDesc": "選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
+    "authorRevealLabel": "作者の開示場面",
+    "authorRevealDesc": "作者が決める、読者にこの出来事を明かす場面。選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。「開示シーン」より優先され、解除すると「開示シーン」が使われます。「開示シーン」は、作者の開示場面が選ばれている間も選べます。ゴミ箱の場面は選べません。",
+    "revealSceneOverriddenNote": "作者の開示場面が選ばれているため、この欄は AI に使われません。",
     "selectHint": "イベントをクリックすると、ここで詳細を編集できます。",
     "totalCount": "全 {{count}} 件",
     "issueCount": "整合警告 {{count}} 件",
@@ -6800,9 +6841,9 @@
     "title": "構造の健全性",
     "shortLabel": "健全性",
     "openPreview": "構造の健全性（プレビュー）",
-    "previewNote": "プレビュー: 保守が見ている項目を、開いたときに1回だけ数えます。自動では何も直さず、AI も使いません。",
+    "previewNote": "開いたときの作品の状態を数えて見せます。自動では何も直さず、AI は使いません。判断は、押したときだけ記録されます。",
     "modeLabel": "モード",
-    "principles": "この画面は読むだけです。数えるだけで、変更・再解析・書き換えは行いません。",
+    "principles": "この画面は作品の本文や設定を変えません。再解析はせず、注意への判断を記録するだけです。",
     "inbox": {
       "loading": "数えています…",
       "noProject": "作品が読み込まれていないため、数えられません。",
@@ -6820,7 +6861,7 @@
       },
       "maintenanceStopped": "保守が止まった記録",
       "unrecognized": "読み取れなかった項目",
-      "partialNote": "今は一部の点検だけを数えています（根拠が古くなった提案と、保守が止まった記録）。この件数に含まれない問題がある可能性があります。"
+      "partialNote": "今は次の点検だけを数えています（根拠が古くなった提案・保守が止まった記録・同じ名前か別名の項目）。この件数に含まれない問題がある可能性があります。"
     },
     "scenes": {
       "heading": "引用した場面",
@@ -6840,7 +6881,30 @@
       "contentStale": "本文が変更された",
       "contextStale": "周辺文脈が変更された",
       "coverageStale": "分析範囲が変わった",
-      "sourceMissing": "根拠が見つからない"
+      "sourceMissing": "根拠が見つからない",
+      "rowTitle": "「{{name}}」が {{count}} 件の項目に当たります",
+      "rowCount": "{{count}} 件の項目に当たります",
+      "rowCountOnlyNote": "どの名前か決められないため、件数だけ出しています。",
+      "rowSupplement": "どの項目を指すのか分からなくなるおそれがあります。",
+      "uncheckedLabel": "点検できませんでした",
+      "unrecordedLabel": "まだ記録されていない件数",
+      "stateConfirmed": "確認した",
+      "stateDismissed": "問題ない",
+      "stateSnoozed": "あとで確認（{{date}}まで）",
+      "listNote": "この一覧は、開いた時点の状態です。",
+      "incompleteNote": "読めない項目があるため、件数は全部ではありません。",
+      "showMore": "もっと見る",
+      "noteSameName": "注意は、名前・別名の変更や、項目の作成・削除などの時に数え直します。本文だけの変更では変わりません。",
+      "noteAliasConflict": "「別名衝突」の数とは数え方が違うため、一致しないことがあります。",
+      "noteDecisionReset": "同じ名前・別名に当たる項目が増えたり減ったりすると、判断は外れて確認待ちに戻ります。",
+      "snoozeButton": "あとで確認",
+      "confirmButton": "確認した",
+      "dismissButton": "問題ない",
+      "reopenButton": "もう一度確認する",
+      "snoozeWeek": "1 週間",
+      "snoozeMonth": "1 か月",
+      "decisionRefused": "判断できませんでした。一覧を開き直して、もう一度お試しください。",
+      "decisionStale": "この注意は、いつの間にか変わっていました。一覧を読み直しました。"
     }
   },
   "workLayer": {

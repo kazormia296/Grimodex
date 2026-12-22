@@ -59,10 +59,29 @@ vi.mock("@/features/snippets/snippetStore", () => ({
   },
 }));
 
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+    ensurePromptsForLanguage: async (lang: string) => {
+      if (englishPrompts.unloaded && lang === "en") {
+        throw new Error("英語の指示文を読めない（試験）");
+      }
+      return actual.ensurePromptsForLanguage(lang);
+    },
+  };
+});
+
 vi.mock("@/features/project/api", () => ({
   getProject: vi.fn(() => Promise.resolve({ language: "ja" })),
 }));
 
+import { getProject } from "@/features/project/api";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
@@ -393,6 +412,62 @@ describe("generateBeatAlternative", () => {
     }
   });
 
+  it("公開 Phase の通常保存後は継承元が hidden のままでも同じキーの別案を要求ごとに一度送る", async () => {
+    const previous = usePhaseStore.getState();
+    const editor = createEditorWithBeat("b1");
+    const request = () =>
+      generateBeatAlternative(editor, "b1", "entry", undefined, phaseDocument);
+    try {
+      const [scene] = useTreeStore.getState().nodes;
+      previous.recomputeSceneOrder([
+        scene,
+        { ...scene, id: "scene-2", sortOrder: "a1" },
+      ]);
+      setPhaseMode("mentioned");
+      const source = {
+        id: "source",
+        anchorNodeId: scene.id,
+        contextModeOverride: "hidden",
+        contentOverride: JSON.stringify(editor.getJSON()),
+      } as CodexEntryPhase;
+      const phase = usePhaseStore.getState().phasesByEntry.entry[0];
+      const setBody = (contentOverride: string | null) =>
+        usePhaseStore.setState({
+          phasesByEntry: {
+            entry: [
+              source,
+              { ...phase, anchorNodeId: "scene-2", contentOverride },
+            ],
+          },
+        });
+      setBody(null);
+      await request();
+      expect(auditMocks.begin).not.toHaveBeenCalled();
+      expect(invokeMock).not.toHaveBeenCalled();
+
+      editor.commands.insertContentAt(1, "追記。");
+      setBody(JSON.stringify(editor.getJSON()));
+      for (const count of [1, 2]) {
+        invokeMock.mockClear();
+        const pending = request();
+        await waitForStreamDispatch();
+        emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+        await pending;
+        expect(
+          invokeMock.mock.calls.filter(
+            ([cmd]) => cmd === "send_inline_ai_stream",
+          ),
+        ).toHaveLength(1);
+        expect(auditMocks.complete).toHaveBeenCalledTimes(count);
+        expect(auditMocks.cancel).not.toHaveBeenCalled();
+        expect(listeners.size).toBe(0);
+      }
+    } finally {
+      editor.destroy();
+      usePhaseStore.setState(previous, true);
+    }
+  });
+
   it("別案の準備中に表示文書が変わったら生成を始めない", async () => {
     const { registerEditorDocument } =
       await import("../inlineAi/editorDocumentRegistry");
@@ -513,6 +588,26 @@ describe("generateBeatAlternative", () => {
     expect(createMock).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledWith("API error");
     editor.destroy();
+  });
+
+  it("英語の作品で指示文の読込に失敗したら、送らずに onError で止まる", async () => {
+    vi.mocked(getProject).mockResolvedValueOnce({ language: "en" } as never);
+    englishPrompts.unloaded = true;
+    const editor = createEditorWithBeat("b1");
+    const onError = vi.fn();
+    try {
+      await generateBeatAlternative(editor, "b1", "scene-1", { onError });
+      expect(onError).toHaveBeenCalledWith(
+        i18next.t("chat.englishPromptsUnavailable"),
+      );
+      expect(
+        invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+      ).toBe(false);
+      expect(createMock).not.toHaveBeenCalled();
+    } finally {
+      englishPrompts.unloaded = false;
+      editor.destroy();
+    }
   });
 
   it("beat のモデル属性(provider/variant/endpoint)を send_inline_ai_stream に渡す", async () => {

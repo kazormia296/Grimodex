@@ -25,11 +25,24 @@ vi.mock("@/features/ai-audit/api", () => ({
 }));
 
 import { snapshotAiAuditWorkspacePath } from "@/features/ai-audit/api";
-import { useAbComparison } from "./useAbComparison";
+import { abCliFailureKeys, useAbComparison } from "./useAbComparison";
 import { buildAbSettingsAuthority, type AbDispatcher } from "./abHarness";
 import { normalizeAbConfig } from "./abConfig";
+// 失敗の文の訳は、本番では初期の chatStoreSupport が登録する。試験でも先に登録する。
+import "@/features/chat/cliFailureTranslations";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
+import { cliFailureKeys } from "@/features/chat/cliFailureText";
+
+describe("CLI の失敗の文の対応（hook の表と cliFailureText の表）", () => {
+  it("hook の表は cliFailureText の表と全 5 件が一致する", () => {
+    expect(abCliFailureKeys.size).toBe(5);
+    expect([...abCliFailureKeys.entries()].sort()).toEqual(
+      [...cliFailureKeys.entries()].sort(),
+    );
+  });
+});
 
 const okDispatch: AbDispatcher = async (_messages, config) => ({
   ok: true,
@@ -107,6 +120,44 @@ describe("useAbComparison", () => {
       },
     ]);
   });
+
+  it.each(cliFailureCases)(
+    "CLI の比較欄と履歴の文: %s %s",
+    async (locale, code, expected) => {
+      const { changeUiLanguage } = await import("@/lib/i18n");
+      await changeUiLanguage(locale);
+      const { result } = renderHook(() =>
+        useAbComparison({
+          surface: "chat",
+          projectId: "p1",
+          dispatch: async (_, config) =>
+            config.model
+              ? { ok: true, text: code }
+              : { ok: false, error: code },
+        }),
+      );
+      try {
+        await act(async () => {
+          await result.current.run(BASE, [
+            { id: "baseline", config: {} },
+            { id: "s2", config: { model: "b" } },
+            { id: "s3", config: { model: "c" } },
+          ]);
+        });
+        expect(result.current.state.results.baseline).toEqual({
+          ok: false,
+          error: expected,
+        });
+        expect(createAbRun.mock.calls[0][0].slots).toMatchObject([
+          { ok: false, response: expected },
+          { ok: true, response: code },
+          { ok: true, response: code },
+        ]);
+      } finally {
+        await changeUiLanguage("ja");
+      }
+    },
+  );
 
   it("does not persist when fewer than two slots succeed", async () => {
     const halfFail: AbDispatcher = async (_messages, config) =>

@@ -66,7 +66,7 @@ export function TimelinePanel({ isActive = true }: SlotPanelProps = {}) {
   const setAxisMode = useTimelineStore((s) => s.setAxisMode);
   const setPendingEditNodeId = useTimelineStore((s) => s.setPendingEditNodeId);
   const rangeSelectTo = useTimelineStore((s) => s.rangeSelectTo);
-  const deleteNode = useTreeStore((s) => s.deleteNode);
+  const deleteNodes = useTreeStore((s) => s.deleteNodes);
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   // Delete キーでのスレッド削除確認（インスペクタ/右クリックと同じ確認 DLG を共有）。
@@ -260,7 +260,7 @@ export function TimelinePanel({ isActive = true }: SlotPanelProps = {}) {
     setZoom,
     clearSelection,
     setAxisMode,
-    deleteNode,
+    deleteNodes,
     selectNode,
     setPendingEditNodeId,
     rangeSelectTo,

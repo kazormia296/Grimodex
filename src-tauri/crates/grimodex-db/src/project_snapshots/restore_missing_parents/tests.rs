@@ -200,8 +200,8 @@ fn all_scope_sets() -> Vec<HashSet<RestoreScope>> {
 /// The foreign keys a restore can leave dangling: the table is inserted again
 /// from the snapshot, and the parent is not given back in full by the same
 /// restore (its scope is not selected, no scope owns it, or the snapshot does
-/// not hold all of its rows). Derived from the schema alone, for every
-/// combination of scopes, with and without the Chronicle in the snapshot.
+/// not hold all of its rows). Check every combination of scopes, with and
+/// without the Chronicle in the snapshot, including the same-scope case below.
 fn derived_edges() -> BTreeSet<(String, String, String, String)> {
     let fks = schema_foreign_keys();
     assert!(
@@ -219,7 +219,8 @@ fn derived_edges() -> BTreeSet<(String, String, String, String)> {
                 }
                 let given = replaced(&fk.parent, &scopes, events_aux)
                     && !PARTIAL_PARENTS.contains(&fk.parent.as_str());
-                if !given {
+                // 同じ Body でも、DB から採った出来事の開示先が木の写しにない場合がある。
+                if !given || (fk.table == "events" && fk.column == "author_reveal_scene_id") {
                     needs.insert((
                         fk.table.clone(),
                         fk.column.clone(),
@@ -749,9 +750,13 @@ fn the_dangling_check_lists_the_tables_of_the_selected_scopes() {
             .map(|t| t.as_str())
             .into(),
             RestoreScope::Snippet => [T::Snippets].map(|t| t.as_str()).into(),
-            RestoreScope::Body => [T::PostEffectAnnotations, T::PostEffectAnnotationRelations]
-                .map(|t| t.as_str())
-                .into(),
+            RestoreScope::Body => [
+                T::Events,
+                T::PostEffectAnnotations,
+                T::PostEffectAnnotationRelations,
+            ]
+            .map(|t| t.as_str())
+            .into(),
             _ => BTreeSet::new(),
         };
         assert_eq!(distinct, want, "{scope:?}");

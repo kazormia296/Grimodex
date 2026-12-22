@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use grimodex_core::snapshots::codex_span_items;
-use grimodex_core::summary_document::summary_plain;
+use grimodex_core::summary_document::{
+    normalize_summary_for_storage, summary_plain, SummaryOrigin,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -387,7 +389,11 @@ pub(crate) fn apply_codex_entry_create(
         payload.parent_id.is_none(),
         "NEX_CODEX_PARENT_ID_FORBIDDEN: kinship must not be projected onto parentId"
     );
-    let summary = payload.summary.clone().unwrap_or_default();
+    let summary = normalize_summary_for_storage(
+        payload.summary.as_deref().unwrap_or_default(),
+        &SummaryOrigin::Unmarked,
+        None,
+    );
     let content = payload
         .content
         .clone()

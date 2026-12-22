@@ -19,6 +19,7 @@ import {
   initBackend,
 } from "./backend.js";
 import { createCliAiManager } from "./cliAi.js";
+import { isolatedCodexHome } from "./codexAppServer/isolatedHome.js";
 import { createCodexAppServerManager } from "./codexAppServer/manager.js";
 import { readPersistedCodexAppServerSettings } from "./codexAppServer/persistedSettings.js";
 import { createRuntimeThreadBindingStore } from "./codexAppServer/threadBindingStore.js";
@@ -456,6 +457,7 @@ if (!gotSingleInstanceLock) {
     // CLI AI（バッチ3c）: active child / abort / process-tree kill を invoke を跨いで
     // 共有する単一 manager。イベントは固定 cli:stream-* を全窓へ配信する。
     const cliAi = createCliAiManager(broadcastBackendEvent, {
+      chatLaunchBaseDir: configuredUserDataDir,
       // 自動検出外のpathはrendererの文字列だけでは信頼しない。ユーザーがpathを
       // 見た上でnative dialogを明示許可した場合だけ、session allowlistへ入れる。
       authorizeExecutable: async (kind, executable, identity) => {
@@ -488,7 +490,7 @@ if (!gotSingleInstanceLock) {
         : undefined,
       threadBindings: createRuntimeThreadBindingStore(backend),
       appVersion: app.getVersion(),
-      codexHomeDir: path.join(configuredUserDataDir, "codex-app-server"),
+      codexHomeDir: isolatedCodexHome(configuredUserDataDir),
       getConfiguredExecutable: async () =>
         (await readPersistedCodexAppServerSettings(backend)).binaryPath,
       authorizeExecutable: async ({ executable, sha256 }) => {

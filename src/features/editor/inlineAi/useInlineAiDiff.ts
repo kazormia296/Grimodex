@@ -2,6 +2,14 @@ import { useEffect, useCallback, useLayoutEffect, useRef } from "react";
 import type { Editor } from "@tiptap/core";
 import i18next from "i18next";
 import { toast } from "sonner";
+import {
+  canScheduleQuiescenceMutation,
+  subscribeQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
+import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import type { AutoSave } from "@/hooks/useAutoSave";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
+import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { isBeatStreaming } from "../beat/insertBeatStream";
 import { isGridBeatPending } from "../beat/gridBeatMutationQueue";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
@@ -40,6 +48,7 @@ import {
 } from "./prepareSplitInlineAi";
 import {
   captureEditorSendSnapshot,
+  requestInlineAiAttention,
   type EditorSendSnapshot,
 } from "./sendWhenFresh";
 
@@ -54,6 +63,18 @@ import {
 } from "./stagedProsePreview";
 import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
 import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
+
+const SAVE_TIMEOUT_MS = 10_000;
+type SplitPriority = {
+  waiting(): boolean;
+  shown(): boolean;
+  release(
+    reason: "save-failed" | "scope-changed" | "suppressed" | "expired",
+  ): void;
+};
+export type PrepareInlineAiSave = (
+  canSave: () => boolean,
+) => ReturnType<AutoSave["prepare"]>;
 
 export interface ProvidedTextOptions {
   mode: "insert" | "replace";
@@ -189,7 +210,29 @@ export function useInlineAiDiff(
   activeEditorGroup: GroupIndex | null = null,
   projection?: InlineAiProjectionAuthority,
   splitSceneKey?: DocumentKey | null,
+  prepareSave?: PrepareInlineAiSave,
 ) {
+  const prepareRef = useRef<
+    | (PrepareInlineAiSave & {
+        acquireSplit?: (
+          stop: (expired: boolean) => void,
+        ) => SplitPriority | "deferred" | undefined;
+      })
+    | undefined
+  >(prepareSave);
+  const pendingStart = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    prepareRef.current = prepareSave;
+  }, [prepareSave]);
+  // 同じ編集器で投影が往復しても、離れた時点で旧要求を失効させる。
+  const renderedKey =
+    projection?.readyRef.current && isProjectionWritable(projection)
+      ? projection.keyRef.current
+      : null;
+  useLayoutEffect(
+    () => () => pendingStart.current?.(),
+    [editor, projection, renderedKey, splitSceneKey],
+  );
   const lastCallRef = useRef<{
     command: InlineAiCommand;
     context: InlineAiContext;
@@ -344,11 +387,25 @@ export function useInlineAiDiff(
         });
       };
       if (splitKey && inputSnapshot) {
+        if (pendingStart.current) return;
+        let hold: SplitPriority | undefined;
+        let waited = false;
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const stop = (expired = false) => {
+          if (cancelled) return;
+          cancelled = true;
+          clearTimeout(timer);
+          if (pendingStart.current === stop) pendingStart.current = null;
+          if (expired) toast.error(i18next.t("inlineAi.saveNotConfirmed"));
+        };
         const failure = await prepareSplitInlineAi(
           editor,
           splitKey,
           () =>
+            !cancelled &&
             currentEditor.current === editor &&
+            projection?.documentKeyRef?.current === documentKey &&
             isProjectionCurrent(projection, projectionKey) &&
             isProjectionWritable(projection),
           () =>
@@ -360,14 +417,148 @@ export function useInlineAiDiff(
               )) &&
             !isAiFeatureBlockedByPolicy("bodyWrite") &&
             !isWriteRestrictedByLicense(),
-          start,
+          // 保持中は通常生成を始めず、取消通知を受けたペインに表示を任せる。
+          () =>
+            hold?.waiting() ? "deferred" : !isBeatStreaming(editor) && start(),
+          () => {
+            if (hold) return true;
+            const priority = prepareRef.current?.acquireSplit?.(stop);
+            if (priority) {
+              waited = true;
+              pendingStart.current = stop;
+              timer ??= setTimeout(() => {
+                stop(true);
+                hold?.release("expired");
+              }, SAVE_TIMEOUT_MS);
+            }
+            if (priority === "deferred") return priority;
+            hold = priority;
+            return true;
+          },
+          () => {
+            waited = false;
+          },
         );
+        if (cancelled) return hold?.release("scope-changed");
+        stop();
         if (gridBusy) return;
         if (failure) {
-          notifySplitInlineAiFailure(failure);
+          hold?.release(
+            failure === "save"
+              ? "save-failed"
+              : failure === "changed"
+                ? "scope-changed"
+                : "suppressed",
+          );
+          // 再提示が保存の応答に先行すると、その差分自体が入力変更に見える。
+          if (!waited || (failure === "changed" && !hold?.shown()))
+            notifySplitInlineAiFailure(failure);
           return;
         }
         if (useInlineAiStore.getState().sessionId !== sessionId) return;
+      } else if (prepareRef.current) {
+        if (pendingStart.current) return;
+        const snapshot = captureEditorSendSnapshot(editor);
+        const canSave = () =>
+          currentEditor.current === editor &&
+          !editor.isDestroyed &&
+          isProjectionCurrent(projection, projectionKey) &&
+          isProjectionWritable(projection) &&
+          useInlineAiStore.getState().status === "idle" &&
+          !isEditorComposing(editor);
+        const current = () =>
+          canSave() &&
+          projection?.documentKeyRef?.current === documentKey &&
+          canScheduleQuiescenceMutation() &&
+          (!documentKey ||
+            !hasExternalEditConflictForStateKey(
+              externalDocumentStateKey(documentKey),
+            )) &&
+          isSplitInlineAiSnapshotCurrent(editor, snapshot);
+        const startIfFresh = () =>
+          isSplitInlineAiSnapshotCurrent(editor, snapshot) &&
+          !gridBlocks(projection) &&
+          !needsSplitInlineAiPreparation(editor, splitSceneKey) &&
+          !isBeatStreaming(editor) &&
+          !isAiFeatureBlockedByPolicy("bodyWrite") &&
+          !isWriteRestrictedByLicense() &&
+          start();
+        const deadline = Date.now() + SAVE_TIMEOUT_MS;
+        const started = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          let saving = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const leave = () => finish(false);
+          // 押した後に本文・選択だけが変わって降りるときは、取りやめを見せる（sendWhenFresh
+          // の onAbandon と同じ慣例）。ほかの理由で降りるときは従来どおり黙って降りる。
+          const abandon = () => {
+            leave();
+            if (canSave() && !isSplitInlineAiSnapshotCurrent(editor, snapshot))
+              requestInlineAiAttention();
+          };
+          const unsubscribe = useInlineAiStore.subscribe((state) => {
+            if (state.status !== "idle") leave();
+          });
+          const unsubscribeLease = subscribeQuiescenceLease(() => {
+            if (!canScheduleQuiescenceMutation()) leave();
+          });
+          pendingStart.current = leave;
+          function finish(done: boolean) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            unsubscribe();
+            unsubscribeLease();
+            pendingStart.current = null;
+            resolve(done && startIfFresh());
+          }
+          function expired() {
+            if (Date.now() < deadline) return false;
+            leave();
+            toast.error(i18next.t("inlineAi.saveNotConfirmed"));
+            return true;
+          }
+          function prepared(
+            result: Awaited<ReturnType<PrepareInlineAiSave>>,
+            press = false,
+          ) {
+            saving = false;
+            if (settled) return;
+            if (!current()) return abandon();
+            if (expired() || result === "deferred") return;
+            // 押した時点で同期に "failed" なら、前の保存の失敗が残っている。その失敗の
+            // 通知は出し済みで今は見えないので、開始しなかった理由を一度だけ伝える。
+            // 待つ途中に届いた "failed" は保存側が通知済みなので、ここでは重ねない。
+            if (press && result === "failed")
+              toast.error(i18next.t("inlineAi.saveNotConfirmed"));
+            finish(result === "done");
+          }
+          // 保存中も離脱と期限だけは監視し、同じ Promise を取り直さない。
+          // press は押した直後の最初の確認（同期の結果の扱いを変える）。
+          function check(press = false) {
+            const prepare = prepareRef.current;
+            if (
+              !prepare ||
+              !current() ||
+              (documentKey && isGridBeatPending(documentKey.id))
+            )
+              return abandon();
+            if (expired()) return;
+            if (!saving) {
+              const result = prepare(canSave);
+              if (typeof result === "string") prepared(result, press);
+              else {
+                saving = true;
+                void result.then(prepared, leave);
+              }
+            }
+            if (!settled)
+              timer = setTimeout(check, Math.min(50, deadline - Date.now()));
+          }
+          check(true);
+        });
+        if (!started || useInlineAiStore.getState().sessionId !== sessionId)
+          return;
       } else if (!start()) {
         return;
       }

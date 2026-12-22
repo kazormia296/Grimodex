@@ -38,6 +38,11 @@ import {
 } from "@/features/codex/phaseProjection";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
+import {
+  APPROVED_BY_GATE,
+  requestDeleteConfirm,
+  type DeleteNodeOptions,
+} from "./deleteConfirmGate";
 import { moveTreeNode } from "@/application/tree/moveTreeNode";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
@@ -800,7 +805,13 @@ interface TreeState {
     title: string,
     options?: TreeNodeMutationOptions,
   ) => Promise<void>;
-  deleteNode: (id: string) => Promise<void>;
+  /** 削除した時は true。取りやめ・作品の変更・永続化の失敗・権限が取れない時は false。 */
+  deleteNode: (id: string, options?: DeleteNodeOptions) => Promise<boolean>;
+  /** 削除した時は true。取りやめ・作品の変更・永続化の失敗・権限が取れない時は false。 */
+  deleteNodes: (
+    ids: readonly string[],
+    options?: DeleteNodeOptions,
+  ) => Promise<boolean>;
   updateSynopsis: (
     id: string,
     synopsis: string,
@@ -1566,10 +1577,54 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     }
   },
 
-  async deleteNode(id) {
+  async deleteNodes(ids, options) {
+    // 対象の集合に 1 回だけ確認する（個々の削除で確認を重ねない）。
+    const startProjectId = get().projectId;
+    if (options?.confirmed) {
+      // 件数の行を見せた確認の確定。開いた時の作品と今の作品が違えば消さない。
+      if (
+        options.projectId !== undefined &&
+        options.projectId !== startProjectId
+      )
+        return false;
+    } else {
+      const ok = await requestDeleteConfirm({ ids, projectId: startProjectId });
+      // 確認の間に作品が変わっていたら、確認の結果で別の作品を消さない。
+      if (!ok || get().projectId !== startProjectId) return false;
+    }
+    let allDone = true;
+    for (const id of ids) {
+      // 前の項目の配下として消えた id は、今の木に無ければ飛ばす（もう消えている）。
+      if (!get().nodes.some((node) => node.id === id)) continue;
+      // 本当の失敗の後も次へ進む。全部できた時だけ true を返す。
+      const done = await get().deleteNode(id, {
+        confirmed: APPROVED_BY_GATE,
+        projectId: startProjectId,
+      });
+      if (!done) allDone = false;
+    }
+    return allDone;
+  },
+
+  async deleteNode(id, options) {
+    // 利用者の削除の入口。確認済みの印が無ければ、ゲートで件数を確かめてから消す。
+    if (options?.confirmed) {
+      if (
+        options.projectId !== undefined &&
+        options.projectId !== get().projectId
+      )
+        return false;
+    } else {
+      const startProjectId = get().projectId;
+      const ok = await requestDeleteConfirm({
+        ids: [id],
+        projectId: startProjectId,
+      });
+      if (!ok || get().projectId !== startProjectId) return false;
+    }
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const stickies = createOwnerStickyMemory(get().projectId);
-    await deleteTreeSubtree(id, {
+    return deleteTreeSubtree(id, {
       guardPending: guardInlineAiPending,
       tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
       getNodes: () => get().nodes,

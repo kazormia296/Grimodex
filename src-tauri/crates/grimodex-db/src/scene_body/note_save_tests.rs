@@ -271,7 +271,20 @@ fn legacy_note_body_save_chains_from_version_without_change_feed() {
     rename_save_delete_undo_and_save(&db, first.content_version);
 }
 
-fn rename_save_delete_undo_and_save(db: &Database, first_version: i64) {
+#[test]
+fn a_note_can_be_renamed_and_saved_after_the_v56_author_column_upgrade() -> anyhow::Result<()> {
+    for migrate in [Database::migrate, Database::migrate_for_restore_preflight] {
+        let db = fixture();
+        let note = create_node(&db, PROJECT, NOTE, "note", None);
+        assert_eq!(note.get("contextMode"), Some(&Value::Null));
+        db.with_conn(crate::migrate::strip_author_column_for_test)?;
+        migrate(&db)?;
+        rename_and_save(&db, note["version"].as_i64().expect("version"));
+    }
+    Ok(())
+}
+
+fn rename_and_save(db: &Database, first_version: i64) {
     tree_node_patch(
         db,
         serde_json::from_value(json!({
@@ -288,6 +301,10 @@ fn rename_save_delete_undo_and_save(db: &Database, first_version: i64) {
         db,
         body(NOTE, "note-after-rename", first_version, "改題後の本文"),
     );
+}
+
+fn rename_save_delete_undo_and_save(db: &Database, first_version: i64) {
+    rename_and_save(db, first_version);
     let before_delete = snapshot(db, PROJECT, NOTE);
     let deleted = tree_node_delete(
         db,
@@ -724,4 +741,278 @@ fn note_body_save_feed_leaves_scene_dependencies_and_maintenance_queue_unchanged
             .expect("read pending maintenance wakes after note save"),
         before_wakes
     );
+}
+
+struct Backup(std::path::PathBuf);
+
+impl Drop for Backup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Backup {
+    const NAME: &str = "grimodex-20261208-000000.db";
+
+    fn new(db: &Database) -> anyhow::Result<Self> {
+        let backup = Self(crate::agent_runs_schema_tests::temp_workspace());
+        std::fs::create_dir(backup.0.join("backups"))?;
+        db.backup_to(&backup.path())?;
+        Ok(backup)
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.0.join("backups").join(Self::NAME)
+    }
+
+    fn preflight(&self) -> anyhow::Result<Database> {
+        let path = self.0.join("candidate.db");
+        std::fs::copy(self.path(), &path)?;
+        crate::backup_restore::preflight_candidate(&path)?;
+        let copy = Database::new(&path)?;
+        prepare_indexes(&copy)?;
+        Ok(copy)
+    }
+
+    fn restore_and_edit(&self, edit: impl FnOnce(&Database)) -> anyhow::Result<()> {
+        let live = Database::new(&self.0.join("grimodex.db"))?;
+        live.migrate()?;
+        let authority = crate::WorkspaceAuthority::from_database_for_test(live, self.0.clone())?;
+        let state = crate::WorkspaceState {
+            inner: std::sync::Mutex::new(Some(crate::ActiveWorkspace::new(authority))),
+            safe_mode: Default::default(),
+            switching: crate::WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: Default::default(),
+        };
+        crate::backup_restore::restore_backup_core(&state, Self::NAME, || {})?;
+        crate::with_db_state(&state, |db| {
+            let epoch = db.with_conn(|conn| get_current_epoch(conn, PROJECT))?;
+            assert_eq!(epoch.expect("restored project epoch").reason, "restore");
+            edit(db);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn check_both(&self, edit: impl Fn(&Database)) -> anyhow::Result<()> {
+        edit(&self.preflight()?);
+        self.restore_and_edit(edit)
+    }
+}
+
+fn prepare_indexes(copy: &Database) -> anyhow::Result<()> {
+    // backup_to が空にした索引を、製品の復元と同じ順で最初の保存前に再構築する。
+    copy.rebuild_fts_if_stale()?;
+    copy.flush_pending_codex_fts()?;
+    Ok(())
+}
+
+fn create_note(db: &Database) -> i64 {
+    let note = create_node(db, PROJECT, NOTE, "note", None);
+    assert_eq!(note.get("contextMode"), Some(&Value::Null));
+    note["version"].as_i64().expect("note version")
+}
+
+const PAYOFF_SCENE: &str = "payoff-scene";
+
+fn save_payoff_scene(db: &Database, request: &str, prefix: &str) {
+    let scene = snapshot(db, PROJECT, PAYOFF_SCENE);
+    let version = scene["version"].as_i64().expect("scene version");
+    let rows = foreshadow_rows(db);
+    let root_version = rows[0][0]["version"].as_i64().expect("foreshadow version");
+    let mut input = body(PAYOFF_SCENE, request, version, &format!("{prefix}回収"));
+    let from_pos = prefix.chars().count() as i64 + 1;
+    input.content_json = json!({
+        "type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": prefix},
+            {"type": "text", "text": "回収", "marks": [
+                {"type": "foreshadowPayoff", "attrs": {
+                    "foreshadowId": "foreshadow", "baseVersion": root_version
+                }}
+            ]}
+        ]}]
+    })
+    .to_string();
+    input.authorship_spans.clear();
+    input
+        .foreshadow_payoffs
+        .push(super::SceneForeshadowPayoffInput {
+            foreshadow_id: "foreshadow".into(),
+            base_version: Some(root_version),
+            from_pos,
+            to_pos: from_pos + 2,
+        });
+    input
+        .foreshadow_base_versions
+        .insert("foreshadow".into(), root_version);
+    saved(db, input);
+    let after = foreshadow_rows(db);
+    assert_eq!(after[0][0]["payoff_scene_id"], PAYOFF_SCENE);
+    assert_eq!(after[0][0]["payoff_from_pos"], from_pos);
+    assert_eq!(after[0][0]["payoff_to_pos"], from_pos + 2);
+    assert!(after[2].is_empty());
+}
+
+fn create_payoff(db: &Database) {
+    create_node(db, PROJECT, PAYOFF_SCENE, "scene", None);
+    create_foreshadow(db);
+    save_payoff_scene(db, "place-payoff", "ここで");
+}
+
+fn move_payoff(db: &Database) {
+    save_payoff_scene(db, "move-payoff", "追記。ここで");
+}
+
+#[test]
+fn backup_copy_edits_with_and_without_normal_migration() -> anyhow::Result<()> {
+    let db = fixture();
+    let version = create_note(&db);
+    create_payoff(&db);
+    for migrate in [false, true] {
+        let backup = Backup::new(&db)?;
+        let copy = Database::new(&backup.path())?;
+        if migrate {
+            copy.migrate()?;
+        }
+        prepare_indexes(&copy)?;
+        assert_eq!(snapshot(&copy, PROJECT, NOTE)["contextMode"], Value::Null);
+        assert!(foreshadow_rows(&copy)[2].is_empty());
+        rename_and_save(&copy, version);
+        move_payoff(&copy);
+    }
+    Ok(())
+}
+
+#[test]
+fn note_rename_and_save_after_backup_preflight() -> anyhow::Result<()> {
+    let db = fixture();
+    let version = create_note(&db);
+    let backup = Backup::new(&db)?;
+    rename_and_save(&backup.preflight()?, version);
+    Ok(())
+}
+
+#[test]
+fn note_rename_and_save_after_backup_restore() -> anyhow::Result<()> {
+    let db = fixture();
+    let version = create_note(&db);
+    Backup::new(&db)?.restore_and_edit(|copy| rename_and_save(copy, version))
+}
+
+#[test]
+fn note_body_only_after_backup_preflight() -> anyhow::Result<()> {
+    let db = fixture();
+    let version = create_note(&db);
+    let backup = Backup::new(&db)?;
+    saved(
+        &backup.preflight()?,
+        body(NOTE, "note-body", version, "本文"),
+    );
+    Ok(())
+}
+
+#[test]
+fn note_body_only_after_backup_restore() -> anyhow::Result<()> {
+    let db = fixture();
+    let version = create_note(&db);
+    Backup::new(&db)?.restore_and_edit(|copy| {
+        saved(copy, body(NOTE, "note-body", version, "本文"));
+    })
+}
+
+#[test]
+fn payoff_move_after_backup_preflight() -> anyhow::Result<()> {
+    let db = fixture();
+    create_payoff(&db);
+    let backup = Backup::new(&db)?;
+    move_payoff(&backup.preflight()?);
+    Ok(())
+}
+
+#[test]
+fn payoff_move_after_backup_restore() -> anyhow::Result<()> {
+    let db = fixture();
+    create_payoff(&db);
+    Backup::new(&db)?.restore_and_edit(move_payoff)
+}
+
+#[test]
+fn plain_scene_body_after_backup_preflight_and_restore() -> anyhow::Result<()> {
+    const SCENE: &str = "plain-scene";
+    let db = fixture();
+    create_node(&db, PROJECT, SCENE, "scene", None);
+    let version = saved(&db, body(SCENE, "plain-scene-first", 0, "本文")).content_version;
+    Backup::new(&db)?.check_both(|copy| {
+        saved(copy, body(SCENE, "plain-scene-edit", version, "追記。本文"));
+    })
+}
+
+#[test]
+fn manual_event_update_after_backup_preflight_and_restore() -> anyhow::Result<()> {
+    use crate::agent_writes::{
+        agent_event_create_with_authority_impl, agent_event_update_with_authority_impl,
+        collect_event_snapshot, RendererCanonicalWriteContext,
+    };
+
+    let human = |request: &str| -> RendererCanonicalWriteContext {
+        serde_json::from_value(json!({
+            "requestId": request, "eventUid": request, "origin": "human",
+            "authorityRoute": "human-direct", "caller": "human-ui",
+            "controls": ["runtime-policy", "actor-context", "typed-writer", "occ",
+                         "change-event", "change-feed"]
+        }))
+        .expect("human write context")
+    };
+    let db = fixture();
+    let created = agent_event_create_with_authority_impl(
+        &db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": SESSION, "surface": "manual",
+            "requestId": "create-event", "eventId": "event", "title": "出来事",
+            "startTime": 10, "startGranularity": "day"
+        }))?,
+        Some(human("create-event")),
+    )?;
+    Backup::new(&db)?.check_both(|copy| {
+        agent_event_update_with_authority_impl(
+            copy,
+            serde_json::from_value(json!({
+                "projectId": PROJECT, "sessionId": SESSION, "surface": "manual",
+                "eventId": "event", "baseVersion": created["version"], "title": "改題"
+            }))
+            .expect("event patch"),
+            human("edit-event"),
+        )
+        .expect("update event");
+        let updated = copy
+            .with_conn(|conn| collect_event_snapshot(conn, "event"))
+            .expect("read updated event");
+        assert_eq!(updated["eventData"]["title"], "改題");
+    })
+}
+
+#[test]
+fn foreshadow_title_after_backup_preflight_and_restore() -> anyhow::Result<()> {
+    let db = fixture();
+    create_payoff(&db);
+    Backup::new(&db)?.check_both(|copy| {
+        let before = foreshadow_rows(copy);
+        let root = &before[0][0];
+        foreshadow::update(
+            copy,
+            "foreshadow".into(),
+            serde_json::from_value(json!({
+                "projectId": PROJECT, "sessionId": SESSION, "origin": "human",
+                "requestId": "edit-foreshadow", "eventUid": "edit-foreshadow",
+                "baseVersion": root["version"], "title": "改題"
+            }))
+            .expect("foreshadow patch"),
+        )
+        .expect("update foreshadow");
+        let after = foreshadow_rows(copy);
+        assert_eq!(after[0][0]["title"], "改題");
+        for column in ["payoff_scene_id", "payoff_from_pos", "payoff_to_pos"] {
+            assert_eq!(after[0][0][column], root[column]);
+        }
+    })
 }

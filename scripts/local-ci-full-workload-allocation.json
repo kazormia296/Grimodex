@@ -41,11 +41,11 @@
     },
     {
       "path": "package.json",
-      "sha256": "3c1dd24f45f813bdfbeadb27086648f88e97127fc9dbbf162771c801dbb0bd77"
+      "sha256": "783427131e6c6d309d62ef4535535f28164d3ec88c134bc6b762ac31ddd0d6a7"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "a6dd7f50eb209b2b7ceb02952c7cf204b3777ba037ef9359558ba59b075f209c"
+      "sha256": "8434c290bf87322eeb61f5758a6db39f9e94d1ee693de196452fb62825fd26b8"
     },
     {
       "path": "src-tauri/Cargo.toml",
@@ -117,7 +117,7 @@
     },
     {
       "path": "src/db/generated/schema-contract.json",
-      "sha256": "7df432c99f1a9d04bfdc30cee01df0e3fecc8722475f440f8ba63b30c470f269"
+      "sha256": "b761d05490b6499e1e2f83856daabdf30f5da41f907c270315e9307ef53f9ac5"
     },
     {
       "path": "docs/pr610-full-workload-risk.md",

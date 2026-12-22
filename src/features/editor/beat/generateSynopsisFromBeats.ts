@@ -3,7 +3,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { streamInlineAiText } from "./streamInlineAiText";
 import { beatEditorOwner } from "./beatOperations";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { getProject } from "@/features/project/api";
 import i18next from "@/lib/i18n";
 import {
@@ -51,6 +51,13 @@ export async function generateSynopsisFromBeats(
     // ignore
   }
   const lang = project?.language ?? "ja";
+  try {
+    await ensurePromptsForLanguage(lang);
+  } catch {
+    // 英語の指示文が読めない時は、生成を止めて知らせる（日本語へは落とさない）。
+    callbacks?.onError?.(i18next.t("chat.englishPromptsUnavailable"));
+    return;
+  }
 
   const beatList = beatInstructions
     .map((instr, i) => `${i + 1}. ${instr}`)

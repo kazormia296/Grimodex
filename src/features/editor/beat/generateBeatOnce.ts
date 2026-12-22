@@ -1,6 +1,8 @@
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import i18next from "@/lib/i18n";
+import { englishPromptsPending, loadEnglishPrompts } from "@/prompts/index";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
 import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
 import { guardInlineAiPending } from "../inlineAi/pendingGuard";
@@ -48,6 +50,12 @@ export async function generateBeatOnce(
 ): Promise<void> {
   const current = beatEditorOwner(editor, sceneId);
   if (!current || (await blockHiddenNote(sceneId)) || !current()) return;
+  // 英語の作品の指示文が読めなければ、本文へ置く前に止める（置いた後で生成だけ止まらないように）。
+  if (englishPromptsPending(useSettingsStore.getState().projectLanguage)) {
+    void loadEnglishPrompts().catch(() => undefined);
+    toast.error(i18next.t("chat.englishPromptsUnavailable"));
+    return;
+  }
   const beatId = typeof target === "string" ? target : target.id;
   if (typeof target !== "string") {
     const beat = useUnplacedBeatsStore
