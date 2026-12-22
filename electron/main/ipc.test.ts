@@ -11,6 +11,10 @@ import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC, NAPI_COMMANDS } from "../shared/ipcContract.js";
+import {
+  MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
+  type AgentEventUpdateApproval,
+} from "../shared/humanApprovalGuard.js";
 import { readSceneEditWrites } from "./sceneEditWrites.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { AGENT_APPROVAL_GET_COMMAND } from "../shared/agentApprovalChannel.js";
@@ -441,7 +445,7 @@ describe("legacy の台帳更新", () => {
       [nativeMethod]: native,
       agentRunReadToolCommitEvidence: evidence,
     } as unknown as NapiBackendLike;
-    const register = (legacyApprovalEnabled = false) =>
+    const register = (legacyApprovalEnabled = false, identity?: object) =>
       registerIpcRouter(
         backend,
         {},
@@ -452,7 +456,7 @@ describe("legacy の台帳更新", () => {
         undefined,
         undefined,
         {
-          issueCallerIdentity: () => undefined,
+          issueCallerIdentity: () => identity,
           isIssuedCallerIdentity: () => true,
           assertInvoke,
           assertPlaintextPublication,
@@ -577,6 +581,240 @@ describe("legacy の台帳更新", () => {
       run,
     };
   }
+
+  describe("出来事の更新の承認の印", () => {
+    const modelInput = { eventId: "event-1", title: "edit" };
+    const wire = { ...modelInput, baseVersion: 7 };
+    const stamp: AgentEventUpdateApproval = {
+      approvalId: "approval",
+      operation: "event.update",
+      projectId: "p1",
+      eventId: "event-1",
+      approvedPaths: [{ eventId: "event-1", path: "/title" }],
+      eventVersion: 7,
+      eventFingerprint: "private-fingerprint",
+      toolCallId: "call-1",
+      approvedAt: 1234,
+    };
+    const input = {
+      senderId: 715,
+      projectId: "p1",
+      toolName: "update_event",
+      ...key,
+      chatMessageId: "assistant-ledger",
+      model: "gpt-test",
+      modelInput,
+      canonicalInputDigest: agentToolInputDigest("update_event", modelInput)!,
+      origin: "approval-exchange" as const,
+      ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+      stillApproved: () => true,
+      approvedTarget: {
+        baseVersions: [{ id: "event-1", version: 7 }],
+        expected: null,
+      },
+      humanApproval: stamp,
+    };
+    function setup({ withIdentity = false, recording = false } = {}) {
+      const f = fixture(
+        "update_event",
+        modelInput,
+        "agentEventUpdate",
+        recording,
+      );
+      const identity = withIdentity
+        ? {
+            senderId: f.sender.id,
+            workspaceId: "workspace",
+            profileId: "profile",
+            callerId: "caller",
+            callerEpoch: 1,
+            sessionId: "session",
+          }
+        : undefined;
+      f.register(true, identity);
+      const humanApproval = structuredClone(stamp);
+      const stillApproved = vi.fn(input.stillApproved);
+      const prepared = prepareAgentAuthorityCapability({
+        ...input,
+        stillApproved,
+        humanApproval,
+      })!;
+      const grant = {
+        ...prepared.grant,
+        requestId: agentAuthorityRequestId(input),
+      };
+      prepared.activate();
+      return { ...f, prepared, humanApproval, identity, grant, stillApproved };
+    }
+
+    it.each([false, true])(
+      "一度だけ固定した印を渡す（呼び手の識別情報：%s）",
+      async (withIdentity) => {
+        const f = setup({ withIdentity });
+        expect(JSON.stringify(f.prepared.grant)).not.toMatch(
+          /humanApproval|approvedPaths|private-fingerprint/,
+        );
+        f.humanApproval.eventFingerprint = "changed";
+        f.humanApproval.approvedPaths[0].path = "/note";
+        f.humanApproval.approvedPaths.push({
+          eventId: "event-1",
+          path: "/kind",
+        });
+        expect((await f.run(f.grant, wire)).ok).toBe(true);
+        expect(f.native).toHaveBeenCalledOnce();
+        const approval = f.native.mock.calls[0][0]
+          .humanApproval as AgentEventUpdateApproval;
+        expect(approval).toStrictEqual(stamp);
+        expect(Object.isFrozen(approval)).toBe(true);
+        expect(Object.isFrozen(approval.approvedPaths)).toBe(true);
+        expect(Object.isFrozen(approval.approvedPaths[0])).toBe(true);
+        const calls = f.assertInvoke.mock.calls.filter(([, args]) =>
+          Object.hasOwn(args, "payload"),
+        );
+        expect(calls.length).toBeGreaterThan(0);
+        for (const [, args] of calls) {
+          if (withIdentity) {
+            expect(Object.hasOwn(args, "callerIdentity")).toBe(true);
+            expect(args.callerIdentity).toBe(f.identity);
+          }
+          expect(args[MAIN_EVENT_UPDATE_APPROVAL_SIDECAR]).toBe(approval);
+          expect(JSON.stringify(args)).not.toMatch(
+            /approvedPaths|private-fingerprint/,
+          );
+        }
+        expect((await f.run(f.grant, wire)).ok).toBe(false);
+        expect(f.native).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("題にメモを足した書込みを拒み、許可を使い切る", async () => {
+      const f = setup();
+      expect((await f.run(f.grant, { ...wire, note: "extra" })).ok).toBe(false);
+      expect((await f.run(f.grant, wire)).ok).toBe(false);
+      expect(f.native).not.toHaveBeenCalled();
+    });
+
+    it.each(["取り消し", "期限切れ", "方針の変更", "窓の終了"])(
+      "印があっても書き込まない：%s",
+      async (reason) => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const f = setup();
+        if (reason === "取り消し") f.prepared.revoke();
+        if (reason === "期限切れ") vi.setSystemTime(Date.now() + 60_000);
+        if (reason === "方針の変更")
+          f.dbExecute.mockResolvedValueOnce(
+            nativeDbReadResult([
+              {
+                ai_policy:
+                  '{"preset":"custom","toggles":{"knowledgeWrite":false}}',
+              },
+            ]),
+          );
+        if (reason === "窓の終了") {
+          const { BrowserWindow } = await import("electron");
+          let closed = false;
+          vi.mocked(BrowserWindow.fromWebContents).mockReturnValueOnce({
+            isDestroyed: () => closed,
+          } as InstanceType<typeof BrowserWindow>);
+          f.dbExecute.mockImplementationOnce(async () => {
+            closed = true;
+            return policyRow(true, true);
+          });
+        }
+        expect((await f.run(f.grant, wire)).ok).toBe(false);
+        expect((await f.run(f.grant, wire)).ok).toBe(false);
+        expect(f.native).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["停止", "期限切れ"])(
+      "印のある許可の消費を記録中に%sなら Native を呼ばない",
+      async (reason) => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const f = setup({ recording: true });
+        const consumed = deferred<void>();
+        const resume = deferred<void>();
+        const update = f.recorder.updateToolCall.getMockImplementation()!;
+        f.recorder.updateToolCall.mockImplementationOnce(async (...args) => {
+          await update(...args);
+          if (args[2].capabilityState === "consumed") {
+            consumed.resolve();
+            await resume.promise;
+          }
+        });
+        const writing = f.run(f.grant, wire);
+        try {
+          await Promise.race([consumed.promise, writing]);
+          expect(f.calls).toEqual(["consumed"]);
+          expect(f.assertInvoke).toHaveBeenCalledWith(
+            "agent_event_update",
+            expect.objectContaining({
+              [MAIN_EVENT_UPDATE_APPROVAL_SIDECAR]: stamp,
+            }),
+          );
+          expect(f.native).not.toHaveBeenCalled();
+          if (reason === "停止") f.stillApproved.mockReturnValue(false);
+          else vi.setSystemTime(Date.now() + AGENT_APPROVAL_CAPABILITY_TTL_MS);
+        } finally {
+          resume.resolve();
+        }
+        await expect(writing).resolves.toEqual({
+          ok: false,
+          error: "AGENT_APPROVAL_OWNER_UNAVAILABLE",
+        });
+        expect(f.native).not.toHaveBeenCalled();
+        expect(f.calls).toEqual(["consumed", "failed"]);
+      },
+    );
+
+    it("更新の許可で削除を呼べない", async () => {
+      const f = setup();
+      const agentEventDelete = vi.fn();
+      registerIpcRouter({
+        agentEventDelete,
+        dbExecute: f.dbExecute,
+      } as unknown as NapiBackendLike);
+      const result = await invokeHandler()(
+        { sender: f.sender },
+        "agent_event_delete",
+        {
+          payload: agentCapabilityPayload(f.grant, {
+            ...wire,
+            sessionId: "session",
+          }),
+        },
+      );
+      expect(result.ok).toBe(false);
+      expect(agentEventDelete).not.toHaveBeenCalled();
+    });
+
+    it("別の道具の印と発行元のない印を拒む", () => {
+      expect(
+        prepareAgentAuthorityCapability({ ...input, toolName: "delete_event" }),
+      ).toBeNull();
+      expect(
+        prepareAgentAuthorityCapability({ ...input, origin: undefined }),
+      ).toBeNull();
+    });
+
+    it("旗が閉じている時は応答の許可に印がなく、画面からの印を拒む", async () => {
+      const f = fixture("update_event", modelInput, "agentEventUpdate", false);
+      f.register(false);
+      expect((await f.run(await f.send(), wire)).ok).toBe(true);
+      expect(f.native.mock.calls[0][0]).not.toHaveProperty("humanApproval");
+      const calls = f.assertInvoke.mock.calls.filter(
+        ([cmd, args]) =>
+          cmd === "agent_event_update" && Object.hasOwn(args, "payload"),
+      );
+      expect(calls.length).toBeGreaterThan(0);
+      for (const [, args] of calls)
+        expect(Object.getOwnPropertySymbols(args)).toEqual([]);
+      expect(
+        (await f.run(await f.send(), { ...wire, humanApproval: stamp })).ok,
+      ).toBe(false);
+      expect(f.native).toHaveBeenCalledOnce();
+    });
+  });
 
   const toolCases: ReadonlyArray<
     [string, string, Record<string, unknown>, Record<string, unknown>?]
@@ -4719,9 +4957,9 @@ describe("registerIpcRouter fail-soft logging", () => {
       toolCallId: "call-1",
       executionId: consumed.executionId!,
     };
-    expect(
-      agentAuthorityStagingIdFor(consumed.capability!, expected),
-    ).toEqual(expect.any(String));
+    expect(agentAuthorityStagingIdFor(consumed.capability!, expected)).toEqual(
+      expect.any(String),
+    );
     expect(
       consumeAgentAuthorityCapability(
         "agent_propose_scene_body",
