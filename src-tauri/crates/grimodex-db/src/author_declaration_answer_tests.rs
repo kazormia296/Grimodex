@@ -668,6 +668,20 @@ case!(new_run_with_open_scene, db, newer_plan("Other"), {
     hints(&db, "P", &[])?;
 });
 
+fn check_omitted_event(db: &Database, run: &str) -> anyhow::Result<()> {
+    db.with_conn(|conn| {
+        let existing: String = conn.query_row(
+            "SELECT json_extract(payload_json, '$.alreadySatisfied[0].existingRef')
+             FROM narrative_extraction_artifacts
+             WHERE run_id=?1 AND artifact_kind='chronicle.proposal-plan@1'",
+            [run],
+            |row| row.get(0),
+        )?;
+        assert_eq!(existing, "E");
+        Ok(())
+    })
+}
+
 fn independent_proposal() -> anyhow::Result<Database> {
     let db = basic()?;
     scene(&db, "s3")?;
@@ -678,6 +692,7 @@ fn independent_proposal() -> anyhow::Result<Database> {
         &[proposal("P_s", "Independent", &["s3"], false)],
         Some("E"),
     )?;
+    check_omitted_event(&db, "other")?;
     Ok(db)
 }
 
@@ -711,6 +726,7 @@ case!(omitted_and_answered, db, independent_proposal(), {
 
 case!(omitted_only, db, basic(), {
     plan(&db, "R", &[], Some("E"))?;
+    check_omitted_event(&db, "R")?;
     let input = verify!(db,ZERO,None,declaration_only:1);
     basic_input(&input, &[], &[]);
 });
@@ -726,6 +742,7 @@ case!(omitted_in_open_run, db, basic(), {
         &db,
         "UPDATE narrative_extraction_runs SET status='running',completed_at=NULL",
     )?;
+    check_omitted_event(&db, "R")?;
     let input = verify!(db, ZERO, Some(Scene(RunNotCompleted)));
     inspect(
         &input,
@@ -1101,6 +1118,14 @@ case!(latest_status, db, with_p("Other", false, true), {
         r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["E"]}"#,
     )?;
     no_answer(&db)?;
+    let control = with_p("Other", false, true)?;
+    later_answer(
+        &control,
+        "human",
+        "approved",
+        r#"{"probableDuplicateChoice":"skip-as-same","existingEventId":"E"}"#,
+    )?;
+    no_answer(&control)?;
 });
 
 case!(latest_json, db, with_p("Other", false, true), {
@@ -1130,6 +1155,9 @@ case!(answer_field_types, db, with_p("Other", false, false), {
     different(&other, "P", r#""E""#)?;
     let input = verify!(other,X,None,declaration_only:1);
     basic_input(&input, &[("P", Approved)], &[]);
+    let control = with_p("B", false, false)?;
+    different(&control, "P", r#""E""#)?;
+    title_hint(&control, Approved)?;
 });
 
 case!(
