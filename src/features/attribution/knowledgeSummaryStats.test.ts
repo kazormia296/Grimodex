@@ -157,7 +157,10 @@ describe("knowledge summary attribution", () => {
   });
 
   it("totals codex AI characters for the view", () => {
-    const total = Object.values(stats(p1)).reduce((sum, row) => sum + row.ai, 0);
+    const total = Object.values(stats(p1)).reduce(
+      (sum, row) => sum + row.ai,
+      0,
+    );
     expect(total).toBe(16);
   });
 });

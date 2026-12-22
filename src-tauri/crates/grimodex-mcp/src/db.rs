@@ -1,12 +1,13 @@
 //! Database connection and typed query functions.
 
 use anyhow::{Context, Result};
+use grimodex_core::authorship_count::count_json_or_plain;
 use grimodex_core::chronicle_time::{
     normalize_chronicle_timestamp, require_event_date, resolve_chronicle_granularity,
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
-use grimodex_core::summary_document::{summary_plain, summary_plain_opt};
+use grimodex_core::summary_document::{is_summary_document, summary_plain, summary_plain_opt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1140,6 +1141,80 @@ pub fn list_snippets(
         .context("list_snippets query failed")
 }
 
+// 人・不明の印だけの文書も、項目の概要の AI 行に優先する。
+fn marked_summary_ai(value: &str) -> Option<i64> {
+    if !is_summary_document(value) {
+        return None;
+    }
+    let counts = count_json_or_plain(value);
+    (counts.human + counts.ai + counts.unknown > 0).then_some(counts.ai as i64)
+}
+
+fn apply_summary_attribution(
+    conn: &Connection,
+    project_id: &str,
+    rows: &mut Vec<AttributionSourceSummary>,
+) -> Result<()> {
+    let visible = codex_visible_without_scene_for("ce");
+    let mut marked_entries = HashSet::new();
+    let mut chars = 0;
+    let mut spans = 0;
+    let mut entries = conn.prepare(&format!(
+        "SELECT ce.id, ce.summary FROM codex_entries ce
+         WHERE ce.project_id = ?1 AND {visible} AND ce.summary IS NOT NULL"
+    ))?;
+    let mut entries = entries.query([project_id])?;
+    while let Some(row) = entries.next()? {
+        if let Some(ai) = marked_summary_ai(&row.get::<_, String>(1)?) {
+            marked_entries.insert(row.get::<_, String>(0)?);
+            chars += ai;
+            spans += i64::from(ai > 0);
+        }
+    }
+
+    let mut legacy = conn.prepare(&format!(
+        "SELECT a.codex_entry_id, a.from_pos, a.to_pos FROM authorship_spans a
+         JOIN codex_entries ce ON ce.id = a.codex_entry_id
+         WHERE ce.project_id = ?1 AND {visible}
+           AND a.source = 'ai' AND a.model = '__lane_summary__' AND a.phase_id IS NULL"
+    ))?;
+    let mut legacy = legacy.query([project_id])?;
+    while let Some(row) = legacy.next()? {
+        if marked_entries.contains(&row.get::<_, String>(0)?) {
+            chars -= row.get::<_, i64>(2)? - row.get::<_, i64>(1)?;
+            spans -= 1;
+        }
+    }
+
+    let mut phases = conn.prepare(&format!(
+        "SELECT ph.summary_override FROM codex_entry_phases ph
+         JOIN codex_entries ce ON ce.id = ph.entry_id
+         WHERE ce.project_id = ?1 AND {visible}
+           AND ph.summary_override IS NOT NULL AND ph.context_mode_override IS NOT 'hidden'"
+    ))?;
+    let mut phases = phases.query([project_id])?;
+    while let Some(row) = phases.next()? {
+        if let Some(ai) = marked_summary_ai(&row.get::<_, String>(0)?) {
+            chars += ai;
+            spans += i64::from(ai > 0);
+        }
+    }
+
+    if let Some(ai) = rows.iter_mut().find(|row| row.source == "ai") {
+        ai.char_count += chars;
+        ai.span_count += spans;
+    } else if spans > 0 {
+        rows.push(AttributionSourceSummary {
+            source: "ai".to_string(),
+            char_count: chars,
+            span_count: spans,
+        });
+    }
+    rows.retain(|row| row.source != "ai" || row.span_count != 0);
+    rows.sort_by_key(|row| std::cmp::Reverse(row.char_count));
+    Ok(())
+}
+
 pub fn get_attribution_report(
     conn: &Connection,
     project_id: &str,
@@ -1190,7 +1265,7 @@ pub fn get_attribution_report(
     };
 
     let mut stmt = conn.prepare(&sql_global)?;
-    let rows: Vec<AttributionSourceSummary> = if let Some(sid) = scene_id {
+    let mut rows: Vec<AttributionSourceSummary> = if let Some(sid) = scene_id {
         stmt.query_map(params![sid, project_id], |row| {
             Ok(AttributionSourceSummary {
                 source: row.get(0)?,
@@ -1210,6 +1285,9 @@ pub fn get_attribution_report(
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    if scene_id.is_none() {
+        apply_summary_attribution(conn, project_id, &mut rows)?;
+    }
     let total_char_count: i64 = rows.iter().map(|r| r.char_count).sum();
 
     // Per-scene breakdown (only when querying the whole project)

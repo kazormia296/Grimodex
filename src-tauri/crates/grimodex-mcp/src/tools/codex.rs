@@ -575,7 +575,9 @@ mod tests {
         let summary: String = conn
             .query_row("SELECT summary FROM codex_entries", [], |row| row.get(0))
             .unwrap();
-        assert!(grimodex_core::summary_document::is_summary_document(&summary));
+        assert!(grimodex_core::summary_document::is_summary_document(
+            &summary
+        ));
         let counts = grimodex_core::authorship_count::count_json_or_plain(&summary);
         assert_eq!((counts.ai, counts.total()), (5, 5));
 
