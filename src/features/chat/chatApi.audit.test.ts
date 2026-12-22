@@ -98,6 +98,7 @@ import { startChatMessageStream } from "./chatStreamTransport";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import { useAiSettingsStore } from "./store";
 import { debugLog } from "@/lib/debugLog";
+import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
 
 const AGENT_PATHS = [
   "AI audit path: chat_agent_main",
@@ -270,6 +271,32 @@ describe("chat and Agent audit contracts", () => {
     expect(failMock).not.toHaveBeenCalled();
   });
 
+  it("marks a Stop rejection with the stop code, so the failure record reads it as Stop", async () => {
+    let rejectSend: ((error: Error) => void) | undefined;
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise<Awaited<ReturnType<typeof invokeMock>>>(
+          (_resolve, reject) => {
+            rejectSend = reject;
+          },
+        ),
+    );
+    const controller = new AbortController();
+    const send = sendAgentMessageWithSignal(
+      "execution-stop-code",
+      controller.signal,
+    );
+    await vi.waitFor(() => expect(rejectSend).toBeDefined());
+
+    controller.abort();
+    const rejection = new Error("AI_REQUEST_STOPPED_BY_USER");
+    rejection.name = "IpcInvokeError";
+    rejectSend?.(rejection);
+    await expect(send).rejects.toThrow("AI_REQUEST_STOPPED_BY_USER");
+    await expect(send).rejects.toHaveProperty("code", AGENT_TOOL_STOP_CODE);
+    await expect(send).rejects.toHaveProperty("name", "IpcInvokeError");
+  });
+
   it("records a different failure as failed even after Stop", async () => {
     let rejectSend: ((error: Error) => void) | undefined;
     invokeMock.mockImplementationOnce(
@@ -290,6 +317,7 @@ describe("chat and Agent audit contracts", () => {
     controller.abort();
     rejectSend?.(new Error("D2A_EGRESS_DENIED: legacy-request-stopped"));
     await expect(send).rejects.toThrow("D2A_EGRESS_DENIED");
+    await expect(send).rejects.not.toHaveProperty("code", AGENT_TOOL_STOP_CODE);
 
     expect(failMock).toHaveBeenCalledOnce();
     expect(cancelMock).not.toHaveBeenCalled();
@@ -317,6 +345,7 @@ describe("chat and Agent audit contracts", () => {
       new Error('API error 400: {"message":"AI_REQUEST_STOPPED_BY_USER"}'),
     );
     await expect(send).rejects.toThrow("API error 400");
+    await expect(send).rejects.not.toHaveProperty("code", AGENT_TOOL_STOP_CODE);
 
     expect(failMock).toHaveBeenCalledOnce();
     expect(cancelMock).not.toHaveBeenCalled();

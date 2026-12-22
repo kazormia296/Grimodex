@@ -310,17 +310,40 @@ const cancelledRead = () =>
     outcome: "failed",
   });
 
-it("作品の切替えの静止で読みが取り消されたら、返答は固定文のまま記録は 0 行", async () => {
-  failRead(cancelledRead());
-  vi.spyOn(quiescence, "isWorkReplacingQuiescenceActive").mockReturnValue(true);
-  const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
-  for (const dispatch of [executeTool, executeReadOnlyTool]) {
-    expect(await dispatch("get_scene", "c", params)).toMatchObject({
-      error: failed,
-      summary: summary(),
-    });
+it("作品の切替えの静止で実物の読みが締切られたら、返答は固定文のまま記録は 0 行", async () => {
+  // 実物の lease と読みの締切りで取消しを作る（spy は使わない）。
+  const lease = quiescence.acquireQuiescenceLease("project-load", {
+    transition: {
+      kind: "project",
+      from: {
+        workspacePath: "/novel",
+        workspaceOpenRevision: 5,
+        projectId: "project-a",
+      },
+      to: {
+        workspacePath: "/novel",
+        workspaceOpenRevision: 5,
+        projectId: "project-b",
+      },
+    },
+  });
+  try {
+    const cancelled = await tauri
+      .invoke("get_global_settings")
+      .catch((error: unknown) => error);
+    expect(cancelled).toMatchObject({ code: "IPC_READ_CANCELLED" });
+    failRead(cancelled);
+    const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+    for (const dispatch of [executeTool, executeReadOnlyTool]) {
+      expect(await dispatch("get_scene", "c", params)).toMatchObject({
+        error: failed,
+        summary: summary(),
+      });
+    }
+    expect(log).not.toHaveBeenCalled();
+  } finally {
+    lease.release();
   }
-  expect(log).not.toHaveBeenCalled();
 });
 
 it("静止でなければ、取消しの code の読みも記録は 1 行になる", async () => {
