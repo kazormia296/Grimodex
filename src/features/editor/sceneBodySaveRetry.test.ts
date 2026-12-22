@@ -209,3 +209,117 @@ describe("handed-off baselines", () => {
     expect(isHandedOffFrom(once, null)).toBe(false);
   });
 });
+
+import { SCENE_BODY_NOT_DISPATCHED } from "./sceneBodyDispatch";
+
+describe("本文の再発行の判定", () => {
+  let open: boolean;
+  const canDispatch = vi.fn(() => open);
+  const run = (write = payload) =>
+    saveSceneBodyBundleWithRetry(write, baseline, null, canDispatch);
+
+  beforeEach(() => {
+    open = true;
+    canDispatch.mockClear();
+    save
+      .mockReset()
+      .mockRejectedValueOnce(firstError)
+      .mockResolvedValue(result);
+    read.mockReset().mockResolvedValue([row]);
+  });
+
+  it("初回が未発行なら読み直さずに返す", async () => {
+    save.mockReset().mockResolvedValueOnce(SCENE_BODY_NOT_DISPATCHED as never);
+    await expect(run()).resolves.toBe(SCENE_BODY_NOT_DISPATCHED);
+    expect(read).not.toHaveBeenCalled();
+    expect(save).toHaveBeenCalledOnce();
+  });
+
+  it("確定の拒否の後に判定が閉じたら読み直さない", async () => {
+    const pending = run();
+    open = false;
+    await expect(pending).resolves.toBe(SCENE_BODY_NOT_DISPATCHED);
+    expect(read).not.toHaveBeenCalled();
+    expect(save).toHaveBeenCalledOnce();
+  });
+
+  async function closeDuringRead(rows: (typeof row)[] | Error) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    read.mockImplementationOnce(async () => {
+      await gate;
+      if (rows instanceof Error) throw rows;
+      return rows;
+    });
+    const pending = run();
+    await Promise.resolve();
+    expect.soft(read).toHaveBeenCalledOnce();
+    open = false;
+    release();
+    return pending;
+  }
+
+  it("読み直しの間に判定が閉じたら再発行しない", async () => {
+    await expect(closeDuringRead([row])).resolves.toBe(
+      SCENE_BODY_NOT_DISPATCHED,
+    );
+    expect(save).toHaveBeenCalledOnce();
+  });
+
+  it("再発行が未発行なら、元の失敗にも成功にも替えない", async () => {
+    save.mockResolvedValueOnce(SCENE_BODY_NOT_DISPATCHED as never);
+    await expect(run()).resolves.toBe(SCENE_BODY_NOT_DISPATCHED);
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["unknown", "cause あり", "sidecar なし"])(
+    "再試行の対象でない失敗は、判定が閉じていても元の失敗を返す（%s）",
+    async (kind) => {
+      const error = new IpcInvokeError(
+        "save_scene_body_bundle",
+        {
+          code: "UNKNOWN",
+          message: "rejected",
+          retryable: false,
+          outcome: kind === "unknown" ? "unknown" : "failed",
+        },
+        kind === "cause あり" ? new Error("transport") : undefined,
+      );
+      save.mockReset().mockRejectedValueOnce(error);
+      const pending = run({
+        ...payload,
+        includeSidecars: kind !== "sidecar なし",
+      });
+      open = false;
+      await expect(pending).rejects.toBe(error);
+      expect(canDispatch).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      expect(save).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each<[string, (typeof row)[] | Error]>([
+    ["行なし", []],
+    ["本文が違う", [{ ...row, content: "other" }]],
+    ["未配置の列が違う", [{ ...row, unplacedBeatsDoc: "other" }]],
+    ["版が同じ", [{ ...row, version: baseline.version }]],
+    ["読みの失敗", new Error("read")],
+  ])(
+    "読んだ行が条件に合わなければ、判定が閉じても元の失敗を返す（%s）",
+    async (_, rows) => {
+      await expect(closeDuringRead(rows)).rejects.toBe(firstError);
+      expect(save).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("判定が開いたままなら、確認した版で一度だけ再発行する", async () => {
+    await expect(run()).resolves.toEqual({ ...result, rebasedBaseVersion: 4 });
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save).toHaveBeenNthCalledWith(1, payload, canDispatch);
+    expect(save).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ baseVersion: row.version }),
+      canDispatch,
+    );
+  });
+});

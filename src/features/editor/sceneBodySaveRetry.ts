@@ -17,6 +17,11 @@ import {
   type SaveSceneBodyBundlePayload,
   type SaveSceneBodyBundleResult,
 } from "./sceneBodyBundleApi";
+import {
+  SCENE_BODY_NOT_DISPATCHED,
+  type CanDispatchSceneBody,
+  type SceneBodyNotDispatched,
+} from "./sceneBodyDispatch";
 
 export interface SceneBodyBaseline {
   version: number;
@@ -50,13 +55,29 @@ export function isHandedOffFrom(
   return false;
 }
 
+type SavedBundle = SaveSceneBodyBundleResult & { rebasedBaseVersion?: number };
+
+export function saveSceneBodyBundleWithRetry(
+  payload: SaveSceneBodyBundlePayload,
+  baseline: SceneBodyBaseline,
+  workspace: WorkspaceIdentity | null,
+  canDispatch: CanDispatchSceneBody,
+): Promise<SavedBundle | SceneBodyNotDispatched>;
+export function saveSceneBodyBundleWithRetry(
+  payload: SaveSceneBodyBundlePayload,
+  baseline: SceneBodyBaseline,
+  workspace: WorkspaceIdentity | null,
+): Promise<SavedBundle>;
 export async function saveSceneBodyBundleWithRetry(
   payload: SaveSceneBodyBundlePayload,
   baseline: SceneBodyBaseline,
   workspace: WorkspaceIdentity | null,
-): Promise<SaveSceneBodyBundleResult & { rebasedBaseVersion?: number }> {
+  canDispatch?: CanDispatchSceneBody,
+): Promise<SavedBundle | SceneBodyNotDispatched> {
   try {
-    return await saveSceneBodyBundle(payload);
+    return canDispatch
+      ? await saveSceneBodyBundle(payload, canDispatch)
+      : await saveSceneBodyBundle(payload);
   } catch (firstError) {
     // A wrapped transport rejection may arrive after the transaction committed.
     if (
@@ -76,6 +97,7 @@ export async function saveSceneBodyBundleWithRetry(
         : getCurrentWorkspaceIdentity() === null;
     try {
       if (isCurrent()) {
+        if (canDispatch && !canDispatch()) return SCENE_BODY_NOT_DISPATCHED;
         // loadSceneFull waits for this very save's serialization chain.
         const [row] = await db
           .select({
@@ -103,16 +125,21 @@ export async function saveSceneBodyBundleWithRetry(
           row.content === baseline.contentJson &&
           row.unplacedBeatsDoc === baseline.unplacedBeatsDoc
         ) {
+          if (canDispatch && !canDispatch()) return SCENE_BODY_NOT_DISPATCHED;
           // The IPC rejection leaves sidecar OCC and replay data uncommitted.
           const requestId = crypto.randomUUID();
           observeTreeNodeMutationTimestamp(row.updatedAt);
-          const result = await saveSceneBodyBundle({
+          const retry = {
             ...payload,
             baseVersion: row.version,
             requestId,
             eventUid: requestId,
             updatedAt: nextTreeNodeMutationTimestamp(),
-          });
+          };
+          const result = canDispatch
+            ? await saveSceneBodyBundle(retry, canDispatch)
+            : await saveSceneBodyBundle(retry);
+          if (result === SCENE_BODY_NOT_DISPATCHED) return result;
           return { ...result, rebasedBaseVersion: row.version };
         }
       }

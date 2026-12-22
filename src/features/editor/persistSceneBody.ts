@@ -47,7 +47,13 @@ import {
   revertProseStageWithSceneBody,
   saveSceneBodyBundle,
   type SaveSceneBodyBundlePayload,
+  type SaveSceneBodyBundleResult,
 } from "./sceneBodyBundleApi";
+import {
+  SCENE_BODY_NOT_DISPATCHED,
+  type CanDispatchSceneBody,
+  type SceneBodyNotDispatched,
+} from "./sceneBodyDispatch";
 import {
   saveSceneBodyBundleWithRetry,
   type SceneBodyBaseline,
@@ -145,17 +151,34 @@ export interface PersistSceneBodyOptions {
   proseStagingId?: string;
   proseRevertStagingId?: string;
   beforeStagedProseSend?: () => void;
+  canDispatch?: undefined;
 }
+
+type GuardedSceneBodyOptions = Omit<PersistSceneBodyOptions, "canDispatch"> & {
+  /** 検査の間の失効も含め、一度失効したら以後 true を返さない判定を渡す。 */
+  canDispatch: CanDispatchSceneBody;
+  proseStagingId?: never;
+  beforeStagedProseSend?: never;
+};
+
+type SceneCommit =
+  | (DerivedPreviews & Omit<PersistedSceneBody, "contentJson">)
+  | SceneBodyNotDispatched;
 
 async function revertSceneBody(
   stagingId: string,
   body: SaveSceneBodyBundlePayload & { origin: "human"; baseVersion: number },
-) {
+  canDispatch?: CanDispatchSceneBody,
+): Promise<
+  | (SaveSceneBodyBundleResult & { proseReverted?: true })
+  | SceneBodyNotDispatched
+> {
   try {
-    return {
-      ...(await revertProseStageWithSceneBody(stagingId, body)),
-      proseReverted: true as const,
-    };
+    const result = canDispatch
+      ? await revertProseStageWithSceneBody(stagingId, body, canDispatch)
+      : await revertProseStageWithSceneBody(stagingId, body);
+    if (result === SCENE_BODY_NOT_DISPATCHED) return result;
+    return { ...result, proseReverted: true };
   } catch (error) {
     // Do not retry a transport rejection: the revert may already have committed.
     if (
@@ -170,7 +193,9 @@ async function revertSceneBody(
       !/staging entry is not in accepted status|deferred/.test(message)
     )
       throw error;
-    return saveSceneBodyBundle(body);
+    return canDispatch
+      ? saveSceneBodyBundle(body, canDispatch)
+      : saveSceneBodyBundle(body);
   }
 }
 
@@ -437,12 +462,26 @@ registerQuiescenceProvider({
  * cache, body codex mentions, AI-ratio refresh, chat context-layer refresh,
  * and the debounced semantic re-index. The top-level `editor.coreSave` perf
  * span is owned by the caller, not this function.
+ *
+ * 値は確定、印は書込みなし（未発行、または未書込みが確定した拒否の後に停止）。
+ * 失敗・成否不明は例外。発行後に判定が閉じても、その発行の応答は取り消さない。
  */
-export async function persistSceneBody(
+export function persistSceneBody(
+  id: string,
+  doc: ProseMirrorNode,
+  options: GuardedSceneBodyOptions,
+): Promise<PersistedSceneBody | SceneBodyNotDispatched>;
+export function persistSceneBody(
   id: string,
   doc: ProseMirrorNode,
   options: PersistSceneBodyOptions,
-): Promise<PersistedSceneBody> {
+): Promise<PersistedSceneBody>;
+export async function persistSceneBody(
+  id: string,
+  doc: ProseMirrorNode,
+  options: PersistSceneBodyOptions | GuardedSceneBodyOptions,
+): Promise<PersistedSceneBody | SceneBodyNotDispatched> {
+  const { canDispatch } = options;
   const { projectId } = useTreeStore.getState();
   const workspaceIdentity = getCurrentWorkspaceIdentity();
 
@@ -499,8 +538,9 @@ export async function persistSceneBody(
   // 非チェーンの saveSceneContentInner を使う — 公開 saveSceneContent を呼ぶと
   // 同一チェーンへの自己 await でデッドロックする。file-backed scene は
   // schema 依存 cascade をスキップする既存挙動を維持 (単位は content のみ)。
-  const commitScene = (coverage: TimelapseCoverageProof | undefined) =>
-    serializeSceneWrite(id, async () => {
+  const commitScene = (coverage?: TimelapseCoverageProof) =>
+    serializeSceneWrite<SceneCommit>(id, async () => {
+      if (canDispatch && !canDispatch()) return SCENE_BODY_NOT_DISPATCHED;
       markStart("editor.coreSave.invokeSave");
       // Generate one authoritative renderer-wide tree token for both the native
       // bundle and the browser fallback. Native must not independently sample
@@ -540,27 +580,45 @@ export async function persistSceneBody(
           }),
         };
         options.beforeStagedProseSend?.();
-        const bundledPreviews =
-          options.proseStagingId !== undefined
-            ? await applyProseStageWithSceneBody(
-                options.proseStagingId,
+        let bundledPreviews;
+        if (options.proseStagingId !== undefined) {
+          bundledPreviews = await applyProseStageWithSceneBody(
+            options.proseStagingId,
+            payload,
+          );
+        } else if (
+          options.proseRevertStagingId &&
+          !isFileBacked &&
+          payload.baseVersion !== undefined
+        ) {
+          bundledPreviews = await revertSceneBody(
+            options.proseRevertStagingId,
+            { ...payload, origin: "human", baseVersion: payload.baseVersion },
+            canDispatch,
+          );
+        } else if (options.sceneBodyBaseline) {
+          const baseline = options.sceneBodyBaseline;
+          bundledPreviews = canDispatch
+            ? await saveSceneBodyBundleWithRetry(
                 payload,
+                baseline,
+                workspaceIdentity,
+                canDispatch,
               )
-            : options.proseRevertStagingId &&
-                !isFileBacked &&
-                payload.baseVersion !== undefined
-              ? await revertSceneBody(options.proseRevertStagingId, {
-                  ...payload,
-                  origin: "human",
-                  baseVersion: payload.baseVersion,
-                })
-              : options.sceneBodyBaseline
-                ? await saveSceneBodyBundleWithRetry(
-                    payload,
-                    options.sceneBodyBaseline,
-                    workspaceIdentity,
-                  )
-                : await saveSceneBodyBundle(payload);
+            : await saveSceneBodyBundleWithRetry(
+                payload,
+                baseline,
+                workspaceIdentity,
+              );
+        } else {
+          bundledPreviews = canDispatch
+            ? await saveSceneBodyBundle(payload, canDispatch)
+            : await saveSceneBodyBundle(payload);
+        }
+        if (bundledPreviews === SCENE_BODY_NOT_DISPATCHED) {
+          markEnd("editor.coreSave.invokeSave");
+          return bundledPreviews;
+        }
         recordCounter(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,
@@ -688,6 +746,18 @@ export async function persistSceneBody(
     options.proseStagingId !== undefined &&
     options.writer === "editor-autosave" &&
     options.origin !== "ai-apply";
+  const didCommit = (value: SceneCommit) => value !== SCENE_BODY_NOT_DISPATCHED;
+  const callbacks = {
+    commit: commitScene,
+    project: async (value: SceneCommit): Promise<SceneCommit> => value,
+    ...(canDispatch && {
+      beforeFlush: () =>
+        canDispatch()
+          ? undefined
+          : ({ committed: SCENE_BODY_NOT_DISPATCHED } as const),
+      didCommit,
+    }),
+  };
   const committedScene = nativeSnapshot
     ? options.timelapseSteps !== undefined && !isManualProseApply
       ? runOrdinaryTimelapseBodyReplacement(
@@ -696,10 +766,7 @@ export async function persistSceneBody(
             documentIdentity,
             ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
           },
-          {
-            commit: () => commitScene(undefined),
-            project: async (committed) => committed,
-          },
+          callbacks,
         )
       : options.writer === "editor-autosave" &&
           options.timelapseDocumentIdentity
@@ -710,10 +777,7 @@ export async function persistSceneBody(
               documentIdentity,
               ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
             },
-            {
-              commit: () => commitScene(undefined),
-              project: async (committed) => committed,
-            },
+            callbacks,
           )
         : options.timelapseDocument
           ? runTimelapseBodyWrite(
@@ -725,10 +789,7 @@ export async function persistSceneBody(
                 content: sceneJsonStr,
                 ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
               },
-              {
-                commit: commitScene,
-                project: async (committed) => committed,
-              },
+              callbacks,
             )
           : runOrdinaryTimelapseBodyReplacement(
               {
@@ -736,16 +797,19 @@ export async function persistSceneBody(
                 documentIdentity,
                 ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
               },
-              {
-                commit: () => commitScene(undefined),
-                project: async (committed) => committed,
-              },
+              callbacks,
             )
     : runOrdinaryTimelapseMutation(
         projectId,
-        () => commitScene(undefined),
-        options.preexistingDraft ? { preexistingDraft: true } : undefined,
+        commitScene,
+        canDispatch
+          ? { preexistingDraft: options.preexistingDraft, didCommit }
+          : options.preexistingDraft
+            ? { preexistingDraft: true }
+            : undefined,
       );
+  const committed = await committedScene;
+  if (committed === SCENE_BODY_NOT_DISPATCHED) return committed;
   const {
     placedBeatPreview,
     unplacedBeatPreview,
@@ -755,7 +819,7 @@ export async function persistSceneBody(
     rebasedBaseVersion,
     proseReverted,
     foreshadowRows,
-  } = await committedScene;
+  } = committed;
   if (fileBackedUri && isFileBacked) {
     markStart("editor.save.finalize");
     try {

@@ -490,3 +490,82 @@ describe("timelapse editor (own-save) body write", () => {
     );
   });
 });
+
+const modes = [
+  ["receipt", runTimelapseBodyWrite],
+  ["置換", runTimelapseBodyReplacement],
+  ["editor", runTimelapseEditorBodyWrite],
+] as const;
+const input = {
+  projectId: IDENTITY.projectId,
+  documentIdentity: IDENTITY,
+  coverageReceipt: REF,
+  content: "body",
+};
+
+it.each(modes)(
+  "flush の前に止めた書込みは確定せずに解放し、project へ値を渡す（%s）",
+  async (mode, run) => {
+    const owner = mode === "editor" ? makeCapture(mode) : makeFence(mode);
+    h.openOwnSaveCapture.mockReturnValue(owner);
+    h.acquireTimelapseReplacementFence.mockReturnValue(owner);
+    const beforeFlush = vi.fn(() => ({ committed: "未発行" }));
+    const commit = vi.fn(async () => "確定");
+    const project = vi.fn(async (value: string) => `project:${value}`);
+    const value = await run(input, { beforeFlush, commit, project });
+    expect(h.flushStrict).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+    expect(beforeFlush).toHaveBeenCalledOnce();
+    expect(owner.commit).not.toHaveBeenCalled();
+    expect(owner.release).toHaveBeenCalled();
+    expect(project).toHaveBeenCalledExactlyOnceWith("未発行");
+    expect(value).toBe("project:未発行");
+    if (mode === "editor")
+      expect(owner.release).toHaveBeenCalledBefore(project);
+    else expect(project).toHaveBeenCalledBefore(owner.release);
+  },
+);
+
+it("止めた書込みの後も同じ作品の次の書込みが進む", async () => {
+  h.acquireTimelapseReplacementFence
+    .mockReturnValueOnce(makeFence("a"))
+    .mockReturnValueOnce(makeFence("b"));
+  const first = vi.fn(async () => "a");
+  const second = vi.fn(async () => "b");
+  const project = async (value: string) => value;
+  await Promise.all([
+    runTimelapseBodyReplacement(input, {
+      beforeFlush: () => ({ committed: "未発行" }),
+      commit: first,
+      project,
+    }),
+    runTimelapseBodyReplacement(input, { commit: second, project }),
+  ]);
+  expect(first).not.toHaveBeenCalled();
+  expect(second).toHaveBeenCalledOnce();
+});
+
+it.each(modes)(
+  "beforeFlush が値を返さなければ従来の順で書く（%s）",
+  async (mode, run) => {
+    h.openOwnSaveCapture.mockReturnValue(makeCapture(mode));
+    h.acquireTimelapseReplacementFence.mockReturnValue(makeFence(mode));
+    await run(input, {
+      beforeFlush: () => undefined,
+      commit: async () => h.events.push("commit"),
+      project: async () => h.events.push("project"),
+    });
+    expect(h.events).toEqual([
+      "flushStrict",
+      "commit",
+      ...(mode === "editor"
+        ? [
+            "editor:capture.commit",
+            "editor:capture.release",
+            "project",
+            "editor:capture.release",
+          ]
+        : [`${mode}:fence.commit`, "project", `${mode}:fence.release`]),
+    ]);
+  },
+);

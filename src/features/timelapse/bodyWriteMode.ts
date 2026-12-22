@@ -27,6 +27,8 @@ export interface TimelapseBodyWriteInput {
 }
 
 export interface TimelapseBodyWriteCallbacks<TCommit, TResult> {
+  /** 値があれば flush と書込みを行わず、未確定のまま project に渡す。 */
+  beforeFlush?(): { committed: TCommit } | undefined;
   /** Ends at the authoritative Native body commit, before renderer projection. */
   commit(coverage: TimelapseCoverageProof | undefined): Promise<TCommit>;
   /** Defaults to true; false cancels coverage when no body row was committed. */
@@ -69,10 +71,12 @@ export function runTimelapseBodyWrite<TCommit, TResult>(
       input.projectId,
       async () => {
         const notify = captureTimelapseDegradedWrite(input.projectId);
-        await flushStrict();
-        const committed = await callbacks.commit(undefined);
-        const didCommit = callbacks.didCommit?.(committed) ?? true;
-        if (didCommit) {
+        const stopped = callbacks.beforeFlush?.();
+        if (!stopped) await flushStrict();
+        const committed = stopped
+          ? stopped.committed
+          : await callbacks.commit(undefined);
+        if (!stopped && (callbacks.didCommit?.(committed) ?? true)) {
           fence.commit();
           notify?.();
         }
@@ -126,9 +130,12 @@ export function runTimelapseBodyReplacement<TCommit, TResult>(
       input.projectId,
       async () => {
         const notify = captureTimelapseDegradedWrite(input.projectId);
-        await flushStrict();
-        const committed = await callbacks.commit();
-        if (callbacks.didCommit?.(committed) ?? true) {
+        const stopped = callbacks.beforeFlush?.();
+        if (!stopped) await flushStrict();
+        const committed = stopped
+          ? stopped.committed
+          : await callbacks.commit();
+        if (!stopped && (callbacks.didCommit?.(committed) ?? true)) {
           fence.commit();
           notify?.();
         }
@@ -205,9 +212,10 @@ export function runTimelapseEditorBodyWrite<TCommit, TResult>(
         const notify = captureTimelapseDegradedWrite(input.projectId);
         let committed: TCommit;
         try {
-          await flushStrict();
-          committed = await callbacks.commit();
-          if (callbacks.didCommit?.(committed) ?? true) {
+          const stopped = callbacks.beforeFlush?.();
+          if (!stopped) await flushStrict();
+          committed = stopped ? stopped.committed : await callbacks.commit();
+          if (!stopped && (callbacks.didCommit?.(committed) ?? true)) {
             capture.commit();
             notify?.();
           }
