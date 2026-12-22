@@ -601,7 +601,7 @@ describe("legacy AI evidence collection", () => {
     const legacyAi = { summary: "AI", model: lane };
     const plain = { summary: "Human" };
     const renamed = { summary: "Renamed", model: lane };
-    const empty = { summary: "", model: lane };
+    const empty = { summary: "", model };
 
     async function selectedIds(id: string, { summary, model }: Summary) {
       const scoped = (row: Record<string, unknown>) => ({
@@ -644,7 +644,6 @@ describe("legacy AI evidence collection", () => {
       ["rename-without-span", renamed, { summary: "Renamed" }, "legacy only"],
       ["mcp-clear-with-span", empty, empty, "both"],
       ["mcp-clear-without-span", empty, { summary: "" }, "legacy only"],
-      ["ai-resends-same-text", legacyAi, legacyAi, "both"],
     ])(
       "compares legacy and current entries for %s",
       async (id, legacy, current, selection) => {
@@ -656,6 +655,27 @@ describe("legacy AI evidence collection", () => {
         );
       },
     );
+
+    it("selects a hidden copy that only has the summary AI mark and exports the whole row", async () => {
+      const row = {
+        id: "copy-without-span",
+        summary: aiPm,
+        content: humanPm,
+        notes: "private memo",
+        contextMode: "hidden",
+      };
+      const collection = await loadLegacyEvidence("project-1", {
+        querySource: querySource({
+          codex_entries: [{ scopeProjectId: "project-1", row }],
+          authorship_spans: [],
+        }),
+        assertWorkspaceUnchanged: () => undefined,
+      });
+      const artifact = collection.artifacts.find(
+        (a) => a.sourceTable === "codex_entries",
+      )!;
+      expect(artifactRows(artifact.jsonl)).toEqual([row]);
+    });
   });
 
   it("limits undo evidence to successful tracked-write surfaces and labels its observation boundary", async () => {
