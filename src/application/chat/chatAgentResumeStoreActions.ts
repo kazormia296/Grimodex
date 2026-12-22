@@ -1,4 +1,5 @@
 import { toast } from "sonner";
+import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { createInputTokenDriftTotals } from "@/features/ai-usage/inputTokenDrift";
@@ -195,7 +196,12 @@ export async function resumeAgentRun(
   const shouldAbortTurn = () =>
     control.aborted || !coordinator.isCurrent(control) || !canContinue();
   const assertTurnAuthority = () => {
-    if (shouldAbortTurn()) throw new Error("再開した回の権限が変わりました");
+    if (shouldAbortTurn()) {
+      // 停止の例外として記録から外せるよう code を付ける（message と画面の文は変えない）。
+      throw Object.assign(new Error("再開した回の権限が変わりました"), {
+        code: AGENT_TOOL_STOP_CODE,
+      });
+    }
   };
   const interruptWord = () =>
     control.stopCause && control.stopCause !== "author_stop"

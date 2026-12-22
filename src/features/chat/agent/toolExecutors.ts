@@ -15,6 +15,7 @@ import {
   createCodexReadExecutors,
   type CodexReadToolName,
 } from "@/../electron/shared/readDomain/core/codexReadExecutors";
+import { isWorkReplacingQuiescenceActive } from "@/application/lifecycle/quiescenceLease";
 import { readFailureReply } from "./agentToolFailureLog";
 import { LEGACY_CODEX_READ_CONTEXT } from "./codexReadContext";
 import { createCodexEntryExecutors } from "@/../electron/shared/readDomain/core/codexEntryExecutors";
@@ -1431,7 +1432,10 @@ function executorError(
       name,
       content: null,
       tokensUsed: 0,
-      ...readFailureReply(name, e),
+      // executor は停止の合図を受け取らないので、作品の切替えの静止の状態を見る。
+      ...readFailureReply(name, e, {
+        stopping: isWorkReplacingQuiescenceActive(),
+      }),
     };
   }
   const msg = e instanceof Error ? e.message : String(e);

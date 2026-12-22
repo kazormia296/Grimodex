@@ -16,6 +16,12 @@ export const AGENT_READ_FAILURE_MESSAGES = {
 export const AGENT_READ_FAILURE_MESSAGE =
   AGENT_READ_FAILURE_MESSAGES.read_failed;
 
+/**
+ * 利用者の停止・作品の切替えで、送信の権限が止まった時に投げる例外へ付ける code。
+ * 停止かどうかは name と code だけで見る（message は読まない）。
+ */
+export const AGENT_TOOL_STOP_CODE = "CHAT_TURN_STOPPED" as const;
+
 export function isAgentReadFailureMessage(text: string): boolean {
   return AGENT_READ_FAILURE_CODES.some(
     (code) => AGENT_READ_FAILURE_MESSAGES[code] === text,

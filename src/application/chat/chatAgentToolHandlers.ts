@@ -166,6 +166,33 @@ export function createChatResearchSubagentHandler({
   let callCount = initialCallCount;
   const maxCalls = 4;
 
+  /** run_research の読みの失敗の返答。停止の合図が立っている時の停止の例外だけ、記録を出さない。 */
+  const researchFailure = async (
+    toolCallId: string,
+    error: unknown,
+  ): Promise<ToolResult> => {
+    const failureLog =
+      await import("@/features/chat/agent/agentToolFailureLog").catch(
+        () => null,
+      );
+    const reply = failureLog
+      ? failureLog.readFailureReply(RESEARCH_SUBAGENT_TOOL, error, {
+          stopping: signal.aborted || shouldAbortTurn(),
+        })
+      : {
+          error:
+            "read_failed: The read did not complete. Retry at most once; if it fails again, tell the user.",
+          summary: `Error: ${i18next.t("common.error")}`,
+        };
+    return {
+      toolCallId,
+      name: RESEARCH_SUBAGENT_TOOL,
+      content: null,
+      tokensUsed: 0,
+      ...reply,
+    };
+  };
+
   const run = async (
     toolCallId: string,
     params: Record<string, unknown>,
@@ -300,24 +327,7 @@ export function createChatResearchSubagentHandler({
         }
       }
     } catch (error) {
-      const failureLog =
-        await import("@/features/chat/agent/agentToolFailureLog").catch(
-          () => null,
-        );
-      const reply = failureLog
-        ? failureLog.readFailureReply(RESEARCH_SUBAGENT_TOOL, error)
-        : {
-            error:
-              "read_failed: The read did not complete. Retry at most once; if it fails again, tell the user.",
-            summary: `Error: ${i18next.t("common.error")}`,
-          };
-      return {
-        toolCallId,
-        name: RESEARCH_SUBAGENT_TOOL,
-        content: null,
-        tokensUsed: 0,
-        ...reply,
-      };
+      return researchFailure(toolCallId, error);
     } finally {
       if (isCurrentTurn()) set({ subAgentProgress: null });
     }

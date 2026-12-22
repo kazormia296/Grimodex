@@ -1,6 +1,7 @@
 import i18next from "i18next";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { chatTurnMastraEngine } from "@/application/chat/chatTurnMastraEngine";
+import * as quiescence from "@/application/lifecycle/quiescenceLease";
 import { sendAgentMessage } from "@/features/chat/chatApi";
 import * as semantic from "@/features/semantic-search/api";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -299,4 +300,40 @@ it("次の送信と監査の request.prepared は読みの固定文を使う", a
     expect(JSON.stringify(record)).toContain(`Error: ${failed}`);
   for (const marker of markers)
     expect(JSON.stringify([sent, events])).not.toContain(marker);
+});
+
+const cancelledRead = () =>
+  new tauri.IpcInvokeError("db_execute", {
+    code: "IPC_READ_CANCELLED",
+    message: text,
+    retryable: true,
+    outcome: "failed",
+  });
+
+it("作品の切替えの静止で読みが取り消されたら、返答は固定文のまま記録は 0 行", async () => {
+  failRead(cancelledRead());
+  vi.spyOn(quiescence, "isWorkReplacingQuiescenceActive").mockReturnValue(true);
+  const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+  for (const dispatch of [executeTool, executeReadOnlyTool]) {
+    expect(await dispatch("get_scene", "c", params)).toMatchObject({
+      error: failed,
+      summary: summary(),
+    });
+  }
+  expect(log).not.toHaveBeenCalled();
+});
+
+it("静止でなければ、取消しの code の読みも記録は 1 行になる", async () => {
+  failRead(cancelledRead());
+  vi.spyOn(quiescence, "isWorkReplacingQuiescenceActive").mockReturnValue(
+    false,
+  );
+  const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+  expect(await executeTool("get_scene", "c", params)).toMatchObject({
+    error: failed,
+    summary: summary(),
+  });
+  expect(log.mock.calls.map((call) => call[1])).toEqual([
+    "read_failed tool=get_scene kind=Error",
+  ]);
 });

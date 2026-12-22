@@ -1,5 +1,6 @@
 import i18next from "i18next";
 import { afterEach, expect, it, vi } from "vitest";
+import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
 import * as audit from "@/features/ai-audit/api";
 import {
   runAgentLoop,
@@ -8,6 +9,7 @@ import {
 import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
 import { sendAgentMessage } from "@/features/chat/chatApi";
 import { debugLog } from "@/lib/debugLog";
+import * as tauri from "@/lib/tauri";
 import { createChatResearchSubagentHandler } from "./chatAgentToolHandlers";
 
 const gate = vi.hoisted(() => ({ notify: false }));
@@ -22,7 +24,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function handler(send: typeof sendAgentMessage) {
+function handler(
+  send: typeof sendAgentMessage,
+  shouldAbortTurn: () => boolean = () => false,
+) {
   return createChatResearchSubagentHandler({
     set: vi.fn(),
     sendAgentMessage: send,
@@ -33,7 +38,7 @@ function handler(send: typeof sendAgentMessage) {
     recordAiUsage: vi.fn(),
     assertTurnAuthority: vi.fn(),
     isCurrentTurn: () => true,
-    shouldAbortTurn: () => false,
+    shouldAbortTurn,
     signal: new AbortController().signal,
     getParentAuditExecutionId: () => "parent",
     resolveTransportOverride: () => ({}),
@@ -126,6 +131,93 @@ it.each(["送信", "監査保存"])(
   30000,
 );
 
+/** 送信の途中で停止（または作品の切替え）の合図が立ち、その送信が例外で終わる形。 */
+function stoppedDuringSend(error: unknown) {
+  let stopped = false;
+  const send = vi.fn().mockImplementation(async () => {
+    stopped = true;
+    throw error;
+  });
+  return { send, shouldAbortTurn: () => stopped };
+}
+
+it.each([
+  [
+    "AbortError の例外",
+    () => Object.assign(new Error("中断"), { name: "AbortError" }),
+  ],
+  [
+    "作品の切替えによる読みの取消し",
+    () =>
+      new tauri.IpcInvokeError("send_agent_message", {
+        code: "IPC_READ_CANCELLED",
+        message: "read cancelled",
+        retryable: true,
+        outcome: "failed",
+      }),
+  ],
+  [
+    "権限の変更（停止の code）",
+    () => Object.assign(new Error("権限"), { code: AGENT_TOOL_STOP_CODE }),
+  ],
+])(
+  "停止中に%sで止まった run_research は、固定文の返答と記録 0 行になる",
+  async (_label, make) => {
+    const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+    const { send, shouldAbortTurn } = stoppedDuringSend(make());
+    const result = await handler(send, shouldAbortTurn)(
+      "run_research",
+      "child",
+      { task: "調査" },
+    );
+    expect(result).toMatchObject({
+      error: failed,
+      summary: `Error: ${i18next.t("common.error")}`,
+      content: null,
+      tokensUsed: 0,
+    });
+    expect(log).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["TypeError", new TypeError("型")],
+  [
+    "メッセージに中断の語を含むだけの Error",
+    new Error("The operation was aborted"),
+  ],
+])(
+  "停止中でも%sは停止の例外ではないので、記録は 1 行になる",
+  async (_label, error) => {
+    const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+    const { send, shouldAbortTurn } = stoppedDuringSend(error);
+    const result = await handler(send, shouldAbortTurn)(
+      "run_research",
+      "child",
+      { task: "調査" },
+    );
+    expect(result).toMatchObject({ error: failed });
+    expect(log.mock.calls.map((call) => call[1])).toEqual([
+      `read_failed tool=run_research kind=${error instanceof TypeError ? "TypeError" : "Error"}`,
+    ]);
+  },
+);
+
+it("停止の合図が立っていなければ、停止の名前の例外も記録は 1 行になる", async () => {
+  const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+  const send = vi
+    .fn()
+    .mockRejectedValue(
+      Object.assign(new Error("中断"), { name: "AbortError" }),
+    );
+  const result = await handler(send)("run_research", "child", { task: "調査" });
+  expect(result).toMatchObject({ error: failed });
+  expect(log.mock.calls.map((call) => call[1])).toEqual([
+    "read_failed tool=run_research kind=Error",
+  ]);
+});
+
+// 記録モジュールの差し替えは、この試験で最後に行う（後ろの試験へ残さない）。
 it("run_research の記録モジュールを読めなくても固定の返答になる", async ({
   onTestFinished,
 }) => {

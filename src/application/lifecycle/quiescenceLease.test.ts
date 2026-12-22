@@ -5,6 +5,7 @@ import {
   canScheduleQuiescenceMutation,
   isAuthorityBlockingLifecycleIdle,
   isQuiescenceLeaseActive,
+  isWorkReplacingQuiescenceActive,
   subscribeQuiescenceLease,
   waitForQuiescenceMutationAdmission,
 } from "./quiescenceLease";
@@ -420,4 +421,18 @@ describe("quiescence lease", () => {
 
     await expect(admission).resolves.toBe(false);
   });
+});
+
+it("作品を替える静止だけを数え、監査の書き出しと叙述の写しは数えない", () => {
+  expect(isWorkReplacingQuiescenceActive()).toBe(false);
+  const audit = acquireQuiescenceLease("audit-export");
+  expect(isWorkReplacingQuiescenceActive()).toBe(false);
+  audit.release();
+  const snapshot = acquireQuiescenceLease("narrative-snapshot");
+  expect(isWorkReplacingQuiescenceActive()).toBe(false);
+  snapshot.release();
+  const load = acquireQuiescenceLease("project-load");
+  expect(isWorkReplacingQuiescenceActive()).toBe(true);
+  load.release();
+  expect(isWorkReplacingQuiescenceActive()).toBe(false);
 });

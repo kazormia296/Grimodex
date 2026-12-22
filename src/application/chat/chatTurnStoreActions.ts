@@ -1,3 +1,4 @@
+import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
 import type { toast } from "sonner";
 import type i18next from "@/lib/i18n";
 import type {
@@ -363,7 +364,10 @@ export function createChatTurnStoreActions(
           blockIfPolicyOff("chat");
           blockIfUnlicensed();
           sendControl.aborted = true;
-          throw new Error("chat turn authority changed");
+          // 停止の例外として記録から外せるよう code を付ける（message と画面の文は変えない）。
+          throw Object.assign(new Error("chat turn authority changed"), {
+            code: AGENT_TOOL_STOP_CODE,
+          });
         }
       };
       const removeOwnedTurnMessages = (): void => {
