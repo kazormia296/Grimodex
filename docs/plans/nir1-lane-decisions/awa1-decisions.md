@@ -170,7 +170,7 @@ DR-AWA-11 の申し送りのうち (b)・(c)・(d) に当たる。旗を閉じ�
 
 ### 信頼境界
 
-印の材料は、main が Native から読み直した下見、main が作った承認の ID、main の時計、許可に束縛済みの道具の呼び出しの ID と作品の ID。出来事の ID は、Native の下見の ID と一致した時だけ使う。画面とモデルから来た値は照合に使うだけで、印の値にしない。ただし出来事の ID は、Native の下見の ID と一致した時だけ使う。画面から来た引数にある `humanApproval` を拒む今の検査（`electron/shared/humanApprovalGuard.ts`）は変えない。
+印の材料は、main が Native から読み直した下見、main が作った承認の ID、main の時計、許可に束縛済みの道具の呼び出しの ID と作品の ID。画面とモデルから来た値は照合に使うだけで、印の値にしない。ただし出来事の ID は、Native の下見の ID と一致した時だけ使う。画面から来た引数にある `humanApproval` を拒む今の検査（`electron/shared/humanApprovalGuard.ts`）は変えない。
 
 ## 信頼境界
 
