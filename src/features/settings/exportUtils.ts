@@ -2,6 +2,7 @@ import { db } from "@/db/client";
 import { codexEntries, codexTypes } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 
 export async function exportCodexJson(): Promise<string> {
   const types = await db
@@ -21,7 +22,7 @@ export async function exportCodexJson(): Promise<string> {
     type: typeMap[e.type] ?? e.type,
     name: e.name,
     aliases: e.aliases ? JSON.parse(e.aliases) : [],
-    summary: e.summary ?? "",
+    summary: summaryPlain(e.summary ?? ""),
   }));
 
   return JSON.stringify(data, null, 2);
