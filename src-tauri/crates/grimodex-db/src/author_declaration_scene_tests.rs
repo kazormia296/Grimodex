@@ -245,3 +245,123 @@ case!(evidence_b, db, split(&["s2"]), {
 case!(evidence_ab, db, split(&["s1", "s2"]), {
     check!(db,M,None,matched_confirmed:1);
 });
+
+case!(epoch_type_and_absence, db, with_p("Other", false, false), {
+    sql(
+        &db,
+        "INSERT INTO narrative_semantic_epochs(id,project_id,epoch_number,reason,created_at)
+        VALUES('next','project-1',1,'manual-rebuild',x'01')",
+    )?;
+    for absent in [false, true] {
+        if absent {
+            sql(
+                &db,
+                "UPDATE narrative_extraction_runs SET semantic_epoch_id=NULL;
+                DELETE FROM narrative_semantic_epochs WHERE project_id='project-1'",
+            )?;
+        }
+        journal::response(&db, PROJECT, &[], Some("bodyVersionMismatch"))?;
+        let input = check!(db, X, Some(Scene(BodyVersionMismatch)));
+        assert_eq!(
+            input.scenes,
+            [SceneInput {
+                scene_id: "s1".into(),
+                extraction: ExtractionStatus::NotConfirmed(BodyVersionMismatch)
+            }]
+        );
+        assert_eq!(input.events[0].scene_ids, ["s1"]);
+        assert_eq!(input.proposals.len(), 1);
+        assert_eq!(input.proposals[0].proposal_id, "P");
+        assert!(input.pairs.is_empty());
+        db.with_conn(|conn| {
+            let epoch = get_current_epoch(conn, PROJECT);
+            if absent {
+                assert!(epoch?.is_none());
+            } else {
+                assert!(matches!(
+                    epoch.err().unwrap().downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::InvalidColumnType(
+                        3,
+                        _,
+                        rusqlite::types::Type::Blob
+                    ))
+                ));
+            }
+            Ok(())
+        })?;
+    }
+});
+
+fn independent_scene(db: &Database, reason: NotConfirmedReason, key: &str) -> anyhow::Result<()> {
+    check!(db, ZERO, Some(Scene(reason)));
+    journal::response(db, PROJECT, &[], Some(key))?;
+    // 正常な場面にも別の出来事を結び、両場面の判定を同じ入力で確認する。
+    event(db, "F", "B", &["s2"])?;
+    let input = check!(db,ZERO,Some(Scene(reason)),declaration_only:1);
+    journal::response(db, PROJECT, &["declarationOnly"], Some(key))?;
+    assert_eq!(
+        input.scenes,
+        [
+            SceneInput {
+                scene_id: "s1".into(),
+                extraction: ExtractionStatus::NotConfirmed(reason)
+            },
+            SceneInput {
+                scene_id: "s2".into(),
+                extraction: ExtractionStatus::Confirmed
+            }
+        ]
+    );
+    assert_eq!(input.events.len(), 2);
+    for (event, (id, scene)) in input.events.iter().zip([("E", "s1"), ("F", "s2")]) {
+        assert_eq!(event.event_id, id);
+        assert_eq!(event.scene_ids, [scene]);
+        assert_eq!(
+            (event.hand_made, event.title, event.note),
+            (HandMadeVerdict::HandMade, AuthorChanged, NotChanged)
+        );
+    }
+    assert!(input.proposals.is_empty());
+    assert!(input.pairs.is_empty());
+    Ok(())
+}
+
+#[test]
+fn document_cardinality_per_scene() -> anyhow::Result<()> {
+    for duplicate in [false, true] {
+        let db = database()?;
+        scene(&db, "s1")?;
+        scene(&db, "s2")?;
+        event(&db, "E", "B", &["s1"])?;
+        run(&db, "R", &["s1", "s2"], OLD)?;
+        snapshot(&db, "R", |s| {
+            let docs = s["documents"].as_array_mut().unwrap();
+            let index = docs
+                .iter()
+                .position(|d| d["sourceKey"] == "project:scene:s1")
+                .unwrap();
+            if duplicate {
+                docs.push(docs[index].clone());
+            } else {
+                docs.remove(index);
+            }
+        })?;
+        independent_scene(&db, SceneNotInSnapshot, "sceneNotInSnapshot")?;
+    }
+    Ok(())
+}
+
+fn separate_artifacts() -> anyhow::Result<Database> {
+    let db = basic()?;
+    scene(&db, "s2")?;
+    run(&db, "other", &["s2"], NEW)?;
+    Ok(db)
+}
+case!(absent_artifact_per_run, db, separate_artifacts(), {
+    sql(&db,"DELETE FROM narrative_extraction_artifacts WHERE run_id='R' AND artifact_kind='source.snapshot@1'")?;
+    independent_scene(&db, Unknown, "unknown")?;
+});
+case!(blob_artifact_per_run, db, separate_artifacts(), {
+    sql(&db,"UPDATE narrative_extraction_artifacts SET payload_json=x'01' WHERE run_id='R' AND artifact_kind='source.snapshot@1'")?;
+    independent_scene(&db, Unknown, "unknown")?;
+});

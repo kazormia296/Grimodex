@@ -129,6 +129,10 @@ mod scenes {
     include!("author_declaration_scene_tests.rs");
 }
 
+mod journal {
+    include!("author_declaration_journal_tests.rs");
+}
+
 case!(basic_declaration, db, basic(), {
     let input = check!(db,ZERO,None,declaration_only:1);
     assert_eq!(
