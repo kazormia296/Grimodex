@@ -8,6 +8,7 @@ use std::time::Duration;
 
 pub mod ai_novelist;
 pub mod ai_responses;
+mod atomic_file;
 pub mod emit;
 pub mod params;
 
@@ -1516,7 +1517,7 @@ pub fn write_ai_settings(path: &Path, settings: &AiSettings) -> anyhow::Result<(
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(settings)?;
-    std::fs::write(path, json)?;
+    atomic_file::write_atomic(path, json.as_bytes())?;
     Ok(())
 }
 

@@ -1725,6 +1725,21 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --lib same_path_reopen_does_not_retain_the_previous_active_database
 
+      - name: Test settings file replacement in grimodex-core on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-core --lib atomic_file
+
+      - name: Test settings file replacement in grimodex-ai on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-ai --lib atomic_file
+
+      - name: Test workspace metadata creation on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-db --lib ensure_workspace_meta
+
       - name: Parse the migration E2E PowerShell script
         shell: pwsh
         run: |
