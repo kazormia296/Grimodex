@@ -373,10 +373,14 @@ pub(crate) async fn commit_bounded(state: &Arc<AppState>, bound: Duration) -> Re
         .registry
         .take_reservation()
         .map_err(|refusal| Error::from_reason(refusal.code()))?;
-    if let Err(error) = state
+    let activation = state
         .profile_egress
-        .activate_first_restricted_publication(&consumed, false)
-    {
+        .activate_first_restricted_publication(&consumed, false);
+    // The in-memory restriction also takes effect when persistence fails.
+    if state.profile_egress.status().restricted {
+        state.nir1_graph.retire_for_profile_restriction();
+    }
+    if let Err(error) = activation {
         tracing::warn!("profile activation stage 4 failed: {error:#}");
         // Stage 2 already stopped new work, but what was accepted before it
         // is still running. Ask every kind of it to stop, without waiting,

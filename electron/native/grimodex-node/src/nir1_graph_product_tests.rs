@@ -1846,6 +1846,194 @@ fn other_key_demand_retires_after_min_interval_and_rekeys() {
     ticket.finish(GraphTicketUse::Used);
 }
 
+fn restriction_fixture() -> ProductFixture {
+    let fixture = ProductFixture::with(true, false, true);
+    fixture
+        .state
+        .nir1_graph
+        .set_config_for_test(GraphOwnerConfig {
+            idle_retire_after: Duration::from_secs(30),
+            ..fast_config()
+        });
+    fixture
+}
+
+async fn restrict(fixture: &ProductFixture, block_persist: bool) -> napi::Result<String> {
+    use crate::profile_activation::{
+        commit_bounded, consume, display, display_digest, issue, preview,
+    };
+    let state = &fixture.state;
+    crate::Backend {
+        state: Arc::clone(state),
+    }
+    .main_open_pre_publication_gate("profile-activation".into())?;
+    let shown: serde_json::Value = serde_json::from_str(&preview(state, 7, 11).unwrap()).unwrap();
+    let digest = display_digest(&display()).unwrap();
+    let grant = issue(state, shown["previewId"].as_str().unwrap(), 7, 11, &digest).unwrap();
+    let grant: serde_json::Value = serde_json::from_str(&grant).unwrap();
+    consume(state, grant["grantId"].as_str().unwrap(), 7, 11).unwrap();
+    if block_persist {
+        std::fs::create_dir_all(fixture.root.join("app/profile-egress.json/blocker")).unwrap();
+    }
+    commit_bounded(state, Duration::from_secs(2)).await
+}
+
+fn assert_restricted_retirement(fixture: &ProductFixture, expected: GraphSlotKind) {
+    assert!(fixture.state.profile_egress.status().restricted);
+    let until = Instant::now() + Duration::from_secs(2);
+    while fixture.kind() != expected && Instant::now() < until {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fixture.kind(), expected);
+    assert_eq!(fixture.plan.retires.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.diagnostics().retired_idle, 0);
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.plan.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
+}
+
+#[tokio::test]
+async fn restriction_retires_a_ready_graph_worker() {
+    let fixture = restriction_fixture();
+    fixture.warm();
+    restrict(&fixture, false).await.unwrap();
+    assert_restricted_retirement(&fixture, GraphSlotKind::Empty);
+}
+
+#[tokio::test]
+async fn restriction_commits_when_retiring_the_graph_worker_fails() {
+    let fixture = restriction_fixture();
+    fixture
+        .plan
+        .retire_quarantines
+        .store(true, Ordering::SeqCst);
+    fixture.warm();
+    restrict(&fixture, false).await.unwrap();
+    assert_restricted_retirement(&fixture, GraphSlotKind::Quarantined);
+}
+
+#[tokio::test]
+async fn restriction_retires_even_when_persisting_fails() {
+    let fixture = restriction_fixture();
+    fixture.warm();
+    assert!(restrict(&fixture, true).await.is_err());
+    assert_restricted_retirement(&fixture, GraphSlotKind::Empty);
+}
+
+#[tokio::test]
+async fn restriction_during_prepare_never_publishes_the_worker() {
+    let fixture = restriction_fixture();
+    let notices = recording_notifier(&fixture);
+    *lock(&fixture.plan.prepare_mode) = PrepareMode::Hold;
+    assert!(matches!(
+        fixture.begin("entity"),
+        GraphBegin::Unavailable(GraphUnavailable::Warming)
+    ));
+    wait_until("prepare", || {
+        fixture.plan.prepares.load(Ordering::SeqCst) == 1
+    });
+    restrict(&fixture, false).await.unwrap();
+    assert!(matches!(
+        fixture.begin("entity"),
+        GraphBegin::Unavailable(_)
+    ));
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+    fixture.plan.release.store(true, Ordering::SeqCst);
+    assert_restricted_retirement(&fixture, GraphSlotKind::Empty);
+    assert!(lock(&notices).is_empty());
+    assert_eq!(fixture.diagnostics().prepares_ready, 0);
+}
+
+#[tokio::test]
+async fn restriction_during_prepare_answers_a_held_query_without_using_the_worker() {
+    let fixture = restriction_fixture();
+    *lock(&fixture.plan.prepare_mode) = PrepareMode::Hold;
+    let ticket = pending(
+        fixture
+            .state
+            .nir1_graph
+            .begin_deferred(&fixture.state, fixture.query("entity")),
+    );
+    ticket.release_after_own_commits();
+    wait_until("held prepare", || {
+        fixture.plan.prepares.load(Ordering::SeqCst) == 1
+    });
+    restrict(&fixture, false).await.unwrap();
+    fixture.plan.release.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        ticket.wait_timeout(Duration::from_secs(2)),
+        Some(GraphTicketOutcome::Unavailable(
+            GraphUnavailable::Invalidated
+        ))
+    ));
+    ticket.finish(GraphTicketUse::Unused);
+    assert_restricted_retirement(&fixture, GraphSlotKind::Empty);
+    assert_eq!(fixture.diagnostics().prepares_ready, 0);
+}
+
+#[test]
+fn restriction_between_prepare_and_publish_never_publishes_ready() {
+    let fixture = restriction_fixture();
+    let notices = recording_notifier(&fixture);
+    let state = Arc::downgrade(&fixture.state);
+    *lock(&fixture.state.nir1_graph.shared.publish_hook_for_test) = Some(Arc::new(move || {
+        state
+            .upgrade()
+            .unwrap()
+            .nir1_graph
+            .retire_for_profile_restriction();
+    }));
+    assert!(matches!(
+        fixture.begin("entity"),
+        GraphBegin::Unavailable(GraphUnavailable::Warming)
+    ));
+    wait_until("unpublished retirement", || {
+        fixture.kind() == GraphSlotKind::Empty
+    });
+    assert_eq!(fixture.plan.retires.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.diagnostics().prepares_ready, 0);
+    assert!(lock(&notices).is_empty());
+}
+
+#[tokio::test]
+async fn restriction_drops_a_pending_rekey() {
+    let fixture = restriction_fixture();
+    fixture.warm();
+    fixture.plan.retire_hold.store(true, Ordering::SeqCst);
+    let other = GraphQuery {
+        project_id: "other-project".into(),
+        ..fixture.query("entity")
+    };
+    lock(&fixture.state.nir1_graph.shared.slot)
+        .session
+        .as_mut()
+        .unwrap()
+        .last_demand = Instant::now() - Duration::from_secs(1);
+    assert!(matches!(
+        fixture.state.nir1_graph.begin(&fixture.state, other),
+        GraphBegin::Unavailable(GraphUnavailable::Busy)
+    ));
+    wait_until("retiring", || {
+        fixture.plan.retire_started.load(Ordering::SeqCst) == 1
+    });
+    restrict(&fixture, false).await.unwrap();
+    fixture.plan.retire_release.store(true, Ordering::SeqCst);
+    assert_restricted_retirement(&fixture, GraphSlotKind::Empty);
+}
+
+#[test]
+fn edge_epoch_advances_under_the_slot_lock() {
+    let shared = Arc::new(Shared::new());
+    GraphEdgeObserver {
+        shared: Arc::clone(&shared),
+    }
+    .on_lifecycle_edge(&LifecycleEdge::Unavailable { revision: 1 });
+    assert!(shared.epoch_locked_for_test.swap(false, Ordering::SeqCst));
+    shared.close();
+    assert!(shared.epoch_locked_for_test.load(Ordering::SeqCst));
+}
+
 #[test]
 fn ready_edge_retires_the_worker_and_releases_its_participant() {
     let fixture = ProductFixture::new();

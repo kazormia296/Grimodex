@@ -567,6 +567,10 @@ struct Shared {
     /// owner thread with no lock of this owner held.
     #[cfg(test)]
     admit_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    publish_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    epoch_locked_for_test: AtomicBool,
     /// Test-only: runs in `serve_query` just before the profile gate is read
     /// (owner thread, no lock of this owner held).
     #[cfg(test)]
@@ -611,6 +615,10 @@ impl Shared {
             publication_open_for_eval: AtomicBool::new(false),
             #[cfg(test)]
             admit_hook_for_test: Mutex::new(None),
+            #[cfg(test)]
+            publish_hook_for_test: Mutex::new(None),
+            #[cfg(test)]
+            epoch_locked_for_test: AtomicBool::new(false),
             #[cfg(test)]
             query_hook_for_test: Mutex::new(None),
         }
@@ -790,8 +798,11 @@ impl Shared {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.edge_epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let _slot = lock(&self.slot);
+            self.closed.store(true, Ordering::SeqCst);
+            self.advance_epoch();
+        }
         // LP-GATE: no window outlives the owner; a waiting Freshness wakes.
         self.commit_gate.invalidate_all(true);
         {
@@ -1090,6 +1101,7 @@ fn note_registration_wait(
 /// arrived. The rekeyed session's idle window runs from that demand.
 struct PendingRekey {
     key: GraphKey,
+    epoch: u64,
     demand_at: Instant,
 }
 
@@ -1326,30 +1338,45 @@ struct GraphEdgeObserver {
 
 impl WorkspaceLifecycleObserver for GraphEdgeObserver {
     fn on_lifecycle_edge(&self, edge: &LifecycleEdge) {
-        self.shared.edge_epoch.fetch_add(1, Ordering::SeqCst);
-        match edge {
-            LifecycleEdge::ReadyPublished { .. } => {
-                self.shared.ready_generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.invalidate_edge(Some(edge));
+    }
+}
+
+impl Shared {
+    fn advance_epoch(&self) {
+        self.edge_epoch.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        self.epoch_locked_for_test
+            .store(self.slot.try_lock().is_err(), Ordering::SeqCst);
+    }
+
+    fn invalidate_edge(&self, edge: Option<&LifecycleEdge>) {
+        {
+            let _slot = lock(&self.slot);
+            self.advance_epoch();
+            match edge {
+                Some(LifecycleEdge::ReadyPublished { .. }) => {
+                    self.ready_generation.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(LifecycleEdge::ShutdownRequested { .. }) => {
+                    self.closed.store(true, Ordering::SeqCst);
+                }
+                // A profile restriction advances only the epoch.
+                _ => {}
             }
-            LifecycleEdge::ShutdownRequested { .. } => {
-                self.shared.closed.store(true, Ordering::SeqCst);
-            }
-            // Transitions, unavailability and future edges retire by epoch only.
-            _ => {}
         }
         // LP-GATE: a window does not outlive its lifecycle epoch. The epoch
         // moved above, so a window opened from here on is refused too.
-        self.shared
-            .commit_gate
-            .invalidate_all(self.shared.closed.load(Ordering::SeqCst));
+        self.commit_gate
+            .invalidate_all(self.closed.load(Ordering::SeqCst));
         {
-            let slot = lock(&self.shared.slot);
+            let slot = lock(&self.slot);
             if let Some(session) = slot.session.as_ref() {
                 let _ = session.commands.try_send(Command::Wake);
             }
         }
         // A waiter of D-final compares the edge epoch it started with.
-        self.shared.signal_ready();
+        self.signal_ready();
     }
 }
 
@@ -1359,6 +1386,10 @@ pub(crate) struct Nir1GraphProductOwner {
 }
 
 impl Nir1GraphProductOwner {
+    pub(crate) fn retire_for_profile_restriction(&self) {
+        self.shared.invalidate_edge(None);
+    }
+
     pub(crate) fn new(core: &WorkspaceLifecycleCore) -> Self {
         let shared = Arc::new(Shared::new());
         let registered = core
@@ -2363,6 +2394,7 @@ impl Shared {
                 // pinned set (K32R-5).
                 session.pending_rekey = Some(PendingRekey {
                     key: demand.key.clone(),
+                    epoch: demand.epoch,
                     demand_at: demand.now,
                 });
                 let _ = session.commands.try_send(Command::Retire);
@@ -2399,6 +2431,7 @@ impl Shared {
             {
                 session.pending_rekey = Some(PendingRekey {
                     key: demand.key,
+                    epoch: demand.epoch,
                     demand_at: demand.now,
                 });
                 let _ = session.commands.try_send(Command::Retire);
@@ -2638,8 +2671,21 @@ fn build_and_serve(
         Built::Ready => {}
         Built::Exit(_) => return Next::Exit,
     }
+    #[cfg(test)]
+    {
+        let hook = lock(&shared.publish_hook_for_test).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     {
         let mut slot = lock(&shared.slot);
+        if edge_or_closed(&shared, *epoch) {
+            // Releasing the participant may take Core, never under the slot.
+            drop(slot);
+            retire_current(guard);
+            return Next::Exit;
+        }
         slot.phase = Phase::Ready;
         slot.rebuild.consecutive_failures = 0;
         slot.rebuild.last_failure = None;
@@ -3022,16 +3068,19 @@ fn rekey(shared: &Shared, guard: &mut SessionGuard, key: &mut GraphKey, epoch: &
         .and_then(|session| session.pending_rekey.take());
     match next {
         Some(pending) => {
+            if edge_or_closed(shared, pending.epoch) {
+                return false;
+            }
             let next = pending.key;
             if let Some(session) = slot.session.as_mut() {
                 session.key = next.clone();
-                session.epoch = shared.edge_epoch.load(Ordering::SeqCst);
+                session.epoch = pending.epoch;
                 session.last_demand = pending.demand_at;
             }
             slot.phase = Phase::Preparing;
             guard.binding = next.binding.clone();
             *key = next;
-            *epoch = shared.edge_epoch.load(Ordering::SeqCst);
+            *epoch = pending.epoch;
             true
         }
         None => false,
