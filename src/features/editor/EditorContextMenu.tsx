@@ -3,9 +3,12 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import type { Editor } from "@tiptap/react";
-import { BUILTIN_CODEX_TYPES } from "@/features/codex/api";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { BUILTIN_CODEX_TYPES, getCodexEntry } from "@/features/codex/api";
+import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { requestOpenInCodex } from "@/features/codex/multiwindow/codexSelectionRouting";
+import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
   findMentionedEntries,
   type CodexMatchTarget,
@@ -28,7 +31,6 @@ import { useAttributionStore } from "@/features/attribution/attributionStore";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   encodeDocumentKey,
   type DocumentKey,
@@ -303,10 +305,23 @@ export function EditorContextMenu({
     const trimmed = selectedText.trim();
     if (!target || !trimmed) return;
 
-    const current = useCodexStore
-      .getState()
-      .entries.find((e) => e.id === target.id);
-    if (!current) return;
+    // 一覧は外の書込みより遅れうるので、保存の直前に読み直し、読み直した配列に足して、
+    // 読んだ版で書く。版が合わない時は store が既存の編集競合の表示を出し、成功は出さない。
+    // 読めない時と行が無い時は、store の更新の失敗と同じ表示で知らせる。
+    const current = await getCodexEntry(getCurrentProjectId(), target.id).catch(
+      (error: unknown) => {
+        debugLog.error(
+          "EditorContextMenu",
+          "excluded alias re-read failed",
+          errorDetail(error),
+        );
+        return undefined;
+      },
+    );
+    if (!current) {
+      toast.error(t("codex.store.updateFailed"));
+      return;
+    }
 
     let existing: string[] = [];
     try {
@@ -321,9 +336,16 @@ export function EditorContextMenu({
       return;
     }
 
-    await useCodexStore.getState().update(target.id, {
-      excludedAliases: JSON.stringify([...existing, trimmed]),
-    });
+    const outcome = await useCodexStore
+      .getState()
+      .update(
+        target.id,
+        { excludedAliases: JSON.stringify([...existing, trimmed]) },
+        { baseVersion: current.version, baseRow: current },
+      );
+    if (!outcome.persisted) return;
+    // baseVersion を渡すと store は構造の書込みの知らせを出さないので、ここで出す。
+    announceOwnWrite("codex", target.id, outcome.version);
     toast.success(
       t("editor.contextMenu.excludedAliasRegistered", { name: target.name }),
     );
