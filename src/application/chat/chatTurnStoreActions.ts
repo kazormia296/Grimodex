@@ -966,6 +966,7 @@ export function createChatTurnStoreActions(
                   projectId: turnProjectId,
                   currentSceneId: effectiveSceneId,
                   chatMessageId: assistantMsg.id,
+                  userMessageId: userMsg.id,
                   assistantMessage: assistantMsg,
                   messages: agentMsgs,
                   route: turnRoute,

@@ -7,6 +7,17 @@ import {
   it,
   vi,
 } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ToolCallBlock } from "@/features/chat/components/ToolCallBlock";
+import {
+  MASTRA_AGENT_TURN_PROGRESS_EVENT,
+  type NapiBackendLike,
+} from "@/../electron/shared/ipcContract";
+import { ensureTokenizer } from "@/features/chat/contextBuilder";
+import * as bridge from "@/lib/tauri";
+import * as engine from "./chatTurnMastraEngine";
+import * as reservations from "./chatAssistantRowReservation";
 import { useChatStore } from "@/features/chat/chatStore";
 import * as chatApi from "@/features/chat/chatApi";
 import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
@@ -31,6 +42,7 @@ import {
   parseMastraAgentTurnProgressPayload,
   type MastraAgentTurnLoopResult,
   type MastraAgentTurnProgressPayload,
+  type MastraAgentTurnStartResult,
 } from "@/../electron/shared/mastraAgentTurnWire";
 
 const mastraMocks = vi.hoisted(() => ({
@@ -120,6 +132,41 @@ type EngineDependencies = Awaited<
 >;
 let engineDependencies: EngineDependencies | undefined;
 
+// Electron のグローバルな DOM 拡張を renderer の型に加えず、試験用の Main を使う。
+const fixturePath = "@/../electron/main/mastraTurnOwner.stopWrite.testSupport";
+const eventsPath = "@/../electron/main/events";
+const registryPath = "@/../electron/main/mastraRunRegistry";
+const profilePath = "@/../electron/main/profileEgress";
+const {
+  MASTRA_REGISTERED_TURN_FAILED,
+  MASTRA_WRITE_REFUSED,
+  MASTRA_WRITE_REFUSED_SUMMARY,
+}: Record<string, string> = await import(registryPath);
+const { D2A_EGRESS_DENIED_MARKER }: Record<string, string> = await import(
+  profilePath
+);
+interface MainFixture {
+  start(): Promise<MastraAgentTurnStartResult>;
+  backend: Pick<NapiBackendLike, "sendAgentMessage">;
+  writer: ReturnType<typeof vi.fn>;
+}
+const {
+  fixture,
+  writes,
+}: {
+  fixture(
+    calls: unknown[],
+    text?: string,
+    options?: { runRecording?: unknown },
+  ): MainFixture;
+  writes: unknown[];
+} = await import(fixturePath);
+const events: {
+  sendMainEventToWindow(id: number, channel: string, payload: unknown): boolean;
+} = await import(eventsPath);
+// Main の通信検査を有効にする前に renderer のローカル WASM を初期化する。
+await ensureTokenizer();
+
 beforeAll(async () => {
   engineDependencies = await loadMastraTurnEngineDependencies();
 });
@@ -146,6 +193,7 @@ function executionContext(): MastraTurnExecutionContext {
     projectId: admission.projectId,
     currentSceneId: "scene-1",
     chatMessageId: "assistant-1",
+    userMessageId: admission.userMessage.id,
     assistantMessage: {
       id: "assistant-1",
       sessionId: "session-1",
@@ -588,6 +636,199 @@ describe("Mastra の道具だけの返答の保存", () => {
     useChatStore.setState({ messages: [user, original] });
     return useChatStore.getState().regenerate(original.id);
   }
+
+  it("開始要求の利用者 ID は会話の行と同じで、モデルの履歴には含まない", async () => {
+    await send();
+    const request = mastraMocks.start.mock.calls[0]![0];
+    const userRow = useChatStore
+      .getState()
+      .messages.find(({ role }) => role === "user")!;
+    expect(userRow.id).toBeTruthy();
+    expect(request.userMessageId).toBe(userRow.id);
+    expect(request.userMessageId).toBe(
+      vi.mocked(chatApi.addMessage).mock.calls[0]![3]!.id,
+    );
+    expect(JSON.stringify(request.messages)).not.toContain(userRow.id);
+  });
+
+  async function sendThroughMain(main: MainFixture) {
+    const { startMastraAgentTurn } = await vi.importActual<
+      typeof import("@/lib/mastraAgentTurn")
+    >("@/lib/mastraAgentTurn");
+    vi.spyOn(events, "sendMainEventToWindow").mockImplementation(
+      (_, channel, payload) => {
+        if (channel === MASTRA_AGENT_TURN_PROGRESS_EVENT)
+          mastraMocks.listenProgress.mock.lastCall![1](payload);
+        return true;
+      },
+    );
+    // 書き込みの宣言は Main の試験用の要求から取り、応答は実際の wrapper で解釈する。
+    mastraMocks.start.mockImplementationOnce((request, dispatch) => {
+      vi.spyOn(bridge, "invoke").mockImplementationOnce(
+        async (_, __, guard) => {
+          if (!guard?.allow()) throw new Error("dispatch refused");
+          return main.start();
+        },
+      );
+      return startMastraAgentTurn(request, dispatch);
+    });
+    await send();
+    expect(mastraMocks.start).toHaveBeenCalledOnce();
+    return mastraMocks.start.mock.results[0]!
+      .value as Promise<MastraAgentTurnStartOutcome>;
+  }
+
+  function recordedFixture() {
+    const recorder = {
+      start: vi.fn(async () => ({ kind: "recorded", runId: "fixture" })),
+      recordResponse: vi.fn(async () => "recorded"),
+    };
+    const runRecording = {
+      recordingState: "recording",
+      legacyRunRecording: { enabled: true, recorder, lifecycle: { recorder } },
+    };
+    return { recorder, main: fixture([writes[0]!], "", { runRecording }) };
+  }
+
+  it("記録中も Main の設定の値は応答と表示に含めない", async () => {
+    const { recorder, main } = recordedFixture();
+    const outcome = await sendThroughMain(main);
+    expect(outcome.kind).toBe("completed");
+    expect(recorder.start).toHaveBeenCalledOnce();
+    expect(recorder.recordResponse).toHaveBeenCalledTimes(2);
+    expect(main.writer).toHaveBeenCalledOnce();
+    expect(
+      JSON.stringify([outcome, savedAssistants(), lastReply()]),
+    ).not.toMatch(/recordingState|unavailable|recording/);
+  });
+
+  it("記録の設定がないときの道具の結果と表示", async () => {
+    const main = fixture([writes[0]!]);
+    await sendThroughMain(main);
+    expect(main.writer).toHaveBeenCalledOnce();
+    const metadata = savedAssistants()[0]![3]!.metadata;
+    expect(metadata).toBe(
+      '{"tool_calls":[{"name":"create_foreshadow","params":{"title":"test-1"},"resultSummary":"create_foreshadow completed","tokensUsed":51,"content":{"entityId":"write-1","undoJournalId":"undo-first"},"undoId":"undo-first"}]}',
+    );
+    expect(lastReply().metadata).toBe(metadata);
+    const record = JSON.parse(lastReply().metadata!).tool_calls[0];
+    const shown = renderToStaticMarkup(
+      createElement(ToolCallBlock, { record }),
+    );
+    expect(shown).toContain("└─ create_foreshadow completed");
+    for (const text of [
+      MASTRA_WRITE_REFUSED_SUMMARY,
+      MASTRA_REGISTERED_TURN_FAILED,
+    ]) {
+      expect(metadata).not.toContain(text);
+      expect(shown).not.toContain(text);
+    }
+  });
+
+  it("記録先を利用できないときの道具の結果と表示", async () => {
+    const main = fixture([writes[0]!], "", {
+      runRecording: {
+        recordingState: "unavailable",
+        legacyRunRecording: { enabled: false },
+        shutdown: async () => undefined,
+      },
+    });
+    const outcome = await sendThroughMain(main);
+    expect(outcome.kind).toBe("completed");
+    expect(main.writer).not.toHaveBeenCalled();
+    expect(savedAssistants()).toHaveLength(1);
+    useChatStore.setState({
+      messages: await Promise.all(
+        vi.mocked(chatApi.addMessage).mock.results.map(({ value }) => value),
+      ),
+    });
+    const { content, metadata } = lastReply();
+    expect(content).toBe("done");
+    const records = JSON.parse(metadata!).tool_calls;
+    expect(records).toMatchObject([
+      { resultSummary: MASTRA_WRITE_REFUSED_SUMMARY },
+    ]);
+    const shown = renderToStaticMarkup(
+      createElement(ToolCallBlock, { record: records[0] }),
+    );
+    expect(shown.split(`└─ ${MASTRA_WRITE_REFUSED_SUMMARY}`)).toHaveLength(2);
+    const output = JSON.stringify([outcome, metadata, shown]);
+    expect(output).not.toContain(MASTRA_WRITE_REFUSED);
+    expect(output).not.toMatch(/recordingState|unavailable|recording/);
+  });
+
+  const afterWrite =
+    "MASTRA_AGENT_TURN_FAILED: the turn failed after a write request";
+  it.each([
+    [false, false, D2A_EGRESS_DENIED_MARKER, null],
+    [false, true, D2A_EGRESS_DENIED_MARKER, afterWrite],
+    [true, true, D2A_EGRESS_DENIED_MARKER, afterWrite],
+    [true, false, D2A_EGRESS_DENIED_MARKER, MASTRA_REGISTERED_TURN_FAILED],
+    [true, false, "send error", "send error"],
+  ] as const)(
+    "送信失敗時の表示と旧経路の利用: 登録 %s、書き込み %s、理由 %s",
+    async (registered, write, failure, expected) => {
+      const { main, recorder } = registered
+        ? recordedFixture()
+        : { main: fixture([writes[0]!]), recorder: undefined };
+      const reservation = vi.spyOn(
+        reservations,
+        "createAssistantRowReservation",
+      );
+      const sendProvider = main.backend.sendAgentMessage!;
+      const provider = vi.spyOn(main.backend, "sendAgentMessage");
+      if (write) provider.mockImplementationOnce(sendProvider);
+      provider.mockImplementationOnce(async () => {
+        if (expected === MASTRA_REGISTERED_TURN_FAILED) {
+          const row = reservation.mock.results[0]!.value;
+          await row.before("create_codex_entry", "entry", true);
+        }
+        throw new Error(failure);
+      });
+      const fallback = vi.fn();
+      const create = engine.createMastraTurnAttempt;
+      vi.spyOn(engine, "createMastraTurnAttempt").mockImplementationOnce(
+        (...args) => {
+          const attempt = create(...args)!;
+          const run = attempt.run;
+          attempt.run = (context) =>
+            run({
+              ...context,
+              onLegacyFallback() {
+                fallback();
+                context.onLegacyFallback();
+              },
+            });
+          return attempt;
+        },
+      );
+      const result = sendThroughMain(main);
+      if (expected === null) {
+        await expect(result).resolves.toEqual({
+          kind: "refused",
+          reason: "restricted",
+        });
+      } else {
+        await expect(result).rejects.toThrow(expected);
+        expect(useChatStore.getState().error).toBe(expected);
+      }
+      expect(main.writer).toHaveBeenCalledTimes(Number(write));
+      if (registered) expect(recorder!.start).toHaveBeenCalledOnce();
+      expect(fallback).toHaveBeenCalledTimes(Number(expected === null));
+      expect(legacy.runAgentLoop).toHaveBeenCalledTimes(
+        Number(expected === null),
+      );
+      if (expected === MASTRA_REGISTERED_TURN_FAILED) {
+        const rows = savedAssistants();
+        expect(rows).toHaveLength(2);
+        expect(rows[1]![3]).toMatchObject({
+          id: rows[0]![3]!.id,
+          replaceReservedAssistant: true,
+          metadata: JSON.stringify({ runtime_error: expected }),
+        });
+      }
+    },
+  );
 
   function abortForAuthority() {
     vi.mocked(shouldAbortMastraTurn).mockReturnValueOnce(true);
