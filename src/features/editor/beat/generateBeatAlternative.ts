@@ -150,7 +150,10 @@ export async function generateBeatAlternative(
     );
     await useSnippetStore
       .getState()
-      .create({ title, content, sceneId, contentSource: "ai" });
+      .create(
+        { title, content, sceneId, contentSource: "ai" },
+        { strictReadBack: true },
+      );
     callbacks?.onDone?.();
   } catch {
     callbacks?.onError?.(i18next.t("common.snippetSaveFailed"));

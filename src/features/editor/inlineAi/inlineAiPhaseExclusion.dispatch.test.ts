@@ -25,6 +25,9 @@ import {
 import { sendInlineAiStream } from "./inlineAiStreaming";
 
 vi.mock("@/lib/tauri", { spy: true });
+vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: async () => ({ contextMode: "always" }),
+}));
 vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
   createOwnerStickyMemory: () => ({ capture: vi.fn(), restore: vi.fn() }),
 }));
