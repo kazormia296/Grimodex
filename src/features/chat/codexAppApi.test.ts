@@ -457,6 +457,103 @@ describe("codexAppApi", () => {
     expect(auditApi.cancelAiAuditExecution).not.toHaveBeenCalled();
   });
 
+  describe.each(["auto", "app-server"] as const)(
+    "%s の送信前の確認",
+    (transport) => {
+      it.each([
+        ["CLI_CODEX_SETTINGS_UNSUPPORTED", false],
+        ["CLI_CODEX_SIGN_IN_REQUIRED", false],
+        ["CLI_CODEX_SETTINGS_UNSUPPORTED", true],
+        ["CLI_CODEX_SIGN_IN_REQUIRED", true],
+      ] as const)(
+        "%s の結果と記録（先に中止: %s）",
+        async (message, cancel) => {
+          let finish!: (result: unknown) => void;
+          invokeMock.mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          );
+          const callbacks = {
+            onTextDelta: vi.fn(),
+            onThinkingDelta: vi.fn(),
+            onDone: vi.fn(),
+            onError: vi.fn(),
+            onFallback: vi.fn(),
+          };
+          const cleanup = await sendCodexAppTurn(
+            {
+              ...basePayload,
+              transport,
+              ...(transport === "auto"
+                ? { fallbackCli: { cli: "codex" as const, prompt: "fallback" } }
+                : {}),
+            },
+            callbacks,
+          );
+          if (cancel) cleanup();
+          finish({
+            status: "rejected-before-turn",
+            code: "CODEX_APP_SERVER_PRE_TURN",
+            message,
+          });
+          const terminal = cancel
+            ? auditApi.cancelAiAuditExecution
+            : auditApi.failAiAuditExecution;
+          await vi.waitFor(() =>
+            expect(
+              cancel ? terminal : callbacks.onError,
+            ).toHaveBeenCalledOnce(),
+          );
+          expect(terminal).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ executionId: "execution-app" }),
+            expect.objectContaining({
+              metadata: expect.objectContaining({ modelDispatched: false }),
+            }),
+          );
+          expect(
+            cancel
+              ? auditApi.failAiAuditExecution
+              : auditApi.cancelAiAuditExecution,
+          ).not.toHaveBeenCalled();
+          expect(auditApi.completeAiAuditExecution).not.toHaveBeenCalled();
+          expect(auditApi.fallbackAiAuditExecution).not.toHaveBeenCalled();
+          expect(cliApi.sendCliChatStream).not.toHaveBeenCalled();
+          expect(callbacks.onFallback).not.toHaveBeenCalled();
+          if (cancel) expect(callbacks.onError).not.toHaveBeenCalled();
+          else
+            expect(callbacks.onError).toHaveBeenCalledExactlyOnceWith(message);
+        },
+      );
+    },
+  );
+
+  it("機能一覧の確認と自動の切り替え", async () => {
+    invokeMock.mockResolvedValueOnce({
+      status: "rejected-before-turn",
+      code: "CODEX_APP_SERVER_PRE_TURN",
+      message: "CLI_CODEX_FEATURES_UNVERIFIED",
+    });
+    const onFallback = vi.fn();
+    await sendCodexAppTurn(
+      {
+        ...basePayload,
+        transport: "auto",
+        fallbackCli: { cli: "codex", prompt: "fallback" },
+      },
+      {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError: vi.fn(),
+        onFallback,
+      },
+    );
+    await vi.waitFor(() => expect(onFallback).toHaveBeenCalledOnce());
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce();
+    expect(auditApi.fallbackAiAuditExecution).toHaveBeenCalledOnce();
+  });
+
   it("falls back only when main proves rejection happened before turn acceptance", async () => {
     invokeMock.mockResolvedValueOnce({
       status: "rejected-before-turn",

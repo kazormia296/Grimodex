@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -13,7 +13,9 @@ async function temporaryHomeOptions() {
   temporaryRoots.push(root);
   const sourceCodexHomeDir = path.join(root, "source-codex-home");
   await mkdir(sourceCodexHomeDir);
+  await writeFile(path.join(sourceCodexHomeDir, "auth.json"), "{}");
   return {
+    chatLaunchBaseDir: root,
     codexHomeDir: path.join(root, "isolated-codex-home"),
     sourceCodexHomeDir,
   };
