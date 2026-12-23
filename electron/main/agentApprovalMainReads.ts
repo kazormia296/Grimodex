@@ -116,9 +116,9 @@ export function createMainAgentApprovalExchange(
       return {
         grant: prepared.grant,
         revoke: () => prepared.revoke(),
-        activate() {
+        activate(ttlMs: number) {
           assertLive();
-          prepared.activate();
+          prepared.activate(undefined, ttlMs);
         },
       };
     },

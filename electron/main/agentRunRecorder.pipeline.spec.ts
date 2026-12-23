@@ -1253,13 +1253,18 @@ describe("AgentRun recorder against the real Native addon", () => {
           request.modelInput,
         );
         if (!canonicalInputDigest) return null;
-        return prepareAgentAuthorityCapability({
+        const prepared = prepareAgentAuthorityCapability({
           ...request,
           canonicalInputDigest,
           approvedTarget,
           origin: "approval-exchange",
           ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
         });
+        if (!prepared) return null;
+        return {
+          ...prepared,
+          activate: (ttlMs: number) => prepared.activate(undefined, ttlMs),
+        };
       },
       onPending: notify,
       setTimer: () => () => {},
