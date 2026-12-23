@@ -2815,6 +2815,89 @@ fn same_restore_content(table: SnapshotRestoreTable, live: &RawRow, insert: &Raw
     })
 }
 
+/// The attribution rows of each scene, entry or snippet, without their null
+/// columns so that a column absent from a snapshot row equals a stored NULL.
+type RestoreSpans = HashMap<String, Vec<String>>;
+
+fn restore_spans<'a>(
+    rows: impl Iterator<Item = &'a RawRow>,
+    detail_owners: &HashMap<String, String>,
+) -> anyhow::Result<RestoreSpans> {
+    let mut spans = RestoreSpans::new();
+    for row in rows {
+        let text = |column: &str| row.get(column).and_then(Value::as_str);
+        let Some(owner) = text("node_id")
+            .or_else(|| text("codex_entry_id"))
+            .or_else(|| text("snippet_id"))
+            .or_else(|| text("detail_value_id").and_then(|id| detail_owners.get(id).map(String::as_str)))
+        else {
+            continue;
+        };
+        let stored = row
+            .iter()
+            .filter(|(_, value)| !value.is_null())
+            .collect::<BTreeMap<_, _>>();
+        spans
+            .entry(owner.to_owned())
+            .or_default()
+            .push(serde_json::to_string(&stored)?);
+    }
+    spans.values_mut().for_each(|rows| rows.sort_unstable());
+    Ok(spans)
+}
+
+/// Attribution is part of a row's content: the live and the incoming spans.
+fn live_and_incoming_spans(
+    tx: &Transaction<'_>,
+    project: &str,
+    inserts: &[SnapshotInsertPlan],
+) -> anyhow::Result<(RestoreSpans, RestoreSpans)> {
+    let mut detail_owners = HashMap::new();
+    let project_param = [SqlValue::Text(project.to_owned())];
+    for row in query_rows(
+        tx,
+        "SELECT id, entry_id FROM codex_detail_values
+          WHERE entry_id IN (SELECT id FROM codex_entries WHERE project_id = ?1)",
+        &project_param,
+    )? {
+        if let (Some(id), Some(entry)) = (
+            row.get("id").and_then(Value::as_str),
+            row.get("entry_id").and_then(Value::as_str),
+        ) {
+            detail_owners.insert(id.to_owned(), entry.to_owned());
+        }
+    }
+    let live = query_rows(
+        tx,
+        "SELECT * FROM authorship_spans
+          WHERE node_id IN (SELECT id FROM tree_nodes WHERE project_id = ?1)
+             OR codex_entry_id IN (SELECT id FROM codex_entries WHERE project_id = ?1)
+             OR snippet_id IN (SELECT id FROM snippets WHERE project_id = ?1)
+             OR detail_value_id IN (SELECT id FROM codex_detail_values WHERE entry_id IN
+                    (SELECT id FROM codex_entries WHERE project_id = ?1))",
+        &project_param,
+    )?;
+    let live = restore_spans(live.iter(), &detail_owners)?;
+    for insert in inserts {
+        if insert.table == SnapshotRestoreTable::CodexDetailValues {
+            if let (Some(id), Some(entry)) = (
+                insert.row.get("id").and_then(Value::as_str),
+                insert.row.get("entry_id").and_then(Value::as_str),
+            ) {
+                detail_owners.insert(id.to_owned(), entry.to_owned());
+            }
+        }
+    }
+    let incoming = restore_spans(
+        inserts
+            .iter()
+            .filter(|i| i.table == SnapshotRestoreTable::AuthorshipSpans)
+            .map(|i| &i.row),
+        &detail_owners,
+    )?;
+    Ok((live, incoming))
+}
+
 fn restore_row_version(row: &RawRow) -> anyhow::Result<i64> {
     match row.get("version") {
         None => Ok(0),
@@ -2969,6 +3052,7 @@ fn prepare_restore_versions<'a>(
         |row| row.get(0),
     )?;
     let mut versions = RestoreVersions::default();
+    let (live_spans, incoming_spans) = live_and_incoming_spans(tx, project, inserts)?;
     for table in [TreeNodes, CodexEntries, Snippets] {
         let replacing = shape.scopes.contains(&table.owner());
         let targets = inserts.iter().filter(|i| i.table == table);
@@ -3029,7 +3113,8 @@ fn prepare_restore_versions<'a>(
             for insert in targets {
                 let id = required_snapshot_row_id(&insert.row, "id", table)?;
                 let current = live.get(id);
-                let changed = current.is_none_or(|r| !same_restore_content(table, r, &insert.row));
+                let changed = current.is_none_or(|r| !same_restore_content(table, r, &insert.row))
+                    || live_spans.get(id) != incoming_spans.get(id);
                 versions
                     .inserts
                     .insert((table, id), stamp(id, &insert.row, current, changed)?);

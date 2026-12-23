@@ -1473,3 +1473,47 @@ fn snippet_undo_term(column: &str, term: i64, expected: i64) {
     restore(&db, &[Snippet]).unwrap();
     check_return(&db, SNIP, "N", expected, &captured.1);
 }
+
+// 出典の印も行の内容。列が同じでも印が違えば版を進め、復元を記録する。
+fn attribution_only_difference(table: &str, column: &str, scope: RestoreScope) {
+    let db = database();
+    match table {
+        TREE => node(&db, "R", "scene", 0),
+        ENTRY => entry(&db, "R"),
+        SNIP => snippet(&db, "R", 0),
+        _ => unreachable!(),
+    }
+    let spans = || -> i64 { get(&db, "SELECT count(*) FROM authorship_spans", []) };
+    snapshot(&db);
+    sql(
+        &db,
+        &format!(
+            "INSERT INTO authorship_spans(id,{column},from_pos,to_pos,source)
+             VALUES ('a','R',0,1,'ai')"
+        ),
+        [],
+    );
+    let before = stamp(&db, table, "R");
+    let count = markers(&db);
+    assert!(!restore(&db, &[scope]).unwrap());
+    assert_eq!(spans(), 0);
+    let after = stamp(&db, table, "R");
+    assert!(after.0 > before.0, "{table}: {after:?} <= {before:?}");
+    assert_ne!(after.1, before.1);
+    assert_eq!(markers(&db), count + 1);
+}
+
+#[test]
+fn restoring_only_scene_attribution_advances_the_version_and_is_recorded() {
+    attribution_only_difference(TREE, "node_id", Body);
+}
+
+#[test]
+fn restoring_only_entry_attribution_advances_the_version_and_is_recorded() {
+    attribution_only_difference(ENTRY, "codex_entry_id", Codex);
+}
+
+#[test]
+fn restoring_only_snippet_attribution_advances_the_version_and_is_recorded() {
+    attribution_only_difference(SNIP, "snippet_id", Snippet);
+}

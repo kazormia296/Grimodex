@@ -117,7 +117,7 @@ impl<'a> Run<'a> {
         Saved { id: name.into(), root, spans: self.spans() }
     }
 
-    fn restore_scope(&self, target: &Saved, scope: RestoreScope) {
+    fn restore_scope(&self, target: &Saved, scope: RestoreScope) -> bool {
         let scopes = vec![scope];
         let context = project_snapshot_restore_context(
             self.0, PROJECT.into(), target.id.clone(), scopes.clone(),
@@ -132,16 +132,24 @@ impl<'a> Run<'a> {
             request_id: uuid::Uuid::new_v4().to_string(), session_id: "restore-window".into(),
             project_id: PROJECT.into(), snapshot_id: target.id.clone(), scopes, inserts: plan.inserts,
         }).unwrap();
-        assert!(!result.no_op);
+        !result.no_op
     }
 
     fn restore(&self, target: &Saved) {
-        self.restore_scope(target, RestoreScope::Codex);
+        let before = self.root();
+        let applied = self.restore_scope(target, RestoreScope::Codex);
         let root = self.root();
+        // 内容が変わる行の版は進み、版は下がらない。
+        let version = before["version"].as_i64().unwrap();
+        if ["content", "summary", "name"].iter().any(|field| before[*field] != target.root[*field]) {
+            assert!(applied);
+            assert!(self.version() > version, "{} <= {version}", self.version());
+        } else {
+            assert!(self.version() >= version, "{} < {version}", self.version());
+        }
         for field in ["id", "projectId", "content", "summary", "name"] {
             assert_eq!(root[field], target.root[field], "{field}");
         }
-        assert_eq!(self.version(), 0);
         assert_eq!(self.spans(), target.spans);
     }
 

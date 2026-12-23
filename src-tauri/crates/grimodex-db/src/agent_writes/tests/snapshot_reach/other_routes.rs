@@ -23,8 +23,9 @@ fn labels_restore_does_not_cut_off_the_last_codex_edit() {
         payload: json!({"labelId":"l","name":"L","color":"#123456"}).to_string(),
         timestamp: chrono::Utc::now().timestamp_millis(),
     }]).unwrap();
-    r.restore_scope(&first, RestoreScope::Labels);
-    assert_eq!(r.version(), 1);
+    let version = r.version();
+    assert!(r.restore_scope(&first, RestoreScope::Labels));
+    assert_eq!(r.version(), version);
     r.delete_undo();
     assert_eq!(codex_spans(&db, ENTRY), before);
 }
