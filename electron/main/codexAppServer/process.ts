@@ -17,7 +17,11 @@ import {
   CODEX_FEATURES_UNVERIFIED,
   codexFeatureFlags,
 } from "../codexFeatureFlags.js";
-import { prepareIsolatedCodexHome } from "./isolatedHome.js";
+import { checkCodexAppChat } from "../codexChatLaunch.js";
+import {
+  prepareIsolatedCodexHome,
+  resolveUserCodexHome,
+} from "./isolatedHome.js";
 import { mastraOriginalEnv } from "../mastraEnv.js";
 import type { JsonRpcWire } from "./jsonRpcConnection.js";
 
@@ -33,6 +37,7 @@ const DETECTOR_BARRIER_TIMEOUT_MARGIN_MS = 100;
 const MAX_STDERR_TAIL_BYTES = 64 * 1024;
 
 export interface CodexAppServerProcessOptions {
+  chatLaunchBaseDir: string;
   platform?: NodeJS.Platform;
   /** Main-owned persisted setting. Renderer payloads must never supply this. */
   getConfiguredExecutable?: () => Promise<string | null>;
@@ -46,7 +51,7 @@ export interface CodexAppServerProcessOptions {
   hashFile?: (candidate: string) => Promise<string | null>;
   /** Grimodex-owned CODEX_HOME. The app-server refuses to spawn without it. */
   codexHomeDir?: string;
-  /** Real user CODEX_HOME used only as the source of auth.json. */
+  /** 利用者の設定と auth.json を確認する CODEX_HOME。 */
   sourceCodexHomeDir?: string;
   runner?: CliProcessRunner;
   spawn?: typeof crossSpawn;
@@ -305,8 +310,9 @@ export class CodexAppServerProcess implements JsonRpcWire {
   private childClosePromise: Promise<void> | null = null;
   private childCloseObserved = false;
 
-  constructor(options: CodexAppServerProcessOptions = {}) {
+  constructor(options: CodexAppServerProcessOptions) {
     this.options = {
+      chatLaunchBaseDir: options.chatLaunchBaseDir,
       platform: options.platform ?? process.platform,
       forceKillAfterMs: options.forceKillAfterMs ?? FORCE_KILL_AFTER_MS,
       getConfiguredExecutable: options.getConfiguredExecutable,
@@ -324,9 +330,22 @@ export class CodexAppServerProcess implements JsonRpcWire {
     };
   }
 
-  async start(): Promise<void> {
+  async start(model: string | null = null): Promise<void> {
     this.ensureStartAllowed();
     if (this.child && !this.closed) return;
+    const source = this.options.sourceCodexHomeDir ?? resolveUserCodexHome();
+    try {
+      const reason = await checkCodexAppChat(
+        this.options.chatLaunchBaseDir,
+        source,
+        this.options.platform,
+        model,
+        () => this.disposeRequested,
+      );
+      if (reason) throw new Error(reason);
+    } finally {
+      this.ensureStartAllowed();
+    }
     this.closed = false;
     this.closeError = undefined;
     this.stderrTail = Buffer.alloc(0);
@@ -391,7 +410,7 @@ export class CodexAppServerProcess implements JsonRpcWire {
     }
     const isolatedCodexHome = await prepareIsolatedCodexHome({
       codexHomeDir,
-      sourceCodexHomeDir: this.options.sourceCodexHomeDir,
+      sourceCodexHomeDir: source,
     });
     this.ensureStartAllowed();
 

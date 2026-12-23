@@ -419,6 +419,20 @@ describe("CodexAppServerProcess", () => {
     await h.manager.dispose();
   });
 
+  it("起動前の確認中に dispose した時は停止の理由を返す", async () => {
+    const getConfiguredExecutable = vi.fn(async () => null);
+    const server = new CodexAppServerProcess({
+      ...(await temporaryHomeOptions()),
+      getConfiguredExecutable,
+    });
+    const starting = server.start();
+    await server.dispose();
+    await expect(starting).rejects.toThrow(
+      "Codex app-server process is disposed",
+    );
+    expect(getConfiguredExecutable).not.toHaveBeenCalled();
+  });
+
   it("一覧を起動する時の model の確認", async () => {
     const h = await setupFeatureListTurn();
     await writeFile(h.config, 'model = "-x"');

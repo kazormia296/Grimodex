@@ -498,6 +498,7 @@ if (!gotSingleInstanceLock) {
         : undefined,
       threadBindings: createRuntimeThreadBindingStore(backend),
       appVersion: app.getVersion(),
+      chatLaunchBaseDir: configuredUserDataDir,
       codexHomeDir: isolatedCodexHome(configuredUserDataDir),
       getConfiguredExecutable: async () =>
         (await readPersistedCodexAppServerSettings(backend)).binaryPath,

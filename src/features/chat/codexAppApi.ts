@@ -24,7 +24,11 @@ import type {
   AiAuditJsonObject,
   AiAuditRequestSnapshot,
 } from "@/features/ai-audit/types";
-import { CODEX_APP_SERVER_WORKSPACE_STALE_CODE } from "@/../electron/shared/codexAppProtocol";
+import {
+  CLI_CODEX_SETTINGS_UNSUPPORTED,
+  CLI_CODEX_SIGN_IN_REQUIRED,
+  CODEX_APP_SERVER_WORKSPACE_STALE_CODE,
+} from "@/../electron/shared/codexAppProtocol";
 import type {
   ArchiveCodexSessionThreadPayload,
   AdvanceCodexHistoryRevisionPayload,
@@ -806,7 +810,9 @@ export async function sendCodexAppTurn(
           !started &&
           transport === "auto" &&
           fallbackCli &&
-          result.code !== CODEX_APP_SERVER_WORKSPACE_STALE_CODE
+          result.code !== CODEX_APP_SERVER_WORKSPACE_STALE_CODE &&
+          result.message !== CLI_CODEX_SETTINGS_UNSUPPORTED &&
+          result.message !== CLI_CODEX_SIGN_IN_REQUIRED
         ) {
           void startFallback(fallbackCli);
           return;

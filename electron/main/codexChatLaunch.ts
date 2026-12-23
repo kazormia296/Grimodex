@@ -3,6 +3,10 @@ import { lstat, open, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  CLI_CODEX_SETTINGS_UNSUPPORTED,
+  CLI_CODEX_SIGN_IN_REQUIRED,
+} from "../shared/codexAppProtocol.js";
+import {
   chatLaunchDirectory,
   prepareChatLaunchDirectory,
 } from "./chatLaunchDirectory.js";
@@ -232,8 +236,31 @@ export async function readCodexChatSettings(
     if (stopped()) return;
     return chatSettings(text.replaceAll("\r\n", "\n"), model);
   } catch {
-    return "CLI_CODEX_SETTINGS_UNSUPPORTED";
+    return CLI_CODEX_SETTINGS_UNSUPPORTED;
   }
+}
+
+async function userAuthMissing(source: string) {
+  return !(await lstat(path.join(source, "auth.json")).catch(missing));
+}
+
+export async function checkCodexAppChat(
+  baseDir: string,
+  source: string,
+  platform: NodeJS.Platform,
+  model: string | null,
+  stopped: () => boolean,
+) {
+  const settings = await readCodexChatSettings(
+    baseDir,
+    source,
+    platform,
+    model,
+    stopped,
+  );
+  if (typeof settings === "string") return settings;
+  if (!settings) unavailable();
+  return (await userAuthMissing(source)) ? CLI_CODEX_SIGN_IN_REQUIRED : null;
 }
 
 /**
@@ -274,8 +301,8 @@ export async function prepareCodexChatLocation(
   if (stopped()) return;
   const auth = await lstat(path.join(codexHome, "auth.json")).catch(missing);
   if (!auth) {
-    if (await lstat(path.join(source, "auth.json")).catch(missing)) return;
-    return "CLI_CODEX_SIGN_IN_REQUIRED";
+    if (await userAuthMissing(source)) return CLI_CODEX_SIGN_IN_REQUIRED;
+    return;
   }
   if (!auth.isFile()) return;
   return { ...settings, location: { cwd, codexHome } };
