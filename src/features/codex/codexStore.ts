@@ -21,6 +21,7 @@ import type {
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
 import { isCodexContextModeHiddenFromAi } from "./context/codexVisibilityPolicy";
+import { registerEntryBaseContextMode } from "./phaseExclusion";
 import {
   beginEntryExclusion,
   clearEntryUnverified,
@@ -1306,3 +1307,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     }
   },
 }));
+
+registerEntryBaseContextMode(
+  (entryId) =>
+    useCodexStore.getState().completionTargets.find((row) => row.id === entryId)
+      ?.contextMode,
+);
