@@ -76,3 +76,20 @@
 - renderer の IPC の同時実行は 4 本なので、他の長い mutation が 4 本走っている間は、中断の命令もどれかの終了を待つ。
 - 窓の終了の購読に失敗した異常な状態では、今までどおり `beforeunload` だけになり、生成中の応答は確認しない。
 - 出力も道具の実行も無いまま中断した agent は、利用者の発言だけが残る（応答の行は作らない。確認の文の「途中までの応答」は空）。
+
+## 精査の記録（2026-12-24）
+
+2026-12-24 の利用者の決定に従い、本文の無い作者停止で保存する範囲を、作品へ書き込む update_codex_entry、create_foreshadow、update_foreshadow、apply_ai_tree_plan、create_event、update_event、delete_event、stamp_scene_event、unstamp_scene_event、set_event_participants、add_event_relation、remove_event_relation の成功に広げる。保存先は既存の会話の応答行だけで、新しい列・表・送信先・IPC は無い。会話の画面で閲覧できる。次の AI への送信と要約には本文の無い行を含めない。MCP の `read_chat_history` は既定では本文の無い応答を返し、`tool_calls` を除く。`anchors_only` では返さない。
+
+停止前の完了は読み取り・失敗も含めて順に保ち、作者停止後は承認対象の成功だけを加える。出典の作成と予約は従来どおりで、それだけでは新規行の条件にしない。保存と再生成の置換は別に判定する。描画待ちの本文は作者ボタンの停止で同じ回の画面にだけ反映する。
+
+| 入口 | 保存する関数 | 入る条件 | 再試行と再入 | 中断の持ち主 | 停止の証拠 | 再起動後 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 送信の作者停止 | `chatTurnStoreActions` の `createAuthorStopToolRecords` で控え、通常は `persistAgentTurn`、記録中と中断例外は `finalizeStoppedAgentTurnAfterTransport` | 送信開始後の現在の回で `author_stop`、本文が無くても対象の成功あり | `createRetryableCompletedTurnPersistence` が同じ行の未完了分だけを再試行し、道具は再実行しない | 送信の `turnCoordinator` | `stopGeneration` の cause と `authorStopRequested`、保存完了と `release` | 会話の行のみ |
+| 送信の窓終了・切替・失敗 | 既存の停止保存、`settleAbandoned`、`finalizeAfterFailure` | 従来の権限と予約・本文の条件。停止後の完了を加えない | 従来の保存単位のまま。停止後の送信なし | 送信の `turnCoordinator` | cause・ボタンの印の有無、保存または終了処理と `release` | 既存の行のみ |
+| バッチでない再開の作者停止 | `chatAgentResumeStoreActions` の `createAuthorStopToolRecords`、`putRows` と `persistAgentTurn` | `canSaveAuthorStop()` と `isFinalizingWord`。対象の成功があれば予約・本文なしでも保存 | 再開の claim は一度。同じ行の未完了分だけを再試行 | 再開の `coordinator` | cause と `authorStopRequested`、保存完了と `release` | 会話の行のみ |
+| バッチ再開・行を保存しない終了理由 | バッチは `persistAgentTurn`、保存しないときは `closed` | `isFinalizingWord` と従来のバッチの記録。作者停止用の列は使わない | 既存の claim と保存再試行のみ | 再開の `coordinator` | cause・ボタンの印の有無、確定または `closed` と `release` | 従来のまま |
+| 承認の時間切れ・エラー・上限 | `persistApprovalTimedOutReply`、`finalizeAfterFailure`、既存の停止・完了保存 | 従来の終了理由と保存条件 | 既存の行単位の再試行のみ | 各回の制御と承認待ちの処理 | `stopReason` または終了理由、保存・終了処理と `release` | 従来のまま |
+| Mastra の回 | 既存の `persistAgentTurn` と停止保存 | `savesStoppedTools` は偽。既存の条件のみ | 既存の試行と保存再試行のみ | 送信の `turnCoordinator` と Mastra の試行 | cause と `authorStopRequested`、試行と回の `release` | 従来のまま |
+
+停止後は既存の `shouldAbort` で新しい送信・実行を止め、開始済みの完了だけを扱う。中断要求だけを終了とはしない。既存の静止処理が登録済みの保存の完了を待ち、失敗時は同じ回の保存を保持する。新しい待ち・タイマー・プロセス・ハンドルは作らず、再起動に引き継ぐ制御状態も増やさない。
