@@ -187,6 +187,9 @@ describe("LinearSceneBlock: 未 accept 生成テキストの unmount 焼き込�
       try {
         act(() => {
           ed.commands.insertContentAt(1, "打鍵");
+        });
+        if (mode !== "中止") await act(flushAllAutoSaves);
+        act(() => {
           useInlineAiStore.getState().startGeneration({
             commandId: "continue",
             mode: "insert",

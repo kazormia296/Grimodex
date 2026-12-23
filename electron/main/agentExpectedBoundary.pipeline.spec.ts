@@ -61,6 +61,7 @@ vi.mock("./windows.js", () => ({
 }));
 
 interface NativeBackend extends NapiBackendLike {
+  eventCreate(payload: unknown): Promise<string>;
   eventDelete(payload: unknown): Promise<string>;
   shutdownWorkspaceLifecycle(): Promise<string>;
 }
@@ -99,7 +100,7 @@ async function fixture(senderId: number) {
   });
   const backend = (native = new Backend(root));
   const gate = await createProfileEgressGate(backend);
-  // 準備は dispatcher で行い、IPC.invoke は検査する削除にだけ使う。
+  // 準備は dispatcher で行い、IPC.invoke は検査する削除と手動の作成にだけ使う。
   const setup = async (cmd: string, args: Record<string, unknown>) =>
     valueOf(await dispatchInvoke(cmd, args, { backend, shell: {} }));
   const seeded = (await setup("seed_sample_workspace", {
@@ -219,7 +220,74 @@ async function fixture(senderId: number) {
       agentAuthorityCapability: grant.capability,
     });
   }
-  return { invoke, agentDelete };
+  // uiCreateEvent が送る形（event_create、commandFamily renderer）で手動の作成を router に通す。
+  // 権限の欄は renderer の createCanonicalWriteContext("human") と同じ値で、authoritySessionId は送らない。
+  async function manualCreate(eventId: string) {
+    const handler = mocks.handlers.get(IPC.invoke);
+    if (!handler) throw new Error("IPC.invoke");
+    const spy = vi.spyOn(backend, "eventCreate");
+    const requestId = `manual-${eventId}`;
+    const payload = {
+      projectId,
+      sessionId: "writer-session",
+      surface: "manual",
+      requestId,
+      eventId,
+      title: "手動の出来事",
+      note: null,
+      detail: null,
+      primaryCodexId: null,
+      laneGroup: null,
+      locationCodexId: null,
+      startTime: 2,
+      endTime: null,
+      startMinute: null,
+      endMinute: null,
+      startGranularity: "day",
+      precision: "exact",
+      kind: "generic",
+      secret: false,
+      revealSceneId: null,
+      participantCodexIds: [],
+      sceneIds: [],
+      origin: "human",
+      authorityRoute: "human-direct",
+      caller: "human-ui",
+      controls: [
+        "runtime-policy",
+        "actor-context",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+      ],
+      provenance: null,
+      writerSessionId: "writer-session",
+      eventUid: requestId,
+      writesAuthorityProtectedField: false,
+      originalTransactionId: null,
+      undoJournalId: null,
+    };
+    const result = await handler({ sender }, "event_create", { payload });
+    expect(
+      spy,
+      result.ok ? "event_create" : result.error,
+    ).toHaveBeenCalledTimes(1);
+    const bound = spy.mock.calls[0]![0] as Record<string, unknown>;
+    expect(payload).not.toHaveProperty("authoritySessionId");
+    expect(bound).toMatchObject({
+      eventId,
+      authorityRoute: "human-direct",
+      authoritySessionId: expect.any(String),
+    });
+    expect(result).toMatchObject({ ok: true });
+  }
+  async function query(sql: string, params: unknown[]) {
+    return setup("db_execute", { sql, params, method: "all" }) as Promise<{
+      rows: Array<Record<string, unknown>>;
+    }>;
+  }
+  return { invoke, agentDelete, manualCreate, query };
 }
 
 it("交換由来でない呼び出しは画面の期待状態を Native に渡さない", async () => {
@@ -249,4 +317,13 @@ it("交換由来の呼び出しは main の承認対象から kind を除いた�
   expect(bound.expected).toStrictEqual(snapshot);
   expect(bound.expected).not.toHaveProperty("kind");
   expect(bound.expected).not.toEqual(rendererExpected);
+});
+
+it("手動の作成は router を通り、main が束ねた authority を Native に渡して出来事を 1 件保存する", async () => {
+  const { manualCreate, query } = await fixture(4);
+  await manualCreate("manual-event");
+  const { rows } = await query("SELECT id, title FROM events WHERE id = ?", [
+    "manual-event",
+  ]);
+  expect(rows).toStrictEqual([{ id: "manual-event", title: "手動の出来事" }]);
 });

@@ -225,6 +225,7 @@ export function ChatInput({
   const isStreaming = disabled ?? false;
 
   const stopGeneration = useChatStore((s) => s.stopGeneration);
+  const retryWaiting = useChatStore((s) => s.isRateLimitRetryPending);
   const buildPromptForCopy = useChatStore((s) => s.buildPromptForCopy);
   const appendAdoptedAbTurn = useChatStore((s) => s.appendAdoptedAbTurn);
   const registerInputDraftProvider = useChatStore(
@@ -482,7 +483,7 @@ export function ChatInput({
   );
 
   const handleStop = () => {
-    stopGeneration();
+    stopGeneration("author_stop", "author_button");
   };
 
   const editor = useEditor({
@@ -1292,20 +1293,25 @@ export function ChatInput({
           </button>
 
           {/* 右端: Send / Stop 円形ボタン */}
-          <div className="ml-auto shrink-0">
-            {isStreaming ? (
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {(isStreaming || retryWaiting) && (
               <Button
                 type="button"
+                data-testid="chat-stop"
                 variant="destructive"
                 size="icon"
-                onClick={() => stopGeneration()}
+                onClick={() => {
+                  stopGeneration("author_stop", "author_button");
+                  editor?.commands.focus();
+                }}
                 aria-label={t("chat.stopAriaLabel")}
                 title={t("chat.stopTitle")}
                 className="size-8 rounded-full active:scale-95 transition-transform duration-75"
               >
                 <Square className="h-4 w-4" />
               </Button>
-            ) : (
+            )}
+            {!isStreaming && (
               <Button
                 type="button"
                 data-testid="chat-send"

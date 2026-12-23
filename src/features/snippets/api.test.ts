@@ -16,6 +16,14 @@ const snippetApiHarness = vi.hoisted(() => ({
   persisted: undefined as Record<string, unknown> | undefined,
 }));
 
+const currentProject = vi.hoisted(() => ({ value: "project-1" }));
+vi.mock(
+  "@/application/project/currentProjectAuthority",
+  async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    getCurrentProjectId: () => currentProject.value,
+  }),
+);
 vi.mock("@/db/client", () => ({ db: snippetApiHarness.db }));
 vi.mock("@/lib/tauri", () => ({ invoke: snippetApiHarness.invoke }));
 vi.mock("@/features/timelapse/bodyWriteMode", () => ({
@@ -26,7 +34,8 @@ vi.mock("@/features/timelapse/bodyWriteMode", () => ({
   runOrdinaryTimelapseMutation: snippetApiHarness.runOrdinaryTimelapseMutation,
 }));
 
-import { updateSnippet } from "./api";
+import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
+import { createSnippet, updateSnippet } from "./api";
 
 function createQueryCapture() {
   const queries: { sql: string; params: unknown[]; method: string }[] = [];
@@ -39,6 +48,100 @@ function createQueryCapture() {
   );
   return { db, queries };
 }
+
+describe("createSnippet", () => {
+  const data = {
+    id: "snippet-1",
+    projectId: "project-1",
+    title: "メモ",
+    content: "内容",
+  };
+  const receipt = {
+    changeEventUid: "event-1",
+    maintenanceTransactionId: "transaction-1",
+    undoJournalId: "journal-1",
+  };
+  const readError = new Error("read failed");
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    currentProject.value = data.projectId;
+    const db = drizzle<typeof schema>(
+      async () => {
+        throw readError;
+      },
+      { schema },
+    );
+    snippetApiHarness.db.select.mockImplementation(() => db.select());
+    snippetApiHarness.invoke.mockResolvedValue({
+      entityId: data.id,
+      version: 1,
+      ...receipt,
+    });
+    snippetApiHarness.runOrdinaryTimelapseBodyReplacement.mockImplementation(
+      async (_, { commit, project }) => project(await commit()),
+    );
+  });
+
+  it("手動の作成で、確定の後に行を読めなくても、作成は成功として返る", async () => {
+    const created = await createSnippet(data);
+    expect(created).toEqual({
+      id: data.id,
+      projectId: data.projectId,
+      title: data.title,
+      readBack: "unavailable",
+    });
+    expect(created.__writeReceipt).toEqual(receipt);
+    expect(Object.keys(created)).not.toContain("__writeReceipt");
+  });
+
+  it("題を省いた作成で、確定の後に行を読めなければ、題の欄を含めずに成功として返る", async () => {
+    const { id, projectId, content } = data;
+    const created = await createSnippet({ id, projectId, content });
+    expect(created).toStrictEqual({ id, projectId, readBack: "unavailable" });
+    expect(created.__writeReceipt).toEqual(receipt);
+  });
+
+  it("手動の作成で、確定の後に行が無ければ、作成は失敗として返る", async () => {
+    const { db } = createQueryCapture();
+    snippetApiHarness.db.select.mockImplementation(() => db.select());
+    await expect(createSnippet(data)).rejects.toThrow(
+      "Snippet snippet-1 was not created",
+    );
+  });
+
+  it("取り込みの作成は、確定の後に行を読めなければ失敗として返る", async () => {
+    await expect(
+      createSnippet(data, {
+        writeContext: createCanonicalWriteContext("import"),
+      }),
+    ).rejects.toMatchObject({ cause: readError });
+  });
+
+  it("作成の確定後に作品が変わっていたら、行を読めなければ失敗として返る", async () => {
+    const select = snippetApiHarness.db.select.getMockImplementation()!;
+    snippetApiHarness.db.select.mockImplementationOnce(() => {
+      currentProject.value = "project-2";
+      return select();
+    });
+    await expect(createSnippet(data)).rejects.toMatchObject({
+      cause: readError,
+    });
+  });
+
+  it("作成の書込みが失敗したら、作成は失敗として返る", async () => {
+    const error = new Error("write failed");
+    snippetApiHarness.invoke.mockRejectedValueOnce(error);
+    await expect(createSnippet(data)).rejects.toBe(error);
+    expect(snippetApiHarness.db.select).not.toHaveBeenCalled();
+  });
+
+  it("読み直しの失敗を失敗として返す指定の時は、確定の後に行を読めなければ失敗として返る", async () => {
+    await expect(
+      createSnippet(data, { strictReadBack: true }),
+    ).rejects.toMatchObject({ cause: readError });
+  });
+});
 
 describe("snippet API query generation", () => {
   it("lists all snippets", async () => {

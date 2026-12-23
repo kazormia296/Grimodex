@@ -337,9 +337,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         const originalTransactionId =
           getNativeMutationMetadata(row)?.maintenanceTransactionId;
         if (!originalTransactionId) {
-          throw new Error(
-            "foreshadow create did not return maintenance transaction lineage",
-          );
+          debugLog.error("ForeshadowStore", "create lineage missing");
+          return item;
         }
         const cap = { ...row };
         let deleteJournalId: string | undefined;

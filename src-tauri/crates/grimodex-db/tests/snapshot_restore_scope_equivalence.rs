@@ -1597,7 +1597,21 @@ const STABLE: &[&str] = &[
 fn stable_rows(db: &Database) -> BTreeMap<&'static str, Vec<String>> {
     STABLE
         .iter()
-        .map(|t| (*t, dump_sql(db, &format!("SELECT * FROM \"{t}\""))))
+        .map(|&table| {
+            let projection = if table == "codex_entry_phases" {
+                db.with_conn(|conn| columns(conn, table))
+                    .expect("phase columns")
+                    .into_iter()
+                    .filter(|(name, _, _)| name != "version")
+                    .map(|(name, _, _)| format!("\"{name}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                "*".to_string()
+            };
+            let sql = format!("SELECT {projection} FROM \"{table}\"");
+            (table, dump_sql(db, &sql))
+        })
         .collect()
 }
 
@@ -1689,6 +1703,10 @@ fn every_column_of_every_table_rewritten_in_every_way() {
         }
         let first_row = Value::Object(insert.row.clone());
         for column in insert.row.keys() {
+            // Phase versions are recomputed on restore and validated in snapshot_restore_phase_version.
+            if table == "codex_entry_phases" && column == "version" {
+                continue;
+            }
             for (kind, to) in hostile_values(&first_row[column]) {
                 let prep = make_room(&table, column, &to);
                 let tampers = [Tamper {

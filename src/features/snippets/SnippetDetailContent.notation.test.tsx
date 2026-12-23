@@ -3,7 +3,15 @@
  * 断片の詳細欄（実物の部品と実物の TipTap）が、中央のエディタの記法を落とさないことと、
  * 読めない本文を上書きしないことを固定する。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   act,
   cleanup,
@@ -22,6 +30,8 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { copyWithAttribution } from "@/lib/clipboardAttribution";
+import { exportPlainText } from "@/features/export/exportPlainText";
+import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import {
   NOTATION_DOC,
   RUBY_NODE,
@@ -188,11 +198,12 @@ async function open(content: string) {
       version: 1,
     }),
   );
-  render(
+  const onDelete = vi.fn();
+  const view = render(
     <SnippetDetailContent
       snippet={snippet(content)}
       onSave={onSave}
-      onDelete={vi.fn()}
+      onDelete={onDelete}
     />,
   );
   await settle();
@@ -200,7 +211,16 @@ async function open(content: string) {
     onSave.mock.calls
       .map((call) => (call[1] as { content?: string }).content)
       .filter((value): value is string => value !== undefined);
-  return { onSave, savedContents };
+  /** 保存の後に store が詳細欄へ渡す保存済みの行と同じ prop を渡し直す。 */
+  const rerender = (next: Snippet) =>
+    view.rerender(
+      <SnippetDetailContent
+        snippet={next}
+        onSave={onSave}
+        onDelete={onDelete}
+      />,
+    );
+  return { onSave, savedContents, rerender };
 }
 
 const send = async (content: JSONContent) => {
@@ -254,6 +274,111 @@ describe("断片の詳細欄の記法", () => {
     );
     expect(currentEditor().isEditable).toBe(true);
     expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
+  });
+
+  it.each([
+    ["<ul><li><p>一</p></li><li><p>二</p></li></ul>", "一\n二"],
+    [
+      "<table><tbody><tr><td><p>左</p></td><td><p>右</p></td></tr></tbody></table>",
+      "左\n右",
+    ],
+    ["<p>前</p><blockquote><p>引用</p></blockquote><p>後</p>", "前\n引用\n後"],
+    ["<p></p><p>中</p><p></p><p>末尾</p><p></p>", "中\n\n末尾"],
+  ])("編集中のコピーで入れ物と前後に改行を足さない: %s", async (html, text) => {
+    await open("<p>保存済み</p>");
+    act(() => {
+      currentEditor().commands.setContent(html);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("snippet-copy-button"));
+    });
+    expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
+  });
+
+  it.each([
+    ["　平文\r\n", "　平文\r\n"],
+    [
+      '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+      '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+    ],
+  ])("未編集の平文と壊れた段落は原文をコピーする: %s", async (raw, text) => {
+    await open(raw);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("snippet-copy-button"));
+    });
+    expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
+  });
+
+  it.each([
+    ["平文", "　平文\r\n", TYPED + "　平文"],
+    [
+      "JSON doc",
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"残す"}]}]}',
+      TYPED + "残す",
+    ],
+  ])(
+    "編集した%s の断片のコピーは、編集後の文になる",
+    async (_name, raw, text) => {
+      await open(raw);
+      typeAtStart();
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("snippet-copy-button"));
+      });
+      expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
+    },
+  );
+
+  it("再読込の平文を打って消して保存した後のコピーは、一覧のコピーと同じ", async () => {
+    const { savedContents, rerender } = await open("<p>元の内容</p>");
+    h.getSnippet.mockResolvedValue(snippet("a\n"));
+    act(() => {
+      useExternalWriteStore.getState().bumpReloadNonce(KEY);
+    });
+    await settle();
+    expect(currentEditor().state.doc.textContent).toBe("a");
+    const editor = currentEditor();
+
+    typeAtStart();
+    act(() => {
+      currentEditor().commands.deleteRange({ from: 1, to: 1 + TYPED.length });
+    });
+    await flush();
+    const saved = savedContents().at(-1) ?? "";
+    // 保存された本文は、今の editor の内容と同じ（この欄の保存の条件）。
+    expect(saved).toBe(currentEditor().getHTML());
+
+    rerender({ ...snippet(saved), version: 1 });
+    expect(currentEditor()).toBe(editor);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("snippet-copy-button"));
+    });
+    // 一覧のコピーは、保存された行の本文を exportPlainText で写したもの。
+    const listCopy = exportPlainText(saved);
+    expect(listCopy).toBe("a");
+    expect(copyWithAttribution).toHaveBeenLastCalledWith(listCopy, "human");
+  });
+
+  it("編集中のコピーにもルビの親文字と言及の表示名だけを残す", async () => {
+    await open(
+      centralHtml({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "mention", attrs: { id: "cx-1", label: "花" } },
+              { type: "mention", attrs: { id: "cx-2" } },
+              { type: "hardBreak" },
+              RUBY_NODE,
+            ],
+          },
+        ],
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("snippet-copy-button"));
+    });
+    expect(copyWithAttribution).toHaveBeenCalledWith("@花\n漢字", "human");
   });
 
   it("相手の写し（ルビ入り）を受けても残る", async () => {
@@ -406,6 +531,8 @@ describe("断片の詳細欄の打鍵の自動変換（中央と同じ設定）"
 });
 
 describe("断片の読めない本文の守り", () => {
+  beforeAll(installSnippetBodyReader);
+
   const raw = JSON.stringify(UNREADABLE_DOC);
   const stored = "<p>元の内容</p>";
 
@@ -414,8 +541,8 @@ describe("断片の読めない本文の守り", () => {
     expect(screen.getByText(UNREADABLE_MESSAGE)).toBeInTheDocument();
   };
 
-  /** 履歴とコピーは保存済みの原文を使い、本文への挿入は止める。 */
-  async function expectOriginalOnly(original: string) {
+  /** 履歴は原文、コピーは原文から読んだ文字を使い、本文への挿入は止める。 */
+  async function expectOriginalOnly(original: string, text: string) {
     fireEvent.click(screen.getByTestId("snippet-detail-history"));
     expect(h.openHistory).toHaveBeenLastCalledWith(
       "snippet",
@@ -428,7 +555,7 @@ describe("断片の読めない本文の守り", () => {
       fireEvent.click(screen.getByTestId("snippet-copy-button"));
     });
     expect(h.insertFromSnippet).not.toHaveBeenCalled();
-    expect(copyWithAttribution).toHaveBeenLastCalledWith(original, "human");
+    expect(copyWithAttribution).toHaveBeenLastCalledWith(text, "human");
   }
 
   it("初期の本文が読めなければ、保存も写しも出さず、原文だけを使う", async () => {
@@ -440,7 +567,7 @@ describe("断片の読めない本文の守り", () => {
     expect(onSave).not.toHaveBeenCalled();
     expect(broadcasts).toEqual([]);
     expectReadOnly();
-    await expectOriginalOnly(raw);
+    await expectOriginalOnly(raw, "未来の版で書いた大事な本文");
   });
 
   it("打った直後に読めない写しが来ても、待ちの自動保存で本文を書かない", async () => {
@@ -455,7 +582,7 @@ describe("断片の読めない本文の守り", () => {
     expect(currentEditor().view.dom.closest("[hidden]")).not.toBeNull();
     // 落とした本文の下書きが、未保存の印として残らない。
     expect(useEditorSessionStore.getState().isDocumentDirty(KEY)).toBe(false);
-    await expectOriginalOnly(stored);
+    await expectOriginalOnly(stored, "元の内容");
   });
 
   it("読めない本文でも題名は保存でき、本文は書かない", async () => {

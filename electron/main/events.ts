@@ -14,6 +14,7 @@ import { BrowserWindow, ipcMain } from "electron";
 
 import {
   IPC,
+  MASTRA_AGENT_TURN_PROGRESS_EVENT,
   MASTRA_AGENT_WRITE_COMPLETED_EVENT,
   isAllowedBackendEventChannel,
   isAllowedMainEventChannel,
@@ -287,6 +288,7 @@ export function sendAiStreamTerminalToWindow(
 /** Electron main 専用イベントを検証して配信する。 */
 export function broadcastMainEvent(channel: string, payload: unknown): void {
   if (
+    channel === MASTRA_AGENT_TURN_PROGRESS_EVENT ||
     channel === MASTRA_AGENT_WRITE_COMPLETED_EVENT ||
     !isAllowedMainEventChannel(channel)
   ) {
