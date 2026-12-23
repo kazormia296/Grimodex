@@ -82,7 +82,12 @@ export function buildInlineAiContext(
     cursorContext = `${before}【カーソル】${after}`;
   }
 
-  const codexSummaries = buildCodexSummaries(matchedCodexIds, codexEntries);
+  const codexSummaries = buildCodexSummaries(
+    matchedCodexIds,
+    codexEntries,
+    undefined,
+    { lang: useSettingsStore.getState().projectLanguage },
+  );
 
   return {
     projectTitle,
@@ -162,11 +167,12 @@ async function withCodexSummaries(
   assertInlineAiPhaseBodyCanSend(documentKey);
   assertInlineAiBodySourcesCanSend(base);
   const summaries = new Map<string, string>();
+  const lang = useSettingsStore.getState().projectLanguage;
   const codexSummaries = buildCodexSummaries(
     visible.ids,
     codexEntries,
     visible.summaries,
-    summaries,
+    { unreadable: visible.unreadable, lang, included: summaries },
   );
   const released = new Set(
     [...summaries.keys()].filter((id) => visible.summaries.has(id)),
@@ -177,6 +183,7 @@ async function withCodexSummaries(
     matchedCodexIds,
     summaries,
     released,
+    lang,
     projectId,
     sceneId,
   });

@@ -99,6 +99,8 @@ function built(
     sourceRevision,
     contextMode: "mentioned",
     hasRestrictedPhases: false,
+    summaryUnreadable: false,
+    unreadablePhaseSummaryIds: new Set(),
     ...overrides,
   };
 }
@@ -495,6 +497,11 @@ describe("削除された Phase の tombstone（旧本文を old → 空の差�
 
 describe("dispatch 直前の再検査", () => {
   it.each([
+    ["項目の概要の可読性だけが変わった", { summaryUnreadable: true }],
+    [
+      "段階の概要の可読性だけが変わった",
+      { unreadablePhaseSummaryIds: new Set(["p1"]) },
+    ],
     ["作者が dispatch 直前に base を hidden にした", { contextMode: "hidden" }],
     [
       "作者が dispatch 直前に base を suppress にした",

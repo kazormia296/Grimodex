@@ -14,7 +14,11 @@ import {
   type AgentRunResumeBlockReason,
   type AgentRunTerminalReason,
 } from "../shared/agentRunTypes.js";
-import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
+import type {
+  CommandArgs,
+  DispatchDeps,
+  NapiBackendLike,
+} from "../shared/ipcContract.js";
 import {
   buildAgentRunAdoptBatch,
   type AgentRunAdoptLedger,
@@ -51,6 +55,7 @@ import {
   recordResumeAck,
   type ResumeAck,
 } from "./agentRunResumeAck.js";
+import type { ResumeSendTargets } from "./agentRunResumeAssemble.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 
@@ -129,6 +134,11 @@ interface InterruptedRunScope {
     endpoint: ResumeEndpoint,
     ledger?: AgentRunAdoptLedger,
     executionId?: string,
+  ): void;
+  setResumeSendTargets(
+    runId: string,
+    targets: ResumeSendTargets,
+    binding: string,
   ): void;
   close(
     input: { runId: string; version: number } & (
@@ -275,6 +285,7 @@ interface TrackedRun {
   pendingTransitions: number;
   interruptRequested?: boolean;
   resumeAck?: ResumeAck;
+  resumeSend?: { targets: ResumeSendTargets; binding: string };
 }
 
 interface Operation {
@@ -355,7 +366,12 @@ interface AgentRunRecorder
   hasPendingResume(): boolean;
   prepareResumeSend(
     key: RunKey & { projectId: unknown },
-  ): ((settings: unknown, args: CommandArgs) => void) | undefined;
+    context: {
+      backend: Pick<NapiBackendLike, "dbExecute"> | null;
+      callerIdentity: unknown;
+      isCurrent(binding: string): boolean;
+    },
+  ): ReturnType<NonNullable<DispatchDeps["prepareLegacyAgentSend"]>>;
   recoverWorkspace(input: {
     minActivityAgeSecs: number;
   }): Promise<WorkspaceRecovery>;
@@ -554,7 +570,10 @@ export function createAgentRunRecorder({
     const { runId, version, status } = state;
     run.state = { runId, version, status };
     if (!isResumeAckStatus(status)) clearTimeout(run.resumeAck?.timer);
-    if (!activeStatuses.has(status)) run.checkpoint = undefined;
+    if (!activeStatuses.has(status)) {
+      run.checkpoint = undefined;
+      run.resumeSend = undefined;
+    }
     return state;
   }
 
@@ -1582,6 +1601,11 @@ export function createAgentRunRecorder({
           });
           ensureHeartbeat(scope);
         },
+        setResumeSendTargets(runId, targets, binding) {
+          const run = scope.runs.get(runId);
+          if (!run?.resumeAck) throw new RunNotLiveError();
+          run.resumeSend = { targets, binding };
+        },
         async close(input) {
           assertAdmission(scope);
           const { runId, version, status } = input;
@@ -1635,17 +1659,19 @@ export function createAgentRunRecorder({
           !terminalStatuses.has(status),
       ),
 
-    prepareResumeSend(key) {
+    prepareResumeSend(key, context) {
       const scope = workspace;
       const operation = scope.operations.get(operationKey(key));
       const endpoint = operation?.resumeEndpoint;
       if (!endpoint) return;
-      return (settings, args) => {
-        const run = operation.run;
+      const run = operation.run;
+      const send = run?.resumeSend;
+      const assertRunning = () => {
         if (
           scope !== workspace ||
           scope.quiescing ||
           !isEnabled() ||
+          operation.run !== run ||
           run?.binding.projectId !== key.projectId ||
           run?.state.status !== "running" ||
           !run.resumeAck ||
@@ -1656,6 +1682,14 @@ export function createAgentRunRecorder({
         ) {
           throw new Error("再開した回は送信できません");
         }
+      };
+      const checkCurrent = () => {
+        assertRunning();
+        if (send && !context.isCurrent(send.binding))
+          throw new RunNotLiveError();
+      };
+      const assertCurrent = (settings: unknown, args: CommandArgs) => {
+        checkCurrent();
         const binding = resolveAgentRunBinding(settings, {
           provider: args.provider,
           model: args.model === "" ? undefined : args.model,
@@ -1668,6 +1702,47 @@ export function createAgentRunRecorder({
           throw new Error("再開した回の接続先が変わりました");
         }
       };
+      if (!run || !send) return { assertCurrent };
+      const port = this.openInterruptedRun();
+      const reread = async () => {
+        assertRunning();
+        let hidden = false;
+        try {
+          const { recheckResumeSend } =
+            await import("./agentRunResumeBatchCandidate.js");
+          if (!context.backend) throw new RunNotLiveError();
+          const result = await recheckResumeSend(
+            context.backend,
+            context.callerIdentity,
+            checkCurrent,
+            run.binding.projectId,
+            run.state.runId,
+            send.targets,
+          );
+          if (result === "continue") return;
+          hidden = result === "blocked_hidden";
+        } catch {
+          // 読みの失敗は非公開の根拠にしない。
+        }
+        if (port.isCurrent() && operation.run === run) {
+          await scheduleRun(
+            scope,
+            run,
+            "transition",
+            async () => {
+              if (run.state.status !== "running") return;
+              try {
+                if (hidden) await port.markHidden(run.state.runId, "running");
+              } finally {
+                await interruptRun(scope, run, "renderer_lost");
+              }
+            },
+            enqueue,
+          );
+        }
+        throw new Error("再開した回は送信できません");
+      };
+      return { reread, assertCurrent };
     },
 
     async acknowledgeResume(key, providerAllowed, openApproval) {

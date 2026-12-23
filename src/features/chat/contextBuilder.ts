@@ -28,6 +28,7 @@ import type {
 } from "@/features/ai-context/types";
 import {
   codexContextSummary,
+  trimActiveTabMark,
   type ChatContextItem,
   type ChatContextPlan,
   type ChatContextPayload,
@@ -75,6 +76,9 @@ import type { ProjectContext } from "@/features/project/contextAtoms";
 import { renderSceneTimeAndPovLines } from "@/prompts/shared/sceneL3Lines";
 
 export interface CodexContext {
+  summaryUnreadable?: true;
+  /** 主題の変遷・子に埋め込んだ印。通常の本文だけなら短縮方法を変えない。 */
+  embeddedSummaryMark?: string;
   id: string;
   type: string;
   name: string;
@@ -223,16 +227,9 @@ export interface BuildSystemPromptInput {
     type: "codex" | "snippet";
     title: string;
     content: string; // plain text
+    summaryUnreadable?: true;
   };
-  /**
-   * スコープ対象 (Codex/Snippet スコープのアンカー)。`<focus_subject>` ブロックとして
-   * L3 スロットの直後・L4 の前に注入し、「この会話の主題」を LLM へ明示する。
-   * codex は Spotlight (pinned) 相当の構造化レンダリング (タグ/カスタム詳細/全文/子)
-   * を行うため CodexContext をそのまま渡す。snippet は title + 抽出プレーンテキスト。
-   * trim 対象外で常に注入されるため、呼び出し側は当該アンカーを L4 の pinned 配列
-   * (pinnedCodexEntries / pinnedSnippets) から除外して重複させないこと。
-   * 未指定なら何も注入しない。
-   */
+  /** L3 の後に置く会話の主題。呼び出し側は L4 の pin から除外する。 */
   focusSubject?:
     | { kind: "codex"; entry: CodexContext }
     | { kind: "snippet"; name: string; body: string }
@@ -673,7 +670,10 @@ function mergeCodexContextsById(entries: CodexContext[]): CodexContext[] {
     const defined = Object.fromEntries(
       Object.entries(entry).filter(([, value]) => value !== undefined),
     ) as Partial<CodexContext>;
-    merged.set(entry.id, { ...previous, ...defined, id: entry.id });
+    const combined = { ...previous, ...defined, id: entry.id };
+    // 後の行が読める概要なら、先の行の印を引き継がない。
+    if (!entry.summaryUnreadable) delete combined.summaryUnreadable;
+    merged.set(entry.id, combined);
   }
   return [...merged.values()];
 }
@@ -929,10 +929,11 @@ function trimFocusText(text: string, targetTokens: number): string {
   return `${chars.slice(0, lo).join("")}…`;
 }
 
-function trimFocusTextPreservingMinimum(
+function trimRequiredFocus(
   text: string,
   targetTokens: number,
   minimumText: string,
+  mark?: string,
 ): string {
   if (countTokens(text) <= targetTokens) return text;
   const minimumTokens = countTokens(minimumText);
@@ -944,7 +945,12 @@ function trimFocusTextPreservingMinimum(
   const suffix = text.startsWith(minimumText)
     ? text.slice(minimumText.length).replace(/^\n/, "")
     : text;
-  const chars = Array.from(suffix);
+  // 主題の変遷・子の印は 1 単位として既存の予算に数える。
+  const chars = mark
+    ? suffix
+        .split(mark)
+        .flatMap((part, i) => (i ? [mark, ...part] : Array.from(part)))
+    : Array.from(suffix);
   let lo = 0;
   let hi = chars.length;
   while (lo < hi) {
@@ -1353,10 +1359,10 @@ function buildSystemPromptWithActiveTokenMode(
       l3Text += blocks.join("\n\n");
     }
   }
-  if (input.activeTabContent) {
-    const typeLabel =
-      input.activeTabContent.type === "codex" ? "Codex" : "Snippet";
-    l3Text += `${s.headers.referencingContent}\n${s.labels.contentType}: ${typeLabel}\n${s.labels.contentTitle}: ${input.activeTabContent.title}\n${s.labels.contentBody}: ${input.activeTabContent.content}`;
+  const tab = input.activeTabContent;
+  if (tab) {
+    const typeLabel = tab.type === "codex" ? "Codex" : "Snippet";
+    l3Text += `${s.headers.referencingContent}\n${s.labels.contentType}: ${typeLabel}\n${s.labels.contentTitle}: ${tab.title}\n${s.labels.contentBody}: ${tab.content}`;
   }
 
   // Codex エントリ 1 件分の本文行を組む共通ロジック。L4 (mentioned/pinned/always)
@@ -1386,12 +1392,9 @@ function buildSystemPromptWithActiveTokenMode(
     includePinnedExtras: boolean,
   ): string[] => {
     const label = s.typeLabels[entry.type] ?? entry.type;
-    // Phase Cb: relation-BFS で展開された相手 (relationVia 付き) は seed と異なり
-    // フェーズ未解決の生 summary しか持たない。過去シーンに未来状態を漏らす
-    // (時系列矛盾・ネタバレ) ため、展開ブロックは関係ラベルのみ注入し summary /
-    // content 本体は出さない。相手の詳細が要るなら seed (言及/pin) にすれば
-    // フェーズ解決された summary が通常経路で入る。
-    const displaySummary = codexContextSummary(entry);
+    // relationVia は段階未解決なので関係ラベルだけを注入する。
+    // 概要・本文は言及や pin の通常経路で解決する。
+    const displaySummary = codexContextSummary(entry, input.lang ?? "ja");
     const phaseSuffix = entry.phaseLabel ? ` [${entry.phaseLabel}]` : "";
     const out = [
       `- **${entry.name}**${phaseSuffix} (${label})`,
@@ -1723,17 +1726,14 @@ function buildSystemPromptWithActiveTokenMode(
     ? `${s.headers.commandInstruction}\n${input.commandInstruction}`
     : "";
 
-  // <focus_subject>: Codex/Snippet スコープのアンカー (= この会話の主題)。
-  // L3 スロットの直後・L4 の前に置き、フル本文を持たせて主題を強く明示する。
-  // L4 側からは当該アンカーを除外済みの前提 (呼び出し側責務) なので重複しない。
-  // trim 対象外で常に注入されるため、予算は hardeningOverhead 側で予約する。
+  // 主題は最後に短縮し、識別情報と概要を残す。
+  let focusMark: string | undefined;
   let focusText = "";
   let focusMinimumText = "";
   if (input.focusSubject) {
     const fs = input.focusSubject;
     if (fs.kind === "codex") {
-      // Spotlight (pinned) 相当: 同じ codex エントリ描画 (タグ/カスタム詳細/全文/子) を
-      // includePinnedExtras=true で出す。種別は名前行の `(キャラクター)` 等で伝わる。
+      focusMark = fs.entry.embeddedSummaryMark;
       const entryLines = buildCodexEntryLines(fs.entry, true);
       const summaryPrefix = `  ${s.labels.codexSummary}:`;
       const requiredLines = entryLines.filter(
@@ -1913,11 +1913,11 @@ function buildSystemPromptWithActiveTokenMode(
     const result = trimToFit(trimInput, budget, s.trimMarkers, {
       l4Trimmer: trimTypedL4,
       focusTrimmer: (text, targetTokens) =>
-        trimFocusTextPreservingMinimum(text, targetTokens, focusMinimumText),
+        trimRequiredFocus(text, targetTokens, focusMinimumText, focusMark),
     });
     effectiveL1 = result.trimmedTexts.l1Text;
     effectiveL2 = result.trimmedTexts.l2Text;
-    effectiveL3 = result.trimmedTexts.l3Text;
+    effectiveL3 = trimActiveTabMark(result.trimmedTexts.l3Text, tab);
     effectiveL5 = result.trimmedTexts.l5Text;
     effectiveL6 = result.trimmedTexts.l6Text;
     effectiveRag = result.trimmedTexts.ragText ?? "";

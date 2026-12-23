@@ -611,8 +611,8 @@ fn restore_codex_in_tx(
     conn.execute(
         "INSERT INTO codex_entries (
              id, project_id, parent_id, type, name, aliases, excluded_aliases,
-             summary, content, icon, context_mode, children_budget, notes, version
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0)",
+             summary, content, icon, context_mode, children_budget, notes, readings, version
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0)",
         params![
             new_id,
             project_id,
@@ -630,6 +630,7 @@ fn restore_codex_in_tx(
                 .and_then(Value::as_str)
                 .unwrap_or("compact"),
             optional_string(payload, "notes"),
+            optional_string(payload, "readings"),
         ],
     )?;
     *phase_events = phases::restore_in_tx(
@@ -1266,6 +1267,71 @@ mod tests {
         assert!(list(&db, PROJECT.to_string(), None)
             .expect("list after delete")
             .is_empty());
+    }
+
+    #[test]
+    fn codex_trash_roundtrip_preserves_readings() -> anyhow::Result<()> {
+        use crate::agent_writes::{agent_codex_delete_impl, AgentCodexDeletePayload};
+
+        let db = test_db();
+        let readings = r#"{"霞":["かすみ",null,"かすみん"],"霞姫":["かすみひめ"],"別名":42}"#;
+        db.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, readings)
+             VALUES ('original', ?1, '霞', 'lore', ?2)",
+            &[json!(PROJECT), json!(readings)],
+            "run",
+        )?;
+        let entry = db.execute(
+            "SELECT name, type AS category, readings FROM codex_entries WHERE id = 'original'",
+            &[],
+            "get",
+        )?;
+        agent_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: PROJECT.into(),
+                session_id: "session-1".into(),
+                surface: None,
+                entry_id: "original".into(),
+                base_version: 0,
+            },
+        )?;
+        create(
+            &db,
+            structure_payload("item", "codex-entry", json!(entry[0])),
+        )?;
+        let result = restore(&db, restore_request("item"))?;
+        let rows = db.execute(
+            "SELECT id, readings FROM codex_entries WHERE project_id = ?1",
+            &[json!(PROJECT)],
+            "all",
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], result.new_id);
+        assert_eq!(rows[0]["readings"], readings);
+        Ok(())
+    }
+
+    #[test]
+    fn codex_trash_restores_legacy_and_non_text_readings_as_null() -> anyhow::Result<()> {
+        let db = test_db();
+        for (id, fields) in [
+            ("legacy", json!({"name": "霞", "category": "lore"})),
+            (
+                "invalid",
+                json!({"name": "霞", "category": "lore", "readings": 42}),
+            ),
+        ] {
+            create(&db, structure_payload(id, "codex-entry", fields))?;
+            let result = restore(&db, restore_request(id))?;
+            let rows = db.execute(
+                "SELECT readings FROM codex_entries WHERE id = ?1",
+                &[json!(result.new_id)],
+                "get",
+            )?;
+            assert_eq!(rows[0]["readings"], Value::Null);
+        }
+        Ok(())
     }
 
     #[test]

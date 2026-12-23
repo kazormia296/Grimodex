@@ -1807,7 +1807,15 @@ describe("AgentRun recorder against the real Native addon", () => {
   ])(
     "台帳のある回を実 Native で adopt する（$label）",
     async ({ writeCuts, toolName, receipt }) => {
-      const { native, recorder, turn, runId, digest } = await openFixture({
+      const {
+        native,
+        recorder,
+        turn,
+        runId,
+        digest,
+        openResult,
+        workspacePath,
+      } = await openFixture({
         w0: {
           userCreatedAt: "2026-12-03T03:00:00.000Z",
           assistantCreatedAt: "2026-12-03T03:00:00.001Z",
@@ -1922,12 +1930,36 @@ describe("AgentRun recorder against the real Native addon", () => {
         await recorder.interruptSender(turn.senderId, "renderer_lost"),
       ).toEqual([]);
 
+      const gate = await createProfileEgressGate(native);
+      gate.observeWorkspaceOpenResult?.(openResult, workspacePath);
+      // 照合の読みは、製品と同じく main が発行した呼び手の身元で行う。
+      const callerIdentity = gate.issueCallerIdentity(turn.senderId);
+      // 台帳の書込みは記録だけなので、書いた後にある筈の項目を置く。
+      if (create || update) {
+        const db = await openSqliteInChildProcess(
+          path.join(workspacePath, "grimodex.db"),
+        );
+        try {
+          await db
+            .prepare(
+              "INSERT INTO codex_entries (id, project_id, type, name, context_mode, version) VALUES (?, ?, 'character', 'N', 'always', 1)",
+            )
+            .run(
+              update
+                ? "entry"
+                : `codex-entry:${agentAuthorityRequestId({ projectId: turn.projectId, toolName, ...call })}`,
+              turn.projectId,
+            );
+        } finally {
+          await db.close();
+        }
+      }
       const port = recorder.openInterruptedRun();
       const read = async (start: () => Promise<string>): Promise<unknown> =>
         JSON.parse(await start());
       const reader = {
         port,
-        context: { callerIdentity: { senderId: 8 } },
+        context: { callerIdentity },
         check: () => {
           expect(port.isCurrent()).toBe(true);
           return undefined;
