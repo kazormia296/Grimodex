@@ -1,13 +1,6 @@
 // @vitest-environment happy-dom
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFileSync } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +10,7 @@ import {
   type Envelope,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -264,44 +258,48 @@ async function revisions(): Promise<Record<string, Revision>> {
   return Object.fromEntries(rows.map(({ id, ...revision }) => [id, revision]));
 }
 
-function snapshotTables(workspace: Workspace): Map<string, string[]> {
+async function snapshotTables(
+  workspace: Workspace,
+): Promise<Map<string, string[]>> {
   // 履歴など renderer に公開しない表も、別プロセスの読み取り専用接続で比較する。
-  const script = `
-    const { DatabaseSync } = require("node:sqlite");
-    const { writeFileSync } = require("node:fs");
-    const [file, project, marker, output] = process.argv.slice(1);
-    const db = new DatabaseSync(file, { readOnly: true });
-    db.exec("BEGIN");
-    const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
-    const snapshot = tables.map(({ name }) => {
-      const escaped = name.replaceAll('"', '""');
-      const statement = db.prepare('SELECT * FROM "' + escaped + '"');
-      statement.setReadBigInts(true);
-      const rows = statement.all().filter((row) =>
-        name !== "project_settings" || row.project_id !== project || row.key !== marker);
-      return [name, rows.map((row) => JSON.stringify(row, (_key, value) =>
-        typeof value === "bigint" ? value.toString() : value)).sort()];
-    });
-    db.close();
-    writeFileSync(output, JSON.stringify(snapshot));
-  `;
-  const output = path.join(root!, "tables.json");
-  execFileSync(
-    process.execPath,
-    [
-      "--no-warnings",
-      "-e",
-      script,
-      path.join(workspace.path, "grimodex.db"),
-      PROJECT,
-      MARKER,
-      output,
-    ],
-    { stdio: ["ignore", "ignore", "inherit"], timeout: 15_000 },
+  const db = await openSqliteInChildProcess(
+    path.join(workspace.path, "grimodex.db"),
+    { readOnly: true, readBigInts: true, requestTimeoutMs: 15_000 },
   );
-  return new Map(
-    JSON.parse(readFileSync(output, "utf8")) as [string, string[]][],
-  );
+  try {
+    await db.exec("BEGIN");
+    const tables = await db
+      .prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
+      )
+      .all();
+    const snapshot: [string, string[]][] = [];
+    for (const { name } of tables) {
+      const table = String(name);
+      const escaped = table.replaceAll('"', '""');
+      const rows = (
+        await db.prepare('SELECT * FROM "' + escaped + '"').all()
+      ).filter(
+        (row) =>
+          table !== "project_settings" ||
+          row.project_id !== PROJECT ||
+          row.key !== MARKER,
+      );
+      snapshot.push([
+        table,
+        rows
+          .map((row) =>
+            JSON.stringify(row, (_key, value) =>
+              typeof value === "bigint" ? value.toString() : value,
+            ),
+          )
+          .sort(),
+      ]);
+    }
+    return new Map(snapshot);
+  } finally {
+    await db.close();
+  }
 }
 
 const expectedMention = (sceneId: string, codexEntryId: string): Mention => ({
@@ -377,7 +375,7 @@ it("旧い印のある作品を開くと Matrix と関連場面の起点候補�
     ],
     "run",
   );
-  const before = snapshotTables(workspace);
+  const before = await snapshotTables(workspace);
   expect(await listAllSceneCodexMentionsForProject(PROJECT)).toEqual([]);
   expect(await selectNir1GraphSeedCandidates(PROJECT, SCENES[0]!)).toEqual([]);
   expect(await readMarker()).toEqual({});
@@ -398,7 +396,7 @@ it("旧い印のある作品を開くと Matrix と関連場面の起点候補�
     { entryId: "alice", name: "アリス", reason: "body" },
   ]);
   expect(await readMarker()).toEqual(beforeRevisions);
-  const after = snapshotTables(workspace);
+  const after = await snapshotTables(workspace);
   expect(after.get("scene_codex_mentions")).toHaveLength(SCENES.length);
 
   commands.length = 0;

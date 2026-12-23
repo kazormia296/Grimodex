@@ -104,6 +104,32 @@ describe("openSqliteInChildProcess", () => {
     ).rejects.toThrow(/readonly/);
   });
 
+  it("名前付きの引数はオブジェクトで渡り、DatabaseSync と同じ行と件数を返す", async () => {
+    const db = await open(path.join(dir, "named.db"));
+    await db.exec("CREATE TABLE t(id TEXT, n INTEGER)");
+    await db.exec("INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3)");
+
+    expect(
+      await db.prepare("SELECT n FROM t WHERE id = :id").get({ id: "b" }),
+    ).toEqual({ n: 2 });
+    expect(
+      await db
+        .prepare("SELECT id FROM t WHERE n >= $min ORDER BY id")
+        .all({ min: 2 }),
+    ).toEqual([{ id: "b" }, { id: "c" }]);
+    expect(
+      await db
+        .prepare("UPDATE t SET n = :n WHERE id = :id")
+        .run({ id: "a", n: 9 }),
+    ).toMatchObject({ changes: 1 });
+    expect(
+      await db.prepare("SELECT n FROM t WHERE id = :id").get({ id: "a" }),
+    ).toEqual({ n: 9 });
+    expect(
+      await db.prepare("SELECT n FROM t WHERE id = :id").get({ id: "none" }),
+    ).toBeUndefined();
+  });
+
   it("子が予定外に止まると、以後の依頼と close が失敗を返し、子は残らない", async () => {
     const db = await open(path.join(dir, "dead.db"));
     const pid = db.pid;

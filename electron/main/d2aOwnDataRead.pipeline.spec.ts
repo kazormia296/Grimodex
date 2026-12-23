@@ -12,7 +12,6 @@
 //     read-open の読取を拒否する。
 //
 // 実 Native の addon が要るので `vitest.electron-native.config.ts` だけが拾う。
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -27,6 +26,7 @@ import {
   NATIVE_READ_OPEN_COLUMNS,
   NATIVE_READ_OPEN_TABLES,
 } from "./d2aSqlPolicyFixture.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -962,69 +962,67 @@ function refusedCalls(ws: Workspace): ReadCall[] {
 }
 
 /**
- * A digest of every table of the workspace database. It is computed in a
+ * A digest of every table of the workspace database. The rows are read in a
  * separate process: opening the same SQLite file from a second library inside
  * this process (next to Native's connection) can drop Native's POSIX locks and
  * crash the worker.
+ * The digest itself is computed in this process, over those rows.
  */
-const DIGEST_SCRIPT = `
-const { DatabaseSync } = require("node:sqlite");
-const { createHash } = require("node:crypto");
-const db = new DatabaseSync(process.argv[1], { readOnly: true });
-const hash = createHash("sha256");
-const tables = db
-  .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-  .all();
-for (const { name } of tables) {
-  // Native's own ai audit appends are out of scope for "the author's data".
-  if (name === "ai_audit_events") continue;
-  hash.update(name);
-  for (const row of db.prepare('SELECT * FROM "' + name + '"').all()) {
-    hash.update(JSON.stringify(row, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
-  }
-}
-process.stdout.write(hash.digest("hex"));
-db.close();
-`;
-
-function dataDigest(workspacePath: string): string | null {
+async function dataDigest(workspacePath: string): Promise<string | null> {
   try {
-    return execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        DIGEST_SCRIPT,
-        path.join(workspacePath, "grimodex.db"),
-      ],
-      { encoding: "utf8", timeout: 30_000 },
+    const db = await openSqliteInChildProcess(
+      path.join(workspacePath, "grimodex.db"),
+      { readOnly: true },
     );
+    try {
+      const hash = createHash("sha256");
+      const tables = await db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .all();
+      for (const { name } of tables) {
+        // Native's own ai audit appends are out of scope for "the author's data".
+        if (name === "ai_audit_events") continue;
+        hash.update(String(name));
+        const rows = await db
+          .prepare('SELECT * FROM "' + String(name) + '"')
+          .all();
+        for (const row of rows) {
+          hash.update(
+            JSON.stringify(row, (_k, v) =>
+              typeof v === "bigint" ? String(v) : v,
+            ),
+          );
+        }
+      }
+      return hash.digest("hex");
+    } finally {
+      await db.close();
+    }
   } catch {
     return null;
   }
 }
 
 /** Rows of the workspace database, read in a separate process (see above). */
-function queryRows(workspacePath: string, sql: string): unknown[] {
-  const script = `
-const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(process.argv[1], { readOnly: true });
-process.stdout.write(JSON.stringify(db.prepare(process.argv[2]).all(), (_k, v) => (typeof v === "bigint" ? String(v) : v)));
-db.close();
-`;
-  return JSON.parse(
-    execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        script,
-        path.join(workspacePath, "grimodex.db"),
-        sql,
-      ],
-      { encoding: "utf8", timeout: 30_000 },
-    ),
-  ) as unknown[];
+async function queryRows(
+  workspacePath: string,
+  sql: string,
+): Promise<unknown[]> {
+  const db = await openSqliteInChildProcess(
+    path.join(workspacePath, "grimodex.db"),
+    { readOnly: true },
+  );
+  try {
+    const rows = await db.prepare(sql).all();
+    // 従来どおり JSON の形を通す（BigInt は文字列）。
+    return JSON.parse(
+      JSON.stringify(rows, (_k, v) => (typeof v === "bigint" ? String(v) : v)),
+    ) as unknown[];
+  } finally {
+    await db.close();
+  }
 }
 
 function leavesNoCredential(envelope: Envelope): void {
@@ -1071,7 +1069,7 @@ describe("own-data-read through the real router, gate and Native", () => {
       ),
       "the baseline holds the applied record, not null",
     ).toContain("灯台の灯が消えた夜");
-    const digestBefore = dataDigest(ws.path);
+    const digestBefore = await dataDigest(ws.path);
     expect(
       digestBefore,
       "the unchanged-data check needs node:sqlite (Node 22.13+)",
@@ -1090,7 +1088,7 @@ describe("own-data-read through the real router, gate and Native", () => {
           baseline.get(call.name),
         );
         // 各 command の呼出しの前後で保存データの digest が変わらない。
-        const digestAfterCall = dataDigest(ws.path);
+        const digestAfterCall = await dataDigest(ws.path);
         expect(digestAfterCall, `${call.name}: stored data unchanged`).toBe(
           digestBeforeCall,
         );
@@ -1138,7 +1136,7 @@ describe("own-data-read through the real router, gate and Native", () => {
     }
 
     // Nothing the restricted profile did changed the author's data.
-    const digestAfter = dataDigest(ws.path);
+    const digestAfter = await dataDigest(ws.path);
     expect(digestAfter).toBe(digestBefore);
     const survivors = ok<{ rows: Array<Record<string, unknown>> }>(
       await rig.route("db_execute", {
@@ -1272,15 +1270,17 @@ describe("own-data-read through the real router, gate and Native", () => {
     const saveOn = async (restrict: boolean) => {
       const rig = await startMain(newAppData());
       const ws = await seedWorkspace(rig);
-      const scene = queryRows(
-        ws.path,
-        "SELECT id FROM tree_nodes WHERE node_type = 'scene' ORDER BY id LIMIT 1",
+      const scene = (
+        await queryRows(
+          ws.path,
+          "SELECT id FROM tree_nodes WHERE node_type = 'scene' ORDER BY id LIMIT 1",
+        )
       )[0] as { id: string };
       // Every foreshadow the scene already touches needs its base version.
-      const foreshadows = queryRows(
+      const foreshadows = (await queryRows(
         ws.path,
         "SELECT id, version FROM foreshadows ORDER BY id",
-      ) as Array<{ id: string; version: string }>;
+      )) as Array<{ id: string; version: string }>;
       const [setupOf, payoffOf] = foreshadows;
       expect(
         setupOf && payoffOf,
@@ -1291,9 +1291,11 @@ describe("own-data-read through the real router, gate and Native", () => {
         expect(rig.gate.restricted).toBe(true);
       }
       const sceneVersion = (
-        queryRows(
-          ws.path,
-          `SELECT version FROM tree_nodes WHERE id = '${scene.id}'`,
+        (
+          await queryRows(
+            ws.path,
+            `SELECT version FROM tree_nodes WHERE id = '${scene.id}'`,
+          )
         )[0] as { version: string }
       ).version;
       const payload = {
@@ -1367,15 +1369,15 @@ describe("own-data-read through the real router, gate and Native", () => {
         payoffs: Array<Record<string, unknown>>;
       };
       const stored = {
-        body: queryRows(
+        body: await queryRows(
           ws.path,
           `SELECT content FROM tree_nodes WHERE id = '${scene.id}'`,
         ),
-        setup: queryRows(
+        setup: await queryRows(
           ws.path,
           "SELECT foreshadow_id, scene_id, from_pos, to_pos FROM foreshadow_setups WHERE id = 'da1-setup-anchor'",
         ),
-        payoff: queryRows(
+        payoff: await queryRows(
           ws.path,
           `SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos FROM foreshadows WHERE id = '${payoffOf.id}'`,
         ),

@@ -101,7 +101,8 @@
     "browser": {
       "mode": "neutral",
       "neutral": ["docs", "ci-and-ai"],
-      "gatedJobs": ["browser", "webgl", "storybook"]
+      "gatedJobs": ["browser-shard", "webgl", "storybook"],
+      "cascadeJobs": ["browser"]
     },
     "lfm": {
       "mode": "trigger",
