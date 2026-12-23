@@ -19,9 +19,9 @@ pub use read::{
 pub use rules::{assess_completion, evidence_from_links, is_valid_effect_outcome, transition};
 pub(crate) use write::validate_id;
 pub use write::{
-    add_tasks, agent_raise_expects_write, agent_set_task_status, author_close_plan,
-    author_delete_plan, author_delete_task, author_edit_task, author_set_task_status,
-    reorder_tasks, NewTask,
+    add_tasks, agent_raise_expects_write, agent_set_task_status, author_close_held_links,
+    author_close_plan, author_delete_plan, author_delete_task, author_edit_task,
+    author_set_task_status, reorder_tasks, NewTask,
 };
 
 macro_rules! string_enum {
@@ -186,6 +186,8 @@ pub enum SessionWorkError {
     InvalidInput,
     #[error("conflict")]
     Conflict,
+    #[error("unreflected-proposal")]
+    UnreflectedProposal,
     #[error("receipt-missing")]
     ReceiptMissing,
     #[error(transparent)]

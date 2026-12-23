@@ -480,6 +480,54 @@ pub fn author_close_plan(
     })
 }
 
+/// 提案が残っていない保留だけを閉じる。手順の完了は作者の別の操作に委ねる。
+pub fn author_close_held_links(
+    db: &Database,
+    project_id: &str,
+    chat_session_id: &str,
+    task_id: &str,
+    expected_task_version: i64,
+) -> Result<()> {
+    immediate(db, |tx| {
+        validate_id(task_id)?;
+        let (task, plan) = require_task_and_plan(tx, project_id, task_id)?;
+        require_plan_chat(&plan, chat_session_id)?;
+        check_version(expected_task_version, task.version)?;
+
+        let mut query = tx.prepare(
+            "SELECT l.ref_id, COALESCE(NULLIF(l.outcome, ''), 'pending') AS outcome,
+                    EXISTS(SELECT 1 FROM prose_staging p WHERE p.id = l.ref_id) AS has_row
+               FROM session_work_task_links l
+              WHERE l.task_id = ?1 AND l.kind = 'tool_call' AND l.effect = 'stage'
+                AND (l.outcome IS NULL OR l.outcome IN ('', 'pending', 'proposed', 'reverted'))",
+        )?;
+        let mut rows = query.query([task_id])?;
+        let mut refs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let outcome: String = row.get(1)?;
+            let has_row: bool = row.get(2)?;
+            if outcome == "reverted" || has_row {
+                return Err(SessionWorkError::UnreflectedProposal);
+            }
+            refs.push(row.get::<_, String>(0)?);
+        }
+        if refs.is_empty() {
+            return Err(SessionWorkError::NotFound);
+        }
+        let mut reject = tx.prepare(
+            "UPDATE session_work_task_links SET outcome = 'rejected', updated_at = datetime('now')
+              WHERE task_id = ?1 AND kind = 'tool_call' AND effect = 'stage' AND ref_id = ?2
+                AND (outcome IS NULL OR outcome IN ('', 'pending', 'proposed'))",
+        )?;
+        for ref_id in refs {
+            if reject.execute([task_id, &ref_id])? != 1 {
+                return Err(SessionWorkError::Conflict);
+            }
+        }
+        Ok(())
+    })
+}
+
 pub fn author_delete_plan(
     db: &Database,
     project_id: &str,

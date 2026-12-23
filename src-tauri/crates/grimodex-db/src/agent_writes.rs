@@ -5368,6 +5368,17 @@ pub fn agent_propose_scene_body_impl(
             if let Some(saved) = load_idempotent_response(conn, &request)? {
                 return Ok(serde_json::from_value(saved)?);
             }
+            // 作者が閉じた紐づけと同じ stagingId の提案は、後から作らせない（控えの確認の後）。
+            let closed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_work_task_links
+                                WHERE kind = 'tool_call' AND effect = 'stage'
+                                  AND ref_id = ?1 AND outcome = 'rejected')",
+                rusqlite::params![staging_id],
+                |row| row.get(0),
+            )?;
+            if closed {
+                anyhow::bail!("SESSION_PLAN_REFUSED");
+            }
             let (base_version, source_uri): (i64, Option<String>) = conn.query_row(
                 "SELECT version, source_uri FROM tree_nodes
                  WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
@@ -17704,6 +17715,274 @@ pub(crate) mod tests {
         .expect("codex with a reserved assistant row as source");
         assert_eq!(table_count(&db, "snippets"), 1);
         assert_eq!(table_count(&db, "codex_entries"), 1);
+    }
+
+    mod held_links {
+        use super::*;
+        use crate::session_work::{add_tasks, author_close_held_links, NewTask, SessionWorkError};
+
+        fn fixture() -> (Database, String, String) {
+            let db = test_db();
+            db.with_conn(|conn| {
+                let keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+                assert_eq!(keys, 1);
+                Ok(())
+            })
+            .unwrap();
+            let project = insert_project(&db);
+            let scene = insert_scene(&db, &project);
+            db.execute(
+                "INSERT INTO chat_sessions(id, project_id) VALUES ('chat', ?)",
+                &[json!(project)],
+                "run",
+            )
+            .unwrap();
+            let task = NewTask {
+                task_id: "t",
+                title: "Task",
+                criterion: None,
+                expects_write: false,
+            };
+            add_tasks(&db, &project, "chat", "plan", &[task]).unwrap();
+            (db, project, scene)
+        }
+
+        fn link(db: &Database, outcome: &str) {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome)
+                     VALUES ('t', 'tool_call', 'x', 'stage', ?1)",
+                    [outcome],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        fn propose(db: &Database, project: &str, scene: &str, id: &str) -> anyhow::Result<Value> {
+            agent_propose_scene_body_impl(
+                db,
+                AgentProposeSceneBodyPayload {
+                    staging_id: Some(id.into()),
+                    project_id: project.into(),
+                    session_id: "chat".into(),
+                    scene_id: scene.into(),
+                    proposed_content: "text".into(),
+                    mode: "append".into(),
+                    source_surface: "in-app-agent".into(),
+                    replace_from: None,
+                    replace_to: None,
+                },
+            )
+        }
+
+        #[test]
+        fn closed_link_refuses_late_proposal_without_side_effects() {
+            let (db, project, scene) = fixture();
+            link(&db, "pending");
+            author_close_held_links(&db, &project, "chat", "t", 0).unwrap();
+            let error = propose(&db, &project, &scene, "x").unwrap_err();
+            assert_eq!(error.to_string(), "SESSION_PLAN_REFUSED");
+            for table in ["prose_staging", "change_events", "idempotency_requests"] {
+                assert_eq!(table_count(&db, table), 0, "{table}");
+            }
+        }
+
+        #[test]
+        fn prior_proposal_prevents_closure() {
+            let (db, project, scene) = fixture();
+            propose(&db, &project, &scene, "x").unwrap();
+            link(&db, "proposed");
+            let staging = || {
+                db.execute("SELECT * FROM prose_staging", &[], "all")
+                    .unwrap()
+            };
+            let before = staging();
+            assert_eq!(table_count(&db, "prose_staging"), 1);
+            assert!(matches!(
+                author_close_held_links(&db, &project, "chat", "t", 0),
+                Err(SessionWorkError::UnreflectedProposal)
+            ));
+            assert_eq!(staging(), before);
+        }
+
+        #[test]
+        fn unlinked_proposal_still_succeeds() {
+            let (db, project, scene) = fixture();
+            assert_eq!(
+                propose(&db, &project, &scene, "y").unwrap()["stagingId"],
+                "y"
+            );
+            assert_eq!(table_count(&db, "prose_staging"), 1);
+        }
+
+        #[test]
+        fn receipt_precedes_guard_after_scene_deletion_and_closure() {
+            let (db, project, scene) = fixture();
+            let first = propose(&db, &project, &scene, "x").unwrap();
+            assert_eq!(table_count(&db, "prose_staging"), 1);
+            db.execute(
+                "DELETE FROM tree_nodes WHERE id = ?",
+                &[json!(scene)],
+                "run",
+            )
+            .unwrap();
+            assert_eq!(table_count(&db, "prose_staging"), 0);
+            link(&db, "proposed");
+            author_close_held_links(&db, &project, "chat", "t", 0).unwrap();
+            assert_eq!(propose(&db, &project, &scene, "x").unwrap(), first);
+            assert_eq!(table_count(&db, "prose_staging"), 0);
+            assert_eq!(table_count(&db, "idempotency_requests"), 1);
+        }
+    }
+
+    #[test]
+    fn prose_staging_insert_inventory() {
+        use std::{fs, path::Path};
+
+        fn insert_count(sql: &str) -> usize {
+            if !sql.contains("prose_staging") {
+                return 0;
+            }
+            let sql = sql.replace("\\\"", "\"").replace("\\\n", " ");
+            let words: Vec<_> = sql.split_whitespace().collect();
+            let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+            let verb =
+                |word: &str| matches!(word.rsplit(boundary).next(), Some("insert" | "replace"));
+            let mut count = 0;
+            for (i, pair) in words.windows(2).enumerate() {
+                let table = pair[1].trim_start_matches('"').split(boundary).next();
+                if pair[0] != "into" || table != Some("prose_staging") {
+                    continue;
+                }
+                if i >= 1 && verb(words[i - 1])
+                    || i >= 3
+                        && verb(words[i - 3])
+                        && words[i - 2] == "or"
+                        && !words[i - 1].contains(boundary)
+                {
+                    count += 1;
+                }
+            }
+            count
+        }
+
+        // 文字列・コメントの波括弧は数えず、テストモジュールの後も走査を続ける。
+        fn production_inserts(mut src: &str) -> usize {
+            let mut count = 0;
+            let mut test_depth = 0;
+            let mut cfg_test = false;
+            while !src.is_empty() {
+                if src.starts_with("//") {
+                    src = src.split_once('\n').map_or("", |(_, rest)| rest);
+                } else if let Some(comment) = src.strip_prefix("/*") {
+                    src = comment.split_once("*/").unwrap().1;
+                } else if let Some(rest) = src.strip_prefix("#[cfg(test)]") {
+                    cfg_test = true;
+                    src = rest;
+                } else if let Some(quoted) = src.strip_prefix('"') {
+                    let mut escaped = false;
+                    let end = quoted
+                        .find(|c| {
+                            let closes = c == '"' && !escaped;
+                            escaped = c == '\\' && !escaped;
+                            closes
+                        })
+                        .unwrap();
+                    if test_depth == 0 {
+                        count += insert_count(&quoted[..end]);
+                    }
+                    src = &quoted[end + 1..];
+                } else if src.starts_with("r#") && src[1..].trim_start_matches('#').starts_with('"')
+                {
+                    let start = src.find('"').unwrap();
+                    let delimiter = format!("\"{}", &src[1..start]);
+                    let (quoted, rest) = src[start + 1..].split_once(&delimiter).unwrap();
+                    if test_depth == 0 {
+                        count += insert_count(quoted);
+                    }
+                    src = rest;
+                } else if src.starts_with('\'') && src.as_bytes().get(2) == Some(&b'\'') {
+                    src = &src[3..];
+                } else {
+                    let c = src.chars().next().unwrap();
+                    match c {
+                        '{' => {
+                            if cfg_test || test_depth > 0 {
+                                test_depth += 1;
+                            }
+                            cfg_test = false;
+                        }
+                        '}' if test_depth > 0 => test_depth -= 1,
+                        ';' => cfg_test = false,
+                        _ => {}
+                    }
+                    src = &src[c.len_utf8()..];
+                }
+            }
+            assert_eq!(test_depth, 0, "unclosed test module");
+            count
+        }
+
+        fn visit(root: &Path, dir: &Path, hits: &mut Vec<(String, usize)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    if !matches!(
+                        name,
+                        "target" | "node_modules" | ".git" | "tests" | "test-support"
+                    ) {
+                        visit(root, &path, hits);
+                    }
+                } else if kind.is_file()
+                    && name.ends_with(".rs")
+                    && name != "tests.rs"
+                    && !name.ends_with("_tests.rs")
+                {
+                    let source = fs::read_to_string(&path).unwrap().to_ascii_lowercase();
+                    if source.contains("prose_staging") {
+                        let count = production_inserts(&source);
+                        if count > 0 {
+                            hits.push((
+                                path.strip_prefix(root)
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap()
+                                    .replace('\\', "/"),
+                                count,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let sample = r##"
+            #[cfg(test)] mod tests { let _ = "} insert into prose_staging"; /* } */ }
+            let _ = "insert or ignore
+                     into \"prose_staging\"(id)";
+            let _ = r#"replace into prose_staging; insert into prose_staging_old"#;
+        "##;
+        assert_eq!(production_inserts(sample), 2);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap();
+        let mut hits = Vec::new();
+        for dir in ["src-tauri", "electron/native"] {
+            visit(root, &root.join(dir), &mut hits);
+        }
+        hits.sort();
+        assert_eq!(
+            hits,
+            [
+                ("src-tauri/crates/grimodex-db/src/agent_writes.rs".into(), 1),
+                ("src-tauri/crates/grimodex-mcp/src/tools/scene.rs".into(), 1),
+            ]
+        );
     }
 
     #[test]

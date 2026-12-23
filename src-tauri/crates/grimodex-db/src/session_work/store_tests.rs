@@ -72,6 +72,231 @@ fn record(
     )
 }
 
+mod held_links {
+    use super::*;
+
+    fn with_stage(outcome: Outcome) -> Database {
+        let db = fixture();
+        db.with_conn(|conn| {
+            let keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+            assert_eq!(keys, 1);
+            Ok(())
+        })
+        .unwrap();
+        add(&db, &["t"]);
+        record(&db, "t", "x", Effect::Stage, outcome).unwrap();
+        db
+    }
+
+    fn seed_proposal(db: &Database, status: &str) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes(id, project_id, node_type, title, content)
+                 VALUES ('scene', ?1, 'scene', 'Scene', '{}')",
+                [PROJECT],
+            )?;
+            conn.execute(
+                "INSERT INTO prose_staging
+                 (id, project_id, scene_id, proposed_content, base_version, status,
+                  source_surface, source_session_id, created_at, updated_at)
+                 VALUES ('x', ?1, 'scene', '{}', 0, ?2, 'mcp', ?3, 'then', 'then')",
+                [PROJECT, status, CHAT],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn close(db: &Database) -> Result<()> {
+        let version = stored_plan(db, PLAN).tasks[0].version;
+        author_close_held_links(db, PROJECT, CHAT, "t", version)
+    }
+
+    fn assert_blocked(db: &Database) {
+        let before = active(db);
+        assert!(matches!(close(db), Err(Error::UnreflectedProposal)));
+        assert_eq!(active(db), before);
+    }
+
+    fn assert_outcome(plan: &SessionPlan, id: &str, outcome: Outcome) {
+        let link = plan.tasks[0].links.iter().find(|l| l.ref_id == id).unwrap();
+        assert_eq!(link.outcome, Some(StoredLinkValue::Known(outcome)));
+    }
+
+    #[test]
+    fn closes_pending_and_null_once_without_changing_review_or_plan() {
+        let db = with_stage(Outcome::Pending);
+        main_record_task_link(
+            &db,
+            PROJECT,
+            CHAT,
+            "t",
+            LinkKind::ToolCall,
+            "y",
+            Some(Effect::Stage),
+            None,
+        )
+        .unwrap();
+        agent_set_task_status(&db, PROJECT, CHAT, "t", 0, Status::Review, None).unwrap();
+        let before = active(&db);
+        close(&db).unwrap();
+        let after = active(&db);
+        for id in ["x", "y"] {
+            assert_outcome(&after, id, Outcome::Rejected);
+        }
+        assert_eq!(after.status, PlanStatus::Active);
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.tasks[0].status, Status::Review);
+        assert_eq!(after.tasks[0].version, before.tasks[0].version);
+        assert_eq!(after.tasks[0].done_by, None);
+        assert!(matches!(close(&db), Err(Error::NotFound)));
+        assert_eq!(active(&db), after);
+    }
+
+    #[test]
+    fn closes_empty_outcome_as_pending() {
+        let db = with_stage(Outcome::Pending);
+        db.with_conn(|conn| {
+            conn.execute("UPDATE session_work_task_links SET outcome = ''", [])?;
+            Ok(())
+        })
+        .unwrap();
+        close(&db).unwrap();
+        assert_outcome(&active(&db), "x", Outcome::Rejected);
+    }
+
+    #[test]
+    fn closes_after_cancellation_and_plan_closure() {
+        let db = with_stage(Outcome::Pending);
+        author_set_task_status(&db, PROJECT, CHAT, "t", 0, Status::Cancelled, None).unwrap();
+        assert_eq!(stored_plan(&db, PLAN).status, PlanStatus::Closed);
+        close(&db).unwrap();
+        let plan = stored_plan(&db, PLAN);
+        assert_outcome(&plan, "x", Outcome::Rejected);
+        assert_eq!(plan.tasks[0].status, Status::Cancelled);
+        assert_eq!(plan.status, PlanStatus::Closed);
+    }
+
+    #[test]
+    fn applied_sibling_does_not_complete_review() {
+        let db = with_stage(Outcome::Pending);
+        main_complete_applied_proposal(&db, PROJECT, "t", "x").unwrap();
+        record(&db, "t", "y", Effect::Stage, Outcome::Pending).unwrap();
+        agent_set_task_status(&db, PROJECT, CHAT, "t", 0, Status::Review, None).unwrap();
+        assert_eq!(active(&db).tasks[0].status, Status::Review);
+        close(&db).unwrap();
+        let plan = active(&db);
+        assert_outcome(&plan, "x", Outcome::Applied);
+        assert_outcome(&plan, "y", Outcome::Rejected);
+        assert_eq!(plan.tasks[0].status, Status::Review);
+        assert_eq!(plan.tasks[0].done_by, None);
+    }
+
+    #[test]
+    fn existing_proposal_blocks_entire_task() {
+        let db = with_stage(Outcome::Pending);
+        seed_proposal(&db, "proposed");
+        record(&db, "t", "y", Effect::Stage, Outcome::Pending).unwrap();
+        assert_blocked(&db);
+    }
+
+    #[test]
+    fn reverted_without_proposal_blocks_entire_task() {
+        let db = with_stage(Outcome::Reverted);
+        record(&db, "t", "y", Effect::Stage, Outcome::Pending).unwrap();
+        assert_blocked(&db);
+    }
+
+    #[test]
+    fn closes_proposed_after_row_is_deleted() {
+        let db = with_stage(Outcome::Proposed);
+        seed_proposal(&db, "proposed");
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.execute("DELETE FROM prose_staging WHERE id = 'x'", [])?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+        close(&db).unwrap();
+        assert_outcome(&active(&db), "x", Outcome::Rejected);
+    }
+
+    #[test]
+    fn proposed_with_row_is_blocked() {
+        let db = with_stage(Outcome::Proposed);
+        seed_proposal(&db, "proposed");
+        assert_blocked(&db);
+    }
+
+    #[test]
+    fn accepted_or_discarded_row_still_blocks_pending() {
+        for status in ["accepted", "discarded"] {
+            let db = with_stage(Outcome::Pending);
+            seed_proposal(&db, status);
+            assert_blocked(&db);
+        }
+    }
+
+    #[test]
+    fn rejects_stale_version() {
+        let db = with_stage(Outcome::Pending);
+        let before = active(&db);
+        let version = before.tasks[0].version;
+        assert!(matches!(
+            author_close_held_links(&db, PROJECT, CHAT, "t", version - 1),
+            Err(Error::VersionConflict { current_version }) if current_version == version
+        ));
+        assert_eq!(active(&db), before);
+    }
+
+    #[test]
+    fn skips_applied_rejected_and_pending_approval() {
+        let db = with_stage(Outcome::Pending);
+        main_complete_applied_proposal(&db, PROJECT, "t", "x").unwrap();
+        record(&db, "t", "y", Effect::Stage, Outcome::Rejected).unwrap();
+        record(&db, "t", "z", Effect::Stage, Outcome::PendingApproval).unwrap();
+        let before = active(&db);
+        assert!(matches!(close(&db), Err(Error::NotFound)));
+        assert_eq!(active(&db), before);
+    }
+
+    #[test]
+    fn rejects_other_chat() {
+        let db = with_stage(Outcome::Pending);
+        let before = active(&db);
+        assert!(matches!(
+            author_close_held_links(&db, PROJECT, OTHER_CHAT, "t", 0),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(active(&db), before);
+    }
+
+    #[test]
+    fn skips_pending_mutation() {
+        let db = fixture();
+        add(&db, &["t"]);
+        record(&db, "t", "x", Effect::Mutate, Outcome::Pending).unwrap();
+        let before = active(&db);
+        assert!(matches!(close(&db), Err(Error::NotFound)));
+        assert_eq!(active(&db), before);
+    }
+
+    #[test]
+    fn unreadable_proposals_do_not_count_as_absent() {
+        let db = with_stage(Outcome::Pending);
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TABLE prose_staging")?;
+            Ok(())
+        })
+        .unwrap();
+        let before = active(&db);
+        assert!(close(&db).is_err());
+        assert_eq!(active(&db), before);
+    }
+}
+
 #[test]
 fn session_tasks_reverted_is_unresolved_stage_evidence() {
     let reverted = Outcome::parse("reverted").expect("stage outcome");
