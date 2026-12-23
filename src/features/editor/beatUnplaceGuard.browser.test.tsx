@@ -39,7 +39,7 @@ afterEach(() => {
   vi.mocked(useBeatDragDrop).mockClear();
 });
 
-async function openScene() {
+async function openScene(beatText = "節") {
   await i18next.changeLanguage("ja");
   publishCurrentProjectId(scene.projectId);
   setCurrentWorkspaceIdentity({ path: "/beat.gdx", openRevision: 1 });
@@ -52,7 +52,7 @@ async function openScene() {
       {
         type: "sceneBeat",
         attrs: { id: beatId, beatType: "free" },
-        content: [{ type: "text", text: "節" }],
+        content: beatText ? [{ type: "text", text: beatText }] : [],
       },
       { type: "paragraph" },
     ],
@@ -83,7 +83,7 @@ async function openScene() {
   await screen.findByTestId("beat-menu-btn");
   await waitFor(() =>
     expect(useEditorStore.getState().editor?.state.doc.textContent).toBe(
-      "本文節",
+      `本文${beatText}`,
     ),
   );
   const editor = useEditorStore.getState().editor!;
@@ -200,3 +200,33 @@ it.each(["メニュー", "ドラッグ"])(
     expect(info).toHaveBeenCalledWith(i18next.t("inlineAi.pendingBlocked"));
   },
 );
+
+it("空の Beat を未配置へ移すと、置き場の content は null の行になり、その行を掴んでもドラッグ表示は落ちない", async () => {
+  const { editor } = await openScene("");
+  await unplace("メニュー");
+  expect(findBeatById(editor, beatId)).toBeNull();
+  const [shown] = beats();
+  expect(shown?.id).toBe(beatId);
+  // 文の無い Beat は本文から外すと content が null で入る（置き場の正当な形）。
+  expect(shown?.content).toBeNull();
+  // 直接の onDragStart では dnd-kit のドラッグが始まらず表示が描かれないので、掴み口をポインターで操作する。
+  const handle = screen.getByRole("button", {
+    name: i18next.t("editor.beat.unplacedDragHandle"),
+  });
+  fireEvent.pointerDown(handle, {
+    button: 0,
+    isPrimary: true,
+    pointerId: 1,
+    clientX: 10,
+    clientY: 10,
+  });
+  fireEvent.pointerMove(document, {
+    button: 0,
+    isPrimary: true,
+    pointerId: 1,
+    clientX: 40,
+    clientY: 40,
+  });
+  // 文の無い行のドラッグ表示は「Beat」。content が null でも表示が描かれる。
+  expect(await screen.findByText("Beat")).toBeInTheDocument();
+});
