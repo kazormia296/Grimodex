@@ -71,6 +71,7 @@ import type { CoreReadContext } from "../shared/mastraRead/ports.js";
 import { createReadExecutors } from "../shared/readDomain/core/readExecutors.js";
 import type {
   MastraAgentTurnAnswerRequest,
+  MastraAgentTurnProgressPayload,
   MastraAgentTurnStartRequest,
   MastraAgentTurnStartResult,
   MastraAgentTurnQuestionPayload,
@@ -88,6 +89,7 @@ import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
   alreadyInjectedCodexEntryContent,
 } from "../shared/readDomain/features/codex/alreadyInjectedEntry.js";
+import * as turnEvents from "./mastraAgentTurnEvents.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
@@ -1016,6 +1018,273 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("reply text progress", () => {
+  function progress() {
+    return progressDeliveries.map(([windowId, , payload]) => ({
+      windowId,
+      ...(payload as MastraAgentTurnProgressPayload),
+    }));
+  }
+
+  function replies() {
+    return progress().flatMap(({ windowId, turnId, event }) =>
+      event.kind === "response-text"
+        ? [{ windowId, turnId, text: event.text }]
+        : [],
+    );
+  }
+
+  it("sends each response's text once, before its tools run, and the pieces add up to the final text", async () => {
+    const h = harness({
+      runTurn: driveOwnerLoop,
+      responses: [
+        responseWith("tool_use", "A", ["get_scene"]),
+        responseWith("end_turn", "B"),
+      ],
+    });
+    const result = completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+    expect(
+      progress().map(({ sequence, event }) => [sequence, event.kind]),
+    ).toEqual([
+      [1, "send-accepted"],
+      [2, "response-text"],
+      [3, "tool"],
+      [4, "tool"],
+      [5, "send-accepted"],
+      [6, "response-text"],
+    ]);
+    const pieces = replies().map(({ text }) => text);
+    expect(pieces).toEqual(["A", "B"]);
+    expect(result.loopResult?.finalText).toBe(pieces.join(""));
+  });
+
+  it("sends only the text blocks of a response", async () => {
+    const h = harness({
+      responses: [
+        {
+          stopReason: "tool_use",
+          blocks: [
+            { type: "text", content: "A" },
+            { type: "thinking", content: "private-thought", signature: "sig" },
+            { type: "text", content: "B" },
+            {
+              type: "tool_use",
+              id: "call-1",
+              name: "get_scene",
+              input: { id: "private-argument" },
+            },
+          ],
+        },
+      ],
+    });
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+    expect(replies().map(({ text }) => text)).toEqual(["A\nB"]);
+    expect(JSON.stringify(progressDeliveries)).not.toMatch(
+      /private-thought|private-argument/,
+    );
+  });
+
+  it("sends nothing for a response without text", async () => {
+    const h = harness({
+      runTurn: driveOwnerLoop,
+      responses: [
+        responseWith("tool_use", "", ["get_scene"]),
+        responseWith("end_turn", "B"),
+      ],
+    });
+    const create = turnEvents.createMastraAgentTurnProgressSender;
+    const sender = vi
+      .spyOn(turnEvents, "createMastraAgentTurnProgressSender")
+      .mockImplementationOnce((...args) => {
+        const target = create(...args);
+        return { send: vi.fn(target.send) };
+      });
+    try {
+      const result = completed(
+        await h.owner.start(
+          h.newContext().context,
+          startRequest(TURN_A, { tools: ["get_scene"] }),
+        ),
+      );
+      expect(sender.mock.results[0]!.value.send).not.toHaveBeenCalledWith({
+        kind: "response-text",
+        text: "",
+      });
+      expect(replies().map(({ text }) => text)).toEqual(["B"]);
+      expect(result.loopResult?.finalText).toBe("B");
+    } finally {
+      sender.mockRestore();
+    }
+  });
+
+  it("sends no reply text after a Stop that lands during a send", async () => {
+    for (const stop of [true, false]) {
+      const h = harness({ native: "hold" });
+      const { context } = h.newContext();
+      const started = h.owner.start(context, startRequest(TURN_A));
+      await flush();
+      if (stop)
+        expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+          found: true,
+        });
+      h.nativeSends[0]!.resolve(
+        JSON.stringify(responseWith("end_turn", "partial")),
+      );
+      expect(completed(await started).loopResult?.finalText).toBe("partial");
+      expect(replies().map(({ text }) => text)).toEqual(
+        stop ? [] : ["partial"],
+      );
+    }
+  });
+
+  it("sends no reply text after a forced abort", async () => {
+    const h = harness({ native: "hold" });
+    const c = h.newContext();
+    const started = h.owner.start(c.context, startRequest(TURN_A));
+    await flush();
+    c.sender.emit("did-start-navigation", {
+      isMainFrame: true,
+      isSameDocument: false,
+    });
+    await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_ABORTED/);
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    await flush();
+    expect(h.owner.slotsInUse()).toBe(0);
+    expect(replies()).toEqual([]);
+  });
+
+  it.each([
+    "restricted",
+    "unavailable",
+    "activating",
+    "identity",
+    "window",
+  ] as const)(
+    "sends no reply text once the profile closes, the window is gone or the identity is replaced, and the turn still completes: %s",
+    async (change) => {
+      const h = harness();
+      const c = h.newContext();
+      h.hooks.onAppend = (types) => {
+        if (!types.includes("response.completed")) return;
+        if (change === "identity") h.issued.delete(c.identity);
+        else if (change === "window") c.sender.destroyed = true;
+        else h.profile[change] = true;
+      };
+      completed(await h.owner.start(c.context, startRequest(TURN_A)));
+      expect(h.types()).toContain("response.completed");
+      expect(h.terminalsOf()).toHaveLength(1);
+      expect(replies()).toEqual([]);
+    },
+  );
+
+  it("does not resume reply text after a response it did not send", async () => {
+    const h = harness({
+      responses: [responseWith("end_turn", "A"), responseWith("end_turn", "B")],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        h.hooks.onAppend = null;
+        h.profile.activating = false;
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    h.hooks.onAppend = (types) => {
+      if (types.includes("response.completed")) h.profile.activating = true;
+    };
+    const result = completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+    expect(result.loopResult?.finalText).toBe("AB");
+    expect(replies()).toEqual([]);
+  });
+
+  it("sends no reply text when the response is not recorded", async () => {
+    const h = harness();
+    h.hooks.onAppend = (types) => {
+      if (types.includes("response.completed")) h.appendBehavior.fail = true;
+    };
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow();
+    expect(h.appendBehavior.fail).toBe(true);
+    expect(replies()).toEqual([]);
+    const control = harness();
+    completed(
+      await control.owner.start(
+        control.newContext().context,
+        startRequest(TURN_A),
+      ),
+    );
+    expect(replies().map(({ text }) => text)).toEqual(["ok"]);
+  });
+
+  it("stops reply text at the reply's total bound", async () => {
+    const full = "A".repeat(MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX);
+    const h = harness({
+      responses: [
+        responseWith("end_turn", full),
+        responseWith("end_turn", "B"),
+      ],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    await h.owner
+      .start(h.newContext().context, startRequest(TURN_A))
+      .catch(() => undefined);
+    expect(
+      h.types().filter((type) => type === "response.completed"),
+    ).toHaveLength(2);
+    expect(replies()).toHaveLength(1);
+    expect(replies()[0]?.text).toBe(full);
+  }, 30000);
+
+  it("completes the turn when the delivery check throws", async () => {
+    const h = harness();
+    const c = h.newContext();
+    h.hooks.onAppend = (types) => {
+      if (types.includes("response.completed"))
+        c.sender.isDestroyed = () => {
+          throw new Error("window unavailable");
+        };
+    };
+    completed(await h.owner.start(c.context, startRequest(TURN_A)));
+    expect(h.terminalsOf()).toHaveLength(1);
+    expect(replies()).toEqual([]);
+  });
+
+  it("delivers each turn's reply text to the window that started it", async () => {
+    const h = harness({ native: "hold" });
+    const a = h.newContext(41);
+    const b = h.newContext(42);
+    const turnB = uuid();
+    const first = h.owner.start(a.context, startRequest(TURN_A));
+    await flush();
+    const second = h.owner.start(b.context, startRequest(turnB));
+    await flush();
+    h.nativeSends[1]!.resolve(JSON.stringify(responseWith("end_turn", "B")));
+    completed(await second);
+    h.nativeSends[0]!.resolve(JSON.stringify(responseWith("end_turn", "A")));
+    completed(await first);
+    expect(replies()).toEqual([
+      { windowId: b.sender.id, turnId: turnB, text: "B" },
+      { windowId: a.sender.id, turnId: TURN_A, text: "A" },
+    ]);
+  });
+});
+
 describe("start: the turn's route and result", () => {
   it("runs one turn: audit rows in order, the raw response and Main's execution ID come back, settings and key are resolved for the send", async () => {
     const h = harness();
@@ -1421,7 +1690,7 @@ describe("per-send payload finalization (R2-b1)", () => {
     completed(await h.owner.start(context, startRequest(TURN_A)));
 
     expect(h.sends).toHaveLength(2);
-    expect(deliveriesAtDispatchAppend).toEqual([0, 1]);
+    expect(deliveriesAtDispatchAppend).toEqual([0, 2]);
     const events = progressDeliveries.map(
       ([, , payload]) =>
         payload as {
@@ -1437,7 +1706,9 @@ describe("per-send payload finalization (R2-b1)", () => {
       ]),
     ).toEqual([
       [1, "send-accepted", 1],
-      [2, "send-accepted", 2],
+      [2, "response-text", undefined],
+      [3, "send-accepted", 2],
+      [4, "response-text", undefined],
     ]);
   });
 
@@ -1600,16 +1871,17 @@ describe("per-send payload finalization (R2-b1)", () => {
           };
         },
     );
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events.map(({ event }) => event.kind)).toEqual([
       "send-accepted",
+      "response-text",
       "context-overflow",
     ]);
     expect(events[0]?.event).toMatchObject({
       sendIndex: 1,
       cacheDowngradeReason: "too-many-blocks",
     });
-    expect(events[1]?.event).toMatchObject({
+    expect(events[2]?.event).toMatchObject({
       cacheDowngradeReason: "too-many-blocks",
     });
   });
@@ -1883,6 +2155,7 @@ describe("turn owner payload and tokenizer guards", () => {
     );
     expect(events.map(({ event }) => event.kind)).toEqual([
       "send-accepted",
+      "response-text",
       "stopped",
     ]);
     expect(events.at(-1)?.event.reason).toBe("user-stop");
