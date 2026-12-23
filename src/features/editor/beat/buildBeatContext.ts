@@ -4,7 +4,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { getProject } from "@/features/project/api";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import { buildCodexSummaries } from "@/features/codex/context/codexSummaryLines";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 // NOTE: findBeatById must come from "./insertBeatStream" — generateBeatOnce's
 // tests mock that module and assert the call goes through the mock.
@@ -15,9 +15,6 @@ import type { BeatType } from "./beatTypes";
 
 type TreeNode = ReturnType<typeof useTreeStore.getState>["nodes"][number];
 type CodexEntries = ReturnType<typeof useCodexStore.getState>["entries"];
-
-/** codexSummaries の合計文字数上限（inline AI の CODEX_SUMMARIES_LIMIT と同水準） */
-const CODEX_SUMMARIES_LIMIT = 3000;
 
 export interface BeatGenerationContext {
   beatPos: number;
@@ -42,34 +39,13 @@ export interface BeatGenerationContext {
   codexEntries: CodexEntries;
 }
 
-/**
- * matchedIds の codex を `- name: summary` 行に整形する（合計 3000 字 cap、
- * summary 空のエントリは除外）。inline AI の buildCodexSummaries と同じ規則。
- */
 export function buildBeatCodexSummaries(
   matchedIds: readonly string[],
   entries: ReadonlyArray<{ id: string; name: string; summary: string | null }>,
   /** Phase 解決後の要約（id 単位）。あれば entries の base の要約より優先する。 */
   resolvedSummaries?: ReadonlyMap<string, string | null>,
 ): string {
-  if (matchedIds.length === 0) return "";
-  const idSet = new Set(matchedIds);
-  const lines: string[] = [];
-  let total = 0;
-  for (const entry of entries) {
-    if (!idSet.has(entry.id)) continue;
-    const summary = (
-      resolvedSummaries?.has(entry.id)
-        ? (resolvedSummaries.get(entry.id) ?? "")
-        : summaryPlain(entry.summary ?? "")
-    ).trim();
-    if (!summary) continue;
-    const line = `- ${entry.name}: ${summary}`;
-    if (total + line.length + 1 > CODEX_SUMMARIES_LIMIT) break;
-    lines.push(line);
-    total += line.length + 1;
-  }
-  return lines.join("\n");
+  return buildCodexSummaries(matchedIds, entries, resolvedSummaries);
 }
 
 export type BuildBeatContextResult =

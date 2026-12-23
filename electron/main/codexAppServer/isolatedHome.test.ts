@@ -109,6 +109,28 @@ describe("prepareIsolatedCodexHome", () => {
     expect(await readdir(destination)).toEqual(["config.toml"]);
   });
 
+  it("写しができた時だけ同じバイト列を受け取る", async () => {
+    const root = await temporaryRoot();
+    const sourceCodexHomeDir = path.join(root, "source");
+    const codexHomeDir = path.join(root, "home");
+    const bytes = Buffer.from([0xff, 0, 1]);
+    const matches: boolean[] = [];
+    const prepare = () =>
+      prepareIsolatedCodexHome({
+        sourceCodexHomeDir,
+        codexHomeDir,
+        onAuthCopied: (value) => matches.push(bytes.equals(value)),
+      });
+    await mkdir(sourceCodexHomeDir);
+    await prepare();
+    await writeFile(path.join(sourceCodexHomeDir, "auth.json"), bytes);
+    await prepare();
+    expect(matches).toEqual([true]);
+    expect(
+      (await readFile(path.join(codexHomeDir, "auth.json"))).equals(bytes),
+    ).toBe(true);
+  });
+
   it("同じ home の用意を続けて受け付ける", async () => {
     const root = await temporaryRoot();
     const source = path.join(root, "source");

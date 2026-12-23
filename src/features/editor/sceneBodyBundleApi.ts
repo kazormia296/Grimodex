@@ -1,4 +1,9 @@
 import { invoke } from "@/lib/tauri";
+import {
+  SCENE_BODY_NOT_DISPATCHED,
+  type CanDispatchSceneBody,
+  type SceneBodyNotDispatched,
+} from "./sceneBodyDispatch";
 import type { SceneBodyDerivedSnapshot } from "./sceneBodySnapshot";
 import { normalizeForeshadowRow } from "@/features/foreshadow/normalizeForeshadowRow";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
@@ -49,14 +54,41 @@ function normalizeBundleResult(
   };
 }
 
-export async function saveSceneBodyBundle(
+type BundleResult = SaveSceneBodyBundleResult | SceneBodyNotDispatched;
+type RevertBody = SaveSceneBodyBundlePayload & {
+  origin: "human";
+  baseVersion: number;
+};
+
+async function invokeBundle(
+  command: "save_scene_body_bundle" | "agent_revert_prose_stage",
+  payload: SaveSceneBodyBundlePayload | { stagingId: string; body: RevertBody },
+  canDispatch?: CanDispatchSceneBody,
+): Promise<BundleResult> {
+  const result = canDispatch
+    ? await invoke<NativeSceneBodyBundleResult | SceneBodyNotDispatched>(
+        command,
+        { payload },
+        { allow: canDispatch, cancelledValue: SCENE_BODY_NOT_DISPATCHED },
+      )
+    : await invoke<NativeSceneBodyBundleResult>(command, { payload });
+  return result === SCENE_BODY_NOT_DISPATCHED
+    ? result
+    : normalizeBundleResult(result);
+}
+
+export function saveSceneBodyBundle(
   payload: SaveSceneBodyBundlePayload,
-): Promise<SaveSceneBodyBundleResult> {
-  return normalizeBundleResult(
-    await invoke<NativeSceneBodyBundleResult>("save_scene_body_bundle", {
-      payload,
-    }),
-  );
+  canDispatch: CanDispatchSceneBody,
+): Promise<BundleResult>;
+export function saveSceneBodyBundle(
+  payload: SaveSceneBodyBundlePayload,
+): Promise<SaveSceneBodyBundleResult>;
+export function saveSceneBodyBundle(
+  payload: SaveSceneBodyBundlePayload,
+  canDispatch?: CanDispatchSceneBody,
+) {
+  return invokeBundle("save_scene_body_bundle", payload, canDispatch);
 }
 
 /**
@@ -74,13 +106,23 @@ export async function applyProseStageWithSceneBody(
   );
 }
 
-export async function revertProseStageWithSceneBody(
+export function revertProseStageWithSceneBody(
   stagingId: string,
-  body: SaveSceneBodyBundlePayload & { origin: "human"; baseVersion: number },
-): Promise<SaveSceneBodyBundleResult> {
-  return normalizeBundleResult(
-    await invoke<NativeSceneBodyBundleResult>("agent_revert_prose_stage", {
-      payload: { stagingId, body },
-    }),
+  body: RevertBody,
+  canDispatch: CanDispatchSceneBody,
+): Promise<BundleResult>;
+export function revertProseStageWithSceneBody(
+  stagingId: string,
+  body: RevertBody,
+): Promise<SaveSceneBodyBundleResult>;
+export function revertProseStageWithSceneBody(
+  stagingId: string,
+  body: RevertBody,
+  canDispatch?: CanDispatchSceneBody,
+) {
+  return invokeBundle(
+    "agent_revert_prose_stage",
+    { stagingId, body },
+    canDispatch,
   );
 }

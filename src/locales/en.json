@@ -267,6 +267,7 @@
     "unitWords": "words",
     "cancel": "Cancel",
     "save": "Save",
+    "saving": "Saving…",
     "delete": "Delete",
     "copy": "Copy",
     "close": "Close",
@@ -451,7 +452,19 @@
       "novelcrafter": "Novelcrafter",
       "kakuyomu": "Kakuyomu",
       "markdown": "Markdown",
+      "scan": "Grimodex Scan",
       "novel": "AI Novelist"
+    },
+    "wizard": {
+      "sourceHint": "Choose the import format (preview).",
+      "step": {
+        "source": "Source",
+        "parsePreview": "Parse preview",
+        "target": "Target",
+        "structureMapping": "Structure mapping",
+        "extraction": "Extraction",
+        "commitPreview": "Import preview"
+      }
     },
     "target": {
       "label": "Import destination",
@@ -2762,7 +2775,9 @@
       "backfillRunning": "Estimating… ({{done}}/{{total}})",
       "backfillNone": "No surfaces need estimation",
       "backfillDone": "Registered {{count}} readings",
-      "backfillFailed": "Bulk reading estimation failed"
+      "backfillPartial": "Added {{count}} readings. {{failed}} could not be saved. Running it again may save them.",
+      "backfillFailed": "Bulk reading estimation failed",
+      "backfillInterrupted": "Failed to add readings ({{count}} were already added)."
     },
     "mentions": {
       "sourceChat": "Source chat: {{title}}"
@@ -2989,6 +3004,7 @@
     },
     "card": {
       "beatHasRuby": "This beat has ruby text. Edit it in the editor.",
+      "beatLoadFailed": "Could not load the Beat.",
       "synopsisPlaceholder": "Add synopsis…",
       "expandSynopsis": "Show more",
       "empty": "Empty scene",
@@ -3714,6 +3730,21 @@
       },
       "aiStrength": "AI assessment (careful)",
       "authorStrength": "Author assessment"
+    },
+    "reviewExtract": {
+      "open": "Foreshadow proposal review (preview)",
+      "title": "Foreshadow proposal review",
+      "empty": "No foreshadow proposals are awaiting review yet.",
+      "binding": {
+        "createNew": "Create new",
+        "bindExisting": "Bind to existing foreshadow",
+        "unresolved": "Multiple candidates, unresolved",
+        "alreadySatisfied": "Already satisfied"
+      },
+      "blocked": "Needs review",
+      "timeline": "Setup → Payoff timeline",
+      "setupCount": "Setup {{n}}",
+      "payoffCount": "Payoff {{n}}"
     },
     "chapter": {
       "adopt": "Register as foreshadowing",
@@ -5525,6 +5556,9 @@
     "loadModels": "Load models",
     "connected": "Connected"
   },
+  "aiVisibility": {
+    "unconfirmed": "Grimodex could not confirm what can be shared with the AI, so nothing was sent. Start the generation again from the beginning. If this keeps happening, reopen the project."
+  },
   "aiTree": {
     "scaffoldTitle": "Generate outline with AI",
     "reorganizeTitle": "Reorganize structure with AI",
@@ -6202,11 +6236,22 @@
     "noSelection": "Select a thread or marker",
     "editNote": "Edit note",
     "laneHint": "Double-click to add a marker",
+    "moveFailed": "Failed to move the marker.",
     "deleteMarker": "Delete marker",
+    "deleteMarkerConfirmTitle": "Delete marker?",
+    "deleteMarkerConfirmBody": "This marker is the starting point of a branch / merge. Deleting it also deletes {{count}} branches / merges. Continue?",
+    "deleteMarkerConfirmBody_one": "This marker is the starting point of a branch / merge. Deleting it also deletes {{count}} branch / merge. Continue?",
+    "deleteMarkerConfirmBody_other": "This marker is the starting point of a branch / merge. Deleting it also deletes {{count}} branches / merges. Continue?",
     "deleteThread": "Delete thread",
+    "deleteThreadConfirmTitle": "Delete thread?",
+    "deleteThreadConfirmBody": "Deleting “{{name}}” also deletes {{markers}} marker(s) and branches / merges: {{edges}}. Continue?",
     "branches": "Branches / merges",
+    "edges": "Branches / merges",
     "addBranch": "Add",
+    "branchCreateFailed": "Failed to add the branch / merge.",
     "deleteBranch": "Delete branch",
+    "deleteMergeEdge": "Delete merge {{pair}}",
+    "deleteBranchEdge": "Delete branch {{pair}}",
     "branchNeedsTwo": "Needs another thread",
     "branchKind": "Kind",
     "branchTarget": "Target thread",
@@ -6305,6 +6350,10 @@
     "add": "Add",
     "delete": "Delete",
     "actionFailed": "Operation failed",
+    "refreshFailed": "Could not get the latest state. The Chronicle shown is read-only.",
+    "loadFailed": "Could not load the Chronicle.",
+    "conflictRefreshFailed": "Could not update the text consistency check. The previous result is still shown.",
+    "loading": "Loading the Chronicle…",
     "agentHistoryCreate": "Add chronicle event",
     "agentHistoryUpdate": "Update chronicle",
     "agentHistoryDelete": "Delete chronicle event",
@@ -6326,6 +6375,17 @@
     "unnamed": "(unnamed)",
     "extract": {
       "reanalysisRequired": "Saved extraction proposals could not be restored. Analyze the source text again.",
+      "resumeFailed": "Could not resume the interrupted extraction.",
+      "discardedInterruptedRun": "The interrupted extraction was discarded. You can start a new analysis.",
+      "discardFailed": "Could not discard the interrupted extraction.",
+      "recoveryDiscovering": "Checking for an interrupted extraction…",
+      "recoveryBlocked": "Could not check the state of the interrupted extraction. A new analysis will not start.",
+      "recoveryFound": "An extraction was interrupted last time.",
+      "resumeBlocked": "Cannot resume",
+      "discardInterruptedRun": "Discard interrupted run",
+      "discarding": "Discarding…",
+      "resume": "Resume",
+      "resumeLeaseHeld": "In progress",
       "title": "Extract events from prose",
       "hint": "AI reads the prose of the selected chapter/folder or the current scene and proposes in-story events. Importing adds them to the chronicle.",
       "selectFolder": "Select chapter/folder/current scene…",
@@ -6343,6 +6403,16 @@
       "noticePendingReview_other": "{{count}} proposals from the previous batch have not been imported or rejected yet. They are still saved as they are, separately from this batch. Approved proposals whose secret mark has been removed may be used for related past scenes even if you do not import them.",
       "noticeSameSceneApproved": "This scene has approved proposals that have not been imported. If you extract it again, both the earlier and the new proposals may be used for related scenes.",
       "noticeRestart": "Press \"Analyze\" again to start.",
+      "sameBatch": {
+        "button": "Apply the same as before ({{count}})",
+        "description": "Settles only the proposals that match one event you answered “same” to before, without adding them to the Chronicle.",
+        "written": "{{count}} proposals were settled as before, without adding them to the Chronicle.",
+        "written_one": "{{count}} proposal was settled as before, without adding it to the Chronicle.",
+        "written_other": "{{count}} proposals were settled as before, without adding them to the Chronicle.",
+        "failed": "{{count}} proposals could not be recorded as before.",
+        "failed_one": "{{count}} proposal could not be recorded as before.",
+        "failed_other": "{{count}} proposals could not be recorded as before."
+      },
       "bulkApprove": "Approve all proposals that meet the conditions",
       "bulkApproveDescription": "Removes the secret mark from {{count}} proposals that meet the conditions and approves them. An approved proposal may appear in the related past scenes of a later scene. If the source scene has a Scope set, it appears only in later scenes that match that Scope. Related past scenes show an excerpt of the evidence; the full text can be read from \"Open supporting passage\". If you only want a proposal in the timeline, approve it one at a time.",
       "bulkApproveDescription_one": "Removes the secret mark from {{count}} proposal that meets the conditions and approves it. An approved proposal may appear in the related past scenes of a later scene. If the source scene has a Scope set, it appears only in later scenes that match that Scope. Related past scenes show an excerpt of the evidence; the full text can be read from \"Open supporting passage\". If you only want a proposal in the timeline, approve it one at a time.",
@@ -6434,6 +6504,8 @@
     "setupCalendar": "Set up calendar",
     "calendar": "Calendar",
     "calendarEditor": "Calendar settings",
+    "calendarVersionConflict": "Another change was saved first. Your input is kept. Check the content and save again.",
+    "calendarSaveFailed": "Could not save the calendar. Your input is kept. Try again.",
     "close": "Close",
     "daysPerYear": "Days per year",
     "seasonName": "Season name",
@@ -6725,6 +6797,7 @@
       "title": "Inspector",
       "empty": "Select a scene to see its details",
       "close": "Close inspector",
+      "resize": "Resize inspector",
       "status": "Status",
       "storyTimeLabel": "Story-time label",
       "hasOrder": "Placed",

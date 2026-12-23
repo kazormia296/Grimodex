@@ -107,7 +107,7 @@ export async function sendChatMessage(
  */
 export async function sendChatMessageOnceAb(
   messages: { role: string; content: string }[],
-  auditContext: AiAuditTransportContext,
+  auditContext: SingleShotAuditContext,
   model?: string | null,
   /**
    * A/B 比較 (③): プロバイダ override。None/空なら設定の既定プロバイダ。
