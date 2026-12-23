@@ -106,6 +106,7 @@ export async function readResumeCurrent(
       kind: "ok";
       now: ResumeJudgeNow;
       current: ReadonlyMap<string, string | null>;
+      missingExposedEntry?: true;
     }
   | { kind: "unverifiable" }
 > {
@@ -223,6 +224,7 @@ export async function readResumeCurrent(
             (phasesUnreadable === 0 || phasesUnreadable === 1) &&
             isTrashMode(phaseMode),
         );
+        missingExposureIds.delete(id);
         if (
           mode === null ||
           isCodexContextModeHiddenFromAi(mode) ||
@@ -346,6 +348,9 @@ export async function readResumeCurrent(
 
     return {
       kind: "ok",
+      ...(missingExposureIds.size
+        ? { missingExposedEntry: true as const }
+        : {}),
       now: {
         entries,
         phases,

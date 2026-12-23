@@ -39,23 +39,24 @@ const stop = (reason: AssembleStopReason) => ({
   markHidden: reason === "blocked_hidden",
 });
 
+type SourceInput = Pick<FoldInput, "ledger"> & {
+  projectId: string;
+  checkpoint: Omit<AgentRunCheckpointV1, "phase"> &
+    Pick<FoldInput["checkpoint"], "phase">;
+};
+type ReadCurrent = (
+  input: Parameters<typeof readResumeCurrent>[1],
+) => ReturnType<typeof readResumeCurrent>;
+
 export async function assembleBatchResume(
   deps: {
-    readCurrent: (
-      input: Parameters<typeof readResumeCurrent>[1],
-    ) => ReturnType<typeof readResumeCurrent>;
+    readCurrent: ReadCurrent;
     readInteractionStates: () => Promise<
       (toolCallId: string) => ApprovalLedgerInput["interactionState"]
     >;
   },
-  input: Pick<
-    FoldInput,
-    "ledger" | "fixedTexts" | "maxBytes" | "adoptedCreateIds"
-  > & {
-    projectId: string;
-    checkpoint: Omit<AgentRunCheckpointV1, "phase"> &
-      Pick<FoldInput["checkpoint"], "phase">;
-  },
+  input: SourceInput &
+    Pick<FoldInput, "fixedTexts" | "maxBytes" | "adoptedCreateIds">,
 ): Promise<
   | {
       kind: "ok";
@@ -67,12 +68,55 @@ export async function assembleBatchResume(
     }
   | ReturnType<typeof stop>
 > {
+  const sources = await judgeBatchSources(deps.readCurrent, input);
+  if (sources.kind === "stop") return sources;
+  const { checkpoint, tools, strippedToolCallIds } = sources;
   const { projectId, ledger, fixedTexts, maxBytes } = input;
-  // 台帳の検査でも fold と同じく、承認待ちは途中バッチとして扱う。
+  const interactionState = await deps.readInteractionStates();
+  const actions = reconcileApprovalLedger(
+    Array.from(tools.values(), (entry) => ({
+      ...entry,
+      interactionState: interactionState(entry.toolCallId),
+    })),
+  );
+  const judgement: ResumeJudgement =
+    strippedToolCallIds.length > 0
+      ? { kind: "strip", toolCallIds: strippedToolCallIds }
+      : { kind: "continue" };
+  const folded = foldBatchResume({
+    adoptedCreateIds: input.adoptedCreateIds,
+    checkpoint,
+    ledger,
+    projectId,
+    actions,
+    judgement,
+    fixedTexts,
+    maxBytes,
+  });
+  if (folded.kind === "stop") return stop(folded.reason);
+  // fold は最後の未完了 batch だけのカードを見る。履歴を含む plan でも一意か確かめる。
+  const reissues = actions.filter(({ action }) => action === "reissue_card");
+  const reissueCardToolCallId =
+    folded.hasReissueCard && reissues.length === 1
+      ? reissues[0].toolCallId
+      : null;
+  return { ...folded, reissueCardToolCallId, strippedToolCallIds };
+}
+
+export async function judgeBatchSources(
+  readCurrent: ReadCurrent,
+  input: SourceInput,
+) {
+  const { projectId, ledger } = input;
+  // 承認・質問の待ちでは、最後の応答の道具にまだ結果がない。
+
   const checkpoint: AgentRunCheckpointV1 = {
     ...input.checkpoint,
     phase:
-      input.checkpoint.phase === "approval" ? "batch" : input.checkpoint.phase,
+      input.checkpoint.phase === "approval" ||
+      input.checkpoint.phase === "question"
+        ? "batch"
+        : input.checkpoint.phase,
   };
   const { conversation } = checkpoint;
   const pending =
@@ -128,7 +172,7 @@ export async function assembleBatchResume(
           },
           current: new Map(),
         }
-      : await deps.readCurrent({ projectId, exposure, basis });
+      : await readCurrent({ projectId, exposure, basis });
   if (snapshot.kind === "unverifiable") return stop("unverifiable");
 
   const visibility = judgeResume(exposure, snapshot.now);
@@ -176,33 +220,12 @@ export async function assembleBatchResume(
     return stop("strip_on_non_read");
   }
 
-  const interactionState = await deps.readInteractionStates();
-  const actions = reconcileApprovalLedger(
-    Array.from(tools.values(), (entry) => ({
-      ...entry,
-      interactionState: interactionState(entry.toolCallId),
-    })),
-  );
-  const judgement: ResumeJudgement =
-    strippedToolCallIds.length > 0
-      ? { kind: "strip", toolCallIds: strippedToolCallIds }
-      : { kind: "continue" };
-  const folded = foldBatchResume({
-    adoptedCreateIds: input.adoptedCreateIds,
+  return {
+    kind: "ok" as const,
     checkpoint,
-    ledger,
-    projectId,
-    actions,
-    judgement,
-    fixedTexts,
-    maxBytes,
-  });
-  if (folded.kind === "stop") return stop(folded.reason);
-  // fold は最後の未完了 batch だけのカードを見る。履歴を含む plan でも一意か確かめる。
-  const reissues = actions.filter(({ action }) => action === "reissue_card");
-  const reissueCardToolCallId =
-    folded.hasReissueCard && reissues.length === 1
-      ? reissues[0].toolCallId
-      : null;
-  return { ...folded, reissueCardToolCallId, strippedToolCallIds };
+    tools,
+    strippedToolCallIds,
+    exposure,
+    snapshot,
+  };
 }

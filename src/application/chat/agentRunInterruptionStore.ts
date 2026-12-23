@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type {
   AgentRunInterruptedStatus,
   AgentRunResumeRequests,
+  InterruptedSaveScope,
 } from "@/../electron/shared/agentRunResumeWire";
 import {
   canScheduleQuiescenceMutation,
@@ -59,6 +60,7 @@ interface AgentRunInterruptionState {
     run: AgentRunInterruptedStatus,
     targetIsCurrent?: () => boolean,
     cut?: AgentRunHistoryCut,
+    confirmedScope?: InterruptedSaveScope,
   ) => Promise<
     | boolean
     | "profile_restricted"
@@ -238,7 +240,7 @@ export function observeInterruptedRuns(
         });
       }
     },
-    async retrySave(selection, run, targetIsCurrent, cut) {
+    async retrySave(selection, run, targetIsCurrent, cut, confirmedScope) {
       const isCurrent = () =>
         useAgentRunInterruptionStore.getState().selection === selection &&
         isCurrentWorkspaceIdentity(selection.workspace) &&
@@ -321,17 +323,27 @@ export function observeInterruptedRuns(
             canEdit: cut?.canEdit,
             prepareDraft: cut?.prepareDraft,
             confirmed: targetIsCurrent !== undefined,
+            confirmedScope,
             canWrite,
             canConfirmSavedUser: () => getCurrentRun() !== undefined,
             refresh: refreshCurrent,
-            showMessages: (storedMessages, saved) => {
+            showMessages: (storedMessages, saved, userOnlyId) => {
               // この操作が保存した行だけを、確認した削除範囲に追加する。
               const persisted = cut ? saved : (storedMessages ?? saved);
               if (!storedMessages && saved.length === 0) return;
               const storedIds = new Set(persisted.map(({ id }) => id));
+              const displayed = get().messages;
               const messages = [
                 ...persisted,
-                ...get().messages.filter(({ id }) => !storedIds.has(id)),
+                ...displayed.filter(({ id, role }, index) => {
+                  if (storedIds.has(id)) return false;
+                  // 中断した依頼の直後に画面だけに残った返答を、次の送信に混ぜない。
+                  return (
+                    !userOnlyId ||
+                    role !== "assistant" ||
+                    displayed[index - 1]?.id !== userOnlyId
+                  );
+                }),
               ].sort((left, right) =>
                 left.createdAt < right.createdAt
                   ? -1

@@ -9,7 +9,10 @@ import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
 import { ReadFailure } from "./agentRunInterrupted.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
-import { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import {
+  assembleBatchResume,
+  judgeBatchSources,
+} from "./agentRunResumeAssemble.js";
 import * as resumeContent from "./agentRunResumeContent.js";
 import * as toolKinds from "./agentRunToolKind.js";
 
@@ -311,6 +314,35 @@ it.each([
   expect(state.deps.readCurrent).toHaveBeenCalledTimes(reads[0]);
   expect(state.deps.readInteractionStates).toHaveBeenCalledTimes(reads[1]);
 });
+
+it.each(["always", "hidden"])(
+  "道具のない最終応答も、注入した項目の現在の公開設定で判定する（%s）",
+  async (contextMode) => {
+    const { deps, input } = fixture();
+    const { checkpoint } = input;
+    checkpoint.phase = "terminal";
+    checkpoint.injection = { items: [exposedEntry], unrecorded: false };
+    checkpoint.conversation[0].toolUseIds = [];
+    checkpoint.conversation[0].results = [];
+    deps.readCurrent.mockResolvedValue({
+      kind: "ok",
+      now: { ...now, entries: [{ ...entryNow, contextMode }] },
+      current: new Map(),
+    });
+    await expect(
+      judgeBatchSources(deps.readCurrent, {
+        projectId: input.projectId,
+        checkpoint,
+        ledger: [],
+      }),
+    ).resolves.toMatchObject(
+      contextMode === "hidden"
+        ? { kind: "stop", reason: "blocked_hidden" }
+        : { kind: "ok", strippedToolCallIds: [] },
+    );
+    expect(deps.readCurrent).toHaveBeenCalledOnce();
+  },
+);
 
 it.each(["update_foreshadow", "ask_user", "run_app_command"])(
   "read 以外の %s の非空露出は、現在版を読まず結果ごと拒む",

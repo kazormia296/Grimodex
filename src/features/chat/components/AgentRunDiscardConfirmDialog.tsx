@@ -16,6 +16,7 @@ export default function AgentRunDiscardConfirmDialog({
   entry,
   savingStoppedTurn,
   savesRequest,
+  keepsReply,
   losesResume,
   losesRequest,
   answer,
@@ -46,7 +47,16 @@ export default function AgentRunDiscardConfirmDialog({
                 )}
             {!savingStoppedTurn &&
               losesRequest === undefined &&
-              savesRequest && <> {t("agentRunInterrupt.keepsRequest")}</>}
+              savesRequest && (
+                <>
+                  {" "}
+                  {t(
+                    keepsReply
+                      ? "agentRunInterrupt.keepsReply"
+                      : "agentRunInterrupt.keepsRequest",
+                  )}
+                </>
+              )}
             {discard && <> {t("agentRunInterrupt.discardNotice")}</>}
           </DialogDescription>
         </DialogHeader>

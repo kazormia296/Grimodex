@@ -92,6 +92,50 @@ export async function readBatchResumeStatus(
   return result.kind === "candidate";
 }
 
+export function verifyBatchRecords(
+  runId: string,
+  state: Extract<
+    Awaited<ReturnType<typeof readInterruptedOrigin>>,
+    { checkpoint: unknown }
+  >,
+) {
+  const ledger = parseAgentRunLedger(state.ledger);
+  if (!ledger) return unavailable();
+  // 固定文の形だけでは出所が分からない。採用行があれば run とその call も digest に照合する。
+  const checkpoint = state.checkpoint as Checkpoint;
+  const calls = fixedCreateCallIds(checkpoint, ledger);
+  const plainDigest = sha256Hex(canonicalJson(checkpoint));
+  if (bindAdoptedCreateDigest(plainDigest, runId, calls) !== state.digest) {
+    if (calls.length && plainDigest === state.digest)
+      return stop("records_incomplete");
+    return unavailable();
+  }
+  return { kind: "verified" as const, checkpoint, ledger, calls };
+}
+
+export function currentReader(
+  reader: Reader,
+  backend: Pick<Backend, "dbExecute">,
+  check: () => void = reader.check,
+): Parameters<typeof assembleBatchResume>[0]["readCurrent"] {
+  return async (input) =>
+    (await import("./agentRunResumeNow.js")).readResumeCurrent(
+      {
+        identity: reader.context.callerIdentity,
+        dbExecute: (...args) => reader.read(() => backend.dbExecute(...args)),
+        read: async (start) => {
+          check();
+          try {
+            return await start();
+          } finally {
+            check();
+          }
+        },
+      },
+      input,
+    );
+}
+
 async function readCandidate(
   reader: Reader,
   request: Omit<Request, "fixedTexts">,
@@ -132,18 +176,9 @@ async function readCandidate(
     limits: checkpoint.limits,
   });
   if (!w0) return unavailable();
-  const ledger = parseAgentRunLedger(state.ledger);
-  if (!ledger) return unavailable();
-
-  // 固定文の形だけでは出所が分からない。採用行があれば run とその call も digest に照合する。
-  const verifiedCheckpoint = checkpoint as Checkpoint;
-  const calls = fixedCreateCallIds(verifiedCheckpoint, ledger);
-  const plainDigest = sha256Hex(canonicalJson(checkpoint));
-  if (bindAdoptedCreateDigest(plainDigest, request.runId, calls) !== digest) {
-    if (calls.length && plainDigest === digest)
-      return stop("records_incomplete");
-    return unavailable();
-  }
+  const verified = verifyBatchRecords(request.runId, state);
+  if (verified.kind === "stop") return verified;
+  const { checkpoint: verifiedCheckpoint, ledger, calls } = verified;
   let interactionStateOf:
     | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
     | undefined;
@@ -153,23 +188,7 @@ async function readCandidate(
     await import("./agentRunResumeAssemble.js");
   const assembled = await assemble(
     {
-      readCurrent: async (input) =>
-        (await import("./agentRunResumeNow.js")).readResumeCurrent(
-          {
-            identity: reader.context.callerIdentity,
-            dbExecute: (...args) =>
-              reader.read(() => backend.dbExecute(...args)),
-            read: async (start) => {
-              reader.check();
-              try {
-                return await start();
-              } finally {
-                reader.check();
-              }
-            },
-          },
-          input,
-        ),
+      readCurrent: currentReader(reader, backend),
       readInteractionStates: async () =>
         (interactionStateOf = await readAgentRunInteractionStates(
           {

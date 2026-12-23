@@ -1,7 +1,11 @@
 import { toast } from "sonner";
 import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { listSessions } from "@/features/chat/chatApi";
-import { invokeAgentRunInterruptedStatus } from "@/lib/agentRunResumeApi";
+import type { InterruptedSaveScope } from "@/../electron/shared/agentRunResumeWire";
+import {
+  invokeAgentRunInterruptedContent,
+  invokeAgentRunInterruptedStatus,
+} from "@/lib/agentRunResumeApi";
 import i18next from "@/lib/i18n";
 import {
   confirmAgentRunDiscard,
@@ -103,10 +107,36 @@ export function checkSelectedRun(
       );
     };
     const savingStoppedTurn = run.phase === "waiting_for_save_replay";
+    let confirmedScope: InterruptedSaveScope | undefined;
+    let keepsReply = false;
+    if (!cut && !savingStoppedTurn) {
+      const plan = await invokeAgentRunInterruptedContent({
+        ...selection.request,
+        runId: run.runId,
+        expectedVersion: run.version,
+      });
+      if (!matchesRun() || !isIdle() || isBusy()) return false;
+      if (
+        typeof plan !== "object" ||
+        plan.status !== "found" ||
+        plan.next !== "discard" ||
+        (plan.scope !== "none") !== run.contentAvailable
+      ) {
+        ensureAgentRunInterruptTranslations();
+        toast.error(i18next.t("agentRunInterrupt.requestUnavailable"));
+        return false;
+      }
+      confirmedScope = plan.scope;
+      keepsReply =
+        plan.scope === "user_and_assistant" ||
+        run.savedPendingDiscard ||
+        plan.assistantMessage !== null;
+    }
     const confirm = confirmAgentRunDiscard({
       entry,
       savingStoppedTurn,
       savesRequest: run.contentAvailable,
+      keepsReply,
       losesResume: run.resumable || run.phase === "blocked",
       ...(cut && !savingStoppedTurn
         ? { losesRequest: run.userMessageComplete !== true }
@@ -130,7 +160,7 @@ export function checkSelectedRun(
     if (cut && (!matchesRun() || !isIdle())) return false;
     const result = await store
       .getState()
-      .retrySave(selection, run, canProceed, cut);
+      .retrySave(selection, run, canProceed, cut, confirmedScope);
     if (
       result === "profile_restricted" ||
       result === false ||

@@ -412,6 +412,9 @@ it("Native は削除した露出項目のゴミ箱の可視性を再開判定に
       },
     });
     if (result.kind === "ok") {
+      expect(result.missingExposedEntry === true).toBe(
+        suffix === "malformed" || suffix === "elsewhere-trash",
+      );
       expect(judgeResume(saved, result.now)).toEqual(
         kind === "strip" ? { kind, toolCallIds: [suffix] } : { kind },
       );

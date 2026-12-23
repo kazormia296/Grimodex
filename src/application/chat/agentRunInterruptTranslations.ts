@@ -14,6 +14,7 @@ const translations = {
       discardCancel: "やめる",
       discardAccept: "破棄する",
       keepsRequest: "依頼文は会話に残します。",
+      keepsReply: "依頼文と途中までの返答は会話に残ります。",
       confirmDiscard: {
         send: "中断した実行を破棄してから、送信します。",
         regenerate: "中断した実行を破棄してから、返答を再生成します。",
@@ -103,6 +104,8 @@ const translations = {
       discardCancel: "Cancel",
       discardAccept: "Discard response",
       keepsRequest: "Your request will remain in the conversation.",
+      keepsReply:
+        "Your request and the partial response will remain in the conversation.",
       confirmDiscard: {
         send: "Discard the interrupted run, then send your request.",
         regenerate:

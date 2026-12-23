@@ -75,6 +75,15 @@ const stoppedAssistant = {
   id: "assistant-a",
   createdAt: userMessage.createdAt,
 };
+const partialReply = { ...stoppedAssistant, content: "途中の文\n\n続き" };
+const both = {
+  status: "found",
+  next: "discard",
+  scope: "user_and_assistant",
+  userMessage,
+  assistantMessage: partialReply,
+};
+const userOnly = { ...both, scope: "user_only", assistantMessage: null };
 const status = "agent_run_interrupted_status";
 const content = "agent_run_interrupted_content";
 const close = "agent_run_close_after_preserve";
@@ -139,11 +148,13 @@ function respond(
   closeResult = current.phase === "waiting_for_save_replay"
     ? "finished"
     : "discarded",
+  plan?: object,
 ) {
   mocks.invoke.mockReset().mockImplementation(async (command) => {
     if (command === status) return current;
     if (command === close) return { status: closeResult };
     if (command === content) {
+      if (plan) return plan;
       return {
         status: "found",
         scope: "user_only",
@@ -281,10 +292,80 @@ it.each(entries)("%s は否決すると操作も保存もしない", async (_, k
   await expect(decision).resolves.toBe(false);
   expect(operation).not.toHaveBeenCalled();
   expect(mocks.addMessage).not.toHaveBeenCalled();
-  expect(mocks.invoke.mock.calls.every(([command]) => command === status)).toBe(
-    true,
-  );
+  expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+    status,
+    content,
+  ]);
 });
+
+it.each(entries)("%s の確認で会話に残る内容を区別する", async (_, kind) => {
+  const { start } = await setup();
+  const { useAgentRunInterruptionStore } =
+    await import("./agentRunInterruptionStore");
+  const batch = { ...run, resumeKind: "batch_resume" } as const;
+  const stopped = { ...run, resumable: false, resumeKind: null };
+  const keepsBoth = "依頼文と途中までの返答は会話に残ります。";
+  for (const [state, plan, expected] of [
+    [batch, both, keepsBoth],
+    [batch, { ...userOnly, assistantMessage: stoppedAssistant }, keepsBoth],
+    [
+      { ...stopped, phase: "saved_pending_discard", savedPendingDiscard: true },
+      userOnly,
+      keepsBoth,
+    ],
+    [run, userOnly, "依頼文は会話に残します。"],
+    [
+      { ...stopped, phase: "not_resumable" },
+      userOnly,
+      "依頼文は会話に残します。",
+    ],
+    [
+      { ...stopped, phase: "not_resumable", contentAvailable: false },
+      { ...userOnly, scope: "none", userMessage: null },
+      null,
+    ],
+  ] as const) {
+    respond(state, "discarded", plan);
+    await useAgentRunInterruptionStore.getState().refresh();
+    const decision = start(kind);
+    const dialog = await screen.findByRole("dialog");
+    if (expected) expect(dialog).toHaveTextContent(expected);
+    else expect(dialog).not.toHaveTextContent("依頼文");
+    if (kind !== "discard") {
+      expect(dialog).toHaveAccessibleName("中断した実行の確認");
+      expect(dialog).not.toHaveTextContent("すでに行った書き換え");
+    }
+    fireEvent.click(screen.getByTestId("agent-run-discard-cancel"));
+    await expect(decision).resolves.toBe(false);
+  }
+});
+
+it("依頼文を読めなければ確認を開かない", async () => {
+  respond(run, "discarded", { status: "unavailable" });
+  const { start } = await setup();
+  await expect(start("send")).resolves.toBe(false);
+  expect(mocks.dialogLoaded).not.toHaveBeenCalled();
+  expect(mocks.notify).toHaveBeenCalledWith("依頼文を読み込めませんでした。");
+});
+
+it.each(["非公開", "版", "権限"])(
+  "確認中に%sが変わると保存も破棄もしない",
+  async (change) => {
+    respond(run, "discarded", both);
+    const { start } = await setup();
+    const decision = start("send");
+    const accept = await screen.findByTestId("agent-run-discard-accept");
+    respond(
+      change === "版" ? { ...run, version: 4 } : run,
+      "discarded",
+      change === "権限" ? { status: "refused" } : userOnly,
+    );
+    fireEvent.click(accept);
+    await expect(decision).resolves.toBe(false);
+    expect(mocks.addMessage).not.toHaveBeenCalled();
+    expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === close)).toBe(false);
+  },
+);
 
 it.each(entries)(
   "%s は元の ID で保存し、破棄の成功後に操作する",
@@ -318,6 +399,166 @@ it.each(entries)(
     expect(mocks.invoke.mock.invocationCallOrder[closing]).toBeLessThan(
       operation.mock.invocationCallOrder[0],
     );
+  },
+);
+
+it.each(["新規", "空の予約行", "同じ", "続き", "別"])(
+  "返答が%sのとき保存した行だけを執筆記録に加える",
+  async (mode) => {
+    respond(run, "discarded", both);
+    const old = {
+      ...stoppedAssistant,
+      sessionId: "chat-a",
+      role: "assistant",
+      content:
+        mode === "同じ"
+          ? partialReply.content
+          : mode === "続き"
+            ? "途中の文"
+            : mode === "別"
+              ? "別の文"
+              : "",
+      metadata:
+        mode === "空の予約行"
+          ? null
+          : JSON.stringify({
+              resuming: true,
+              stop_reason: "approval_timeout",
+              tool_calls: ["前の道具"],
+            }),
+      model: "元のモデル",
+      tokensIn: 7,
+      tokensOut: 3,
+    };
+    mocks.listMessages.mockResolvedValue(mode === "新規" ? [] : [old]);
+    const capture = await import("@/features/timelapse/captureChat");
+    const committed: string[] = [];
+    const reserve = vi
+      .spyOn(capture, "reserveChatMessageAdds")
+      .mockImplementation(([event]) => ({
+        commit: () => {
+          committed.push(event.messageId);
+        },
+        discard: vi.fn(),
+      }));
+    try {
+      const { start } = await setup();
+      const decision = start("discard");
+      fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+      await expect(decision).resolves.toBe(true);
+      const write = mode !== "同じ" && mode !== "別";
+      expect(committed).toEqual(
+        write ? [userMessage.id, stoppedAssistant.id] : [userMessage.id],
+      );
+      expect(reserve).toHaveBeenCalledTimes(committed.length);
+      expect(mocks.addMessage).toHaveBeenCalledTimes(committed.length);
+      if (write) {
+        expect(mocks.addMessage).toHaveBeenNthCalledWith(
+          2,
+          "chat-a",
+          "assistant",
+          partialReply.content,
+          {
+            ...stoppedAssistant,
+            replaceReservedAssistant: true,
+            recordTimelapse: false,
+            ...(mode === "続き"
+              ? {
+                  replacePartialAssistant: true,
+                  model: old.model,
+                  tokensIn: 7,
+                  tokensOut: 3,
+                  metadata: JSON.stringify({
+                    tool_calls: ["前の道具"],
+                    stopped: true,
+                  }),
+                }
+              : { metadata: '{"stopped":true}' }),
+          },
+        );
+        expect(reserve.mock.invocationCallOrder[1]).toBeLessThan(
+          mocks.addMessage.mock.invocationCallOrder[1],
+        );
+        const closing = mocks.invoke.mock.calls.findIndex(
+          ([cmd]) => cmd === close,
+        );
+        expect(mocks.addMessage.mock.invocationCallOrder[1]).toBeLessThan(
+          mocks.invoke.mock.invocationCallOrder[closing],
+        );
+      }
+    } finally {
+      reserve.mockRestore();
+    }
+  },
+);
+
+it.each(["返答の書込み", "セッション更新", "破棄"])(
+  "%sで失敗しても同じ行を使い、再試行で執筆記録を二重に加えない",
+  async (failure) => {
+    const capture = await import("@/features/timelapse/captureChat");
+    const committed: string[] = [];
+    const reserve = vi
+      .spyOn(capture, "reserveChatMessageAdds")
+      .mockImplementation(([event]) => ({
+        commit: () => {
+          committed.push(event.messageId);
+        },
+        discard: vi.fn(),
+      }));
+    const rows = new Map();
+    const savedRun: AgentRunInterruptedStatus = {
+      ...run,
+      phase: "saved_pending_discard",
+      resumable: false,
+      resumeKind: null,
+      savedPendingDiscard: true,
+      userMessageComplete: true,
+    };
+    const retry = () =>
+      rows.has(partialReply.id)
+        ? respond(savedRun, "discarded", userOnly)
+        : respond({ ...run, userMessageComplete: true }, "discarded", both);
+    let first = true;
+    mocks.listMessages.mockImplementation(async () => [...rows.values()]);
+    mocks.addMessage.mockImplementation(
+      async (sessionId, role, content, extra) => {
+        const row = { ...extra, sessionId, role, content };
+        if (role === "assistant" && first && failure === "返答の書込み")
+          throw new Error(failure);
+        rows.set(row.id, row);
+        if (role === "assistant" && first && failure === "セッション更新")
+          throw new Error(failure);
+        return row;
+      },
+    );
+    respond(run, "conflict", both);
+    try {
+      const { start } = await setup();
+      const discard = async () => {
+        const decision = start("discard");
+        fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+        return decision;
+      };
+      await expect(discard()).resolves.toBe(false);
+      expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === close)).toBe(
+        failure === "破棄",
+      );
+      expect(committed).toEqual(
+        failure === "返答の書込み"
+          ? [userMessage.id]
+          : [userMessage.id, partialReply.id],
+      );
+      first = false;
+      retry();
+      const { useAgentRunInterruptionStore } =
+        await import("./agentRunInterruptionStore");
+      await useAgentRunInterruptionStore.getState().refresh();
+      await expect(discard()).resolves.toBe(true);
+      expect([...rows.keys()]).toEqual([userMessage.id, partialReply.id]);
+      expect(committed).toEqual([userMessage.id, partialReply.id]);
+    } finally {
+      reserve.mockRestore();
+    }
   },
 );
 
