@@ -344,6 +344,39 @@ describe("executeTool — propose_scene_body staging", () => {
     expect(result.error).toBeUndefined();
   });
 
+  it.each([
+    ["replace", "append"],
+    [undefined, "append"],
+    ["other", "append"],
+    ["insert", "insert"],
+  ] as const)(
+    "本文の提案の種類は追記と挿入だけを送る（%s）",
+    async (mode, expected) => {
+      mockAgentProposeSceneBody.mockClear().mockResolvedValue({
+        stagingId: "stage-1",
+        sceneId: "scene-1",
+        status: "proposed",
+      });
+      const result = await executeTool("propose_scene_body", "call-proposal", {
+        sceneId: "scene-1",
+        text: "New prose",
+        ...(mode !== undefined && { mode }),
+        replaceFrom: 1,
+        replaceTo: 3,
+      });
+      expect(result.error).toBeUndefined();
+      expect(mockAgentProposeSceneBody).toHaveBeenCalledOnce();
+      for (const proposal of [
+        mockAgentProposeSceneBody.mock.calls[0]![0],
+        useProseStagingStore.getState().pending,
+      ]) {
+        expect(proposal.mode).toBe(expected);
+        expect(proposal.replaceFrom).toBeUndefined();
+        expect(proposal.replaceTo).toBeUndefined();
+      }
+    },
+  );
+
   it("passes no requestId to the proposal writer without a grant", async () => {
     mockAgentProposeSceneBody.mockClear().mockResolvedValue({
       stagingId: "stage-1",
