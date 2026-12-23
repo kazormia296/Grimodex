@@ -307,6 +307,7 @@ let writeCount = 0;
 const entryCounts = new Map<string, number>();
 const pendingSelectedRefreshes = new Set<string>();
 let feedLoadFailureNotified = false;
+let selectedRowFailureNotified = false;
 
 function entryCount(id: string): number {
   return entryCounts.get(id) ?? 0;
@@ -321,6 +322,58 @@ function recordRows(entries: CodexEntry[], targets: CodexMatchRow[] = []) {
   const ids = new Set(entries.map(({ id }) => id));
   for (const { id } of targets) ids.add(id);
   for (const id of ids) entryCounts.set(id, entryCount(id) + 1);
+}
+
+/**
+ * 一覧の読込みが三回で反映できなかった後、反映待ちの選択行を 1 行だけ読み直す。
+ * 読んでいる間にその id の回数が変わった時と、読めなかった時は、選択を外す（確認待ちの印は残す）。
+ * 競合の知らせが出ている行は外さない（setSelectedEntry の拒否と同じ）。
+ */
+async function refreshPendingSelectedRow(
+  projectId: string,
+  generation: number,
+  afterWrite: (() => boolean) | undefined,
+): Promise<void> {
+  const selectedId = useCodexStore.getState().selectedEntry?.id;
+  if (!selectedId) return;
+  const stillPending = () =>
+    generation >= lastResetGeneration &&
+    afterWrite?.() !== false &&
+    pendingSelectedRefreshes.has(selectedId) &&
+    useCodexStore.getState().selectedEntry?.id === selectedId;
+  if (!stillPending()) return;
+  const clearSelection = () => {
+    if (!hasExternalEditConflictForId(selectedId)) {
+      useCodexStore.setState({ selectedEntry: null });
+    }
+  };
+  const start = entryCount(selectedId);
+  let row: CodexEntry | undefined;
+  try {
+    row = await getCodexEntry(projectId, selectedId);
+  } catch (error) {
+    if (!stillPending()) return;
+    clearSelection();
+    if (!selectedRowFailureNotified) {
+      selectedRowFailureNotified = true;
+      toast.error(i18next.t("codex.store.loadFailed"));
+    }
+    debugLog.error(
+      "CodexStore",
+      "selected row refresh failed",
+      errorDetail(error),
+    );
+    return;
+  }
+  if (!stillPending()) return;
+  if (!row || entryCount(selectedId) !== start) {
+    clearSelection();
+    return;
+  }
+  pendingSelectedRefreshes.delete(selectedId);
+  selectedRowFailureNotified = false;
+  recordRows([row]);
+  useCodexStore.setState({ selectedEntry: row });
 }
 
 async function readCurrentEntries<T>(
@@ -549,6 +602,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           if (start !== writeCount) continue;
           recordRows(entries, completionTargets);
           if (forFeed) feedLoadFailureNotified = false;
+          selectedRowFailureNotified = false;
           if (selected) pendingSelectedRefreshes.delete(selected.id);
           set({
             entries,
@@ -579,6 +633,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         throw e;
       }
       if (generation === entriesLoadGeneration) set({ isLoading: false });
+      await refreshPendingSelectedRow(projectId, generation, afterWrite);
       exhausted = true;
     })();
     // canonical promise は rejection を保持する。lifecycle はその rejection
@@ -1342,6 +1397,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   resetForProject: () => {
     pendingSelectedRefreshes.clear();
     feedLoadFailureNotified = false;
+    selectedRowFailureNotified = false;
     entriesUseSearch = false;
     lastResetGeneration = ++entriesLoadGeneration;
     entriesLoadTracker.clear();
