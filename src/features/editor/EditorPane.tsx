@@ -89,7 +89,7 @@ import {
   computeTypewriterScrollLeft,
   verticalColumnCenterX,
 } from "@/features/editor/useTypewriterScroll";
-import { rollbackInlineAiSession } from "@/features/editor/inlineAi/useInlineAiDiff";
+import { rollbackActiveInlineAi } from "@/features/editor/inlineAi/useInlineAiDiff";
 import { useEditorPaneInlineAi } from "./inlineAi/useEditorPaneInlineAi";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
@@ -727,10 +727,7 @@ export function EditorPane({
     inlineAiProjectionKeySeenRef.current = inputTargetProjectionKey;
     if (!projectionChanged && inputProjectionReady && editorWritable) return;
 
-    const ai = useInlineAiStore.getState();
-    if (ai.activeEditor === editor && ai.status !== "idle") {
-      rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId);
-    }
+    rollbackActiveInlineAi(editor, inlineAiProjection, projectionChanged);
     setAbInline(null);
     setPaletteOpen(false);
     setPalettePreselect(null);
@@ -849,10 +846,7 @@ export function EditorPane({
   }, [editorWritable, inputProjectionReady]);
   useEffect(() => {
     return () => {
-      const ai = useInlineAiStore.getState();
-      if (ai.status !== "idle" && ai.activeEditor === editor) {
-        rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId);
-      }
+      rollbackActiveInlineAi(editor, inlineAiProjection, true);
     };
     // nodeId も依存に含める: EditorPane は activeTabId 変更で remount せず同じ
     // editor インスタンスに別 doc をロードしうる。通常はナビゲーションガードが
