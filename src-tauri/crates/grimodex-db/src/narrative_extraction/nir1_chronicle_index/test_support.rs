@@ -8,6 +8,44 @@ use serde_json::{json, Value};
 use super::{super::retrieval_admission::ChronicleRetrievalDocument, *};
 use crate::{ai_audit::AppendAiAuditEvent, Database};
 
+pub(in crate::narrative_extraction) struct CleanContextTrace;
+
+impl tracing::field::Visit for CleanContextTrace {
+    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let _ = value;
+    }
+}
+
+impl tracing::Subscriber for CleanContextTrace {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        attributes.record(&mut Self);
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut Self);
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut Self);
+    }
+}
+
+pub(in crate::narrative_extraction) fn read_input_guard(
+    conn: &rusqlite::Connection,
+    project: &str,
+) -> anyhow::Result<String> {
+    input_guard::read(
+        conn,
+        project,
+        &mut super::super::nir1_entity_relation_index::NeverStopGraphWorkControl,
+    )
+}
+
 pub(crate) struct Fixture {
     pub db: Database,
     pub runtime: NirChronicleIndexRuntime,

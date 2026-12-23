@@ -7179,6 +7179,81 @@ mod tests {
         db
     }
 
+    #[cfg(any())]
+    #[test]
+    fn codex_context_record_is_verified_without_reading_its_text() -> anyhow::Result<()> {
+        use crate::narrative_extraction::{
+            codex_context::{
+                clear_codex_context_for_run,
+                tests::{assert_clean, markers, seed_record},
+            },
+            material_membership_root::verified_run_artifacts_for_test,
+            nir1_chronicle_index::test_support::{read_input_guard, CleanContextTrace},
+            repository::CODEX_CONTEXT_RECORD,
+        };
+
+        let _log = tracing::subscriber::set_default(CleanContextTrace);
+        let db = current_schema_db();
+        let project = "project-1";
+        let run = "context-history";
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id) VALUES ('entry', ?1)",
+                [project],
+            )?;
+            Ok(())
+        })?;
+        seed_record(&db, project, run, "entry")?;
+        db.with_conn(|conn| {
+            for marker in markers() {
+                assert!(conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM narrative_codex_context_texts
+                       WHERE run_id = ?1 AND (field_text = ?2 OR field_digest = ?2))",
+                    params![run, marker],
+                    |row| row.get::<_, bool>(0),
+                )?);
+            }
+            Ok(())
+        })?;
+        let read = || {
+            db.with_conn_mut(|conn| {
+                conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                    AuthAction::Read {
+                        table_name:
+                            "narrative_codex_context_texts" | "narrative_codex_context_clear_marks",
+                        ..
+                    } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }))?;
+                let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+                let artifacts = verified_run_artifacts_for_test(&tx, run)?;
+                let record = artifacts
+                    .iter()
+                    .find(|artifact| artifact.artifact_kind == CODEX_CONTEXT_RECORD)
+                    .expect("verified context record");
+                let source = durable_edge_artifact_source_input(
+                    &tx,
+                    project,
+                    &format!("artifact:{}", record.artifact_id),
+                )?;
+                assert_eq!(source["artifactKind"], CODEX_CONTEXT_RECORD);
+                assert_eq!(source["payloadDigest"], record.digest);
+                let guard = read_input_guard(&tx, project)?;
+                let digest = durable_graph_state_digest(&mut tx, project)?;
+                tx.rollback()?;
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                let inputs = serde_json::to_vec(&(artifacts, source, guard, digest))?;
+                assert_clean(&inputs);
+                Ok(inputs)
+            })
+            .inspect_err(|error| assert_clean(format!("{error:#}").as_bytes()))
+        };
+        let before = read()?;
+        clear_codex_context_for_run(&db, project, run)?;
+        assert_eq!(read()?, before);
+        Ok(())
+    }
+
     // -- rotate_epoch_for_restore_in_tx -----------------------------------
 
     #[test]
