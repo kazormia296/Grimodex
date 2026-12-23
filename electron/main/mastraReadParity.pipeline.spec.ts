@@ -35,7 +35,6 @@
 // golden's bytes cannot drift from the renderer's.
 //
 // The real addon is needed, so only `vitest.electron-native.config.ts` runs it.
-import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -118,6 +117,7 @@ import { codexEntries } from "../shared/readDomain/db/schema.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createMainTypedReads } from "./mastraRead/typed.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -296,7 +296,7 @@ async function startSeededWorkspace(
   // Before the workspace is opened: the generic SQL may not create a project
   // row (`PROTECTED_WRITER_SQL`, writer `project.lifecycle`), so the seed is
   // written from a separate process, as `d2aChatWriters.pipeline.spec.ts` does.
-  insertSeedFromAnotherProcess(seeded.path, root, extraStatements);
+  await insertSeedFromAnotherProcess(seeded.path, root, extraStatements);
   ok(await route("open_workspace", { path: seeded.path }));
   const dbExecute = vi.fn((...args: Parameters<NapiBackendLike["dbExecute"]>) =>
     backend.dbExecute(...args),
@@ -315,54 +315,57 @@ async function startSeededWorkspace(
 /**
  * PR-0's seed, as the renderer's harness inserts it into sql.js: one INSERT per
  * row, the tables in the seed's (foreign-key) order, in one transaction, from a
- * separate process (`node:sqlite`) on the workspace's database file. The rows
+ * separate process (`openSqliteInChildProcess`) on the workspace's database file. The rows
  * are passed as a JSON file (the seed is larger than an argument may be).
  */
-function insertSeedFromAnotherProcess(
+async function insertSeedFromAnotherProcess(
   workspacePath: string,
   scratchDirectory: string,
   extraStatements: ReadonlyArray<{
     sql: string;
     params: ReadonlyArray<string | number | null>;
   }>,
-): void {
+): Promise<void> {
   const seedFile = path.join(scratchDirectory, "legacy-read-seed.json");
   writeFileSync(seedFile, JSON.stringify(LEGACY_READ_SEED));
   const extraFile = path.join(scratchDirectory, "extra-statements.json");
   writeFileSync(extraFile, JSON.stringify(extraStatements));
-  const script = `
-const { DatabaseSync } = require("node:sqlite");
-const { readFileSync } = require("node:fs");
-const db = new DatabaseSync(process.argv[1]);
-db.exec("PRAGMA busy_timeout = 10000");
-db.exec("BEGIN");
-for (const { table, rows } of JSON.parse(readFileSync(process.argv[2], "utf8"))) {
-  for (const row of rows) {
-    const columns = Object.keys(row);
-    db.prepare(
-      "INSERT INTO " + table + " (" + columns.join(", ") + ") VALUES (" +
-        columns.map(() => "?").join(", ") + ")",
-    ).run(...columns.map((c) => row[c]));
-  }
-}
-for (const { sql, params } of JSON.parse(readFileSync(process.argv[3], "utf8"))) {
-  db.prepare(sql).run(...params);
-}
-db.exec("COMMIT");
-db.close();
-`;
-  execFileSync(
-    process.execPath,
-    [
-      "--no-warnings",
-      "-e",
-      script,
-      path.join(workspacePath, "grimodex.db"),
-      seedFile,
-      extraFile,
-    ],
-    { encoding: "utf8", timeout: 60_000 },
+  const seed = JSON.parse(readFileSync(seedFile, "utf8")) as Array<{
+    table: string;
+    rows: Array<Record<string, string | number | null>>;
+  }>;
+  const extra = JSON.parse(readFileSync(extraFile, "utf8")) as Array<{
+    sql: string;
+    params: Array<string | number | null>;
+  }>;
+  const db = await openSqliteInChildProcess(
+    path.join(workspacePath, "grimodex.db"),
   );
+  try {
+    await db.exec("BEGIN");
+    for (const { table, rows } of seed) {
+      for (const row of rows) {
+        const columns = Object.keys(row);
+        await db
+          .prepare(
+            "INSERT INTO " +
+              table +
+              " (" +
+              columns.join(", ") +
+              ") VALUES (" +
+              columns.map(() => "?").join(", ") +
+              ")",
+          )
+          .run(...columns.map((c) => row[c]));
+      }
+    }
+    for (const { sql, params } of extra) {
+      await db.prepare(sql).run(...params);
+    }
+    await db.exec("COMMIT");
+  } finally {
+    await db.close();
+  }
 }
 
 interface GoldenCase {
@@ -1051,18 +1054,18 @@ describe("main's typed reads against the real Native addon: the shape the later 
     );
 
     // A separate writer advances one parent after the model-visible read.
-    execFileSync(process.execPath, [
-      "--no-warnings",
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-       const db = new DatabaseSync(process.argv[1]);
-       db.prepare("UPDATE foreshadows SET title = ?, version = version + 1 WHERE project_id = ? AND id = ? AND version = 7").run(...process.argv.slice(2));
-       db.close();`,
+    const separateWriter = await openSqliteInChildProcess(
       path.join(ws.workspacePath, "grimodex.db"),
-      "改題後",
-      MAIN,
-      "fs-2",
-    ]);
+    );
+    try {
+      await separateWriter
+        .prepare(
+          "UPDATE foreshadows SET title = ?, version = version + 1 WHERE project_id = ? AND id = ? AND version = 7",
+        )
+        .run("改題後", MAIN, "fs-2");
+    } finally {
+      await separateWriter.close();
+    }
     const afterEdit = (await reads.foreshadowOpen({
       projectId: MAIN,
     })) as ForeshadowWire;

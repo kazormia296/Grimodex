@@ -1,6 +1,4 @@
-import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { closeSync, openSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -28,6 +26,7 @@ import { agentToolInputDigest } from "./agentToolInputDigest.js";
 import { registerIpcRouter } from "./ipc.js";
 import { createKeyStore } from "./keyStore.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const ipc = vi.hoisted(() => ({
   getWindow: vi.fn(),
@@ -96,38 +95,31 @@ type Statement = {
   params: (string | number)[];
   mode?: "all" | "get";
 };
-function fixtureSql<T>(file: string, ...statements: Statement[]): T {
+async function fixtureSql<T>(
+  file: string,
+  ...statements: Statement[]
+): Promise<T> {
   // Claim の試験と同じく SQLite のハンドルを Native と別プロセスに置く。
-  const outputPath = path.join(path.dirname(file), "fixture-query-output.json");
-  const output = openSync(outputPath, "w");
+  const db = await openSqliteInChildProcess(file, { requestTimeoutMs: 15_000 });
   try {
-    execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        `
-      const { DatabaseSync } = require("node:sqlite");
-      const db = new DatabaseSync(process.argv[1]);
-      db.exec("PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; BEGIN");
-      const results = JSON.parse(process.argv[2]).map(({ sql, params, mode = "run" }) =>
-        db.prepare(sql)[mode](...params));
-      db.exec("COMMIT");
-      db.close();
-      process.stdout.write(JSON.stringify(results));
-    `,
-        file,
-        JSON.stringify(statements),
-      ],
-      {
-        stdio: ["ignore", output, "inherit"],
-        timeout: 15_000,
-      },
-    );
+    await db.exec("PRAGMA foreign_keys = ON; BEGIN");
+    const results: unknown[] = [];
+    for (const { sql, params, mode = "run" } of statements) {
+      const statement = db.prepare(sql);
+      results.push(
+        mode === "all"
+          ? await statement.all(...params)
+          : mode === "get"
+            ? await statement.get(...params)
+            : await statement.run(...params),
+      );
+    }
+    await db.exec("COMMIT");
+    // 結果は従来どおり JSON の形を通す（行のない get は null）。
+    return JSON.parse(JSON.stringify(results)) as T;
   } finally {
-    closeSync(output);
+    await db.close();
   }
-  return JSON.parse(readFileSync(outputPath, "utf8")) as T;
 }
 
 async function openRunFixture(state: "rejected" | "superseded" | "pending") {
@@ -158,7 +150,7 @@ async function openRunFixture(state: "rejected" | "superseded" | "pending") {
   const projectId = "test-project";
   const chatSessionId = "chat";
   const file = path.join(workspace, "grimodex.db");
-  fixtureSql(
+  await fixtureSql(
     file,
     {
       sql: "INSERT INTO projects (id, title, ai_policy) VALUES (?, ?, ?)",
@@ -348,8 +340,8 @@ async function openRunFixture(state: "rejected" | "superseded" | "pending") {
     recorder.interruptSender(sender.id, "renderer_lost"),
   ).resolves.toEqual([]);
 
-  const snapshot = () => {
-    const [run, interactions] = fixtureSql<
+  const snapshot = async () => {
+    const [run, interactions] = await fixtureSql<
       [
         {
           status: string;
@@ -465,7 +457,7 @@ it.each(["rejected", "superseded"] as const)(
   "%s／実行失敗の回を固定の結果で再開する",
   async (state) => {
     const f = await openRunFixture(state);
-    const { run, interactions, ledger } = f.snapshot();
+    const { run, interactions, ledger } = await f.snapshot();
     expect(interactions).toMatchObject([
       state === "rejected"
         ? { status: "resolved", resolution: "rejected" }
@@ -487,9 +479,9 @@ it.each([false, true])(
   "対象が変わった ACK はカードを開かずに中断へ戻す（無効化失敗: %s）",
   async (invalidateFails) => {
     const f = await openRunFixture("pending");
-    const before = f.snapshot();
+    const before = await f.snapshot();
     const request = f.request(before.run.version, 1);
-    f.changeTarget();
+    await f.changeTarget();
     await expect(f.invoke(resume, request)).resolves.toMatchObject({
       ok: true,
       value: {
@@ -498,7 +490,7 @@ it.each([false, true])(
         version: request.expectedVersion + 1,
       },
     });
-    const claimed = f.snapshot();
+    const claimed = await f.snapshot();
     expect(claimed.run.status).toBe("waiting_approval");
     expect(claimed.interactions).toMatchObject([{ status: "pending" }]);
     const invalidate = vi.spyOn(f.native, "agentRunInvalidateApproval");
@@ -508,7 +500,7 @@ it.each([false, true])(
       invalidate.mockRejectedValueOnce(new Error("テストの無効化失敗"));
 
     await expect(f.ack(request)).resolves.toEqual(unrecorded);
-    const interrupted = f.snapshot();
+    const interrupted = await f.snapshot();
     expect(interrupted.run).toMatchObject({
       status: "interrupted",
       checkpoint_step: claimed.run.checkpoint_step,

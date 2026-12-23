@@ -108,11 +108,16 @@ test("hosted CI runs automatically on PRs, master pushes, and nightly", async ()
   );
 });
 
-test("only superseded PR runs are cancelled", async () => {
+test("running CI is cancelled only for superseded PR heads", async () => {
   const ci = await readWorkflow(".github/workflows/ci.yml");
 
-  assert.match(ci.concurrency.group, /github\.event\.pull_request\.number/);
-  assert.match(ci.concurrency.group, /github\.run_id/);
+  // Master pushes share one group (the newest waiting run is kept). A release
+  // call from a tag push, schedule and dispatch fall through to run_id.
+  assert.equal(
+    ci.concurrency.group,
+    "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master-push') || github.run_id }}",
+  );
+  assert.equal(ci.concurrency.queue, undefined);
   assert.equal(
     ci.concurrency["cancel-in-progress"],
     "${{ github.event_name == 'pull_request' }}",
@@ -382,7 +387,10 @@ test("registered CI exposes only opt-in canonical source contracts without gener
     // rust-aggregate it is skipped when its first child is (frontend lane off, docs-only pull request).
     const aggregateGuard = id === "frontend" ? /^!cancelled\(\) && \((.+)\) && needs\.frontend-static\.result != 'skipped'$/su.exec(unwrapIf(job.if)) : null;
     if (id === "frontend") assert.ok(aggregateGuard, "frontend aggregate must run after a failed split job");
-    assert.equal(aggregateGuard ? aggregateGuard[1] : unwrapIf(gate.gated ? gate.original : job.if), unwrapIf(PRODUCT_JOURNEY_JOB_IDS.includes(id) || id === "changes"
+    // The Browser aggregate follows the same shape over its matrix of shards.
+    const shardGuard = id === "browser" ? /^!cancelled\(\) && \((.+)\) && needs\.browser-shard\.result != 'skipped'$/su.exec(unwrapIf(job.if)) : null;
+    if (id === "browser") assert.ok(shardGuard, "Browser aggregate must run after a failed shard");
+    assert.equal((aggregateGuard ?? shardGuard) ? (aggregateGuard ?? shardGuard)[1] : unwrapIf(gate.gated ? gate.original : job.if), unwrapIf(PRODUCT_JOURNEY_JOB_IDS.includes(id) || id === "changes"
       ? `\${{ !inputs.source_focused && !inputs.source_canonical_contracts${canonicalExclusion}${independentExclusion} }}`
       : id === "electron-native"
         ? `\${{ inputs.canonical_profile == 'native-development-build' || inputs.canonical_profile == 'native-development-tests' || inputs.canonical_profile == 'native-release-static' || inputs.canonical_profile == 'native-release-tests' || inputs.canonical_profile == 'native-licensed-mcp' || (${ordinaryCondition}) }}`
@@ -796,10 +804,10 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   const value = (expression, inputs, event = "workflow_dispatch", changes = {}) => evaluateIf(expression, { inputs, event, changes });
   const defaults = Object.fromEntries(Object.entries(dispatch).map(([name, input]) => [name, input.default ?? ""]));
   const ordinary = Object.keys(ci.jobs).filter((id) => id !== "canonical" && id !== "existing-os-suitability");
-  // 20 product jobs (`frontend` is an aggregate over frontend-static and
-  // frontend-unit), the shared Rust aggregate (the required check name of the
+  // 22 product jobs (`frontend` is an aggregate over frontend-static and
+  // frontend-unit, `browser` over the `browser-shard` matrix), the shared Rust aggregate (the required check name of the
   // three `rust` shards) and the pull-request `changes` job.
-  assert.equal(ordinary.length, 22);
+  assert.equal(ordinary.length, 24);
   const admitted = (inputs, event, changes) => Object.entries(ci.jobs).filter(([, job]) => value(job.if, inputs, event, changes)).map(([id]) => id);
   assert.deepEqual(admitted(defaults), ordinary);
   assert.deepEqual(admitted({ product_journey_mode: "all" }, "workflow_call"), ordinary);
@@ -819,8 +827,9 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   // Every remaining job keeps its complete commands; the worker matrix is not a new executor.
   const independent = admitted({ ...defaults, independent_gates: true });
   assert.deepEqual(independent, [
-    "quality", "frontend", "frontend-static", "frontend-unit", "lfm-encoder-phase0", "browser", "webgl", "storybook",
+    "quality", "frontend", "frontend-static", "frontend-unit", "lfm-encoder-phase0", "browser-shard", "browser", "webgl", "storybook",
     "security", "electron", "electron-windows-installer-contract",
+    "electron-macos-codex",
     "nir1-c-query-worker",
   ]);
   // Default/reusable callers also reach the deferred jobs: protect all owners.
@@ -942,7 +951,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.equal(workers.steps.length, 13);
   assert.deepEqual(workers.steps.slice(2, 4).map((step) => step.uses), [
     "dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8",
-    "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266",
+    "Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926",
   ]);
   assert.deepEqual(workers.steps[2].with, { toolchain: "stable" });
   assert.deepEqual(workers.steps[3].with, { workspaces: "src-tauri" });
@@ -2450,7 +2459,7 @@ test("native allocation connects only the existing compile consumer and preserve
     (r) => { r.stages["electron-native"].commands.push(r.stages["electron-native"].commands[0]); },
   ]) { const changed = structuredClone(registry); change(changed); assert.throws(() => nativePrerequisites(changed), /unchanged compile-only native Full tuple/u); }
   const ci = await readWorkflow(".github/workflows/ci.yml"), job = ci.jobs["electron-native"];
-  const cache = job.steps.find(({ uses }) => uses === "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266");
+  const cache = job.steps.find(({ uses }) => uses === "Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926");
   assert.deepEqual(cache.with, {
     workspaces: "src-tauri\nelectron/native/grimodex-node\n",
     key: "electron-native",

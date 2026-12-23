@@ -15,14 +15,21 @@ import {
 } from "@/../electron/shared/ipcContract";
 import * as api from "@/features/chat/api";
 import { detectCliBinary } from "@/features/chat/cliApi";
-import { archiveCodexSessionThread } from "@/features/chat/codexAppApi";
+import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
+import {
+  archiveCodexSessionThread,
+  testCodexAppServerConnection,
+} from "@/features/chat/codexAppApi";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "@/features/chat/types";
 import { RuntimeCapabilitiesProvider } from "@/runtime/runtimeCapabilitiesContext";
 import { AiCategory } from "./AiCategory";
 
-vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-i18next")>()),
+  useTranslation: () => ({
+    t: (key: string, options?: { error?: string }) => options?.error ?? key,
+  }),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock("@/features/chat/api", () => ({
@@ -104,6 +111,20 @@ async function renderCategory() {
   await screen.findByRole("button", { name: "settings.ai.autoDetect" });
   loadModels.mockClear();
 }
+
+it("App Server の接続確認で理由に対応する文を表示する", async () => {
+  const [, code, text] = cliFailureCases[2];
+  vi.mocked(testCodexAppServerConnection).mockRejectedValueOnce(
+    new Error(code),
+  );
+  await renderCategory();
+  fireEvent.click(
+    screen.getByRole("button", { name: "settings.ai.codexAppServerTest" }),
+  );
+  await waitFor(() =>
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(text),
+  );
+});
 
 function detectLater() {
   let finish!: (path: string) => void;

@@ -518,7 +518,7 @@ fn storage_strings_round_trip() {
     check_strings!(LinkOutcome,
         Pending => "pending", PendingApproval => "pending_approval", Confirmed => "confirmed",
         Rejected => "rejected", Failed => "failed", Unknown => "unknown", Proposed => "proposed",
-        Applied => "applied",
+        Applied => "applied", Reverted => "reverted",
     );
 }
 

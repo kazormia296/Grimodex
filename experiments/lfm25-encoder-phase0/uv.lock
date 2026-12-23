@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <3.15"
 resolution-markers = [
     "python_full_version >= '3.12' and extra != 'extra-17-grimodex-lfm-eval-cpu' and extra != 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72'",
@@ -43,7 +43,7 @@ version = "4.14.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "idna" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/61/cc/a381afa6efea9f496eff839d4a6a1aed3bfafc7b3ab4b0d1b243a12573dd/anyio-4.14.2.tar.gz", hash = "sha256:cfa139f3ed1a23ee8f88a145ddb5ac7605b8bbfd8592baacd7ce3d8bb4313c7f", size = 260176, upload-time = "2026-07-12T20:29:07.082Z" }
 wheels = [
@@ -152,11 +152,11 @@ nvtx = [
 
 [[package]]
 name = "filelock"
-version = "4.2.7"
+version = "4.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/e0/14/73688a22e91cfcfc6837a011ffa572e2ba3c348765f7bd482d8436fa9b6f/filelock-4.2.7.tar.gz", hash = "sha256:31f6f7e3a8b6f0bd89114d30c5d5218ea1cfb63e5c4aa695b7559314a209bc7f", size = 661450, upload-time = "2026-11-02T16:09:15.119Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/bf/a895b0b8e83d0a64d134f658e393e83998abfc22bbb8b58181ce55268706/filelock-4.3.0.tar.gz", hash = "sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1", size = 742199, upload-time = "2026-11-22T02:15:03.187Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1d/1a/1fcf0d3886bad15b92459a0e529dd86a1ec4d9ef30e789df48044fd3698c/filelock-4.2.7-py3-none-any.whl", hash = "sha256:d08972bbca2b8767ee552aff877b091dd111ffb1d22de7de885766ea7d719d5e", size = 164345, upload-time = "2026-11-02T16:09:13.588Z" },
+    { url = "https://files.pythonhosted.org/packages/68/66/870b527908a06c7ec0e91239bd2c4d0bb22921efd4f915428b4e47d461a6/filelock-4.3.0-py3-none-any.whl", hash = "sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979", size = 244553, upload-time = "2026-11-22T02:15:01.667Z" },
 ]
 
 [[package]]
@@ -297,7 +297,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
+    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'" },
     { name = "httpx" },
     { name = "packaging" },
     { name = "pyyaml" },
@@ -767,8 +767,8 @@ version = "1.24.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "flatbuffers" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
-    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "packaging" },
     { name = "protobuf" },
     { name = "sympy" },
@@ -987,7 +987,7 @@ name = "pytest"
 version = "9.0.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
@@ -1341,7 +1341,7 @@ resolution-markers = [
 ]
 dependencies = [
     { name = "cuda-bindings", marker = "sys_platform == 'linux'" },
-    { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "(sys_platform == 'linux' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
+    { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "(sys_platform == 'linux' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
     { name = "filelock" },
     { name = "fsspec" },
     { name = "jinja2" },
@@ -1404,7 +1404,7 @@ name = "tqdm"
 version = "4.70.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/21/3b/6c24bec5be5e743ffd99576daa5cc077722fc7d5bbc00bd133fa0c698dc6/tqdm-4.70.0.tar.gz", hash = "sha256:55b0b0dbd97462d06ebee91e4dac24ed4d4702be82b24f07e6c1d27e08cea220", size = 795438, upload-time = "2026-07-27T11:33:15.271Z" }
 wheels = [
@@ -1417,8 +1417,8 @@ version = "5.10.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
-    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "packaging" },
     { name = "pyyaml" },
     { name = "regex" },
@@ -1467,7 +1467,7 @@ version = "0.27.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-cu130') or (extra == 'extra-17-grimodex-lfm-eval-cpu' and extra == 'extra-17-grimodex-lfm-eval-rocm72') or (extra == 'extra-17-grimodex-lfm-eval-cu130' and extra == 'extra-17-grimodex-lfm-eval-rocm72')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "rich" },
     { name = "shellingham" },
 ]

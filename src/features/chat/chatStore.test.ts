@@ -8,6 +8,8 @@ import {
   vi,
 } from "vitest";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { generateSessionTitle } from "./chatContentGeneration";
 import {
   __discardPendingCompletedChatTurnsForTests,
@@ -2282,6 +2284,73 @@ describe("useChatStore", () => {
         vi.unstubAllGlobals();
       }
     });
+
+    it.each(["legacy-only", "accepted"])(
+      "再送の capture 中の停止で %s の保存結果を反映する",
+      async (status) => {
+        const previousSettings = useAiSettingsStore.getState().settings;
+        vi.useFakeTimers();
+        const active = configurePlainCaptureTurn();
+        useProjectStore.setState({ currentProjectId: active.projectId });
+        const tree = useTreeStore.getState();
+        vi.mocked(useTreeStore.getState).mockReturnValue({
+          ...tree,
+          projectId: active.projectId,
+        });
+        const pending = deferred<void>();
+        const restore = vi.fn(() => true);
+        let captures = 0;
+        installChatCaptureBridge(async (command, args) => {
+          if (command === "capture_current_chat_input") {
+            if (++captures === 2) {
+              await pending.promise;
+              if (status === "accepted") return captureAcceptedEnvelope(args);
+            }
+            return { ok: true, value: { status: "legacy-only" } };
+          }
+          if (command === "cancel_current_chat_input") {
+            const submission = args?.submission as Record<string, string>;
+            return { ok: true, value: { ...submission, status: "cancelled" } };
+          }
+          return { ok: true, value: [] };
+        });
+        mockStreamError("429");
+        try {
+          await useChatStore.getState().sendMessage("質問A", undefined, {
+            _onCliNoResponse: restore,
+          });
+          await vi.dynamicImportSettled();
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(captures).toBe(2);
+          getActiveTurnStopper()!.stop();
+          expect(restore).not.toHaveBeenCalled();
+          pending.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+          const users = useChatStore
+            .getState()
+            .messages.filter(
+              (message) =>
+                message.role === "user" && message.sessionId === active.id,
+            );
+          expect(users.map((message) => message.content)).toEqual(
+            status === "accepted" ? ["質問A"] : [],
+          );
+          expect(mockAddMessage).not.toHaveBeenCalled();
+          if (status === "accepted") expect(restore).not.toHaveBeenCalled();
+          else
+            expect(restore).toHaveBeenCalledExactlyOnceWith(active.id, {
+              text: "質問A",
+            });
+          expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+        } finally {
+          vi.mocked(useTreeStore.getState).mockReturnValue(tree);
+          vi.clearAllTimers();
+          vi.useRealTimers();
+          useAiSettingsStore.setState({ settings: previousSettings });
+          vi.unstubAllGlobals();
+        }
+      },
+    );
 
     it("preserves the legacy 429 retry after Native reports legacy-only", async () => {
       const previousSettings = useAiSettingsStore.getState().settings;
@@ -6307,6 +6376,7 @@ describe("useChatStore", () => {
       ["license", "after title generation"],
       ["allowed", "completed"],
       ["allowed", "user stop"],
+      ["題の同期の失敗", "completed"],
     ])("Codex title IPC: %s / %s", async (cause, timing) => {
       const { useLicenseStore } = await import("@/features/license/store");
       const { useSettingsStore } =
@@ -6314,7 +6384,10 @@ describe("useChatStore", () => {
       onTestFinished(registerChatTurnContextFixture());
       const actual = await vi.importActual<typeof codexAppApi>("./codexAppApi");
       const sync = vi.mocked(codexAppApi.setCodexSessionThreadName);
-      sync.mockImplementationOnce(actual.setCodexSessionThreadName);
+      const syncFailed = cause === "題の同期の失敗";
+      if (syncFailed)
+        sync.mockRejectedValueOnce(new Error("CLI_CODEX_SIGN_IN_REQUIRED"));
+      else sync.mockImplementationOnce(actual.setCodexSessionThreadName);
       const previousLicense = useLicenseStore.getState();
       const { cache } = useSettingsStore.getState();
       const { settings } = useAiSettingsStore.getState();
@@ -6365,6 +6438,7 @@ describe("useChatStore", () => {
       });
       mockSendCodexAppTurn.mockImplementationOnce(
         async (_payload, callbacks) => {
+          if (syncFailed) vi.spyOn(callbacks, "onError");
           callbacks.onTextDelta("Codex response");
           if (timing === "during reply") revoke();
           if (timing === "user stop") useChatStore.getState().stopGeneration();
@@ -6385,8 +6459,20 @@ describe("useChatStore", () => {
       }
       // The store starts sync without awaiting it. Wait for the real IPC decision.
       await vi.waitFor(() =>
-        expect(sync.mock.settledResults[0]?.type).toBe("fulfilled"),
+        expect(sync.mock.settledResults[0]?.type).toBe(
+          syncFailed ? "rejected" : "fulfilled",
+        ),
       );
+      if (syncFailed) {
+        expect(useChatStore.getState().messages.at(-1)?.content).toBe(
+          "Codex response",
+        );
+        expect(
+          mockSendCodexAppTurn.mock.calls[0][1].onError,
+        ).not.toHaveBeenCalled();
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(toast.warning).not.toHaveBeenCalled();
+      }
       expect(useChatStore.getState().sessions[0]?.title).toBe(
         generated ? "generated title" : question.slice(0, 30),
       );
@@ -9932,6 +10018,75 @@ describe("useChatStore", () => {
         isStreaming: false,
       });
     });
+
+    it.each(["folder", "codex", "snippet"] as const)(
+      "%s の対象を移った後の 429 は元の会話の行に一度保存する",
+      async (scope) => {
+        const restoreContext = registerChatTurnContextFixture();
+        const previousSettings = useAiSettingsStore.getState().settings;
+        const tree = useTreeStore.getState();
+        vi.mocked(useTreeStore.getState).mockReturnValue({
+          ...tree,
+          projectId: session1.projectId,
+          nodes: [{ id: "a", nodeType: "folder", title: "章" }],
+        } as never);
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+          },
+        });
+        const active = {
+          ...session1,
+          nodeId: scope === "folder" ? "a" : null,
+          codexAnchorId: scope === "codex" ? "a" : null,
+          snippetAnchorId: scope === "snippet" ? "a" : null,
+          titleManual: 1,
+        };
+        useChatStore.setState({
+          activeProjectId: active.projectId,
+          activeSessionId: active.id,
+          sessions: [active],
+          chatScope: scope,
+          scopeAnchorId: "a",
+        });
+        const saving = deferred<void>();
+        const restore = vi.fn(() => true);
+        mockAddMessage.mockImplementationOnce(async () => {
+          await saving.promise;
+          return msg1;
+        });
+        mockSendChatMessageStream.mockImplementationOnce(async () => () => {});
+        try {
+          const send = useChatStore.getState().sendMessage("質問A", undefined, {
+            _onCliNoResponse: restore,
+          });
+          await vi.waitFor(() =>
+            expect(mockSendChatMessageStream).toHaveBeenCalledOnce(),
+          );
+          useChatStore.getState().setChatScope(scope, "b");
+          mockSendChatMessageStream.mock.lastCall![2].onError("429");
+          await vi.waitFor(() => expect(mockAddMessage).toHaveBeenCalledOnce());
+          if (scope !== "folder") getActiveTurnStopper()!.stop();
+          saving.resolve();
+          await send;
+          expect(mockAddMessage).toHaveBeenCalledExactlyOnceWith(
+            active.id,
+            "user",
+            "質問A",
+            expect.anything(),
+          );
+          expect(restore).not.toHaveBeenCalled();
+          expect(useChatStore.getState().isRateLimitRetryPending).toBe(false);
+        } finally {
+          saving.resolve();
+          restoreContext();
+          useAiSettingsStore.setState({ settings: previousSettings });
+          vi.mocked(useTreeStore.getState).mockReturnValue(tree);
+        }
+      },
+    );
 
     it("retains a failed anchored stream for its captured scope after switching", async () => {
       const { useTreeStore } = await import("@/features/tree/treeStore");

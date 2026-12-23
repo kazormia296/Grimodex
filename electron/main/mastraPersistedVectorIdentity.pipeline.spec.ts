@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -9,6 +8,7 @@ import type {
   NapiMemoryBackendLike,
   NapiMemoryVectorBackendLike,
 } from "./mastra/napiMemoryBackend.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 
 type BackendType = NapiBackendLike &
@@ -21,40 +21,39 @@ const { Backend } = createRequire(import.meta.url)(
   "../native/grimodex-node/grimodex-node.node",
 ) as { Backend: new (appData: string) => BackendType };
 
-const sqliteProbe = `
-  const { DatabaseSync } = require("node:sqlite");
-  const db = new DatabaseSync(process.argv[1], { readOnly: true });
-  const output = {
-    rows: db.prepare("SELECT m.id, m.role, m.content, p.parts_json AS parts FROM chat_messages m LEFT JOIN mastra_message_parts p ON p.message_id = m.id WHERE m.session_id = ? ORDER BY m.rowid").all(process.argv[2]),
-    vectors: db.prepare("SELECT id, message_id, json_extract(metadata_json, '$.message_id') AS metadata_id, json_extract(metadata_json, '$.role') AS role FROM mastra_memory_vectors").all(),
-    foreignKeyViolations: db.prepare("PRAGMA foreign_key_check").all(),
-  };
-  db.close();
-  process.stdout.write(JSON.stringify(output));
-`;
-function snapshot(workspace: string, threadId: string) {
-  return JSON.parse(
-    execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        sqliteProbe,
-        join(workspace, "grimodex.db"),
-        threadId,
-      ],
-      { encoding: "utf8", timeout: 5000 },
-    ),
-  ) as {
-    rows: { id: string; role: string; content: string; parts: string | null }[];
-    vectors: {
+async function snapshot(workspace: string, threadId: string) {
+  const db = await openSqliteInChildProcess(join(workspace, "grimodex.db"), {
+    readOnly: true,
+    requestTimeoutMs: 5_000,
+  });
+  try {
+    const rows = (await db
+      .prepare(
+        "SELECT m.id, m.role, m.content, p.parts_json AS parts FROM chat_messages m LEFT JOIN mastra_message_parts p ON p.message_id = m.id WHERE m.session_id = ? ORDER BY m.rowid",
+      )
+      .all(threadId)) as {
+      id: string;
+      role: string;
+      content: string;
+      parts: string | null;
+    }[];
+    const vectors = (await db
+      .prepare(
+        "SELECT id, message_id, json_extract(metadata_json, '$.message_id') AS metadata_id, json_extract(metadata_json, '$.role') AS role FROM mastra_memory_vectors",
+      )
+      .all()) as {
       id: string;
       message_id: string;
       metadata_id: string;
       role: string;
     }[];
-    foreignKeyViolations: unknown[];
-  };
+    const foreignKeyViolations = await db
+      .prepare("PRAGMA foreign_key_check")
+      .all();
+    return { rows, vectors, foreignKeyViolations };
+  } finally {
+    await db.close();
+  }
 }
 
 afterAll(async () => {
@@ -307,7 +306,7 @@ it.each([
       expect(model.doGenerateCalls).toHaveLength(useTool ? 2 : 1);
       expect(lookup).toHaveBeenCalledTimes(useTool ? 1 : 0);
 
-      const before = snapshot(workspace, threadId);
+      const before = await snapshot(workspace, threadId);
       const finalAssistants = before.rows.filter(
         ({ role, content }) => role === "assistant" && content.includes(reply),
       );
@@ -362,7 +361,7 @@ it.each([
       ).toBe(true);
 
       await storage.deleteMessages([assistantId]);
-      const after = snapshot(workspace, threadId);
+      const after = await snapshot(workspace, threadId);
       expect(after.rows).toEqual(
         before.rows.filter(({ id }) => id !== assistantId),
       );

@@ -6,6 +6,10 @@ import {
 } from "@/features/tree/noteAiVisibility";
 import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { useCodexStore } from "@/features/codex/codexStore";
+import {
+  isEntryExclusionPending,
+  isEntryUnverified,
+} from "@/features/codex/entryExclusion";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
   isCodexContextModeHiddenFromAi,
@@ -15,7 +19,16 @@ import {
   findEffectiveOverridePhase,
   resolveApplicablePhases,
 } from "@/features/codex/context/resolveApplicablePhases";
+import { getPhase, type CodexEntryPhase } from "@/features/codex/phaseApi";
+import {
+  isPhaseExclusionPending,
+  isPhaseUnverified,
+} from "@/features/codex/phaseExclusion";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import {
+  addInlineAiBodySources,
+  readInlineAiBodySources,
+} from "./inlineAiBodySources";
 import type { DocumentKey } from "../document/documentKey";
 
 export const UNTRACKED_PEER_BODY_SOURCE = "untracked-peer-body";
@@ -65,21 +78,39 @@ export function assertInlineAiPhaseBodyCanSend(
   if (isCodexContextModeHiddenFromAi(contextMode)) {
     blockPhaseBody("inlineAi.entryBodyHidden");
   }
+  if (
+    isEntryExclusionPending(documentKey.id) ||
+    isEntryUnverified(documentKey.id)
+  ) {
+    blockPhaseBody("inlineAi.entryVisibilityUnavailable");
+  }
   if (documentKey.phaseId === null) return;
+  const phase = usePhaseStore
+    .getState()
+    .phasesByEntry[
+      documentKey.id
+    ]?.find(({ id }) => id === documentKey.phaseId);
+  if (!phase || phaseBodyExcluded(phase)) {
+    if (phase?.contextModeOverride === "hidden") {
+      blockPhaseBody("inlineAi.phaseBodyHidden");
+    }
+    blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
+  }
+  if (phase.contentOverride === null) {
+    assertSourcesVisible(captureInlineAiBodySources(documentKey));
+  }
+}
+
+export function captureInlineAiBodySources(
+  documentKey: DocumentKey | null | undefined,
+) {
+  if (documentKey?.kind !== "codex" || documentKey.phaseId === null) return [];
   const { phasesByEntry, sceneTimeIndex, resolutionMode } =
     usePhaseStore.getState();
   const phases = phasesByEntry[documentKey.id] ?? [];
   const phase = phases.find(({ id }) => id === documentKey.phaseId);
-  if (!phase || isUnknownPhaseOverride(phase.contextModeOverride)) {
-    blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
-  }
-  if (phase.contextModeOverride === "hidden") {
-    blockPhaseBody("inlineAi.phaseBodyHidden");
-  }
-  if (phase.contentOverride !== null) return;
+  if (phase?.contentOverride !== null) return [];
 
-  // 編集画面の読み込み（loadCodexDocument）と同じ解決で、表示本文の出所を確かめる。
-  // 先行 Phase から継承した本文が hidden・不明な値の Phase のものなら送らない。
   const resolution = resolveApplicablePhases({
     phases,
     index: sceneTimeIndex,
@@ -87,20 +118,68 @@ export function assertInlineAiPhaseBodyCanSend(
     anchor: { kind: "phase", phaseId: phase.id },
   });
   const source = findEffectiveOverridePhase(resolution, "contentOverride");
-  if (source && isHiddenOrUnknownPhaseOverride(source.contextModeOverride)) {
-    blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
-  }
-
   // 別画面で Phase が変わっても、読み込んだ本文が表示され続けることがある。
-  const loadedSourceId = loadedBodySources.get(documentKey);
-  if (loadedSourceId != null) {
-    const loadedSource = phases.find(({ id }) => id === loadedSourceId);
-    if (
-      !loadedSource ||
-      isHiddenOrUnknownPhaseOverride(loadedSource.contextModeOverride)
-    ) {
+  const loaded = loadedBodySources.get(documentKey);
+  const ids = source ? [source.id] : [];
+  if (loaded != null && loaded !== source?.id) ids.push(loaded);
+  return ids.map((phaseId) => ({ entryId: documentKey.id, phaseId }));
+}
+
+function phaseBodyExcluded(phase: CodexEntryPhase): boolean {
+  return (
+    isHiddenOrUnknownPhaseOverride(phase.contextModeOverride) ||
+    isPhaseExclusionPending(phase.id) ||
+    isPhaseUnverified(phase.id)
+  );
+}
+
+function assertSourcesVisible(ids: ReturnType<typeof readInlineAiBodySources>) {
+  for (const { entryId, phaseId } of ids ?? []) {
+    const phase = usePhaseStore
+      .getState()
+      .phasesByEntry[entryId]?.find(({ id }) => id === phaseId);
+    if (!phase || phaseBodyExcluded(phase)) {
       blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
     }
+  }
+}
+
+export function assertInlineAiBodySourcesCanSend(carrier: object) {
+  assertSourcesVisible(readInlineAiBodySources(carrier));
+}
+
+export function isInlineAiBodySourceBlocked(carrier: object): boolean {
+  try {
+    assertInlineAiBodySourcesCanSend(carrier);
+    return false;
+  } catch (error) {
+    if (error instanceof InlineAiPhaseBodyBlockedError) return true;
+    throw error;
+  }
+}
+
+export async function canReadInlineAiBodySources(
+  carrier: object,
+): Promise<boolean> {
+  try {
+    for (const { entryId, phaseId } of readInlineAiBodySources(carrier) ?? []) {
+      const phase = await getPhase(phaseId);
+      if (
+        !phase ||
+        phase.entryId !== entryId ||
+        isHiddenOrUnknownPhaseOverride(phase.contextModeOverride)
+      )
+        return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function assertInlineAiBodySourcesReadable(carrier: object) {
+  if (!(await canReadInlineAiBodySources(carrier))) {
+    blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
   }
 }
 
@@ -161,6 +240,12 @@ export function bindInlineAiPrompt<T extends object[]>(
   messages: T,
   documentKey: DocumentKey | null,
 ): T {
+  if (readInlineAiBodySources(messages[0]) === undefined) {
+    addInlineAiBodySources(
+      messages[0],
+      captureInlineAiBodySources(documentKey),
+    );
+  }
   promptDocuments.set(messages[0], documentKey);
   return messages;
 }
@@ -174,6 +259,7 @@ export function assertInlineAiPromptCanSend(
     blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
   }
   assertInlineAiPhaseBodyCanSend(documentKey);
+  assertInlineAiBodySourcesCanSend(messages[0]);
 }
 
 export function inlineAiPromptDocument(messages: readonly object[]) {

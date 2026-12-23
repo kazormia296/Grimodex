@@ -119,6 +119,7 @@ import {
   resolveCodexStructureBinding,
   reviseCodexStructureProposal,
   reviseCodexStructureRelation,
+  swapCodexStructureRelationEndpoints,
   startCodexStructureExtraction,
 } from "./codexStructureExtractionApi";
 import {
@@ -3124,6 +3125,529 @@ describe("already-satisfied Relation auto-decision queue", () => {
       .projection?.proposals.find((row) => row.proposalId === "ent-2");
     expect(entity?.revisionId).toBe("rev-e2b");
     expect(entity?.proposal.payload.binding.kind).toBe("bind-existing");
+  });
+
+  describe("判断を記録する編集キュー", () => {
+    type RelationFields = {
+      readonly directionality: "directed" | "symmetric";
+      readonly forwardLabel: string;
+      readonly inverseLabel: string;
+    };
+    const friend: RelationFields = {
+      directionality: "symmetric",
+      forwardLabel: "友人",
+      inverseLabel: "友人",
+    };
+    const comrade: RelationFields = {
+      directionality: "symmetric",
+      forwardLabel: "仲間",
+      inverseLabel: "仲間",
+    };
+    const mentor: RelationFields = {
+      directionality: "directed",
+      forwardLabel: "師匠",
+      inverseLabel: "弟子",
+    };
+
+    const relationRow = (proposalId: string) =>
+      useCodexStructureExtractionStore
+        .getState()
+        .projection!.relationProposals.find(
+          (row) => row.proposalId === proposalId,
+        )!;
+
+    /**
+     * 両端を既存の項目（ne-1 は entry-laika、ne-2 は entry-belka）に結び終えた状態で、確認中の関係
+     * rel-1（ne-1 → ne-2）を `relation` の内容に、登録済みの関係を `registered` の内容にする。
+     */
+    function seedBoundRelation(
+      relation: RelationFields,
+      registered: RelationFields & {
+        readonly fromCodexId: string;
+        readonly toCodexId: string;
+      },
+    ) {
+      seedBindingRematchProjection();
+      const store = useCodexStructureExtractionStore.getState();
+      const projection = store.projection!;
+      store.setProjection({
+        ...projection,
+        existingRelations: projection.existingRelations!.map((row) => ({
+          ...row,
+          ...registered,
+          semanticKey: buildCodexRelationSemanticKey({
+            projectId: projection.projectId,
+            relationType: row.relationType,
+            ...registered,
+          }),
+        })),
+      });
+      store.reviseRelationFields("rel-1", relation);
+      store.resolveBinding("ent-2", {
+        kind: "bind-existing",
+        entityRef: "K0002",
+      });
+      store.updateProposalStatus("ent-2", "approved");
+    }
+
+    it.each([
+      {
+        operation: "編集",
+        seed: () =>
+          seedBoundRelation(comrade, {
+            ...friend,
+            fromCodexId: "entry-laika",
+            toCodexId: "entry-belka",
+          }),
+        edit: () =>
+          reviseCodexStructureRelation({
+            proposalId: "rel-1",
+            patch: { forwardLabel: "友人", inverseLabel: "友人" },
+          }),
+      },
+      {
+        operation: "端点の入れ替え",
+        // 登録済みの関係は rel-1 と逆向き。
+        seed: () =>
+          seedBoundRelation(mentor, {
+            ...mentor,
+            fromCodexId: "entry-belka",
+            toCodexId: "entry-laika",
+          }),
+        edit: () =>
+          swapCodexStructureRelationEndpoints({ proposalId: "rel-1" }),
+      },
+    ])(
+      "関係の$operationで登録済みの関係に一致したら、編集後の revision に判断を記録し、次の編集も完了する",
+      async ({ seed, edit }) => {
+        seed();
+        expect(relationRow("rel-1").applicability).toBe("applicable");
+        appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-rel-2" });
+
+        await expect(edit()).resolves.toBeUndefined();
+
+        expect(appendDecisionMock).toHaveBeenCalledTimes(1);
+        expect(appendDecisionMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            proposalId: "rel-1",
+            revisionId: "rev-rel-2",
+            decision: "deferred",
+            decisionJson: {
+              reason: "already-satisfied",
+              existingRelationRef: "R0001",
+            },
+          }),
+        );
+        expect(relationRow("rel-1")).toMatchObject({
+          applicability: "already-satisfied",
+          revisionId: "rev-rel-2",
+        });
+
+        // 一致した関係は編集を受け付けないので、次の編集はその理由で完了する。
+        await expect(
+          reviseCodexStructureRelation({
+            proposalId: "rel-1",
+            patch: { forwardLabel: "仲間" },
+          }),
+        ).rejects.toThrow(/already-satisfied/);
+      },
+    );
+
+    it("関係の編集の中で直接行う自動の記録が失敗しても、関係の編集は成功のまま、読み直しが走る", async () => {
+      seedBoundRelation(comrade, {
+        ...friend,
+        fromCodexId: "entry-laika",
+        toCodexId: "entry-belka",
+      });
+      appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-rel-2" });
+      appendDecisionMock.mockRejectedValueOnce(
+        new Error("NEX_PROPOSAL_REVISION_MISMATCH"),
+      );
+      // 読み直しは Native の run を読むところから始まる。値は設定しないので読み直しは途中で止まり、
+      // 画面の状態は変わらない。ここでは読み直しが始まったこと（呼び出し）だけを数える。
+      getRunMock.mockReset();
+
+      await expect(
+        reviseCodexStructureRelation({
+          proposalId: "rel-1",
+          patch: { forwardLabel: "友人", inverseLabel: "友人" },
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(appendDecisionMock).toHaveBeenCalledTimes(1);
+      expect(appendDecisionMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          proposalId: "rel-1",
+          revisionId: "rev-rel-2",
+          decision: "deferred",
+        }),
+      );
+      expect(relationRow("rel-1").revisionId).toBe("rev-rel-2");
+      expect(getRunMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      {
+        trigger: "項目の結び付け",
+        relationId: "rel-1",
+        seed: () => seedBindingRematchProjection(),
+        run: () =>
+          resolveCodexStructureBinding({
+            proposalId: "ent-2",
+            resolution: { kind: "bind-existing", entityRef: "K0002" },
+          }),
+      },
+      {
+        trigger: "別の関係の編集",
+        relationId: "rel-2",
+        seed: () => {
+          seedBindingRematchProjection();
+          const beforeBinding = relationRow("rel-1");
+          seedBoundRelation(comrade, {
+            ...friend,
+            fromCodexId: "entry-laika",
+            toCodexId: "entry-belka",
+          });
+          // 画面の状態は変わるたびに全件を判定し直すので、結ぶ前に判定した行を直接置く。
+          useCodexStructureExtractionStore.setState(({ projection }) => ({
+            projection: {
+              ...projection!,
+              relationProposals: [
+                ...projection!.relationProposals,
+                {
+                  ...beforeBinding,
+                  proposalId: "rel-2",
+                  revisionId: "rev-other-1",
+                },
+              ],
+            },
+          }));
+        },
+        run: () =>
+          reviseCodexStructureRelation({
+            proposalId: "rel-1",
+            patch: { forwardLabel: "相棒" },
+          }),
+      },
+    ])(
+      "$triggerで登録済みの関係に一致した関係は、自分の編集キューで先の編集に続いて判断を記録する",
+      async ({ relationId, seed, run }) => {
+        seed();
+        let completeEdit!: (result: { revisionId: string }) => void;
+        appendRevisionMock
+          .mockReturnValueOnce(
+            new Promise((resolve) => {
+              completeEdit = resolve;
+            }),
+          )
+          .mockResolvedValueOnce({ revisionId: "rev-run" });
+        const editing = reviseCodexStructureRelation({
+          proposalId: relationId,
+          patch: { forwardLabel: "友人" },
+        });
+        await vi.waitFor(() => {
+          expect(appendRevisionMock).toHaveBeenCalledTimes(1);
+        });
+
+        const running = run();
+        await vi.waitFor(() => {
+          expect(relationRow(relationId).applicability).toBe(
+            "already-satisfied",
+          );
+        });
+        expect(appendDecisionMock).not.toHaveBeenCalled();
+
+        completeEdit({ revisionId: "rev-edited" });
+        await expect(editing).resolves.toBeUndefined();
+        await expect(running).resolves.toBeUndefined();
+
+        expect(appendDecisionMock).toHaveBeenCalledTimes(1);
+        expect(appendDecisionMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            proposalId: relationId,
+            revisionId: "rev-edited",
+            decision: "deferred",
+          }),
+        );
+      },
+    );
+  });
+});
+
+describe("直しと入れ替えで関係が既存の関係に一致したときの自動の判断", () => {
+  const safety = buildCodexEntityProposalSafetyFlags({
+    bindingKind: "create-new",
+    typeStatus: "resolved",
+    evidenceMethods: ["exact"],
+    hasExistingCandidates: true,
+    hasProperNameMention: true,
+    aliasesAllExplicit: true,
+  });
+
+  function relationApplicability(): string | undefined {
+    return useCodexStructureExtractionStore
+      .getState()
+      .projection?.relationProposals.find((item) => item.proposalId === "rel-1")
+      ?.applicability;
+  }
+
+  /**
+   * 両端（ライカ・ベルカ）は承認済み。関係 rel-1 は「ライカ → 師匠 → ベルカ」の向きのある関係で、
+   * 既存の関係が existing の向きと名前で一つある。直し（名前）や入れ替え（端）で rel-1 がそれに一致する。
+   */
+  function seedRelationMatchProjection(existing: {
+    readonly from: string;
+    readonly to: string;
+    readonly forwardLabel: string;
+  }) {
+    const left = bindExistingCodexEntityProposal(
+      {
+        narrativeEntityId: "ne-1",
+        canonicalName: "ライカ",
+        aliases: [],
+        coarseClass: "person",
+        typeResolution: { status: "resolved", typeRef: "T0001" },
+        binding: {
+          kind: "bind-existing",
+          entityRef: "K0001",
+          enrichment: { aliasesToAdd: [], summary: { kind: "leave" } },
+        },
+      },
+      { proposalId: "ent-1" },
+    );
+    const right = bindExistingCodexEntityProposal(
+      {
+        narrativeEntityId: "ne-2",
+        canonicalName: "ベルカ",
+        aliases: [],
+        coarseClass: "person",
+        typeResolution: { status: "resolved", typeRef: "T0001" },
+        binding: {
+          kind: "bind-existing",
+          entityRef: "K0002",
+          enrichment: { aliasesToAdd: [], summary: { kind: "leave" } },
+        },
+      },
+      { proposalId: "ent-2" },
+    );
+    const relationProposal = createCodexRelationProposalFromHypothesis({
+      hypothesis: {
+        hypothesisId: "hyp-rel",
+        observationRefs: [],
+        subjectResolved: true,
+        objectResolved: true,
+        payload: {
+          subjectEntityId: "ne-1",
+          objectEntityId: "ne-2",
+          predicate: "friend_of",
+          family: "social",
+          validity: "current",
+          directionality: "directed",
+          forwardLabelSuggestion: "師匠",
+          inverseLabelSuggestion: "弟子",
+        },
+        epistemic: {
+          polarity: "affirmed",
+          commitment: "story-fact",
+          support: "direct",
+          narrativeFrame: "primary",
+        },
+      },
+      gate: { kind: "proposal", validity: "current" },
+      logicalRef: "rel-1",
+      relation: {
+        relationType: "friend_of",
+        directionality: "directed",
+        forwardLabel: "師匠",
+        inverseLabel: "弟子",
+      },
+      dependencyProposalIds: ["ent-1", "ent-2"],
+      createId: () => "rel-1",
+    })!;
+    const semanticKey = buildCodexRelationSemanticKey({
+      projectId: "p1",
+      fromCodexId: existing.from,
+      toCodexId: existing.to,
+      relationType: "friend_of",
+      directionality: "directed",
+      forwardLabel: existing.forwardLabel,
+      inverseLabel: "弟子",
+    });
+    useCodexStructureExtractionStore.getState().setProjection({
+      runId: "run-match",
+      projectId: "p1",
+      workspacePath: "/w",
+      openRevision: 1,
+      proposalSetId: "ps-1",
+      folderId: "folder-a",
+      status: "completed",
+      coverage: {},
+      taskCounts: {
+        queued: 0,
+        running: 0,
+        completed: 1,
+        failed: 0,
+        cancelled: 0,
+      },
+      proposals: [
+        {
+          proposalId: "ent-1",
+          revisionId: "rev-e1",
+          proposalKey: "ne-1",
+          status: "approved",
+          applicability: "applicable",
+          displayTitle: "ライカ",
+          proposal: left,
+          evidence: [
+            {
+              anchorId: "a1",
+              quote: "ライカ",
+              documentRef: "D1",
+              method: "exact",
+            },
+          ],
+          safety,
+        },
+        {
+          proposalId: "ent-2",
+          revisionId: "rev-e2",
+          proposalKey: "ne-2",
+          status: "approved",
+          applicability: "applicable",
+          displayTitle: "ベルカ",
+          proposal: right,
+          evidence: [
+            {
+              anchorId: "a2",
+              quote: "ベルカ",
+              documentRef: "D1",
+              method: "exact",
+            },
+          ],
+          safety,
+        },
+      ],
+      relationProposals: [
+        {
+          proposalId: "rel-1",
+          revisionId: "rev-rel-1",
+          proposalKey: "rel-key",
+          status: "unreviewed",
+          applicability: "applicable",
+          displayTitle: "ライカ → 師匠 → ベルカ",
+          proposal: relationProposal,
+          evidence: [
+            {
+              anchorId: "a3",
+              quote: "師匠",
+              documentRef: "D1",
+              method: "exact",
+            },
+          ],
+          subjectLabel: "ライカ",
+          objectLabel: "ベルカ",
+        },
+      ],
+      entityCount: 2,
+      relationCount: 1,
+      baseDetailProposals: [],
+      phaseProposals: [],
+      baseDetailCount: 0,
+      phaseCount: 0,
+      unresolvedCount: 0,
+      approvedCount: 2,
+      catalog: {
+        entities: [
+          {
+            ref: "K0001",
+            sourceKey: "entry-laika",
+            name: "ライカ",
+            typeRef: "T0001",
+          },
+          {
+            ref: "K0002",
+            sourceKey: "entry-belka",
+            name: "ベルカ",
+            typeRef: "T0001",
+          },
+        ],
+        types: [
+          {
+            ref: "T0001",
+            sourceKey: "character",
+            slug: "character",
+            label: "character",
+          },
+        ],
+      },
+      existingRelations: [
+        {
+          ref: "R0001",
+          sourceKey: "rel-existing",
+          semanticKey,
+          fromCodexId: existing.from,
+          toCodexId: existing.to,
+          relationType: "friend_of",
+          directionality: "directed",
+          forwardLabel: existing.forwardLabel,
+          inverseLabel: "弟子",
+        },
+      ],
+    });
+  }
+
+  beforeEach(() => {
+    resetCodexStructureExtractionStoreForTests();
+    resetCodexStructureExtractionApiCachesForTests();
+    appendRevisionMock.mockReset();
+    appendDecisionMock.mockReset();
+  });
+
+  it("直しで関係が既存の関係に一致したら、直しが返り、自動の判断が 1 回保存される", async () => {
+    seedRelationMatchProjection({
+      from: "entry-laika",
+      to: "entry-belka",
+      forwardLabel: "友人",
+    });
+    appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-rel-1b" });
+
+    expect(relationApplicability()).toBe("applicable");
+    await reviseCodexStructureRelation({
+      proposalId: "rel-1",
+      patch: { forwardLabel: "友人" },
+    });
+
+    expect(relationApplicability()).toBe("already-satisfied");
+    expect(appendDecisionMock).toHaveBeenCalledTimes(1);
+    expect(appendDecisionMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        proposalId: "rel-1",
+        revisionId: "rev-rel-1b",
+        decision: "deferred",
+      }),
+    );
+  });
+
+  it("入れ替えで関係が既存の関係に一致したら、入れ替えが返り、自動の判断が 1 回保存される", async () => {
+    seedRelationMatchProjection({
+      from: "entry-belka",
+      to: "entry-laika",
+      forwardLabel: "師匠",
+    });
+    appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-rel-1s" });
+
+    expect(relationApplicability()).toBe("applicable");
+    await swapCodexStructureRelationEndpoints({ proposalId: "rel-1" });
+
+    expect(relationApplicability()).toBe("already-satisfied");
+    expect(appendDecisionMock).toHaveBeenCalledTimes(1);
+    expect(appendDecisionMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        proposalId: "rel-1",
+        revisionId: "rev-rel-1s",
+        decision: "deferred",
+      }),
+    );
   });
 });
 

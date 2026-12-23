@@ -8,9 +8,13 @@ import {
   documentKeyForEditor,
   type DocumentKey,
 } from "../document/documentKey";
+import { addInlineAiBodySources } from "../inlineAi/inlineAiBodySources";
 import {
   bindInlineAiPrompt,
+  canReadInlineAiBodySources,
+  captureInlineAiBodySources,
   InlineAiPhaseBodyBlockedError,
+  isInlineAiBodySourceBlocked,
   isInlineAiPhaseBodyBlocked,
 } from "../inlineAi/inlineAiPhaseBody";
 import i18next from "@/lib/i18n";
@@ -122,6 +126,7 @@ async function runRoleInference(
   lang: string,
   auditAuthority: AiOperationAuthority,
   documentKey: DocumentKey | null,
+  firstMessage: object,
   isDocumentCurrent: () => boolean,
 ): Promise<void> {
   const readSource = () => {
@@ -129,7 +134,8 @@ async function runRoleInference(
       !isDocumentCurrent() ||
       editor.isDestroyed ||
       !useSettingsStore.getState().getBoolean("beat.inferRoles", true) ||
-      isInlineAiPhaseBodyBlocked(documentKey)
+      isInlineAiPhaseBodyBlocked(documentKey) ||
+      isInlineAiBodySourceBlocked(firstMessage)
     )
       return null;
     try {
@@ -198,7 +204,12 @@ async function runRoleInference(
       visibilityCurrent()
     );
   };
-  if ((await blockHiddenNote(sceneId)) || !requestCurrent()) return;
+  if (
+    (await blockHiddenNote(sceneId)) ||
+    !(await canReadInlineAiBodySources(firstMessage)) ||
+    !requestCurrent()
+  )
+    return;
   const suggestions = await inferMentionRoles(
     {
       beatInstructions: extractBeatTextFromNode(source.beat),
@@ -317,7 +328,11 @@ export function useBeatGeneration(
       !editor.isDestroyed &&
       editor.isEditable &&
       (isDocumentCurrent?.(documentKey) ?? true);
+    function initialBeatBodySources() {
+      return captureInlineAiBodySources(documentKey);
+    }
     try {
+      const initialSources = initialBeatBodySources();
       if (
         (await blockHiddenNote(sceneId)) ||
         !current() ||
@@ -345,6 +360,11 @@ export function useBeatGeneration(
         useTreeStore.getState().projectId,
         sceneId,
       );
+      // ノートの確認中に、分割相手の本文が反映されることがある。
+      const bodySources = [
+        ...initialSources,
+        ...captureInlineAiBodySources(documentKey),
+      ];
       const result = await buildBeatContextForGeneration(
         editor,
         beatId,
@@ -431,10 +451,9 @@ export function useBeatGeneration(
           .get("aiPrompt.custom.beat", ""),
       };
       const sourceKey = documentKey ?? documentKeyForEditor("scene", sceneId);
-      const messages = bindInlineAiPrompt(
-        buildBeatMessages(promptInput),
-        sourceKey,
-      );
+      const messages = buildBeatMessages(promptInput);
+      addInlineAiBodySources(messages[0], bodySources);
+      bindInlineAiPrompt(messages, sourceKey);
 
       if (!current() || isInlineAiPhaseBodyBlocked(documentKey)) return;
       assertAiOperationAuthorityCurrent(
@@ -538,6 +557,7 @@ export function useBeatGeneration(
               ctx.lang,
               auditAuthority,
               sourceKey,
+              messages[0],
               () =>
                 generation === roleGeneration.current &&
                 (isDocumentCurrent?.(documentKey) ?? true),

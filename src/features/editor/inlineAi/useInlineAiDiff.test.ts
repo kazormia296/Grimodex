@@ -2,6 +2,17 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
+import { undoDepth } from "@tiptap/pm/history";
+import type { Transaction } from "@tiptap/pm/state";
+import { AddMarkStep } from "@tiptap/pm/transform";
+import { collectQuiescenceParticipantRecovery } from "@/application/lifecycle/quiescenceParticipants";
+import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
+import { deriveSceneBodySnapshot } from "../sceneBodySnapshot";
+import {
+  createTrashBinCapturePlugin,
+  META_ORIGIN,
+} from "../TrashBinCapturePlugin";
+import { getInlineAiCommands } from "./inlineAiCommands";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 
@@ -656,5 +667,203 @@ describe("useInlineAiDiff：確定の取り消し", () => {
     });
 
     expect(getText(editor)).toBe("生成\n作者の文。");
+  });
+});
+
+describe("useInlineAiDiff：破棄した生成文を履歴から入れ直す", () => {
+  const original = "原文";
+  const generated = "生成した文";
+  const start = 1 + original.length;
+  const model = "test-model";
+  const ai = useInlineAiStore.getState;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    ai().reset();
+    useTreeStore.setState({ activeSceneId: "scene-1", projectId: "project-1" });
+    seedWritableProject();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    ai().reset();
+    hookUnmounts.splice(0).forEach((unmount) => unmount());
+    createdEditors.splice(0).forEach((editor) => editor.destroy());
+  });
+
+  function setup() {
+    const editor = makeEditor(
+      `<p><span data-authorship="human">${original}</span></p>`,
+    );
+    editor.commands.setTextSelection(start);
+    const { result } = renderInlineAiDiffHook(editor);
+    const generate = () =>
+      result.current.generate(
+        getInlineAiCommands().find((cmd) => cmd.id === "continue")!,
+        {
+          projectTitle: "",
+          sceneTitle: "",
+          sceneText: original,
+          codexSummaries: "",
+        },
+      );
+    return { editor, diff: result.current, generate };
+  }
+
+  function stream(text: string, stopReason = "end_turn") {
+    vi.mocked(generateInlineAi).mockImplementationOnce(async (_, __, chunk) => {
+      chunk(text);
+      return { text, model, stopReason, promptText: "" };
+    });
+  }
+
+  function expectMarks(editor: Editor, text = generated) {
+    expect(getText(editor)).toBe(original + text);
+    for (let pos = 1; pos < start + text.length; pos++) {
+      const mark = editor.state.doc
+        .nodeAt(pos)
+        ?.marks.find((m) => m.type.name === "authorship");
+      expect(mark?.attrs.source).toBe(pos < start ? "human" : "ai");
+    }
+  }
+
+  it("破棄では印を履歴の外で付け、更新は削除の一度だけでゴミ箱には送らない", () => {
+    const { editor, diff } = setup();
+    editor.registerPlugin(createTrashBinCapturePlugin());
+    editor.view.dispatch(
+      editor.state.tr.setMeta(META_ORIGIN, { kind: "scene", id: "scene-1" }),
+    );
+    diff.showProvidedText(generated, { mode: "insert" });
+    const changes: Transaction[] = [];
+    const update = vi.fn();
+    editor.on("transaction", ({ transaction }) => {
+      if (transaction.docChanged) changes.push(transaction);
+    });
+    editor.on("update", update);
+    const pending = useTrashBinStore.getState().pendingQueue.length;
+    diff.reject();
+    expect(getText(editor)).toBe(original);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(changes).toHaveLength(2);
+    expect(changes[0].steps.some((step) => step instanceof AddMarkStep)).toBe(
+      true,
+    );
+    expect(changes[0].getMeta("addToHistory")).toBe(false);
+    expect(changes[0].getMeta("preventUpdate")).toBe(true);
+    expect(collectQuiescenceParticipantRecovery()).not.toContainEqual(
+      expect.objectContaining({ kind: "trash-capture" }),
+    );
+    expect(useTrashBinStore.getState().pendingQueue).toHaveLength(pending);
+  });
+
+  it("置換を破棄すると履歴は一段だけ増え、原文は人、生成文は AI の印になる", () => {
+    const { editor, diff } = setup();
+    diff.showProvidedText(generated, {
+      mode: "replace",
+      originalRange: { from: 1, to: start },
+    });
+    const depth = undoDepth(editor.state);
+    diff.reject();
+    expect(undoDepth(editor.state)).toBe(depth + 1);
+    editor.commands.undo();
+    expectMarks(editor);
+  });
+
+  it("人の文に続けて生成し、破棄した後に履歴から入れ直すと生成文の全字が AI になる", async () => {
+    const { editor, diff, generate } = setup();
+    stream(generated);
+    await generate();
+    diff.reject();
+    editor.commands.undo();
+    expectMarks(editor);
+  });
+
+  it("履歴から入れ直すと AI の印があり、やり直すと原文だけになる", () => {
+    const { editor, diff } = setup();
+    const before = editor.state.doc;
+    diff.showProvidedText(generated, { mode: "insert" });
+    diff.reject();
+    editor.commands.undo();
+    expectMarks(editor);
+    editor.commands.redo();
+    expect(editor.state.doc.eq(before)).toBe(true);
+  });
+
+  it("保存の入力に生成時のモデルと traceId があり、破棄ではログを書かない", async () => {
+    const { editor, diff, generate } = setup();
+    stream(generated);
+    await generate();
+    const depth = undoDepth(editor.state);
+    diff.reject();
+    expect(undoDepth(editor.state)).toBe(depth + 1);
+    editor.commands.undo();
+    const { authorshipSpans } = deriveSceneBodySnapshot(editor.state.doc, []);
+    expect(authorshipSpans).toContainEqual(
+      expect.objectContaining({
+        fromPos: start,
+        toPos: start + generated.length,
+        source: "ai",
+        model,
+        traceId: expect.any(String),
+      }),
+    );
+    expect(insertGenerationLogMock).not.toHaveBeenCalled();
+  });
+
+  it("直前の生成の traceId は次の提案を履歴から入れ直す時に使わない", async () => {
+    const { editor, diff, generate } = setup();
+    stream(generated);
+    await generate();
+    diff.reject();
+    diff.showProvidedText("別案", { mode: "insert", insertPos: start });
+    diff.reject();
+    editor.commands.undo();
+    expectMarks(editor, "別案");
+    expect(findAuthorshipAt(editor, start + 1)?.traceId).toBeNull();
+  });
+
+  it("中止してから破棄した部分も履歴から入れ直すと AI の印になる", async () => {
+    const { editor, diff, generate } = setup();
+    stream("途中", "stopped");
+    await generate();
+    expect(ai().status).toBe("diffShown");
+    diff.reject();
+    editor.commands.undo();
+    expectMarks(editor, "途中");
+  });
+
+  it("再試行の差分表示中は履歴を進めず、反映後の二段目で旧文に AI の印がある", async () => {
+    vi.useFakeTimers();
+    const { editor, diff, generate } = setup();
+    stream(generated);
+    stream("新案");
+    await generate();
+    await diff.retry();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(ai().status).toBe("diffShown");
+    expect(undoDepth(editor.state)).toBe(1);
+    editor.commands.undo();
+    expect(getText(editor)).toBe(original + "新案");
+    expect(undoDepth(editor.state)).toBe(1);
+    diff.accept();
+    expect(undoDepth(editor.state)).toBe(2);
+    editor.commands.undo();
+    expect(getText(editor)).toBe(original);
+    editor.commands.undo();
+    expectMarks(editor);
+    expect(editor.commands.undo()).toBe(false);
+    expectMarks(editor);
+  });
+
+  it("画面を離れる時の rollback は破棄と違って履歴に加えない", () => {
+    const { editor, diff } = setup();
+    diff.showProvidedText(generated, { mode: "insert" });
+    diff.rollback();
+    expect(undoDepth(editor.state)).toBe(0);
+    expect(getText(editor)).toBe(original);
+    diff.showProvidedText(generated, { mode: "insert" });
+    diff.reject();
+    editor.commands.undo();
+    expectMarks(editor);
   });
 });

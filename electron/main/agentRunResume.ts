@@ -10,6 +10,7 @@ import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context
 import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import {
   failureValue,
+  hasSavedAssistantMessage,
   nativeErrorCode,
   readInterruptedOrigin,
   readPersistence,
@@ -43,10 +44,10 @@ type Response = AgentRunResumeResponses[typeof resume];
 type Reader = ReturnType<typeof readyRead>;
 type View = Awaited<ReturnType<Reader["readView"]>>;
 
-async function hasResponseAudit(
+export async function hasResponseAudit(
   reader: Reader,
-  { projectId, chatSessionId }: Request,
-  { view }: View,
+  { projectId, chatSessionId }: Pick<Request, "projectId" | "chatSessionId">,
+  { view }: Pick<View, "view">,
   backend: NonNullable<AgentRunResumeDeps["backend"]>,
 ) {
   // tool がなくても W1 より先に監査 ID が保存される。
@@ -87,7 +88,7 @@ async function beforeResponse(
   )
     return;
   const saved = await readPersistence(reader, request, view);
-  if (saved.assistantMessageComplete || saved.assistantPartial) return;
+  if (hasSavedAssistantMessage(saved)) return;
   const state = await readInterruptedOrigin(reader, view);
   if (!state.beforeResponse) {
     if (state.missing) return unavailable();

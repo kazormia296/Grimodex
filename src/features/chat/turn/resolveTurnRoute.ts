@@ -189,6 +189,19 @@ function resolveTransport(
     : "cli-exec";
 }
 
+function requiresOpenAiAgentResponses(
+  model: string,
+  thinking: ThinkingParams,
+): boolean {
+  if (/^gpt-6(?:[.-]|$)/.test(model)) return true;
+  const minor = /^gpt-5[.-](\d{1,2})(?:-|$)/.exec(model);
+  return (
+    thinking.reasoningEnabled === true &&
+    minor !== null &&
+    Number(minor[1]) >= 4
+  );
+}
+
 /**
  * Freeze the effective provider/model/variant/capabilities before context work.
  * Every downstream consumer receives this snapshot instead of re-reading stores.
@@ -247,11 +260,6 @@ export function resolveChatTurnRoute(
   } else if (apiVariant === null && provider === "ai-novelist") {
     apiVariant = isAinoveristV1Model(model) ? "v1" : "legacy";
   }
-  const capabilities = resolveModelCapabilities(
-    model,
-    effectiveSettings,
-    apiVariant,
-  );
   const thinking = buildThinkingParams(
     model,
     input.taskEffort,
@@ -263,10 +271,21 @@ export function resolveChatTurnRoute(
       effectiveSettings.reasoningEffortOverride ??
       undefined,
   );
+  const reserveAgentReasoning =
+    input.surface === "agent" &&
+    provider === "openai" &&
+    requiresOpenAiAgentResponses(model, thinking);
+  if (reserveAgentReasoning) apiVariant = "responses";
+  const capabilities = resolveModelCapabilities(
+    model,
+    effectiveSettings,
+    apiVariant,
+  );
   const outputBudget = resolveOutputBudgetPlan({
     provider,
     model,
     apiVariant,
+    reserveAgentReasoning,
     contextWindow: capabilities.contextWindow,
     modelMaxOutputTokens: capabilities.maxOutputTokens,
     defaultVisibleOutputTokens: capabilities.defaultVisibleOutputTokens,

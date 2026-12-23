@@ -1,4 +1,8 @@
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "@/../electron/shared/agentApprovalChannel";
+import {
+  runAgentLoop,
+  type AgentLoopOptions,
+} from "@/features/chat/agent/agentLoop";
 import { PROTECTED_TOOLS } from "@/features/chat/agent/toolWriteAuthorization";
 import type {
   AgentApprovalBeginResult,
@@ -13,6 +17,11 @@ import {
   getPendingAgentApproval,
   setPendingAgentApproval,
 } from "./agentApprovalRegistry";
+
+vi.mock("@/features/chat/contextBuilder", () => ({
+  ensureTokenizer: async () => {},
+  countTokens: (text: string) => text.length,
+}));
 
 const conversationId = "conversation";
 const projectId = "project";
@@ -235,7 +244,57 @@ describe("書き換えの承認関門", () => {
     },
   );
 
+  const locked = "この出来事には、AI からは変えられない項目がある。";
+  const noChange = "変更する項目がなかった。";
+
   it.each([
+    ["event_field_locked", locked],
+    ["event_no_change", noChange],
+  ] as const)("%s の文を道具の記録と AI の両方に渡す", async (reason, text) => {
+    const { start, deps } = setupGate();
+    deps.begin.mockResolvedValue({ kind: "refused", reason });
+    const tool = "update_event";
+    const sendToLLM = vi
+      .fn<AgentLoopOptions["sendToLLM"]>()
+      .mockResolvedValueOnce({
+        blocks: [{ type: "tool_use", name: tool, id: toolCallId, input: {} }],
+        stopReason: "tool_use",
+      })
+      .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+    const { toolCallRecords } = await runAgentLoop({
+      messages: [],
+      tools: [
+        {
+          name: tool,
+          description: tool,
+          inputSchema: { type: "object", properties: {}, required: [] },
+        },
+      ],
+      tokenBudget: 10000,
+      sendToLLM,
+      executeTool: async (name) => {
+        const outcome = await start(name);
+        if (outcome.kind !== "result") throw new Error(outcome.kind);
+        expect(outcome.result.error).toBe(text);
+        return outcome.result;
+      },
+      onProgress: vi.fn(),
+      onTextChunk: vi.fn(),
+      callLimitMessage: "",
+      tokenBudgetMessage: "",
+    });
+    expect(toolCallRecords[0]?.resultSummary).toBe(text);
+    expect(sendToLLM.mock.calls[1]?.[0]).toContainEqual({
+      role: "tool_result",
+      toolUseId: toolCallId,
+      isError: true,
+      content: `Error: ${text}`,
+    });
+  });
+
+  it.each([
+    ["event_field_locked", toolResult(locked)],
+    ["event_no_change", toolResult(noChange)],
     ["request_too_large", toolResult(tooLarge)],
     ["policy", { kind: "pass" }],
     ["input_unsupported", { kind: "pass" }],

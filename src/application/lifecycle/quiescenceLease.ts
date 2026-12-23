@@ -477,6 +477,17 @@ export function canCaptureTimelapseChangeEvent(): boolean {
 }
 
 /**
+ * 作品を切り替える・閉じる・消す静止が進行中か。監査の書き出しと叙述の写しは
+ * 作品を替えないので含めない。読みの取消しを利用者の停止と同じく記録から外す判定に使う。
+ */
+export function isWorkReplacingQuiescenceActive(): boolean {
+  if (rendererTeardownStarted) return true;
+  return [...activeLeases.values(), ...pendingLeasePreparations.values()].some(
+    (reason) => reason !== "audit-export" && reason !== "narrative-snapshot",
+  );
+}
+
+/**
  * Admits only the synchronous scheduling step of a draft that was already
  * registered before strict lifecycle quiescence began.
  *

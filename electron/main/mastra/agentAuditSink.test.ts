@@ -795,3 +795,35 @@ describe("the ambiguous terminal (DR-MP3-10)", () => {
     expect(JSON.stringify(marked[0])).not.toContain("Continue the scene");
   });
 });
+
+describe("監査の行の操作 ID", () => {
+  it("操作 ID を渡さない sink は、作るたびに新しい UUID を 1 つ使う", async () => {
+    const fake = fakeBackend();
+    const seen: string[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      const from = fake.calls.length;
+      const sink = createMainAgentAuditSink({
+        backend: fake.backend,
+        appVersion: "9.9.9",
+        projectId: "project-1",
+        expectedWorkspacePath: "/ws/a",
+      });
+      const handles = [
+        await sink.begin(request()),
+        await sink.begin(request()),
+      ];
+      const values = new Set([
+        ...fake.calls
+          .slice(from)
+          .flatMap((call) => call.events.map((event) => event.operationId)),
+        ...handles.flatMap((handle) => [
+          handle.operationId,
+          handle.auditContext.operationId,
+        ]),
+      ]);
+      expect(values.size).toBe(1);
+      seen.push(...values);
+    }
+    expect(new Set(seen).size).toBe(2);
+  });
+});

@@ -1,4 +1,4 @@
-import packageJson from "../../../package.json";
+import { version as packageVersion } from "../../../package.json";
 import {
   canScheduleQuiescenceMutation,
   isQuiescenceLeaseActive,
@@ -66,7 +66,7 @@ function eventContext(handle: AiAuditExecutionHandle) {
     operationId: handle.operationId,
     parentExecutionId: handle.parentExecutionId,
     pathId: handle.pathId,
-    appVersion: packageJson.version,
+    appVersion: packageVersion,
   };
 }
 
@@ -203,7 +203,7 @@ async function beginInWorkspace(
   }
 }
 
-/** Resolve only after the exact request snapshot is durably committed. */
+/** Resolve after durable commit; native audit omits OpenAI reasoning ciphertext. */
 export async function beginAiAuditExecution(
   input: BeginAiAuditExecutionInput,
 ): Promise<AiAuditExecutionHandle> {
