@@ -84,6 +84,25 @@ function planFor(overrides: Partial<PlanChronicleExtractionContextInput>) {
 }
 
 describe("chronicleExtractionContextPlan", () => {
+  it("読めない概要は英語の印と本文の合計で上限を判定する", () => {
+    const length = "(summary exists but cannot be read)本文".length;
+    const plan = (maxCharsPerEntry: number) =>
+      planFor({
+        entries: [
+          entry({
+            id: "a",
+            name: "A",
+            summary: '{"type":"doc","content":[{"type":"image"}]}',
+            content: "本文",
+          }),
+        ],
+        bodyMentions: mentions([["a", "name"]]),
+        budget: { ...defaultBudget, maxCharsPerEntry },
+      });
+    expect(plan(length).included[0].charCount).toBe(length);
+    expect(plan(length - 1).dropped["over-char-budget"]).toBe(1);
+  });
+
   it("露出 0：AI 除外の項目は、本文で名指しされても計画に現れず、文も出ない", () => {
     const plan = planFor({
       entries: [

@@ -3121,33 +3121,34 @@ describe("CliAiManager", () => {
     ]);
 
     const exitHarness = createHarness();
+    const exiting = exitHarness.runner.nextRunning;
+    exiting.stderr.once("resume", () => {
+      exiting.stderr.write("fatal auth error");
+      exiting.finish(2);
+    });
     const failed = exitHarness.manager.handlers.send_cli_chat_stream({
       streamId: "stream-test",
       payload: { cli: "codex", prompt: "hello" },
     });
-    await vi.waitFor(() =>
-      expect(exitHarness.runner.startCalls).toHaveLength(1),
-    );
-    exitHarness.runner.nextRunning.stderr.write("fatal auth error");
-    exitHarness.runner.nextRunning.finish(2);
     await expect(failed).rejects.toThrow(
       /exited with code 2.*fatal auth error/,
     );
+    expect(exitHarness.runner.startCalls).toHaveLength(1);
     expect(exitHarness.events.at(-1)?.channel).toBe("cli:stream-error");
 
     const lineHarness = createHarness();
+    const noisy = lineHarness.runner.nextRunning;
+    noisy.stdout.once("resume", () => {
+      noisy.stdout.write("x".repeat(MAX_CLI_LINE_BYTES + 1));
+      noisy.finish();
+    });
     const oversized = lineHarness.manager.handlers.send_cli_chat_stream({
       streamId: "stream-test",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() =>
-      expect(lineHarness.runner.startCalls).toHaveLength(1),
-    );
-    lineHarness.runner.nextRunning.stdout.write(
-      "x".repeat(MAX_CLI_LINE_BYTES + 1),
-    );
-    lineHarness.runner.nextRunning.finish();
     await expect(oversized).rejects.toThrow("CLI stdout line exceeds limit");
+    expect(lineHarness.runner.startCalls).toHaveLength(1);
+    expect(lineHarness.events.at(-1)?.channel).toBe("cli:stream-error");
   });
 
   it("stream全体のbyte上限を超えたchildを停止してrejectする", async () => {

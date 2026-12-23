@@ -106,11 +106,13 @@ export function assertInlineAiPhaseBodyCanSend(
   }
 }
 
-export async function assertInlineAiPhaseReadable(
+export async function assertInlineAiEntryAndPhaseReadable(
   documentKey: DocumentKey | null | undefined,
 ): Promise<void> {
-  if (documentKey?.kind !== "codex" || documentKey.phaseId === null) return;
+  if (documentKey?.kind !== "codex") return;
+  await assertInlineAiEntryReadable(documentKey.id);
   const { phaseId } = documentKey;
+  if (phaseId === null) return;
   let phase;
   try {
     phase = await getPhase(phaseId);
@@ -148,8 +150,7 @@ export async function assertInlineAiCodexBodyReadable(
     ({ phaseId }) => phaseId,
   );
   const pressed = settlingOf(documentKey.id, documentKey.phaseId, sourceIds);
-  await assertInlineAiEntryReadable(documentKey.id);
-  await assertInlineAiPhaseReadable(documentKey);
+  await assertInlineAiEntryAndPhaseReadable(documentKey);
   await assertInlineAiBodySourcesReadable(carrier);
   const read = settlingOf(documentKey.id, documentKey.phaseId, sourceIds);
   if (unsettledSince(pressed.entry, read.entry)) {

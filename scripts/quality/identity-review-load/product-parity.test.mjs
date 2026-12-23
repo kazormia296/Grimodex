@@ -727,14 +727,14 @@ test("bApply：別名の重複の条件・追記の形・却下の保存は、�
     insideAfter(report, /const handleRegisterAlias = useCallback\(/u, "("),
   );
   // 重複：名前または別名に同じ正規化キーが有る。
-  assert.ok(alias.includes('candidateKey(target.name??"")===key'));
+  assert.ok(alias.includes('candidateKey(fresh.name??"")===key'));
   assert.ok(alias.includes("aliases.some((a)=>candidateKey(a)===key)"));
   assert.ok(apply.includes('productCandidateKey(target.name??"")===key'));
   assert.ok(apply.includes("aliases.some((x)=>productCandidateKey(x)===key)"));
   // 追記：既存の別名の後ろに表記を足し、JSON で aliases に書く。parseAliases は製品の関数。
   assert.ok(alias.includes("aliases:JSON.stringify([...aliases,c.surface])"));
   assert.ok(apply.includes("aliases:JSON.stringify([...aliases,surface])"));
-  assert.ok(alias.includes("constaliases=parseAliases(target.aliases);"));
+  assert.ok(alias.includes("constaliases=parseAliases(fresh.aliases);"));
   assert.ok(apply.includes("constaliases=parseAliases(target.aliases);"));
   // 却下：却下キー集合に candidateKey(surface) を足し、集合ごと保存する。
   // 候補の走査結果と却下は、共有 host の store（codexCandidateHostStore.ts）に持ち上げた。

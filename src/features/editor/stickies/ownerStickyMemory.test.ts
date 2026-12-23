@@ -114,6 +114,7 @@ describe("createOwnerStickyMemory", () => {
       projectId: "p1",
       documentKey: snippetKey,
       id: "b",
+      previousVersion: 5,
       body: "second",
       paletteId: "palette",
       colorSlot: 2,

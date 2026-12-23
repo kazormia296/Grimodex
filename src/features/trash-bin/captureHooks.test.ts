@@ -189,12 +189,28 @@ describe("captureCodexDeletion", () => {
   it("空段落の概要と空の本文ならゴミ箱に入れない", () => {
     captureCodexDeletion({
       projectId: "p",
-      entry: makeCodex({ summary: summaryDocFromPlain(""), content: "{}" }),
+      entry: makeCodex({
+        summary: summaryDocFromPlain(""),
+        content: "{}",
+        readings: "{}",
+      }),
       categoryLabel: null,
       iconName: null,
       tempId: "tmp-cx",
     });
     expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+
+  it("概要と本文が空でも読みがあれば記録する", () => {
+    const readings = '{"ミレー":["みれー"]}';
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex({ summary: null, readings }),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-cx",
+    });
+    expect(enqueueSpy.mock.calls[0]?.[0].payload).toMatchObject({ readings });
   });
 
   it("概要のラベルは平文にし、payload には保存値を残す", () => {
