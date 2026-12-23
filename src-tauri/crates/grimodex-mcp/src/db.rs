@@ -1306,6 +1306,30 @@ pub(crate) fn visible_mention_names(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// 場面の言及の題。場面とノートだけを、同じ作品・未削除・AI に見せる節点に限って返す。
+/// 空の題は返さない。AI から除外したノートと、別の作品の節点は、id があっても返さない。
+pub(crate) fn visible_scene_titles(
+    conn: &Connection,
+    project_id: &str,
+    ids: &HashSet<String>,
+) -> Result<std::collections::HashMap<String, String>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT tn.id, tn.title FROM tree_nodes tn
+         WHERE tn.project_id = ?1 AND tn.id IN (SELECT value FROM json_each(?2))
+           AND tn.node_type IN ('scene', 'note')
+           AND tn.archived_at IS NULL
+           AND {NODE_AI_VISIBLE}
+           AND tn.title <> ''"
+    ))?;
+    let rows = stmt.query_map(params![project_id, serde_json::to_string(ids)?], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 // SQL 内の固定の別名を受け取る。Phase の別名 `p` と重複させない。
 fn codex_visible_without_scene_for(alias: &str) -> String {
     CODEX_VISIBLE_WITHOUT_SCENE.replace("e.", &format!("{alias}."))
@@ -4696,6 +4720,51 @@ pub(crate) mod tests {
         assert_eq!(sessions[0].id, "c-unset");
         assert_eq!(sessions[0].title, "未設定の会話");
         assert_eq!(sessions[0].node_title.as_deref(), Some("未設定のノート"));
+    }
+
+    #[test]
+    fn visible_scene_titles_returns_only_titled_scenes_and_notes_the_ai_may_read() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_project(&conn, "p2", "Other");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title, archived_at) VALUES
+               ('scene', 'p1', 'scene', NULL, '今の場面', NULL),
+               ('note-mentioned', 'p1', 'note', 'mentioned', '見せるノート', NULL),
+               ('note-unset', 'p1', 'note', NULL, '未設定のノート', NULL),
+               ('note-hidden', 'p1', 'note', 'hidden', '秘密のノート', NULL),
+               ('note-unknown', 'p1', 'note', 'unknown', '不明のノート', NULL),
+               ('archived', 'p1', 'scene', NULL, '削除した場面', '2026-12-01T00:00:00Z'),
+               ('foreign', 'p2', 'scene', NULL, '別作品の場面', NULL),
+               ('blank', 'p1', 'scene', NULL, '', NULL),
+               ('folder', 'p1', 'folder', NULL, '章の題', NULL);",
+        )
+        .unwrap();
+        let ids: HashSet<String> = [
+            "scene",
+            "note-mentioned",
+            "note-unset",
+            "note-hidden",
+            "note-unknown",
+            "archived",
+            "foreign",
+            "blank",
+            "folder",
+            "missing",
+        ]
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+        let titles = visible_scene_titles(&conn, "p1", &ids).unwrap();
+        let expected: std::collections::HashMap<String, String> = [
+            ("scene", "今の場面"),
+            ("note-mentioned", "見せるノート"),
+            ("note-unset", "未設定のノート"),
+        ]
+        .iter()
+        .map(|(id, title)| (id.to_string(), title.to_string()))
+        .collect();
+        assert_eq!(titles, expected);
     }
 
     #[test]

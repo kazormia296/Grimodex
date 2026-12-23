@@ -73,8 +73,9 @@ pub async fn get_codex_entry(
             .filter_map(|phase| phase.content_override.as_deref())
             .chain(entry.detail_values.iter().filter_map(|v| v.value.as_deref()))
     });
-    let names = db::visible_mention_names(&conn, &project_id, &reader_text::mention_ids(docs))
-        .map_err(internal_err)?;
+    let names =
+        reader_text::load_mention_names(&conn, &project_id, &reader_text::mention_ids(docs))
+            .map_err(internal_err)?;
     drop(conn);
 
     // Convert ProseMirror documents to Markdown after visibility filtering.

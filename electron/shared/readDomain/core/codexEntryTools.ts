@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 
 import type { AnalysisReadBasisEntryV1 } from "../../agentRunTypes.js";
 import type { CoreCodexEntryContext } from "../../mastraRead/ports.js";
@@ -6,13 +6,16 @@ import {
   codexDetailDefinitions,
   codexDetailValues,
   codexEntries,
+  treeNodes,
   type CodexDetailDefinition,
   type CodexDetailValue,
 } from "../db/schema.js";
 import type { CodexTextForAi } from "../features/codex/context/codexAiVisibility.js";
+import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import {
-  collectMentionIds,
+  collectMentionRefs,
   mentionText,
+  type MentionNames,
 } from "../features/codex/mentionText.js";
 import {
   codexToolRow,
@@ -60,8 +63,15 @@ type DetailNode = {
 
 type DetailMentions = {
   docs: ReadonlyMap<string, DetailNode | string>;
-  names: ReadonlyMap<string, string>;
+  names: MentionNames;
   sources: readonly { id: string; version?: number }[];
+  /** 場面の言及に題を渡した節点。基点には tree_node の版として残す。 */
+  sceneSources: readonly { id: string; version?: number }[];
+};
+
+const EMPTY_MENTION_NAMES: MentionNames = {
+  codex: new Map(),
+  scene: new Map(),
 };
 
 // 生の JSON に戻す前は、表示対象外の属性や配列でない content も調べる。
@@ -82,7 +92,7 @@ function hasDetailAtom(doc: DetailNode, includeRuby = true): boolean {
 }
 
 // 深い doc を再帰的な JSON.stringify や抽出器に渡さず、表示順の text だけにする。
-function detailTextNodes(doc: DetailNode, names: ReadonlyMap<string, string>) {
+function detailTextNodes(doc: DetailNode, names: MentionNames) {
   const stack: (DetailNode | null)[] = [doc];
   const content: { type: "text"; text: string }[] = [];
   const loneSurrogate = /[\uD800-\uDFFF]/u;
@@ -135,7 +145,7 @@ function detailValueText(
   try {
     const { content, malformed } = detailTextNodes(
       doc,
-      mentions?.names ?? new Map(),
+      mentions?.names ?? EMPTY_MENTION_NAMES,
     );
     if (malformed && !hasDetailAtom(doc)) return raw;
     return ctx.extractPlainText(JSON.stringify({ type: "doc", content }));
@@ -224,6 +234,11 @@ export function assembleCodexEntry(
       if (!recorded.has(source.id)) recordSource("codex_entry", source);
     }
   }
+  if (sourceBasis && mentions?.sceneSources.length) {
+    for (const source of mentions.sceneSources) {
+      recordSource("tree_node", source);
+    }
+  }
   const json = JSON.stringify(result);
   return {
     name: "get_codex_entry",
@@ -232,6 +247,52 @@ export function assembleCodexEntry(
     tokensUsed: ctx.countTokens(json),
     ...(sourceBasis && { sourceBasis }),
   };
+}
+
+// IN 句の変数の上限に合わせ、場面の id を分けて読む（codexVisibility.ts の ID_CHUNK と同じ）。
+const SCENE_ID_CHUNK = 500;
+
+/**
+ * 場面の言及が指す題。同じ作品の、削除されていない場面とノートだけを読む。
+ * AI から除外したノート、題が空の節点、別の作品の節点は返さない
+ * （ほかの AI への出口の条件と同じ）。
+ */
+async function resolveSceneMentionTitles(
+  ctx: Pick<CoreCodexEntryContext, "getDb">,
+  request: { readonly projectId: string; readonly ids: readonly string[] },
+): Promise<{
+  names: Map<string, string>;
+  sources: { id: string; version: number }[];
+}> {
+  const names = new Map<string, string>();
+  const sources: { id: string; version: number }[] = [];
+  if (request.ids.length === 0) return { names, sources };
+  const db = ctx.getDb();
+  for (let i = 0; i < request.ids.length; i += SCENE_ID_CHUNK) {
+    const rows = await db
+      .select({
+        id: treeNodes.id,
+        title: treeNodes.title,
+        nodeType: treeNodes.nodeType,
+        contextMode: treeNodes.contextMode,
+        version: treeNodes.version,
+      })
+      .from(treeNodes)
+      .where(
+        and(
+          eq(treeNodes.projectId, request.projectId),
+          inArray(treeNodes.id, request.ids.slice(i, i + SCENE_ID_CHUNK)),
+          isNull(treeNodes.archivedAt),
+        ),
+      );
+    for (const row of rows) {
+      if (row.nodeType !== "scene" && row.nodeType !== "note") continue;
+      if (isNoteHiddenFromAi(row) || !row.title) continue;
+      names.set(row.id, row.title);
+      sources.push({ id: row.id, version: row.version });
+    }
+  }
+  return { names, sources };
 }
 
 export async function getCodexEntry(
@@ -295,6 +356,7 @@ export async function getCodexEntry(
   const references = new Map<string, string>();
   const docs = new Map<string, DetailNode | string>();
   const mentionIds = new Set<string>();
+  const sceneMentionIds = new Set<string>();
   for (const definition of definitions) {
     if (!definition.includeInContext) continue;
     const raw = text.released
@@ -307,7 +369,9 @@ export async function getCodexEntry(
       const doc = parseDetail(raw);
       docs.set(raw, doc);
       if (typeof doc !== "string") {
-        for (const id of collectMentionIds(doc)) mentionIds.add(id);
+        const refs = collectMentionRefs(doc);
+        for (const id of refs.codex) mentionIds.add(id);
+        for (const id of refs.scene) sceneMentionIds.add(id);
       }
     }
   }
@@ -325,6 +389,10 @@ export async function getCodexEntry(
     entryIds: [...mentionIds],
     projectId,
     sceneId,
+  });
+  const sceneMentions = await resolveSceneMentionTitles(ctx, {
+    projectId,
+    ids: [...sceneMentionIds],
   });
   const childRows = await db
     .select({
@@ -354,6 +422,11 @@ export async function getCodexEntry(
     children,
     ctx,
     includeSourceBasis,
-    { docs, ...mentions },
+    {
+      docs,
+      names: { codex: mentions.names, scene: sceneMentions.names },
+      sources: mentions.sources,
+      sceneSources: sceneMentions.sources,
+    },
   );
 }

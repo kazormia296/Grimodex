@@ -2,18 +2,64 @@ use crate::convert::prosemirror_to_markdown;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-fn mention_id(attrs: &Value) -> Option<&str> {
-    if attrs.get("kind").is_some_and(|kind| kind != "codex") {
-        return None;
-    }
-    attrs["id"].as_str().filter(|id| !id.is_empty())
+/// 言及が指す表の種類。項目（codex）と場面（scene）は、題を引く表を分ける。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MentionKind {
+    Codex,
+    Scene,
 }
 
-fn mention_text(id: &str, names: &HashMap<String, String>) -> String {
-    match names.get(id) {
+/// 言及の属性から、指す種類と id を読む。kind が無いか "codex" は項目、"scene" は場面。
+/// それ以外（null や未知の値）は、どの表も引かない。
+fn mention_target(attrs: &Value) -> Option<(MentionKind, &str)> {
+    let kind = match attrs.get("kind") {
+        None => MentionKind::Codex,
+        Some(kind) if kind == "codex" => MentionKind::Codex,
+        Some(kind) if kind == "scene" => MentionKind::Scene,
+        Some(_) => return None,
+    };
+    attrs["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(|id| (kind, id))
+}
+
+fn mention_text(kind: MentionKind, id: &str, names: &MentionNames) -> String {
+    let table = match kind {
+        MentionKind::Codex => &names.codex,
+        MentionKind::Scene => &names.scene,
+    };
+    match table.get(id) {
         Some(name) if !name.is_empty() => format!("@{name}"),
         _ => String::new(),
     }
+}
+
+/// 本文の言及が指す id。項目と場面は別の集合にする。
+#[derive(Debug, Default)]
+pub(crate) struct MentionIds {
+    pub(crate) codex: HashSet<String>,
+    pub(crate) scene: HashSet<String>,
+}
+
+impl MentionIds {
+    fn insert(&mut self, kind: MentionKind, id: &str) {
+        match kind {
+            MentionKind::Codex => {
+                self.codex.insert(id.to_owned());
+            }
+            MentionKind::Scene => {
+                self.scene.insert(id.to_owned());
+            }
+        }
+    }
+}
+
+/// 言及の表示名。項目の名前と場面の題は別の表で、kind で引き分ける。
+#[derive(Debug, Default)]
+pub(crate) struct MentionNames {
+    pub(crate) codex: HashMap<String, String>,
+    pub(crate) scene: HashMap<String, String>,
 }
 
 // ノード名が Unicode エスケープで保存されている場合も見落とさない。
@@ -21,12 +67,12 @@ fn may_contain_mention(raw: &str) -> bool {
     raw.contains("mention") || raw.contains("\\u00")
 }
 
-pub(crate) fn mention_ids<'a>(docs: impl Iterator<Item = &'a str>) -> HashSet<String> {
-    let mut ids = HashSet::new();
+pub(crate) fn mention_ids<'a>(docs: impl Iterator<Item = &'a str>) -> MentionIds {
+    let mut ids = MentionIds::default();
     for raw in docs {
         if is_mention_html(raw) {
-            let _ = html_text(raw, |id| {
-                ids.insert(id.to_owned());
+            let _ = html_text(raw, |kind, id| {
+                ids.insert(kind, id);
                 String::new()
             });
         }
@@ -42,8 +88,8 @@ pub(crate) fn mention_ids<'a>(docs: impl Iterator<Item = &'a str>) -> HashSet<St
         let mut pending = vec![&doc];
         while let Some(node) = pending.pop() {
             if node["type"] == "mention" {
-                if let Some(id) = mention_id(&node["attrs"]) {
-                    ids.insert(id.to_owned());
+                if let Some((kind, id)) = mention_target(&node["attrs"]) {
+                    ids.insert(kind, id);
                 }
             } else if let Some(children) = node["content"].as_array() {
                 pending.extend(children);
@@ -53,14 +99,26 @@ pub(crate) fn mention_ids<'a>(docs: impl Iterator<Item = &'a str>) -> HashSet<St
     ids
 }
 
+/// 言及が指す項目の名前と場面の題を、同じ作品の中で AI に見せてよいものだけ読む。
+pub(crate) fn load_mention_names(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    ids: &MentionIds,
+) -> anyhow::Result<MentionNames> {
+    Ok(MentionNames {
+        codex: crate::db::visible_mention_names(conn, project_id, &ids.codex)?,
+        scene: crate::db::visible_scene_titles(conn, project_id, &ids.scene)?,
+    })
+}
+
 // 共通変換が扱えないエディタの node だけを、読み取り用の doc 上で置き換える。
-fn normalize_reader_nodes(doc: &mut Value, names: &HashMap<String, String>) {
+fn normalize_reader_nodes(doc: &mut Value, names: &MentionNames) {
     let mut pending = vec![doc];
     while let Some(node) = pending.pop() {
         match node["type"].as_str() {
             Some("mention") => {
-                let text = mention_id(&node["attrs"])
-                    .map(|id| mention_text(id, names))
+                let text = mention_target(&node["attrs"])
+                    .map(|(kind, id)| mention_text(kind, id, names))
                     .unwrap_or_default();
                 *node = serde_json::json!({ "type": "text", "text": text });
             }
@@ -81,7 +139,7 @@ fn has_mention(value: &Value) -> bool {
     }
 }
 
-pub(crate) fn doc_text(raw: &str, names: &HashMap<String, String>) -> String {
+pub(crate) fn doc_text(raw: &str, names: &MentionNames) -> String {
     if !raw.trim_start().starts_with(['{', '[']) {
         return raw.to_owned();
     }
@@ -97,7 +155,7 @@ pub(crate) fn doc_text(raw: &str, names: &HashMap<String, String>) -> String {
     }
 }
 
-pub(crate) fn snippet_text(raw: &str, names: &HashMap<String, String>) -> String {
+pub(crate) fn snippet_text(raw: &str, names: &MentionNames) -> String {
     if raw == "{}" || raw.trim().is_empty() {
         return String::new();
     }
@@ -108,7 +166,7 @@ pub(crate) fn snippet_text(raw: &str, names: &HashMap<String, String>) -> String
             is_text_block(name) || matches!(name, "ul" | "ol" | "table" | "hr")
         })
     {
-        return html_text(raw, |id| mention_text(id, names)).unwrap_or_else(|| {
+        return html_text(raw, |kind, id| mention_text(kind, id, names)).unwrap_or_else(|| {
             if has_mentions {
                 String::new()
             } else {
@@ -239,7 +297,10 @@ fn span_attrs(tag: &str) -> Option<HashMap<&str, &str>> {
 }
 
 // storedBodyText.ts の htmlText と同じ前方走査。言及は保存された表示文字を読み飛ばす。
-fn html_text(mut html: &str, mut mention: impl FnMut(&str) -> String) -> Option<String> {
+fn html_text(
+    mut html: &str,
+    mut mention: impl FnMut(MentionKind, &str) -> String,
+) -> Option<String> {
     let mut out = String::with_capacity(html.len());
     while let Some(i) = html.find(['<', '&']) {
         out.push_str(&html[..i]);
@@ -290,11 +351,16 @@ fn html_text(mut html: &str, mut mention: impl FnMut(&str) -> String) -> Option<
                         html = close.strip_prefix("/span>")?;
                         let entry = attrs.get("data-entry-id");
                         if let Some(id) = attrs.get("data-id").or(entry) {
-                            if !id.is_empty()
-                                && entry.is_none_or(|other| other == id)
-                                && attrs.get("data-kind").is_none_or(|kind| *kind == "codex")
-                            {
-                                out.push_str(&mention(id));
+                            let kind = match attrs.get("data-kind") {
+                                None => Some(MentionKind::Codex),
+                                Some(kind) if *kind == "codex" => Some(MentionKind::Codex),
+                                Some(kind) if *kind == "scene" => Some(MentionKind::Scene),
+                                Some(_) => None,
+                            };
+                            if let Some(kind) = kind {
+                                if !id.is_empty() && entry.is_none_or(|other| other == id) {
+                                    out.push_str(&mention(kind, id));
+                                }
                             }
                         }
                     }
@@ -321,13 +387,16 @@ fn html_text(mut html: &str, mut mention: impl FnMut(&str) -> String) -> Option<
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{html_text, HashMap};
+    use super::{html_text, HashMap, MentionNames};
 
-    fn visible_names() -> HashMap<String, String> {
-        HashMap::from([
-            ("MARK_ID".into(), "現在名".into()),
-            ("MARK_ENTRY".into(), "現在名".into()),
-        ])
+    fn visible_names() -> MentionNames {
+        MentionNames {
+            codex: HashMap::from([
+                ("MARK_ID".into(), "現在名".into()),
+                ("MARK_ENTRY".into(), "現在名".into()),
+            ]),
+            scene: HashMap::new(),
+        }
     }
 
     fn doc_text(raw: &str) -> String {
@@ -508,6 +577,78 @@ pub(crate) mod tests {
             [doc_text(MENTION_DOC), snippet_text(MENTION_DOC)],
             ["前@現在名後"; 2]
         );
+    }
+
+    fn scene_names() -> MentionNames {
+        MentionNames {
+            codex: HashMap::from([("S1".into(), "項目名".into())]),
+            scene: HashMap::from([("S1".into(), "場面の題".into())]),
+        }
+    }
+
+    #[test]
+    fn scene_mentions_read_only_the_scene_titles() {
+        let names = scene_names();
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"mention","attrs":{"id":"S1","kind":"scene","label":"旧題"}},
+            {"type":"text","text":"・"},
+            {"type":"mention","attrs":{"id":"S1","kind":"codex","label":"旧名"}},
+            {"type":"text","text":"・"},
+            {"type":"mention","attrs":{"id":"S2","kind":"scene","label":"項目の id"}},
+            {"type":"text","text":"・"},
+            {"type":"mention","attrs":{"id":"S1","kind":"項目の種類","label":"未知"}}
+        ]}]}"#;
+        assert_eq!(
+            [
+                super::doc_text(doc, &names),
+                super::snippet_text(doc, &names)
+            ],
+            ["@場面の題・@項目名・・"; 2]
+        );
+    }
+
+    #[test]
+    fn scene_html_mentions_follow_data_kind() {
+        let names = scene_names();
+        for (html, expected) in [
+            (
+                r#"<p><span class="mention" data-entry-id="S1" data-kind="scene">@旧題</span></p>"#,
+                "@場面の題",
+            ),
+            (
+                r#"<p><span class="mention" data-entry-id="S1">@旧名</span></p>"#,
+                "@項目名",
+            ),
+            (
+                r#"<p><span class="mention" data-entry-id="S1" data-kind="項目の種類">@旧名</span></p>"#,
+                "",
+            ),
+            (
+                r#"<p><span class="mention" data-entry-id="S1" data-id="S2" data-kind="scene">@旧題</span></p>"#,
+                "",
+            ),
+            (
+                r#"<p><span class="mention" data-entry-id="S2" data-kind="scene">@旧題</span></p>"#,
+                "",
+            ),
+        ] {
+            assert_eq!(super::snippet_text(html, &names), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn mention_ids_keep_codex_and_scene_ids_apart() {
+        let docs = [
+            r#"{"type":"doc","content":[{"type":"mention","attrs":{"id":"C1"}},{"type":"mention","attrs":{"id":"S1","kind":"scene"}},{"type":"mention","attrs":{"id":"X1","kind":"未知"}}]}"#,
+            r#"<p><span class="mention" data-entry-id="C2">@a</span><span class="mention" data-entry-id="S2" data-kind="scene">@b</span></p>"#,
+        ];
+        let ids = super::mention_ids(docs.iter().copied());
+        let mut codex: Vec<String> = ids.codex.into_iter().collect();
+        codex.sort();
+        let mut scene: Vec<String> = ids.scene.into_iter().collect();
+        scene.sort();
+        assert_eq!(codex, ["C1", "C2"]);
+        assert_eq!(scene, ["S1", "S2"]);
     }
 
     #[test]
@@ -707,7 +848,7 @@ pub(crate) mod tests {
             "<p>abc<style>注</style",
             "<div class='scene-break'>* * *",
         ] {
-            assert_eq!(html_text(html, |_| unreachable!()), None, "{html}");
+            assert_eq!(html_text(html, |_, _| unreachable!()), None, "{html}");
             assert_eq!(snippet_text(html), html);
         }
     }

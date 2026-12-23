@@ -42,7 +42,7 @@ pub async fn list_snippets(
     let raw = db::list_snippets(&conn, &project_id, params.tag.as_deref(), limit)
         .map_err(internal_err)?;
     let ids = reader_text::mention_ids(raw.iter().map(|s| s.content.as_str()));
-    let names = db::visible_mention_names(&conn, &project_id, &ids).map_err(internal_err)?;
+    let names = reader_text::load_mention_names(&conn, &project_id, &ids).map_err(internal_err)?;
     drop(conn);
 
     let results: Vec<SnippetResult> = raw
@@ -243,6 +243,42 @@ mod tests {
             row["content"].as_str().unwrap()
         });
         assert_eq!(bodies, ["", "", "前@現在名後"]);
+    }
+
+    #[tokio::test]
+    async fn list_snippets_names_scene_mentions_by_current_title_and_hides_excluded_notes() {
+        let server = make_writable_server();
+        {
+            let conn = server.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+                    ('SC1', 'p1', 'scene', NULL, '今の場面'),
+                    ('NT1', 'p1', 'note', 'hidden', '秘密のノート');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, content) VALUES ('scenes', 'p1', ?1)",
+                [r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"mention","attrs":{"id":"SC1","kind":"scene","label":"旧題"}},{"type":"text","text":"・"},{"type":"mention","attrs":{"id":"NT1","kind":"scene","label":"旧ノート"}}]}]}"#],
+            )
+            .unwrap();
+        }
+        let result = list_snippets(
+            &server,
+            ListSnippetsParams {
+                tag: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rows = write_result_body(result);
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "scenes")
+            .unwrap();
+        assert_eq!(row["content"], "@今の場面・");
     }
 
     #[tokio::test]

@@ -989,3 +989,81 @@ describe("assembleCodexEntry の fail-closed", () => {
     ).toThrow("released Codex entry is missing resolved detail values");
   });
 });
+
+describe("場面の言及は今の題を渡し、AI に出さない節点は空にする", () => {
+  function sceneHarness() {
+    const h = harness();
+    h.sqlite.exec(`
+      create table tree_nodes (
+        id text primary key, project_id text, node_type text, title text,
+        context_mode text, archived_at text, version integer
+      );
+      insert into tree_nodes
+        (id, project_id, node_type, title, context_mode, archived_at, version)
+        values
+          ('s-now', 'p-main', 'scene', '今の題', null, null, 3),
+          ('n-visible', 'p-main', 'note', '見せるノート', 'mentioned', null, 4),
+          ('n-unset', 'p-main', 'note', '未設定のノート', null, null, 10),
+          ('n-hidden', 'p-main', 'note', '秘密のノート', 'hidden', null, 5),
+          ('s-archived', 'p-main', 'scene', '削除した題', null, '${T}', 6),
+          ('s-foreign', 'p-other', 'scene', '別作品の題', null, null, 7),
+          ('s-blank', 'p-main', 'scene', '', null, null, 8),
+          ('c-folder', 'p-main', 'folder', '章の題', null, null, 9);
+    `);
+    return h;
+  }
+
+  function setSceneDetail(sqlite: DatabaseSync, ids: readonly string[]) {
+    const content = ids.map((id) => ({
+      type: "mention",
+      attrs: { kind: "scene", id, label: "旧題" },
+    }));
+    sqlite
+      .prepare("UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'")
+      .run(
+        JSON.stringify({
+          type: "doc",
+          content: [{ type: "paragraph", content }],
+        }),
+      );
+  }
+
+  it.each([
+    ["場面の今の題を渡す", ["s-now"], "@今の題"],
+    ["AI に見せるノートは今の題を渡す", ["n-visible"], "@見せるノート"],
+    [
+      "種類が未設定のノートは mentioned として渡す",
+      ["n-unset"],
+      "@未設定のノート",
+    ],
+    ["AI から除外したノートは空", ["n-hidden"], ""],
+    ["削除した場面は空", ["s-archived"], ""],
+    ["別の作品の場面は空", ["s-foreign"], ""],
+    ["題が空の場面は空", ["s-blank"], ""],
+    ["章（folder）の id は場面として渡さない", ["c-folder"], ""],
+    ["項目の id を場面として渡しても項目の名前を流用しない", ["e-public"], ""],
+    ["解決できない id は空", ["missing"], ""],
+    [
+      "除外したノートは、ほかの場面の言及と並んでも題を出さない",
+      ["s-now", "n-hidden"],
+      "@今の題",
+    ],
+  ] as const)("詳細で%s", async (_, ids, expected) => {
+    const { ctx, sqlite } = sceneHarness();
+    setSceneDetail(sqlite, ids);
+    const result = await getCodexEntry(ctx, { id: "e-public" });
+    expect(result.content).toMatchObject({ details: [{ value: expected }] });
+  });
+
+  it("渡した場面の題は tree_node の版として基点に残し、除外したノートは残さない", async () => {
+    const { ctx, sqlite } = sceneHarness();
+    setSceneDetail(sqlite, ["s-now", "n-hidden"]);
+    const result = await getCodexEntry(ctx, { id: "e-public" }, true);
+    expect(result.sourceBasis).toEqual(
+      expect.arrayContaining([
+        { sourceKind: "tree_node", sourceId: "s-now", version: "3" },
+      ]),
+    );
+    expect(JSON.stringify(result.sourceBasis)).not.toContain("n-hidden");
+  });
+});
