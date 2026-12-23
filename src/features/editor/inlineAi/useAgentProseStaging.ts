@@ -66,7 +66,9 @@ import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRe
 import {
   isSceneDisplayedInBothGroups,
   isSceneDisplayedInGroup,
+  sameDocumentEditors,
 } from "./editorDocumentRegistry";
+import { isReorderActiveInSameDocument } from "./sameDocumentReorder";
 import { useInlineAiStore } from "./inlineAiStore";
 import type {
   InlineAiProjectionAuthority,
@@ -80,6 +82,7 @@ import {
   STAGED_PROSE_UNKNOWN_NOTICE_ID,
   type StagedProsePorts,
 } from "./applyStagedProse";
+import { isReorderActiveInEditor } from "../reorder/ReorderInteractionExtension";
 
 const SAVE_WAIT_MS = REPROPOSAL_PRIORITY_MS;
 const state = useProseStagingStore.getState;
@@ -434,6 +437,8 @@ export function useAgentProseStaging(
     let attempting = false;
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
+    // 並べ替えの途中に届いた置換の、届いた時の本文（並べ替えの後の比べ直しにだけ使う）。
+    let reorderBase: ProseMirrorNode | null = null;
     let waiting = false;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     const settle = (run: () => void) => {
@@ -499,17 +504,35 @@ export function useAgentProseStaging(
       } else if (deferredByBeat) {
         if (!isBeatStreaming(editor)) retry();
       } else if (!started && isCurrent()) {
-        failedAttempt.current = {
-          editor,
-          pending,
-          doc: editor.state.doc,
-          unsaved: hasUnsaved(),
-        };
+        // 並べ替えの途中（分割の相手の画面を含む）で始められなかった時は失敗として覚えない。
+        // 覚えると、本文が変わらない限り出し直されない。並べ替えの終わりで試し直す。
+        if (isReorderActiveInSameDocument(editor)) {
+          // 試みの間に並べ替えが始まっていた時は tryShow が本文を覚えていないので、試みの基準を覚える。
+          reorderBase ??= replacementBase;
+          wakeOnPeerReorder();
+        } else {
+          failedAttempt.current = {
+            editor,
+            pending,
+            doc: editor.state.doc,
+            unsaved: hasUnsaved(),
+          };
+        }
       }
     };
     const tryShow = (settled = false) => {
       if (attempting || cancelled) return;
       if (!isCurrent()) return hold?.release("scope-changed");
+      // 保存の待ちの後の比べ直しは、並べ替えの途中でも先に行う。待ちの間に本文の順が動いていれば範囲が古い。
+      if (settled && replacementMoved()) return finish(false);
+      // 並べ替えの途中（分割の相手の画面を含む）は出さない。終わった次の変化で改めて試みる。
+      // 置換は、途中で届いた時の本文を覚えておく。並べ替えで本文の順が変われば範囲が古い。
+      if (isReorderActiveInSameDocument(editor)) {
+        if (originalRange && reorderBase === null)
+          reorderBase = editor.state.doc;
+        wakeOnPeerReorder();
+        return hold?.release("suppressed");
+      }
       if (
         useInlineAiStore.getState().status !== "idle" ||
         (stagedProse &&
@@ -517,10 +540,16 @@ export function useAgentProseStaging(
       ) {
         return hold?.release("suppressed");
       }
+      if (reorderBase !== null) {
+        // 並べ替えが終わった後の最初の試みで、届いた時の本文と比べる。違えば範囲が古いので、
+        // 既存の捨てる経路（置換の本文が動いた時）に乗せる。
+        replacementBase = reorderBase;
+        reorderBase = null;
+        if (replacementMoved()) return finish(false);
+      }
       // dirty 解除は列の決着より早い。集約の成否にかかわらず一度だけ再照合し、
       // この継続から次の保存や列待ちは始めない。
       const busy = stagedProse && hasPendingCoordinatedDocumentMutation(key);
-      if (settled && replacementMoved()) return finish(false);
       if (settled && (busy || hasUnsaved()))
         return hold?.release("save-failed");
       if (busy) {
@@ -654,6 +683,17 @@ export function useAgentProseStaging(
     // 保存・transaction の処理中に、別の保存や差分を開始しない。
     const retry = (settled = false) => queueMicrotask(() => tryShow(settled));
     const onChange = () => retry();
+    // 相手の画面で並べ替えが途中の間は、その画面の変化（並べ替えの終わり）を受けて試し直す。
+    // こちらの画面には、相手の並べ替えの終わりで変化が来ないことがあるため。
+    const peerWakes = new Map<Editor, () => void>();
+    const wakeOnPeerReorder = () => {
+      for (const peer of sameDocumentEditors(editor)) {
+        if (peer === editor || peerWakes.has(peer)) continue;
+        if (!isReorderActiveInEditor(peer)) continue;
+        peer.on("transaction", onChange);
+        peerWakes.set(peer, () => peer.off("transaction", onChange));
+      }
+    };
     editor.on("transaction", onChange);
     const compositionTarget = stagedProse && !isSplit ? editor.view.dom : null;
     compositionTarget?.addEventListener("compositionend", onChange);
@@ -672,6 +712,8 @@ export function useAgentProseStaging(
       stop();
       unsubscribePriority();
       editor.off("transaction", onChange);
+      for (const off of peerWakes.values()) off();
+      peerWakes.clear();
       compositionTarget?.removeEventListener("compositionend", onChange);
       unsubscribeLease();
       unsubscribeDirty();

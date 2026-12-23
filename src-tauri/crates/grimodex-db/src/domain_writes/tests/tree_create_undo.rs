@@ -43,6 +43,10 @@ fn patch(db: &Database, id: &str, base_version: i64, fields: Value) {
 }
 
 pub(super) fn save_body(db: &Database, id: &str, base_version: i64, body: &str) {
+    save_body_with_beats(db, id, base_version, body, "[]");
+}
+
+fn save_body_with_beats(db: &Database, id: &str, base_version: i64, body: &str, beats: &str) {
     let request_id = format!("body-{id}-{base_version}");
     save_scene_body_bundle(
         db,
@@ -61,7 +65,7 @@ pub(super) fn save_body(db: &Database, id: &str, base_version: i64, body: &str) 
             content_json: body.into(),
             char_count: grimodex_core::pm_text::pm_doc_text_len(body),
             placed_beat_preview: None,
-            unplaced_beats_doc: "[]".into(),
+            unplaced_beats_doc: beats.into(),
             unplaced_beat_preview: None,
             authorship_spans: Vec::new(),
             foreshadow_setups: Vec::new(),
@@ -197,12 +201,79 @@ fn tree_create_undo_preserves_nonempty_content_shapes() {
     assert_deleted(&db, undo_payload(&created));
 }
 
+fn empty_unplaced_beat() -> Value {
+    json!({"id": "placed", "beatType": "free", "pov": null, "collapsed": false, "content": null})
+}
+
+fn assert_undo_with_beats(beats: Value) {
+    let db = fixture();
+    let created = tree_node_create(&db, tree_create_payload("beats", "scene", "b0", None)).unwrap();
+    save_body_with_beats(&db, "beats", 0, EMPTY_BODY, &beats.to_string());
+    assert_deleted(&db, undo_payload(&created));
+}
+
+#[test]
+fn tree_create_undo_accepts_null_beat_content() {
+    assert_undo_with_beats(json!([empty_unplaced_beat()]));
+}
+
+#[test]
+fn tree_create_undo_accepts_mixed_empty_beat_content() {
+    assert_undo_with_beats(json!([
+        empty_unplaced_beat(),
+        {"id": "other", "beatType": "free", "pov": null, "collapsed": true, "content": []}
+    ]));
+}
+
+#[test]
+fn tree_create_undo_checks_each_unplaced_beat_field() {
+    let db = fixture();
+    let created = tree_node_create(&db, tree_create_payload("beats", "scene", "b0", None)).unwrap();
+    let undo = undo_payload(&created);
+    let mut without_content = empty_unplaced_beat();
+    without_content.as_object_mut().unwrap().remove("content");
+    without_content["other"] = Value::Null;
+    let mut docs = vec!["not JSON".to_owned(), json!([without_content]).to_string()];
+    for (field, value) in [
+        ("content", json!("")),
+        ("content", json!(0)),
+        ("content", json!({})),
+        ("content", json!([{"type": "text", "text": "Beat"}])),
+        ("beatType", json!("dialogue")),
+        ("pov", json!("character")),
+        ("id", json!("")),
+        ("id", json!(1)),
+        ("collapsed", json!(0)),
+        ("title", json!("Title")),
+    ] {
+        let mut beat = empty_unplaced_beat();
+        beat[field] = value;
+        docs.push(json!([beat]).to_string());
+    }
+    for (version, doc) in docs.into_iter().enumerate() {
+        patch(
+            &db,
+            "beats",
+            version as i64,
+            json!({"unplacedBeatsDoc": doc}),
+        );
+        assert_refused_unchanged(&db, undo.clone(), "'unplacedBeatsDoc'");
+    }
+}
+
 #[test]
 fn tree_create_undo_refuses_metadata_and_beats_until_restored() {
     let db = fixture();
     let created =
         tree_node_create(&db, tree_create_payload("metadata", "scene", "b0", None)).unwrap();
     let undo = undo_payload(&created);
+    save_body_with_beats(
+        &db,
+        "metadata",
+        0,
+        EMPTY_BODY,
+        &json!([empty_unplaced_beat()]).to_string(),
+    );
     for (version, (field, added, cleared)) in [
         ("synopsis", json!("Synopsis"), json!("")),
         ("intent", json!("Intent"), Value::Null),
@@ -216,7 +287,7 @@ fn tree_create_undo_refuses_metadata_and_beats_until_restored() {
     .into_iter()
     .enumerate()
     {
-        let version = version as i64 * 2;
+        let version = 1 + version as i64 * 2;
         patch(&db, "metadata", version, json!({(field): added}));
         assert_refused_unchanged(&db, undo.clone(), &format!("'{field}'"));
         patch(&db, "metadata", version + 1, json!({(field): cleared}));
@@ -224,7 +295,7 @@ fn tree_create_undo_refuses_metadata_and_beats_until_restored() {
     patch(
         &db,
         "metadata",
-        8,
+        9,
         json!({
             "unplacedBeatsDoc": EMPTY_BEAT.replace("free", "dialogue"),
         }),
@@ -233,7 +304,7 @@ fn tree_create_undo_refuses_metadata_and_beats_until_restored() {
     patch(
         &db,
         "metadata",
-        9,
+        10,
         json!({
             "unplacedBeatsDoc": EMPTY_BEAT,
             "placedBeatPreview": "[\"cached\"]",
@@ -342,6 +413,15 @@ fn tree_create_undo_refuses_missing_or_invalid_snapshots() {
     let created =
         tree_node_create(&db, tree_create_payload("snapshot", "note", "b0", None)).unwrap();
     let undo = undo_payload(&created);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE undo_journal SET after_json = json_set(after_json, '$.unplacedBeatsDoc', 0) WHERE id = ?1",
+            [&undo.undo_journal_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_refused_unchanged(&db, undo.clone(), "'unplacedBeatsDoc'");
     for (after_json, reason) in [
         (None, "creation snapshot is missing"),
         (Some("not JSON"), "invalid creation snapshot"),

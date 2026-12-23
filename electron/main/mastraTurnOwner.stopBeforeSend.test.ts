@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
+import { dispatchInvoke } from "../shared/ipcContract.js";
 import { parseMastraAgentTurnStartResult } from "../shared/mastraAgentTurnWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
@@ -45,6 +47,7 @@ type Phase = "first" | "policy" | "begin" | "dispatched" | "native";
 function setup(
   phase: Phase,
   fail?: "request.dispatched" | "execution.cancelled",
+  policyRows?: unknown[],
 ) {
   const h = fixture(writes, "", phase === "native" ? memoryRun() : {});
   const entered = deferred<void>();
@@ -59,8 +62,10 @@ function setup(
       args[0].includes("ai_policy") &&
       (phase === "first" ||
         (phase === "policy" && h.sendWriteCompleted.mock.calls.length === 1))
-    )
+    ) {
+      if (policyRows) return JSON.stringify({ rows: policyRows });
       await hold();
+    }
     return read(...args);
   };
   const events: AiAuditEventInput[] = [];
@@ -104,6 +109,78 @@ function setup(
     events.map(({ executionId, eventType }) => [executionId, eventType]);
   return { ...h, events, audit, started, stop, replies };
 }
+
+it("壊れた AI 使用ポリシーによる送信前の停止を区別する", async () => {
+  const h = setup("first", undefined, [{ ai_policy: "not-json" }]);
+  const error = await h.started.catch((reason: unknown) => reason);
+  expect(error).toBeInstanceOf(Error);
+  expect(error).toMatchObject({
+    message:
+      "MASTRA_AI_POLICY_DAMAGED: the AI usage policy is damaged; the turn was stopped before dispatch",
+  });
+  expect(
+    Object.getPrototypeOf(Object.getPrototypeOf(error)).constructor.name,
+  ).toBe("MastraTurnCancelled");
+  expect(h.audit()).toEqual([]);
+  expect(h.sends()).toBe(0);
+  expect(h.owner.slotsInUse()).toBe(0);
+  const envelope = await dispatchInvoke(
+    "mastra_agent_turn_start",
+    {},
+    {
+      backend: h.backend,
+      shell: { mastra_agent_turn_start: () => h.started },
+    },
+  );
+  expect(envelope).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/^MASTRA_AI_POLICY_DAMAGED:/),
+  });
+  const source = readFileSync(
+    new URL("./mastraTurnOwner.ts", import.meta.url),
+    "utf8",
+  );
+  expect(source).toMatch(
+    /if \(!projectAiChatPolicyAllows\(rawPolicy\)\) \{\s*turn\.userStop = true;\s*turn\.cancelObserved = true;/,
+  );
+});
+
+it.each([
+  [
+    "会話オフ",
+    [
+      {
+        ai_policy: JSON.stringify({
+          preset: "full",
+          toggles: { chat: false, bodyWrite: true, analysis: true },
+        }),
+      },
+    ],
+  ],
+  [
+    "型が異なる会話オフ",
+    [
+      {
+        ai_policy: JSON.stringify({
+          preset: "full",
+          toggles: { chat: false, bodyWrite: 1, analysis: true },
+        }),
+      },
+    ],
+  ],
+  ["行なし", []],
+  ["複数行", [{ ai_policy: "bad" }, { ai_policy: null }]],
+  ["列なし", [{}]],
+] as const)("%s の停止は MastraTurnCancelled になる", async (_, rows) => {
+  const h = setup("first", undefined, [...rows]);
+  await expect(h.started).rejects.toMatchObject({
+    name: "MastraTurnCancelled",
+    message:
+      "MASTRA_AGENT_TURN_CANCELLED: the turn was stopped before dispatch",
+  });
+  expect(h.audit()).toEqual([]);
+  expect(h.sends()).toBe(0);
+});
 
 const success = [
   "execution.started",

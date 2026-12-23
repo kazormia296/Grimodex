@@ -5856,6 +5856,25 @@ describe("the per-send chat policy check (DR-MP4-26)", () => {
     expect(result.loopResult?.stoppedReason).toBe("aborted");
   });
 
+  it("返答の後に AI 使用ポリシーが壊れたときは完了済みの返答を返す", async () => {
+    let reads = 0;
+    const h = harness({
+      responses: [responseWith("tool_use", "", ["probe"])],
+      runTurn: driveOwnerLoop,
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: reads++ === 0 ? storedPolicy(true) : "bad" }]),
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, startRequest(uuid())),
+    );
+    expect(reads).toBe(2);
+    expect(h.sends).toHaveLength(1);
+    expect(result.loopResult?.stoppedReason).toBe("aborted");
+    expect(progressDeliveries.at(-1)?.[2]).toMatchObject({
+      event: { kind: "stopped", reason: "user-stop" },
+    });
+  });
+
   it("allows NULL and rejects a missing row, malformed row, or unreadable policy", async () => {
     const allowed = harness({
       policyDbExecute: async () => readAnswer([{ ai_policy: null }]),
@@ -5876,7 +5895,11 @@ describe("the per-send chat policy check (DR-MP4-26)", () => {
       const { context } = h.newContext();
       await expect(
         h.owner.start(context, startRequest(uuid())),
-      ).rejects.toThrow(/CANCELLED/);
+      ).rejects.toThrow(
+        result === readAnswer([{ ai_policy: "not-json" }])
+          ? /^MASTRA_AI_POLICY_DAMAGED:/
+          : /CANCELLED/,
+      );
       expect(h.appended).toEqual([]);
       expect(h.sends).toEqual([]);
     }
@@ -7589,7 +7612,7 @@ describe("MP-5 main-owned question holds", () => {
     };
   }
 
-  async function runCodexUpdate(
+  function startCodexUpdate(
     read: NapiBackendLike["dbExecute"],
     {
       id = "entry-1",
@@ -7612,7 +7635,7 @@ describe("MP-5 main-owned question holds", () => {
       }),
     );
     const bind = vi.fn(consumeAndBindAgentAuthorityCapability);
-    let outcome: unknown;
+    const toolResult = deferred<unknown>();
     let executing = false;
     let readSummary: string | undefined;
     const h = harness({
@@ -7642,9 +7665,10 @@ describe("MP-5 main-owned question holds", () => {
         const binding = turn.bindings?.find(
           (candidate) => candidate.name === name,
         );
-        outcome = await binding
+        const outcome = await binding
           ?.execute(input, { toolCallId: "call", signal: turn.signal })
           .catch((e: unknown) => String(e));
+        toolResult.resolve(outcome);
         const reader = turn.bindings?.find(
           (item) => item.name === "get_codex_entry",
         );
@@ -7657,18 +7681,166 @@ describe("MP-5 main-owned question holds", () => {
         }
       },
     });
-    const { context } = h.newContext();
-    await h.owner.start(
+    const { context, sender } = h.newContext();
+    const started = h.owner.start(
       context,
       startRequest(TURN_A, {
         tools: companion ? [companion, name] : [name],
       }),
     );
-    const queries = h.dbQueries.filter(({ sql }) =>
+    return {
+      h,
+      context,
+      sender,
+      started,
+      writer,
+      bind,
+      outcome: toolResult.promise,
+      get readSummary() {
+        return readSummary;
+      },
+    };
+  }
+
+  async function runCodexUpdate(...args: Parameters<typeof startCodexUpdate>) {
+    const update = startCodexUpdate(...args);
+    await update.started;
+    const queries = update.h.dbQueries.filter(({ sql }) =>
       sql.includes("codex_entries"),
     );
-    return { writer, bind, outcome, queries, readSummary };
+    return { ...update, outcome: await update.outcome, queries };
   }
+
+  describe("項目の更新前の版の読み", () => {
+    async function holdVersionRead() {
+      const reading = deferred<void>();
+      const native = deferred<string>();
+      const read = codexFixture("mentioned");
+      const update = startCodexUpdate((...args) => {
+        if (!args[0].includes("SELECT version FROM codex_entries")) {
+          return read(...args);
+        }
+        reading.resolve();
+        return native.promise;
+      });
+      await reading.promise;
+      return {
+        ...update,
+        answer: () => native.resolve(readAnswer([{ version: 7 }])),
+      };
+    }
+
+    it("強制終了後も答えが来るまで読みを数え、席を保つ", async () => {
+      const { h, sender, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+      sender.emit("destroyed");
+      await expect(started).rejects.toThrow(/ABORTED: sender-gone/);
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+      expect.soft(h.owner.slotsInUse()).toBe(1);
+
+      answer();
+      await expect(outcome).resolves.toMatch(/ABORTED: sender-gone/);
+      expect(h.owner.readsInFlight()).toBe(0);
+      expect(h.owner.slotsInUse()).toBe(0);
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("作業場の切替は版の読みが答えるまで待つ", async () => {
+      const { h, started, answer, outcome, writer } = await holdVersionRead();
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await expect(started).rejects.toThrow(/ABORTED: workspace-switch/);
+      await flush();
+      expect.soft(leased).toBe(false);
+
+      answer();
+      await (await lease).resume(false);
+      await outcome;
+      expect(leased).toBe(true);
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("終了は版の読みが答えるまで待つ", async () => {
+      const { h, started, answer, outcome } = await holdVersionRead();
+      let done = false;
+      const quit = h.owner.shutdown().then(() => {
+        done = true;
+      });
+      await expect(started).rejects.toThrow(/ABORTED: quit/);
+      await flush();
+      expect.soft(done).toBe(false);
+
+      answer();
+      await quit;
+      await outcome;
+      expect(done).toBe(true);
+    });
+
+    it("10 秒で確認不能を返し、遅い答えまで読みを数える", async () => {
+      vi.useFakeTimers();
+      const { h, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      const result = () =>
+        Promise.race([outcome, Promise.resolve("still waiting")]);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect.soft(await result()).toBe("still waiting");
+      await vi.advanceTimersByTimeAsync(1);
+      expect
+        .soft(await result())
+        .toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+      expect.soft(bind).not.toHaveBeenCalled();
+      expect.soft(writer).toHaveBeenCalledTimes(0);
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+
+      answer();
+      await started;
+      await flush();
+      expect(h.owner.readsInFlight()).toBe(0);
+      expect.soft(bind).toHaveBeenCalledTimes(0);
+      expect(writer).toHaveBeenCalledTimes(0);
+    });
+
+    it("版の読みが失敗した時は確認不能を返す", async () => {
+      const read = vi
+        .fn(codexFixture("mentioned"))
+        .mockRejectedValueOnce(new Error("MARK_VERSION"));
+      const { outcome, bind, writer, queries } = await runCodexUpdate(read);
+      expect(queries[0]?.sql).toContain("SELECT version FROM codex_entries");
+      expect(outcome).toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("版の行がない時は Entry not found を返す", async () => {
+      const read = vi
+        .fn(codexFixture("mentioned"))
+        .mockResolvedValueOnce(readAnswer());
+      const { outcome, bind, writer, queries } = await runCodexUpdate(read);
+      expect(queries[0]?.sql).toContain("SELECT version FROM codex_entries");
+      expect(outcome).toBe("Error: Entry not found");
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("版の応答時に利用者の停止を反映する", async () => {
+      const { h, context, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+        status: "ok",
+        found: true,
+      });
+      answer();
+      await expect(outcome).resolves.toMatch(/MASTRA_AGENT_TURN_CANCELLED/);
+      await started;
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+  });
 
   it.each([
     ["基本が非公開", "hidden", null, false],
@@ -7676,7 +7848,7 @@ describe("MP-5 main-owned question holds", () => {
     ["現在の段階で公開", "hidden", "mentioned", true],
     ["現在の段階が不明な mode", "mentioned", "unknown", false],
     ["作品にない項目", null, null, false],
-    ["読取失敗", "error", null, false],
+    ["公開判定の読みが失敗", "error", null, false],
   ] as const)("更新の対象の解決: %s", async (_, mode, override, found) => {
     const { writer, bind, outcome, queries } = await runCodexUpdate(
       codexFixture(mode, override),
@@ -7686,6 +7858,8 @@ describe("MP-5 main-owned question holds", () => {
     expect(writer).toHaveBeenCalledTimes(found ? 1 : 0);
     expect(bind).toHaveBeenCalledTimes(found ? 1 : 0);
     if (found) expect(outcome).toHaveProperty("text");
+    else if (mode === "error")
+      expect(outcome).toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
     else expect(outcome).toBe("Error: Entry not found");
     expect(JSON.stringify(outcome)).not.toContain("MARK_");
   });

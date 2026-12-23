@@ -414,6 +414,70 @@ fn with_fixture(test: impl FnOnce(&Connection)) {
 }
 
 #[test]
+fn reasoning_retry_accepts_a_stored_original_digest_and_checks_identity() -> anyhow::Result<()> {
+    let db = database();
+    let start = event(1);
+    let tail = db.append_ai_audit_events(PROJECT, std::slice::from_ref(&start))?;
+    let mut request = AppendAiAuditEvent {
+        event_id: "prepared".into(),
+        event_type: "request.prepared".into(),
+        ..start
+    };
+    request.payload["request"] = json!({"body":{"input":[
+        {"type":"reasoning", "id":"item", "encrypted_content":"original"}
+    ]}});
+    let payload = canonical_payload_for_append(request.payload.clone())?;
+    let digest = sha256_hex(&payload);
+    let hash = compute_hash(HashInput {
+        scope_id: SCOPE,
+        project_id: Some(PROJECT),
+        sequence: 2,
+        event_id: &request.event_id,
+        execution_id: &request.execution_id,
+        operation_id: &request.operation_id,
+        parent_execution_id: None,
+        path_id: &request.path_id,
+        event_type: &request.event_type,
+        timestamp: request.timestamp,
+        recorded_at: 1234,
+        payload_sha256: &digest,
+        prev_hash: &tail.tail_hash,
+    })?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO ai_audit_events
+             (scope_id, project_id, sequence, event_id, execution_id, operation_id, path_id,
+              event_type, timestamp, recorded_at, payload, payload_sha256, prev_hash, hash)
+             VALUES (?, ?, 2, ?, ?, ?, ?, ?, ?, 1234, ?, ?, ?, ?)",
+            params![
+                SCOPE,
+                PROJECT,
+                request.event_id,
+                request.execution_id,
+                request.operation_id,
+                request.path_id,
+                request.event_type,
+                request.timestamp,
+                payload,
+                digest,
+                tail.tail_hash,
+                hash
+            ],
+        )?;
+        Ok(())
+    })?;
+    let retry = |event| db.append_ai_audit_events(PROJECT, &[event]);
+    assert_eq!(retry(request.clone())?.inserted_count, 0);
+    let mut changed = request.clone();
+    changed.timestamp += 1;
+    assert!(retry(changed).is_err());
+    request.payload["message"] = json!("different");
+    assert!(retry(request).is_err());
+    assert!(db.verify_ai_audit_chain(PROJECT, None)?.ok);
+    Ok(())
+}
+
+#[test]
 fn intact_chain_and_pinned_high_water_match_the_reference() {
     with_fixture(|conn| {
         let intact = assert_all_plans_match(conn, None, "intact", |_| {}).unwrap();

@@ -17,6 +17,7 @@ function productImporters(specifier: string): string[] {
       } else if (
         /\.tsx?$/u.test(entry.name) &&
         !/\.test\.tsx?$/u.test(entry.name) &&
+        !/\.testSupport\.tsx?$/u.test(entry.name) &&
         new RegExp(`from\\s+["'][^"']*${specifier}["']`, "u").test(
           readFileSync(full, "utf8"),
         )
@@ -58,6 +59,8 @@ describe("AI audit startup lazy-import boundaries", () => {
     expect(engine).toContain('import("./mastraAgentTurnResponder")');
     expect(engine).toContain('import("@/lib/mastraAgentTurn")');
     expect(productImporters("chatTurnMastraEngine")).toEqual([]);
+    // 走査から外す試験用の補助は、製品の file からは読まない。
+    expect(productImporters("\\.testSupport")).toEqual([]);
     expect(source("application/chat/chatTurnRuntime.ts")).toContain(
       'await import("./chatTurnMastraEngine")',
     );

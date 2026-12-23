@@ -9,6 +9,7 @@ import type { AnalysisReadBasisEntryV1 } from "./agentRunTypes.js";
 export interface MastraAgentToolBinding {
   readonly name: string;
   readonly description: string;
+  readonly readOnly?: boolean;
   readonly execute: (
     args: unknown,
     ctx: {
