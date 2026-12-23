@@ -38,52 +38,83 @@ describe("deriveRelationSeedsFromCoMentions", () => {
     expect(seeds).toEqual([]);
   });
 
+  function directedSeeds(quote: string, reverse = false) {
+    const evidence = [
+      {
+        anchorId: "a1",
+        quote,
+        documentRef: "D000001",
+        method: "exact" as const,
+      },
+    ];
+    const proposals = [
+      {
+        proposalId: "p-laika",
+        displayTitle: "ライカ",
+        narrativeEntityId: "ne-laika",
+        evidence,
+      },
+      {
+        proposalId: "p-belka",
+        displayTitle: "ベルカ",
+        narrativeEntityId: "ne-belka",
+        evidence,
+      },
+    ];
+    return deriveRelationSeedsFromCoMentions({
+      proposals: reverse ? proposals.reverse() : proposals,
+    });
+  }
+
   it("resolves directed 父/子 from sentence structure, not proposal order", () => {
     const quote = "ベルカはライカの父だ";
-    const seeds = deriveRelationSeedsFromCoMentions({
-      proposals: [
-        {
-          proposalId: "p-laika",
-          displayTitle: "ライカ",
-          narrativeEntityId: "ne-laika",
-          evidence: [
-            {
-              anchorId: "a1",
-              quote,
-              documentRef: "D000001",
-              method: "exact",
-            },
-          ],
-        },
-        {
-          proposalId: "p-belka",
-          displayTitle: "ベルカ",
-          narrativeEntityId: "ne-belka",
-          evidence: [
-            {
-              anchorId: "a1",
-              quote,
-              documentRef: "D000001",
-              method: "exact",
-            },
-          ],
-        },
-      ],
-      vocabulary: BUILTIN_CODEX_RELATION_VOCABULARY.filter(
-        (row) => row.forwardLabel === "父",
-      ),
-    });
-    expect(seeds).toHaveLength(1);
-    expect(seeds[0]).toMatchObject({
-      subjectEntityId: "ne-belka",
-      objectEntityId: "ne-laika",
-      forwardLabel: "父",
-      directionality: "directed",
-      documentRef: "D000001",
-      anchorId: "a1",
-      quote: "ベルカはライカの父",
-    });
-    expect(quote.startsWith(seeds[0]!.quote!)).toBe(true);
+    for (const reverse of [false, true]) {
+      const seeds = directedSeeds(quote, reverse);
+      expect(seeds).toHaveLength(1);
+      expect(seeds[0]).toMatchObject({
+        subjectEntityId: "ne-laika",
+        objectEntityId: "ne-belka",
+        forwardLabel: "父",
+        inverseLabel: "子",
+        directionality: "directed",
+        documentRef: "D000001",
+        anchorId: "a1",
+        quote: "ベルカはライカの父",
+      });
+      expect(quote.startsWith(seeds[0]!.quote!)).toBe(true);
+    }
+  });
+
+  it("「ライカの父はベルカだ」でも父のベルカを object にする", () => {
+    expect(directedSeeds("ライカの父はベルカだ")).toMatchObject([
+      {
+        subjectEntityId: "ne-laika",
+        objectEntityId: "ne-belka",
+        forwardLabel: "父",
+        inverseLabel: "子",
+      },
+    ]);
+  });
+
+  it("師匠・従者も両方の文型で役の持ち主を object にする", () => {
+    for (const [forwardLabel, inverseLabel] of [
+      ["師匠", "弟子"],
+      ["従者", "主人"],
+    ]) {
+      for (const quote of [
+        `ベルカはライカの${forwardLabel}だ`,
+        `ライカの${forwardLabel}はベルカだ`,
+      ]) {
+        expect(directedSeeds(quote), quote).toMatchObject([
+          {
+            subjectEntityId: "ne-laika",
+            objectEntityId: "ne-belka",
+            forwardLabel,
+            inverseLabel,
+          },
+        ]);
+      }
+    }
   });
 
   it("keeps quote provenance inside the matched span (no 240-char false exact)", () => {
