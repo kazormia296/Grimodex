@@ -150,7 +150,7 @@ function fixture(rowsForSql: RowsForSql) {
 }
 
 describe("readResumeCurrent", () => {
-  it("同じ ID の項目と場面を分け、同じ回の確定した受領の最新版だけを使う", async () => {
+  it("同じ ID の項目と場面を分け、同じ回の確定した受領の版を使う", async () => {
     const ledger = [
       "update_codex_entry",
       "update_codex_entry",
@@ -207,8 +207,8 @@ describe("readResumeCurrent", () => {
     expect(await read()).toMatchObject({
       kind: "ok",
       committed: new Map([
-        ["codex_entry:entry", 3],
-        ["tree_node:entry", 7],
+        ["codex_entry:entry", new Set([2, 3])],
+        ["tree_node:entry", new Set([7])],
       ]),
     });
     receipts[1].provenance = "other";

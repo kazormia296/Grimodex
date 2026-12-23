@@ -2228,9 +2228,8 @@ async function codexSendFixture(
       sql: "UPDATE codex_entries SET version = 2 WHERE id = ?",
       params: [entryId],
     });
-  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
-    value: { status: "claimed" },
-  });
+  const claimed = await f.invoke(resume, f.request);
+  expect(claimed).toMatchObject({ value: { status: "claimed" } });
   await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
     recorded,
   );
@@ -2300,7 +2299,7 @@ async function codexSendFixture(
         pathId: next === "子" ? "agent_research_subagent" : "chat_agent_main",
       },
     });
-  return { f, hide, send, invokeSend, cut, messages };
+  return { f, hide, send, invokeSend, cut, messages, claimed };
 }
 
 it.each([
@@ -2590,6 +2589,40 @@ it("Codex 送信関門：読み直しから同期確認と Native 送信まで�
   });
   await expect(invokeSend()).resolves.toMatchObject({ ok: true });
   expect(order).toEqual(["読了", "同期確認", "送信", "次の待ち"]);
+});
+
+it("Codex 送信関門：claim で外した読みは固定文で AI へ渡り、その後に項目が変わっても古い結果は戻らない", async () => {
+  const { f, send, invokeSend, messages, claimed } = await codexSendFixture(
+    "送信",
+    "strip",
+  );
+  const path = "../../src/features/chat/agent/agentLoopResume.ts";
+  const { rebuildAgentLoopResume } = await import(path);
+  const { batch } = (
+    claimed as { value: { bundle: { batch: { savedLimits: object } } } }
+  ).value.bundle;
+  const request = JSON.stringify(
+    rebuildAgentLoopResume({
+      ...batch,
+      currentLimits: { ...batch.savedLimits, maxUserQuestions: 1 },
+      callLimitMessage: () => "",
+      tokenBudgetMessage: () => "",
+      userQuestionLimitMessage: () => "",
+    }),
+  );
+  const oldResult = JSON.stringify(readResult.content).slice(1, -1);
+  expect(request).toContain(fixedTexts.staleResult);
+  expect(request).not.toContain(oldResult);
+  await fixtureSql(f.file, {
+    sql: "UPDATE codex_entries SET version = version + 1 WHERE id = ?",
+    params: [entryId],
+  });
+  await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0][0]).toHaveProperty("messages", messages);
+  const sent = JSON.stringify(send.mock.calls[0][0]);
+  expect(sent).toContain(fixedTexts.staleResult);
+  expect(sent).not.toContain(oldResult);
 });
 
 async function reserveFixtureCodexWriter(f: RunFixture, update = false) {

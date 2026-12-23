@@ -351,3 +351,28 @@ it("台帳は応答 ID と toolUseId の両方で照合する", () => {
     ),
   ).toBeUndefined();
 });
+
+it.each([
+  ["直後の書込み", [2], "2", []],
+  ["続けて 2 回の書込み", [2, 3], "3", []],
+  ["書込みの前に別の更新", [3], "3", ["c"]],
+  ["2 回の書込みの間に別の更新", [2, 4], "4", ["c"]],
+  ["書込みの後に別の更新", [2], "3", ["c"]],
+] as const)(
+  "回自身の書込みで続く版だけを現在値として扱う：%s",
+  (_, written, now, stripped) => {
+    expect(
+      collectBasisStrips(
+        [
+          {
+            toolUseId: "c",
+            unknownSource: false,
+            basis: [{ sourceKind: "codex_entry", sourceId: "e", version: "1" }],
+          },
+        ],
+        new Map([["codex_entry:e", now]]),
+        new Map([["codex_entry:e", new Set<number>(written)]]),
+      ),
+    ).toEqual({ toolCallIds: stripped, unverifiable: false });
+  },
+);

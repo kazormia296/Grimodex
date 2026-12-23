@@ -73,10 +73,20 @@ export function collectResumeReads(
   return reads;
 }
 
+/** 回自身の書込みの版が続く所まで進める。別の書込みが挟まれば止まる。 */
+export function advanceByOwnWrites(
+  version: number,
+  written: ReadonlySet<number> | undefined,
+): number {
+  let next = version;
+  while (written?.has(next + 1)) next += 1;
+  return next;
+}
+
 export function collectBasisStrips(
   reads: readonly ResumeRead[] | undefined,
   current: ReadonlyMap<string, string | null>,
-  committed?: ReadonlyMap<string, number>,
+  committed?: ReadonlyMap<string, ReadonlySet<number>>,
 ): { toolCallIds: readonly string[]; unverifiable: boolean } {
   const toolCallIds: string[] = [];
   if (!reads) return { toolCallIds, unverifiable: true };
@@ -89,9 +99,8 @@ export function collectBasisStrips(
       const written = committed?.get(key);
       if (
         version !== now &&
-        (written === undefined ||
-          written <= Number(version) ||
-          String(written) !== now)
+        (!written ||
+          String(advanceByOwnWrites(Number(version), written)) !== now)
       )
         strip = true;
     }

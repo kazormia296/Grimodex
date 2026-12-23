@@ -144,11 +144,11 @@ async function readCommittedVersions(
       requests.set(request, { domain: "ai_tree_plan_apply", provenance });
     }
   }
-  const versions = new Map<string, number>();
-  // 同一項目の版は単調増加する。受領の取得順には依存しない。
+  const versions = new Map<string, Set<number>>();
+  // 読んだ版からの続きを見るので、確定した版をすべて残す。
   const record = (key: string, version: unknown) => {
     assertShape(isVersion(version));
-    versions.set(key, Math.max(versions.get(key) ?? 0, version));
+    versions.set(key, (versions.get(key) ?? new Set<number>()).add(version));
   };
   for (const ids of chunks(new Set(requests.keys()))) {
     const receipts = await readRows(
@@ -227,7 +227,7 @@ export async function readResumeCurrent(
       kind: "ok";
       now: ResumeJudgeNow;
       current: ReadonlyMap<string, string | null>;
-      committed?: ReadonlyMap<string, number>;
+      committed?: ReadonlyMap<string, ReadonlySet<number>>;
       treeNodes?: readonly TreeTarget[];
       missingTreeTargets?: boolean;
     }

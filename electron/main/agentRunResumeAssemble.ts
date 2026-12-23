@@ -23,6 +23,7 @@ import {
 } from "./agentRunResumeBatch.js";
 import {
   buildResumeExposure,
+  advanceByOwnWrites,
   collectBasisStrips,
   collectResumeReads,
   type ResumeRead,
@@ -71,10 +72,13 @@ export function judgeResumeSnapshot(
   const { committed } = snapshot;
   const items = committed?.size
     ? exposure.items.map((item) => {
-        const version = committed.get(`codex_entry:${item.entryId}`);
-        return version !== undefined && version > item.entryVersion
-          ? { ...item, entryVersion: version }
-          : item;
+        const version = advanceByOwnWrites(
+          item.entryVersion,
+          committed.get(`codex_entry:${item.entryId}`),
+        );
+        return version === item.entryVersion
+          ? item
+          : { ...item, entryVersion: version };
       })
     : exposure.items;
   const visibility = judgeResume({ ...exposure, items }, snapshot.now);
