@@ -315,18 +315,13 @@ async function dispatch(
   const result = start(path, view).catch((error: unknown) => error);
   let saving: Promise<unknown> | undefined;
   try {
-    // 負荷の高い環境でも、既定の 1 秒では連鎖的な待ちが先に切れるので、待ちの上限を長くする。
-    await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce(), {
-      timeout: 10_000,
-    });
+    await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce());
     if (ipc) {
       auditGate.open();
-      await vi.waitFor(
-        () =>
-          expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
-            stream,
-          ),
-        { timeout: 10_000 },
+      await vi.waitFor(() =>
+        expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+          stream,
+        ),
       );
     }
     expect(sent).not.toHaveBeenCalled();
