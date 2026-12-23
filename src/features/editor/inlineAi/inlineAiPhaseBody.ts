@@ -87,6 +87,29 @@ export function assertInlineAiPhaseBodyCanSend(
   }
 }
 
+export async function assertInlineAiPhaseReadable(
+  documentKey: DocumentKey | null | undefined,
+): Promise<void> {
+  if (documentKey?.kind !== "codex" || documentKey.phaseId === null) return;
+  const { phaseId } = documentKey;
+  let phase;
+  try {
+    phase = await getPhase(phaseId);
+  } catch {
+    blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
+  }
+  if (
+    !phase ||
+    phase.entryId !== documentKey.id ||
+    isUnknownPhaseOverride(phase.contextModeOverride)
+  ) {
+    blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
+  }
+  if (phase.contextModeOverride === "hidden") {
+    blockPhaseBody("inlineAi.phaseBodyHidden");
+  }
+}
+
 export function captureInlineAiBodySources(
   documentKey: DocumentKey | null | undefined,
 ) {
