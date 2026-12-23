@@ -1336,3 +1336,140 @@ fn undo_of_a_snippet_create_is_refused_after_a_restore() {
     );
     assert!(restored > result, "restored={restored}, undo={error:#}");
 }
+
+// tests/snapshot_restore_row_version_floor.rs の末尾に追記する。
+// 追加の use は不要（domain_writes・snippet_writes・from_value・json・Body・Codex・Snippet は既存の use で足りる）。
+// 追加する helper（location_of・tree_undo_term・snippet_undo_term）は既存の fn 名と重ならない。
+
+fn location_of(db: &Database, id: &str) -> Option<String> {
+    get(db, "SELECT location_id FROM tree_nodes WHERE id=?", [id])
+}
+
+// 参照が外れた既存の行を式の版へ進めない、または同じ表の最大を式から外すと、版が 8 にならず赤になる。
+#[test]
+fn partially_restored_location_reference_cleared_advances_and_kept_reference_stays() {
+    let db = database();
+    entry(&db, "L1");
+    snapshot(&db);
+    entry(&db, "L2");
+    node(&db, "t3", "scene", 1);
+    node(&db, "t4", "scene", 7);
+    sql(
+        &db,
+        "UPDATE tree_nodes SET location_id='L2' WHERE id='t3'",
+        [],
+    );
+    sql(
+        &db,
+        "UPDATE tree_nodes SET location_id='L1' WHERE id='t4'",
+        [],
+    );
+    let before = stamp(&db, TREE, "t3");
+    let kept = stamp(&db, TREE, "t4");
+    assert_eq!(
+        terms(&db, TREE, narrative_object_key("scene", "t3")),
+        [0, 0, 7, 0]
+    );
+    restore(&db, &[Codex]).unwrap();
+    assert_eq!(location_of(&db, "t3"), None);
+    assert_eq!(location_of(&db, "t4").as_deref(), Some("L1"));
+    assert_eq!(stamp(&db, TREE, "t4"), kept);
+    let after = stamp(&db, TREE, "t3");
+    assert_eq!(after.0, 8);
+    later(&after.1, &before.1);
+}
+
+// 式から tree_node の取消し記録の項（base_version + 1 と result_version）を外すと、復元後の版が 302 と 301 に届かず赤になる。
+#[test]
+fn restored_tree_node_is_above_the_undo_term_of_a_tree_node_record() {
+    tree_undo_term("tree_node", "base_version", 301, 302);
+    tree_undo_term("tree_node", "result_version", 300, 301);
+}
+
+// 式から tree_batch の取消し記録の項を外すと、復元後の版が 302 と 301 に届かず赤になる。
+#[test]
+fn restored_tree_node_is_above_the_undo_term_of_a_tree_batch_record() {
+    tree_undo_term("tree_batch", "base_version", 301, 302);
+    tree_undo_term("tree_batch", "result_version", 300, 301);
+}
+
+// 式から snippet の取消し記録の項を外すと、復元後の版が 302 と 301 に届かず赤になる。
+#[test]
+fn restored_snippet_is_above_the_undo_term_of_a_snippet_record() {
+    snippet_undo_term("base_version", 301, 302);
+    snippet_undo_term("result_version", 300, 301);
+}
+
+// 場面の削除の取消し記録を kind に付け替え、列を 300 にしてから復元する（項が唯一の最大であることを確かめる）。
+fn tree_undo_term(kind: &str, column: &str, term: i64, expected: i64) {
+    let db = database();
+    node(&db, "t1", "scene", 0);
+    sql(
+        &db,
+        "UPDATE tree_nodes SET updated_at='2099-01-01T00:00:00Z'",
+        [],
+    );
+    snapshot(&db);
+    let captured = stamp(&db, TREE, "t1");
+    delete_node(&db, "t1");
+    absent(&db, TREE, "t1");
+    sql(
+        &db,
+        &format!(
+            "UPDATE undo_journal SET entity_kind=?1, {column}=300
+             WHERE project_id='p' AND entity_kind='tree_node'"
+        ),
+        [kind],
+    );
+    assert_eq!(get::<i64>(&db, "SELECT count(*) FROM undo_journal", []), 1);
+    assert_eq!(
+        get::<i64>(
+            &db,
+            "SELECT count(*) FROM undo_journal WHERE entity_kind=?1",
+            [kind]
+        ),
+        1
+    );
+    unique_max(
+        terms(&db, TREE, narrative_object_key("scene", "t1")),
+        3,
+        term,
+    );
+    restore(&db, &[Body]).unwrap();
+    check_return(&db, TREE, "t1", expected, &captured.1);
+}
+
+// 断片の削除の取消し記録の列を 300 にしてから復元する（項が唯一の最大であることを確かめる）。
+fn snippet_undo_term(column: &str, term: i64, expected: i64) {
+    let db = database();
+    snippet(&db, "N", 0);
+    sql(
+        &db,
+        "UPDATE snippets SET updated_at='2099-01-01T00:00:00Z'",
+        [],
+    );
+    snapshot(&db);
+    let captured = stamp(&db, SNIP, "N");
+    let mut payload = context();
+    payload["snippetId"] = json!("N");
+    payload["baseVersion"] = json!(0);
+    payload["canonicalPayload"] = json!({"title":"A"});
+    snippet_writes::delete(&db, from_value(payload).unwrap()).unwrap();
+    absent(&db, SNIP, "N");
+    sql(
+        &db,
+        &format!(
+            "UPDATE undo_journal SET {column}=300
+             WHERE project_id='p' AND entity_kind='snippet'"
+        ),
+        [],
+    );
+    assert_eq!(get::<i64>(&db, "SELECT count(*) FROM undo_journal", []), 1);
+    unique_max(
+        terms(&db, SNIP, narrative_object_key("snippet", "N")),
+        3,
+        term,
+    );
+    restore(&db, &[Snippet]).unwrap();
+    check_return(&db, SNIP, "N", expected, &captured.1);
+}
