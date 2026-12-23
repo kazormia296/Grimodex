@@ -2218,6 +2218,75 @@ function expectDelivery(index: number, value: string, cache = true) {
   expect(audit.operationId).toBe(notificationRequests()[0]!.operationId);
 }
 
+it("再開の注入：保留中に非公開にした項目はどちらの通知にも載せない", async () => {
+  mocks.prepare.mockResolvedValueOnce(context("人物"));
+  const { answer } = await waitForAnswer();
+  await changeMode();
+  mocks.prepare.mockResolvedValueOnce(context("組み直し", false));
+  await answer();
+  expectDelivery(0, "組み直し");
+  expect(injections()).toEqual([emptyCut, emptyCut]);
+});
+
+it("再開の注入：組み直しが失敗したら空の通知だけで送信しない", async () => {
+  mocks.prepare.mockResolvedValueOnce(context("人物"));
+  const { answer } = await waitForAnswer();
+  mocks.prepare.mockRejectedValueOnce(new Error("準備失敗"));
+  await answer();
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+});
+
+it("再開の注入：保留前の未記録を組み直しに引き継がない", async () => {
+  mocks.prepare.mockResolvedValueOnce({
+    ...preparedContext,
+    injectionExposure: { items: [], unrecorded: true },
+  });
+  const { answer } = await waitForAnswer();
+  await answer();
+  expect(mocks.send).toHaveBeenCalledOnce();
+  expect(injections()).toEqual([emptyCut, emptyCut]);
+});
+
+it.each(["batch なし", "awaiting_response"])(
+  "再開の注入：保留なしなら最初の項目を記録する（%s）",
+  async (phase) => {
+    if (phase === "awaiting_response") claimBatch(agentResumeBatch({ phase }));
+    mocks.prepare.mockResolvedValue(context("人物"));
+    const { resume } = await setup();
+    await resume!();
+    expectDelivery(0, "人物");
+    expect(injections()).toEqual([{ ...emptyCut, items: [item] }]);
+  },
+);
+
+it("再開の注入：保留前に露出がなければ組み直しだけを通知する", async () => {
+  pending({ id: "read", name: "list_chapters", input: {} });
+  mocks.prepare
+    .mockResolvedValueOnce({ ...preparedContext, injectionExposure: undefined })
+    .mockResolvedValueOnce(context("人物"));
+  const { resume } = await setup();
+  await resume!();
+  expectDelivery(0, "人物");
+  expect(injections()).toEqual([{ ...emptyCut, items: [item] }]);
+});
+
+it("再開の注入：項目が同じでも組み直しの保存を確認してから親に送る", async () => {
+  mocks.prepare.mockResolvedValue(context("人物"));
+  const { answer } = await waitForAnswer();
+  const wait = deferred<{ status: string }>();
+  mocks.cut.mockImplementation(async (cut) =>
+    cut.kind === "injection" ? wait.promise : { status: "recorded" },
+  );
+  const task = answer();
+  await vi.waitFor(() => expect(injections()).toHaveLength(2));
+  expect(mocks.send).not.toHaveBeenCalled();
+  wait.resolve({ status: "recorded" });
+  await task;
+  expect(injections()[1]).toEqual({ ...emptyCut, items: [item] });
+  expectDelivery(0, "人物");
+});
+
 const changes = [
   "Codex",
   "メモ",
@@ -2313,7 +2382,7 @@ it.each(
     expect(mocks.prepare).toHaveBeenCalledTimes(2);
     expect(mocks.prepare.mock.calls[1]![0]).toMatchObject(input);
     expect(injections()).toEqual([
-      { ...emptyCut, items: [item] },
+      emptyCut,
       { ...emptyCut, items: source.codex ? [item] : [] },
     ]);
     expect(mocks.usage).toHaveBeenCalledWith(
@@ -2445,7 +2514,9 @@ it.each([
   }
   await task;
   await expectStopped();
-  expect(injections().every((cut) => cut.items.length === 1)).toBe(true);
+  const [first, ...rebuilt] = injections();
+  expect(first).toEqual(emptyCut);
+  expect(rebuilt.every((cut) => cut.items.length === 1)).toBe(true);
 });
 
 it("承認した更新と定義の改名・追加・除外済みの定義変更では送信を続ける", async () => {

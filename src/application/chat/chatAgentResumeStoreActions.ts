@@ -601,7 +601,13 @@ export async function resumeAgentRun(
         });
         assertTurnAuthority();
         prepared = context.prepared;
-        void recordInjection(prepared.injectionExposure);
+        const pendingBatch = batch?.phase === "batch";
+        // 保留がある時は到着だけを通知し、親に送る組み直しで項目を記録する。
+        void recordInjection(
+          pendingBatch && prepared.injectionExposure
+            ? { items: [], unrecorded: false }
+            : prepared.injectionExposure,
+        );
         const fullyInjectedIds = new Set(prepared.fullyInjectedIds);
         const sendAgentMessage: typeof chatApi.sendAgentMessage = async (
           ...args
@@ -773,7 +779,7 @@ export async function resumeAgentRun(
           return { ...delivery, send };
         };
         let sender = makeSender(prepared);
-        let rebuild = !!continuation?.resume.batch;
+        let rebuild = pendingBatch;
         result = await runAgentLoop({
           messages: continuation
             ? messages.concat(continuation.messages)
@@ -815,7 +821,7 @@ export async function resumeAgentRun(
                 throw stopVisibility();
               }
             }
-            if (continuation?.resume.batch) {
+            if (pendingBatch) {
               const { prompt, cacheSegments, volatileTail } = context.prepared;
               // ループが保持する会話には待ちに入る前の system がある。
               msgs = msgs.filter((message) => message.role !== "system");

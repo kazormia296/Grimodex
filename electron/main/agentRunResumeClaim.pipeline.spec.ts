@@ -1239,6 +1239,85 @@ it.each(["空の cut", "組み直し前", "組み直し後", "応答前の監査
   },
 );
 
+it.each([
+  ["組み直しに含まない", true],
+  ["組み直しに含み送信前に中断", false],
+  ["空の通知の直後に中断", true],
+  ["前の回で送信済み", false],
+] as const)(
+  "保留のある再開で中断後に項目を非公開：%s（再開可=%s）",
+  async (when, resumable) => {
+    const exposeEntry = when === "前の回で送信済み";
+    const f = await openFixture({ exposeEntry });
+    const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+      f.request;
+    if (!exposeEntry)
+      await fixtureSql(f.file, {
+        sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
+        params: [entryId, projectId],
+      });
+    const generation = expectedVersion + 1;
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "claimed",
+        version: generation,
+        bundle: { batch: { phase: "batch" } },
+      },
+    });
+    await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+      recorded,
+    );
+    const inject = (include: boolean) =>
+      f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+        operationId,
+        projectId,
+        expectedWorkspacePath,
+        cut: {
+          kind: "injection",
+          items: include
+            ? [{ entryId, entryVersion: 1, appliedPhases: [], released: false }]
+            : [],
+          unrecorded: false,
+          generation,
+        },
+      });
+    await expect(inject(false)).resolves.toEqual(recorded);
+    if (when !== "空の通知の直後に中断")
+      await expect(
+        inject(when === "組み直しに含み送信前に中断"),
+      ).resolves.toEqual(recorded);
+    await expect(
+      f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+    ).resolves.toEqual([]);
+    await hideEntry(f, entryId);
+    const request = {
+      ...f.request,
+      expectedVersion: generation + 1,
+      operationId: "second-resume",
+      requestId: "second-request",
+    };
+    await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "found",
+        phase: resumable ? "resumable" : "not_resumable",
+        resumable,
+      },
+    });
+    if (resumable)
+      await expect(f.invoke(resume, request)).resolves.toMatchObject({
+        ok: true,
+        value: { status: "claimed" },
+      });
+    else
+      await expect(f.readCandidate(request)).resolves.toMatchObject({
+        kind: "stop",
+        reason: "blocked_hidden",
+      });
+  },
+);
+
 it("世代の違う注入は保存せず、次の再開は注入の到着待ちで止まる", async () => {
   const f = await openFixture();
   const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
