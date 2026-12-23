@@ -10,16 +10,26 @@ import {
   syntheticAiSpans,
   type AgentAuthorshipSpanInput,
 } from "./authorshipSpans";
-import { pushCommittedWriteHistory } from "./committedWriteHistory";
+import {
+  discardCommittedWriteHistory,
+  pushCommittedWriteHistory,
+} from "./committedWriteHistory";
 import { codexStickyKeys } from "@/features/codex/codexStickyKeys";
 import { getCodexEntry, type CodexEntry } from "@/features/codex/api";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  useGlobalHistoryStore,
+  type HistoryCommand,
+} from "@/store/globalHistoryStore";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
   type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import { getCodexEntryVersion } from "@/features/codex/version";
+import {
+  aiCreateReplayVersions,
+  aiUpdateReplayVersions,
+} from "@/features/codex/historyVersionLink";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
@@ -242,11 +252,30 @@ export async function projectCodexWrite(
   isCurrent?: () => boolean,
   authority?: MutationAuthority,
   sceneId?: string | null,
+  /** 更新の書込みが返した版。AI の更新の段の版を、リンクへ対応づけるのに使う。 */
+  writtenVersion?: number,
 ): Promise<CodexEntry | undefined> {
   if (isCurrent && !isCurrent()) return;
   const updated = tool === "update_codex_entry";
-  const registerUndo = () => {
-    pushCommittedWriteHistory(
+  // 書く前の版は、読み直す前の一覧から取る。書いた版が一つ先の時だけ対応づける。
+  const previousVersion = useCodexStore
+    .getState()
+    .entries.find((item) => item.id === entityId)?.version;
+  // 作成の段は、作成が書いた版を覚えて、やり直しが書いた版を覚えへつなぐ（取り消しは版を書かない）。
+  const replayVersions = !updated
+    ? writtenVersion !== undefined
+      ? aiCreateReplayVersions(projectId, entityId, writtenVersion)
+      : undefined
+    : writtenVersion !== undefined &&
+        previousVersion !== undefined &&
+        writtenVersion === previousVersion + 1
+      ? aiUpdateReplayVersions(projectId, entityId, {
+          before: previousVersion,
+          after: writtenVersion,
+        })
+      : undefined;
+  const registerUndo = (): HistoryCommand | undefined => {
+    return pushCommittedWriteHistory(
       projectId,
       {
         kind: "codex",
@@ -265,17 +294,27 @@ export async function projectCodexWrite(
         if (isProjectCurrent()) scheduleImeExportRefresh(projectId);
       },
       updated ? undefined : () => codexStickyKeys(entityId),
+      replayVersions,
     );
   };
   // The verified Native journal remains undoable even if this view cannot refresh.
-  if (isCurrent) registerUndo();
+  // AI 経路は、書込みの応答の直後（一覧の読みより前）に積む。読みの間に手で変えられても、
+  // AI の記録は手の記録より前の段に載る。作品が変わった後には積まない。
+  let recorded: HistoryCommand | undefined;
+  if (isCurrent) {
+    registerUndo();
+  } else if (!authority || isCurrentMutationAuthority(authority)) {
+    // 再生中（isReplaying）は積まない。master の判定を、積む時点で行う。
+    if (!useGlobalHistoryStore.getState().isReplaying) {
+      recorded = registerUndo();
+    }
+  }
   await useCodexStore
     .getState()
     .loadEntries(
       isCurrent ? { afterWrite: isCurrent, propagateError: true } : undefined,
     );
   if (isCurrent && !isCurrent()) return;
-  const replaying = !isCurrent && useGlobalHistoryStore.getState().isReplaying;
 
   if (updated) {
     notifySameRendererDocumentWrite(
@@ -291,16 +330,25 @@ export async function projectCodexWrite(
       .getState()
       .entries.find((item) => item.id === entityId);
   }
-  if (authority && !isCurrentMutationAuthority(authority)) return;
+  if (authority && !isCurrentMutationAuthority(authority)) {
+    discardCommittedWriteHistory(recorded);
+    return;
+  }
   let entry: CodexEntry | undefined;
   try {
     entry = await getCodexEntry(projectId, entityId);
-    if (!entry) return;
+    if (!entry) {
+      // 行が無いと確かめた時は、読みの前に積んだ段だけを外す。他の段には触れない。
+      discardCommittedWriteHistory(recorded);
+      return;
+    }
   } catch {
-    // 読めなくても、確定した記録は積む。返すのは入力と確定 ID だけ。
+    // 読めなくても、確定した記録は残す。返すのは入力と確定 ID だけ。
   }
-  if (authority && !isCurrentMutationAuthority(authority)) return;
-  if (!replaying) registerUndo();
+  if (authority && !isCurrentMutationAuthority(authority)) {
+    discardCommittedWriteHistory(recorded);
+    return;
+  }
   if (!entry) return;
   // 行の値を返すかは、共通の判定の結果で決める。
   const returnable = await canReturnReadBackEntry(projectId, sceneId, entityId);
@@ -465,6 +513,7 @@ export async function agentCreateCodexEntry(
       undefined,
       authority,
       writeOpts?.sceneId,
+      result.version,
     );
     if (returnCommit) {
       return { entityId: result.entityId, version: result.version };
@@ -640,6 +689,7 @@ export async function agentUpdateCodexEntry(
       undefined,
       authority,
       options?.writeOpts?.sceneId,
+      result.version,
     );
     if (returnCommit) {
       return { entityId: result.entityId, version: result.version };
