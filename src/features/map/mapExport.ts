@@ -1,5 +1,5 @@
 import type { Node, Edge } from "@xyflow/react";
-import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
+import { exportPlainText } from "@/features/export/exportPlainText";
 
 function escapeXML(s: string): string {
   return s
@@ -143,10 +143,10 @@ export async function svgToPngBlob(svgContent: string): Promise<Blob> {
 
 function nodeDataForJSON({ type, data }: Node) {
   if (type === "snippet" && typeof data.content === "string") {
-    return { ...data, content: readSnippetBody(data.content) };
+    return { ...data, content: exportPlainText(data.content) };
   }
   if (type === "sticky" && typeof data.body === "string") {
-    return { ...data, body: readSnippetBody(data.body) };
+    return { ...data, body: exportPlainText(data.body) };
   }
   return data;
 }

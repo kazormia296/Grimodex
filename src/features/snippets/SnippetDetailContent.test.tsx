@@ -2,7 +2,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import { centralSchema } from "@/features/editor/document/readStoredBody";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
-import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
 import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import { UNREADABLE_DOC } from "@/test-utils/detailNotationFixture";
 import { render, fireEvent, act, waitFor } from "@testing-library/react";
@@ -678,10 +677,18 @@ describe("SnippetDetailContent — コピー時の source 伝搬", () => {
       expect(getByTestId("snippet-insert-at-cursor")).toBeDisabled();
       fireEvent.click(getByTestId("snippet-copy-button"));
       const text = vi.mocked(copyWithAttribution).mock.calls[0][0];
-      expect(text).toBe(readSnippetBody(content).trim());
-      expect(text).toBe("保存済み");
+      expect(text).toBe("  保存済み  ");
     },
   );
+
+  it("読めない写しを受けても平文の字下げと改行を保つ", async () => {
+    const { getByTestId } = renderDetail({ content: "　字下げ\n" });
+    await act(async () => {
+      snippetEditorCaptureMocks.liveApply.current?.(UNREADABLE_DOC);
+    });
+    fireEvent.click(getByTestId("snippet-copy-button"));
+    expect(copyWithAttribution).toHaveBeenCalledWith("　字下げ\n", "human");
+  });
 
   it("editor が無い時も保存済みの本文だけをコピーする", async () => {
     snippetEditorCaptureMocks.editorReady = false;

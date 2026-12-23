@@ -4,6 +4,8 @@ import { centralSchema } from "@/features/editor/document/readStoredBody";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import * as phaseApi from "@/features/codex/phaseApi";
+import { useCodexStore } from "@/features/codex/codexStore";
+import type { CodexEntry } from "@/features/codex/api";
 import * as mapApi from "@/features/map/mapApi";
 import * as mapExport from "@/features/map/mapExport";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
@@ -35,7 +37,126 @@ describe("地図 JSON の本文", () => {
     ]);
   }
 
-  it("断片と付箋は全文を出し、HTML だけ段落の改行を残す", () => {
+  function stickyText(body: string) {
+    const node = { id: "a", type: "sticky", position, data: { body } };
+    return JSON.parse(buildMapJSON([node], [])).nodes[0].data.body;
+  }
+
+  it("mark の境で区切らず、段落・空行・hardBreak と字下げを残す", () => {
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph" },
+        {
+          type: "paragraph",
+          attrs: { content: [{ type: "text", text: "属性" }] },
+          content: [
+            { type: "text", text: "　彼は" },
+            {
+              type: "text",
+              marks: [{ type: "bold" }, { type: "authorship", text: "出典" }],
+              text: "走った",
+            },
+            { type: "text", text: "。" },
+            { type: "hardBreak" },
+            { type: "text", text: "一  二" },
+          ],
+        },
+        { type: "paragraph" },
+        { type: "heading", content: [{ type: "text", text: "三　" }] },
+        { type: "paragraph" },
+      ],
+    });
+    expect(stickyText(body)).toBe("　彼は走った。\n一  二\n\n三　");
+  });
+
+  it("言及は @名前、ルビは親文字だけを出し、空の名前や親文字を id や読みで補わない", () => {
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "mention", attrs: { id: "cx-1", label: "花" } },
+            { type: "text", text: "は" },
+            { type: "ruby", attrs: { base: "海", annotation: "うみ" } },
+            { type: "ruby", attrs: { annotation: "読み" } },
+            { type: "mention", attrs: { id: "cx-2", label: "" } },
+            { type: "mention", attrs: { id: "cx-3" } },
+            { type: "mention", attrs: { id: "cx-4", label: "cx-4" } },
+            { type: "text", text: "へ。" },
+          ],
+        },
+      ],
+    });
+    expect(stickyText(body)).toBe("@花は海へ。");
+  });
+
+  it("doc と保存 HTML の言及は画面の現在名を使い、名前のない id を出さない", () => {
+    const schema = centralSchema();
+    const doc = schema.node("doc", null, [
+      schema.node("paragraph", null, [
+        schema.node("mention", { id: "cx-1", label: "旧名" }),
+        schema.node("mention", { id: "cx-2" }),
+        schema.node("ruby", { base: "月", annotation: "つき" }),
+      ]),
+    ]);
+    const state = useCodexStore.getState();
+    vi.spyOn(useCodexStore, "getState").mockReturnValue({
+      ...state,
+      entries: [{ id: "cx-1", name: "新名" } as CodexEntry],
+    });
+    expect(stickyText(JSON.stringify(doc))).toBe("@新名月");
+    expect(stickyText(serializeSnippet(doc))).toBe("@新名月");
+  });
+
+  it("sceneBeat、入れ子の表の各セル、引用の段落を順に残す", () => {
+    const text = (text: string) => ({ type: "text", text });
+    const paragraph = (s: string) => ({
+      type: "paragraph",
+      content: [text(s)],
+    });
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "sceneBeat", content: [text("指"), text("示")] },
+        {
+          type: "table",
+          content: [
+            {
+              type: "tableRow",
+              content: [
+                { type: "tableHeader", content: [paragraph("見出し")] },
+                {
+                  type: "tableCell",
+                  content: [
+                    paragraph("上"),
+                    { type: "blockquote", content: [paragraph("下")] },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(stickyText(body)).toBe("指示\n見出し\n上\n下");
+  });
+
+  it("深く入れ子になった未知の block からも文字を取り出す", () => {
+    const body =
+      '{"type":"doc","content":[' +
+      '{"type":"futureBlock","content":['.repeat(20000) +
+      '{"type":"text","text":"奥"}' +
+      "]}".repeat(20001);
+    expect(stickyText(body)).toBe("奥");
+  });
+
+  it("平文は改行・字下げごとそのまま出す", () => {
+    expect(stickyText("\r\n　先頭　\r\n")).toBe("\r\n　先頭　\r\n");
+  });
+
+  it("断片と付箋は全文を出し、HTML と doc の段落の改行を残す", () => {
     const doc = markedDoc();
     const html = serializeSnippet(doc);
     expect(html).toContain('data-authorship="ai"');
@@ -48,8 +169,8 @@ describe("地図 JSON の本文", () => {
     const output = JSON.parse(buildMapJSON(nodes, [])).nodes;
     expect(output.map((n: { data: object }) => n.data)).toEqual([
       { content: `${first}\n末尾` },
-      { content: `${first} 末尾` },
-      { body: `${first} 末尾`, previewText },
+      { content: `${first}\n末尾` },
+      { body: `${first}\n末尾`, previewText },
     ]);
     expect(nodes[0].data.content).toBe(html);
     expect(nodes[2].data.body).toBe(body);
@@ -79,7 +200,7 @@ describe("地図 JSON の本文", () => {
     expect(output[0].data.content).toBe("hello");
     expect(output[1].data.content).toBe("<p>メモ</p>");
     expect(output[2].data.previewText).toBe(previewText);
-    expect(output[2].data.body).toBe(`${first} 末尾`);
+    expect(output[2].data.body).toBe(`${first}\n末尾`);
   });
 
   it("ZIP の json も buildMapJSON と同じ付箋の本文になる", async () => {
@@ -136,7 +257,7 @@ describe("地図 JSON の本文", () => {
       show: DEFAULT_SHOW,
     });
     expect(json).toBe(buildMapJSON(nodes, []));
-    expect(JSON.parse(json).nodes[0].data.body).toBe(`${first} 末尾`);
+    expect(JSON.parse(json).nodes[0].data.body).toBe(`${first}\n末尾`);
   });
 });
 

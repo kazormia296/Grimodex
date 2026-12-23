@@ -39,7 +39,10 @@ import {
 } from "@/features/editor/detailEditorExtensions";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
 import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
-import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
+import {
+  createMentionText,
+  exportPlainText,
+} from "@/features/export/exportPlainText";
 import {
   copyWithAttribution,
   handleCopyWithAttribution,
@@ -1061,11 +1064,18 @@ export function SnippetDetailContent({
 
   async function handleCopy() {
     try {
-      const content = currentContent((live) => live.getText());
+      const content = currentContent((live) => {
+        const mention = createMentionText();
+        return live.getText({
+          blockSeparator: "\n",
+          textSerializers: {
+            mention: ({ node }) => mention(node.attrs),
+            ruby: ({ node }) => node.attrs.base ?? "",
+          },
+        });
+      });
       await copyWithAttribution(
-        unreadableRef.current || !editor
-          ? readSnippetBody(content).trim()
-          : content,
+        unreadableRef.current || !editor ? exportPlainText(content) : content,
         (snippet.contentSource as AuthorshipSource) ?? "human",
       );
       toast.success(t("snippets.copied"));

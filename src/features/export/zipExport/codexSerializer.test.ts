@@ -83,6 +83,31 @@ describe("serializeCodexEntries の Notes", () => {
     );
   });
 
+  it("消去後に残る空段落だけなら Notes 見出しも出さない", () => {
+    const [file] = serializeCodexEntries(
+      [fakeEntry({ notes: '{"type":"doc","content":[{"type":"paragraph"}]}' })],
+      DEFAULT_ZIP_EXPORT_SETTINGS,
+    );
+    expect(file.content).not.toContain("## Notes");
+    expect(file.content).not.toContain("<p></p>");
+  });
+
+  it("本文に挟まれた空段落は Markdown に残す", () => {
+    expect(notesSection(summaryDocFromPlain("前\n\n後"))).toBe(
+      "前\n\n<p></p>\n\n後\n",
+    );
+  });
+
+  it.each([
+    '{"type":"doc","content":{}}',
+    '{"type":"doc","content":[{"type":"paragraph","content":null}]}',
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text"}]}]}',
+    '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+    '  {"type":"doc","content":[{"type":"heading","attrs":{"level":-1}}]}  ',
+  ])("形が壊れた doc や変換が例外になる doc は原文を残す: %s", (raw) => {
+    expect(notesSection(raw)).toBe(`${raw}\n`);
+  });
+
   it("doc 以外は前後の空白だけを取り、空白だけの doc と未設定は節を出さない", () => {
     expect(notesSection(" メモ ")).toBe("メモ\n");
     expect(notesSection('{"type":"other"}')).toBe('{"type":"other"}\n');

@@ -232,8 +232,17 @@ describe("SnippetPanel", () => {
     render(<SnippetPanel />);
     await userEvent.click(screen.getByTestId("snippet-copy-s1"));
     expect(vi.mocked(copyWithAttribution).mock.calls[0][0]).toBe(
-      form === "HTML" ? "一\n二\n三" : "一 二 三",
+      "  一\n二\n三  ",
     );
+  });
+
+  it("平文の字下げと末尾の改行もコピーする", async () => {
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "s1", content: "　字下げ\n" })],
+    });
+    render(<SnippetPanel />);
+    await userEvent.click(screen.getByTestId("snippet-copy-s1"));
+    expect(copyWithAttribution).toHaveBeenCalledWith("　字下げ\n", "human");
   });
 
   it("空の段落は空文字をコピーする", async () => {

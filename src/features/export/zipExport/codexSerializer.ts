@@ -1,4 +1,7 @@
-import { renderPmDocToArchiveMarkdown } from "../exportEngine";
+import {
+  renderCodexNotesMarkdown,
+  renderPmDocToArchiveMarkdown,
+} from "../exportEngine";
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { ZipExportSettings } from "./types";
@@ -23,15 +26,6 @@ function parseTags(raw: string | null | undefined): unknown[] {
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
-  }
-}
-
-function isNotesDoc(notes: string): boolean {
-  if (!notes.startsWith("{")) return false;
-  try {
-    return JSON.parse(notes).type === "doc";
-  } catch {
-    return false;
   }
 }
 
@@ -78,10 +72,7 @@ export function serializeCodexEntries(
     const nameSlug = resolveUniqueSlug(entry.name, used);
 
     const body = renderPmDocToArchiveMarkdown(entry.content, markdownOptions);
-    const rawNotes = entry.notes?.trim() ?? "";
-    const notes = isNotesDoc(rawNotes)
-      ? renderPmDocToArchiveMarkdown(rawNotes, markdownOptions).trim()
-      : rawNotes;
+    const notes = renderCodexNotesMarkdown(entry.notes ?? "", markdownOptions);
     const notesSection = notes ? `\n## Notes\n\n${notes}\n` : "";
 
     files.push({

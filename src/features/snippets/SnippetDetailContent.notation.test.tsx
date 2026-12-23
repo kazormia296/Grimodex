@@ -265,6 +265,29 @@ describe("断片の詳細欄の記法", () => {
     expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
   });
 
+  it("編集中のコピーにもルビの親文字と言及の表示名だけを残す", async () => {
+    await open(
+      centralHtml({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "mention", attrs: { id: "cx-1", label: "花" } },
+              { type: "mention", attrs: { id: "cx-2" } },
+              { type: "hardBreak" },
+              RUBY_NODE,
+            ],
+          },
+        ],
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("snippet-copy-button"));
+    });
+    expect(copyWithAttribution).toHaveBeenCalledWith("@花\n漢字", "human");
+  });
+
   it("相手の写し（ルビ入り）を受けても残る", async () => {
     const { savedContents } = await open("<p>元の内容</p>");
 

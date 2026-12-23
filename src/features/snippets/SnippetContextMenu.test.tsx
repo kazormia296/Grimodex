@@ -100,8 +100,19 @@ describe("SnippetContextMenu", () => {
     );
     await userEvent.click(screen.getByTestId("snippet-context-copy"));
     expect(vi.mocked(copyWithAttribution).mock.calls[0][0]).toBe(
-      form === "HTML" ? "一\n二\n三" : "一 二 三",
+      "  一\n二\n三  ",
     );
+  });
+
+  it("平文の字下げと末尾の改行もコピーする", async () => {
+    render(
+      <SnippetContextMenu
+        snippet={fakeSnippet({ content: "　字下げ\n" })}
+        {...baseProps}
+      />,
+    );
+    await userEvent.click(screen.getByTestId("snippet-context-copy"));
+    expect(copyWithAttribution).toHaveBeenCalledWith("　字下げ\n", "human");
   });
 
   it("コピー拒否時は失敗 toast を出し、成功表示を出さず閉じる", async () => {
