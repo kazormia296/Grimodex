@@ -129,6 +129,12 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureLearnedRulesTranslations(),
   },
   {
+    file: "application/chat/mastraAgentAiPolicyDamaged.ts",
+    install: async () => {
+      await import("@/application/chat/mastraAgentAiPolicyDamaged");
+    },
+  },
+  {
     file: "application/lifecycle/chatStopConfirmTranslations.ts",
     install: async () =>
       (

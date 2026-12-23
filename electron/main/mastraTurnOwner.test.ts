@@ -5856,6 +5856,25 @@ describe("the per-send chat policy check (DR-MP4-26)", () => {
     expect(result.loopResult?.stoppedReason).toBe("aborted");
   });
 
+  it("返答の後に AI 使用ポリシーが壊れたときは完了済みの返答を返す", async () => {
+    let reads = 0;
+    const h = harness({
+      responses: [responseWith("tool_use", "", ["probe"])],
+      runTurn: driveOwnerLoop,
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: reads++ === 0 ? storedPolicy(true) : "bad" }]),
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, startRequest(uuid())),
+    );
+    expect(reads).toBe(2);
+    expect(h.sends).toHaveLength(1);
+    expect(result.loopResult?.stoppedReason).toBe("aborted");
+    expect(progressDeliveries.at(-1)?.[2]).toMatchObject({
+      event: { kind: "stopped", reason: "user-stop" },
+    });
+  });
+
   it("allows NULL and rejects a missing row, malformed row, or unreadable policy", async () => {
     const allowed = harness({
       policyDbExecute: async () => readAnswer([{ ai_policy: null }]),
@@ -5876,7 +5895,11 @@ describe("the per-send chat policy check (DR-MP4-26)", () => {
       const { context } = h.newContext();
       await expect(
         h.owner.start(context, startRequest(uuid())),
-      ).rejects.toThrow(/CANCELLED/);
+      ).rejects.toThrow(
+        result === readAnswer([{ ai_policy: "not-json" }])
+          ? /^MASTRA_AI_POLICY_DAMAGED:/
+          : /CANCELLED/,
+      );
       expect(h.appended).toEqual([]);
       expect(h.sends).toEqual([]);
     }
