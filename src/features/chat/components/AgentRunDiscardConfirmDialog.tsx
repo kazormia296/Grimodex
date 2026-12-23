@@ -16,15 +16,23 @@ export default function AgentRunDiscardConfirmDialog({
   entry,
   savingStoppedTurn,
   savesRequest,
+  losesResume,
   losesRequest,
   answer,
 }: AgentRunDiscardConfirmRequest) {
   const { t } = useTranslation();
+  const discard = entry === "discard" && !savingStoppedTurn;
   return (
     <Dialog open onOpenChange={(open) => !open && answer(false)}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{t("agentRunInterrupt.confirmTitle")}</DialogTitle>
+          <DialogTitle>
+            {t(
+              discard
+                ? "agentRunInterrupt.discardTitle"
+                : "agentRunInterrupt.confirmTitle",
+            )}
+          </DialogTitle>
           <DialogDescription>
             {losesRequest !== undefined
               ? t(
@@ -32,12 +40,14 @@ export default function AgentRunDiscardConfirmDialog({
                     ? "agentRunInterrupt.historyCutWithRequest"
                     : "agentRunInterrupt.historyCut",
                 )
-              : t(
+              : (!discard || losesResume) &&
+                t(
                   `agentRunInterrupt.${savingStoppedTurn ? "confirmReplay" : "confirmDiscard"}.${entry}`,
                 )}
             {!savingStoppedTurn &&
               losesRequest === undefined &&
               savesRequest && <> {t("agentRunInterrupt.keepsRequest")}</>}
+            {discard && <> {t("agentRunInterrupt.discardNotice")}</>}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter className="gap-2 sm:justify-end">
@@ -47,7 +57,7 @@ export default function AgentRunDiscardConfirmDialog({
             onClick={() => answer(false)}
             className="rounded-md border border-input px-3 py-1.5 text-sm hover:bg-muted"
           >
-            {t("common.cancel")}
+            {t(discard ? "agentRunInterrupt.discardCancel" : "common.cancel")}
           </button>
           <button
             type="button"
@@ -55,9 +65,7 @@ export default function AgentRunDiscardConfirmDialog({
             onClick={() => answer(true)}
             className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
           >
-            {entry === "discard" && !savingStoppedTurn
-              ? t("agentRunInterrupt.discard")
-              : t("common.confirm")}
+            {t(discard ? "agentRunInterrupt.discardAccept" : "common.confirm")}
           </button>
         </DialogFooter>
       </DialogContent>

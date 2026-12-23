@@ -236,6 +236,40 @@ it.each(entries)(
   },
 );
 
+it.each([
+  ["resumable", true],
+  ["blocked", true],
+  ["not_resumable", false],
+  ["interrupted_during_save", false],
+  ["saved_pending_discard", false],
+] as const)(
+  "帯の破棄の確認は %s に合わせて再開の説明を出す",
+  async (phase, warns) => {
+    respond({
+      ...run,
+      phase,
+      resumable: phase === "resumable",
+      resumeKind: phase === "resumable" ? "before_response" : null,
+      savedPendingDiscard: phase === "saved_pending_discard",
+    });
+    const { start } = await setup();
+    const decision = start("discard");
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAccessibleName("途中で止まった返答を破棄しますか？");
+    expect(dialog.textContent?.includes("続きから再開できなくなります。")).toBe(
+      warns,
+    );
+    expect(dialog).toHaveTextContent(
+      "すでに行った書き換えは取り消されません。",
+    );
+    expect(screen.getByTestId("agent-run-discard-accept")).toHaveTextContent(
+      "破棄する",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "やめる" }));
+    await expect(decision).resolves.toBe(false);
+  },
+);
+
 it.each(entries)("%s は否決すると操作も保存もしない", async (_, kind) => {
   const { start, operation, trackTurn } = await setup();
   const decision = start(kind);

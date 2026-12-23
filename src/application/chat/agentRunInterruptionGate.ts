@@ -107,6 +107,7 @@ export function checkSelectedRun(
       entry,
       savingStoppedTurn,
       savesRequest: run.contentAvailable,
+      losesResume: run.resumable || run.phase === "blocked",
       ...(cut && !savingStoppedTurn
         ? { losesRequest: run.userMessageComplete !== true }
         : {}),
