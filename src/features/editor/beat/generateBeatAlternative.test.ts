@@ -594,6 +594,21 @@ describe("generateBeatAlternative", () => {
     editor.destroy();
   });
 
+  it("代案の自動保存は、読み直しの失敗を失敗として返す指定（strictReadBack）を付けて保存する", async () => {
+    const editor = createEditorWithBeat("b1");
+    try {
+      invokeMock.mockImplementation(async (command) => {
+        if (command !== "send_inline_ai_stream") return;
+        emit("inline-ai:stream-chunk", { delta: "代案", block_type: "text" });
+        emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+      });
+      await generateBeatAlternative(editor, "b1", "scene-1");
+      expect(createMock.mock.calls[0][1]).toEqual({ strictReadBack: true });
+    } finally {
+      editor.destroy();
+    }
+  });
+
   it("snippet のタイトルは生成テキストの先頭から作られる", async () => {
     const editor = createEditorWithBeat("b1", "決断シーン");
 

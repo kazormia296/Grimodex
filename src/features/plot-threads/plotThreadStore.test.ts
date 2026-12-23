@@ -7,9 +7,10 @@ vi.mock("@/application/project/currentProjectAuthority", () => ({
 vi.mock("@/features/timelapse/recorder", () => ({
   recordChangeEvent: vi.fn(),
 }));
+const transaction = { value: "plot-test-tx" as string | undefined };
 vi.mock("@/lib/nativeMutationMetadata", () => ({
   getNativeMutationMetadata: () => ({
-    maintenanceTransactionId: "plot-test-tx",
+    maintenanceTransactionId: transaction.value,
   }),
 }));
 vi.mock("./api", () => ({
@@ -63,6 +64,7 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import type { PlotPhaseType } from "@/db/schema";
 import { attachCreateResultMetadata } from "@/lib/createResultMetadata";
 import { IpcInvokeError } from "@/lib/tauri";
+import { debugLog } from "@/lib/debugLog";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
 import {
   _resetQuiescenceLeasesForTests,
@@ -334,6 +336,49 @@ describe("plotThreadStore", () => {
     expect(threads).toHaveLength(2);
     // 新キーは末尾（"a0" より後）であること
     expect(threads[1].sortOrder > "a0").toBe(true);
+  });
+
+  async function addThreadWithoutLineage() {
+    const original = transaction.value;
+    transaction.value = undefined;
+    try {
+      await usePlotThreadStore.getState().addThread("p1", "first");
+    } finally {
+      transaction.value = original;
+    }
+  }
+
+  it("スレッドの作成の確定後に系譜が無くても、一覧に入り、失敗として返らない", async () => {
+    const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+    try {
+      await addThreadWithoutLineage();
+      expect(usePlotThreadStore.getState().threads).toMatchObject([
+        { name: "first" },
+      ]);
+      expect(log).toHaveBeenCalledExactlyOnceWith(
+        "PlotThreadStore",
+        "addThread lineage missing",
+      );
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("系譜が無いスレッドの作成は、取り消しの記録を積まない", async () => {
+    await addThreadWithoutLineage();
+    expect(useGlobalHistoryStore.getState().past).toEqual([]);
+  });
+
+  it("作成の書込みが失敗したら、一覧は変わらず失敗として返る", async () => {
+    const threads = [row("t1", "a0")];
+    usePlotThreadStore.setState({ threads });
+    const error = new Error("write failed");
+    mock(createPlotThread).mockRejectedValueOnce(error);
+    await expect(
+      usePlotThreadStore.getState().addThread("p1", "second"),
+    ).rejects.toBe(error);
+    expect(usePlotThreadStore.getState().threads).toEqual(threads);
+    expect(useGlobalHistoryStore.getState().past).toEqual([]);
   });
 
   it("removes a thread and its links locally on delete", async () => {

@@ -7,7 +7,7 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { announce } from "@/lib/a11y/announcer";
 import * as snippetApi from "./api";
-import type { Snippet, NewSnippet } from "./api";
+import type { Snippet, NewSnippet, SnippetCommitStub } from "./api";
 import { SnippetVersionConflictError } from "./occ";
 import { searchSnippets } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -106,8 +106,8 @@ interface SnippetState {
           "tagsCache" | "sceneId" | "sourceChatMessageId" | "contentSource"
         >
       >,
-    options?: { silent?: boolean },
-  ) => Promise<Snippet>;
+    options?: { silent?: boolean; strictReadBack?: boolean },
+  ) => Promise<Snippet | SnippetCommitStub>;
   /**
    * 保存の成否を返す。false = DB に保存されていない (OCC 衝突 / 行なし /
    * 失敗)。ユーザ通知 (toast / conflict handler) はここで済ませるが、
@@ -263,12 +263,14 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     if (blockIfUnlicensed()) throw new Error(LICENSE_WRITE_RESTRICTED_ERROR);
     try {
       const id = crypto.randomUUID();
-      const created = await snippetApi.createSnippet({
-        id,
-        projectId: getCurrentProjectId(),
-        ...data,
-      });
-      set((state) => ({ entries: [...state.entries, created] }));
+      const projectId = getCurrentProjectId();
+      const input = { id, projectId, ...data };
+      const created = options?.strictReadBack
+        ? await snippetApi.createSnippet(input, { strictReadBack: true })
+        : await snippetApi.createSnippet(input);
+      if (!("readBack" in created)) {
+        set((state) => ({ entries: [...state.entries, created] }));
+      }
 
       if (!useGlobalHistoryStore.getState().isReplaying) {
         const captured = { ...created };
@@ -322,7 +324,11 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       // in-flight (e.g., after a layout preset change or during Tauri startup),
       // it may resolve after this optimistic update and overwrite it with stale data.
       // Re-fetch after the INSERT so our SELECT is guaranteed to include the new entry.
-      if (get().isLoading) {
+      if ("readBack" in created) {
+        await get().loadEntries({
+          afterWrite: () => getCurrentProjectId() === projectId,
+        });
+      } else if (get().isLoading) {
         snippetApi
           .listSnippets(getCurrentProjectId())
           .then((entries) =>

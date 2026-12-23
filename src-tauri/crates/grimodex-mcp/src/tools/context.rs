@@ -14,7 +14,7 @@
 //! their outline.
 
 use anyhow::Result;
-use grimodex_core::summary_document::summary_plain_opt;
+use grimodex_core::summary_document::summary_for_ai;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 use rusqlite::{Connection, OptionalExtension};
@@ -107,6 +107,12 @@ pub struct CodexContextEntry {
     pub type_slug: String,
     /// Summary; falls back to a content prefix when the summary is empty.
     pub summary: String,
+    #[serde(
+        rename = "summary_unreadable",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub summary_unreadable: bool,
     pub aliases: Vec<String>,
 }
 
@@ -489,8 +495,9 @@ fn to_context_entry(
     row: CodexScanRow,
     aliases: Vec<String>,
 ) -> Result<CodexContextEntry> {
-    let plain_summary = summary_plain_opt(row.summary.as_deref());
-    let summary = match plain_summary.as_deref().map(str::trim) {
+    let plain_summary = summary_for_ai(row.summary.as_deref());
+    let summary = match plain_summary.text.as_deref().map(str::trim) {
+        _ if plain_summary.unreadable => String::new(),
         Some(s) if !s.is_empty() => s.to_string(),
         _ => {
             // Fall back to a content prefix so an entry without a summary
@@ -516,6 +523,7 @@ fn to_context_entry(
         name: row.name,
         type_slug: row.type_slug,
         summary,
+        summary_unreadable: plain_summary.unreadable,
         aliases,
     })
 }
