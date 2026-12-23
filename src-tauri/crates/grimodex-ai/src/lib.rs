@@ -9492,7 +9492,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_invalid_after_calls_fails_before_preparing_request() -> anyhow::Result<()> {
+    async fn responses_invalid_reasoning_mark_fails_before_preparing_request() -> anyhow::Result<()>
+    {
         use serde_json::json;
         let settings = AiSettings::default();
         let mut params = anthropic_audit_test_params(&settings, "gpt-5.6");
@@ -9501,13 +9502,13 @@ mod tests {
         params.http_retry_observer = Some(Arc::new(RecordingHttpRetryObserver::failing_prepared()));
         for marker in [
             json!(-1),
-            json!(0.5),
-            json!("1"),
+            json!(1),
+            json!(""),
             json!(null),
             json!(false),
-            json!(2),
+            json!(["call"]),
         ] {
-            let signature = json!({"id":"rs", "ec":"opaque", "afterCalls":marker});
+            let signature = json!({"id":"rs", "ec":"opaque", "afterCall":marker});
             let message = serde_json::from_value(json!({
                 "role":"assistant", "content":"private text",
                 "thinkingBlocks":[{"thinking":"", "signature":signature.to_string()}],

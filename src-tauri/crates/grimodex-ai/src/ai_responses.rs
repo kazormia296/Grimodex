@@ -23,7 +23,7 @@
 //! 推論モデル(o系/gpt-5系)×ツールのマルチターン: `store:false` の推論モデルは
 //! 「function_call の直前に対応する reasoning アイテムが必須」(無いと HTTP 400)。
 //! 毎ターン全 input を再送する stateless 運用のため、`include:["reasoning.encrypted_content"]`
-//! で reasoning の暗号化状態を受け取り、`signature` に {id, ec} と必要なら先行する呼び出し数を載せて
+//! で reasoning の暗号化状態を受け取り、`signature` に {id, ec} と必要なら直前の呼び出しの id を載せて
 //! 既存の thinking_blocks round-trip 経由で次ターンの input に reasoning アイテムとして
 //! echo する(build_agent_input / parse_output)。これにより Chat Completions と違い
 //! reasoning echo が必須な Responses でもツールエージェントが継続できる。
@@ -108,6 +108,15 @@ pub fn build_chat_input(messages: &[(&str, &str)]) -> (String, Vec<Value>) {
 /// `call_id` は parse 時に `output[].function_call.call_id` を `ToolUse.id` に写したもの
 /// で、function_call と function_call_output のペアリングに使われる。
 pub fn build_agent_input(messages: &[AgentMessage]) -> anyhow::Result<(String, Vec<Value>)> {
+    // 推論の位置の印が指す呼び出しは、履歴の中で 1 つに決まる必要がある。
+    let mut call_counts: std::collections::HashMap<&str, usize> = Default::default();
+    for msg in messages {
+        if let AgentMessage::Assistant { tool_uses, .. } = msg {
+            for tu in tool_uses {
+                *call_counts.entry(tu.id.as_str()).or_default() += 1;
+            }
+        }
+    }
     let mut instructions: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
     for msg in messages {
@@ -128,17 +137,26 @@ pub fn build_agent_input(messages: &[AgentMessage]) -> anyhow::Result<(String, V
                         continue;
                     };
                     if let (Some(id), Some(ec)) = (meta["id"].as_str(), meta["ec"].as_str()) {
-                        let after_calls = match meta.get("afterCalls") {
+                        // 1 つの応答が複数の assistant に分かれて渡ることがあるので、
+                        // 件数ではなく直前の呼び出しの id で位置を決める。この assistant に
+                        // 無ければ、その呼び出しは前の assistant にあるので先頭へ置く。
+                        let position = match meta.get("afterCall") {
                             None => 0,
-                            Some(marker) => marker
-                                .as_u64()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .filter(|&n| n <= tool_uses.len())
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("Invalid Responses reasoning order")
-                                })?,
+                            Some(marker) => {
+                                let call_id = marker
+                                    .as_str()
+                                    .filter(|id| !id.is_empty())
+                                    .filter(|id| call_counts.get(id).copied().unwrap_or(0) <= 1)
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!("Invalid Responses reasoning order")
+                                    })?;
+                                tool_uses
+                                    .iter()
+                                    .position(|tu| tu.id == call_id)
+                                    .map_or(0, |index| index + 1)
+                            }
                         };
-                        reasoning[after_calls].push(json!({
+                        reasoning[position].push(json!({
                             "type": "reasoning",
                             "id": id,
                             "encrypted_content": ec,
@@ -326,6 +344,7 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
     let mut blocks: Vec<ResponseBlock> = Vec::new();
     let mut citations: Vec<Citation> = Vec::new();
     let mut native_tool_uses = 0usize;
+    let mut last_call_id: Option<String> = None;
     let mut saw_function_call = false;
 
     if let Some(output) = result["output"].as_array() {
@@ -353,8 +372,8 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
                     {
                         (Some(id), Some(ec)) if !ec.is_empty() => {
                             let mut meta = json!({ "id": id, "ec": ec });
-                            if native_tool_uses > 0 {
-                                meta["afterCalls"] = json!(native_tool_uses);
+                            if let Some(call_id) = &last_call_id {
+                                meta["afterCall"] = json!(call_id);
                             }
                             Some(meta.to_string())
                         }
@@ -432,6 +451,7 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
                     let args_str = item["arguments"].as_str().unwrap_or("{}");
                     let input: Value =
                         serde_json::from_str(args_str).unwrap_or(Value::Object(Default::default()));
+                    last_call_id = Some(call_id.clone()).filter(|id| !id.is_empty());
                     blocks.push(ResponseBlock::ToolUse {
                         id: call_id,
                         name,
@@ -1186,12 +1206,15 @@ mod tests {
         let messages = [AgentMessage::Assistant {
             content: String::new(),
             tool_uses: vec![tool_use("c", "lookup", json!({}))],
-            thinking_blocks: [0, 1]
-                .map(|n| ThinkingPayload {
-                    thinking: String::new(),
-                    signature: json!({"id":format!("r{n}"),"ec":opaque,"afterCalls":n}).to_string(),
-                })
-                .into(),
+            thinking_blocks: [
+                json!({"id":"r0","ec":opaque}),
+                json!({"id":"r1","ec":opaque,"afterCall":"c"}),
+            ]
+            .map(|signature| ThinkingPayload {
+                thinking: String::new(),
+                signature: signature.to_string(),
+            })
+            .into(),
         }];
         let (_, input) = build_agent_input(&messages).unwrap();
         assert_eq!(input[0]["id"], "r0");
@@ -1200,7 +1223,129 @@ mod tests {
         for index in [0, 2] {
             assert_eq!(input[index]["encrypted_content"], opaque);
         }
-        assert!(!json!(input).to_string().contains("afterCalls"));
+        assert!(!json!(input).to_string().contains("afterCall"));
+    }
+
+    /// (type, id か call_id) の並び。
+    fn shape(input: &[Value]) -> Vec<String> {
+        input
+            .iter()
+            .map(|item| {
+                let id = item["call_id"].as_str().or(item["id"].as_str());
+                format!(
+                    "{}:{}",
+                    item["type"].as_str().unwrap_or("message"),
+                    id.unwrap_or("-")
+                )
+            })
+            .collect()
+    }
+
+    fn assistant(thinking: &[(&str, Option<&str>)], calls: &[&str]) -> AgentMessage {
+        AgentMessage::Assistant {
+            content: String::new(),
+            tool_uses: calls
+                .iter()
+                .map(|id| tool_use(id, "lookup", json!({})))
+                .collect(),
+            thinking_blocks: thinking
+                .iter()
+                .map(|(id, after)| {
+                    let mut meta = json!({"id":id, "ec":"opaque"});
+                    if let Some(after) = after {
+                        meta["afterCall"] = json!(after);
+                    }
+                    ThinkingPayload {
+                        thinking: String::new(),
+                        signature: meta.to_string(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn reasoning_keeps_its_place_when_a_response_is_split_or_ends_with_reasoning() {
+        // r0, A, r1, B, r2, C, r3 の応答が 3 つの assistant と末尾の推論に分かれる形。
+        let split = [
+            assistant(&[("r0", None)], &["A"]),
+            assistant(&[("r1", Some("A"))], &["B"]),
+            assistant(&[("r2", Some("B"))], &["C"]),
+            assistant(&[("r3", Some("C"))], &[]),
+        ];
+        let (_, input) = build_agent_input(&split).unwrap();
+        assert_eq!(
+            shape(&input),
+            [
+                "reasoning:r0",
+                "function_call:A",
+                "reasoning:r1",
+                "function_call:B",
+                "reasoning:r2",
+                "function_call:C",
+                "reasoning:r3",
+            ]
+        );
+        // 分かれずに渡れば、指す呼び出しの後ろへ置く。
+        let whole = [assistant(
+            &[("r0", None), ("r1", Some("A")), ("r2", Some("B"))],
+            &["A", "B"],
+        )];
+        let (_, input) = build_agent_input(&whole).unwrap();
+        assert_eq!(
+            shape(&input),
+            [
+                "reasoning:r0",
+                "function_call:A",
+                "reasoning:r1",
+                "function_call:B",
+                "reasoning:r2",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reasoning_mark_that_matches_two_calls_is_rejected() {
+        let messages = [
+            assistant(&[], &["A"]),
+            assistant(&[("r1", Some("A"))], &["A"]),
+        ];
+        let error = build_agent_input(&messages).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid Responses reasoning order");
+    }
+
+    /// 実際の API が受理した形（推論・呼び出し・結果の繰り返し）を、再開で
+    /// 復元した JSON の履歴から組み直しても同じ並びになる。
+    #[test]
+    fn restored_tool_rounds_rebuild_reasoning_call_output_order() {
+        let mut history = vec![json!({"role":"user", "content":"read"})];
+        for n in 1..=3 {
+            history.push(json!({
+                "role":"assistant", "content":"",
+                "thinkingBlocks":[{"thinking":"", "signature":
+                    json!({"id":format!("r{n}"), "ec":"opaque"}).to_string()}],
+                "toolUses":[{"id":format!("c{n}"), "name":"lookup", "input":{}}]
+            }));
+            history
+                .push(json!({"role":"tool_result", "toolUseId":format!("c{n}"), "content":"ok"}));
+        }
+        let messages: Vec<AgentMessage> = serde_json::from_value(Value::Array(history)).unwrap();
+        let (_, input) = build_agent_input(&messages).unwrap();
+        assert_eq!(
+            shape(&input),
+            [
+                "message:-",
+                "reasoning:r1",
+                "function_call:c1",
+                "function_call_output:c1",
+                "reasoning:r2",
+                "function_call:c2",
+                "function_call_output:c2",
+                "reasoning:r3",
+                "function_call:c3",
+                "function_call_output:c3",
+            ]
+        );
     }
 
     #[test]
