@@ -345,7 +345,7 @@ async function fanOut(
   }
   if (domains.has("codex")) {
     const options = { afterWrite: isAuthoritative, propagateError: true };
-    await useCodexStore.getState().loadEntries(options);
+    await useCodexStore.getState().loadEntries({ ...options, forFeed: true });
     if (!isAuthoritative()) return;
     scheduleImeExportRefresh(projectId);
   }

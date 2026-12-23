@@ -196,6 +196,7 @@ describe("externalWriteFeed fan-out", () => {
     expect(h.loadCodex).toHaveBeenCalledWith({
       afterWrite: expect.any(Function),
       propagateError: true,
+      forFeed: true,
     });
     const [{ afterWrite }] = h.loadCodex.mock.calls[0];
     expect(afterWrite()).toBe(true);

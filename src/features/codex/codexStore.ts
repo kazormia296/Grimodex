@@ -218,7 +218,8 @@ interface CodexState {
   loadEntries: (options?: {
     propagateError?: boolean;
     afterWrite?: () => boolean;
-    refreshSelectedId?: string;
+    /** 通知の読込みでは一覧の反映を必須とし、失敗の知らせをまとめる。 */
+    forFeed?: boolean;
   }) => Promise<void>;
   /** mount 用の dedup 付きロード。同一キー (projectId|filterType) のロードが
    *  進行中ならそれに相乗りする。settle 後は毎回ロードする (remount での
@@ -304,6 +305,8 @@ let entriesUseSearch = false;
 
 let writeCount = 0;
 const entryCounts = new Map<string, number>();
+const pendingSelectedRefreshes = new Set<string>();
+let feedLoadFailureNotified = false;
 
 function entryCount(id: string): number {
   return entryCounts.get(id) ?? 0;
@@ -398,10 +401,8 @@ function reflectEntryUpdate(
   recordWrite(id);
   if (changed) {
     markEntryUnverified(id);
-    void useCodexStore.getState().loadEntries({
-      afterWrite: () => true,
-      refreshSelectedId: id,
-    });
+    pendingSelectedRefreshes.add(id);
+    void useCodexStore.getState().loadEntries({ afterWrite: () => true });
     return;
   }
   useCodexStore.setState((state) => ({
@@ -501,7 +502,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const filterType = get().filterType;
     const key = entriesLoadKey(projectId, filterType);
     const afterWrite = options?.afterWrite;
-    const refreshId = options?.refreshSelectedId;
+    const forFeed = options?.forFeed;
     // A read already in flight can predate the committed write.
     const inFlight = !afterWrite && entriesLoadTracker.peek(key);
     if (inFlight) {
@@ -511,6 +512,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     }
     if (!afterWrite) entriesUseSearch = false;
     let generation = ++entriesLoadGeneration;
+    let exhausted = false;
     const run = (async () => {
       set({ isLoading: true });
       try {
@@ -524,10 +526,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             listCodexTypes(projectId),
             listCodexMatchTargets(projectId),
           ]);
+          const refreshId = get().selectedEntry?.id;
           const selected =
             generation === entriesLoadGeneration &&
             refreshId &&
-            get().selectedEntry?.id === refreshId
+            pendingSelectedRefreshes.has(refreshId)
               ? (entries.find((row) => row.id === refreshId) ??
                 (await getCodexEntry(projectId, refreshId)))
               : undefined;
@@ -545,6 +548,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           }
           if (start !== writeCount) continue;
           recordRows(entries, completionTargets);
+          if (forFeed) feedLoadFailureNotified = false;
+          if (selected) pendingSelectedRefreshes.delete(selected.id);
           set({
             entries,
             types,
@@ -565,17 +570,26 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           generation === entriesLoadGeneration &&
           !isIpcLifecycleCancellation(e)
         ) {
-          toast.error(i18next.t("codex.store.loadFailed"));
+          if (!forFeed || !feedLoadFailureNotified) {
+            if (forFeed) feedLoadFailureNotified = true;
+            toast.error(i18next.t("codex.store.loadFailed"));
+          }
           debugLog.error("CodexStore", "loadEntries failed", errorDetail(e));
         }
         throw e;
       }
       if (generation === entriesLoadGeneration) set({ isLoading: false });
-      if (afterWrite) throw new Error("Codex refresh could not be applied");
+      exhausted = true;
     })();
     // canonical promise は rejection を保持する。lifecycle はその rejection
     // を degraded state へ伝播し、通常 UI caller は従来どおり吸収する。
     entriesLoadTracker.track(key, run);
+    // 通知の位置を進める条件は、相乗りする呼び手には適用しない。
+    if (forFeed) {
+      return run.then(() => {
+        if (exhausted) throw new Error("Codex refresh could not be applied");
+      });
+    }
     return options?.propagateError ? run : swallowEntriesLoadFailure(run);
   },
 
@@ -1326,6 +1340,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   requestSelectEntry: (id) => set({ pendingEntryId: id }),
   clearPendingEntry: () => set({ pendingEntryId: null }),
   resetForProject: () => {
+    pendingSelectedRefreshes.clear();
+    feedLoadFailureNotified = false;
     entriesUseSearch = false;
     lastResetGeneration = ++entriesLoadGeneration;
     entriesLoadTracker.clear();

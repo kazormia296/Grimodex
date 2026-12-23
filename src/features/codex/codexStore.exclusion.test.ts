@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import i18next from "i18next";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { projectCodexWrite } from "@/features/agent-writes/codex";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import {
   getExternalWriteCursorForTest,
   pollExternalWritesForTest,
@@ -9,6 +11,8 @@ import {
   stopExternalWriteFeed,
 } from "@/features/concurrency/externalWriteFeed";
 import { isInlineAiPhaseBodyBlocked } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
+import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
 import { restoreCodexEntry } from "@/features/trash-bin/restorers/codex";
 import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
@@ -44,6 +48,12 @@ vi.mock("@/features/concurrency/externalWriteFeedRead", () => ({
 }));
 vi.mock("@/application/externalWrites/externalWriteProjectors", () => ({
   getExternalWriteProjectors: () => ({}),
+}));
+vi.mock("@/features/concurrency/documentWriteNotification", () => ({
+  notifySameRendererDocumentWrite: vi.fn(),
+}));
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleCodexIndex: vi.fn(),
 }));
 vi.mock("@/features/ime/scheduler", () => ({
   scheduleImeExportRefresh: vi.fn(),
@@ -778,6 +788,82 @@ it.each(["一覧", "検索対象外"])(
   },
 );
 
+async function prepareRenameRefresh() {
+  const hold = pause(response);
+  const rename = store().update(id, { name: "新名称" });
+  await hold.entered;
+  await store().loadEntries();
+  expect(store().selectedEntry?.name).toBe("項目");
+  list.mockClear();
+  return async () => {
+    hold.open();
+    await rename;
+  };
+}
+
+it("改名の応答と通知の読込みが重なったら、通知の反映時に選択行を更新する", async () => {
+  await processExternalEventsForTest([], "project");
+  const release = await prepareRenameRefresh();
+  vi.useFakeTimers();
+  try {
+    list.mockImplementation(() => new Promise((done) => setTimeout(done, 100)));
+    await release();
+    await vi.advanceTimersByTimeAsync(30);
+    const poll = pollExternalWritesForTest();
+    await vi.advanceTimersByTimeAsync(270);
+    expect(list).toHaveBeenCalledTimes(6);
+    expect(isEntryUnverified(id)).toBe(true);
+    await vi.advanceTimersByTimeAsync(30);
+    await poll;
+    expect(getExternalWriteCursorForTest()).toBe(1);
+    expect(isEntryUnverified(id)).toBe(false);
+    expect(store().selectedEntry).toEqual(row());
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+function saveDuringThreeReads() {
+  const other = put({ ...row(), id: crypto.randomUUID() });
+  for (let i = 1; i <= 3; i++) {
+    list.mockImplementationOnce(() =>
+      store().update(other.id, { name: `名称${i}` }),
+    );
+  }
+}
+
+it("改名後の各読込みと保存が重なったら、次の通常の一覧で選択行を一度更新する", async () => {
+  const release = await prepareRenameRefresh();
+  saveDuringThreeReads();
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(isEntryUnverified(id)).toBe(true);
+  await store().loadEntries();
+  expect(isEntryUnverified(id)).toBe(false);
+  const confirmed = row();
+  expect(store().selectedEntry).toEqual(confirmed);
+  put({ ...confirmed, name: "別の名称" });
+  await store().loadEntries();
+  expect(store().selectedEntry).toEqual(confirmed);
+});
+
+it("作品の初期化後は同じ ID の選択行を通常の一覧で維持する", async () => {
+  const release = await prepareRenameRefresh();
+  const hold = pause(list);
+  await release();
+  await hold.entered;
+  const pending = store().ensureEntriesLoaded();
+  store().resetForProject();
+  hold.open();
+  await pending;
+  const selected = row();
+  show(selected);
+  put({ ...selected, name: "別の名称" });
+  await store().loadEntries();
+  expect(store().selectedEntry).toBe(selected);
+});
+
 it("検索対象外の詳細を読んでいる間に選択が変わったら、その選択を維持する", async () => {
   const hold = pause(response);
   const rename = store().update(id, { name: "新名称" }, { baseVersion: 1 });
@@ -853,14 +939,43 @@ it("afterWrite は進行中の一覧とは別に確定後の行を読む", async
   expectBlocked("entryBodyHidden");
 });
 
+it("通知の読込みに続けて失敗したら、成功まで一度だけ知らせる", async () => {
+  await processExternalEventsForTest([], "project");
+  list.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+  await pollExternalWritesForTest();
+  await pollExternalWritesForTest();
+  expect(getExternalWriteCursorForTest()).toBe(0);
+  expect(toast.error).toHaveBeenCalledTimes(1);
+  await pollExternalWritesForTest();
+  expect(getExternalWriteCursorForTest()).toBe(1);
+  list.mockRejectedValueOnce(failure);
+  await pollExternalWritesForTest();
+  expect(toast.error).toHaveBeenCalledTimes(2);
+});
+
+it("確定後の一覧と三回の保存が重なっても、文書に通知し索引と IME を更新する", async () => {
+  saveDuringThreeReads();
+  await projectCodexWrite(
+    "update_codex_entry",
+    "project",
+    id,
+    "journal",
+    true,
+    () => true,
+  );
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(notifySameRendererDocumentWrite).toHaveBeenCalledWith(
+    { kind: "codex", id, phaseId: null },
+    expect.objectContaining({ entityId: id }),
+  );
+  expect(scheduleCodexIndex).toHaveBeenCalledWith(id);
+  expect(scheduleImeExportRefresh).toHaveBeenCalledWith("project");
+});
+
 it("非表示の通知と三回の保存が重なると、次の巡回で同じ位置から反映する", async () => {
   await processExternalEventsForTest([], "project");
   put({ ...row(), ...hidden });
-  const other = put({ ...row(), id: crypto.randomUUID() });
-  list.mockImplementation(async () => {
-    if (list.mock.calls.length <= 3)
-      await store().update(other.id, { name: `名称${list.mock.calls.length}` });
-  });
+  saveDuringThreeReads();
   await pollExternalWritesForTest();
   expect(list).toHaveBeenCalledTimes(3);
   expect(getExternalWriteCursorForTest()).toBe(0);
@@ -869,6 +984,19 @@ it("非表示の通知と三回の保存が重なると、次の巡回で同じ�
   await pollExternalWritesForTest();
   expect(getExternalWriteCursorForTest()).toBe(1);
   expectBlocked("entryBodyHidden");
+});
+
+it("通知の三回の読込みに相乗りした通常の一覧は、保存が重なっても正常に終了する", async () => {
+  await processExternalEventsForTest([], "project");
+  saveDuringThreeReads();
+  const hold = pause(targets);
+  const poll = pollExternalWritesForTest();
+  await hold.entered;
+  const joined = store().loadEntries({ propagateError: true });
+  hold.open();
+  await Promise.all([poll, joined]);
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(getExternalWriteCursorForTest()).toBe(0);
 });
 
 it.each(["検索", "絞り込み"])(
