@@ -1,11 +1,29 @@
-import { useMemo } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
+import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  getCurrentWorkspaceIdentity,
+  isSameWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
-import { CodexRelationEditor } from "./CodexRelationEditor";
+import {
+  CodexRelationEditor,
+  type CodexRelationEditPatch,
+} from "./CodexRelationEditor";
 import { CodexRelationProposalCard } from "./CodexRelationProposalCard";
 import { decideCodexStructureProposal } from "./codexStructureExtractionApi";
 import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
+import {
+  beginRelationDecision,
+  flushRelationDrafts,
+  markRelationDecisionSent,
+  settleRelationEdits,
+  trackDecisionForApply,
+  trackRelationEdit,
+  type RelationDecisionToken,
+} from "./relationEditQueue";
 import {
   reviseCodexStructureRelation,
   swapCodexStructureRelationEndpoints,
@@ -23,6 +41,27 @@ export interface CodexRelationProposalReviewProps {
   readonly onEvidenceClick?: (evidence: CodexReviewEvidenceQuote) => void;
   /** When true, reads/writes the codexStructureExtractionStore. */
   readonly boundToStore?: boolean;
+  /** まとめての適用の待ち中は、名前・向き・端の入れ替えを触れなくする。 */
+  readonly applying?: boolean;
+}
+
+/**
+ * 一致（already-satisfied）か適用済みの関係は、名前の欄が無くなり、直しも拒まれる。
+ * 表示中の一覧と store の両方を見る（store が先に変わり、描画が後から追いつくことがあるため）。
+ */
+function isRelationSettled(
+  proposalId: string,
+  displayed: readonly CodexRelationReviewProposal[],
+): boolean {
+  const stored =
+    useCodexStructureExtractionStore.getState().projection?.relationProposals ??
+    [];
+  return [...displayed, ...stored].some(
+    (proposal) =>
+      proposal.proposalId === proposalId &&
+      (Boolean(proposal.application) ||
+        proposal.applicability === "already-satisfied"),
+  );
 }
 
 /**
@@ -34,6 +73,7 @@ export function CodexRelationProposalReview({
   onSelectProposal,
   onEvidenceClick,
   boundToStore = true,
+  applying = false,
 }: CodexRelationProposalReviewProps) {
   const { t } = useTranslation();
   const reportSaveFailure = (error: unknown) => {
@@ -55,6 +95,141 @@ export function CodexRelationProposalReview({
     () => proposalsProp ?? storeProjection?.relationProposals ?? [],
     [proposalsProp, storeProjection?.relationProposals],
   );
+  // 送信の判断に使う、表示中の一覧の最新（描画の後に入る）。
+  const latestProposalsRef = useRef(proposals);
+  useLayoutEffect(() => {
+    latestProposalsRef.current = proposals;
+  });
+
+  /**
+   * 名前の確定を送る。一致・適用済みの関係は送らない（欄が無くなった後の打鍵で通知を出さない）。
+   * 送った後に一致・適用済みになって拒まれた時も通知しない。それ以外の失敗は知らせる。
+   */
+  const sendRelationPatch = (
+    proposalId: string,
+    patch: CodexRelationEditPatch,
+  ): Promise<boolean> => {
+    if (isRelationSettled(proposalId, latestProposalsRef.current)) {
+      return Promise.resolve(true);
+    }
+    return trackRelationEdit(
+      reviseCodexStructureRelation({ proposalId, patch }).then(
+        () => true,
+        (error: unknown) => {
+          if (isRelationSettled(proposalId, latestProposalsRef.current)) {
+            return true;
+          }
+          reportSaveFailure(error);
+          return false;
+        },
+      ),
+    );
+  };
+
+  /** 端の入れ替えも送信中として数える（その後の承認は、入れ替え後の向きで行う）。 */
+  const sendSwap = (proposalId: string): Promise<boolean> =>
+    trackRelationEdit(
+      swapCodexStructureRelationEndpoints({ proposalId }).then(
+        () => true,
+        (error: unknown) => {
+          reportSaveFailure(error);
+          return false;
+        },
+      ),
+    );
+
+  /**
+   * 関係の判断（承認・却下・保留）を送る。適用が待つ対象にするのは、押した時の呼び手（trackDecisionForApply）。
+   * 失敗は知らせて、false を返す。
+   */
+  const sendRelationDecision = (
+    proposalId: string,
+    status: Exclude<NarrativeProposalStatus, "unreviewed">,
+    token: RelationDecisionToken,
+  ): Promise<boolean> => {
+    // ここから先は、後から押した判断で取り消さない（送信の呼び出しを始めたら送られる）。
+    markRelationDecisionSent(token);
+    return decideCodexStructureProposal({
+      proposalId,
+      status,
+      kind: "relation",
+    }).then(
+      () => true,
+      (error: unknown) => {
+        reportSaveFailure(error);
+        return false;
+      },
+    );
+  };
+
+  // 承認を送っている関係（送信中の名前の直しを待っている間）。同じ関係の承認は受けない。
+  const [approvingIds, setApprovingIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const approvingRef = useRef<ReadonlySet<string>>(new Set());
+  const updateApproving = (next: ReadonlySet<string>) => {
+    approvingRef.current = next;
+    setApprovingIds(next);
+  };
+
+  /**
+   * 関係を承認する。名前欄の打ちかけを送り、送信中の直し（名前・端の入れ替え）が済むまで待ってから承認する
+   * （承認の内容は store の値で決まる）。ほかの関係の判断（承認・却下・保留）の送信は待たない。
+   * 結果は、承認を送った（または、待つ間に登録済みになって承認が要らない）時は true、送れなかった時は false。
+   * 押した時点から適用が待つ（呼び手が trackDecisionForApply で包む）。
+   */
+  const approveRelation = async (proposalId: string): Promise<boolean> => {
+    // 二度押しは、最初の承認の結果に任せる（ここでは決めない）。
+    if (approvingRef.current.has(proposalId)) return true;
+    // 押した時の判断。送る前に、後から押した判断（却下・保留・承認）で取り消されうる。
+    const token = beginRelationDecision(proposalId);
+    const reviewRunId =
+      useCodexStructureExtractionStore.getState().projection?.runId;
+    const reviewProjectId = getCurrentProjectId();
+    // 押した時の作業場（path と開き直しの番号）。同じ作品 ID でも、作業場が替わっていれば承認しない。
+    const reviewWorkspace = getCurrentWorkspaceIdentity();
+    updateApproving(new Set([...approvingRef.current, proposalId]));
+    try {
+      // 変換中の打ちかけは送っていない。承認は、変換が終わって押し直してから行う。
+      if (flushRelationDrafts() === "composing") return false;
+      // 名前の直しの待ち。後から押した判断で取り消されたら、待たずに抜ける（送らない）。
+      const settlement = await Promise.race([
+        settleRelationEdits(),
+        token.cancelledSignal.then(() => "cancelled" as const),
+      ]);
+      // 後から押した判断が勝つ。送っていない承認は送らず、知らせもしない（印も残さない）。
+      if (token.cancelled) return true;
+      // 待つ間に確認の画面（run）が変わった・作品を切り替えた・作業場（path と開き直しの番号）が替わった時は、承認しない（知らせもしない）。
+      // 画面を閉じた・関係の画面から外れた（別のタブへ切り替えた）だけでは、押した承認は送り切る
+      // （基点は押した時点で送るので、その時も承認は残っていた）。
+      if (
+        useCodexStructureExtractionStore.getState().projection?.runId !==
+          reviewRunId ||
+        getCurrentProjectId() !== reviewProjectId ||
+        !isSameWorkspaceIdentity(reviewWorkspace)
+      ) {
+        return false;
+      }
+      // 待つ間の名前の保存で登録済みになった関係は、承認の必要がない。承認も知らせもしない。
+      if (isRelationSettled(proposalId, proposals)) return true;
+      if (settlement !== "saved") {
+        // 保存の失敗の知らせは送った時に出ている。上限を超えた時は、ここで知らせる。
+        if (settlement === "timeout") {
+          toast.error(t("codex.structureReview.relationReview.saveFailed"));
+        }
+        return false;
+      }
+      return await sendRelationDecision(proposalId, "approved", token);
+    } catch (error) {
+      reportSaveFailure(error);
+      return false;
+    } finally {
+      updateApproving(
+        new Set([...approvingRef.current].filter((id) => id !== proposalId)),
+      );
+    }
+  };
+
   const selectedProposalId =
     selectedProp !== undefined
       ? selectedProp
@@ -105,13 +280,23 @@ export function CodexRelationProposalReview({
                 proposal={proposal}
                 selected={proposal.proposalId === selectedProposalId}
                 onSelect={() => handleSelect(proposal.proposalId)}
+                approving={approvingIds.has(proposal.proposalId)}
                 onDecide={(status) => {
                   if (!boundToStore) return;
-                  void decideCodexStructureProposal({
-                    proposalId: proposal.proposalId,
-                    status,
-                    kind: "relation",
-                  }).catch(reportSaveFailure);
+                  // 判断は押した時点から、適用が待つ（承認は直しの待ちの後に送られ、その間も適用は待つ）。
+                  if (status === "approved") {
+                    void trackDecisionForApply(
+                      approveRelation(proposal.proposalId),
+                    );
+                    return;
+                  }
+                  void trackDecisionForApply(
+                    sendRelationDecision(
+                      proposal.proposalId,
+                      status,
+                      beginRelationDecision(proposal.proposalId),
+                    ),
+                  );
                 }}
               />
             ))
@@ -133,18 +318,13 @@ export function CodexRelationProposalReview({
               !selected.application &&
               selected.applicability !== "already-satisfied" && (
                 <CodexRelationEditor
+                  key={selected.proposalId}
                   proposal={selected}
                   onChange={(patch) =>
-                    void reviseCodexStructureRelation({
-                      proposalId: selected.proposalId,
-                      patch,
-                    }).catch(reportSaveFailure)
+                    sendRelationPatch(selected.proposalId, patch)
                   }
-                  onSwapEndpoints={() =>
-                    void swapCodexStructureRelationEndpoints({
-                      proposalId: selected.proposalId,
-                    }).catch(reportSaveFailure)
-                  }
+                  onSwapEndpoints={() => void sendSwap(selected.proposalId)}
+                  disabled={applying}
                 />
               )}
             {selected.application && (
