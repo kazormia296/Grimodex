@@ -1,4 +1,5 @@
 import type { Node, Edge } from "@xyflow/react";
+import { exportPlainText } from "@/features/export/exportPlainText";
 
 function escapeXML(s: string): string {
   return s
@@ -140,6 +141,16 @@ export async function svgToPngBlob(svgContent: string): Promise<Blob> {
   });
 }
 
+function nodeDataForJSON({ type, data }: Node) {
+  if (type === "snippet" && typeof data.content === "string") {
+    return { ...data, content: exportPlainText(data.content) };
+  }
+  if (type === "sticky" && typeof data.body === "string") {
+    return { ...data, body: exportPlainText(data.body) };
+  }
+  return data;
+}
+
 /** Serialize current map state as JSON. */
 export function buildMapJSON(rfNodes: Node[], rfEdges: Edge[]): string {
   const nodes = rfNodes
@@ -151,7 +162,7 @@ export function buildMapJSON(rfNodes: Node[], rfEdges: Edge[]): string {
       y: n.position.y,
       width: nodeWidth(n),
       height: nodeHeight(n),
-      data: n.data,
+      data: nodeDataForJSON(n),
     }));
   const edges = rfEdges.map((e) => ({
     id: e.id,
