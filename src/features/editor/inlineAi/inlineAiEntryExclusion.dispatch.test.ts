@@ -153,6 +153,12 @@ afterEach(() => {
   usePhaseStore.setState(usePhaseStore.getInitialState());
   publishCurrentProjectId(null);
   vi.unstubAllGlobals();
+  // clearAllMocks は once の実装を消さない。未消費の once を次の件へ渡さないよう、ここで落とす。
+  mark.mockReset();
+  vi.mocked(api.updateCodexEntry).mockReset();
+  vi.mocked(api.deleteCodexEntry).mockReset();
+  vi.mocked(api.listCodexEntries).mockReset();
+  vi.mocked(api.listCodexMatchTargets).mockReset();
   vi.restoreAllMocks();
 });
 
