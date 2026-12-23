@@ -51,6 +51,7 @@ import {
   type PendingCreateRequestRegistry,
 } from "@/lib/pendingCreateRequestRegistry";
 import { isUnknownIpcOutcomeError } from "@/lib/ipcOutcome";
+import { debugLog } from "@/lib/debugLog";
 import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 
 /**
@@ -593,10 +594,11 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
     if (outcome.status !== "current") return;
     const created = outcome.value;
     if (!isCreateResultEntityPresent(created)) return;
-    const originalTransactionId = requirePlotMaintenanceTransaction(
-      created,
-      "plot thread create",
-    );
+    const originalTransactionId =
+      getNativeMutationMetadata(created)?.maintenanceTransactionId;
+    if (!originalTransactionId) {
+      debugLog.error("PlotThreadStore", "addThread lineage missing");
+    }
     if (getCreateResultMetadata(created)?.replayed) {
       if (get().threads.some((thread) => thread.id === created.id)) return;
       set({ threads: [...get().threads, created] });
@@ -608,6 +610,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
       createPendingCreateRequestRegistry<PlotRestoreSnapshotPayload>();
     const undoDeleteRequests =
       createPendingCreateRequestRegistry<PlotDeleteSnapshotPayload>();
+    if (!originalTransactionId) return;
     recordPlotHistory(
       {
         label: i18next.t("plotThread.history.addThread", "スレッド追加"),
