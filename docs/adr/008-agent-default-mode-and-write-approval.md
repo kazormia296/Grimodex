@@ -343,3 +343,13 @@ Agent Auto既定化後、設定破損が自動書き込み許可へ変換され�
 3. **扱い。** `plan` の `approvalMode` は `none`。作品の正本（本文と版）は変えない。手順の状態はアプリの本体（Rust）が DR-RB-2 の表で強制する。`done` は DR-RB-3 の条件を満たす時だけで、手順の題・条件の書き換えと削除はできない。
 4. **変えないもの。** §4 の Capability の発行の時点、Invariants、`requiresUserConfirmation`（2 本とも偽）。手順の道具は、capability の発行・承認の経路・renderer の executor・MCP の道具の一覧に出ない（静的試験で固定）。
 5. **広げる場合。** 2 本以外へ `plan` を広げる、承認の有無を変える、または手順の変更が作品の内容に及ぶ場合は、利用者に確認し、本 ADR を改める（既存の `ui` の追補と同じ規則）。
+
+## 追補（2026-12-23）：承認を求める道具の分類 `request`（SessionTasks）
+
+判断の経緯と規則の正本は [SessionTasks の承認の判断記録](../plans/session-tasks-stage3-grant-decisions-2026-12.md) と [SessionTasks の設計](../plans/release-b-session-tasks-design.md)（DR-RB-4）。本 ADR の本文は書き換えない。§3 の `effect` に、承認を求める道具を表す `request` を足す。
+
+1. **理由。** §3 の値（`read`・`stage`・`mutate`・`destructive`）と、`ui`・`plan` のどれにも当たらない。承認を求める道具は、作品の本文と版を変えず、作者に範囲を示して承認を求めるだけである。`plan` の追補のとおり、`request_task_grant` は `plan` の 2 本に含めない。
+2. **範囲。** 名指しの 1 本（`request_task_grant`）に限る。ほかの道具を `request` にすることを拒む検査は、道具を実装する時に足す（この追補の時点では未実装）。
+3. **扱い。** `request` の `approvalMode` は `none`。作品の正本（本文と版）は変えない。承認を求めるだけである。承認の確定は、利用者が画面で押した時だけ。書込みは別の経路が行う。公開先は Mastra の AI の turn だけで、MCP と `run_app_command` には出さない。
+4. **変えないもの。** §4 の Capability の発行の時点、Invariants、`requiresUserConfirmation`。
+5. **広げる場合。** この 1 本以外へ `request` を広げる、承認の有無を変える、または要求が作品の内容に及ぶ場合は、利用者に確認し、本 ADR を改める（既存の `ui`・`plan` の追補と同じ規則）。

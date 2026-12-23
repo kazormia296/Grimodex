@@ -26,7 +26,6 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { bindInlineAiPrompt } from "./inlineAi/inlineAiPhaseBody";
 import { blockEnglishAb, buildAbMessages } from "./inlineAi/abSubmit";
 import { buildInlineAiContextForPane } from "@/features/editor/inlineAi/buildInlineAiContextForPane";
-import { rebuildInlineAiContextForSend } from "@/features/editor/inlineAi/inlineAiContext";
 import {
   captureEditorSendSnapshot,
   isEditorSendSnapshotCurrent,
@@ -1298,7 +1297,7 @@ export function EditorPane({
     schedule,
   });
   const {
-    generate,
+    retryableRun,
     retry,
     showProvidedText,
     acceptWithStaging,
@@ -1367,19 +1366,18 @@ export function EditorPane({
       // ときは送らない）。
       // 別のインライン AI が進行中なら、送らずに注意喚起だけ出す（generate の従来の通知）。
       if (requestAttentionIfInlineAiBusy()) return;
-      const build = () =>
-        buildInlineAiContextForPane({
-          editor: ed,
-          nodeId,
-          documentKey: loadedDocumentKeyRef.current,
-        });
       sendWhenFresh({
         onAbandon: requestInlineAiAttention,
         capture: () => ({
           ...captureEditorSendSnapshot(ed),
           projectionKey: inputProjectionKeyRef.current,
         }),
-        build,
+        build: () =>
+          buildInlineAiContextForPane({
+            editor: ed,
+            nodeId,
+            documentKey: loadedDocumentKeyRef.current,
+          }),
         isFresh: (snapshot) =>
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
@@ -1389,19 +1387,10 @@ export function EditorPane({
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
           inputProjectionKeyRef.current === snapshot.projectionKey,
-        run: (context) =>
-          generate(cmd, context, undefined, {
-            projectId: useTreeStore.getState().projectId,
-            build: (first) =>
-              rebuildInlineAiContextForSend(
-                first,
-                useCodexStore.getState().entries,
-                loadedDocumentKeyRef.current,
-              ),
-          }),
+        run: retryableRun(cmd),
       });
     },
-    [dbNativeEditor, nodeId, generate],
+    [dbNativeEditor, nodeId, retryableRun],
   );
 
   // Listen for slash-command events dispatched by SlashCommandExtension
@@ -1580,20 +1569,19 @@ export function EditorPane({
       // 変わっていたら今の状態で 1 回だけ作り直す（別の文書へ移ったときは送らない）。
       // 別のインライン AI が進行中なら、送らずに注意喚起だけ出す（generate の従来の通知）。
       if (requestAttentionIfInlineAiBusy()) return;
-      const build = () =>
-        buildInlineAiContextForPane({
-          editor,
-          nodeId,
-          documentKey: loadedDocumentKeyRef.current,
-          arg: prompt || undefined,
-        });
       sendWhenFresh({
         onAbandon: requestInlineAiAttention,
         capture: () => ({
           ...captureEditorSendSnapshot(editor),
           projectionKey: inputProjectionKeyRef.current,
         }),
-        build,
+        build: () =>
+          buildInlineAiContextForPane({
+            editor,
+            nodeId,
+            documentKey: loadedDocumentKeyRef.current,
+            arg: prompt || undefined,
+          }),
         isFresh: (snapshot) =>
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
@@ -1603,19 +1591,10 @@ export function EditorPane({
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
           inputProjectionKeyRef.current === snapshot.projectionKey,
-        run: (context) =>
-          generate(command, context, undefined, {
-            projectId: useTreeStore.getState().projectId,
-            build: (first) =>
-              rebuildInlineAiContextForSend(
-                first,
-                useCodexStore.getState().entries,
-                loadedDocumentKeyRef.current,
-              ),
-          }),
+        run: retryableRun(command),
       });
     },
-    [editor, generate, nodeId],
+    [editor, retryableRun, nodeId],
   );
 
   const handlePaletteSubmitAb = useCallback(

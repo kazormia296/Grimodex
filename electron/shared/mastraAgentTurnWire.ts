@@ -574,7 +574,7 @@ export function isMastraAgentTurnId(value: unknown): value is string {
   return typeof value === "string" && UUID.test(value);
 }
 
-function fail(issue: MastraAgentTurnWireIssue): {
+export function fail(issue: MastraAgentTurnWireIssue): {
   readonly ok: false;
   readonly issue: MastraAgentTurnWireIssue;
 } {
@@ -593,7 +593,9 @@ function fail(issue: MastraAgentTurnWireIssue): {
  * router replaces that key with Main's, so it asks
  * `hasMastraAgentTurnForbiddenKey` on the renderer's arguments first.
  */
-function plainEntries(value: unknown): ReadonlyMap<string, unknown> | null {
+export function plainEntries(
+  value: unknown,
+): ReadonlyMap<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return null;
   }
@@ -617,7 +619,7 @@ function plainEntries(value: unknown): ReadonlyMap<string, unknown> | null {
 }
 
 /** `entries` has exactly the required keys and some of the optional ones. */
-function keyIssue(
+export function keyIssue(
   entries: ReadonlyMap<string, unknown>,
   required: readonly string[],
   optional: readonly string[],
@@ -1822,6 +1824,11 @@ const MASTRA_MEMORY_DEGRADATION_SOURCES = ["history"] as const;
 
 export type MastraAgentTurnProgressEvent =
   | {
+      /** Reply text to append: one provider response. */
+      readonly kind: "response-text";
+      readonly text: string;
+    }
+  | {
       readonly kind: "memory-degraded";
       readonly source: (typeof MASTRA_MEMORY_DEGRADATION_SOURCES)[number];
     }
@@ -1868,7 +1875,7 @@ const PROGRESS_USAGE_KEYS = [
   "overflowTokens",
 ] as const;
 
-function isNonNegativeSafeInteger(value: unknown): value is number {
+export function isNonNegativeSafeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
@@ -2019,7 +2026,7 @@ function parseProgressEvent(
   return null;
 }
 
-/** Checks the exact main-to-renderer progress envelope and its numeric-only event. */
+/** Checks the exact main-to-renderer progress envelope and its closed event. */
 export function parseMastraAgentTurnProgressPayload(
   value: unknown,
 ): MastraAgentTurnParse<MastraAgentTurnProgressPayload> {
