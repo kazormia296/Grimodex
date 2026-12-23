@@ -2397,6 +2397,101 @@ function duringTool(change: () => void | Promise<void>) {
   });
 }
 
+const unrecordedContext = {
+  ...preparedContext,
+  injectionExposure: { items: [], unrecorded: true },
+};
+function mockProjectEntryIds(read: () => string[]) {
+  mocks.readIds.mockImplementation((sql: string) =>
+    sql.includes("codex_entries") &&
+    sql.includes("project_id") &&
+    !/\bin\s*\(/i.test(sql)
+      ? read()
+      : [],
+  );
+}
+
+it.each(["空", "一部"])(
+  "記録外の文：一覧が%sなら中断し、揃ってから再開できる",
+  async (loaded) => {
+    const { resume, interruptedStatus } = await setup();
+    const { useCodexStore } = await import("@/features/codex/codexStore");
+    const all = useCodexStore.getState().completionTargets;
+    useCodexStore.setState({
+      completionTargets: loaded === "空" ? [] : [target],
+    });
+    let ids = [target.id];
+    mockProjectEntryIds(() => ids);
+    mocks.prepare.mockImplementation(async () => {
+      ids = [target.id, "other"];
+      return unrecordedContext;
+    });
+    await resume!();
+    await expectStopped();
+    expect(injections()).toEqual([emptyCut]);
+    expect(interruptedStatus!()).toEqual(status);
+
+    useCodexStore.setState({ completionTargets: all });
+    const { useAgentRunInterruptionStore } =
+      await import("./agentRunInterruptionStore");
+    const current = useAgentRunInterruptionStore.getState();
+    await current.resume(current.selection!, status);
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.toast).toHaveBeenCalledOnce();
+  },
+);
+
+it("記録外の文：保留後の組み直しでも一覧が足りなければ中断する", async () => {
+  const { answer } = await waitForAnswer();
+  mockProjectEntryIds(() => [target.id, "未読込"]);
+  mocks.prepare.mockResolvedValue(unrecordedContext);
+  await answer();
+  expect(mocks.prepare).toHaveBeenCalledTimes(2);
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+});
+
+it("記録外の文：作品の項目 ID を読めなければ中断する", async () => {
+  const { resume } = await setup();
+  mockProjectEntryIds(() => {
+    throw new Error("項目未確認");
+  });
+  mocks.prepare.mockResolvedValue(unrecordedContext);
+  await resume!();
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+});
+
+it.each([
+  ["記録外なしで一覧が一部", false, [target.id, "未読込"]],
+  ["一覧が全部", true, [target.id, "other"]],
+  ["DB が空", true, []],
+] as const)("記録外の文：%sなら送る", async (_, unrecorded, ids) => {
+  const { resume } = await setup();
+  const read = vi.fn(() => [...ids]);
+  mockProjectEntryIds(read);
+  mocks.prepare.mockResolvedValue(
+    unrecorded ? unrecordedContext : preparedContext,
+  );
+  await resume!();
+  expect(mocks.send).toHaveBeenCalledOnce();
+  expect(read).toHaveBeenCalledTimes(unrecorded ? 1 : 0);
+});
+
+it("記録外の文：組み立て後に項目が増えても次の送信を続ける", async () => {
+  const { resume } = await setup();
+  const ids = [target.id];
+  mockProjectEntryIds(() => ids);
+  mocks.prepare.mockResolvedValue(unrecordedContext);
+  duringTool(() => {
+    ids.push("追加");
+  });
+  await resume!();
+  expect(mocks.prepare).toHaveBeenCalledOnce();
+  expect(mocks.send).toHaveBeenCalledTimes(2);
+  expect(mocks.toast).not.toHaveBeenCalled();
+});
+
 it.each([
   "画面",
   "DB",

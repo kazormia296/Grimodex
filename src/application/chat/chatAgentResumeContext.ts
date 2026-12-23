@@ -56,6 +56,19 @@ export async function prepareResumeContext(
       throw new AiVisibilityUnconfirmedError();
     }
     assertCurrent();
+    if (prepared.injectionExposure?.unrecorded) {
+      const entryIds = await readIds(
+        db
+          .select({ id: codexEntries.id })
+          .from(codexEntries)
+          .where(eq(codexEntries.projectId, projectId)),
+      );
+      assertCurrent();
+      const loaded = new Set(loadedIds);
+      for (const id of entryIds) {
+        if (!loaded.has(id)) throw new AiVisibilityUnconfirmedError();
+      }
+    }
     const itemIds =
       prepared.injectionExposure?.items.map(({ entryId }) => entryId) ?? [];
     const after = itemIds.length
