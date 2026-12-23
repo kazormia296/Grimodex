@@ -218,6 +218,7 @@ interface CodexState {
   loadEntries: (options?: {
     propagateError?: boolean;
     afterWrite?: () => boolean;
+    refreshSelectedId?: string;
   }) => Promise<void>;
   /** mount 用の dedup 付きロード。同一キー (projectId|filterType) のロードが
    *  進行中ならそれに相乗りする。settle 後は毎回ロードする (remount での
@@ -296,6 +297,8 @@ interface CodexState {
 // mount eager load の in-flight dedup (詳細は ensureEntriesLoaded の docs)
 const entriesLoadTracker = createInFlightTracker();
 let entriesLoadGeneration = 0;
+let lastResetGeneration = 0;
+const MAX_READ_ATTEMPTS = 3;
 // The search field retains its text when the author switches back to a type-filtered list.
 let entriesUseSearch = false;
 
@@ -321,13 +324,11 @@ async function readCurrentEntries<T>(
   generation: number,
   read: () => Promise<T>,
   apply: (result: T) => void,
-  afterWrite?: () => boolean,
 ) {
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt++) {
     const start = writeCount;
     const result = await read();
     if (generation !== entriesLoadGeneration) return;
-    if (afterWrite?.() === false) break;
     if (start !== writeCount) continue;
     apply(result);
     return;
@@ -397,7 +398,10 @@ function reflectEntryUpdate(
   recordWrite(id);
   if (changed) {
     markEntryUnverified(id);
-    void useCodexStore.getState().loadEntries({ afterWrite: () => true });
+    void useCodexStore.getState().loadEntries({
+      afterWrite: () => true,
+      refreshSelectedId: id,
+    });
     return;
   }
   useCodexStore.setState((state) => ({
@@ -437,10 +441,10 @@ function reflectUnverifiedWrite(
   debugLog.warn("CodexStore", "書込みの後の読み直しを確かめられなかった");
 }
 
-function removeCompletionTarget(
-  targets: CodexMatchRow[],
+function withoutEntry<T extends { id: string }>(
+  targets: T[],
   entryId: string,
-): CodexMatchRow[] {
+): T[] {
   const next = targets.filter((target) => target.id !== entryId);
   return next.length === targets.length ? targets : next;
 }
@@ -497,7 +501,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const filterType = get().filterType;
     const key = entriesLoadKey(projectId, filterType);
     const afterWrite = options?.afterWrite;
-    const query = afterWrite && entriesUseSearch ? get().searchQuery : "";
+    const refreshId = options?.refreshSelectedId;
     // A read already in flight can predate the committed write.
     const inFlight = !afterWrite && entriesLoadTracker.peek(key);
     if (inFlight) {
@@ -506,38 +510,68 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         : swallowEntriesLoadFailure(inFlight);
     }
     if (!afterWrite) entriesUseSearch = false;
-    const generation = ++entriesLoadGeneration;
+    let generation = ++entriesLoadGeneration;
     const run = (async () => {
       set({ isLoading: true });
       try {
-        await readCurrentEntries(
-          generation,
-          () =>
-            Promise.all([
-              query.trim()
-                ? searchCodexEntries(query, projectId)
-                : listCodexEntries(projectId, filterType ?? undefined),
-              listCodexTypes(projectId),
-              listCodexMatchTargets(projectId),
-            ]),
-          ([entries, types, completionTargets]) => {
-            recordRows(entries, completionTargets);
-            set({ entries, types, completionTargets, isLoading: false });
-            for (const { id } of completionTargets) clearEntryUnverified(id);
-          },
-          afterWrite,
-        );
-      } catch (e) {
-        if (generation === entriesLoadGeneration) {
-          set({ isLoading: false });
-          if (afterWrite?.() === false) return;
-          if (!isIpcLifecycleCancellation(e)) {
-            toast.error(i18next.t("codex.store.loadFailed"));
-            debugLog.error("CodexStore", "loadEntries failed", errorDetail(e));
+        for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt++) {
+          const start = writeCount;
+          const query = afterWrite && entriesUseSearch ? get().searchQuery : "";
+          const [entries, types, completionTargets] = await Promise.all([
+            query.trim()
+              ? searchCodexEntries(query, projectId)
+              : listCodexEntries(projectId, get().filterType ?? undefined),
+            listCodexTypes(projectId),
+            listCodexMatchTargets(projectId),
+          ]);
+          const selected =
+            generation === entriesLoadGeneration &&
+            refreshId &&
+            get().selectedEntry?.id === refreshId
+              ? (entries.find((row) => row.id === refreshId) ??
+                (await getCodexEntry(projectId, refreshId)))
+              : undefined;
+          if (generation < lastResetGeneration) return;
+          if (afterWrite?.() === false) {
+            if (generation === entriesLoadGeneration) set({ isLoading: false });
+            return;
           }
+          if (generation !== entriesLoadGeneration) {
+            if (!afterWrite) return;
+            if (attempt + 1 === MAX_READ_ATTEMPTS) break;
+            generation = ++entriesLoadGeneration;
+            set({ isLoading: true });
+            continue;
+          }
+          if (start !== writeCount) continue;
+          recordRows(entries, completionTargets);
+          set({
+            entries,
+            types,
+            completionTargets,
+            isLoading: false,
+            ...(selected && get().selectedEntry?.id === refreshId
+              ? { selectedEntry: selected }
+              : {}),
+          });
+          for (const { id } of completionTargets) clearEntryUnverified(id);
+          return;
+        }
+      } catch (e) {
+        if (generation < lastResetGeneration && afterWrite) return;
+        if (generation === entriesLoadGeneration) set({ isLoading: false });
+        if (afterWrite?.() === false) return;
+        if (
+          generation === entriesLoadGeneration &&
+          !isIpcLifecycleCancellation(e)
+        ) {
+          toast.error(i18next.t("codex.store.loadFailed"));
+          debugLog.error("CodexStore", "loadEntries failed", errorDetail(e));
         }
         throw e;
       }
+      if (generation === entriesLoadGeneration) set({ isLoading: false });
+      if (afterWrite) throw new Error("Codex refresh could not be applied");
     })();
     // canonical promise は rejection を保持する。lifecycle はその rejection
     // を degraded state へ伝播し、通常 UI caller は従来どおり吸収する。
@@ -574,6 +608,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         (entries) => {
           recordRows(entries);
           set({ entries, isLoading: false });
+          // 成功パスは toast を出さないため、SR には結果件数が無音になる。
+          // 呼び出し側 (パネル) が debounce 済みなので確定検索ごとに 1 回だけ、
+          // かつ後発の検索が始まっていれば stale な件数は読み上げない。
           if (query.trim() && get().searchQuery === query) {
             announce(
               i18next.t("codex.searchResultCount", { count: entries.length }),
@@ -644,8 +681,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
               undoWrite.committed();
               if (!isCurrentMutationAuthority(authority)) return;
               set((state) => ({
-                entries: state.entries.filter((e) => e.id !== captured.id),
-                completionTargets: removeCompletionTarget(
+                entries: withoutEntry(state.entries, captured.id),
+                completionTargets: withoutEntry(
                   state.completionTargets,
                   captured.id,
                 ),
@@ -1170,13 +1207,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const removeDeletedTarget = () => {
         if (!isCurrentMutationAuthority(authority)) return;
         set((state) => {
-          const completionTargets = removeCompletionTarget(
-            state.completionTargets,
-            id,
-          );
-          return completionTargets === state.completionTargets
+          const entries = withoutEntry(state.entries, id);
+          const completionTargets = withoutEntry(state.completionTargets, id);
+          return entries === state.entries &&
+            completionTargets === state.completionTargets
             ? state
-            : { completionTargets };
+            : { entries, completionTargets };
         });
       };
       const before = get().entries.find((e) => e.id === id);
@@ -1291,9 +1327,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   clearPendingEntry: () => set({ pendingEntryId: null }),
   resetForProject: () => {
     entriesUseSearch = false;
-    entriesLoadGeneration++;
+    lastResetGeneration = ++entriesLoadGeneration;
     entriesLoadTracker.clear();
-    entryCounts.clear();
     _clearCodexCrossMentionCaches();
     set({
       entries: [],

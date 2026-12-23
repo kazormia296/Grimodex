@@ -2,6 +2,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import i18next from "i18next";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getExternalWriteCursorForTest,
+  pollExternalWritesForTest,
+  processExternalEventsForTest,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
 import { isInlineAiPhaseBodyBlocked } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
 import { restoreCodexEntry } from "@/features/trash-bin/restorers/codex";
@@ -29,6 +35,18 @@ import { attachWrittenVersion } from "./writtenVersion";
 const { capture, phases } = vi.hoisted(() => ({
   capture: vi.fn(),
   phases: vi.fn(),
+}));
+vi.mock("@/features/concurrency/externalWriteFeedRead", () => ({
+  resetDeniedPolls: vi.fn(),
+  fetchExternalRows: async () => [
+    { sequence: 1, domain: "codex", entityType: "codex_entry", entityId: id },
+  ],
+}));
+vi.mock("@/application/externalWrites/externalWriteProjectors", () => ({
+  getExternalWriteProjectors: () => ({}),
+}));
+vi.mock("@/features/ime/scheduler", () => ({
+  scheduleImeExportRefresh: vi.fn(),
 }));
 vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
   createOwnerStickyMemory: () => ({
@@ -193,6 +211,9 @@ beforeEach(() => {
   });
   const rows = (project: string) =>
     [...db.values()].filter((e) => e.projectId === project);
+  vi.mocked(api.getCodexEntry).mockImplementation(async (project, entryId) =>
+    db.get(key(project, entryId)),
+  );
   vi.mocked(api.listCodexEntries).mockImplementation(async (project) => {
     const snapshot = rows(project);
     await list();
@@ -253,6 +274,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  stopExternalWriteFeed();
   clearEntryUnverified(id);
   setHistoryDropHandler(null);
   setUndoConflictHandler(null);
@@ -515,6 +537,20 @@ it.each(
   },
 );
 
+it("削除と共有した一覧の再取得に失敗しても、両方の一覧から対象を外す", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  const joined = vi.spyOn(store(), "loadEntries");
+  const removal = store().remove(id);
+  await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce());
+  list.mockRejectedValueOnce(failure);
+  hold.open();
+  await Promise.all([load, removal]);
+  expect(store().entries).toEqual([]);
+  expect(store().completionTargets).toEqual([]);
+});
+
 function switchScope(change: string) {
   const entry = row();
   if (change === "作品") {
@@ -716,6 +752,80 @@ it("保存の応答を待つ間に一覧が確定したら、確認待ちにし�
   expectBlocked("entryBodyHidden");
 });
 
+it.each(["一覧", "検索対象外"])(
+  "中央の題の改名応答に先行して一覧を反映したら、再取得した名前と版を詳細に示す（%s）",
+  async (view) => {
+    const before = row();
+    const hold = pause(response);
+    const rename = store().update(id, { name: "新名称" }, { baseVersion: 1 });
+    await hold.entered;
+    await store().loadEntries();
+    if (view === "検索対象外") await store().search("別の項目");
+    expect(store().selectedEntry).toBe(before);
+    const reload = pause(targets);
+    hold.open();
+    await rename;
+    await reload.entered;
+    reload.open();
+    await store().ensureEntriesLoaded();
+    expect(store().selectedEntry).toMatchObject({
+      id,
+      name: "新名称",
+      version: 2,
+    });
+    expect(api.getCodexEntry).toHaveBeenCalledTimes(view === "一覧" ? 0 : 1);
+    if (view === "検索対象外") expect(store().entries).toEqual([]);
+  },
+);
+
+it("検索対象外の詳細を読んでいる間に選択が変わったら、その選択を維持する", async () => {
+  const hold = pause(response);
+  const rename = store().update(id, { name: "新名称" }, { baseVersion: 1 });
+  await hold.entered;
+  await store().loadEntries();
+  await store().search("別の項目");
+  const detail = gate();
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(async () => {
+    await detail.wait;
+    return row();
+  });
+  hold.open();
+  await rename;
+  await vi.waitFor(() => expect(api.getCodexEntry).toHaveBeenCalledOnce());
+  store().setSelectedEntry(null);
+  detail.open();
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toBeNull();
+});
+
+it.each(["undo", "redo", "updateText"] as const)(
+  "%s の応答より先に非表示を反映したら、確認待ちにして一覧を読む",
+  async (route) => {
+    if (route !== "updateText") await store().update(id, { name: "名称" });
+    if (route === "redo") await history().undo();
+    const hold = pause(response);
+    const save =
+      route === "updateText"
+        ? store().updateText(id, { content: "本文" })
+        : history()[route]();
+    await hold.entered;
+    await store().update(id, hidden);
+    const { entries, selectedEntry } = store();
+    const reload = pause(list);
+    hold.open();
+    await save;
+    expect(list).toHaveBeenCalledOnce();
+    expect(isEntryUnverified(id)).toBe(true);
+    expect(store().entries).toBe(entries);
+    expect(store().selectedEntry).toBe(selectedEntry);
+    expectBlocked("entryBodyHidden");
+    reload.open();
+    await store().ensureEntriesLoaded();
+    expect(isEntryUnverified(id)).toBe(false);
+    expectBlocked("entryBodyHidden");
+  },
+);
+
 it("一覧の読込み中に削除が確定すると、一覧と照合行は空になる", async () => {
   const hold = pause(list);
   const load = store().loadEntries();
@@ -742,6 +852,86 @@ it("afterWrite は進行中の一覧とは別に確定後の行を読む", async
   expect(store().entries).toMatchObject([hidden]);
   expectBlocked("entryBodyHidden");
 });
+
+it("非表示の通知と三回の保存が重なると、次の巡回で同じ位置から反映する", async () => {
+  await processExternalEventsForTest([], "project");
+  put({ ...row(), ...hidden });
+  const other = put({ ...row(), id: crypto.randomUUID() });
+  list.mockImplementation(async () => {
+    if (list.mock.calls.length <= 3)
+      await store().update(other.id, { name: `名称${list.mock.calls.length}` });
+  });
+  await pollExternalWritesForTest();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(getExternalWriteCursorForTest()).toBe(0);
+  expect(store().isLoading).toBe(false);
+  expect(toast.error).not.toHaveBeenCalled();
+  await pollExternalWritesForTest();
+  expect(getExternalWriteCursorForTest()).toBe(1);
+  expectBlocked("entryBodyHidden");
+});
+
+it.each(["検索", "絞り込み"])(
+  "非表示の通知の読込み中に%sを始めると、新しい条件で読み直してから位置を進める",
+  async (view) => {
+    await processExternalEventsForTest([], "project");
+    put({ ...row(), ...hidden });
+    const hold = pause(list);
+    const poll = pollExternalWritesForTest();
+    await hold.entered;
+    if (view === "検索") await store().search("別の項目");
+    else await store().setFilterType("character");
+    hold.open();
+    await poll;
+    expect(getExternalWriteCursorForTest()).toBe(1);
+    expectBlocked("entryBodyHidden");
+    expect(targets).toHaveBeenCalledTimes(2);
+    if (view === "検索") {
+      expect(searchCodexEntries).toHaveBeenCalledTimes(2);
+      expect(store().entries).toEqual([]);
+    } else {
+      expect(api.listCodexEntries).toHaveBeenLastCalledWith(
+        "project",
+        "character",
+      );
+    }
+  },
+);
+
+it("検索と保存が交互に重なる通知の読込みも三回までとする", async () => {
+  await processExternalEventsForTest([], "project");
+  put({ ...row(), ...hidden });
+  const other = put({ ...row(), id: crypto.randomUUID() });
+  targets
+    .mockImplementationOnce(() => store().search("最初"))
+    .mockImplementationOnce(() => store().update(other.id, { name: "名称" }))
+    .mockImplementationOnce(() => store().search("次"));
+  await pollExternalWritesForTest();
+  expect(targets).toHaveBeenCalledTimes(3);
+  expect(getExternalWriteCursorForTest()).toBe(0);
+  expect(store().isLoading).toBe(false);
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it.each(["作品の初期化", "通知の終了"])(
+  "%s の後は確定後の読込みを終了する",
+  async (reason) => {
+    const hold = pause(list);
+    let active = true;
+    const load = store().loadEntries({
+      afterWrite: () => active,
+      propagateError: true,
+    });
+    await hold.entered;
+    if (reason === "作品の初期化") store().resetForProject();
+    else active = false;
+    hold.open();
+    await load;
+    expect(list).toHaveBeenCalledOnce();
+    expect(store().isLoading).toBe(false);
+    expect(toast.error).not.toHaveBeenCalled();
+  },
+);
 
 it("保存と重ならない一覧は一度で全行を反映し、確認を終える", async () => {
   failReadback();
