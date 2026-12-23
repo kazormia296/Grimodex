@@ -1,4 +1,5 @@
 use super::*;
+use crate::narrative_extraction::change_feed::insert_restore_fixture;
 use crate::narrative_extraction::chronicle_event_origin::chronicle_event_origin;
 use ExtractionStatus::Confirmed;
 use FieldMark::Undeterminable;
@@ -466,20 +467,7 @@ case!(restore_covers_edits_before_and_after, db, restored(), {
 });
 
 fn marker(db: &Database, project: &str, sequence: Option<i64>) -> anyhow::Result<()> {
-    db.with_conn(|conn| {
-        conn.execute("INSERT INTO change_events(event_uid,project_id,domain,op_type,payload,session_id,sequence,timestamp,prev_hash,hash)
-            VALUES('source',?1,'project.snapshot.restore','restore','{}','test',1,1,'','hash')",[project])?;
-        conn.execute("INSERT INTO narrative_change_transactions(id,project_id,request_id,source_domain,
-            source_change_event_uid,source_change_event_sequence,cause_kind,origin,payload_digest,created_at)
-            VALUES('tx',?1,'request','project.snapshot.restore','source',1,'forward','restore','digest',?2)",[project,OLD])?;
-        if let Some(sequence) = sequence {
-            conn.execute("INSERT INTO narrative_change_events(id,project_id,transaction_id,canonical_change_event_uid,
-                canonical_sequence,event_ordinal,object_key_json,change_kind,mutation_kind,changed_paths_json,structural_impact_json,occurred_at)
-                VALUES('marker',?1,'tx','source',?2,0,json_object('kind','project'),'metadata','restore','[]',
-                json_object('event','project-restored'),?3)",params![project,sequence,OLD])?;
-        }
-        Ok(())
-    })
+    db.with_conn(|conn| insert_restore_fixture(conn, project, sequence, OLD))
 }
 case!(restore_marker, db, basic(), {
     marker(&db, PROJECT, Some(1))?;

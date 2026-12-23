@@ -2,6 +2,7 @@ use super::*;
 use crate::narrative_extraction::{
     author_declaration_reconcile::*,
     author_declaration_summary::{read_input, summary},
+    change_feed::restore_marker_count,
     create_epoch_in_tx,
 };
 use crate::project_snapshots::{
@@ -67,14 +68,7 @@ fn restore(db: &Database, scope: RestoreScope) -> anyhow::Result<()> {
     db.with_conn(|conn| {
         let epoch = get_current_epoch(conn, PROJECT)?.unwrap();
         assert_eq!((epoch.epoch_number, epoch.reason.as_str()), (1, "restore"));
-        let markers: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM narrative_change_transactions t JOIN narrative_change_events m
-             ON m.project_id=t.project_id AND m.transaction_id=t.id
-             AND m.canonical_sequence=t.source_change_event_sequence
-             WHERE t.project_id=?1 AND t.origin='restore' AND t.source_domain='project.snapshot.restore'
-             AND json_extract(m.object_key_json,'$.kind')='project'
-             AND json_extract(m.structural_impact_json,'$.event')='project-restored'",
-            [PROJECT], |row| row.get(0))?;
+        let markers = restore_marker_count(conn, PROJECT)?;
         assert_eq!(markers, 1, "{scope:?}");
         Ok(())
     })

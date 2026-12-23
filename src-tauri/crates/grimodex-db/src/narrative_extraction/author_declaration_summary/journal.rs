@@ -1,3 +1,4 @@
+use super::super::change_feed::has_restore_record;
 use super::super::chronicle_event_origin::chronicle_event_origin;
 use super::*;
 use FieldMark::{AuthorChanged, NotChanged, Undeterminable};
@@ -125,15 +126,7 @@ fn marks(
 }
 
 pub(super) fn events(conn: &Connection, project: &str) -> Result<Vec<AuthorEventInput>> {
-    let restored: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM narrative_semantic_epochs WHERE project_id=?1 AND reason='restore')
-             OR EXISTS(SELECT 1 FROM narrative_change_transactions t
-                       JOIN narrative_change_events m ON m.project_id=t.project_id AND m.transaction_id=t.id
-                         AND m.canonical_sequence=t.source_change_event_sequence
-                      WHERE t.project_id=?1 AND t.origin='restore' AND t.source_domain='project.snapshot.restore'
-                        AND json_extract(m.object_key_json,'$.kind')='project'
-                        AND json_extract(m.structural_impact_json,'$.event')='project-restored')",
-        [project], |r| r.get(0)).optional()?.unwrap_or_default();
+    let restored = has_restore_record(conn, project)?;
     let mut stmt =
         conn.prepare("SELECT id,title,note,version FROM events WHERE project_id=?1 ORDER BY id")?;
     let rows = stmt.query_map([project], |r| {
