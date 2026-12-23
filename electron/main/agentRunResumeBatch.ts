@@ -7,12 +7,12 @@ import { AGENT_RUN_TOOL_EXPOSURE } from "../shared/agentRunToolExposure.js";
 import {
   isAlreadyExecuted,
   isCodexEntryWrite,
+  isCommittedWrite,
 } from "./agentRunAdoptedCreateDigest.js";
 import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { ApprovalLedgerAction } from "./agentRunReconcileApproval.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
-import { matchesClosedApprovalText } from "./agentRunResumeFixedTexts.js";
 
 type SavedResult = Omit<
   Extract<AgentRunCheckpointCut, { kind: "tool_result" }>,
@@ -126,6 +126,15 @@ function hasValidLimits(value: unknown): boolean {
   );
 }
 
+export function isUnissuedCodexWrite(row: AgentRunLedgerEntry): boolean {
+  return (
+    isCodexEntryWrite(row.name) &&
+    (row.capabilityState === "not_issued" ||
+      row.capabilityState === "awaiting_approval") &&
+    (row.executionState === "pending" || row.executionState === "failed")
+  );
+}
+
 function canResumeCodexWrite(
   projectId: string,
   row: AgentRunLedgerEntry,
@@ -136,31 +145,17 @@ function canResumeCodexWrite(
 ): boolean {
   if (
     saved &&
-    (!Array.isArray(saved.exposure) ||
-      saved.exposure.length !== 0 ||
-      Object.hasOwn(saved, "basis") ||
-      Object.hasOwn(saved, "contentOmitted"))
+    (Object.hasOwn(saved, "basis") ||
+      Object.hasOwn(saved, "contentOmitted") ||
+      (Object.hasOwn(saved, "exposure") &&
+        (!Array.isArray(saved.exposure) || saved.exposure.length !== 0)))
   )
     return false;
-  if (action === "fixed_rejected" || action === "fixed_superseded") {
-    if (
-      (row.capabilityState !== "not_issued" &&
-        row.capabilityState !== "awaiting_approval") ||
-      (row.executionState !== "pending" && row.executionState !== "failed")
-    )
-      return false;
-    return (
-      !saved ||
-      (saved.isError === true &&
-        saved.tokensUsed === 0 &&
-        matchesClosedApprovalText(action, saved.summary) &&
-        saved.content === `Error: ${saved.summary}`)
-    );
-  }
-  const committed =
-    row.capabilityState === "consumed" && row.executionState === "committed";
+  if (action === "fixed_rejected" || action === "fixed_superseded")
+    return isUnissuedCodexWrite(row);
   if (!saved && action !== "fixed_executed") return true;
-  if (!committed) return false;
+  if (!isCommittedWrite(row) || (saved && !Array.isArray(saved.exposure)))
+    return false;
   const update = row.name === "update_codex_entry";
   const target = update ? String(args.id ?? "").trim() : "";
   const name = typeof args.name === "string" && args.name.trim();
@@ -306,7 +301,7 @@ export function foldBatchResume(input: {
 
         const reconciled = actionById.get(id);
         if (!reconciled) return stop("malformed");
-        const saved = savedResults.get(id);
+        const recorded = savedResults.get(id);
         // 履歴の再利用でも固定文への置換でも、保存済みの受領を先に検証する。
         const codexWrite = isCodexEntryWrite(name);
         if (
@@ -318,13 +313,21 @@ export function foldBatchResume(input: {
               canonicalArgs,
               reconciled,
               input.adoptedCreateIds?.has(id) === true,
-              saved,
+              recorded,
             ))
         ) {
           return stop("unverifiable_result");
         }
+        // 未発行で閉じた Codex の結果は履歴でも保存文を再利用しない。
+        const closed =
+          codexWrite &&
+          (reconciled === "fixed_rejected" ||
+            reconciled === "fixed_superseded");
+        const saved = closed ? undefined : recorded;
         const action =
-          pending || (saved?.isError && reconciled === "fixed_executed")
+          pending ||
+          closed ||
+          (saved?.isError && reconciled === "fixed_executed")
             ? reconciled
             : "reuse_result";
         // 上で照合した成功受領の置換、またはその採用行の引継ぎだけを ACK の digest に結ぶ。
@@ -383,7 +386,7 @@ export function foldBatchResume(input: {
           }
           case "fixed_rejected":
           case "fixed_superseded":
-            if (codexWrite && !saved) emptyExposureToolCallIds.add(id);
+            if (codexWrite && !recorded) emptyExposureToolCallIds.add(id);
             fixed = action;
             break;
           case "fixed_unexecuted":

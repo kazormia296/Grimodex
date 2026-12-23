@@ -21,16 +21,6 @@ export function matchFixedTextLocale(texts: AgentRunFixedTexts) {
   );
 }
 
-// 保存時の言語は現在の要求と異なることがあり、照会時の文は容量見積り用の仮値。
-export function matchesClosedApprovalText(
-  action: "fixed_rejected" | "fixed_superseded",
-  summary: string,
-): boolean {
-  return Object.values(AGENT_RUN_FIXED_TEXT_LOCALES).some(
-    (locale) => summary === locale[FIXED_TEXT_KEYS[action]],
-  );
-}
-
 export function toBatchFixedTexts(
   texts: AgentRunFixedTexts,
 ): Record<FixedResultKey, string> {

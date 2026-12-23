@@ -10,6 +10,7 @@ import { agentRunToolKind } from "./agentRunToolKind.js";
 export function buildResumeExposure(
   checkpoint: AgentRunCheckpointV1,
   ledger: readonly AgentRunLedgerEntry[],
+  closedCodexWriteIds?: ReadonlySet<string>,
 ): ResumeExposure {
   const { turn, injection, conversation } = checkpoint;
   const items: ResumeExposureItem[] = (injection?.items ?? []).map((item) => ({
@@ -25,7 +26,8 @@ export function buildResumeExposure(
   }
   return {
     anchorSceneId: turn.effectiveSceneId,
-    complete: judgeBatchResumeRecords(checkpoint, ledger).ok,
+    complete: judgeBatchResumeRecords(checkpoint, ledger, closedCodexWriteIds)
+      .ok,
     items,
   };
 }

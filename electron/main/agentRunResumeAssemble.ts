@@ -11,6 +11,7 @@ import {
 } from "./agentRunReconcileApproval.js";
 import {
   foldBatchResume,
+  isUnissuedCodexWrite,
   type AgentRunResumeBatch,
   type FoldedBatchResult,
 } from "./agentRunResumeBatch.js";
@@ -78,6 +79,10 @@ export async function assembleBatchResume(
   const { conversation } = checkpoint;
   const pending =
     checkpoint.phase === "batch" ? conversation.at(-1) : undefined;
+  const closedCodexWriteIds = new Set<string>();
+  let interactionState:
+    | Awaited<ReturnType<typeof deps.readInteractionStates>>
+    | undefined;
   const resultsByExecution = new Map<
     string,
     Map<string, ApprovalLedgerInput["savedResult"]>
@@ -85,11 +90,26 @@ export async function assembleBatchResume(
   for (const response of conversation) {
     if (resultsByExecution.has(response.executionId)) return stop("malformed");
     const results = new Map<string, ApprovalLedgerInput["savedResult"]>();
-    for (const { toolUseId, isError } of response.results) {
-      if (typeof isError !== "boolean" || results.has(toolUseId)) {
-        return stop("malformed");
+    for (const result of response.results) {
+      const { toolUseId } = result;
+      if (results.has(toolUseId)) return stop("malformed");
+      const row = ledger.find(
+        (entry) =>
+          entry.executionId === response.executionId &&
+          entry.toolCallId === toolUseId,
+      );
+      if (row && isUnissuedCodexWrite(row)) {
+        // 露出の検査に先立って同じ承認行を読み、保存結果を成否の根拠から外す。
+        interactionState ??= await deps.readInteractionStates();
+        const state = interactionState(toolUseId);
+        if (state === "rejected" || state === "superseded") {
+          closedCodexWriteIds.add(toolUseId);
+          results.set(toolUseId, "none");
+          continue;
+        }
       }
-      results.set(toolUseId, isError ? "error" : "success");
+      if (typeof result.isError !== "boolean") return stop("malformed");
+      results.set(toolUseId, result.isError ? "error" : "success");
     }
     if (
       response !== pending &&
@@ -99,7 +119,11 @@ export async function assembleBatchResume(
     }
     resultsByExecution.set(response.executionId, results);
   }
-  const records = judgeBatchResumeRecords(checkpoint, ledger);
+  const records = judgeBatchResumeRecords(
+    checkpoint,
+    ledger,
+    closedCodexWriteIds,
+  );
   if (!records.ok)
     return stop(
       records.reason === "injection_awaiting" ||
@@ -108,7 +132,7 @@ export async function assembleBatchResume(
         : "records_incomplete",
     );
 
-  const exposure = buildResumeExposure(checkpoint, ledger);
+  const exposure = buildResumeExposure(checkpoint, ledger, closedCodexWriteIds);
   const basis = conversation.flatMap(({ results }) =>
     results.flatMap(({ basis }) =>
       (basis ?? []).map(({ sourceKind, sourceId }) => ({
@@ -177,7 +201,7 @@ export async function assembleBatchResume(
     return stop("strip_on_non_read");
   }
 
-  const interactionState = await deps.readInteractionStates();
+  interactionState ??= await deps.readInteractionStates();
   const actions = reconcileApprovalLedger(
     Array.from(tools.values(), (entry) => ({
       ...entry,

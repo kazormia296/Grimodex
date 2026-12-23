@@ -308,11 +308,11 @@ describe("Codex 書込みの承認が成立しなかった場合", () => {
   }
 
   for (const history of [false, true]) {
-    it(`却下を照合し、未完了の応答だけ現在の言語で作り直す（履歴=${history}）`, () => {
+    it(`却下を現在の言語で作り直す（履歴=${history}）`, () => {
       const { input, saved, turn } = ended(history);
       const result = foldBatchResume(input);
       if (result.kind !== "ok") throw new Error(result.reason);
-      const summary = history ? locales.ja.rejected : locales.en.rejected;
+      const summary = locales.en.rejected;
       expect(result.batch.turns[turn].results).toStrictEqual([
         {
           toolUseId: saved.toolUseId,
@@ -327,37 +327,45 @@ describe("Codex 書込みの承認が成立しなかった場合", () => {
     });
 
     it.each([
-      ["本文", { content: `Error: ${locales.en.rejected}` }],
-      ["要約", { summary: locales.en.rejected }],
-      ["任意の文", { summary: "別のエラー", content: "Error: 別のエラー" }],
-      ["非エラー", { isError: false }],
-      ["計数", { tokensUsed: 1 }],
-      ["露出なし", {}],
+      ["fixed_rejected", locales.ja.notExecuted, locales.en.rejected],
+      ["fixed_superseded", locales.ja.rejected, locales.en.notExecuted],
+    ] as const)(
+      `%s では別の結末を示す保存結果も使わない（履歴=${history}）`,
+      (action, text, summary) => {
+        const { input, saved, turn } = ended(history, action);
+        delete saved.exposure;
+        Object.assign(saved, {
+          content: `Error: ${text}`,
+          summary: text,
+          isError: false,
+          tokensUsed: 17,
+        });
+        expect(fold(input).turns[turn].results).toStrictEqual([
+          {
+            toolUseId: saved.toolUseId,
+            content: `Error: ${summary}`,
+            summary,
+            isError: true,
+            tokensUsed: 0,
+          },
+        ]);
+      },
+    );
+
+    it.each([
       ["非空露出", { exposure: savedResult.exposure }],
+      ["不正な露出", { exposure: null }],
       ["basis", { basis: [] }],
       ["contentOmitted", { contentOmitted: true }],
-    ] as const)(`却下の %s を拒む（履歴=${history}）`, (label, patch) => {
+    ] as const)(`却下の %s を拒む（履歴=${history}）`, (_label, patch) => {
       const { input, saved } = ended(history);
-      if (label === "露出なし") delete saved.exposure;
       Object.assign(saved, patch);
       expectStop(input, "unverifiable_result");
     });
-
-    it.each([
-      ["fixed_rejected", locales.ja.notExecuted],
-      ["fixed_superseded", locales.ja.rejected],
-    ] as const)(
-      `%s と別の結末の文を拒む（履歴=${history}）`,
-      (action, summary) => {
-        const { input, saved } = ended(history, action);
-        Object.assign(saved, { summary, content: `Error: ${summary}` });
-        expectStop(input, "unverifiable_result");
-      },
-    );
   }
 
   it.each(["pending", "failed"] as const)(
-    "未発行・%s の対象変更では英語の保存結果も照合する",
+    "未発行・%s の対象変更では保存結果の有無を問わず固定文を返す",
     (executionState) => {
       const { input, row, saved, response } = ended(false, "fixed_superseded");
       Object.assign(row, { capabilityState: "not_issued", executionState });
@@ -391,6 +399,24 @@ describe("Codex 書込みの承認が成立しなかった場合", () => {
     expectStop(input, "unverifiable_result");
   });
 
+  it.each([
+    ["issued", "committed"],
+    ["consumed", "pending"],
+    ["consumed", "failed"],
+  ] as const)(
+    "更新の受領が正しくても %s・%s は通さない",
+    (capabilityState, executionState) => {
+      const { input, row, saved } = ended(false, "reuse_result");
+      Object.assign(row, { capabilityState, executionState });
+      Object.assign(saved, {
+        isError: false,
+        content: JSON.stringify({ id: "codex" }),
+        summary: "Updated codex entry codex",
+      });
+      expectStop(input, "unverifiable_result");
+    },
+  );
+
   it.each(["none", "approved", "expired", "pending"] as const)(
     "承認が %s なら同じ未実行の文でも再利用しない",
     (interactionState) => {
@@ -410,6 +436,19 @@ describe("Codex 書込みの承認が成立しなかった場合", () => {
       expectStop(input, "unverifiable_result");
     },
   );
+
+  it.each([
+    "fixed_unexecuted",
+    "fixed_expired",
+    "fixed_failed",
+    "fixed_executed",
+    "reuse_result",
+    "reissue_card",
+  ] as const)("%s では露出のない保存結果を通さない", (action) => {
+    const { input, saved } = ended(false, action);
+    delete saved.exposure;
+    expectStop(input, "unverifiable_result");
+  });
 
   it.each(fixedActions)(
     "%s で新たに露出を記録する呼び出しを限定する",
