@@ -841,3 +841,22 @@ it.each(["非表示", "削除"])(
     expect([pending, during]).toEqual([true, true]);
   },
 );
+
+it("一覧の読込みを止めたまま非表示の保存が確定し、読み直しが失敗した後、項目を選び直して古い読込みを開けても、送信の判定は止まったまま", async () => {
+  const hold = pause(list);
+  const stale = store().loadEntries();
+  await hold.entered;
+  failReadback();
+  expect(await store().update(id, hidden)).toEqual({
+    persisted: true,
+    version: 2,
+  });
+  expectBlocked("entryVisibilityUnavailable");
+  store().setSelectedEntry(null);
+  store().setSelectedEntry(store().entries[0]);
+  hold.open();
+  await stale;
+  expect(blocked()).toBe(true);
+  await vi.waitFor(() => expect(store().isLoading).toBe(false));
+  expectBlocked("entryBodyHidden");
+});
