@@ -246,3 +246,33 @@ fn read_matches_interactive_delete() {
     });
     assert_eq!(observed, cases.map(|(_, expected)| expected));
 }
+
+/// 権限の欄の一覧（EVENT_AUTHORITY_FIELDS）を、削除の検査の試験側で固定して持つ。
+/// 欄が増えたり減ったりしたら、この一覧も合わせて直すまで赤になる。
+const PINNED_EVENT_AUTHORITY_FIELDS: &[&str] = &[
+    "/title",
+    "/note",
+    "/detail",
+    "/ordinal",
+    "/primaryCodexId",
+    "/laneGroup",
+    "/locationCodexId",
+    "/startTime",
+    "/endTime",
+    "/startMinute",
+    "/endMinute",
+    "/startGranularity",
+    "/endGranularity",
+    "/precision",
+    "/kind",
+    "/secret",
+    "/revealSceneId",
+    "/participants",
+    "/sceneIds",
+    "/relations",
+];
+
+#[test]
+fn delete_check_pins_the_event_authority_fields() {
+    assert_eq!(EVENT_AUTHORITY_FIELDS, PINNED_EVENT_AUTHORITY_FIELDS);
+}
