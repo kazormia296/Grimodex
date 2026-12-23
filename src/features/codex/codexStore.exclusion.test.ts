@@ -242,7 +242,11 @@ beforeEach(() => {
       }
       checkVersion(current, opts?.baseVersion);
       opened.delete(key(project, entryId));
-      return { ...receipt, deletedContextMode: current.contextMode };
+      return {
+        ...receipt,
+        deletedContextMode: current.contextMode,
+        deletedReadings: current.readings,
+      };
     },
   );
 });
@@ -556,21 +560,41 @@ it.each(["記録", "取り消し"])(
   },
 );
 
+function capturedTrashItem() {
+  const [data] = vi.mocked(useTrashBinStore.getState().enqueuePending).mock
+    .calls[0];
+  return {
+    ...data,
+    id: "trash",
+    charCount: 2,
+    isInteresting: true,
+    deletedAt: "2026-01-01",
+  };
+}
+
+it.each([
+  '{"項目":["こうもく",42,"こうぼく"],"別名":["べつめい"]}',
+  "{ broken",
+  null,
+])("ゴミ箱に削除時の読みを記録し、復元時に書く（%s）", async (readings) => {
+  show({ ...row(), readings: '{"項目":["まえ"]}' });
+  put({ ...row(), readings });
+  await store().remove(id);
+  const item = capturedTrashItem();
+  expect(item.payload).toMatchObject({ readings });
+  const restored = await restoreCodexEntry(item, { projectId: "project" });
+  expect(restored.ok).toBe(true);
+  if (!restored.ok) return;
+  const created = db.get(key("project", restored.newId))!;
+  expect(created.readings ?? null).toBe(readings);
+});
+
 it("ゴミ箱から復元した非表示の項目も本文を送れない", async () => {
   await store().update(id, hidden);
   await store().remove(id);
-  const [data] = vi.mocked(useTrashBinStore.getState().enqueuePending).mock
-    .calls[0];
-  const restored = await restoreCodexEntry(
-    {
-      ...data,
-      id: "trash",
-      charCount: 2,
-      isInteresting: true,
-      deletedAt: "2026-01-01",
-    },
-    { projectId: "project" },
-  );
+  const restored = await restoreCodexEntry(capturedTrashItem(), {
+    projectId: "project",
+  });
   expect(restored.ok).toBe(true);
   if (!restored.ok) return;
   await store().loadEntries();

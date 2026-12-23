@@ -12,6 +12,7 @@ vi.mock("@/db/client", () => ({
             id: "entry",
             projectId: "project",
             contextMode: "hidden",
+            readings: '{"霞":["かすみ"]}',
             version: 3,
           },
         ],
@@ -39,10 +40,12 @@ it("削除の戻り値は、削除した行の設定を持つ", async () => {
   try {
     const result = await deleteCodexEntry("project", "entry");
     expect(result).toHaveProperty("deletedContextMode", "hidden");
+    expect(result).toHaveProperty("deletedReadings", '{"霞":["かすみ"]}');
     const other = await deleteCodexEntry("project", "entry", {
       baseVersion: 2,
     });
     expect(other).not.toHaveProperty("deletedContextMode");
+    expect(other).not.toHaveProperty("deletedReadings");
     expect(invoke).toHaveBeenCalledTimes(2);
     for (const [index, baseVersion] of [3, 2].entries()) {
       expect(invoke).toHaveBeenNthCalledWith(index + 1, "codex_delete", {

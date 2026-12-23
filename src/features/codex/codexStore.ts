@@ -1196,6 +1196,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         const captured = {
           ...before,
           contextMode: deletionReceipt.deletedContextMode ?? before.contextMode,
+          readings:
+            deletionReceipt.deletedReadings === undefined
+              ? before.readings
+              : deletionReceipt.deletedReadings,
         };
         const undoWrite = codexHistoryWriteLease("undo", deletionReceipt);
         const redoWrite = codexHistoryWriteLease("redo", deletionReceipt);
