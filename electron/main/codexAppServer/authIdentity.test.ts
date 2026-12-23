@@ -17,7 +17,7 @@ describe("認証の識別", () => {
       user_id?: string,
     ) => ({
       auth_mode: "chatgpt",
-      tokens: { account_id },
+      tokens: { account_id, login_owner_id: "fake-owner" },
       OPENAI_API_KEY: key,
       user_id,
     });
@@ -41,14 +41,36 @@ describe("認証の識別", () => {
       { auth_mode: "other" },
       { auth_mode: "apikey", OPENAI_API_KEY: "" },
       { auth_mode: "apikey", OPENAI_API_KEY: 1 },
-      { auth_mode: "chatgpt", tokens: { account_id: "" } },
-      { auth_mode: "chatgpt", tokens: { account_id: 1 } },
       {
         auth_mode: "chatgpt",
-        tokens: { account_id: "one" },
+        tokens: { account_id: "", login_owner_id: "fake-owner" },
+      },
+      {
+        auth_mode: "chatgpt",
+        tokens: { account_id: 1, login_owner_id: "fake-owner" },
+      },
+      { auth_mode: "chatgpt", tokens: { account_id: "one" } },
+      {
+        auth_mode: "chatgpt",
+        tokens: { account_id: "one", login_owner_id: "" },
+      },
+      {
+        auth_mode: "chatgpt",
+        tokens: { account_id: "one", login_owner_id: 1 },
+      },
+      {
+        auth_mode: "chatgpt",
+        tokens: { account_id: "one", login_owner_id: "fake-owner" },
         OPENAI_API_KEY: [],
       },
-      { auth_mode: "chatgpt", tokens: { account_id: "one", user_id: false } },
+      {
+        auth_mode: "chatgpt",
+        tokens: {
+          account_id: "one",
+          login_owner_id: "fake-owner",
+          user_id: false,
+        },
+      },
     ]) {
       const spaced = Buffer.from(JSON.stringify(value) + " ");
       expect(identify(value) === authIdentity(spaced)).toBe(false);
@@ -58,6 +80,39 @@ describe("認証の識別", () => {
     expect(authIdentity(left) === authIdentity(right)).toBe(false);
     expect(authIdentity(left) === authIdentity(Buffer.from(left))).toBe(true);
   });
+
+  it("ChatGPT 型はログインの識別で利用者を区別し、token の更新では変えない", () => {
+    const login = (owner: string, access: string) => ({
+      auth_mode: "chatgpt",
+      tokens: {
+        account_id: "one",
+        login_owner_id: owner,
+        access_token: access,
+        refresh_token: `refresh-${access}`,
+      },
+    });
+    const before = identify(login("owner-A", "access-1"));
+    expect(before === identify(login("owner-A", "access-2"))).toBe(true);
+    expect(before === identify(login("owner-B", "access-1"))).toBe(false);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["欄なし", {}],
+    ["数値", { login_owner_id: 1 }],
+    ["空文字", { login_owner_id: "" }],
+    ["null", { login_owner_id: null }],
+  ])(
+    "ChatGPT 型のログインの識別が%s の時は全体の識別で比べる",
+    (_kind, owner) => {
+      const login = (access: string) => ({
+        auth_mode: "chatgpt",
+        tokens: { account_id: "one", ...owner, access_token: access },
+      });
+      expect(identify(login("access-1")) === identify(login("access-2"))).toBe(
+        false,
+      );
+    },
+  );
 
   it("利用者側の有無、通常ファイルと上限を確かめる", async () => {
     const source = await mkdtemp(path.join(tmpdir(), "codex-identity-"));

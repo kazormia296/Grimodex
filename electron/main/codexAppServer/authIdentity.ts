@@ -78,9 +78,17 @@ function accountFields(bytes: Buffer): (string | null)[] | null {
     mode === "chatgpt" &&
     tokens &&
     nonempty(tokens.account_id) &&
+    nonempty(tokens.login_owner_id) &&
     (key == null || nonempty(key))
   ) {
-    fields.push(mode, tokens.account_id, key ?? null);
+    // ログイン 1 回ごとの識別を組に入れる。token の更新では変わらない欄。
+    fields.push(
+      mode,
+      tokens.account_id,
+      key ?? null,
+      "tokens.login_owner_id",
+      tokens.login_owner_id,
+    );
   } else {
     return null;
   }

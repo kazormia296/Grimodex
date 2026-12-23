@@ -1532,13 +1532,14 @@ export function createCodexAppServerManager(
   };
 
   const readyForTurn = async (model: string | null, starting: StartingTurn) => {
+    // 再照合は自分の起動か作り直しの後だけ。起動に合流しただけの送信は、
+    // 入口の手順どおり 1 回作り直せる（1 回の送信での作り直しは最大 1 回）。
     let rechecking = false;
     for (;;) {
       ensureManagerActive();
       const flight = renewFlight ?? startFlight;
       if (flight) {
         await flight;
-        rechecking = true;
         continue;
       }
       const observed = latestFlight;
@@ -1546,7 +1547,6 @@ export function createCodexAppServerManager(
       ensureManagerActive();
       if (observed !== latestFlight) {
         await latestFlight;
-        rechecking = true;
         continue;
       }
       if (identity === undefined) throw refuseTurn();

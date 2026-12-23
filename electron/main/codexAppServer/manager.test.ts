@@ -432,13 +432,20 @@ describe("App Server の子と認証の照合", () => {
     account = "fake-account",
     user = "fake-user",
     key: string | null = null,
+    owner = "fake-owner",
   ) => ({
     auth_mode: "chatgpt",
     OPENAI_API_KEY: key,
-    tokens: { account_id: account, user_id: user, access_token: "fake-token" },
+    tokens: {
+      account_id: account,
+      user_id: user,
+      login_owner_id: owner,
+      access_token: "fake-token",
+      refresh_token: "fake-refresh",
+    },
   });
 
-  it.each(["鍵", "全体", "種別", "アカウント", "利用者", "併記の鍵"])(
+  it.each(["鍵", "全体", "種別", "アカウント", "利用者", "併記の鍵", "所有者"])(
     "組または全体が異なる時の接続と close: %s",
     async (field) => {
       const { manager, first, second, create, send } = scenario();
@@ -453,6 +460,7 @@ describe("App Server の子と認証の照合", () => {
         if (field === "アカウント") value.tokens.account_id = "other";
         if (field === "利用者") value.tokens.user_id = "other";
         if (field === "併記の鍵") value.OPENAI_API_KEY = "sk-fake-B";
+        if (field === "所有者") value.tokens.login_owner_id = "other-owner";
         writeFileSync(authFile(), JSON.stringify(value));
       }
       await send();
@@ -466,18 +474,44 @@ describe("App Server の子と認証の照合", () => {
     },
   );
 
-  it.each(["同じ", "token"])("組が同じ時の接続: %s", async (kind) => {
-    const { manager, first, create, send } = scenario();
-    const value = chat();
-    writeFileSync(authFile(), JSON.stringify(value));
-    await manager.listModels();
-    if (kind === "token") value.tokens.access_token = "fake-updated";
-    writeFileSync(authFile(), JSON.stringify(value));
-    await send();
-    expect(create).toHaveBeenCalledOnce();
-    expect(turns(first)).toBe(1);
-    await manager.dispose();
-  });
+  it.each(["同じ", "token", "refresh"])(
+    "組が同じ時の接続: %s",
+    async (kind) => {
+      const { manager, first, create, send } = scenario();
+      const value = chat();
+      writeFileSync(authFile(), JSON.stringify(value));
+      await manager.listModels();
+      if (kind === "token") value.tokens.access_token = "fake-updated";
+      if (kind === "refresh")
+        value.tokens.refresh_token = "fake-refresh-updated";
+      writeFileSync(authFile(), JSON.stringify(value));
+      await send();
+      expect(create).toHaveBeenCalledOnce();
+      expect(turns(first)).toBe(1);
+      await manager.dispose();
+    },
+  );
+
+  it.each(["欄なし", "数値", "空文字"])(
+    "ChatGPT 型のログインの識別が%s の時は、token の更新で作り直す",
+    async (kind) => {
+      const { manager, first, second, create, send } = scenario();
+      const value = chat();
+      const tokens: Record<string, unknown> = value.tokens;
+      if (kind === "欄なし") delete tokens.login_owner_id;
+      else tokens.login_owner_id = kind === "数値" ? 1 : "";
+      writeFileSync(authFile(), JSON.stringify(value));
+      await manager.listModels();
+      value.tokens.access_token = "fake-updated";
+      writeFileSync(authFile(), JSON.stringify(value));
+      await send();
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(first.disposeCalls).toBe(1);
+      expect(turns(first)).toBe(0);
+      expect(turns(second)).toBe(1);
+      await manager.dispose();
+    },
+  );
 
   it("活動中の session と別の session の断りと中止", async () => {
     const { manager, first, create, send } = scenario();
@@ -555,6 +589,39 @@ describe("App Server の子と認証の照合", () => {
       await manager.dispose();
     },
   );
+
+  it("起動に合流した送信は、認証が替われば 1 回作り直して送る", async () => {
+    const started = barrier();
+    const resume = barrier();
+    const workspace = vi.fn(async () => TEST_WORKSPACE);
+    const { manager, first, second, create, send } = scenario({
+      getWorkspacePath: workspace,
+    });
+    vi.spyOn(first, "start").mockImplementation(async () => {
+      await FakeProcess.prototype.start.call(first);
+      started.release();
+      await resume.wait;
+    });
+    const listing = manager.listModels();
+    await started.wait;
+    changeAuth();
+    const reached = barrier();
+    workspace.mockImplementationOnce(async () => {
+      reached.release();
+      return TEST_WORKSPACE;
+    });
+    const sending = send();
+    await reached.wait;
+    await new Promise((resolve) => setImmediate(resolve));
+    resume.release();
+    const [, sent] = await Promise.allSettled([listing, sending]);
+    expect(sent).toMatchObject({ status: "fulfilled" });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(first.disposeCalls).toBe(1);
+    expect(turns(first)).toBe(0);
+    expect(turns(second)).toBe(1);
+    await manager.dispose();
+  });
 
   it.each(["dispose", "中止", "再照合"])(
     "作り直しの待ちと %s",
@@ -841,6 +908,7 @@ describe("App Server の子と認証の照合", () => {
       "fake-account-marker",
       "fake-user-marker",
       "sk-fake-marker",
+      "fake-owner-marker",
     );
     const marker = "fake-parse-marker";
     const logs = (["log", "info", "debug", "warn", "error"] as const).map(
@@ -870,6 +938,7 @@ describe("App Server の子と認証の照合", () => {
       const privateValues = [
         value.tokens.account_id,
         value.tokens.user_id,
+        value.tokens.login_owner_id,
         value.OPENAI_API_KEY!,
         marker,
         authIdentity(valid),
@@ -1107,6 +1176,20 @@ describe("App Server の送信前の確認", () => {
         await manager.dispose();
       },
     );
+
+    it("turn の判定を待つ間に利用者側の認証が無くなったら、turn/start を送らない", async () => {
+      const { manager, process, send } = await ready();
+      arm(2, async () => {
+        rmSync(authFile());
+      });
+      await expect(send()).resolves.toEqual({
+        ...rejection,
+        message: signIn.message,
+      });
+      expect(turns(process)).toBe(0);
+      expect(process.disposeCalls).toBe(0);
+      await manager.dispose();
+    });
 
     it("thread の再開の判定を待つ間に中止されたら、再開を送らない", async () => {
       const { manager, methods, send } = await ready({ resume: true });
