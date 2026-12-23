@@ -2495,7 +2495,7 @@
         "appliedReadonly": "Cannot edit because this was already applied",
         "alreadySatisfiedReadonly": "Cannot edit because this matches an existing Relation",
         "saveFailed": "Could not save the relation",
-        "approvalLostOnApply": "The name was changed, so this relation's approval was removed. Approve it again, then apply."
+        "approvalLostOnApply": "This relation was changed, so its approval was removed. Approve it again, then apply."
       },
       "relationCard": {
         "directionality": { "directed": "Directed", "symmetric": "Symmetric" },

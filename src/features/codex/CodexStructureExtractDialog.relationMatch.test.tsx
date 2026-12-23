@@ -696,6 +696,83 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
     expect(relationOf("rel-2")?.status).toBe("unreviewed");
   });
 
+  it.each([
+    {
+      label: "端の入れ替え",
+      edit: () =>
+        useCodexStructureExtractionStore
+          .getState()
+          .swapRelationEndpoints("rel-2"),
+    },
+    {
+      label: "双方向への変更",
+      edit: () =>
+        useCodexStructureExtractionStore
+          .getState()
+          .reviseRelationFields("rel-2", { directionality: "symmetric" }),
+    },
+  ])(
+    "待つ間の$labelで承認が外れたら、適用せず、同じ知らせを出す",
+    async ({ edit }) => {
+      publishReview("run-edit-lost", "revise");
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={vi.fn()}
+          folderId="f1"
+        />,
+      );
+      fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+      fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+      await waitFor(() => expect(relationOf("rel-2")?.status).toBe("approved"));
+
+      const saving = deferredSend<boolean>();
+      trackRelationEdit(saving.promise);
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await act(async () => {
+        edit();
+        saving.resolve(true);
+      });
+
+      await waitFor(() => expect(toastMocks.warning).toHaveBeenCalledTimes(1));
+      expect(toastMocks.warning).toHaveBeenCalledWith(
+        i18next.t("codex.structureReview.relationReview.approvalLostOnApply"),
+      );
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(relationOf("rel-2")?.status).toBe("unreviewed");
+    },
+  );
+
+  it("保存中に適用を押しても、承認が外れなければ、知らせを出さずに適用する", async () => {
+    publishReview("run-saving-keeps", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    await waitFor(() => expect(relationOf("rel-2")?.status).toBe("approved"));
+
+    const saving = deferredSend<boolean>();
+    trackRelationEdit(saving.promise);
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await act(async () => {
+      saving.resolve(true);
+    });
+
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    expect(toastMocks.warning).not.toHaveBeenCalled();
+  });
+
+  it("承認が外れた時の知らせの文は、決めた文のまま", () => {
+    const key = "codex.structureReview.relationReview.approvalLostOnApply";
+    expect(i18next.getFixedT("ja")(key)).toBe(
+      "内容を直したため、この関係の承認が外れています。承認し直してから、もう一度適用してください",
+    );
+    expect(i18next.getFixedT("en")(key)).toBe(
+      "This relation was changed, so its approval was removed. Approve it again, then apply.",
+    );
+  });
+
   it("別の関係の名前の直しが失敗した時は、その間に承認が外れた関係があっても、承認し直す知らせは出さない", async () => {
     publishReview("run-rename-fails-with-loss", "revise", {
       thirdRelation: true,

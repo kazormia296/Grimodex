@@ -98,44 +98,50 @@ function approvedApplicableKeys(
   return keys;
 }
 
-/** 関係の名前（順・逆）の印。名前の直しで変わる（向き・端の入れ替えでは変わらないことがある）。 */
-function relationNameSignature(item: CodexRelationReviewProposal): string {
-  const relation = item.proposal.payload.relation;
-  return `${relation.forwardLabel}\u0000${relation.inverseLabel ?? ""}`;
+/** 関係の内容（端・向き・名前）の印。直し・端の入れ替え・双方向への変更で変わる。 */
+function relationContentSignature(item: CodexRelationReviewProposal): string {
+  const { subjectEntityId, objectEntityId, relation } = item.proposal.payload;
+  return JSON.stringify([
+    subjectEntityId,
+    objectEntityId,
+    relation.directionality,
+    relation.forwardLabel,
+    relation.inverseLabel,
+  ]);
 }
 
 /**
- * 押した時に承認されていた関係の、名前の印（関係の提案 ID ごと）。
- * 待った後に、名前が変わって承認が外れたかを見るために使う。
+ * 押した時に承認されていた関係の、内容の印（関係の提案 ID ごと）。
+ * 待った後に、内容が変わって承認が外れたかを見るために使う。
  */
-function approvedRelationNames(
+function approvedRelationContents(
   projection: CodexStructureExtractionReviewProjection | null,
 ): ReadonlyMap<string, string> {
-  const names = new Map<string, string>();
-  if (!projection) return names;
+  const contents = new Map<string, string>();
+  if (!projection) return contents;
   for (const item of projection.relationProposals) {
     if (
       item.applicability === "applicable" &&
       item.status === "approved" &&
       !item.application
     ) {
-      names.set(item.proposalId, relationNameSignature(item));
+      contents.set(item.proposalId, relationContentSignature(item));
     }
   }
-  return names;
+  return contents;
 }
 
 /**
- * 押した時に承認されていた関係が、待った後に名前を変えられて承認が外れた（未確認に戻った）か。
- * 名前の印が変わっていて、まだ承認の対象（applicable）の時だけ真にする。
+ * 押した時に承認されていた関係が、待った後に内容を直されて承認が外れた（未確認に戻った）か。
+ * 内容の印が変わっていて、まだ承認の対象（applicable）の時だけ真にする。
  * 登録済みになった時は承認し直せないので含めない（別の扱い）。
  */
-function approvalLostByRename(
-  pressedNames: ReadonlyMap<string, string>,
+function approvalLostByEdit(
+  pressedContents: ReadonlyMap<string, string>,
   projection: CodexStructureExtractionReviewProjection | null,
   approvedAfterWait: ReadonlySet<string>,
 ): boolean {
-  for (const [proposalId, pressedName] of pressedNames) {
+  for (const [proposalId, pressedContent] of pressedContents) {
     if (approvedAfterWait.has(`relation:${proposalId}`)) continue;
     const current = projection?.relationProposals.find(
       (item) => item.proposalId === proposalId,
@@ -144,7 +150,7 @@ function approvalLostByRename(
       current &&
       current.applicability === "applicable" &&
       current.status === "unreviewed" &&
-      relationNameSignature(current) !== pressedName
+      relationContentSignature(current) !== pressedContent
     ) {
       return true;
     }
@@ -398,11 +404,11 @@ export function CodexStructureExtractDialog({
     const generation = generationRef.current;
     // 押した時の作業場（path と開き直しの番号）。待った後に別の作業場へ替わっていれば、適用しない。
     const pressedWorkspace = getCurrentWorkspaceIdentity();
-    // 押した時に承認されていた項目（待った後に、外れていないかを比べる）と、その関係の名前の印。
+    // 押した時に承認されていた項目（待った後に、外れていないかを比べる）と、その関係の内容の印。
     const pressedProjection =
       useCodexStructureExtractionStore.getState().projection;
     const pressedApproved = approvedApplicableKeys(pressedProjection);
-    const pressedRelationNames = approvedRelationNames(pressedProjection);
+    const pressedRelationContents = approvedRelationContents(pressedProjection);
     setApplying(true);
     setError(null);
     try {
@@ -433,10 +439,10 @@ export function CodexStructureExtractDialog({
         useCodexStructureExtractionStore.getState().projection;
       const approvedAfterWait = approvedApplicableKeys(afterProjection);
       if ([...pressedApproved].some((key) => !approvedAfterWait.has(key))) {
-        // 名前の直しで外れた時だけ、承認し直す知らせを出す（送信の失敗・上限超えでは、上の知らせのまま）。
+        // 内容の直しで外れた時だけ、承認し直す知らせを出す（送信の失敗・上限超えでは、上の知らせのまま）。
         if (
-          approvalLostByRename(
-            pressedRelationNames,
+          approvalLostByEdit(
+            pressedRelationContents,
             afterProjection,
             approvedAfterWait,
           )
