@@ -3,6 +3,8 @@ import { toast } from "sonner";
 import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { beginPhaseExclusion } from "@/features/codex/phaseExclusion";
+import { beginEntryExclusion } from "@/features/codex/entryExclusion";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/types";
 import {
@@ -127,6 +129,28 @@ afterEach(() => {
 });
 
 describe("インライン AI への項目本文の送信判定", () => {
+  it.each(["本体", "Phase"])("保存中の項目の%sは送れない", (view) => {
+    const key = view === "本体" ? baseKey : documentKey;
+    const other = { ...baseKey, id: "other" };
+    setPhases({ ...publicPhase, contentOverride: "本文" });
+    useCodexStore.setState({
+      completionTargets: [documentKey.id, other.id].map((id) => ({
+        ...matchTarget,
+        id,
+        contextMode: "always",
+      })),
+    });
+    const finish = beginEntryExclusion(documentKey.id);
+    try {
+      expectAllowed(other);
+      expectBlocked(entryUnavailableToast, key);
+      setBaseMode("hidden");
+      expectBlocked(entryHiddenToast, key);
+    } finally {
+      finish();
+    }
+  });
+
   it.each(["hidden", "weird"])(
     "基本設定が %s の項目は base の本文を送れない",
     (mode) => {
@@ -453,4 +477,44 @@ describe("参照元を控える条件", () => {
     expect(readInlineAiBodySources(rebuilt)).toEqual([s, q]);
     expect(readInlineAiBodySources(first)).toEqual([]);
   });
+});
+
+it.each([
+  ["自身", "P", "inlineAi.phaseVisibilityUnavailable"],
+  ["解決した継承元", "S", inheritedHiddenToast],
+  ["読み込んだ出所", "Q", inheritedHiddenToast],
+])("保存中の Phase の%sは送れない", (_, id, reason) => {
+  const key = { ...documentKey };
+  setBaseMode("always");
+  setPhases(
+    phase("S", "scene-1", "always", "先行"),
+    phase("Q", "scene-4", "always", "読込"),
+    id === "P" ? { ...publicPhase, contentOverride: "自身" } : publicPhase,
+  );
+  recordLoadedPhaseBodySource(key, "Q");
+  const finish = beginPhaseExclusion(id);
+  try {
+    expectBlocked(reason, key);
+  } finally {
+    finish();
+  }
+});
+
+it("自身の本文を保存した後に始めた別の要求は、継承元の保存中でも送れる", () => {
+  const key = { ...documentKey };
+  const source = phase("S", "scene-1", "always", "先行");
+  setBaseMode("always");
+  recordLoadedPhaseBodySource(key, source.id);
+  setPhases(source, publicPhase);
+  const [first] = bindInlineAiPrompt([{}], key);
+  setPhases(source, { ...publicPhase, contentOverride: "自身" });
+  const finish = beginPhaseExclusion(source.id);
+  try {
+    const [next] = bindInlineAiPrompt([{}], key);
+    expectAllowed(key);
+    expect(isInlineAiBodySourceBlocked(next)).toBe(false);
+    expect(isInlineAiBodySourceBlocked(first)).toBe(true);
+  } finally {
+    finish();
+  }
 });

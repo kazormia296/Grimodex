@@ -170,6 +170,11 @@ export function SceneScopeDefaultActions({
               {t("editor.sceneDetail.scopeApplyUnsavedWarning")}
             </p>
           )}
+          {binding.compatibilityMarker === "unknown" && (
+            <p data-testid="scene-scope-apply-unset-warning">
+              {t("editor.sceneDetail.scopeApplyUnsetWarning")}
+            </p>
+          )}
           {binding.compatibilityMarker === "legacy-absent" && (
             <p data-testid="scene-scope-apply-legacy-warning">
               {t("editor.sceneDetail.scopeApplyLegacyWarning")}

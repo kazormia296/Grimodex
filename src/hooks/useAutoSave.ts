@@ -6,6 +6,7 @@ import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import { isWorkspaceSwitchingError } from "@/features/concurrency/workspaceSwitching";
 import { isWorkspaceQuarantinedError } from "@/features/concurrency/workspaceQuarantined";
 import { notifyWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
+import type { EditorSaveAttemptResult } from "@/features/editor/document/editorSaveResult";
 import {
   AlreadyNotifiedSaveError,
   DocumentMutationLeaseActiveError,
@@ -28,6 +29,8 @@ import {
 } from "@/lib/editorAnalysisScheduler";
 export { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 
+type ReportPersisted = (result: EditorSaveAttemptResult) => void;
+
 /** saveFn に渡す option。`background` は debounce 経由の背景の保存だけが付ける。 */
 export interface AutoSaveSaveOptions extends QuiescenceProviderFlushOptions {
   /**
@@ -37,6 +40,7 @@ export interface AutoSaveSaveOptions extends QuiescenceProviderFlushOptions {
   background?: boolean;
   /** Recheck split-scene admission at the actual save capture point. */
   canSaveBeforeInlineAi?: () => boolean;
+  reportPersisted?: ReportPersisted;
 }
 
 /**
@@ -76,6 +80,7 @@ export interface AutoSave {
   prepare: (
     dirty: () => boolean,
     canSave: () => boolean,
+    reportPersisted?: ReportPersisted,
   ) => Preparation | Promise<Preparation>;
   cancel: () => void;
   /**
@@ -533,12 +538,14 @@ export function createAutoSave(
   async function runSave(
     label: "save" | "flush",
     canSaveBeforeInlineAi?: () => boolean,
+    reportPersisted?: ReportPersisted,
   ): Promise<"done" | "retry" | "defer"> {
     try {
       const options: AutoSaveSaveOptions = {
         ...(preexistingDraftPermit ? { preexistingDraft: true } : {}),
         ...(label === "save" ? { background: true } : {}),
         ...(canSaveBeforeInlineAi ? { canSaveBeforeInlineAi } : {}),
+        ...(reportPersisted ? { reportPersisted } : {}),
       };
       if (Object.keys(options).length > 0) {
         await saveFn(options);
@@ -608,6 +615,7 @@ export function createAutoSave(
     singlePass = false,
     canSaveBeforeInlineAi?: () => boolean,
     prepareDrain = false,
+    reportPersisted?: ReportPersisted,
   ): Promise<void> {
     let runs = 0;
     while (pending) {
@@ -638,7 +646,11 @@ export function createAutoSave(
       pending = false;
       confirmed = undefined;
       const epochAtStart = cancelEpoch;
-      const outcome = await runSave(label, canSaveBeforeInlineAi);
+      const outcome = await runSave(
+        label,
+        canSaveBeforeInlineAi,
+        reportPersisted,
+      );
       if (outcome !== "done") {
         // 失敗ではなく「今は保存しない」。dirty を戻して通常の経路（startDrain の
         // finally）に timer を張らせる。drain は pending=false にしてから呼ぶので、
@@ -669,6 +681,7 @@ export function createAutoSave(
     singlePass = false,
     canSaveBeforeInlineAi?: () => boolean,
     uncommitted?: () => boolean,
+    reportPersisted?: ReportPersisted,
   ): Promise<void> {
     if (inFlight) return inFlight;
     // drain の開始を microtask へ送ってから inFlight を公開する。saveFn が
@@ -682,6 +695,7 @@ export function createAutoSave(
           singlePass,
           canSaveBeforeInlineAi,
           uncommitted !== undefined,
+          reportPersisted,
         );
       })
       .finally(() => {
@@ -847,7 +861,7 @@ export function createAutoSave(
   }
 
   // flush と違い、失敗を再試行せず、合流後の新しい予約も取りに行かない。
-  const prepare: AutoSave["prepare"] = (dirty, canSave) => {
+  const prepare: AutoSave["prepare"] = (dirty, canSave, reportPersisted) => {
     const epoch = cancelEpoch;
     const issued = reservation;
     const sameDraft = () => epoch === cancelEpoch && issued === reservation;
@@ -870,6 +884,7 @@ export function createAutoSave(
           false,
           () => dirty() && current(),
           () => sameDraft() && dirty(),
+          reportPersisted,
         );
       } else {
         if (!confirmed?.()) return "deferred";
