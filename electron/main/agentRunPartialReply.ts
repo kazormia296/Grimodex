@@ -28,15 +28,15 @@ export async function readPartialReply(
   );
   if (sources.kind === "stop" || sources.snapshot.missingExposedEntry) return;
 
-  // 消えた段階は削除前の公開状態が分からない。ゴミ箱の項目は読み取り時に段階も検査済み。
+  // ゴミ箱の写しでは、移動前に適用済みの段階が消えていないかを確かめられない。
   const { now } = sources.snapshot;
   const entries = new Set(now.entries.map(({ id }) => id));
   const phases = new Set(now.phases.map(({ id }) => id));
   if (
-    sources.exposure.items.some(
-      ({ entryId, appliedPhases }) =>
-        entries.has(entryId) &&
-        appliedPhases.some(({ phaseId }) => !phases.has(phaseId)),
+    sources.exposure.items.some(({ entryId, appliedPhases }) =>
+      entries.has(entryId)
+        ? appliedPhases.some(({ phaseId }) => !phases.has(phaseId))
+        : appliedPhases.length > 0,
     )
   )
     return;

@@ -1412,6 +1412,8 @@ it.each([
   ["読んだ段階を削除", true, false],
   ["項目を完全に削除", true, false],
   ["公開のままゴミ箱へ", true, true],
+  ["道具で読んだ段階を削除してゴミ箱へ", true, false],
+  ["注入した段階を削除してゴミ箱へ", true, false],
   ["非公開のままゴミ箱へ", false, false],
   ["ゴミ箱の段階を読めない", false, false],
   ["公開のまま版が変化", true, true],
@@ -1437,12 +1439,16 @@ it.each([
     released: condition === "公開を解除した段階が外れた",
     appliedPhases: [
       "読んだ段階を削除",
+      "道具で読んだ段階を削除してゴミ箱へ",
+      "注入した段階を削除してゴミ箱へ",
       "読んだ段階を非公開",
       "公開を解除した段階が外れた",
     ].includes(condition)
       ? [{ phaseId: "phase", phaseVersion: 1 }]
       : [],
   };
+  const injected = condition === "注入した段階を削除してゴミ箱へ";
+  if (injected) checkpoint.injection = { items: [entry], unrecorded: false };
   const scene = condition === "場面の版が変化" || condition === "版の根拠なし";
   if (!scene) f.state.ledger[0] = { ...f.ledgerEntry, name: "get_codex_entry" };
   checkpoint.conversation[1].results.push({
@@ -1459,7 +1465,7 @@ it.each([
     ...(!scene &&
     condition !== "道具の記録なし" &&
     condition !== "Codex の読みが失敗"
-      ? { exposure: [entry] }
+      ? { exposure: injected ? [] : [entry] }
       : {}),
   });
   if (condition === "注入記録なし") delete checkpoint.injection;
