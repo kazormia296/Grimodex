@@ -9,8 +9,6 @@ import { KakuyomuImportFlow } from "./flows/KakuyomuImportFlow";
 import { MarkdownImportFlow } from "./flows/MarkdownImportFlow";
 import { NovelImportFlow } from "./flows/NovelImportFlow";
 import { ScanImportFlow } from "./flows/ScanImportFlow";
-import { ImportWizard } from "./wizard/ImportWizard";
-import { GenericImportWizardPreview } from "./wizard/generic/GenericImportWizardPreview";
 import { ImportScopeDefaultOption } from "@/features/scene-scope-default/ImportScopeDefaultOption";
 import type { ScopeDefaultImportChoice } from "@/features/scene-scope-default/importApply";
 
@@ -55,11 +53,9 @@ export function ImportDialogBody({
   const [flowKey, setFlowKey] = useState(0);
   const [flowBusy, setFlowBusy] = useState(false);
   const [flowFailed, setFlowFailed] = useState(false);
-  const [wizardOpen, setWizardOpen] = useState(false);
-  // SDEF/1 R14: OFF by default; the scan flow and the previews do not use it.
+  // SDEF/1 R14: OFF by default; the scan flow does not use it.
   const [applyScopeDefault, setApplyScopeDefault] =
     useState<ScopeDefaultImportChoice>(false);
-  const [genericWizardOpen, setGenericWizardOpen] = useState(false);
   const interactionLocked = flowBusy || flowFailed;
 
   const handleBusyChange = useCallback(
@@ -140,134 +136,99 @@ export function ImportDialogBody({
         {t("import.dialogTitleUnified")}
       </h2>
 
-      <div className="flex shrink-0 justify-end gap-2">
-        <button
-          type="button"
-          data-testid="import-wizard-entry"
-          disabled={interactionLocked}
-          onClick={() => setWizardOpen(true)}
-          className="rounded bg-muted px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+      <>
+        <div
+          className="flex shrink-0 flex-wrap gap-1"
+          role="tablist"
+          aria-label={t("import.sourceLabel")}
         >
-          新インポート（プレビュー）
-        </button>
-        <button
-          type="button"
-          data-testid="import-generic-wizard-entry"
-          disabled={interactionLocked}
-          onClick={() => setGenericWizardOpen(true)}
-          className="rounded bg-muted px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
-        >
-          Generic（プレビュー）
-        </button>
-      </div>
-
-      {genericWizardOpen ? (
-        <GenericImportWizardPreview
-          onClose={() => {
-            setGenericWizardOpen(false);
-          }}
-        />
-      ) : wizardOpen ? (
-        <ImportWizard
-          onClose={() => {
-            setWizardOpen(false);
-          }}
-        />
-      ) : (
-        <>
-          <div
-            className="flex shrink-0 flex-wrap gap-1"
-            role="tablist"
-            aria-label={t("import.sourceLabel")}
-          >
-            {SOURCES.map((s) => (
-              <button
-                key={s}
-                type="button"
-                role="tab"
-                aria-selected={source === s}
-                data-testid={`import-source-${s}`}
-                onClick={() => handleSourceChange(s)}
-                disabled={interactionLocked}
-                className={`rounded px-2 py-1 text-xs ${
-                  source === s
-                    ? "bg-primary text-primary-foreground"
-                    : "bg-muted text-muted-foreground hover:bg-accent"
-                }`}
-              >
-                {sourceLabel(s)}
-              </button>
-            ))}
-          </div>
-
-          {source !== "scan" && (
-            <ImportTargetPanel
-              importTarget={importTarget}
-              onImportTargetChange={setImportTarget}
+          {SOURCES.map((s) => (
+            <button
+              key={s}
+              type="button"
+              role="tab"
+              aria-selected={source === s}
+              data-testid={`import-source-${s}`}
+              onClick={() => handleSourceChange(s)}
               disabled={interactionLocked}
+              className={`rounded px-2 py-1 text-xs ${
+                source === s
+                  ? "bg-primary text-primary-foreground"
+                  : "bg-muted text-muted-foreground hover:bg-accent"
+              }`}
+            >
+              {sourceLabel(s)}
+            </button>
+          ))}
+        </div>
+
+        {source !== "scan" && (
+          <ImportTargetPanel
+            importTarget={importTarget}
+            onImportTargetChange={setImportTarget}
+            disabled={interactionLocked}
+          />
+        )}
+        {source !== "scan" && (
+          <ImportScopeDefaultOption
+            importTarget={importTarget}
+            checked={applyScopeDefault !== false}
+            onChange={setApplyScopeDefault}
+            disabled={interactionLocked}
+          />
+        )}
+
+        <div
+          key={flowKey}
+          className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto"
+        >
+          {source === "novelcrafter" && (
+            <NovelcrafterImportFlow
+              importTarget={importTarget}
+              applyScopeDefault={applyScopeDefault}
+              onClose={handleClose}
+              onBusyChange={handleBusyChange}
+              onFailedChange={handleFailureChange}
             />
           )}
-          {source !== "scan" && (
-            <ImportScopeDefaultOption
+          {source === "kakuyomu" && (
+            <KakuyomuImportFlow
               importTarget={importTarget}
-              checked={applyScopeDefault !== false}
-              onChange={setApplyScopeDefault}
-              disabled={interactionLocked}
+              applyScopeDefault={applyScopeDefault}
+              onClose={handleClose}
+              onBusyChange={handleBusyChange}
+              onFailedChange={handleFailureChange}
             />
           )}
-
-          <div
-            key={flowKey}
-            className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto"
-          >
-            {source === "novelcrafter" && (
-              <NovelcrafterImportFlow
-                importTarget={importTarget}
-                applyScopeDefault={applyScopeDefault}
-                onClose={handleClose}
-                onBusyChange={handleBusyChange}
-                onFailedChange={handleFailureChange}
-              />
-            )}
-            {source === "kakuyomu" && (
-              <KakuyomuImportFlow
-                importTarget={importTarget}
-                applyScopeDefault={applyScopeDefault}
-                onClose={handleClose}
-                onBusyChange={handleBusyChange}
-                onFailedChange={handleFailureChange}
-              />
-            )}
-            {source === "markdown" && (
-              <MarkdownImportFlow
-                importTarget={importTarget}
-                applyScopeDefault={applyScopeDefault}
-                markdownMode={markdownMode}
-                onMarkdownModeChange={setMarkdownMode}
-                onClose={handleClose}
-                onBusyChange={handleBusyChange}
-                onFailedChange={handleFailureChange}
-              />
-            )}
-            {source === "novel" && (
-              <NovelImportFlow
-                importTarget={importTarget}
-                applyScopeDefault={applyScopeDefault}
-                onClose={handleClose}
-                onBusyChange={handleBusyChange}
-                onFailedChange={handleFailureChange}
-              />
-            )}
-            {source === "scan" && (
-              <ScanImportFlow
-                onClose={handleClose}
-                onComplete={handleImportComplete}
-                onBusyChange={handleBusyChange}
-              />
-            )}
-          </div>
-        </>
-      )}
+          {source === "markdown" && (
+            <MarkdownImportFlow
+              importTarget={importTarget}
+              applyScopeDefault={applyScopeDefault}
+              markdownMode={markdownMode}
+              onMarkdownModeChange={setMarkdownMode}
+              onClose={handleClose}
+              onBusyChange={handleBusyChange}
+              onFailedChange={handleFailureChange}
+            />
+          )}
+          {source === "novel" && (
+            <NovelImportFlow
+              importTarget={importTarget}
+              applyScopeDefault={applyScopeDefault}
+              onClose={handleClose}
+              onBusyChange={handleBusyChange}
+              onFailedChange={handleFailureChange}
+            />
+          )}
+          {source === "scan" && (
+            <ScanImportFlow
+              onClose={handleClose}
+              onComplete={handleImportComplete}
+              onBusyChange={handleBusyChange}
+            />
+          )}
+        </div>
+      </>
     </div>
   );
 }

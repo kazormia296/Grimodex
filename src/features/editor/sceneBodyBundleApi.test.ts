@@ -52,3 +52,50 @@ it("sends the undo body and normalizes the returned foreshadow rows", async () =
     payload: { stagingId: "stage-1", body },
   });
 });
+
+import { saveSceneBodyBundle } from "./sceneBodyBundleApi";
+import { SCENE_BODY_NOT_DISPATCHED } from "./sceneBodyDispatch";
+
+const body = Object.freeze({
+  sceneId: "scene",
+  origin: "human",
+  baseVersion: 1,
+} as SaveSceneBodyBundlePayload & { origin: "human"; baseVersion: number });
+const commands = [
+  ["保存", "save_scene_body_bundle", body],
+  ["取り消し", "agent_revert_prose_stage", { stagingId: "stage", body }],
+] as const;
+const canDispatch = () => true;
+function dispatch(name: string) {
+  return name === "保存"
+    ? saveSceneBodyBundle(body, canDispatch)
+    : revertProseStageWithSceneBody("stage", body, canDispatch);
+}
+
+it.each(commands)(
+  "判定を渡すと invoke の第三引数に載せ、payload には載せない（%s）",
+  async (name, command, payload) => {
+    vi.mocked(invoke).mockClear().mockResolvedValueOnce({ foreshadowRows: [] });
+    await dispatch(name);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      command,
+      { payload },
+      { allow: canDispatch, cancelledValue: SCENE_BODY_NOT_DISPATCHED },
+    );
+  },
+);
+
+it.each(commands)("未発行の値は正規化せずそのまま返す（%s）", async (name) => {
+  vi.mocked(invoke).mockResolvedValueOnce(SCENE_BODY_NOT_DISPATCHED);
+  await expect(dispatch(name)).resolves.toBe(SCENE_BODY_NOT_DISPATCHED);
+});
+
+it.each(commands)(
+  "判定がなければ引数は二つのまま（%s）",
+  async (name, command, payload) => {
+    vi.mocked(invoke).mockClear().mockResolvedValueOnce({ foreshadowRows: [] });
+    if (name === "保存") await saveSceneBodyBundle(body);
+    else await revertProseStageWithSceneBody("stage", body);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(command, { payload });
+  },
+);
