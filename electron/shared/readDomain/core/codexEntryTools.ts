@@ -53,13 +53,33 @@ type DetailNode = {
   content?: unknown;
 };
 
+function mentionText(label: unknown): string {
+  return typeof label === "string" && label ? `@${label}` : "";
+}
+
+// 生の JSON に戻す前は、表示対象外の属性や配列でない content も調べる。
+function hasDetailAtom(doc: DetailNode): boolean {
+  const stack: unknown[] = [doc];
+  while (stack.length) {
+    const value = stack.pop();
+    if (value === null || typeof value !== "object") continue;
+    if (
+      "type" in value &&
+      (value.type === "mention" || value.type === "ruby")
+    ) {
+      return true;
+    }
+    for (const child of Object.values(value)) stack.push(child);
+  }
+  return false;
+}
+
 // 深い doc を再帰的な JSON.stringify や抽出器に渡さず、表示順の text だけにする。
 function detailTextNodes(doc: DetailNode) {
   const stack: (DetailNode | null)[] = [doc];
   const content: { type: "text"; text: string }[] = [];
   const loneSurrogate = /[\uD800-\uDFFF]/u;
   let malformed = false;
-  let hasAtom = false;
   while (stack.length) {
     const node = stack.pop();
     if (node == null) {
@@ -67,25 +87,22 @@ function detailTextNodes(doc: DetailNode) {
       continue;
     }
     let text = node.text;
-    if (node.type === "mention" || node.type === "ruby") {
-      hasAtom = true;
-      const mention = node.type === "mention";
-      const value = mention ? node.attrs?.label : node.attrs?.base;
-      if (typeof value !== "string" || !value) continue;
-      text = mention ? `@${value}` : value;
+    if (node.type === "mention") {
+      text = mentionText(node.attrs?.label);
+    } else if (node.type === "ruby") {
+      text = node.attrs?.base;
     } else if (Array.isArray(node.content)) {
       for (let i = node.content.length - 1; i >= 0; i--) {
         stack.push(node.content[i]);
       }
+    } else if (node.content !== undefined) {
+      malformed = true;
     }
     if (typeof text !== "string" || !text) continue;
-    if (loneSurrogate.test(text)) {
-      malformed = true;
-      continue;
-    }
+    if (loneSurrogate.test(text)) malformed = true;
     content.push({ type: "text", text });
   }
-  return { content, malformed, hasAtom };
+  return { content, malformed };
 }
 
 function detailValueText(
@@ -93,18 +110,16 @@ function detailValueText(
   ctx: Pick<CoreCodexEntryContext, "extractPlainText">,
 ): string {
   if (!raw.trim().startsWith("{")) return raw;
-  let fallback = raw;
+  let doc: DetailNode | undefined;
   try {
     // reviver も深い入れ子で再帰するため、復号後に走査する。
-    const doc = JSON.parse(raw) as DetailNode;
+    doc = JSON.parse(raw) as DetailNode;
     if (doc.type !== "doc") return raw;
-    const { content, malformed, hasAtom } = detailTextNodes(doc);
-    // 壊れた子が混じっても、言及の id やルビの読みを生の JSON で返さない。
-    if (hasAtom) fallback = "";
-    else if (malformed) return raw;
+    const { content, malformed } = detailTextNodes(doc);
+    if (malformed && !hasDetailAtom(doc)) return raw;
     return ctx.extractPlainText(JSON.stringify({ type: "doc", content }));
   } catch {
-    return fallback;
+    return doc && hasDetailAtom(doc) ? "" : raw;
   }
 }
 

@@ -243,6 +243,66 @@ describe("get_codex_entry の共有 core", () => {
     expect(JSON.stringify(result.content)).not.toContain("MENTION_ID");
   });
 
+  const nonArrayDoc =
+    '{"type":"doc","content":{"type":"paragraph","content":[{"type":"text","text":"本文"}]}}';
+  const named = {
+    type: "mention",
+    attrs: {
+      id: "ID1",
+      label: "L",
+      kind: "項目の種類",
+      summary: "項目の概要",
+      details: [{ value: "項目の詳細" }],
+    },
+  };
+  it.each([
+    [
+      "配列でない content の言及を生の JSON で返さない",
+      '{"type":"doc","content":[null,{"type":"paragraph","content":{"type":"mention","attrs":{"id":"ID1","label":"L"}}}]}',
+      "",
+    ],
+    ["配列でない content の本文を元の値に残す", nonArrayDoc, nonArrayDoc],
+    [
+      "単独サロゲートを含む文字と言及の名前を残す",
+      String.raw`{"type":"doc","content":[{"type":"text","text":"a\ud800b"},{"type":"mention","attrs":{"id":"ID1","label":"L"}}]}`,
+      "a\ud800b @L",
+    ],
+    [
+      "言及から名前だけを渡す",
+      JSON.stringify({ type: "doc", content: [named] }),
+      "@L",
+    ],
+    [
+      "壊れた doc でも言及から名前だけを渡す",
+      JSON.stringify({ type: "doc", content: [null, named] }),
+      "@L",
+    ],
+    [
+      "属性内だけにある言及を生の JSON で返さない",
+      JSON.stringify({
+        type: "doc",
+        attrs: { ref: named },
+        content: [null, before],
+      }),
+      "前",
+    ],
+    [
+      "深い配列外のルビを生の JSON で返さない",
+      `{"type":"doc","content":[null,${'{"content":'.repeat(10000)}${JSON.stringify(ruby)}${"}".repeat(10000)}]}`,
+      "",
+    ],
+  ])("詳細で%s", async (_, raw, expected) => {
+    const { ctx, sqlite } = harness();
+    sqlite
+      .prepare("UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'")
+      .run(raw);
+    const result = await getCodexEntry(ctx, { id: "e-public" });
+    expect(result.content).toMatchObject({ details: [{ value: expected }] });
+    expect(JSON.stringify(result.content)).not.toMatch(
+      /ID1|項目の種類|項目の概要|項目の詳細/,
+    );
+  });
+
   it("詳細の属性や子が壊れていても id や属性内の文字を出さず、他の詳細を残す", async () => {
     const { ctx, sqlite } = harness();
     sqlite.exec(`
