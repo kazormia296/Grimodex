@@ -1083,6 +1083,12 @@ describe("parseMastraAgentTurnStartRequest", () => {
     }
   });
 
+  it("refuses both session-plan names as turn-start tools, so the renderer cannot request them (D63, D33 replaced)", () => {
+    for (const name of ["get_session_plan", "update_session_plan"]) {
+      expect(issueOf(start({ tools: [name] })), name).toBe("tools");
+    }
+  });
+
   it("allows only distinct M4, MP-5 UI and MP-6 write tool names", () => {
     expect(issueOf(start({ tools: [...M4_READ_TOOL_NAMES] }))).toBeNull();
     expect(issueOf(start({ tools: [...MASTRA_UI_TOOL_NAMES] }))).toBeNull();
@@ -1408,6 +1414,25 @@ describe("MP-5 UI question and answer wire", () => {
         }),
       ),
     ).toEqual({ ok: false, issue: "args" });
+  });
+
+  it("rejects a scene-body question whose mode is not append or insert", () => {
+    const parse = (mode: string) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "propose_scene_body",
+          args: { sceneId: "scene-1", text: "Proposal", mode },
+          authorization: {
+            capability: "cap-1",
+            executionId: "execution-1",
+            chatMessageId: "message-1",
+            mainOwnedProvenanceId: "provenance-1",
+          },
+        }),
+      );
+    expect(parse("replace")).toEqual({ ok: false, issue: "args" });
+    expect(parse("append").ok).toBe(true);
+    expect(parse("insert").ok).toBe(true);
   });
 
   it("bounds the absolute deadline to the tool's approved wait", () => {

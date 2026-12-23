@@ -2,6 +2,7 @@ import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { useInlineAiStore } from "./inlineAiStore";
+import { inheritInlineAiBodySources } from "./inlineAiBodySources";
 
 /**
  * 別のインライン AI が進行中（idle でない）なら、ツールバーの注意喚起（揺れ）を出して true を返す。
@@ -91,6 +92,7 @@ export function sendWhenFresh<S, T>(options: SendWhenFreshOptions<S, T>): void {
     const second = options.capture();
     const secondContext = await options.build(second);
     if (options.isFresh(second)) {
+      inheritInlineAiBodySources(firstContext, secondContext);
       options.run(secondContext, second);
       return;
     }

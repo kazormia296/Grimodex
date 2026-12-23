@@ -48,7 +48,10 @@ interface EditorPaneOverlaysProps {
   onSubmitPaletteAb: (command: InlineAiCommand, prompt: string) => void;
   abInline: AbInlineState | null;
   onCloseAb: () => void;
-  onAdoptAb: (text: string) => void | boolean | Promise<boolean>;
+  onAdoptAb: (
+    text: string,
+    isCurrent: () => boolean,
+  ) => void | boolean | Promise<boolean>;
   onAccept: () => void;
   onReject: () => void;
   onDefer?: () => void;
