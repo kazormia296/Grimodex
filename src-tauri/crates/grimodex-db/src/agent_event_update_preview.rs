@@ -54,6 +54,8 @@ pub struct AgentEventUpdatePlannedField {
 pub enum AgentEventUpdatePreviewResult {
     Preview {
         classification: AgentEventUpdatePreviewClassification,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        update_approval_enabled: Option<bool>,
         approval_fields: Vec<AgentEventWriteProbeField>,
         touched_fields: Vec<AgentEventWriteProbeField>,
         event_version: i64,
@@ -73,6 +75,18 @@ use AgentEventUpdatePreviewClassification::{Allow, Locked, NeedsApproval};
 use AgentEventUpdatePreviewResult::{Denied, NoChange, NotFound, Preview};
 
 pub fn agent_event_update_preview(db: &Database, request: Value) -> AgentEventUpdatePreviewResult {
+    agent_event_update_preview_gated(
+        db,
+        request,
+        crate::agent_writes::AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,
+    )
+}
+
+fn agent_event_update_preview_gated(
+    db: &Database,
+    request: Value,
+    approval_enabled: bool,
+) -> AgentEventUpdatePreviewResult {
     let result = (|| {
         let request: PreviewRequest = serde_json::from_value(request)?;
         let request = ProbeRequest {
@@ -82,7 +96,9 @@ pub fn agent_event_update_preview(db: &Database, request: Value) -> AgentEventUp
             payload: request.payload,
         };
         let patch = parse_effective_payload(&request)?;
-        db.with_read_transaction(|conn| preview_in_snapshot(conn, &request, &patch))
+        db.with_read_transaction(|conn| {
+            preview_in_snapshot(conn, &request, &patch, approval_enabled)
+        })
     })();
     result.unwrap_or(Denied {
         reason: AgentEventWriteDenial::InvalidInput,
@@ -93,6 +109,7 @@ fn preview_in_snapshot(
     conn: &Connection,
     request: &ProbeRequest,
     patch: &AgentEventUpdatePayload,
+    approval_enabled: bool,
 ) -> anyhow::Result<AgentEventUpdatePreviewResult> {
     let project_id = &request.project_id;
     let event_id = &request.event_id;
@@ -145,6 +162,8 @@ fn preview_in_snapshot(
         })
         .collect();
     Ok(Preview {
+        update_approval_enabled: (approval_enabled && classification == NeedsApproval)
+            .then_some(true),
         classification,
         approval_fields,
         touched_fields,
@@ -238,6 +257,100 @@ mod tests {
             "approvedAt": 42,
         }))
         .expect("approval from preview")
+    }
+
+    fn fixed_previews(approval_enabled: bool) -> [AgentEventUpdatePreviewResult; 3] {
+        let db = fixture();
+        seed(
+            &db,
+            "UPDATE events SET created_at='2026-01-01 00:00:00', updated_at='2026-01-01 00:00:00'",
+        );
+        seed(
+            &db,
+            "UPDATE narrative_field_authority SET explicit_lock = 1
+             WHERE entity_id = 'author' AND field_path = '/note'",
+        );
+        [
+            ("ai", json!({"title": "New"})),
+            ("author", json!({"title": "New"})),
+            ("author", json!({"note": "New"})),
+        ]
+        .map(|(event, patch)| {
+            agent_event_update_preview_gated(
+                &db,
+                json!({"projectId": "p", "eventId": event, "payload": patch}),
+                approval_enabled,
+            )
+        })
+    }
+
+    #[test]
+    fn update_approval_item_is_added_only_for_needs_approval_when_gate_is_open() {
+        for (result, classification) in fixed_previews(true)
+            .into_iter()
+            .zip(["allow", "needs-approval", "locked"])
+        {
+            let wire = serde_json::to_value(result).expect("preview");
+            assert_eq!(wire["classification"], classification);
+            assert_eq!(
+                wire.get("updateApprovalEnabled"),
+                (classification == "needs-approval").then_some(&Value::Bool(true))
+            );
+        }
+    }
+
+    #[test]
+    fn update_approval_item_is_absent_when_gate_is_closed() {
+        let expected = [
+            r#"{"status":"preview","classification":"allow","approvalFields":[],"touchedFields":[{"eventId":"ai","path":"/title"}],"eventVersion":3,"eventFingerprint":"sha256:55367fe6f8bab982631889e4375d4b29414c34632231a5eb6fc7004a95863fd2","eventTitle":"AI event","plannedState":{"fields":[{"path":"/title","before":"AI event","after":"New","derived":false}]}}"#,
+            r#"{"status":"preview","classification":"needs-approval","approvalFields":[{"eventId":"author","path":"/title"}],"touchedFields":[{"eventId":"author","path":"/title"}],"eventVersion":7,"eventFingerprint":"sha256:314027368e34f511e55a17aed8e20c1d76fb32d215674ba6a1fe5bae8ad1207f","eventTitle":"Departure","plannedState":{"fields":[{"path":"/title","before":"Departure","after":"New","derived":false}]}}"#,
+            r#"{"status":"preview","classification":"locked","approvalFields":[],"touchedFields":[{"eventId":"author","path":"/note"}],"eventVersion":7,"eventFingerprint":"sha256:314027368e34f511e55a17aed8e20c1d76fb32d215674ba6a1fe5bae8ad1207f","eventTitle":"Departure","plannedState":{"fields":[{"path":"/note","before":"Original note","after":"New","derived":false}]}}"#,
+        ];
+        for (result, wire) in fixed_previews(false).into_iter().zip(expected) {
+            assert_eq!(serde_json::to_string(&result).expect("preview"), wire);
+        }
+    }
+
+    #[test]
+    fn update_approval_item_and_write_gate_read_the_same_constant() {
+        use crate::agent_writes::{
+            agent_event_update_with_authority_impl, agent_event_update_with_request_impl,
+            tests::renderer_agent_context, AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,
+        };
+
+        let db = fixture();
+        let before = event_update_state(&db, "author");
+        let patch = json!({"title": "New"});
+        let result = preview(&db, "author", &patch);
+        assert_eq!(result["classification"], "needs-approval");
+        let mut payload = writer_payload("author", 7, patch);
+        payload.human_approval = Some(approval("author", &result));
+        let closed = "event update approval is closed";
+        let internal = agent_event_update_with_request_impl(&db, payload.clone(), None, None)
+            .expect_err("approval requires an interactive context");
+        assert_eq!(event_update_state(&db, "author"), before);
+        let write = agent_event_update_with_authority_impl(
+            &db,
+            payload.clone(),
+            renderer_agent_context("preview-test", "preview-test:event"),
+        );
+        if AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED {
+            assert_eq!(result["updateApprovalEnabled"], true);
+            assert!(!internal.to_string().contains(closed));
+            write.expect("interactive approval accepted");
+        } else {
+            assert!(result.get("updateApprovalEnabled").is_none());
+            assert!(internal.to_string().contains(closed));
+            assert!(write.expect_err("closed gate").to_string().contains(closed));
+            assert_eq!(event_update_state(&db, "author"), before);
+            let denied =
+                write_event_update_for_preview_test(&db, payload.clone(), "preview-test", false)
+                    .expect_err("closed gate");
+            assert!(denied.to_string().contains(closed));
+            assert_eq!(event_update_state(&db, "author"), before);
+            write_event_update_for_preview_test(&db, payload, "preview-test", true)
+                .expect("interactive approval accepted");
+        }
     }
 
     fn fields_for(event: &str, paths: &[&str]) -> Value {

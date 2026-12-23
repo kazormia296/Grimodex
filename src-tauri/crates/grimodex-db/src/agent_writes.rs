@@ -10258,7 +10258,7 @@ fn validate_event_update_references(
     Ok(())
 }
 
-const AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED: bool = false;
+pub(crate) const AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED: bool = false;
 
 fn agent_event_update_with_request_and_authority_impl(
     db: &Database,
