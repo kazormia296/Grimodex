@@ -2280,7 +2280,7 @@ export function createChatTurnStoreActions(
           if (ticket.attempt > MAX_RATE_LIMIT_RETRIES || captureCleanupFailed) {
             ticket.cancel();
             set({ error: msg });
-          } else ticket.schedule();
+          } else ticket.schedule(msg);
           return;
         } else if (kind === "network") {
           toast.error(i18next.t("chat.networkError"));

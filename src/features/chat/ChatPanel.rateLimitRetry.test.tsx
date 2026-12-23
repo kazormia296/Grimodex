@@ -217,6 +217,7 @@ const stop = () =>
   });
 const advance = (ms = 10_000) =>
   act(async () => {
+    await vi.dynamicImportSettled();
     await vi.advanceTimersByTimeAsync(ms);
   });
 const move = (activeSessionId: string, activeProjectId = "p") =>
@@ -274,6 +275,107 @@ describe.each(["http", "cli"] as const)("再送の取り消し（%s）", (transp
     );
     expect(editor().getText()).toBe("");
     expect(state().isRateLimitRetryPending).toBe(false);
+  });
+});
+
+describe("再送処理の読込み", () => {
+  afterEach(async () => {
+    // 次の doMock を登録する前に解除を反映する。
+    vi.doUnmock("@/application/chat/chatRateLimitRetryRun");
+    await import("@/application/chat/chatRateLimitRetryRun");
+  });
+
+  it.each([
+    "停止",
+    "会話",
+    "project-load",
+    "window-close",
+    "新規送信",
+  ] as const)("読込み中の%sを完了後も反映する", async (boundary) => {
+    const pending = gate();
+    const loading = vi.fn();
+    vi.doMock("@/application/chat/chatRateLimitRetryRun", async (original) => {
+      loading();
+      await pending.promise;
+      if (boundary === "新規送信") throw new Error("load");
+      return original();
+    });
+    const send = setup();
+    await wait(send);
+    try {
+      await vi.waitFor(() => expect(loading).toHaveBeenCalledOnce());
+      expect(state().isRateLimitRetryPending).toBe(true);
+      if (boundary === "停止") await stop();
+      else if (boundary === "会話") {
+        move("s2");
+        expect(editor().isEmpty).toBe(true);
+        expect(saved()).toBe(A);
+        move("s1");
+      } else if (boundary === "新規送信") {
+        type(B);
+        await sendClick();
+      } else {
+        if (boundary === "window-close") cleanup();
+        await act(async () => {
+          leases.push(await acquire(boundary));
+        });
+        if (boundary === "window-close") expect(saved()).toBe(A);
+      }
+      expect(state().isRateLimitRetryPending).toBe(false);
+    } finally {
+      pending.release();
+      await vi.dynamicImportSettled();
+    }
+    await advance();
+    expect(send).toHaveBeenCalledTimes(boundary === "新規送信" ? 2 : 1);
+    if (boundary !== "window-close") expect(editor().getText()).toBe(A);
+    expect(state().error).toBeNull();
+  });
+
+  it.each([9_999, 10_000])(
+    "%i ms で読込みを終え、予約時刻で送信を判定する",
+    async (ms) => {
+      const pending = gate();
+      vi.doMock(
+        "@/application/chat/chatRateLimitRetryRun",
+        async (original) => {
+          await pending.promise;
+          return original();
+        },
+      );
+      const send = setup();
+      await wait(send);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+        pending.release();
+        await vi.dynamicImportSettled();
+      });
+      expect(send).toHaveBeenCalledOnce();
+      await advance(1);
+      if (ms < 10_000) {
+        expect(send).toHaveBeenCalledTimes(2);
+      } else {
+        expect(send).toHaveBeenCalledOnce();
+        expect(state().error).toBe("429");
+        expect(editor().getText()).toBe(A);
+      }
+    },
+  );
+
+  it("読込み失敗で 429 を表示し本文を一度戻す", async () => {
+    vi.doMock("@/application/chat/chatRateLimitRetryRun", () => {
+      throw new Error("load");
+    });
+    const send = setup();
+    await submit(send);
+    await rateLimit(send);
+    await act(async () => vi.dynamicImportSettled());
+    expect(state().error).toBe("429");
+    expect(state().isRateLimitRetryPending).toBe(false);
+    expect(state().messages).toEqual(history);
+    expect(editor().getText()).toBe(A);
+    await advance();
+    expect(send).toHaveBeenCalledOnce();
   });
 });
 

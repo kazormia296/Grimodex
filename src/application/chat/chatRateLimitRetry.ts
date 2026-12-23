@@ -7,18 +7,17 @@ import type { TurnControl } from "@/features/chat/turn/turnCoordinator";
 import { isPreparingChatSwitch } from "@/features/timelapse/genesisQuiescence";
 import { getTreeProjectId } from "@/features/tree/treeProjection";
 import { subscribeCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import type { createRetryRun } from "./chatRateLimitRetryRun";
 import { isCapturedWorkspaceCurrent } from "./chatSessionAuthority";
 import type { ChatState } from "./chatStoreTypes";
 import type { ChatTurnStoreActionCompositionPorts } from "./chatTurnStoreActions";
 
 type Options = NonNullable<Parameters<ChatState["sendMessage"]>[2]>;
 
-export function createChatRateLimitRetry({
-  get,
-  set,
-  subscribe,
-  turnRuntime,
-}: ChatTurnStoreActionCompositionPorts) {
+export function createChatRateLimitRetry(
+  ports: ChatTurnStoreActionCompositionPorts,
+) {
+  const { get, set, subscribe } = ports;
   let pending:
     | { cancel: (stopping?: boolean) => boolean; detach(): void }
     | undefined;
@@ -36,11 +35,8 @@ export function createChatRateLimitRetry({
     const attempt = (options?._rateLimitRetry ?? 0) + 1;
     const admitted = canScheduleQuiescenceMutation();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let started = false;
-    let saved = false;
-    let accepted = false;
+    let retry: ReturnType<typeof createRetryRun> | undefined;
     let returned = false;
-    let awaitingCapture = false;
     // 対象を移った回の保存判定が終わるまで、停止では札だけを外す。
     let decidingPreservation = true;
     let cancelled = false;
@@ -57,7 +53,7 @@ export function createChatRateLimitRetry({
       canScheduleQuiescenceMutation() &&
       !isPreparingChatSwitch();
     const restore = () => {
-      if (returned || saved || !sessionId) return false;
+      if (returned || !sessionId) return false;
       returned = true;
       try {
         return options?._onCliNoResponse?.(sessionId, { text }) ?? false;
@@ -79,14 +75,10 @@ export function createChatRateLimitRetry({
     };
     const cancel = (stopping = false) => {
       if (!current()) return false;
+      if (retry) return retry.cancel(stopping);
       cancelled = true;
-      awaitingCapture =
-        started &&
-        !!turnRuntime.coordinator.current()?.preTransportAdmissionPending;
       release();
-      if (started && !stopping) get().stopGeneration();
-      if (decidingPreservation || awaitingCapture) return false;
-      return restore();
+      return !decidingPreservation && restore();
     };
     const ticket = { cancel, detach };
     const check = () => {
@@ -102,42 +94,6 @@ export function createChatRateLimitRetry({
     // 受付前に次の 429 が届いたときも、本文は新しい札だけが持つ。
     pending?.detach();
     pending = ticket;
-    const run = async () => {
-      if (!current()) return;
-      if (!allowed() || get().isStreaming) {
-        cancel();
-        return;
-      }
-      started = true;
-      try {
-        await get().sendMessage(text, instruction, {
-          ...options,
-          _rateLimitRetry: attempt,
-          _retryTurn: {
-            current: () => !cancelled && (current() || accepted) && allowed(),
-            saved: () => {
-              saved = true;
-            },
-            aborted: () => {
-              if (accepted) restore();
-            },
-          },
-          _onAccepted: () => {
-            if (!current()) return;
-            accepted = true;
-            // 同期通知からの停止も、transport の開始前はこの札で受ける。
-            try {
-              set({ isRateLimitRetryPending: false });
-              if (current()) options?._onAccepted?.();
-            } finally {
-              if (current()) detach();
-            }
-          },
-        });
-      } finally {
-        if (!accepted && (awaitingCapture || release())) restore();
-      }
-    };
     return {
       release,
       cancel,
@@ -146,14 +102,33 @@ export function createChatRateLimitRetry({
         if (cancelled) restore();
       },
       attempt,
-      schedule: () => {
+      schedule: (error: string) => {
         if (!current()) return;
         if (!admitted || !sameTarget() || !canScheduleQuiescenceMutation()) {
           cancel();
           return;
         }
+        const fail = () => {
+          if (!current()) return;
+          detach();
+          set({ isRateLimitRetryPending: false, error });
+          restore();
+        };
+        // 読込みは待ち時間内だけ。送信開始は timer の同期判定から動かさない。
+        void import("./chatRateLimitRetryRun").then(({ createRetryRun }) => {
+          if (!current()) return;
+          retry = createRetryRun(
+            ports,
+            { attempt, current, allowed, detach, release, restore },
+            text,
+            instruction,
+            options,
+          );
+        }, fail);
         timer = setTimeout(() => {
-          void run().catch(() => {});
+          if (!current()) return;
+          if (!retry) return fail();
+          void retry.run().catch(() => {});
         }, 10_000);
         set({ isRateLimitRetryPending: true });
       },

@@ -392,6 +392,7 @@ it.each(["上限", "会話の変更"])(
     const count = end === "上限" ? 3 : 0;
     for (let attempt = 0; attempt < count; ++attempt) {
       expect(notify).not.toHaveBeenCalled();
+      await vi.dynamicImportSettled();
       await vi.advanceTimersByTimeAsync(10_000);
     }
     expect(notify).toHaveBeenCalledExactlyOnceWith("s1", { text: "質問A" });
@@ -411,6 +412,7 @@ it("CLI の 429 の上限で終わり、入力欄への戻しが断られた時�
     _onAccepted: vi.fn(),
   });
   for (let attempt = 0; attempt < 3; ++attempt) {
+    await vi.dynamicImportSettled();
     await vi.advanceTimersByTimeAsync(10_000);
   }
   expect(notify).toHaveBeenCalledExactlyOnceWith("s1", { text: "質問A" });
@@ -599,6 +601,7 @@ it("CLI の 429 の上限で終わる回で、待つ間に入力欄へ新しい�
     editor.commands.insertContent("質問B");
   });
   for (let attempt = 0; attempt < 3; ++attempt) {
+    await vi.dynamicImportSettled();
     await vi.advanceTimersByTimeAsync(10_000);
   }
   expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(4);

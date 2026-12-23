@@ -2319,6 +2319,7 @@ describe("useChatStore", () => {
           await useChatStore.getState().sendMessage("質問A", undefined, {
             _onCliNoResponse: restore,
           });
+          await vi.dynamicImportSettled();
           await vi.advanceTimersByTimeAsync(10_000);
           expect(captures).toBe(2);
           getActiveTurnStopper()!.stop();

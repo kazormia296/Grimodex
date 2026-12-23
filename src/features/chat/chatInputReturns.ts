@@ -1,3 +1,4 @@
+import { registerChatInputReturnFlush } from "@/lib/activeTurnStopRegistry";
 import { resolveScopeSessionKey } from "./chatScope";
 import {
   chatInputDraftKey,
@@ -188,7 +189,7 @@ export function receiveChatInputReturns(input: {
   if (changed && field) input.write?.(field);
 }
 
-export function flushUnboundChatInputReturns() {
+registerChatInputReturnFlush(() => {
   for (const key of returns.keys()) {
     if (listeners.has(key)) continue;
     receiveChatInputReturns({
@@ -200,4 +201,4 @@ export function flushUnboundChatInputReturns() {
       },
     });
   }
-}
+});

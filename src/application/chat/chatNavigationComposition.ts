@@ -1,4 +1,3 @@
-import { flushUnboundChatInputReturns } from "@/features/chat/chatInputReturns";
 import type { ChatState } from "./chatStoreTypes";
 import { isChatAuthorityMutationBlocked } from "./chatScopeStoreActions";
 import {
@@ -6,7 +5,10 @@ import {
   setChatSceneTransitionBlocker,
 } from "@/lib/chatNavigationGuard";
 import { registerSceneAuthorityCommitSink } from "@/application/tree/sceneAuthorityRegistry";
-import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import {
+  flushUnboundChatInputReturns,
+  registerActiveTurnStopper,
+} from "@/lib/activeTurnStopRegistry";
 
 type ChatNavigationState = Pick<
   ChatState,
@@ -44,7 +46,7 @@ export function installChatNavigationBlockers(input: {
     isActive: () => input.getState().isStreaming,
     cancelPendingRetry: () => {
       input.getState().cancelRateLimitRetry?.();
-      flushUnboundChatInputReturns();
+      flushUnboundChatInputReturns?.();
     },
     stop: (cause) => input.getState().stopGeneration(cause),
   });
