@@ -208,6 +208,8 @@ interface CodexState {
    * 保持する。pendingEntryId（外部からの一発選択要求）とは別物。
    */
   selectedEntry: CodexEntry | null;
+  /** 選択時の行を起点に、照合できた書込みの通知で進める。 */
+  selectedActionBase: CodexEntry | null;
   setSelectedEntry: (entry: CodexEntry | null) => void;
   /**
    * Codex panel の wide mode 用 phase preview。entry id → phase id (`__base__` or実際の phase id)。
@@ -421,7 +423,7 @@ async function refreshPendingSelectedRow(
   if (!stillPending()) return;
   const clearSelection = () => {
     if (source === "exhausted" && !hasExternalEditConflictForId(selectedId)) {
-      useCodexStore.setState({ selectedEntry: null });
+      useCodexStore.setState({ selectedEntry: null, selectedActionBase: null });
     }
   };
   const start = entryCount(selectedId);
@@ -616,6 +618,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   isLoading: false,
   pendingEntryId: null,
   selectedEntry: null,
+  selectedActionBase: null,
   setSelectedEntry: (entry) => {
     const current = get().selectedEntry;
     if (
@@ -625,7 +628,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     ) {
       return;
     }
-    set({ selectedEntry: entry });
+    set({ selectedEntry: entry, selectedActionBase: entry });
     if (entry && isEntryUnverified(entry.id)) {
       void get().loadEntries({ afterWrite: () => true });
     }
@@ -1420,6 +1423,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           baseVersion: before.version,
         });
         if (deletionReceipt) stopHistoryLinking(authority.projectId, id);
+        else if (isCurrentMutationAuthority(authority))
+          toast.info(i18next.t("editor.semanticLink.deletedEntry"));
         recordWrite(id);
         await get().loadEntries();
         removeDeletedTarget();
@@ -1531,6 +1536,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       filterType: null,
       pendingEntryId: null,
       selectedEntry: null,
+      selectedActionBase: null,
       previewPhaseByEntry: {},
       isLoading: false,
     });

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   act,
   cleanup,
@@ -16,6 +16,10 @@ import { useCodexStore } from "./codexStore";
 import type { CodexEntry } from "./api";
 import { projectCodexWrite } from "@/features/agent-writes/codex";
 import { announceOwnWrite } from "./announceOwnWrite";
+import {
+  getCurrentWorkspaceIdentity,
+  setCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { readCodexPhasesForTrash } from "@/features/trash-bin/codexPhaseSnapshot";
@@ -37,6 +41,7 @@ const { listEntriesMock, invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
 }));
 
+vi.unmock("@tanstack/react-virtual");
 vi.mock("@/db/client", async () => {
   const { codexEntries } = await import("@/db/schema");
   return {
@@ -184,6 +189,7 @@ beforeEach(() => {
   previousProjectId = getLoadedProjectId();
   publishCurrentProjectId(PROJECT_ID);
   useCodexStore.getState().resetForProject();
+  useCodexStore.getState().setSort("category");
   useTabStore.setState(useTabStore.getInitialState());
 });
 
@@ -365,7 +371,160 @@ it.each(["親の解除", "取り消し", "やり直し"])(
   },
 );
 
-it("更新の取り消しを一覧に反映した後、詳細欄から削除する", async () => {
+describe.each(["詳細欄の削除", "キーでの削除", "種類変更", "詳細欄の種類変更"])(
+  "%s",
+  (action) => {
+    it.each([
+      ["自分の版を使う", false, true],
+      ["一覧の更新と区別する", true, false],
+      ["連続しない版を断る", true, true],
+    ] as const)("%s", async (_, external, removeParent) => {
+      const parent = { ...listed, id: "parent", name: "親" };
+      row.parentId = parent.id;
+      listEntriesMock.mockImplementation(async () => [{ ...row }, parent]);
+      render(<CodexManagementPanel />);
+      await userEvent.click(await card());
+      await userEvent.click(screen.getByTestId("detail-tab-relations"));
+      if (external) row = { ...row, name: "外の名前", version: 5 };
+      if (removeParent) {
+        await userEvent.click(
+          screen.getByTitle(i18next.t("codex.relation.removeParent")),
+        );
+        expect(writes()).toMatchObject([
+          { parentId: "", baseVersion: external ? 5 : 4 },
+        ]);
+        expect(row.parentId).toBeNull();
+      } else {
+        await act(() => useCodexStore.getState().loadEntries());
+      }
+      expect(useCodexStore.getState().entries[0]).toEqual(row);
+      const baseVersion = external ? 4 : 5;
+      if (action.endsWith("種類変更")) {
+        if (action === "種類変更") {
+          fireEvent.contextMenu(await card());
+          fireEvent.click(screen.getByTestId("entry-context-menu-change-type"));
+          await userEvent.click(
+            screen.getByTestId("entry-context-menu-type-location"),
+          );
+        } else {
+          await userEvent.click(screen.getByTestId("codex-detail-type"));
+          await userEvent.click(
+            within(screen.getByRole("listbox")).getByText(
+              i18next.t("codex.location"),
+            ),
+          );
+        }
+        expect(writes().filter((write) => write.typeSlug)).toMatchObject([
+          { typeSlug: "location", baseVersion },
+        ]);
+        expect(row.type).toBe(external ? "character" : "location");
+      } else {
+        if (action === "詳細欄の削除") {
+          await userEvent.click(screen.getByTestId("codex-detail-delete"));
+        } else {
+          screen.getByTestId("detail-tab-relations").focus();
+          fireEvent.keyDown(document, { key: "Delete" });
+        }
+        await userEvent.click(confirm());
+        expect(
+          invokeMock.mock.calls.filter(([cmd]) => cmd === "codex_delete"),
+        ).toMatchObject([["codex_delete", { payload: { baseVersion } }]]);
+        expect(exists).toBe(external);
+        expect(captureCodexDeletion).toHaveBeenCalledTimes(external ? 0 : 1);
+      }
+      if (external) {
+        expect(toast.error).toHaveBeenCalledWith(
+          i18next.t("codex.store.editConflict"),
+        );
+        expect(useCodexStore.getState().selectedEntry?.id).toBe(ENTRY_ID);
+        expect(row.name).toBe("外の名前");
+      } else {
+        expect(toast.error).not.toHaveBeenCalled();
+      }
+    });
+  },
+);
+
+it.each(["作品", "作業場所"])("%sの異なる通知を区別する", async (scope) => {
+  await selectCurrent();
+  const workspace = getCurrentWorkspaceIdentity();
+  const name = screen.getByTestId("codex-detail-name");
+  fireEvent.change(name, { target: { value: TYPED_NAME } });
+  row = entryRow("外の名前", 5);
+  try {
+    if (scope === "作品") publishCurrentProjectId("other");
+    else setCurrentWorkspaceIdentity({ path: "/other", openRevision: 2 });
+    act(() => announceOwnWrite("codex", ENTRY_ID, row.version));
+  } finally {
+    publishCurrentProjectId(PROJECT_ID);
+    setCurrentWorkspaceIdentity(workspace);
+  }
+  await act(() => useCodexStore.getState().loadEntries());
+  expect(name).toHaveValue(TYPED_NAME);
+  fireEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: 4 }),
+  });
+  expect(name).toHaveValue(TYPED_NAME);
+  expect(exists).toBe(true);
+});
+
+it.each(["キー", "右クリック"])(
+  "%sで一覧の行を改名し、選択時の版で削除を照合する",
+  async (route) => {
+    await selectCurrent();
+    row = entryRow("外の名前", 5);
+    await act(() => useCodexStore.getState().loadEntries());
+    if (route === "キー") {
+      (await card()).focus();
+      startRename();
+    } else {
+      fireEvent.contextMenu(await card());
+      fireEvent.click(screen.getByTestId("entry-context-menu-rename"));
+    }
+    const input = document.activeElement as HTMLInputElement;
+    expect(input).toHaveValue("外の名前");
+    await enterName(input, TYPED_NAME);
+    expect(writes()).toMatchObject([{ name: TYPED_NAME, baseVersion: 5 }]);
+    expect(row.name).toBe(TYPED_NAME);
+    await userEvent.click(screen.getByTestId("codex-detail-delete"));
+    await userEvent.click(confirm());
+    expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+      payload: expect.objectContaining({ baseVersion: 4 }),
+    });
+    expect(exists).toBe(true);
+    expect(captureCodexDeletion).not.toHaveBeenCalled();
+  },
+);
+
+it("要約の保存が返した版で削除を照合する", async () => {
+  await selectCurrent();
+  fireEvent.change(screen.getByTestId("codex-detail-summary"), {
+    target: { value: "入力中" },
+  });
+  const invoke = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    const result = await invoke(command, args);
+    if (command === "codex_update") row = entryRow("外の名前", 6);
+    return result;
+  });
+  await act(() => flushAllAutoSaves());
+  expect(writes()).toMatchObject([{ summary: "入力中", baseVersion: 4 }]);
+  expect(useCodexStore.getState().entries[0].version).toBe(6);
+  await userEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: 5 }),
+  });
+  expect(toast.error).toHaveBeenCalledWith(
+    i18next.t("codex.store.editConflict"),
+  );
+  expect(exists).toBe(true);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+});
+
+it("更新を取り消した項目を選び直して削除する", async () => {
   await projectCodexWrite(
     "update_codex_entry",
     PROJECT_ID,
@@ -376,6 +535,18 @@ it("更新の取り消しを一覧に反映した後、詳細欄から削除す�
   );
   await selectCurrent();
   await act(() => useGlobalHistoryStore.getState().undo());
+  expect(await card()).toHaveTextContent(OLD_NAME);
+  await userEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: 4 }),
+  });
+  expect(toast.error).toHaveBeenCalledWith(
+    i18next.t("codex.store.editConflict"),
+  );
+  expect(exists).toBe(true);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+  await userEvent.click(await card());
   expect(screen.getByTestId("codex-detail-name")).toHaveValue(OLD_NAME);
   await userEvent.click(screen.getByTestId("codex-detail-delete"));
   await userEvent.click(confirm());
@@ -529,12 +700,17 @@ it.each(["改名", "削除"])(
   },
 );
 
-it("既に無い項目は選択とタブを閉じ、控えと履歴を作らない", async () => {
+it("削除済みを知らせて選択とタブを閉じる", async () => {
+  const info = vi.spyOn(toast, "info").mockReturnValue(0);
   useTabStore.getState().openCodexTab(ENTRY_ID);
   await selectCurrent();
   fireEvent.keyDown(document, { key: "Delete" });
   exists = false;
   await userEvent.click(confirm());
+  expect(info).toHaveBeenCalledWith(
+    i18next.t("editor.semanticLink.deletedEntry"),
+  );
+  expect(toast.error).not.toHaveBeenCalled();
   expect(useCodexStore.getState().selectedEntry).toBeNull();
   expect(useTabStore.getState().tabs.map((tab) => tab.nodeId)).not.toContain(
     ENTRY_ID,
@@ -596,6 +772,74 @@ it.each(["折りたたみ", "絞り込み"])(
     expect(writes()).toEqual([]);
   },
 );
+
+it.each(["折りたたみ", "絞り込み", "分類変更"])(
+  "%sで改名を閉じて別の行を操作する",
+  async (mode) => {
+    const next = {
+      ...listed,
+      id: "other",
+      type: "location",
+      name: "別の項目",
+      tagsCache: '["街"]',
+    };
+    listEntriesMock.mockResolvedValue([listed, next]);
+    const input = await startRenameFromRow();
+    await enterName(input, TYPED_NAME);
+    expect(input).toHaveValue(TYPED_NAME);
+    expect(toast.error).toHaveBeenCalledWith(
+      i18next.t("codex.store.editConflict"),
+    );
+    if (mode === "分類変更") row.type = "location";
+    act(() => useCodexStore.setState({ entries: [{ ...row }, next] }));
+    const toggle = screen.getByTestId(
+      mode === "絞り込み"
+        ? "codex-tag-filter-街"
+        : "codex-category-group-character",
+    );
+    await userEvent.click(toggle);
+    expect(input).not.toBeInTheDocument();
+    if (mode === "絞り込み") await userEvent.click(toggle);
+    const other = screen.getByTestId(`codex-entry-${next.id}`);
+    await userEvent.click(other);
+    fireEvent.keyDown(document, { key: "Delete" });
+    expect(confirm()).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: i18next.t("common.cancel") }),
+    );
+    other.focus();
+    const otherInput = startRename();
+    expect(otherInput).toHaveValue(next.name);
+    fireEvent.keyDown(otherInput, { key: "Escape" });
+    if (mode === "折りたたみ") await userEvent.click(toggle);
+    await userEvent.click(await card());
+    const reopened = startRename();
+    expect(reopened).toHaveValue(TYPED_NAME);
+    expect(writes()).toMatchObject([{ name: TYPED_NAME, baseVersion: 3 }]);
+    await enterName(reopened, "別の入力");
+    expect(writes()[1]).toMatchObject({ name: "別の入力", baseVersion: 3 });
+    expect(row.name).toBe(NEW_NAME);
+  },
+);
+
+it("スクロールで改名を閉じて次の行を改名する", async () => {
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(104);
+  useCodexStore.getState().setSort("created");
+  const others = Array.from({ length: 20 }, (_, i) => ({
+    ...listed,
+    id: `other-${i}`,
+    name: `項目${i}`,
+  }));
+  listEntriesMock.mockResolvedValue([listed, ...others]);
+  const input = await startRenameFromRow();
+  await enterName(input, TYPED_NAME);
+  const scroller = input.closest(".overflow-y-auto")!;
+  fireEvent.scroll(scroller, { target: { scrollTop: 52 * 18 } });
+  expect(input).not.toBeInTheDocument();
+  await userEvent.click(screen.getByTestId("codex-entry-other-18"));
+  expect(startRename()).toHaveValue(others[18].name);
+  expect(writes()).toMatchObject([{ name: TYPED_NAME, baseVersion: 3 }]);
+});
 
 it("複製には保存済みの名前と概要を使う", async () => {
   row.summary = "新しい概要";
