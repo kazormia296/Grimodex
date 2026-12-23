@@ -355,6 +355,7 @@ type CoMentionEntity = {
 
 /**
  * Resolve directed subject/object from conservative Japanese patterns.
+ * 有向の関係は「object（to）は subject（from）の〈表の名前〉」「subject は object の〈裏の名前〉」と読む。
  * Requires a relation-asserting copula after the label so action/case particles
  * like 「父を殺した」「師匠に会った」 do not become Relations.
  */
@@ -389,8 +390,8 @@ function resolveDirectedEndpoints(
     return false;
   };
 
-  if (tryOrder(left, right)) return { subject: left, object: right };
-  if (tryOrder(right, left)) return { subject: right, object: left };
+  if (tryOrder(left, right)) return { subject: right, object: left };
+  if (tryOrder(right, left)) return { subject: left, object: right };
   return null;
 }
 
@@ -5657,11 +5658,47 @@ export async function reviseCodexStructureProposal(args: {
   });
 }
 
+/** Call only from inside the mutation queue of `proposalId`. */
+async function appendAlreadySatisfiedDecisionUnderLock(
+  proposalId: string,
+  scope: ReviewEditScope,
+): Promise<void> {
+  const latest = useCodexStructureExtractionStore.getState().projection;
+  if (!reviewEditScopeMatches(latest, scope) || !latest) return;
+  const current = latest.relationProposals.find(
+    (item) => item.proposalId === proposalId,
+  );
+  if (
+    current?.applicability !== "already-satisfied" ||
+    !current.revisionId ||
+    current.application
+  ) {
+    return;
+  }
+  await appendDecision({
+    runId: latest.runId,
+    projectId: latest.projectId,
+    proposalId: current.proposalId,
+    revisionId: current.revisionId,
+    decision: "deferred",
+    decisionJson: {
+      reason: "already-satisfied",
+      existingRelationRef: current.existingRelationRef ?? null,
+    },
+    createdBy: CODEX_STRUCTURE_LEASE_OWNER,
+  });
+}
+
 async function persistNewlySatisfiedRelationDecisions(
   before: CodexStructureExtractionReviewProjection,
   after: CodexStructureExtractionReviewProjection,
+  options?: {
+    /** Proposal IDs whose mutation queue is already held by the caller. */
+    readonly alreadyLockedProposalIds?: readonly string[];
+  },
 ): Promise<void> {
   const scope = captureReviewEditScope(after);
+  const alreadyLocked = new Set(options?.alreadyLockedProposalIds ?? []);
   for (const relation of after.relationProposals) {
     if (
       relation.applicability !== "already-satisfied" ||
@@ -5675,35 +5712,20 @@ async function persistNewlySatisfiedRelationDecisions(
     if (previous?.applicability === "already-satisfied") continue;
 
     // Relation auto-decision must share the proposal mutation queue with
-    // revise/swap/decide. Failures must not reject the parent Entity edit —
-    // Entity revision is already committed on Native.
+    // revise/swap/decide. A Relation's own edit already holds that queue, so
+    // its decision is recorded in place. Failures must not reject the parent
+    // edit — its revision is already committed on Native.
     try {
-      await enqueueProposalEdit(relation.proposalId, async () => {
-        const latest = useCodexStructureExtractionStore.getState().projection;
-        if (!reviewEditScopeMatches(latest, scope) || !latest) return;
-        const current = latest.relationProposals.find(
-          (item) => item.proposalId === relation.proposalId,
+      if (alreadyLocked.has(relation.proposalId)) {
+        await appendAlreadySatisfiedDecisionUnderLock(
+          relation.proposalId,
+          scope,
         );
-        if (
-          current?.applicability !== "already-satisfied" ||
-          !current.revisionId ||
-          current.application
-        ) {
-          return;
-        }
-        await appendDecision({
-          runId: latest.runId,
-          projectId: latest.projectId,
-          proposalId: current.proposalId,
-          revisionId: current.revisionId,
-          decision: "deferred",
-          decisionJson: {
-            reason: "already-satisfied",
-            existingRelationRef: current.existingRelationRef ?? null,
-          },
-          createdBy: CODEX_STRUCTURE_LEASE_OWNER,
-        });
-      });
+      } else {
+        await enqueueProposalEdit(relation.proposalId, () =>
+          appendAlreadySatisfiedDecisionUnderLock(relation.proposalId, scope),
+        );
+      }
     } catch {
       await resyncReviewAfterEditFailure(scope);
     }
@@ -5977,7 +5999,9 @@ export async function reviseCodexStructureRelation(args: {
     });
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
-      await persistNewlySatisfiedRelationDecisions(before, after);
+      await persistNewlySatisfiedRelationDecisions(before, after, {
+        alreadyLockedProposalIds: [args.proposalId],
+      });
     }
   });
 }
@@ -6039,7 +6063,9 @@ export async function swapCodexStructureRelationEndpoints(args: {
     });
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
-      await persistNewlySatisfiedRelationDecisions(before, after);
+      await persistNewlySatisfiedRelationDecisions(before, after, {
+        alreadyLockedProposalIds: [args.proposalId],
+      });
     }
   });
 }

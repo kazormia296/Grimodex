@@ -198,3 +198,8 @@ release は冪等で、**終了の証拠は `released === true`（`activeOwnSave
 - codex／snippet の hold が重なるか：同じ instance の `saveFn` は `useAutoSave` の単一 drain（`useAutoSave.ts:357`）が直列に呼ぶので重ならない。別 instance（unmount の flush と新しい mount の保存）の間は重なりうるが、recorder の規則（最新の hold が step を受け release は FIFO、A12）と、release を writer の内側にも置く形で受ける（重なりの実機の確認はしていない）。
 - replay／export の実機の見え方（再生は最新の snapshot 以降の step だけを使うように読める。§8-7）。時刻と sequence の逆転を `frameProducer`／`exportTimelapse` が前提にしていないか。
 - 窓内の OFF→ON（墓標）の後、editor の accumulator が閉じるまで履歴が戻らないこと（既存の性質の延長。§8-3）。
+
+## 追補：起動 JS の上限（本文提案の採否の照合）
+
+- 起動 JS の gzip 上限を 1,246,099 B から 1,246,421 B に上げる。実測は基点 1,246,048 B、候補 1,246,391 B で、超過分 292 B に余り 30 B を足した。挙動と試験を変えずに減らせる案は見当たらなかった。
+- 追記：動的 import の先読みから起動時の JS を外して実測が下がったので、上限は 1,246,099 B に戻した。H2 の累計 7,080 B の記録は残す。

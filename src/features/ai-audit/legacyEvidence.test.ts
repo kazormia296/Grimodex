@@ -561,6 +561,123 @@ describe("legacy AI evidence collection", () => {
     expect(ids("map_stickies")).not.toContain("sticky-user");
   });
 
+  describe("codex entry selection by summary authorship", () => {
+    type Summary = { summary: string | null; model?: string };
+    const humanPm = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "text",
+          text: "Human",
+          marks: [{ type: "authorship", attrs: { source: "human" } }],
+        },
+      ],
+    });
+    const aiPm = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "AI",
+              marks: [{ type: "authorship", attrs: { source: "ai" } }],
+            },
+          ],
+        },
+      ],
+    });
+    const unmarked = {
+      summary: JSON.stringify({
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: "Human" }] },
+        ],
+      }),
+    };
+    const lane = "__lane_summary__";
+    const model = "provider/model";
+    const legacyAi = { summary: "AI", model: lane };
+    const plain = { summary: "Human" };
+    const renamed = { summary: "Renamed", model: lane };
+    const empty = { summary: "", model };
+
+    async function selectedIds(id: string, { summary, model }: Summary) {
+      const scoped = (row: Record<string, unknown>) => ({
+        scopeProjectId: "project-1",
+        row,
+      });
+      const collection = await loadLegacyEvidence("project-1", {
+        querySource: querySource({
+          codex_entries: [
+            scoped({ id, summary, content: humanPm, notes: humanPm }),
+          ],
+          authorship_spans: model
+            ? [scoped({ id: "span", codexEntryId: id, source: "ai", model })]
+            : [],
+        }),
+        assertWorkspaceUnchanged: () => undefined,
+      });
+      const rows = artifactRows(
+        collection.artifacts.find((a) => a.sourceTable === "codex_entries")!
+          .jsonl,
+      );
+      for (const row of rows) expect(row.summary).toBe(summary);
+      return rows.map((row) => row.id);
+    }
+
+    it.each<[string, Summary, Summary, "both" | "neither" | "legacy only"]>([
+      ["ai-mark-without-span", legacyAi, { summary: aiPm }, "both"],
+      [
+        "ai-mark-with-model-span",
+        { summary: "AI", model },
+        { summary: aiPm, model },
+        "both",
+      ],
+      ["plain-with-lane-span", legacyAi, legacyAi, "both"],
+      ["unmarked-document", plain, unmarked, "neither"],
+      ["human-plain-text", plain, plain, "neither"],
+      ["empty-summary", { summary: null }, { summary: "" }, "neither"],
+      ["human-edit", { ...plain, model: lane }, unmarked, "legacy only"],
+      ["rename-with-span", renamed, renamed, "both"],
+      ["rename-without-span", renamed, { summary: "Renamed" }, "legacy only"],
+      ["mcp-clear-with-span", empty, empty, "both"],
+      ["mcp-clear-without-span", empty, { summary: "" }, "legacy only"],
+    ])(
+      "compares legacy and current entries for %s",
+      async (id, legacy, current, selection) => {
+        const legacyIds = await selectedIds(id, legacy);
+        const currentIds = await selectedIds(id, current);
+        expect(legacyIds).toEqual(selection === "neither" ? [] : [id]);
+        expect(currentIds).toEqual(
+          selection === "legacy only" ? [] : legacyIds,
+        );
+      },
+    );
+
+    it("selects a hidden copy that only has the summary AI mark and exports the whole row", async () => {
+      const row = {
+        id: "copy-without-span",
+        summary: aiPm,
+        content: humanPm,
+        notes: "private memo",
+        contextMode: "hidden",
+      };
+      const collection = await loadLegacyEvidence("project-1", {
+        querySource: querySource({
+          codex_entries: [{ scopeProjectId: "project-1", row }],
+          authorship_spans: [],
+        }),
+        assertWorkspaceUnchanged: () => undefined,
+      });
+      const artifact = collection.artifacts.find(
+        (a) => a.sourceTable === "codex_entries",
+      )!;
+      expect(artifactRows(artifact.jsonl)).toEqual([row]);
+    });
+  });
+
   it("limits undo evidence to successful tracked-write surfaces and labels its observation boundary", async () => {
     const collection = await loadLegacyEvidence("project-1", {
       querySource: querySource({

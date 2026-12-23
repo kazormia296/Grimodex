@@ -14,6 +14,10 @@ import {
 } from "./mastraBackgroundConsent.js";
 import { app, BrowserWindow, ipcMain } from "electron";
 import { randomUUID } from "node:crypto";
+import {
+  attachMainEventUpdateApproval,
+  type AgentEventUpdateApproval,
+} from "../shared/humanApprovalGuard.js";
 import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import {
   bindCanonicalAuthorityContext,
@@ -39,6 +43,8 @@ import {
 } from "./agentRunSwitchCoordinator.js";
 import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
+import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
+import { runNativeRead } from "./mastraRead/nativeCall.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -282,6 +288,7 @@ export interface AgentAuthorityCapabilityRecord {
   readonly issuer?: "mastra";
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
+  readonly humanApproval?: AgentEventUpdateApproval;
   /**
    * Main-issued staging id of a `propose_scene_body` capability (D47). The
    * renderer and the model never supply it; bind replaces any payload value.
@@ -508,6 +515,14 @@ export interface PrepareAgentAuthorityCapabilityInput {
   readonly issuer?: "mastra";
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
+  readonly humanApproval?: AgentEventUpdateApproval;
+}
+
+function snapshotHumanApproval(approval: AgentEventUpdateApproval) {
+  const copy = structuredClone(approval);
+  copy.approvedPaths.forEach(Object.freeze);
+  Object.freeze(copy.approvedPaths);
+  return Object.freeze(copy);
 }
 
 /** Builds an inactive capability; activate() issues it and revoke() removes it. */
@@ -522,6 +537,11 @@ export function prepareAgentAuthorityCapability(
   if (!definition || !Number.isSafeInteger(input.ttlMs) || input.ttlMs <= 0) {
     return null;
   }
+  if (
+    input.humanApproval !== undefined &&
+    (input.toolName !== "update_event" || input.origin !== "approval-exchange")
+  )
+    return null;
   const token = randomUUID();
   // D47: every proposal gets its staging id here, at issue time, so the owner can
   // refer to the same id before the renderer runs. The grant shape is unchanged.
@@ -556,6 +576,9 @@ export function prepareAgentAuthorityCapability(
     ...(input.origin ? { origin: input.origin } : {}),
     ...(input.issuer ? { issuer: input.issuer } : {}),
     ...(input.stillApproved ? { stillApproved: input.stillApproved } : {}),
+    ...(input.humanApproval
+      ? { humanApproval: snapshotHumanApproval(input.humanApproval) }
+      : {}),
     ...(input.approvedTarget !== undefined
       ? {
           approvedTarget: {
@@ -695,7 +718,12 @@ function recheckApprovedAgentPolicy(
   const token = payload.agentAuthorityCapability;
   const record = agentAuthorityCapabilities.get(token);
   if (
-    record?.origin !== "approval-exchange" ||
+    !record ||
+    !(
+      record.origin === "approval-exchange" ||
+      (record.issuer === "mastra" &&
+        AGENT_APPROVAL_PROTECTED_TOOLS.has(record.toolName))
+    ) ||
     record.command !== cmd ||
     record.senderId !== senderId ||
     record.projectId !== payload.projectId
@@ -712,12 +740,19 @@ function recheckApprovedAgentPolicy(
   } catch {
     return Promise.resolve(deny());
   }
-  return policyAllowsAgentTool(
-    backend,
-    record.projectId,
-    record.policy,
-    callerIdentity,
-    agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+  return runNativeRead(
+    () =>
+      policyAllowsAgentTool(
+        backend,
+        record.projectId,
+        record.policy,
+        callerIdentity,
+        agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+      ),
+    {
+      command: "db_execute",
+      timeoutMs: MAIN_READ_CALLER_TIMEOUT_MS.db_execute,
+    },
   ).then((allowed) => allowed || deny(), deny);
 }
 
@@ -2353,12 +2388,14 @@ export function registerIpcRouter(
           approvalOwnerIsCurrent,
         );
         let stillApproved: AgentAuthorityCapabilityRecord["stillApproved"];
+        let humanApproval: AgentEventUpdateApproval | undefined;
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
           rawArgs,
           event.sender.id,
           (capability) => {
             const { stillApproved: check, expiresAt } = capability;
+            humanApproval = capability.humanApproval;
             // 承認の後の期限は、受付だけでなく書込みの直前にも守る。
             if (check) stillApproved = () => Date.now() < expiresAt && check();
             ledger?.bindCapability(capability);
@@ -2406,6 +2443,10 @@ export function registerIpcRouter(
               configurable: true,
             })
           : rendererSafeArgs;
+        if (humanApproval) {
+          if (!callerIdentity) dispatchArgs = { ...dispatchArgs };
+          attachMainEventUpdateApproval(dispatchArgs, humanApproval);
+        }
         // DA-2 (DR-DA2-9, DR-DA2-16): Main answers these two itself, before
         // the invoke check, with closed codes only; they never reach Native.
         // The state also answers while unavailable or after a failed caller
