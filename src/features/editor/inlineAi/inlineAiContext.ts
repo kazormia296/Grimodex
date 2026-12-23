@@ -133,5 +133,13 @@ export async function buildInlineAiContextForSend(
     visible.summaries,
     summaries,
   );
-  return setInlineAiCodexSources(base, { summaries, projectId, sceneId });
+  const released = new Set(
+    [...summaries.keys()].filter((id) => visible.summaries.has(id)),
+  );
+  return setInlineAiCodexSources(base, {
+    summaries,
+    released,
+    projectId,
+    sceneId,
+  });
 }

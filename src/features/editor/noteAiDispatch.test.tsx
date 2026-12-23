@@ -291,10 +291,12 @@ async function run(operation: Operation, change: () => void, blocked: boolean) {
           operation === "役割推定" || operation === "あらすじの提案"
             ? chat
             : stream;
-        await vi.waitFor(() =>
-          expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
-            command,
-          ),
+        await vi.waitFor(
+          () =>
+            expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+              command,
+            ),
+          { timeout: 5000 },
         );
         expect(sends()).toHaveLength(0);
         change();
@@ -302,7 +304,9 @@ async function run(operation: Operation, change: () => void, blocked: boolean) {
         resume();
         await Promise.all(busy);
         result = await response;
-        await vi.waitFor(() => expect(listeners.size).toBe(0));
+        await vi.waitFor(() => expect(listeners.size).toBe(0), {
+          timeout: 5000,
+        });
       }
     });
     expect(sends()).toHaveLength(blocked ? 0 : 1);

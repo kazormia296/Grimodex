@@ -4,6 +4,8 @@ const CODEX_SUMMARIES_LIMIT = 3000;
 
 export interface CodexSummarySources {
   summaries: ReadonlyMap<string, string>;
+  /** `summaries` のうち、基本設定が非公開で Phase の解除から出た文の項目 ID。 */
+  released?: ReadonlySet<string>;
   projectId?: string | null;
   sceneId?: string | null;
 }

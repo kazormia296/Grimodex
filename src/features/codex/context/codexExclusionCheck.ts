@@ -52,6 +52,7 @@ export function codexSettingsStamp(ids?: readonly string[]): string | null {
 
 export async function confirmCodexSummaries({
   summaries,
+  released,
   projectId,
   sceneId,
 }: CodexSummarySources) {
@@ -60,12 +61,15 @@ export async function confirmCodexSummaries({
   const now = await visibleCodexForAi(ids, { projectId, sceneId });
   const visible = new Set(now.ids);
   const unchanged = () => before !== null && codexSettingsStamp(ids) === before;
-  // 基本設定が非公開で Phase が公開の場合は、その Phase の要約だけを使える。
+  // 文の出所（Phase で解除された文か、基本の要約か）が記録と同じ時だけ送る。
+  // 出所の記録が無い時は、すべて解除された文として照合する。
+  const releasedIds = released ?? new Set(ids);
   const allowed = ids.every(
     (id) =>
       visible.has(id) &&
-      (!now.summaries.has(id) ||
-        (now.summaries.get(id) ?? "").trim() === summaries.get(id)),
+      (now.summaries.has(id)
+        ? (now.summaries.get(id) ?? "").trim() === summaries.get(id)
+        : !releasedIds.has(id)),
   );
   if (!allowed || !unchanged())
     throw new Error(i18next.t("abTest.buildPromptFailed"));

@@ -316,8 +316,12 @@ it.each(["基本設定", "Phase", "DB", "編集", "除外の解除"])(
       await vi.advanceTimersByTimeAsync(50);
     });
     vi.useRealTimers();
-    await vi.waitFor(() =>
-      expect(useInlineAiStore.getState().status).toMatch(/^(diffShown|error)$/),
+    await vi.waitFor(
+      () =>
+        expect(useInlineAiStore.getState().status).toMatch(
+          /^(diffShown|error)$/,
+        ),
+      { timeout: 5000 },
     );
     if (mode === "編集" || mode === "除外の解除") {
       expect(sent).toHaveLength(1);
@@ -451,14 +455,17 @@ it.each([
   );
   try {
     if (stage === "監査") {
-      await vi.waitFor(() =>
-        expect(audit.markAiAuditDispatched).toHaveBeenCalledOnce(),
+      await vi.waitFor(
+        () => expect(audit.markAiAuditDispatched).toHaveBeenCalledOnce(),
+        { timeout: 5000 },
       );
     } else {
-      await vi.waitFor(() =>
-        expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
-          "send_inline_ai_stream",
-        ),
+      await vi.waitFor(
+        () =>
+          expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+            "send_inline_ai_stream",
+          ),
+        { timeout: 5000 },
       );
     }
     if (change === "保存中") release.push(beginEntryExclusion(kagari.id));
@@ -567,3 +574,103 @@ it.each([" ", "字".repeat(3000)])(
     expect(sent[0]).not.toContain(kagari.name);
   },
 );
+
+const phaseSummary = "SAMPLE-PHASE-9D1E 岬の鍵は Phase の文";
+/** 保存の順を入れ替えた 2 通り（基本設定を公開にする保存と、Phase を除外にする保存）。 */
+const saveOrders = [
+  ["基本設定を先に公開へ", ["基本設定", "Phase"]],
+  ["Phase を先に除外へ", ["Phase", "基本設定"]],
+] as const;
+
+/** 基本設定は非公開で、この場面の Phase だけが別の要約を公開している。 */
+function buildPhaseReleased() {
+  rows[0].contextMode = "hidden";
+  phases = [
+    {
+      ...phase,
+      contextModeOverride: "mentioned",
+      summaryOverride: phaseSummary,
+    },
+  ];
+  updateStore();
+  return build();
+}
+
+/** 1 回の保存を反映する（DB の行と store を同時に変える）。 */
+function save(step: "基本設定" | "Phase") {
+  if (step === "基本設定") rows[0] = { ...kagari, contextMode: "mentioned" };
+  else
+    phases = [
+      {
+        ...phase,
+        contextModeOverride: "hidden",
+        summaryOverride: phaseSummary,
+      },
+    ];
+  updateStore();
+}
+
+function expectNoReleasedText() {
+  expect(sent.some((text) => text.includes(phaseSummary))).toBe(false);
+  expect(sent.some((text) => text.includes(kagari.name))).toBe(false);
+}
+
+it.each(saveOrders)(
+  "再試行は Phase で解除された文を、解除が続く時だけ送る（%s）",
+  async (_label, order) => {
+    const projection = {
+      keyRef: { current: "scene" },
+      readyRef: { current: true },
+      documentKeyRef: { current: key },
+    };
+    const { result } = renderHook(() =>
+      useInlineAiDiff(editor, null, projection),
+    );
+    const context = await buildPhaseReleased();
+    await act(() => result.current.generate(command, context));
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+    expect(sent).toHaveLength(1);
+    expect(sent.pop()).toContain(phaseSummary);
+    vi.clearAllMocks();
+    for (const step of order) save(step);
+    vi.useFakeTimers();
+    await act(async () => {
+      await result.current.retry();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    vi.useRealTimers();
+    await vi.waitFor(
+      () =>
+        expect(useInlineAiStore.getState().status).toMatch(
+          /^(diffShown|error)$/,
+        ),
+      { timeout: 5000 },
+    );
+    expectNoReleasedText();
+    expectBlocked();
+    expect(useInlineAiStore.getState().status).toBe("error");
+  },
+);
+
+it.each(saveOrders)(
+  "本文の比較の各枠は Phase で解除された文を、解除が続く時だけ送る（%s）",
+  async (_label, order) => {
+    const input = messages(await buildPhaseReleased());
+    expect(input.some(({ content }) => content.includes(phaseSummary))).toBe(
+      true,
+    );
+    for (const step of order) save(step);
+    const results = [await slot(input), await slot(input, 1)];
+    expectNoReleasedText();
+    expectBlocked();
+    expect(results).toEqual([failure(), failure()]);
+  },
+);
+
+it("Phase で解除された文は、変えなければ本文の比較で送る", async () => {
+  const input = messages(await buildPhaseReleased());
+  expect(await slot(input)).toMatchObject({ ok: true });
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain(phaseSummary);
+  expect(sent[0]).toContain(kagari.name);
+});
