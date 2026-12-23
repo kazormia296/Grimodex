@@ -28,3 +28,69 @@ export function registerToolTurnReset(reset: () => void): void {
 export function beginAgentToolTurn(): void {
   for (const reset of resetHooks) reset();
 }
+
+/** 共有キャッシュとは別に、1 回のループでモデルに渡した出来事の版を持つ。 */
+export interface AgentToolLoop {
+  beginBatch(): void;
+  observe(id: string, version: number, prefix: string): void;
+  deliver(content: string): void;
+  commit(): void;
+  noteWritten(id: string, version: number): void;
+  forget(id: string): void;
+  versionFor(id: string): number | undefined;
+}
+
+export function createAgentToolLoop(): AgentToolLoop {
+  const seen = new Map<string, number>();
+  const pending = new Map<string, number>();
+  const observed: { id: string; version: number; prefix: string }[] = [];
+  return {
+    beginBatch() {
+      observed.length = 0;
+      pending.clear();
+    },
+    observe(id, version, prefix) {
+      observed.push({ id, version, prefix });
+    },
+    deliver(content) {
+      for (const { id, version, prefix } of observed) {
+        if (content.startsWith(prefix)) {
+          pending.set(id, Math.min(pending.get(id) ?? version, version));
+        }
+      }
+      observed.length = 0;
+    },
+    commit() {
+      for (const [id, version] of pending) seen.set(id, version);
+      pending.clear();
+    },
+    noteWritten(id, version) {
+      seen.set(id, version);
+      pending.delete(id);
+    },
+    forget(id) {
+      seen.delete(id);
+      pending.delete(id);
+    },
+    versionFor(id) {
+      // 同じ応答で読みと書込みが並ぶときは、既に渡した版を優先する。
+      return seen.get(id) ?? pending.get(id);
+    },
+  };
+}
+
+const loops = new WeakMap<object, AgentToolLoop>();
+
+export function bindAgentToolLoop(params: unknown, loop: AgentToolLoop) {
+  if (typeof params !== "object" || params === null) return () => {};
+  const previous = loops.get(params);
+  loops.set(params, loop);
+  return () => {
+    if (previous) loops.set(params, previous);
+    else loops.delete(params);
+  };
+}
+
+export function agentToolLoopOf(params: object): AgentToolLoop | undefined {
+  return loops.get(params);
+}

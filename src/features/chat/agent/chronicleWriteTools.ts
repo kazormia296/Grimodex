@@ -30,6 +30,7 @@ import {
 } from "./chronicleToolCache";
 import type { ToolResult } from "./agentTypes";
 import type { ChatToolRunContext } from "./chatTurnToolScope";
+import { agentToolLoopOf } from "./toolTurnCache";
 
 type ToolReturn = Omit<ToolResult, "toolCallId">;
 
@@ -181,11 +182,21 @@ export async function createEventTool(
       sceneIds: strArray(params["sceneIds"]),
     };
     const options = agentWriteOptions(requestId, authorization, context);
-    const ev = authorization
-      ? await agentCreateEvent(input, options)
+    const createOptions = authorization
+      ? options
       : options.turnGuard
-        ? await agentCreateEvent(input, { turnGuard: options.turnGuard })
+        ? { turnGuard: options.turnGuard }
+        : undefined;
+    const loop = agentToolLoopOf(params);
+    let createdVersion: number | undefined;
+    const ev = loop
+      ? await agentCreateEvent(input, createOptions, (version) => {
+          createdVersion = version;
+        })
+      : createOptions
+        ? await agentCreateEvent(input, createOptions)
         : await agentCreateEvent(input);
+    if (createdVersion != null) loop?.noteWritten(ev.id, createdVersion);
     return ok(
       "create_event",
       { id: ev.id, title: ev.title },
@@ -240,10 +251,11 @@ export async function updateEventTool(
     return fail("update_event", "request identity is required");
   }
   try {
-    await agentUpdateEvent(
+    const loop = agentToolLoopOf(params);
+    const result = await agentUpdateEvent(
       {
         eventId,
-        baseVersion: visibleEvent.version,
+        baseVersion: loop?.versionFor(eventId) ?? visibleEvent.version,
         title: params["title"] ? str(params["title"]) : undefined,
         note: params["note"] !== undefined ? str(params["note"]) : undefined,
         kind:
@@ -286,6 +298,7 @@ export async function updateEventTool(
       },
       agentWriteOptions(requestId, authorization, context),
     );
+    if (result?.version != null) loop?.noteWritten(eventId, result.version);
     return ok("update_event", { id: eventId }, `Updated event ${eventId}`);
   } catch (e) {
     return failFrom("update_event", e);
@@ -309,10 +322,12 @@ export async function deleteEventTool(
     return fail("delete_event", "request identity is required");
   }
   try {
+    const loop = agentToolLoopOf(params);
     await agentDeleteEvent(eventId, {
-      baseVersion: visibleEvent.version,
+      baseVersion: loop?.versionFor(eventId) ?? visibleEvent.version,
       ...agentWriteOptions(requestId, authorization, context),
     });
+    loop?.forget(eventId);
     return ok("delete_event", { id: eventId }, `Deleted event ${eventId}`);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
@@ -407,10 +422,12 @@ export async function setEventParticipantsTool(
   }
   try {
     const codexIds = strArray(params["codexEntryIds"]);
-    await agentSetEventParticipants(eventId, codexIds, {
-      baseVersion: visibleEvent.version,
+    const loop = agentToolLoopOf(params);
+    const result = await agentSetEventParticipants(eventId, codexIds, {
+      baseVersion: loop?.versionFor(eventId) ?? visibleEvent.version,
       ...agentWriteOptions(requestId, authorization, context),
     });
+    if (result?.version != null) loop?.noteWritten(eventId, result.version);
     return ok(
       "set_event_participants",
       { eventId, count: codexIds.length },
