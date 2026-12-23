@@ -1977,12 +1977,12 @@ it.each(["前", "後"])(
   async (when) => {
     const { f, send } = await closedCodexUpdate("方針");
     if (when === "後") {
-      setFixtureChatPolicy(f, true);
+      await setFixtureChatPolicy(f, true);
       const claim = f.native.agentRunClaim.bind(f.native);
       vi.spyOn(f.native, "agentRunClaim").mockImplementationOnce(
         async (input) => {
           const result = await claim(input);
-          setFixtureChatPolicy(f, false);
+          await setFixtureChatPolicy(f, false);
           return result;
         },
       );
