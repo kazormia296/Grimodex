@@ -1109,7 +1109,7 @@
       "allowStructuredTasks": "Allow automatic Codex extraction / synopsis generation",
       "structuredTasksLowAccuracyNote": "Leave this off if structured output (JSON) accuracy is poor.",
       "responsesApiLabel": "Use the Responses API (/v1/responses)",
-      "responsesApiDesc": "Call OpenAI-family or OpenRouter models via the Responses API instead of /chat/completions. Supports reasoning summaries and tool calls for reasoning models (o-series / gpt-5). When off, /chat/completions is used as before.",
+      "responsesApiDesc": "Call OpenAI-family or OpenRouter models via the Responses API instead of /chat/completions. Supports reasoning summaries and tool calls for reasoning models (o-series / gpt-5). When off, /chat/completions is used as before. When the AI uses tools with OpenAI gpt-5.4 or later and gpt-6 models, the Responses API is used even when this is off (for gpt-5 models, only while thinking is on).",
       "aiNovelistDescBefore": "Provider specialized for Japanese novels. You can issue an API key at ",
       "aiNovelistDescAfter": ".",
       "multilingualMode": "Multilingual mode",
@@ -2055,7 +2055,7 @@
     "agentSuggestLabel": "Send with Agent mode? (looks like an exploratory question)",
     "agentSuggestTitle": "Click to send this one message with Agent mode tools enabled",
     "agentSuggestDismiss": "Dismiss suggestion",
-    "excludedSceneNoteNotice": "This note is excluded from AI, so its content isn't sent.",
+    "excludedSceneNoteNotice": "This note is excluded from AI, so its content is not newly sent to the AI. Content that came up in earlier conversations may remain and still reach the AI.",
     "agentRetryLabel": "Retry with Agent mode",
     "agentRetryTitle": "Re-run the question with tool use enabled",
     "thinkingMode": "Thinking",
@@ -2333,7 +2333,7 @@
       "decisionTrimmed": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
       "decisionMore": "and {{count}} more",
-      "policyHiddenHint": "An entry may not be sent to the AI because the entry itself is set to hidden.",
+      "policyHiddenHint": "Some Codex entries that do not reach the AI are set to \"Exclude from AI\". Some others were also left out because of the amount limit.",
       "heading": "Context"
     },
     "conversationSummary": "Conversation summary",
@@ -2494,7 +2494,8 @@
         "selectProposal": "Select a proposal",
         "appliedReadonly": "Cannot edit because this was already applied",
         "alreadySatisfiedReadonly": "Cannot edit because this matches an existing Relation",
-        "saveFailed": "Could not save the relation"
+        "saveFailed": "Could not save the relation",
+        "approvalLostOnApply": "This relation was changed, so its approval was removed. Approve it again, then apply."
       },
       "relationCard": {
         "directionality": { "directed": "Directed", "symmetric": "Symmetric" },
@@ -2741,7 +2742,7 @@
       "manual": "Manual only",
       "manualDesc": "Only when explicitly selected via Spotlight/Codex scope",
       "hidden": "Exclude from AI",
-      "hiddenDesc": "Never inject into AI context"
+      "hiddenDesc": "This item itself is not added to the AI context. Content that came up in earlier conversations may remain and still reach the AI."
     },
     "readings": {
       "label": "Readings (furigana)",
@@ -2829,7 +2830,7 @@
       "exposureWikiCount": "Auto-excluded: {{count}}",
       "exposureAiChars": "(~{{chars}} chars)",
       "exposureTitle": "Phase AI exposure",
-      "exposureDesc": "always is injected continuously. mentioned is injected when detected in the current scene/current turn, explicitly selected via Spotlight/Codex scope, or open in the active tab. suppress is injected only through an explicit Spotlight/Codex-scope selection. A hidden Phase's content never reaches the AI through any path.",
+      "exposureDesc": "always is injected continuously. mentioned is injected when detected in the current scene/current turn, explicitly selected via Spotlight/Codex scope, or open in the active tab. suppress is injected only through an explicit Spotlight/Codex-scope selection. The content of a hidden Phase is not added to the AI context. Content that came up in earlier conversations may remain and still reach the AI.",
       "exposureCostWarning": "The AI-visible summary is {{chars}} characters long. Shortening long visible summaries reduces the context sent to the AI in normal turns.",
       "summaryQuoted": "\"{{value}}\"",
       "noAnchorScene": "No anchor scene set",
@@ -4320,6 +4321,7 @@
       "scopeApplyDefault": "Apply the default",
       "scopeApplyConfirm": "This applies the project default scope ({{value}}) to this scene. Approved interpretations tied to this scene are invalidated.",
       "scopeApplyLegacyWarning": "Once applied, an earlier scene cannot go back to its earlier state.",
+      "scopeApplyUnsetWarning": "Once applied, a scene can't be set back to unset.",
       "scopeApplyRun": "Apply",
       "scopeRegistryWarning": "Saving a changed vocabulary invalidates every approved interpretation in this project; they must be recreated.",
       "scopeNotDefault": "This scene's scope differs from the project default ({{value}}). Only interpretations from scenes in the same scope appear.",
@@ -4775,7 +4777,7 @@
     "aiExposureMentioned": "Only when mentioned (mentioned)",
     "aiExposureSuppress": "Manual selection only (suppress)",
     "aiExposureHidden": "Hide this Phase's content from the AI (hidden)",
-    "aiExposureHint": "suppress is injected only when explicitly selected via Spotlight/Codex scope. A hidden Phase's content (summary, body, and detail overrides) never reaches the AI through any path. The entry itself and the content of non-hidden Phases reach the AI according to their settings.",
+    "aiExposureHint": "suppress is injected only when explicitly selected via Spotlight/Codex scope. The content of a hidden Phase (summary, body, and detail overrides) is not added to the AI context. Content that came up in earlier conversations may remain and still reach the AI. The entry itself and the content of non-hidden Phases reach the AI according to their settings.",
     "saving": "Saving...",
     "updateFailed": "Failed to update Phase",
     "deleteFailed": "Failed to delete Phase",

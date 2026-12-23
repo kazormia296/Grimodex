@@ -166,6 +166,47 @@ pub struct SemanticAuditContext {
     pub metadata: Value,
 }
 
+pub enum SemanticFailureKind {
+    ArtifactPreparation,
+    EffectiveReceiptRecord,
+    EffectiveReceiptMissing,
+    LaneUnavailable,
+    CurrentnessCheck,
+    InferencePipeline,
+}
+
+const MISSING_RECEIPT_MESSAGE: &str =
+    "semantic effective tokenizer identity was not recorded before inference";
+
+impl SemanticFailureKind {
+    fn audit_error(self) -> Value {
+        let (code, message) = match self {
+            Self::ArtifactPreparation => (
+                "artifact-preparation-failed",
+                "local inference artifacts could not be prepared before inference; error details are not retained in the audit",
+            ),
+            Self::EffectiveReceiptRecord => (
+                "effective-receipt-record-failed",
+                "the effective local model receipt could not be recorded before inference; error details are not retained in the audit",
+            ),
+            Self::EffectiveReceiptMissing => ("effective-receipt-missing", MISSING_RECEIPT_MESSAGE),
+            Self::LaneUnavailable => (
+                "reranker-lane-unavailable",
+                "the semantic reranker lane was unavailable before inference; error details are not retained in the audit",
+            ),
+            Self::CurrentnessCheck => (
+                "request-not-current",
+                "the document request was no longer current before inference; error details are not retained in the audit",
+            ),
+            Self::InferencePipeline => (
+                "inference-pipeline-failed",
+                "the local inference pipeline failed; error details are not retained in the audit",
+            ),
+        };
+        json!({ "code": code, "message": message })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SessionState {
     Prepared,
@@ -387,7 +428,11 @@ impl SemanticAuditSession {
 
     /// Finish an execution whose model/tokenizer preparation failed after the
     /// initial request was durably recorded but before ONNX inference began.
-    pub fn fail_preparation<T>(&mut self, error: anyhow::Error) -> anyhow::Result<T> {
+    pub fn fail_preparation<T>(
+        &mut self,
+        kind: SemanticFailureKind,
+        error: anyhow::Error,
+    ) -> anyhow::Result<T> {
         anyhow::ensure!(
             matches!(
                 self.state,
@@ -395,23 +440,19 @@ impl SemanticAuditSession {
             ),
             "semantic audit session is not awaiting preparation"
         );
-        let raw_error = format!("{error:#}");
-        let (sanitized_error, redactions) = sanitize_local_error(&raw_error);
+        let sanitized_error = sanitize_local_error(&error);
         let failed = event(
             &self.context,
             &self.execution_id,
             "execution.failed",
             json!({
-                "captureState": if redactions.as_array().is_some_and(|items| !items.is_empty()) {
-                    "redacted"
-                } else {
-                    "complete"
-                },
+                "captureState": "partial",
+                "limitations": ["error-detail-not-retained"],
                 "phase": "local-inference-artifact-preparation",
                 "modelDispatched": false,
                 "onnxSessionRunObserved": false,
-                "error": { "message": sanitized_error.clone() },
-                "redactions": redactions,
+                "error": kind.audit_error(),
+                "redactions": [],
             }),
         );
         let append_result = append_exact_with_retry(
@@ -438,9 +479,10 @@ impl SemanticAuditSession {
             "semantic audit session was already dispatched"
         );
         if self.requires_effective_model_receipt && !self.effective_model_recorded {
-            return self.fail_preparation(anyhow::anyhow!(
-                "semantic effective tokenizer identity was not recorded before inference"
-            ));
+            return self.fail_preparation(
+                SemanticFailureKind::EffectiveReceiptMissing,
+                anyhow::anyhow!(MISSING_RECEIPT_MESSAGE),
+            );
         }
         match inference() {
             Ok(output) => {
@@ -478,23 +520,19 @@ impl SemanticAuditSession {
                 Ok(output)
             }
             Err(error) => {
-                let raw_error = format!("{error:#}");
-                let (sanitized_error, redactions) = sanitize_local_error(&raw_error);
+                let sanitized_error = sanitize_local_error(&error);
                 let failed = event(
                     &self.context,
                     &self.execution_id,
                     "execution.failed",
                     json!({
-                        "captureState": if redactions.as_array().is_some_and(|items| !items.is_empty()) {
-                            "redacted"
-                        } else {
-                            "complete"
-                        },
+                        "captureState": "partial",
+                        "limitations": ["error-detail-not-retained"],
                         "phase": "local-inference-pipeline",
                         "modelDispatched": null,
                         "onnxSessionRunObserved": null,
-                        "error": { "message": sanitized_error.clone() },
-                        "redactions": redactions,
+                        "error": SemanticFailureKind::InferencePipeline.audit_error(),
+                        "redactions": [],
                     }),
                 );
                 let append_result = append_exact_with_retry(
@@ -613,23 +651,8 @@ pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(bytes.as_ref()))
 }
 
-fn sanitize_local_error(raw_error: &str) -> (String, Value) {
-    let sanitized = sanitize_diagnostic_credentials(raw_error);
-    if sanitized == raw_error {
-        return (sanitized, json!([]));
-    }
-    (
-        sanitized,
-        json!([{
-            "category": "credential",
-            "ruleId": "local-inference-error-credentials-v1",
-            "path": "error.message",
-            "originalByteLength": raw_error.len(),
-            "originalSha256": sha256_hex(raw_error.as_bytes()),
-            "placeholder": "[REDACTED:credential]",
-            "reversible": false,
-        }]),
-    )
+fn sanitize_local_error(error: &anyhow::Error) -> String {
+    sanitize_diagnostic_credentials(&format!("{error:#}"))
 }
 
 fn append_exact_with_retry(

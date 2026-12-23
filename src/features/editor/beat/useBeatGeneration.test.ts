@@ -6,6 +6,10 @@ import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 type ListenHandler = (payload: unknown) => void;
 const listeners = new Map<string, ListenHandler>();
 const invokeMock = vi.fn();
+const beforeBridgeMock = vi.fn();
+beforeEach(() => {
+  beforeBridgeMock.mockReset();
+});
 const getNode = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({ getNode }));
 const auditMocks = vi.hoisted(() => ({
@@ -42,6 +46,7 @@ vi.mock("@/lib/tauri", () => ({
     guard?: { allow: () => boolean; cancelledValue: unknown },
   ) => {
     if (cmd !== "send_inline_ai_stream") return invokeMock(cmd, args, guard);
+    beforeBridgeMock(cmd);
     if (guard && !guard.allow()) return guard.cancelledValue;
     return invokeMock(cmd, args);
   },
@@ -137,6 +142,11 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import type { CodexEntry } from "@/features/codex/api";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import * as phaseApi from "@/features/codex/phaseApi";
+import {
+  adoptPeerBodySource,
+  recordLoadedPhaseBodySource,
+} from "../inlineAi/inlineAiPhaseBody";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import {
@@ -2104,5 +2114,228 @@ describe("runRoleInference (C-7)", () => {
     const suggestions = useRoleSuggestionsStore.getState().byBeatId["b1"];
     expect(suggestions).toBeUndefined();
     editor.destroy();
+  });
+
+  describe("ビートの本文の参照元", () => {
+    const key = { kind: "codex", id: "entry", phaseId: "phase" } as const;
+    let editor: Editor;
+    let rows: CodexEntryPhase[];
+    let hook: ReturnType<typeof renderBeat>;
+    function renderBeat() {
+      return renderHook(() => useBeatGeneration(editor, "b1", "entry", key));
+    }
+    function save() {
+      rows = rows.map((p) =>
+        p.id === key.phaseId
+          ? { ...p, contentOverride: JSON.stringify(editor.getJSON()) }
+          : p,
+      );
+      usePhaseStore.setState({ phasesByEntry: { entry: rows } });
+    }
+    function hide(id = "S", where = "両方") {
+      const next = rows.map((p) =>
+        p.id === id ? { ...p, contextModeOverride: "hidden" } : p,
+      );
+      if (where !== "store") rows = next;
+      if (where !== "getPhase")
+        usePhaseStore.setState({ phasesByEntry: { entry: next } });
+    }
+    function sent() {
+      return invokeMock.mock.calls.filter(
+        ([cmd]) => cmd === "send_inline_ai_stream",
+      ).length;
+    }
+    function gate() {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { wait, release };
+    }
+
+    beforeEach(() => {
+      vi.clearAllMocks();
+      getNode.mockReset().mockResolvedValue({ nodeType: "scene" });
+      const previous = usePhaseStore.getState();
+      const { completionTargets } = useCodexStore.getState();
+      const { settings } = useAiSettingsStore.getState();
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "gpt-5.6",
+        },
+      });
+      useCodexStore.setState({
+        completionTargets: [
+          {
+            id: key.id,
+            name: "項目",
+            type: "character",
+            aliases: null,
+            excludedAliases: null,
+            contextMode: "always",
+          },
+        ],
+      });
+      editor = createEditorWithBeat("b1");
+      const ids = ["Q", "S", key.phaseId];
+      const [scene] = useTreeStore.getState().nodes;
+      previous.recomputeSceneOrder(
+        ids.map((id, n) => ({ ...scene, id, sortOrder: `a${n}` })),
+      );
+      rows = ids.map(
+        (id) =>
+          ({
+            id,
+            entryId: key.id,
+            anchorNodeId: id,
+            contextModeOverride: "always",
+            contentOverride:
+              id === key.phaseId ? null : JSON.stringify(editor.getJSON()),
+          }) as CodexEntryPhase,
+      );
+      usePhaseStore.setState({ phasesByEntry: { entry: rows } });
+      recordLoadedPhaseBodySource(key, "S");
+      const read = vi
+        .spyOn(phaseApi, "getPhase")
+        .mockImplementation(async (id) => rows.find((p) => p.id === id));
+      hook = renderBeat();
+      return () => {
+        hook.unmount();
+        editor.destroy();
+        read.mockRestore();
+        usePhaseStore.setState(previous);
+        useCodexStore.setState({ completionTargets });
+        useAiSettingsStore.setState({ settings });
+      };
+    });
+
+    async function prepare(stage: string) {
+      const note = gate();
+      const project = gate();
+      const audit = gate();
+      getNode.mockReturnValueOnce(note.wait);
+      vi.mocked(getProject).mockImplementationOnce(async () => {
+        await project.wait;
+        return undefined;
+      });
+      auditMocks.dispatched.mockImplementationOnce(async () => {
+        await audit.wait;
+      });
+      if (stage === "IPC 待ち")
+        beforeBridgeMock.mockImplementationOnce(() => hide());
+      await act(async () => {
+        const result = hook.result.current.generate();
+        expect(getNode).toHaveBeenCalledOnce();
+        if (stage === "本文の前") save();
+        if (stage === "分割")
+          adoptPeerBodySource(key, { bodySourcePhaseId: "Q" });
+        note.release();
+        await vi.waitFor(() => expect(getProject).toHaveBeenCalledOnce());
+        if (stage !== "本文の前") save();
+        project.release();
+        await vi.waitFor(() =>
+          expect(auditMocks.dispatched).toHaveBeenCalledOnce(),
+        );
+        if (stage !== "IPC 待ち") hide(stage === "分割" ? "Q" : "S");
+        audit.release();
+        await result;
+        if (sent()) emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+      });
+      expect({
+        sent: sent(),
+        cancel: auditMocks.cancel.mock.calls.length,
+        listeners: listeners.size,
+      }).toEqual({ sent: 0, cancel: 1, listeners: 0 });
+      expect(auditMocks.complete).not.toHaveBeenCalled();
+      expect(auditMocks.fail).not.toHaveBeenCalled();
+      expect(findGeneratedBlockForBeat(editor, "b1")).toBeFalsy();
+    }
+
+    it.each(["監査待ち", "IPC 待ち"])(
+      "準備の間に保存した生成も、押した時の参照元を確かめる（%s）",
+      prepare,
+    );
+    it("本文を読む前に保存した生成も、押した時の参照元を確かめる", () =>
+      prepare("本文の前"));
+    it("本文を読む時に替わっていた参照元も確かめる", () => prepare("分割"));
+
+    it("自分の本文を保存した後に押した再生成は送る", async () => {
+      await runGeneration(hook.result);
+      expect(sent()).toBe(1);
+      save();
+      hide();
+      await act(async () => {
+        await hook.result.current.generate(true);
+        emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+      });
+      expect(sent()).toBe(2);
+      expect(auditMocks.complete).toHaveBeenCalledTimes(2);
+      expect(auditMocks.cancel).not.toHaveBeenCalled();
+      expect(listeners.size).toBe(0);
+    });
+
+    it.each(["store", "getPhase", "IPC 待ち"])(
+      "役割推定も同じ参照元を確かめる（%s）",
+      async (stage) => {
+        extractBeatMentionsMock.mockReturnValue([
+          { beatId: "b1", codexId: "c1", role: "mentioned" },
+        ]);
+        auditMocks.complete.mockImplementationOnce(async () => {
+          save();
+          if (stage !== "IPC 待ち") hide("S", stage);
+        });
+        if (stage !== "IPC 待ち") {
+          await runGeneration(hook.result);
+          expect(sent()).toBe(1);
+          expect(listeners.size).toBe(0);
+          expect(auditMocks.cancel).not.toHaveBeenCalled();
+          expect(inferMentionRolesMock).not.toHaveBeenCalled();
+          return;
+        }
+        const { inferMentionRoles } = await vi.importActual<
+          typeof import("./inferMentionRoles")
+        >("./inferMentionRoles");
+        const { invoke } =
+          await vi.importActual<typeof import("@/lib/tauri")>("@/lib/tauri");
+        inferMentionRolesMock.mockImplementation(inferMentionRoles);
+        invokeMock.mockImplementation((cmd, args, guard) =>
+          cmd === "send_chat_message" ? invoke(cmd, args, guard) : undefined,
+        );
+        const queue = gate();
+        const bridge = vi.fn(async (cmd: string) => {
+          if (cmd === "busy_mutation") await queue.wait;
+          return { ok: true, value: { blocks: [], stopReason: "end_turn" } };
+        });
+        vi.stubGlobal("grimodex", { shell: "electron", invoke: bridge });
+        const pending = Array.from({ length: 4 }, () =>
+          invoke("busy_mutation"),
+        );
+        try {
+          await runGeneration(hook.result);
+          await vi.waitFor(() =>
+            expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toContain(
+              "send_chat_message",
+            ),
+          );
+          expect(bridge.mock.calls.flat()).not.toContain("send_chat_message");
+          hide();
+          queue.release();
+          await inferMentionRolesMock.mock.results[0].value;
+          expect({
+            sent: bridge.mock.calls.filter(
+              ([cmd]) => cmd === "send_chat_message",
+            ).length,
+            cancel: auditMocks.cancel.mock.calls.length,
+            listeners: listeners.size,
+          }).toEqual({ sent: 0, cancel: 1, listeners: 0 });
+        } finally {
+          queue.release();
+          await Promise.all(pending);
+          vi.unstubAllGlobals();
+        }
+      },
+    );
   });
 });

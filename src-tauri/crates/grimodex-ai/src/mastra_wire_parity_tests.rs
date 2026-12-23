@@ -340,6 +340,80 @@ async fn capture_wire(route: Route, args: &serde_json::Value) -> anyhow::Result<
     })
 }
 
+#[tokio::test]
+async fn responses_replays_all_reasoning_in_parallel_call_order() -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+
+    let mut messages = vec![json!({"role":"user", "content":"lookup"})];
+    let mut expected = messages.clone();
+    for round in 1..=3 {
+        let reasoning = |i| {
+            json!({
+                "type":"reasoning", "id":format!("item-{round}-{i}"), "summary":[],
+                "encrypted_content":format!("opaque-{round}-{i}")
+            })
+        };
+        let call = |i| {
+            json!({
+                "type":"function_call", "call_id":format!("call-{round}-{i}"),
+                "name":"lookup", "arguments":"{}"
+            })
+        };
+        let output = vec![
+            reasoning(1),
+            reasoning(2),
+            call(1),
+            reasoning(3),
+            call(2),
+            call(3),
+        ];
+        let response = ai_responses::parse_output(
+            &json!({"output":output}),
+            &ai_responses::ParseResponsesOptions {
+                block_mutating_on_native: false,
+            },
+        )?;
+        assert_eq!(response.stop_reason, "tool_use");
+        expected.extend(output);
+        // Agent は署名と道具を別々の配列に分けて次の回へ渡す。
+        let mut thinking = Vec::new();
+        let mut tools = Vec::new();
+        for block in response.blocks {
+            match block {
+                ResponseBlock::Thinking {
+                    content, signature, ..
+                } => {
+                    thinking.push(json!({"thinking":content, "signature":signature}));
+                }
+                ResponseBlock::ToolUse { id, name, input } => {
+                    tools.push(json!({"id":id, "name":name, "input":input}));
+                }
+                _ => panic!("unexpected block"),
+            }
+        }
+        messages.push(
+            json!({"role":"assistant", "content":"", "thinkingBlocks":thinking, "toolUses":tools}),
+        );
+        for tool in tools {
+            messages.push(json!({"role":"tool_result", "toolUseId":tool["id"], "content":"ok"}));
+            expected
+                .push(json!({"type":"function_call_output", "call_id":tool["id"], "output":"ok"}));
+        }
+        let args = json!({
+            "model":"gpt-6.2-sol", "provider":"openai", "apiVariant":"responses",
+            "messages":messages, "requestMaxOutputTokens":32000,
+            "tools":[{"name":"lookup", "description":"lookup", "inputSchema":{"type":"object"}}]
+        });
+        let wire = capture_wire(Route::OpenaiResponses, &args).await?;
+        let body: Value = serde_json::from_str(&wire.body)?;
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["max_output_tokens"], 32000);
+        assert_eq!(body["input"], json!(expected), "round {round}");
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 比較
 // ---------------------------------------------------------------------------

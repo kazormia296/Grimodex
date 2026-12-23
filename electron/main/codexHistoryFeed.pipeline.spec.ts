@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -15,6 +14,7 @@ import {
 } from "vitest";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { summaryPlain } from "../shared/summaryDocument.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 type Handler = (
   event: unknown,
@@ -402,21 +402,25 @@ it("restores the stored summary even when replay sends display text", async () =
     await codex().update(id, { summary: raw }, { baseVersion: 1 }),
   ).toMatchObject({ persisted: true });
   // 別プロセスで旧形式の生値を項目と履歴の両方に置く。
-  execFileSync(process.execPath, [
-    "-e",
-    `const { DatabaseSync } = require("node:sqlite");
-     const [file, id, raw] = process.argv.slice(1);
-     const db = new DatabaseSync(file);
-     db.exec("PRAGMA busy_timeout = 10000; BEGIN IMMEDIATE");
-     const live = db.prepare("UPDATE codex_entries SET summary = ? WHERE id = ?").run(raw, id);
-     const journal = db.prepare("UPDATE undo_journal SET after_json = json_set(after_json, '$.summary', ?) WHERE entity_id = ? AND op_kind = 'update'").run(raw, id);
-     if (live.changes !== 1 || journal.changes !== 1) throw Error("summary fixture");
-     db.exec("COMMIT");
-     db.close();`,
+  const fixture = await openSqliteInChildProcess(
     path.join(root!, "workspace", "grimodex.db"),
-    id,
-    raw,
-  ]);
+  );
+  try {
+    await fixture.exec("BEGIN IMMEDIATE");
+    const live = await fixture
+      .prepare("UPDATE codex_entries SET summary = ? WHERE id = ?")
+      .run(raw, id);
+    const journal = await fixture
+      .prepare(
+        "UPDATE undo_journal SET after_json = json_set(after_json, '$.summary', ?) WHERE entity_id = ? AND op_kind = 'update'",
+      )
+      .run(raw, id);
+    if (live.changes !== 1 || journal.changes !== 1)
+      throw Error("summary fixture");
+    await fixture.exec("COMMIT");
+  } finally {
+    await fixture.close();
+  }
   await history().undo();
   expect(await read()).toEqual([{ summary: "" }]);
 

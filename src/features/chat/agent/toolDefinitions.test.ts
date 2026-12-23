@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { AGENT_RUN_TOOL_EXPOSURE } from "@/../electron/shared/agentRunToolExposure";
+import { SESSION_PLAN_TOOL_NAMES } from "@/../electron/shared/sessionPlanTools";
 import {
   AGENT_TOOLS,
   getDeterministicAgentTools,
@@ -185,8 +186,16 @@ describe("toolDefinitions", () => {
   });
 
   it("keeps the tool definitions and security manifest in exact parity", () => {
-    expect([...new Set(AGENT_TOOLS.map((tool) => tool.name))].sort()).toEqual(
-      [...MANIFEST_TOOL_NAMES].sort(),
+    // 手順の道具は manifest にだけ入り、legacy の定義には入らない（DR-RB-4、受入れ 10）。
+    // 除外は名前の定数の 2 本だけで、その集合は sessionPlanTools の試験が固定する。
+    const legacyNames = [...new Set(AGENT_TOOLS.map((tool) => tool.name))];
+    for (const name of SESSION_PLAN_TOOL_NAMES) {
+      expect(legacyNames).not.toContain(name);
+    }
+    expect(legacyNames.sort()).toEqual(
+      MANIFEST_TOOL_NAMES.filter(
+        (name) => !SESSION_PLAN_TOOL_NAMES.includes(name),
+      ).sort(),
     );
     expect([...READ_ONLY_TOOL_NAMES].sort()).toEqual(
       [...MANIFEST_READ_ONLY_TOOL_NAMES].sort(),

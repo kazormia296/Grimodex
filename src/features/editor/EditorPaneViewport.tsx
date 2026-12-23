@@ -81,7 +81,7 @@ export function EditorPaneViewport({
             className="rounded border border-border bg-popover px-2 py-1 text-xs shadow-md opacity-90 whitespace-nowrap"
             style={{ width: "max-content", maxWidth: "320px" }}
           >
-            {beatDragDrop.draggingBeat.content
+            {(beatDragDrop.draggingBeat.content ?? [])
               .map((c) => ("text" in c ? String(c.text ?? "") : ""))
               .join("")
               .slice(0, 40) || "Beat"}

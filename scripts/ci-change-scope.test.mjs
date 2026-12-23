@@ -1138,20 +1138,22 @@ const ALL_TRUE_OUTPUTS = Object.fromEntries(LANES.map((lane) => [lane, "true"]))
 const originalOf = (id) => stripScopeGate(ci.jobs[id].if).original;
 // `rust-aggregate` needs `rust`: when `rust` is not admitted it is skipped and
 // the aggregate's `needs.rust.result != 'skipped'` keeps the aggregate out too.
-// The `frontend` aggregate does the same with `frontend-static`.
+// The `frontend` aggregate does the same with `frontend-static`, and `browser` with `browser-shard`.
 // The result fed to each aggregate is derived from the admission of its first child itself.
-const MODELLED_CASCADE_JOBS = ["rust-aggregate", "frontend"];
+const MODELLED_CASCADE_JOBS = ["rust-aggregate", "frontend", "browser"];
 const resultOf = (id, inputs, event, changes) =>
   evaluateIf(ci.jobs[id].if, { inputs, event, changes }) ? "success" : "skipped";
 const admitted = (inputs, event, changes) => {
   const rustResult = resultOf("rust", inputs, event, changes);
   const staticResult = resultOf("frontend-static", inputs, event, changes);
-  return Object.keys(ci.jobs).filter((id) => evaluateIf(ci.jobs[id].if, { inputs, event, changes, rustResult, staticResult }));
+  const shardResult = resultOf("browser-shard", inputs, event, changes);
+  return Object.keys(ci.jobs).filter((id) => evaluateIf(ci.jobs[id].if, { inputs, event, changes, rustResult, staticResult, shardResult }));
 };
 const admittedOriginals = (inputs, event) => {
   const rustResult = evaluateIf(originalOf("rust"), { inputs, event }) ? "success" : "skipped";
   const staticResult = evaluateIf(originalOf("frontend-static"), { inputs, event }) ? "success" : "skipped";
-  return Object.keys(ci.jobs).filter((id) => evaluateIf(originalOf(id), { inputs, event, rustResult, staticResult }));
+  const shardResult = evaluateIf(originalOf("browser-shard"), { inputs, event }) ? "success" : "skipped";
+  return Object.keys(ci.jobs).filter((id) => evaluateIf(originalOf(id), { inputs, event, rustResult, staticResult, shardResult }));
 };
 
 test("with empty or all-true change scope outputs every job is admitted exactly as before the gate", () => {

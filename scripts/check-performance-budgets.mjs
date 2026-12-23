@@ -179,6 +179,13 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 余り 30 B を足した 288 B だけを allowance・absoluteMax の gzip に足す（absoluteMax は候補＋30 B＝1,246,099 B、
   // allowance は absoluteMax − baseline＝50,899）。raw は上限の内側（候補 3,899,422 B）で、変えない。
   // 非 H2 の共有の累計 1,121 B → 1,409 B／4,096 B。
+  // 本文提案の採否の照合と保存列の待機上限の区別：起動 JS の gzip 実測 1,246,391 B（候補 1a37162d2、/tmp の作業場。
+  // 基点 777ba62dd の実測 1,246,048 B。同じ作り方で 39aaf74ea は CI の 1,246,069 B に一致）。上限 1,246,099 B の
+  // 超過分 292 B に余り 30 B を足した 322 B だけを allowance・absoluteMax の gzip に足す（absoluteMax は候補＋30 B＝
+  // 1,246,421 B、allowance は absoluteMax − baseline＝51,221）。raw は上限の内側（候補 3,900,206 B）で、変えない。
+  // H2 の累計 6,758 B → 7,080 B／28,000 B。CI は push 後に確かめ、超えたら超過分をまた足す。
+  // その後、動的 import の先読みから起動時の JS を外して実測が下がったので、この 322 B の引き上げは戻し、
+  // 上限は 1,246,099 B（allowance 50,899）のままにする。H2 の累計 7,080 B の記録は残す。
   allowance: { rawBytes: 109_988, gzipBytes: 50_899 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
