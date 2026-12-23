@@ -36,6 +36,10 @@ import {
   normalizeText,
   type HashRoute,
 } from "./canonicalize";
+import {
+  listChangedEntryIds,
+  readExposureInputs,
+} from "./consistencyExposureRead";
 import { kouetsuScopeSuffix } from "./customInstruction";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -521,6 +525,7 @@ export interface MultiSceneEntry {
 export interface MultiPayloadResult {
   scenes: MultiSceneEntry[];
   inputHash: string;
+  excludedCount: number;
 }
 
 export function getSceneIdsForScope(
@@ -561,6 +566,9 @@ export async function buildMultiPayload(
   const nodes = useTreeStore.getState().nodes.map((node) => ({ ...node }));
   const sceneIds = getSceneIdsForScope(nodes, scopeType, scopeTargetId);
 
+  const base =
+    effectType === "consistency" ? await readExposureInputs(projectId) : null;
+  const payloadIds = new Set<string>();
   const scenes: MultiSceneEntry[] = [];
   for (const sceneId of sceneIds) {
     const { sceneText, semanticEntryIds } = await getSceneBodySnapshot(sceneId);
@@ -572,6 +580,7 @@ export async function buildMultiPayload(
         semanticEntryIds,
         temporal,
       );
+      for (const { id } of codexPayload) payloadIds.add(id);
       scenes.push({
         scene_id: sceneId,
         codex_payload_json: JSON.stringify(codexPayload),
@@ -598,10 +607,24 @@ export async function buildMultiPayload(
             ? META_STRUCTURE_PROMPT_VERSION
             : INTRA_CONSISTENCY_PROMPT_VERSION;
 
-  const codexPerScene =
-    effectType === "consistency"
-      ? scenes.map((s) => JSON.parse(s.codex_payload_json) as unknown)
-      : undefined;
+  let excludedCount = 0;
+  let codexPerScene: CodexPayloadEntry[][] | undefined;
+  if (base) {
+    const now = await readExposureInputs(projectId);
+    const changes = listChangedEntryIds(base, now, payloadIds);
+    excludedCount = changes.excludedCount;
+    codexPerScene = scenes.map((scene) => {
+      const payload = JSON.parse(
+        scene.codex_payload_json,
+      ) as CodexPayloadEntry[];
+      if (changes.changedIds.size === 0) return payload;
+      const kept = payload.filter(({ id }) => !changes.changedIds.has(id));
+      if (kept.length !== payload.length) {
+        scene.codex_payload_json = JSON.stringify(kept);
+      }
+      return kept;
+    });
+  }
   const inputHash = await computeInputHash({
     promptVersion,
     model,
@@ -613,5 +636,5 @@ export async function buildMultiPayload(
     scope: `${scopeType}:${scopeTargetId ?? "all"}${kouetsuScopeSuffix(customInstruction)}`,
   });
 
-  return { scenes, inputHash };
+  return { scenes, inputHash, excludedCount };
 }

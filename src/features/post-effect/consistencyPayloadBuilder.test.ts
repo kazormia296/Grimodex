@@ -87,6 +87,11 @@ vi.mock("@/features/codex/rustMatcher", () => ({
   findMentionedEntriesAsync: mockFindMentioned,
 }));
 
+vi.mock("./consistencyExposureRead", () => ({
+  readExposureInputs: async () => ({}),
+  listChangedEntryIds: () => ({ changedIds: new Set(), excludedCount: 0 }),
+}));
+
 vi.mock("./canonicalize", () => ({
   computeInputHash: mockComputeInputHash,
   normalizeText: (s: string) => s.trim(),
