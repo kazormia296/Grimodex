@@ -250,6 +250,58 @@ export async function prepareIsolatedCodexHome(
   }
 }
 
+/**
+ * 利用者側に認証が無いと確かめた後に、隔離 home の認証の写しだけを消す。
+ * 利用者側の home は読むだけで変えない。隔離 home が無い時は何も作らない。
+ * prepareIsolatedCodexHome と同じ列で直列化する。
+ */
+export async function removeIsolatedAuthCopy(options: {
+  codexHomeDir: string;
+  sourceCodexHomeDir: string;
+}): Promise<void> {
+  const codexHomeDir = normalizeHome(options.codexHomeDir, "Codex home");
+  const sourceCodexHomeDir = normalizeHome(
+    options.sourceCodexHomeDir,
+    "Source Codex home",
+  );
+  if (codexHomeDir === sourceCodexHomeDir) {
+    throw new Error(NOT_ISOLATED_MESSAGE);
+  }
+  const remove = async (): Promise<string> => {
+    if (await overlapsUserCodexHome(sourceCodexHomeDir, codexHomeDir)) {
+      throw new Error(NOT_ISOLATED_MESSAGE);
+    }
+    const home = await lstat(codexHomeDir).catch((cause: unknown) => {
+      if (isMissing(cause)) return null;
+      throw cause;
+    });
+    if (home === null) return codexHomeDir;
+    if (home.isSymbolicLink() || !home.isDirectory()) {
+      throw new Error("Grimodex Codex home is not a private directory");
+    }
+    // 利用者側に認証が有るなら、写しは次の準備で作り直されるため、ここでは消さない。
+    const userAuth = await lstat(
+      path.join(sourceCodexHomeDir, "auth.json"),
+    ).catch((cause: unknown) => {
+      if (isMissing(cause)) return null;
+      throw cause;
+    });
+    if (userAuth !== null) return codexHomeDir;
+    await removePrivateFileIfPresent(path.join(codexHomeDir, "auth.json"));
+    return codexHomeDir;
+  };
+  const previous = preparations.get(codexHomeDir) ?? Promise.resolve();
+  const current = previous.then(remove, remove);
+  preparations.set(codexHomeDir, current);
+  try {
+    await current;
+  } finally {
+    if (preparations.get(codexHomeDir) === current) {
+      preparations.delete(codexHomeDir);
+    }
+  }
+}
+
 async function prepareHome(
   codexHomeDir: string,
   sourceCodexHomeDir: string,

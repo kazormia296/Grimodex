@@ -7,6 +7,7 @@ import type { ChildProcess } from "node:child_process";
 
 import crossSpawn from "cross-spawn";
 
+import { CLI_CODEX_SIGN_IN_REQUIRED } from "../../shared/codexAppProtocol.js";
 import {
   buildCliEnvironment,
   createNodeCliProcessRunner,
@@ -20,6 +21,7 @@ import {
 import { checkCodexAppChat } from "../codexChatLaunch.js";
 import {
   prepareIsolatedCodexHome,
+  removeIsolatedAuthCopy,
   resolveUserCodexHome,
 } from "./isolatedHome.js";
 import { mastraOriginalEnv } from "../mastraEnv.js";
@@ -342,6 +344,15 @@ export class CodexAppServerProcess implements JsonRpcWire {
         model,
         () => this.disposeRequested,
       );
+      const codexHomeDir = this.options.codexHomeDir;
+      if (reason === CLI_CODEX_SIGN_IN_REQUIRED && codexHomeDir) {
+        // 断る前に、以前の起動で作った隔離側の写しを消す。写しの削除に失敗しても、
+        // 断る結果（同じ識別子）は変えない。
+        await removeIsolatedAuthCopy({
+          codexHomeDir,
+          sourceCodexHomeDir: source,
+        }).catch(() => {});
+      }
       if (reason) throw new Error(reason);
     } finally {
       this.ensureStartAllowed();

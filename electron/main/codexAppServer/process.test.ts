@@ -3,8 +3,10 @@ import { spawn as spawnNode } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import {
+  lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -431,6 +433,79 @@ describe("CodexAppServerProcess", () => {
       "Codex app-server process is disposed",
     );
     expect(getConfiguredExecutable).not.toHaveBeenCalled();
+  });
+
+  describe("利用者側に認証が無い時の隔離側の認証の写し", () => {
+    const signInRefusal = {
+      ok: true,
+      value: {
+        status: "rejected-before-turn",
+        code: "CODEX_APP_SERVER_PRE_TURN",
+        message: "CLI_CODEX_SIGN_IN_REQUIRED",
+      },
+    };
+
+    // 利用者側には auth.json を置かず、以前の起動で作った写しが隔離 home にある状態を作る。
+    async function launchWithStaleCopy() {
+      const h = await setupFeatureListTurn();
+      await rm(h.auth);
+      await mkdir(h.home.codexHomeDir, { recursive: true });
+      const copy = path.join(h.home.codexHomeDir, "auth.json");
+      return { ...h, copy };
+    }
+
+    it("写しを断る前に消し、利用者側の home は変えない", async () => {
+      const h = await launchWithStaleCopy();
+      await writeFile(h.copy, '{"copied":true}');
+      await writeFile(h.config, defaultSettings[1] ?? "");
+      const userEntries = await readdir(h.home.sourceCodexHomeDir);
+      const userConfig = await readFile(h.config, "utf8");
+
+      await expect(h.startTurn()).resolves.toEqual(signInRefusal);
+      await h.manager.dispose();
+
+      expect(existsSync(h.copy)).toBe(false);
+      expect(await readdir(h.home.sourceCodexHomeDir)).toEqual(userEntries);
+      expect(await readFile(h.config, "utf8")).toBe(userConfig);
+      expect(h.spawn).not.toHaveBeenCalled();
+      expect(h.resolveExecutable).not.toHaveBeenCalled();
+      expect(h.authorizeExecutable).not.toHaveBeenCalled();
+      expect(h.methods).toEqual([]);
+    });
+
+    it("設定で断る時は、写しに触れない", async () => {
+      const h = await launchWithStaleCopy();
+      await writeFile(h.copy, '{"copied":true}');
+      await writeFile(h.config, unsupportedSettings[0] ?? "");
+
+      await expect(h.startTurn()).resolves.toEqual({
+        ok: true,
+        value: {
+          status: "rejected-before-turn",
+          code: "CODEX_APP_SERVER_PRE_TURN",
+          message: "CLI_CODEX_SETTINGS_UNSUPPORTED",
+        },
+      });
+      await h.manager.dispose();
+
+      expect(await readFile(h.copy, "utf8")).toBe('{"copied":true}');
+      expect(h.spawn).not.toHaveBeenCalled();
+    });
+
+    it("写しを消せない時も、同じ識別子で断り、子を起動しない", async () => {
+      const h = await launchWithStaleCopy();
+      // 通常の file でないものは削除の前の確認で拒まれ、削除が例外になる。
+      await mkdir(h.copy);
+
+      await expect(h.startTurn()).resolves.toEqual(signInRefusal);
+      await h.manager.dispose();
+
+      expect((await lstat(h.copy)).isDirectory()).toBe(true);
+      expect(h.spawn).not.toHaveBeenCalled();
+      expect(h.resolveExecutable).not.toHaveBeenCalled();
+      expect(h.authorizeExecutable).not.toHaveBeenCalled();
+      expect(h.methods).toEqual([]);
+    });
   });
 
   it("一覧を起動する時の model の確認", async () => {
