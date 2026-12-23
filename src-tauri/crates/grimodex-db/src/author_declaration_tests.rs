@@ -13,12 +13,12 @@ const PROJECT: &str = "project-1";
 const STAMP: &str = "2026-08-26T00:00:00.000Z";
 
 mod fixtures {
-    include!("author_declaration_fixtures.rs");
+    include!("author_declaration_fixtures_tests.rs");
 }
 use fixtures::*;
 
 mod cases {
-    include!("author_declaration_cases.rs");
+    include!("author_declaration_cases_tests.rs");
 }
 
 fn database() -> anyhow::Result<Database> {

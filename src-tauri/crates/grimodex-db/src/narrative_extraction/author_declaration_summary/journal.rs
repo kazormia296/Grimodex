@@ -56,8 +56,10 @@ fn marks(
     title: &Value,
     note: &Value,
 ) -> Option<[FieldMark; 2]> {
+    if edges.iter().filter(|e| e.create).count() > 1 {
+        return None;
+    }
     let mut steps = HashMap::new();
-    let creations = edges.iter().filter(|e| e.create).count();
     for edge in edges {
         if edge.create || edge.base != edge.result {
             steps
@@ -71,9 +73,6 @@ fn marks(
         loop {
             let edge = steps.get(&v).copied().flatten()?;
             let (before, after) = if edge.create {
-                if creations != 1 {
-                    return None;
-                }
                 (None, Some(event_data(&edge.after, project, event)?))
             } else if edge.before.get("eventData").is_some()
                 || edge.after.get("eventData").is_some()

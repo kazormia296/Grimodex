@@ -70,7 +70,7 @@ export async function exerciseSummary(
   {
     backend = {} as NapiBackendLike,
     shell = {},
-  }: { backend?: NapiBackendLike; shell?: ShellCommandHandlers },
+  }: { backend?: NapiBackendLike; shell?: ShellCommandHandlers } = {},
 ) {
   const invoke = (authorDeclarationSummary: () => Promise<string>) => {
     backend.authorDeclarationSummary = authorDeclarationSummary;

@@ -691,6 +691,23 @@ case!(
     }
 );
 case!(
+    multiple_creations_before_manual_edit_of_both_fields,
+    db,
+    history(
+        3,
+        "B",
+        "N",
+        [
+            create(1, "A", "M"),
+            create(2, "A", "M"),
+            edit(2, 3, ("A", "M"), ("B", "N"))
+        ]
+    ),
+    {
+        verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
+    }
+);
+case!(
     creation_event_identity,
     db,
     history(1, "B", "N", [create(1, "B", "N")]),

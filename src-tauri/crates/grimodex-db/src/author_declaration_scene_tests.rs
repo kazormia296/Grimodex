@@ -202,6 +202,19 @@ case!(s2_uncovered, db, with_p("Other", false, true), {
     sql(&db, "UPDATE narrative_extraction_runs SET scope_json='{}'")?;
     check!(db, ZERO, Some(Scene(SceneNotInScope)));
 });
+case!(
+    blob_scope_excludes_match,
+    db,
+    with_p("Other", false, true),
+    {
+        sql(
+            &db,
+            "UPDATE narrative_extraction_runs SET scope_json=CAST(scope_json AS BLOB)",
+        )?;
+        check!(db, ZERO, Some(Scene(SceneNotInScope)));
+        journal::response(&db, PROJECT, &[], Some("sceneNotInScope"))?;
+    }
+);
 case!(s4_other_hint, db, basic(), {
     sql(&db, "UPDATE narrative_extraction_runs SET status='running'")?;
     scene(&db, "s2")?;

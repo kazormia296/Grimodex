@@ -77,10 +77,12 @@ pub(super) fn adopt(
     )?;
     let mut scope = conn.prepare(
         "SELECT n.id,n.version,n.updated_at FROM narrative_extraction_runs r
-          JOIN json_each(CASE WHEN json_valid(r.scope_json) AND json_type(r.scope_json,'$.sceneIds')='array'
+          JOIN json_each(CASE WHEN typeof(r.scope_json)='text' AND json_valid(r.scope_json)
+                               AND json_type(r.scope_json,'$.sceneIds')='array'
                               THEN r.scope_json END, '$.sceneIds') j ON j.type='text'
           JOIN tree_nodes n ON n.id=j.value AND n.project_id=r.project_id AND n.node_type='scene'
-         WHERE r.project_id=?1 AND r.id=?2")?;
+         WHERE r.project_id=?1 AND r.id=?2",
+    )?;
     let rows = stmt.query_map([project, CHRONICLE_EXTRACT_SURFACE_PATH], |r| {
         Ok((
             r.get::<_, String>(0)?,

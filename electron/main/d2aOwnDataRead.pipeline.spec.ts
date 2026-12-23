@@ -757,7 +757,7 @@ function readCalls(ws: Workspace): ReadCall[] {
       args: { projectId: ws.projectId },
       expectValue: {
         notHandMade: 1,
-        // サンプル作品の 8 件の出来事は作成の行が無いため数えられる（§1.2a c）。
+        // サンプル作品の 8 件の出来事は作成記録がなく、手作成かどうかを判定できない。
         undeterminable: 8,
         notCounted: 0,
         fieldsUndeterminable: 0,
