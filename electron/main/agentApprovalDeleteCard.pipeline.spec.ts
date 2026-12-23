@@ -1,14 +1,17 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { assert, expect, it, onTestFinished, vi } from "vitest";
 import {
   AGENT_APPROVAL_ANSWER_COMMAND,
   AGENT_APPROVAL_BEGIN_COMMAND,
 } from "../shared/agentApprovalChannel.js";
+import { deleteAuthorityRefusalText } from "../shared/agentDeleteRefusalText.js";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import {
   bindCanonicalAuthorityContext,
   IPC,
@@ -74,7 +77,7 @@ const toolName = "delete_event";
 const eventId = "deletion-target";
 const interactionId = "delete-approval";
 
-async function fixture() {
+async function unopenedBackend() {
   const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-delete-card-"));
   const appData = path.join(root, "app-data");
   await mkdir(appData);
@@ -88,6 +91,11 @@ async function fixture() {
       await rm(root, { recursive: true, force: true });
     }
   });
+  return { backend, controller };
+}
+
+async function fixture() {
+  const { backend, controller } = await unopenedBackend();
   const { path: workspace, projectId } = JSON.parse(
     await backend.seedSampleWorkspace("ja", aiPolicy),
   ) as { path: string; projectId: string };
@@ -194,18 +202,20 @@ async function fixture() {
   if (resolved.kind !== "recorded") throw new Error("recordResponse");
   const run = resolved;
   const { runId } = run;
+  const agentContext = (requestId: string) =>
+    bindCanonicalAuthorityContext(
+      {
+        projectId,
+        requestId,
+        sessionId: "seed-session",
+        executionId: "seed-execution",
+        mainOwnedProvenanceId: "seed-provenance",
+      },
+      "interactive-agent-command",
+    );
   const created = JSON.parse(
     await backend.agentEventCreate({
-      ...bindCanonicalAuthorityContext(
-        {
-          projectId,
-          requestId: "create",
-          sessionId: "seed-session",
-          executionId: "seed-execution",
-          mainOwnedProvenanceId: "seed-provenance",
-        },
-        "interactive-agent-command",
-      ),
+      ...agentContext("create"),
       eventId,
       title: "Event",
       startTime: 0,
@@ -410,6 +420,11 @@ async function fixture() {
     expect(await events()).toEqual([{ version }]);
   }
   return {
+    backend,
+    workspace,
+    projectId,
+    agentContext,
+    check,
     edit,
     expectRefused,
     show,
@@ -420,6 +435,49 @@ async function fixture() {
     write,
   };
 }
+
+it("作業場を開く前の削除の検査は拒む", async () => {
+  const { backend } = await unopenedBackend();
+  await expect(
+    backend.agentEventDeleteCheckMain({ projectId: "project", eventId }),
+  ).resolves.toBe("refused");
+});
+
+it.each(["欠落", "型違い"])("ID の%sがある削除の検査は拒む", async (kind) => {
+  const { backend, projectId } = await fixture();
+  const check = (payload: unknown) =>
+    backend.agentEventDeleteCheckMain(payload);
+  expect(await check({ projectId, eventId })).toBe("deletable");
+  const missing = kind === "欠落";
+  expect(await check(missing ? { projectId } : { projectId, eventId: 1 })).toBe(
+    "refused",
+  );
+  expect(await check(missing ? { eventId } : { projectId: 1, eventId })).toBe(
+    "refused",
+  );
+});
+
+it("現在の版で人が編集した出来事の削除を拒んだ時は固定の文になる", async () => {
+  const f = await fixture();
+  await f.edit("title");
+  const before = await f.events();
+  const result = await f.backend
+    .agentEventDelete({
+      ...f.agentContext("delete"),
+      eventId,
+      baseVersion: before[0]!.version,
+    })
+    .catch((error: unknown) => error);
+  assert.instanceOf(result, Error);
+  const { message } = result;
+  expect(message).toContain("NEX_FIELD_AUTHORITY_DENIED:");
+  for (const locale of ["ja", "en"] as const) {
+    expect(deleteAuthorityRefusalText(message, locale)).toBe(
+      AGENT_RUN_FIXED_TEXT_LOCALES[locale].executionFailed,
+    );
+  }
+  expect(await f.events()).toEqual(before);
+});
 
 it("作者の開示場面がある時はカードを作らない", async () => {
   const f = await fixture();
@@ -456,6 +514,40 @@ it("承認前の人の編集は決着の時に無効になる", async () => {
   expect(await outcome).toEqual({ kind: "superseded" });
   expect(f.write).not.toHaveBeenCalled();
   expect(await f.events()).toHaveLength(1);
+});
+
+it("カード表示後に版を変えず題名の権限だけを人に移すと決着時に無効になる", async () => {
+  const f = await fixture();
+  const { outcome } = await f.show();
+  const before = await f.events();
+  expect(before).toHaveLength(1);
+  // Native と node:sqlite のハンドルを別プロセスに分ける。
+  execFileSync(
+    process.execPath,
+    [
+      "--no-warnings",
+      "-e",
+      `const { DatabaseSync } = require("node:sqlite");
+       const db = new DatabaseSync(process.argv[1]);
+       db.exec("PRAGMA busy_timeout = 10000");
+       const { changes } = db.prepare("UPDATE narrative_field_authority SET owner_kind = 'human' WHERE project_id = ? AND entity_kind = 'event' AND entity_id = ? AND field_path = '/title' AND owner_kind = 'ai' AND explicit_lock = 0")
+         .run(process.argv[2], process.argv[3]);
+       db.close();
+       if (changes !== 1) throw new Error("Expected one title");`,
+      path.join(f.workspace, "grimodex.db"),
+      f.projectId,
+      eventId,
+    ],
+    { timeout: 15_000 },
+  );
+  expect(await f.events()).toEqual(before);
+  f.check.mockClear();
+  expect(f.answer()).toBe("accepted");
+  expect(await outcome).toEqual({ kind: "superseded" });
+  expect(f.check).toHaveBeenCalledOnce();
+  expect(await f.check.mock.results[0]!.value).toBe("refused");
+  expect(f.write).not.toHaveBeenCalled();
+  expect(await f.events()).toEqual(before);
 });
 
 it("保存済みの承認の再表示で読めない時、残ったカードは書込みへ進まない", async () => {

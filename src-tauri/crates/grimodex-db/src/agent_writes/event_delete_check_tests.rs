@@ -185,6 +185,41 @@ fn interactive_delete_checks_manual_edit_at_current_version() {
 }
 
 #[test]
+fn read_and_interactive_delete_refuse_each_human_or_locked_field() {
+    let mut checked = 0;
+    for &path in EVENT_AUTHORITY_FIELDS {
+        for (owner, lock) in [("human", 0), ("ai", 1)] {
+            let (db, delete) = delete_fixture(Case::Agent);
+            let changed = db
+                .with_conn(|conn| {
+                    Ok(conn.execute(
+                        "UPDATE narrative_field_authority SET owner_kind = ?1, explicit_lock = ?2
+                         WHERE entity_kind = 'event' AND entity_id = 'event' AND field_path = ?3",
+                        rusqlite::params![owner, lock, path],
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(changed, 1, "{path}");
+            let read = check(&db, PROJECT, "event");
+            let write = interactive_delete(&db, delete);
+            assert_eq!(read, "refused", "{path} {owner} lock={lock}");
+            assert_eq!(
+                read == "deletable",
+                write.is_ok(),
+                "{path} {owner} lock={lock}"
+            );
+            let error = write.unwrap_err();
+            assert!(
+                error.to_string().starts_with("NEX_FIELD_AUTHORITY_DENIED:"),
+                "{path}: {error}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
 fn read_matches_interactive_delete() {
     let cases = [
         (Case::Scene, "refused"),

@@ -1035,16 +1035,7 @@ pub async fn delete_event(
         },
         Some(request_id),
     )
-    .map_err(|error| {
-        if error.to_string().starts_with("EVENT_AUTHOR_REVEAL_DELETE_DENIED:") {
-            ErrorData::invalid_params(
-                "This event could not be deleted from this connection.",
-                None,
-            )
-        } else {
-            internal_err(error)
-        }
-    })?;
+    .map_err(internal_err)?;
     ok_json(&outcome)
 }
 
@@ -3253,32 +3244,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_event_with_author_scene_reports_invalid_params() {
-        for all_projects in [false, true] {
+    async fn delete_event_authority_refusals_return_the_same_internal_error() {
+        async fn refusal(all_projects: bool, setup: &str, reason: &str) -> ErrorData {
             let server = make_server_with_scope(false, all_projects);
             seed_scene(&server, "p1", "scene");
             seed_event(&server, "p1", "e1", "Event", "a0");
-            server
-                .conn
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE events SET author_reveal_scene_id = 'scene' WHERE id = 'e1'",
-                    [],
-                )
-                .unwrap();
-            let error = delete_event(
-                &server,
-                EventIdParams {
-                    request_id: "delete".into(),
-                    event_id: "e1".into(),
-                    base_version: 0,
+            assert_eq!(server.conn.lock().unwrap().execute(setup, []).unwrap(), 1);
+            let params = EventIdParams {
+                request_id: "delete".into(),
+                event_id: "e1".into(),
+                base_version: 0,
+            };
+            let cause = grimodex_db::agent_writes::agent_event_delete_with_request_impl(
+                &server.conn,
+                grimodex_db::agent_writes::AgentEventIdPayload {
+                    project_id: server.project_id(),
+                    session_id: server.session_id.clone(),
+                    surface: Some("mcp".into()),
+                    event_id: params.event_id.clone(),
+                    base_version: params.base_version,
+                    expected: None,
                 },
+                Some(&params.request_id),
             )
-            .await
             .unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-            assert_eq!(error.message, "This event could not be deleted from this connection.");
+            assert!(cause.to_string().starts_with(reason), "{cause}");
+            let error = delete_event(&server, params).await.unwrap_err();
+            assert_eq!(
+                scalar(&server, "SELECT version FROM events WHERE id = ?1", "e1"),
+                0
+            );
+            error
+        }
+
+        for all_projects in [false, true] {
+            let scene = refusal(
+                all_projects,
+                "UPDATE events SET author_reveal_scene_id = 'scene' WHERE id = 'e1'",
+                "EVENT_AUTHOR_REVEAL_DELETE_DENIED:",
+            )
+            .await;
+            let human = refusal(
+                all_projects,
+                "UPDATE narrative_field_authority SET owner_kind = 'human'
+                 WHERE entity_id = 'e1' AND field_path = '/title'",
+                "NEX_FIELD_AUTHORITY_DENIED:",
+            )
+            .await;
+            assert_eq!(scene, human);
+            assert_eq!(scene, ErrorData::internal_error("internal error", None));
         }
     }
 
