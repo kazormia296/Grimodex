@@ -62,6 +62,7 @@ export async function assembleBatchResume(
       batch: AgentRunResumeBatch;
       hasReissueCard: boolean;
       adoptedCreateIds: readonly string[];
+      emptyExposureToolCallIds: ReadonlySet<string>;
       reissueCardToolCallId: string | null;
       strippedToolCallIds: readonly string[];
     }

@@ -592,6 +592,11 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - **範囲と制限（問203、2026-12-12）：** 対象は作成・更新の受領の照合に限る。読みの記録（`get_codex_entry` の詳細欄・子項目・切り詰め、`list_events`／`get_event_detail` の主役・場所 ID など）について、保存本文と `exposure`／`basis` の内容が一致するかを main が突き合わせる検査は、DR-A3R-28／29 のまま（`codex` 分類の読みに `exposure` の配列があることだけを見る）で、この単位では強めない。強めるなら「ID 集合の完全一致を判定できる読みだけ再利用し、それ以外は保存本文を再送しない」形の別単位で、DR と利用者の確認を経る。信頼境界（A3 §5.1）は変えていない。
 - commit 後・結果保存前の中断は、台帳から初回の `fixed_executed` を作れても、採用行に露出欄を新設しない。その後の再開は `records_incomplete`。保存済みの `common.error` や容量制限で露出欄が脱落した結果は、初回から候補にしない。
 
+#### 作成・更新の承認が却下・対象変更で閉じた場合
+
+- 上の `consumed`・`committed` の条件の例外。main が承認行と台帳を照合した結果が `fixed_rejected`／`fixed_superseded` で、許可が `not_issued`／`awaiting_approval`、実行が `pending`／`failed` の場合に限る。保存結果がなく、fold が固定結果を作った呼び出しだけ、採用時に `exposure: []` を記録する。印は batch や受領用の `adoptedCreateIds` に含めない。
+- 次の再開でも同じ照合を行う。要約が結末に対応する同梱の日英いずれかの文（却下は `rejected`、対象変更は `notExecuted`）、本文が `Error: ` とその要約、`isError: true`、計数 0、空露出、`basis`・`contentOmitted` なしのときだけ、履歴ではその結果を使い、未完了の応答では現在の言語で固定文を作り直す。道具の再実行も台帳の更新もしない。renderer のエラーや旧結果の露出は補わず、受領なしの `fixed_executed` も変えない。
+
 ### DR-A3R-31 Mastra が発行した画面委譲の 2 道具を、記録の旗が開いても台帳の入口で拒まない（2026-12-12、旗の前の必須、実装は pi）
 
 - 経緯：記録の旗（`AGENT_RUN_RECORDING_ENABLED`、index.ts:730、false）が開くと、`createAgentLedgerSettle`（ipc.ts:2121-2127）が作られ、`AGENT_TOOL_COMMANDS` の全 command（`ai_tree_plan_apply`・`agent_propose_scene_body` を含む）の invoke が台帳の `beginInvoke` を通る。`assertAdmitted`（agentLedgerSettle.ts:147-157）は、許可が台帳の呼び出しに束ねられていない（`bound` が無い）かつ `authorityRoute` が `history-replay` でない invoke を `AGENT_LEDGER_RUN_UNAVAILABLE` で拒む。`bindCapability`（:138-146）が束ねるのは `capability.ledgerCall` がある許可か、`origin === "approval-exchange"` の許可だけ。

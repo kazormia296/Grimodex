@@ -16,7 +16,11 @@ import {
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import { deferred } from "../test-fixtures/deferred.js";
-import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
+import { buildAgentRunAdoptBatch } from "./agentRunAdoptBatch.js";
+import {
+  buildAgentRunCutCheckpoint,
+  buildInitialAgentRunCheckpoint,
+} from "./agentRunCheckpoint.js";
 import { ReadFailure } from "./agentRunInterrupted.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
@@ -42,6 +46,13 @@ const { getWindow, handle } = vi.hoisted(() => ({
         ) => Promise<Envelope>,
       ) => void
     >(),
+}));
+vi.mock("../../src/features/chat/contextBuilder", () => ({
+  ensureTokenizer: async () => undefined,
+  countTokens: (text: string) => text.length,
+}));
+vi.mock("../../src/features/chat/agent/toolTurnCache", () => ({
+  beginAgentToolTurn: () => undefined,
 }));
 vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: () => null },
@@ -839,6 +850,199 @@ function fixedResult(toolUseId: string, key: keyof typeof ja, summary: string) {
     tokensUsed: 0,
   };
 }
+
+async function endedWriteFixture(
+  name: string,
+  outcome: "rejected" | "superseded",
+) {
+  const f = await batchFixture();
+  const ledgerEntry: AgentRunLedgerEntry = {
+    ...f.ledgerEntry,
+    name,
+    canonicalArgs:
+      name === "create_codex_entry"
+        ? { name: "N", type: "T" }
+        : { id: "entry", baseVersion: 1, name: "N" },
+    capabilityState: "awaiting_approval",
+    executionState: "failed",
+  };
+  f.state.ledger = [ledgerEntry];
+  const setApproval = (
+    state: "none" | "approved" | "rejected" | "superseded" | "expired",
+  ) => {
+    const resolved = state === "approved" || state === "rejected";
+    const approval = {
+      interactionId: "approval",
+      toolCallId: ledgerEntry.toolCallId,
+      kind: "approval",
+      status: resolved ? "resolved" : state,
+      resolution: resolved ? state : null,
+      version: 2,
+    };
+    f.backend.agentRunReadInteractions.mockResolvedValue(
+      JSON.stringify(state === "none" ? [] : [approval]),
+    );
+  };
+  setApproval(outcome);
+  f.backend.agentRunWriteCheckpoint.mockImplementation(
+    async ({ step, checkpoint, digest }) => {
+      Object.assign(f.state, { checkpoint, checkpointDigest: digest });
+      f.row.checkpointStep = step;
+      return "null";
+    },
+  );
+  return { ...f, ledgerEntry, setApproval };
+}
+
+for (const name of [
+  "create_codex_entry",
+  "update_codex_entry",
+  "update_foreshadow",
+]) {
+  it.each(["rejected", "superseded"] as const)(
+    `${name} の %s を採用した履歴を再開しても書き込まない`,
+    async (outcome) => {
+      const f = await endedWriteFixture(name, outcome);
+      const ledger = structuredClone(f.state.ledger);
+      const updateLedger = vi.fn();
+      Object.assign(f.backend, { agentRunUpdateToolCall: updateLedger });
+      const executeTool = vi.fn();
+      const key = outcome === "rejected" ? "rejected" : "notExecuted";
+      const result = fixedResult(f.ledgerEntry.toolCallId, key, ja[key]);
+      const resumePath = "../../src/features/chat/agent/agentLoopResume.ts";
+      const loopPath = "../../src/features/chat/agent/agentLoop.ts";
+      const { rebuildAgentLoopResume } = await import(resumePath);
+      const { runAgentLoop } = await import(loopPath);
+      for (const [index, fixedTexts] of [ja, ja, en].entries()) {
+        const operationId = `resume-${index}`;
+        await expect(f.status()).resolves.toMatchObject({ resumable: true });
+        const response = await f.resume({
+          ...batchRequest,
+          operationId,
+          requestId: operationId,
+          expectedVersion: f.row.version,
+          fixedTexts,
+        });
+        if (
+          !isAgentRunResumeResponse(
+            AGENT_RUN_RESUME_COMMANDS.resume,
+            response,
+          ) ||
+          response.status !== "claimed" ||
+          !response.bundle.batch
+        )
+          throw new Error("expected batch");
+        const { batch } = response.bundle;
+        expect(batch.turns.at(-1)!.results).toStrictEqual([result]);
+        expect(f.adoptResume.mock.calls.at(-1)![5]).toStrictEqual(ledger);
+        await expect(f.notify("resume_ack", { operationId })).resolves.toEqual({
+          status: "recorded",
+        });
+        expect(f.state.checkpoint.conversation.at(-1)!.results).toStrictEqual([
+          name === "update_foreshadow" ? result : { ...result, exposure: [] },
+        ]);
+        const operation = { senderId: f.sender.id, projectId, operationId };
+        await expect(
+          f.recorder.recordCheckpointCut(operation, {
+            kind: "injection",
+            items: [],
+            unrecorded: false,
+            generation: response.version,
+          }),
+        ).resolves.toBe("recorded");
+        const limits = { callLimitMessage: "", tokenBudgetMessage: "" };
+        const restored = rebuildAgentLoopResume({
+          ...batch,
+          ...limits,
+          currentLimits: batch.savedLimits,
+        });
+        const sendToLLM = vi
+          .fn()
+          .mockResolvedValue({ stopReason: "end_turn", blocks: [] });
+        await runAgentLoop({
+          ...restored,
+          ...limits,
+          tools: [{ name }],
+          executeTool,
+          sendToLLM,
+          onProgress: vi.fn(),
+          onTextChunk: vi.fn(),
+        });
+        expect(executeTool).not.toHaveBeenCalled();
+        expect(sendToLLM.mock.calls[0][0].at(-1)).toEqual({
+          role: "tool_result",
+          toolUseId: result.toolUseId,
+          content: result.content,
+          isError: true,
+        });
+        if (index === 0)
+          await expect(
+            f.recorder.recordCheckpointCut(operation, {
+              kind: "counters",
+              counters: {
+                ...batch.counters,
+                totalCalls: restored.resume.totalCalls,
+              },
+            }),
+          ).resolves.toBe("recorded");
+        await f.recorder.interruptSender(f.sender.id, "renderer_lost");
+        expect(f.row.status).toBe("interrupted");
+        expect(f.state.ledger).toStrictEqual(ledger);
+        expect(updateLedger).not.toHaveBeenCalled();
+      }
+    },
+  );
+}
+
+it("renderer の却下と同文のエラーは空露出を保存せず再開しない", async () => {
+  const f = await endedWriteFixture("create_codex_entry", "rejected");
+  const { checkpoint } = f.state;
+  checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
+  const saved = buildAgentRunCutCheckpoint(
+    checkpoint,
+    buildAgentRunAdoptBatch(checkpoint, [f.ledgerEntry]),
+    {
+      kind: "tool_result",
+      ...fixedResult(f.ledgerEntry.toolCallId, "rejected", ja.rejected),
+      exposure: [],
+    },
+  );
+  if (!saved || typeof saved === "string") throw new Error("expected cut");
+  expect(saved.checkpoint.conversation.at(-1)!.results[0]).not.toHaveProperty(
+    "exposure",
+  );
+  f.state.checkpoint = saved.checkpoint;
+  f.state.checkpointDigest = saved.digest;
+  await expect(f.status()).resolves.toMatchObject({ resumable: false });
+  await expect(f.resume()).resolves.toEqual(notResumable);
+  await expect(f.readCandidate.mock.results[0].value).resolves.toMatchObject({
+    kind: "stop",
+    reason: "records_incomplete",
+  });
+  expect(f.claim).not.toHaveBeenCalled();
+});
+
+it.each(["none", "approved", "expired", "rejected"] as const)(
+  "対象変更の固定文だけでは承認行が %s なら再開しない",
+  async (outcome) => {
+    const f = await endedWriteFixture("update_codex_entry", "superseded");
+    const { checkpoint } = f.state;
+    checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
+    checkpoint.conversation.at(-1)!.results = [
+      {
+        ...fixedResult(f.ledgerEntry.toolCallId, "notExecuted", ja.notExecuted),
+        exposure: [],
+      },
+    ];
+    f.state.ledger = [{ ...f.ledgerEntry, executionState: "pending" }];
+    f.refreshDigest();
+    await expect(f.status()).resolves.toMatchObject({ resumable: true });
+    f.setApproval(outcome);
+    await expect(f.status()).resolves.toMatchObject({ resumable: false });
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    expect(f.claim).not.toHaveBeenCalled();
+  },
+);
 
 function savedFixedResult(
   f: Awaited<ReturnType<typeof batchFixture>>,
