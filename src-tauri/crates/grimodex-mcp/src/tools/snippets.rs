@@ -242,7 +242,7 @@ mod tests {
                 .unwrap();
             row["content"].as_str().unwrap()
         });
-        assert_eq!(bodies, ["", "", "前@現在名後"]);
+        assert_eq!(bodies, ["", "@子", "前@現在名@子後"]);
     }
 
     #[tokio::test]
@@ -311,7 +311,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(write_result_body(result)[0]["content"], "前@現在名@現在名後");
+        assert_eq!(write_result_body(result)[0]["content"], "前@現在名@現在名@子後");
     }
 
     #[tokio::test]

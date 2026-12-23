@@ -5,7 +5,6 @@ use rmcp::ErrorData;
 use schemars;
 use serde::{Deserialize, Serialize};
 
-use crate::convert::prosemirror_to_markdown;
 use crate::db::{self, CodexEntryFull, CodexFilter};
 use crate::reader_text;
 use crate::sanitize;
@@ -72,6 +71,8 @@ pub async fn get_codex_entry(
             .iter()
             .filter_map(|phase| phase.content_override.as_deref())
             .chain(entry.detail_values.iter().filter_map(|v| v.value.as_deref()))
+            .chain([entry.content.as_str()])
+            .chain(entry.notes.as_deref())
     });
     let names =
         reader_text::load_mention_names(&conn, &project_id, &reader_text::mention_ids(docs))
@@ -82,14 +83,8 @@ pub async fn get_codex_entry(
     let entries: Vec<serde_json::Value> = entries
         .into_iter()
         .map(|mut e| {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&e.content) {
-                e.content = prosemirror_to_markdown(&v);
-            }
-            if let Some(notes) = &e.notes {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(notes) {
-                    e.notes = Some(prosemirror_to_markdown(&v));
-                }
-            }
+            e.content = reader_text::entry_text(&e.content, &names);
+            e.notes = e.notes.as_deref().map(|raw| reader_text::entry_text(raw, &names));
             for phase in &mut e.phases {
                 phase.content_override = phase
                     .content_override
@@ -1202,6 +1197,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mention_names_match_entries_readable_without_a_scene() {
+        let server = make_writable_server();
+        let cases = [
+            ("suppress", "抑制", true),
+            ("MARK_PHASE", "子", true),
+            ("released", "解除", false),
+            ("MARK_HIDDEN", "基本非公開", false),
+            ("unknown-base", "不明", false),
+            ("MARK_UNKNOWN", "判定不能", false),
+            ("MARK_DELETED", "削除前", false),
+            ("MARK_FOREIGN", "他作品", false),
+        ];
+        let names = {
+            let conn = server.conn.lock().unwrap();
+            crate::reader_text::tests::seed_mention_targets(&conn);
+            let ids = cases.iter().map(|(id, ..)| id.to_string()).collect();
+            db::visible_mention_names(&conn, "p1", &ids).unwrap()
+        };
+        for (id, name, expected) in cases {
+            let json = get_codex_json(&server, None, Some(name)).await;
+            let entries: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+            let readable = entries.iter().any(|entry| entry["id"] == id);
+            assert_eq!(readable, expected, "{id}");
+            assert_eq!(names.get(id).map(String::as_str), readable.then_some(name));
+        }
+    }
+
+    #[tokio::test]
+    async fn visible_name_keeps_phase_content_scoped_to_visible_phases() {
+        let server = make_writable_server();
+        seed_phase_entry(&server);
+        {
+            let conn = server.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE codex_phase_detail_overrides (phase_id TEXT, definition_id TEXT, value TEXT);
+                 INSERT INTO codex_phase_detail_overrides VALUES ('ph-secret', 'd', 'secret-phase-detail');
+                 UPDATE codex_entries SET notes = '<p><span class=\"mention\" data-entry-id=\"e-aria\">旧</span></p>'
+                    WHERE id = 'e-aria';",
+            )
+            .unwrap();
+        }
+        let json = get_codex_json(&server, Some("e-aria"), None).await;
+        let entries: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(entries[0]["notes"], "@Aria");
+        assert!(!json.contains("secret-phase-"));
+    }
+
+    #[tokio::test]
+    async fn content_and_notes_read_visible_names_and_preserve_markdown() {
+        use crate::reader_text::tests::{seed_mention_targets, MARKED_DOC, MENTION_DOC};
+
+        let server = make_writable_server();
+        seed_phase_entry(&server);
+        seed_mention_targets(&server.conn.lock().unwrap());
+        let deep = format!("{}{}{}", "[".repeat(256), MENTION_DOC, "]".repeat(256));
+        for (raw, expected) in [
+            (MENTION_DOC, "前@現在名@子後"),
+            (
+                r#"<p>　前<span class="mention" data-entry-id="MARK_ID">@旧名</span>後</p>"#,
+                "　前@現在名後",
+            ),
+            (
+                r#"{"type":"doc","content":[{"type":"mention","attrs":{"label":"\ud800"}}]}"#,
+                "",
+            ),
+            (r#"{"type":"doc","content":[{"type":"text","text":"\ud800"}]}"#, ""),
+            (&deep, ""),
+            (MARKED_DOC, "**太字**\n*斜体*\n[参照](https://example.invalid/a)"),
+            ("[メモ] mention の説明 ", "[メモ] mention の説明 "),
+        ] {
+            server
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE codex_entries SET content = ?1, notes = ?1 WHERE id = 'e-aria'",
+                    [raw],
+                )
+                .unwrap();
+            let json = get_codex_json(&server, Some("e-aria"), None).await;
+            let entries: serde_json::Value = serde_json::from_str(&json).unwrap();
+            for field in ["content", "notes"] {
+                assert_eq!(entries[0][field], expected, "{field}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn get_codex_entry_reads_phase_doc_as_markdown() {
         use crate::reader_text::tests::{assert_markdown, MARKED_DOC};
 
@@ -1252,7 +1335,7 @@ mod tests {
         };
         assert_mentions(
             get_codex_json(&server, Some("e-aria"), None).await,
-            "前@現在名後",
+            "前@現在名@子後",
         );
         server
             .conn
@@ -1260,7 +1343,7 @@ mod tests {
             .unwrap()
             .execute("UPDATE codex_entries SET name = '新名' WHERE id = 'MARK_ID'", [])
             .unwrap();
-        assert_mentions(get_codex_json(&server, None, Some("Ari")).await, "前@新名後");
+        assert_mentions(get_codex_json(&server, None, Some("Ari")).await, "前@新名@子後");
     }
 
     #[tokio::test]
@@ -1312,7 +1395,12 @@ mod tests {
         assert_eq!(details.len(), values.len());
         assert_markdown(details[0]["value"].as_str().unwrap());
         for (detail, (_, raw)) in details.iter().zip(values).skip(1) {
-            assert_eq!(detail["value"], serde_json::json!(raw));
+            let expected = if raw == Some("<p>旧</p>") {
+                Some("旧")
+            } else {
+                raw
+            };
+            assert_eq!(detail["value"], serde_json::json!(expected));
         }
     }
 

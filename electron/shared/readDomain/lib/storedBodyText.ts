@@ -66,14 +66,20 @@ export function hasDetailAtom(doc: StoredNode, includeRuby = true): boolean {
   return false;
 }
 
+function mayHaveMentionSpan(text: string): boolean {
+  return (
+    /data-entry-id/iu.test(text) ||
+    (text.includes("mention") && /(?:class|data-type)\s*=/iu.test(text))
+  );
+}
+
 export function parseStoredBody(raw: string): StoredNode | string {
   if (isStoredBodyHtml(raw)) return htmlText(raw);
   // ブロックの外に保存された言及も、通常の span や平文と区別する。
   if (
     raw.trimStart().startsWith("<") &&
-    raw.includes("<span") &&
-    (raw.includes("data-entry-id") ||
-      (raw.includes("mention") && raw.includes("=")))
+    /<span/iu.test(raw) &&
+    mayHaveMentionSpan(raw)
   ) {
     return htmlText(raw, true);
   }
@@ -258,8 +264,10 @@ function spanAttrs(tag: string): Map<string, string> | undefined {
   attr.lastIndex = 5;
   while (attr.lastIndex < end) {
     const match = attr.exec(tag);
-    if (!match || attrs.has(match[1]!)) return;
-    attrs.set(match[1]!, match[2] ?? match[3]!);
+    if (!match) return;
+    const key = match[1]!.toLowerCase();
+    if (attrs.has(key)) return;
+    attrs.set(key, match[2] ?? match[3]!);
   }
   return attrs;
 }
@@ -333,7 +341,7 @@ function htmlText(html: string, requireMention = false): StoredNode | string {
         const name = tagNameAt(html, i + 1);
         if (name === "span") {
           const tag = html.slice(i, end);
-          if (tag.includes("mention") || tag.includes("data-entry-id")) {
+          if (mayHaveMentionSpan(tag)) {
             const attrs = spanAttrs(tag);
             if (!attrs) return "";
             const entry = attrs.get("data-entry-id");

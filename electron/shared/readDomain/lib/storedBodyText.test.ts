@@ -119,6 +119,7 @@ describe("storedBodyPreviewText: a plain text is given as it is", () => {
   it.each([
     "<span>x</span>",
     "<span の書き方と mention の違い",
+    "<span の書き方：mention = 言及",
     '<span class="mentioned">mention</span>',
     "<P>x</P>",
     "<p",
@@ -169,6 +170,7 @@ describe("storedBodyPreviewText: a stored HTML is read as its text", () => {
     expect(html(`<p>a<br class="ProseMirror-trailingBreak"></p>`)).toBe("a\n");
     expect(html("<p>a<br><br>b</p>")).toBe("a\n\nb\n");
     expect(html("<p>a</p><hr><p>b</p>")).toBe("a\nb\n");
+    expect(html("<hr>文")).toBe("\n文");
   });
 
   it("separates the cells and the rows of a table", () => {
@@ -214,6 +216,8 @@ describe("storedBodyPreviewText: a stored HTML is read as its text", () => {
       storedBodyPreviewText('<span data-entry-id="e2" data-label="旧'),
     ).toBe("");
     for (const [span, expected] of [
+      ['<span DATA-TYPE="mention" DATA-ID="e2">旧</span>', "@現在名"],
+      ['<span DATA-ENTRY-ID="other">旧</span>', ""],
       [
         '<span data-type="mention" data-id="e2" data-label="x>y">旧</span>',
         "@現在名",
@@ -237,6 +241,7 @@ describe("storedBodyPreviewText: a stored HTML is read as its text", () => {
       '{"type":"doc","content":[{"type":"mention","attrs":{"label":"旧"}}',
       String.raw`[{"t\u0079pe" : "m\u0065ntion","attrs":{"label":"旧"}}`,
       '[{"type":"mention","attrs":{"label":"旧"}}]',
+      '\uFEFF{"type":"doc","content":[{"type":"mention","attrs":{"label":"旧"}}]}',
     ]) {
       expect(storedBodyPreviewText(raw)).toBe("");
     }

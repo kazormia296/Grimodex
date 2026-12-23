@@ -1282,7 +1282,7 @@ pub(crate) const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always
           AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress', 'hidden')
     )";
 
-/// 言及は場面を特定できないため、非公開の時期がある項目も名前を返さない。
+/// 場面なしで名前を指定して読める、同じ作品の項目名だけを返す。
 pub(crate) fn visible_mention_names(
     conn: &Connection,
     project_id: &str,
@@ -1294,11 +1294,7 @@ pub(crate) fn visible_mention_names(
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.name FROM codex_entries e
          WHERE e.project_id = ?1 AND e.id IN (SELECT value FROM json_each(?2))
-           AND {CODEX_VISIBLE_WITHOUT_SCENE}
-           AND NOT EXISTS (
-               SELECT 1 FROM codex_entry_phases p
-               WHERE p.entry_id = e.id AND p.context_mode_override = 'hidden'
-           )"
+           AND {CODEX_VISIBLE_WITHOUT_SCENE}"
     ))?;
     let rows = stmt.query_map(params![project_id, serde_json::to_string(ids)?], |row| {
         Ok((row.get(0)?, row.get(1)?))
