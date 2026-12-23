@@ -244,6 +244,7 @@ beforeEach(() => {
       opened.delete(key(project, entryId));
       return {
         ...receipt,
+        deletedEntry: current,
         deletedContextMode: current.contextMode,
         deletedReadings: current.readings,
       };
@@ -571,6 +572,70 @@ function capturedTrashItem() {
     deletedAt: "2026-01-01",
   };
 }
+
+it.each(["取り消し", "ゴミ箱からの復元"])(
+  "一覧が公開のままでも、削除した非表示の行を控えと%sに使う",
+  async (route) => {
+    const fields = {
+      ...hidden,
+      name: "霞",
+      aliases: '["霞姫"]',
+      excludedAliases: '["姫"]',
+      readings: '{"霞":["かすみ"],"霞姫":["かすみひめ"]}',
+      summary: "新しい概要",
+      icon: "Moon",
+      notes: "メモ",
+      childrenBudget: "none",
+      parentId: "parent",
+    };
+    const parent = { ...row(), id: fields.parentId };
+    const type = "lore";
+    const content = '{"type":"doc","content":[{"type":"paragraph"}]}';
+    const undoOnly = { tagsCache: '["夜"]', sourceChatMessageId: "message" };
+    put({ ...row(), ...fields, type, content, ...undoOnly, version: 2 });
+    expect(store().entries[0]).toMatchObject({ ...visible, version: 1 });
+    await store().remove(id);
+    const item = capturedTrashItem();
+    expect(item.payload).toMatchObject({
+      ...fields,
+      category: type,
+      body: content,
+    });
+    expect(item.previewText).toBe(fields.name);
+    expect(item.previewMeta).toMatchObject({ category: type });
+
+    if (route === "取り消し") {
+      await history().undo();
+      expect(row()).toMatchObject({ ...fields, type, content, ...undoOnly });
+      expect(blocked()).toBe(true);
+    } else {
+      vi.mocked(api.getCodexEntry).mockResolvedValueOnce(parent);
+      const restored = await restoreCodexEntry(item, { projectId: "project" });
+      expect(restored.ok).toBe(true);
+      if (!restored.ok) return;
+      expect(db.get(key("project", restored.newId))).toMatchObject({
+        ...fields,
+        type,
+        content,
+      });
+      await store().loadEntries();
+      expect(blocked(null, restored.newId)).toBe(true);
+    }
+  },
+);
+
+it("削除した行と読みがない時は一覧の読みと受け取った非表示設定を使う", async () => {
+  const readings = '{"項目":["こうもく"]}';
+  show({ ...row(), readings });
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce({
+    ...receipt,
+    deletedContextMode: "hidden",
+  });
+  await store().remove(id);
+  expect(capturedTrashItem().payload).toMatchObject({ ...hidden, readings });
+  await history().undo();
+  expect(row()).toMatchObject({ ...hidden, readings });
+});
 
 it.each([
   '{"項目":["こうもく",42,"こうぼく"],"別名":["べつめい"]}',

@@ -1204,7 +1204,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         deletionReceipt &&
         !useGlobalHistoryStore.getState().isReplaying
       ) {
-        const captured = {
+        const captured = deletionReceipt.deletedEntry ?? {
           ...before,
           contextMode: deletionReceipt.deletedContextMode ?? before.contextMode,
           readings:

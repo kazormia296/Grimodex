@@ -740,6 +740,7 @@ export async function deleteCodexEntry(
   opts?: { writeContext?: CanonicalWriteContext; baseVersion?: number },
 ): Promise<
   | (CanonicalWriteReceipt & {
+      deletedEntry?: CodexEntry;
       deletedContextMode?: string;
       deletedReadings?: string | null;
     })
@@ -772,6 +773,7 @@ export async function deleteCodexEntry(
       return {
         ...(existing?.version === baseVersion
           ? {
+              deletedEntry: existing,
               deletedContextMode: existing.contextMode,
               deletedReadings: existing.readings,
             }
