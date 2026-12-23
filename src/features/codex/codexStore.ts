@@ -1412,9 +1412,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         deletionReceipt &&
         !useGlobalHistoryStore.getState().isReplaying
       ) {
-        const captured = {
+        const captured = deletionReceipt.deletedEntry ?? {
           ...before,
           contextMode: deletionReceipt.deletedContextMode ?? before.contextMode,
+          readings:
+            deletionReceipt.deletedReadings === undefined
+              ? before.readings
+              : deletionReceipt.deletedReadings,
         };
         const undoWrite = codexHistoryWriteLease("undo", deletionReceipt);
         const redoWrite = codexHistoryWriteLease("redo", deletionReceipt);
