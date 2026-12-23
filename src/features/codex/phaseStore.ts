@@ -12,6 +12,7 @@ import {
   clearPhaseUnverified,
   markPhaseUnverified,
   PhaseEntryWriteUnverifiedError,
+  readEntryBaseContextMode,
 } from "./phaseExclusion";
 import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -297,6 +298,49 @@ function excludesPhase(mode: string | null | undefined): boolean {
   return mode != null && isCodexContextModeHiddenFromAi(mode);
 }
 
+function findStoredPhase(
+  phasesByEntry: Record<string, CodexEntryPhase[]>,
+  id: string,
+): CodexEntryPhase | undefined {
+  for (const phases of Object.values(phasesByEntry)) {
+    const found = phases.find((p) => p.id === id);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
+ * 保存で、場面での項目の公開が除外へ変わり得るか。次のいずれかに当たる時に真とする：
+ * 変更前の行が分からない、変更後の公開の指定が除外、変更前が公開の明示指定で基本設定が
+ * 非公開（または不明）の時（継承へ戻す・起点の変更で、基本設定の非公開へ戻り得る）。
+ * 公開が広がるだけの保存と、基本設定が公開の項目の保存は対象外。
+ */
+function mayHideEntryInScene(
+  before: CodexEntryPhase | undefined,
+  patch: { contextModeOverride?: string | null; anchorNodeId?: string | null },
+): boolean {
+  const modeChanged =
+    patch.contextModeOverride !== undefined &&
+    (before === undefined ||
+      patch.contextModeOverride !== before.contextModeOverride);
+  const anchorChanged =
+    patch.anchorNodeId !== undefined &&
+    (before === undefined || patch.anchorNodeId !== before.anchorNodeId);
+  if (!modeChanged && !anchorChanged) return false;
+  if (before === undefined) return true;
+  const after =
+    patch.contextModeOverride !== undefined
+      ? patch.contextModeOverride
+      : before.contextModeOverride;
+  if (excludesPhase(after)) return true;
+  const explicitlyPublic =
+    before.contextModeOverride != null &&
+    !isCodexContextModeHiddenFromAi(before.contextModeOverride);
+  if (!explicitlyPublic) return false;
+  const base = readEntryBaseContextMode(before.entryId);
+  return typeof base !== "string" || isCodexContextModeHiddenFromAi(base);
+}
+
 function unverifiedRow(
   before: CodexEntryPhase,
   patch: Parameters<typeof phaseApi.updatePhase>[1],
@@ -518,7 +562,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
   },
 
   async updatePhase(id, data, opts) {
-    const finish = excludesPhase(data.contextModeOverride)
+    const finish = mayHideEntryInScene(
+      opts?.comparedRow ?? findStoredPhase(get().phasesByEntry, id),
+      data,
+    )
       ? beginPhaseExclusion(id)
       : undefined;
     try {
@@ -665,7 +712,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         async undo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
-          const finish = excludesPhase(cap.undoPatch.contextModeOverride)
+          const finish = mayHideEntryInScene(
+            findStoredPhase(get().phasesByEntry, cap.id),
+            cap.undoPatch,
+          )
             ? beginPhaseExclusion(cap.id)
             : undefined;
           try {
@@ -709,7 +759,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         async redo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
-          const finish = excludesPhase(cap.redoPatch.contextModeOverride)
+          const finish = mayHideEntryInScene(
+            findStoredPhase(get().phasesByEntry, cap.id),
+            cap.redoPatch,
+          )
             ? beginPhaseExclusion(cap.id)
             : undefined;
           try {
@@ -964,7 +1017,13 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
   },
 
   async patchPhaseAggregate(input) {
-    const finish = excludesPhase(input.contextMode)
+    const finish = mayHideEntryInScene(
+      findStoredPhase(get().phasesByEntry, input.phaseId),
+      {
+        contextModeOverride: input.contextMode,
+        anchorNodeId: input.anchorNodeId,
+      },
+    )
       ? beginPhaseExclusion(input.phaseId)
       : undefined;
     try {

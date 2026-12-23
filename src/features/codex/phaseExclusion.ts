@@ -34,3 +34,22 @@ export class PhaseEntryWriteUnverifiedError extends Error {
     super("Phase の書込み後の読み直しを確認できません", { cause });
   }
 }
+
+let entryBaseContextMode: (entryId: string) => string | null | undefined = () =>
+  undefined;
+
+/**
+ * 項目の基本設定の公開範囲を返す口。codexStore が読み込み時に登録する。
+ * 登録が無い時と値が無い時は不明（非文字列）として扱い、呼び出し側は止める側に倒す。
+ */
+export function registerEntryBaseContextMode(
+  read: (entryId: string) => string | null | undefined,
+): void {
+  entryBaseContextMode = read;
+}
+
+export function readEntryBaseContextMode(
+  entryId: string,
+): string | null | undefined {
+  return entryBaseContextMode(entryId);
+}
