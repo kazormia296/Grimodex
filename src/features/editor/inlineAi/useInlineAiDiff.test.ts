@@ -17,6 +17,11 @@ import {
 import { getInlineAiCommands } from "./inlineAiCommands";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { createAttributionPlugin } from "@/features/attribution/AttributionPlugin";
+import { createAiEditedPlugin } from "@/features/attribution/AiEditedPlugin";
+import { SceneBeatNode } from "../SceneBeatNode";
+import { GeneratedProseBlockNode } from "../GeneratedProseBlockNode";
+import { getStagedProsePreview } from "./stagedProsePreview";
 
 // generateInlineAi をスタブ化して「挿入は手動で模擬する」テスト構造にする。
 // useInlineAiDiff は chunk を受けたら editor に挿入するが、テスト側では
@@ -409,6 +414,144 @@ describe("useInlineAiDiff", () => {
       }
     },
   );
+
+  describe("生成ブロック", () => {
+    function setup(modified = false) {
+      const editor = new Editor({
+        extensions: [
+          StarterKit,
+          SceneBeatNode,
+          GeneratedProseBlockNode,
+          AuthorshipMark,
+        ],
+        content:
+          '<div data-type="scene-beat" data-beat-id="b1">場面</div>' +
+          `<div data-type="generated-prose-block" data-beat-id="b1" data-modified="${modified}"><p>本文</p></div><p>次</p>`,
+      });
+      createdEditors.push(editor);
+      const { result } = renderInlineAiDiffHook(editor);
+      const block = () => editor.state.doc.child(1);
+      const from = editor.state.doc.child(0).nodeSize + 2;
+      editor.commands.setTextSelection(from);
+      expect(block().attrs.modified).toBe(modified);
+      return { editor, block, from, ...result.current };
+    }
+
+    async function generateBlock(kind = "挿入") {
+      const hook = setup(kind === "編集済み");
+      const { editor, from, block } = hook;
+      if (kind === "帰属の処理あり") {
+        editor.registerPlugin(createAttributionPlugin());
+        editor.registerPlugin(createAiEditedPlugin());
+      }
+      const replace = kind === "置換";
+      if (replace) editor.commands.setTextSelection({ from, to: from + 1 });
+      vi.mocked(generateInlineAi).mockImplementationOnce(
+        async (_, __, onChunk) => {
+          onChunk("生成文");
+          if (kind === "途中停止") hook.rejectOrAbort();
+          return {
+            text: "生成文",
+            model: "test",
+            stopReason: "end_turn",
+            promptText: "",
+          };
+        },
+      );
+      await hook.generate(
+        getInlineAiCommands().find(
+          (cmd) => cmd.id === (replace ? "tone" : "continue"),
+        )!,
+        {
+          projectTitle: "",
+          sceneTitle: "",
+          sceneText: "本文",
+          selectedText: replace ? "本" : undefined,
+          codexSummaries: "",
+        },
+      );
+      expect(useInlineAiStore.getState().status).toBe("diffShown");
+      expect(block().textContent).toBe(replace ? "本生成文文" : "生成文本文");
+      expect(block().attrs.modified).toBe(kind === "編集済み");
+      return hook;
+    }
+
+    describe.each(["挿入", "置換", "帰属の処理あり"])("%s", (kind) => {
+      it("却下の後、生成ブロックの印は変わらない", async () => {
+        const { reject, block } = await generateBlock(kind);
+        reject();
+        expect(block().textContent).toBe("本文");
+        expect(block().attrs.modified).toBe(false);
+      });
+    });
+
+    it("差分の取り下げの後、生成ブロックの印は変わらない", async () => {
+      const { rollback, block } = await generateBlock();
+      rollback();
+      expect(block().textContent).toBe("本文");
+      expect(block().attrs.modified).toBe(false);
+    });
+
+    it.each([
+      ["提供文の下書きの取り下げの後、生成ブロックの印は変わらない", false],
+      ["下書きの表示中に本文が替わった取り下げでも、印は変わらない", true],
+    ] as const)("%s", (_, changed) => {
+      const { editor, block, showProvidedText, rollback } = setup();
+      expect(
+        showProvidedText("候補", {
+          mode: "insert",
+          captureStagedBase: () => true,
+        }),
+      ).toBe(true);
+      const staged = getStagedProsePreview(
+        editor,
+        useInlineAiStore.getState().sessionId,
+      )!;
+      expect(staged.inverse.length).toBeGreaterThan(0);
+      if (changed) {
+        const to = editor.state.doc.content.size - 1;
+        editor.view.dispatch(
+          editor.state.tr
+            .insertText("後", to - 1, to)
+            .setMeta("foreshadowVersionRefresh", true),
+        );
+      }
+      expect(editor.state.doc.eq(staged.doc)).toBe(!changed);
+      expect(block().textContent).toBe("候補本文");
+      expect(block().attrs.modified).toBe(false);
+      rollback();
+      expect(editor.state.doc.lastChild?.textContent).toBe(
+        changed ? "後" : "次",
+      );
+      expect(block().textContent).toBe("本文");
+      expect(block().attrs.modified).toBe(false);
+    });
+
+    it.each([
+      ["採用すると印が付く", "挿入"],
+      ["途中で止めて採用すると印が付く", "途中停止"],
+    ])("%s", async (_, kind) => {
+      const { accept, block } = await generateBlock(kind);
+      accept();
+      expect(block().textContent).toBe("生成文本文");
+      expect(block().attrs.modified).toBe(true);
+    });
+
+    it("履歴の操作で生成文が入ると印が付く", async () => {
+      const { editor, reject, block } = await generateBlock();
+      reject();
+      expect(editor.commands.undo()).toBe(true);
+      expect(block().textContent).toBe("生成文本文");
+      expect(block().attrs.modified).toBe(true);
+    });
+
+    it("付いていた印は却下の後も付いている", async () => {
+      const { reject, block } = await generateBlock("編集済み");
+      reject();
+      expect(block().textContent).toBe("本文");
+      expect(block().attrs.modified).toBe(true);
+    });
+  });
 
   describe("再試行", () => {
     afterEach(() => {

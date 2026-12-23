@@ -2189,6 +2189,31 @@ describe("本文提案を『あとで』にする", () => {
 });
 
 describe("作者の本文提案の反映", () => {
+  it("提供文の下書きを採用すると生成ブロックに印が付く", async () => {
+    render(<Workspace />);
+    let pos: number;
+    const block = () =>
+      useEditorStore.getState().editor!.state.doc.nodeAt(pos)!;
+    await openScene(ORIGINAL, true, () => {
+      const ed = useEditorStore.getState().editor!;
+      ed.commands.insertContentAt(ed.state.doc.content.size, {
+        type: "sceneBeat",
+        attrs: { id: "beat-1", beatType: "free" },
+        content: [{ type: "text", text: "ビート" }],
+      });
+      pos = ensureGeneratedBlock(ed, "beat-1")!.blockPos;
+      ed.commands.setTextSelection(pos + 2);
+      expect(block().attrs.modified).toBe(false);
+    });
+    expect(block().textContent).toBe(PROPOSAL);
+    expect(block().attrs.modified).toBe(false);
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(block().textContent).toBe(PROPOSAL);
+    expect(block().attrs.modified).toBe(true);
+  });
+
   // 反映の保存が書いた列と保存の結果の版を、Grid の書込みの基点にする（W10a-1 の R6）。
   it("反映の保存が成功したら、書いた列と保存の結果の版を基点にする", async () => {
     await start();

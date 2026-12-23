@@ -12,6 +12,7 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { isBeatStreaming } from "../beat/insertBeatStream";
+import { BEAT_STREAM_META } from "../GeneratedProseBlockNode";
 import { isGridBeatPending } from "../beat/gridBeatMutationQueue";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { useInlineAiStore } from "./inlineAiStore";
@@ -230,12 +231,15 @@ export function rollbackInlineAiSession(
       if (isProjectionCurrent(projection, state.projectionKey)) {
         if (transaction.doc.eq(staged.doc)) {
           for (const step of staged.inverse) transaction.step(step);
+          transaction.setMeta(BEAT_STREAM_META, true);
           restoredStaged = true;
         } else if (canDeletePreview) {
+          transaction.setMeta(BEAT_STREAM_META, true);
           transaction.delete(generatedRange.from, generatedRange.to);
         }
       }
     } else if (canDeletePreview) {
+      transaction.setMeta(BEAT_STREAM_META, true);
       transaction.delete(generatedRange!.from, generatedRange!.to);
     }
     // A drifted range is never deleted, so this transaction has no steps yet and
@@ -961,6 +965,7 @@ export function useInlineAiDiff(
           });
           const tr = editor.state.tr
             .addMark(from, to, mark)
+            .setMeta(BEAT_STREAM_META, true)
             .setMeta("addToHistory", false)
             .setMeta("preventUpdate", true);
           editor.view.dispatch(tr);
@@ -973,6 +978,7 @@ export function useInlineAiDiff(
             // a user deletion. Keep it out of Trash Bin capture while
             // preserving normal Delete/Backspace capture for human edits.
             tr.setMeta(META_SKIP, true);
+            tr.setMeta(BEAT_STREAM_META, true);
             return true;
           })
           .deleteRange({ from, to })
