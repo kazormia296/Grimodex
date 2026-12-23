@@ -6,6 +6,7 @@ import type { GlobalSettings } from "@/lib/globalSettings/GlobalSettings";
 import { ensureProjectActive } from "@/application/project/workspaceProjectCommands";
 import {
   beginWorkspaceOpenRequest,
+  notifySampleSetupFailure,
   runWorkspaceOpenRequest,
 } from "./workspaceOpenRequest";
 import { beginWorkspaceOpenTrace } from "./workspaceOpenTrace";
@@ -204,6 +205,7 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => ({
   },
 
   async seedAndOpenSample(language: string, aiPolicy: string) {
+    let handledByOpen = false;
     try {
       set({ error: null });
       const previousSamplePath = get().globalSettings?.sampleWorkspacePath;
@@ -229,8 +231,10 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => ({
       }
       const openOutcome = await get().openWorkspace(result.path);
       if (openOutcome === "failed") return;
-      if (openOutcome !== "opened")
+      if (openOutcome !== "opened") {
+        handledByOpen = true;
         throw new Error(`Tutorial workspace open ${openOutcome}`);
+      }
       if (!(await ensureProjectActive(result.projectId))) {
         throw new Error("Tutorial project did not become active");
       }
@@ -242,6 +246,12 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => ({
         "sample tutorial setup failed",
         errorDetail(e),
       );
+      const { view } = get();
+      // 切替処理の案内と初回画面のエラー欄には重ねて出さない。
+      if (!handledByOpen && (view === "editor" || view === "welcome")) {
+        notifySampleSetupFailure();
+        if (view === "welcome") return;
+      }
       set({ error: message });
     }
   },
