@@ -20,6 +20,7 @@ const m = vi.hoisted(() => ({
   ir: false,
   write: vi.fn(),
   realPolicy: false,
+  notify: true,
 }));
 vi.mock("@/features/chat/agent/agentLoop", { spy: true });
 vi.mock("@/features/ai-policy/policyGuard", async (original) => {
@@ -63,8 +64,11 @@ vi.mock("@/lib/agentRunNotifyApi", async (original) => ({
   ...(await original<typeof import("@/lib/agentRunNotifyApi")>()),
   notifyAgentRun: async () => "recorded",
 }));
+// この試験ファイルの既定は true。権限の試験だけ製品の値（false）にする。
 vi.mock("./agentRunNotifyAvailability", () => ({
-  AGENT_RUN_NOTIFY_ENABLED: true,
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return m.notify;
+  },
 }));
 vi.mock("@/features/chat/agent/chatAgentIrAvailability", () => ({
   get CHAT_AGENT_IR_ENABLED() {
@@ -358,6 +362,8 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
     licenseBefore = useLicenseStore.getState();
     m.realPolicy = true;
     m.ir = false;
+    // 通知の旗は製品の値（false）で試す。
+    m.notify = false;
     setup(false);
     // 作品の状態は試験ごとにここで設定する。後始末で戻すと、次の送信が進まなくなる。
     useProjectStore.setState({
@@ -381,6 +387,7 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
   });
   afterEach(() => {
     m.realPolicy = false;
+    m.notify = true;
     vi.restoreAllMocks();
     useLicenseStore.setState(licenseBefore);
   });
@@ -431,6 +438,8 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
       .mockImplementationOnce(
         async (_messages, _tools, { chatMessageId, executionId }) => ({
           blocks: [
+            // 本文が無い応答は、使用量の記録の前に返るため、本文を持たせる。
+            { type: "text", content: "書き込みます。" },
             {
               type: "tool_use",
               name: "update_event",
@@ -470,13 +479,30 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
     return { sent, notified };
   }
 
+  // 検査ごとに試験を分ける。一つにまとめると、先の検査が赤になった時点で後の検査は動かない。
   it.each(changes)(
-    "%s: 会話の保存・使用量の記録・通知が起きない",
+    "%s: 会話を保存しない",
+    { timeout: 30000 },
+    async (_label, change) => {
+      await sendWhileWriteWaits(change);
+      expect(m.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(changes)(
+    "%s: 使用量を記録しない",
+    { timeout: 30000 },
+    async (_label, change) => {
+      await sendWhileWriteWaits(change);
+      expect(recordAiUsage).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(changes)(
+    "%s: 通知しない",
     { timeout: 30000 },
     async (_label, change) => {
       const { notified } = await sendWhileWriteWaits(change);
-      expect(m.save).not.toHaveBeenCalled();
-      expect(recordAiUsage).not.toHaveBeenCalled();
       expect(notified).not.toHaveBeenCalled();
     },
   );
