@@ -41,7 +41,7 @@ export function laneByGatedJob(rules) {
  * `success()`. GitHub string equality is case-insensitive, so every compared
  * operand (inputs, github and needs) is lowercased.
  */
-export function evaluateIf(expression, { inputs = {}, event = "workflow_dispatch", changes = {}, rustResult = "success", staticResult = "success", matrix = {} } = {}) {
+export function evaluateIf(expression, { inputs = {}, event = "workflow_dispatch", changes = {}, rustResult = "success", staticResult = "success", shardResult = "success", matrix = {} } = {}) {
   // A job id with a hyphen (needs.frontend-static.result) is not a JS identifier chain: rewrite it to a bracket access first.
   const body = unwrapIf(expression)
     .replace(/needs\.([a-z][a-z0-9-]*)\.result\b/gu, 'needs["$1"].result')
@@ -55,6 +55,7 @@ export function evaluateIf(expression, { inputs = {}, event = "workflow_dispatch
     changes: { outputs: { ...changes } },
     rust: { result: rustResult },
     "frontend-static": { result: staticResult },
+    "browser-shard": { result: shardResult },
   };
   return new Function(
     "inputs",

@@ -4321,6 +4321,7 @@
       "scopeApplyDefault": "Apply the default",
       "scopeApplyConfirm": "This applies the project default scope ({{value}}) to this scene. Approved interpretations tied to this scene are invalidated.",
       "scopeApplyLegacyWarning": "Once applied, an earlier scene cannot go back to its earlier state.",
+      "scopeApplyUnsetWarning": "Once applied, a scene can't be set back to unset.",
       "scopeApplyRun": "Apply",
       "scopeRegistryWarning": "Saving a changed vocabulary invalidates every approved interpretation in this project; they must be recreated.",
       "scopeNotDefault": "This scene's scope differs from the project default ({{value}}). Only interpretations from scenes in the same scope appear.",
