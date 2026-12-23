@@ -171,8 +171,10 @@ function renderArea(
     isSceneContentLoading?: boolean;
     verticalMode?: boolean;
     loadFailure?: { nodeId: string; hideBody: boolean } | null;
+    loadFailureIsTree?: boolean;
     handleTitleEditStart?: () => void;
     documentKey?: DocumentKey | null;
+    sceneId?: string;
   } = {},
 ) {
   const settings = makeSettings(spellCheck);
@@ -203,8 +205,9 @@ function renderArea(
         handleTitleCancel={() => {}}
         handleTitleEditStart={options.handleTitleEditStart ?? (() => {})}
         loadFailure={options.loadFailure}
+        loadFailureIsTree={options.loadFailureIsTree}
         isSceneContentLoading={options.isSceneContentLoading ?? false}
-        sceneId="scene-1"
+        sceneId={options.sceneId ?? "scene-1"}
         zenMode={zenMode}
         documentKey={options.documentKey ?? null}
       />
@@ -223,6 +226,29 @@ describe("EditorContentArea のチャット検索の配線", () => {
     renderArea(false, null, false, { documentKey });
     const props = vi.mocked(EditorContextMenu).mock.lastCall?.[0];
     expect(props?.documentKey).toEqual(documentKey);
+  });
+});
+
+describe("EditorContentArea の読込失敗時の右クリックメニューの持ち主", () => {
+  it("ツリー以外の文書の読込失敗では、項目の id を場面の持ち主にしない", () => {
+    vi.mocked(EditorContextMenu).mockClear();
+    renderArea(false, null, false, {
+      sceneId: "entry-1",
+      loadFailure: { nodeId: "entry-1", hideBody: false },
+      loadFailureIsTree: false,
+    });
+    const props = vi.mocked(EditorContextMenu).mock.lastCall?.[0];
+    expect(props?.treeNodeId).toBe(false);
+  });
+
+  it("ツリーの場面の読込失敗では、場面を持ち主にする", () => {
+    vi.mocked(EditorContextMenu).mockClear();
+    renderArea(false, null, false, {
+      loadFailure: { nodeId: "scene-1", hideBody: false },
+      loadFailureIsTree: true,
+    });
+    const props = vi.mocked(EditorContextMenu).mock.lastCall?.[0];
+    expect(props?.treeNodeId).toBe("scene-1");
   });
 });
 
@@ -360,6 +386,7 @@ describe("EditorContentArea load failure", () => {
           isSceneContentLoading: mode === "読込中",
           loadFailure:
             mode === "読込中" ? null : { nodeId: "scene-1", hideBody: false },
+          loadFailureIsTree: true,
         });
         fireEvent.contextMenu(container.querySelector(".glass-editor-body")!);
         expect(await screen.findByText("コデックスに追加")).toBeEnabled();

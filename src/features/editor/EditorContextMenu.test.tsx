@@ -734,6 +734,29 @@ describe("EditorContextMenu - 設定資料の本文のチャット検索", () =>
     expect(mockToastInfo).not.toHaveBeenCalled();
   });
 
+  it("メニューを開いたまま設定資料が替わったら、開いているメニューと前の選択を捨てる", async () => {
+    const editor = makeEditor("選択");
+    const view = render(
+      <Wrapper editor={editor} treeNodeId={null} documentKey={entryDoc} />,
+    );
+    fireEvent.contextMenu(screen.getByTestId("container"), {
+      clientX: 50,
+      clientY: 50,
+    });
+    await screen.findByText("チャットで調べる");
+    view.rerender(
+      <Wrapper
+        editor={editor}
+        treeNodeId={null}
+        documentKey={{ kind: "codex", id: "entry-2", phaseId: null }}
+      />,
+    );
+    expect(screen.queryByText("チャットで調べる")).toBeNull();
+    await flushAsync();
+    expect(useChatStore.getState().pendingLookupText).toBeNull();
+    expect(mockShowPanel).not.toHaveBeenCalled();
+  });
+
   describe("本文を継ぐ段階の継ぎ元", () => {
     let usePhaseStore: (typeof import("@/features/codex/phaseStore"))["usePhaseStore"];
     // 継ぎ元 phase-0 の保存済みの行を、押した時に読み直す。出所の記録は文書の鍵の

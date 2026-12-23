@@ -61,6 +61,8 @@ export interface EditorContentAreaProps {
    * （hideBody）なら、本文を隠して案内を出す。
    */
   loadFailure?: DocumentLoadFailure | null;
+  /** 読込失敗の文書がツリーの場面なら true。設定資料などの失敗では、場面を右クリックの持ち主にしない。 */
+  loadFailureIsTree?: boolean;
   isSceneContentLoading: boolean;
   sceneId: string;
   /** The exact loaded document identity, including file-backed/Codex phase. */
@@ -103,6 +105,7 @@ export function EditorContentArea({
   handleTitleCancel,
   handleTitleEditStart,
   loadFailure = null,
+  loadFailureIsTree = false,
   isSceneContentLoading,
   sceneId,
   documentKey = null,
@@ -307,7 +310,7 @@ export function EditorContentArea({
                             ? documentKey.kind === "tree"
                               ? documentKey.id
                               : null
-                            : loadFailure
+                            : loadFailure && loadFailureIsTree
                               ? sceneId
                               : false
                         }

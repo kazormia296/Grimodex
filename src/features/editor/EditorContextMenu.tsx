@@ -120,12 +120,6 @@ export function EditorContextMenu({
   // 替わった時は、待っていた選択を入力欄へ入れない。
   const documentIdentity = documentKey ? encodeDocumentKey(documentKey) : null;
   const documentEpochRef = useRef(0);
-  useEffect(() => {
-    documentEpochRef.current += 1;
-    return () => {
-      documentEpochRef.current += 1;
-    };
-  }, [editor, documentIdentity]);
   const openForeshadowPicker = useCursorSettingsStore(
     (s) => s.openForeshadowPicker,
   );
@@ -168,6 +162,23 @@ export function EditorContextMenu({
     setPos(null);
     setContextTarget(null);
   }, []);
+
+  // 開いているかを、文書の替わりの効果から読むための ref。pos を依存に入れると、開いた時に閉じてしまう。
+  const posRef = useRef(pos);
+  useEffect(() => {
+    posRef.current = pos;
+  }, [pos]);
+
+  // 文書・エディタが替わったら、開いているメニューを閉じ、待ちの選択も捨てる。
+  // 読み直しの待ちは epoch で落とすので、替わった後の鍵で前の選択は入らない。
+  // 閉じている時は何もしない（不要な状態の更新を出さない）。
+  useEffect(() => {
+    documentEpochRef.current += 1;
+    if (posRef.current !== null) close();
+    return () => {
+      documentEpochRef.current += 1;
+    };
+  }, [close, editor, documentIdentity]);
 
   // Context menu handler
   useEffect(() => {

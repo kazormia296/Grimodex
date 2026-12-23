@@ -1544,6 +1544,8 @@ export function EditorPane({
     loadedPhaseLabel,
     ...titleProps,
     loadFailure,
+    // 読込失敗の文書の種類は、このペインの種類（contentType）と同じ。ツリー以外は場面を持ち主にしない。
+    loadFailureIsTree: !isEntryMode,
     isSceneContentLoading,
     sceneId: nodeId,
     documentKey: activeLoadedDocumentKey,
