@@ -235,9 +235,9 @@ unclassified path, a forced-all path (workflows, lockfiles, manifests,
 than `pull_request` (push, schedule, manual dispatch, reusable call) run every
 lane. A lane skipped this way was **not verified** by that pull request run: it
 is skipped, not passed. Its evidence comes from the master push run and the
-canonical Quick and Full runs. Pushes to master share one concurrency group: a running
-run always finishes, and only the newest waiting run is kept, so an intermediate master
-commit may have no run of its own. The next completed run of a later master commit runs
+canonical Quick and Full runs. Pushes to master share one concurrency group: it never
+cancels a running run, and a newer waiting run cancels the older waiting one, so the run of an
+intermediate master commit may end `cancelled` without starting a job. The next completed run of a later master commit runs
 every lane on a tree that contains it, but it decides the C-query worker's macOS and Windows
 legs from its own push's diff only (see the known gaps below). The job summary and the `ci-change-scope-*`
 artifact record each lane's reason.

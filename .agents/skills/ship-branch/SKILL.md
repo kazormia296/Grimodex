@@ -378,6 +378,7 @@ run idを完了報告に書く。見届けは、終わるまで待てる担当�
 置き換えた側のpushのrun（より新しいmasterのcommitで、`git fetch origin master`の後に`git merge-base --is-ancestor <merge-sha> <そのrunのheadSha>`が成功するもの）を代わりに見届け、両方のrun idを完了報告に書く。
 代わりのrunは同じ規則で判定し、それも同じ形で置き換えられたら、次のrunに同じ事を繰り返す。
 jobを1つでも始めた後に`cancelled`、failure、timed outになったrunは、今までどおり赤である。置き換えたrunが見つからない、または祖先の確認ができない（fetchの失敗を含む）ときは、確認できたことにせず、赤と同じに扱う。
+手で取り消したrunは置き換えではなく、赤である。取り消されたrunの`updatedAt`が置き換えた側のrunの`createdAt`より前なら（`gh run view <run-id> --json createdAt,updatedAt`）、新しいpushによる取り消しではない。手で取り消したと分かっているrunは、時刻によらず赤とする。
 その赤は、そのrunの再実行の成功、より新しいmasterのpushの`ci.yml`の成功、または原因の修正かrevertが`origin/master`に入ったときに解ける。
 無関係なflakeの例外とその記録の要件は、本節5と同じである。
 赤の原因がC-queryのmacOS／Windowsのworkerなら、より新しいmasterのpushの成功は、そのpushがmacOS／Windowsのlegを実際に走らせて成功したときだけ解く。legを省いたpushの成功は解かない。解く手段は、そのrunの再実行の成功、macOS／Windowsのlegを走らせたより新しいpushの成功、または修正かrevertのmergeである。修正の確認には、修正のbranchで`canonical_profile=c-query-workers`をdispatchするのが最も安い（3 OSのworkerだけが走る）。

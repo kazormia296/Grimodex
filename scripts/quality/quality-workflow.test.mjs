@@ -1996,6 +1996,10 @@ test("agent operation contracts keep candidate evidence and bounded identity che
   );
   assert.match(
     trace,
+    /A run that was cancelled by hand is not a replaced run and is a red master: when the cancelled run's `updatedAt` is earlier than the replacing run's `createdAt` \(`gh run view <run-id> --json createdAt,updatedAt`\), the newer push did not cancel it, and a cancellation known to be manual is red whatever the times say\./i,
+  );
+  assert.match(
+    trace,
     /A run replaced before it started, as described above, is not red in itself: the replacing run takes its place under these rules\./i,
   );
   assert.match(
@@ -2220,7 +2224,7 @@ test("agent operation contracts keep candidate evidence and bounded identity che
   );
   assert.match(
     runbookExceptions,
-    /an intermediate master commit may have no run of its own\. The next completed run of a later master commit runs every lane on a tree that contains it, but it decides the C-query worker's macOS and Windows legs from its own push's diff only \(see the known gaps below\)/,
+    /it never cancels a running run, and a newer waiting run cancels the older waiting one, so the run of an intermediate master commit may end `cancelled` without starting a job\. The next completed run of a later master commit runs every lane on a tree that contains it, but it decides the C-query worker's macOS and Windows legs from its own push's diff only \(see the known gaps below\)/,
   );
   assert.match(
     runbookExceptions,

@@ -466,6 +466,9 @@ has the merge commit as an ancestor (after `git fetch origin master`,
 judges that run by the same rules, moving on to the next run when it is replaced in the same way. A run that had started
 any job and then failed, was cancelled, or timed out is a red master as before. When the replacing run cannot be found,
 or the ancestry cannot be confirmed (including a failing fetch), nothing is confirmed, and it is handled as a red master.
+A run that was cancelled by hand is not a replaced run and is a red master: when the cancelled run's `updatedAt` is
+earlier than the replacing run's `createdAt` (`gh run view <run-id> --json createdAt,updatedAt`), the newer push did not
+cancel it, and a cancellation known to be manual is red whatever the times say.
 
 A master Full follows the same Full rules as any other Full: the resource-isolation preflight, all part jobs plus
 `full-aggregate`, re-running all jobs, and no local Full as evidence. A run that stopped at the dispatch's selection
