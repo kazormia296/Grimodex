@@ -8,7 +8,7 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
 import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import { summaryLineForAi } from "@/../electron/shared/summaryReadSafety";
 import { invoke } from "@/lib/tauri";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import {
@@ -1259,6 +1259,7 @@ export async function detectRelatedCodex(
   let visibleIds = new Set<string>(allIds);
   const suppressed = new Set<string>();
   let summaries = new Map<string, string | null>();
+  let unreadable: ReadonlySet<string> | undefined;
   for (const sceneId of anchors) {
     const visible = await visibleCodexForAi(allIds, { projectId, sceneId });
     const ids = new Set(visible.ids);
@@ -1266,22 +1267,20 @@ export async function detectRelatedCodex(
     for (const id of visible.suppressed) suppressed.add(id);
     // 解除された項目の summary は最後の場面の解決後（全場面で hidden でないもの）。
     summaries = visible.summaries;
+    unreadable = visible.unreadable;
   }
   const matched = matchedAll.filter(
     (m) => visibleIds.has(m.id) && !suppressed.has(m.id),
   );
   const byId = new Map(entries.map((e) => [e.id, e]));
 
+  const lang = useSettingsStore.getState().projectLanguage;
   const result: ProposeRequest["relatedCodex"] = [];
   let total = 0;
   for (const m of matched) {
     const entry = byId.get(m.id);
     if (!entry) continue;
-    const summary = (
-      summaries.has(entry.id)
-        ? (summaries.get(entry.id) ?? "")
-        : summaryPlain(entry.summary ?? "")
-    ).trim();
+    const summary = summaryLineForAi(entry, lang, summaries, unreadable);
     if (!summary) continue;
     const line = `- ${entry.name}: ${summary}`;
     if (total + line.length + 1 > RELATED_CODEX_CHAR_LIMIT) break;

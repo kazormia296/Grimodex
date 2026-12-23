@@ -44,8 +44,13 @@ export function buildBeatCodexSummaries(
   entries: ReadonlyArray<{ id: string; name: string; summary: string | null }>,
   /** Phase 解決後の要約（id 単位）。あれば entries の base の要約より優先する。 */
   resolvedSummaries?: ReadonlyMap<string, string | null>,
+  unreadable?: ReadonlySet<string>,
+  lang?: string,
 ): string {
-  return buildCodexSummaries(matchedIds, entries, resolvedSummaries);
+  return buildCodexSummaries(matchedIds, entries, resolvedSummaries, {
+    unreadable,
+    lang,
+  });
 }
 
 export type BuildBeatContextResult =
@@ -122,6 +127,8 @@ export async function buildBeatContextForGeneration(
     visible.ids,
     codexEntries ?? [],
     visible.summaries,
+    visible.unreadable,
+    lang,
   );
 
   let povName: string | null = null;
