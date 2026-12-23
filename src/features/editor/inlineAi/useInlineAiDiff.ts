@@ -393,6 +393,7 @@ export function useInlineAiDiff(
       context: InlineAiContext,
       retrySnapshot?: EditorSendSnapshot,
       rebuild?: InlineAiRebuild,
+      target?: { from: number; to: number; selectedText?: string },
     ) => {
       if (!editor || editor.isDestroyed || currentEditor.current !== editor)
         return;
@@ -441,7 +442,17 @@ export function useInlineAiDiff(
       const splitSnapshot = splitKey
         ? (retrySnapshot ?? inputSnapshot)
         : undefined;
-      const { from, to } = splitSnapshot ?? editor.state.selection;
+      const { from, to } = target ?? splitSnapshot ?? editor.state.selection;
+      if (
+        target &&
+        (from < 0 ||
+          from >= to ||
+          to > editor.state.doc.content.size ||
+          editor.state.doc.textBetween(from, to) !== target.selectedText)
+      ) {
+        notifySplitInlineAiFailure("changed");
+        return;
+      }
       const isReplace = command.mode === "replace" && from !== to;
       const originalText = isReplace
         ? (splitSnapshot?.doc ?? editor.state.doc).textBetween(from, to)
@@ -466,7 +477,7 @@ export function useInlineAiDiff(
           sessionId,
           from,
           to,
-          splitSnapshot,
+          splitSnapshot: splitSnapshot && { ...splitSnapshot, from, to },
           rebuild,
         };
         return useInlineAiStore.getState().startGeneration({
@@ -1001,7 +1012,7 @@ export function useInlineAiDiff(
       getStagedProsePreview(editor, state.sessionId) ||
       lastCall.ownerEditor !== editor ||
       lastCall.projectionKey !== projectionKey ||
-      (lastCall.splitSnapshot && state.sessionId !== lastCall.sessionId) ||
+      state.sessionId !== lastCall.sessionId ||
       !isSessionOwnedByEditor(editor, projection, projectionKey) ||
       state.projectionKey !== projectionKey
     ) {
@@ -1056,10 +1067,43 @@ export function useInlineAiDiff(
       }
       inheritInlineAiBodySources(lastCall.context, context);
     }
+    const { from, to } = lastCall;
+    const target =
+      !snapshot && lastCall.command.mode === "replace" && from !== to
+        ? { from, to, selectedText: lastCall.context.selectedText }
+        : undefined;
+    const checkInsertion = !snapshot && !target;
+    const sameRange = (selection: { from: number; to: number }) =>
+      selection.from === from && selection.to === to;
+    if (checkInsertion) {
+      // 却下の後に生成が読む選択を、画面には反映せずに確かめる。
+      const { tr } = editor.state;
+      const range = state.generatedRange;
+      if (
+        range &&
+        range.from < range.to &&
+        rangeHoldsText(editor, range, state.generatedText)
+      ) {
+        tr.delete(range.from, range.to);
+      }
+      if (!sameRange(tr.selection)) {
+        notifySplitInlineAiFailure("changed");
+        return;
+      }
+    }
     reject();
+    let sessionStarted = false;
+    const unsubscribe = useInlineAiStore.subscribe((next) => {
+      if (next.sessionId !== null) sessionStarted = true;
+    });
     const splitRetry = needsSplitInlineAiPreparation(editor, splitSceneKey);
     const retryInput = splitRetry ? captureEditorSendSnapshot(editor) : null;
     setTimeout(() => {
+      unsubscribe();
+      if (sessionStarted || lastCallRef.current !== lastCall) {
+        notifySplitInlineAiFailure("busy");
+        return;
+      }
       if (
         !isProjectionCurrent(projection, projectionKey) ||
         !isRebuildCurrent() ||
@@ -1079,7 +1123,14 @@ export function useInlineAiDiff(
         notifySplitInlineAiFailure("busy");
         return;
       }
-      void generate(lastCall.command, context, splitSnapshot, rebuild);
+      if (
+        checkInsertion &&
+        (editor.isDestroyed || !sameRange(editor.state.selection))
+      ) {
+        notifySplitInlineAiFailure("changed");
+        return;
+      }
+      void generate(lastCall.command, context, splitSnapshot, rebuild, target);
     }, 50);
   }, [editor, generate, projection, reject, splitSceneKey]);
 

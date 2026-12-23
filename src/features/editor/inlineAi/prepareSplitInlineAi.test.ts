@@ -28,6 +28,7 @@ import { useTabStore } from "../tabStore";
 import * as documents from "./editorDocumentRegistry";
 import { registerEditorDocument } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import { generateInlineAi } from "./inlineAiApi";
 import {
   prepareSplitInlineAi,
   splitInlineAiStartFailure,
@@ -45,7 +46,7 @@ vi.mock("@/features/project/api", () => ({
   getProject: async () => ({ language: "ja" }),
 }));
 vi.mock("./inlineAiApi", () => ({
-  generateInlineAi: async () => ({ model: "test", text: "" }),
+  generateInlineAi: vi.fn(async () => ({ model: "test", text: "" })),
 }));
 
 const key: DocumentKey = { kind: "tree", id: "scene", storage: "database" };
@@ -187,6 +188,106 @@ describe("split inline-AI start", () => {
     expect(useInlineAiStore.getState()).toMatchObject({
       status: "error",
       sessionId,
+    });
+  });
+
+  describe("置換の再試行", () => {
+    const range = { from: 1, to: 2 };
+    const send = vi.mocked(generateInlineAi);
+
+    afterEach(() => {
+      send.mockReset();
+      vi.useRealTimers();
+    });
+
+    async function start(split: boolean, failure = false) {
+      const { editor } = openPane();
+      if (split) openPane();
+      const hook = renderHook(() => useInlineAiDiff(editor, 0, undefined, key));
+      cleanup.push(hook.unmount);
+      editor.commands.setTextSelection(range);
+      const context = {
+        projectTitle: "",
+        sceneTitle: "",
+        sceneText: "本文",
+        selectedText: "本",
+        codexSummaries: "",
+      };
+      send.mockImplementation(async (_, __, onChunk) => {
+        onChunk("生成");
+        return {
+          model: "test",
+          text: "生成",
+          stopReason: "end_turn",
+          promptText: "",
+        };
+      });
+      if (failure) send.mockRejectedValueOnce(new Error("提供元"));
+      await hook.result.current.generate(
+        {
+          id: "rewrite",
+          label: "Rewrite",
+          description: "",
+          mode: "replace",
+          needsSelection: true,
+        },
+        context,
+        undefined,
+        {
+          projectId: useTreeStore.getState().projectId,
+          build: async () => context,
+        },
+      );
+      expect(useInlineAiStore.getState().status).toBe(
+        failure ? "error" : "diffShown",
+      );
+      if (!split) openPane();
+      const from = failure ? 2 : 4;
+      editor.commands.setTextSelection({ from, to: from + 1 });
+      vi.useFakeTimers();
+      const retry = async () => {
+        await hook.result.current.retry();
+        await vi.advanceTimersByTimeAsync(50);
+      };
+      return { editor, retry, accept: hook.result.current.accept };
+    }
+
+    it.each([
+      [
+        "単一の画面で生成した後に分割を開いて再試行すると、控えた範囲を置換する",
+        false,
+      ],
+      ["分割の置換の再試行は、別の文を選んでいても控えた範囲に入る", true],
+    ] as const)("%s", async (_, split) => {
+      const { editor, retry } = await start(split);
+      await retry();
+      expect(useInlineAiStore.getState()).toMatchObject({
+        status: "diffShown",
+        originalRange: range,
+        generatedRange: { from: 2, to: 4 },
+      });
+      expect(editor.getText()).toBe("本生成文");
+    });
+
+    it("分割へ移った後の組み直しは、控えた範囲だけを置換する", async () => {
+      const { editor, retry, accept } = await start(false, true);
+      send.mockRejectedValueOnce(
+        Object.assign(new Error("照合"), { aiVisibilityUnconfirmed: true }),
+      );
+      await retry();
+      expect(useInlineAiStore.getState().errorKind).toBe(
+        "ai-visibility-unconfirmed",
+      );
+      editor.commands.setTextSelection(2);
+      await retry();
+      expect(send).toHaveBeenCalledTimes(2);
+      editor.commands.setTextSelection(range);
+      await retry();
+      expect(send).toHaveBeenCalledTimes(3);
+      expect(useInlineAiStore.getState().originalRange).toEqual(range);
+      expect(editor.getText()).toBe("本生成文");
+      accept();
+      expect(editor.getText()).toBe("生成文");
     });
   });
 
