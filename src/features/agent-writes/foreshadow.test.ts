@@ -369,11 +369,7 @@ describe("agentUpdateForeshadow", () => {
     h.isReplaying = false;
   });
 
-  it("更新後の読みが失敗したら入力と更新前の値を使う", async () => {
-    h.invoke.mockImplementationOnce(async () => {
-      h.items = [];
-      return writeResult;
-    });
+  it("更新後の読みが失敗しても返り値は入力と確定した ID と版だけになる", async () => {
     h.getForeshadow.mockRejectedValueOnce(new Error("read"));
     await expect(
       agentUpdateForeshadow({
@@ -384,15 +380,58 @@ describe("agentUpdateForeshadow", () => {
       }),
     ).resolves.toStrictEqual({
       id: "f1",
-      title: storedItem.title,
       payoffConfirmed: false,
-      abandoned: false,
       version: 1,
       changeEventUid: "uid-1",
     });
+    expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
     expect(h.push).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ entityId: "f1", operationId: "j1" }),
     );
+  });
+
+  it("更新後の行がなければ、返り値は入力と確定した ID と版だけになる", async () => {
+    h.getForeshadow.mockResolvedValueOnce(null);
+    await expect(
+      agentUpdateForeshadow({
+        requestId: "update-missing",
+        foreshadowId: "f1",
+        baseVersion: 1,
+        title: "改題",
+        abandoned: true,
+      }),
+    ).resolves.toStrictEqual({
+      id: "f1",
+      title: "改題",
+      abandoned: true,
+      version: 1,
+      changeEventUid: "uid-1",
+    });
+    expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("別作品の行は返り値に使わず、入力と確定した ID と版だけを返す", async () => {
+    h.getForeshadow.mockResolvedValueOnce({
+      ...storedItem,
+      projectId: "other",
+      title: "別作品の題",
+    });
+    await expect(
+      agentUpdateForeshadow({
+        requestId: "update-other",
+        foreshadowId: "f1",
+        baseVersion: 1,
+        abandoned: true,
+      }),
+    ).resolves.toStrictEqual({
+      id: "f1",
+      abandoned: true,
+      version: 1,
+      changeEventUid: "uid-1",
+    });
+    expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
+    expect(h.push).not.toHaveBeenCalled();
   });
 
   it("is gated by knowledgeWrite", async () => {

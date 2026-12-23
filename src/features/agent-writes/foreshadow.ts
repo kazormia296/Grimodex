@@ -91,10 +91,16 @@ function assertLoadBearing(value: string | undefined): void {
 
 type ForeshadowWriteTool = "create_foreshadow" | "update_foreshadow";
 
-type ForeshadowWriteResult =
+type ForeshadowCreateResult =
   | ForeshadowRow
   | (Pick<ForeshadowRow, "id" | "title"> &
-      Partial<Pick<ForeshadowRow, "payoffConfirmed" | "abandoned">> &
+      Pick<AgentWriteResult, "version" | "changeEventUid">);
+
+/** 読み直しが得られない時は、入力に含めた欄と書込みの応答だけで組む。 */
+type ForeshadowUpdateResult =
+  | ForeshadowRow
+  | (Pick<ForeshadowRow, "id"> &
+      Partial<Pick<ForeshadowRow, "title" | "payoffConfirmed" | "abandoned">> &
       Pick<AgentWriteResult, "version" | "changeEventUid">);
 
 async function registerForeshadowHistory(
@@ -158,7 +164,7 @@ export async function projectMastraForeshadowWrite(
 export async function agentCreateForeshadow(
   input: AgentForeshadowCreateInput,
   authority?: AgentAuthorityWriteOptions,
-): Promise<ForeshadowWriteResult> {
+): Promise<ForeshadowCreateResult> {
   if (blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
   }
@@ -223,7 +229,7 @@ export async function agentCreateForeshadow(
 export async function agentUpdateForeshadow(
   input: AgentForeshadowUpdateInput,
   authority?: AgentAuthorityWriteOptions,
-): Promise<ForeshadowWriteResult> {
+): Promise<ForeshadowUpdateResult> {
   if (blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
   }
@@ -265,11 +271,6 @@ export async function agentUpdateForeshadow(
     },
   );
   const scope = captureMutationAuthority(projectId, getCurrentProjectId);
-  const before = useForeshadowStore
-    .getState()
-    .items.find(
-      (item) => item.id === input.foreshadowId && item.projectId === projectId,
-    );
   const result = await invoke<AgentWriteResult>("agent_foreshadow_update", {
     payload: {
       ...writeContext,
@@ -296,12 +297,15 @@ export async function agentUpdateForeshadow(
     result.undoJournalId,
     scope,
   );
+  // 読み直しが得られなければ、入力に含めた欄と書込みの応答だけで返す。
   return (
     item ?? {
       id: result.entityId,
-      title: input.title ?? before?.title ?? "",
-      payoffConfirmed: input.payoffConfirmed ?? before?.payoffConfirmed,
-      abandoned: input.abandoned ?? before?.abandoned,
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.payoffConfirmed !== undefined
+        ? { payoffConfirmed: input.payoffConfirmed }
+        : {}),
+      ...(input.abandoned !== undefined ? { abandoned: input.abandoned } : {}),
       version: result.version,
       changeEventUid: result.changeEventUid,
     }
