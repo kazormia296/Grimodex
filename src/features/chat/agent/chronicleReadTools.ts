@@ -62,6 +62,14 @@ function observeEvents(
   const key = name === "get_chronicle_state" ? "eventId" : "id";
   const versions = new Map(events.map((e) => [e.id, e.version]));
   const json = JSON.stringify(content);
+  // 詳細は参加者の欄の終わりまで渡った時に、全部の欄を渡した扱いにする。
+  let fullPrefix: string | undefined;
+  if (name === "get_event_detail") {
+    const participants = (content as { participants?: unknown }).participants;
+    const field = `"participants":${JSON.stringify(participants)}`;
+    const at = json.indexOf(field);
+    if (at >= 0) fullPrefix = json.slice(0, at + field.length);
+  }
   let offset = 0;
   for (const item of items) {
     const id = item[key];
@@ -75,7 +83,7 @@ function observeEvents(
     offset = start + row.length;
     const field = `"${key}":${JSON.stringify(id)}`;
     const end = start + row.indexOf(field) + field.length;
-    loop.observe(id, version, json.slice(0, end));
+    loop.observe(id, version, json.slice(0, end), fullPrefix);
   }
 }
 
