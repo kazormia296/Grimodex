@@ -39,6 +39,7 @@ import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
 import { documentKeyForEditor } from "@/features/editor/document/documentKey";
 import {
   awaitCoordinatedDocumentMutationsForDocuments,
+  DocumentQuiescenceLimitError,
   hasPendingCoordinatedDocumentMutation,
   isExclusiveDocumentLeaseActive,
   subscribeExclusiveDocumentLease,
@@ -65,7 +66,9 @@ import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRe
 import {
   isSceneDisplayedInBothGroups,
   isSceneDisplayedInGroup,
+  sameDocumentEditors,
 } from "./editorDocumentRegistry";
+import { isReorderActiveInSameDocument } from "./sameDocumentReorder";
 import { useInlineAiStore } from "./inlineAiStore";
 import type {
   InlineAiProjectionAuthority,
@@ -79,6 +82,7 @@ import {
   STAGED_PROSE_UNKNOWN_NOTICE_ID,
   type StagedProsePorts,
 } from "./applyStagedProse";
+import { isReorderActiveInEditor } from "../reorder/ReorderInteractionExtension";
 
 const SAVE_WAIT_MS = REPROPOSAL_PRIORITY_MS;
 const state = useProseStagingStore.getState;
@@ -433,6 +437,8 @@ export function useAgentProseStaging(
     let attempting = false;
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
+    // 並べ替えの途中に届いた置換の、届いた時の本文（並べ替えの後の比べ直しにだけ使う）。
+    let reorderBase: ProseMirrorNode | null = null;
     let waiting = false;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     const settle = (run: () => void) => {
@@ -498,17 +504,35 @@ export function useAgentProseStaging(
       } else if (deferredByBeat) {
         if (!isBeatStreaming(editor)) retry();
       } else if (!started && isCurrent()) {
-        failedAttempt.current = {
-          editor,
-          pending,
-          doc: editor.state.doc,
-          unsaved: hasUnsaved(),
-        };
+        // 並べ替えの途中（分割の相手の画面を含む）で始められなかった時は失敗として覚えない。
+        // 覚えると、本文が変わらない限り出し直されない。並べ替えの終わりで試し直す。
+        if (isReorderActiveInSameDocument(editor)) {
+          // 試みの間に並べ替えが始まっていた時は tryShow が本文を覚えていないので、試みの基準を覚える。
+          reorderBase ??= replacementBase;
+          wakeOnPeerReorder();
+        } else {
+          failedAttempt.current = {
+            editor,
+            pending,
+            doc: editor.state.doc,
+            unsaved: hasUnsaved(),
+          };
+        }
       }
     };
     const tryShow = (settled = false) => {
       if (attempting || cancelled) return;
       if (!isCurrent()) return hold?.release("scope-changed");
+      // 保存の待ちの後の比べ直しは、並べ替えの途中でも先に行う。待ちの間に本文の順が動いていれば範囲が古い。
+      if (settled && replacementMoved()) return finish(false);
+      // 並べ替えの途中（分割の相手の画面を含む）は出さない。終わった次の変化で改めて試みる。
+      // 置換は、途中で届いた時の本文を覚えておく。並べ替えで本文の順が変われば範囲が古い。
+      if (isReorderActiveInSameDocument(editor)) {
+        if (originalRange && reorderBase === null)
+          reorderBase = editor.state.doc;
+        wakeOnPeerReorder();
+        return hold?.release("suppressed");
+      }
       if (
         useInlineAiStore.getState().status !== "idle" ||
         (stagedProse &&
@@ -516,10 +540,16 @@ export function useAgentProseStaging(
       ) {
         return hold?.release("suppressed");
       }
+      if (reorderBase !== null) {
+        // 並べ替えが終わった後の最初の試みで、届いた時の本文と比べる。違えば範囲が古いので、
+        // 既存の捨てる経路（置換の本文が動いた時）に乗せる。
+        replacementBase = reorderBase;
+        reorderBase = null;
+        if (replacementMoved()) return finish(false);
+      }
       // dirty 解除は列の決着より早い。集約の成否にかかわらず一度だけ再照合し、
       // この継続から次の保存や列待ちは始めない。
       const busy = stagedProse && hasPendingCoordinatedDocumentMutation(key);
-      if (settled && replacementMoved()) return finish(false);
       if (settled && (busy || hasUnsaved()))
         return hold?.release("save-failed");
       if (busy) {
@@ -531,14 +561,25 @@ export function useAgentProseStaging(
           getCurrentProjectId,
         );
         const resume = () => {
-          attempting = false;
-          if (isCurrentMutationAuthority(authority)) retry(true);
-          else hold?.release("workspace-reset");
+          // 先に積まれた再試行は決着後の再照合を通らないので、順番が来るまで始めさせない。
+          if (isCurrentMutationAuthority(authority))
+            queueMicrotask(() => {
+              attempting = false;
+              tryShow(true);
+            });
+          else {
+            attempting = false;
+            hold?.release("workspace-reset");
+          }
         };
         void awaitCoordinatedDocumentMutationsForDocuments([key]).then(
           resume,
-          () => {
-            if (hold && state().reproposalHold === hold)
+          (error) => {
+            if (
+              !(error instanceof DocumentQuiescenceLimitError) &&
+              hold &&
+              state().reproposalHold === hold
+            )
               hold.release("save-failed");
             resume();
           },
@@ -642,6 +683,17 @@ export function useAgentProseStaging(
     // 保存・transaction の処理中に、別の保存や差分を開始しない。
     const retry = (settled = false) => queueMicrotask(() => tryShow(settled));
     const onChange = () => retry();
+    // 相手の画面で並べ替えが途中の間は、その画面の変化（並べ替えの終わり）を受けて試し直す。
+    // こちらの画面には、相手の並べ替えの終わりで変化が来ないことがあるため。
+    const peerWakes = new Map<Editor, () => void>();
+    const wakeOnPeerReorder = () => {
+      for (const peer of sameDocumentEditors(editor)) {
+        if (peer === editor || peerWakes.has(peer)) continue;
+        if (!isReorderActiveInEditor(peer)) continue;
+        peer.on("transaction", onChange);
+        peerWakes.set(peer, () => peer.off("transaction", onChange));
+      }
+    };
     editor.on("transaction", onChange);
     const compositionTarget = stagedProse && !isSplit ? editor.view.dom : null;
     compositionTarget?.addEventListener("compositionend", onChange);
@@ -660,6 +712,8 @@ export function useAgentProseStaging(
       stop();
       unsubscribePriority();
       editor.off("transaction", onChange);
+      for (const off of peerWakes.values()) off();
+      peerWakes.clear();
       compositionTarget?.removeEventListener("compositionend", onChange);
       unsubscribeLease();
       unsubscribeDirty();
@@ -718,19 +772,59 @@ export function useAgentProseStaging(
     [sceneId, stagedProse, surfaceLatestProposal],
   );
 
+  const beginApplying = useCallback((sessionId: string | null) => {
+    if (sessionId != null) {
+      applying.current = sessionId;
+      setApplyingSession(sessionId);
+    }
+    return () => {
+      if (sessionId == null || applying.current !== sessionId) return;
+      applying.current = null;
+      setApplyingSession((id) => (id === sessionId ? null : id));
+    };
+  }, []);
+
+  // accept / rejectOrAbort は呼出し時の差分を操作するので、送信した差分と照合する。
+  const beginDecision = useCallback(
+    (stagingId: string) => {
+      const { sessionId, activeEditor } = useInlineAiStore.getState();
+      const deferred = deferredInScene.current;
+      const key = pane.current.projection?.keyRef.current;
+      const authority = captureMutationAuthority(
+        getCurrentProjectId(),
+        getCurrentProjectId,
+      );
+      return {
+        release: beginApplying(sessionId),
+        isCurrent: () => {
+          const current = useInlineAiStore.getState();
+          return (
+            current.sessionId === sessionId &&
+            current.activeEditor === activeEditor &&
+            diffApi.getActiveStagingId() === stagingId &&
+            deferredInScene.current === deferred &&
+            pane.current.projection?.keyRef.current === key &&
+            isCurrentMutationAuthority(authority)
+          );
+        },
+      };
+    },
+    [beginApplying, diffApi],
+  );
+
   const acceptWithStaging = useCallback(async () => {
-    if (applying.current) return;
+    const { sessionId } = useInlineAiStore.getState();
+    if (applying.current !== null && applying.current === sessionId) return;
     const stagingId = diffApi.getActiveStagingId();
     if (stagingId && stagedProse) {
       const base = stagedBase.current;
       if (
         !base ||
         base.proposal.stagingId !== stagingId ||
-        base.sessionId !== useInlineAiStore.getState().sessionId
+        base.sessionId !== sessionId
       )
         return;
-      applying.current = base.sessionId;
-      setApplyingSession(base.sessionId);
+      const release = beginApplying(base.sessionId);
       try {
         const result = await applyStagedProse(
           base,
@@ -746,15 +840,17 @@ export function useAgentProseStaging(
           });
         }
       } finally {
-        applying.current = null;
-        setApplyingSession(null);
+        release();
       }
       return;
     }
-    if (stagingId) {
+    if (!stagingId) return diffApi.accept();
+    const { isCurrent, release } = beginDecision(stagingId);
+    try {
       try {
         await agentAcceptProseStage(stagingId);
       } catch (err) {
+        if (!isCurrent()) return;
         if (isRowNotProposedError(err)) {
           // Backstop: 行は既に accept/discard 済み (典型は surface 判定レース
           // をすり抜けた「drain/poller が先に適用した行」の幽霊 diff)。適用
@@ -771,31 +867,50 @@ export function useAgentProseStaging(
         console.warn("[proseStaging] accept finalize failed", err);
         return;
       }
+      if (!isCurrent()) return;
+      diffApi.accept();
+      surfaceNextInChain();
+    } finally {
+      release();
     }
-    diffApi.accept();
-    if (stagingId) surfaceNextInChain();
-  }, [diffApi, surfaceNextInChain, stagedProse, enqueue]);
+  }, [
+    diffApi,
+    surfaceNextInChain,
+    stagedProse,
+    enqueue,
+    beginApplying,
+    beginDecision,
+  ]);
 
   const rejectWithStaging = useCallback(async () => {
-    if (applying.current || useInlineAiStore.getState().stagedProseUncertain)
+    const { sessionId, stagedProseUncertain } = useInlineAiStore.getState();
+    if (
+      (applying.current !== null && applying.current === sessionId) ||
+      stagedProseUncertain
+    )
       return;
     const stagingId = diffApi.getActiveStagingId();
-    if (stagingId) {
+    if (!stagingId) return diffApi.rejectOrAbort();
+    const { isCurrent, release } = beginDecision(stagingId);
+    try {
       try {
         await agentDiscardProseStage(stagingId);
       } catch (err) {
         console.warn("[proseStaging] discard finalize failed", err);
       }
+      if (!isCurrent()) return;
+      diffApi.rejectOrAbort();
+      surfaceNextInChain();
+    } finally {
+      release();
     }
-    diffApi.rejectOrAbort();
-    if (stagingId) surfaceNextInChain();
-  }, [diffApi, surfaceNextInChain]);
+  }, [diffApi, surfaceNextInChain, beginDecision]);
 
   const deferWithStaging = useCallback(async () => {
     const { sessionId, status, stagedProseUncertain, activeEditor } =
       useInlineAiStore.getState();
     if (
-      applying.current ||
+      (applying.current !== null && applying.current === sessionId) ||
       stagedProseUncertain ||
       status !== "diffShown" ||
       !sessionId ||
@@ -806,8 +921,7 @@ export function useAgentProseStaging(
     if (!stagingId) return;
 
     const deferred = deferredInScene.current;
-    applying.current = sessionId;
-    setApplyingSession(sessionId);
+    const release = beginApplying(sessionId);
     const isCurrent = () =>
       deferred === deferredInScene.current &&
       useInlineAiStore.getState().sessionId === sessionId;
@@ -828,10 +942,9 @@ export function useAgentProseStaging(
       diffApi.rejectOrAbort();
       toast.success(i18next.t("inlineAi.deferDone"));
     } finally {
-      applying.current = null;
-      setApplyingSession(null);
+      release();
     }
-  }, [clearPending, diffApi, editor, sceneId]);
+  }, [clearPending, diffApi, editor, sceneId, beginApplying]);
 
   const isApplyingStagedProse = useInlineAiStore(
     (s) => applyingSession !== null && s.sessionId === applyingSession,

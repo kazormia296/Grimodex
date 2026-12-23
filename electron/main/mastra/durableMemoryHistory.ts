@@ -1,5 +1,6 @@
 import type { ModelMessage } from "ai";
 import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
+import { SESSION_PLAN_READ_TOOL_NAME } from "../../shared/sessionPlanTools.js";
 import type { AgentWireToolUse } from "./agentWire.js";
 import type {
   MemoryStepCall,
@@ -18,7 +19,11 @@ type SourceDisposition = "current" | "changed" | "hidden";
 
 const CHANGED_SOURCE_RESULT =
   "This result was removed because its source changed while the run was paused. Read the source again if needed.";
-const readTools: ReadonlySet<string> = new Set(M4_READ_TOOL_NAMES);
+// 手順の読み（DR-RB-4 と D16）は、保存された結果が source の基準を持たないので、再入の時に変更済みとして置き換える。
+const readTools: ReadonlySet<string> = new Set<string>([
+  ...M4_READ_TOOL_NAMES,
+  SESSION_PLAN_READ_TOOL_NAME,
+]);
 
 function invalidHistory(): Error {
   return new Error("MASTRA_MEMORY_REENTRY_HISTORY_INVALID");

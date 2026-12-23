@@ -337,6 +337,82 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     });
   });
 
+  it("作成後の版の読みが失敗しても応答の ID を投影する", async () => {
+    h.invoke
+      .mockResolvedValueOnce(writeResult)
+      .mockRejectedValueOnce(new Error("read"));
+    await expect(
+      agentCreateEvent({ requestId: "create", title: "T" }),
+    ).resolves.toStrictEqual({ id: "e1", title: "T" });
+    expect(h.invoke).toHaveBeenLastCalledWith("event_get_version", {
+      projectId: "p1",
+      eventId: "e1",
+    });
+    expect(h.notifySameRendererDocumentWrite).toHaveBeenCalledOnce();
+    expect(h.bumpRevision).toHaveBeenCalledOnce();
+    expect(h.scheduleEventIndex).toHaveBeenCalledExactlyOnceWith("e1");
+    expect(h.push).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ entityId: "e1", operationId: "j1" }),
+    );
+  });
+
+  it("手動作成では版の読みの誤りをそのまま返す", async () => {
+    const error = new Error("read");
+    h.invoke.mockResolvedValueOnce(writeResult).mockRejectedValueOnce(error);
+    await expect(uiCreateEvent({ title: "T" })).rejects.toBe(error);
+    expect(h.notifySameRendererDocumentWrite).not.toHaveBeenCalled();
+    expect(h.bumpRevision).not.toHaveBeenCalled();
+    expect(h.scheduleEventIndex).not.toHaveBeenCalled();
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("手動更新の確定時に作品が変われば投影せずに拒む", async () => {
+    h.invoke.mockImplementationOnce(async () => {
+      h.currentProjectId = "p2";
+      return writeResult;
+    });
+    await expect(
+      uiUpdateEvent({ eventId: "e1", baseVersion: 1, title: "T" }),
+    ).rejects.toThrow("event write authority changed");
+    expect(h.invoke).toHaveBeenCalledWith("event_update", expect.anything());
+    expect(h.notifySameRendererDocumentWrite).not.toHaveBeenCalled();
+    expect(h.bumpRevision).not.toHaveBeenCalled();
+    expect(h.scheduleEventIndex).not.toHaveBeenCalled();
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("AI の更新で、確定の後に作品が変われば、投影せず確定の応答を返す", async () => {
+    let resolveUpdate: ((value: unknown) => void) | undefined;
+    h.invoke.mockImplementation((command: string) => {
+      if (command === "agent_event_update") {
+        return new Promise((resolve) => {
+          resolveUpdate = resolve;
+        });
+      }
+      return Promise.resolve({ rows: [{ version: 1 }] });
+    });
+
+    const update = agentUpdateEvent({
+      eventId: "e1",
+      baseVersion: 7,
+      title: "new",
+    });
+    await vi.waitFor(() =>
+      expect(h.invoke).toHaveBeenCalledWith(
+        "agent_event_update",
+        expect.anything(),
+      ),
+    );
+    h.currentProjectId = "p2";
+    resolveUpdate?.(writeResult);
+
+    await expect(update).resolves.toStrictEqual(writeResult);
+    expect(h.notifySameRendererDocumentWrite).not.toHaveBeenCalled();
+    expect(h.bumpRevision).not.toHaveBeenCalled();
+    expect(h.scheduleEventIndex).not.toHaveBeenCalled();
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
   it("削除済み create replay は renderer side effect を公開しない", async () => {
     h.invoke.mockImplementation(async (command: string) =>
       command === "event_get_version" ? null : writeResult,
@@ -347,7 +423,7 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
         requestId: "agent-tool:deleted-event-request",
         title: "deleted",
       }),
-    ).rejects.toThrow("not found after replay");
+    ).resolves.toStrictEqual({ id: "e1", title: "deleted" });
 
     expect(h.notifySameRendererDocumentWrite).not.toHaveBeenCalled();
     expect(h.bumpRevision).not.toHaveBeenCalled();
@@ -379,7 +455,10 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     h.currentProjectId = "p2";
     resolveCreate?.(writeResult);
 
-    await expect(creation).rejects.toThrow("event write authority changed");
+    await expect(creation).resolves.toStrictEqual({
+      id: "e1",
+      title: "old project",
+    });
     expect(h.notifySameRendererDocumentWrite).not.toHaveBeenCalled();
     expect(h.bumpRevision).not.toHaveBeenCalled();
     expect(h.scheduleEventIndex).not.toHaveBeenCalled();

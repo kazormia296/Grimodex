@@ -40,9 +40,8 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
         db.migrate().expect("fresh migrate");
         db.with_conn(|conn| {
             conn.execute_batch(
-                "INSERT INTO projects (id) VALUES ('project');
-                 INSERT INTO tree_nodes (id, project_id, node_type, context_mode)
-                 VALUES ('note', 'project', 'note', NULL);
+                "DROP INDEX idx_tree_story_time;
+                 INSERT INTO projects (id) VALUES ('project');
                  INSERT INTO events (id, project_id, title, start_time, start_granularity)
                  VALUES ('existing', 'project', 'Existing', 1, 'day');",
             )?;
@@ -54,7 +53,7 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
 
     let db = Database::new(&path).expect("reopen the stripped database");
     db.with_conn(|conn| {
-        // 試験の前提：版は 56 で、列だけが無い（統合試験が失敗していた形）。
+        // 版 56 の checkpoint では作者の開示場面の列だけが欠けている。
         assert_eq!(user_version(conn), SCHEMA_VERSION);
         assert!(
             !column_present(conn),
@@ -65,7 +64,7 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
     })
     .expect("stripped database checks");
 
-    // 全移行ならノートの context_mode が 'mentioned' に変わる。
+    // checkpoint の対象外の索引は全移行だけが作る。
     db.migrate().expect("migrate adds the column");
     db.with_conn(|conn| {
         assert!(column_present(conn), "the migration must add the column");
@@ -76,12 +75,11 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
             |row| row.get(0),
         )?;
         assert_eq!(scene, None, "existing events start without an author scene");
-        let mode: Option<String> = conn.query_row(
-            "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(mode, None, "差分移行ではノートの設定を変えない");
+        assert!(!conn
+            .prepare(
+                "SELECT 1 FROM pragma_index_list('tree_nodes') WHERE name='idx_tree_story_time'"
+            )?
+            .exists([])?);
         assert!(has_current_schema_checkpoint_invariants(conn)?);
         conn.pragma_update(None, "query_only", true)?;
         Ok(())

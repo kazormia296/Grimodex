@@ -181,6 +181,25 @@ describe("approval begin result", () => {
     expect(parseAgentApprovalBeginResult(result)).toEqual(result);
   });
 
+  it.each([
+    "not_protected",
+    "duplicate",
+    "policy",
+    "input_unsupported",
+    "event_field_locked",
+    "event_no_change",
+    "target_unreadable",
+    "target_changed",
+    "model_version_mismatch",
+    "version_missing",
+    "request_too_large",
+    "port_failed",
+    "unavailable",
+  ])("accepts refusal reason %s", (reason) => {
+    const result = { kind: "refused", reason };
+    expect(parseAgentApprovalBeginResult(result)).toStrictEqual(result);
+  });
+
   it("rejects unknown kinds, refusal codes, and extra fields", () => {
     expect(parseAgentApprovalBeginResult({ kind: "other" })).toBeNull();
     expect(

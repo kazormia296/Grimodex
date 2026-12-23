@@ -321,7 +321,17 @@ export function useAbComparison({
     [projectId],
   );
 
-  return { state, run, adopt, reset, invalidate };
+  const trackCandidate = useCallback((id: string) => {
+    // 再利用した結果でも実行ごとに項目は新しくなる。実行中に選んだ枠はその間も有効。
+    const entry = lastRunRef.current?.byId[id];
+    const duringRun = runningRef.current;
+    return () =>
+      entry !== undefined &&
+      lastRunRef.current?.byId[id] === entry &&
+      (duringRun || !runningRef.current);
+  }, []);
+
+  return { state, run, adopt, trackCandidate, reset, invalidate };
 }
 
 /** promptSummary 未指定時の簡易要約 (最後の user メッセージ先頭 120 字)。 */

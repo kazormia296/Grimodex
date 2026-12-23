@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, onTestFinished, vi } from "vitest";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { createInlineAIDiffPlugin } from "../inlineAi/InlineAIDiffPlugin";
+import { useInlineAiStore } from "../inlineAi/inlineAiStore";
+import type { InlineAiStatus } from "../inlineAi/inlineAiTypes";
+import { resetPendingGuardThrottle } from "../inlineAi/pendingGuard";
+import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
@@ -402,7 +409,38 @@ describe("clearBeatContent", () => {
   });
 });
 
+function busyEditor(status: InlineAiStatus) {
+  const editor = createEditor("<p>本文</p>");
+  insertBeat(editor, "busy-beat");
+  editor.registerPlugin(createInlineAIDiffPlugin(editor));
+  useInlineAiStore.setState({ status, activeEditor: editor });
+  resetPendingGuardThrottle();
+  const info = vi.spyOn(toast, "info");
+  onTestFinished(() => {
+    info.mockRestore();
+    resetPendingGuardThrottle();
+    useInlineAiStore.getState().reset();
+    useUnplacedBeatsStore.getState().clearScene("busy-scene");
+    editor.destroy();
+  });
+  return { editor, info, doc: editor.state.doc };
+}
+
 describe("unplaceBeat", () => {
+  it.each(["diffShown", "generating", "error"] as const)(
+    "所有画面が %s の時は未配置への移動を断り、本文と置き場を変えずに知らせる",
+    (status) => {
+      const { editor, info, doc } = busyEditor(status);
+      const beats = () =>
+        useUnplacedBeatsStore.getState().getBeats("busy-scene");
+      const before = beats();
+      expect.soft(unplaceBeat(editor, "busy-beat", "busy-scene")).toBe(false);
+      expect.soft(editor.state.doc).toBe(doc);
+      expect.soft(beats()).toEqual(before);
+      expect(info).toHaveBeenCalledWith(i18next.t("inlineAi.pendingBlocked"));
+    },
+  );
+
   it("beat をドキュメントから削除し Unplaced ストアに追加する", async () => {
     const { useUnplacedBeatsStore } = await import("./unplacedBeatsStore");
     useUnplacedBeatsStore.setState({ sceneBeats: {} });
@@ -430,6 +468,13 @@ describe("unplaceBeat", () => {
 });
 
 describe("moveBeatToPosition", () => {
+  it("所有画面が差分表示中の時は本文内の移動を断り、本文を変えずに知らせる", () => {
+    const { editor, info, doc } = busyEditor("diffShown");
+    expect.soft(moveBeatToPosition(editor, "busy-beat", 0)).toBe(false);
+    expect.soft(editor.state.doc).toBe(doc);
+    expect(info).toHaveBeenCalledWith(i18next.t("inlineAi.pendingBlocked"));
+  });
+
   it("存在しない beatId は false を返す", () => {
     const editor = createEditor();
     expect(moveBeatToPosition(editor, "ghost", 0)).toBe(false);

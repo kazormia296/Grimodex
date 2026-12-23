@@ -993,6 +993,11 @@ export interface NapiBackendLike {
     binding: unknown,
     expectedWorkspacePath: string,
   ): Promise<void>;
+  /**
+   * Main-only session task plan bridge (SessionTasks, DR-RB-4). JSON in and out.
+   * Intentionally absent from NAPI_COMMANDS: no renderer IPC route reaches it.
+   */
+  sessionWorkMain?(payload: unknown): Promise<string>;
   /** Main-only pending-to-committed CAS bridge; absent from NAPI_COMMANDS. */
   advanceChatRuntimeThreadHistoryRevision?(
     expectedWorkspacePath: string,

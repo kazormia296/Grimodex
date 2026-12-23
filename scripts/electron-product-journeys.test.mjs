@@ -7987,12 +7987,16 @@ test("late electron launch resolution is registered and cleaned after timeout", 
     return true;
   });
   resolveLaunch(lateApp);
+  let cleanupTimer;
   await Promise.race([
     closed,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("late launch cleanup timeout")), 500),
-    ),
-  ]);
+    new Promise((_, reject) => {
+      cleanupTimer = setTimeout(
+        () => reject(new Error("late launch cleanup timeout")),
+        LOADED_ELECTRON_BARRIER_TIMEOUT_MS,
+      );
+    }),
+  ]).finally(() => clearTimeout(cleanupTimer));
   assert.equal(lateApp.closed, true);
   await awaitPromiseBarrier(
     childKillStarted,
