@@ -1192,19 +1192,34 @@ describe("中断した回の保存", () => {
     vi.restoreAllMocks();
   });
 
-  it.each([false, true])(
-    "依頼文だけの破棄では直後の返答が保存済みなら残し、画面にしかなければ送信履歴からも除く（保存済み: %s）",
-    async (stored) => {
+  it.each([
+    ["通常", false],
+    ["通常", true],
+    ["場面移動中", false],
+    ["場面移動中", true],
+    ["応答だけ unavailable", false],
+    ["応答だけ unavailable", true],
+  ] as const)(
+    "依頼文だけの破棄（%s）では直後の返答が保存済みなら残し、画面にしかなければ送信履歴からも除く（保存済み: %s）",
+    async (mode, stored) => {
       const { ChatPanel, open, select, useChatStore } = await setup();
       const { AgentRunDiscardConfirmHost } =
         await import("./components/AgentRunDiscardConfirmHost");
       const { sendableHistory } =
         await import("@/application/chat/chatAssistantRowReservation");
+      const { tryAcquireTreeNavigationLease } =
+        await import("@/lib/chatNavigationGuard");
+      const { checkAgentRunEntry } =
+        await import("@/application/chat/agentRunInterruptionEntry");
+      let navigation: ReturnType<typeof tryAcquireTreeNavigationLease> = null;
       readStatus = () => ({ ...found, userMessageComplete: false });
       readPlan = () => requestContent;
       closeRun = () => {
+        if (mode === "場面移動中") navigation = tryAcquireTreeNavigationLease();
         readStatus = () => ({ status: "none" });
-        return { status: "discarded" };
+        return {
+          status: mode === "応答だけ unavailable" ? "unavailable" : "discarded",
+        };
       };
       const reply = {
         ...stoppedAssistant,
@@ -1235,6 +1250,11 @@ describe("中断した回の保存", () => {
       fireEvent.click(within(band).getByRole("button", { name: "破棄" }));
       fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
       await waitFor(() => expect(band).not.toBeInTheDocument());
+      if (mode === "場面移動中") {
+        expect(navigation).not.toBeNull();
+        navigation!.release();
+      }
+      expect(checkAgentRunEntry("send", useChatStore.getState)).toBe(true);
       const ids = stored ? ["user-a", reply.id] : ["user-a"];
       expect(useChatStore.getState().messages.map((row) => row.id)).toEqual(
         ids,

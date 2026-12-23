@@ -70,6 +70,7 @@ export async function preserveInterruptedRun(input: {
   const saved: ChatMessage[] = [];
   let writeAttempted = false;
   let userOnlyId: string | undefined;
+  let discarded = false;
   let storedMessages: ChatMessage[] | undefined;
   const reserve = (
     role: "user" | "assistant",
@@ -222,9 +223,10 @@ export async function preserveInterruptedRun(input: {
       ...identity,
       operationId: crypto.randomUUID(),
     });
-    if (result === "discarded" && plan.scope === "user_only")
+    discarded = result === "discarded";
+    if (plan.next === "discard" && plan.scope === "user_only")
       userOnlyId = plan.userMessage.id;
-    if (result === "discarded" && clearId && canWrite()) {
+    if (discarded && clearId && canWrite()) {
       writeAttempted = true;
       await clearAssistantResuming(
         {
@@ -241,14 +243,21 @@ export async function preserveInterruptedRun(input: {
     return result === (replay ? "finished" : "discarded");
   } finally {
     try {
-      // 終端の再確認で対象の回が消える前に、保存済みの行を反映する。
-      if (writeAttempted && canWrite()) {
+      // 破棄が確定したら、書き込みが止まっても同じ会話の表示は整理する。
+      if (userOnlyId && discarded) {
+        showMessages(storedMessages, saved, userOnlyId);
+      } else if (!userOnlyId && writeAttempted && canWrite()) {
         const messages =
           storedMessages ??
           (await listMessages(sessionId).catch(() => undefined));
-        if (canWrite()) showMessages(messages, saved, userOnlyId);
+        if (canWrite()) showMessages(messages, saved);
       }
       const status = await refresh();
+      // 破棄の応答だけが届かなかった場合は、回が消えたことを確認してから外す。
+      if (userOnlyId && !discarded) {
+        if (status === "none") showMessages(storedMessages, saved, userOnlyId);
+        else if (canWrite()) showMessages(storedMessages, saved);
+      }
       // セッション更新だけが失敗した場合も、保存を確認できた行は記録する。
       if (
         pending &&

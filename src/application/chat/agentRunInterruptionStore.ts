@@ -145,16 +145,18 @@ export function observeInterruptedRuns(
   const isIdle = () =>
     !turnRuntime.hasPendingTurns() && !turnRuntime.coordinator.current();
 
+  const isSameConversation = (selection: InterruptedConversation) =>
+    isCurrentWorkspaceIdentity(selection.workspace) &&
+    getLoadedProjectId() === selection.request.projectId &&
+    get().activeSessionId === selection.request.chatSessionId &&
+    !get().isLoadingMessages;
+
   useAgentRunInterruptionStore.setState({
     refresh,
     isIdle,
     async resume(selection, run) {
       if (!resumePorts) return;
-      const sameConversation = () =>
-        isCurrentWorkspaceIdentity(selection.workspace) &&
-        getLoadedProjectId() === selection.request.projectId &&
-        get().activeSessionId === selection.request.chatSessionId &&
-        !get().isLoadingMessages;
+      const sameConversation = () => isSameConversation(selection);
       const canClaim = () =>
         sameConversation() &&
         !isWriteRestrictedByLicense() &&
@@ -243,10 +245,7 @@ export function observeInterruptedRuns(
     async retrySave(selection, run, targetIsCurrent, cut, confirmedScope) {
       const isCurrent = () =>
         useAgentRunInterruptionStore.getState().selection === selection &&
-        isCurrentWorkspaceIdentity(selection.workspace) &&
-        getLoadedProjectId() === selection.request.projectId &&
-        get().activeSessionId === selection.request.chatSessionId &&
-        !get().isLoadingMessages;
+        isSameConversation(selection);
       let stopped = false;
       const getCurrentRun = () => {
         if (
@@ -328,6 +327,7 @@ export function observeInterruptedRuns(
             canConfirmSavedUser: () => getCurrentRun() !== undefined,
             refresh: refreshCurrent,
             showMessages: (storedMessages, saved, userOnlyId) => {
+              if (!isSameConversation(selection)) return;
               // この操作が保存した行だけを、確認した削除範囲に追加する。
               const persisted = cut ? saved : (storedMessages ?? saved);
               if (!storedMessages && saved.length === 0) return;
