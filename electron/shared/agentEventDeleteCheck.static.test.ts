@@ -26,6 +26,7 @@ it.each([
 // テストと spec は backend の型や mock に名前を持つだけなので、呼び手の走査からは外す。
 it("出来事の削除の検査は electron/main ではゲートからだけ呼ぶ", () => {
   const gate = "electron/main/agentApprovalEventDeleteGate.ts";
+  // 区切りは OS で違うので、/ にそろえてから比べる。
   const files = globSync("electron/main/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}", {
     cwd: root,
     exclude: [
@@ -34,7 +35,7 @@ it("出来事の削除の検査は electron/main ではゲートからだけ呼�
       "**/*.test.*",
       "**/*.spec.*",
     ],
-  });
+  }).map((file) => file.split(path.sep).join("/"));
   expect(files.length).toBeGreaterThan(0);
   expect(files).toContain(gate);
   const callers = files.filter((file) =>
