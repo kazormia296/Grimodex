@@ -538,7 +538,8 @@ export function useAgentProseStaging(
         ai.stagingId !== pending.stagingId &&
         state().pending === pending
       ) {
-        state().returnToHead(pending);
+        // 同じ画面で生成の終了を待つ再提示は、引渡し先を保つ。
+        state().returnToHead(pending, consumable && ai.status === "generating");
         hold?.release("suppressed");
       }
       return;

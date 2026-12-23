@@ -54,7 +54,7 @@ interface ProseStagingState {
   queueVersion: number;
   gate: Record<string, SceneGate>;
   enqueueArrival: (proposal: PendingProseProposal) => void;
-  returnToHead: (proposal: PendingProseProposal) => void;
+  returnToHead: (proposal: PendingProseProposal, keepReceipt?: boolean) => void;
   peekHead: (sceneId: string) => PendingProseProposal | undefined;
   commitHead: (sceneId: string, row: PendingProseProposal) => void;
   removeHead: (sceneId: string) => void;
@@ -137,7 +137,7 @@ export const useProseStagingStore = create<ProseStagingState>(
         return;
       set(withQueue(s, sceneId, [...rows, withoutReceipt(proposal)]));
     },
-    returnToHead(proposal) {
+    returnToHead(proposal, keepReceipt = false) {
       const { sceneId, stagingId } = proposal;
       const s = get();
       const rows = s.queue[sceneId] ?? [];
@@ -146,10 +146,8 @@ export const useProseStagingStore = create<ProseStagingState>(
         if (pending !== s.pending) set({ pending });
         return;
       }
-      set({
-        ...withQueue(s, sceneId, [withoutReceipt(proposal), ...rows]),
-        pending,
-      });
+      const head = keepReceipt ? proposal : withoutReceipt(proposal);
+      set({ ...withQueue(s, sceneId, [head, ...rows]), pending });
     },
     enqueue(proposal) {
       const { sceneId, stagingId } = proposal;
@@ -171,11 +169,10 @@ export const useProseStagingStore = create<ProseStagingState>(
     peekHead: (sceneId) => get().queue[sceneId]?.[0],
     commitHead(sceneId, row) {
       const s = get();
-      if (
-        row.sceneId === sceneId &&
-        s.peekHead(sceneId)?.stagingId === row.stagingId
-      )
-        s.enqueue(row);
+      const head = s.peekHead(sceneId);
+      // 読み直した行は状態の照合だけに使い、表示には列の提案を渡す。
+      if (row.sceneId === sceneId && head?.stagingId === row.stagingId)
+        s.enqueue(head);
     },
     removeHead(sceneId) {
       const s = get();
@@ -221,7 +218,10 @@ export const useProseStagingStore = create<ProseStagingState>(
       const s = get();
       const gate = { ...s.gate };
       delete gate[sceneId];
-      set({ gate, queueVersion: s.queueVersion + 1 });
+      const rows = s.queue[sceneId];
+      if (rows?.some((p) => p.receipt))
+        set({ gate, ...withQueue(s, sceneId, rows.map(withoutReceipt)) });
+      else set({ gate, queueVersion: s.queueVersion + 1 });
     },
     resetForProject() {
       get().reproposalHold?.release("workspace-reset");

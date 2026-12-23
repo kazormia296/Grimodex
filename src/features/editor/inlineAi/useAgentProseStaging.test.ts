@@ -35,6 +35,7 @@ const h = vi.hoisted(() => ({
   enqueue: vi.fn(),
   clear: vi.fn(),
   loadLatestProposedProse: vi.fn(async () => h.proposal),
+  loadProposedProseById: vi.fn(async () => h.proposal),
   isAutoAcceptEnabled: vi.fn(async () => h.enabled),
   isProposalStale: vi.fn(async () => h.stale),
   isProseDeferred: vi.fn(async () => false),
@@ -80,6 +81,7 @@ vi.mock("@/features/agent-writes/proseDeferral", () => ({
 }));
 vi.mock("@/features/agent-writes/prose", () => ({
   loadLatestProposedProse: h.loadLatestProposedProse,
+  loadProposedProseById: h.loadProposedProseById,
   agentAcceptProseStage: h.agentAcceptProseStage,
   agentDiscardProseStage: h.agentDiscardProseStage,
 }));
@@ -758,14 +760,16 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     expect(pending()).toBeNull();
     unmount();
     dirty(false);
-    h.loadLatestProposedProse.mockClear();
-    h.enqueue.mockImplementation((pending) =>
-      useProseStagingStore.setState({ pending }),
-    );
+    const state = useProseStagingStore.getState;
+    expect(state().queue[proposal.sceneId][0]).toBe(proposal);
+    expect(h.loadProposedProseById).not.toHaveBeenCalled();
     const reopened = mount();
     await vi.advanceTimersByTimeAsync(0);
-    expect(h.loadLatestProposedProse).toHaveBeenCalledTimes(2);
-    expect(h.enqueue).toHaveBeenCalledExactlyOnceWith(proposal);
+    expect(h.loadProposedProseById).toHaveBeenCalledExactlyOnceWith(
+      proposal.stagingId,
+      { projectId: "proj-1", sceneId: proposal.sceneId },
+    );
+    expect(state().queue[proposal.sceneId] ?? []).toEqual([]);
     reopened.rerender(proposal.sceneId);
     expect(diffApi.showProvidedText).toHaveBeenCalledExactlyOnceWith(
       proposal.text,

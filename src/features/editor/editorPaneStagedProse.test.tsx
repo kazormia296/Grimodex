@@ -1509,14 +1509,15 @@ describe("作者の本文提案の取り消し", () => {
       },
     );
 
-    it("別 ID に交替してから届いた旧通知で新 pending を上書きしない", async () => {
+    it("別 ID に交替した後の旧通知では新しい提案を保ち、先に届いた提案を一度表示する", async () => {
       await undoAndWait();
       const next = { sceneId: "other", stagingId: "other", mode, text: "次" };
       act(() => state().enqueue(next));
       await act(async () => revertGate!.release());
       expect(state().lastReleaseReason).toBe("superseded");
-      expect(state().pending).toBe(next);
-      expect(shown).toEqual([]);
+      expect(state().queue.other?.[0] ?? state().pending).toBe(next);
+      expect(staging).toBe("proposed");
+      expect(shown).toEqual([STAGING]);
       act(() => state().clear());
       checkExit();
     });
@@ -1561,17 +1562,32 @@ describe("作者の本文提案の取り消し", () => {
       checkExit();
     });
 
-    it("再読中に別の生成が始まっても pending は idle で一度表示する", async () => {
+    it("再読中に別の生成が始まったら列の先頭で待ち、idle で同じ提案を一度表示する", async () => {
       const { release } = await undoAndWait();
       const { gate } = pauseRead(2);
       await act(async () => revertGate!.release());
       act(() => useInlineAiStore.setState({ status: "generating" }));
+      const received: PendingProseProposal[] = [];
+      const stop = useProseStagingStore.subscribe(({ pending }) => {
+        if (pending) received.push(pending);
+      });
       await act(async () => gate.release());
+      stop();
       expect(release).toHaveBeenCalledExactlyOnceWith("suppressed");
-      expect(state().pending?.stagingId).toBe(STAGING);
+      const original = received[0];
+      expect(original.stagingId).toBe(STAGING);
+      expect(original.receipt).toBeDefined();
+      expect(state().pending).toBeNull();
+      expect(state().queue[SCENE][0]).toBe(original);
       expect(shown).toEqual([]);
+      const capture = vi.spyOn(
+        await import("./inlineAi/applyStagedProse"),
+        "captureStagedProse",
+      );
       await act(async () => useInlineAiStore.getState().reset());
       expect(shown).toEqual([STAGING]);
+      expect(capture.mock.calls[0][1]).toBe(original);
+      expect(capture.mock.calls[0][1].receipt).toBe(original.receipt);
       checkExit();
     });
 
