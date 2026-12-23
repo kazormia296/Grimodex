@@ -17,16 +17,25 @@ export function summaryForAi(stored: string | null): {
 
 // JSON.parse で消える重複キーの先の値も、serde_json の深さと数値の範囲で判定する。
 function exceedsJsonLimits(stored: string): boolean {
+  // 長い文字列は正規表現の後戻りの限界に当たるので、前から 1 字ずつ読み飛ばす。
+  const number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
   let depth = 0;
-  const tokens = /"(?:[^"\\]|\\.)*"|[{}[\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/gu;
-  for (const [token] of stored.matchAll(tokens)) {
-    if (token[0] === '"') continue;
-    if (token === "{" || token === "[") {
+  for (let i = 0; i < stored.length; i++) {
+    const char = stored[i];
+    if (char === '"') {
+      for (i++; i < stored.length && stored[i] !== '"'; i++) {
+        if (stored[i] === "\\") i++;
+      }
+    } else if (char === "{" || char === "[") {
       if (++depth >= 128) return true;
-    } else if (token === "}" || token === "]") {
+    } else if (char === "}" || char === "]") {
       depth--;
-    } else if (!Number.isFinite(Number(token))) {
-      return true;
+    } else if (char === "-" || (char >= "0" && char <= "9")) {
+      number.lastIndex = i;
+      const token = number.exec(stored)?.[0];
+      if (token === undefined) continue;
+      if (!Number.isFinite(Number(token))) return true;
+      i += token.length - 1;
     }
   }
   return false;

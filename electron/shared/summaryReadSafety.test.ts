@@ -92,3 +92,16 @@ it("共通の例に読める概要が10件以上と読めない概要の必須�
     );
   }
 });
+
+it("長い text の文書も走査できる", () => {
+  const stored = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [{ type: "text", text: "あ".repeat(12_000_000) }],
+      },
+    ],
+  });
+  expect(summaryForAi(stored).unreadable).toBe(false);
+});
