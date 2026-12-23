@@ -7,7 +7,8 @@ use serde_json::json;
 
 use crate::audit::{
     embedding_output_payload, load_verified_model_artifact_identity, sha256_hex,
-    SemanticAuditAppender, SemanticAuditContext, SemanticAuditSession, TokenizerIdentity,
+    SemanticAuditAppender, SemanticAuditContext, SemanticAuditSession, SemanticFailureKind,
+    TokenizerIdentity,
 };
 
 #[derive(Default)]
@@ -242,6 +243,169 @@ fn semantic_request_declares_the_exact_tokenization_capture_boundary() {
     assert_eq!(prepared.payload["input"]["modelText"], "検索クエリ: 灯台");
 }
 
+const FIXTURE_TEXT: [&str; 3] = [
+    "/home/fixture-user/.local/share/grimodex/models/ruri/model_int8.onnx",
+    r"C:\Users\fixture-user\AppData\Roaming\grimodex\models\ruri\tokenizer.json",
+    "/Users/fixture-user/Library/Application Support/grimodex/models/ruri/manifest.json",
+];
+pub(crate) const ARTIFACT_FAILURE: (&str, &str) = (
+    "artifact-preparation-failed",
+    "local inference artifacts could not be prepared before inference; error details are not retained in the audit",
+);
+const PIPELINE_FAILURE: (&str, &str) = (
+    "inference-pipeline-failed",
+    "the local inference pipeline failed; error details are not retained in the audit",
+);
+const MISSING_RECEIPT: (&str, &str) = (
+    "effective-receipt-missing",
+    "semantic effective tokenizer identity was not recorded before inference",
+);
+
+fn assert_row_has_no_fixture_text(row: &impl serde::Serialize) -> String {
+    let text = serde_json::to_string(row).expect("serialize row");
+    for item in FIXTURE_TEXT {
+        assert!(!text.contains(item));
+        assert!(!text.contains(&item.replace('\\', "\\\\")));
+    }
+    assert!(!text.contains("fixture-user"));
+    text
+}
+
+pub(crate) fn assert_fixed_failure(
+    row: &impl serde::Serialize,
+    payload: &serde_json::Value,
+    (code, message): (&str, &str),
+) {
+    let text = assert_row_has_no_fixture_text(row);
+    assert!(!text.contains("originalByteLength"));
+    assert!(!text.contains("originalSha256"));
+    assert_eq!(payload["captureState"], "partial");
+    assert_eq!(payload["limitations"], json!(["error-detail-not-retained"]));
+    assert_eq!(payload["redactions"], json!([]));
+    assert_eq!(
+        payload["error"],
+        json!({ "code": code, "message": message })
+    );
+}
+
+fn record_fixture_failures(appender: Arc<dyn SemanticAuditAppender>) {
+    let detail = FIXTURE_TEXT.join("; ");
+    let mut preparation = SemanticAuditSession::start(appender.clone(), context()).expect("start");
+    preparation
+        .fail_preparation::<()>(
+            SemanticFailureKind::ArtifactPreparation,
+            anyhow!(detail.clone()),
+        )
+        .expect_err("preparation");
+    let mut pipeline = SemanticAuditSession::start(appender, context()).expect("start");
+    pipeline
+        .dispatch_and_run::<()>(|| Err(anyhow!(detail)), |_| json!({}))
+        .expect_err("inference");
+}
+
+#[test]
+fn failure_rows_use_fixed_text_for_preparation_and_inference() {
+    let appender = Arc::new(RecordingAppender::default());
+    record_fixture_failures(appender.clone());
+    let events = appender.events();
+    let mut failures = events.iter().filter(|e| e.event_type == "execution.failed");
+    for expected in [ARTIFACT_FAILURE, PIPELINE_FAILURE] {
+        let payload = &failures.next().expect("failed event").payload;
+        assert_fixed_failure(payload, payload, expected);
+    }
+    assert!(failures.next().is_none());
+}
+
+#[test]
+fn stored_failure_rows_match_fixed_text_and_codes() {
+    let db = Arc::new(grimodex_db::Database::new(std::path::Path::new(":memory:")).expect("DB"));
+    db.migrate().expect("migrate");
+    db.with_conn(|connection| {
+        connection.execute(
+            "INSERT INTO projects (id,title,language) VALUES ('project-1','test','ja')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("project");
+    let appender: Arc<dyn SemanticAuditAppender> = db.clone();
+    record_fixture_failures(appender);
+    let snapshot = db
+        .read_ai_audit_snapshot("project-1", None, None, None)
+        .expect("snapshot");
+    let mut expected = [ARTIFACT_FAILURE, PIPELINE_FAILURE].into_iter();
+    for event in &snapshot.events {
+        assert_row_has_no_fixture_text(event);
+        if event.event_type == "execution.failed" {
+            assert_fixed_failure(
+                event,
+                &event.payload,
+                expected.next().expect("failure kind"),
+            );
+        }
+    }
+    assert!(expected.next().is_none());
+}
+
+#[test]
+fn failure_row_uses_fixed_text_per_kind() {
+    use SemanticFailureKind::*;
+    for (kind, expected) in [
+        (ArtifactPreparation, ARTIFACT_FAILURE),
+        (
+            EffectiveReceiptRecord,
+            (
+                "effective-receipt-record-failed",
+                "the effective local model receipt could not be recorded before inference; error details are not retained in the audit",
+            ),
+        ),
+        (EffectiveReceiptMissing, MISSING_RECEIPT),
+        (
+            LaneUnavailable,
+            (
+                "reranker-lane-unavailable",
+                "the semantic reranker lane was unavailable before inference; error details are not retained in the audit",
+            ),
+        ),
+        (
+            CurrentnessCheck,
+            (
+                "request-not-current",
+                "the document request was no longer current before inference; error details are not retained in the audit",
+            ),
+        ),
+        (InferencePipeline, PIPELINE_FAILURE),
+    ] {
+        let appender = Arc::new(RecordingAppender::default());
+        let mut session = SemanticAuditSession::start(appender.clone(), context()).expect("start");
+        let error = anyhow!(FIXTURE_TEXT.join("; "));
+        match kind {
+            InferencePipeline => session.dispatch_and_run::<()>(|| Err(error), |_| json!({})),
+            _ => session.fail_preparation(kind, error),
+        }
+        .expect_err("failure");
+        let events = appender.events();
+        let failed = events.last().expect("terminal");
+        assert_eq!(failed.event_type, "execution.failed");
+        assert_fixed_failure(&failed.payload, &failed.payload, expected);
+    }
+}
+
+#[test]
+fn failure_row_for_receipt_missing_uses_its_code() {
+    let appender = Arc::new(RecordingAppender::default());
+    let mut session =
+        SemanticAuditSession::start(appender.clone(), context_awaiting_effective_tokenizer())
+            .expect("start semantic audit");
+    session
+        .dispatch_and_run::<()>(|| panic!("must not infer"), |_| json!({}))
+        .expect_err("missing receipt");
+    let events = appender.events();
+    let failed = events.last().expect("terminal");
+    assert_eq!(failed.event_type, "execution.failed");
+    assert_fixed_failure(&failed.payload, &failed.payload, MISSING_RECEIPT);
+}
+
 #[test]
 fn preparation_failure_is_terminally_recorded_after_the_initial_request() {
     let appender = Arc::new(RecordingAppender::default());
@@ -250,7 +414,10 @@ fn preparation_failure_is_terminally_recorded_after_the_initial_request() {
             .expect("start semantic audit");
 
     let error = session
-        .fail_preparation::<()>(anyhow!("tokenizer load failed"))
+        .fail_preparation::<()>(
+            SemanticFailureKind::ArtifactPreparation,
+            anyhow!("tokenizer load failed"),
+        )
         .expect_err("preparation must fail");
 
     assert!(error.to_string().contains("tokenizer load failed"));
@@ -559,12 +726,16 @@ fn local_inference_error_redacts_credentials_and_url_queries() {
         .iter()
         .find(|event| event.event_type == "execution.failed")
         .expect("failure terminal");
-    assert_eq!(failed.payload["captureState"], "redacted");
-    assert_eq!(failed.payload["redactions"][0]["category"], "credential");
-    assert!(failed.payload["error"]["message"].as_str().is_some());
-    assert!(failed.payload["error"]["message"]
-        .as_str()
-        .is_some_and(|message| message.contains(r#""model":"keep-model""#)));
+    assert_fixed_failure(&failed.payload, &failed.payload, PIPELINE_FAILURE);
+    let text = serde_json::to_string(&failed.payload).expect("serialize row");
+    for item in [
+        "url-secret",
+        "local-secret",
+        "quoted key secret",
+        "user:pass",
+    ] {
+        assert!(!text.contains(item));
+    }
 }
 
 #[test]
