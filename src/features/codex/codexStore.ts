@@ -305,9 +305,32 @@ let entriesUseSearch = false;
 
 let writeCount = 0;
 const entryCounts = new Map<string, number>();
-const pendingSelectedRefreshes = new Set<string>();
-let feedLoadFailureNotified = false;
-let selectedRowFailureNotified = false;
+const pendingSelectedRefreshes = new Map<string, "waiting" | "unavailable">();
+let refreshFailureNotified = false;
+
+function pendingSelectionId() {
+  const id = useCodexStore.getState().selectedEntry?.id;
+  return id && pendingSelectedRefreshes.has(id) ? id : undefined;
+}
+
+function isSelectionUnavailable(id: string) {
+  return pendingSelectedRefreshes.get(id) === "unavailable";
+}
+
+function markSelectionUnavailable(id: string) {
+  pendingSelectedRefreshes.set(id, "unavailable");
+  // 未選択の間に照合行だけが確認済みになっている場合もある。
+  if (!isEntryUnverified(id)) {
+    recordWrite(id);
+    markEntryUnverified(id);
+  }
+}
+
+function notifyRefreshFailure() {
+  if (refreshFailureNotified) return;
+  refreshFailureNotified = true;
+  toast.error(i18next.t("codex.store.loadFailed"));
+}
 
 function entryCount(id: string): number {
   return entryCounts.get(id) ?? 0;
@@ -324,26 +347,57 @@ function recordRows(entries: CodexEntry[], targets: CodexMatchRow[] = []) {
   for (const id of ids) entryCounts.set(id, entryCount(id) + 1);
 }
 
-/**
- * 一覧の読込みが三回で反映できなかった後、反映待ちの選択行を 1 行だけ読み直す。
- * 読んでいる間にその id の回数が変わった時と、読めなかった時は、選択を外す（確認待ちの印は残す）。
- * 競合の知らせが出ている行は外さない（setSelectedEntry の拒否と同じ）。
- */
+async function applyEntries(
+  projectId: string,
+  generation: number,
+  entries: CodexEntry[],
+  full?: { types: CodexType[]; completionTargets: CodexMatchRow[] },
+  afterWrite?: () => boolean,
+) {
+  recordRows(entries, full?.completionTargets);
+  const id = pendingSelectionId();
+  const selected = id && entries.find((row) => row.id === id);
+  if (selected) pendingSelectedRefreshes.delete(selected.id);
+  else if (id) markSelectionUnavailable(id);
+
+  // 一覧外の選択行だけは、詳細の確認が済むまで送信も保存も許可しない。
+  for (const target of full?.completionTargets ?? []) {
+    if (!isSelectionUnavailable(target.id)) clearEntryUnverified(target.id);
+  }
+  useCodexStore.setState({
+    entries,
+    ...full,
+    isLoading: false,
+    ...(selected ? { selectedEntry: selected } : {}),
+  });
+  if (id && !selected) {
+    await refreshPendingSelectedRow(
+      projectId,
+      generation,
+      full ? "full" : "filtered",
+      afterWrite,
+    );
+  } else if (full || selected) {
+    refreshFailureNotified = false;
+  }
+}
+
 async function refreshPendingSelectedRow(
   projectId: string,
   generation: number,
-  afterWrite: (() => boolean) | undefined,
+  source: "full" | "filtered" | "exhausted",
+  afterWrite?: () => boolean,
 ): Promise<void> {
-  const selectedId = useCodexStore.getState().selectedEntry?.id;
+  const selectedId = pendingSelectionId();
   if (!selectedId) return;
   const stillPending = () =>
     generation >= lastResetGeneration &&
     afterWrite?.() !== false &&
-    pendingSelectedRefreshes.has(selectedId) &&
-    useCodexStore.getState().selectedEntry?.id === selectedId;
+    (source === "exhausted" || generation === entriesLoadGeneration) &&
+    pendingSelectionId() === selectedId;
   if (!stillPending()) return;
   const clearSelection = () => {
-    if (!hasExternalEditConflictForId(selectedId)) {
+    if (source === "exhausted" && !hasExternalEditConflictForId(selectedId)) {
       useCodexStore.setState({ selectedEntry: null });
     }
   };
@@ -354,10 +408,7 @@ async function refreshPendingSelectedRow(
   } catch (error) {
     if (!stillPending()) return;
     clearSelection();
-    if (!selectedRowFailureNotified) {
-      selectedRowFailureNotified = true;
-      toast.error(i18next.t("codex.store.loadFailed"));
-    }
+    notifyRefreshFailure();
     debugLog.error(
       "CodexStore",
       "selected row refresh failed",
@@ -371,25 +422,34 @@ async function refreshPendingSelectedRow(
     return;
   }
   pendingSelectedRefreshes.delete(selectedId);
-  selectedRowFailureNotified = false;
+  refreshFailureNotified = false;
+  if (
+    source === "full" &&
+    useCodexStore
+      .getState()
+      .completionTargets.some(({ id }) => id === selectedId)
+  ) {
+    clearEntryUnverified(selectedId);
+  }
   recordRows([row]);
   useCodexStore.setState({ selectedEntry: row });
 }
 
-async function readCurrentEntries<T>(
+async function readCurrentEntries(
+  projectId: string,
   generation: number,
-  read: () => Promise<T>,
-  apply: (result: T) => void,
+  read: () => Promise<CodexEntry[]>,
 ) {
   for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt++) {
     const start = writeCount;
     const result = await read();
     if (generation !== entriesLoadGeneration) return;
     if (start !== writeCount) continue;
-    apply(result);
-    return;
+    await applyEntries(projectId, generation, result);
+    return result;
   }
   useCodexStore.setState({ isLoading: false });
+  await refreshPendingSelectedRow(projectId, generation, "exhausted");
 }
 
 function entriesLoadKey(
@@ -454,7 +514,8 @@ function reflectEntryUpdate(
   recordWrite(id);
   if (changed) {
     markEntryUnverified(id);
-    pendingSelectedRefreshes.add(id);
+    if (!pendingSelectedRefreshes.has(id))
+      pendingSelectedRefreshes.set(id, "waiting");
     void useCodexStore.getState().loadEntries({ afterWrite: () => true });
     return;
   }
@@ -466,7 +527,8 @@ function reflectEntryUpdate(
         : upsertCompletionTarget(state.completionTargets, entry),
     selectedEntry: state.selectedEntry?.id === id ? entry : state.selectedEntry,
   }));
-  if (scope === "update") clearEntryUnverified(id);
+  if (scope === "update" && !isSelectionUnavailable(id))
+    clearEntryUnverified(id);
 }
 
 function reflectUnverifiedWrite(
@@ -579,14 +641,6 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             listCodexTypes(projectId),
             listCodexMatchTargets(projectId),
           ]);
-          const refreshId = get().selectedEntry?.id;
-          const selected =
-            generation === entriesLoadGeneration &&
-            refreshId &&
-            pendingSelectedRefreshes.has(refreshId)
-              ? (entries.find((row) => row.id === refreshId) ??
-                (await getCodexEntry(projectId, refreshId)))
-              : undefined;
           if (generation < lastResetGeneration) return;
           if (afterWrite?.() === false) {
             if (generation === entriesLoadGeneration) set({ isLoading: false });
@@ -600,20 +654,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             continue;
           }
           if (start !== writeCount) continue;
-          recordRows(entries, completionTargets);
-          if (forFeed) feedLoadFailureNotified = false;
-          selectedRowFailureNotified = false;
-          if (selected) pendingSelectedRefreshes.delete(selected.id);
-          set({
+          await applyEntries(
+            projectId,
+            generation,
             entries,
-            types,
-            completionTargets,
-            isLoading: false,
-            ...(selected && get().selectedEntry?.id === refreshId
-              ? { selectedEntry: selected }
-              : {}),
-          });
-          for (const { id } of completionTargets) clearEntryUnverified(id);
+            { types, completionTargets },
+            afterWrite,
+          );
           return;
         }
       } catch (e) {
@@ -624,16 +671,21 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           generation === entriesLoadGeneration &&
           !isIpcLifecycleCancellation(e)
         ) {
-          if (!forFeed || !feedLoadFailureNotified) {
-            if (forFeed) feedLoadFailureNotified = true;
-            toast.error(i18next.t("codex.store.loadFailed"));
-          }
+          const id = pendingSelectionId();
+          if (id) markSelectionUnavailable(id);
+          if (forFeed || id) notifyRefreshFailure();
+          else toast.error(i18next.t("codex.store.loadFailed"));
           debugLog.error("CodexStore", "loadEntries failed", errorDetail(e));
         }
         throw e;
       }
       if (generation === entriesLoadGeneration) set({ isLoading: false });
-      await refreshPendingSelectedRow(projectId, generation, afterWrite);
+      await refreshPendingSelectedRow(
+        projectId,
+        generation,
+        "exhausted",
+        afterWrite,
+      );
       exhausted = true;
     })();
     // canonical promise は rejection を保持する。lifecycle はその rejection
@@ -668,25 +720,22 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     try {
       const projectId = getCurrentProjectId();
       const { filterType } = get();
-      await readCurrentEntries(
-        generation,
-        () =>
-          query.trim()
-            ? searchCodexEntries(query, projectId)
-            : listCodexEntries(projectId, filterType ?? undefined),
-        (entries) => {
-          recordRows(entries);
-          set({ entries, isLoading: false });
-          // 成功パスは toast を出さないため、SR には結果件数が無音になる。
-          // 呼び出し側 (パネル) が debounce 済みなので確定検索ごとに 1 回だけ、
-          // かつ後発の検索が始まっていれば stale な件数は読み上げない。
-          if (query.trim() && get().searchQuery === query) {
-            announce(
-              i18next.t("codex.searchResultCount", { count: entries.length }),
-            );
-          }
-        },
+      const entries = await readCurrentEntries(projectId, generation, () =>
+        query.trim()
+          ? searchCodexEntries(query, projectId)
+          : listCodexEntries(projectId, filterType ?? undefined),
       );
+      // 後発の検索が始まっていれば以前の件数は読み上げない。
+      if (
+        entries &&
+        generation === entriesLoadGeneration &&
+        query.trim() &&
+        get().searchQuery === query
+      ) {
+        announce(
+          i18next.t("codex.searchResultCount", { count: entries.length }),
+        );
+      }
     } catch (e) {
       if (generation !== entriesLoadGeneration) return;
       set({ isLoading: false });
@@ -819,6 +868,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   update: async (id, data, options) => {
+    if (isSelectionUnavailable(id)) return SAVE_NOT_PERSISTED;
     const start = entryCount(id);
     const finish = excludesEntry(data.contextMode)
       ? beginEntryExclusion(id)
@@ -964,7 +1014,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   saveTypeAndSummary: async (id, edits, opened, keep) => {
-    if (blockIfUnlicensed()) return { status: "failed" };
+    if (blockIfUnlicensed() || isSelectionUnavailable(id))
+      return { status: "failed" };
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
@@ -1110,7 +1161,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   registerRubyReading: async (expectedEntryId, surface, rawReading) => {
-    if (blockIfUnlicensed()) return false;
+    if (blockIfUnlicensed() || isSelectionUnavailable(expectedEntryId))
+      return false;
     const reading = rawReading.trim();
     if (!expectedEntryId || !surface || !reading) return false;
 
@@ -1225,6 +1277,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   updateText: async (id, data, options) => {
+    if (isSelectionUnavailable(id)) return SAVE_NOT_PERSISTED;
     const start = entryCount(id);
     const snapshot = get();
     const before =
@@ -1396,8 +1449,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   clearPendingEntry: () => set({ pendingEntryId: null }),
   resetForProject: () => {
     pendingSelectedRefreshes.clear();
-    feedLoadFailureNotified = false;
-    selectedRowFailureNotified = false;
+    refreshFailureNotified = false;
     entriesUseSearch = false;
     lastResetGeneration = ++entriesLoadGeneration;
     entriesLoadTracker.clear();
@@ -1422,13 +1474,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     set({ filterType: type, isLoading: true });
     try {
       const projectId = getCurrentProjectId();
-      await readCurrentEntries(
-        generation,
-        () => listCodexEntries(projectId, type ?? undefined),
-        (entries) => {
-          recordRows(entries);
-          set({ entries, isLoading: false });
-        },
+      await readCurrentEntries(projectId, generation, () =>
+        listCodexEntries(projectId, type ?? undefined),
       );
     } catch (e) {
       if (generation !== entriesLoadGeneration) return;
