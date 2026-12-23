@@ -664,7 +664,7 @@ it("別の窓で非表示にした段階と付箋の控えを削除時の値か�
     deletedStickiesUnreadable: true,
   });
   await store().remove(id);
-  expect(rememberDeleted).toHaveBeenCalledWith(id, [note]);
+  expect(rememberDeleted).toHaveBeenCalledWith(id, [note], true);
   expect(capturedTrashItem().payload).toMatchObject({
     phases: [{ ...deletedPhase, stickies: [{ body: "memo" }] }],
     stickiesUnreadable: true,

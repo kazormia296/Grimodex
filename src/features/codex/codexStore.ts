@@ -834,7 +834,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
               );
               recordWrite(captured.id);
               if (deleted?.deletedStickies) {
-                stickies.rememberDeleted(captured.id, deleted.deletedStickies);
+                stickies.rememberDeleted(
+                  captured.id,
+                  deleted.deletedStickies,
+                  deleted.deletedStickiesUnreadable,
+                );
               }
               undoWrite.committed();
               if (!isCurrentMutationAuthority(authority)) return;
@@ -1426,7 +1430,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         const trashTempId = `trash-codex-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const matchedType = get().types.find((t) => t.slug === captured.type);
         if (deletionReceipt.deletedStickies) {
-          stickies.rememberDeleted(id, deletionReceipt.deletedStickies);
+          stickies.rememberDeleted(
+            id,
+            deletionReceipt.deletedStickies,
+            deletionReceipt.deletedStickiesUnreadable,
+          );
         }
         captureCodexDeletion({
           projectId: captured.projectId,
@@ -1486,7 +1494,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
               );
               recordWrite(captured.id);
               if (deleted?.deletedStickies) {
-                stickies.rememberDeleted(captured.id, deleted.deletedStickies);
+                stickies.rememberDeleted(
+                  captured.id,
+                  deleted.deletedStickies,
+                  deleted.deletedStickiesUnreadable,
+                );
               }
               redoWrite.committed();
               await get().loadEntries();

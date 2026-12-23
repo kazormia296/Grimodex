@@ -143,6 +143,17 @@ describe("createOwnerStickyMemory", () => {
     expect(h.reload).toHaveBeenCalledTimes(2);
   });
 
+  it("読めない付箋の印がある時は、読めた分を作って知らせる", async () => {
+    const memory = createOwnerStickyMemory("p1");
+    await memory.capture("snippet-1", snippetStickyKeys("snippet-1"));
+    memory.rememberDeleted("snippet-1", [sticky("a", snippetKey)], true);
+
+    await memory.restore("snippet-1");
+
+    expect(h.order).toEqual(["a"]);
+    expect(h.toast).toHaveBeenCalledTimes(1);
+  });
+
   it("creates only the missing ones", async () => {
     put(sticky("a", snippetKey));
     put(sticky("b", snippetKey));
