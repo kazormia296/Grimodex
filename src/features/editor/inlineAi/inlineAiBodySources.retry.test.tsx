@@ -145,9 +145,16 @@ beforeEach(async () => {
   } as phaseApi.CodexEntryPhase;
   setPhases(null);
   recordLoadedPhaseBodySource(key, source.id);
-  vi.spyOn(phaseApi, "getPhase").mockImplementation(async (id) =>
-    id === source.id ? source : undefined,
-  );
+  // 開いた段階 P は窓と同じ entryId の保存済みの行で返す。参照元 S はそのまま返す。
+  const openedPhase = {
+    id: key.phaseId,
+    entryId: key.id,
+    contextModeOverride: "always",
+  } as phaseApi.CodexEntryPhase;
+  vi.spyOn(phaseApi, "getPhase").mockImplementation(async (id) => {
+    if (id === source.id) return source;
+    return id === key.phaseId ? openedPhase : undefined;
+  });
   vi.stubGlobal("grimodex", {
     shell: "electron",
     listen(event: string, handler: (payload: unknown) => void) {

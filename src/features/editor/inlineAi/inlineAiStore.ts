@@ -1,6 +1,10 @@
 import { create } from "zustand";
 import type { Editor } from "@tiptap/core";
-import type { InlineAiState, InlineAiMode } from "./inlineAiTypes";
+import type {
+  InlineAiErrorKind,
+  InlineAiState,
+  InlineAiMode,
+} from "./inlineAiTypes";
 import type { GroupIndex } from "../tabStore";
 import { getEditorDocumentKey } from "./editorDocumentRegistry";
 import type { EncodedDocumentKey } from "../document/documentKey";
@@ -48,7 +52,7 @@ interface InlineAiStoreState extends InlineAiState {
   appendChunk: (chunk: string) => void;
   finishGeneration: (model: string) => void;
   setGeneratedRange: (range: { from: number; to: number }) => void;
-  setError: (error: string) => void;
+  setError: (error: string, kind?: InlineAiErrorKind | null) => void;
   /**
    * ストリーミング中の中止。受信済みテキストは破棄せず、status は
    * diffShown に遷移して Accept/Reject 可能な状態にする。
@@ -79,6 +83,7 @@ const INITIAL_STATE: InlineAiState = {
   insertPos: null,
   generatedRange: null,
   error: null,
+  errorKind: null,
   model: null,
   stagingId: null,
   projectionKey: null,
@@ -125,6 +130,7 @@ export const useInlineAiStore = create<InlineAiStoreState>()((set, get) => ({
       generatedText: "",
       generatedRange: null,
       error: null,
+      errorKind: null,
       model: null,
       stagingId: null,
       abortController,
@@ -148,8 +154,8 @@ export const useInlineAiStore = create<InlineAiStoreState>()((set, get) => ({
     set({ generatedRange: range });
   },
 
-  setError(error) {
-    set({ status: "error", error, abortController: null });
+  setError(error, kind = null) {
+    set({ status: "error", error, errorKind: kind, abortController: null });
   },
 
   abortGeneration(model) {

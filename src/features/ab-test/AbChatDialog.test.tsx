@@ -24,7 +24,11 @@ import { turnErrorText } from "@/application/chat/chatStoreSupport";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { beginEntryExclusion } from "@/features/codex/entryExclusion";
+import { beginPhaseExclusion } from "@/features/codex/phaseExclusion";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import type { ChatAbGuard } from "./abDispatchers";
 import type { AbDispatcher } from "./abHarness";
 import { loadAgentRunInterruptionGate } from "@/application/chat/agentRunInterruptionEntry";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -48,6 +52,7 @@ const mocks = vi.hoisted(() => ({
   success: vi.fn(),
   choose: vi.fn(),
   dispatch: vi.fn<AbDispatcher>(async () => ({ ok: true, text: "比較の返答" })),
+  guardRef: undefined as { current: ChatAbGuard | null } | undefined,
   entries: vi.fn(),
   snapshot: vi.fn(),
   full: vi.fn(),
@@ -151,7 +156,10 @@ vi.mock("sonner", () => ({
   toast: { error: mocks.error, success: mocks.success },
 }));
 vi.mock("./abDispatchers", () => ({
-  createChatAbDispatcher: () => mocks.dispatch,
+  createChatAbDispatcher: (_project: string, ref: typeof mocks.guardRef) => {
+    mocks.guardRef = ref;
+    return mocks.dispatch;
+  },
 }));
 vi.mock("./api", () => ({
   createAbRun: async () => ({ id: "比較履歴" }),
@@ -321,7 +329,13 @@ describe("チャット比較の実行直前の照合", () => {
     };
   });
 
-  async function expectBlocked(run: HTMLElement) {
+  // 既定の文は「組み立て」の文。AI に見せてよいかの照合で止めた時だけ text を渡す。
+  // 注：DB だけが変わり、公開の設定の印（ストア）が変わらない停止は、チャットでは
+  // 文の変化と区別できず今の文のまま。
+  async function expectBlocked(
+    run: HTMLElement,
+    text = i18next.t("abTest.buildPromptFailed"),
+  ) {
     fireEvent.click(run);
     await waitFor(() =>
       expect(
@@ -330,9 +344,7 @@ describe("チャット比較の実行直前の照合", () => {
     );
     expect(mocks.dispatch).not.toHaveBeenCalled();
     expect(mocks.cacheHit).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
-      i18next.t("abTest.buildPromptFailed"),
-    );
+    expect(mocks.error).toHaveBeenCalledExactlyOnceWith(text);
   }
 
   function nextPrompt() {
@@ -346,6 +358,209 @@ describe("チャット比較の実行直前の照合", () => {
     );
     return { resolve, reject };
   }
+
+  describe("比較の公開設定", () => {
+    beforeEach(() => {
+      useCodexStore.setState({
+        completionTargets: [{ ...entry, aliases: null, excludedAliases: null }],
+      });
+      usePhaseStore.setState({
+        phasesByEntry: {
+          [entry.id]: [{ ...phase, version: 0, createdAt: "", updatedAt: "" }],
+        },
+      });
+      return () => useCodexStore.setState({ completionTargets: [] });
+    });
+
+    it.each(["項目", "Phase"])(
+      "実行時の保存状態を全枠で扱う（%s）",
+      async (kind) => {
+        const { run } = await openComparison();
+        const end =
+          kind === "項目"
+            ? beginEntryExclusion(entry.id)
+            : beginPhaseExclusion(phase.id);
+        try {
+          await expectBlocked(run, i18next.t("aiVisibility.unconfirmed"));
+        } finally {
+          end();
+        }
+      },
+    );
+
+    it("文脈の組み立て中に保存した設定を全枠で扱う", async () => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      build.mockImplementationOnce(async () => {
+        const end = beginEntryExclusion(entry.id);
+        useCodexStore.setState(({ completionTargets }) => ({
+          completionTargets: completionTargets.map((row) => ({
+            ...row,
+            contextMode: "hidden",
+          })),
+        }));
+        end();
+        return original;
+      });
+      await expectBlocked(run, i18next.t("aiVisibility.unconfirmed"));
+    });
+
+    it("開いた後に公開の設定が変わり、組み直した文も違う時は新しい文で出す", async () => {
+      const { run } = await openComparison();
+      expect(await build.mock.results[0].value).toContain(entry.summary);
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      mocks.entries.mockResolvedValue([{ ...entry, contextMode: "hidden" }]);
+      await expectBlocked(run, i18next.t("aiVisibility.unconfirmed"));
+    });
+
+    it("mount 時に保留だった設定は、後で確定しても公開の設定の変化とは数えない", async () => {
+      const end = beginEntryExclusion(entry.id);
+      const { run } = await openComparison();
+      end();
+      const original = await build.mock.results[0].value;
+      build.mockImplementationOnce(async () => {
+        useAiSettingsStore.setState({ settings: null });
+        return original;
+      });
+      await expectBlocked(run);
+    });
+
+    it("送信の途中で押下の時の公開の設定が外れた時は、新しい文で出す", async () => {
+      const { run } = await openComparison();
+      let end = () => {};
+      mocks.workspace.mockImplementationOnce(() => {
+        end = beginEntryExclusion(entry.id);
+        return workspacePath;
+      });
+      try {
+        await expectBlocked(run, i18next.t("aiVisibility.unconfirmed"));
+      } finally {
+        end();
+      }
+    });
+
+    it("開いた後に公開の設定だけが変わり、会話を替えた時は今の文で出す", async () => {
+      const { run } = await openComparison();
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      act(() => useChatStore.setState({ activeSessionId: "chat-b" }));
+      await expectBlocked(run);
+    });
+
+    it("設定が同じなら各枠は一度ずつ送る", async () => {
+      const { run } = await openComparison();
+      build.mockClear();
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      expect(
+        mocks.dispatch.mock.calls.map((args) => args[2].slotIndex),
+      ).toEqual([0, 1]);
+      expect(build).toHaveBeenCalledOnce();
+      expect(mocks.error).not.toHaveBeenCalled();
+    });
+
+    it("各枠で実行後の保存状態と文脈を照合する", async () => {
+      const { run } = await openComparison();
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      const guard = mocks.guardRef?.current;
+      const end = beginEntryExclusion(entry.id);
+      try {
+        expect(guard?.canSend()).toBe(false);
+        expect(await guard?.recheck()).toBe("visibility");
+      } finally {
+        end();
+      }
+      expect(guard?.canSend()).toBe(true);
+      expect(await guard?.recheck()).toBe("ok");
+      // DB だけが変わった時は、公開の設定の印が変わらないので文の変化として返す。
+      mocks.entries.mockResolvedValue([{ ...entry, contextMode: "hidden" }]);
+      expect(await guard?.recheck()).toBe("changed");
+    });
+
+    it("組み直せなかった照合は文の変化として返す", async () => {
+      const { run } = await openComparison();
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      build.mockRejectedValueOnce(new Error("失敗"));
+      expect(await mocks.guardRef?.current?.recheck()).toBe("changed");
+    });
+
+    it("組み直せなかった照合は、開いた後に公開の設定が変わっていても文の変化として返す", async () => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      build.mockResolvedValueOnce(original);
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      build.mockRejectedValueOnce(new Error("失敗"));
+      expect(await mocks.guardRef?.current?.recheck()).toBe("changed");
+    });
+
+    it("押下の時に組み直せなかった時は、開いた後に公開の設定が変わっていても組み立て失敗の文で出す", async () => {
+      const { run } = await openComparison();
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      build.mockRejectedValueOnce(new Error("失敗"));
+      await expectBlocked(run);
+    });
+
+    it("開いた後に公開の設定が変わり、照合で文が違う時は新しい文として返す", async () => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      build.mockResolvedValueOnce(original);
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      mocks.entries.mockResolvedValue([{ ...entry, contextMode: "hidden" }]);
+      expect(await mocks.guardRef?.current?.recheck()).toBe("visibility");
+    });
+
+    it("文が同じで会話だけ替わった時は、開いた後に公開の設定が変わっていても組み立て失敗の文で出す", async () => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      const pending = nextPrompt();
+      fireEvent.click(run);
+      expect(build).toHaveBeenCalledTimes(2);
+      act(() => useChatStore.setState({ activeSessionId: "chat-b" }));
+      await act(async () => pending.resolve(original));
+      await waitFor(() =>
+        expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("abTest.buildPromptFailed"),
+        ),
+      );
+      expect(mocks.dispatch).not.toHaveBeenCalled();
+    });
+  });
 
   it.each(["provider", "endpoint", "同じ設定"])(
     "組み直しを待って設定を照合する（%s）",

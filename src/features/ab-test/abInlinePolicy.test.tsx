@@ -63,6 +63,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { Project } from "@/features/project/api";
 import type { Editor } from "@tiptap/react";
 import { AbInlineDialog } from "./AbInlineDialog";
+import { setInlineAiCodexSources } from "@/features/editor/inlineAi/inlineAiBodySources";
 import { bindInlineAiPrompt } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { createAbRun } from "./api";
 import {
@@ -130,13 +131,15 @@ afterEach(() => {
 describe("本文 A/B の比較画面と利用方針", () => {
   async function pressRun(tree = false) {
     const user = userEvent.setup();
+    const message = { role: "user", content: "続き" };
+    setInlineAiCodexSources(message, { summaries: new Map() });
     render(
       <AbInlineDialog
         open
         onOpenChange={() => {}}
         projectId={PROJECT_ID}
         messages={bindInlineAiPrompt(
-          [{ role: "user", content: "続き" }],
+          [message],
           tree ? { kind: "tree", id: "n", storage: "database" } : null,
         )}
         onAdopt={() => {}}

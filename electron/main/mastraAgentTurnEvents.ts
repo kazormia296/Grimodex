@@ -5,6 +5,7 @@ import {
   parseMastraAgentTurnProgressPayload,
   type MastraAgentTurnProgressEvent,
 } from "../shared/mastraAgentTurnWire.js";
+import { parseMastraAgentTurnReplyTextPayload } from "../shared/mastraAgentTurnReplyText.js";
 import { sendMainEventToWindow } from "./events.js";
 
 /** Bind progress delivery to the renderer that started this turn. */
@@ -17,11 +18,11 @@ export function createMastraAgentTurnProgressSender(
 
   return {
     send(event) {
-      const parsed = parseMastraAgentTurnProgressPayload({
-        turnId,
-        sequence: sequence + 1,
-        event,
-      });
+      const payload = { turnId, sequence: sequence + 1, event };
+      const wire = parseMastraAgentTurnProgressPayload(payload);
+      const parsed = wire.ok
+        ? wire
+        : parseMastraAgentTurnReplyTextPayload(payload);
       if (!parsed.ok) return;
       sequence = parsed.value.sequence;
       try {
