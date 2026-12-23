@@ -749,7 +749,6 @@ export function createChatTurnStoreActions(
               message.id !== assistantMsg.id &&
               !message.isSummarized,
           );
-
           const mentions = agentRun?.captureMentions(options) ?? options;
           const prepared = await get().refreshContextLayers({
             purpose: "send",
@@ -996,6 +995,8 @@ export function createChatTurnStoreActions(
                   },
                   isCurrentTurn,
                   isAborted: () => sendControl.aborted,
+                  isAuthorStopRequested: () =>
+                    sendControl.authorStopRequested === true,
                   onSendAccepted: () => {
                     transportStarted = true;
                     sendControl.transportStarted = true;

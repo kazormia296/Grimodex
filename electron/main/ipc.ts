@@ -530,7 +530,7 @@ export function prepareAgentAuthorityCapability(
   input: PrepareAgentAuthorityCapabilityInput,
 ): {
   readonly grant: AgentAuthorityCapabilityGrant;
-  activate(ledgerCall?: AgentLedgerCall): void;
+  activate(ledgerCall?: AgentLedgerCall, ttlMs?: number): void;
   revoke(): void;
 } | null {
   const definition = AGENT_TOOL_COMMANDS[input.toolName];
@@ -596,15 +596,17 @@ export function prepareAgentAuthorityCapability(
   let revoked = false;
   return {
     grant,
-    activate(ledgerCall) {
+    activate(ledgerCall, ttlMs = input.ttlMs) {
       if (activated || revoked) return;
+      if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > input.ttlMs)
+        throw new Error("Invalid capability TTL");
       const issuedAt = Date.now();
       pruneAgentAuthorityCapabilities(issuedAt);
       agentAuthorityCapabilities.set(token, {
         ...record,
         ...(ledgerCall ? { ledgerCall } : {}),
         issuedAt,
-        expiresAt: issuedAt + input.ttlMs,
+        expiresAt: issuedAt + ttlMs,
       });
       activated = true;
     },

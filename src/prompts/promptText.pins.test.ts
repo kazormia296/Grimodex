@@ -152,7 +152,7 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "ja/foreshadow": "e27acf347ae6df29",
   "ja/inferMentionRoles": "c8309e3396bcc11c",
   "ja/inlineAi": "5692e06f7eccfc9b",
-  "ja/plotThread": "35128db1391891bb",
+  "ja/plotThread": "2c1d9f10403271c3",
   "ja/postEffect": "4f53cda18c2baa0c",
   "ja/summarization": "133728acf16e007d",
   "en/agentControl": "4f53cda18c2baa0c",
@@ -165,13 +165,13 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "en/foreshadow": "22444b7c4c0bd5a6",
   "en/inferMentionRoles": "cc043724d31bc0ae",
   "en/inlineAi": "177dfe8a1ff669ea",
-  "en/plotThread": "a9a961414d495e48",
+  "en/plotThread": "fb8103d7e6b28e95",
   "en/postEffect": "4f53cda18c2baa0c",
   "en/summarization": "5b8980a1e9cef104",
 };
 const CATALOG_SHAPE_PINS: Record<string, string> = {
-  ja: "42ea33e6128c277c",
-  en: "42ea33e6128c277c",
+  ja: "7deb0de593ce8974",
+  en: "7deb0de593ce8974",
 };
 
 // 組み立てた出力（送信される指示文）の固定。入力は固定の値を使い、出力の digest を比べる。
