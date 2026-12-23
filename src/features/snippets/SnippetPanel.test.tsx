@@ -138,6 +138,51 @@ describe("SnippetPanel", () => {
     });
   });
 
+  function renderCommittedSnippet() {
+    const row = fakeSnippet({ id: "created" });
+    const setSelectedSnippet = vi.fn();
+    useSnippetStore.setState({
+      entries: [fakeSnippet(), row],
+      create: vi.fn(async () => ({
+        id: row.id,
+        projectId: row.projectId,
+        title: row.title,
+        readBack: "unavailable" as const,
+        __writeReceipt: {
+          changeEventUid: "event",
+          maintenanceTransactionId: "tx",
+        },
+      })),
+      setSelectedSnippet,
+    });
+    render(<SnippetPanel />);
+    return { row, setSelectedSnippet };
+  }
+
+  it("作成の結果に行の内容が無い時は、一覧から同じ id の行を選ぶ", async () => {
+    const { row, setSelectedSnippet } = renderCommittedSnippet();
+    fireEvent.click(screen.getByTestId("snippet-new-button"));
+    await waitFor(() => expect(setSelectedSnippet).toHaveBeenCalled());
+    expect(setSelectedSnippet).toHaveBeenCalledExactlyOnceWith(row);
+  });
+
+  it("貼り付けからの作成の結果に行の内容が無い時も、一覧から同じ id の行を選ぶ", async () => {
+    const { row, setSelectedSnippet } = renderCommittedSnippet();
+    const read = vi
+      .spyOn(navigator.clipboard, "readText")
+      .mockResolvedValue(row.content);
+    try {
+      fireEvent.keyDown(screen.getByTestId("snippet-panel"), {
+        key: "v",
+        ctrlKey: true,
+      });
+      await waitFor(() => expect(setSelectedSnippet).toHaveBeenCalled());
+      expect(setSelectedSnippet).toHaveBeenCalledExactlyOnceWith(row);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it("renders the panel with search input", () => {
     render(<SnippetPanel />);
     expect(screen.getByTestId("snippet-search-input")).toBeInTheDocument();
