@@ -1,6 +1,4 @@
-import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { closeSync, openSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -43,6 +41,7 @@ import { agentAuthorityRequestId, registerIpcRouter } from "./ipc.js";
 import { createKeyStore } from "./keyStore.js";
 import { getWindow } from "./windows.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
 const ipc = vi.hoisted(() => ({
@@ -117,33 +116,31 @@ type Statement = {
   mode?: "all" | "get";
 };
 
-function fixtureSql<T = unknown>(file: string, ...statements: Statement[]): T {
-  // 既存の claim 試験と同じく、Native と node:sqlite の DB ハンドルをプロセスで分ける。
-  const outputFile = path.join(path.dirname(file), "fixture-query-output.json");
-  const output = openSync(outputFile, "w");
+async function fixtureSql<T = unknown>(
+  file: string,
+  ...statements: Statement[]
+): Promise<T> {
+  // 既存の claim 試験と同じく、Native と SQLite の DB ハンドルをプロセスで分ける。
+  const db = await openSqliteInChildProcess(file, { requestTimeoutMs: 15_000 });
   try {
-    execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        `const { DatabaseSync } = require("node:sqlite");
-       const db = new DatabaseSync(process.argv[1]);
-       db.exec("PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; BEGIN");
-       const results = JSON.parse(process.argv[2]).map(({ sql, params, mode = "run" }) =>
-         db.prepare(sql)[mode](...params));
-       db.exec("COMMIT");
-       db.close();
-       process.stdout.write(JSON.stringify(results));`,
-        file,
-        JSON.stringify(statements),
-      ],
-      { stdio: ["ignore", output, "inherit"], timeout: 15_000 },
-    );
+    await db.exec("PRAGMA foreign_keys = ON; BEGIN");
+    const results: unknown[] = [];
+    for (const { sql, params, mode = "run" } of statements) {
+      const statement = db.prepare(sql);
+      results.push(
+        mode === "all"
+          ? await statement.all(...params)
+          : mode === "get"
+            ? await statement.get(...params)
+            : await statement.run(...params),
+      );
+    }
+    await db.exec("COMMIT");
+    // 結果は従来どおり JSON の形を通す（行のない get は null）。
+    return JSON.parse(JSON.stringify(results)) as T;
   } finally {
-    closeSync(output);
+    await db.close();
   }
-  return JSON.parse(readFileSync(outputFile, "utf8")) as T;
 }
 
 async function openRunFixture() {
@@ -172,7 +169,7 @@ async function openRunFixture() {
   const file = path.join(workspace, "grimodex.db");
   const projectId = "fixture-project";
   const chatSessionId = "chat";
-  fixtureSql(
+  await fixtureSql(
     file,
     {
       sql: "INSERT INTO projects (id, ai_policy) VALUES (?, ?)",
@@ -363,8 +360,8 @@ async function openRunFixture() {
   }
 
   const scope = { projectId, chatSessionId, expectedWorkspacePath: workspace };
-  const snapshot = () => {
-    const [run, interactions] = fixtureSql<
+  const snapshot = async () => {
+    const [run, interactions] = await fixtureSql<
       [{ version: number; status: string }, unknown[]]
     >(
       file,
@@ -399,12 +396,12 @@ async function openRunFixture() {
       clock = approvalTimer.at;
       approvalTimer.expire();
     },
-    request(attempt = 1): Request {
+    async request(attempt = 1): Promise<Request> {
       return {
         ...scope,
         ...selection,
         runId,
-        expectedVersion: snapshot().run.version,
+        expectedVersion: (await snapshot()).run.version,
         operationId: `resumed-turn-${attempt}`,
         requestId: `resume-request-${attempt}`,
         fixedTexts,
@@ -425,8 +422,8 @@ async function openRunFixture() {
       const { view } = await reader.readView(runId);
       return readBatchResumeCandidate(reader, request, view, native);
     },
-    saveAssistant(content: string, metadata: string) {
-      fixtureSql(file, {
+    async saveAssistant(content: string, metadata: string) {
+      await fixtureSql(file, {
         sql: "INSERT INTO chat_messages (id, session_id, role, content, metadata, created_at) VALUES (?, ?, 'assistant', ?, ?, ?)",
         params: [
           turn.assistantMessageId,
@@ -463,13 +460,13 @@ async function expire(
   begin: Promise<Envelope>,
   interactionId: string,
 ) {
-  expect(f.snapshot().run.status).toBe("waiting_approval");
+  expect((await f.snapshot()).run.status).toBe("waiting_approval");
   f.expireApproval();
   await expect(raceDeadline(begin, 5_000)).resolves.toEqual({
     ok: true,
     value: { kind: "timeout" },
   });
-  const { run, interactions } = f.snapshot();
+  const { run, interactions } = await f.snapshot();
   expect(run).toMatchObject({
     status: "interrupted",
     interrupt_reason: "approval_timeout",
@@ -517,7 +514,7 @@ async function reopenCard(
     ok: true,
     value: { status: "claimed", runId, version: expectedVersion + 1 },
   });
-  expect(f.snapshot().run.status).toBe("waiting_approval");
+  expect((await f.snapshot()).run.status).toBe("waiting_approval");
   expect(f.waits.get(interactionId)).toBeUndefined();
   await expect(
     f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
@@ -563,9 +560,9 @@ function writeFixtureForeshadow(f: Fixture, grant: AgentApprovalGrant) {
 
 it("満了の部分保存を一覧から再開し、新しい30分のカードで承認した後だけ一度書ける", async () => {
   const f = await openExpiredFixture();
-  f.saveAssistant(assistantText, timeoutMetadata);
+  await f.saveAssistant(assistantText, timeoutMetadata);
   const writer = vi.spyOn(f.native, "agentForeshadowUpdate");
-  await reopenCard(f, f.request(), f.interactionId, 1);
+  await reopenCard(f, await f.request(), f.interactionId, 1);
   const begin = f.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall);
   await expect(readCard(f)).resolves.toMatchObject({
     interactionId: f.interactionId,
@@ -595,7 +592,7 @@ it("満了の部分保存を一覧から再開し、新しい30分のカード�
   });
   expect(writer).toHaveBeenCalledOnce();
   expect(
-    fixtureSql(f.file, {
+    await fixtureSql(f.file, {
       sql: "SELECT title, version FROM foreshadows WHERE id = ?",
       params: [writeTool.input.id],
       mode: "get",
@@ -603,7 +600,7 @@ it("満了の部分保存を一覧から再開し、新しい30分のカード�
   ).toEqual([
     { title: writeTool.input.title, version: writeTool.input.baseVersion + 1 },
   ]);
-  expect(f.snapshot().interactions).toEqual([
+  expect((await f.snapshot()).interactions).toEqual([
     {
       interaction_id: f.interactionId,
       status: "resolved",
@@ -614,8 +611,8 @@ it("満了の部分保存を一覧から再開し、新しい30分のカード�
 
 it("出し直したカードが再び満了しても resuming の部分保存から続けられる (V8)", async () => {
   const f = await openExpiredFixture();
-  f.saveAssistant(assistantText, timeoutMetadata);
-  const request = f.request();
+  await f.saveAssistant(assistantText, timeoutMetadata);
+  const request = await f.request();
   await reopenCard(f, request, f.interactionId, 1);
   const { projectId, expectedWorkspacePath, chatSessionId } = f.scope;
   const messageId = f.turn.assistantMessageId;
@@ -650,13 +647,13 @@ it("出し直したカードが再び満了しても resuming の部分保存か
   });
   await expire(f, begin, f.interactionId);
   expect(
-    fixtureSql(f.file, {
+    await fixtureSql(f.file, {
       sql: "SELECT content, metadata FROM chat_messages WHERE id = ?",
       params: [messageId],
       mode: "get",
     }),
   ).toEqual([{ content: assistantText, metadata: resumingMetadata }]);
-  await reopenCard(f, f.request(2), f.interactionId, 2);
+  await reopenCard(f, await f.request(2), f.interactionId, 2);
 });
 
 it.each([
@@ -699,7 +696,7 @@ it.each([
   "部分保存の判定と候補: $label",
   async ({ content, metadata, partial, complete }) => {
     const f = await openExpiredFixture();
-    if (metadata !== null) f.saveAssistant(content, metadata);
+    if (metadata !== null) await f.saveAssistant(content, metadata);
     const { projectId, chatSessionId } = f.scope;
     const { userMessageId, assistantMessageId } = f.turn;
     const saved = JSON.parse(
@@ -715,7 +712,7 @@ it.each([
       assistantContentPresent: content !== "",
     });
     expect(saved.assistantPartial ?? false).toBe(partial);
-    await expect(f.readCandidate(f.request())).resolves.toMatchObject(
+    await expect(f.readCandidate(await f.request())).resolves.toMatchObject(
       complete
         ? { kind: "stop", reason: "assistant_persisted" }
         : { kind: "candidate", reissueCardToolCallId: writeCall.toolCallId },
@@ -725,8 +722,8 @@ it.each([
 
 it("本文のある完全保存は assistant_persisted で止まり、claim できない", async () => {
   const f = await openExpiredFixture();
-  f.saveAssistant(assistantText, '{"tool_calls":[]}');
-  const request = f.request();
+  await f.saveAssistant(assistantText, '{"tool_calls":[]}');
+  const request = await f.request();
   await expect(f.readCandidate(request)).resolves.toMatchObject({
     kind: "stop",
     reason: "assistant_persisted",
@@ -747,11 +744,11 @@ it("作者の Stop で cancelled になった回は続けられない", async ()
       assistantMessageId,
     }),
   ).resolves.toEqual(recorded);
-  f.saveAssistant(assistantText, '{"stopped":true}');
+  await f.saveAssistant(assistantText, '{"stopped":true}');
   await expect(
     f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...notify, event: "finalized" }),
   ).resolves.toEqual(recorded);
-  expect(f.snapshot().run).toMatchObject({
+  expect((await f.snapshot()).run).toMatchObject({
     status: "cancelled",
     terminal_reason: "user_stop",
   });
@@ -759,7 +756,7 @@ it("作者の Stop で cancelled になった回は続けられない", async ()
     ok: true,
     value: { status: "none" },
   });
-  await expect(f.invoke(resume, f.request())).resolves.toEqual({
+  await expect(f.invoke(resume, await f.request())).resolves.toEqual({
     ok: true,
     value: { status: "conflict" },
   });
