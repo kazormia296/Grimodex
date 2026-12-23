@@ -272,10 +272,9 @@ it.each([
     reads: [1, 0],
     // 先行する部品も未知の道具を拒むため、組み立て役の防御を単独で検証する。
     setup: () => {
-      vi.spyOn(resumeContent, "collectBasisStrips").mockReturnValueOnce({
-        toolCallIds: [],
-        unverifiable: false,
-      });
+      vi.spyOn(resumeContent, "collectResumeReads").mockReturnValueOnce([
+        { toolUseId: "call", basis: [sceneBasis], unknownSource: false },
+      ]);
       vi.spyOn(toolKinds, "agentRunToolKind").mockReturnValueOnce(undefined);
     },
   },

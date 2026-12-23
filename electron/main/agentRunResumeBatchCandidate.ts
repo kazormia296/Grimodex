@@ -125,24 +125,30 @@ export async function recheckResumeSend(
   identity: unknown,
   checkCurrent: () => void,
   projectId: string,
-  { anchorSceneId, items, updateTargetIds, treeTargets }: ResumeSendTargets,
+  runId: string,
+  targets: ResumeSendTargets,
 ) {
   const reader = timedRunReader(checkCurrent);
-  const { judgeResumeSnapshot } = await import("./agentRunResumeAssemble.js");
-  const exposure = {
-    anchorSceneId,
-    updateTargetIds,
-    complete: true,
-    items,
-  };
+  const { judgeResumeSnapshot, resumeBasis } =
+    await import("./agentRunResumeAssemble.js");
+  const { reads, stripped, treeTargets } = targets;
   const snapshot = await readCurrent(reader, backend, identity, {
     projectId,
-    exposure,
+    runId,
+    exposure: targets,
     treeTargets,
-    basis: [],
+    basis: resumeBasis(reads),
   });
   reader.check();
-  return judgeResumeSnapshot(exposure, snapshot, treeTargets).kind;
+  const result = judgeResumeSnapshot(targets, snapshot, treeTargets, reads);
+  if (result.kind !== "strip" && result.kind !== "continue") return result.kind;
+  if (reads.some((read) => read.unknownSource)) return "unverifiable";
+  if (
+    result.kind === "strip" &&
+    !result.toolCallIds.every((id) => stripped.has(id))
+  )
+    return "strip";
+  return "continue";
 }
 
 async function readCandidate(

@@ -2049,10 +2049,12 @@ const readResult = {
 };
 
 async function codexSendFixture(
-  next: "承認" | "子" | "送信" | "メモ",
-  read?: "項目" | "段階" | "strip",
+  next: "承認" | "子" | "送信" | "メモ" | "更新",
+  read?: "項目" | "段階" | "strip" | "検索" | "場面" | "詳細" | "調査",
 ) {
   const sceneId = read ? "read-scene" : null;
+  const parent =
+    read && next !== "更新" ? codexRead.input.id : updateTool.input.id;
   const live = await openRunFixture({
     responseSource: "approval",
     aiOwnedTitle: true,
@@ -2062,7 +2064,7 @@ async function codexSendFixture(
   const released = read === "段階";
   await fixtureSql(live.file, {
     sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
-    params: [read ? codexRead.input.id : updateTool.input.id, projectId],
+    params: [parent, projectId],
   });
   if (sceneId) {
     // 引数は親だけ。結果に含まれた子の読みを照合する。
@@ -2070,22 +2072,29 @@ async function codexSendFixture(
       live.file,
       {
         sql: "INSERT INTO codex_entries (id, project_id, parent_id, context_mode, version) VALUES (?, ?, ?, ?, 1)",
-        params: [
-          entryId,
-          projectId,
-          codexRead.input.id,
-          released ? "hidden" : "always",
-        ],
+        params: [entryId, projectId, parent, released ? "hidden" : "always"],
       },
       {
         sql: "UPDATE projects SET phase_resolution_mode = 'reading' WHERE id = ?",
         params: [projectId],
       },
       {
-        sql: "INSERT INTO tree_nodes (id, project_id, node_type, title) VALUES (?, ?, 'scene', '場面')",
+        sql: "INSERT INTO tree_nodes (id, project_id, node_type, title, version) VALUES (?, ?, 'scene', '場面', 1)",
         params: [sceneId, projectId],
       },
     );
+    if (read === "詳細")
+      await fixtureSql(
+        live.file,
+        {
+          sql: "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context, version) VALUES ('def', ?, 'character', '詳細', 1, 1)",
+          params: [projectId],
+        },
+        {
+          sql: "INSERT INTO codex_detail_values (id, entry_id, definition_id, value, version) VALUES ('val', ?, 'def', '値', 1)",
+          params: [parent],
+        },
+      );
     if (released)
       await fixtureSql(live.file, {
         sql: `INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, content_override, version)
@@ -2113,43 +2122,82 @@ async function codexSendFixture(
     });
   const remaining = {
     承認: [writeTool],
+    更新: [updateTool],
     子: [research],
     メモ: [rename],
     送信: [],
   };
-  const tools = [read ? codexRead : updateTool, ...remaining[next]];
+  const first = !read
+    ? updateTool
+    : read === "検索"
+      ? { id: "read", name: "search_codex", input: { query: "項目" } }
+      : read === "場面"
+        ? { ...readTool, input: { sceneId } }
+        : read === "調査"
+          ? { ...research, id: "read" }
+          : { ...codexRead, input: { id: parent } };
+  const tools = [first, ...remaining[next]];
   await sendFixtureResponse(live, tools);
   if (read) {
+    const basis = [
+      ...[parent, entryId].map((sourceId) => ({
+        sourceKind: "codex_entry" as const,
+        sourceId,
+        version: "1",
+      })),
+      ...(read === "詳細"
+        ? ([
+            {
+              sourceKind: "codex_detail_definition",
+              sourceId: "def",
+              version: "1",
+            },
+            { sourceKind: "codex_detail_value", sourceId: "val", version: "1" },
+          ] as const)
+        : []),
+    ];
     await expect(
       live.recorder.recordCheckpointCut(live.turn, {
         kind: "tool_result",
         ...readResult,
         summary: "概要",
         tokensUsed: 1,
-        exposure: [
-          {
-            entryId: codexRead.input.id,
-            entryVersion: 1,
-            appliedPhases: [],
-            released: false,
-          },
-          {
-            entryId,
-            entryVersion: 1,
-            released,
-            appliedPhases: released
-              ? ["release", "detail"].map((phaseId) => ({
-                  phaseId,
-                  phaseVersion: 1,
-                }))
-              : [],
-          },
-        ],
-        basis: [codexRead.input.id, entryId].map((sourceId) => ({
-          sourceKind: "codex_entry",
-          sourceId,
-          version: "1",
-        })),
+        exposure:
+          read === "場面" || read === "調査"
+            ? []
+            : [
+                {
+                  entryId: parent,
+                  entryVersion: 1,
+                  appliedPhases: [],
+                  released: false,
+                },
+                {
+                  entryId,
+                  entryVersion: 1,
+                  released,
+                  appliedPhases: released
+                    ? ["release", "detail"].map((phaseId) => ({
+                        phaseId,
+                        phaseVersion: 1,
+                      }))
+                    : [],
+                },
+              ],
+        ...(read === "検索" || read === "調査"
+          ? {}
+          : {
+              basis:
+                read === "場面"
+                  ? [
+                      {
+                        sourceKind: "tree_node",
+                        sourceId: sceneId!,
+                        version: "1",
+                      },
+                    ]
+                  : basis,
+            }),
       }),
     ).resolves.toBe("recorded");
   }
@@ -2164,11 +2212,12 @@ async function codexSendFixture(
       }),
     ).resolves.toBe("recorded");
   }
+  const call = next === "更新" ? updateCall : writeCall;
   const pending =
-    next === "承認"
-      ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall)
+    next === "承認" || next === "更新"
+      ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, call)
       : undefined;
-  if (pending) await readFixtureApproval(live);
+  if (pending) await readFixtureApproval(live, call);
   const f = await interruptFixture(live);
   if (pending)
     await expect(raceDeadline(pending, 5_000)).resolves.toMatchObject({
@@ -2195,8 +2244,12 @@ async function codexSendFixture(
   if (read) {
     const { toolUseId, content, isError } =
       checkpoint.conversation[0].results[0];
-    if (read !== "strip")
-      expect({ toolUseId, content, isError }).toEqual(readResult);
+    if (read === "strip" || read === "検索" || read === "調査")
+      expect({ content, isError }).toEqual({
+        content: `Error: ${fixedTexts.staleResult}`,
+        isError: true,
+      });
+    else expect({ toolUseId, content, isError }).toEqual(readResult);
     messages.push({ role: "tool_result", toolUseId, content, isError });
   }
   const cut = (cut: unknown) =>
@@ -2247,8 +2300,104 @@ async function codexSendFixture(
         pathId: next === "子" ? "agent_research_subagent" : "chat_agent_main",
       },
     });
-  return { f, hide, send, invokeSend, cut };
+  return { f, hide, send, invokeSend, cut, messages };
 }
+
+it.each([
+  [
+    "検索",
+    "非公開",
+    "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'fixture-hidden-entry'",
+  ],
+  ["場面", "削除", "DELETE FROM tree_nodes WHERE id = 'read-scene'"],
+  [
+    "詳細",
+    "除外",
+    "UPDATE codex_detail_definitions SET include_in_context = 0 WHERE id = 'def'",
+  ],
+  ["詳細", "値削除", "DELETE FROM codex_detail_values WHERE id = 'val'"],
+  ["調査", "出所不明", ""],
+  ["検索", "不変", ""],
+  ["場面", "不変", ""],
+  ["詳細", "不変", ""],
+] as const)("Codex 注入なしの送信前照合：%s・%s", async (read, change, sql) => {
+  const { f, send, invokeSend, messages } = await codexSendFixture(
+    "送信",
+    read,
+  );
+  if (sql) await fixtureSql(f.file, { sql, params: [] });
+  const result = await invokeSend();
+  if (change === "不変") {
+    expect(result.ok).toBe(true);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toHaveProperty("messages", messages);
+  } else {
+    expect(send.mock.calls).toHaveLength(0);
+    expect(result.ok).toBe(false);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      not_resumable_reason: change === "非公開" ? "hidden_source_read" : null,
+    });
+  }
+});
+
+it.each(["確定版", "作者の更新", "非公開", "受領なし", "受領不正"])(
+  "Codex 読んだ項目の更新を再開後に承認：%s",
+  async (change) => {
+    const { f, hide, send, invokeSend, cut, messages } = await codexSendFixture(
+      "更新",
+      "項目",
+    );
+    const grant = await approveFixtureWrite(f, updateCall);
+    const { id, write } = await reserveFixtureCodexWriter(f, true);
+    await expect(write(grant)).resolves.toMatchObject({
+      ok: true,
+      value: { entityId: id, version: 2 },
+    });
+    const result = {
+      toolUseId: updateTool.id,
+      content: JSON.stringify({ id }),
+      isError: false,
+    };
+    await expect(
+      cut({
+        kind: "tool_result",
+        ...result,
+        summary: `Updated codex entry ${id}`,
+        tokensUsed: 1,
+        exposure: [],
+      }),
+    ).resolves.toEqual(recorded);
+    messages.push({ role: "tool_result", ...result });
+    if (change === "非公開") await hide();
+    if (change === "作者の更新")
+      await fixtureSql(f.file, {
+        sql: "UPDATE codex_entries SET version = version + 1, name = '作者の変更' WHERE id = ?",
+        params: [id],
+      });
+    if (change === "受領なし" || change === "受領不正")
+      await fixtureSql(f.file, {
+        sql:
+          change === "受領なし"
+            ? "DELETE FROM idempotency_requests WHERE domain = 'agent_codex_update'"
+            : "UPDATE idempotency_requests SET tombstone_json = '{}' WHERE domain = 'agent_codex_update'",
+        params: [],
+      });
+    const sent = await invokeSend();
+    if (change === "確定版") {
+      expect(send).toHaveBeenCalledOnce();
+      expect(sent.ok).toBe(true);
+      expect(send.mock.calls[0][0]).toHaveProperty("messages", messages);
+    } else {
+      expect(send).not.toHaveBeenCalled();
+      expect(sent.ok).toBe(false);
+      expect((await f.snapshot()).run).toMatchObject({
+        status: "interrupted",
+        not_resumable_reason: change === "非公開" ? "hidden_source_read" : null,
+      });
+    }
+  },
+);
 
 it.each([
   ["子", "更新対象"],

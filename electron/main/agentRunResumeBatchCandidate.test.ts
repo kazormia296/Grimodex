@@ -337,7 +337,7 @@ it.each([
     f.state.checkpoint.phase = "approval";
     f.state.checkpoint.counters.totalCalls = 1;
     f.state.checkpoint.turn.effectiveSceneId = "scene";
-    if (outcome === "strip") exposeEntry(f);
+    if (outcome === "strip" && hasBasis) exposeEntry(f);
     const saved = {
       toolUseId: search.toolCallId,
       content: "テストの結果",
@@ -373,21 +373,23 @@ it.each([
       summary_present: "",
     };
     f.backend.dbExecute.mockImplementation(async (sql) => {
-      const rows = sql.includes("FROM codex_entries")
-        ? [entry]
-        : sql.includes("FROM tree_nodes")
-          ? [
-              {
-                id: "scene",
-                parent_id: null,
-                node_type: "scene",
-                sort_order: "a",
-                story_time_order: null,
-              },
-            ]
-          : sql.includes("FROM projects")
-            ? [{ phase_resolution_mode: "reading" }]
-            : [];
+      const rows = sql.includes("FROM agent_runs")
+        ? [{ tool_call_ledger: JSON.stringify(f.state.ledger) }]
+        : sql.includes("FROM codex_entries")
+          ? [entry]
+          : sql.includes("FROM tree_nodes")
+            ? [
+                {
+                  id: "scene",
+                  parent_id: null,
+                  node_type: "scene",
+                  sort_order: "a",
+                  story_time_order: null,
+                },
+              ]
+            : sql.includes("FROM projects")
+              ? [{ phase_resolution_mode: "reading" }]
+              : [];
       return JSON.stringify({ rows });
     });
     f.backend.agentRunReadInteractions.mockResolvedValueOnce(
@@ -417,15 +419,16 @@ it.each([
     expect(candidate.reissueCardToolCallId).toBe(approval.toolCallId);
     const { sendTargets } = candidate;
     if (!sendTargets) throw new Error("読みの送信前照合が必要です");
-    expect(sendTargets.items.map(({ source }) => source)).toEqual([
-      outcome === "strip" ? "injection" : "tool",
-    ]);
+    expect(sendTargets.items.map(({ source }) => source)).toEqual(
+      outcome === "strip" && hasBasis ? ["injection", "tool"] : ["tool"],
+    );
     const recheck = () =>
       recheckResumeSend(
         f.backend,
         f.identity,
         f.check,
         request.projectId,
+        request.runId,
         sendTargets,
       );
     await expect(recheck()).resolves.toBe("continue");
@@ -433,7 +436,7 @@ it.each([
       entry.version++;
       await expect(recheck()).resolves.toBe("strip");
     }
-    // 検索結果を外しても、同じ項目の注入は照合する。
+    // 注入の有無にかかわらず検索結果の項目を照合する。
     entry.context_mode = "hidden";
     await expect(recheck()).resolves.toBe("blocked_hidden");
     expect(candidate.strippedToolCallIds).toEqual(
@@ -452,6 +455,52 @@ it.each([
     ]);
   },
 );
+
+it("claim の strip と新しい場面の strip が同時にある場合は送信しない", async () => {
+  const f = fixture();
+  const { checkpoint } = f.state;
+  checkpoint.counters.totalCalls = 2;
+  checkpoint.phase = "awaiting_response";
+  f.view.ledgerEntryCount = 2;
+  const ids = ["old", "current"];
+  f.state.ledger = ids.map((id) => ({ ...f.ledgerEntry, toolCallId: id }));
+  checkpoint.conversation[0].toolUseIds = ids;
+  checkpoint.conversation[0].results = ids.map((toolUseId) => ({
+    toolUseId,
+    content: "場面",
+    summary: "概要",
+    isError: false,
+    tokensUsed: 1,
+    basis: [{ sourceKind: "tree_node", sourceId: toolUseId, version: "1" }],
+  }));
+  const rows = [{ id: "current", version: 1 }];
+  f.backend.dbExecute.mockImplementation(async (sql) =>
+    JSON.stringify({
+      rows: sql.includes("FROM agent_runs")
+        ? [{ tool_call_ledger: JSON.stringify(f.state.ledger) }]
+        : sql.includes("SELECT id, version FROM tree_nodes")
+          ? rows
+          : [],
+    }),
+  );
+  const candidate = await f.candidate();
+  if (candidate.kind !== "candidate" || !candidate.sendTargets)
+    throw new Error("場面の送信前照合が必要です");
+  const { sendTargets } = candidate;
+  expect(candidate.strippedToolCallIds).toEqual(["old"]);
+  const recheck = () =>
+    recheckResumeSend(
+      f.backend,
+      f.identity,
+      f.check,
+      request.projectId,
+      request.runId,
+      sendTargets,
+    );
+  await expect(recheck()).resolves.toBe("continue");
+  rows.length = 0;
+  await expect(recheck()).resolves.toBe("strip");
+});
 
 it.each<Partial<View>>([
   { resumable: false },

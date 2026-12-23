@@ -1716,6 +1716,7 @@ export function createAgentRunRecorder({
             context.callerIdentity,
             checkCurrent,
             run.binding.projectId,
+            run.state.runId,
             send.targets,
           );
           if (result === "continue") return;

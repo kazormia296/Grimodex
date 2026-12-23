@@ -24,6 +24,8 @@ import {
 import {
   buildResumeExposure,
   collectBasisStrips,
+  collectResumeReads,
+  type ResumeRead,
 } from "./agentRunResumeContent.js";
 import type { readResumeCurrent } from "./agentRunResumeNow.js";
 import { agentRunToolKind } from "./agentRunToolKind.js";
@@ -46,20 +48,36 @@ const stop = (reason: AssembleStopReason) => ({
   markHidden: reason === "blocked_hidden",
 });
 
-export type ResumeSendTargets = {
-  anchorSceneId: string | null;
-  items: ResumeExposure["items"];
+export type ResumeSendTargets = ResumeExposure & {
   updateTargetIds: readonly string[];
+  reads: readonly ResumeRead[];
+  stripped: ReadonlySet<string>;
   treeTargets?: Parameters<typeof readResumeCurrent>[1]["treeTargets"];
 };
+
+export function resumeBasis(reads: readonly ResumeRead[]) {
+  return reads.flatMap(({ basis }) =>
+    (basis ?? []).map(({ sourceKind, sourceId }) => ({ sourceKind, sourceId })),
+  );
+}
 
 export function judgeResumeSnapshot(
   exposure: ResumeExposure,
   snapshot: Awaited<ReturnType<typeof readResumeCurrent>>,
   treeTargets: ResumeSendTargets["treeTargets"],
+  reads: readonly ResumeRead[],
 ): ResumeJudgement {
   if (snapshot.kind === "unverifiable") return snapshot;
-  const visibility = judgeResume(exposure, snapshot.now);
+  const { committed } = snapshot;
+  const items = committed?.size
+    ? exposure.items.map((item) => {
+        const version = committed.get(`codex_entry:${item.entryId}`);
+        return version !== undefined && version > item.entryVersion
+          ? { ...item, entryVersion: version }
+          : item;
+      })
+    : exposure.items;
+  const visibility = judgeResume({ ...exposure, items }, snapshot.now);
   if (
     visibility.kind === "blocked_hidden" ||
     snapshot.treeNodes?.some(isNoteHiddenFromAi)
@@ -67,7 +85,17 @@ export function judgeResumeSnapshot(
     return { kind: "blocked_hidden" };
   if (treeTargets && (!snapshot.treeNodes || snapshot.missingTreeTargets))
     return { kind: "unverifiable" };
-  return visibility;
+  if (visibility.kind !== "continue" && visibility.kind !== "strip")
+    return visibility;
+  const basis = collectBasisStrips(reads, snapshot.current, committed);
+  if (basis.unverifiable) return { kind: "unverifiable" };
+  const ids = new Set([
+    ...(visibility.kind === "strip" ? visibility.toolCallIds : []),
+    ...basis.toolCallIds,
+  ]);
+  return ids.size
+    ? { kind: "strip", toolCallIds: [...ids] }
+    : { kind: "continue" };
 }
 
 export async function assembleBatchResume(
@@ -218,14 +246,9 @@ export async function assembleBatchResume(
 
   const exposure = buildResumeExposure(checkpoint, ledger, closedCodexWriteIds);
   if (updateTargetIds.length) exposure.updateTargetIds = updateTargetIds;
-  const basis = conversation.flatMap(({ results }) =>
-    results.flatMap(({ basis }) =>
-      (basis ?? []).map(({ sourceKind, sourceId }) => ({
-        sourceKind,
-        sourceId,
-      })),
-    ),
-  );
+  const reads = collectResumeReads(conversation, ledger);
+  if (!reads) return stop("unverifiable");
+  const basis = resumeBasis(reads);
   const treeTargets =
     renames.size || creates.size || failed.size
       ? { renames, creates, failed }
@@ -248,23 +271,13 @@ export async function assembleBatchResume(
       : await deps.readCurrent({ projectId, exposure, basis, treeTargets });
   if (snapshot.kind === "unverifiable") return stop("unverifiable");
 
-  const visibility = judgeResumeSnapshot(exposure, snapshot, treeTargets);
-  if (visibility.kind !== "continue" && visibility.kind !== "strip") {
-    return stop(visibility.kind);
-  }
-  const basisStrips = collectBasisStrips({
-    conversation,
-    ledger,
-    current: snapshot.current,
-  });
-  if (basisStrips.unverifiable) return stop("unverifiable");
-  const stripped = new Set([
-    ...(visibility.kind === "strip" ? visibility.toolCallIds : []),
-    ...basisStrips.toolCallIds,
-  ]);
-  const strippedToolCallIds = [...stripped];
+  const judgement = judgeResumeSnapshot(exposure, snapshot, treeTargets, reads);
+  if (judgement.kind !== "continue" && judgement.kind !== "strip")
+    return stop(judgement.kind);
+  const strippedToolCallIds =
+    judgement.kind === "strip" ? judgement.toolCallIds : [];
 
-  // collectBasisStrips が応答をまたぐ ID の重複と台帳の曖昧な照合を拒否済み。
+  // collectResumeReads が応答をまたぐ ID の重複と台帳の曖昧な照合を拒否済み。
   const tools = new Map<
     string,
     Omit<ApprovalLedgerInput, "interactionState">
@@ -299,10 +312,6 @@ export async function assembleBatchResume(
       interactionState: interactionState(entry.toolCallId),
     })),
   );
-  const judgement: ResumeJudgement =
-    strippedToolCallIds.length > 0
-      ? { kind: "strip", toolCallIds: strippedToolCallIds }
-      : { kind: "continue" };
   const folded = foldBatchResume({
     adoptedCreateIds: input.adoptedCreateIds,
     checkpoint,
@@ -328,16 +337,13 @@ export async function assembleBatchResume(
     notes.size || failed.size
       ? { renames: notes, failed, creates: new Map() }
       : undefined;
-  // 外した結果だけを呼び出し単位で除き、同じ項目の注入や他の読みは残す。
-  const items = exposure.items.filter(
-    (item) => item.source !== "tool" || !stripped.has(item.toolCallId),
-  );
   const sendTargets =
-    items.length || updateTargetIds.length || sendTree
+    reads.length || exposure.items.length || updateTargetIds.length || sendTree
       ? {
-          anchorSceneId: exposure.anchorSceneId,
-          items,
+          ...exposure,
           updateTargetIds,
+          reads,
+          stripped: new Set(strippedToolCallIds),
           treeTargets: sendTree,
         }
       : undefined;
