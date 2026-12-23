@@ -564,6 +564,7 @@ describe("useInlineAiDiff", () => {
       outcome: "照合" | "提供元" | "成功" = "照合",
       caret = false,
       stop = false,
+      selectedText = caret ? undefined : "本",
     ) {
       const editor = makeEditor("<p>本文</p>");
       editor.commands.setTextSelection(caret ? 1 : { from: 1, to: 2 });
@@ -582,7 +583,7 @@ describe("useInlineAiDiff", () => {
         projectTitle: "",
         sceneTitle: "",
         sceneText: "本文",
-        selectedText: caret ? undefined : "本",
+        selectedText,
         codexSummaries: "",
         arg: "丁寧に",
       };
@@ -666,6 +667,42 @@ describe("useInlineAiDiff", () => {
       });
       accept();
       expect(getText(editor)).toBe("生成文文");
+    });
+
+    it("AI に渡す選択の文字が範囲の文と違っても、再試行は控えた範囲を置換する", async () => {
+      const { editor, retry, finish, accept, send } = await start(
+        "成功",
+        false,
+        false,
+        "本（ほん）",
+      );
+      await finish(retry());
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0][1].selectedText).toBe("本（ほん）");
+      expect(useInlineAiStore.getState()).toMatchObject({
+        mode: "replace",
+        originalRange: { from: 1, to: 2 },
+      });
+      accept();
+      expect(getText(editor)).toBe("生成文文");
+    });
+
+    it("控えた範囲の文が AI に渡した文字へ替わった時も、再試行は送らない", async () => {
+      const { editor, retry, finish, send } = await start(
+        "成功",
+        false,
+        false,
+        "別",
+      );
+      const notice = vi.spyOn(toast, "error");
+      editor.view.dispatch(
+        editor.state.tr.insertText("別", 1, 2).setMeta("addToHistory", false),
+      );
+      await finish(retry());
+      expect(send).not.toHaveBeenCalled();
+      expect(notice).toHaveBeenCalledWith(
+        i18next.t("inlineAi.splitStartFailed.changed"),
+      );
     });
 
     it("提供文の差分の ↺ は、前の生成の指示を送らない", async () => {

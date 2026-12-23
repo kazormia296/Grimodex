@@ -317,6 +317,8 @@ export function useInlineAiDiff(
     sessionId: string;
     from: number;
     to: number;
+    /** 生成時の範囲の文。context.selectedText は AI に渡す文字なので別に控える。 */
+    rangeText: string;
     splitSnapshot?: EditorSendSnapshot;
     rebuild?: InlineAiRebuild;
     /** Full prompt sent to the model, captured on a successful generation so
@@ -397,7 +399,7 @@ export function useInlineAiDiff(
       context: InlineAiContext,
       retrySnapshot?: EditorSendSnapshot,
       rebuild?: InlineAiRebuild,
-      target?: { from: number; to: number; selectedText?: string },
+      target?: { from: number; to: number; text: string },
     ) => {
       if (!editor || editor.isDestroyed || currentEditor.current !== editor)
         return;
@@ -452,7 +454,7 @@ export function useInlineAiDiff(
         (from < 0 ||
           from >= to ||
           to > editor.state.doc.content.size ||
-          editor.state.doc.textBetween(from, to) !== target.selectedText)
+          editor.state.doc.textBetween(from, to) !== target.text)
       ) {
         notifySplitInlineAiFailure("changed");
         return;
@@ -483,6 +485,7 @@ export function useInlineAiDiff(
           to,
           splitSnapshot: splitSnapshot && { ...splitSnapshot, from, to },
           rebuild,
+          rangeText: isReplace ? editor.state.doc.textBetween(from, to) : "",
         };
         return useInlineAiStore.getState().startGeneration({
           commandId: command.id,
@@ -1076,7 +1079,7 @@ export function useInlineAiDiff(
     const { from, to } = lastCall;
     const target =
       !snapshot && lastCall.command.mode === "replace" && from !== to
-        ? { from, to, selectedText: lastCall.context.selectedText }
+        ? { from, to, text: lastCall.rangeText }
         : undefined;
     const checkInsertion = !snapshot && !target;
     const sameRange = (selection: { from: number; to: number }) =>
