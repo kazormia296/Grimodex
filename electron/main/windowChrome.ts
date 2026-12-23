@@ -228,6 +228,7 @@ export interface CloseVetoMark {
     | "request-skipped"
     | "ask"
     | "reply-late"
+    | "resumed"
     | "reply-vetoed"
     | "saving"
     | "probe"
@@ -276,7 +277,10 @@ export interface CloseVetoHooks {
   requestClose(request: CloseRequest): void;
   issue(action: "close" | "discard" | "force"): void;
   canIssue(): boolean;
-  confirm(signal: AbortSignal): Promise<boolean>;
+  confirm(
+    signal: AbortSignal,
+    kind: "resumable" | "cancelable" | "issued",
+  ): Promise<boolean>;
   mark?(mark: CloseVetoMark): void;
 }
 
@@ -285,18 +289,12 @@ interface Attempt {
   openedAt: number;
   // 確認中や配送不能時にも、どの返事を待っていたかを診断用に残す。
   waitPhase: CloseVetoPhase;
-  phase:
-    | "request"
-    | "continue"
-    | "saving"
-    | "final"
-    | "unreachable"
-    | "asking"
-    | "issued";
+  phase: "request" | "continue" | "saving" | "final" | "unreachable" | "issued";
   discard?: boolean;
   probing?: boolean;
   unavailable?: boolean;
   sent?: boolean;
+  // 確認中も phase と probing は待っている返事の照合に使う。
   question?: AbortController;
 }
 
@@ -359,19 +357,17 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
     notifyCancelled();
   }
 
-  function issue(attempt: Attempt, discard: boolean) {
+  function issue(attempt: Attempt, action: "force" | "discard" | "close") {
     if (attempt !== current) return;
-    const forced = attempt.phase === "asking";
     if (attempt.unavailable) {
-      if (!forced || hooks.canIssue()) return cancel();
+      if (action !== "force" || hooks.canIssue()) return cancel();
     } else if (!hooks.canIssue()) return cancel();
     clearTimeout(timer);
     attempt.phase = "issued";
     attempt.question = undefined;
     issuing = true;
-    pass = !discard;
+    pass = action === "close";
     try {
-      const action = forced ? "force" : discard ? "discard" : "close";
       note({ event: "issued", action });
       hooks.issue(action);
       // 本人の同期 close が来なかった。次の操作には通過印を貸さない。
@@ -390,7 +386,7 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
     attempt.question = question;
     timer = setTimeout(async () => {
       try {
-        if (await hooks.confirm(question.signal)) {
+        if (await hooks.confirm(question.signal, "issued")) {
           if (current === attempt && !question.signal.aborted)
             hooks.issue("force");
         }
@@ -404,33 +400,61 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
 
   async function ask(cause: CloseVetoCause) {
     const attempt = current;
-    if (!attempt || attempt.phase === "asking" || attempt.phase === "issued")
-      return;
+    if (!attempt || attempt.question || attempt.phase === "issued") return;
     if (attempt.unavailable && hooks.canIssue()) return cancel();
-    note({ event: "ask", cause, phase: attempt.waitPhase });
     clearTimeout(timer);
-    attempt.phase = "asking";
-    attempt.question = new AbortController();
+    if (attempt.phase === "saving" && !attempt.probing) {
+      sendProbe(attempt, false);
+      if (attempt !== current || !attempt.probing) return;
+    }
+    note({ event: "ask", cause, phase: attempt.waitPhase });
+    const question = new AbortController();
+    attempt.question = question;
+    const resumable = attempt.phase !== "unreachable" && !attempt.discard;
     try {
       note({ event: "dialog-open" });
-      const close = await hooks.confirm(attempt.question.signal);
+      const close = await hooks.confirm(
+        question.signal,
+        resumable ? "resumable" : "cancelable",
+      );
+      if (question.signal.aborted) return;
       note(
         { event: "dialog-answer", choice: close ? "close-anyway" : "wait" },
         attempt,
       );
-      if (close) return issue(attempt, true);
+      if (close) return issue(attempt, "force");
     } catch {
+      if (question.signal.aborted) return;
       note({ event: "dialog-answer", choice: "unavailable" }, attempt);
-      // 確認できなければ「待つ」。
     }
     if (current === attempt) cancel();
   }
 
-  function send(request: CloseRequest & { phase: CloseVetoPhase }) {
-    timer = setTimeout(() => ask("timer"), CLOSE_VETO_TIMEOUT_MS);
-    if (!registered || !current) {
-      if (!registered)
-        note({ event: "request-skipped", reason: "unregistered" });
+  function resume(attempt: Attempt) {
+    const question = attempt.question;
+    if (!question) return;
+    attempt.question = undefined;
+    question.abort();
+    note({ event: "resumed", phase: attempt.waitPhase });
+  }
+
+  function sendProbe(attempt: Attempt, startTimer: boolean) {
+    attempt.probing = true;
+    probe++;
+    if (probe === 1 || probe % 10 === 0) note({ event: "probe", probe });
+    send({ requestId: attempt.requestId, phase: "continue" }, startTimer);
+  }
+
+  function send(
+    request: CloseRequest & { phase: CloseVetoPhase },
+    startTimer = true,
+  ) {
+    if (!current) return;
+    if (startTimer)
+      timer = setTimeout(() => ask("timer"), CLOSE_VETO_TIMEOUT_MS);
+    if (!registered) {
+      current.phase = "unreachable";
+      note({ event: "request-skipped", reason: "unregistered" });
       return;
     }
     current.waitPhase = request.phase;
@@ -461,8 +485,16 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
           current.unavailable = true;
           current.phase = "unreachable";
           timer = setTimeout(() => ask("unavailable"), CLOSE_VETO_TIMEOUT_MS);
-        } else if (hung) void ask("unresponsive");
-        else send({ requestId: current.requestId, phase: "request" });
+        } else {
+          const attempt = current;
+          send({ requestId: attempt.requestId, phase: "request" }, !hung);
+          if (
+            hung &&
+            current === attempt &&
+            (attempt.phase === "request" || attempt.phase === "unreachable")
+          )
+            void ask("unresponsive");
+        }
       } else if (current.phase === "issued") askWhileIssued(current);
       return false;
     },
@@ -474,7 +506,11 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
         if (!cancelled.size) clearTimeout(retry);
         return;
       }
-      if (current?.phase === "asking" && current.requestId === requestId)
+      if (
+        current?.question &&
+        current.phase !== "issued" &&
+        current.requestId === requestId
+      )
         note({ event: "reply-late", phase });
       if (
         !current ||
@@ -497,6 +533,7 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
         });
         return cancel();
       }
+      resume(current);
       clearTimeout(timer);
       if (phase === "request") {
         current.phase = "continue";
@@ -513,12 +550,10 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
         timer = setTimeout(() => {
           if (current?.requestId !== requestId || current.phase !== "saving")
             return;
-          current.probing = true;
-          probe++;
-          if (probe === 1 || probe % 10 === 0) note({ event: "probe", probe });
-          send({ requestId, phase: "continue" });
+          sendProbe(current, true);
         }, CLOSE_VETO_TIMEOUT_MS);
-      } else if (reply.phase === "final") issue(current, reply.discard);
+      } else if (reply.phase === "final")
+        issue(current, reply.discard ? "discard" : "close");
     },
     control(control: CloseControl) {
       if (
@@ -547,6 +582,7 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
           });
           return false;
         }
+        resume(current);
         clearTimeout(timer);
         current.discard = control.discard;
         current.phase = "final";
