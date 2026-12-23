@@ -196,7 +196,8 @@ fn read_text(raw: &str, names: &MentionNames, entry_body: bool) -> String {
             prosemirror_to_markdown(&doc)
         }
         // 形が壊れた文書や深さ制限を超えた文書でも、言及の属性は返さない。
-        Ok(other) if has_mention(&other) => String::new(),
+        // 項目の本文は、文書でない JSON（オブジェクト・配列）も中身を返さない（TS の parseStoredBody と同じ）。
+        Ok(other) if entry_body || has_mention(&other) => String::new(),
         Err(_) if has_node_shape(raw, entry_body) => String::new(),
         _ => raw.to_owned(),
     }
@@ -846,6 +847,29 @@ pub(crate) mod tests {
             assert_eq!(snippet_text(raw), raw);
         }
         assert_eq!(snippet_text(r#" {"type":"doc","content":[]} "#), "");
+    }
+
+    // 項目の本文は、文書でない JSON と壊れた doc の形を中身として返さない（TS の項目の本文と同じ判定）。
+    #[test]
+    fn entry_text_hides_non_document_json() {
+        for raw in [
+            r#"{"type":"doc","#,
+            r#"{"t\u0079pe":"doc","content":["#,
+            r#"{"a":1}"#,
+            "[1]",
+            r#"{"type":"paragraph"}"#,
+            r#"{"type":"paragraph","content":[{"type":"text","text":"字"}]}"#,
+        ] {
+            assert_eq!(super::entry_text(raw, &visible_names()), "", "{raw}");
+        }
+        for raw in [
+            "[メモ] mention の説明 ",
+            r#"{メモ} mention と \u0061"#,
+            "{hello",
+            "{{x}}",
+        ] {
+            assert_eq!(super::entry_text(raw, &visible_names()), raw, "{raw}");
+        }
     }
 
     #[test]

@@ -30,6 +30,8 @@ export interface ResolvedCodexState {
   /** 表示用の平文。保存値として解析し直さない。 */
   summary: string | null;
   content: string;
+  /** content を Phase の contentOverride から読んだ時だけ true（段階本文）。 */
+  contentFromPhase?: boolean;
   contextMode: string;
   detailValues: Map<string, string | null>; // definitionId → value
   appliedPhaseIds: string[]; // 適用されたフェーズのIDリスト（デバッグ用）
@@ -138,6 +140,7 @@ export function resolveCodexState(
     // contentOverrideがnon-null → contentを上書き
     if (phase.contentOverride !== null) {
       state.content = phase.contentOverride;
+      state.contentFromPhase = true;
     }
 
     // contextModeOverrideがnon-null → contextModeを上書き

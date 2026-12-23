@@ -137,6 +137,7 @@ describe("decideCodexAiVisibility", () => {
       summary: "after summary",
       content: "after content",
       released: true,
+      contentFromPhase: true,
       mode: "mentioned",
     });
     expect(at.released).toHaveLength(1);

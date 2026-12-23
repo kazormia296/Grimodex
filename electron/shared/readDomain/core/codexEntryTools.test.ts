@@ -995,6 +995,131 @@ describe("get_codex_entry の共有 core", () => {
   });
 });
 
+describe("項目の本文（基点の content）は読める文字だけを返す", () => {
+  const bodyOf = async (raw: string) => {
+    const { ctx, sqlite } = harness();
+    sqlite
+      .prepare("UPDATE codex_entries SET content = ? WHERE id = 'e-public'")
+      .run(raw);
+    const result = await getCodexEntry(ctx, { id: "e-public" });
+    return result.content as { body: string };
+  };
+
+  it.each([
+    [
+      "単独サロゲートを含む文字を残し、属性を出さない",
+      String.raw`{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a\ud800b","marks":[{"type":"authorship","attrs":{"model":"MARK_MODEL"}}]}]}]}`,
+      "a\ud800b",
+    ],
+    [
+      "null の子を飛ばし、残りの本文を返す",
+      '{"type":"doc","content":[null,{"type":"paragraph","content":[{"type":"text","text":"後","marks":[{"type":"bold"}]}]}]}',
+      "後",
+    ],
+    [
+      "配列でない content の節を飛ばし、残りの本文を返す",
+      '{"type":"doc","content":[{"type":"paragraph","content":{"type":"text","text":"見えない"}},{"type":"paragraph","content":[{"type":"text","text":"後"}]}]}',
+      "後",
+    ],
+  ])("%s", async (_, raw, expected) => {
+    const { body } = await bodyOf(raw);
+    expect(body).toBe(expected);
+    expect(body).not.toMatch(/MARK_MODEL|"type"|attrs|marks/u);
+  });
+
+  it.each([
+    ["壊れた doc は空", '{"type":"doc",'],
+    ["途中で切れた doc は空", '{"type":"doc","content":['],
+    [
+      "\\u で書かれた壊れた doc の形も空",
+      String.raw`{"t\u0079pe":"doc","content":[`,
+    ],
+  ])("%s", async (_, raw) => {
+    expect((await bodyOf(raw)).body).toBe("");
+  });
+
+  it.each([
+    ["[メモ] mention の説明 ", "[メモ] mention の説明 "],
+    [
+      String.raw`{メモ} mention と \u0061`,
+      String.raw`{メモ} mention と \u0061`,
+    ],
+    ["{hello", "{hello"],
+    ["{{x}}", "{{x}}"],
+  ])("散文の本文 %s は今の結果のまま", async (raw, expected) => {
+    expect((await bodyOf(raw)).body).toBe(expected);
+  });
+
+  it.each([
+    ['{"a":1}'],
+    ["[1]"],
+    ['{"type":"paragraph"}'],
+    ['{"type":"paragraph","content":[{"type":"text","text":"字"}]}'],
+    ['[{"type":"mention","attrs":{"id":"MARK_HIDDEN","label":"旧名"}}]'],
+    ['{"type":"mention","attrs":{"id":"MARK_HIDDEN"}'],
+  ])(
+    "文書でない JSON の本文 %s は空（MCP の entry_text と同じ）",
+    async (raw) => {
+      expect((await bodyOf(raw)).body).toBe("");
+    },
+  );
+
+  it("同じ壊れた値でも、本文は空で詳細値は従来どおり", async () => {
+    const { ctx, sqlite } = harness();
+    const raw = '{"type":"doc",';
+    sqlite
+      .prepare("UPDATE codex_entries SET content = ? WHERE id = 'e-public'")
+      .run(raw);
+    sqlite
+      .prepare("UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'")
+      .run(raw);
+    const result = await getCodexEntry(ctx, { id: "e-public" });
+    expect(result.content).toMatchObject({
+      body: "",
+      details: [{ value: raw }],
+    });
+  });
+
+  it("飛ばした節の後の言及は今の名前で残す", async () => {
+    const raw =
+      '{"type":"doc","content":[null,{"type":"paragraph","content":[{"type":"mention","attrs":{"id":"e-child","label":"旧"}},{"type":"text","text":"後"}]}]}';
+    expect((await bodyOf(raw)).body).toBe("@子 後");
+  });
+
+  it("解除の上書きがある本文は、詳細値と同じ読みのまま", async () => {
+    const { ctx, sqlite } = harness();
+    const raw =
+      '{"type":"doc","content":[null,{"type":"paragraph","content":[{"type":"text","text":"後"}]}]}';
+    sqlite
+      .prepare(
+        "UPDATE codex_entry_phases SET content_override = ? WHERE id = 'ph-release'",
+      )
+      .run(raw);
+    sqlite
+      .prepare(
+        "UPDATE codex_phase_detail_overrides SET value = ? WHERE phase_id = 'ph-release'",
+      )
+      .run(raw);
+    const result = await getCodexEntry(ctx, { id: "e-release" });
+    expect(result.content).toMatchObject({ body: raw });
+  });
+
+  it("解除の上書きが無い本文は、基点の本文として読む", async () => {
+    const { ctx, sqlite } = harness();
+    const update = sqlite.prepare(
+      "UPDATE codex_entries SET content = ? WHERE id = 'e-release'",
+    );
+    update.run(
+      '{"type":"doc","content":[null,{"type":"paragraph","content":[{"type":"text","text":"後"}]}]}',
+    );
+    const readable = await getCodexEntry(ctx, { id: "e-release" });
+    expect(readable.content).toMatchObject({ body: "後" });
+    update.run('{"type":"doc",');
+    const broken = await getCodexEntry(ctx, { id: "e-release" });
+    expect(broken.content).toMatchObject({ body: "" });
+  });
+});
+
 describe("assembleCodexEntry の fail-closed", () => {
   const entry = {
     id: "e",

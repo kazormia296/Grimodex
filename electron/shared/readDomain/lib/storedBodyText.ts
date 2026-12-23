@@ -73,7 +73,26 @@ function mayHaveMentionSpan(text: string): boolean {
   );
 }
 
-export function parseStoredBody(raw: string): StoredNode | string {
+// parse できない値で、言及の node の形が残るものは中身を返さない。
+// 項目の本文（entryBody）は doc の node の形（"type":"doc"）も対象にする（MCP の entry_text と同じ判定）。
+function hasBrokenNodeShape(raw: string, entryBody: boolean): boolean {
+  const decoded = raw.replace(/\\u00([\da-f]{2})/giu, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+  return (
+    /"type"\s*:\s*"mention"/u.test(decoded) ||
+    (entryBody && /"type"\s*:\s*"doc"/u.test(decoded))
+  );
+}
+
+/**
+ * `entryBody` は項目の本文の読み（MCP の entry_text と同じ判定）。文書でない JSON と、壊れた doc の
+ * 形が残る値を空にする。既定の読みは詳細値やスニペットの preview と共有する。
+ */
+export function parseStoredBody(
+  raw: string,
+  entryBody = false,
+): StoredNode | string {
   if (isStoredBodyHtml(raw)) return htmlText(raw);
   // ブロックの外に保存された言及も、通常の span や平文と区別する。
   if (
@@ -87,12 +106,9 @@ export function parseStoredBody(raw: string): StoredNode | string {
   try {
     const doc = JSON.parse(raw) as StoredNode;
     if (doc.type === "doc") return doc;
-    return hasDetailAtom(doc, false) ? "" : raw;
+    return entryBody || hasDetailAtom(doc, false) ? "" : raw;
   } catch {
-    const decoded = raw.replace(/\\u00([\da-f]{2})/giu, (_, hex: string) =>
-      String.fromCharCode(Number.parseInt(hex, 16)),
-    );
-    return /"type"\s*:\s*"mention"/u.test(decoded) ? "" : raw;
+    return hasBrokenNodeShape(raw, entryBody) ? "" : raw;
   }
 }
 

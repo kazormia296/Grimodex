@@ -268,6 +268,7 @@ describe("resolveCodexAiVisibility", () => {
       // Not asked for the body, a released entry still has the phase's text.
       content: "phase content",
       released: true,
+      contentFromPhase: true,
       mode: "mentioned",
     });
   });

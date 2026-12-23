@@ -37,6 +37,11 @@ export interface CodexTextForAi {
   released: boolean;
   /** 記録を求めたときに、解除の判定で適用した Phase の ID。 */
   appliedPhaseIds?: readonly string[];
+  /**
+   * released で、content が Phase の contentOverride から来た時だけ true（段階本文）。
+   * base の本文（上書きが無い released の項目を含む）は false のまま。
+   */
+  contentFromPhase?: boolean;
   /** Phase 解決後の mode（解決結果が無ければ base）。 */
   mode: string;
   /**
@@ -405,6 +410,7 @@ export function decideCodexAiVisibility<
       content: releasedResolution ? releasedResolution.content : entry.content,
       released: releasedResolution !== undefined,
       mode,
+      ...(releasedResolution?.contentFromPhase && { contentFromPhase: true }),
       ...(input.includeExposure &&
         releasedResolution && {
           appliedPhaseIds: releasedResolution.appliedPhaseIds,

@@ -120,6 +120,29 @@ function detailValueText(
   }
 }
 
+/**
+ * 項目の本文（基点の content）を平文にする。MCP の entry_text と同じく、文書でない JSON と壊れた doc
+ * （doc の形が残るもの）は空にし、読めない節（null の子、配列でない content）は飛ばして本文の文字だけを返す。
+ */
+function bodyText(
+  raw: string,
+  ctx: Pick<CoreCodexEntryContext, "extractPlainText">,
+  mentions?: DetailMentions,
+): string {
+  // cache は詳細値と同じ既定の読みで保存されるので、文字列の結果は本文の読みで読み直す。
+  const cached = mentions?.docs.get(raw);
+  const doc = typeof cached === "object" ? cached : parseStoredBody(raw, true);
+  if (typeof doc === "string") return doc;
+  const names = mentions?.names ?? EMPTY_MENTION_NAMES;
+  if (doc.type === "html") return extractText(doc, names).replace(/\n$/u, "");
+  try {
+    const { content } = detailTextNodes(doc, names);
+    return ctx.extractPlainText(JSON.stringify({ type: "doc", content }));
+  } catch {
+    return "";
+  }
+}
+
 /** legacy と同じ key 順・文字列で、可視性判定を通った値だけを組み立てる。 */
 export function assembleCodexEntry(
   entry: CodexEntryIdentity,
@@ -176,6 +199,8 @@ export function assembleCodexEntry(
             : detailValueText(value.value, ctx, mentions),
       };
     });
+  // 解除の上書き（段階の本文）は詳細値と同じ読みのまま。基点の本文は項目の本文の読みで読む。
+  const phaseBody = text.contentFromPhase === true;
   const result = {
     id: entry.id,
     name: entry.name,
@@ -184,7 +209,9 @@ export function assembleCodexEntry(
     summary: text.summary ?? "",
     body:
       text.content && text.content !== "{}"
-        ? detailValueText(text.content, ctx, mentions)
+        ? phaseBody
+          ? detailValueText(text.content, ctx, mentions)
+          : bodyText(text.content, ctx, mentions)
         : "",
     details,
     children: children.map((child) => {
