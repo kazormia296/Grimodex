@@ -2,7 +2,6 @@ import { deferred } from "../test-fixtures/deferred.js";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 
@@ -39,6 +38,7 @@ import {
   AGENT_NO_RETRY_CONFIG,
 } from "./mastra/agentModelPolicy.js";
 import type { AgentWireArgs, AgentWireMessage } from "./mastra/agentWire.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -1480,12 +1480,12 @@ describe("Mastra memory adapters against the real Native addon", () => {
 
     // SQLite can store a BLOB in this legacy column. The scoped message read
     // rejects when it encounters the row while loading history as text.
-    const fixtureDb = new DatabaseSync(
+    const fixtureDb = await openSqliteInChildProcess(
       path.join(ws.workspacePath, "grimodex.db"),
     );
     const onHistoryUnavailable = vi.fn();
     try {
-      fixtureDb
+      await fixtureDb
         .prepare(
           "UPDATE chat_messages SET created_at=CAST(created_at AS BLOB) WHERE id=?",
         )
@@ -1512,7 +1512,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
       ).rejects.toThrow("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
       expect(requests).toHaveLength(5);
       expect(onHistoryUnavailable).toHaveBeenCalledTimes(1);
-      fixtureDb
+      await fixtureDb
         .prepare(
           "UPDATE chat_messages SET created_at=CAST(created_at AS TEXT) WHERE id=?",
         )
@@ -1543,7 +1543,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
           parts: [{ type: "text" as const, text: `recent ${i}` }],
         },
       }));
-      fixtureDb
+      await fixtureDb
         .prepare("UPDATE chat_messages SET created_at=? WHERE session_id=?")
         .run("2020-01-01T00:00:00.000Z", "peer");
       const older = await first.storage.listMessages({
@@ -1551,7 +1551,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         resourceId: first.resourceId,
       });
       await first.storage.saveMessages({ messages: recent });
-      fixtureDb
+      await fixtureDb
         .prepare(
           "UPDATE chat_messages SET content=CAST(content AS BLOB) WHERE id=?",
         )
@@ -1574,7 +1574,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
       ]);
       expect(onHistoryUnavailable).toHaveBeenCalledTimes(1);
     } finally {
-      fixtureDb.close();
+      await fixtureDb.close();
     }
   });
 

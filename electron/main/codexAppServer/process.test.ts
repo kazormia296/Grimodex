@@ -1,7 +1,12 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { spawn as spawnNode } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { existsSync } from "node:fs";
 import {
+  lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -17,6 +22,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { dispatchInvoke } from "../../shared/ipcContract.js";
 import { createNodeCliProcessRunner, type CliProcessRunner } from "../cliAi.js";
+import {
+  defaultSettings,
+  unsupportedSettings,
+} from "../codexChatSettingsCases.testSupport.js";
 import { createCodexAppServerManager } from "./manager.js";
 import {
   CodexAppServerProcess,
@@ -36,7 +45,12 @@ async function temporaryHomeOptions() {
   const root = await temporaryRoot();
   const sourceCodexHomeDir = path.join(root, "source-codex-home");
   await mkdir(sourceCodexHomeDir);
+  await writeFile(
+    path.join(sourceCodexHomeDir, "auth.json"),
+    JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-fake-A" }),
+  );
   return {
+    chatLaunchBaseDir: root,
     codexHomeDir: path.join(root, "isolated-codex-home"),
     sourceCodexHomeDir,
   };
@@ -262,40 +276,55 @@ describe("CodexAppServerProcess", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  async function setupFeatureListTurn() {
+  async function setupFeatureListTurn(
+    platform = nodeProcess.platform,
+    forceKillAfterMs = 1,
+  ) {
     const file = trustedFileOptions();
+    const resolveExecutable = vi.fn(file.resolveExecutable);
     const home = await temporaryHomeOptions();
     const spawn = vi.fn();
     const authorizeExecutable = vi.fn(async () => true);
-    const createProcess = vi.fn(
-      () =>
-        new CodexAppServerProcess({
-          ...file,
-          ...home,
-          authorizeExecutable,
-          forceKillAfterMs: 1,
-          spawn: spawn as never,
-        }),
-    );
+    const methods: string[] = [];
+    const createProcess = vi.fn(() => {
+      const server = new CodexAppServerProcess({
+        ...file,
+        ...home,
+        platform,
+        resolveExecutable,
+        authorizeExecutable,
+        forceKillAfterMs,
+        spawn: spawn as never,
+      });
+      const write = server.write.bind(server);
+      vi.spyOn(server, "write").mockImplementation((line) => {
+        methods.push(JSON.parse(line).method);
+        write(line);
+      });
+      return server;
+    });
     const manager = createCodexAppServerManager({
+      ...home,
+      platform,
       createProcess,
       getWorkspacePath: async () => nodeProcess.cwd(),
       threadBindings: {
-        get: vi.fn(),
+        get: vi.fn(async () => null),
         upsert: vi.fn(),
         advanceHistoryRevision: vi.fn(),
         delete: vi.fn(),
       },
     });
     const deps = { backend: null, shell: manager.handlers };
-    const startTurn = () =>
+    const startTurn = (model?: string, grimodexTurnId = "g1") =>
       dispatchInvoke(
         "codex_app_start_turn",
         {
+          model,
           projectId: "p1",
           sessionId: "s1",
           expectedWorkspacePath: nodeProcess.cwd(),
-          grimodexTurnId: "g1",
+          grimodexTurnId,
           clientUserMessageId: "user-1",
           contextPacket: "context",
           historyRevision: "r1",
@@ -305,6 +334,11 @@ describe("CodexAppServerProcess", () => {
       );
     return {
       file,
+      home,
+      config: path.join(home.sourceCodexHomeDir, "config.toml"),
+      auth: path.join(home.sourceCodexHomeDir, "auth.json"),
+      methods,
+      resolveExecutable,
       spawn,
       authorizeExecutable,
       createProcess,
@@ -313,6 +347,309 @@ describe("CodexAppServerProcess", () => {
       startTurn,
     };
   }
+
+  const unsupported = "CLI_CODEX_SETTINGS_UNSUPPORTED";
+  type Launch = Awaited<ReturnType<typeof setupFeatureListTurn>>;
+
+  async function expectLaunchReason(h: Launch, message = unsupported) {
+    const result = await h.startTurn();
+    await h.manager.dispose();
+    const content = h.methods.filter((method) =>
+      [
+        "thread/start",
+        "thread/resume",
+        "turn/start",
+        "thread/name/set",
+      ].includes(method),
+    );
+    expect(h.spawn.mock.calls.length + content.length).toBe(0);
+    expect(h.resolveExecutable).not.toHaveBeenCalled();
+    expect(h.authorizeExecutable).not.toHaveBeenCalled();
+    expect(h.file.runner.run).not.toHaveBeenCalled();
+    expect(existsSync(h.home.codexHomeDir)).toBe(false);
+    expect(result).toEqual({
+      ok: true,
+      value: {
+        status: "rejected-before-turn",
+        code: "CODEX_APP_SERVER_PRE_TURN",
+        message,
+      },
+    });
+  }
+
+  it.each(unsupportedSettings)("起動前の config の確認 %#", async (text) => {
+    const h = await setupFeatureListTurn();
+    await writeFile(h.config, text);
+    await expectLaunchReason(h);
+  });
+
+  it.each(["上限", "ディレクトリ", "UTF-8", "auth なし"])(
+    "起動前のファイルの確認: %s",
+    async (kind) => {
+      const h = await setupFeatureListTurn();
+      if (kind === "上限")
+        await writeFile(h.config, " ".repeat(1024 * 1024 + 1));
+      if (kind === "ディレクトリ") await mkdir(h.config);
+      if (kind === "UTF-8") await writeFile(h.config, Buffer.from([0xff]));
+      if (kind === "auth なし") await rm(h.auth);
+      await expectLaunchReason(
+        h,
+        kind === "auth なし" ? "CLI_CODEX_SIGN_IN_REQUIRED" : unsupported,
+      );
+    },
+  );
+
+  it.each(["win32", "darwin", "linux"] as const)(
+    "起動前の managed_config.toml の確認: %s",
+    async (platform) => {
+      const h = await setupFeatureListTurn(platform);
+      await writeFile(
+        path.join(h.home.sourceCodexHomeDir, "managed_config.toml"),
+        "",
+      );
+      if (platform === "win32") return expectLaunchReason(h);
+      h.authorizeExecutable.mockResolvedValue(false);
+      await h.startTurn();
+      expect(h.authorizeExecutable).toHaveBeenCalledOnce();
+      await h.manager.dispose();
+    },
+  );
+
+  it.each(defaultSettings)("起動前の既定の指定 %#", async (text) => {
+    const h = await setupFeatureListTurn();
+    if (text) await writeFile(h.config, text);
+    h.authorizeExecutable.mockResolvedValue(false);
+    await h.startTurn();
+    expect(h.authorizeExecutable).toHaveBeenCalledOnce();
+    await h.manager.dispose();
+  });
+
+  it("起動前の確認中に dispose した時は停止の理由を返す", async () => {
+    const getConfiguredExecutable = vi.fn(async () => null);
+    const server = new CodexAppServerProcess({
+      ...(await temporaryHomeOptions()),
+      getConfiguredExecutable,
+    });
+    const starting = server.start();
+    await server.dispose();
+    await expect(starting).rejects.toThrow(
+      "Codex app-server process is disposed",
+    );
+    expect(getConfiguredExecutable).not.toHaveBeenCalled();
+  });
+
+  describe("利用者側に認証が無い時の隔離側の認証の写し", () => {
+    const signInRefusal = {
+      ok: true,
+      value: {
+        status: "rejected-before-turn",
+        code: "CODEX_APP_SERVER_PRE_TURN",
+        message: "CLI_CODEX_SIGN_IN_REQUIRED",
+      },
+    };
+
+    // 利用者側には auth.json を置かず、以前の起動で作った写しが隔離 home にある状態を作る。
+    async function launchWithStaleCopy() {
+      const h = await setupFeatureListTurn();
+      await rm(h.auth);
+      await mkdir(h.home.codexHomeDir, { recursive: true });
+      const copy = path.join(h.home.codexHomeDir, "auth.json");
+      return { ...h, copy };
+    }
+
+    it("写しを断る前に消し、利用者側の home は変えない", async () => {
+      const h = await launchWithStaleCopy();
+      await writeFile(h.copy, '{"copied":true}');
+      await writeFile(h.config, defaultSettings[1] ?? "");
+      const userEntries = await readdir(h.home.sourceCodexHomeDir);
+      const userConfig = await readFile(h.config, "utf8");
+
+      await expect(h.startTurn()).resolves.toEqual(signInRefusal);
+      await h.manager.dispose();
+
+      expect(existsSync(h.copy)).toBe(false);
+      expect(await readdir(h.home.sourceCodexHomeDir)).toEqual(userEntries);
+      expect(await readFile(h.config, "utf8")).toBe(userConfig);
+      expect(h.spawn).not.toHaveBeenCalled();
+      expect(h.resolveExecutable).not.toHaveBeenCalled();
+      expect(h.authorizeExecutable).not.toHaveBeenCalled();
+      expect(h.methods).toEqual([]);
+    });
+
+    it("設定で断る時は、写しに触れない", async () => {
+      const h = await launchWithStaleCopy();
+      await writeFile(h.copy, '{"copied":true}');
+      await writeFile(h.config, unsupportedSettings[0] ?? "");
+
+      await expect(h.startTurn()).resolves.toEqual({
+        ok: true,
+        value: {
+          status: "rejected-before-turn",
+          code: "CODEX_APP_SERVER_PRE_TURN",
+          message: "CLI_CODEX_SETTINGS_UNSUPPORTED",
+        },
+      });
+      await h.manager.dispose();
+
+      expect(await readFile(h.copy, "utf8")).toBe('{"copied":true}');
+      expect(h.spawn).not.toHaveBeenCalled();
+    });
+
+    it("写しを消せない時も、同じ識別子で断り、子を起動しない", async () => {
+      const h = await launchWithStaleCopy();
+      // 通常の file でないものは削除の前の確認で拒まれ、削除が例外になる。
+      await mkdir(h.copy);
+
+      await expect(h.startTurn()).resolves.toEqual(signInRefusal);
+      await h.manager.dispose();
+
+      expect((await lstat(h.copy)).isDirectory()).toBe(true);
+      expect(h.spawn).not.toHaveBeenCalled();
+      expect(h.resolveExecutable).not.toHaveBeenCalled();
+      expect(h.authorizeExecutable).not.toHaveBeenCalled();
+      expect(h.methods).toEqual([]);
+    });
+  });
+
+  it("一覧を起動する時の model の確認", async () => {
+    const h = await setupFeatureListTurn();
+    await writeFile(h.config, 'model = "-x"');
+    await expect(h.manager.listModels()).rejects.toThrow(unsupported);
+    expect(h.resolveExecutable).not.toHaveBeenCalled();
+    expect(h.spawn).not.toHaveBeenCalled();
+    await h.manager.dispose();
+  });
+
+  function useFixture(h: Launch) {
+    const fixture = fileURLToPath(
+      new URL("../../test-fixtures/fake-codex-app-server.mjs", import.meta.url),
+    );
+    h.spawn.mockImplementation(() =>
+      spawnNode(nodeProcess.execPath, [fixture], {
+        detached: nodeProcess.platform !== "win32",
+        stdio: "pipe",
+        env: {},
+      }),
+    );
+  }
+
+  it.each(["利用者側", "隔離側", "写しの条件", "承認の取消"])(
+    "起動ごとの承認と写しの確認: %s",
+    async (kind) => {
+      const h = await setupFeatureListTurn(nodeProcess.platform, 2_000);
+      useFixture(h);
+      try {
+        await h.manager.listModels();
+        expect(h.authorizeExecutable).toHaveBeenCalledOnce();
+        const copy = path.join(h.home.codexHomeDir, "auth.json");
+        const changed = JSON.stringify({
+          auth_mode: "apikey",
+          OPENAI_API_KEY: "sk-fake-B",
+        });
+        await writeFile(kind === "隔離側" ? copy : h.auth, changed);
+        if (kind === "写しの条件") {
+          await rm(copy);
+          await mkdir(copy);
+        }
+        if (kind === "承認の取消")
+          h.authorizeExecutable.mockResolvedValue(false);
+        const result = await h.startTurn();
+        const count = kind === "隔離側" ? 1 : 2;
+        expect(h.authorizeExecutable).toHaveBeenCalledTimes(count);
+        const turns = h.methods.filter((method) => method === "turn/start");
+        if (kind === "写しの条件" || kind === "承認の取消") {
+          expect(h.spawn).toHaveBeenCalledOnce();
+          expect(turns).toHaveLength(0);
+          expect(result).toMatchObject({
+            ok: true,
+            value: {
+              status: "rejected-before-turn",
+              message: `Codex App Serverとの接続に失敗しました: ${h.manager.getStatus().lastError}`,
+            },
+          });
+        } else {
+          expect(h.spawn).toHaveBeenCalledTimes(count);
+          expect(turns).toHaveLength(1);
+          expect(result).toMatchObject({
+            ok: true,
+            value: { status: "started" },
+          });
+          expect((await readFile(copy, "utf8")) === changed).toBe(true);
+        }
+      } finally {
+        await h.manager.dispose();
+      }
+    },
+  );
+
+  it("機能一覧の取得中に認証が替わった時は写しの識別で照合する", async () => {
+    const h = await setupFeatureListTurn(nodeProcess.platform, 2_000);
+    useFixture(h);
+    const original = await readFile(h.auth);
+    h.file.runner.run.mockImplementationOnce(async () => {
+      await writeFile(
+        h.auth,
+        JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-fake-B" }),
+      );
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: "apps stable true",
+        stderr: "",
+      };
+    });
+    try {
+      await expect(h.startTurn()).resolves.toMatchObject({
+        ok: true,
+        value: {
+          status: "rejected-before-turn",
+          message: "Codex App Server cannot start this turn right now.",
+        },
+      });
+      expect(h.authorizeExecutable).toHaveBeenCalledOnce();
+      expect(h.methods).toEqual(["initialize", "initialized"]);
+      const copy = await readFile(path.join(h.home.codexHomeDir, "auth.json"));
+      expect(copy.equals(original)).toBe(true);
+    } finally {
+      await h.manager.dispose();
+    }
+  });
+
+  it.each(["既定", "auth.json の期限の値", "turn の model"])(
+    "起動と再接続の確認: %s",
+    async (kind) => {
+      const h = await setupFeatureListTurn(nodeProcess.platform, 2_000);
+      const model = kind === "turn の model" ? "app" : undefined;
+      if (model) await writeFile(h.config, 'model = "-x"');
+      if (kind === "auth.json の期限の値")
+        await writeFile(h.auth, '{"expires_at":"2000-01-01T00:00:00Z"}');
+      useFixture(h);
+      try {
+        await expect(h.startTurn(model)).resolves.toMatchObject({
+          ok: true,
+          value: { status: "started" },
+        });
+        expect(h.spawn).toHaveBeenCalledOnce();
+        expect(h.methods.filter((m) => m === "turn/start")).toHaveLength(1);
+        const child = h.spawn.mock.results[0].value as ChildProcess;
+        const closed = once(child, "close");
+        child.kill();
+        await closed;
+        expect(h.manager.getStatus().state).toBe("failed");
+        h.spawn.mockClear();
+        h.resolveExecutable.mockClear();
+        await writeFile(h.config, 'model_provider = "local"');
+        await expect(h.startTurn(model, "g2")).resolves.toMatchObject({
+          ok: true,
+          value: { status: "rejected-before-turn", message: unsupported },
+        });
+        expect(h.resolveExecutable).not.toHaveBeenCalled();
+        expect(h.spawn).not.toHaveBeenCalled();
+      } finally {
+        await h.manager.dispose();
+      }
+    },
+  );
 
   it.each([
     { timing: "取得前", check: "hashFile", other: null },
@@ -566,6 +903,8 @@ describe("CodexAppServerProcess", () => {
     const spawn = vi.fn();
     const process = new CodexAppServerProcess({
       ...trustedFileOptions(),
+      ...(await temporaryHomeOptions()),
+      codexHomeDir: undefined,
       authorizeExecutable: async () => true,
       spawn: spawn as never,
     });
@@ -618,6 +957,7 @@ describe("CodexAppServerProcess", () => {
     const spawn = vi.fn((..._args: unknown[]) => child);
     const process = new CodexAppServerProcess({
       ...trustedFileOptions(),
+      chatLaunchBaseDir: root,
       codexHomeDir: isolatedCodexHome,
       sourceCodexHomeDir: sourceCodexHome,
       authorizeExecutable: async () => true,
@@ -668,6 +1008,7 @@ describe("CodexAppServerProcess", () => {
     const spawn = vi.fn();
     const process = new CodexAppServerProcess({
       ...file,
+      chatLaunchBaseDir: root,
       codexHomeDir: path.join(root, "dir-b", "codex-app-server"),
       sourceCodexHomeDir: sourceCodexHome,
       authorizeExecutable: async () => true,
@@ -696,6 +1037,7 @@ describe("CodexAppServerProcess", () => {
     const sourceCodexHome = path.join(root, "user-codex");
     const isolatedCodexHome = path.join(root, "grimodex-codex");
     await mkdir(sourceCodexHome, { recursive: true });
+    await writeFile(path.join(sourceCodexHome, "auth.json"), "{}");
     const hashFile = vi
       .fn<(_: string) => Promise<string | null>>()
       .mockResolvedValueOnce("authorized-sha256")
@@ -705,6 +1047,7 @@ describe("CodexAppServerProcess", () => {
     const process = new CodexAppServerProcess({
       ...file,
       hashFile,
+      chatLaunchBaseDir: root,
       codexHomeDir: isolatedCodexHome,
       sourceCodexHomeDir: sourceCodexHome,
       authorizeExecutable: async () => true,

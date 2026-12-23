@@ -5,6 +5,12 @@ import initSqlJs from "sql.js/dist/sql-asm.js";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import type { RelatedScenesBeginResponse } from "@/../electron/shared/relatedScenesSearchWire";
 import { sha256Hex } from "@grimodex/scan-contract";
+import {
+  aiAuditEventHash as browserAiAuditHash,
+  canonicalizeAiAuditJson,
+  compareUtf8,
+  sha256AuditHex,
+} from "./aiAuditHash";
 import type {
   GetRunReviewBundleResult,
   ReapproveAppliedProposalSkipReasonCode,
@@ -1106,30 +1112,6 @@ function canonicalizeJson(value: unknown): unknown {
   return value;
 }
 
-function compareUtf8(left: string, right: string): number {
-  const encoder = new TextEncoder();
-  const leftBytes = encoder.encode(left);
-  const rightBytes = encoder.encode(right);
-  const length = Math.min(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    const difference = leftBytes[index] - rightBytes[index];
-    if (difference !== 0) return difference;
-  }
-  return leftBytes.length - rightBytes.length;
-}
-
-function canonicalizeAiAuditJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalizeAiAuditJson);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .sort(([left], [right]) => compareUtf8(left, right))
-        .map(([key, child]) => [key, canonicalizeAiAuditJson(child)]),
-    );
-  }
-  return value;
-}
-
 function narrativeStateJson(value: unknown, label: string): string {
   const validate = (candidate: unknown, path: string): void => {
     if (
@@ -1233,16 +1215,6 @@ export function browserNarrativeStateDigest(
   return `sha256:${sha256Hex(narrativeStateJson(value, label))}`;
 }
 
-async function sha256AuditHex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(value),
-  );
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
 function enrichBrowserAiAuditPayload(
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -1300,46 +1272,6 @@ async function browserAiAuditJournalBatch(
     batchId: await sha256AuditHex(appendArgsJson),
     appendArgsJson,
   };
-}
-
-interface BrowserAiAuditHashInput {
-  scopeId: string;
-  projectId: string | null;
-  sequence: number;
-  eventId: string;
-  executionId: string;
-  operationId: string;
-  parentExecutionId: string | null;
-  pathId: string;
-  eventType: string;
-  timestamp: number;
-  recordedAt: number;
-  payloadSha256: string;
-  prevHash: string;
-}
-
-async function browserAiAuditHash(
-  input: BrowserAiAuditHashInput,
-): Promise<string> {
-  // Preserve the Rust HashInput field order exactly; JSON object insertion
-  // order is part of this private cross-runtime hash contract.
-  return sha256AuditHex(
-    JSON.stringify({
-      scopeId: input.scopeId,
-      projectId: input.projectId,
-      sequence: input.sequence,
-      eventId: input.eventId,
-      executionId: input.executionId,
-      operationId: input.operationId,
-      parentExecutionId: input.parentExecutionId,
-      pathId: input.pathId,
-      eventType: input.eventType,
-      timestamp: input.timestamp,
-      recordedAt: input.recordedAt,
-      payloadSha256: input.payloadSha256,
-      prevHash: input.prevHash,
-    }),
-  );
 }
 
 function browserTableColumns(db: Database, table: string): string[] {

@@ -7,6 +7,7 @@ import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { DocumentKey } from "../document/documentKey";
 import {
+  assertInlineAiPhaseReadable,
   blockHiddenNoteNow,
   InlineAiPhaseBodyBlockedError,
   isInlineAiPhaseBodyBlocked,
@@ -74,6 +75,8 @@ export async function inferMentionRoles(
   let responseText: string;
   try {
     const ov = resolveRoleSendOverride("beat_role");
+    await assertInlineAiPhaseReadable(documentKey);
+    if (isDocumentCurrent && !isDocumentCurrent()) return [];
     const result = await sendChatMessageWithThinking(
       [{ role: "user", content: prompt }],
       {

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import i18next from "i18next";
 import { toast } from "sonner";
 import { isVersionConflictError } from "@/lib/versionConflict";
+import { CodexEntryWriteUnverifiedError } from "@/features/codex/entryExclusion";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
@@ -369,6 +370,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     let keepEntry = false;
     let droppedByConflict = false;
     let noticeHandled = false;
+    let unverified = false;
     try {
       await runTrackedHistoryReplay(cmd.undo);
     } catch (err) {
@@ -390,6 +392,8 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         // closure reachable so the user can retry with its retained requestId.
         keepEntry = true;
         throw err;
+      } else if (err instanceof CodexEntryWriteUnverifiedError) {
+        unverified = true;
       } else {
         get().clear();
         markHistoryCleared(err, cmd);
@@ -401,7 +405,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         if (keepEntry) {
           return { ...state, isReplaying: false };
         }
-        if (versionConflict || contentAdded) {
+        if (versionConflict || contentAdded || unverified) {
           if (versionConflict && cmd.retainOnVersionConflict) {
             // 残る段でも、再生中に外の書込みが先に除いていれば無くなっている。
             droppedByConflict = !state.past.includes(cmd);
@@ -462,6 +466,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     let droppedByConflict = false;
     let noticeHandled = false;
     let dropLaterRedo = false;
+    let unverified = false;
     try {
       await runTrackedHistoryReplay(cmd.redo);
     } catch (err) {
@@ -484,6 +489,8 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         // request identity captured by this history command.
         keepEntry = true;
         throw err;
+      } else if (err instanceof CodexEntryWriteUnverifiedError) {
+        unverified = true;
       } else {
         get().clear();
         markHistoryCleared(err, cmd);
@@ -495,7 +502,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         if (keepEntry) {
           return { ...state, isReplaying: false };
         }
-        if (versionConflict || contentAdded) {
+        if (versionConflict || contentAdded || unverified) {
           if (versionConflict && cmd.retainOnVersionConflict) {
             droppedByConflict = !state.future.includes(cmd);
             return { ...state, isReplaying: false };

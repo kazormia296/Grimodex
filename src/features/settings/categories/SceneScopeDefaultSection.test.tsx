@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import {
+  act,
   cleanup,
+  within,
   fireEvent,
   render,
   screen,
@@ -53,6 +55,117 @@ function renderSection() {
     />,
   );
 }
+
+describe("applying the saved project default", () => {
+  async function open(markers: Record<string, string>, target = "unset") {
+    h.invoke.mockReset();
+    useTreeStore.setState({
+      nodes: Object.keys(markers).map((id) => ({
+        id,
+        projectId: "project-1",
+        nodeType: "scene",
+      })),
+    } as never);
+    route({
+      narrative_scope_project_default_read: () => ({
+        ...NONE,
+        version: 1,
+        default: {
+          state: "set",
+          queryIdentity: MAIN,
+          materialConstraint: MAIN,
+        },
+      }),
+      narrative_scene_scope_read: ({ sceneId }: { sceneId: string }) => ({
+        registry: {},
+        binding: {
+          projectId: "project-1",
+          sceneId,
+          version: 1,
+          compatibilityMarker: markers[sceneId],
+        },
+      }),
+      narrative_scene_scope_update: () => ({}),
+    });
+    await act(async () => {
+      renderSection();
+    });
+    expect(
+      screen.queryByTestId("scope-default-apply-unset-warning"),
+    ).toBeNull();
+    await click(screen.getByTestId(`scope-default-apply-${target}`));
+  }
+
+  async function click(button: HTMLElement) {
+    await act(async () => {
+      fireEvent.click(button);
+    });
+  }
+
+  it("shows only the unset warning for unset scenes", async () => {
+    await open({ a: "unknown" });
+    const confirm = screen.getByTestId("scope-default-apply-confirm");
+    expect(
+      within(confirm).queryByTestId("scope-default-apply-unset-warning")
+        ?.textContent,
+    ).toBe("editor.sceneDetail.scopeApplyUnsetWarning");
+    expect(confirm.textContent).not.toContain(
+      "editor.sceneDetail.scopeApplyLegacyWarning",
+    );
+  });
+
+  it("shows only the earlier scene warning for earlier scenes", async () => {
+    await open({ a: "legacy-absent" }, "legacy");
+    const confirm = screen.getByTestId("scope-default-apply-confirm");
+    expect(confirm.textContent).toContain(
+      "editor.sceneDetail.scopeApplyLegacyWarning",
+    );
+    expect(confirm.textContent).not.toContain(
+      "editor.sceneDetail.scopeApplyUnsetWarning",
+    );
+    expect(
+      screen.queryByTestId("scope-default-apply-unset-warning"),
+    ).toBeNull();
+  });
+
+  it("does not ask for confirmation when no scenes match", async () => {
+    await open({ a: "explicit" });
+    expect(screen.getByTestId("scope-default-apply-message").textContent).toBe(
+      "settings.project.sceneScopeApplyNone",
+    );
+    expect(screen.queryByTestId("scope-default-apply-confirm")).toBeNull();
+    expect(
+      screen.queryByTestId("scope-default-apply-unset-warning"),
+    ).toBeNull();
+  });
+
+  it("writes the main line only to unset scenes after confirmation", async () => {
+    const writes = () =>
+      h.invoke.mock.calls
+        .filter(([command]) => command === "narrative_scene_scope_update")
+        .map(([, args]) => args.payload);
+    await open({ a: "unknown", b: "explicit", c: "unknown" });
+    expect(writes()).toHaveLength(0);
+    await click(screen.getByText("common.cancel"));
+    expect(screen.queryByTestId("scope-default-apply-confirm")).toBeNull();
+    expect(writes()).toHaveLength(0);
+    await click(screen.getByTestId("scope-default-apply-unset"));
+    await click(screen.getByTestId("scope-default-apply-run"));
+    expect(screen.getByTestId("scope-default-apply-message").textContent).toBe(
+      "settings.project.sceneScopeApplyResult",
+    );
+    expect(writes()).toMatchObject(
+      ["a", "c"].map((sceneId) => ({
+        sceneId,
+        scope: {
+          compatibilityMarker: "explicit",
+          queryIdentity: MAIN,
+          materialConstraint: MAIN,
+        },
+      })),
+    );
+  });
+});
 
 describe("設定 > プロジェクトの Scope の既定（DR-SDEF-29）", () => {
   it("saves the main line with baseVersion 0 through the typed command only", async () => {

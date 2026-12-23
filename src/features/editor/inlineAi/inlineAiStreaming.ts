@@ -4,12 +4,16 @@ import {
   aiPolicyStopText,
   isAiFeatureBlockedByPolicy,
 } from "@/features/ai-policy/policyGuard";
+import { readInlineAiBodySources } from "./inlineAiBodySources";
 import {
+  assertInlineAiBodySourcesReadable,
   assertInlineAiNoteCanSend,
+  assertInlineAiPhaseReadable,
   assertInlineAiPromptCanSend,
   blockHiddenNoteNow,
   inlineAiPromptDocument,
   InlineAiPhaseBodyBlockedError,
+  isInlineAiBodySourceBlocked,
   isInlineAiPhaseBodyBlocked,
 } from "./inlineAiPhaseBody";
 import {
@@ -353,6 +357,7 @@ export async function sendInlineAiStream(
     });
   };
   const documentKey = inlineAiPromptDocument(messages);
+  const hasBodySources = readInlineAiBodySources(messages[0])?.length;
   try {
     signal?.throwIfAborted();
     if (
@@ -362,6 +367,12 @@ export async function sendInlineAiStream(
       await assertInlineAiNoteCanSend(documentKey.id);
       signal?.throwIfAborted();
     }
+    if (hasBodySources) {
+      await assertInlineAiBodySourcesReadable(messages[0]);
+      signal?.throwIfAborted();
+    }
+    await assertInlineAiPhaseReadable(documentKey);
+    signal?.throwIfAborted();
     assertInlineAiPromptCanSend(messages, requireBinding);
   } catch (error) {
     try {
@@ -375,10 +386,14 @@ export async function sendInlineAiStream(
   const bodyBlocked = Symbol("項目の本文の送出を拒否");
   let blockedReason: string | undefined;
   const dispatch =
-    signal || documentKey || requireBinding
+    signal || documentKey || requireBinding || hasBodySources
       ? invoke<void | typeof bodyBlocked>("send_inline_ai_stream", args, {
           allow: () => {
-            if (signal?.aborted || isInlineAiPhaseBodyBlocked(documentKey))
+            if (
+              signal?.aborted ||
+              isInlineAiPhaseBodyBlocked(documentKey) ||
+              isInlineAiBodySourceBlocked(messages[0])
+            )
               return false;
             if (
               documentKey?.kind === "tree" &&

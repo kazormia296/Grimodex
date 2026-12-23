@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -11,6 +10,7 @@ import {
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { readResumeCurrent } from "./agentRunResumeNow.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 type NativeBackend = NapiBackendLike &
   Required<
@@ -63,8 +63,8 @@ const body = JSON.stringify({
 });
 
 /**
- * Native が開く DB を同じ process の `node:sqlite` で開閉すると SIGBUS で落ちることがあるため、
- * fixture の文は記録しておき、別 process（`node:sqlite`）で 1 つの transaction として流す
+ * Native が開く DB を同じ process の SQLite で開閉すると SIGBUS で落ちることがあるため、
+ * fixture の文は記録しておき、別 process で開く helper で 1 つの transaction として流す
  * （`mastraReadParity.pipeline.spec.ts` の `insertSeedFromAnotherProcess` と同じ流儀）。
  */
 type FixtureDb = {
@@ -73,7 +73,7 @@ type FixtureDb = {
   };
 };
 
-function writeFixture(file: string, write: (db: FixtureDb) => void) {
+async function writeFixture(file: string, write: (db: FixtureDb) => void) {
   const statements: Array<{
     sql: string;
     params: Array<string | number | null>;
@@ -85,23 +85,15 @@ function writeFixture(file: string, write: (db: FixtureDb) => void) {
       },
     }),
   });
-  execFileSync(
-    process.execPath,
-    [
-      "--no-warnings",
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-       const db = new DatabaseSync(process.argv[1]);
-       db.exec("PRAGMA busy_timeout = 10000");
-       db.exec("BEGIN");
-       for (const { sql, params } of JSON.parse(process.argv[2])) db.prepare(sql).run(...params);
-       db.exec("COMMIT");
-       db.close();`,
-      file,
-      JSON.stringify(statements),
-    ],
-    { stdio: "pipe" },
-  );
+  const db = await openSqliteInChildProcess(file);
+  try {
+    await db.exec("BEGIN");
+    for (const { sql, params } of statements)
+      await db.prepare(sql).run(...params);
+    await db.exec("COMMIT");
+  } finally {
+    await db.close();
+  }
 }
 
 function seedProject(
@@ -161,7 +153,7 @@ async function openFixture(seed: (db: FixtureDb) => void) {
     ),
   ) as { path: string };
   const file = path.join(workspacePath, "grimodex.db");
-  writeFixture(file, seed);
+  await writeFixture(file, seed);
   const gate = await createProfileEgressGate(backend);
   const opened = await backend.openWorkspace(workspacePath);
   expect(["ready", "migrated"]).toContain(JSON.parse(opened).status);
@@ -296,7 +288,7 @@ it("Native の現在値は project ごとに限定し、非公開本文を中立
     },
   });
 
-  writeFixture(own.file, (db) => {
+  await writeFixture(own.file, (db) => {
     db.prepare("UPDATE codex_entries SET version = ? WHERE id = ?").run(
       3,
       entryId,
@@ -315,7 +307,7 @@ it("Native の現在値は project ごとに限定し、非公開本文を中立
       sceneTimeIndex: { readingOrder: new Map() },
     },
   });
-  writeFixture(own.file, (db) => {
+  await writeFixture(own.file, (db) => {
     db.prepare("DELETE FROM codex_entries WHERE id = ?").run(entryId);
   });
   expect(
@@ -354,7 +346,7 @@ it("Native は削除した露出項目のゴミ箱の可視性を再開判定に
       insert.run(`${entryId}-${suffix}`, ownProject, privateText, body);
     }
   });
-  writeFixture(own.file, (db) => {
+  await writeFixture(own.file, (db) => {
     const remove = db.prepare("DELETE FROM codex_entries WHERE id = ?");
     const trash = db.prepare(
       `INSERT INTO trash_items

@@ -1182,6 +1182,87 @@ describe("createAutoSave", () => {
       unregister();
     }
   });
+
+  it("前倒しの結果の口は、その前倒しの保存だけに渡る", async () => {
+    const saveFn = vi
+      .fn(async () => {})
+      .mockRejectedValueOnce(new SaveDeferredError());
+    const autoSave = createAutoSave(saveFn, 2000);
+    const unregister = registerAutoSaveForQuiesce(autoSave);
+    const reportPersisted = vi.fn();
+    try {
+      autoSave.schedule();
+      const prepared = autoSave.prepare(
+        () => true,
+        () => true,
+        reportPersisted,
+      );
+      expect(await prepared).toBe("deferred");
+      await vi.advanceTimersByTimeAsync(SAVE_DEFER_RETRY_MS);
+      expect(saveFn.mock.calls).toStrictEqual([
+        [
+          {
+            background: true,
+            canSaveBeforeInlineAi: expect.any(Function),
+            reportPersisted,
+          },
+        ],
+        [{ background: true }],
+      ]);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("走っている保存に合流した前倒しは、その保存に口を渡さない", async () => {
+    let dirty = true;
+    const saveFn = vi.fn(async () => {
+      dirty = false;
+    });
+    const autoSave = createAutoSave(saveFn, 2000);
+    const unregister = registerAutoSaveForQuiesce(autoSave);
+    const reportPersisted = vi.fn();
+    try {
+      autoSave.schedule();
+      const isDirty = () => dirty;
+      const canSave = () => true;
+      const first = autoSave.prepare(isDirty, canSave);
+      const joined = autoSave.prepare(isDirty, canSave, reportPersisted);
+      expect(await Promise.all([first, joined])).toEqual(["done", "done"]);
+      expect(saveFn.mock.calls).toStrictEqual([
+        [{ background: true, canSaveBeforeInlineAi: expect.any(Function) }],
+      ]);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("口を渡さない前倒し・予約・flush の option は今の形のまま", async () => {
+    let dirty = true;
+    const saveFn = vi.fn(async () => {
+      dirty = false;
+    });
+    const autoSave = createAutoSave(saveFn, 2000);
+    const unregister = registerAutoSaveForQuiesce(autoSave);
+    try {
+      autoSave.schedule();
+      await autoSave.prepare(
+        () => dirty,
+        () => true,
+      );
+      autoSave.schedule();
+      await vi.advanceTimersByTimeAsync(2000);
+      autoSave.schedule();
+      await autoSave.flush();
+      expect(saveFn.mock.calls).toStrictEqual([
+        [{ background: true, canSaveBeforeInlineAi: expect.any(Function) }],
+        [{ background: true }],
+        [],
+      ]);
+    } finally {
+      unregister();
+    }
+  });
 });
 
 describe("flushAllAutoSaves (workspace 切替前 quiesce)", () => {

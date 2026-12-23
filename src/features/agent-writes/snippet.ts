@@ -12,7 +12,13 @@ import {
 import { markCodexContentAsAi } from "./codex";
 import { pushCommittedWriteHistory } from "./committedWriteHistory";
 import { snippetStickyKeys } from "@/features/editor/stickies/ownerStickyMemory";
-import type { Snippet } from "@/features/snippets/api";
+import { getSnippet, type Snippet } from "@/features/snippets/api";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+  type MutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import {
   createCanonicalWriteContext,
   type CanonicalWriteAuthorityOptions,
@@ -42,11 +48,17 @@ interface AgentWriteResult {
   undoJournalId: string;
 }
 
+type SnippetWriteResult =
+  | Snippet
+  | (Pick<Snippet, "id" | "title"> &
+      Pick<AgentWriteResult, "version" | "changeEventUid">);
+
 export async function projectSnippetWrite(
   projectId: string,
   entityId: string,
   journalId: string,
   isCurrent?: () => boolean,
+  authority?: MutationAuthority,
 ): Promise<Snippet | undefined> {
   if (isCurrent && !isCurrent()) return;
   const registerUndo = () => {
@@ -73,11 +85,47 @@ export async function projectSnippetWrite(
       isCurrent ? { afterWrite: isCurrent, propagateError: true } : undefined,
     );
   if (isCurrent && !isCurrent()) return;
-  const entry = useSnippetStore
-    .getState()
-    .entries.find((item) => item.id === entityId);
-  if (!isCurrent && entry) registerUndo();
+  if (isCurrent) {
+    return useSnippetStore
+      .getState()
+      .entries.find((item) => item.id === entityId);
+  }
+  const replaying = useGlobalHistoryStore.getState().isReplaying;
+  if (authority && !isCurrentMutationAuthority(authority)) return;
+  let entry: Snippet | undefined;
+  try {
+    entry = await getSnippet(projectId, entityId);
+    if (!entry) return;
+  } catch {
+    // 読みの失敗時も確定した記録を使う。
+  }
+  if (authority && !isCurrentMutationAuthority(authority)) return;
+  if (!replaying) registerUndo();
   return entry;
+}
+
+const TURN_STOPPED = Symbol("turn-stopped");
+type TurnGuard = { shouldAbort(): boolean; assertCurrent(): void };
+
+function dispatchGuard(turn?: TurnGuard) {
+  if (!turn) return;
+  let stopped: { error: unknown } | undefined;
+  return {
+    allow() {
+      try {
+        if (!turn.shouldAbort()) return true;
+        turn.assertCurrent();
+      } catch (error) {
+        stopped = { error };
+      }
+      return false;
+    },
+    cancelledValue: TURN_STOPPED,
+    failure: () =>
+      stopped
+        ? stopped.error
+        : new Error("agent tool mutation authority changed"),
+  } as const;
 }
 
 export async function agentCreateSnippet(
@@ -91,7 +139,8 @@ export async function agentCreateSnippet(
     | "executionId"
     | "mainOwnedProvenanceId"
   >,
-): Promise<Snippet> {
+  turnGuard?: TurnGuard,
+): Promise<SnippetWriteResult> {
   if (blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
   }
@@ -132,8 +181,11 @@ export async function agentCreateSnippet(
     },
   );
 
-  const write = async (): Promise<Snippet> => {
-    const result = await invoke<AgentWriteResult>("agent_snippet_create", {
+  const guard = dispatchGuard(turnGuard);
+  type WriteOutcome = SnippetWriteResult | typeof TURN_STOPPED;
+  const write = async (): Promise<WriteOutcome> => {
+    const scope = captureMutationAuthority(projectId, getCurrentProjectId);
+    const args = {
       payload: {
         ...authorityContext,
         requestId: input.requestId,
@@ -149,33 +201,52 @@ export async function agentCreateSnippet(
         traceId: input.traceId ?? null,
         authorshipSpans,
       },
-    });
+    };
+    const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+      "agent_snippet_create",
+      args,
+      ...(guard ? [guard] : []),
+    );
+    if (result === TURN_STOPPED) return result;
 
     const entry = await projectSnippetWrite(
       projectId,
       result.entityId,
       result.undoJournalId,
+      undefined,
+      scope,
     );
-    if (!entry) {
-      throw new Error(
-        `Created snippet ${result.entityId} not found after reload`,
-      );
-    }
-    return entry;
+    return (
+      entry ?? {
+        id: result.entityId,
+        title: input.title,
+        version: result.version,
+        changeEventUid: result.changeEventUid,
+      }
+    );
   };
-  if (input.content !== undefined) {
-    return runOrdinaryTimelapseBodyReplacement(
-      {
-        projectId,
-        documentIdentity: {
+  const options = guard
+    ? { didCommit: (value: WriteOutcome) => value !== TURN_STOPPED }
+    : undefined;
+  const outcome =
+    input.content !== undefined
+      ? await runOrdinaryTimelapseBodyReplacement(
+          {
+            projectId,
+            documentIdentity: {
+              projectId,
+              domain: "snippet",
+              entityType: "snippet",
+              entityId: snippetId,
+            },
+          },
+          { commit: write, project: async (entry) => entry, ...options },
+        )
+      : await runOrdinaryTimelapseMutation(
           projectId,
-          domain: "snippet",
-          entityType: "snippet",
-          entityId: snippetId,
-        },
-      },
-      { commit: write, project: async (entry) => entry },
-    );
-  }
-  return runOrdinaryTimelapseMutation(projectId, write);
+          write,
+          ...(options ? [options] : []),
+        );
+  if (outcome === TURN_STOPPED) throw guard!.failure();
+  return outcome;
 }
