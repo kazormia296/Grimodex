@@ -595,6 +595,7 @@ export async function resumeAgentRun(
           sceneOrigin: { activeSceneId, effectiveSceneId },
           tokenBudget,
           initialIrCounts: continuation?.ir,
+          shouldAbortTurn,
           assertTurnAuthority,
         });
         const handleAskUserTool = createAskUserToolHandler({
