@@ -19,15 +19,18 @@ import {
   processExternalEventsForTest,
   stopExternalWriteFeed,
 } from "@/features/concurrency/externalWriteFeed";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { reloadProjectData } from "@/features/project/reloadProjectData";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { debugLog } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
 import { seedWritableProject } from "@/test-utils/writableProject";
+import { beginBeatStream } from "../beat/insertBeatStream";
 import { documentKeyForEditor } from "../document/documentKey";
 import {
   _resetDocumentSaveCoordinatorForTests,
+  acquireExclusiveDocumentMutationLease,
   runCoordinatedDocumentSave,
 } from "../document/documentSaveCoordinator";
 import { useEditorSessionStore } from "../editorSessionStore";
@@ -48,6 +51,7 @@ const h = vi.hoisted(() => ({
       typeof import("@/features/agent-writes/prose").loadLatestProposedProse
     >(),
   propose: vi.fn(),
+  discard: vi.fn(),
   grid: "",
   reorder: false,
 }));
@@ -58,7 +62,7 @@ vi.mock("@/features/agent-writes/prose", () => ({
   agentProposeSceneBody: h.propose,
   loadProposedProseById: h.read,
   loadLatestProposedProse: h.latest,
-  agentDiscardProseStage: vi.fn(),
+  agentDiscardProseStage: h.discard,
 }));
 vi.mock("@/features/agent-writes/proseDeferral", () => ({
   isProseDeferred: async () => false,
@@ -150,14 +154,14 @@ function saving() {
     fail: () => act(async () => task.reject(new Error("save"))),
   };
 }
-function split() {
+function split(secondary = "a") {
   vi.mocked(repairTabGroups).mockImplementation((_prev, next) => next);
   const tab = { nodeId: "a", isPreview: false, contentType: "scene" } as const;
   useTabStore.setState({
     tabs: [tab],
-    secondaryTabs: [tab],
+    secondaryTabs: [{ ...tab, nodeId: secondary }],
     activeTabId: "a",
-    secondaryActiveTabId: "a",
+    secondaryActiveTabId: secondary,
     secondaryGroupOpen: true,
     activeGroupIndex: 0,
   });
@@ -250,6 +254,7 @@ beforeEach(() => {
       : null;
   });
   h.propose.mockReset();
+  h.discard.mockReset();
   vi.mocked(toast.error).mockReset();
   return useInlineAiStore.subscribe((next, previous) => {
     if (
@@ -263,6 +268,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   _resetDocumentSaveCoordinatorForTests();
+  useExternalWriteStore.getState().clear();
   for (const editor of editors.splice(0)) editor.destroy();
   stopExternalWriteFeed();
   for (const id of rows.keys()) setAutoApplyUnapplied(id, false);
@@ -322,6 +328,42 @@ it("あとでを選んだ行は開き直した時に先頭で表示する", asyn
   await pane.reject();
   expect(ai().stagingId).toBe("two");
 });
+
+it.each(["初読前", "再読中"])(
+  "分割の相手が%sに枠を使ったら、空いた後に DB だけの提案を一度表示する",
+  async (when) => {
+    split("b");
+    const task = saving();
+    const left = open("a", 0);
+    const reading = wait();
+    const db = row("db", "b");
+    const reads = () => h.latest.mock.calls.filter(([id]) => id === "b").length;
+    h.latest.mockImplementation(async (scene) => {
+      if (scene !== "b") return null;
+      if (reads() === 2) await reading.promise;
+      return db;
+    });
+    if (when === "初読前") await arrive("one");
+    const right = open("b", 1);
+    await tick();
+    const before = when === "初読前" ? 0 : 2;
+    expect(reads()).toBe(before);
+    if (when === "再読中") await arrive("one");
+    await act(async () => reading.resolve());
+    expect(state().pending?.stagingId).toBe("one");
+    await task.done();
+    expect(shown).toEqual(["one"]);
+    expect(ai().activeEditor).toBe(left.editor);
+    await left.reject();
+    await right.change();
+    expect(shown).toEqual(["one", "db"]);
+    expect(ai().activeEditor).toBe(right.editor);
+    expect(right.editor.view.dom.textContent).toBe("本文db");
+    expect(left.editor.view.dom.textContent).toBe("本文");
+    // 一度の表示に、初読と enqueue 直前の照合が各一回。
+    expect(reads()).toBe(before + 2);
+  },
+);
 
 it("開いていない場面への到着中も準備を続ける", async () => {
   const task = saving();
@@ -450,6 +492,164 @@ it("同じ場面で二回拒否されたら打鍵でも表示を止め、開き�
   expect(shown).toEqual(["two"]);
 });
 
+it("二回の保存拒否で先頭を残して枠を譲り、別の場面の画面に表示する", async () => {
+  split("b");
+  const task = saving();
+  const left = open("a", 0);
+  const right = open("b", 1);
+  await arrive("one");
+  await task.fail();
+  const second = saving();
+  await arrive("two");
+  await arrive("three");
+  await arrive("other", "b");
+  expect(state().pending?.stagingId).toBe("two");
+  expect(shown).toEqual([]);
+  await second.fail();
+  expect(gate()?.paused).toBe(true);
+  expect(state().pending).toBeNull();
+  expect(queue()).toEqual(["two", "three"]);
+  expect(h.discard).not.toHaveBeenCalled();
+  expect(shown).toEqual(["other"]);
+  expect(ai().activeEditor).toBe(right.editor);
+  expect(right.editor.view.dom.textContent).toBe("本文other");
+  expect(left.editor.view.dom.textContent).toBe("本文");
+  await arrive("two");
+  await right.reject();
+  act(() => dirty(false));
+  await tick();
+  expect(queue()).toEqual(["two", "three"]);
+  expect(shown).toEqual(["other"]);
+  expect(notices()).toEqual([i18next.t(first), i18next.t(paused)]);
+  h.read.mockClear();
+  await left.reopen();
+  expect(h.read).toHaveBeenCalledExactlyOnceWith("two", {
+    projectId: getCurrentProjectId(),
+    sceneId: "a",
+  });
+  expect(ai().activeEditor).toBe(left.editor);
+  await left.reject();
+  expect(shown).toEqual(["other", "two", "three"]);
+  expect(queue()).toEqual([]);
+});
+
+it.each(["帯", "変換", "保存", "ビート", "並べ替え", "排他"])(
+  "保存待ちの期限後、%sが片付いたら先頭を一度だけ照合して表示する",
+  async (reason) => {
+    const task = wait();
+    const saved = runCoordinatedDocumentSave(key, () => task.promise);
+    const pane = open();
+    await arrive("one");
+    h.read.mockClear();
+    await tick(6_000);
+    const finishSave = async () => {
+      task.resolve();
+      await saved;
+    };
+    const composing = vi.spyOn(pane.editor.view, "composing", "get");
+    const endBeat = reason === "ビート" && beginBeatStream(pane.editor);
+    const lease =
+      reason === "排他" && acquireExclusiveDocumentMutationLease(key);
+    if (reason === "変換") composing.mockReturnValue(true);
+    if (reason === "並べ替え") h.reorder = true;
+    if (reason === "帯") {
+      act(() => dirty());
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: "a",
+        domain: "editor",
+        opType: "scene.update",
+        entityId: "a",
+      });
+    }
+    if (reason !== "保存") await act(finishSave);
+    await tick(3_999);
+    expect(notices()).toEqual([]);
+    await tick(1);
+    expect(notices()).toEqual([i18next.t(first)]);
+    expect(state().pending).toBeNull();
+    expect(queue()).toEqual(["one"]);
+    if (reason === "帯") act(() => dirty(false));
+    await pane.change();
+    expect(h.read).not.toHaveBeenCalled();
+    expect(shown).toEqual([]);
+    await act(async () => {
+      if (reason === "保存") await finishSave();
+      if (reason === "帯") useExternalWriteStore.getState().shiftConflict(key);
+      if (reason === "変換") {
+        composing.mockReturnValue(false);
+        pane.editor.view.dom.dispatchEvent(new Event("compositionend"));
+      }
+      if (endBeat) endBeat();
+      if (lease) lease.release();
+      if (reason === "並べ替え") {
+        h.reorder = false;
+        pane.editor.view.dispatch(pane.editor.state.tr);
+      }
+    });
+    await tick();
+    expect(h.read).toHaveBeenCalledExactlyOnceWith("one", {
+      projectId: getCurrentProjectId(),
+      sceneId: "a",
+    });
+    expect(shown).toEqual(["one"]);
+    expect(gate()?.streak).toBe(0);
+    expect(queue()).toEqual([]);
+    expect(h.save).not.toHaveBeenCalled();
+    expect(notices()).toEqual([i18next.t(first)]);
+  },
+);
+
+it("期限後に保存済みになっても proposed でなくなった先頭は表示しない", async () => {
+  const task = saving();
+  const pane = open();
+  await arrive("one");
+  await tick(10_000);
+  h.read.mockClear();
+  await pane.change();
+  expect(h.read).not.toHaveBeenCalled();
+  rows.delete("one");
+  await task.done();
+  await tick();
+  expect(h.read).toHaveBeenCalledExactlyOnceWith("one", {
+    projectId: getCurrentProjectId(),
+    sceneId: "a",
+  });
+  expect(queue()).toEqual([]);
+  expect(shown).toEqual([]);
+  expect(h.save).toHaveBeenCalledOnce();
+  expect(notices()).toEqual([i18next.t(first)]);
+  expect(gate()?.streak).toBe(1);
+});
+
+it.each([false, true])(
+  "期限をまたいだ並べ替えの後、置換は元の本文にだけ出す（変更 %s）",
+  async (moved) => {
+    const task = wait();
+    const saved = runCoordinatedDocumentSave(key, () => task.promise);
+    const pane = open();
+    await arrive("one", "a", {
+      ...row("one"),
+      mode: "replace",
+      replaceFrom: 1,
+      replaceTo: 2,
+    });
+    h.reorder = true;
+    await act(async () => {
+      task.resolve();
+      await saved;
+    });
+    await tick(10_000);
+    if (moved) act(() => void pane.editor.commands.insertContentAt(1, "字"));
+    h.reorder = false;
+    await pane.change();
+    expect(shown).toEqual(moved ? [] : ["one"]);
+    expect(state().pending).toBeNull();
+    expect(isAutoApplyUnapplied("one")).toBe(moved);
+    expect(notices()).toEqual([i18next.t(first)]);
+  },
+);
+
 it.each([9_999, 10_000])(
   "別の保存が %i ms 続いた時も最初からの期限を使う",
   async (ms) => {
@@ -459,6 +659,16 @@ it.each([9_999, 10_000])(
     await arrive("one");
     await tick(ms);
     const atDeadline = notices();
+    // 保存の決着で始まる再照合が返る前に後続が届く。
+    const checking = wait();
+    if (ms === 10_000) {
+      expect(queue()).toEqual(["one"]);
+      h.read.mockClear();
+      h.read.mockImplementationOnce(async () => {
+        await checking.promise;
+        return row("one");
+      });
+    }
     await act(async () => {
       task.resolve();
       await saved;
@@ -466,7 +676,13 @@ it.each([9_999, 10_000])(
     expect(atDeadline).toEqual(ms === 10_000 ? [i18next.t(first)] : []);
     if (ms === 10_000) {
       expect(queue()).toEqual(["one"]);
+      expect(h.read).toHaveBeenCalledExactlyOnceWith("one", {
+        projectId: getCurrentProjectId(),
+        sceneId: "a",
+      });
       await arrive("two");
+      await act(async () => checking.resolve());
+      expect(isAutoApplyUnapplied("one")).toBe(true);
       expect(shown).toEqual(["two"]);
     } else {
       await tick(1);

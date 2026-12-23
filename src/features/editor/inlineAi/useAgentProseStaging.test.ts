@@ -659,8 +659,21 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     transaction();
     await vi.advanceTimersByTimeAsync(0);
     // 再描画しない mock なので、同じ effect が一度だけ空の枠を照合する。
-    expect(h.reads.slice(expired)).toMatchObject([
-      { pending: null, reproposalHold: before.reproposalHold },
+    expect(h.reads.slice(expired)).toEqual([
+      {
+        ...before,
+        pending: null,
+        queue: { [proposal.sceneId]: [proposal] },
+        queueVersion: before.queueVersion + 3,
+        gate: {
+          [proposal.sceneId]: {
+            hidden: new Set(),
+            waiting: proposal.stagingId,
+            paused: false,
+            streak: 1,
+          },
+        },
+      },
     ]);
     expect(h.saveDocument).toHaveBeenCalledTimes(1);
     expect(diffApi.showProvidedText).not.toHaveBeenCalled();

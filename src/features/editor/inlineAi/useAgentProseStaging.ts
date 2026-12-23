@@ -38,9 +38,13 @@ import {
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
-import { documentKeyForEditor } from "@/features/editor/document/documentKey";
+import {
+  documentKeyForEditor,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
 import {
   awaitCoordinatedDocumentMutationsForDocuments,
+  currentDocumentMutationSettled,
   DocumentQuiescenceLimitError,
   hasPendingCoordinatedDocumentMutation,
   isExclusiveDocumentLeaseActive,
@@ -59,7 +63,10 @@ import {
 } from "@/hooks/useAutoSave";
 import { useTabStore, type GroupIndex } from "@/features/editor/tabStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
-import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -100,6 +107,31 @@ function pendingOccupied() {
     (sceneOpen(pending.sceneId) ||
       useInlineAiStore.getState().stagingId === pending.stagingId)
   );
+}
+
+// 帯中も直接保存で確定した同じ稿の予約だけを除き、失敗や保持は数える。
+function hasUnsavedProse(key: DocumentKey, dedicated: boolean) {
+  return (
+    useEditorSessionStore.getState().isDocumentDirty(key) ||
+    hasPendingOrFailedAutoSaveForDocument(key, dedicated)
+  );
+}
+
+function replacementBaseMoved(
+  editor: Editor,
+  base: ProseMirrorNode | null,
+  isSplit: boolean,
+) {
+  return (
+    base !== null &&
+    !(isSplit
+      ? areSplitInlineAiDocumentsEqual(editor.state.doc, base)
+      : editor.state.doc.eq(base))
+  );
+}
+
+function warnLoadFailure(error: unknown) {
+  debugLog.warn("proseStaging", "proposal 再ロードに失敗", errorDetail(error));
 }
 
 function discard(proposal: PendingProseProposal) {
@@ -183,6 +215,7 @@ export function useAgentProseStaging(
   const shownRef = useRef<PendingProseProposal | null>(null);
   const decidedRef = useRef<PendingProseProposal | null>(null);
   const promoting = useRef(false);
+  const blockedLatest = useRef<(() => void) | null>(null);
   const [reevalTick, reeval] = useState(0);
   const clearPending = useProseStagingStore((s) => s.clear);
   const enqueue = useProseStagingStore((s) => s.enqueue);
@@ -215,6 +248,7 @@ export function useAgentProseStaging(
         s.resetScene(sceneId);
       }
       shownRef.current = decidedRef.current = null;
+      blockedLatest.current = null;
       failedAttempt.current = null;
       state().receiver?.update(current, true);
       // 再取得する保持には同じ pane を渡し、以前の照合だけを区別する。
@@ -287,6 +321,12 @@ export function useAgentProseStaging(
     const gate = s.gate[sceneId];
     if (gate?.paused) return;
     const head = s.peekHead(sceneId);
+    // 相手の表示開始でも枠は空く。差分が閉じたら、列を優先して一度だけ読み直す。
+    if (!s.pending && status === "idle" && blockedLatest.current) {
+      const resume = blockedLatest.current;
+      blockedLatest.current = null;
+      if (!head) resume();
+    }
     if (!head) return;
     if (
       s.pending?.sceneId === sceneId &&
@@ -297,6 +337,16 @@ export function useAgentProseStaging(
       return;
     }
     const visit = pane.current.visit;
+    const waiting = gate?.waiting === head.stagingId;
+    const key = documentKeyForEditor("scene", sceneId);
+    const blocked = (editor: Editor) =>
+      editor.isDestroyed ||
+      hasPendingCoordinatedDocumentMutation(key) ||
+      hasUnsavedProse(key, dedicated) ||
+      hasExternalEditConflictForStateKey(externalDocumentStateKey(key)) ||
+      isEditorComposing(editor) ||
+      isBeatStreaming(editor) ||
+      isReorderActiveInSameDocument(editor);
     const canPromote = () =>
       visit === pane.current.visit &&
       pane.current.isRecipient &&
@@ -307,19 +357,59 @@ export function useAgentProseStaging(
       state().peekHead(sceneId) === head &&
       !skipForGrid(head.stagingId);
     if (!canPromote()) return;
-    if (gate?.waiting === head.stagingId) {
+    let changed = false;
+    if (waiting) {
       if (s.queue[sceneId].length > 1) {
         discard(head);
         reeval((n) => n + 1);
+        return;
       }
-      return;
+      // 保存待ちで始まった期限は延ばさない。列へ戻った後は保存を発行せず、
+      // 待ちが解けた時にだけ通常の先頭の照合に戻す。
+      if (!editor || editor.isDestroyed) return;
+      if (blocked(editor)) {
+        const saved = currentDocumentMutationSettled(key);
+        const wake = () =>
+          queueMicrotask(() => {
+            if (changed) return;
+            // 打鍵ごとには描画しない。新たな保存が始まればその決着を待つ。
+            if (
+              saved ||
+              hasPendingCoordinatedDocumentMutation(key) ||
+              !blocked(editor)
+            )
+              reeval((n) => n + 1);
+          });
+        if (saved) {
+          void saved.then(wake);
+          return () => {
+            changed = true;
+          };
+        }
+        const peers = sameDocumentEditors(editor);
+        const dom = editor.view.dom;
+        for (const peer of peers) peer.on("transaction", wake);
+        dom.addEventListener("compositionend", wake);
+        const off = [
+          subscribeExclusiveDocumentLease(key, wake),
+          subscribeBeatStreamEnd(editor, wake),
+          useExternalWriteStore.subscribe(wake),
+          useEditorSessionStore.subscribe(wake),
+          subscribeAutoSaveUnsavedState(wake),
+        ];
+        return () => {
+          changed = true;
+          for (const peer of peers) peer.off("transaction", wake);
+          dom.removeEventListener("compositionend", wake);
+          for (const unsubscribe of off) unsubscribe();
+        };
+      }
     }
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
       getCurrentProjectId,
     );
-    let changed = false;
     promoting.current = true;
     void (async () => {
       let failed = false;
@@ -329,6 +419,20 @@ export function useAgentProseStaging(
           sceneId,
         });
         if (!isCurrentMutationAuthority(authority) || !canPromote()) return;
+        if (waiting) {
+          if (!editor || state().queue[sceneId].length > 1 || blocked(editor))
+            return;
+          const attempt = failedAttempt.current;
+          if (attempt?.pending.stagingId === head.stagingId) {
+            failedAttempt.current = null;
+            if (
+              row &&
+              head.mode === "replace" &&
+              replacementBaseMoved(editor, attempt.doc, isSplit)
+            )
+              return discard(head);
+          }
+        }
         if (!row) s.removeHead(sceneId);
         else s.commitHead(sceneId, row);
       } catch (error) {
@@ -348,6 +452,9 @@ export function useAgentProseStaging(
     isRecipient,
     groupIndex,
     skipForGrid,
+    editor,
+    dedicated,
+    isSplit,
     pending,
     status,
     queueVersion,
@@ -375,27 +482,47 @@ export function useAgentProseStaging(
    * 変わっていなくても suppress しない — 次に試すのは再起動の後の drain。
    */
   const surfaceLatestProposal = useCallback(
-    async (
+    async function surface(
       targetSceneId: string,
       isCancelled?: () => boolean,
       notice?: ReproposalNotice,
-    ): Promise<void> => {
+    ): Promise<void> {
       const visit = pane.current.visit;
-      const occupied = () =>
-        !notice && (state().peekHead(targetSceneId) || pendingOccupied());
+      const authority = captureMutationAuthority(
+        getCurrentProjectId(),
+        getCurrentProjectId,
+      );
+      const cancelled = () =>
+        isCancelled?.() ||
+        visit !== pane.current.visit ||
+        !isCurrentMutationAuthority(authority) ||
+        notice?.cancelled();
+      const occupied = () => {
+        if (notice) return false;
+        if (state().peekHead(targetSceneId)) return true;
+        if (!pendingOccupied()) return false;
+        if (
+          pane.current.sceneId === targetSceneId &&
+          state().pending?.sceneId !== targetSceneId
+        ) {
+          blockedLatest.current = () => {
+            if (cancelled()) return;
+            void surface(targetSceneId, isCancelled).catch(warnLoadFailure);
+          };
+        }
+        return true;
+      };
       if (occupied()) return;
       const hidden = () => state().gate[targetSceneId]?.hidden;
       const load = () =>
         loadLatestProposedProse(targetSceneId, Array.from(hidden() ?? []));
-      const cancelled = () =>
-        isCancelled?.() || visit !== pane.current.visit || notice?.cancelled();
       const isDeferredHere = (stagingId: string) => {
         if (!hidden()?.has(stagingId)) return false;
         const p = state().pending;
         if (p?.stagingId === stagingId) state().returnToHead(p);
         return true;
       };
-      const projectId = getCurrentProjectId();
+      const { projectId } = authority;
       const proposal = await load();
       if (cancelled()) return;
       if (!proposal) return notice?.release("no-target");
@@ -481,11 +608,7 @@ export function useAgentProseStaging(
         notice?.release("load-failed");
         // reject を握って unhandled rejection を防ぐ。取りこぼしても次回
         // mount / accept 後チェーンで再ロードされる。
-        debugLog.warn(
-          "proseStaging",
-          "proposal 再ロードに失敗",
-          errorDetail(e),
-        );
+        warnLoadFailure(e);
       });
     };
     surface(() => cancelled);
@@ -544,8 +667,11 @@ export function useAgentProseStaging(
       }
       return;
     }
+    if (state().gate[sceneId]?.paused) {
+      state().returnToHead(pending);
+      return hold?.release("suppressed");
+    }
     if (!editor) return hold?.skipDisplay(false);
-    if (state().gate[sceneId]?.paused) return hold?.release("suppressed");
 
     const { stagingId, text, mode, replaceFrom, replaceTo } = pending;
     const rememberShown = () => {
@@ -589,10 +715,7 @@ export function useAgentProseStaging(
     }
 
     const key = documentKeyForEditor("scene", sceneId);
-    // 帯中も直接保存で確定した同じ稿の予約だけを除き、失敗や保持は数える。
-    const hasUnsaved = () =>
-      useEditorSessionStore.getState().isDocumentDirty(key) ||
-      hasPendingOrFailedAutoSaveForDocument(key, !!stagedProse);
+    const hasUnsaved = () => hasUnsavedProse(key, !!stagedProse);
     let cancelled = false;
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
@@ -628,9 +751,11 @@ export function useAgentProseStaging(
     const reportFailure = () => {
       state().failStreak(sceneId);
       state().markWaiting(pending);
+      const paused = state().gate[sceneId].paused;
+      if (paused && state().pending === pending) state().returnToHead(pending);
       toast.error(
         i18next.t(
-          state().gate[sceneId].paused
+          paused
             ? "inlineAi.proposalSavePaused"
             : "inlineAi.proposalSaveNotConfirmed",
         ),
@@ -640,6 +765,14 @@ export function useAgentProseStaging(
       if (state().pending !== pending) return;
       hold?.release("expired");
       attempting = false;
+      // 期限をまたいでも、置換の範囲は保存待ちに入った稿と比べる。
+      if (replacementBase)
+        failedAttempt.current = {
+          editor,
+          pending,
+          doc: replacementBase,
+          unsaved: hasUnsaved(),
+        };
       replacementBase = null;
       if (state().pending === pending) clearPending();
       state().returnToHead(pending);
@@ -651,10 +784,7 @@ export function useAgentProseStaging(
       waitTimer = setTimeout(() => settle(expire), SAVE_WAIT_MS);
     };
     const replacementMoved = () =>
-      replacementBase !== null &&
-      !(isSplit
-        ? areSplitInlineAiDocumentsEqual(editor.state.doc, replacementBase)
-        : editor.state.doc.eq(replacementBase));
+      replacementBaseMoved(editor, replacementBase, isSplit);
     const isCurrent = () =>
       !cancelled &&
       !editor.isDestroyed &&
