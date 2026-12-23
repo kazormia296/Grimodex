@@ -59,6 +59,7 @@ import {
 import { createKeyStore } from "./keyStore.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import { getWindow } from "./windows.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
@@ -154,26 +155,32 @@ function runNode(outputFile: string, args: string[]) {
   return readFileSync(outputFile, "utf8");
 }
 
-function fixtureSql<T = unknown>(file: string, ...statements: Statement[]): T {
-  // Native と node:sqlite の DB ハンドルを別プロセスに隔離する。
-  const stdout = runNode(
-    path.join(path.dirname(file), "fixture-query-output.json"),
-    [
-      "--no-warnings",
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-         const db = new DatabaseSync(process.argv[1]);
-         db.exec("PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; BEGIN");
-         const results = JSON.parse(process.argv[2]).map(({ sql, params, mode = "run" }) =>
-           db.prepare(sql)[mode](...params));
-         db.exec("COMMIT");
-         db.close();
-         process.stdout.write(JSON.stringify(results));`,
-      file,
+async function fixtureSql<T = unknown>(
+  file: string,
+  ...statements: Statement[]
+): Promise<T> {
+  // Native と SQLite の DB ハンドルを別プロセスに隔離する（子 process の helper）。
+  const db = await openSqliteInChildProcess(file);
+  try {
+    await db.exec("PRAGMA foreign_keys = ON; BEGIN");
+    const results: unknown[] = [];
+    for (const { sql, params, mode = "run" } of JSON.parse(
       JSON.stringify(statements),
-    ],
-  );
-  return JSON.parse(stdout) as T;
+    ) as Statement[]) {
+      const statement = db.prepare(sql);
+      results.push(
+        mode === "all"
+          ? await statement.all(...params)
+          : mode === "get"
+            ? await statement.get(...params)
+            : await statement.run(...params),
+      );
+    }
+    await db.exec("COMMIT");
+    return JSON.parse(JSON.stringify(results)) as T;
+  } finally {
+    await db.close();
+  }
 }
 
 async function openMain(
@@ -428,17 +435,17 @@ async function openRunFixture({
   ) as { path: string; projectId: string };
   const file = path.join(workspace, "grimodex.db");
   const chatSessionId = "chat";
-  fixtureSql(file, {
+  await fixtureSql(file, {
     sql: "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
     params: [chatSessionId, projectId, "試験チャット"],
   });
   if (exposeEntry)
-    fixtureSql(file, {
+    await fixtureSql(file, {
       sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
       params: [entryId, projectId],
     });
   if (pending || exchangeDecision || responseSource)
-    fixtureSql(file, {
+    await fixtureSql(file, {
       sql: "INSERT INTO foreshadows (id, project_id, title, version, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0)",
       params: [
         writeTool.input.id,
@@ -448,7 +455,7 @@ async function openRunFixture({
       ],
     });
   if (aiOwnedTitle)
-    fixtureSql(file, {
+    await fixtureSql(file, {
       sql: "INSERT INTO narrative_field_authority (project_id, entity_kind, entity_id, field_path, owner_kind, explicit_lock, version, updated_at) VALUES (?, 'foreshadow', ?, '/title', 'ai', 0, 0, '1970-01-01T00:00:00Z')",
       params: [projectId, writeTool.input.id],
     });
@@ -591,8 +598,8 @@ async function openRunFixture({
       });
     }
   }
-  const snapshot = (db = file) => {
-    const [run, interactions, claims] = fixtureSql<
+  const snapshot = async (db = file) => {
+    const [run, interactions, claims] = await fixtureSql<
       [
         {
           version: number;
@@ -662,7 +669,7 @@ async function interruptFixture(f: RunFixture, notResumableReason?: string) {
   await expect(
     f.recorder.interruptSender(f.turn.senderId, "renderer_lost"),
   ).resolves.toEqual([]);
-  const before = f.snapshot();
+  const before = await f.snapshot();
   expect(before.run).toMatchObject({
     status: "interrupted",
     resumable: notResumableReason ? 0 : 1,
@@ -813,8 +820,8 @@ function writeFixtureForeshadow(
   });
 }
 
-function readFixtureForeshadow(f: RunFixture) {
-  const [row] = fixtureSql<{ title: string; version: number }[]>(f.file, {
+async function readFixtureForeshadow(f: RunFixture) {
+  const [row] = await fixtureSql<{ title: string; version: number }[]>(f.file, {
     sql: "SELECT title, version FROM foreshadows WHERE project_id = ? AND id = ?",
     params: [f.scope.projectId, writeTool.input.id],
     mode: "get",
@@ -823,9 +830,9 @@ function readFixtureForeshadow(f: RunFixture) {
   return row;
 }
 
-function readWriteLedger(f: RunFixture) {
+async function readWriteLedger(f: RunFixture) {
   const ledger = JSON.parse(
-    f.snapshot().run.tool_call_ledger,
+    (await f.snapshot()).run.tool_call_ledger,
   ) as AgentRunLedgerEntry[];
   return ledger.find(
     (row) => row.executionId === executionId && row.toolCallId === writeTool.id,
@@ -858,8 +865,8 @@ function expectUnexecutedBatch(
   });
 }
 
-function setFixtureChatPolicy(fixture: Fixture, enabled: boolean) {
-  fixtureSql(fixture.file, {
+async function setFixtureChatPolicy(fixture: Fixture, enabled: boolean) {
+  await fixtureSql(fixture.file, {
     sql: "UPDATE projects SET ai_policy = json_set(ai_policy, '$.toggles.chat', json(?)) WHERE id = ?",
     params: [enabled ? "true" : "false", fixture.request.projectId],
   });
@@ -876,7 +883,7 @@ async function expectNoClaim(
       notResumable,
     );
     expect(claim).not.toHaveBeenCalled();
-    expect(fixture.snapshot()).toEqual(
+    expect(await fixture.snapshot()).toEqual(
       hidden
         ? {
             ...fixture.before,
@@ -925,7 +932,7 @@ it("1 台帳のある回を再開し、同じ世代の注入と計数が届け�
       resumeKind: "batch_resume",
     },
   });
-  expect(f.snapshot()).toEqual(f.before);
+  expect(await f.snapshot()).toEqual(f.before);
   const candidate = await f.readCandidate(f.request);
   if (candidate.kind !== "candidate") throw new Error(candidate.reason);
   expect(candidate.ledger).toMatchObject([
@@ -954,7 +961,7 @@ it("1 台帳のある回を再開し、同じ世代の注入と計数が届け�
   await expect(
     f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...resumed, event: "resume_ack" }),
   ).resolves.toEqual(recorded);
-  const afterAck = f.snapshot().run;
+  const afterAck = (await f.snapshot()).run;
   expect(afterAck.checkpoint_step).toBe(f.before.run.checkpoint_step + 1);
   expect(afterAck.version).toBe(expectedVersion + 1);
   expect(JSON.parse(afterAck.checkpoint!).injection).toStrictEqual({
@@ -973,7 +980,9 @@ it("1 台帳のある回を再開し、同じ世代の注入と計数が届け�
       },
     }),
   ).resolves.toEqual(recorded);
-  expect(JSON.parse(f.snapshot().run.checkpoint!).injection).toStrictEqual({
+  expect(
+    JSON.parse((await f.snapshot()).run.checkpoint!).injection,
+  ).toStrictEqual({
     items: [],
     unrecorded: false,
   });
@@ -1017,7 +1026,7 @@ it("1 台帳のある回を再開し、同じ世代の注入と計数が届け�
   await expect(
     f.recorder.interruptSender(f.sender.id, "renderer_lost"),
   ).resolves.toEqual([]);
-  const before = f.snapshot();
+  const before = await f.snapshot();
   expect(before.run).toMatchObject({
     status: "interrupted",
     version: expectedVersion + 2,
@@ -1102,7 +1111,7 @@ it("世代の違う注入は保存せず、次の再開は注入の到着待ち�
   await expect(
     f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...scope, event: "resume_ack" }),
   ).resolves.toEqual(recorded);
-  const beforeCut = f.snapshot().run;
+  const beforeCut = (await f.snapshot()).run;
   await expect(
     f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
       ...scope,
@@ -1114,11 +1123,11 @@ it("世代の違う注入は保存せず、次の再開は注入の到着待ち�
       },
     }),
   ).resolves.toEqual({ ok: true, value: { status: "unrecorded" } });
-  expect(f.snapshot().run).toEqual(beforeCut);
+  expect((await f.snapshot()).run).toEqual(beforeCut);
   await expect(
     f.recorder.interruptSender(f.sender.id, "renderer_lost"),
   ).resolves.toEqual([]);
-  const before = f.snapshot();
+  const before = await f.snapshot();
   const request = {
     ...f.request,
     expectedVersion: expectedVersion + 2,
@@ -1164,10 +1173,12 @@ it("保存中と保存済みの ACK を再送しても step と世代を進め�
   const first = f.recorder.acknowledgeResume(key, true);
   await entered.promise;
   const replay = f.recorder.acknowledgeResume(key, true);
-  expect(f.snapshot().run.checkpoint_step).toBe(f.before.run.checkpoint_step);
+  expect((await f.snapshot()).run.checkpoint_step).toBe(
+    f.before.run.checkpoint_step,
+  );
   release.resolve();
   await expect(Promise.all([first, replay])).resolves.toEqual([true, true]);
-  const after = f.snapshot().run;
+  const after = (await f.snapshot()).run;
   await expect(
     f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
       operationId,
@@ -1177,7 +1188,7 @@ it("保存中と保存済みの ACK を再送しても step と世代を進め�
     }),
   ).resolves.toEqual(recorded);
   expect(write).toHaveBeenCalledTimes(1);
-  expect(f.snapshot().run).toEqual(after);
+  expect((await f.snapshot()).run).toEqual(after);
   expect(after.checkpoint_step).toBe(f.before.run.checkpoint_step + 1);
   expect(after.version).toBe(expectedVersion + 1);
   expect(JSON.parse(after.checkpoint!).injection).toStrictEqual({
@@ -1207,7 +1218,7 @@ it("ACK 用の checkpoint の保存が失敗すれば中断に戻る", async () 
     }),
   ).resolves.toEqual({ ok: true, value: { status: "unrecorded" } });
   expect(write).toHaveBeenCalledTimes(1);
-  expect(f.snapshot().run).toMatchObject({
+  expect((await f.snapshot()).run).toMatchObject({
     status: "interrupted",
     version: expectedVersion + 2,
     checkpoint_step: f.before.run.checkpoint_step,
@@ -1260,7 +1271,7 @@ it.each(["期限切れ", "返事の期限切れ", "中断要求"])(
       now?.mockRestore();
     }
     if (stopping) await expect(stopping).resolves.toEqual([]);
-    const after = f.snapshot().run;
+    const after = (await f.snapshot()).run;
     expect(after).toMatchObject({
       status: "interrupted",
       version: expectedVersion + 2,
@@ -1299,8 +1310,8 @@ it("読み取りだけが未完了の batch は ACK 後も旧 executionId を引
 it("consumed の Native 記録が失敗したら writer を呼ばず伏線の版を保つ", async () => {
   const f = await openRunFixture({ responseSource: "legacy" });
   const grant = requireLegacyGrant(await sendFixtureResponse(f, [writeTool]));
-  const before = readFixtureForeshadow(f);
-  const ledger = readWriteLedger(f);
+  const before = await readFixtureForeshadow(f);
+  const ledger = await readWriteLedger(f);
   expect(ledger).toMatchObject({
     capabilityState: "issued",
     executionState: "pending",
@@ -1322,8 +1333,8 @@ it("consumed の Native 記録が失敗したら writer を呼ばず伏線の版
     }),
   );
   expect(writer).not.toHaveBeenCalled();
-  expect(readWriteLedger(f)).toEqual(ledger);
-  expect(readFixtureForeshadow(f)).toEqual(before);
+  expect(await readWriteLedger(f)).toEqual(ledger);
+  expect(await readFixtureForeshadow(f)).toEqual(before);
 });
 
 it("旧式の発行後に中断した書き換えは未実行で claim され、旧画面の許可を拒む", async () => {
@@ -1333,22 +1344,22 @@ it("旧式の発行後に中断した書き換えは未実行で claim され、
   );
   const f = await interruptFixture(live);
   expect(f.before.interactions).toEqual([]);
-  expect(readWriteLedger(f)).toMatchObject({
+  expect(await readWriteLedger(f)).toMatchObject({
     capabilityState: "issued",
     executionState: "pending",
     mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
   });
   expectUnexecutedBatch(await f.invoke(resume, f.request), f, [writeTool]);
-  const before = f.snapshot();
-  const foreshadow = readFixtureForeshadow(f);
+  const before = await f.snapshot();
+  const foreshadow = await readFixtureForeshadow(f);
   const writer = vi.spyOn(f.native, "agentForeshadowUpdate");
   await expect(writeFixtureForeshadow(f, grant)).resolves.toEqual({
     ok: false,
     error: "AGENT_LEDGER_RUN_UNAVAILABLE",
   });
   expect(writer).not.toHaveBeenCalled();
-  expect(f.snapshot()).toEqual(before);
-  expect(readFixtureForeshadow(f)).toEqual(foreshadow);
+  expect(await f.snapshot()).toEqual(before);
+  expect(await readFixtureForeshadow(f)).toEqual(foreshadow);
 });
 
 it.each(["claim", "consumed"] as const)(
@@ -1356,8 +1367,8 @@ it.each(["claim", "consumed"] as const)(
   async (first) => {
     const f = await openRunFixture({ responseSource: "legacy" });
     const grant = requireLegacyGrant(await sendFixtureResponse(f, [writeTool]));
-    const foreshadow = readFixtureForeshadow(f);
-    const request = f.resumeRequest(f.snapshot().run.version + 1);
+    const foreshadow = await readFixtureForeshadow(f);
+    const request = f.resumeRequest((await f.snapshot()).run.version + 1);
     const nativeUpdate = vi.spyOn(f.native, "agentRunUpdateToolCall");
     const writer = vi.spyOn(f.native, "agentForeshadowUpdate");
     const nativeClaim = vi.spyOn(f.native, "agentRunClaim");
@@ -1427,14 +1438,14 @@ it.each(["claim", "consumed"] as const)(
     const consume = await (first === "claim" ? secondResult : firstResult);
     expect(consume).toMatchObject({ ok: false });
     expect(writer).not.toHaveBeenCalled();
-    expect(readFixtureForeshadow(f)).toEqual(foreshadow);
-    const { run, claims } = f.snapshot();
+    expect(await readFixtureForeshadow(f)).toEqual(foreshadow);
+    const { run, claims } = await f.snapshot();
     if (first === "claim") {
       if (!claim) throw new Error("claim の応答がありません");
       expectUnexecutedBatch(claim, f, [writeTool]);
       expect(nativeClaim).toHaveBeenCalledTimes(1);
       expect(nativeUpdate).not.toHaveBeenCalled();
-      expect(readWriteLedger(f)).toMatchObject({
+      expect(await readWriteLedger(f)).toMatchObject({
         capabilityState: "issued",
         executionState: "pending",
       });
@@ -1450,7 +1461,7 @@ it.each(["claim", "consumed"] as const)(
           capabilityState: "consumed",
         }),
       );
-      expect(readWriteLedger(f)).toMatchObject({
+      expect(await readWriteLedger(f)).toMatchObject({
         capabilityState: "consumed",
         executionState: "pending",
       });
@@ -1494,7 +1505,7 @@ it("版の食い違いを checkpoint に送り次の応答を受けた回は sto
   if (failed.ok) throw new Error("古い版での書込みが成功しました");
   expect(failed.error).toContain("FORESHADOW_VERSION_MISMATCH");
   expect(writer).toHaveBeenCalledTimes(1);
-  expect(readFixtureForeshadow(live)).toEqual({
+  expect(await readFixtureForeshadow(live)).toEqual({
     title,
     version: baseVersion + 1,
   });
@@ -1517,7 +1528,7 @@ it("版の食い違いを checkpoint に送り次の応答を受けた回は sto
     }),
   ).resolves.toEqual(recorded);
   const { counters } = JSON.parse(
-    live.snapshot().run.checkpoint!,
+    (await live.snapshot()).run.checkpoint!,
   ) as AgentRunCheckpointV1;
   await expect(
     live.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
@@ -1538,7 +1549,7 @@ it("版の食い違いを checkpoint に送り次の応答を受けた回は sto
       { executionId: nextExecutionId, toolUseIds: [readTool.id], results: [] },
     ],
   });
-  expect(readWriteLedger(f)).toMatchObject({
+  expect(await readWriteLedger(f)).toMatchObject({
     capabilityState: "consumed",
     executionState: "pending",
   });
@@ -1568,7 +1579,7 @@ it.each([
         ? await approveFixtureWrite(live)
         : requireLegacyGrant(response);
     const f = await interruptFixture(live);
-    const ledger = readWriteLedger(f);
+    const ledger = await readWriteLedger(f);
     expect(ledger).toMatchObject({
       capabilityState: "issued",
       executionState: "pending",
@@ -1597,7 +1608,7 @@ it.each([
       });
     }
     expect(f.recorder.resolveRun(lookup)).toEqual({ kind: "unrecorded" });
-    expect(readWriteLedger(f)).toEqual(ledger);
+    expect(await readWriteLedger(f)).toEqual(ledger);
   },
 );
 
@@ -1611,7 +1622,7 @@ it.each([
     const approvalEnabled = responseSource === "approval";
     const hold = vi.spyOn(live.approvalRuns, "hold");
     const writer = vi.spyOn(live.native, "agentForeshadowUpdate");
-    const foreshadow = readFixtureForeshadow(live);
+    const foreshadow = await readFixtureForeshadow(live);
     const response = await sendFixtureResponse(live, [writeTool]);
     const oldGrant = approvalEnabled ? undefined : requireLegacyGrant(response);
     if (approvalEnabled) {
@@ -1629,8 +1640,8 @@ it.each([
       );
       expect(hold).toHaveReturnedWith(true);
     }
-    expect(live.snapshot().interactions).toEqual([]);
-    const oldLedger = readWriteLedger(live);
+    expect((await live.snapshot()).interactions).toEqual([]);
+    const oldLedger = await readWriteLedger(live);
     expect(oldLedger).toMatchObject({
       capabilityState: approvalEnabled ? "not_issued" : "issued",
       executionState: "pending",
@@ -1655,7 +1666,7 @@ it.each([
       }),
     ).resolves.toEqual(recorded);
     const checkpoint = JSON.parse(
-      f.snapshot().run.checkpoint!,
+      (await f.snapshot()).run.checkpoint!,
     ) as AgentRunCheckpointV1;
     expect(checkpoint).toMatchObject({
       phase: "awaiting_response",
@@ -1685,11 +1696,11 @@ it.each([
     const grant = approvalEnabled
       ? await approveFixtureWrite(f, newCall)
       : requireLegacyGrant(proposed, newTool.id);
-    expect(readFixtureForeshadow(f)).toEqual(foreshadow);
+    expect(await readFixtureForeshadow(f)).toEqual(foreshadow);
     const written = await writeFixtureForeshadow(f, grant, newCall);
     // 拒まれた時に理由が見えるよう、結果の全体を失敗メッセージに付ける。
     expect(written, JSON.stringify(written)).toMatchObject({ ok: true });
-    const afterWrite = f.snapshot();
+    const afterWrite = await f.snapshot();
     expect(JSON.parse(afterWrite.run.tool_call_ledger)).toEqual([
       oldLedger,
       expect.objectContaining({
@@ -1715,8 +1726,8 @@ it.each([
       error: "AGENT_LEDGER_RUN_UNAVAILABLE",
     });
     expect(writer).toHaveBeenCalledTimes(1);
-    expect(f.snapshot()).toEqual(afterWrite);
-    expect(readFixtureForeshadow(f)).toEqual({
+    expect(await f.snapshot()).toEqual(afterWrite);
+    expect(await readFixtureForeshadow(f)).toEqual({
       title: writeTool.input.title,
       version: foreshadow.version + 1,
     });
@@ -1730,7 +1741,7 @@ it("実 Native で committed・not_issued の台帳行を issued にできない
     ...call,
     executionState: "committed",
   });
-  const before = f.snapshot();
+  const before = await f.snapshot();
   expect(JSON.parse(before.run.tool_call_ledger)).toContainEqual(
     expect.objectContaining({
       executionId,
@@ -1746,7 +1757,7 @@ it("実 Native で committed・not_issued の台帳行を issued にできない
       mainOwnedProvenanceId: "new-provenance",
     }),
   ).rejects.toThrow("AGENT_RUN_TOOL_CALL_TRANSITION_INVALID");
-  expect(f.snapshot()).toEqual(before);
+  expect(await f.snapshot()).toEqual(before);
 });
 
 it("2 fixedTexts が無ければ候補を読まずに止まる", async () => {
@@ -1783,7 +1794,7 @@ it("承認待ちを一覧から claim し、ACK で開いた待ちを再中断�
       resumeKind: "batch_resume",
     },
   });
-  expect(f.snapshot()).toEqual(f.before);
+  expect(await f.snapshot()).toEqual(f.before);
   await expect(f.route(resume, f.request)).resolves.toMatchObject({
     ok: true,
     value: {
@@ -1795,7 +1806,7 @@ it("承認待ちを一覧から claim し、ACK で開いた待ちを再中断�
       },
     },
   });
-  const claimed = f.snapshot();
+  const claimed = await f.snapshot();
   expect(claimed.run).toMatchObject({
     status: "waiting_approval",
     version: expectedVersion + 1,
@@ -1811,7 +1822,7 @@ it("承認待ちを一覧から claim し、ACK で開いた待ちを再中断�
     f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...resumed, event: "resume_ack" }),
   ).resolves.toEqual(recorded);
   expect(f.waits.get(interactionId)).toMatchObject(writeCall);
-  const afterAck = f.snapshot();
+  const afterAck = await f.snapshot();
   expect(afterAck.run).toMatchObject({
     status: "waiting_approval",
     version: claimed.run.version,
@@ -1838,7 +1849,7 @@ it("承認待ちを一覧から claim し、ACK で開いた待ちを再中断�
     f.recorder.interruptSender(f.sender.id, "renderer_lost"),
   ).resolves.toEqual([]);
   expect(f.waits.get(interactionId)).toBeUndefined();
-  const interrupted = f.snapshot();
+  const interrupted = await f.snapshot();
   expect(interrupted.run).toMatchObject({
     status: "interrupted",
     version: expectedVersion + 2,
@@ -1871,13 +1882,13 @@ const updateTool = {
 };
 const updateCall = { executionId, toolCallId: updateTool.id };
 
-function reserveFixtureCodexWriter(f: RunFixture, update = false) {
+async function reserveFixtureCodexWriter(f: RunFixture, update = false) {
   const { projectId, chatSessionId } = f.scope;
   const checkpoint = JSON.parse(
-    f.snapshot().run.checkpoint!,
+    (await f.snapshot()).run.checkpoint!,
   ) as AgentRunCheckpointV1;
   const assistant = checkpoint.origin.assistant;
-  fixtureSql(f.file, {
+  await fixtureSql(f.file, {
     sql: "INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, ?, 'assistant', '', ?)",
     params: [assistant.id, chatSessionId, assistant.createdAt],
   });
@@ -1973,7 +1984,7 @@ it("Codex 作成カードを ACK で再提示し、その回答の許可で同�
   );
   expect(f.waits.get(interactionId)).toMatchObject(createCall);
   const grant = await approveFixtureWrite(f, createCall);
-  expect(f.snapshot().interactions).toMatchObject([
+  expect((await f.snapshot()).interactions).toMatchObject([
     {
       interaction_id: interactionId,
       tool_call_id: createTool.id,
@@ -1981,7 +1992,7 @@ it("Codex 作成カードを ACK で再提示し、その回答の許可で同�
       resolution: "approved",
     },
   ]);
-  const { id, write } = reserveFixtureCodexWriter(f);
+  const { id, write } = await reserveFixtureCodexWriter(f);
   expect(grant).toMatchObject({
     executionId,
     expectedEntityId: id,
@@ -1997,7 +2008,7 @@ it("Codex 作成カードを ACK で再提示し、その回答の許可で同�
   });
   await expect(write(grant)).resolves.toMatchObject({ ok: false });
   expect(writer).toHaveBeenCalledOnce();
-  expect(JSON.parse(f.snapshot().run.tool_call_ledger)).toMatchObject([
+  expect(JSON.parse((await f.snapshot()).run.tool_call_ledger)).toMatchObject([
     {
       ...createCall,
       name: createTool.name,
@@ -2025,7 +2036,7 @@ it.each([
     const live = await openRunFixture({ responseSource: "approval" });
     const { projectId, expectedWorkspacePath } = live.scope;
     if (update)
-      fixtureSql(live.file, {
+      await fixtureSql(live.file, {
         sql: "INSERT INTO codex_entries (id, project_id, version) VALUES (?, ?, 1)",
         params: [updateTool.input.id, projectId],
       });
@@ -2034,9 +2045,11 @@ it.each([
       .spyOn(live.native, "sendAgentMessage")
       .mockRejectedValue(new Error("再開判定では送信しない"));
     const grant = await approveFixtureWrite(live, call);
-    const { id, write } = reserveFixtureCodexWriter(live, update);
-    const checkpoint = () =>
-      JSON.parse(live.snapshot().run.checkpoint!) as AgentRunCheckpointV1;
+    const { id, write } = await reserveFixtureCodexWriter(live, update);
+    const checkpoint = async () =>
+      JSON.parse(
+        (await live.snapshot()).run.checkpoint!,
+      ) as AgentRunCheckpointV1;
     const writer = vi.spyOn(
       live.native,
       update ? "agentCodexUpdate" : "agentCodexCreate",
@@ -2047,20 +2060,25 @@ it.each([
       ok: true,
       value: { entityId: id, version },
     });
-    const rows = fixtureSql<{ summary: string; version: number }[]>(live.file, {
-      sql: update
-        ? "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?"
-        : "SELECT name, version FROM codex_entries WHERE project_id = ? AND id = ?",
-      params: [projectId, id],
-      mode: "get",
-    });
+    const rows = await fixtureSql<{ summary: string; version: number }[]>(
+      live.file,
+      {
+        sql: update
+          ? "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?"
+          : "SELECT name, version FROM codex_entries WHERE project_id = ? AND id = ?",
+        params: [projectId, id],
+        mode: "get",
+      },
+    );
     if (update) {
       expect(rows).toMatchObject([{ version: 2 }]);
       expect(summaryPlain(rows[0].summary)).toBe("S");
     } else {
       expect(rows).toEqual([{ name, version: 1 }]);
     }
-    expect(JSON.parse(live.snapshot().run.tool_call_ledger)).toContainEqual(
+    expect(
+      JSON.parse((await live.snapshot()).run.tool_call_ledger),
+    ).toContainEqual(
       expect.objectContaining({
         ...call,
         capabilityState: "consumed",
@@ -2068,7 +2086,7 @@ it.each([
       }),
     );
     if (invalidExposure)
-      fixtureSql(live.file, {
+      await fixtureSql(live.file, {
         sql: "UPDATE codex_entries SET context_mode = 'hidden' WHERE project_id = ? AND id = ?",
         params: [projectId, id],
       });
@@ -2145,22 +2163,22 @@ it.each([
         bundle: { batch: { turns: [{ results: [fixed] }] } },
       },
     });
-    const claimed = f.snapshot();
+    const claimed = await f.snapshot();
     await expect(f.invoke(resume, f.request)).resolves.toEqual(notResumable);
     await expect(
       acknowledgeFixtureResume(f, { ...f.request, operationId: "wrong" }),
     ).resolves.toEqual(unrecordedAck);
-    expect(f.snapshot()).toEqual(claimed);
+    expect(await f.snapshot()).toEqual(claimed);
     await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
       recorded,
     );
-    expect(checkpoint().conversation[0].results).toStrictEqual([
+    expect((await checkpoint()).conversation[0].results).toStrictEqual([
       saved ? { ...fixed, exposure: [] } : fixed,
     ]);
     // ACK で保存した checkpoint の digest：正規の受領から引き継いだ固定行がある時だけ、
     // checkpoint・run・採用した call 群を結んだ digest になる。結果未着は通常の digest。
-    const plainDigest = sha256Hex(canonicalJson(checkpoint()));
-    expect(f.snapshot().run.checkpoint_digest).toBe(
+    const plainDigest = sha256Hex(canonicalJson(await checkpoint()));
+    expect((await f.snapshot()).run.checkpoint_digest).toBe(
       saved
         ? bindAdoptedCreateDigest(plainDigest, f.runId, [tool.id])
         : plainDigest,
@@ -2182,7 +2200,7 @@ it.each([
       f.recorder.interruptSender(f.sender.id, "renderer_lost"),
     ).resolves.toEqual([]);
     const retry = {
-      ...f.resumeRequest(f.snapshot().run.version),
+      ...f.resumeRequest((await f.snapshot()).run.version),
       fixedTexts: AGENT_RUN_FIXED_TEXT_LOCALES.en,
       operationId: "retry",
       requestId: "retry",
@@ -2228,11 +2246,11 @@ it("承認待ちの claim を ACK 前に再送しても書き込まず not_resum
     ok: true,
     value: { status: "claimed" },
   });
-  const claimed = f.snapshot();
+  const claimed = await f.snapshot();
   expect(claimed.run.status).toBe("waiting_approval");
   await expect(f.invoke(resume, f.request)).resolves.toEqual(notResumable);
   expect(claim).toHaveBeenCalledOnce();
-  expect(f.snapshot()).toEqual(claimed);
+  expect(await f.snapshot()).toEqual(claimed);
 });
 
 function acknowledgeFixtureResume(
@@ -2255,7 +2273,7 @@ async function openClaimedApprovalFixture() {
     ok: true,
     value: { status: "claimed", runId: f.runId },
   });
-  const claimed = f.snapshot();
+  const claimed = await f.snapshot();
   expect(claimed.run).toMatchObject({
     status: "waiting_approval",
     checkpoint: f.before.run.checkpoint,
@@ -2277,11 +2295,11 @@ async function openClaimedApprovalFixture() {
   };
 }
 
-function expectInterruptedApproval(
+async function expectInterruptedApproval(
   f: Fixture,
-  claimed: ReturnType<Fixture["snapshot"]>,
+  claimed: Awaited<ReturnType<Fixture["snapshot"]>>,
 ) {
-  const interrupted = f.snapshot();
+  const interrupted = await f.snapshot();
   expect(interrupted.run).toMatchObject({
     status: "interrupted",
     checkpoint: claimed.run.checkpoint,
@@ -2326,15 +2344,15 @@ it.each(["unavailable", "superseded", "例外"] as const)(
     }
 
     await expect(ack()).resolves.toEqual(unrecordedAck);
-    const interrupted = expectInterruptedApproval(f, claimed);
+    const interrupted = await expectInterruptedApproval(f, claimed);
     await expect(ack()).resolves.toEqual(unrecordedAck);
     expect(approvalResume).toHaveBeenCalledOnce();
-    expect(f.snapshot()).toEqual(interrupted);
+    expect(await f.snapshot()).toEqual(interrupted);
 
     await retryFixtureApproval(f, interrupted.run.version);
     expect(approvalResume).toHaveBeenCalledTimes(2);
     expect(invalidate).not.toHaveBeenCalled();
-    expect(f.snapshot().interactions).toEqual(claimed.interactions);
+    expect((await f.snapshot()).interactions).toEqual(claimed.interactions);
   },
 );
 
@@ -2357,7 +2375,7 @@ it("ACK の返事の期限後に段 8 が opened を返すと待ちを閉じて�
     now.mockRestore();
   }
   expect(openedWait).toBe(true);
-  const interrupted = expectInterruptedApproval(f, claimed);
+  const interrupted = await expectInterruptedApproval(f, claimed);
   expect(
     f.approvalRuns.closedState({
       senderId: f.sender.id,
@@ -2379,7 +2397,7 @@ it("承認待ちの ACK が同時に届いても保存後に再送されても�
     recorded,
   ]);
   expect(approvalResume).toHaveBeenCalledOnce();
-  const after = f.snapshot();
+  const after = await f.snapshot();
   expect(after.run.checkpoint_step).toBe(claimed.run.checkpoint_step + 1);
   expect(JSON.parse(after.run.checkpoint!).injection).toMatchObject({
     awaiting: claimed.run.version,
@@ -2388,7 +2406,7 @@ it("承認待ちの ACK が同時に届いても保存後に再送されても�
   await expect(ack()).resolves.toEqual(recorded);
   expect(approvalResume).toHaveBeenCalledOnce();
   expect(write).toHaveBeenCalledOnce();
-  expect(f.snapshot()).toEqual(after);
+  expect(await f.snapshot()).toEqual(after);
 });
 
 it("承認待ちと旧式の許可が同じ batch にある時は出し直したカードだけで書ける", async () => {
@@ -2397,7 +2415,7 @@ it("承認待ちと旧式の許可が同じ batch にある時は出し直した
     aiOwnedTitle: true,
   });
   const { projectId } = live.scope;
-  const [scene] = fixtureSql<{ id: string }[]>(live.file, {
+  const [scene] = await fixtureSql<{ id: string }[]>(live.file, {
     sql: "SELECT id FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' ORDER BY id LIMIT 1",
     params: [projectId],
     mode: "get",
@@ -2468,8 +2486,8 @@ it("承認待ちと旧式の許可が同じ batch にある時は出し直した
 
   const legacyWriter = vi.spyOn(f.native, "agentProposeSceneBody");
   const writer = vi.spyOn(f.native, "agentForeshadowUpdate");
-  const foreshadow = readFixtureForeshadow(f);
-  const beforeWrite = f.snapshot();
+  const foreshadow = await readFixtureForeshadow(f);
+  const beforeWrite = await f.snapshot();
   const requestId = agentAuthorityRequestId({
     ...legacyCall,
     projectId,
@@ -2495,7 +2513,7 @@ it("承認待ちと旧式の許可が同じ batch にある時は出し直した
     }),
   ).resolves.toEqual({ ok: false, error: "AGENT_LEDGER_RUN_UNAVAILABLE" });
   expect(legacyWriter).not.toHaveBeenCalled();
-  expect(f.snapshot()).toEqual(beforeWrite);
+  expect(await f.snapshot()).toEqual(beforeWrite);
 
   const grant = await approveFixtureWrite(f);
   await expect(writeFixtureForeshadow(f, grant)).resolves.toMatchObject({
@@ -2506,11 +2524,13 @@ it("承認待ちと旧式の許可が同じ batch にある時は出し直した
     error: "AGENT_LEDGER_RUN_UNAVAILABLE",
   });
   expect(writer).toHaveBeenCalledOnce();
-  expect(readFixtureForeshadow(f)).toEqual({
+  expect(await readFixtureForeshadow(f)).toEqual({
     title: writeTool.input.title,
     version: foreshadow.version + 1,
   });
-  expect(JSON.parse(f.snapshot().run.tool_call_ledger)).toContainEqual(oldRow);
+  expect(JSON.parse((await f.snapshot()).run.tool_call_ledger)).toContainEqual(
+    oldRow,
+  );
 });
 
 it("承認待ちの回を再開し、カード待ちで再中断してもう一度再開すると、回答後に一度だけ書ける", async () => {
@@ -2529,7 +2549,7 @@ it("承認待ちの回を再開し、カード待ちで再中断してもう一�
     value: { kind: "aborted" },
   });
   const writer = vi.spyOn(f.native, "agentForeshadowUpdate");
-  const foreshadow = readFixtureForeshadow(f);
+  const foreshadow = await readFixtureForeshadow(f);
   const { runId, expectedVersion, operationId } = f.request;
   const { projectId, expectedWorkspacePath } = f.scope;
   await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
@@ -2572,7 +2592,7 @@ it("承認待ちの回を再開し、カード待ちで再中断してもう一�
     value: { kind: "aborted" },
   });
   expect(f.waits.get(interactionId)).toBeUndefined();
-  const interrupted = f.snapshot();
+  const interrupted = await f.snapshot();
   expect(interrupted.run.status).toBe("interrupted");
   expect(interrupted.interactions).toMatchObject([
     { interaction_id: interactionId, status: "pending", resolution: null },
@@ -2608,7 +2628,7 @@ it("承認待ちの回を再開し、カード待ちで再中断してもう一�
     "unknown",
   );
   expect(writer).not.toHaveBeenCalled();
-  expect(readFixtureForeshadow(f)).toEqual(foreshadow);
+  expect(await readFixtureForeshadow(f)).toEqual(foreshadow);
 
   const grant = await approveFixtureWrite(f);
   await expect(writeFixtureForeshadow(f, grant)).resolves.toMatchObject({
@@ -2619,11 +2639,11 @@ it("承認待ちの回を再開し、カード待ちで再中断してもう一�
     error: "AGENT_LEDGER_RUN_UNAVAILABLE",
   });
   expect(writer).toHaveBeenCalledOnce();
-  expect(readFixtureForeshadow(f)).toEqual({
+  expect(await readFixtureForeshadow(f)).toEqual({
     title: writeTool.input.title,
     version: foreshadow.version + 1,
   });
-  expect(f.snapshot().interactions).toMatchObject([
+  expect((await f.snapshot()).interactions).toMatchObject([
     {
       interaction_id: interactionId,
       status: "resolved",
@@ -2656,8 +2676,10 @@ it("製品の記録器は承認待ちを再開して実行した後も DB の re
   await expect(writeFixtureForeshadow(f, grant)).resolves.toMatchObject({
     ok: true,
   });
-  expect(readWriteLedger(f)).toMatchObject({ executionState: "committed" });
-  expect(f.snapshot().run).toMatchObject({ resumable: 1 });
+  expect(await readWriteLedger(f)).toMatchObject({
+    executionState: "committed",
+  });
+  expect((await f.snapshot()).run).toMatchObject({ resumable: 1 });
 });
 
 it.each([true, false])(
@@ -2724,7 +2746,7 @@ it.each([true, false])(
 
 it("2 隠れた項目を検出して印を付け、版・状態・claim 記録を変えない", async () => {
   const f = await openFixture({ exposeEntry: true });
-  fixtureSql(f.file, {
+  await fixtureSql(f.file, {
     sql: "UPDATE codex_entries SET context_mode = 'hidden', version = version + 1 WHERE id = ?",
     params: [entryId],
   });
@@ -2750,12 +2772,12 @@ it("claim 後に隠れた項目は running で印を付け、adopt せず中断�
     .spyOn(f.native, "agentRunClaim")
     .mockImplementationOnce(async (input) => {
       const result = await claimNative(input);
-      expect(f.snapshot().run).toMatchObject({
+      expect((await f.snapshot()).run).toMatchObject({
         status: "running",
         version: expectedVersion + 1,
         resumable: 1,
       });
-      fixtureSql(f.file, {
+      await fixtureSql(f.file, {
         sql: "UPDATE codex_entries SET context_mode = 'hidden', version = version + 1 WHERE id = ?",
         params: [entryId],
       });
@@ -2769,7 +2791,7 @@ it("claim 後に隠れた項目は running で印を付け、adopt せず中断�
     expectedStatus: "running",
     reason: "hidden_source_read",
   });
-  const after = f.snapshot();
+  const after = await f.snapshot();
   expect(after.run).toMatchObject({
     status: "interrupted",
     version: expectedVersion + 2,
@@ -2792,7 +2814,7 @@ it("claim 後に隠れた項目は running で印を付け、adopt せず中断�
 
 it("2 保存済みの返答を検出し、claim の前に止まる", async () => {
   const f = await openFixture();
-  fixtureSql(f.file, {
+  await fixtureSql(f.file, {
     sql: "INSERT INTO chat_messages (id, session_id, role, content) VALUES (?, ?, 'assistant', ?)",
     params: [f.turn.assistantMessageId, f.turn.chatSessionId, "保存済みの返答"],
   });
@@ -2850,13 +2872,13 @@ it("台帳付きの claim 前に AI 方針が拒むと再開ブロックの印�
   expect(f.before.interactions).toMatchObject([
     { interaction_id: "approval", status: "resolved", resolution: "approved" },
   ]);
-  setFixtureChatPolicy(f, false);
+  await setFixtureChatPolicy(f, false);
 
   await expect(f.route(resume, f.request)).resolves.toEqual({
     ok: true,
     value: { status: "blocked", reason: "ai_policy" },
   });
-  expect(f.snapshot()).toEqual({
+  expect(await f.snapshot()).toEqual({
     ...f.before,
     run: {
       ...f.before.run,
@@ -2878,12 +2900,12 @@ it("台帳付きの claim 後に AI 方針が拒むと中断に戻り、許可�
     .spyOn(f.native, "getLicenseState")
     .mockImplementationOnce(readLicense)
     .mockImplementationOnce(async () => {
-      expect(f.snapshot().run).toMatchObject({
+      expect((await f.snapshot()).run).toMatchObject({
         status: "running",
         version: expectedVersion + 1,
         execution_owner: f.before.run.execution_owner,
       });
-      setFixtureChatPolicy(f, false);
+      await setFixtureChatPolicy(f, false);
       return readLicense();
     });
   await expect(f.route(resume, f.request)).resolves.toEqual({
@@ -2893,7 +2915,7 @@ it("台帳付きの claim 後に AI 方針が拒むと中断に戻り、許可�
   expect(license).toHaveBeenCalledTimes(2);
   license.mockRestore();
 
-  const after = f.snapshot();
+  const after = await f.snapshot();
   expect(after.run).toMatchObject({
     status: "interrupted",
     version: expectedVersion + 2,
@@ -2910,7 +2932,7 @@ it("台帳付きの claim 後に AI 方針が拒むと中断に戻り、許可�
   expect(after.interactions).toEqual(f.before.interactions);
   expect(after.claims).toMatchObject([{ request_id: requestId }]);
 
-  setFixtureChatPolicy(f, true);
+  await setFixtureChatPolicy(f, true);
   await expect(
     f.readCandidate({ ...f.request, expectedVersion: after.run.version }),
   ).resolves.toEqual(before);
@@ -2930,7 +2952,7 @@ it.each([
       .spyOn(f.native, "getLicenseState")
       .mockImplementationOnce(readLicense)
       .mockImplementationOnce(async () => {
-        expect(f.snapshot().run.status).toBe("running");
+        expect((await f.snapshot()).run.status).toBe("running");
         await expect(
           f.recorder.recoverWorkspace({ minActivityAgeSecs: 0 }),
         ).resolves.toMatchObject({ kind: "done" });
@@ -2942,7 +2964,7 @@ it.each([
       value: { status: "claimed", version: f.request.expectedVersion + 1 },
     });
     expect(license).toHaveBeenCalledTimes(2);
-    expect(f.snapshot().run).toMatchObject({
+    expect((await f.snapshot()).run).toMatchObject({
       status: "running",
       version: f.request.expectedVersion + 1,
     });
@@ -2977,7 +2999,7 @@ it("5 claim 後に有効な候補の台帳が変わったら、adopt せず中�
     value: { status: "unavailable" },
   });
   expect(claim).toHaveBeenCalledTimes(1);
-  expect(f.snapshot().run).toMatchObject({
+  expect((await f.snapshot()).run).toMatchObject({
     status: "interrupted",
     version: expectedVersion + 2,
     checkpoint_step: f.before.run.checkpoint_step,
@@ -3037,7 +3059,7 @@ it("6 承認交換が発行した許可は claimed 後の製品 IPC では使え
       bundle: { batch: { turns: [{ executionId }] } },
     },
   });
-  const dbBeforeWrite = f.snapshot();
+  const dbBeforeWrite = await f.snapshot();
   const write = vi.spyOn(f.native, "agentForeshadowUpdate");
   // 失効していない承認許可なら、台帳で拒まれる場合も先に方針を再読する。
   const policyRead = vi.spyOn(f.native, "dbExecute");
@@ -3064,9 +3086,9 @@ it("6 承認交換が発行した許可は claimed 後の製品 IPC では使え
   ).resolves.toEqual({ ok: false, error: "AGENT_LEDGER_RUN_UNAVAILABLE" });
   expect(policyRead).not.toHaveBeenCalled();
   expect(write).not.toHaveBeenCalled();
-  expect(f.snapshot()).toEqual(dbBeforeWrite);
+  expect(await f.snapshot()).toEqual(dbBeforeWrite);
   expect(
-    fixtureSql(f.file, {
+    await fixtureSql(f.file, {
       sql: "SELECT title, version FROM foreshadows WHERE project_id = ? AND id = ?",
       params: [projectId, foreshadowId],
       mode: "get",
@@ -3080,7 +3102,7 @@ it("7 ACK 前の同一要求の再送は、claim を呼ばず一切書き込ま�
     ok: true,
     value: { status: "claimed" },
   });
-  const before = f.snapshot();
+  const before = await f.snapshot();
   expect(before.claims).toHaveLength(1);
   expect(before.run.status).toBe("running");
   await expectNoClaim({ ...f, before });
@@ -3128,7 +3150,7 @@ it("8 claim した Native の持ち主が adopt 前に終了すると、回収�
     version: expectedVersion + 1,
   });
   // 経過時間だけを進め、持ち主と claim の保存状態は Native に委ねる。
-  fixtureSql(file, {
+  await fixtureSql(file, {
     sql: "UPDATE agent_runs SET activity_at = datetime('now', ?) WHERE run_id = ?",
     params: [`-${AGENT_RUN_TAKEOVER_STALE_SECS + 1} seconds`, runId],
   });
@@ -3151,7 +3173,7 @@ it("8 claim した Native の持ち主が adopt 前に終了すると、回収�
       version: expectedVersion + 2,
     },
   });
-  expect(f.snapshot(file).run).toMatchObject({
+  expect((await f.snapshot(file)).run).toMatchObject({
     status: "interrupted",
     version: expectedVersion + 2,
   });
