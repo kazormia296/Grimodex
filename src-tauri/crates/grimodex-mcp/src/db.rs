@@ -6,7 +6,7 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
-use grimodex_core::summary_document::{summary_plain, summary_plain_opt};
+use grimodex_core::summary_document::summary_for_ai;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -63,6 +63,8 @@ pub struct CodexEntrySummary {
     pub name: String,
     pub aliases: Option<String>,
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_unreadable: bool,
     pub tags_cache: Option<String>,
     pub context_mode: String,
     pub created_at: String,
@@ -88,6 +90,8 @@ pub struct CodexPhase {
     pub id: String,
     pub label: String,
     pub summary_override: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_unreadable: bool,
     pub content_override: Option<String>,
     pub context_mode_override: Option<String>,
     pub anchor_node_id: Option<String>,
@@ -439,6 +443,14 @@ pub fn list_codex_entries(
 }
 
 fn map_codex_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexEntrySummary> {
+    codex_summary_with_version(row, row.get(11)?)
+}
+
+fn codex_summary_with_version(
+    row: &rusqlite::Row<'_>,
+    version: i64,
+) -> rusqlite::Result<CodexEntrySummary> {
+    let summary = summary_for_ai(row.get::<_, Option<String>>(6)?.as_deref());
     Ok(CodexEntrySummary {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -446,12 +458,13 @@ fn map_codex_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexEntrySumm
         type_slug: row.get(3)?,
         name: row.get(4)?,
         aliases: row.get(5)?,
-        summary: summary_plain_opt(row.get::<_, Option<String>>(6)?.as_deref()),
+        summary: summary.text,
+        summary_unreadable: summary.unreadable,
         tags_cache: row.get(7)?,
         context_mode: row.get(8)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
-        version: row.get(11)?,
+        version,
     })
 }
 
@@ -499,20 +512,7 @@ pub fn get_codex_entry_full(
             params![entry_id, project_id],
             |row| {
                 Ok((
-                    CodexEntrySummary {
-                        id: row.get(0)?,
-                        project_id: row.get(1)?,
-                        parent_id: row.get(2)?,
-                        type_slug: row.get(3)?,
-                        name: row.get(4)?,
-                        aliases: row.get(5)?,
-                        summary: summary_plain_opt(row.get::<_, Option<String>>(6)?.as_deref()),
-                        tags_cache: row.get(7)?,
-                        context_mode: row.get(8)?,
-                        created_at: row.get(9)?,
-                        updated_at: row.get(10)?,
-                        version: row.get(16)?,
-                    },
+                    codex_summary_with_version(row, row.get(16)?)?,
                     row.get::<_, String>(11)?,         // content
                     row.get::<_, Option<String>>(12)?, // notes
                     row.get::<_, Option<String>>(13)?, // icon
@@ -567,10 +567,12 @@ pub fn get_codex_entry_full(
     )?;
     let phases: Vec<CodexPhase> = stmt
         .query_map(params![entry_id], |row| {
+            let summary = summary_for_ai(row.get::<_, Option<String>>(2)?.as_deref());
             Ok(CodexPhase {
                 id: row.get(0)?,
                 label: row.get(1)?,
-                summary_override: summary_plain_opt(row.get::<_, Option<String>>(2)?.as_deref()),
+                summary_override: summary.text,
+                summary_unreadable: summary.unreadable,
                 content_override: row.get(3)?,
                 context_mode_override: row.get(4)?,
                 anchor_node_id: row.get(5)?,
@@ -648,6 +650,8 @@ pub struct SearchResult {
     pub id: String,
     pub title: String,
     pub excerpt: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_unreadable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -771,6 +775,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -791,6 +796,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -813,11 +819,13 @@ pub fn search_fts(
         let codex_use_like =
             use_like || grimodex_db::codex_fts::codex_fts_pending(conn).unwrap_or(true);
         let map_codex_hit = |row: &rusqlite::Row<'_>| {
+            let summary = summary_for_ai(Some(&row.get::<_, String>(2)?));
             Ok(SearchResult {
                 source_type: "codex".to_string(),
                 id: row.get(0)?,
                 title: row.get(1)?,
-                excerpt: summary_plain(&row.get::<_, String>(2)?),
+                excerpt: summary.text.unwrap_or_default(),
+                summary_unreadable: summary.unreadable,
             })
         };
         if codex_use_like {
@@ -864,6 +872,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -883,6 +892,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -911,6 +921,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -933,6 +944,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -1384,6 +1396,12 @@ pub struct CodexTagSearchResult {
     #[serde(rename = "type")]
     pub entry_type: String,
     pub summary: String,
+    #[serde(
+        rename = "summary_unreadable",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub summary_unreadable: bool,
 }
 
 /// Mirrors `toolExecutors.ts` `searchCodexByTags`.
@@ -1414,11 +1432,13 @@ pub fn search_codex_by_tags(
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
+        let summary = summary_for_ai(row.get::<_, Option<String>>(3)?.as_deref());
         Ok(CodexTagSearchResult {
             id: row.get(0)?,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            summary: summary_plain(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
+            summary: summary.text.unwrap_or_default(),
+            summary_unreadable: summary.unreadable,
         })
     })?;
 
@@ -1434,6 +1454,12 @@ pub struct RelatedCodexEntry {
     #[serde(rename = "type")]
     pub entry_type: String,
     pub summary: String,
+    #[serde(
+        rename = "summary_unreadable",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub summary_unreadable: bool,
 }
 
 fn parse_codex_aliases_json(raw: Option<String>) -> Vec<String> {
@@ -1538,11 +1564,13 @@ pub fn find_related_entries(
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
+        let summary = summary_for_ai(row.get::<_, Option<String>>(3)?.as_deref());
         Ok(RelatedCodexEntry {
             id: row.get(0)?,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            summary: summary_plain(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
+            summary: summary.text.unwrap_or_default(),
+            summary_unreadable: summary.unreadable,
         })
     })?;
 

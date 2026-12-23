@@ -13,6 +13,7 @@ import {
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
   contextSummary,
+  contextSummaryForAi,
 } from "@/features/codex/context/resolvedCodexContext";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import {
@@ -247,10 +248,11 @@ function buildChildrenCtxForEntry(
   entry: Pick<CodexEntry, "id" | "childrenBudget">,
   allEntries: CodexContextEntry[],
   l4Budget: number,
+  lang?: string | null,
   excludeIds?: Set<string>,
   resolvedById?: ReadonlyMap<string, ResolvedCodexState>,
   exposure?: InjectionExposureEvidence,
-  inFocus = false,
+  focusMark?: (mark: string) => void,
 ): string | undefined {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
@@ -266,22 +268,25 @@ function buildChildrenCtxForEntry(
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
-    const resolvedSummary = contextSummary(descendant, resolved);
+    const resolvedSummary = contextSummaryForAi(descendant, resolved, lang);
     const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
-      resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
-    const line =
-      canIncludeResolvedCodexContext(mode, "child") && summary
-        ? `  - ${descendant.name}: ${summary}`
-        : `  - ${descendant.name} (${descendant.type}; id: ${descendant.id})`;
+      resolvedSummary.content.trim() || extractPlainText(resolvedContent) || "";
+    const includeSummary =
+      canIncludeResolvedCodexContext(mode, "child") && summary;
+    const line = includeSummary
+      ? `  - ${descendant.name}: ${summary}`
+      : `  - ${descendant.name} (${descendant.type}; id: ${descendant.id})`;
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
+    if (resolvedSummary.summaryUnreadable && includeSummary)
+      focusMark?.(summary);
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
     lines.push(line);
     usedTokens += lineTokens;
   }
   if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
-    if (exposure && inFocus) exposure.focusChildren = childIds;
+    if (exposure && focusMark) exposure.focusChildren = childIds;
     else exposure?.children.set(entry.id, childIds);
   }
   return lines.join("\n") || undefined;
@@ -409,18 +414,29 @@ async function buildResolvedCodexScopeBlocks(input: {
     summaryOverride: phase.summaryOverride,
   }));
   const finalContent = extractPlainText(selected.content) || "";
+  const embedded: Pick<CodexContext, "embeddedSummaryMark"> = {};
+  const focusMark = (mark: string) => {
+    embedded.embeddedSummaryMark = mark;
+  };
   const timelineText =
     timelinePhases.length > 0
-      ? formatTimelineContext(selected, timelinePhases, resolved, lang)
+      ? formatTimelineContext(
+          selected,
+          timelinePhases,
+          resolved,
+          lang,
+          focusMark,
+        )
       : "";
   const childrenContext = buildChildrenCtxForEntry(
     selected,
     effectiveEntries,
     60_000,
+    lang,
     new Set([selected.id]),
     resolvedById,
     AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
-    true,
+    focusMark,
   );
   const aliases = parseAliases(selected.aliases);
   const tags = parseTags(selected.tagsCache);
@@ -431,7 +447,8 @@ async function buildResolvedCodexScopeBlocks(input: {
     id: selected.id,
     type: selected.type,
     name: selected.name,
-    summary: resolved.summary ?? "",
+    ...contextSummary(selected, resolved),
+    ...embedded,
     fullContent:
       [finalContent, timelineText].filter(Boolean).join("\n\n") || undefined,
     withChildren: false,
@@ -1029,7 +1046,7 @@ export async function collectNonSceneContext(
         id: child.id,
         type: child.type,
         name: child.name,
-        summary: contextSummary(child, childResolved) ?? "",
+        ...contextSummary(child, childResolved),
         fullContent: extractPlainText(child.content) || undefined,
         ...(aliases ? { aliases } : {}),
         ...(tags ? { tags } : {}),
@@ -1044,6 +1061,7 @@ export async function collectNonSceneContext(
       entry,
       automaticChildEntries,
       l4Budget,
+      project?.language,
       automaticChildExclusions,
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -1059,7 +1077,7 @@ export async function collectNonSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary: contextSummary(entry, resolved) ?? "",
+      ...contextSummary(entry, resolved),
       fullContent: extractPlainText(entry.content) || undefined,
       withChildren,
       children: withChildren ? children : undefined,
@@ -1186,7 +1204,7 @@ export async function collectNonSceneContext(
   ].map((entry) => {
     const aliases = parseAliases(entry.aliases);
     const resolved = resolvedContexts.resolvedById.get(entry.id);
-    const summary = contextSummary(entry, resolved) ?? "";
+    const summary = contextSummary(entry, resolved);
     const phases = resolvedContexts.phasesByEntry.get(entry.id) ?? [];
     const activePhase = resolved?.activePhaseId
       ? phases.find((phase) => phase.id === resolved.activePhaseId)
@@ -1195,8 +1213,8 @@ export async function collectNonSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary,
-      contentFallback: summary.trim()
+      ...summary,
+      contentFallback: summary.summary.trim()
         ? undefined
         : extractPlainText(entry.content) || undefined,
       ...(aliases ? { aliases } : {}),
@@ -1210,6 +1228,7 @@ export async function collectNonSceneContext(
       entry,
       automaticChildEntries,
       l4Budget,
+      project?.language,
       allPinnedIds,
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -1246,13 +1265,12 @@ export async function collectNonSceneContext(
         activeTabContent = {
           type: "codex",
           title: entry.name,
-          content:
-            extractPlainText(entry.content) ||
-            contextSummary(
-              entry,
-              resolvedContexts.resolvedById.get(entry.id),
-            ) ||
-            "",
+          ...contextSummaryForAi(
+            entry,
+            resolvedContexts.resolvedById.get(entry.id),
+            project?.language,
+            extractPlainText(entry.content),
+          ),
         };
       }
     } else if (
