@@ -267,6 +267,7 @@
     "unitWords": "語",
     "cancel": "キャンセル",
     "save": "保存",
+    "saving": "保存中…",
     "delete": "削除",
     "copy": "コピー",
     "close": "閉じる",
@@ -450,6 +451,7 @@
       "novelcrafter": "Novelcrafter",
       "kakuyomu": "カクヨム",
       "markdown": "Markdown",
+      "scan": "Grimodex Scan",
       "novel": "AIのべりすと"
     },
     "target": {
@@ -4313,6 +4315,7 @@
       "scopeApplyDefault": "既定を当てる",
       "scopeApplyConfirm": "この場面にプロジェクトの既定の Scope（{{value}}）を当てます。この場面に結びついた承認済みの解釈は失効します。",
       "scopeApplyLegacyWarning": "以前からの場面に当てると、「以前からの場面」には戻せません。",
+      "scopeApplyUnsetWarning": "当てた場面は、画面から「未設定」に戻すことはできません。",
       "scopeApplyRun": "当てる",
       "scopeRegistryWarning": "語彙を変えて保存すると、このプロジェクトの承認済みの解釈がすべて失効し、作り直しが必要になります。",
       "scopeNotDefault": "この場面はプロジェクトの既定（{{value}}）と違う Scope です。同じ Scope の場面の解釈だけが出ます。",

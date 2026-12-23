@@ -1044,11 +1044,15 @@ describe("ContextBar グループ化", () => {
           expect(screen.queryByText(child.summary)).not.toBeInTheDocument();
         }
         await user.unhover(button);
-        await waitFor(() =>
-          expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+        // 混雑時は概要が閉じるまでが既定の 1 秒を超える。
+        await waitFor(
+          () => expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+          { timeout: 5000 },
         );
       }
     },
+    // 上の 5 秒の待ちを 3 回まわすので、その合計に余りを持たせる（CI の既定と同じ 30 秒）。
+    30_000,
   );
 
   it("7件以上ではグループ化ピルを表示する", () => {

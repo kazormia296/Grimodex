@@ -18,7 +18,6 @@
 //   `electron/native/grimodex-node/src/typed_writers_tests.rs`).
 //
 // The real addon is needed, so only `vitest.electron-native.config.ts` runs it.
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -27,6 +26,7 @@ import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -368,54 +368,38 @@ async function runWriters(rig: Rig, ws: Workspace): Promise<unknown[]> {
 }
 
 /** Insert an unterminated attempt from a separate process (a closed table). */
-function insertPendingAttempt(ws: Workspace, sessionId: string): void {
-  const script = `
-const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(process.argv[1]);
-db.exec("PRAGMA busy_timeout = 10000");
-db.prepare("INSERT INTO nir1_generation_attempts (id, project_id, session_id, binding_json, payload_digest, input_digest, created_at_ms, expires_at_ms) VALUES ('cw-pending', ?, ?, '{}', 'pd', 'id', 1, 2)").run(process.argv[2], process.argv[3]);
-db.close();
-`;
-  execFileSync(
-    process.execPath,
-    [
-      "--no-warnings",
-      "-e",
-      script,
-      path.join(ws.path, "grimodex.db"),
-      ws.projectId,
-      sessionId,
-    ],
-    { encoding: "utf8", timeout: 30_000 },
-  );
+async function insertPendingAttempt(
+  ws: Workspace,
+  sessionId: string,
+): Promise<void> {
+  const db = await openSqliteInChildProcess(path.join(ws.path, "grimodex.db"));
+  try {
+    await db
+      .prepare(
+        "INSERT INTO nir1_generation_attempts (id, project_id, session_id, binding_json, payload_digest, input_digest, created_at_ms, expires_at_ms) VALUES ('cw-pending', ?, ?, '{}', 'pd', 'id', 1, 2)",
+      )
+      .run(ws.projectId, sessionId);
+  } finally {
+    await db.close();
+  }
 }
 
 /**
  * Rows written from a separate process (the generic SQL may not create a
  * project, and an unavailable gate refuses the generic SQL altogether).
  */
-function writeFromAnotherProcess(
+async function writeFromAnotherProcess(
   workspacePath: string,
   statements: readonly string[],
-): void {
-  const script = `
-const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(process.argv[1]);
-db.exec("PRAGMA busy_timeout = 10000");
-for (const statement of JSON.parse(process.argv[2])) db.exec(statement);
-db.close();
-`;
-  execFileSync(
-    process.execPath,
-    [
-      "--no-warnings",
-      "-e",
-      script,
-      path.join(workspacePath, "grimodex.db"),
-      JSON.stringify(statements),
-    ],
-    { encoding: "utf8", timeout: 30_000 },
+): Promise<void> {
+  const db = await openSqliteInChildProcess(
+    path.join(workspacePath, "grimodex.db"),
   );
+  try {
+    for (const statement of statements) await db.exec(statement);
+  } finally {
+    await db.close();
+  }
 }
 
 describe("DA-2b typed writers through the real router, gate and Native", () => {
@@ -691,7 +675,7 @@ describe("DA-2b typed writers through the real router, gate and Native", () => {
     const ws = await seedWorkspace(rig);
     // The protected tables take no generic SQL, so the sourced rows are written
     // from another process (with no recorded state, as after an upgrade).
-    writeFromAnotherProcess(ws.path, [
+    await writeFromAnotherProcess(ws.path, [
       `INSERT INTO codex_entries(id, project_id, name, source_chat_message_id) VALUES ('cw-sourced-codex', '${ws.projectId}', 'x', 'cw-m2')`,
       `INSERT INTO snippets(id, project_id, title, source_chat_message_id) VALUES ('cw-sourced-snippet', '${ws.projectId}', 'x', 'cw-m4')`,
     ]);
@@ -737,12 +721,12 @@ describe("DA-2b typed writers through the real router, gate and Native", () => {
     const ws = await seedWorkspace(rig);
     // A second project with one session, written from a separate process
     // (the generic SQL may not create a project row).
-    writeFromAnotherProcess(ws.path, [
+    await writeFromAnotherProcess(ws.path, [
       "INSERT INTO projects (id, title) VALUES ('cw-p2', 'P2')",
       "INSERT INTO chat_sessions (id, project_id, title) VALUES ('cw-p2-s', 'cw-p2', 'other')",
     ]);
     await rig.activate();
-    insertPendingAttempt(ws, "cw-a");
+    await insertPendingAttempt(ws, "cw-a");
     const cw = (extra: Record<string, unknown>) => ({
       payload: {
         expectedWorkspacePath: ws.path,
@@ -871,7 +855,7 @@ describe("DA-2b typed writers through the real router, gate and Native", () => {
         }),
       ),
     ).toContain(MARKER);
-    writeFromAnotherProcess(fresh.path, [
+    await writeFromAnotherProcess(fresh.path, [
       `INSERT INTO chat_sessions (id, project_id, title) VALUES ('cw-u', '${fresh.projectId}', 'u')`,
       `INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version) VALUES ('cw-u-scene', '${fresh.projectId}', 'scene', 'U', 'zz', 0)`,
     ]);
