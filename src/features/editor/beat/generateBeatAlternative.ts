@@ -20,8 +20,10 @@ import {
   documentKeyForEditor,
   type DocumentKey,
 } from "../document/documentKey";
+import { addInlineAiBodySources } from "../inlineAi/inlineAiBodySources";
 import {
   bindInlineAiPrompt,
+  captureInlineAiBodySources,
   isInlineAiPhaseBodyBlocked,
 } from "../inlineAi/inlineAiPhaseBody";
 import {
@@ -48,6 +50,7 @@ export async function generateBeatAlternative(
 ): Promise<void> {
   const current = beatEditorOwner(editor, sceneId);
   if (!current) return;
+  const bodySources = captureInlineAiBodySources(documentKey);
   // 項目では段階が切り替わる前に同期で本文を取得する。
   if (documentKey?.kind !== "codex" && (await blockHiddenNote(sceneId))) return;
   if (!current()) return;
@@ -93,20 +96,22 @@ export async function generateBeatAlternative(
     beatModelEndpointId,
   } = ctx;
 
-  const messages = bindInlineAiPrompt(
-    buildBeatMessages({
-      instructions,
-      beatType,
-      projectTitle: ctx.projectTitle,
-      sceneTitle: ctx.sceneTitle,
-      sceneTextSoFar: ctx.sceneTextSoFar,
-      povName: ctx.povName,
-      lang: ctx.lang,
-      codexSummaries: ctx.codexSummaries,
-      customInstruction: useSettingsStore
-        .getState()
-        .get("aiPrompt.custom.beat", ""),
-    }),
+  const messages = buildBeatMessages({
+    instructions,
+    beatType,
+    projectTitle: ctx.projectTitle,
+    sceneTitle: ctx.sceneTitle,
+    sceneTextSoFar: ctx.sceneTextSoFar,
+    povName: ctx.povName,
+    lang: ctx.lang,
+    codexSummaries: ctx.codexSummaries,
+    customInstruction: useSettingsStore
+      .getState()
+      .get("aiPrompt.custom.beat", ""),
+  });
+  addInlineAiBodySources(messages[0], bodySources);
+  bindInlineAiPrompt(
+    messages,
     documentKey ?? documentKeyForEditor("scene", sceneId),
   );
 
