@@ -1121,6 +1121,25 @@ describe("legacy AI evidence collection", () => {
     });
   });
 
+  it("校閲の完了行の入力鍵が null ならそのまま出力する", async () => {
+    const row = {
+      id: "run",
+      projectId: "p",
+      status: "completed",
+      inputHash: null,
+    };
+    const { artifacts } = await loadLegacyEvidence("p", {
+      querySource: querySource({
+        post_effect_runs: [{ scopeProjectId: "p", row }],
+      }),
+      assertWorkspaceUnchanged: () => undefined,
+    });
+    const runs = artifacts.find(
+      ({ sourceTable }) => sourceTable === "post_effect_runs",
+    );
+    expect(artifactRows(runs!.jsonl)).toMatchObject([row]);
+  });
+
   it("fails closed if a query returns a row scoped to another project", async () => {
     const source = querySource({
       chat_messages: [
