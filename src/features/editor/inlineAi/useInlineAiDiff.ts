@@ -150,6 +150,18 @@ function isSessionOwnedByEditor(
   );
 }
 
+/** Rolls back the session shown in `editor`, if one is in progress there. */
+export function rollbackActiveInlineAi(
+  editor: Editor | null,
+  projection: InlineAiProjectionAuthority | undefined,
+  leaving: boolean,
+): void {
+  const ai = useInlineAiStore.getState();
+  if (ai.activeEditor === editor && ai.status !== "idle") {
+    rollbackInlineAiSession(editor, projection, ai.sessionId, { leaving });
+  }
+}
+
 /**
  * Remove an unaccepted preview only when the session still owns the editor.
  * If the projection has already changed, the old absolute range is no longer
