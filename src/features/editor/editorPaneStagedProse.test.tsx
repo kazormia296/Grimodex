@@ -80,6 +80,7 @@ import {
 import * as registry from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { STAGED_PROSE_COMMITTED } from "./inlineAi/stagedProsePreview";
+import { readInlineAiCodexSources } from "./inlineAi/inlineAiBodySources";
 import { INLINE_AI_COMMANDS } from "./inlineAi/inlineAiCommands";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import {
@@ -3270,89 +3271,113 @@ describe("確定の後の取り消し", () => {
     20_000,
   );
 
-  it("別の画面を触った後の再試行は、最初の送信で検出した項目で組み直す", async () => {
-    staging = null;
-    const nodes = [scene, { ...scene, id: OTHER_SCENE, title: "庭の場面" }];
-    useTreeStore.setState({ nodes, scenes: nodes });
-    const entries = [
-      { id: "window", name: "窓", summary: "北向きの窓" },
-      { id: "garden", name: "庭", summary: "バラの庭" },
-    ].map((item) => ({
-      ...item,
-      projectId: PROJECT,
-      type: "location",
-      contextMode: "mentioned",
-      parentId: null,
-      aliases: null,
-      excludedAliases: null,
-      content: "{}",
-      icon: null,
-      readings: null,
-      tagsCache: null,
-      childrenBudget: "compact",
-      sourceChatMessageId: null,
-      notes: null,
-      version: 0,
-      createdAt: DATE,
-      updatedAt: DATE,
-    }));
-    useCodexStore.setState({ entries, completionTargets: entries });
-    render(<Workspace />);
-    await openScene(ORIGINAL, false);
-    act(() =>
-      useTabStore.setState({
-        secondaryTabs: [
-          { nodeId: OTHER_SCENE, contentType: "scene", isPreview: false },
-        ],
-        secondaryActiveTabId: OTHER_SCENE,
-        secondaryGroupOpen: true,
-      }),
-    );
-    const other = render(
-      <EditorPane
-        nodeId={OTHER_SCENE}
-        groupIndex={1}
-        contentType="scene"
-        onFocus={() => useTabStore.getState().setActiveGroup(1)}
-      />,
-    );
-    const peer = () =>
-      other.container.querySelector<HTMLElement>(".tiptap.ProseMirror")!;
-    const matched = () => useCodexHighlightStore.getState().matchedEntryIds;
-    await waitFor(() => {
-      expect(peer().textContent).toBe(AUTO_TEXT);
-      expect(peer().getAttribute("contenteditable")).toBe("true");
-      expect(matched()).toEqual(["window"]);
-    });
-    harness.generate.mockImplementationOnce(() => {
-      throw Object.assign(new Error("照合"), { aiVisibilityUnconfirmed: true });
-    });
-    const command = INLINE_AI_COMMANDS.find((item) => item.id === "continue")!;
-    act(() => {
-      editorBody()!.dispatchEvent(
-        new CustomEvent("inlineai:slash-command", {
-          detail: { command },
-          bubbles: true,
+  it.each([
+    ["コマンド", "continue"],
+    ["パレット", "tone"],
+  ] as const)(
+    "別の画面を触った後の再試行は、%s から始めた時も最初の送信で検出した項目で組み直す",
+    async (entry, id) => {
+      staging = null;
+      const nodes = [scene, { ...scene, id: OTHER_SCENE, title: "庭の場面" }];
+      useTreeStore.setState({ nodes, scenes: nodes });
+      const entries = [
+        { id: "window", name: "窓", summary: "北向きの窓" },
+        { id: "garden", name: "庭", summary: "バラの庭" },
+      ].map((item) => ({
+        ...item,
+        projectId: PROJECT,
+        type: "location",
+        contextMode: "mentioned",
+        parentId: null,
+        aliases: null,
+        excludedAliases: null,
+        content: "{}",
+        icon: null,
+        readings: null,
+        tagsCache: null,
+        childrenBudget: "compact",
+        sourceChatMessageId: null,
+        notes: null,
+        version: 0,
+        createdAt: DATE,
+        updatedAt: DATE,
+      }));
+      useCodexStore.setState({ entries, completionTargets: entries });
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      act(() =>
+        useTabStore.setState({
+          secondaryTabs: [
+            { nodeId: OTHER_SCENE, contentType: "scene", isPreview: false },
+          ],
+          secondaryActiveTabId: OTHER_SCENE,
+          secondaryGroupOpen: true,
         }),
       );
-    });
-    await waitFor(() =>
-      expect(useInlineAiStore.getState().errorKind).toBe(
-        "ai-visibility-unconfirmed",
-      ),
-    );
-    expect(harness.generate.mock.calls[0][0].codexSummaries).toContain(
-      "北向きの窓",
-    );
-    act(() => peer().focus());
-    await waitFor(() => expect(matched()).toEqual(["garden"]));
-    fireEvent.click(screen.getByRole("button", { name: /↺/ }));
-    await waitFor(() => expect(harness.generate).toHaveBeenCalledTimes(2));
-    const [[first], [second]] = harness.generate.mock.calls;
-    expect(second.codexSummaries).toContain("北向きの窓");
-    expect(second.codexSummaries).not.toContain("バラの庭");
-    expect(second).toEqual(first);
-  }, 20_000);
+      const other = render(
+        <EditorPane
+          nodeId={OTHER_SCENE}
+          groupIndex={1}
+          contentType="scene"
+          onFocus={() => useTabStore.getState().setActiveGroup(1)}
+        />,
+      );
+      const peer = () =>
+        other.container.querySelector<HTMLElement>(".tiptap.ProseMirror")!;
+      const matched = () => useCodexHighlightStore.getState().matchedEntryIds;
+      await waitFor(() => {
+        expect(peer().textContent).toBe(AUTO_TEXT);
+        expect(peer().getAttribute("contenteditable")).toBe("true");
+        expect(matched()).toEqual(["window"]);
+      });
+      harness.generate.mockImplementationOnce(() => {
+        throw Object.assign(new Error("照合"), {
+          aiVisibilityUnconfirmed: true,
+        });
+      });
+      if (entry === "パレット")
+        act(() => {
+          editor().commands.setTextSelection({ from: 1, to: 3 });
+        });
+      const command = INLINE_AI_COMMANDS.find((item) => item.id === id)!;
+      act(() => {
+        editorBody()!.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command },
+            bubbles: true,
+          }),
+        );
+      });
+      if (entry === "パレット") {
+        const input = await screen.findByPlaceholderText(
+          i18next.t("inlineAi.additionalPrompt"),
+        );
+        fireEvent.keyDown(input, { key: "Enter" });
+      }
+      await waitFor(() =>
+        expect(useInlineAiStore.getState().errorKind).toBe(
+          "ai-visibility-unconfirmed",
+        ),
+      );
+      expect(harness.generate.mock.calls[0][0].codexSummaries).toContain(
+        "北向きの窓",
+      );
+      act(() => peer().focus());
+      await waitFor(() => expect(matched()).toEqual(["garden"]));
+      fireEvent.click(screen.getByRole("button", { name: /↺/ }));
+      await waitFor(() => expect(harness.generate).toHaveBeenCalledTimes(2));
+      const [[first], [second]] = harness.generate.mock.calls;
+      expect(second.codexSummaries).toContain("北向きの窓");
+      expect(second.codexSummaries).not.toContain("バラの庭");
+      expect(second).toEqual(first);
+      expect(readInlineAiCodexSources(second)).toMatchObject({
+        matchedCodexIds: ["window"],
+        sceneId: SCENE,
+        projectId: PROJECT,
+      });
+    },
+    20_000,
+  );
 
   it("置換で外れた配置済みのビートは、取り消すと本文に戻り二重にならない", async () => {
     mode = "replace";
