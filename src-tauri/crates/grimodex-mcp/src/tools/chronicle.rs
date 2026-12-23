@@ -1038,7 +1038,7 @@ pub async fn delete_event(
     .map_err(|error| {
         if error.to_string().starts_with("EVENT_AUTHOR_REVEAL_DELETE_DENIED:") {
             ErrorData::invalid_params(
-                "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen.",
+                "This event could not be deleted from this connection.",
                 None,
             )
         } else {
@@ -3278,7 +3278,7 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-            assert_eq!(error.message, "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen.");
+            assert_eq!(error.message, "This event could not be deleted from this connection.");
         }
     }
 
