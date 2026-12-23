@@ -1,6 +1,11 @@
 import { describe, it, expect } from "vitest";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
+  buildSystemPrompt,
+  type CodexContext,
+  type SceneContext,
+} from "@/features/chat/contextBuilder";
+import {
   expandCodexRelationsBFS,
   collectIntraContextRelations,
 } from "./relationExpansion";
@@ -265,6 +270,52 @@ describe("collectIntraContextRelations", () => {
     const relations = [makeRel("a", "b", "友"), makeRel("b", "a", "友")];
     const result = collectIntraContextRelations(["a", "b"], relations, entries);
     expect(result).toHaveLength(1);
+  });
+
+  it("same label in opposite directions: keeps the earlier row's sentence, and the remaining row's sentence once it is removed", () => {
+    // 無向ペア + label が同じ行は 1 本にまとまり、relations の配列で先に並ぶ行の向きが残る。
+    // 先の行を外すと、残った行の向きで同じ経路を通る。
+    const scene: SceneContext = {
+      id: "scene-1",
+      title: "シーン1",
+      content: "本文",
+    };
+    const codexEntries: CodexContext[] = [
+      { id: "a", type: "character", name: "Alice", summary: "概要" },
+      { id: "b", type: "character", name: "Bob", summary: "概要" },
+    ];
+    const earlier = makeRel("a", "b", "父");
+    const later = makeRel("b", "a", "父");
+
+    const withBoth = collectIntraContextRelations(
+      ["a", "b"],
+      [earlier, later],
+      entries,
+    );
+    expect(withBoth).toEqual([
+      { fromId: "a", toId: "b", fromName: "Alice", toName: "Bob", label: "父" },
+    ]);
+    const promptWithBoth = buildSystemPrompt({
+      scene,
+      codexEntries,
+      intraContextRelations: withBoth,
+    }).prompt;
+    // 両端のブロックに同じ 1 行ずつ出る。
+    expect(promptWithBoth.split("関係: BobはAliceの父").length - 1).toBe(2);
+    expect(promptWithBoth.split("関係: AliceはBobの父").length - 1).toBe(0);
+
+    const afterEarlierRemoved = collectIntraContextRelations(
+      ["a", "b"],
+      [later],
+      entries,
+    );
+    const promptAfterRemoval = buildSystemPrompt({
+      scene,
+      codexEntries,
+      intraContextRelations: afterEarlierRemoved,
+    }).prompt;
+    expect(promptAfterRemoval.split("関係: AliceはBobの父").length - 1).toBe(2);
+    expect(promptAfterRemoval.split("関係: BobはAliceの父").length - 1).toBe(0);
   });
 
   it("keeps distinct labels between the same pair", () => {

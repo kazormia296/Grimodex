@@ -860,6 +860,18 @@ mod tests {
             rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
 
+        assert_eq!(
+            spans(),
+            vec![json!([0, 4, "ai", "__lane_content__", null, null])]
+        );
+        let seed_summary = || {
+            server.conn.lock().unwrap().execute(
+                "INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source, model, timestamp)
+                 VALUES ('legacy', ?1, 0, 3, 'ai', '__lane_summary__', '2001-02-03T04:05:06Z')",
+                [&entry],
+            ).unwrap();
+        };
+        seed_summary();
         let before = spans();
         let before_body = body();
         assert_eq!(before.len(), 2);
@@ -888,10 +900,7 @@ mod tests {
         assert_mark(&after_body, &["# 𠮷\n- 🙂", "```\nx\n```"], 18);
         assert_eq!(
             after,
-            vec![
-                json!([0, 3, "ai", "__lane_summary__", null, null]),
-                json!([0, 18, "ai", "__lane_content__", null, null]),
-            ]
+            vec![json!([0, 18, "ai", "__lane_content__", null, null])]
         );
         let journal: String = server.conn.lock().unwrap().query_row(
             "SELECT id FROM undo_journal WHERE entity_id = ?1 AND op_kind = 'update' AND surface = 'mcp'",
@@ -919,6 +928,7 @@ mod tests {
             assert_eq!(body(), expected_body, "{direction}");
         }
 
+        seed_summary();
         update_codex_entry(
             &server,
             UpdateCodexEntryParams {

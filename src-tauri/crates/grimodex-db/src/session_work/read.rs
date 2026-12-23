@@ -191,17 +191,28 @@ pub(super) fn require_task_and_plan(
     Ok((task, plan))
 }
 
+// 表示用の文だけを汎用 SQL の読みと同様に置換し、識別子や状態は厳密に読む。
+fn task_text(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
+    match row.get_ref(column)? {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+        }
+        _ => row.get(column),
+    }
+}
+
 fn task_row(row: &Row<'_>) -> rusqlite::Result<SessionTask> {
     Ok(SessionTask {
         task_id: row.get(0)?,
         plan_id: row.get(1)?,
         project_id: row.get(2)?,
         position: row.get(3)?,
-        title: row.get(4)?,
-        criterion: row.get(5)?,
+        title: task_text(row, 4)?
+            .ok_or_else(|| rusqlite::Error::InvalidColumnType(4, "title".into(), Type::Null))?,
+        criterion: task_text(row, 5)?,
         expects_write: row.get(6)?,
         status: enum_value(7, &row.get::<_, String>(7)?, WorkTaskStatus::parse)?,
-        status_reason: row.get(8)?,
+        status_reason: task_text(row, 8)?,
         done_by: row
             .get::<_, Option<String>>(9)?
             .map(|value| enum_value(9, &value, DoneBy::parse))

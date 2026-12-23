@@ -1,6 +1,7 @@
 mod chains;
 mod mixed;
 mod times;
+mod writers;
 
 use super::*;
 use crate::domain_writes::replace_authorship_lane;
@@ -95,6 +96,52 @@ fn patch(project: &str, version: i64, raw: &str) -> AgentCodexUpdatePayload {
     .unwrap()
 }
 
+// 版と lineage は実際の取引で作り、旧形式の生値と行を実データと journal に直接置く。
+fn legacy_after(db: &Database, receipt: &Value, raw: &str, spans: Vec<Value>) {
+    replace(db, spans);
+    db.with_conn(|conn| {
+        let items = grimodex_core::snapshots::codex_span_items(conn, ENTRY, false, true)?;
+        assert_eq!(
+            conn.execute(
+                "UPDATE codex_entries SET summary=?1 WHERE id=?2",
+                [raw, ENTRY]
+            )?,
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE undo_journal SET after_json=json_set(after_json,
+              '$.summary', ?1, '$.authorshipSpans', json(?2)) WHERE id=?3",
+                [
+                    raw,
+                    &items.to_string(),
+                    receipt["undoJournalId"].as_str().unwrap()
+                ],
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn legacy_update(db: &Database, mut update: AgentCodexUpdatePayload) -> Value {
+    let raw = update.summary.take().unwrap();
+    update.summary = Some(grimodex_core::summary_document::summary_plain(&raw));
+    let mut spans = rows(db).as_array().unwrap().clone();
+    spans.retain(|item| item["model"] != LANE_SUMMARY_MODEL);
+    spans.extend(
+        update
+            .authorship_spans
+            .iter()
+            .flatten()
+            .map(|item| json!(item)),
+    );
+    let receipt = agent_codex_update_impl(db, update).unwrap();
+    legacy_after(db, &receipt, &raw, spans);
+    receipt
+}
+
 fn delete(db: &Database, project: &str, version: i64, renderer: bool) -> Value {
     if renderer {
         codex_history_renderer_delete(db, project, ENTRY, version, Human, None).unwrap()
@@ -134,7 +181,7 @@ fn agent_delete_undo_reconnects_the_previous_agent_update() {
 fn assert_delete_chain(renderer: bool) {
     let (db, project) = setup(Some("元値"));
     replace(&db, vec![span(Some(OLD))]);
-    let edit = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+    let edit = legacy_update(&db, patch(&project, 1, DOCUMENT));
     let deleted = delete(&db, &project, 2, renderer);
     undo_delete(&db, &project, &deleted, renderer);
     for (direction, version, base, result, raw, time) in [
@@ -183,7 +230,7 @@ fn setup_with_body() -> (Database, String) {
 #[test]
 fn body_only_bridge_neither_records_nor_rewrites_the_legacy_summary_time() {
     let (db, project) = setup_with_body();
-    let a = agent_codex_update_impl(&db, patch(&project, 1, "旧式")).unwrap();
+    let a = legacy_update(&db, patch(&project, 1, "旧式"));
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE undo_journal SET after_json = json_remove(after_json,
@@ -201,7 +248,7 @@ fn body_only_bridge_neither_records_nor_rewrites_the_legacy_summary_time() {
     let b = agent_codex_update_impl(&db, body).unwrap();
     let mut summary = patch(&project, 3, "新式");
     summary.authorship_spans.as_mut().unwrap()[0].timestamp = Some(OLD.into());
-    let c = agent_codex_update_impl(&db, summary).unwrap();
+    let c = legacy_update(&db, summary);
     for edit in [&c, &b, &a] {
         replay(&db, &project, edit, "undo").unwrap();
     }
@@ -266,6 +313,8 @@ fn non_consuming_updates_do_not_persist_times_or_rewrite_summary_rows() {
             payload.authorship_span_lanes = None;
             if field == "name" {
                 payload.name = payload.summary.take();
+            } else {
+                payload.summary = Some("元値".into());
             }
         }
         let receipt = agent_codex_update_impl(&db, payload).unwrap();
@@ -295,6 +344,8 @@ fn appending_a_summary_row_without_a_text_patch_still_records_its_time() {
     update.summary = None;
     update.authorship_span_lanes = None;
     let receipt = agent_codex_update_impl(&db, update).unwrap();
+    assert_eq!(rows(&db), json!([]));
+    legacy_after(&db, &receipt, "元値", vec![span(Some(NEW))]);
     replay(&db, &project, &receipt, "undo").unwrap();
     assert_eq!(rows(&db), json!([]));
     replay(&db, &project, &receipt, "redo").unwrap();
@@ -310,7 +361,7 @@ fn agent_round_trip_restores_timestamp_nullable_raw_and_allows_next_edit() {
     ] {
         let (db, project) = setup(raw);
         replace(&db, vec![span(timestamp)]);
-        let receipt = agent_codex_update_impl(&db, patch(&project, 1, "新規")).unwrap();
+        let receipt = legacy_update(&db, patch(&project, 1, "新規"));
         for direction in ["undo", "redo", "undo"] {
             replay(&db, &project, &receipt, direction).unwrap();
             let (summary, time) = if direction == "undo" {
@@ -358,7 +409,7 @@ fn redo_refuses_unversioned_changes_but_ignores_order_and_physical_ids() {
 #[test]
 fn raw_change_with_identical_display_is_a_conflict() {
     let (db, project) = setup(Some("元値"));
-    let receipt = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+    let receipt = legacy_update(&db, patch(&project, 1, DOCUMENT));
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE codex_entries SET summary = '概要' WHERE id = ?1",
@@ -412,7 +463,7 @@ fn body_only_and_summary_only_leave_the_other_rows_intact() {
 fn old_missing_timestamp_does_not_disable_other_timestamp_checks() {
     let (db, project) = setup(Some("元値"));
     replace(&db, vec![span(Some(OLD)), span(Some(OLD))]);
-    let receipt = agent_codex_update_impl(&db, patch(&project, 1, "新規")).unwrap();
+    let receipt = legacy_update(&db, patch(&project, 1, "新規"));
     db.with_conn(|conn| {
         conn.execute("UPDATE undo_journal SET before_json = json_remove(before_json, '$.authorshipSpans[0].timestamp'),
                      after_json = json_remove(after_json, '$.authorshipSpans[0].timestamp')", [])?;
@@ -499,7 +550,7 @@ fn agent_legacy_update_keeps_live_visibility() {
     for mode in ["hidden", "always", "mentioned"] {
         let (db, project) = setup(Some(DOCUMENT));
         set_mode(&db, mode);
-        let edit = agent_codex_update_impl(&db, patch(&project, 1, "変更")).unwrap();
+        let edit = legacy_update(&db, patch(&project, 1, "変更"));
         forget_mode(&db);
         for (direction, raw) in [("undo", DOCUMENT), ("redo", "変更")] {
             replay(&db, &project, &edit, direction).unwrap();
@@ -515,6 +566,12 @@ fn agent_legacy_create_redo_is_hidden() {
     let db = test_db();
     let project = insert_project(&db);
     let created = tracked_codex_create(&db, &project, ENTRY, "A", 0);
+    legacy_after(
+        &db,
+        &created,
+        "A summary",
+        rows(&db).as_array().unwrap().clone(),
+    );
     replay(&db, &project, &created, "undo").unwrap();
     forget_mode(&db);
     replay(&db, &project, &created, "redo").unwrap();
@@ -649,11 +706,21 @@ fn ui_update(
     payload.context_mode = mode.map(str::to_owned);
     payload.authorship_spans = None;
     payload.authorship_span_lanes = None;
-    renderer_codex_update_impl(
+    let previous = rows(db);
+    let result = renderer_codex_update_impl(
         db,
         payload,
         codex_history_renderer_context(db, origin, receipt),
-    )
+    )?;
+    if origin == Human {
+        legacy_after(
+            db,
+            &result,
+            "画面の値",
+            previous.as_array().unwrap().clone(),
+        );
+    }
+    Ok(result)
 }
 
 fn assert_conflict(db: &Database, apply: impl FnOnce() -> anyhow::Result<Value>) {
@@ -722,7 +789,7 @@ fn incomplete_renderer_undo_keeps_the_next_renderer_undo_available() {
 #[test]
 fn renderer_replay_does_not_move_the_adjacent_agent_token() {
     let (db, project) = setup(Some("元値"));
-    let a = agent_codex_update_impl(&db, patch(&project, 1, "A")).unwrap();
+    let a = legacy_update(&db, patch(&project, 1, "A"));
     let b = ui_update(&db, &project, 2, Human, None, None).unwrap();
     ui_update(&db, &project, 3, Undo, Some(&b), None).unwrap();
     assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
@@ -762,7 +829,9 @@ fn two_updates_chain_within_each_route() {
             }
         };
         let a = edit(1, Human, None).unwrap();
+        legacy_after(&db, &a, "A", rows(&db).as_array().unwrap().clone());
         let b = edit(2, Human, None).unwrap();
+        legacy_after(&db, &b, "B", rows(&db).as_array().unwrap().clone());
         edit(3, Undo, Some(&b)).unwrap();
         assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
         edit(4, Undo, Some(&a)).unwrap();
@@ -922,9 +991,10 @@ fn renderer_create_replays_native_summary_and_guards_added_rows() {
     let db = test_db();
     let project = insert_project(&db);
     let mut create = tracked_codex_create_payload(&project, ENTRY, "A", 2);
-    create.summary = Some(DOCUMENT.to_string());
-    create.authorship_spans = serde_json::from_value(json!([span(Some(OLD))])).unwrap();
+    create.summary = Some("概要".into());
+    create.authorship_spans.clear();
     let receipt = agent_codex_create_impl(&db, create).unwrap();
+    legacy_after(&db, &receipt, DOCUMENT, vec![span(Some(OLD))]);
     codex_history_renderer_delete(&db, &project, ENTRY, 1, Undo, Some(&receipt)).unwrap();
     codex_history_renderer_create(&db, &project, ENTRY, Redo, Some(&receipt)).unwrap();
     assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], DOCUMENT);
@@ -941,7 +1011,7 @@ fn renderer_update_replays_journal_not_request_and_rejects_drift() {
     for raw in [None, Some(""), Some("元値")] {
         let (db, project) = setup(raw);
         replace(&db, vec![span(Some(OLD))]);
-        let receipt = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+        let receipt = legacy_update(&db, patch(&project, 1, DOCUMENT));
         let apply = |origin, version| {
             let mut payload = patch(&project, version, "画面の平文");
             payload.surface = Some("manual".to_owned());
@@ -999,6 +1069,9 @@ fn assert_replay_event(changed: bool, sent: bool) {
         codex_history_renderer_context(&db, Human, None),
     )
     .unwrap();
+    if changed {
+        legacy_after(&db, &receipt, "新規", vec![]);
+    }
     for (version, origin, name) in [(2, Undo, "A"), (3, Redo, "B")] {
         let mut context = codex_history_renderer_context(&db, origin, Some(&receipt));
         let uid = context.event_uid.clone();

@@ -3,7 +3,7 @@ mod codex_fts;
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
-use grimodex_core::summary_document::summary_plain;
+use grimodex_core::summary_document::{summary_doc_from_plain, summary_plain};
 use grimodex_db::narrative_extraction::{
     self, AppendDecisionPayload, AppendRevisionPayload, ApplyCommitPayload, CommitApplicationRef,
     CommitOperation, CreateRunPayload, CreateTaskSeed, EntityBindingSeed, GetCommitStatusPayload,
@@ -588,7 +588,7 @@ fn patch_create_and_relation_atomic() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert!(aliases.contains("灰の目"));
-        assert_eq!(summary, "監察官");
+        assert_eq!(summary, summary_doc_from_plain("監察官"));
         assert_eq!(version, 4);
         Ok(())
     })
@@ -1189,7 +1189,7 @@ fn patch_undo_redo_undo_cycle_refreshes_journal_versions() {
             })
             .unwrap();
         assert!(aliases.contains("灰の目"));
-        assert_eq!(summary, "監察官");
+        assert_eq!(summary, summary_doc_from_plain("監察官"));
         assert!(version > 3);
     }
 
@@ -1482,6 +1482,7 @@ fn record_set_row_time(db: &Database, time: &str) {
         "run",
     )
     .expect("change summary row time without a version bump");
+    assert_eq!(record_live_times(db), [time]);
 }
 
 fn record_apply_fill(db: &Database) -> String {
@@ -1625,11 +1626,19 @@ fn record_redo(db: &Database, commit: &str, request: &str) -> anyhow::Result<Val
     )
 }
 
+fn record_legacy_after_row(db: &Database, commit: &str) {
+    record_insert_row(db, "legacy-row", RECORD_TIME);
+    record_edit_journal(db, commit, |entity| {
+        entity["snapshot"]["authorshipSpans"] = entity["beforeSnapshot"]["authorshipSpans"].clone();
+    });
+}
+
 #[test]
 fn nex_summary_record_keeps_row_time_in_journal_through_two_round_trips() {
     let db = migrated_db();
     record_seed_entry(&db);
     let commit = record_apply_fill(&db);
+    record_legacy_after_row(&db, &commit);
     let applied = record_journal_entity(&db, &commit);
     assert_eq!(
         record_summary_times(&applied, "beforeSnapshot"),
@@ -1668,16 +1677,14 @@ fn nex_summary_record_consumed_row_comes_back_with_its_time_on_undo() {
     let db = migrated_db();
     record_seed_entry(&db);
     let commit = record_apply_fill(&db);
-    // 後の消費（行 8）を合成する。適用の後は行が無く、journal の後の写しにも無い。
-    record_edit_journal(&db, &commit, |entity| {
-        entity["snapshot"]["authorshipSpans"] = json!([])
-    });
-    db.execute(
-        "DELETE FROM authorship_spans WHERE id = ?",
-        &[json!("row-record")],
-        "run",
-    )
-    .expect("consume summary row");
+    let saved = summary_doc_from_plain("補完");
+    assert_eq!(record_raw_summary(&db).as_ref(), Some(&saved));
+    assert!(record_live_times(&db).is_empty());
+    let entity = record_journal_entity(&db, &commit);
+    assert_eq!(
+        record_summary_times(&entity, "beforeSnapshot"),
+        [Some(RECORD_TIME.into())]
+    );
     for round in 1..=2 {
         assert_eq!(
             record_undo(&db, &commit, &format!("consumed-undo-{round}")).unwrap()["status"],
@@ -1688,6 +1695,8 @@ fn nex_summary_record_consumed_row_comes_back_with_its_time_on_undo() {
             [RECORD_TIME],
             "undo must restore the consumed row with its time"
         );
+        assert_eq!(record_raw_summary(&db).as_deref(), Some(""));
+        assert_eq!(entity["snapshot"]["authorshipSpans"], json!([]));
         assert_eq!(
             record_redo(&db, &commit, &format!("consumed-redo-{round}")).unwrap()["status"],
             "redone"
@@ -1697,6 +1706,7 @@ fn nex_summary_record_consumed_row_comes_back_with_its_time_on_undo() {
             Vec::<String>::new(),
             "redo must consume the row again"
         );
+        assert_eq!(record_raw_summary(&db).as_ref(), Some(&saved));
     }
 }
 
@@ -1705,6 +1715,7 @@ fn nex_summary_record_refuses_undo_after_row_changed_without_version_bump() {
     let db = migrated_db();
     record_seed_entry(&db);
     let commit = record_apply_fill(&db);
+    record_legacy_after_row(&db, &commit);
     assert_eq!(
         record_undo(&db, &commit, "record-undo-first").unwrap()["status"],
         "undone"
@@ -1806,6 +1817,7 @@ fn nex_summary_record_journal_without_record_leaves_rows_alone() {
     let db = migrated_db();
     record_seed_entry(&db);
     let commit = record_apply_fill(&db);
+    record_insert_row(&db, "unrecorded", RECORD_TIME);
     record_edit_journal(&db, &commit, |entity| {
         entity["snapshot"]
             .as_object_mut()
@@ -1860,9 +1872,8 @@ fn nex_summary_record_alias_only_patch_never_writes_row_time() {
     assert_eq!(record_live_times(&db), [RECORD_TIME]);
 }
 
-// 版を上げず、概要の生値だけを整形の違い（平文は「補完」のまま）に変える。行も変える。
-const RECORD_FORMATTED_FILL: &str =
-    r#"{"content":[{"type":"paragraph","content":[{"type":"text","text":"補完"}]}],"type":"doc"}"#;
+// 平文は「補完」のまま、整形だけが異なる文書。
+const RECORD_FORMATTED_FILL: &str = r#"{ "content":[{"type":"paragraph","content":[{"type":"text","text":"補完"}]}],"type":"doc" }"#;
 
 fn record_raw_summary_set(db: &Database, raw: &str) {
     db.execute(
@@ -1874,16 +1885,15 @@ fn record_raw_summary_set(db: &Database, raw: &str) {
 }
 
 #[test]
-fn nex_summary_record_refuses_undo_after_raw_summary_and_row_changed_without_version_bump() {
-    assert_eq!(summary_plain(RECORD_FORMATTED_FILL), "補完");
+fn nex_summary_record_refuses_first_undo_after_row_added_without_version_bump() {
     let db = migrated_db();
     record_seed_entry(&db);
     let commit = record_apply_fill(&db);
-    record_raw_summary_set(&db, RECORD_FORMATTED_FILL);
-    record_set_row_time(&db, RECORD_LATER);
+    assert!(record_live_times(&db).is_empty());
+    record_insert_row(&db, "after-fill", RECORD_TIME);
     let state = record_state(&db, &commit);
-    let err = record_undo(&db, &commit, "record-undo-raw-refused")
-        .expect_err("a raw summary and a row changed without a version bump must refuse undo");
+    let err = record_undo(&db, &commit, "record-first-undo-refused")
+        .expect_err("a row added without a version bump must refuse the first undo");
     assert!(
         format!("{err:#}").contains("NEX_COMMIT_ENTRY_EDITED"),
         "{err:#}"
@@ -1948,16 +1958,23 @@ fn record_raw_summary(db: &Database) -> Option<String> {
     .expect("read the raw summary")
 }
 
-// 補完の前の生値が NULL・''・整形した空の文書のどれでも、記録のある補完の往復は行を変えず、誤って拒まない。
+// 補完は平文化して空白を除いた値で判定し、取り消しでは元の生値と行を適用する。
 #[test]
 fn nex_summary_record_round_trips_from_null_empty_and_formatted_empty_summary() {
     assert!(summary_plain(RECORD_EMPTY_DOC).trim().is_empty());
-    for before in [Value::Null, json!(""), json!(RECORD_EMPTY_DOC)] {
+    for before in [
+        Value::Null,
+        json!(""),
+        json!(RECORD_EMPTY_DOC),
+        json!(summary_doc_from_plain(" ")),
+    ] {
         let db = migrated_db();
         record_seed_entry(&db);
         record_set_raw_summary(&db, before.clone());
-        // fill-if-empty は生値が空白だけの時にしか書かないので、整形した空の文書には set を使う。
-        let commit = record_apply_summary(&db, "set");
+        let commit = record_apply_fill(&db);
+        let saved = summary_doc_from_plain("補完");
+        assert_eq!(record_raw_summary(&db).as_ref(), Some(&saved));
+        assert!(record_live_times(&db).is_empty());
         let before_raw = before.as_str().map(str::to_owned);
         for round in 1..=2 {
             assert_eq!(
@@ -1980,12 +1997,8 @@ fn nex_summary_record_round_trips_from_null_empty_and_formatted_empty_summary() 
                 "redone",
                 "before {before}"
             );
-            assert_eq!(record_raw_summary(&db), Some("補完".to_string()));
-            assert_eq!(
-                record_live_times(&db),
-                [RECORD_TIME],
-                "redo keeps the row time"
-            );
+            assert_eq!(record_raw_summary(&db).as_ref(), Some(&saved));
+            assert!(record_live_times(&db).is_empty());
         }
     }
 }
@@ -2010,7 +2023,46 @@ fn record_create_with_summary(db: &Database, tag: &str, entry_id: &str, summary:
     applied["commitId"].as_str().unwrap().to_string()
 }
 
-// 整形した文書の概要で作った項目は、取り消しと再実行で概要行が時刻つきで戻る。
+#[test]
+fn nex_summary_fill_accepts_a_whitespace_document() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    record_set_raw_summary(&db, json!(summary_doc_from_plain(" ")));
+    record_apply_fill(&db);
+    assert_eq!(
+        record_raw_summary(&db),
+        Some(summary_doc_from_plain("補完"))
+    );
+    assert!(record_live_times(&db).is_empty());
+}
+
+#[test]
+fn nex_summary_fill_preserves_nonempty_document_and_row() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let existing = summary_doc_from_plain("既存");
+    record_set_raw_summary(&db, json!(existing));
+    record_apply_fill(&db);
+    assert_eq!(record_raw_summary(&db), Some(existing));
+    assert_eq!(record_live_times(&db), [RECORD_TIME]);
+}
+
+#[test]
+fn nex_summary_create_stores_plain_as_document_and_normalizes_imports() {
+    for text in [
+        "補完",
+        r#"{"type":"doc","content":[{"type":"heading","content":[{"type":"text","text":"補完","marks":[{"type":"bold"}],"attrs":{"extra":1}}]}]}"#,
+    ] {
+        let db = migrated_db();
+        record_create_with_summary(&db, "summary-create", RECORD_ENTRY, text);
+        assert_eq!(
+            record_raw_summary(&db),
+            Some(summary_doc_from_plain("補完"))
+        );
+    }
+}
+
+// 旧形式の記録と実データの両方に、整形した文書と時刻つきの行を置く。
 #[test]
 fn nex_summary_record_create_round_trips_a_formatted_summary() {
     let db = migrated_db();
@@ -2020,8 +2072,10 @@ fn nex_summary_record_create_round_trips_a_formatted_summary() {
         RECORD_ENTRY,
         RECORD_FORMATTED_FILL,
     );
+    record_raw_summary_set(&db, RECORD_FORMATTED_FILL);
     record_insert_row(&db, "row-created-doc", RECORD_TIME);
     record_edit_journal(&db, &commit, |entity| {
+        entity["snapshot"]["summary"] = json!(RECORD_FORMATTED_FILL);
         entity["snapshot"]["authorshipSpans"] = json!([{
             "fromPos": 0,
             "toPos": 2,
@@ -2078,18 +2132,24 @@ fn record_chain_set(db: &Database, tag: &str, base_version: i64, value: &str) ->
     applied["commitId"].as_str().unwrap().to_string()
 }
 
-// 概要が NULL → '' → 整形した文書 → 平文と変わる、記録つきの commit の連なり。
-// 往復で誤った拒否が無く、行は時刻まで同じまま戻る。
+// 空文字と旧形式の空文書を経て、平文の補完を往復する。
 #[test]
 fn nex_summary_record_chain_through_null_empty_formatted_and_plain_round_trips() {
     let db = migrated_db();
     record_seed_entry(&db);
     record_set_raw_summary(&db, Value::Null);
     record_chain_set(&db, "chain-empty", 3, "");
-    record_chain_set(&db, "chain-doc", 4, RECORD_EMPTY_DOC);
+    let second = record_chain_set(&db, "chain-doc", 4, RECORD_EMPTY_DOC);
+    assert_eq!(record_raw_summary(&db).as_deref(), Some(""));
+    record_raw_summary_set(&db, RECORD_EMPTY_DOC);
+    record_edit_journal(&db, &second, |entity| {
+        entity["snapshot"]["summary"] = json!(RECORD_EMPTY_DOC);
+    });
+    record_insert_row(&db, "chain-row", RECORD_TIME);
     let third = record_chain_set(&db, "chain-plain", 5, "補完");
-    assert_eq!(record_raw_summary(&db), Some("補完".to_string()));
-    assert_eq!(record_live_times(&db), [RECORD_TIME]);
+    let saved = summary_doc_from_plain("補完");
+    assert_eq!(record_raw_summary(&db).as_ref(), Some(&saved));
+    assert!(record_live_times(&db).is_empty());
     // 連なりの最後の commit だけを往復させる。
     for round in 1..=2 {
         let undo = format!("chain-undo3-{round}");
@@ -2098,35 +2158,73 @@ fn nex_summary_record_chain_through_null_empty_formatted_and_plain_round_trips()
         assert_eq!(record_live_times(&db), [RECORD_TIME]);
         let redo = format!("chain-redo3-{round}");
         assert_eq!(record_redo(&db, &third, &redo).unwrap()["status"], "redone");
-        assert_eq!(record_raw_summary(&db), Some("補完".to_string()));
-        assert_eq!(record_live_times(&db), [RECORD_TIME]);
+        assert_eq!(record_raw_summary(&db).as_ref(), Some(&saved));
+        assert!(record_live_times(&db).is_empty());
     }
 }
 
-// 補完の記録つき commit は、復元の後の編集で版が commit の版（4）に並んでも取り消しが拒まれ、概要・版・概要行は変わらず、項目は残る。
-#[test]
-fn nex_summary_record_refuses_undo_after_restore_and_later_edit_of_a_fill_and_keeps_the_entry() {
+fn edited_fill_after_restore() -> (Database, String, i64) {
     let db = migrated_db();
     record_seed_entry(&db);
     snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
     snapshot_restore::snapshot(&db, "project-1", "snap-record-fill");
     let commit = record_apply_fill(&db);
-    restore_codex(&db, "restore-record-fill", "snap-record-fill");
-    for base in 0..4 {
-        product_codex_update(&db, RECORD_ENTRY, base, &format!("復元の後の編集{base}"));
+    let restored =
+        restore_edited_entry(&db, RECORD_ENTRY, "restore-record-fill", "snap-record-fill");
+    for i in 0..4 {
+        product_codex_update(
+            &db,
+            RECORD_ENTRY,
+            entry_version(&db, RECORD_ENTRY),
+            &format!("復元の後の編集{i}"),
+        );
     }
-    assert_eq!(entry_state(&db, RECORD_ENTRY), "復元の後の編集3|[]|v4");
+    let current = entry_version(&db, RECORD_ENTRY);
+    assert_eq!(current, restored + 4);
+    assert_eq!(
+        entry_state(&db, RECORD_ENTRY),
+        format!("復元の後の編集3|[]|v{current}")
+    );
+    (db, commit, current)
+}
+
+#[test]
+fn nex_summary_record_checks_the_fill_version_before_feed_continuity() {
+    let (db, commit, current) = edited_fill_after_restore();
+    assert!(
+        record_journal_entity(&db, &commit)["version"]
+            .as_i64()
+            .unwrap()
+            < current
+    );
+    let before = record_state(&db, &commit);
+    assert_refused(
+        record_undo(&db, &commit, "record-undo-original-version"),
+        &["NEX_COMMIT_ENTRY_EDITED"],
+        "undo with the original fill version",
+    );
+    assert_eq!(record_state(&db, &commit), before);
+}
+
+#[test]
+fn nex_summary_record_refuses_undo_after_restore_and_later_edit_of_a_fill_and_keeps_the_entry() {
+    let (db, commit, current) = edited_fill_after_restore();
+    // 取り消しの照合版だけを現在版に合わせ、取り込み時の内容で連続性を検査する。
+    record_edit_journal(&db, &commit, |entity| entity["version"] = json!(current));
     let summary = record_raw_summary(&db);
     let rows = record_live_times(&db);
-    assert_eq!(rows, [RECORD_TIME]);
+    assert!(rows.is_empty());
     assert_refused(
         record_undo(&db, &commit, "record-undo-after-restore-and-edits"),
         &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
-        "undo after the restore and later edits to the commit's version",
+        "undo with the current version after the restore and later edits",
     );
     assert_eq!(record_raw_summary(&db), summary);
     assert_eq!(record_live_times(&db), rows);
-    assert_eq!(entry_state(&db, RECORD_ENTRY), "復元の後の編集3|[]|v4");
+    assert_eq!(
+        entry_state(&db, RECORD_ENTRY),
+        format!("復元の後の編集3|[]|v{current}")
+    );
 }
 
 #[test]
@@ -4154,14 +4252,87 @@ fn a_restore_marker_alone_does_not_refuse_the_undo_or_redo_of_a_commit() {
     );
 }
 
+fn entry_version(db: &Database, id: &str) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT version FROM codex_entries WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn undo_of_a_patch_is_refused_by_the_feed_when_the_version_matches_but_the_content_differs() {
+    let db = migrated_db();
+    seed_existing_entry(&db, RECORD_ENTRY, 0);
+    record_set_raw_summary(&db, Value::Null);
+    let commit = record_chain_set(&db, "patch-head", 0, "編集");
+    let before = entry_state(&db, RECORD_ENTRY);
+    assert_eq!(entry_version(&db, RECORD_ENTRY), 1);
+    db.with_conn(|conn| {
+        let affected = conn.execute(
+            "UPDATE narrative_change_object_heads SET after_digest = 'different'
+              WHERE project_id = 'project-1' AND after_version = 1 AND event_id IN (
+                    SELECT id FROM narrative_change_events WHERE project_id = 'project-1'
+                      AND json_extract(object_key_json, '$.entryId') = ?1 AND after_version = 1)",
+            [RECORD_ENTRY],
+        )?;
+        assert_eq!(affected, 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_refused(
+        record_undo(&db, &commit, "undo-head"),
+        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        "undo with a different head digest",
+    );
+    assert_eq!(entry_state(&db, RECORD_ENTRY), before);
+}
+
+#[test]
+fn undo_of_pre_restore_codex_patch_is_refused_after_author_writes_reach_its_version() {
+    let db = migrated_db();
+    seed_existing_entry(&db, RECORD_ENTRY, 0);
+    record_set_raw_summary(&db, Value::Null);
+    snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
+    snapshot_restore::snapshot(&db, "project-1", "before-patch");
+    let commit = record_chain_set(&db, "patch-before-restore", 0, "編集");
+    let result = entry_version(&db, RECORD_ENTRY);
+    assert_eq!(result, 1);
+    restore_codex(&db, "restore-patch", "before-patch");
+    let restored = entry_version(&db, RECORD_ENTRY);
+    for i in 0..result {
+        product_codex_update(
+            &db,
+            RECORD_ENTRY,
+            entry_version(&db, RECORD_ENTRY),
+            &format!("作者{i}"),
+        );
+    }
+    let edited = entry_state(&db, RECORD_ENTRY);
+    let error = record_undo(&db, &commit, "undo-patch").expect_err("refuse the earlier patch");
+    assert_eq!(entry_state(&db, RECORD_ENTRY), edited);
+    assert!(restored > result, "restored={restored}, undo={error:#}");
+    assert_eq!(entry_version(&db, RECORD_ENTRY), restored + result);
+}
+
 fn entry_state(db: &Database, id: &str) -> String {
     db.with_conn(|conn| {
         Ok(conn
             .query_row(
-                "SELECT COALESCE(summary, '-') || '|' || COALESCE(aliases, '-') || '|v' || version
+                "SELECT COALESCE(summary, '-'), COALESCE(aliases, '-'), version
                    FROM codex_entries WHERE id = ?1",
                 [id],
-                |row| row.get::<_, String>(0),
+                |row| {
+                    Ok(format!(
+                        "{}|{}|v{}",
+                        summary_plain(&row.get::<_, String>(0)?),
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?
+                    ))
+                },
             )
             .unwrap_or_else(|_| "ABSENT".to_string()))
     })
@@ -4191,9 +4362,20 @@ fn assert_refused(result: anyhow::Result<Value>, codes: &[&str], what: &str) {
     );
 }
 
-/// 取り込み（Codex の項目の作成）→ スナップショット → 編集 → Codex の復元 → 取り消し。
-/// 復元は Codex の項目の版を 0 に戻す（復元の行に版が無い）ので、取り込んだ時の版（1）と
-/// 一致せず、取り消しは拒まれる（編集が無くても。拒まれるのは安全な側）。
+fn restore_edited_entry(db: &Database, id: &str, request: &str, snapshot: &str) -> i64 {
+    // この項目だけを編集した作品では、現在版と記録の末尾の大きい方が基準。
+    let tail = count_rows(
+        db,
+        "SELECT COALESCE(MAX(sequence), 0) FROM change_events WHERE project_id = 'project-1'",
+    );
+    let expected = entry_version(db, id).max(tail) + 1;
+    restore_codex(db, request, snapshot);
+    let restored = entry_version(db, id);
+    assert_eq!(restored, expected);
+    restored
+}
+
+/// 作成の取り消しは復元直後の項目の版を照合する。
 #[test]
 fn undo_of_a_created_entry_right_after_a_codex_restore_is_refused_on_the_version() {
     let db = migrated_db();
@@ -4202,8 +4384,8 @@ fn undo_of_a_created_entry_right_after_a_codex_restore_is_refused_on_the_version
     snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
     snapshot_restore::snapshot(&db, "project-1", "snap-rc1");
     product_codex_update(&db, "entry-rc1", 1, "復元の前の編集");
-    restore_codex(&db, "restore-rc1", "snap-rc1");
-    assert_eq!(entry_state(&db, "entry-rc1"), "|[]|v0");
+    let restored = restore_edited_entry(&db, "entry-rc1", "restore-rc1", "snap-rc1");
+    assert_eq!(entry_state(&db, "entry-rc1"), format!("|[]|v{restored}"));
 
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
@@ -4213,39 +4395,34 @@ fn undo_of_a_created_entry_right_after_a_codex_restore_is_refused_on_the_version
         &["NEX_COMMIT_ENTRY_EDITED"],
         "undo right after the Codex restore",
     );
-    assert_eq!(entry_state(&db, "entry-rc1"), "|[]|v0");
+    assert_eq!(entry_state(&db, "entry-rc1"), format!("|[]|v{restored}"));
 }
 
-/// (e) 取り込み → スナップショット → 編集 → Codex の復元 → 編集 → 取り消し。復元の後の編集で
-/// 版が 1 に戻り、取り込んだ時の版と偶然一致する。専用の守り（版だけを比べる）は通るが、
-/// 変更の記録の連続性の検査が止める（取り消しの before は取り込んだ時の状態で、head は復元の
-/// 後の編集）。編集は残り、項目は消えない。
 #[test]
-fn undo_of_a_created_entry_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed() {
+fn undo_of_a_created_entry_after_a_codex_restore_and_a_later_edit_checks_the_version() {
     let db = migrated_db();
     let commit = apply_entry_commit(&db, "rc2", "entry-rc2");
     snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
     snapshot_restore::snapshot(&db, "project-1", "snap-rc2");
     product_codex_update(&db, "entry-rc2", 1, "復元の前の編集");
-    restore_codex(&db, "restore-rc2", "snap-rc2");
-    product_codex_update(&db, "entry-rc2", 0, "復元の後の編集");
-    assert_eq!(entry_state(&db, "entry-rc2"), "復元の後の編集|[]|v1");
+    let restored = restore_edited_entry(&db, "entry-rc2", "restore-rc2", "snap-rc2");
+    product_codex_update(&db, "entry-rc2", restored, "復元の後の編集");
+    let edited = format!("復元の後の編集|[]|v{}", restored + 1);
+    assert_eq!(entry_state(&db, "entry-rc2"), edited);
 
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
             &db,
             commit_replay_payload(&commit, "rc2-undo"),
         ),
-        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        &["NEX_COMMIT_ENTRY_EDITED"],
         "undo after the Codex restore and a later edit",
     );
-    assert_eq!(entry_state(&db, "entry-rc2"), "復元の後の編集|[]|v1");
+    assert_eq!(entry_state(&db, "entry-rc2"), edited);
 }
 
-/// (e) patch の commit も同じ：復元の後の編集で版が取り込んだ時の版と一致しても、
-/// 取り消しは変更の記録の連続性の検査で止まり、復元の後の編集（要約）は残る。
 #[test]
-fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed() {
+fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_checks_the_version() {
     let db = migrated_db();
     seed_existing_entry(&db, "entry-rc3", 0);
     let items = [(
@@ -4272,13 +4449,10 @@ fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed
     snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
     snapshot_restore::snapshot(&db, "project-1", "snap-rc3");
     product_codex_update(&db, "entry-rc3", 1, "復元の前の編集");
-    restore_codex(&db, "restore-rc3", "snap-rc3");
-    assert_eq!(
-        entry_state(&db, "entry-rc3"),
-        "作者の要約|[\"旧\",\"新\"]|v0"
-    );
+    let restored = restore_edited_entry(&db, "entry-rc3", "restore-rc3", "snap-rc3");
+    let restored_state = format!("作者の要約|[\"旧\",\"新\"]|v{restored}");
+    assert_eq!(entry_state(&db, "entry-rc3"), restored_state);
 
-    // 復元の直後は、版が 0 で、取り込んだ時の版（1）と一致しない。
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
             &db,
@@ -4288,24 +4462,19 @@ fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed
         "undo of the patch right after the Codex restore",
     );
 
-    // 復元の後の編集で、版が 1 に戻って一致する。守りは連続性の検査。
-    product_codex_update(&db, "entry-rc3", 0, "復元の後の編集");
-    assert_eq!(
-        entry_state(&db, "entry-rc3"),
-        "復元の後の編集|[\"旧\",\"新\"]|v1"
-    );
+    assert_eq!(entry_state(&db, "entry-rc3"), restored_state);
+    product_codex_update(&db, "entry-rc3", restored, "復元の後の編集");
+    let edited = format!("復元の後の編集|[\"旧\",\"新\"]|v{}", restored + 1);
+    assert_eq!(entry_state(&db, "entry-rc3"), edited);
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
             &db,
             commit_replay_payload(&commit, "rc3-undo-2"),
         ),
-        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        &["NEX_COMMIT_ENTRY_EDITED"],
         "undo of the patch after the Codex restore and a later edit",
     );
-    assert_eq!(
-        entry_state(&db, "entry-rc3"),
-        "復元の後の編集|[\"旧\",\"新\"]|v1"
-    );
+    assert_eq!(entry_state(&db, "entry-rc3"), edited);
 }
 
 // --- detail value の patch の commit と復元（確認 88 の条件を、版だけを比べる種類にも当てる） ---

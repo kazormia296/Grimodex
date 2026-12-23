@@ -3039,15 +3039,18 @@ async function runSnapshotChecks(rootCtx, step) {
     reasons: [...new Set(Object.values(afterStatuses))],
   });
 
-  // The restored row carries the very body Source token it had at capture,
-  // yet its Revision stays unavailable (new incarnation and a new epoch).
+  // The restored body is the captured one, but its version and time move
+  // forward, so the body Source token never returns to an earlier value.
   const tkAfter = await sceneScopeFull(cctx, ids.tk);
-  assert.equal(Number(tkAfter.treeVersion), 0);
-  assert.equal(
-    bodyToken(tkAfter),
-    bodyToken(contract.tkAtSnapshot),
-    "the restore puts the snapshot-time body Source token back",
+  assert.ok(
+    Number(tkAfter.treeVersion) > Number(contract.tkEdited.treeVersion),
+    "the restore advances the version past the pre-restore row",
   );
+  assert.ok(
+    Number(tkAfter.treeVersion) > Number(contract.tkAtSnapshot.treeVersion),
+    "the restore advances the version past the captured row",
+  );
+  assert.notEqual(bodyToken(tkAfter), bodyToken(contract.tkAtSnapshot));
   assert.notEqual(bodyToken(tkAfter), bodyToken(contract.tkEdited));
   assert.notEqual(tkAfter.incarnation, contract.tkAtSnapshot.incarnation);
   assert.notEqual(tkAfter.sourceToken, contract.tkAtSnapshot.sourceToken);

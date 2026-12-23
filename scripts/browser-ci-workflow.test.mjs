@@ -4,6 +4,11 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
+import {
+  compareShardFiles,
+  reportTestFiles,
+  selectShardArtifacts,
+} from "./browser-ci-shard-coverage.mjs";
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -137,14 +142,49 @@ test("browser configs isolate deterministic WebGL from the normal suite", async 
 
 test("CI runs Browser, WebGL, and Storybook as independent jobs", async () => {
   const workflow = yaml.load(await read(".github/workflows/ci.yml"));
-  const browser = workflow.jobs.browser;
+  const browser = workflow.jobs["browser-shard"];
+  const aggregate = workflow.jobs.browser;
   const webgl = workflow.jobs.webgl;
   const storybook = workflow.jobs.storybook;
 
   assert.ok(browser, "browser job is required");
   assert.ok(webgl, "webgl job is required");
   assert.ok(storybook, "storybook job is required");
-  assert.equal(browser.name, "Browser (Vitest browser)");
+  assert.equal(aggregate.name, "Browser (Vitest browser)");
+  assert.deepEqual(aggregate.needs, ["browser-shard"]);
+  // 落ちた shard の後も走り、shard が lane の判定で飛んだ時だけ飛ぶ。
+  assert.equal(
+    aggregate.if,
+    browser.if.replace(
+      "needs.changes.outputs.browser != 'false'",
+      "needs.browser-shard.result != 'skipped'",
+    ),
+  );
+  assert.equal(browser.strategy["fail-fast"], false);
+  assert.deepEqual(browser.strategy.matrix, { shard: [1, 2] });
+  assert.equal(browser["continue-on-error"], undefined);
+  const [gate] = aggregate.steps;
+  assert.equal(gate.env.SHARD_RESULT, "${{ needs.browser-shard.result }}");
+  assert.equal(gate.run, 'test "$SHARD_RESULT" = success');
+  assert.ok(
+    aggregate.steps.every(
+      (step) => step.if === undefined && !step["continue-on-error"],
+    ),
+  );
+  const artifactStep = (job, action) =>
+    job.steps.find((step) => step.uses?.startsWith(`actions/${action}@`));
+  assert.equal(
+    artifactStep(browser, "upload-artifact").with.name,
+    "browser-ci-performance-${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard }}",
+  );
+  assert.equal(
+    artifactStep(aggregate, "download-artifact").with.pattern,
+    "browser-ci-performance-${{ github.run_id }}-*",
+  );
+  assert.match(
+    allRunCommands(aggregate),
+    /node scripts\/browser-ci-shard-coverage\.mjs \.artifacts\/browser-ci\/shards 2/,
+  );
   assert.equal(webgl.name, "WebGL (deterministic SwiftShader)");
   assert.equal(storybook.name, "Storybook (Vitest browser)");
   // ubuntu-latest が 26.04 に移ると related-scenes の幅の試験（上限 3000 ms）が 4〜13 秒かかって落ちた。
@@ -155,7 +195,11 @@ test("CI runs Browser, WebGL, and Storybook as independent jobs", async () => {
     "the Browser job is pinned until its timing tests are re-measured on a newer image",
   );
 
-  assertMeasuredBrowserJob(browser, "browser");
+  assertMeasuredBrowserJob(
+    browser,
+    "browser",
+    " --shard ${{ matrix.shard }}/2",
+  );
   assertMeasuredBrowserJob(
     webgl,
     "webgl",
@@ -179,4 +223,29 @@ test("CI runs Browser, WebGL, and Storybook as independent jobs", async () => {
   assert.doesNotMatch(webglCommands, /--suite browser|--suite storybook/);
   assert.doesNotMatch(allRunCommands(storybook), /--suite browser(?:\s|$)/);
   assert.doesNotMatch(allRunCommands(storybook), /--suite webgl/);
+});
+
+test("Browser shard reports must cover every test file exactly once", () => {
+  assert.deepEqual(compareShardFiles(["a", "b"], [["a"], ["b"]]), {
+    missing: [],
+    duplicated: [],
+    unexpected: [],
+  });
+  assert.deepEqual(compareShardFiles(["a", "b", "c"], [["a"], ["a", "d"]]), {
+    missing: ["b", "c"],
+    duplicated: ["a"],
+    unexpected: ["d"],
+  });
+  assert.deepEqual(
+    selectShardArtifacts(
+      ["x-1-1-shard-1", "x-1-1-shard-2", "x-1-2-shard-2"],
+      2,
+    ),
+    ["x-1-1-shard-1", "x-1-2-shard-2"],
+  );
+  assert.throws(() => selectShardArtifacts(["x-1-1-shard-1"], 2), /shard 2/);
+  const run = { exitCode: 0, vitestReport: { evidence: { testFiles: ["a"] } } };
+  assert.deepEqual(reportTestFiles({ runs: [run] }), ["a"]);
+  assert.throws(() => reportTestFiles({ runs: [{ ...run, exitCode: 1 }] }));
+  assert.throws(() => reportTestFiles({ runs: [] }));
 });

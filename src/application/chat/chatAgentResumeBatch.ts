@@ -11,11 +11,7 @@ import {
   type ChatWriteScope,
 } from "@/features/chat/chatTypedWrites";
 import { debugLog, errorDetail } from "@/lib/debugLog";
-import { parseMetadataRecord } from "./chatMessageMetadata";
-
-export function isResuming(metadata: Record<string, unknown>): boolean {
-  return metadata.resuming === true || metadata.resuming === 1;
-}
+import { isResuming, parseMetadataRecord } from "./chatMessageMetadata";
 
 export function isPartialAssistant(
   metadata: string | null | undefined,

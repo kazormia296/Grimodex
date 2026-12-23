@@ -267,6 +267,7 @@
     "unitWords": "語",
     "cancel": "キャンセル",
     "save": "保存",
+    "saving": "保存中…",
     "delete": "削除",
     "copy": "コピー",
     "close": "閉じる",
@@ -450,6 +451,7 @@
       "novelcrafter": "Novelcrafter",
       "kakuyomu": "カクヨム",
       "markdown": "Markdown",
+      "scan": "Grimodex Scan",
       "novel": "AIのべりすと"
     },
     "target": {
@@ -1107,7 +1109,7 @@
       "allowStructuredTasks": "Codex 自動抽出 / Synopsis 自動生成を許可",
       "structuredTasksLowAccuracyNote": "構造化出力 (JSON) の精度が低い場合はオフのままにしてください",
       "responsesApiLabel": "Responses API を使う (/v1/responses)",
-      "responsesApiDesc": "OpenAI 系 / OpenRouter を /chat/completions ではなく Responses API で叩く。推論モデル (o系 / gpt-5系) の推論サマリやツール呼び出しに対応。オフなら従来どおり /chat/completions。",
+      "responsesApiDesc": "OpenAI 系 / OpenRouter を /chat/completions ではなく Responses API で叩く。推論モデル (o系 / gpt-5系) の推論サマリやツール呼び出しに対応。オフなら従来どおり /chat/completions。OpenAI の gpt-5.4 以降と gpt-6 系で AI が道具を使う時は、オフでも Responses API を使います（gpt-5 系は思考がオンの時だけ）。",
       "aiNovelistDescBefore": "日本語小説特化のプロバイダ。API キーは ",
       "aiNovelistDescAfter": " で発行できます。",
       "multilingualMode": "多言語モード",
@@ -2053,7 +2055,7 @@
     "agentSuggestLabel": "Agent modeで送る？（探索が必要そうです）",
     "agentSuggestTitle": "クリックすると今回だけAgent modeでツールを使って送信します",
     "agentSuggestDismiss": "提案を閉じる",
-    "excludedSceneNoteNotice": "このノートは「AI から除外」のため、内容は AI に送りません。",
+    "excludedSceneNoteNotice": "このノートは「AI から除外」のため、内容は新しくは AI に送りません。それまでの会話に出た内容は、残って AI に渡ることがあります。",
     "agentRetryLabel": "Agent modeで再試行",
     "agentRetryTitle": "ツール使用ありで同じ質問をやり直します",
     "thinkingMode": "Thinking",
@@ -2331,7 +2333,7 @@
       "decisionTrimmed": "予算により除外",
       "decisionExcluded": "ポリシーにより対象外",
       "decisionMore": "他 {{count}} 件",
-      "policyHiddenHint": "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のものです。",
+      "policyHiddenHint": "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       "heading": "コンテキスト"
     },
     "conversationSummary": "会話要約",
@@ -2492,7 +2494,8 @@
         "selectProposal": "提案を選択してください",
         "appliedReadonly": "適用済みのため編集できません",
         "alreadySatisfiedReadonly": "既存Relationと一致するため編集できません",
-        "saveFailed": "関係の保存に失敗しました"
+        "saveFailed": "関係の保存に失敗しました",
+        "approvalLostOnApply": "内容を直したため、この関係の承認が外れています。承認し直してから、もう一度適用してください"
       },
       "relationCard": {
         "directionality": { "directed": "一方向", "symmetric": "双方向" },
@@ -2734,7 +2737,7 @@
       "manual": "手動のみ",
       "manualDesc": "Spotlight / Codex スコープで明示選択した時のみ注入",
       "hidden": "AI から除外",
-      "hiddenDesc": "AI コンテキストに一切注入しない"
+      "hiddenDesc": "この項目そのものは AI コンテキストに入れません。それまでの会話に出た内容は、残って AI に渡ることがあります。"
     },
     "readings": {
       "label": "読み（ふりがな）",
@@ -2822,7 +2825,7 @@
       "exposureWikiCount": "自動除外: {{count}}",
       "exposureAiChars": "(〜{{chars}} 文字)",
       "exposureTitle": "Phase の AI 露出",
-      "exposureDesc": "always は常時注入され、mentioned は現在シーン・現在ターンで検出された時、Spotlight / Codex スコープで明示選択した時、またはアクティブタブ表示時に注入されます。suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容はどの経路でも AI に渡りません。",
+      "exposureDesc": "always は常時注入され、mentioned は現在シーン・現在ターンで検出された時、Spotlight / Codex スコープで明示選択した時、またはアクティブタブ表示時に注入されます。suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容そのものは AI コンテキストに入れません。それまでの会話に出た内容は、残って AI に渡ることがあります。",
       "exposureCostWarning": "AI 露出 summary が {{chars}} 文字と重めです。長い公開要約を短くすると、通常ターンで AI に渡す文脈が軽くなります。",
       "summaryQuoted": "「{{value}}」",
       "noAnchorScene": "アンカーシーン未設定",
@@ -4312,6 +4315,7 @@
       "scopeApplyDefault": "既定を当てる",
       "scopeApplyConfirm": "この場面にプロジェクトの既定の Scope（{{value}}）を当てます。この場面に結びついた承認済みの解釈は失効します。",
       "scopeApplyLegacyWarning": "以前からの場面に当てると、「以前からの場面」には戻せません。",
+      "scopeApplyUnsetWarning": "当てた場面は、画面から「未設定」に戻すことはできません。",
       "scopeApplyRun": "当てる",
       "scopeRegistryWarning": "語彙を変えて保存すると、このプロジェクトの承認済みの解釈がすべて失効し、作り直しが必要になります。",
       "scopeNotDefault": "この場面はプロジェクトの既定（{{value}}）と違う Scope です。同じ Scope の場面の解釈だけが出ます。",
@@ -4765,7 +4769,7 @@
     "aiExposureMentioned": "言及時のみ注入 (mentioned)",
     "aiExposureSuppress": "手動選択時のみ注入 (suppress)",
     "aiExposureHidden": "この Phase の内容を AI に見せない (hidden)",
-    "aiExposureHint": "suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容（要約・本文・詳細の上書き）はどの経路でも AI に渡りません。項目そのものと、hidden でない Phase の内容は、設定どおり AI に渡ります。",
+    "aiExposureHint": "suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容（要約・本文・詳細の上書き）そのものは AI コンテキストに入れません。それまでの会話に出た内容は、残って AI に渡ることがあります。項目そのものと、hidden でない Phase の内容は、設定どおり AI に渡ります。",
     "saving": "保存中...",
     "updateFailed": "Phaseの更新に失敗しました",
     "deleteFailed": "Phaseの削除に失敗しました",
@@ -5285,7 +5289,33 @@
     "conflictBody": "別の AI セッションまたは MCP がこのコンテンツを変更しました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
     "retiredSaveBody": "前の画面で保存できていなかった変更が、いま保存されました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにその変更を上書きすることがあります。",
     "keepMine": "編集中の内容を保持",
-    "reload": "DB から再読み込み"
+    "reload": "DB から再読み込み",
+    "merge": {
+      "title": "保存されている内容と違いがあります",
+      "description": "残す内容を確かめてください。選ばれている内容のまま保存することもできます。",
+      "body": "本文",
+      "beats": "未配置ビート",
+      "groupBoth": "両方で変わった所",
+      "groupSaved": "保存されている側で変わった所（{{count}}）",
+      "groupMine": "この画面で変えた所（{{count}}）",
+      "thisScreen": "この画面",
+      "saved": "保存されている内容",
+      "none": "なし",
+      "deleted": "削除",
+      "placed": "本文に配置",
+      "paragraph": "段落",
+      "heading": "見出し",
+      "beat": "ビート",
+      "generated": "生成された文",
+      "metaOnly": "種類・視点が違います",
+      "markOnly": "文字は同じで、書式や印が違います",
+      "useMine": "この画面の内容",
+      "useSaved": "保存されている内容",
+      "keepBoth": "両方残す",
+      "undoNote": "合わせて保存すると、元に戻すではそれより前に戻れません。",
+      "apply": "この内容で保存",
+      "cancel": "やめる"
+    }
   },
   "externalMount": {
     "title": "外部 MD ルート",

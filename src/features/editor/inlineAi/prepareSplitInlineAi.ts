@@ -99,7 +99,9 @@ export async function prepareSplitInlineAi(
   key: DocumentKey,
   projectionIsCurrent: () => boolean,
   inputIsFresh: () => boolean,
-  start: () => boolean,
+  start: () => boolean | "deferred",
+  beforeSave?: () => boolean | "deferred",
+  onDirtyRecheck?: () => void,
 ): Promise<StartFailure | null> {
   const encoded = encodeDocumentKey(key);
   const current = () =>
@@ -110,7 +112,9 @@ export async function prepareSplitInlineAi(
   const deadline = Date.now() + COMPOSITION_TIMEOUT_MS;
   let failure: StartFailure | null = null;
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  let saved: Editor[] | undefined;
+  const recheck = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
+  for (let attempt = 0; attempt <= MAX_RETRIES; ) {
     while (getSplitSceneEditors(encoded).some(isEditorComposing)) {
       if (!current()) return "changed";
       if (!idle()) return "busy";
@@ -122,13 +126,20 @@ export async function prepareSplitInlineAi(
     if (!current()) return "changed";
     if (!idle()) return "busy";
 
-    const panes = getSplitSceneEditors(encoded);
+    const panes = saved ?? getSplitSceneEditors(encoded);
     const canSave = () =>
       current() &&
       idle() &&
       !getSplitSceneEditors(encoded).some(isEditorComposing);
+    const ready = saved ? true : beforeSave?.();
+    if (ready === false) return null;
+    if (ready === "deferred") {
+      await recheck();
+      if (!current() || !inputIsFresh()) return "changed";
+      continue;
+    }
     try {
-      await saveDocument(key, canSave);
+      if (!saved) await saveDocument(key, canSave);
     } catch {
       return "save";
     }
@@ -136,18 +147,29 @@ export async function prepareSplitInlineAi(
     const livePanes = getSplitSceneEditors(encoded);
     if (!current()) return "changed";
     if (!inputIsFresh()) return "changed";
+    const dirty = useEditorSessionStore.getState().isDocumentDirty(key);
     failure = splitInlineAiStartFailure({
       sameDocument:
         panes.length === livePanes.length &&
         panes.every((pane) => livePanes.includes(pane)),
       idle: idle(),
       composing: livePanes.some(isEditorComposing),
-      dirty: useEditorSessionStore.getState().isDocumentDirty(key),
+      dirty,
       pendingOrFailedAutoSave: hasPendingOrFailedAutoSaveForDocument(key),
     });
     // Publish the owner before either pane can accept another input event.
-    if (!failure) return start() ? null : "changed";
-    if (failure === "busy") return failure;
+    if (!failure) {
+      const result = start();
+      if (result !== "deferred") return result ? null : "changed";
+      // 保持の解放待ちは保存済みの両面を再照合するだけ。保存の試行には数えない。
+      saved = panes;
+      await recheck();
+      continue;
+    }
+    if (saved && failure === "save" && dirty) onDirtyRecheck?.();
+    if (failure === "busy" || (saved && failure === "save")) return failure;
+    saved = undefined;
+    attempt++;
   }
   return failure;
 }

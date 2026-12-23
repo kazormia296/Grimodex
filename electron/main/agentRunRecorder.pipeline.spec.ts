@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
+import { summaryPlain } from "../shared/summaryDocument.js";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import {
@@ -71,6 +72,7 @@ import type {
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const ipc = vi.hoisted(() => ({
   getWindow: vi.fn(),
@@ -719,19 +721,17 @@ describe("AgentRun recorder against the real Native addon", () => {
 
     // サンプルの欄は人が書いた扱いで AI の更新が拒まれるので、概要が空の項目を使う。
     // 項目の表は通常の SQL では書けず、Native が開く DB は同じ process で開かないので、
-    // 別 process の node:sqlite で入れる。
-    await promisify(execFile)(process.execPath, [
-      "--no-warnings",
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-       const db = new DatabaseSync(process.argv[1]);
-       db.exec("PRAGMA busy_timeout = 10000");
-       db.prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)").run(process.argv[2], process.argv[3]);
-       db.close();`,
+    // 別 process で開く helper で入れる。
+    const fixture = await openSqliteInChildProcess(
       path.join(workspacePath, "grimodex.db"),
-      "request-id-entry",
-      projectId,
-    ]);
+    );
+    try {
+      await fixture
+        .prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)")
+        .run("request-id-entry", projectId);
+    } finally {
+      await fixture.close();
+    }
     const {
       rows: [entry],
     } = JSON.parse(
@@ -831,17 +831,15 @@ describe("AgentRun recorder against the real Native addon", () => {
       ok: false,
       error: expect.stringContaining("IDEMPOTENCY_CONFLICT"),
     });
-    expect(
-      JSON.parse(
-        await native.dbExecute(
-          "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?",
-          [projectId, entry.id],
-          "all",
-        ),
+    const { rows } = JSON.parse(
+      await native.dbExecute(
+        "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?",
+        [projectId, entry.id],
+        "all",
       ),
-    ).toMatchObject({
-      rows: [{ summary: "Second update", version: entry.version + 2 }],
-    });
+    );
+    expect(rows).toMatchObject([{ version: entry.version + 2 }]);
+    expect(summaryPlain(rows[0].summary)).toBe("Second update");
   });
 
   it("opens and decides a recorded tool call through the real approval exchange", async () => {

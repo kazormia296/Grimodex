@@ -13,6 +13,8 @@ import {
   vi,
 } from "vitest";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+import { summaryPlain } from "../shared/summaryDocument.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 type Handler = (
   event: unknown,
@@ -344,6 +346,26 @@ it("restores the stored summary even when replay sends display text", async () =
   expect(
     await codex().update(id, { summary: raw }, { baseVersion: 1 }),
   ).toMatchObject({ persisted: true });
+  // 別プロセスで旧形式の生値を項目と履歴の両方に置く。
+  const fixture = await openSqliteInChildProcess(
+    path.join(root!, "workspace", "grimodex.db"),
+  );
+  try {
+    await fixture.exec("BEGIN IMMEDIATE");
+    const live = await fixture
+      .prepare("UPDATE codex_entries SET summary = ? WHERE id = ?")
+      .run(raw, id);
+    const journal = await fixture
+      .prepare(
+        "UPDATE undo_journal SET after_json = json_set(after_json, '$.summary', ?) WHERE entity_id = ? AND op_kind = 'update'",
+      )
+      .run(raw, id);
+    if (live.changes !== 1 || journal.changes !== 1)
+      throw Error("summary fixture");
+    await fixture.exec("COMMIT");
+  } finally {
+    await fixture.close();
+  }
   await history().undo();
   expect(await read()).toEqual([{ summary: "" }]);
 
@@ -373,8 +395,16 @@ it("saves a Codex entry after undoing its type and summary change", async () => 
     [projectId],
   );
   const id = await createCodex("Type and summary", "Original summary");
-  const read = () =>
-    query("SELECT type, summary FROM codex_entries WHERE id = ?", [id]);
+  const read = async () => {
+    const rows = await query<{ type: string; summary: string }>(
+      "SELECT type, summary FROM codex_entries WHERE id = ?",
+      [id],
+    );
+    return rows.map(({ type, summary }) => ({
+      type,
+      summary: summaryPlain(summary),
+    }));
+  };
   const seen = codex().entries.find((entry) => entry.id === id)!;
   const edits = { type, summary: "New summary" };
   const saved = await codex().saveTypeAndSummary(id, edits, seen);

@@ -506,7 +506,10 @@ fn update_codex_entry_after_nir(db: &Database, expected_version: i64) {
         })
         .expect("read applied Codex entry");
     assert_eq!(
-        (summary.as_str(), version),
+        (
+            grimodex_core::summary_document::summary_plain(&summary).as_str(),
+            version
+        ),
         ("Extracted summary", expected_version)
     );
 

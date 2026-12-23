@@ -173,6 +173,7 @@ import {
 import { MUTATING_TOOL_NAMES } from "../toolProtocolParse";
 import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
 import { AGENT_TOOL_MANIFEST } from "./toolManifest";
+import { SESSION_PLAN_UPDATE_TOOL_NAME } from "../../../../electron/shared/sessionPlanTools";
 import {
   getDeterministicAgentTools,
   READ_ONLY_TOOL_NAMES,
@@ -214,17 +215,17 @@ afterEach(() => {
 });
 
 describe("executeTool — main authorization for protected writes", () => {
-  it("the legacy loop dispatches only the tool call named by the main grant", async () => {
+  async function expectGrantedWrite(toolCallId: string) {
     const name = "create_snippet";
     const sendToLLM = vi
       .fn<AgentLoopOptions["sendToLLM"]>()
       .mockResolvedValueOnce({
         blocks: [
           { type: "tool_use", id: "first", name, input: { title: "Skipped" } },
-          { type: "tool_use", id: "second", name, input: { title: "Kept" } },
+          { type: "tool_use", id: toolCallId, name, input: { title: "Kept" } },
         ],
         stopReason: "tool_use",
-        agentAuthorityCapabilities: { second: mainGrant },
+        agentAuthorityCapabilities: { [toolCallId]: mainGrant },
       })
       .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
     mockAgentCreateSnippet
@@ -247,7 +248,7 @@ describe("executeTool — main authorization for protected writes", () => {
       expect.objectContaining({ title: "Kept" }),
       mainGrant.chatMessageId,
       expect.objectContaining({
-        toolCallId: "second",
+        toolCallId,
         agentAuthorityCapability: mainGrant.capability,
       }),
     );
@@ -257,7 +258,14 @@ describe("executeTool — main authorization for protected writes", () => {
       content: "Error: Tool execution requires authorization.",
       isError: true,
     });
-  });
+  }
+
+  it("the legacy loop dispatches only the tool call named by the main grant", () =>
+    expectGrantedWrite("second"));
+
+  it("画面のループは許可の付いた呼出し ID __proto__ だけを書込みに渡す", () =>
+    expectGrantedWrite("__proto__"));
+
   const protectedTools = AGENT_TOOL_MANIFEST.filter(
     ({ effect }) => effect === "mutate" || effect === "destructive",
   );
@@ -342,6 +350,39 @@ describe("executeTool — propose_scene_body staging", () => {
     expect(mockInvoke).not.toHaveBeenCalled();
     expect(result.error).toBeUndefined();
   });
+
+  it.each([
+    ["replace", "append"],
+    [undefined, "append"],
+    ["other", "append"],
+    ["insert", "insert"],
+  ] as const)(
+    "本文の提案の種類は追記と挿入だけを送る（%s）",
+    async (mode, expected) => {
+      mockAgentProposeSceneBody.mockClear().mockResolvedValue({
+        stagingId: "stage-1",
+        sceneId: "scene-1",
+        status: "proposed",
+      });
+      const result = await executeTool("propose_scene_body", "call-proposal", {
+        sceneId: "scene-1",
+        text: "New prose",
+        ...(mode !== undefined && { mode }),
+        replaceFrom: 1,
+        replaceTo: 3,
+      });
+      expect(result.error).toBeUndefined();
+      expect(mockAgentProposeSceneBody).toHaveBeenCalledOnce();
+      for (const proposal of [
+        mockAgentProposeSceneBody.mock.calls[0]![0],
+        useProseStagingStore.getState().pending,
+      ]) {
+        expect(proposal.mode).toBe(expected);
+        expect(proposal.replaceFrom).toBeUndefined();
+        expect(proposal.replaceTo).toBeUndefined();
+      }
+    },
+  );
 
   it("passes no requestId to the proposal writer without a grant", async () => {
     mockAgentProposeSceneBody.mockClear().mockResolvedValue({
@@ -430,9 +471,22 @@ describe("EXECUTORS — read-only allowlist invariant", () => {
   it("MUTATING_TOOL_NAMES (Hermes write block) tracks MUTATING_EXECUTORS", () => {
     // The Hermes body-channel block list must cover every mutating executor,
     // or a new write tool could be invoked via injected <tool_call> body text.
-    expect([...MUTATING_TOOL_NAMES].sort()).toEqual(
-      Object.keys(MUTATING_EXECUTORS).sort(),
-    );
+    const executorNames = new Set(Object.keys(MUTATING_EXECUTORS));
+    // 手順の道具は main だけで実行し、renderer の executor を持たない。
+    // Hermes の遮断には入れる（本文の <tool_call> で手順を書き換えさせない）。
+    // この 1 本だけを例外にし、例外の集合はこの名前に固定する。
+    const mainOnly = [...MUTATING_TOOL_NAMES]
+      .filter((name) => !executorNames.has(name))
+      .sort();
+    expect(mainOnly).toEqual([SESSION_PLAN_UPDATE_TOOL_NAME]);
+    expect(
+      [...MUTATING_TOOL_NAMES]
+        .filter((name) => !mainOnly.includes(name))
+        .sort(),
+    ).toEqual([...executorNames].sort());
+    // 手順の道具は renderer の遮断集合に入っている（判断の条件 D21(4)）。
+    expect(MUTATING_TOOL_NAMES.has(SESSION_PLAN_UPDATE_TOOL_NAME)).toBe(true);
+    expect(executorNames.has(SESSION_PLAN_UPDATE_TOOL_NAME)).toBe(false);
   });
 
   it("covers every AGENT_TOOL except the chatStore-intercepted ones", () => {

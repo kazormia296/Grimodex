@@ -398,6 +398,25 @@ describe("generateSynopsisFromContent の作品境界", () => {
     );
   });
 
+  it("送出を許さない時は、単発の送信を出さない", async () => {
+    const send = vi.fn(() => response);
+    invoke.mockImplementationOnce(async (_command, _args, guard) =>
+      guard.allow() ? send() : guard.cancelledValue,
+    );
+    await expect(
+      generateSynopsisFromContent(
+        "題",
+        "本文",
+        { projectId: "A", workspace },
+        () => false,
+      ),
+    ).rejects.toThrow();
+    expect(beginAudit).toHaveBeenCalledOnce();
+    expect(cancelAiAuditExecution).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+    expect(recordUsage).not.toHaveBeenCalled();
+  });
+
   it("監査開始後でも IPC の実行時に同じ場所を開き直していれば送信を取り消す", async () => {
     const send = vi.fn(() => response);
     invoke.mockImplementationOnce(async (_command, _args, guard) => {

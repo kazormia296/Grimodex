@@ -708,6 +708,22 @@ describe("deleteEvent (fail-closed scoping)", () => {
 });
 
 describe("createEvent", () => {
+  it("取り込みの作成は、版の読みの誤りをそのまま失敗として返す", async () => {
+    const error = new Error("read");
+    const handleInvoke = chronicleTestDb.handleInvoke;
+    chronicleTestDb.handleInvoke = (cmd, args) => {
+      if (cmd === "event_get_version") throw error;
+      return handleInvoke?.(cmd, args);
+    };
+    try {
+      await expect(
+        createEvent({ projectId: "p1", title: "T" }, { origin: "import" }),
+      ).rejects.toBe(error);
+    } finally {
+      chronicleTestDb.handleInvoke = handleInvoke;
+    }
+  });
+
   it("ordinal が省略されたら renderer で採番せず Native に委ねる", async () => {
     await seed("existing", "p1", "a000000000010");
     await createEvent({ projectId: "p1" });

@@ -57,21 +57,22 @@ export function useEditorPaneInlineAi({
   const previewProposal = useRef<PendingProseProposal | null>(null);
   const acceptedProposal = useRef<PendingProseProposal | null>(null);
   const savedStarts = useRef<WeakSet<() => boolean> | null>(null);
-  const prepareSinglePaneStart: PrepareInlineAiSave | undefined =
+  const acquireForStart =
     isDatabaseScene && prepareSave
-      ? (canSave) => {
+      ? (canSave?: () => boolean) => {
           if (
             !isElectron() ||
             !dbNativeEditor ||
-            (splitSceneKey &&
+            (canSave &&
+              splitSceneKey &&
               isSceneDisplayedInBothGroups(nodeId, useTabStore.getState()))
           )
-            return prepareSave(canSave);
+            return;
 
           const { pending, reproposalHold, enqueue } =
             useProseStagingStore.getState();
           if (reproposalHold) return "deferred";
-          if (savedStarts.current?.delete(canSave)) return "done";
+          if (canSave && savedStarts.current?.delete(canSave)) return "done";
           const proposal = acceptedProposal.current;
           const watch = proseRevertWatch.get(nodeId);
           const key = inlineAiProjection.documentKeyRef?.current;
@@ -89,10 +90,11 @@ export function useEditorPaneInlineAi({
               watch.preContentJson ||
             captureSave()?.binding.loadedVersion == null
           )
-            return prepareSave(canSave);
+            return;
 
-          if (!pending) enqueue({ ...proposal, receipt: undefined });
-          const hold = acquireReproposalPriority(
+          // 分割では保存後の再読だけを表示し、元の提案から別の分割保存を始めない。
+          if (canSave && !pending) enqueue({ ...proposal, receipt: undefined });
+          return acquireReproposalPriority(
             {
               sceneId: nodeId,
               documentKey: encodeDocumentKey(key),
@@ -101,6 +103,13 @@ export function useEditorPaneInlineAi({
             },
             watch.stagingId,
           );
+        }
+      : undefined;
+  const prepareSinglePaneStart: PrepareInlineAiSave | undefined =
+    acquireForStart && prepareSave
+      ? (canSave) => {
+          const hold = acquireForStart(canSave);
+          if (typeof hold === "string") return hold;
           if (!hold) return prepareSave(canSave);
           const saving = prepareSave(canSave);
           if (typeof saving === "string") {
@@ -128,12 +137,44 @@ export function useEditorPaneInlineAi({
           );
         }
       : undefined;
+  const acquireSplit = (stop: (expired: boolean) => void) => {
+    const hold = acquireForStart?.();
+    if (!hold || typeof hold === "string")
+      return hold === null ? "deferred" : hold;
+    // 後続の保持が解放理由を上書きする前に、この押下の終了だけを拾う。
+    let saved = false;
+    let shown = false;
+    const unsubscribe = useProseStagingStore.subscribe((next) => {
+      if (next.reproposalHold === hold) return;
+      unsubscribe();
+      const reason = next.lastReleaseReason;
+      shown = reason === "shown";
+      if (
+        reason === "left-scene" ||
+        reason === "scope-changed" ||
+        reason === "workspace-reset" ||
+        reason === "save-failed" ||
+        reason === "expired" ||
+        (saved && shown)
+      )
+        stop(reason === "expired");
+    });
+    return {
+      release: hold.release,
+      shown: () => shown,
+      waiting() {
+        saved = true;
+        return !!useProseStagingStore.getState().reproposalHold;
+      },
+    };
+  };
   const inlineAiDiff = useInlineAiDiff(
     dbNativeEditor,
     groupIndex,
     inlineAiProjection,
     splitSceneKey,
-    prepareSinglePaneStart,
+    prepareSinglePaneStart &&
+      Object.assign(prepareSinglePaneStart, { acquireSplit }),
   );
   const { generate, retry, showProvidedText } = inlineAiDiff;
   // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを
