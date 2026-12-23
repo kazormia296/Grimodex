@@ -9,6 +9,7 @@ import {
   buildCodexTurnInput,
   CLI_CODEX_SETTINGS_UNSUPPORTED,
   CLI_CODEX_SIGN_IN_REQUIRED,
+  CLI_CODEX_STOP_UNCONFIRMED,
   CODEX_APP_SERVER_WORKSPACE_STALE_CODE,
   type CodexAppAuditContext,
   type CodexAppEventEnvelope,
@@ -1338,9 +1339,10 @@ export function createCodexAppServerManager(
     }
   };
 
+  // 前の子の停止を確かめられない断り。送信は始めていないので、専用の文を出す。
   const stopUnconfirmed = () => {
     status = { ...status, state: "failed", lastError: TURN_UNAVAILABLE };
-    return refuseTurn();
+    return refuseTurn(CLI_CODEX_STOP_UNCONFIRMED);
   };
 
   const startProcess = (model: string | null): Promise<void> => {

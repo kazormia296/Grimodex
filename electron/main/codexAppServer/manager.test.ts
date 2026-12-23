@@ -400,6 +400,10 @@ const unavailable = {
   message: "Codex App Server cannot start this turn right now.",
 };
 const signIn = { ...unavailable, message: "CLI_CODEX_SIGN_IN_REQUIRED" };
+const stopUnconfirmed = {
+  ...unavailable,
+  message: "CLI_CODEX_STOP_UNCONFIRMED",
+};
 const otherTurn = { ...input("other"), sessionId: "s2" };
 const turns = (child: FakeProcess) =>
   child.writes.filter((item) => item.method === "turn/start").length;
@@ -721,8 +725,8 @@ describe("App Server の子と認証の照合", () => {
     await expect(manager.listModels()).rejects.toThrow(
       "termination unconfirmed",
     );
-    await expect(send()).rejects.toMatchObject(unavailable);
-    await expect(manager.listModels()).rejects.toMatchObject(unavailable);
+    await expect(send()).rejects.toMatchObject(stopUnconfirmed);
+    await expect(manager.listModels()).rejects.toMatchObject(stopUnconfirmed);
     expect(create).toHaveBeenCalledOnce();
     await expect(manager.dispose()).rejects.toBe(failure);
   });
@@ -739,18 +743,18 @@ describe("App Server の子と認証の照合", () => {
       if (missing) rmSync(authFile());
       else changeAuth();
       await expect(send()).rejects.toMatchObject(
-        missing ? signIn : unavailable,
+        missing ? signIn : stopUnconfirmed,
       );
       expect(manager.getStatus()).toMatchObject({
         state: "failed",
         lastError: unavailable.message,
       });
-      await expect(manager.listModels()).rejects.toMatchObject(unavailable);
+      await expect(manager.listModels()).rejects.toMatchObject(stopUnconfirmed);
       if (!missing) rmSync(authFile());
       await expect(send()).rejects.toMatchObject(signIn);
       expect(existsSync(copy)).toBe(true);
       changeAuth();
-      await expect(send()).rejects.toMatchObject(unavailable);
+      await expect(send()).rejects.toMatchObject(stopUnconfirmed);
       expect(create).toHaveBeenCalledOnce();
       expect(turns(first)).toBe(0);
       expect(first.dispose).toHaveBeenCalledOnce();
