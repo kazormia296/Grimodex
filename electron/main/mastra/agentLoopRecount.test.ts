@@ -125,6 +125,31 @@ describe("recountAgentLoopState", () => {
     ).toMatchObject({ totalCalls: 3, userQuestionCalls: 2, aborted: false });
   });
 
+  const history = { steps: [mixed], limits, limitNoticeSend: null };
+  it.each(["7", null, undefined, -1, NaN, Infinity, 1.5])(
+    "拒否: tokensUsed が %o",
+    (tokensUsed) => {
+      expect(() =>
+        recountAgentLoopState({ ...history, tokensUsed: tokensUsed as number }),
+      ).toThrow("MASTRA_MEMORY_REENTRY_HISTORY_INVALID");
+    },
+  );
+
+  it("tokensUsed が欠けていると従来どおり undefined を返す", () => {
+    // @ts-expect-error 保存値に必須キーがない場合を再現する
+    const state = recountAgentLoopState(history);
+    expect(state).toHaveProperty("tokensUsed", undefined);
+  });
+
+  it.each([0, 7, limits.tokenBudget + 1, Number.MAX_SAFE_INTEGER + 1])(
+    "tokensUsed が非負整数ならそのまま復元する: %i",
+    (tokensUsed) => {
+      expect(recountAgentLoopState({ ...history, tokensUsed }).tokensUsed).toBe(
+        tokensUsed,
+      );
+    },
+  );
+
   const full = step(1, tool, tool, tool);
   const duplicate = { ...mixed, calls: [mixed.calls[0], mixed.calls[0]] };
   it.each([
