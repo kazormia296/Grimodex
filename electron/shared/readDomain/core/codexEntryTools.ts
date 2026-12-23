@@ -46,41 +46,65 @@ function entryNotFound(): CoreToolResult {
   };
 }
 
-function isDocValue(raw: string): boolean {
-  if (!raw.trim().startsWith("{")) return false;
-  try {
-    // JSON.parse は単独サロゲートも受け入れるので、復号した文字列を確認する。
-    const loneSurrogate = /[\uD800-\uDFFF]/u;
-    const doc: unknown = JSON.parse(raw, (key, value: unknown) => {
-      if (
-        loneSurrogate.test(key) ||
-        (typeof value === "string" && loneSurrogate.test(value))
-      ) {
-        throw new SyntaxError();
+type DetailNode = {
+  type?: unknown;
+  text?: unknown;
+  attrs?: { label?: unknown; base?: unknown } | null;
+  content?: unknown;
+};
+
+// 深い doc を再帰的な JSON.stringify や抽出器に渡さず、表示順の text だけにする。
+function detailTextNodes(doc: DetailNode) {
+  const stack: (DetailNode | null)[] = [doc];
+  const content: { type: "text"; text: string }[] = [];
+  const loneSurrogate = /[\uD800-\uDFFF]/u;
+  let malformed = false;
+  let hasAtom = false;
+  while (stack.length) {
+    const node = stack.pop();
+    if (node == null) {
+      malformed = true;
+      continue;
+    }
+    let text = node.text;
+    if (node.type === "mention" || node.type === "ruby") {
+      hasAtom = true;
+      const mention = node.type === "mention";
+      const value = mention ? node.attrs?.label : node.attrs?.base;
+      if (typeof value !== "string" || !value) continue;
+      text = mention ? `@${value}` : value;
+    } else if (Array.isArray(node.content)) {
+      for (let i = node.content.length - 1; i >= 0; i--) {
+        stack.push(node.content[i]);
       }
-      return value;
-    });
-    return (
-      typeof doc === "object" &&
-      doc !== null &&
-      "type" in doc &&
-      doc.type === "doc"
-    );
-  } catch {
-    return false;
+    }
+    if (typeof text !== "string" || !text) continue;
+    if (loneSurrogate.test(text)) {
+      malformed = true;
+      continue;
+    }
+    content.push({ type: "text", text });
   }
+  return { content, malformed, hasAtom };
 }
 
 function detailValueText(
   raw: string,
   ctx: Pick<CoreCodexEntryContext, "extractPlainText">,
 ): string {
-  if (!isDocValue(raw)) return raw;
+  if (!raw.trim().startsWith("{")) return raw;
+  let fallback = raw;
   try {
-    return ctx.extractPlainText(raw);
+    // reviver も深い入れ子で再帰するため、復号後に走査する。
+    const doc = JSON.parse(raw) as DetailNode;
+    if (doc.type !== "doc") return raw;
+    const { content, malformed, hasAtom } = detailTextNodes(doc);
+    // 壊れた子が混じっても、言及の id やルビの読みを生の JSON で返さない。
+    if (hasAtom) fallback = "";
+    else if (malformed) return raw;
+    return ctx.extractPlainText(JSON.stringify({ type: "doc", content }));
   } catch {
-    // 壊れた子ノードがあっても他の詳細を失わない。
-    return raw;
+    return fallback;
   }
 }
 

@@ -183,6 +183,113 @@ describe("get_codex_entry の共有 core", () => {
     },
   );
 
+  const before = { type: "text", text: "前" };
+  const after = { type: "text", text: "後" };
+  const mention = {
+    type: "mention",
+    attrs: { id: "MENTION_ID", label: "ラベル" },
+  };
+  const ruby = {
+    type: "ruby",
+    attrs: { base: "親文字", annotation: "おやもじ" },
+  };
+
+  it.each([
+    [
+      "言及の表示名を残す",
+      "e-public",
+      [before, mention, after],
+      "前 @ラベル 後",
+    ],
+    ["言及だけでも空にしない", "e-public", [mention], "@ラベル"],
+    ["ルビの親文字を残す", "e-public", [before, ruby, after], "前 親文字 後"],
+    [
+      "released の言及とルビを残す",
+      "e-release",
+      [mention, ruby],
+      "@ラベル 親文字",
+    ],
+    [
+      "名前が空の言及は id で補わない",
+      "e-public",
+      [
+        before,
+        { type: "mention", attrs: { id: "MENTION_ID", label: "" } },
+        after,
+      ],
+      "前 後",
+    ],
+    [
+      "親文字が無いルビは読みで補わない",
+      "e-public",
+      [before, { type: "ruby", attrs: { annotation: "よみ" } }, after],
+      "前 後",
+    ],
+  ] as const)("詳細で%s", async (_, id, content, expected) => {
+    const { ctx, sqlite } = harness();
+    const raw = JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content }],
+    });
+    sqlite
+      .prepare(
+        id === "e-release"
+          ? "UPDATE codex_phase_detail_overrides SET value = ? WHERE phase_id = 'ph-release'"
+          : "UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'",
+      )
+      .run(raw);
+    const result = await getCodexEntry(ctx, { id });
+    expect(result.content).toMatchObject({ details: [{ value: expected }] });
+    expect(JSON.stringify(result.content)).not.toContain("MENTION_ID");
+  });
+
+  it("詳細の属性や子が壊れていても id や属性内の文字を出さず、他の詳細を残す", async () => {
+    const { ctx, sqlite } = harness();
+    sqlite.exec(`
+      UPDATE codex_detail_definitions SET include_in_context = 1 WHERE id = 'd-private';
+      INSERT INTO codex_detail_values (id, entry_id, definition_id, value, version)
+        VALUES ('v-note', 'e-public', 'd-private', '別の詳細', 0);
+    `);
+    const raw = JSON.stringify({
+      type: "doc",
+      attrs: { content: [mention] },
+      marks: [ruby],
+      content: [
+        before,
+        { type: "mention", attrs: { id: "MENTION_ID" } },
+        { type: "mention", attrs: "MENTION_ID" },
+        { type: "mention", attrs: { label: null } },
+        { type: "mention", attrs: { label: 42 } },
+        { type: "ruby", attrs: { base: null } },
+        { type: "ruby", attrs: { base: "" } },
+        { type: "ruby", attrs: { base: 42 } },
+        { type: "paragraph", content: mention },
+        null,
+        after,
+      ],
+    });
+    sqlite
+      .prepare("UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'")
+      .run(raw);
+    const result = await getCodexEntry(ctx, { id: "e-public" });
+    expect(result.content).toMatchObject({
+      details: [{ value: "前 後" }, { value: "別の詳細" }],
+    });
+    expect(JSON.stringify(result.content)).not.toContain("MENTION_ID");
+  });
+
+  it("深い詳細でも言及を抽出し、生の doc に戻さない", async () => {
+    const { ctx, sqlite } = harness();
+    const depth = 10000;
+    const raw = `{"type":"doc","content":[${'{"content":['.repeat(depth)}${JSON.stringify(mention)}${"]}".repeat(depth)}]}`;
+    sqlite
+      .prepare("UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'")
+      .run(raw);
+    const result = await getCodexEntry(ctx, { id: "e-public" });
+    expect(JSON.stringify(result.content).includes("MENTION_ID")).toBe(false);
+    expect(result.content).toMatchObject({ details: [{ value: "@ラベル" }] });
+  });
+
   it("詳細は空の doc だけ空にし、平文・旧 HTML・壊れた値はそのまま返す", async () => {
     const { ctx, sqlite } = harness();
     const update = sqlite.prepare(
