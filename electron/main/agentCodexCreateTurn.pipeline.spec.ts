@@ -470,9 +470,22 @@ it("読みが失敗しても、項目は 1 件で、取り消しの記録が 1 �
     mockRestore: () => void;
   };
   list.mockRejectedValueOnce(new Error("read failure"));
+  // 注入した読みの失敗の記録 1 行は、ここで受けて確かめる。ほかの行はそのまま出す。
+  const originalConsoleError = console.error;
+  const expectedLines: unknown[][] = [];
+  const errorLog = vi.spyOn(console, "error").mockImplementation((...args) => {
+    if (args.map(String).join(" ").includes("read failure")) {
+      expectedLines.push(args);
+      return;
+    }
+    originalConsoleError(...args);
+  });
   try {
     await runTurn(createWithRetryAfterError({ type: "character", name }));
+    expect(expectedLines).toHaveLength(1);
+    expect(expectedLines[0].map(String).join(" ")).toContain("[CodexStore]");
   } finally {
+    errorLog.mockRestore();
     list.mockRestore();
   }
   const seen = await observe(name);
