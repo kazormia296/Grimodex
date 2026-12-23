@@ -358,6 +358,7 @@ pub enum MemoryEmbeddingError {
     InvalidText,
     InvalidLanguage,
     ModelUnavailable,
+    AdmissionTimeout,
     Inference(String),
 }
 
@@ -368,12 +369,23 @@ impl std::fmt::Display for MemoryEmbeddingError {
             Self::InvalidText => formatter.write_str("MEMORY_EMBED_INVALID_TEXT"),
             Self::InvalidLanguage => formatter.write_str("MEMORY_EMBED_INVALID_LANGUAGE"),
             Self::ModelUnavailable => formatter.write_str("MEMORY_EMBED_MODEL_UNAVAILABLE"),
-            Self::Inference(reason) => write!(formatter, "MEMORY_EMBED_INFERENCE_FAILED: {reason}"),
+            Self::AdmissionTimeout | Self::Inference(_) => {
+                formatter.write_str("MEMORY_EMBED_INFERENCE_FAILED")
+            }
         }
     }
 }
 
 impl std::error::Error for MemoryEmbeddingError {}
+
+#[cfg(feature = "semantic-embedding")]
+fn memory_embed_failure_log_kind(error: &MemoryEmbeddingError) -> Option<&'static str> {
+    match error {
+        MemoryEmbeddingError::AdmissionTimeout => Some("admission_timeout"),
+        MemoryEmbeddingError::Inference(_) => Some("other"),
+        _ => None,
+    }
+}
 
 impl SemanticRuntime {
     pub fn new(paths: SemanticPaths, events: Arc<dyn EventSink + Send + Sync>) -> Self {
@@ -433,6 +445,11 @@ impl SemanticRuntime {
                     MemoryEmbeddingError::ModelUnavailable
                 } else {
                     MemoryEmbeddingError::Inference(error.to_string())
+                }
+            })
+            .inspect_err(|error| {
+                if let Some(kind) = memory_embed_failure_log_kind(error) {
+                    eprintln!("memory embed failed: kind={kind}");
                 }
             })?;
         Ok(MemoryEmbeddings {
@@ -2205,6 +2222,25 @@ mod tests {
     fn memory_embed_error_display_is_a_fixed_word() {
         let error = MemoryEmbeddingError::Inference("failed to load /models/test.onnx".into());
         assert_eq!(error.to_string(), "MEMORY_EMBED_INFERENCE_FAILED");
+        assert_eq!(
+            MemoryEmbeddingError::AdmissionTimeout.to_string(),
+            "MEMORY_EMBED_INFERENCE_FAILED"
+        );
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn memory_embed_failure_log_kind_is_a_fixed_label() {
+        assert_eq!(
+            memory_embed_failure_log_kind(&MemoryEmbeddingError::AdmissionTimeout),
+            Some("admission_timeout")
+        );
+        let error = MemoryEmbeddingError::Inference("failed to load /models/test.onnx".into());
+        assert_eq!(memory_embed_failure_log_kind(&error), Some("other"));
+        assert_eq!(
+            memory_embed_failure_log_kind(&MemoryEmbeddingError::ModelUnavailable),
+            None
+        );
     }
 
     #[cfg(feature = "semantic-embedding")]

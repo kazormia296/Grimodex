@@ -4982,14 +4982,6 @@ fn closed_memory_embed_word(reason: &str) -> Option<&'static str> {
     None
 }
 
-fn memory_embed_fallback_log_kind(reason: &str) -> &'static str {
-    if reason == grimodex_db::LifecycleError::Closed.to_string() {
-        "lifecycle_closed"
-    } else {
-        "other"
-    }
-}
-
 async fn run_scoped_semantic_wire<T, F>(
     state: Arc<AppState>,
     expected_workspace_path: String,
@@ -14636,8 +14628,7 @@ impl Backend {
         .await
         .map_err(|error| {
             let word = closed_memory_embed_word(&error.reason).unwrap_or_else(|| {
-                let kind = memory_embed_fallback_log_kind(&error.reason);
-                eprintln!("memory embed failed: kind={kind}");
+                eprintln!("memory embed failed: kind=other");
                 "MEMORY_EMBED_INFERENCE_FAILED"
             });
             Error::from_reason(word)
@@ -19719,7 +19710,10 @@ mod memory_embed_tests {
             "NEX_NATIVE_SHUTDOWN_REQUESTED",
         ] {
             assert_eq!(closed_memory_embed_word(word), Some(word));
-            assert_eq!(closed_memory_embed_word(&format!("{word}: 詳細")), Some(word));
+            assert_eq!(
+                closed_memory_embed_word(&format!("{word}: 詳細")),
+                Some(word)
+            );
         }
         for reason in [
             "failed to load /models/test.onnx",
@@ -19740,8 +19734,7 @@ mod memory_embed_tests {
         );
         let closed = LifecycleError::Closed.to_string();
         assert_eq!(closed_memory_embed_word(&closed), None);
-        assert_eq!(memory_embed_fallback_log_kind(&closed), "lifecycle_closed");
-        assert_eq!(memory_embed_fallback_log_kind("unknown"), "other");
+        assert_eq!(closed_memory_embed_word("unknown"), None);
     }
 }
 
