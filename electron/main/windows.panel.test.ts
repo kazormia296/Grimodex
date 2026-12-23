@@ -655,7 +655,7 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
 
   function expectDialog(kind: "resumable" | "cancelable" | "issued") {
     const message =
-      "アプリが応答していないため、まだ閉じていません。保存を待たずに閉じると、保存していない変更が失われることがあります。";
+      "アプリが応答していないため、まだ閉じていません。保存を待たずに閉じた場合、未保存の変更を失うおそれがあります。";
     const detail =
       "Grimodex is not responding, so the window is still open. Closing without waiting for the save may lose unsaved changes.";
     expect(showMessageBox.mock.calls.at(-1)![1]).toMatchObject({
