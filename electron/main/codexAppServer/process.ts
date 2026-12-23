@@ -19,6 +19,7 @@ import {
   codexFeatureFlags,
 } from "../codexFeatureFlags.js";
 import { checkCodexAppChat } from "../codexChatLaunch.js";
+import { authIdentity } from "./authIdentity.js";
 import {
   prepareIsolatedCodexHome,
   removeIsolatedAuthCopy,
@@ -296,6 +297,8 @@ function defaultProcessTreeAlive(
 /** Main-only stdio process for `codex app-server --listen stdio://`. */
 export class CodexAppServerProcess implements JsonRpcWire {
   private child: ChildProcess | null = null;
+  #authIdentity: string | null = null;
+  authCleanupPending = false;
   private featureListRunner?: CliProcessRunner;
   private closed = false;
   private closeError: Error | undefined;
@@ -332,9 +335,15 @@ export class CodexAppServerProcess implements JsonRpcWire {
     };
   }
 
+  matchesAuth(identity: string): boolean {
+    return this.#authIdentity === identity;
+  }
+
   async start(model: string | null = null): Promise<void> {
     this.ensureStartAllowed();
     if (this.child && !this.closed) return;
+    this.#authIdentity = null;
+    this.authCleanupPending = false;
     const source = this.options.sourceCodexHomeDir ?? resolveUserCodexHome();
     try {
       const reason = await checkCodexAppChat(
@@ -351,7 +360,9 @@ export class CodexAppServerProcess implements JsonRpcWire {
         await removeIsolatedAuthCopy({
           codexHomeDir,
           sourceCodexHomeDir: source,
-        }).catch(() => {});
+        }).catch(() => {
+          this.authCleanupPending = true;
+        });
       }
       if (reason) throw new Error(reason);
     } finally {
@@ -422,6 +433,9 @@ export class CodexAppServerProcess implements JsonRpcWire {
     const isolatedCodexHome = await prepareIsolatedCodexHome({
       codexHomeDir,
       sourceCodexHomeDir: source,
+      onAuthCopied: (bytes) => {
+        this.#authIdentity = authIdentity(bytes);
+      },
     });
     this.ensureStartAllowed();
 

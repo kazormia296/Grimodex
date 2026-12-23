@@ -78,6 +78,7 @@ export interface AiTreeScope {
 }
 
 export interface ApplyContext {
+  turnGuard?: { shouldAbort(): boolean; assertCurrent(): void };
   projectId: string;
   source: "ai";
   model: string | null;
