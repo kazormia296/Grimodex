@@ -1,3 +1,4 @@
+import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
 import type { ChatState } from "./chatStoreTypes";
 import {
   getCurrentImeWorkspaceIdentity,
@@ -12,6 +13,19 @@ import {
   type ScopeSessionKey,
 } from "@/features/chat/chatScope";
 import type { ChatSession } from "@/features/chat/chatTypes";
+
+/**
+ * 送信の権限が変わった turn を止め、投げる例外を返す。停止の例外として記録から外せるよう
+ * code を付ける（message と画面の文は変えない）。
+ */
+export function stopTurnForAuthorityChange(control: {
+  aborted: boolean;
+}): Error {
+  control.aborted = true;
+  return Object.assign(new Error("chat turn authority changed"), {
+    code: AGENT_TOOL_STOP_CODE,
+  });
+}
 
 // Async session reads can finish after a scope/project transition. Only the
 // newest request for each surface may publish its result.
