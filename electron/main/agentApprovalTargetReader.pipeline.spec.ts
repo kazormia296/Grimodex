@@ -476,6 +476,46 @@ describe("agent approval target reader through the real Native addon", () => {
     expect(target!.cardFacts).toBeUndefined();
   });
 
+  it("main が送った更新の下見の要求（版を含む）を実 Native に渡すと、承認の要る下見になる", async () => {
+    const { backend, projectId, readDb } = await startWorkspace();
+    const eventId = `recorded-event-${projectId}`;
+    await backend.agentEventCreate({
+      ...agentWriteContext(projectId, "recorded-event-create", "human"),
+      surface: "manual",
+      eventId,
+      title: "人の題",
+      startTime: 0,
+    });
+    const returned: string[] = [];
+    const agentEventUpdatePreview = vi.fn(async (request: unknown) => {
+      const raw = await backend.agentEventUpdatePreview!(request);
+      returned.push(raw);
+      return raw;
+    });
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventUpdatePreview } },
+    });
+    const title = "AI の題";
+    const target = await read({
+      projectId,
+      toolName: "update_event",
+      modelInput: { eventId, title },
+    });
+    const version = target!.baseVersions![0]!.version;
+    expect(agentEventUpdatePreview).toHaveBeenCalledOnce();
+    expect(agentEventUpdatePreview.mock.calls[0]).toEqual([
+      { projectId, eventId, payload: { title, baseVersion: version } },
+    ]);
+    expect(returned).toHaveLength(1);
+    expect(JSON.parse(returned[0]!)).toMatchObject({
+      status: "preview",
+      classification: "needs-approval",
+      approvalFields: [{ eventId, path: "/title" }],
+    });
+    expect(target!.cardFacts).toBeUndefined();
+  });
+
   it("matches Native rows and writers, then reaches pending in the real exchange", async () => {
     const ws = await startWorkspace();
     const { backend, projectId, readDb } = ws;

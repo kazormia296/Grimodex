@@ -606,6 +606,18 @@ describe("event approval previews", () => {
     ).toBeUndefined();
   });
 
+  it("版を文字列で返す承認の要る更新の下見は通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, eventVersion: "7" }),
+    ).toBeUndefined();
+  });
+
+  it("status が denied の承認の要る更新の下見は、ほかの欄が正しくても通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, status: "denied" }),
+    ).toBeUndefined();
+  });
+
   it("allow の下見からも旗の項目を除いてカードに渡す", async () => {
     const facts = await readUpdateFacts({
       ...plannedPreview,
@@ -615,6 +627,27 @@ describe("event approval previews", () => {
       false,
     );
     expect(facts?.eventPreview).toEqual(plannedPreview);
+  });
+
+  it("参加者の allow の下見からも旗の項目を除いてカードに渡す", async () => {
+    const { readDb } = makeDb();
+    const agentEventParticipantsPreview = vi.fn(async () =>
+      JSON.stringify({ ...participantsPreview, updateApprovalEnabled: true }),
+    );
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventParticipantsPreview } },
+    });
+    const target = await read(
+      requestFor("p1", "set_event_participants", eventParticipantsInput),
+    );
+    expect(agentEventParticipantsPreview).toHaveBeenCalledOnce();
+    const facts = target!.cardFacts;
+    expect(facts).toBeDefined();
+    expect(Object.hasOwn(facts!.eventPreview!, "updateApprovalEnabled")).toBe(
+      false,
+    );
+    expect(facts?.eventPreview).toEqual(participantsPreview);
   });
 
   const locked = {

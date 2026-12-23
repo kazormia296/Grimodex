@@ -353,6 +353,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn open_gate_refuses_author_title_update_without_human_approval() {
+        let db = fixture();
+        let before = event_update_state(&db, "author");
+        let payload = writer_payload("author", 7, json!({"title": "New"}));
+        let error = write_event_update_for_preview_test(&db, payload, "preview-test", true)
+            .expect_err("the author's title needs a human approval");
+        assert!(
+            error
+                .to_string()
+                .contains("NEX_FIELD_AUTHORITY_DENIED: event update touches a human-owned field"),
+            "{error}"
+        );
+        assert_eq!(event_update_state(&db, "author"), before);
+    }
+
     fn fields_for(event: &str, paths: &[&str]) -> Value {
         json!(paths
             .iter()
