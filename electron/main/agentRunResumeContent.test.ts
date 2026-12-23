@@ -11,6 +11,7 @@ import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import {
   buildResumeExposure,
   collectBasisStrips,
+  collectResumeReads,
 } from "./agentRunResumeContent.js";
 
 type Response = AgentRunCheckpointV1["conversation"][number];
@@ -291,11 +292,13 @@ it.each([
   "読み取り結果を照合する（%s）",
   (_label, basis, versions, strip, unverifiable) => {
     expect(
-      collectBasisStrips({
-        conversation: [response({ ...result, basis })],
-        ledger: [ledgerEntry("get_scene")],
-        current: new Map(versions),
-      }),
+      collectBasisStrips(
+        collectResumeReads(
+          [response({ ...result, basis })],
+          [ledgerEntry("get_scene")],
+        ),
+        new Map(versions),
+      ),
     ).toEqual({ toolCallIds: strip ? [result.toolUseId] : [], unverifiable });
   },
 );
@@ -313,11 +316,13 @@ it.each([
   "basis がない %s の結果（isError=%s）",
   (name, isError, strip, unverifiable) => {
     expect(
-      collectBasisStrips({
-        conversation: [response({ ...result, isError })],
-        ledger: [ledgerEntry(name)],
-        current: new Map(),
-      }),
+      collectBasisStrips(
+        collectResumeReads(
+          [response({ ...result, isError })],
+          [ledgerEntry(name)],
+        ),
+        new Map(),
+      ),
     ).toEqual({ toolCallIds: strip ? [result.toolUseId] : [], unverifiable });
   },
 );
@@ -327,27 +332,47 @@ it.each([true, false])(
   (hasResult) => {
     const later = response(result, "response-2");
     expect(
-      collectBasisStrips({
-        conversation: [
-          response(),
-          { ...later, results: hasResult ? later.results : [] },
-        ],
-        ledger: [
+      collectResumeReads(
+        [response(), { ...later, results: hasResult ? later.results : [] }],
+        [
           ledgerEntry("get_scene"),
           ledgerEntry("create_event", later.executionId),
         ],
-        current: new Map(),
-      }),
-    ).toEqual({ toolCallIds: [], unverifiable: true });
+      ),
+    ).toBeUndefined();
   },
 );
 
 it("台帳は応答 ID と toolUseId の両方で照合する", () => {
   expect(
-    collectBasisStrips({
-      conversation: [response()],
-      ledger: [ledgerEntry("get_scene", "different-response")],
-      current: new Map(),
-    }),
-  ).toEqual({ toolCallIds: [], unverifiable: true });
+    collectResumeReads(
+      [response()],
+      [ledgerEntry("get_scene", "different-response")],
+    ),
+  ).toBeUndefined();
 });
+
+it.each([
+  ["直後の書込み", [2], "2", []],
+  ["続けて 2 回の書込み", [2, 3], "3", []],
+  ["書込みの前に別の更新", [3], "3", ["c"]],
+  ["2 回の書込みの間に別の更新", [2, 4], "4", ["c"]],
+  ["書込みの後に別の更新", [2], "3", ["c"]],
+] as const)(
+  "回自身の書込みで続く版だけを現在値として扱う：%s",
+  (_, written, now, stripped) => {
+    expect(
+      collectBasisStrips(
+        [
+          {
+            toolUseId: "c",
+            unknownSource: false,
+            basis: [{ sourceKind: "codex_entry", sourceId: "e", version: "1" }],
+          },
+        ],
+        new Map([["codex_entry:e", now]]),
+        new Map([["codex_entry:e", new Set<number>(written)]]),
+      ),
+    ).toEqual({ toolCallIds: stripped, unverifiable: false });
+  },
+);
