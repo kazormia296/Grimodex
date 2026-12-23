@@ -171,6 +171,10 @@ export async function recheckResumeSend(
     if (seen.size !== after.ids.length) return "unverifiable";
     if (result.kind !== "strip" && result.kind !== "continue")
       return result.kind;
+    if (snapshot.kind !== "ok") return "unverifiable";
+    for (const id of targets.injectedEntryIds) {
+      if (!snapshot.injectedEntryIds?.has(id)) return "unverifiable";
+    }
     if (reads.some((read) => read.unknownSource)) return "unverifiable";
     if (
       result.kind === "strip" &&

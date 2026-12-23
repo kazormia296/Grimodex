@@ -54,6 +54,7 @@ export type ResumeSendTargets = ResumeExposure & {
   updateTargetIds: readonly string[];
   reads: readonly ResumeRead[];
   entriesWithLaterOutput: ReadonlySet<string>;
+  injectedEntryIds: ReadonlySet<string>;
   stripped: ReadonlySet<string>;
   treeTargets?: Parameters<typeof readResumeCurrent>[1]["treeTargets"];
 };
@@ -378,6 +379,7 @@ export async function assembleBatchResume(
           updateTargetIds,
           reads,
           entriesWithLaterOutput,
+          injectedEntryIds: snapshot.injectedEntryIds ?? new Set<string>(),
           stripped: new Set(strippedToolCallIds),
           treeTargets: sendTree,
         }

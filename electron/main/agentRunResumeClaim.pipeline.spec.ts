@@ -2824,6 +2824,19 @@ it.each(["B3 注入", "B4 固定文の読み"])(
   },
 );
 
+it("注入の送信前照合：claim 後の公開記録のある削除は送らない", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+  });
+  await deleteEntry(f, "always", true);
+  await expect(invokeSend()).resolves.toMatchObject({ ok: false });
+  expect(send).not.toHaveBeenCalled();
+  expect((await f.snapshot()).run).toMatchObject({
+    status: "interrupted",
+    not_resumable_reason: null,
+  });
+});
+
 it("B5 応答前の注入は記録なしで削除しても組み直して送れる", async () => {
   const f = await openFixture({ withLedger: false, exposeEntry: true });
   await deleteEntry(f, "always", false);

@@ -257,6 +257,7 @@ export async function readResumeCurrent(
       kind: "ok";
       now: ResumeJudgeNow;
       current: ReadonlyMap<string, string | null>;
+      injectedEntryIds?: ReadonlySet<string>;
       missingWithoutRecord?: ReadonlySet<string>;
       committed?: ReadonlyMap<string, ReadonlySet<number>>;
       treeNodes?: readonly TreeTarget[];
@@ -330,6 +331,11 @@ export async function readResumeCurrent(
         const key = `codex_entry:${id}`;
         if (current.has(key)) current.set(key, String(version));
       }
+    }
+    const injectedEntryIds = new Set<string>();
+    for (const item of exposure.items) {
+      if (item.source === "injection" && verifiedExposureIds.has(item.entryId))
+        injectedEntryIds.add(item.entryId);
     }
     const trashedHiddenEntryIds = new Set<string>();
     const missingWithoutRecord = new Set(
@@ -565,6 +571,7 @@ export async function readResumeCurrent(
         resolutionMode,
       },
       current,
+      ...(injectedEntryIds.size && { injectedEntryIds }),
       missingWithoutRecord,
       ...(committed && { committed }),
       ...(treeTargets && {

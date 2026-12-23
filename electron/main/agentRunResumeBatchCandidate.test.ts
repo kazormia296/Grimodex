@@ -470,6 +470,7 @@ function recheckEntry(f: ReturnType<typeof fixture>) {
       updateTargetIds: ["entry"],
       reads: [],
       entriesWithLaterOutput: new Set(),
+      injectedEntryIds: new Set(),
       stripped: new Set(),
     },
   );
