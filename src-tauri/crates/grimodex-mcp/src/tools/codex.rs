@@ -1177,6 +1177,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_codex_entry_reads_phase_doc_as_markdown() {
+        use crate::reader_text::tests::{assert_markdown, MARKED_DOC};
+
+        let server = make_writable_server();
+        seed_phase_entry(&server);
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE codex_entry_phases SET content_override = ?1 WHERE id = 'ph-ok'",
+                [MARKED_DOC],
+            )
+            .unwrap();
+        let json = get_codex_json(&server, Some("e-aria"), None).await;
+        let entries: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let phases = &entries[0]["phases"];
+        assert_markdown(phases[0]["content_override"].as_str().unwrap());
+        assert_eq!(phases[1]["content_override"], "null-phase-content");
+    }
+
+    #[tokio::test]
+    async fn get_codex_entry_reads_only_detail_docs_as_markdown() {
+        use crate::reader_text::tests::{assert_markdown, MARKED_DOC};
+
+        let server = make_writable_server();
+        seed_phase_entry(&server);
+        let target = "a0a60000-4541-446e-8919-56aae03db491";
+        let values = [
+            ("text", Some(MARKED_DOC)),
+            ("text", Some("18")),
+            ("text", Some("true")),
+            ("text", Some("123")),
+            ("text", Some("null")),
+            ("text", Some(r#"{"a":1}"#)),
+            ("text", Some("{}")),
+            ("text", Some("<p>旧</p>")),
+            ("codex_reference", Some(target)),
+            ("select", Some("選択肢")),
+            ("text", None),
+        ];
+        {
+            let conn = server.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, name) VALUES (?1, 'p1', 'Target')",
+                [target],
+            )
+            .unwrap();
+            for (i, (kind, raw)) in (0_i64..).zip(values) {
+                conn.execute(
+                    "INSERT INTO codex_detail_definitions
+                     (id, project_id, type_slug, name, field_type, sort_order, include_in_context)
+                     VALUES (?1, 'p1', 'character', ?1, ?2, ?1, 1)",
+                    rusqlite::params![i, kind],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+                     VALUES (?1, 'e-aria', ?1, ?2)",
+                    rusqlite::params![i, raw],
+                )
+                .unwrap();
+            }
+        }
+        let json = get_codex_json(&server, None, Some("Ari")).await;
+        let entries: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let details = entries[0]["detail_values"].as_array().unwrap();
+        assert_eq!(details.len(), values.len());
+        assert_markdown(details[0]["value"].as_str().unwrap());
+        for (detail, (_, raw)) in details.iter().zip(values).skip(1) {
+            assert_eq!(detail["value"], serde_json::json!(raw));
+        }
+    }
+
+    #[tokio::test]
     async fn get_codex_entry_omits_hidden_phases_and_keeps_null_phases_by_id_and_name() {
         let server = make_writable_server();
         seed_phase_entry(&server);

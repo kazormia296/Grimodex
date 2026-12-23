@@ -134,6 +134,81 @@ function harness(
 }
 
 describe("get_codex_entry の共有 core", () => {
+  it.each(["e-public", "e-release"])(
+    "%s の出典付きの詳細は本文の文字だけを返す",
+    async (id) => {
+      const { ctx, sqlite } = harness();
+      const marked = JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: "記録",
+                marks: [
+                  { type: "bold" },
+                  {
+                    type: "authorship",
+                    attrs: {
+                      source: "ai",
+                      model: "MARK_MODEL",
+                      chatMessageId: "MARK_CHAT",
+                      traceId: "MARK_TRACE",
+                      timestamp: "MARK_TS",
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          { type: "paragraph", content: [{ type: "text", text: "続き" }] },
+        ],
+      });
+      sqlite
+        .prepare(
+          id === "e-release"
+            ? "UPDATE codex_phase_detail_overrides SET value = ? WHERE phase_id = 'ph-release'"
+            : "UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'",
+        )
+        .run(marked);
+      const result = await getCodexEntry(ctx, { id }, true);
+      const { details } = result.content as { details: { value: string }[] };
+      expect(details[0]?.value).toBe("記録 続き");
+      expect(details[0]?.value).not.toMatch(
+        /"(?:type|attrs|content)"|MARK_|data-|chatMessageId|traceId|timestamp|model=|source=/iu,
+      );
+      expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+    },
+  );
+
+  it("詳細は空の doc だけ空にし、平文・旧 HTML・壊れた値はそのまま返す", async () => {
+    const { ctx, sqlite } = harness();
+    const update = sqlite.prepare(
+      "UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'",
+    );
+    for (const raw of [
+      "18",
+      "true",
+      "null",
+      '{"a":1}',
+      "{}",
+      "[1]",
+      " 選択肢 ",
+      "<p>旧</p>",
+      '{"type":"doc",',
+      String.raw`{"type":"doc","text":"\ud800"}`,
+    ]) {
+      update.run(raw);
+      const result = await getCodexEntry(ctx, { id: "e-public" });
+      expect(result.content).toMatchObject({ details: [{ value: raw }] });
+    }
+    update.run(' {"type":"doc","content":[]} ');
+    const empty = await getCodexEntry(ctx, { id: "e-public" });
+    expect(empty.content).toMatchObject({ details: [{ value: "" }] });
+  });
+
   it("親と子の文書概要を平文で返す", async () => {
     const { ctx, sqlite } = harness();
     const update = sqlite.prepare(

@@ -203,6 +203,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_snippets_reads_each_body_without_losing_other_rows() {
+        use crate::reader_text::tests::{assert_markdown, MARKED_DOC, MARKED_HTML, MARKED_TEXT};
+
+        let server = make_writable_server();
+        let rows = [
+            ("doc", MARKED_DOC),
+            ("broken-tag", "<p>abc</p><p"),
+            ("broken-doc", r#"{"type":"doc","content":["#),
+            ("surrogate", r#"{"type":"doc","text":"\ud800"}"#),
+            ("plain", "hello"),
+            ("number", "123"),
+            ("boolean", "true"),
+            ("object", r#"{"a":1}"#),
+            ("html", MARKED_HTML),
+        ];
+        for (id, raw) in rows {
+            server
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO snippets (id, project_id, content) VALUES (?1, 'p1', ?2)",
+                    [id, raw],
+                )
+                .unwrap();
+        }
+        let result = list_snippets(
+            &server,
+            ListSnippetsParams {
+                tag: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let result = write_result_body(result);
+        let snippets = result.as_array().unwrap();
+        assert_eq!(snippets.len(), rows.len());
+        for (id, raw) in rows {
+            let row = snippets.iter().find(|s| s["id"] == id).unwrap();
+            let body = row["content"].as_str().unwrap();
+            match id {
+                "doc" => assert_markdown(body),
+                "html" => assert_eq!(body, MARKED_TEXT),
+                _ => assert_eq!(body, raw),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn create_snippet_is_idempotent_and_appends_the_feed_on_mcp_surface() {
         let server = make_writable_server();
         let request_id = "mcp-snippet-create-1";

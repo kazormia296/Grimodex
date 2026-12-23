@@ -4,6 +4,7 @@ mod db;
 mod license_gate;
 mod profile_gate;
 mod profile_state;
+mod reader_text;
 mod sanitize;
 mod server;
 mod tools;
