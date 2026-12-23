@@ -1,4 +1,5 @@
 import { toast } from "sonner";
+import { copyInlineAiSourcesToPrompt } from "./inlineAiBodySources";
 import i18next from "@/lib/i18n";
 import { englishPromptsPending, loadEnglishPrompts } from "@/prompts/index";
 import {
@@ -28,7 +29,7 @@ export function buildAbMessages(
   context: InlineAiContext,
   lang: string,
 ): AbInlineState["messages"] {
-  return [
+  const messages: AbInlineState["messages"] = [
     {
       role: "system",
       content: buildInlineSystemPrompt(command, context, lang),
@@ -38,4 +39,6 @@ export function buildAbMessages(
       content: buildInlineUserPrompt(command, context, lang),
     },
   ];
+  copyInlineAiSourcesToPrompt(context, messages[0]);
+  return messages;
 }
