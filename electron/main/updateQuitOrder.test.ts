@@ -241,7 +241,23 @@ describe("全窓の閉鎖と終了確認を待つ更新", () => {
     h.panel.finish();
     await h.willQuit();
     await nextTurn();
-    expect(h.updater.launch).toHaveBeenCalledOnce();
+    expect(h.updater.launch).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it("再依頼の終了要求が失敗しても、進行中の予約は残る", async () => {
+    const h = setup();
+    await h.downloadAndRestart();
+    h.quitApplication.mockImplementationOnce(() => {
+      throw new Error("quit failed");
+    });
+    await expect(h.restart()).rejects.toThrow();
+    h.main.save();
+    h.main.finish();
+    h.panel.save();
+    h.panel.finish();
+    await h.willQuit();
+    await nextTurn();
+    expect(h.updater.launch).toHaveBeenCalledExactlyOnceWith(false);
   });
 
   it("取消し後の再起動で、終了要求から閉鎖と終了確認をやり直す", async () => {

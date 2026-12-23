@@ -471,11 +471,13 @@ export function createElectronUpdaterManager(
       if (platform !== "darwin") {
         if (installerStarted) return null;
         // 予約中の再依頼も終了を要求する（進行中の試行があれば合流する）。
+        const alreadyReserved = pendingInstall;
         pendingInstall = true;
         try {
           quitApplication();
         } catch (cause) {
-          pendingInstall = false;
+          // 再依頼の失敗では、進行中の予約を残す。
+          pendingInstall = alreadyReserved;
           throw cause;
         }
         return null;
