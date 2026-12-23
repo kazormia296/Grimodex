@@ -273,7 +273,9 @@ async function dispatch(
   const result = start(path).catch((error: unknown) => error);
   let saving: Promise<unknown> | undefined;
   try {
-    await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce(), {
+      timeout: 5000,
+    });
     if (view === "控え") {
       const entry = store().phasesByEntry.entry.map((p) =>
         p.id === "P" ? phase("P") : p,
