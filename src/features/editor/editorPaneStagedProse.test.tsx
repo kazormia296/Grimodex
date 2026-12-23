@@ -34,6 +34,10 @@ import {
 import { DEFAULT_AI_POLICY } from "@/features/ai-policy/types";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  processExternalEventsForTest,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
 import { treeDocumentKey } from "./document/treeDocumentStorage";
 import { useProjectStore } from "@/features/project/projectStore";
 import {
@@ -201,6 +205,10 @@ vi.mock("@/features/editor/SceneMetaPanel", () => ({
 }));
 
 const SCENE = "scene-manual-apply";
+vi.mock("@/application/externalWrites/externalWriteProjectors", () => ({
+  getExternalWriteProjectors: () => ({}),
+}));
+
 const PROJECT = "project-1";
 const STAGING = "proposal-1";
 const AUTO_ID = "proposal-mcp";
@@ -488,20 +496,26 @@ function installBridge() {
           }
         }
         if (sql.includes('from "prose_staging"')) {
-          expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
+          const byId = params.length === 5 && params[3] === "proposed";
+          if (byId) {
+            expect(params.slice(1)).toEqual([PROJECT, SCENE, "proposed", 1]);
+            if (params[0] !== STAGING && params[0] !== "new-proposal")
+              return success({ rows: [] });
+          } else expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
+          const incoming = byId && params[0] === "new-proposal";
           await proposalGate.promise;
           const rows =
             staging === "proposed"
               ? [
                   {
-                    id: STAGING,
+                    id: incoming ? "new-proposal" : STAGING,
                     projectId: PROJECT,
                     sceneId: SCENE,
                     proposedContent: JSON.stringify({
                       mode,
                       replaceFrom: mode === "replace" ? 1 : undefined,
                       replaceTo: mode === "replace" ? replaceTo : undefined,
-                      text: PROPOSAL,
+                      text: incoming ? "新着の提案。" : PROPOSAL,
                     }),
                     baseVersion: 0,
                     status: staging,
@@ -2114,8 +2128,8 @@ describe("本文提案を『あとで』にする", () => {
       mode: "insert",
     });
 
-  it("保存完了まで差分を保持し、本文を戻してからは新着だけを出す", async () => {
-    await start();
+  it("保存完了まで差分を保持し、開き直すと新着より先に延期した提案を出す", async () => {
+    const view = await start();
     const readsBefore = proposalReads;
     act(() => enqueue("already-queued"));
     const gate = deferred();
@@ -2138,8 +2152,44 @@ describe("本文提案を『あとで』にする", () => {
     await act(async () => enqueue(STAGING));
     expect(diff()).toBeNull();
     expect(useProseStagingStore.getState().pending).toBeNull();
-    await act(async () => enqueue("new-proposal", "新着の提案。"));
-    expect(diff()).toBe("新着の提案。");
+    try {
+      await act(() =>
+        processExternalEventsForTest(
+          [
+            {
+              id: 1,
+              eventUid: "proposal",
+              projectId: PROJECT,
+              sceneId: SCENE,
+              domain: "prose",
+              opType: "prose.propose",
+              entityType: "prose_staging",
+              entityId: "new-proposal",
+              payload: "{}",
+              sessionId: "external",
+              sequence: 1,
+              timestamp: 1,
+              prevHash: "0",
+              hash: "1",
+            },
+          ],
+          PROJECT,
+        ),
+      );
+    } finally {
+      stopExternalWriteFeed();
+    }
+    expect(diff()).toBeNull();
+    const { pending, queue } = useProseStagingStore.getState();
+    expect(pending).toBeNull();
+    expect(queue?.[SCENE]?.map((p) => p.stagingId)).toEqual([
+      STAGING,
+      "already-queued",
+      "new-proposal",
+    ]);
+    view.unmount();
+    render(<Workspace />);
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
   });
 
   it("印があっても場面を開き直すと同じ提案を表示する", async () => {
