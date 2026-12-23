@@ -20,6 +20,7 @@ import {
   buildAuditChapterPromptEn,
 } from "./foreshadow";
 import { buildProposePlotThreadsPromptEn } from "./plotThread";
+import { buildPlotReviewExtractionPromptEn } from "./plotThread";
 import { buildCandidateJudgmentPromptEn } from "./codexJudgment";
 import { buildYomiEstimationPromptEn } from "./codexYomi";
 import {
@@ -58,6 +59,7 @@ export const EN_CATALOG_LAZY: Omit<
   },
   plotThread: {
     buildProposePlotThreadsPrompt: buildProposePlotThreadsPromptEn,
+    buildPlotReviewExtractionPrompt: buildPlotReviewExtractionPromptEn,
   },
   chatApi: {
     buildSynopsisFromContentPrompt: buildSynopsisFromContentPromptEn,
