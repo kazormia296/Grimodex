@@ -139,7 +139,8 @@ const MODEL_VISIBLE_CONTEXT_KEYS = [
 
 /**
  * Build the model-visible, normalized request snapshot from the exact payload
- * about to cross the transport boundary. Deliberately allowlists fields so
+ * about to cross the transport boundary. Native audit omits OpenAI reasoning
+ * ciphertext at commit. Deliberately allowlists fields so
  * credentials and future transport-only options cannot enter the audit log by
  * accident.
  */
