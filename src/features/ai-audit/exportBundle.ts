@@ -1,5 +1,11 @@
 import { strToU8, zipSync, type Zippable } from "fflate";
 import { version as packageVersion } from "../../../package.json";
+import {
+  aiAuditEventHash,
+  canonicalizeAiAuditJson,
+  sha256AuditHex,
+} from "@/lib/aiAuditHash";
+import { exportedAuditPayload } from "./exportReasoning";
 
 import {
   buildProjectAuthorshipReport,
@@ -49,6 +55,7 @@ interface ChainArtifact {
   readonly projectId: string | null;
   readonly highWaterSequence: number;
   readonly highWaterHash: string;
+  readonly exportedTailHash?: string;
   readonly verify: AiAuditVerifyResult;
   readonly verification: {
     readonly status: "verified" | "verificationFailed";
@@ -357,6 +364,7 @@ async function loadChain(
   let afterSequence = 0;
   let highWaterSequence: number | undefined;
   let highWaterHash: string | undefined;
+  let exportedTailHash: string | undefined;
   let pages = 0;
 
   while (true) {
@@ -390,8 +398,32 @@ async function loadChain(
         afterSequence + index + 1,
         highWaterSequence,
       );
-      coverage.add(event);
-      jsonlParts.push(`${JSON.stringify(event)}\n`);
+      const payload = exportedAuditPayload(event.payload);
+      let copy = event;
+      // 元の鎖の検証結果は変えず、省略した行以降の写しだけをつなぎ直す。
+      if (payload !== event.payload || exportedTailHash !== undefined) {
+        const payloadSha256 =
+          payload === event.payload
+            ? event.payloadSha256
+            : await sha256AuditHex(
+                JSON.stringify(canonicalizeAiAuditJson(payload)),
+              );
+        const prevHash = exportedTailHash ?? event.prevHash;
+        exportedTailHash = await aiAuditEventHash({
+          ...event,
+          payloadSha256,
+          prevHash,
+        });
+        copy = {
+          ...event,
+          payload,
+          payloadSha256,
+          prevHash,
+          hash: exportedTailHash,
+        };
+      }
+      coverage.add(copy);
+      jsonlParts.push(`${JSON.stringify(copy)}\n`);
     }
     pages += 1;
     const next = page.nextAfterSequence;
@@ -456,6 +488,7 @@ async function loadChain(
     projectId,
     highWaterSequence,
     highWaterHash,
+    ...(exportedTailHash === undefined ? {} : { exportedTailHash }),
     verify,
     verification,
     coverage: coverage.finish(),
@@ -610,7 +643,7 @@ function capturePreservation(
       eventCount === completeCount && eventCount === declaredCount,
     nonCompleteEventCount: declaredCount - completeCount,
     undeclaredCaptureStateEventCount: eventCount - declaredCount,
-    note: "Exact preservation is claimed only per event and within its declared Grimodex observation boundary when captureState=complete. Renderer chat/stream events preserve normalized model-visible request arguments and application-observed parsed blocks/deltas, not provider raw HTTP envelopes or headers; native post-effect may additionally retain raw_response. Partial, redacted, truncated, legacy_missing, and unobservable_provider events carry explicit limitations.",
+    note: "Exact preservation is claimed only per event and within its declared Grimodex observation boundary when captureState=complete. Renderer chat/stream events capture normalized model-visible request arguments and application-observed parsed blocks/deltas, not provider raw HTTP envelopes or headers. Native audit marks omitted OpenAI reasoning ciphertext with openai-reasoning-ciphertext-omitted; native post-effect may additionally retain raw_response. Partial, redacted, truncated, legacy_missing, and unobservable_provider events carry explicit limitations.",
   };
 }
 
@@ -771,7 +804,7 @@ ${manifest.exportConsistency.note}
 Logical AI path usage is compared against \`AI_PATHS\`. Deployed runtime routes from \`AI_RUNTIME_ROUTES\` are disclosed separately as static registration/audit/consent contracts because they reuse logical path IDs rather than emitting a distinct runtime path ID. Static runtime-route coverage does not prove that a route was used in this export.
 
 Project chain: ${project.highWaterSequence} events, high-water ${project.highWaterHash}, verify=${project.verify.ok}.
-Workspace chain: ${workspace.highWaterSequence} events, high-water ${workspace.highWaterHash}, verify=${workspace.verify.ok}.
+Workspace chain: ${workspace.highWaterSequence} events, high-water ${workspace.highWaterHash}, verify=${workspace.verify.ok}.${project.exportedTailHash || workspace.exportedTailHash ? "\nWhere exportedTailHash is present, the ZIP copy omits OpenAI reasoning ciphertext and has its own hash chain. highWaterHash and verify refer to the original database chain." : ""}
 
 ## 3. Selected surviving legacy evidence
 
@@ -809,7 +842,7 @@ Events with unknown application runtime version (project/workspace): ${project.c
 
 ## Scope and limitations
 
-Forward-ledger transport credentials (authorization headers, API keys, cookies, process environment) are excluded. Within the declared Grimodex observation boundary, normalized model-visible request arguments, prompts, context, tool schemas/results, and application-observed parsed response blocks/deltas are retained exactly unless an event explicitly declares redacted, partial, truncated, legacy_missing, or unobservable_provider capture. Renderer chat/stream capture is not a raw provider HTTP-envelope/header archive; native post-effect events may separately include raw_response.
+Forward-ledger transport credentials (authorization headers, API keys, cookies, process environment) are excluded. Within the declared Grimodex observation boundary, normalized model-visible request arguments, prompts, context, tool schemas/results, and application-observed parsed response blocks/deltas are retained exactly unless an event explicitly declares redacted, partial, truncated, legacy_missing, or unobservable_provider capture. Native audit replaces OpenAI reasoning ciphertext with \`[OMITTED:openai-reasoning-ciphertext]\` and records \`openai-reasoning-ciphertext-omitted\` in limitations. Renderer chat/stream capture is not a raw provider HTTP-envelope/header archive; native post-effect events may separately include raw_response.
 
 Legacy evidence follows a different credential policy. Credential-shaped text in diagnostic-only \`ai_usage.metadata\`, \`post_effect_runs.error_message\`, and classified failed A/B slot diagnostics is sanitized with irreversible hash/byte-length redaction records. Model-visible legacy prompts, context, messages, annotations, and successful outputs are preserved verbatim, so secrets supplied in model-visible content may be present. Review the legacy artifact limitations and every file before sharing.
 

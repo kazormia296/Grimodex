@@ -94,6 +94,8 @@ import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import * as phaseApi from "@/features/codex/phaseApi";
+import { recordLoadedPhaseBodySource } from "../inlineAi/inlineAiPhaseBody";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -712,4 +714,117 @@ describe("generateBeatAlternative", () => {
     expect(invokeMock).not.toHaveBeenCalled();
     editor.destroy();
   });
+
+  it.each(["監査待ち", "IPC 待ち", "公開のまま"])(
+    "準備の間に保存した別案も、押した時の参照元を確かめる（%s）",
+    async (stage) => {
+      const previous = usePhaseStore.getState();
+      const editor = createEditorWithBeat("b1");
+      const key = { ...phaseDocument };
+      const [scene] = useTreeStore.getState().nodes;
+      previous.recomputeSceneOrder([
+        scene,
+        { ...scene, id: "next", sortOrder: "a1" },
+      ]);
+      let source = {
+        id: "source",
+        entryId: key.id,
+        anchorNodeId: scene.id,
+        contextModeOverride: "always",
+        contentOverride: JSON.stringify(editor.getJSON()),
+      } as CodexEntryPhase;
+      const setBody = (contentOverride: string | null) =>
+        usePhaseStore.setState({
+          phasesByEntry: {
+            entry: [
+              source,
+              {
+                ...source,
+                id: key.phaseId,
+                anchorNodeId: "next",
+                contextModeOverride: "always",
+                contentOverride,
+              },
+            ],
+          },
+        });
+      setBody(null);
+      recordLoadedPhaseBodySource(key, source.id);
+      const read = vi
+        .spyOn(phaseApi, "getPhase")
+        .mockImplementation(async (id) =>
+          id === source.id ? source : undefined,
+        );
+      const hide = () => {
+        source = { ...source, contextModeOverride: "hidden" };
+        setBody(JSON.stringify(editor.getJSON()));
+      };
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      vi.mocked(getProject).mockImplementationOnce(async () => {
+        await gate;
+        return undefined;
+      });
+      let resume!: () => void;
+      const audit = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      if (stage === "監査待ち")
+        auditMocks.dispatched.mockImplementationOnce(async () => {
+          await audit;
+        });
+      if (stage === "IPC 待ち") beforeBridgeMock.mockImplementationOnce(hide);
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === "send_inline_ai_stream") {
+          emit("inline-ai:stream-chunk", { block_type: "text", delta: "別案" });
+          emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+        }
+      });
+      try {
+        const result = generateBeatAlternative(
+          editor,
+          "b1",
+          "entry",
+          undefined,
+          key,
+        );
+        await vi.waitFor(() => expect(getProject).toHaveBeenCalledOnce());
+        setBody(JSON.stringify(editor.getJSON()));
+        release();
+        if (stage === "監査待ち") {
+          await vi.waitFor(() =>
+            expect(auditMocks.dispatched).toHaveBeenCalledOnce(),
+          );
+          hide();
+          resume();
+        }
+        await result;
+        const allowed = stage === "公開のまま";
+        expect({
+          sent: invokeMock.mock.calls.filter(
+            ([cmd]) => cmd === "send_inline_ai_stream",
+          ).length,
+          snippets: createMock.mock.calls.length,
+          cancel: auditMocks.cancel.mock.calls.length,
+          listeners: listeners.size,
+        }).toEqual({
+          sent: +allowed,
+          snippets: +allowed,
+          cancel: +!allowed,
+          listeners: 0,
+        });
+        expect(auditMocks.complete).toHaveBeenCalledTimes(+allowed);
+        expect(auditMocks.fail).not.toHaveBeenCalled();
+      } finally {
+        release();
+        resume();
+        read.mockRestore();
+        beforeBridgeMock.mockReset();
+        usePhaseStore.setState(previous);
+        editor.destroy();
+      }
+    },
+  );
 });

@@ -15,6 +15,8 @@ import {
   createCodexReadExecutors,
   type CodexReadToolName,
 } from "@/../electron/shared/readDomain/core/codexReadExecutors";
+import { isWorkReplacingQuiescenceActive } from "@/application/lifecycle/quiescenceLease";
+import { readFailureReply } from "./agentToolFailureLog";
 import { LEGACY_CODEX_READ_CONTEXT } from "./codexReadContext";
 import { createCodexEntryExecutors } from "@/../electron/shared/readDomain/core/codexEntryExecutors";
 import {
@@ -608,15 +610,18 @@ async function createCodexEntryTool(
         parentId: params["parentId"] ? String(params["parentId"]) : undefined,
       },
       authorization?.chatMessageId,
-      authorization
-        ? {
-            agentAuthorityCapability: authorization.capability,
-            chatMessageId: authorization.chatMessageId,
-            toolCallId: authorization.toolCallId,
-            executionId: authorization.executionId,
-            mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-          }
-        : undefined,
+      {
+        ...(authorization
+          ? {
+              agentAuthorityCapability: authorization.capability,
+              chatMessageId: authorization.chatMessageId,
+              toolCallId: authorization.toolCallId,
+              executionId: authorization.executionId,
+              mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
+            }
+          : {}),
+        sceneId: turnSceneId(context),
+      },
       recordReceipt,
     );
     let content: { id: string; name: string; type: string };
@@ -705,15 +710,18 @@ async function updateCodexEntryTool(
       authorization?.chatMessageId,
       {
         baseVersion,
-        writeOpts: authorization
-          ? {
-              agentAuthorityCapability: authorization.capability,
-              chatMessageId: authorization.chatMessageId,
-              toolCallId: authorization.toolCallId,
-              executionId: authorization.executionId,
-              mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-            }
-          : undefined,
+        writeOpts: {
+          ...(authorization
+            ? {
+                agentAuthorityCapability: authorization.capability,
+                chatMessageId: authorization.chatMessageId,
+                toolCallId: authorization.toolCallId,
+                executionId: authorization.executionId,
+                mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
+              }
+            : {}),
+          sceneId: turnSceneId(context),
+        },
       },
       recordReceipt,
     );
@@ -1306,17 +1314,20 @@ async function updateForeshadowTool(
           mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
         })
       : await agentUpdateForeshadow(input);
+    // 読み直しが得られない更新では、題や欄が無いことがある。無い欄は返さず、summary は ID で言い表す。
     const content = {
       id: item.id,
-      title: item.title,
-      payoffConfirmed: item.payoffConfirmed,
-      abandoned: item.abandoned,
+      ...(item.title !== undefined ? { title: item.title } : {}),
+      ...(item.payoffConfirmed !== undefined
+        ? { payoffConfirmed: item.payoffConfirmed }
+        : {}),
+      ...(item.abandoned !== undefined ? { abandoned: item.abandoned } : {}),
     };
     const json = JSON.stringify(content);
     return {
       name: "update_foreshadow",
       content,
-      summary: `Updated foreshadow '${item.title}'`,
+      summary: `Updated foreshadow '${item.title ?? item.id}'`,
       tokensUsed: countTokens(json),
     };
   } catch (e) {
@@ -1419,27 +1430,24 @@ async function toolMutationRequestId(
   return `agent-tool:${hex}`;
 }
 
-async function executorError(
+function executorError(
   name: string,
   toolCallId: string,
   e: unknown,
-  recording?: boolean,
-): Promise<ToolResult> {
-  let redact = false;
+): ToolResult {
   if (READ_ONLY_EXECUTORS[name]) {
-    const { AGENT_RUN_NOTIFY_ENABLED } =
-      await import("@/application/chat/agentRunNotifyAvailability");
-    // Native の例外にも SQL が入り得る。通知時は例外を調べず、文字列化もしない。
-    redact =
-      AGENT_RUN_NOTIFY_ENABLED ||
-      // 通知なしで記録だけを指定した呼び手には従来の保護を残す。
-      (recording === true && e instanceof Error && "query" in e);
+    return {
+      toolCallId,
+      name,
+      content: null,
+      tokensUsed: 0,
+      // executor は停止の合図を受け取らないので、作品の切替えの静止の状態を見る。
+      ...readFailureReply(name, e, {
+        stopping: isWorkReplacingQuiescenceActive(),
+      }),
+    };
   }
-  const msg = redact
-    ? i18next.t("common.error")
-    : e instanceof Error
-      ? e.message
-      : String(e);
+  const msg = e instanceof Error ? e.message : String(e);
   return {
     toolCallId,
     name,
@@ -1513,7 +1521,7 @@ export async function executeTool(
     );
     return { toolCallId, ...result };
   } catch (e) {
-    return executorError(name, toolCallId, e, context?.includeSourceBasis);
+    return executorError(name, toolCallId, e);
   }
 }
 
@@ -1547,6 +1555,6 @@ export async function executeReadOnlyTool(
     const result = await executor(params, undefined, undefined, context);
     return { toolCallId, ...result };
   } catch (e) {
-    return executorError(name, toolCallId, e, context?.includeSourceBasis);
+    return executorError(name, toolCallId, e);
   }
 }

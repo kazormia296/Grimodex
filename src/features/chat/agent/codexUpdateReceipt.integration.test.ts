@@ -28,6 +28,8 @@ import { executeTool } from "./toolExecutors";
 import { useTreeStore } from "@/features/tree/treeStore";
 import * as codexReaders from "@/../electron/shared/readDomain/core/codexReaders";
 import { LEGACY_CODEX_ENTRY_CONTEXT } from "./codexEntryReadContext";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 
 const { native, nativeCreate, journal, index, ime, notify } = vi.hoisted(
   () => ({
@@ -97,18 +99,17 @@ const row = {
   notes: "DB-M",
   version: 2,
 };
+// 読みの可視は場面に依らない（下の spy は常に mentioned を返す）。場面は turn の値として渡す。
+const turnScene = "s1";
 const update = (
   record?: boolean,
   input: Record<string, unknown> = params,
   authorization = grant,
 ) =>
-  executeTool(
-    tool,
-    "call",
-    input,
-    authorization,
-    record === undefined ? undefined : { includeSourceBasis: record },
-  );
+  executeTool(tool, "call", input, authorization, {
+    currentSceneId: turnScene,
+    ...(record === undefined ? {} : { includeSourceBasis: record }),
+  });
 const version = () => vi.mocked(versions.getCodexEntryVersion);
 const list = () => vi.mocked(api.listCodexEntries);
 const loadEntries = useCodexStore.getState().loadEntries;
@@ -163,6 +164,7 @@ beforeEach(() => {
     loadEntries: vi.fn(loadEntries),
   });
   native.mockReset().mockResolvedValue(commit);
+  vi.spyOn(api, "getCodexEntry").mockResolvedValue(row);
   vi.spyOn(api, "listCodexEntries").mockResolvedValue([row]);
   vi.spyOn(api, "listCodexMatchTargets").mockResolvedValue([]);
   vi.spyOn(typeApi, "listCodexTypes").mockResolvedValue([]);
@@ -334,19 +336,147 @@ it("request ID 算出中に未読込から既定作品へ変わったら書か�
   expect(version()).not.toHaveBeenCalled();
 });
 
+it("読み直しが失敗しても、AI へは成功の形（error なし・ID・成功の summary）で返し、更新前の名前は含めない", async () => {
+  const readFailure = new Error("read");
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(readFailure);
+  const result = await update(false);
+  expect(api.getCodexEntry).toHaveBeenCalledExactlyOnceWith("p", id);
+  await expect(
+    vi.mocked(api.getCodexEntry).mock.results[0]?.value,
+  ).rejects.toBe(readFailure);
+  expect(result).not.toHaveProperty("error");
+  expect(result).toMatchObject({
+    toolCallId: "call",
+    name: tool,
+    summary: expect.stringMatching(/^Updated codex entry/),
+  });
+  expect(result.content).toStrictEqual({ id, name: "", type: "" });
+  expect(JSON.stringify(result)).not.toContain("DB-before");
+  expect(history().past).toHaveLength(1);
+});
+
+/** 読みの段階に使う場面（読み順と並びだけ）。 */
+function sceneNode(sceneId: string, sortOrder: string) {
+  const at = "2026-01-01T00:00:00.000Z";
+  return {
+    id: sceneId,
+    projectId: "p",
+    parentId: null,
+    nodeType: "scene" as const,
+    title: sceneId,
+    synopsis: null,
+    intent: null,
+    sortOrder,
+    status: null,
+    storyTimeOrder: null,
+    storyTimeLabel: null,
+    povCharacterId: null,
+    locationId: null,
+    charCount: 0,
+    createdAt: at,
+    updatedAt: at,
+  };
+}
+
+/** 基本は hidden、段階の文は s2 から効く（場面 s2 では公開、場面 s1 では除外）。返り値は後始末。 */
+function hiddenUntilS2(): () => void {
+  const savedPhase = usePhaseStore.getState();
+  vi.mocked(codexReaders.readCodexVisibilityEntries).mockResolvedValue([
+    { id, summary: null, contextMode: "hidden" },
+  ]);
+  vi.mocked(LEGACY_CODEX_ENTRY_CONTEXT.codex.listPhases).mockResolvedValue([
+    {
+      id: "ph-entry",
+      entryId: id,
+      anchorNodeId: "s2",
+      label: "後半",
+      summaryOverride: null,
+      contentOverride: null,
+      contextModeOverride: "mentioned",
+      version: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ]);
+  usePhaseStore.setState({
+    sceneTimeIndex: buildSceneTimeIndex([
+      sceneNode("s1", "a0"),
+      sceneNode("s2", "a1"),
+    ]),
+    resolutionMode: "reading",
+  });
+  return () =>
+    usePhaseStore.setState({
+      sceneTimeIndex: savedPhase.sceneTimeIndex,
+      resolutionMode: savedPhase.resolutionMode,
+    });
+}
+
+it("書込みの途中で画面の場面が除外に変わっても、turn の場面で公開なら、読み直した行を返す", async () => {
+  const restore = hiddenUntilS2();
+  const savedScene = useTreeStore.getState().activeSceneId;
+  try {
+    useTreeStore.setState({ activeSceneId: "s2" });
+    native.mockImplementationOnce(async () => {
+      useTreeStore.setState({ activeSceneId: "s1" });
+      return commit;
+    });
+    const result = await executeTool(tool, "call", params, grant, {
+      currentSceneId: "s2",
+    });
+    expect(result).not.toHaveProperty("error");
+    expect(result.content).toStrictEqual({
+      id,
+      name: row.name,
+      type: row.type,
+    });
+    expect(native).toHaveBeenCalledOnce();
+  } finally {
+    restore();
+    useTreeStore.setState({ activeSceneId: savedScene });
+  }
+});
+
+it("turn の場面で除外の項目は、書込みの前の判定で弾き、書込みを行わない", async () => {
+  const restore = hiddenUntilS2();
+  try {
+    const result = await executeTool(tool, "call", params, grant, {
+      currentSceneId: "s1",
+    });
+    expect(result.error).toBe("Entry not found");
+    expect(native).not.toHaveBeenCalled();
+  } finally {
+    restore();
+  }
+});
+
+it("文脈に場面が無ければ、返事は ID と入力だけにする", async () => {
+  const result = await executeTool(tool, "call", params, grant);
+  expect(result).not.toHaveProperty("error");
+  expect(result.content).toStrictEqual({ id, name: "", type: "" });
+  expect(native).toHaveBeenCalledOnce();
+});
+
+it("同じ更新依頼には同じ request ID を送る", async () => {
+  const ids = new Set<string>();
+  native.mockImplementation(({ payload }) => {
+    ids.add(payload.requestId);
+    return commit;
+  });
+  expect(await update(false)).toStrictEqual(success(false));
+  expect(await update(false)).toStrictEqual(success(false));
+  expect(native).toHaveBeenCalledTimes(2);
+  expect([...ids]).toEqual([expect.any(String)]);
+});
+
 it.each([false, undefined])(
-  "投影に行がない旧経路も変えない（記録 %s）",
+  "個別の読みで結果を返す（記録 %s）",
   async (record) => {
     list().mockResolvedValueOnce([]);
-    const error = `Updated codex entry ${id} not found after reload`;
-    expect(await update(record)).toStrictEqual({
-      name: tool,
-      toolCallId: "call",
-      content: null,
-      summary: error,
-      tokensUsed: 0,
-      error,
-    });
+    expect(await update(record)).toStrictEqual(success(false));
+    expect(history().past).toMatchObject([
+      { entityId: id, operationId: "new" },
+    ]);
     expect(native).toHaveBeenCalledOnce();
     expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
   },
