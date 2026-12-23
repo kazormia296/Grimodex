@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
 import {
+  englishMark,
   unreadableMark,
   unreadableSummary,
 } from "@/../electron/shared/summaryTestCases";
@@ -40,6 +41,7 @@ import {
   markPhaseUnverified,
 } from "@/features/codex/phaseExclusion";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18next from "@/lib/i18n";
 import { invoke } from "@/lib/tauri";
@@ -744,6 +746,34 @@ it.each(["生成", "比較"])(
     expect(sent[0]).not.toContain(kagari.summary);
   },
 );
+
+it("英語の作品で読めない概要は英語の印のまま照合を通って送る", async () => {
+  const language = useSettingsStore.getState().projectLanguage;
+  useSettingsStore.setState({ projectLanguage: "en" });
+  try {
+    // 日本語の試験と同じく、Phase で解除した項目と基本の概要の項目を 1 つずつ混ぜる。
+    rows[0].contextMode = "hidden";
+    rows[1] = { ...rows[1], summary: unreadableSummary };
+    phases = [
+      {
+        ...phase,
+        contextModeOverride: "mentioned",
+        summaryOverride: unreadableSummary,
+      },
+    ];
+    updateStore();
+    const context = await build([kagari, rows[1]]);
+    await generateInlineAi(command, context, vi.fn(), undefined, "en", key);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain(`- ${kagari.name}: ${englishMark}`);
+    expect(sent[0]).toContain(`- ${minato.name}: ${englishMark}`);
+    expect(sent[0]).not.toContain(unreadableMark);
+    expect(sent[0]).not.toContain("TEXT-7Q2");
+    expect(sent[0]).not.toContain(kagari.summary);
+  } finally {
+    useSettingsStore.setState({ projectLanguage: language });
+  }
+});
 
 it("読めない概要を持つ項目のビートは印のまま送る", async () => {
   rows[0].contextMode = "hidden";

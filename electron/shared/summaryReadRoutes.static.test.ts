@@ -179,6 +179,10 @@ const routes = [
     id: "B2",
     surface: "feature",
     files: [
+      {
+        path: "src/features/editor/inlineAi/inlineAiContext.ts",
+        anchor: "buildInlineAiContextForSend",
+      },
       { path: codexSummaryLines, anchor: "buildCodexSummaries" },
       {
         path: "src/features/codex/context/codexExclusionCheck.ts",
