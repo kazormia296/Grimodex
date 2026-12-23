@@ -355,6 +355,7 @@ type CoMentionEntity = {
 
 /**
  * Resolve directed subject/object from conservative Japanese patterns.
+ * 有向の関係は「object（to）は subject（from）の〈表の名前〉」「subject は object の〈裏の名前〉」と読む。
  * Requires a relation-asserting copula after the label so action/case particles
  * like 「父を殺した」「師匠に会った」 do not become Relations.
  */
@@ -389,8 +390,8 @@ function resolveDirectedEndpoints(
     return false;
   };
 
-  if (tryOrder(left, right)) return { subject: left, object: right };
-  if (tryOrder(right, left)) return { subject: right, object: left };
+  if (tryOrder(left, right)) return { subject: right, object: left };
+  if (tryOrder(right, left)) return { subject: left, object: right };
   return null;
 }
 

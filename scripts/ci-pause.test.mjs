@@ -108,11 +108,16 @@ test("hosted CI runs automatically on PRs, master pushes, and nightly", async ()
   );
 });
 
-test("only superseded PR runs are cancelled", async () => {
+test("running CI is cancelled only for superseded PR heads", async () => {
   const ci = await readWorkflow(".github/workflows/ci.yml");
 
-  assert.match(ci.concurrency.group, /github\.event\.pull_request\.number/);
-  assert.match(ci.concurrency.group, /github\.run_id/);
+  // Master pushes share one group (the newest waiting run is kept). A release
+  // call from a tag push, schedule and dispatch fall through to run_id.
+  assert.equal(
+    ci.concurrency.group,
+    "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master-push') || github.run_id }}",
+  );
+  assert.equal(ci.concurrency.queue, undefined);
   assert.equal(
     ci.concurrency["cancel-in-progress"],
     "${{ github.event_name == 'pull_request' }}",
@@ -796,10 +801,10 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   const value = (expression, inputs, event = "workflow_dispatch", changes = {}) => evaluateIf(expression, { inputs, event, changes });
   const defaults = Object.fromEntries(Object.entries(dispatch).map(([name, input]) => [name, input.default ?? ""]));
   const ordinary = Object.keys(ci.jobs).filter((id) => id !== "canonical" && id !== "existing-os-suitability");
-  // 20 product jobs (`frontend` is an aggregate over frontend-static and
+  // 21 product jobs (`frontend` is an aggregate over frontend-static and
   // frontend-unit), the shared Rust aggregate (the required check name of the
   // three `rust` shards) and the pull-request `changes` job.
-  assert.equal(ordinary.length, 22);
+  assert.equal(ordinary.length, 23);
   const admitted = (inputs, event, changes) => Object.entries(ci.jobs).filter(([, job]) => value(job.if, inputs, event, changes)).map(([id]) => id);
   assert.deepEqual(admitted(defaults), ordinary);
   assert.deepEqual(admitted({ product_journey_mode: "all" }, "workflow_call"), ordinary);
@@ -821,6 +826,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.deepEqual(independent, [
     "quality", "frontend", "frontend-static", "frontend-unit", "lfm-encoder-phase0", "browser", "webgl", "storybook",
     "security", "electron", "electron-windows-installer-contract",
+    "electron-macos-codex",
     "nir1-c-query-worker",
   ]);
   // Default/reusable callers also reach the deferred jobs: protect all owners.

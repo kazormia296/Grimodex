@@ -1192,7 +1192,7 @@ mod narrative_freshness_restore_lock_tests {
         grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::arm(
             authority.db(),
             |db| {
-                db.with_conn(|conn| {
+                let written = db.with_conn(|conn| {
                     conn.execute(
                         "UPDATE tree_nodes SET version = version + 1
                           WHERE id = ?1 AND project_id = ?2",
@@ -1236,10 +1236,33 @@ mod narrative_freshness_restore_lock_tests {
                         ],
                     )?;
                     Ok(())
-                })
-                .expect("foreground write with a Feed event racing the publication");
+                });
+                if let Err(error) = written {
+                    // Not a panic: a panic inside the cycle poisons its serializer.
+                    // The test's outcome assertion reports the write that is missing.
+                    eprintln!("foreground write with a Feed event failed: {error:#}");
+                }
             },
         )
+    }
+
+    /// The race seed with its only Feed event acknowledged: the Feed head is 1,
+    /// the cursor has acknowledged 1, and no Freshness Run exists in the current
+    /// Epoch, so the next cycle reserves a zero-width idle checkpoint at 1.
+    fn seed_idle_freshness_publish_race_fixture(database: &Database) {
+        seed_freshness_publish_race_fixture(database);
+        database
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO narrative_change_cursors
+                        (project_id, consumer_id, acknowledged_through_sequence, updated_at)
+                     VALUES (?1, 'narrative-incremental-freshness/v1', 1,
+                             '2026-08-19T00:00:11.000Z')",
+                    [RACE_PROJECT_ID],
+                )?;
+                Ok(())
+            })
+            .expect("acknowledged race fixture for an idle checkpoint");
     }
 
     fn race_cursor_and_attempt(
@@ -1272,6 +1295,18 @@ mod narrative_freshness_restore_lock_tests {
         Arc<AppState>,
         PinnedWorkspaceDb,
     ) {
+        freshness_publish_race_workspace_with_seed(label, seed_freshness_publish_race_fixture)
+    }
+
+    fn freshness_publish_race_workspace_with_seed(
+        label: &str,
+        seed: fn(&Database),
+    ) -> (
+        TestRoot,
+        std::path::PathBuf,
+        Arc<AppState>,
+        PinnedWorkspaceDb,
+    ) {
         let root = std::env::temp_dir().join(format!(
             "grimodex-node-freshness-{label}-{}-{}",
             std::process::id(),
@@ -1283,7 +1318,7 @@ mod narrative_freshness_restore_lock_tests {
         std::fs::create_dir_all(&workspace_path).expect("workspace directory");
         let database = Database::new(&workspace_path.join("grimodex.db")).expect("database");
         database.migrate().expect("database migration");
-        seed_freshness_publish_race_fixture(&database);
+        seed(&database);
         let authority = WorkspaceAuthority::from_database_for_test(database, workspace_path)
             .expect("workspace authority");
         let state = Arc::new(
@@ -1354,6 +1389,86 @@ mod narrative_freshness_restore_lock_tests {
             race_cursor_and_attempt(&authority),
             (1, None, None),
             "the next cycle publishes the requeued range"
+        );
+
+        drop(authority);
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(backend);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
+    #[tokio::test]
+    async fn idle_checkpoint_feed_advance_race_keeps_the_workspace_ready() {
+        let (cleanup, root, state, authority) = freshness_publish_race_workspace_with_seed(
+            "idle-publish-race",
+            seed_idle_freshness_publish_race_fixture,
+        );
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+
+        // The checkpoint is zero-width at the Feed head, so the Feed write lands
+        // between its reservation and its publication.
+        let _race = arm_freshness_publish_race_with_feed_write(&authority);
+        let result = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("a publish race on an idle checkpoint is not a scheduler failure")
+            .expect("a requeued cycle reports its backlog");
+        let result: serde_json::Value = serde_json::from_str(&result).expect("result JSON");
+        assert_eq!(result["requeued"], true, "{result}");
+        assert_eq!(
+            result["hasMore"], true,
+            "the scheduler retries soon: {result}"
+        );
+        assert_eq!(result["projectId"], RACE_PROJECT_ID);
+        assert!(
+            result.get("reason").is_none(),
+            "no recovery transfer: {result}"
+        );
+        assert!(
+            result.get("descriptorId").is_none(),
+            "no recovery descriptor is recorded: {result}"
+        );
+        assert!(
+            matches!(
+                state
+                    .workspace_lifecycle
+                    .lifecycle_snapshot()
+                    .expect("lifecycle")
+                    .state,
+                LifecycleState::Ready(_)
+            ),
+            "the workspace stays Ready"
+        );
+        let snapshot = active_workspace_snapshot(&state.ws)
+            .expect("ordinary DB access is never WORKSPACE_SWITCHING after a publish race");
+        assert_eq!(snapshot.authority.identity(), authority.identity());
+        drop(snapshot);
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (
+                1,
+                Some("NEX_INCREMENTAL_FRESHNESS_RETRYABLE".to_owned()),
+                Some("retryable".to_owned()),
+            ),
+            "the requeue is durable and the cursor stays at the checkpoint"
+        );
+
+        let next = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("the next cycle")
+            .expect("the next cycle result");
+        let next: serde_json::Value = serde_json::from_str(&next).expect("next JSON");
+        assert_eq!(next["throughSequenceInclusive"], 2, "{next}");
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (2, None, None),
+            "the next cycle publishes the Feed range that moved"
         );
 
         drop(authority);

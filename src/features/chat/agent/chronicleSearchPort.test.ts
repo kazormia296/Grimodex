@@ -120,7 +120,8 @@ vi.mock("@/features/agent-writes/snippet", () => ({}));
 vi.mock("@/features/agent-writes/foreshadow", () => ({}));
 vi.mock("@/features/agent-writes/event", () => ({}));
 
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import { debugLog } from "@/lib/debugLog";
+import { AGENT_READ_FAILURE_MESSAGE } from "@/../electron/shared/agentToolFailure";
 import type { ChatTurnToolScope } from "./chatTurnToolScope";
 import {
   CHRONICLE_SEARCH_NO_PROJECT_CONTENT,
@@ -223,11 +224,21 @@ describe("denseEventHitsOrEmpty（握りの唯一の置き場）", () => {
   });
 
   it.each([
-    ["Error", () => new Error("model is not installed")],
-    ["文字列", () => "unavailable"],
+    [
+      "Error",
+      () => new Error("model is not installed"),
+      "read_failed tool=search_events kind=Error",
+      "Error",
+    ],
+    [
+      "文字列",
+      () => "unavailable",
+      "read_failed tool=search_events kind=unknown",
+      "unknown",
+    ],
   ])(
-    "%s で reject したら debugLog.warn（タグ・本文・errorDetail）を 1 回呼んで [] を返す",
-    async (_label, make) => {
+    "%s で reject したら debugLog.warn を 1 回呼んで [] を返す",
+    async (_label, make, line, kind) => {
       const failure = make();
       const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
       try {
@@ -236,11 +247,10 @@ describe("denseEventHitsOrEmpty（握りの唯一の置き場）", () => {
           denseEventHitsOrEmpty({ projectId: "p1", query: "q", limit: 3 }),
         ).resolves.toEqual([]);
         expect(warn).toHaveBeenCalledTimes(1);
-        expect(warn).toHaveBeenCalledWith(
-          "search_events",
-          "dense events search failed (empty fallback)",
-          errorDetail(failure),
-        );
+        expect(warn).toHaveBeenCalledWith("ChatAgent", line, {
+          sensitivity: "safe",
+          fields: { tool: "search_events", code: "read_failed", kind },
+        });
       } finally {
         warn.mockRestore();
       }
@@ -274,8 +284,13 @@ describe("denseEventHitsOrEmpty（握りの唯一の置き場）", () => {
       expect(result.content).toEqual([]);
       expect(result.summary).toBe("0 events found");
       expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0]![1]).toBe(
-        "dense events search failed (empty fallback)",
+      expect(warn).toHaveBeenCalledWith(
+        "ChatAgent",
+        "read_failed tool=search_events kind=Error",
+        {
+          sensitivity: "safe",
+          fields: { tool: "search_events", code: "read_failed", kind: "Error" },
+        },
       );
       expect(h.coreCalls).toHaveLength(0);
     } finally {
@@ -283,15 +298,13 @@ describe("denseEventHitsOrEmpty（握りの唯一の置き場）", () => {
     }
   });
 
-  it("toolExecutors.ts に握りの message は無い（置き場は chronicleSearchPort.ts の 1 か所）", () => {
+  it("記録の行を作るのは chronicleSearchPort.ts の 1 か所で、toolExecutors.ts には無い", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const source = (name: string) => readFileSync(resolve(here, name), "utf8");
-    expect(source("toolExecutors.ts")).not.toContain(
-      "dense events search failed",
-    );
-    expect(source("chronicleSearchPort.ts")).toContain(
-      "dense events search failed (empty fallback)",
-    );
+    expect(source("toolExecutors.ts")).not.toContain("agentReadFailureLine(");
+    expect(
+      source("chronicleSearchPort.ts").match(/agentReadFailureLine\(/g),
+    ).toHaveLength(1);
   });
 });
 
@@ -366,7 +379,9 @@ describe("旗×scope の 4 象限（どちらの経路を通ったか）", () =>
       { currentSceneId: "s1" },
     );
     expect(h.coreCalls).toHaveLength(1);
-    expect(result.error).toMatch(/eventId/);
+    expect(result.error).toBe(AGENT_READ_FAILURE_MESSAGE);
+    expect(result.error).not.toMatch(/eventId/);
+    expect(JSON.stringify(result)).not.toMatch(/eventId/);
     expect(h.eventReads).toEqual([]);
   });
 
