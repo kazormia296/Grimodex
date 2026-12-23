@@ -650,6 +650,132 @@ describe("reopening a saved approval", () => {
       expect(f.decide).not.toHaveBeenCalled();
       expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
     });
+
+    type ClockSteps = {
+      readonly policyMs?: number;
+      readonly targetMs?: number;
+      readonly decisionMs?: number;
+      readonly ledgerMs?: number;
+      readonly abortOnFailedWrite?: boolean;
+    };
+
+    // 回答の後の各段（方針と対象の読み直し、承認の記録、台帳）で時計を進める。
+    async function openWithClock(steps: ClockSteps) {
+      const f = await open();
+      let clock = 1_000;
+      f.now.mockImplementation(() => clock);
+      f.policy.mockImplementationOnce(() => {
+        clock += steps.policyMs ?? 0;
+        return true;
+      });
+      f.readTarget.mockImplementationOnce(() => {
+        clock += steps.targetMs ?? 0;
+        return eventTarget(preview);
+      });
+      f.decide.mockImplementationOnce((input) => {
+        clock += steps.decisionMs ?? 0;
+        return FakeAgentRunApprovalPort.prototype.decideApproval.call(
+          f.port,
+          input,
+        );
+      });
+      f.update.mockImplementation(async (runId, key, patch) => {
+        if (patch.capabilityState === "issued") clock += steps.ledgerMs ?? 0;
+        if (patch.executionState === "failed" && steps.abortOnFailedWrite)
+          f.signal.abort();
+        return FakeAgentRunApprovalPort.prototype.updateToolCall.call(
+          f.port,
+          runId,
+          key,
+          patch,
+        );
+      });
+      return {
+        ...f,
+        // 受理の後、結果を待つ前に gapMs だけ時計を進める。
+        async accept(gapMs = 0) {
+          expect(f.exchange.resolve(f.answer)).toBe("accepted");
+          clock += gapMs;
+          return f.completion;
+        },
+      };
+    }
+
+    it("回答の後の読み直し・承認・台帳の時間を差し引き、残りの 15,000 ms を有効化とタイマーに渡す", async () => {
+      const f = await openWithClock({
+        policyMs: 5_000,
+        targetMs: 5_000,
+        decisionMs: 20_000,
+        ledgerMs: 15_000,
+      });
+      await expect(f.accept()).resolves.toMatchObject({ kind: "approved" });
+      expect(f.activationTtls).toEqual([15_000]);
+      expect(f.timers[1]?.ms).toBe(15_000);
+    });
+
+    it("回答の直後に時計が進んでも、残りは回答を受理した時刻から数える", async () => {
+      const f = await openWithClock({
+        policyMs: 5_000,
+        decisionMs: 20_000,
+        ledgerMs: 15_000,
+      });
+      await expect(f.accept(5_000)).resolves.toMatchObject({
+        kind: "approved",
+      });
+      expect(f.activationTtls).toEqual([15_000]);
+      expect(f.timers[1]?.ms).toBe(15_000);
+    });
+
+    it("読み直しだけで 59,999 ms なら、残りの 1 ms を有効化とタイマーに渡す", async () => {
+      const f = await openWithClock({ policyMs: 30_000, targetMs: 29_999 });
+      await expect(f.accept()).resolves.toMatchObject({ kind: "approved" });
+      expect(f.activationTtls).toEqual([1]);
+      expect(f.timers[1]?.ms).toBe(1);
+    });
+
+    it("読み直しだけで 60,000 ms 経つと許可を有効にせず実行失敗を記録する", async () => {
+      const f = await openWithClock({ policyMs: 30_000, targetMs: 30_000 });
+      await expect(f.accept()).resolves.toEqual({
+        kind: "refused",
+        reason: "port_failed",
+      });
+      expect(f.activationTtls).toEqual([]);
+      expect(f.revoked).toHaveBeenCalledOnce();
+      expect(f.timers).toHaveLength(1);
+      expect(f.port.readToolCall("run-1", f.request)).toMatchObject({
+        capabilityState: "issued",
+        executionState: "failed",
+      });
+    });
+
+    it("期限切れの実行失敗を記録している最中に中断すると aborted を返す", async () => {
+      const f = await openWithClock({
+        decisionMs: 20_000,
+        ledgerMs: 40_000,
+        abortOnFailedWrite: true,
+      });
+      await expect(f.accept()).resolves.toEqual({ kind: "aborted" });
+      expect(f.activationTtls).toEqual([]);
+      expect(f.revoked).toHaveBeenCalledOnce();
+    });
+
+    it("有効化が例外を出したら許可を取り消し、タイマーを作らない", async () => {
+      const f = await openWithClock({});
+      const revoke = vi.fn();
+      f.dependencies.prepareCapability = vi.fn(() => ({
+        grant: { capability: "cap-1", mainOwnedProvenanceId: "provenance-1" },
+        activate() {
+          throw new Error("activation failed");
+        },
+        revoke,
+      }));
+      await expect(f.accept()).resolves.toEqual({
+        kind: "refused",
+        reason: "port_failed",
+      });
+      expect(revoke).toHaveBeenCalledOnce();
+      expect(f.timers).toHaveLength(1);
+    });
   });
 
   it("ほかの道具とカードのない更新には印を付けない", async () => {
