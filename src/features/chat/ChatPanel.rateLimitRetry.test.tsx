@@ -850,6 +850,25 @@ it("モバイルの再送時刻後の受付待ちに Escape で停止する", as
   expect(screen.getByRole("textbox")).toHaveValue(A);
 });
 
+it("モバイルの受付待ちで IME の変換取り消しの Escape では再送を止めない", async () => {
+  await phoneWait();
+  expect(state().isRateLimitRetryPending).toBe(true);
+  // 変換の取り消しに使う Escape（isComposing か keyCode 229）は、停止に使わない。
+  await act(async () => {
+    fireEvent.keyDown(document.body, { key: "Escape", isComposing: true });
+  });
+  expect(state().isRateLimitRetryPending).toBe(true);
+  await act(async () => {
+    fireEvent.keyDown(document.body, { key: "Escape", keyCode: 229 });
+  });
+  expect(state().isRateLimitRetryPending).toBe(true);
+  // 変換中でない Escape は、従来どおり再送待ちを止める。
+  await act(async () => {
+    fireEvent.keyDown(document.body, { key: "Escape" });
+  });
+  expect(state().isRateLimitRetryPending).toBe(false);
+});
+
 it.each([false, true])(
   "モバイルで保存済みの下書きと戻す文を保持する（合成が上限超過: %s）",
   async (large) => {

@@ -93,8 +93,9 @@ export function PhoneChatSurface({
     updateDraft(text);
   };
   const pending = useRef(new Map<string, () => void>());
-  // 別の会話へ移った時に書いた保存先。textarea の文が変わるか、送信が受け付けられた時に消す。
+  // 別の会話へ移った時に書いた保存先と、その鍵。textarea の文が変わるか、送信が受け付けられた時に消す。
   const keptDraft = useRef<{
+    key: string;
     rollback: () => void;
     isStored: () => boolean;
   } | null>(null);
@@ -117,8 +118,11 @@ export function PhoneChatSurface({
   useEffect(() => {
     if (hideComposer) return;
     const onEscape = (event: KeyboardEvent) => {
+      // IME の変換取り消しの Escape は、再送待ちの停止に使わない。
       if (
         event.key === "Escape" &&
+        !event.isComposing &&
+        event.keyCode !== 229 &&
         useChatStore.getState().isRateLimitRetryPending
       )
         getActiveTurnStopper()?.stop();
@@ -151,7 +155,8 @@ export function PhoneChatSurface({
     keepReturn.current = (content) => {
       keptDraft.current?.rollback();
       returned.current = content;
-      keptDraft.current = stageReturnedDraft(binding, content) ?? null;
+      const staged = stageReturnedDraft(binding, content);
+      keptDraft.current = staged ? { ...staged, key } : null;
     };
     if (returned.current) keepReturn.current(returned.current);
     const take = (mode?: "pagehide") => {
@@ -167,7 +172,11 @@ export function PhoneChatSurface({
       undoPageHide.current = receiveChatInputReturns({
         key,
         mode,
-        phone: { ownsDraft: keptDraft.current?.isStored() ?? false },
+        // 欄が持つ保存稿は、この鍵のものだけ。別の鍵なら移り先の保存済みの下書きを読む。
+        phone: {
+          ownsDraft:
+            keptDraft.current?.key === key && keptDraft.current.isStored(),
+        },
         busy: submitting.current,
         read: () =>
           current.current
@@ -289,7 +298,7 @@ export function PhoneChatSurface({
       pending.current.set(key, () => {
         if (!stored.isStored()) return;
         setDraft(draft);
-        keptDraft.current = stored;
+        keptDraft.current = { ...stored, key };
       });
       return true;
     };

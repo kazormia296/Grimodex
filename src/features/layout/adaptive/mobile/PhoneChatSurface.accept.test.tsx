@@ -14,6 +14,17 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getChatInputDraftPurges } from "@/features/chat/chatInputDraftPurge";
+import {
+  chatInputDraftKey,
+  readChatInputDraft,
+  writeChatInputDraft,
+} from "@/features/chat/chatInputDraftStorage";
+import {
+  putChatInputReturn,
+  resetChatInputReturnsForTests,
+  textDraft,
+} from "@/features/chat/chatInputReturns";
 import { useChatStore } from "@/features/chat/chatStore";
 import i18n from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -24,6 +35,8 @@ const draft = "Review the opening scene";
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
+  localStorage.clear();
+  resetChatInputReturnsForTests();
   setCurrentWorkspaceIdentity({
     path: "/ws/phone-chat-accept",
     openRevision: 1,
@@ -91,5 +104,67 @@ describe("phone の送信受付", () => {
     });
 
     expect(input).toHaveValue(draft);
+  });
+
+  it("別の会話の戻し稿が残ったまま移っても、移り先の保存済みの下書きを残す", () => {
+    const from = "phone-accept-from";
+    const to = "phone-accept-to";
+    const returned = "戻した文";
+    const saved = "保存済みの下書き";
+    const target = (sessionId: string) => ({
+      workspacePath: "/ws/phone-chat-accept",
+      projectId: "project-1",
+      sessionId,
+      scopeSlot: "",
+    });
+    const onSend =
+      vi.fn<React.ComponentProps<typeof PhoneChatSurface>["onSend"]>();
+    const surface = (sessionId: string) => (
+      <PhoneChatSurface
+        messages={[]}
+        activeSessionId={sessionId}
+        onSend={onSend}
+      />
+    );
+    const { rerender } = render(surface(from));
+    const input = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: draft } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledOnce();
+    const [, accept, restore] = onSend.mock.calls[0];
+    act(() => {
+      accept?.();
+    });
+    expect(input).toHaveValue("");
+
+    const move = (sessionId: string) => {
+      act(() => {
+        useChatStore.setState({ activeSessionId: sessionId });
+      });
+      rerender(surface(sessionId));
+    };
+    // 移り先へ移ってから、元の会話（from）の失敗した送信を戻す。
+    move(to);
+    act(() => {
+      expect(restore(from)).toBe(true);
+    });
+    // 元の会話へ戻すと、戻した文が欄に入り、その保存稿は from の鍵で欄が持つ。
+    move(from);
+    expect(input).toHaveValue(draft);
+
+    // 移り先に保存済みの下書きと、取り込み待ちの戻し文を置く。
+    const purgeIndex = getChatInputDraftPurges().length;
+    const toKey = chatInputDraftKey(target(to));
+    expect(
+      writeChatInputDraft(toKey, target(to), purgeIndex, textDraft(saved)),
+    ).toBe("saved");
+    putChatInputReturn({ target: target(to), purgeIndex, text: returned });
+
+    // from の鍵の保存稿を欄が持ったまま移っても、移り先の保存済みの下書きを読んで残す。
+    move(to);
+    expect(input).toHaveValue(`${returned}\n\n${draft}\n\n${saved}`);
+    expect(readChatInputDraft(toKey)?.doc).toEqual(
+      textDraft(`${returned}\n\n${draft}\n\n${saved}`).doc,
+    );
   });
 });
