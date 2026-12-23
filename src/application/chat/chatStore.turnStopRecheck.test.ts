@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/features/chat/chatStore";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -8,6 +8,10 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { registerChatContextPreparation } from "./chatContextPreparation";
 import { useAgentRunInterruptionStore } from "./agentRunInterruptionStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useLicenseStore } from "@/features/license/store";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import { toast } from "sonner";
 
 const m = vi.hoisted(() => ({
   tool: vi.fn(),
@@ -15,12 +19,19 @@ const m = vi.hoisted(() => ({
   save: vi.fn(),
   ir: false,
   write: vi.fn(),
+  realPolicy: false,
 }));
 vi.mock("@/features/chat/agent/agentLoop", { spy: true });
-vi.mock("@/features/ai-policy/policyGuard", async (original) => ({
-  ...(await original<typeof import("@/features/ai-policy/policyGuard")>()),
-  blockIfPolicyOff: () => false,
-}));
+vi.mock("@/features/ai-policy/policyGuard", async (original) => {
+  const actual =
+    await original<typeof import("@/features/ai-policy/policyGuard")>();
+  return {
+    ...actual,
+    // 既存の試験は方針の判定を切ったままにする。新しい試験だけ実物の判定を使う。
+    blockIfPolicyOff: (...args: Parameters<typeof actual.blockIfPolicyOff>) =>
+      m.realPolicy ? actual.blockIfPolicyOff(...args) : false,
+  };
+});
 vi.mock("@/lib/tauri", async (original) => {
   const actual = await original<typeof import("@/lib/tauri")>();
   return {
@@ -340,3 +351,142 @@ it.each([
     );
   },
 );
+
+describe("道具の書込みの待ち中に権限が変わったとき", () => {
+  let licenseBefore: ReturnType<typeof useLicenseStore.getState>;
+  beforeEach(() => {
+    licenseBefore = useLicenseStore.getState();
+    m.realPolicy = true;
+    m.ir = false;
+    setup(false);
+    // 作品の状態は試験ごとにここで設定する。後始末で戻すと、次の送信が進まなくなる。
+    useProjectStore.setState({
+      currentProjectId: "project",
+      projects: [
+        {
+          id: "project",
+          aiPolicy: JSON.stringify({
+            preset: "custom",
+            toggles: {
+              chat: true,
+              bodyWrite: true,
+              knowledgeWrite: true,
+              analysis: true,
+            },
+          }),
+        },
+      ] as never,
+    });
+    vi.mocked(recordAiUsage).mockClear();
+  });
+  afterEach(() => {
+    m.realPolicy = false;
+    vi.restoreAllMocks();
+    useLicenseStore.setState(licenseBefore);
+  });
+
+  const changes: Array<[string, () => void]> = [
+    [
+      "chat の AI 方針を切る",
+      () =>
+        useProjectStore.setState({
+          projects: [
+            {
+              id: "project",
+              aiPolicy: JSON.stringify({
+                preset: "review-only",
+                toggles: {
+                  chat: false,
+                  bodyWrite: true,
+                  knowledgeWrite: true,
+                  analysis: true,
+                },
+              }),
+            },
+          ] as never,
+        }),
+    ],
+    [
+      "license を制限にする",
+      () =>
+        useLicenseStore.setState({
+          licensingEnabled: true,
+          status: "revoked",
+        } as never),
+    ],
+  ];
+
+  // 道具の書込みが送られる直前で権限を変え、送信されたかと通知の数を返す。
+  async function sendWhileWriteWaits(change: () => void) {
+    const { executeTool } = await vi.importActual<
+      typeof import("@/features/chat/agent/toolExecutors")
+    >("@/features/chat/agent/toolExecutors");
+    m.tool.mockReset().mockImplementation(executeTool);
+    m.send
+      .mockReset()
+      .mockResolvedValue({
+        blocks: [{ type: "text", content: "続き" }],
+        stopReason: "end_turn",
+      })
+      .mockImplementationOnce(
+        async (_messages, _tools, { chatMessageId, executionId }) => ({
+          blocks: [
+            {
+              type: "tool_use",
+              name: "update_event",
+              id: "write",
+              input: { eventId: "e", title: "A" },
+            },
+          ],
+          stopReason: "tool_use",
+          agentAuthorityCapabilities: {
+            write: {
+              capability: "cap",
+              executionId,
+              chatMessageId,
+              mainOwnedProvenanceId: "source",
+            },
+          },
+        }),
+      );
+    const sent = vi.fn();
+    m.write.mockReset().mockImplementation(async (cmd, guard) => {
+      change();
+      if (guard && !guard.allow()) return guard.cancelledValue;
+      sent(cmd);
+      return {
+        entityId: "e",
+        version: 3,
+        versions: [],
+        changeEventUid: "c",
+        undoJournalId: "u",
+      };
+    });
+    const notified = vi.spyOn(toast, "error");
+    await useChatStore.getState().sendMessage("依頼");
+    // 会話の保存は遅れて届くことがあるので、短く待ってから 0 件を見る。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(m.write).toHaveBeenCalledOnce();
+    return { sent, notified };
+  }
+
+  it.each(changes)(
+    "%s: 会話の保存・使用量の記録・通知が起きない",
+    { timeout: 30000 },
+    async (_label, change) => {
+      const { notified } = await sendWhileWriteWaits(change);
+      expect(m.save).not.toHaveBeenCalled();
+      expect(recordAiUsage).not.toHaveBeenCalled();
+      expect(notified).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(changes)(
+    "%s: 書込みを送らない",
+    { timeout: 30000 },
+    async (_label, change) => {
+      const { sent } = await sendWhileWriteWaits(change);
+      expect(sent).not.toHaveBeenCalled();
+    },
+  );
+});

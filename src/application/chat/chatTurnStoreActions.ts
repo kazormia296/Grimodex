@@ -784,7 +784,6 @@ export function createChatTurnStoreActions(
             history: summarizedAgentHistory,
             content,
           });
-
           // Token budget + thinking params
           const aiSettings = useAiSettingsStore.getState().settings;
           // チャットパネルで一時選択したモデル(あれば)。role 未設定時に既定より優先する。
@@ -877,6 +876,7 @@ export function createChatTurnStoreActions(
             sceneOrigin: { activeSceneId, effectiveSceneId },
             tokenBudget,
             shouldAbortTurn,
+            toolAssertCurrent: "stop-only",
             assertTurnAuthority,
           });
           const runResearchSubagent = createChatResearchSubagentHandler({

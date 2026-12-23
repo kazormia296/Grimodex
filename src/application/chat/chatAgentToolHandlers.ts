@@ -31,6 +31,7 @@ import type {
   ApprovalGateTurn,
 } from "./agentApprovalGate";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import { stopTurnForAuthorityChange } from "./chatSessionAuthority";
 import { createResearchExposureUnion } from "./researchExposure";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
@@ -626,6 +627,11 @@ export function createChatTurnToolContext(input: {
   tokenBudget: number;
   initialIrCounts?: ChatIrCapability["counter"];
   shouldAbortTurn?: () => boolean;
+  /**
+   * 道具へ渡す確かめの形。`"stop-only"` のときは、道具の書込みを送る直前の確かめが
+   * 停止の例外だけを投げ、停止の記録や toast には触れない（送信側だけが選ぶ）。
+   */
+  toolAssertCurrent?: "stop-only";
   assertTurnAuthority: () => void;
 }): {
   executeTool: ExecuteTool;
@@ -639,10 +645,17 @@ export function createChatTurnToolContext(input: {
     Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
   );
   const counter = { chars: 0, calls: 0, ...input.initialIrCounts };
-  const turn = input.shouldAbortTurn
+  const shouldAbortTurn = input.shouldAbortTurn;
+  const turn = shouldAbortTurn
     ? {
-        shouldAbort: input.shouldAbortTurn,
-        assertCurrent: input.assertTurnAuthority,
+        shouldAbort: shouldAbortTurn,
+        assertCurrent:
+          input.toolAssertCurrent === "stop-only"
+            ? () => {
+                if (shouldAbortTurn())
+                  throw stopTurnForAuthorityChange({ aborted: true });
+              }
+            : input.assertTurnAuthority,
       }
     : {};
   if (!CHAT_AGENT_IR_ENABLED || !input.enabled) {
