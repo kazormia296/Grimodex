@@ -506,9 +506,11 @@ it.each(
     if (reason === "検索") await store().search("項目");
     hold.open();
     await Promise.all([earlier, done]);
-    expect(api.listCodexEntries).toHaveBeenCalledOnce();
-    expect(api.listCodexMatchTargets).toHaveBeenCalledOnce();
+    const reads = reason === "相乗り" ? 2 : 1;
+    expect(api.listCodexEntries).toHaveBeenCalledTimes(reads);
+    expect(api.listCodexMatchTargets).toHaveBeenCalledTimes(reads);
     expect(blocked()).toBe(true);
+    if (reason === "相乗り") expect(store().entries).toEqual([]);
     expect(store().completionTargets).toEqual([]);
   },
 );
