@@ -39,6 +39,7 @@ import {
 } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import { createAgentEventDeleteGate } from "./agentApprovalEventDeleteGate.js";
 import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { Reader, RunView } from "./agentRunInterrupted.js";
@@ -99,8 +100,9 @@ vi.mock("./windows.js", async (importOriginal) => ({
   getWindow: ipc.getWindow,
 }));
 
-type NativeBackendInstance = NapiBackendLike &
-  Parameters<typeof createAgentRunRecorder>[0]["backend"] &
+type NativeBackendInstance = NapiBackendLike & {
+  agentEventDeleteCheckMain(payload: unknown): Promise<string>;
+} & Parameters<typeof createAgentRunRecorder>[0]["backend"] &
   Required<
     Pick<
       NapiBackendLike,
@@ -1202,6 +1204,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     const identity = gate.issueCallerIdentity(senderId);
     const readTarget = createAgentApprovalTargetReader({
       readDb: createMainReadDb({ backend: native, identity }),
+      eventDeleteGate: createAgentEventDeleteGate({ backend: native }),
     });
     const toolName = "delete_event";
     const modelInput = { eventId };

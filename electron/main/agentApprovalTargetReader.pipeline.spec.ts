@@ -26,6 +26,7 @@ import type {
   AgentRunState,
 } from "./agentRunRecorderPort.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import { createAgentEventDeleteGate } from "./agentApprovalEventDeleteGate.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 
 const mocks = vi.hoisted(() => ({
@@ -58,6 +59,7 @@ vi.mock("./windows.js", () => ({
 }));
 
 interface NativeBackendInstance extends NapiBackendLike {
+  agentEventDeleteCheckMain(payload: unknown): Promise<string>;
   aiTreePlanApply(payload: unknown): Promise<string>;
   shutdownWorkspaceLifecycle(): Promise<string>;
 }
@@ -231,6 +233,7 @@ describe("agent approval target reader through the real Native addon", () => {
     const readTarget = createAgentApprovalTargetReader({
       readDb,
       eventPreviews: { backend },
+      eventDeleteGate: createAgentEventDeleteGate({ backend }),
     });
     const read = (toolName: string, modelInput: Record<string, unknown>) =>
       readTarget({ projectId, toolName, modelInput });
@@ -449,6 +452,7 @@ describe("agent approval target reader through the real Native addon", () => {
     const readTarget = createAgentApprovalTargetReader({
       readDb,
       eventPreviews: { backend },
+      eventDeleteGate: createAgentEventDeleteGate({ backend }),
     });
     let requestNumber = 0;
     const requestId = (name: string) =>

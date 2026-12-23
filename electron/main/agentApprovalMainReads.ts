@@ -9,6 +9,10 @@ import {
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
 import type { AgentApprovalEventPreviewBackend } from "./agentApprovalEventPreview.js";
 import {
+  createAgentEventDeleteGate,
+  type AgentApprovalEventDeleteCheckBackend,
+} from "./agentApprovalEventDeleteGate.js";
+import {
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
   type AgentAuthorityCapabilityGrant,
@@ -28,7 +32,8 @@ type ToolCall = Pick<
 
 interface ApprovalReadOwner {
   readonly backend: Pick<NapiBackendLike, "dbExecute"> &
-    AgentApprovalEventPreviewBackend;
+    AgentApprovalEventPreviewBackend &
+    AgentApprovalEventDeleteCheckBackend;
   readonly profile: Pick<
     ProductProfileEgressGate,
     "isIssuedCallerIdentity" | "restricted" | "activating" | "unavailable"
@@ -72,6 +77,7 @@ export function createMainAgentApprovalExchange(
   const read = createAgentApprovalTargetReader({
     readDb: createMainReadDb({ backend, identity, ...hooks }),
     eventPreviews: { backend, hooks },
+    eventDeleteGate: createAgentEventDeleteGate({ backend, hooks }),
   });
   const owns = (call: Pick<ToolCall, "projectId" | "senderId">) =>
     call.projectId === projectId && call.senderId === identity.senderId;
