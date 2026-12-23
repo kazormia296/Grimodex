@@ -1,5 +1,8 @@
 import type { Editor } from "@tiptap/core";
+import { addInlineAiBodySources } from "./inlineAiBodySources";
 import {
+  assertInlineAiBodySourcesCanSend,
+  captureInlineAiBodySources,
   assertInlineAiNoteCanSend,
   assertInlineAiPhaseBodyCanSend,
 } from "./inlineAiPhaseBody";
@@ -111,6 +114,7 @@ export async function buildInlineAiContextForSend(
   const { projectId, sceneId, documentKey, ...rest } = input;
   assertInlineAiPhaseBodyCanSend(documentKey);
   const base = buildInlineAiContext({ ...rest, matchedCodexIds: [] });
+  addInlineAiBodySources(base, captureInlineAiBodySources(documentKey));
   // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
   const visible = await visibleCodexForAi(rest.matchedCodexIds, {
     projectId,
@@ -120,14 +124,13 @@ export async function buildInlineAiContextForSend(
     documentKey?.kind === "tree" ? documentKey.id : !documentKey && sceneId;
   if (treeId) await assertInlineAiNoteCanSend(treeId);
   assertInlineAiPhaseBodyCanSend(documentKey);
-  return {
-    ...base,
-    codexSummaries: buildCodexSummaries(
-      visible.ids,
-      rest.codexEntries,
-      visible.summaries,
-    ),
-  };
+  assertInlineAiBodySourcesCanSend(base);
+  base.codexSummaries = buildCodexSummaries(
+    visible.ids,
+    rest.codexEntries,
+    visible.summaries,
+  );
+  return base;
 }
 
 function buildCodexSummaries(

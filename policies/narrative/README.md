@@ -290,7 +290,10 @@ Attempt that also saw the Change Feed head advance (evidence of a foreground
 write; without it the failure keeps the dead-letter path): that Run is closed as `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED`
 and the cursor reservation is returned unacknowledged (the range is not
 skipped), so the next cycle evaluates it again under a new Run instead of
-holding a dead-letter (`retryPolicy.publishContention*`).
+holding a dead-letter (`retryPolicy.publishContention*`). For an idle checkpoint's last
+Attempt, that close also requires the claim's Epoch to be current when the failure is
+recorded; after an Epoch rotation the Run ends as `NEX_INCREMENTAL_FRESHNESS_RETRY_EXHAUSTED`
+and the reservation stays until the next cycle's Epoch handling releases it.
 
 The same `incremental-freshness` Run Kind also declares the machine-readable
 `idleCheckpoint` contract for a Feed that is already at its head. It is a
@@ -300,7 +303,14 @@ zero-width, current-Epoch `freshness-evaluation` Run with one
 cursor is valid only when that value is zero. The cursor must otherwise be
 clean and acknowledged at the head. A wake selects at most one project in
 ascending project-id order, and any current-Epoch Freshness Run, regardless of
-status, suppresses minting another checkpoint.
+status, suppresses minting another checkpoint. When the Feed head moves past the
+checkpoint before its publication, and the checkpoint is intact (the publication's
+validators pass) with its reservation in the current Epoch and its Run `running`, a
+closable Task (queued, or running with a readable expired lease) is closed as a
+contended Run in the same transaction that reserves the Feed range again and claims a
+normal batch. A running Task with a valid lease is left alone (the cycle reports Idle).
+A failed or cancelled Task, a NULL lease, or an unreadable expiry is neither closed nor
+waited on: nothing is written, and the STALE refusal of the head check decides it.
 
 The checkpoint binds the exact tagged Task input, Run spec, and Work Key using
 the same `sha256-canonical-json` input digest (with the Work Key carrying its

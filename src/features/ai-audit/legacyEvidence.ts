@@ -1172,6 +1172,7 @@ function ownerRowIsAiAttributed(
       return (
         inspectPmAiMark(row.content).hasAiMark ||
         inspectPmAiMark(row.notes).hasAiMark ||
+        inspectPmAiMark(row.summary).hasAiMark ||
         hasAssistantSourceLink(row, context)
       );
     case "codex_detail_values":
