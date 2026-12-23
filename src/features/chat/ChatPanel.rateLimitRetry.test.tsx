@@ -1088,8 +1088,19 @@ it("モバイルで新しい文の受付と再送の受付を通して前の本�
   expect(send.mock.lastCall![0].prompt).not.toContain(A);
   expect(screen.getByRole("textbox")).toHaveValue(A);
   expect(saved()).toBe(A);
+  const createRetryRun = vi.spyOn(
+    await import("@/application/chat/chatRateLimitRetryRun"),
+    "createRetryRun",
+  );
   await rateLimit(send);
+  // 再送処理の読み込みが済む前に時計を進めると、予約は期限切れになる。
+  await vi.waitFor(() => expect(createRetryRun).toHaveBeenCalledOnce());
+  expect(send).toHaveBeenCalledTimes(2);
   await advance();
-  expect(send).toHaveBeenCalledTimes(3);
+  await act(async () => {
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+  });
+  expect(send.mock.lastCall![0].prompt).toContain(B);
+  expect(send.mock.lastCall![0].prompt).not.toContain(A);
   expect(saved()).toBe(A);
 });
