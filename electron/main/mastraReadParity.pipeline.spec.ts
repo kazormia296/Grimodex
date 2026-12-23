@@ -1636,6 +1636,7 @@ describe("the Codex visibility decision of the read core (PR-8a) on Main's adapt
       content: expect.stringContaining("Phase 解決後の本文。"),
       released: true,
       mode: "mentioned",
+      contentFromPhase: true,
     });
     expect(atS3.texts.get("c-aria")).toMatchObject({
       released: false,

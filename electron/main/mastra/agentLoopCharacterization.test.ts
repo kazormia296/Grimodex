@@ -1151,7 +1151,7 @@ describe("U2c: closed M reentry with the real SDK", () => {
           args,
           result: `R${index + 1}`,
           sourceBasis: [
-            { sourceKind: "tree_node", sourceId: args.query, version: "1" },
+            { sourceKind: "codex_entry", sourceId: args.query, version: "1" },
           ],
         },
       ],
