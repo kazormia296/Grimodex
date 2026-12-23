@@ -229,6 +229,21 @@ describe("全窓の閉鎖と終了確認を待つ更新", () => {
     },
   );
 
+  it("予約中の再依頼も終了を要求し、installer は 1 回だけ起動する", async () => {
+    const h = setup();
+    await h.downloadAndRestart();
+    await h.restart();
+    expect(h.quitApplication).toHaveBeenCalledTimes(2);
+    expect(h.updater.launch).not.toHaveBeenCalled();
+    h.main.save();
+    h.main.finish();
+    h.panel.save();
+    h.panel.finish();
+    await h.willQuit();
+    await nextTurn();
+    expect(h.updater.launch).toHaveBeenCalledOnce();
+  });
+
   it("取消し後の再起動で、終了要求から閉鎖と終了確認をやり直す", async () => {
     const h = setup();
     await h.downloadAndRestart();

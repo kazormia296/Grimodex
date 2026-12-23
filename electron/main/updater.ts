@@ -469,7 +469,8 @@ export function createElectronUpdaterManager(
 
     const operation = (async (): Promise<null> => {
       if (platform !== "darwin") {
-        if (pendingInstall || installerStarted) return null;
+        if (installerStarted) return null;
+        // 予約中の再依頼も終了を要求する（進行中の試行があれば合流する）。
         pendingInstall = true;
         try {
           quitApplication();
