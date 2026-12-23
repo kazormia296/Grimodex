@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { constants, type BigIntStats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import {
   chmod,
   lstat,
   mkdir,
-  open,
   readlink,
   realpath,
   rename,
@@ -16,8 +15,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { isWithinDir } from "../fsScope.js";
+import { readAuthBytes } from "./authIdentity.js";
 
-const MAX_AUTH_JSON_BYTES = 1024 * 1024;
 const NOT_ISOLATED_MESSAGE =
   "Grimodex Codex home must be isolated from the user home";
 const MAX_PATH_HOPS = 40;
@@ -217,6 +216,7 @@ export interface PrepareIsolatedCodexHomeOptions {
   codexHomeDir: string;
   sourceCodexHomeDir?: string;
   maxAuthJsonBytes?: number;
+  onAuthCopied?: (bytes: Buffer) => void;
 }
 
 /**
@@ -235,10 +235,13 @@ export async function prepareIsolatedCodexHome(
   if (codexHomeDir === sourceCodexHomeDir) {
     throw new Error(NOT_ISOLATED_MESSAGE);
   }
-  const maxAuthBytes = options.maxAuthJsonBytes ?? MAX_AUTH_JSON_BYTES;
-
   const prepare = () =>
-    prepareHome(codexHomeDir, sourceCodexHomeDir, maxAuthBytes);
+    prepareHome(
+      codexHomeDir,
+      sourceCodexHomeDir,
+      options.maxAuthJsonBytes,
+      options.onAuthCopied,
+    );
   const previous = preparations.get(codexHomeDir) ?? Promise.resolve();
   const current = previous.then(prepare, prepare);
   preparations.set(codexHomeDir, current);
@@ -258,6 +261,7 @@ export async function prepareIsolatedCodexHome(
 export async function removeIsolatedAuthCopy(options: {
   codexHomeDir: string;
   sourceCodexHomeDir: string;
+  retryPendingCleanup?: boolean;
 }): Promise<void> {
   const codexHomeDir = normalizeHome(options.codexHomeDir, "Codex home");
   const sourceCodexHomeDir = normalizeHome(
@@ -279,14 +283,16 @@ export async function removeIsolatedAuthCopy(options: {
     if (home.isSymbolicLink() || !home.isDirectory()) {
       throw new Error("Grimodex Codex home is not a private directory");
     }
-    // 利用者側に認証が有るなら、写しは次の準備で作り直されるため、ここでは消さない。
-    const userAuth = await lstat(
-      path.join(sourceCodexHomeDir, "auth.json"),
-    ).catch((cause: unknown) => {
-      if (isMissing(cause)) return null;
-      throw cause;
-    });
-    if (userAuth !== null) return codexHomeDir;
+    // 停止後に確定した片付けの再試行は、利用者側の再ログイン後も行う。
+    if (!options.retryPendingCleanup) {
+      const userAuth = await lstat(
+        path.join(sourceCodexHomeDir, "auth.json"),
+      ).catch((cause: unknown) => {
+        if (isMissing(cause)) return null;
+        throw cause;
+      });
+      if (userAuth !== null) return codexHomeDir;
+    }
     await removePrivateFileIfPresent(path.join(codexHomeDir, "auth.json"));
     return codexHomeDir;
   };
@@ -305,7 +311,8 @@ export async function removeIsolatedAuthCopy(options: {
 async function prepareHome(
   codexHomeDir: string,
   sourceCodexHomeDir: string,
-  maxAuthBytes: number,
+  maxAuthBytes?: number,
+  onAuthCopied?: (bytes: Buffer) => void,
 ) {
   if (await overlapsUserCodexHome(sourceCodexHomeDir, codexHomeDir)) {
     throw new Error(NOT_ISOLATED_MESSAGE);
@@ -332,55 +339,13 @@ async function prepareHome(
   }
   await writePrivateFile(destinationConfig, GRIMODEX_CODEX_CONFIG);
 
-  const sourceAuth = path.join(sourceCodexHomeDir, "auth.json");
   const destinationAuth = path.join(codexHomeDir, "auth.json");
-  let sourceInfo;
-  try {
-    sourceInfo = await lstat(sourceAuth);
-  } catch (cause) {
-    if (!isMissing(cause)) throw cause;
+  const auth = await readAuthBytes(sourceCodexHomeDir, maxAuthBytes);
+  if (auth === null) {
     await removePrivateFileIfPresent(destinationAuth);
     return codexHomeDir;
   }
-  if (sourceInfo.isSymbolicLink() || !sourceInfo.isFile()) {
-    throw new Error("User Codex auth.json is not a regular file");
-  }
-  if (sourceInfo.size > maxAuthBytes) {
-    throw new Error("User Codex auth.json exceeds the size limit");
-  }
-  const sourceHandle = await open(
-    sourceAuth,
-    constants.O_RDONLY |
-      (process.platform === "win32" ? 0 : constants.O_NOFOLLOW),
-  );
-  let auth: Buffer;
-  try {
-    const openedInfo = await sourceHandle.stat();
-    if (!openedInfo.isFile()) {
-      throw new Error("User Codex auth.json is not a regular file");
-    }
-    if (openedInfo.size > maxAuthBytes) {
-      throw new Error("User Codex auth.json exceeds the size limit");
-    }
-    const buffer = Buffer.allocUnsafe(maxAuthBytes + 1);
-    let offset = 0;
-    while (offset < buffer.byteLength) {
-      const { bytesRead } = await sourceHandle.read(
-        buffer,
-        offset,
-        buffer.byteLength - offset,
-        offset,
-      );
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    if (offset > maxAuthBytes) {
-      throw new Error("User Codex auth.json exceeds the size limit");
-    }
-    auth = buffer.subarray(0, offset);
-  } finally {
-    await sourceHandle.close();
-  }
   await writePrivateFile(destinationAuth, auth);
+  onAuthCopied?.(auth);
   return codexHomeDir;
 }

@@ -103,6 +103,10 @@ describe("local generation disclosure geometry", () => {
           screen.getByTestId("nir1-local-restricted-summary-trigger"),
         );
         const summary = await screen.findByTestId("nir1-local-disclosure");
+        const trigger = screen.getByTestId(
+          "nir1-local-restricted-summary-trigger",
+        );
+        const before = summary.getBoundingClientRect();
         fireEvent.click(
           screen.getByText(i18n.t("nir1Local.disclosure.showAll") as string),
         );
@@ -114,6 +118,11 @@ describe("local generation disclosure geometry", () => {
           () => {
             const rect = summary.getBoundingClientRect();
             expect(rect.width).toBeGreaterThan(0);
+            // 伸びる前の矩形や、伸びただけで置き直していない矩形では通さない。
+            expect(rect.height).toBeGreaterThan(before.height);
+            expect(rect.bottom).toBeLessThanOrEqual(
+              trigger.getBoundingClientRect().top + EPSILON,
+            );
             expect(rect.left).toBeGreaterThanOrEqual(-EPSILON);
             expect(rect.top).toBeGreaterThanOrEqual(-EPSILON);
             expect(rect.right).toBeLessThanOrEqual(window.innerWidth + EPSILON);
