@@ -1256,6 +1256,21 @@ mod tool_route_tests {
     }
 
     #[test]
+    fn temporal_inputs_are_not_mcp_tools() {
+        let tools = GrimodexServer::tool_router().list_all();
+        for name in PROFILE_TOOL_LEDGER
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(tools.iter().map(|tool| tool.name.as_ref()))
+        {
+            assert!(
+                !name.contains("chronicle_temporal") && !name.contains("temporal_inputs"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn tool_inventory_matches_every_router_tool_exactly() {
         let ledger_names: HashSet<&str> = PROFILE_TOOL_LEDGER
             .iter()

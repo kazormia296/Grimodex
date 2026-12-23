@@ -2695,6 +2695,171 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  describe("年表の入力", () => {
+    const command = "chronicle_temporal_inputs_read";
+    const request = { expectedWorkspacePath: "/w", projectId: "p" };
+    const queryIdentity = {
+      timeline: { kind: "exact", ref: "line" },
+      worldline: { kind: "any" },
+      narrativeLayer: { kind: "unresolved", reason: "unknown" },
+    };
+    const response = {
+      projectId: "p",
+      scenes: [
+        {
+          sceneId: "s",
+          storyTimeOrder: null,
+          queryIdentity,
+          chronicleStartTime: 1,
+          chronicleStartMinute: 2,
+          chronicleStartGranularity: "time",
+          chronicleEndTime: null,
+          chronicleEndMinute: null,
+          chronicleEndGranularity: "none",
+          chroniclePrecision: "approx",
+          version: 3,
+          updatedAt: "t",
+        },
+      ],
+      events: [
+        {
+          eventId: "e",
+          ordinal: "a0",
+          precision: "exact",
+          linkedSceneIds: ["s"],
+          startTime: 4,
+          startMinute: null,
+          startGranularity: "day",
+          endTime: null,
+          endMinute: null,
+          endGranularity: "none",
+          version: 5,
+          createdAt: "c",
+          updatedAt: "u",
+        },
+      ],
+      calendar: {
+        daysPerYear: 365,
+        seasonBoundaries: "[]",
+        startYear: 1,
+        months: "[]",
+        weekdayNames: "[]",
+        weekdayStartIndex: 0,
+        leapRule: "{}",
+        ageReckoning: "full",
+        reform: "null",
+        version: 6,
+        updatedAt: "u",
+      },
+    };
+
+    it("Main の識別だけを末尾に渡し、要求には入れない", async () => {
+      const method = vi.fn().mockResolvedValue(JSON.stringify(response));
+      const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });
+      const identity = { senderId: 7, callerId: "main" };
+      const args = Object.defineProperty(
+        { ...request, callerIdentity: "renderer" },
+        "callerIdentity",
+        {
+          value: identity,
+          enumerable: false,
+        },
+      );
+      expect(
+        await dispatchInvoke(command, args, { backend, shell: noShell }),
+      ).toEqual({ ok: true, value: response });
+      expect(method).toHaveBeenCalledExactlyOnceWith(
+        request,
+        JSON.stringify(identity),
+      );
+    });
+
+    it("未知の欄、空の作品や作業場、未実装の Native を拒む", async () => {
+      const method = vi.fn();
+      const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });
+      for (const extra of [
+        { sceneId: "s" },
+        { projectId: "" },
+        { expectedWorkspacePath: "" },
+      ]) {
+        expect(
+          (
+            await dispatchInvoke(
+              command,
+              { ...request, ...extra },
+              { backend, shell: noShell },
+            )
+          ).ok,
+        ).toBe(false);
+      }
+      expect(method).not.toHaveBeenCalled();
+      expect(
+        await dispatchInvoke(command, request, {
+          backend: fakeBackend({ chronicleTemporalInputsRead: undefined })
+            .backend,
+          shell: noShell,
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method chronicleTemporalInputsRead`,
+      });
+    });
+
+    it("応答の各階層で余分な欄、必須欄の欠け、異なる型を拒む", async () => {
+      const method = vi.fn();
+      const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });
+      const check = async (value: unknown) => {
+        method.mockResolvedValueOnce(JSON.stringify(value));
+        return (
+          await dispatchInvoke(command, request, { backend, shell: noShell })
+        ).ok;
+      };
+      expect(await check(response)).toBe(true);
+      expect(
+        await check({
+          ...response,
+          scenes: [{ ...response.scenes[0], queryIdentity: null }],
+          calendar: null,
+        }),
+      ).toBe(true);
+      for (const select of [
+        (r: typeof response) => r,
+        (r: typeof response) => r.scenes[0],
+        (r: typeof response) => r.events[0],
+        (r: typeof response) => r.calendar,
+        (r: typeof response) => r.scenes[0].queryIdentity,
+        (r: typeof response) => r.scenes[0].queryIdentity.timeline,
+        (r: typeof response) => r.scenes[0].queryIdentity.worldline,
+        (r: typeof response) => r.scenes[0].queryIdentity.narrativeLayer,
+      ]) {
+        const copy = structuredClone(response);
+        const row: Record<string, unknown> = select(copy);
+        row.title = "extra";
+        expect(await check(copy)).toBe(false);
+        delete row.title;
+        for (const [key, value] of Object.entries(row)) {
+          delete row[key];
+          expect(await check(copy), key).toBe(false);
+          row[key] = false;
+          expect(await check(copy), key).toBe(false);
+          row[key] = value;
+        }
+      }
+      expect(
+        await check({
+          ...response,
+          events: [{ ...response.events[0], linkedSceneIds: [1] }],
+        }),
+      ).toBe(false);
+      expect(
+        await check({
+          ...response,
+          events: [{ ...response.events[0], startTime: 2 ** 53 }],
+        }),
+      ).toBe(false);
+    });
+  });
+
   it("A1 scene scope read は workspace/project/scene authority を Native へ渡す", async () => {
     const method = vi
       .fn()
@@ -8066,6 +8231,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "chat_session_rename",
       "chronicle_bulk_mutate",
       "chronicle_event_record_comparison",
+      "chronicle_temporal_inputs_read",
       "codex_create",
       "codex_delete",
       "codex_index_entry",

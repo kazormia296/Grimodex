@@ -561,6 +561,7 @@ const INTERNAL_COMMANDS = new Set([
   "narrative_scene_body_declaration_revoke",
   "narrative_scene_body_declaration_state",
   "narrative_scene_scope_read",
+  "chronicle_temporal_inputs_read",
   "narrative_scene_scope_registry_update",
   "narrative_scene_scope_update",
   // Project Scene Scope default (SDEF/1 MD5, DR-SDEF-27): local DB only; the

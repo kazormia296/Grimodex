@@ -1310,6 +1310,10 @@ export interface NapiBackendLike {
     payload: unknown,
     callerIdentity?: string,
   ): Promise<string>;
+  chronicleTemporalInputsRead?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
   narrativeSceneScopeRead?(
     payload: unknown,
     callerIdentity?: string,
@@ -9079,6 +9083,107 @@ function requireNir1PackingRequest(args: CommandArgs): CommandArgs {
   return { budgetTokens, items };
 }
 
+function requireChronicleTemporalInputsRequest(args: CommandArgs): CommandArgs {
+  const command = "chronicle_temporal_inputs_read";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "callerIdentity"],
+    command,
+  );
+  return {
+    expectedWorkspacePath: requireNonEmptyString(
+      args,
+      "expectedWorkspacePath",
+      command,
+    ),
+    projectId: requireNonEmptyString(args, "projectId", command),
+  };
+}
+
+function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+  type Check = (v: unknown) => boolean;
+  const text: Check = (v) => typeof v === "string";
+  const nullable =
+    (check: Check): Check =>
+    (v) =>
+      v === null || check(v);
+  const list =
+    (check: Check): Check =>
+    (v) =>
+      Array.isArray(v) && v.every(check);
+  const record = (fields: Record<string, Check>): Check => {
+    const entries = Object.entries(fields);
+    return (v) =>
+      typeof v === "object" &&
+      v !== null &&
+      !Array.isArray(v) &&
+      Object.keys(v).length === entries.length &&
+      entries.every(
+        ([key, check]) =>
+          Object.hasOwn(v, key) && check((v as CommandArgs)[key]),
+      );
+  };
+  const any = record({ kind: (v) => v === "any" });
+  const exact = record({ kind: (v) => v === "exact", ref: text });
+  const unresolved = record({ kind: (v) => v === "unresolved", reason: text });
+  const axis: Check = (v) => any(v) || exact(v) || unresolved(v);
+  const time = nullable(Number.isSafeInteger);
+  const revision = { version: Number.isSafeInteger, updatedAt: text };
+  const valid = record({
+    projectId: text,
+    scenes: list(
+      record({
+        sceneId: text,
+        storyTimeOrder: nullable(text),
+        chronicleStartTime: time,
+        chronicleStartMinute: time,
+        chronicleStartGranularity: text,
+        chronicleEndTime: time,
+        chronicleEndMinute: time,
+        chronicleEndGranularity: text,
+        chroniclePrecision: text,
+        queryIdentity: nullable(
+          record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
+        ),
+        ...revision,
+      }),
+    ),
+    events: list(
+      record({
+        eventId: text,
+        ordinal: text,
+        precision: text,
+        linkedSceneIds: list(text),
+        startTime: time,
+        startMinute: time,
+        startGranularity: text,
+        endTime: time,
+        endMinute: time,
+        endGranularity: text,
+        createdAt: text,
+        ...revision,
+      }),
+    ),
+    calendar: nullable(
+      record({
+        daysPerYear: Number.isSafeInteger,
+        seasonBoundaries: text,
+        startYear: Number.isSafeInteger,
+        months: text,
+        weekdayNames: text,
+        weekdayStartIndex: Number.isSafeInteger,
+        leapRule: text,
+        ageReckoning: text,
+        reform: text,
+        ...revision,
+      }),
+    ),
+  });
+  if (!valid(value))
+    throw new Error("invalid chronicle_temporal_inputs_read response");
+  return value;
+}
+
 function requireSceneScopeReadRequest(args: CommandArgs): CommandArgs {
   const command = "narrative_scene_scope_read";
   const allowedKeys = new Set([
@@ -12134,6 +12239,22 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           ),
           requireNir1EntityRelationRevisionRestoreRequest(a),
           callerIdentityWire(a),
+        ),
+      ),
+  },
+  chronicle_temporal_inputs_read: {
+    run: async (b, a) =>
+      requireChronicleTemporalInputsResponse(
+        parseWire(
+          await callPublicationEntry1(
+            requireNapiMethod(
+              b,
+              b.chronicleTemporalInputsRead,
+              "chronicleTemporalInputsRead",
+            ),
+            requireChronicleTemporalInputsRequest(a),
+            callerIdentityWire(a),
+          ),
         ),
       ),
   },

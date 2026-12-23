@@ -408,6 +408,224 @@ fn marker_text(marker: NarrativeScopeCompatibilityMarkerV1) -> &'static str {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChronicleTemporalInputsV1 {
+    project_id: String,
+    scenes: Vec<TemporalScene>,
+    events: Vec<TemporalEvent>,
+    calendar: Option<TemporalCalendar>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemporalScene {
+    scene_id: String,
+    story_time_order: Option<String>,
+    chronicle_start_time: Option<i64>,
+    chronicle_start_minute: Option<i64>,
+    chronicle_start_granularity: String,
+    chronicle_end_time: Option<i64>,
+    chronicle_end_minute: Option<i64>,
+    chronicle_end_granularity: String,
+    chronicle_precision: String,
+    query_identity: Option<NarrativeSceneQueryIdentityV1>,
+    version: i64,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemporalEvent {
+    event_id: String,
+    ordinal: String,
+    precision: String,
+    start_time: Option<i64>,
+    end_time: Option<i64>,
+    start_minute: Option<i64>,
+    end_minute: Option<i64>,
+    start_granularity: String,
+    end_granularity: String,
+    linked_scene_ids: Vec<String>,
+    version: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemporalCalendar {
+    days_per_year: i64,
+    season_boundaries: String,
+    start_year: i64,
+    months: String,
+    weekday_names: String,
+    weekday_start_index: i64,
+    leap_rule: String,
+    age_reckoning: String,
+    reform: String,
+    version: i64,
+    updated_at: String,
+}
+
+#[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+pub mod temporal_read_race_for_test {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: Mutex<BTreeMap<String, Hook>> = Mutex::new(BTreeMap::new());
+
+    fn hooks() -> MutexGuard<'static, BTreeMap<String, Hook>> {
+        HOOKS.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    #[must_use]
+    pub struct Armed(String);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            hooks().remove(&self.0);
+        }
+    }
+
+    pub fn arm(path: &str, hook: impl FnOnce() + Send + 'static) -> Armed {
+        hooks().insert(path.to_owned(), Box::new(hook));
+        Armed(path.to_owned())
+    }
+
+    pub(super) fn fire(path: &str) {
+        let hook = hooks().remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// 呼び手の読み取りトランザクションで、場面・出来事・暦を同じ時点で読む。
+pub fn read_chronicle_temporal_inputs(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<ChronicleTemporalInputsV1> {
+    use super::project_scope_authority::load_live_project_scope_authority_with_scene_bindings;
+    use crate::chronicle_read::{LIVE_SCENE_FROM, LIVE_SCENE_SELECT};
+
+    let mut scenes = conn
+        .prepare(&format!(
+            "{LIVE_SCENE_SELECT}, n.story_time_order, n.version, n.updated_at {LIVE_SCENE_FROM}"
+        ))?
+        .query_map([project_id], |row| {
+            Ok(TemporalScene {
+                scene_id: row.get(0)?,
+                chronicle_start_time: row.get(1)?,
+                chronicle_end_time: row.get(2)?,
+                chronicle_start_minute: row.get(3)?,
+                chronicle_end_minute: row.get(4)?,
+                chronicle_start_granularity: row.get(5)?,
+                chronicle_end_granularity: row.get(6)?,
+                chronicle_precision: row.get(7)?,
+                story_time_order: row.get(8)?,
+                version: row.get(9)?,
+                updated_at: row.get(10)?,
+                query_identity: None,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut bindings = load_live_project_scope_authority_with_scene_bindings(
+        conn,
+        project_id,
+        &format!("project:scope-authority:{project_id}"),
+    )?
+    .scene_bindings;
+    for scene in &mut scenes {
+        scene.query_identity = bindings.remove(&scene.scene_id).map(|b| b.query_identity);
+    }
+
+    #[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+    if let Some(path) = conn.path() {
+        temporal_read_race_for_test::fire(path);
+    }
+
+    let mut events = conn
+        .prepare(
+            "SELECT id, ordinal, precision, start_time, end_time, start_minute, end_minute,
+                    start_granularity, end_granularity, version, created_at, updated_at
+               FROM events WHERE project_id = ?1 ORDER BY ordinal, id",
+        )?
+        .query_map([project_id], |row| {
+            Ok(TemporalEvent {
+                event_id: row.get(0)?,
+                ordinal: row.get(1)?,
+                precision: row.get(2)?,
+                start_time: row.get(3)?,
+                end_time: row.get(4)?,
+                start_minute: row.get(5)?,
+                end_minute: row.get(6)?,
+                start_granularity: row.get(7)?,
+                end_granularity: row.get(8)?,
+                version: row.get(9)?,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
+                linked_scene_ids: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let ranks: BTreeMap<_, _> = scenes
+        .iter()
+        .enumerate()
+        .map(|(rank, scene)| (scene.scene_id.as_str(), rank))
+        .collect();
+    let mut links = BTreeMap::<String, Vec<String>>::new();
+    let mut statement = conn.prepare(
+        "SELECT l.event_id, l.scene_id FROM events e JOIN scene_events l ON l.event_id = e.id
+          WHERE e.project_id = ?1",
+    )?;
+    let mut rows = statement.query([project_id])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(1)?;
+        if ranks.contains_key(id.as_str()) {
+            links.entry(row.get(0)?).or_default().push(id);
+        }
+    }
+    for event in &mut events {
+        if let Some(mut ids) = links.remove(&event.event_id) {
+            ids.sort_unstable_by_key(|id| ranks.get(id.as_str()));
+            event.linked_scene_ids = ids;
+        }
+    }
+
+    let calendar = conn
+        .query_row(
+            "SELECT days_per_year, season_boundaries, start_year, months, weekday_names,
+                weekday_start_index, leap_rule, age_reckoning, reform, version, updated_at
+           FROM project_calendar WHERE project_id = ?1",
+            [project_id],
+            |row| {
+                Ok(TemporalCalendar {
+                    days_per_year: row.get(0)?,
+                    season_boundaries: row.get(1)?,
+                    start_year: row.get(2)?,
+                    months: row.get(3)?,
+                    weekday_names: row.get(4)?,
+                    weekday_start_index: row.get(5)?,
+                    leap_rule: row.get(6)?,
+                    age_reckoning: row.get(7)?,
+                    reform: row.get(8)?,
+                    version: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(ChronicleTemporalInputsV1 {
+        project_id: project_id.to_owned(),
+        scenes,
+        events,
+        calendar,
+    })
+}
+
 pub fn read_narrative_scene_scope(
     conn: &Connection,
     project_id: &str,
@@ -2637,6 +2855,148 @@ mod tests {
             )
         })
         .expect("scope authority digest")
+    }
+
+    fn temporal_json(conn: &Connection, project: &str) -> Result<Value> {
+        Ok(serde_json::to_value(read_chronicle_temporal_inputs(
+            conn, project,
+        )?)?)
+    }
+
+    #[test]
+    fn temporal_inputs_keep_projects_and_links_separate() -> Result<()> {
+        migrated_db().with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('p2', 'Other');
+                 INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                    VALUES ('s2', 'p2', 'scene', 'Other', 'a0'), ('z', 'p1', 'scene', 'First', 'Zz');
+                 INSERT INTO events (id, project_id) VALUES ('e1', 'p1'), ('e2', 'p2');
+                 INSERT INTO scene_events (scene_id, event_id) VALUES
+                    ('s1','e1'), ('s2','e1'), ('z','e1'), ('s2','e2'), ('s1','e2');
+                 INSERT INTO project_calendar (project_id, days_per_year) VALUES ('p1', 360), ('p2', 365);",
+            )?;
+            backfill_scene_scope_storage_in_tx(conn)?;
+            for (project, ids, event, days) in [
+                ("p1", json!(["z", "s1"]), "e1", 360),
+                ("p2", json!(["s2"]), "e2", 365),
+            ] {
+                let value = temporal_json(conn, project)?;
+                assert_eq!(value["projectId"], project);
+                let scenes = value["scenes"].as_array().expect("scenes");
+                assert_eq!(json!(scenes.iter().map(|s| &s["sceneId"]).collect::<Vec<_>>()), ids);
+                assert_eq!(value["events"].as_array().expect("events").len(), 1);
+                assert_eq!(value["events"][0]["eventId"], event);
+                assert_eq!(value["events"][0]["linkedSceneIds"], ids);
+                assert_eq!(value["calendar"]["daysPerYear"], days);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn temporal_inputs_keep_undated_scenes_and_events_without_live_links() -> Result<()> {
+        migrated_db().with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, archived_at, parent_id) VALUES
+                    ('old', 'p1', 'scene', 'Old', 'a1', 't', NULL),
+                    ('folder', 'p1', 'folder', 'Folder', 'a2', 't', NULL),
+                    ('child', 'p1', 'scene', 'Child', 'a0', NULL, 'folder');
+                 INSERT INTO events (id, project_id, ordinal) VALUES ('a', 'p1', 'a1'), ('z', 'p1', 'a0'), ('b', 'p1', 'a1');
+                 INSERT INTO scene_events (scene_id, event_id) VALUES ('old','a'), ('child','b');",
+            )?;
+            let value = temporal_json(conn, "p1")?;
+            assert_eq!(value["calendar"], Value::Null);
+            assert_eq!(value["scenes"].as_array().expect("scenes").len(), 1);
+            let scene = &value["scenes"][0];
+            assert_eq!(scene["sceneId"], "s1");
+            for field in ["chronicleStartTime", "chronicleEndTime", "chronicleStartMinute", "chronicleEndMinute"] {
+                assert_eq!(scene.get(field), Some(&Value::Null));
+            }
+            let events = value["events"].as_array().expect("events");
+            assert_eq!(events.len(), 3);
+            for (event, id) in events.iter().zip(["z", "a", "b"]) {
+                assert_eq!(event["eventId"], id);
+                assert_eq!(event["linkedSceneIds"], json!([]));
+            }
+            // 作品の権威は場面の下の子を拒むため、共有の場面判定を直接確かめる。
+            conn.execute("UPDATE tree_nodes SET parent_id = 's1' WHERE id = 'child'", [])?;
+            assert_eq!(crate::chronicle_read::live_scenes(conn, "p1")?.len(), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn temporal_inputs_distinguish_unresolved_axes_from_unavailable_bindings() -> Result<()> {
+        migrated_db().with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order) VALUES
+                    ('legacy', 'p1', 'scene', 'Legacy', 'a1'), ('bad', 'p1', 'scene', 'Bad', 'a2'),
+                    ('missing', 'p1', 'scene', 'Missing', 'a3');
+                 INSERT INTO events (id, project_id, start_time) VALUES ('e', 'p1', 23);",
+            )?;
+            backfill_scene_scope_storage_in_tx(conn)?;
+            let scope = read_narrative_scene_scope(conn, "p1", "s1")?;
+            let mut binding = scope.binding;
+            binding.compatibility_marker = NarrativeScopeCompatibilityMarkerV1::Explicit;
+            binding.query_identity.timeline = narrative_scene_scope::NarrativeScopeConstraintV1::Unresolved {
+                reason: "author-unset".to_owned(),
+            };
+            binding.source_token = narrative_scene_scope::source_token(&scope.registry, &binding)?;
+            conn.execute("DELETE FROM narrative_scene_scope_bindings WHERE scene_id = 's1'", [])?;
+            insert_binding_in_tx(conn, &binding)?;
+            let legacy = read_narrative_scene_scope(conn, "p1", "legacy")?.binding;
+            assert_eq!(legacy.compatibility_marker, NarrativeScopeCompatibilityMarkerV1::LegacyAbsent);
+            conn.execute_batch(
+                "DELETE FROM narrative_scene_scope_bindings WHERE scene_id = 'missing';
+                 UPDATE narrative_scene_scope_bindings SET source_token = 'invalid' WHERE scene_id = 'bad';",
+            )?;
+            let value = temporal_json(conn, "p1")?;
+            assert_eq!(value["events"][0]["startTime"], 23);
+            let scenes = value["scenes"].as_array().expect("scenes");
+            assert_eq!(scenes.len(), 4);
+            assert_eq!(scenes[0]["sceneId"], "s1");
+            assert_eq!(scenes[0]["queryIdentity"]["timeline"], json!({"kind":"unresolved", "reason":"author-unset"}));
+            assert_eq!(scenes[1]["sceneId"], "legacy");
+            assert_eq!(scenes[1]["queryIdentity"], json!(legacy.query_identity));
+            for (scene, id) in scenes[2..].iter().zip(["bad", "missing"]) {
+                assert_eq!(scene["sceneId"], id);
+                assert_eq!(scene.get("queryIdentity"), Some(&Value::Null));
+            }
+            conn.execute("UPDATE narrative_scope_registries SET source_token = 'invalid' WHERE project_id = 'p1'", [])?;
+            assert!(temporal_json(conn, "p1").expect_err("invalid registry").to_string().contains("REGISTRY_SOURCE_TOKEN_INVALID"));
+            assert!(temporal_json(conn, "absent").expect_err("missing project").to_string().contains("NEX_SOURCE_MISSING"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn temporal_inputs_return_only_stored_temporal_fields() -> Result<()> {
+        migrated_db().with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE tree_nodes SET story_time_order = 'a4', chronicle_start_time = 10, chronicle_start_minute = 20,
+                    chronicle_end_time = 30, chronicle_end_minute = 40, chronicle_start_granularity = 'time',
+                    chronicle_end_granularity = 'day', chronicle_precision = 'approx', version = 5, updated_at = 's' WHERE id = 's1';
+                 INSERT INTO events (id, project_id, start_time, end_time, start_minute, end_minute,
+                    start_granularity, end_granularity, precision, version, created_at, updated_at)
+                    VALUES ('e', 'p1', 1, 2, 3, 4, 'day', 'time', 'unknown', 6, 'c', 'u');
+                 INSERT INTO project_calendar (project_id, version, updated_at) VALUES ('p1', 7, 't');",
+            )?;
+            let axis = json!({"kind":"unresolved", "reason":"legacy-axis-unknown"});
+            assert_eq!(temporal_json(conn, "p1")?, json!({
+                "projectId":"p1",
+                "scenes":[{"sceneId":"s1", "storyTimeOrder":"a4", "chronicleStartTime":10,
+                    "chronicleStartMinute":20, "chronicleStartGranularity":"time", "chronicleEndTime":30,
+                    "chronicleEndMinute":40, "chronicleEndGranularity":"day", "chroniclePrecision":"approx",
+                    "queryIdentity":{"timeline":axis, "worldline":axis, "narrativeLayer":axis}, "version":5, "updatedAt":"s"}],
+                "events":[{"eventId":"e", "ordinal":"a0", "startTime":1, "endTime":2, "startMinute":3,
+                    "endMinute":4, "startGranularity":"day", "endGranularity":"time", "precision":"unknown",
+                    "linkedSceneIds":[], "version":6, "createdAt":"c", "updatedAt":"u"}],
+                "calendar":{"daysPerYear":360, "seasonBoundaries":"[]", "startYear":0, "months":"[]",
+                    "weekdayNames":"[]", "weekdayStartIndex":0, "leapRule":"{\"kind\":\"none\"}",
+                    "ageReckoning":"full", "reform":"null", "version":7, "updatedAt":"t"}
+            }));
+            Ok(())
+        })
     }
 
     #[test]
