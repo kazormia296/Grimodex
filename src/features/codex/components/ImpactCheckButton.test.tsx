@@ -94,6 +94,8 @@ function built(
     // CodexSnapshotResult は contextMode・hasRestrictedPhases が必須（#1048）。既定は公開・制限なし。
     contextMode: "mentioned",
     hasRestrictedPhases: false,
+    summaryUnreadable: false,
+    unreadablePhaseSummaryIds: new Set<string>(),
     ...extra,
   };
 }

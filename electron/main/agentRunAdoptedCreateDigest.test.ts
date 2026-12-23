@@ -45,7 +45,11 @@ describe("fixedCreateCallIds", () => {
     { executionId: "e1", toolCallId: "create", name: "create_codex_entry" },
     { executionId: "e1", toolCallId: "read", name: "get_codex_entry" },
     { executionId: "e2", toolCallId: "create2", name: "create_codex_entry" },
-  ] as unknown as Ledger;
+  ].map((row) => ({
+    ...row,
+    capabilityState: "consumed",
+    executionState: "committed",
+  })) as unknown as Ledger;
   const result = (
     toolUseId: string,
     content: unknown,
@@ -87,6 +91,18 @@ describe("fixedCreateCallIds", () => {
       fixedCreateCallIds(
         checkpoint({ executionId: "e1", results: [row] }),
         ledger,
+      ),
+    ).toEqual([]);
+  });
+
+  it.each([
+    { capabilityState: "issued" },
+    { executionState: "failed" },
+  ] as const)("台帳が %o なら実行済みの文でも受領に数えない", (patch) => {
+    expect(
+      fixedCreateCallIds(
+        checkpoint({ executionId: "e1", results: [result("create", ja)] }),
+        [{ ...ledger[0], ...patch }],
       ),
     ).toEqual([]);
   });

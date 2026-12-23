@@ -125,12 +125,13 @@ function boundCodexPayloadEntry(
     name: truncatePayloadField(raw.name, CONSISTENCY_CODEX_NAME_MAX_CHARS),
     type: truncatePayloadField(raw.type, CONSISTENCY_CODEX_TYPE_MAX_CHARS),
     summary:
-      raw.summary === null
+      raw.summary_unreadable || raw.summary === null
         ? null
         : truncatePayloadField(
             raw.summary,
             CONSISTENCY_CODEX_SUMMARY_MAX_CHARS,
           ),
+    ...(raw.summary_unreadable && { summary_unreadable: true }),
     content_plain: truncatePayloadField(
       raw.content_plain,
       CONSISTENCY_CODEX_CONTENT_MAX_CHARS,
@@ -375,7 +376,8 @@ async function buildCodexPayload(
       id: entry.id,
       name: entry.name,
       type: entry.type,
-      summary: resolved.summary,
+      summary: resolved.summaryUnreadable ? null : resolved.summary,
+      ...(resolved.summaryUnreadable && { summary_unreadable: true }),
       content_plain: extractPlainText(resolved.content),
       detail_values: detailValues,
     };

@@ -39,6 +39,12 @@ const registry = new Map<string, BrowserWindow>();
 
 const closeStates = new WeakMap<Electron.WebContents, CloseVetoController>();
 
+let windowCloseCancelled: (() => void) | undefined;
+
+export function setWindowCloseCancelledListener(listener: () => void): void {
+  windowCloseCancelled = listener;
+}
+
 export function resumeWindowClose(
   event: Electron.IpcMainInvokeEvent,
   control: unknown,
@@ -245,6 +251,7 @@ function attachWindowChrome(
   let forced = false;
   let passedClose: Electron.Event | undefined;
   const controller = createCloseVetoController({
+    cancelled: () => windowCloseCancelled?.(),
     mark: (m) => {
       try {
         console.warn(formatCloseVetoMark(m));

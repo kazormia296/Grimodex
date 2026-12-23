@@ -260,10 +260,16 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   const phaseData = phaseFields(opts.phases, opts.stickies);
   const hasPhaseData =
     phaseData.phasesUnreadable === true || (phaseData.phases?.length ?? 0) > 0;
-  // 概要 + 本文の両方が空の Codex は保存しない。
-  // 名前 (entry.name) はデフォルト名で常に埋まっているため判定に含めない。
-  // 付箋があれば保存する。フェーズがあれば（読めなかった時も）保存する。
-  if (allBlank(summary, bodyText) && !kept.stickies && !hasPhaseData) return;
+  // 名前は初期値でも埋まるため判定に含めない。空の読みは {} で保存される。
+  const readings = entry.readings?.trim();
+  if (
+    allBlank(summary, bodyText) &&
+    (!readings || readings === "{}") &&
+    !kept.stickies &&
+    !hasPhaseData
+  ) {
+    return;
+  }
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
   const previewText = truncate(
     entry.name || summary || bodyPreview,
@@ -278,6 +284,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
     summary: entry.summary ?? null,
     aliases: entry.aliases ?? null,
     excludedAliases: entry.excludedAliases ?? null,
+    readings: entry.readings ?? null,
     icon: entry.icon ?? null,
     notes: entry.notes ?? null,
     contextMode: entry.contextMode,
