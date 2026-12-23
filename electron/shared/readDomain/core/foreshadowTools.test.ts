@@ -68,6 +68,7 @@ const foreshadowRow = (over: Record<string, unknown> = {}): unknown[] => {
 function makeCtx(
   opts: {
     answers?: Record<string, unknown[][]>;
+    visibleCodexNames?: CoreReadContext["visibleCodexNames"];
     foreshadowOpen?: CoreNativeReads["foreshadowOpen"];
     foreshadowListWithLabels?: CoreNativeReads["foreshadowListWithLabels"];
     projectId?: string | (() => string);
@@ -99,6 +100,7 @@ function makeCtx(
       }) as CoreTreeState,
   );
   const ctx: CoreReadContext = {
+    visibleCodexNames: opts.visibleCodexNames,
     getDb: () => createCoreReadDb(client),
     getTreeState,
     body: {
@@ -138,6 +140,46 @@ const nativeSetup = (over: Record<string, unknown> = {}) => ({
   ai_reasoning: null,
   ...over,
 });
+
+it.each(["visible", "absent", "reject"])(
+  "一覧の両分岐と詳細は intent の言及だけを置換する: %s",
+  async (mode) => {
+    const intent =
+      "@手書き" +
+      ["v", "h", "missing"]
+        .map(
+          (id) =>
+            `<span data-label="旧名" data-type="mention" data-id="${id}">@旧名</span>`,
+        )
+        .join("") +
+      '<span data-codex-semantic-link="" data-codex-entry-label="秘名">文章</span>';
+    const wire = async () => ({
+      foreshadows: [nativeForeshadow({ intent })],
+      setups: [],
+    });
+    const port = vi.fn(async () => {
+      if (mode === "reject") throw new Error("DB");
+      return new Map([["v", "今の名"]]);
+    });
+    const { executors } = makeCtx({
+      visibleCodexNames: mode === "absent" ? undefined : port,
+      answers: { foreshadows: [foreshadowRow({ intent })] },
+      foreshadowOpen: wire,
+      foreshadowListWithLabels: wire,
+    });
+    const expected = {
+      intent: mode === "visible" ? "@手書き@今の名文章" : "@手書き文章",
+    };
+    for (const includeSettled of [false, true]) {
+      const result = await executors.list_open_foreshadows({ includeSettled });
+      expect.soft(result.content).toMatchObject([expected]);
+    }
+    const detail = await executors.get_foreshadow_detail({ id: "f1" });
+    expect(detail.content).toMatchObject(expected);
+    if (mode !== "absent")
+      expect(port).toHaveBeenCalledWith("p1", ["v", "h", "missing"]);
+  },
+);
 
 describe("list_open_foreshadows", () => {
   it("asks foreshadowOpen for the project only (once), reads no database and does not use fts", async () => {

@@ -38,6 +38,7 @@ function makeCtx(
   opts: {
     answers?: Record<string, unknown[][]>;
     read?: CoreReadDbClient;
+    visibleCodexNames?: CoreReadContext["visibleCodexNames"];
     fts?: CoreNativeReads["fts"];
     projectId?: string | (() => string);
   } = {},
@@ -62,6 +63,7 @@ function makeCtx(
       }) as CoreTreeState,
   );
   const ctx: CoreReadContext = {
+    visibleCodexNames: opts.visibleCodexNames,
     getDb: () => createCoreReadDb(client),
     getTreeState,
     body: {
@@ -272,6 +274,53 @@ describe("search_scenes", () => {
 });
 
 describe("search_snippets", () => {
+  it.each(["visible", "absent", "reject"])(
+    "HTML の言及は全行まとめて読む: %s",
+    async (mode) => {
+      const raw =
+        "<p>@手書き" +
+        ["v", "h", "missing"]
+          .map(
+            (id) =>
+              `<span data-label="旧名" data-type="mention" data-id="${id}">@旧名</span>`,
+          )
+          .join("") +
+        "</p>";
+      const port = vi.fn(async () => {
+        if (mode === "reject") throw new Error("DB");
+        return new Map([
+          ["v", "今の名"],
+          ["special", 'A&<b>"'],
+        ]);
+      });
+      const { executors } = makeCtx({
+        visibleCodexNames: mode === "absent" ? undefined : port,
+        answers: {
+          snippets: [
+            ["s1", "題", null, raw],
+            ["s2", "題", null, raw.replace('"v"', '"special"')],
+          ],
+        },
+      });
+      const result = await executors.search_snippets({ query: "手" });
+      expect(result.content).toEqual([
+        expect.objectContaining({
+          preview: mode === "visible" ? "@手書き@今の名" : "@手書き",
+        }),
+        expect.objectContaining({
+          preview: mode === "visible" ? '@手書き@A&<b>"' : "@手書き",
+        }),
+      ]);
+      if (mode !== "absent")
+        expect(port).toHaveBeenCalledExactlyOnceWith("p1", [
+          "v",
+          "h",
+          "missing",
+          "special",
+        ]);
+    },
+  );
+
   it("asks fts for scope snippets with limit 10 and returns the rows in fts order", async () => {
     const { executors, fts, captured } = makeCtx({
       fts: async () => [

@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { CoreReadContext } from "../../mastraRead/ports.js";
 import { snippets, treeNodes } from "../db/schema.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
+import { isStoredBodyHtml } from "../lib/storedBodyText.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
@@ -10,6 +11,7 @@ import {
   orderByIds,
   parseTagsCacheNames,
   plainTextExcerpt,
+  readMentionText,
   snippetBodyExcerpt,
 } from "./searchHelpers.js";
 import type { CoreToolResult } from "./toolResult.js";
@@ -229,11 +231,16 @@ export async function searchSnippets(
       .limit(SEARCH_SNIPPETS_LIMIT);
   }
 
+  const mentionText = await readMentionText(
+    ctx,
+    projectId,
+    rows.map((row) => row.content).filter(isStoredBodyHtml),
+  );
   const content = rows.map((row) => ({
     id: row.id,
     title: row.title,
     tags: parseTagsCacheNames(row.tagsCache),
-    preview: snippetBodyExcerpt(row.content, tokens),
+    preview: snippetBodyExcerpt(row.content, tokens, mentionText),
   }));
   const json = JSON.stringify(content);
   return {

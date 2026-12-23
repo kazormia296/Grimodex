@@ -134,6 +134,24 @@ export async function createTurnReadBindings(
     );
     const executors: Readonly<Record<M4ReadToolName, CoreReadExecutor>> = {
       ...createReadExecutors({
+        visibleCodexNames: async (projectId, ids) => {
+          try {
+            const hidden = await listHiddenCodexIds(codexEntry, {
+              projectId,
+              entryIds: ids,
+              sceneId: turn.inputs.currentSceneId,
+            });
+            const rows = await ctx.chronicle.getCodexNameRows(projectId);
+            const requested = new Set(ids);
+            const names = new Map<string, string>();
+            for (const { id, name } of rows) {
+              if (requested.has(id) && !hidden.has(id)) names.set(id, name);
+            }
+            return names;
+          } catch {
+            return new Map();
+          }
+        },
         getDb: () => db,
         getTreeState: ctx.getTreeState,
         body,

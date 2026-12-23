@@ -1,7 +1,35 @@
 import { like, or, type AnyColumn, type SQL } from "drizzle-orm";
 
 import { prosemirrorToText } from "../lib/prosemirror.js";
-import { storedBodyPreviewText } from "../lib/storedBodyText.js";
+import {
+  isStoredBodyHtml,
+  storedBodyPreviewText,
+} from "../lib/storedBodyText.js";
+import {
+  escapeHtmlText,
+  mentionIdsInHtml,
+  replaceMentionSpansInHtml,
+} from "../lib/codexMentionSpans.js";
+import type { CoreReadContext } from "../../mastraRead/ports.js";
+
+/** 検索結果・伏線一覧それぞれの全行をまとめて判定する。 */
+export async function readMentionText(
+  ctx: CoreReadContext,
+  projectId: string,
+  texts: readonly string[],
+): Promise<(id: string | null) => string> {
+  const ids = [...new Set(texts.flatMap(mentionIdsInHtml))];
+  if (!ids.length || !ctx.visibleCodexNames) return () => "";
+  try {
+    const names = await ctx.visibleCodexNames(projectId, ids);
+    return (id) => {
+      const name = id && names.get(id);
+      return name ? `@${name}` : "";
+    };
+  } catch {
+    return () => "";
+  }
+}
 
 /**
  * The helpers the search tools of the shared core use (Mastra migration MP-4b,
@@ -61,10 +89,18 @@ export function plainTextExcerpt(content: unknown, tokens: string[]): string {
  * HTML (`storedBodyPreviewText` reads each; a doc JSON gives what `plainTextExcerpt` gives).
  * Only `search_snippets` reads a body this way: `search_scenes` keeps `plainTextExcerpt`.
  */
-export function snippetBodyExcerpt(content: unknown, tokens: string[]): string {
+export function snippetBodyExcerpt(
+  content: unknown,
+  tokens: string[],
+  mentionText?: (id: string | null) => string,
+): string {
   const raw = typeof content === "string" ? content : "";
   if (!raw) return "";
-  return cutExcerpt(storedBodyPreviewText(raw), tokens);
+  const body =
+    mentionText && isStoredBodyHtml(raw)
+      ? replaceMentionSpansInHtml(raw, (id) => escapeHtmlText(mentionText(id)))
+      : raw;
+  return cutExcerpt(storedBodyPreviewText(body), tokens);
 }
 
 /** The white space folded, then cut to `EXCERPT_MAX_CHARS` around the first token that is found. */
