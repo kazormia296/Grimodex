@@ -24,6 +24,7 @@ import {
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
 import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import i18next from "@/lib/i18n";
 import { PhoneChatSurface } from "@/features/layout/adaptive/mobile/PhoneChatSurface";
 import { getProject } from "@/features/project/api";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -240,6 +241,69 @@ async function wait(send: ReturnType<typeof vi.fn>, text = A) {
   expect(state().messages).toEqual(history);
   expect(editor().isEmpty).toBe(true);
 }
+
+function holdRetryAcceptance() {
+  const pending = gate();
+  vi.mocked(getProject).mockReturnValueOnce(
+    pending.promise.then(() => project),
+  );
+  return pending;
+}
+
+it("A1 再送待ちには送信の前に停止が一つある", async () => {
+  await wait(setup());
+  const button = screen.getByTestId("chat-stop");
+  const send = screen.getByTestId("chat-send");
+  expect(button.compareDocumentPosition(send)).toBe(
+    Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  type(B);
+  expect(send).toBeEnabled();
+});
+
+it("A2 通常は停止がなく、配信中は停止だけがある", async () => {
+  setup().mockResolvedValue(() => {});
+  render(<ChatPanel />);
+  expect(screen.queryByTestId("chat-stop")).toBeNull();
+  type(A);
+  await sendClick();
+  expect(state().isStreaming).toBe(true);
+  expect(state().isRateLimitRetryPending).toBe(false);
+  expect(screen.getAllByTestId("chat-stop")).toHaveLength(1);
+  expect(screen.queryByTestId("chat-send")).toBeNull();
+});
+
+it("A3 再送時刻後の受付待ちでも停止は一つだけ", async () => {
+  await wait(setup());
+  const pending = holdRetryAcceptance();
+  try {
+    await advance();
+    expect(state().isRateLimitRetryPending).toBe(true);
+    expect(state().isStreaming).toBe(true);
+    expect(screen.getAllByTestId("chat-stop")).toHaveLength(1);
+  } finally {
+    await act(async () => pending.release());
+  }
+}, 30_000);
+
+it("A4 停止ボタンで元の文を戻し、10 秒後も再送しない", async () => {
+  const original = state().stopGeneration;
+  const spy = vi.fn(original);
+  useChatStore.setState({ stopGeneration: spy });
+  try {
+    const send = setup();
+    await wait(send);
+    fireEvent.click(screen.getByTestId("chat-stop"));
+    expect(spy).toHaveBeenCalledOnce();
+    expect(state().isRateLimitRetryPending).toBe(false);
+    expect(screen.queryByTestId("chat-stop")).toBeNull();
+    await advance();
+    expect(editor().getText()).toBe(A);
+    expect(send).toHaveBeenCalledOnce();
+  } finally {
+    act(() => useChatStore.setState({ stopGeneration: original }));
+  }
+});
 
 describe.each(["http", "cli"] as const)("再送の取り消し（%s）", (transport) => {
   it.each(["Escape", "停止の口", "agentMode"])(
@@ -940,6 +1004,73 @@ async function phoneWait(text = A) {
   await rateLimit(send);
   return send;
 }
+
+const phoneStop = () =>
+  document.querySelector<HTMLButtonElement>("[data-phone-chat-stop]");
+
+it("A6 モバイルは再送待ちのときだけ送信の前に停止が一つある", async () => {
+  const send = setup("cli").mockResolvedValue(() => {});
+  render(<Phone />);
+  expect(phoneStop()).toBeNull();
+  phoneType(A);
+  await phoneSend();
+  expect(state().isStreaming).toBe(true);
+  expect(state().isRateLimitRetryPending).toBe(false);
+  expect(phoneStop()).toBeNull();
+  vi.useFakeTimers();
+  await rateLimit(send);
+  expect(document.querySelectorAll("[data-phone-chat-stop]")).toHaveLength(1);
+  const submit = document.querySelector(
+    '[data-phone-chat-composer] button[type="submit"]',
+  )!;
+  expect(phoneStop()!.compareDocumentPosition(submit)).toBe(
+    Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+});
+
+it("A7 モバイルの再送時刻後に入力が無効でも停止できる", async () => {
+  const send = await phoneWait();
+  const pending = holdRetryAcceptance();
+  const spy = vi.spyOn(getActiveTurnStopper()!, "stop");
+  try {
+    await advance();
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    expect(phoneStop()).toBeEnabled();
+    fireEvent.click(phoneStop()!);
+    expect(spy).toHaveBeenCalledOnce();
+  } finally {
+    spy.mockRestore();
+    await act(async () => pending.release());
+  }
+  expect(send).toHaveBeenCalledOnce();
+  expect(screen.getByRole("textbox")).toHaveValue(A);
+});
+
+it("A8 モバイルで下書きがあっても停止ボタンは送信しない", async () => {
+  const send = await phoneWait();
+  phoneType(B);
+  const button = phoneStop()!;
+  fireEvent.click(button);
+  await advance();
+  expect(send).toHaveBeenCalledOnce();
+  expect(button).toHaveAttribute("type", "button");
+});
+
+it.each(["デスクトップ", "モバイル"])(
+  "A9 %s の停止は既存の文言を使う",
+  async (surface) => {
+    if (surface === "モバイル") await phoneWait();
+    else await wait(setup());
+    const button =
+      surface === "モバイル" ? phoneStop() : screen.getByTestId("chat-stop");
+    expect(button).toHaveAttribute(
+      "aria-label",
+      i18next.t("chat.stopAriaLabel"),
+    );
+    expect(button).toHaveAttribute("title", i18next.t("chat.stopTitle"));
+  },
+);
+
 it("モバイルの再送時刻後の受付待ちに Escape で停止する", async () => {
   const send = await phoneWait();
   const pending = gate();
