@@ -154,6 +154,7 @@ export async function runFullCheck(
       // （backend abort が error 終端になるため）。cancel 前の真の失敗は残す。
       // steps 上は cancel 起因でも error として記録する（表示のみ・集計には不算入）。
       if (res.error != null) {
+        findings += res.count ?? 0;
         const error = res.error;
         useFullCheckStore.setState((s) => ({
           steps: { ...s.steps, [step]: { state: "error", error } },
