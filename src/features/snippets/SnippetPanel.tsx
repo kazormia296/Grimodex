@@ -17,6 +17,7 @@ import { PanelHeader } from "@/features/layout/PanelHeader";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { exportPlainText } from "@/features/export/exportPlainText";
 import {
   copyWithAttribution,
   handleCopyWithAttribution,
@@ -185,7 +186,7 @@ export function SnippetPanel() {
     async (snippet: Snippet) => {
       try {
         await copyWithAttribution(
-          snippet.content,
+          exportPlainText(snippet.content),
           (snippet.contentSource as AuthorshipSource) ?? "human",
         );
         toast.success(t("snippets.copied"));

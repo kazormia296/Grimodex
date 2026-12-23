@@ -8,6 +8,7 @@ import { readInlineAiBodySources } from "./inlineAiBodySources";
 import {
   assertInlineAiBodySourcesReadable,
   assertInlineAiNoteCanSend,
+  assertInlineAiPhaseReadable,
   assertInlineAiPromptCanSend,
   blockHiddenNoteNow,
   inlineAiPromptDocument,
@@ -370,6 +371,8 @@ export async function sendInlineAiStream(
       await assertInlineAiBodySourcesReadable(messages[0]);
       signal?.throwIfAborted();
     }
+    await assertInlineAiPhaseReadable(documentKey);
+    signal?.throwIfAborted();
     assertInlineAiPromptCanSend(messages, requireBinding);
   } catch (error) {
     try {

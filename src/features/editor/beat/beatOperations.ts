@@ -229,26 +229,33 @@ export function unplaceBeat(
   if (blockUnplacedBeatEditing(sceneId)) return false;
   if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;
+  if (isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return false;
+  }
   const beat = findBeatById(editor, beatId);
   if (!beat) return false;
   const beatNode = editor.state.doc.nodeAt(beat.beatPos);
   if (!beatNode) return false;
 
-  useUnplacedBeatsStore.getState().addBeat(sceneId, {
+  const unplaced: UnplacedBeat = {
     id: beatId,
     beatType: (beatNode.attrs.beatType ?? "free") as BeatType,
     pov: (beatNode.attrs.pov ?? null) as string | null,
     collapsed: false,
-    content: (beatNode.content.toJSON() ?? []) as {
-      type?: string;
-      text?: string;
-      [key: string]: unknown;
-    }[],
-  });
+    content: (beatNode.content.toJSON() ?? []) as UnplacedBeat["content"],
+  };
 
   const { tr } = editor.state;
   tr.delete(beat.beatPos, beat.beatPos + beat.beatSize);
   editor.view.dispatch(tr);
+  if (findBeatById(editor, beatId)) return false;
+
+  // 場面の onTransaction が既に置き場へ加えた場合は二重に加えない。
+  const store = useUnplacedBeatsStore.getState();
+  if (!store.getBeats(sceneId).some((item) => item.id === beatId)) {
+    store.addBeat(sceneId, unplaced);
+  }
   return true;
 }
 
@@ -263,6 +270,10 @@ export function moveBeatToPosition(
   targetPos: number,
 ): boolean {
   if (blockIfUnlicensed()) return false;
+  if (isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return false;
+  }
   const beat = findBeatById(editor, beatId);
   if (!beat) return false;
 

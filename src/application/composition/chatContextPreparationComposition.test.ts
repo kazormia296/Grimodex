@@ -1113,6 +1113,42 @@ describe("最初の送信に採択された Codex の露出", () => {
     },
   );
 
+  it("置き場に content が null の行があっても、文脈の準備は落ちず、文のある行の文を送る", async () => {
+    // 文の無い Beat を本文から外すと、置き場の行は content が null で入る（正当な形）。
+    const empty = {
+      id: "beat-empty",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: null,
+    } as unknown as UnplacedBeat;
+    const filled: UnplacedBeat = {
+      id: "beat-filled",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: [{ type: "text", text: "出港する" }],
+    };
+    const rows = [empty, filled];
+    useUnplacedBeatsStore.setState({ sceneBeats: { [scene.id]: rows } });
+    m.scenesFull.mockResolvedValue(
+      new Map([
+        [scene.id, { content: "", unplacedBeatsDoc: JSON.stringify(rows) }],
+      ]),
+    );
+    try {
+      const result = await prepare();
+      const text = [
+        result.prompt,
+        ...(result.cacheSegments ?? []),
+        result.volatileTail ?? "",
+      ].join("\n");
+      expect(text).toContain("出港する");
+    } finally {
+      useUnplacedBeatsStore.setState({ sceneBeats: {} });
+    }
+  });
+
   const mapArgs = { includeMapBoard: true, mapBoardId: "board" };
   function setFrames(titles: string[]) {
     m.frames.mockResolvedValue(

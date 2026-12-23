@@ -24,6 +24,11 @@ import {
 import i18next from "@/lib/i18n";
 import { listCodexEntries, updateCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
+import {
+  beginEntryExclusion,
+  clearEntryUnverified,
+  markEntryUnverified,
+} from "../entryExclusion";
 import { searchCodexEntries } from "../search";
 import type { CodexEntryPhase } from "../phaseApi";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -537,13 +542,50 @@ describe("DetailsTab Base の概要生成", () => {
       );
       fireEvent.click(screen.getByTestId(buttonId));
       await waitFor(() =>
-        expect(generate).toHaveBeenCalledExactlyOnceWith(base.name, "本文", {
-          projectId: base.projectId,
-          workspace,
-        }),
+        expect(generate).toHaveBeenCalledExactlyOnceWith(
+          base.name,
+          "本文",
+          {
+            projectId: base.projectId,
+            workspace,
+          },
+          expect.any(Function),
+        ),
       );
     },
   );
+
+  it("項目を保存する間は、概要の生成の送出を許さない", async () => {
+    const draft = { current: base.contextMode };
+    render(
+      <DetailsTab
+        entry={base}
+        draftContextModeRef={draft}
+        summary=""
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+    const finish = beginEntryExclusion(base.id);
+    try {
+      await act(async () => screen.getByTestId(buttonId).click());
+      const canSend = generate.mock.calls[0][3]!;
+      expect(canSend()).toBe(false);
+      finish();
+      expect(canSend()).toBe(true);
+      markEntryUnverified(base.id);
+      expect(canSend()).toBe(false);
+      clearEntryUnverified(base.id);
+      draft.current = "hidden";
+      expect(canSend()).toBe(false);
+      draft.current = base.contextMode;
+      act(() => useCodexStore.setState({ completionTargets: [] }));
+      expect(canSend()).toBe(false);
+    } finally {
+      finish();
+      clearEntryUnverified(base.id);
+    }
+  });
 
   it("公開項目の概要を編集しなければ、生成結果が概要欄に入る", async () => {
     render(<Tab />);
@@ -573,6 +615,7 @@ describe("DetailsTab Base の概要生成", () => {
       base.name,
       "本文",
       summaryOwner,
+      expect.any(Function),
     );
     await act(() => finish("概要"));
   });
@@ -624,10 +667,15 @@ describe("DetailsTab Phase preview", () => {
     setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
     fireEvent.click(screen.getByTestId("codex-generate-summary"));
     await waitFor(() => expect(onSummaryChange).toHaveBeenCalledWith("概要"));
-    expect(generate).toHaveBeenCalledWith(entry.name, "本文", {
-      projectId: entry.projectId,
-      workspace,
-    });
+    expect(generate).toHaveBeenCalledWith(
+      entry.name,
+      "本文",
+      {
+        projectId: entry.projectId,
+        workspace,
+      },
+      expect.any(Function),
+    );
   });
 
   it("forces the content editor read-only while previewing an exact Phase", () => {
