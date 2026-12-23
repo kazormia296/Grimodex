@@ -41,6 +41,9 @@ export function createChatRateLimitRetry({
     let accepted = false;
     let returned = false;
     let awaitingCapture = false;
+    // 対象を移った回の保存判定が終わるまで、停止では札だけを外す。
+    let decidingPreservation = true;
+    let cancelled = false;
     const current = () => pending === ticket;
     const sameTarget = () =>
       sessionId !== null &&
@@ -76,12 +79,13 @@ export function createChatRateLimitRetry({
     };
     const cancel = (stopping = false) => {
       if (!current()) return false;
+      cancelled = true;
       awaitingCapture =
         started &&
         !!turnRuntime.coordinator.current()?.preTransportAdmissionPending;
       release();
       if (started && !stopping) get().stopGeneration();
-      if (awaitingCapture) return false;
+      if (decidingPreservation || awaitingCapture) return false;
       return restore();
     };
     const ticket = { cancel, detach };
@@ -110,7 +114,7 @@ export function createChatRateLimitRetry({
           ...options,
           _rateLimitRetry: attempt,
           _retryTurn: {
-            current: () => current() && allowed(),
+            current: () => !cancelled && (current() || accepted) && allowed(),
             saved: () => {
               saved = true;
             },
@@ -119,8 +123,15 @@ export function createChatRateLimitRetry({
             },
           },
           _onAccepted: () => {
+            if (!current()) return;
             accepted = true;
-            if (release()) options?._onAccepted?.();
+            // 同期通知からの停止も、transport の開始前はこの札で受ける。
+            try {
+              set({ isRateLimitRetryPending: false });
+              if (current()) options?._onAccepted?.();
+            } finally {
+              if (current()) detach();
+            }
           },
         });
       } finally {
@@ -130,6 +141,10 @@ export function createChatRateLimitRetry({
     return {
       release,
       cancel,
+      notPreserved: () => {
+        decidingPreservation = false;
+        if (cancelled) restore();
+      },
       attempt,
       schedule: () => {
         if (!current()) return;

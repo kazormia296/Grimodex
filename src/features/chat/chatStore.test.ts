@@ -2325,6 +2325,16 @@ describe("useChatStore", () => {
           expect(restore).not.toHaveBeenCalled();
           pending.resolve();
           await vi.advanceTimersByTimeAsync(1);
+          const users = useChatStore
+            .getState()
+            .messages.filter(
+              (message) =>
+                message.role === "user" && message.sessionId === active.id,
+            );
+          expect(users.map((message) => message.content)).toEqual(
+            status === "accepted" ? ["質問A"] : [],
+          );
+          expect(mockAddMessage).not.toHaveBeenCalled();
           if (status === "accepted") expect(restore).not.toHaveBeenCalled();
           else
             expect(restore).toHaveBeenCalledExactlyOnceWith(active.id, {
@@ -9990,6 +10000,75 @@ describe("useChatStore", () => {
         isStreaming: false,
       });
     });
+
+    it.each(["folder", "codex", "snippet"] as const)(
+      "%s の対象を移った後の 429 は元の会話の行に一度保存する",
+      async (scope) => {
+        const restoreContext = registerChatTurnContextFixture();
+        const previousSettings = useAiSettingsStore.getState().settings;
+        const tree = useTreeStore.getState();
+        vi.mocked(useTreeStore.getState).mockReturnValue({
+          ...tree,
+          projectId: session1.projectId,
+          nodes: [{ id: "a", nodeType: "folder", title: "章" }],
+        } as never);
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+          },
+        });
+        const active = {
+          ...session1,
+          nodeId: scope === "folder" ? "a" : null,
+          codexAnchorId: scope === "codex" ? "a" : null,
+          snippetAnchorId: scope === "snippet" ? "a" : null,
+          titleManual: 1,
+        };
+        useChatStore.setState({
+          activeProjectId: active.projectId,
+          activeSessionId: active.id,
+          sessions: [active],
+          chatScope: scope,
+          scopeAnchorId: "a",
+        });
+        const saving = deferred<void>();
+        const restore = vi.fn(() => true);
+        mockAddMessage.mockImplementationOnce(async () => {
+          await saving.promise;
+          return msg1;
+        });
+        mockSendChatMessageStream.mockImplementationOnce(async () => () => {});
+        try {
+          const send = useChatStore.getState().sendMessage("質問A", undefined, {
+            _onCliNoResponse: restore,
+          });
+          await vi.waitFor(() =>
+            expect(mockSendChatMessageStream).toHaveBeenCalledOnce(),
+          );
+          useChatStore.getState().setChatScope(scope, "b");
+          mockSendChatMessageStream.mock.lastCall![2].onError("429");
+          await vi.waitFor(() => expect(mockAddMessage).toHaveBeenCalledOnce());
+          if (scope !== "folder") getActiveTurnStopper()!.stop();
+          saving.resolve();
+          await send;
+          expect(mockAddMessage).toHaveBeenCalledExactlyOnceWith(
+            active.id,
+            "user",
+            "質問A",
+            expect.anything(),
+          );
+          expect(restore).not.toHaveBeenCalled();
+          expect(useChatStore.getState().isRateLimitRetryPending).toBe(false);
+        } finally {
+          saving.resolve();
+          restoreContext();
+          useAiSettingsStore.setState({ settings: previousSettings });
+          vi.mocked(useTreeStore.getState).mockReturnValue(tree);
+        }
+      },
+    );
 
     it("retains a failed anchored stream for its captured scope after switching", async () => {
       const { useTreeStore } = await import("@/features/tree/treeStore");

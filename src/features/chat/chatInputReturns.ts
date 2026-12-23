@@ -1,8 +1,11 @@
+import { resolveScopeSessionKey } from "./chatScope";
 import {
   chatInputDraftKey,
   fitsChatInputDraft,
   isChatInputDraftPurged,
   readChatInputDraft,
+  removeChatInputDraft,
+  stageChatInputDraft,
   writeChatInputDraft,
   type ChatInputDraftContent,
   type ChatInputDraftTarget,
@@ -12,7 +15,34 @@ interface InputReturn extends Partial<ChatInputDraftContent> {
   target: ChatInputDraftTarget;
   purgeIndex: number;
   text: string;
+  submission?: symbol;
   staged?: { isStored(): boolean; rollback(): void };
+}
+
+export function draftScopeSlot(
+  ...args: Parameters<typeof resolveScopeSessionKey>
+) {
+  const scope = resolveScopeSessionKey(...args);
+  return [
+    args[0],
+    scope.nodeId ?? "",
+    scope.codexAnchorId ?? "",
+    scope.snippetAnchorId ?? "",
+  ].join(":");
+}
+
+export function stageReturnedDraft(
+  binding: Parameters<typeof stageChatInputDraft>[0],
+  content: ChatInputDraftContent,
+) {
+  const stored = stageChatInputDraft(binding, content);
+  if (typeof stored === "string") return;
+  return {
+    isStored: stored.isStored,
+    rollback: () => {
+      if (stored.isStored()) removeChatInputDraft(binding.key);
+    },
+  };
 }
 
 const returns = new Map<string, InputReturn[]>();
@@ -57,13 +87,38 @@ export function textDraft(text: string): ChatInputDraftContent {
   };
 }
 
-type Field = ChatInputDraftContent & { text: string };
+type Field = ChatInputDraftContent & { text: string; submission?: symbol };
+
+function draftText(node: ChatInputDraftContent["doc"]): string {
+  if (node.type === "hardBreak") return "\n";
+  if (node.type === "mention")
+    return `@${node.attrs?.label ?? node.attrs?.id ?? ""}`;
+  return (
+    node.text ??
+    node.content
+      ?.map(draftText)
+      .join(node.type === "paragraph" ? "" : "\n\n") ??
+    ""
+  );
+}
+
+function prepend(first: Field, rest: Field | null): Field {
+  if (!rest) return first;
+  return {
+    text: rest.text ? `${first.text}\n\n${rest.text}` : first.text,
+    doc: {
+      type: "doc",
+      content: [...(first.doc.content ?? []), ...(rest.doc.content ?? [])],
+    },
+    commandId: rest.commandId ?? first.commandId,
+  };
+}
 
 /** 欄への取り込みと、閉じる前に同じ順で作る下書き。 */
 export function receiveChatInputReturns(input: {
   key: string;
   busy?: boolean;
-  phone?: boolean;
+  phone?: { ownsDraft: boolean };
   mode?: "pagehide" | "unbound";
   read: () => Field | null;
   write?: (field: Field) => void;
@@ -75,6 +130,19 @@ export function receiveChatInputReturns(input: {
     (item) => !isChatInputDraftPurged(item.target, item.purgeIndex),
   );
   let field = input.read();
+  const submission = field?.submission;
+  // モバイルの欄にまだ含まれていない保存稿だけを合成の末尾に置く。
+  if (
+    input.phone &&
+    !input.phone.ownsDraft &&
+    !available.some((item) => item.staged?.isStored())
+  ) {
+    const stored = readChatInputDraft(key);
+    if (stored) {
+      const draft = { ...stored, text: draftText(stored.doc) };
+      field = field ? prepend(field, draft) : draft;
+    }
+  }
   const remaining: InputReturn[] = [];
   let changed = false;
   for (const item of available) {
@@ -82,17 +150,18 @@ export function receiveChatInputReturns(input: {
       changed = true;
       continue;
     }
-    const doc = item.doc ?? textDraft(item.text).doc;
-    const merged: Field = {
-      text: field?.text ? `${item.text}\n\n${field.text}` : item.text,
-      doc: field
-        ? {
-            type: "doc",
-            content: [...(doc.content ?? []), ...(field.doc.content ?? [])],
-          }
-        : doc,
-      commandId: field?.commandId ?? item.commandId ?? null,
-    };
+    if (submission && item.submission === submission) {
+      changed = true;
+      continue;
+    }
+    const merged = prepend(
+      {
+        text: item.text,
+        doc: item.doc ?? textDraft(item.text).doc,
+        commandId: item.commandId ?? null,
+      },
+      field,
+    );
     if ((field || mode) && !fitsChatInputDraft(key, merged)) {
       remaining.push(item);
       continue;
@@ -103,6 +172,10 @@ export function receiveChatInputReturns(input: {
   }
   if (mode && changed && field) {
     const { target, purgeIndex } = available[0];
+    if (input.phone && mode === "pagehide") {
+      const snapshot = stageChatInputDraft({ key, target, purgeIndex }, field);
+      return typeof snapshot === "string" ? undefined : snapshot.rollback;
+    }
     if (
       writeChatInputDraft(key, target, purgeIndex, field, Date.now(), true) !==
       "saved"

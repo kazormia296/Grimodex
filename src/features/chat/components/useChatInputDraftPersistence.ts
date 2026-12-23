@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useSyncExternalStore,
@@ -20,12 +21,13 @@ import {
   subscribeCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import { useChatStore } from "../chatStore";
-import { resolveScopeSessionKey } from "../chatScope";
 import { CHAT_COMMANDS } from "../extensions/chatCommands";
 import { getChatInputDraftPurges } from "../chatInputDraftPurge";
 import {
+  draftScopeSlot,
   putChatInputReturn,
   receiveChatInputReturns,
+  stageReturnedDraft,
   subscribeChatInputReturns,
 } from "../chatInputReturns";
 import {
@@ -77,6 +79,7 @@ interface DraftBinding {
    */
   protectStored: boolean;
   returned?: boolean;
+  submission?: symbol;
 }
 
 /** 送信の直前の保存先と、そのときに既にあった session の id。 */
@@ -124,16 +127,6 @@ function resetBinding(binding: DraftBinding, keepStored = false): void {
   binding.protectStored = false;
   binding.lastResult = "removed";
   binding.returned = false;
-}
-
-function draftScopeSlot(...args: Parameters<typeof resolveScopeSessionKey>) {
-  const scope = resolveScopeSessionKey(...args);
-  return [
-    args[0],
-    scope.nodeId ?? "",
-    scope.codexAnchorId ?? "",
-    scope.snippetAnchorId ?? "",
-  ].join(":");
 }
 
 function isCurrentTarget(target: ChatInputDraftTarget) {
@@ -194,16 +187,13 @@ export function useChatInputDraftPersistence(
   const chatScope = useChatStore((s) => s.chatScope);
   const activeSceneId = useChatStore((s) => s.activeSceneId);
   const scopeAnchorId = useChatStore((s) => s.scopeAnchorId);
-  const loading = useChatStore(
-    (s) => s.isLoadingSessions || s.isLoadingMessages,
-  );
+  const loading = useChatStore((s) => s.isLoadingSessions);
   const workspacePath = useSyncExternalStore(
     subscribeCurrentWorkspaceIdentity,
     () => getCurrentWorkspaceIdentity()?.path ?? null,
   );
 
-  // 読込み中と、workspace の identity が無い間（切替・backup の復元の途中）は保存先を
-  // 決めない（前の保存先のまま待つ）。
+  // 会話一覧の取得中は保存先を待つ。選択した会話の履歴取得中は移り先の鍵を使う。
   const projectId = activeProjectId ?? getLoadedProjectId();
   const target = useMemo<ChatInputDraftTarget | null>(() => {
     if (loading || !projectId || workspacePath === null) return null;
@@ -377,6 +367,7 @@ export function useChatInputDraftPersistence(
                 doc: editor.getJSON(),
                 text: editor.getText(),
                 commandId: pendingCommandRef.current,
+                submission: binding.submission,
               },
         write: ({ doc, commandId }) => {
           editor.commands.setContent(doc);
@@ -395,25 +386,16 @@ export function useChatInputDraftPersistence(
     const doc = latestDocRef.current;
     if (!binding?.returned || !doc || isDraftDocEmpty(doc)) return;
     if (binding.lastResult === "purged") return;
-    const { key, target, purgeIndex } = binding;
+    const { target, purgeIndex } = binding;
     const content = { doc: doc.toJSON(), commandId: pendingCommandRef.current };
-    const stored =
-      binding.lastResult === "saved"
-        ? stageChatInputDraft(binding, content)
-        : null;
     putChatInputReturn({
       target,
       purgeIndex,
       ...content,
       text: doc.textBetween(0, doc.content.size, "\n\n"),
       staged:
-        stored && typeof stored !== "string"
-          ? {
-              isStored: stored.isStored,
-              rollback: () => {
-                if (stored.isStored()) removeChatInputDraft(key);
-              },
-            }
+        binding.lastResult === "saved"
+          ? stageReturnedDraft(binding, content)
           : undefined,
     });
   }, [pendingCommandRef]);
@@ -430,6 +412,7 @@ export function useChatInputDraftPersistence(
       latestDocRef.current = updated.state.doc;
       const binding = bindingRef.current;
       if (!binding) return;
+      binding.submission = undefined;
       const empty = isDraftDocEmpty(updated.state.doc);
       if (empty) {
         binding.returned = false;
@@ -514,7 +497,7 @@ export function useChatInputDraftPersistence(
   }, [editor, flush, clearTimer, scheduleSave, pendingCommandRef, receive]);
 
   // 保存先の bind と、保存先が変わったときの入れ替え・復元。
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isEditorViewReady(editor) || !target || !targetKey) return;
     const previous = bindingRef.current;
     if (previous?.key === targetKey) return;
@@ -575,7 +558,8 @@ export function useChatInputDraftPersistence(
         (previous.lastResult === "saved" ||
           previous.lastResult === "restored" ||
           previous.lastResult === "purged");
-      if (previous?.returned) parkReturn();
+      if (previous?.returned && !clearedSession && !carriesToCreatedSession)
+        parkReturn();
       else if (carriesToCreatedSession || !storedUnderPrevious) {
         bindingRef.current = next;
         // 最初の bind 前に打った内容は、この会話の入力として保存する。
@@ -583,6 +567,8 @@ export function useChatInputDraftPersistence(
           scheduleSave();
           return;
         }
+        next.returned = previous.returned;
+        next.submission = previous.submission;
         next.carry = "untouched";
         next.carriedFromSend = carriesToCreatedSession;
         if (carriesToCreatedSession) {
@@ -636,7 +622,7 @@ export function useChatInputDraftPersistence(
     parkReturn,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (editor && targetKey)
       return subscribeChatInputReturns(targetKey, receive);
   }, [editor, targetKey, receive]);
@@ -652,6 +638,8 @@ export function useChatInputDraftPersistence(
     const commandId = pendingCommandRef.current;
     const { target, purgeIndex } = binding;
     const content = { doc: doc.toJSON(), commandId };
+    const submission = Symbol();
+    binding.submission = submission;
     const capture: ChatInputDraftSendCapture = {
       key: binding.key,
       commandId,
@@ -663,6 +651,7 @@ export function useChatInputDraftPersistence(
           target: { ...target, sessionId },
           purgeIndex,
           text,
+          submission,
           ...content,
         }),
       onCliNoResponse: (sessionId) => {

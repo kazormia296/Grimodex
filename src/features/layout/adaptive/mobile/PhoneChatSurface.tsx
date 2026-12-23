@@ -11,8 +11,10 @@ import {
   subscribeCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import {
+  draftScopeSlot,
   putChatInputReturn,
   receiveChatInputReturns,
+  stageReturnedDraft,
   subscribeChatInputReturns,
   textDraft,
 } from "@/features/chat/chatInputReturns";
@@ -84,7 +86,9 @@ export function PhoneChatSurface({
   const { t } = useTranslation();
   const [draft, updateDraft] = useState("");
   const current = useRef("");
+  const submission = useRef<symbol | undefined>(undefined);
   const setDraft = (text: string) => {
+    submission.current = undefined;
     current.current = text;
     updateDraft(text);
   };
@@ -97,6 +101,7 @@ export function PhoneChatSurface({
   const returned = useRef<ChatInputDraftContent | null>(null);
   const keepReturn = useRef<(content: ChatInputDraftContent) => void>(() => {});
   const submitting = useRef(false);
+  const undoPageHide = useRef<(() => void) | undefined>(undefined);
   const receive = useRef<() => void>(() => {});
   const workspacePath = useSyncExternalStore(
     subscribeCurrentWorkspaceIdentity,
@@ -104,6 +109,23 @@ export function PhoneChatSurface({
   );
   const projectId =
     useChatStore((s) => s.activeProjectId) ?? getCurrentProjectId();
+  const scopeSlot = useChatStore((s) =>
+    activeSessionId
+      ? ""
+      : draftScopeSlot(s.chatScope, s.activeSceneId, s.scopeAnchorId),
+  );
+  useEffect(() => {
+    if (hideComposer) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        useChatStore.getState().isRateLimitRetryPending
+      )
+        getActiveTurnStopper()?.stop();
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [hideComposer]);
   useEffect(() => {
     if (!activeSessionId || current.current) return;
     const key = chatInputDraftKey({
@@ -116,12 +138,12 @@ export function PhoneChatSurface({
     pending.current.delete(key);
   }, [activeSessionId, projectId, workspacePath]);
   useLayoutEffect(() => {
-    if (!activeSessionId || !workspacePath || hideComposer) return;
+    if (!workspacePath || hideComposer) return;
     const target = {
       workspacePath,
       projectId,
       sessionId: activeSessionId,
-      scopeSlot: "",
+      scopeSlot,
     };
     const key = chatInputDraftKey(target);
     const purgeIndex = getChatInputDraftPurges().length;
@@ -129,9 +151,9 @@ export function PhoneChatSurface({
     keepReturn.current = (content) => {
       keptDraft.current?.rollback();
       returned.current = content;
-      const stored = stageChatInputDraft(binding, content);
-      keptDraft.current = typeof stored === "string" ? null : stored;
+      keptDraft.current = stageReturnedDraft(binding, content) ?? null;
     };
+    if (returned.current) keepReturn.current(returned.current);
     const take = (mode?: "pagehide") => {
       const chat = useChatStore.getState();
       if (
@@ -140,15 +162,18 @@ export function PhoneChatSurface({
         getCurrentWorkspaceIdentity()?.path !== workspacePath
       )
         return;
-      receiveChatInputReturns({
+      // 操作が続く場合は、終了用に合成した一時稿を取り込みの前に戻す。
+      undoPageHide.current?.();
+      undoPageHide.current = receiveChatInputReturns({
         key,
         mode,
-        phone: true,
+        phone: { ownsDraft: keptDraft.current?.isStored() ?? false },
         busy: submitting.current,
         read: () =>
           current.current
             ? {
                 text: current.current,
+                submission: submission.current,
                 ...(returned.current ?? textDraft(current.current)),
               }
             : null,
@@ -166,7 +191,21 @@ export function PhoneChatSurface({
       unsubscribe();
       window.removeEventListener("pagehide", onPageHide);
       receive.current = () => {};
+      undoPageHide.current = undefined;
       if (!returned.current) return;
+      const chat = useChatStore.getState();
+      const cleared =
+        chat.activeSessionId === null &&
+        isChatInputDraftPurged(target, purgeIndex) &&
+        !isChatInputDraftPurged(target, Number.MAX_SAFE_INTEGER);
+      const created =
+        !activeSessionId && submitting.current && chat.activeSessionId;
+      if (
+        (cleared || created) &&
+        chat.activeProjectId === projectId &&
+        getCurrentWorkspaceIdentity()?.path === workspacePath
+      )
+        return;
       putChatInputReturn({
         target,
         purgeIndex,
@@ -174,11 +213,11 @@ export function PhoneChatSurface({
         ...returned.current,
         staged: keptDraft.current ?? undefined,
       });
+      setDraft("");
       returned.current = null;
       keptDraft.current = null;
-      setDraft("");
     };
-  }, [activeSessionId, projectId, workspacePath, hideComposer]);
+  }, [activeSessionId, projectId, workspacePath, scopeSlot, hideComposer]);
   const disabledHintId = useId();
   const showSessionControls =
     sessions.length > 0 ||
@@ -193,6 +232,8 @@ export function PhoneChatSurface({
     if (!text || interactionDisabled || sendDisabled || submitting.current)
       return;
     submitting.current = true;
+    const sent = Symbol();
+    submission.current = sent;
     const cancelled = useChatStore.getState().cancelRateLimitRetry();
     const purgeIndex = getChatInputDraftPurges().length;
     let accepted = false;
@@ -203,6 +244,8 @@ export function PhoneChatSurface({
     const accept = () => {
       if (accepted) return;
       accepted = true;
+      undoPageHide.current?.();
+      undoPageHide.current = undefined;
       if (current.current === draft) {
         setDraft("");
         returned.current = null;
@@ -260,6 +303,7 @@ export function PhoneChatSurface({
         target: { workspacePath, projectId, sessionId, scopeSlot: "" },
         purgeIndex,
         text: returnAs?.text ?? draft,
+        submission: sent,
       });
     });
     void Promise.resolve(send).then(done, done);
@@ -359,13 +403,6 @@ export function PhoneChatSurface({
             aria-label={t("mobileWorkspace.surfaces.ai.message")}
             aria-describedby={disabledHint ? disabledHintId : undefined}
             value={draft}
-            onKeyDown={(event) => {
-              if (
-                event.key === "Escape" &&
-                useChatStore.getState().isRateLimitRetryPending
-              )
-                getActiveTurnStopper()?.stop();
-            }}
             onChange={(event) => {
               keptDraft.current?.rollback();
               keptDraft.current = null;

@@ -245,8 +245,8 @@ export function createChatTurnStoreActions(
         scopeAnchorId,
         threadFocusOverride,
         capturedRagEnabled,
-        capturedMessages,
-        initialMessages,
+        capturedMessages: visiblePrevMessages,
+        initialMessages: prevMessages,
         replacementAssistantMessageId,
         agentModeForThisSend,
         turnAgentToolsSnapshot,
@@ -256,7 +256,9 @@ export function createChatTurnStoreActions(
         useAgentPath,
         publicWebSearchPath,
         turnRouteAuthorityKey,
-        webSearchConfigAtTurnStart,
+        // Web検索設定（ai.webSearch.* のドメイン制御と content cap）は public RAG
+        // にだけ渡す。private Agent では常に null。
+        webSearchConfigAtTurnStart: webSearchConfig,
         contextInputOverheadTokens,
         turnProjectId,
         preparationSeed,
@@ -361,6 +363,8 @@ export function createChatTurnStoreActions(
             isAiFeatureBlockedByPolicy("chat") ||
             isWriteRestrictedByLicense();
       const assertTurnAuthority = (): void => {
+        if (!transportStarted && options?._retryTurn?.current() === false)
+          sendControl.aborted = true;
         if (shouldAbortTurn()) {
           // Emit the specific user-facing reason once at the transport boundary.
           blockIfPolicyOff("chat");
@@ -427,8 +431,6 @@ export function createChatTurnStoreActions(
       };
       const preserveFailedCaptureCancellation = (error: unknown): void =>
         captureTurn.preserveFailedCancellation(error, removeOwnedTurnMessages);
-      const prevMessages = initialMessages;
-      const visiblePrevMessages = capturedMessages;
       // Guard concurrent sends before tokenizer initialization yields control.
       set({
         messages: [...visiblePrevMessages, userMsg, assistantMsg],
@@ -937,9 +939,6 @@ export function createChatTurnStoreActions(
           });
           // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
           const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
-          // Web検索設定（ai.webSearch.* のドメイン制御と content cap）は public RAG
-          // にだけ渡す。private Agent では常に null。
-          const webSearchConfig = webSearchConfigAtTurnStart;
           let parentInputTokenDrift = createInputTokenDriftTotals();
           const agentTextBatcher = createAgentTextBatcher((text) => {
             if (!isCurrentTurn() || sendControl.aborted) return;
@@ -2239,6 +2238,7 @@ export function createChatTurnStoreActions(
           retry?.release();
           return;
         }
+        retry?.notPreserved();
         if (
           shouldAbortTurn() &&
           !(e instanceof ChatTurnPersistenceError) &&
