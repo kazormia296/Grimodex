@@ -2775,7 +2775,9 @@
       "backfillRunning": "Estimating… ({{done}}/{{total}})",
       "backfillNone": "No surfaces need estimation",
       "backfillDone": "Registered {{count}} readings",
-      "backfillFailed": "Bulk reading estimation failed"
+      "backfillPartial": "Added {{count}} readings. {{failed}} could not be saved. Running it again may save them.",
+      "backfillFailed": "Bulk reading estimation failed",
+      "backfillInterrupted": "Failed to add readings ({{count}} were already added)."
     },
     "mentions": {
       "sourceChat": "Source chat: {{title}}"
@@ -5553,6 +5555,9 @@
     "modelLabel": "Model",
     "loadModels": "Load models",
     "connected": "Connected"
+  },
+  "aiVisibility": {
+    "unconfirmed": "Grimodex could not confirm what can be shared with the AI, so nothing was sent. Start the generation again from the beginning. If this keeps happening, reopen the project."
   },
   "aiTree": {
     "scaffoldTitle": "Generate outline with AI",

@@ -3,6 +3,7 @@ import path from "node:path";
 import { assert, expect, it } from "vitest";
 
 const repoRoot = path.resolve(__dirname, "..", "..");
+const codexSummaryLines = "src/features/codex/context/codexSummaryLines.ts";
 const codexEntryTools = "electron/shared/readDomain/core/codexEntryTools.ts";
 const codexTools = "electron/shared/readDomain/core/codexTools.ts";
 const codexVisibility = "electron/shared/readDomain/core/codexVisibility.ts";
@@ -178,9 +179,10 @@ const routes = [
     id: "B2",
     surface: "feature",
     files: [
+      { path: codexSummaryLines, anchor: "buildCodexSummaries" },
       {
-        path: "src/features/editor/inlineAi/inlineAiContext.ts",
-        anchor: "buildCodexSummaries",
+        path: "src/features/codex/context/codexExclusionCheck.ts",
+        anchor: "confirmCodexSummaries",
       },
     ],
     registryIds: ["inline_ai_stream", "ab_inline"],
@@ -193,6 +195,7 @@ const routes = [
         path: "src/features/editor/beat/buildBeatContext.ts",
         anchor: "buildBeatCodexSummaries",
       },
+      { path: codexSummaryLines, anchor: "buildCodexSummaries" },
     ],
     registryIds: ["beat_generation", "beat_alternative"],
   },

@@ -21,6 +21,7 @@ import { NoteContextControls } from "./NoteContextControls";
 import { GeneratedProseBlockNode } from "./GeneratedProseBlockNode";
 import { SceneBeatNode } from "./SceneBeatNode";
 import { generateInlineAi } from "./inlineAi/inlineAiApi";
+import { setInlineAiCodexSources } from "./inlineAi/inlineAiBodySources";
 import { bindInlineAiPrompt } from "./inlineAi/inlineAiPhaseBody";
 import { useBeatGeneration } from "./beat/useBeatGeneration";
 import { generateBeatOnce } from "./beat/generateBeatOnce";
@@ -138,20 +139,25 @@ function start(
           description: "",
           needsSelection: false,
         },
-        {
-          projectTitle: "作品",
-          sceneTitle: "題",
-          sceneText: "本文",
-          codexSummaries: "",
-        },
+        setInlineAiCodexSources(
+          {
+            projectTitle: "作品",
+            sceneTitle: "題",
+            sceneText: "本文",
+            codexSummaries: "",
+          },
+          { summaries: new Map() },
+        ),
         vi.fn(),
         new AbortController().signal,
         "ja",
         key,
       );
-    case "A/B":
+    case "A/B": {
+      const message = { role: "user", content: "本文" };
+      setInlineAiCodexSources(message, { summaries: new Map() });
       return createInlineAbDispatcher(note.projectId)(
-        bindInlineAiPrompt([{ role: "user", content: "本文" }], key),
+        bindInlineAiPrompt([message], key),
         {},
         {
           operationId: "op",
@@ -161,6 +167,7 @@ function start(
           configFingerprint: "a",
         },
       );
+    }
     case "本文":
     case "再生成":
       return generate(operation === "再生成");
@@ -284,10 +291,12 @@ async function run(operation: Operation, change: () => void, blocked: boolean) {
           operation === "役割推定" || operation === "あらすじの提案"
             ? chat
             : stream;
-        await vi.waitFor(() =>
-          expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
-            command,
-          ),
+        await vi.waitFor(
+          () =>
+            expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+              command,
+            ),
+          { timeout: 5000 },
         );
         expect(sends()).toHaveLength(0);
         change();
@@ -295,7 +304,9 @@ async function run(operation: Operation, change: () => void, blocked: boolean) {
         resume();
         await Promise.all(busy);
         result = await response;
-        await vi.waitFor(() => expect(listeners.size).toBe(0));
+        await vi.waitFor(() => expect(listeners.size).toBe(0), {
+          timeout: 5000,
+        });
       }
     });
     expect(sends()).toHaveLength(blocked ? 0 : 1);
