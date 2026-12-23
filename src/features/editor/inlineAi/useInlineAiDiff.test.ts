@@ -40,6 +40,10 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { DocumentKey } from "../document/documentKey";
 import { generateInlineAi } from "./inlineAiApi";
+import {
+  addInlineAiBodySources,
+  readInlineAiBodySources,
+} from "./inlineAiBodySources";
 import { useInlineAiDiff } from "./useInlineAiDiff";
 import { useInlineAiStore } from "./inlineAiStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -403,6 +407,163 @@ describe("useInlineAiDiff", () => {
       }
     },
   );
+
+  describe("再試行", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.mocked(generateInlineAi).mockReset();
+    });
+
+    async function start(outcome: "照合" | "提供元" | "成功" = "照合") {
+      const editor = makeEditor("<p>本文</p>");
+      editor.commands.setTextSelection({ from: 1, to: 2 });
+      const projection = {
+        keyRef: { current: "scene-1" },
+        readyRef: { current: true },
+      };
+      const { result, unmount } = renderHook(() =>
+        useInlineAiDiff(editor, null, projection),
+      );
+      hookUnmounts.push(unmount);
+      const command = getInlineAiCommands().find((cmd) => cmd.id === "tone")!;
+      const context = {
+        projectTitle: "",
+        sceneTitle: "",
+        sceneText: "本文",
+        selectedText: "本",
+        codexSummaries: "",
+        arg: "丁寧に",
+      };
+      let resume!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const build = vi.fn(async () => {
+        const { from, to } = editor.state.selection;
+        const selectedText =
+          from === to ? undefined : editor.state.doc.textBetween(from, to);
+        await pending;
+        return { ...context, selectedText };
+      });
+      const send = vi
+        .mocked(generateInlineAi)
+        .mockImplementation(async (_command, _context, onChunk) => {
+          onChunk("生成文");
+          return {
+            text: "生成文",
+            model: "test",
+            stopReason: "end_turn",
+            promptText: "",
+          };
+        });
+      if (outcome !== "成功") {
+        send.mockRejectedValueOnce(
+          Object.assign(new Error(outcome), {
+            aiVisibilityUnconfirmed: outcome === "照合",
+          }),
+        );
+      }
+      await result.current.generate(command, context, undefined, {
+        projectId: useTreeStore.getState().projectId,
+        build,
+      });
+      send.mockClear();
+      vi.useFakeTimers();
+      const finish = async (...retries: Promise<void>[]) => {
+        resume();
+        await Promise.all(retries);
+        await vi.advanceTimersByTimeAsync(50);
+      };
+      return {
+        editor,
+        projection,
+        command,
+        context,
+        build,
+        send,
+        finish,
+        ...result.current,
+      };
+    }
+
+    describe.each(["却下", "場面の移動"])("%s", (action) => {
+      it("組み直しの間に却下・場面の移動があれば、先の生成を挿し込まず、送らない", async () => {
+        const { editor, projection, build, retry, reject, send, finish } =
+          await start();
+        const pending = retry();
+        if (action === "却下") reject();
+        else projection.keyRef.current = "scene-2";
+        await finish(pending);
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(send).not.toHaveBeenCalled();
+        expect(getText(editor)).toBe("本文");
+      });
+    });
+
+    it("組み直しの間に連打されても、送信は 1 回だけ", async () => {
+      const { command, context, build, retry, send, finish } = await start();
+      const source = { entryId: "entry", phaseId: "phase" };
+      addInlineAiBodySources(context, [source]);
+      await finish(retry(), retry());
+      expect(build).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledTimes(1);
+      const [sentCommand, sentContext] = send.mock.calls[0];
+      expect(sentCommand).toBe(command);
+      expect(sentContext).toBe(await build.mock.results[0].value);
+      expect(readInlineAiBodySources(sentContext)).toContainEqual(source);
+    });
+
+    it("止まった時に選択があった生成は、選択が無くなっていたら組み直しても送らない", async () => {
+      const { editor, build, retry, send, finish } = await start();
+      editor.commands.setTextSelection(1);
+      await finish(retry());
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(useInlineAiStore.getState().status).toBe("error");
+    });
+
+    it("プロジェクトが変わったら、組み直さずに送らない", async () => {
+      const { build, retry, send, finish } = await start();
+      useTreeStore.setState({ projectId: "project-2" });
+      await finish(retry());
+      expect(build).toHaveBeenCalledTimes(0);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    describe.each(["本文", "選択"])("%s", (change) => {
+      it("組み直しの間に本文・選択が変わったら送らない", async () => {
+        const { editor, build, retry, send, finish } = await start();
+        const pending = retry();
+        if (change === "本文") {
+          editor.view.dispatch(
+            editor.state.tr
+              .insertText("追記", 3)
+              .setMeta("addToHistory", false),
+          );
+        } else editor.commands.setTextSelection({ from: 2, to: 3 });
+        await finish(pending);
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(send).not.toHaveBeenCalled();
+        expect(useInlineAiStore.getState().status).toBe("error");
+      });
+    });
+
+    it("提供元の失敗の後の再試行は、控えた文脈のまま送る", async () => {
+      const { context, build, retry, send, finish } = await start("提供元");
+      await finish(retry());
+      expect(build).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][1]).toBe(context);
+    });
+
+    it("照合で止まっていない再試行は、組み直さず控えた文脈で送る", async () => {
+      const { context, build, retry, send, finish } = await start("成功");
+      await finish(retry());
+      expect(build).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][1]).toBe(context);
+    });
+  });
 
   it("公開 Phase を hidden に変えた後は再試行で保持済み本文を送らない", async () => {
     const editor = makeEditor("<p>Phase body</p>");

@@ -11,6 +11,7 @@ import {
   hasPendingOrFailedAutoSaveForDocument,
   useAutoSave,
 } from "@/hooks/useAutoSave";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { toast } from "sonner";
 import {
@@ -143,6 +144,50 @@ describe("split inline-AI start", () => {
     expect(useInlineAiStore.getState().status).toBe("generating");
     expect(save).not.toHaveBeenCalled();
     await generation;
+  });
+
+  it("分割で、今の選択が控えた範囲と違えば送らない", async () => {
+    const { editor } = openPane();
+    openPane();
+    const hook = renderHook(() => useInlineAiDiff(editor, 0, undefined, key));
+    cleanup.push(hook.unmount);
+    editor.commands.setTextSelection({ from: 1, to: 2 });
+    const context = {
+      projectTitle: "",
+      sceneTitle: "",
+      sceneText: "本文",
+      selectedText: "本",
+      codexSummaries: "",
+    };
+    const build = vi.fn(async () => ({ ...context, selectedText: "文" }));
+    await hook.result.current.generate(
+      {
+        id: "rewrite",
+        label: "Rewrite",
+        description: "",
+        mode: "replace",
+        needsSelection: true,
+      },
+      context,
+      undefined,
+      { projectId: useTreeStore.getState().projectId, build },
+    );
+    const { sessionId, setError } = useInlineAiStore.getState();
+    setError("確認", "ai-visibility-unconfirmed");
+    editor.commands.setTextSelection({ from: 2, to: 3 });
+    vi.useFakeTimers();
+    try {
+      await hook.result.current.retry();
+      await vi.advanceTimersByTimeAsync(50);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(build).toHaveBeenCalledTimes(1);
+    expect(sessionId).not.toBeNull();
+    expect(useInlineAiStore.getState()).toMatchObject({
+      status: "error",
+      sessionId,
+    });
   });
 
   it("generates and retries across foreshadow version refreshes", async () => {

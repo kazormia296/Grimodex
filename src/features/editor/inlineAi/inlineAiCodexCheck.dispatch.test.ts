@@ -289,6 +289,91 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+async function startWithRebuild(excludeBeforeSend = true) {
+  const projection = {
+    keyRef: { current: "scene" },
+    readyRef: { current: true },
+    documentKeyRef: { current: key },
+  };
+  const { result } = renderHook(() =>
+    useInlineAiDiff(editor, null, projection),
+  );
+  const context = await build();
+  const rebuild = { projectId: "project", build: vi.fn(() => build()) };
+  if (excludeBeforeSend) exclude("基本設定");
+  await act(() =>
+    result.current.generate(command, context, undefined, rebuild),
+  );
+  const retry = async () => {
+    vi.useFakeTimers();
+    await act(async () => {
+      await result.current.retry();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    vi.useRealTimers();
+    await vi.waitUntil(() => {
+      const { status } = useInlineAiStore.getState();
+      return status === "diffShown" || status === "error";
+    });
+  };
+  return { rebuild, retry };
+}
+
+it("照合で止まった生成の再試行は、設定を変えた後の文脈で送る", async () => {
+  const { rebuild, retry } = await startWithRebuild();
+  await retry();
+  expect(rebuild.build).toHaveBeenCalledTimes(1);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).not.toContain(kagari.summary);
+  expect(sent[0]).toContain(minato.summary);
+  expect(useInlineAiStore.getState().status).toBe("diffShown");
+});
+
+it("組み直した文脈も送信時の照合を通り、止まれば同じ種類で止まり ↺ が再び出る", async () => {
+  const { rebuild, retry } = await startWithRebuild();
+  const firstSession = useInlineAiStore.getState().sessionId;
+  rebuild.build.mockImplementationOnce(async () => {
+    const context = await build();
+    rows[1] = { ...minato, contextMode: "hidden" };
+    updateStore();
+    return context;
+  });
+  await retry();
+  expect(rebuild.build).toHaveBeenCalledTimes(1);
+  expectBlocked();
+  expect(useInlineAiStore.getState().sessionId).not.toBe(firstSession);
+  expect(useInlineAiStore.getState().errorKind).toBe(
+    "ai-visibility-unconfirmed",
+  );
+  render(
+    createElement(InlineAIToolbar, {
+      editor,
+      isOwner: true,
+      anchorRef: { current: document.body },
+      onAccept: vi.fn(),
+      onReject: vi.fn(),
+      onRetry: retry,
+    }),
+  );
+  expect(screen.getByRole("button", { name: /↺/ })).toBeTruthy();
+});
+
+it("照合で止まっていない再試行の後に照合で止まっても、次の再試行は組み直す", async () => {
+  const { rebuild, retry } = await startWithRebuild(false);
+  exclude("基本設定");
+  await retry();
+  const firstRetry = useInlineAiStore.getState();
+  const firstBuilds = rebuild.build.mock.calls.length;
+  await retry();
+  expect(rebuild.build).toHaveBeenCalledTimes(1);
+  expect(firstBuilds).toBe(0);
+  expect(firstRetry.errorKind).toBe("ai-visibility-unconfirmed");
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toContain(kagari.summary);
+  expect(sent[1]).not.toContain(kagari.summary);
+  expect(sent[1]).toContain(minato.summary);
+});
+
 it.each(["基本設定", "Phase", "DB", "編集", "除外の解除"])(
   "再試行は送る時点の公開の設定で扱う（%s）",
   async (mode) => {

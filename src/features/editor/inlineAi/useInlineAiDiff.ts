@@ -8,6 +8,7 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
 import type { AutoSave } from "@/hooks/useAutoSave";
+import { debugLog, errorDetail } from "@/lib/debugLog";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { isBeatStreaming } from "../beat/insertBeatStream";
@@ -19,6 +20,7 @@ import {
   createInlineAIDiffPlugin,
 } from "./InlineAIDiffPlugin";
 import { generateInlineAi } from "./inlineAiApi";
+import { inheritInlineAiBodySources } from "./inlineAiBodySources";
 import {
   assertInlineAiNoteCanSend,
   assertInlineAiPhaseBodyCanSend,
@@ -49,6 +51,7 @@ import {
 } from "./prepareSplitInlineAi";
 import {
   captureEditorSendSnapshot,
+  isEditorSendSnapshotCurrent,
   requestInlineAiAttention,
   type EditorSendSnapshot,
 } from "./sendWhenFresh";
@@ -1000,12 +1003,61 @@ export function useInlineAiDiff(
     ) {
       return;
     }
+    const { rebuild, splitSnapshot } = lastCall;
+    let context = lastCall.context;
+    const snapshot =
+      state.errorKind === "ai-visibility-unconfirmed" && rebuild
+        ? captureEditorSendSnapshot(editor)
+        : null;
+    const isRebuildCurrent = () =>
+      !snapshot ||
+      (currentEditor.current === editor &&
+        !editor.isDestroyed &&
+        lastCallRef.current === lastCall &&
+        isProjectionWritable(projection) &&
+        useTreeStore.getState().projectId === rebuild?.projectId &&
+        isEditorSendSnapshotCurrent(editor, snapshot));
+    if (snapshot && rebuild) {
+      if (useTreeStore.getState().projectId !== rebuild.projectId) return;
+      try {
+        context = await rebuild.build();
+      } catch (error) {
+        debugLog.warn(
+          "inline-ai",
+          "インライン AI の context の作成または送信に失敗した",
+          errorDetail(error),
+        );
+        return;
+      }
+      // 同じエラーを表示している間だけ、却下と次の生成へ進む。
+      const current = useInlineAiStore.getState();
+      if (
+        current.status !== "error" ||
+        current.sessionId !== lastCall.sessionId ||
+        !isSessionOwnedByEditor(editor, projection, projectionKey)
+      ) {
+        return;
+      }
+      const { from, to } = snapshot;
+      if (
+        !isRebuildCurrent() ||
+        (lastCall.context.selectedText !== undefined &&
+          (from === to || context.selectedText === undefined)) ||
+        (splitSnapshot &&
+          (from !== splitSnapshot.from || to !== splitSnapshot.to))
+      ) {
+        requestInlineAiAttention();
+        return;
+      }
+      inheritInlineAiBodySources(lastCall.context, context);
+    }
     reject();
     const splitRetry = needsSplitInlineAiPreparation(editor, splitSceneKey);
     const retryInput = splitRetry ? captureEditorSendSnapshot(editor) : null;
     setTimeout(() => {
       if (
         !isProjectionCurrent(projection, projectionKey) ||
+        !isRebuildCurrent() ||
         (retryInput &&
           (editor.isDestroyed ||
             !isSplitInlineAiSnapshotCurrent(editor, retryInput)))
@@ -1022,12 +1074,7 @@ export function useInlineAiDiff(
         if (splitRetry) notifySplitInlineAiFailure("busy");
         return;
       }
-      void generate(
-        lastCall.command,
-        lastCall.context,
-        lastCall.splitSnapshot,
-        lastCall.rebuild,
-      );
+      void generate(lastCall.command, context, splitSnapshot, rebuild);
     }, 50);
   }, [editor, generate, projection, reject, splitSceneKey]);
 
