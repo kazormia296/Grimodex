@@ -919,6 +919,7 @@ describe("legacy AI evidence collection", () => {
               subKind: "codex-entry",
               payload: payloadFor({
                 phases: [{ contentOverride: "phase-text-not-for-export" }],
+                readings: '{"霞":["かすみ"]}',
               }),
             },
           },

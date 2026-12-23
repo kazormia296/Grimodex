@@ -114,6 +114,7 @@ export interface CodexEntryPayload {
   summary: string | null;
   aliases: string | null; // schema は JSON 文字列で保持
   excludedAliases: string | null;
+  readings?: string | null;
   icon: string | null;
   notes: string | null;
   contextMode: string;
