@@ -151,76 +151,83 @@ describe.each([
         STREAM_COMMAND,
       );
       expect(recordAiUsage).not.toHaveBeenCalled();
-    });
+      // 手元の既定の期限は 5 秒で、送信の待ちと同じ長さになる。
+    }, 15_000);
 
   it.each([
     { name: "待機中に基本設定が非公開になると本文が送られない", hidden: true },
     { name: "基本設定が公開のままなら待機後に本文が送られる", hidden: false },
-  ])("$name", async ({ hidden }) => {
-    let releaseQueue!: () => void;
-    const occupied = new Promise<typeof RESPONSE>((resolve) => {
-      releaseQueue = () => resolve(RESPONSE);
-    });
-    const listeners = new Map<string, (payload: unknown) => void>();
-    const bridgeInvoke = vi.fn(async (command: string) => {
-      if (command === "busy_mutation") return occupied;
-      if (command === STREAM_COMMAND) {
-        listeners.get("inline-ai:stream-done")?.({
-          streamId: "execution",
-          stop_reason: "end_turn",
-          input_tokens: null,
-          output_tokens: null,
-        });
+  ])(
+    "$name",
+    async ({ hidden }) => {
+      let releaseQueue!: () => void;
+      const occupied = new Promise<typeof RESPONSE>((resolve) => {
+        releaseQueue = () => resolve(RESPONSE);
+      });
+      const listeners = new Map<string, (payload: unknown) => void>();
+      const bridgeInvoke = vi.fn(async (command: string) => {
+        if (command === "busy_mutation") return occupied;
+        if (command === STREAM_COMMAND) {
+          listeners.get("inline-ai:stream-done")?.({
+            streamId: "execution",
+            stop_reason: "end_turn",
+            input_tokens: null,
+            output_tokens: null,
+          });
+        }
+        return RESPONSE;
+      });
+      vi.stubGlobal("grimodex", {
+        shell: "electron",
+        invoke: bridgeInvoke,
+        listen: (event: string, listener: (payload: unknown) => void) => {
+          listeners.set(event, listener);
+          return () => listeners.delete(event);
+        },
+      });
+      const busy = Array.from({ length: 4 }, () => invoke("busy_mutation"));
+      const result = start().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      try {
+        await vi.waitFor(
+          () =>
+            expect(
+              vi.mocked(invoke).mock.calls.map(([command]) => command),
+            ).toContain(STREAM_COMMAND),
+          { timeout: 5_000 },
+        );
+        expect(bridgeInvoke).not.toHaveBeenCalledWith(
+          STREAM_COMMAND,
+          expect.anything(),
+        );
+        if (hidden) setBaseMode("hidden");
+      } finally {
+        releaseQueue();
+        await Promise.all([...busy, result]);
       }
-      return RESPONSE;
-    });
-    vi.stubGlobal("grimodex", {
-      shell: "electron",
-      invoke: bridgeInvoke,
-      listen: (event: string, listener: (payload: unknown) => void) => {
-        listeners.set(event, listener);
-        return () => listeners.delete(event);
-      },
-    });
-    const busy = Array.from({ length: 4 }, () => invoke("busy_mutation"));
-    const result = start().then(
-      () => null,
-      (error: unknown) => error,
-    );
-    try {
-      await vi.waitFor(() =>
-        expect(
-          vi.mocked(invoke).mock.calls.map(([command]) => command),
-        ).toContain(STREAM_COMMAND),
-      );
-      expect(bridgeInvoke).not.toHaveBeenCalledWith(
-        STREAM_COMMAND,
-        expect.anything(),
-      );
-      if (hidden) setBaseMode("hidden");
-    } finally {
-      releaseQueue();
-      await Promise.all([...busy, result]);
-    }
-    if (hidden) {
-      expect(bridgeInvoke).not.toHaveBeenCalledWith(
-        STREAM_COMMAND,
-        expect.anything(),
-      );
-      expect(await result).toBeInstanceOf(InlineAiPhaseBodyBlockedError);
-    } else {
-      expect(bridgeInvoke).toHaveBeenCalledWith(
-        STREAM_COMMAND,
-        expect.objectContaining({
-          messages: expect.arrayContaining([
-            expect.objectContaining({
-              content: expect.stringContaining("本文"),
-            }),
-          ]),
-        }),
-      );
-      expect(await result).toBeNull();
-    }
-    expect(listeners.size).toBe(0);
-  });
+      if (hidden) {
+        expect(bridgeInvoke).not.toHaveBeenCalledWith(
+          STREAM_COMMAND,
+          expect.anything(),
+        );
+        expect(await result).toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+      } else {
+        expect(bridgeInvoke).toHaveBeenCalledWith(
+          STREAM_COMMAND,
+          expect.objectContaining({
+            messages: expect.arrayContaining([
+              expect.objectContaining({
+                content: expect.stringContaining("本文"),
+              }),
+            ]),
+          }),
+        );
+        expect(await result).toBeNull();
+      }
+      expect(listeners.size).toBe(0);
+    },
+    15_000,
+  );
 });
