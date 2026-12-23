@@ -145,7 +145,7 @@ export const createResumeFixture: CreateResumeFixture = (
       const ack: ResumeAck = { deadlineAt: performance.now() + 5000 };
       const port: Pick<
         Reader["port"],
-        "claim" | "adoptResume" | "interruptClaim"
+        "claim" | "adoptResume" | "setResumeSendTargets" | "interruptClaim"
       > = {
         claim: async () => {
           view.status = pending ? "waiting_approval" : "running";
@@ -157,9 +157,19 @@ export const createResumeFixture: CreateResumeFixture = (
           adoptedCalls = saved.adoptedCreateIds ?? [];
           ack.approval = input.approval;
         },
+        setResumeSendTargets(runId, targets, binding) {
+          if (
+            !adopted ||
+            runId !== scope.runId ||
+            binding !== "workspace" ||
+            !targets.updateTargetIds.length
+          )
+            throw new Error("再開の送信対象が一致しません");
+        },
         interruptClaim: async () => {},
       };
       const reader = {
+        binding: "workspace",
         check: () => {},
         context: { callerIdentity: { senderId: 1 } },
         port,

@@ -1243,7 +1243,7 @@ const createFolder = {
 const rename = { op: "rename", nodeId: "note", title: "改名" };
 
 async function treeFixture(
-  ops: unknown[],
+  ops: unknown,
   executionState: "pending" | "failed" | "committed",
   approval: Parameters<typeof endedWriteFixture>[1],
 ) {
@@ -1281,6 +1281,75 @@ async function treeFixture(
   );
   return { f, input, db };
 }
+
+it.each([
+  ["tmp", [{ ...rename, nodeId: "tmp:1" }]],
+  ["欠落", [{ ...rename, nodeId: "missing" }]],
+  ["不正な ops", "invalid"],
+  ["不正な要素", [null, {}]],
+  ["未知の操作", [{ op: "unknown", nodeId: "note" }]],
+] as const)(
+  "木の引数 %s は失敗結果が保存されている時だけ続ける",
+  async (_, ops) => {
+    const { f } = await treeFixture(ops, "failed", "approved");
+    await checkWriteResume(f, "検証不能", Buffer.alloc(0));
+    await f.saveError();
+    await expect(f.resume()).resolves.toMatchObject({ status: "claimed" });
+  },
+);
+
+it.each(["rename", "move", "unknown"])(
+  "木の引数 失敗結果が保存済みでも %s の nodeId が生きた非公開メモなら止める",
+  async (op) => {
+    const { f } = await treeFixture(
+      [null, { op, nodeId: "other" }],
+      "failed",
+      "approved",
+    );
+    await f.saveError();
+    await checkWriteResume(f, "非公開", Buffer.alloc(0));
+  },
+);
+
+it.each(["folder", "scene"])(
+  "木の引数 archived の %s の改名をそのまま送る",
+  async (type) => {
+    const { f, input, db } = await treeFixture(
+      [rename],
+      "committed",
+      "approved",
+    );
+    db.prepare(
+      "UPDATE tree_nodes SET node_type = ?, archived_at = 'now' WHERE id = 'note'",
+    ).run(type);
+    await checkWriteResume(
+      f,
+      "公開",
+      expectedSend(treeTool, input, ja.alreadyExecuted, false),
+    );
+  },
+);
+
+it.each(["単独", "非公開メモと混在", "作成記録の欠落と混在"])(
+  "木の引数 改名先の行が無い時は非公開を優先する：%s",
+  async (which) => {
+    const ops =
+      which === "単独" ? [rename] : [rename, { ...rename, nodeId: "other" }];
+    const { f, db } = await treeFixture(
+      which === "作成記録の欠落と混在" ? [...ops, createNote] : ops,
+      "committed",
+      "approved",
+    );
+    db.exec(
+      "DELETE FROM tree_nodes WHERE id = 'note'; DELETE FROM undo_journal",
+    );
+    await checkWriteResume(
+      f,
+      which === "単独" ? "検証不能" : "非公開",
+      Buffer.alloc(0),
+    );
+  },
+);
 
 for (const [op, action, state, approval, text] of [
   ["create", "fixed_executed", "committed", "approved", ja.alreadyExecuted],

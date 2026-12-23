@@ -19,13 +19,18 @@ import { readAgentRunInteractionStates } from "./agentRunInteractions.js";
 import {
   readInterruptedOrigin,
   readPersistence,
+  timedRunReader,
   unavailable,
   type Reader,
   type RunView,
 } from "./agentRunInterrupted.js";
 import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
 import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
-import type { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import type {
+  assembleBatchResume,
+  ResumeSendTargets,
+} from "./agentRunResumeAssemble.js";
+import type { readResumeCurrent } from "./agentRunResumeNow.js";
 import {
   matchFixedTextLocale,
   toBatchFixedTexts,
@@ -92,6 +97,54 @@ export async function readBatchResumeStatus(
   return result.kind === "candidate";
 }
 
+async function readCurrent(
+  reader: Pick<Reader, "read" | "check">,
+  backend: Pick<Backend, "dbExecute">,
+  identity: unknown,
+  input: Parameters<typeof readResumeCurrent>[1],
+) {
+  return (await import("./agentRunResumeNow.js")).readResumeCurrent(
+    {
+      identity,
+      dbExecute: (...args) => reader.read(() => backend.dbExecute(...args)),
+      read: async (start) => {
+        reader.check();
+        try {
+          return await start();
+        } finally {
+          reader.check();
+        }
+      },
+    },
+    input,
+  );
+}
+
+export async function recheckResumeSend(
+  backend: Pick<Backend, "dbExecute">,
+  identity: unknown,
+  checkCurrent: () => void,
+  projectId: string,
+  { anchorSceneId, updateTargetIds, treeTargets }: ResumeSendTargets,
+) {
+  const reader = timedRunReader(checkCurrent);
+  const { judgeResumeSnapshot } = await import("./agentRunResumeAssemble.js");
+  const exposure = {
+    anchorSceneId,
+    updateTargetIds,
+    complete: true,
+    items: [],
+  };
+  const snapshot = await readCurrent(reader, backend, identity, {
+    projectId,
+    exposure,
+    treeTargets,
+    basis: [],
+  });
+  reader.check();
+  return judgeResumeSnapshot(exposure, snapshot, treeTargets).kind;
+}
+
 async function readCandidate(
   reader: Reader,
   request: Omit<Request, "fixedTexts">,
@@ -153,23 +206,8 @@ async function readCandidate(
     await import("./agentRunResumeAssemble.js");
   const assembled = await assemble(
     {
-      readCurrent: async (input) =>
-        (await import("./agentRunResumeNow.js")).readResumeCurrent(
-          {
-            identity: reader.context.callerIdentity,
-            dbExecute: (...args) =>
-              reader.read(() => backend.dbExecute(...args)),
-            read: async (start) => {
-              reader.check();
-              try {
-                return await start();
-              } finally {
-                reader.check();
-              }
-            },
-          },
-          input,
-        ),
+      readCurrent: (input) =>
+        readCurrent(reader, backend, reader.context.callerIdentity, input),
       readInteractionStates: async () =>
         (interactionStateOf = await readAgentRunInteractionStates(
           {
@@ -225,6 +263,7 @@ async function readCandidate(
     pending: [view.pendingId, view.pendingVersion] as const,
     digest,
     batch: assembled.batch,
+    sendTargets: assembled.sendTargets,
     adoptedCreateIds: assembled.adoptedCreateIds,
     hasReissueCard: assembled.hasReissueCard,
     reissueCardToolCallId: assembled.reissueCardToolCallId,

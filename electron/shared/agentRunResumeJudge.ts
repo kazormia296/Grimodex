@@ -199,8 +199,14 @@ export function judgeResume(
       sceneTimeIndex,
       resolutionMode,
     });
-    if (updateTargetIds.some((id) => visibility.hidden.has(id)))
-      return { kind: "blocked_hidden" };
+    for (const id of updateTargetIds) {
+      const entry = entries.get(id);
+      if (
+        visibility.hidden.has(id) ||
+        (entry && isCodexContextModeHiddenFromAi(entry.contextMode))
+      )
+        return { kind: "blocked_hidden" };
+    }
     const anchorUnresolvable =
       visibility.anchor.kind !== "scene" ||
       !sceneTimeIndex.readingOrder.has(visibility.anchor.sceneId);

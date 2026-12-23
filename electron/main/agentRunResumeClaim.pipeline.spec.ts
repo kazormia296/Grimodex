@@ -393,6 +393,7 @@ async function openRunFixture({
   recordRejectedResult = false,
   responseSource,
   aiOwnedTitle = false,
+  sceneId = null,
   writeOnly = false,
 }: {
   withLedger?: boolean;
@@ -404,6 +405,7 @@ async function openRunFixture({
   responseSource?: "legacy" | "approval";
   /** AI が書ける伏線にする。既存の値がある項目は、権限の行が無いと人の項目として拒まれる。 */
   aiOwnedTitle?: boolean;
+  sceneId?: string | null;
   /** 書き込み 1 件だけの応答にする（固定の結果だけで応答が揃う）。 */
   writeOnly?: boolean;
 } = {}) {
@@ -497,8 +499,8 @@ async function openRunFixture({
       userCreatedAt: "2026-12-03T03:00:00.000Z",
       assistantCreatedAt: "2026-12-03T03:00:00.001Z",
       turn: {
-        activeSceneId: null,
-        effectiveSceneId: null,
+        activeSceneId: sceneId,
+        effectiveSceneId: sceneId,
         mentionedSceneIds: [],
         mentionedCodexIds: [],
         commandInstruction: null,
@@ -770,10 +772,15 @@ function readFixtureApproval(f: RunFixture, call = writeCall) {
   );
 }
 
-async function approveFixtureWrite(f: RunFixture, call = writeCall) {
+async function approveFixtureWrite(
+  f: RunFixture,
+  call = writeCall,
+  whileWaiting?: () => unknown,
+) {
   const begin = f.invoke(AGENT_APPROVAL_BEGIN_COMMAND, call);
   const { projectId } = f.scope;
   const interactionId = await readFixtureApproval(f, call);
+  await whileWaiting?.();
   await expect(
     f.invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
       projectId,
@@ -1889,7 +1896,7 @@ async function closedCodexUpdate(
   const live = await openRunFixture({ responseSource: "approval" });
   const { projectId } = live.scope;
   const { id } = updateTool.input;
-  fixtureSql(live.file, {
+  await fixtureSql(live.file, {
     sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
     params: [id, projectId],
   });
@@ -1920,21 +1927,23 @@ async function closedCodexUpdate(
   const begin = live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, updateCall);
   const interactionId = await readFixtureApproval(live, updateCall);
   if (reason === "対象変更")
-    fixtureSql(live.file, {
+    await fixtureSql(live.file, {
       sql: "UPDATE codex_entries SET version = version + 1 WHERE project_id = ? AND id = ?",
       params: [projectId, id],
     });
   if (reason === "方針") {
     // 承認を押した後、許可を発行する直前の再検査で書込みとチャットを禁止する。
     const db = live.native.dbExecute.bind(live.native);
-    vi.spyOn(live.native, "dbExecute").mockImplementationOnce((...args) => {
-      expect(args[0]).toContain("SELECT ai_policy");
-      fixtureSql(live.file, {
-        sql: `UPDATE projects SET ai_policy = json_set(ai_policy, '$.toggles.knowledgeWrite', json('false'), '$.toggles.chat', json('false')) WHERE id = ?`,
-        params: [projectId],
-      });
-      return db(...args);
-    });
+    vi.spyOn(live.native, "dbExecute").mockImplementationOnce(
+      async (...args) => {
+        expect(args[0]).toContain("SELECT ai_policy");
+        await fixtureSql(live.file, {
+          sql: `UPDATE projects SET ai_policy = json_set(ai_policy, '$.toggles.knowledgeWrite', json('false'), '$.toggles.chat', json('false')) WHERE id = ?`,
+          params: [projectId],
+        });
+        return db(...args);
+      },
+    );
   }
   await expect(
     live.invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
@@ -1983,7 +1992,7 @@ it.each(["前", "後"])(
       value: { status: "blocked", reason: "ai_policy" },
     });
     expect(send).not.toHaveBeenCalled();
-    const after = f.snapshot();
+    const after = await f.snapshot();
     if (when === "前") {
       expect(after).toEqual({
         ...f.before,
@@ -2015,7 +2024,7 @@ it.each([
   async (reason, readTarget) => {
     const { f, send } = await closedCodexUpdate(reason, readTarget);
     expect((await f.readCandidate(f.request)).kind).toBe("candidate");
-    fixtureSql(f.file, {
+    await fixtureSql(f.file, {
       sql: "UPDATE codex_entries SET context_mode = 'hidden', version = version + 1 WHERE project_id = ? AND id = ?",
       params: [f.scope.projectId, updateTool.input.id],
     });
@@ -2027,6 +2036,256 @@ it.each([
     expect(send).not.toHaveBeenCalled();
   },
 );
+
+async function codexSendFixture(next: "承認" | "子" | "送信" | "メモ") {
+  const live = await openRunFixture({
+    responseSource: "approval",
+    aiOwnedTitle: true,
+  });
+  const { projectId } = live.scope;
+  await fixtureSql(live.file, {
+    sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
+    params: [updateTool.input.id, projectId],
+  });
+  const research = {
+    id: "child",
+    name: "run_research",
+    input: { task: "調査" },
+  };
+  const rename = {
+    id: "rename",
+    name: "apply_ai_tree_plan",
+    input: {
+      kind: "reorganize",
+      ops: [{ op: "rename", nodeId: "note", title: "改名" }],
+    },
+  };
+  if (next === "メモ")
+    await fixtureSql(live.file, {
+      sql: "INSERT INTO tree_nodes (id, project_id, node_type, title) VALUES ('note', ?, 'note', 'メモ')",
+      params: [projectId],
+    });
+  const remaining = {
+    承認: [writeTool],
+    子: [research],
+    メモ: [rename],
+    送信: [],
+  };
+  const tools = [updateTool, ...remaining[next]];
+  await sendFixtureResponse(live, tools);
+  const pending =
+    next === "承認"
+      ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall)
+      : undefined;
+  if (pending) await readFixtureApproval(live);
+  const f = await interruptFixture(live);
+  if (pending)
+    await expect(raceDeadline(pending, 5_000)).resolves.toMatchObject({
+      value: { kind: "aborted" },
+    });
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    value: { status: "claimed" },
+  });
+  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+    recorded,
+  );
+  const { operationId, expectedWorkspacePath } = f.request;
+  const checkpoint = JSON.parse(
+    (await f.snapshot()).run.checkpoint!,
+  ) as AgentRunCheckpointV1;
+  const cut = (cut: unknown) =>
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      projectId,
+      operationId,
+      expectedWorkspacePath,
+      cut,
+    });
+  await expect(
+    cut({
+      kind: "injection",
+      items: [],
+      unrecorded: false,
+      generation: f.request.expectedVersion + 1,
+    }),
+  ).resolves.toEqual(recorded);
+  if (next === "送信")
+    await expect(
+      cut({
+        kind: "counters",
+        counters: { ...checkpoint.counters, totalCalls: 1 },
+      }),
+    ).resolves.toEqual(recorded);
+  const hide = async () =>
+    await fixtureSql(f.file, {
+      sql: "UPDATE codex_entries SET context_mode = 'hidden' WHERE project_id = ? AND id = ?",
+      params: [projectId, updateTool.input.id],
+    });
+  const send = vi
+    .spyOn(f.native, "sendAgentMessage")
+    .mockResolvedValue(JSON.stringify({ blocks: [] }));
+  const invokeSend = (id = "next") =>
+    f.invoke("send_agent_message", {
+      ...selection,
+      messages:
+        next === "子"
+          ? [{ role: "user", content: research.input.task }]
+          : [{ role: "assistant", content: "", toolUses: tools }],
+      tools: [],
+      chatMessageId: next === "子" ? null : f.turn.assistantMessageId,
+      auditContext: {
+        projectId,
+        expectedWorkspacePath,
+        operationId,
+        executionId: id,
+        parentExecutionId: id === "second" ? "next" : executionId,
+        pathId: next === "子" ? "agent_research_subagent" : "chat_agent_main",
+      },
+    });
+  return { f, hide, send, invokeSend, cut };
+}
+
+it.each(["承認", "送信", "子"] as const)(
+  "Codex 送信関門：%s の待ちで非公開にしたら次の Native 送信は 0 回",
+  async (next) => {
+    const { f, hide, send, invokeSend, cut } = await codexSendFixture(next);
+    if (next === "子") await hide();
+    else {
+      if (next === "送信") {
+        send.mockResolvedValueOnce(
+          JSON.stringify({ blocks: [{ type: "tool_use", ...writeTool }] }),
+        );
+        await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+        expect(send).toHaveBeenCalledOnce();
+        send.mockClear();
+      }
+      const call =
+        next === "承認" ? writeCall : { ...writeCall, executionId: "next" };
+      const grant = await approveFixtureWrite(f, call, hide);
+      await expect(
+        writeFixtureForeshadow(f, grant, call),
+      ).resolves.toMatchObject({ ok: true });
+      await expect(
+        cut({
+          kind: "tool_result",
+          toolUseId: writeTool.id,
+          content: "済",
+          summary: "済",
+          tokensUsed: 1,
+          isError: false,
+        }),
+      ).resolves.toEqual(recorded);
+    }
+    const result = await invokeSend(next === "送信" ? "second" : "next");
+    expect(send.mock.calls).toHaveLength(0);
+    expect(result.ok).toBe(false);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      interrupt_reason: "renderer_lost",
+      not_resumable_reason: "hidden_source_read",
+    });
+  },
+);
+
+it.each(["Codex", "メモ"])(
+  "Codex 送信関門：%s が非公開なら他方の欠落より優先する",
+  async (which) => {
+    const { f, send, invokeSend, hide } = await codexSendFixture("メモ");
+    if (which === "Codex") {
+      await hide();
+      await fixtureSql(f.file, {
+        sql: "DELETE FROM tree_nodes WHERE id = 'note'",
+        params: [],
+      });
+    } else {
+      await fixtureSql(
+        f.file,
+        {
+          sql: "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 'note'",
+          params: [],
+        },
+        {
+          sql: "DELETE FROM codex_entries WHERE id = ?",
+          params: [updateTool.input.id],
+        },
+      );
+    }
+    await expect(invokeSend()).resolves.toMatchObject({ ok: false });
+    expect(send.mock.calls).toHaveLength(0);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      not_resumable_reason: "hidden_source_read",
+    });
+  },
+);
+
+it.each(["読取失敗", "対象欠落", "作品切替", "期限切れ"])(
+  "Codex 送信関門：%s なら非公開の印を付けず送らない",
+  async (which) => {
+    const { f, send, invokeSend } = await codexSendFixture("送信");
+    const db = f.native.dbExecute.bind(f.native);
+    vi.spyOn(f.native, "dbExecute").mockImplementation(async (...args) => {
+      if (args[0].includes("FROM codex_entries")) {
+        if (which === "読取失敗") throw new Error("試験用の読取失敗");
+        if (which === "対象欠落") return JSON.stringify({ rows: [] });
+        const result = await db(...args);
+        if (which === "期限切れ") {
+          const now = vi
+            .spyOn(performance, "now")
+            .mockReturnValue(performance.now() + 6_000);
+          onTestFinished(() => now.mockRestore());
+          return result;
+        }
+        const binding = f.profile.readTrustedWorkspaceBinding()!;
+        vi.spyOn(f.profile, "readTrustedWorkspaceBinding").mockReturnValue({
+          ...binding,
+          bindingToken: "changed",
+        });
+        return result;
+      }
+      return db(...args);
+    });
+    const result = await invokeSend();
+    expect(send.mock.calls).toHaveLength(0);
+    expect(result.ok).toBe(false);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      not_resumable_reason: null,
+    });
+  },
+);
+
+it("Codex 送信関門：読み直しから同期確認と Native 送信まで他の待ちを挟まない", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("送信");
+  const now = vi
+    .spyOn(performance, "now")
+    .mockReturnValue(performance.now() + 10_000);
+  onTestFinished(() => now.mockRestore());
+  const order: string[] = [];
+  const prepare = f.recorder.prepareResumeSend.bind(f.recorder);
+  vi.spyOn(f.recorder, "prepareResumeSend").mockImplementation((...args) => {
+    const gate = prepare(...args)!;
+    return {
+      reread() {
+        const pending = gate.reread!();
+        void pending.then(() => {
+          order.push("読了");
+          queueMicrotask(() => order.push("次の待ち"));
+        });
+        return pending;
+      },
+      assertCurrent(settings, args) {
+        gate.assertCurrent(settings, args);
+        order.push("同期確認");
+      },
+    };
+  });
+  send.mockImplementationOnce(async () => {
+    order.push("送信");
+    return JSON.stringify({ blocks: [] });
+  });
+  await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+  expect(order).toEqual(["読了", "同期確認", "送信", "次の待ち"]);
+});
 
 async function reserveFixtureCodexWriter(f: RunFixture, update = false) {
   const { projectId, chatSessionId } = f.scope;
@@ -2109,9 +2368,11 @@ it.each([false, true])(
       ok: true,
       value: { kind: "rejected" },
     });
-    const checkpoint = () =>
-      JSON.parse(live.snapshot().run.checkpoint!) as AgentRunCheckpointV1;
-    const counters = { ...checkpoint().counters, totalCalls: 1 };
+    const checkpoint = async () =>
+      JSON.parse(
+        (await live.snapshot()).run.checkpoint!,
+      ) as AgentRunCheckpointV1;
+    const counters = { ...(await checkpoint()).counters, totalCalls: 1 };
     if (saved) {
       const path = "../../src/features/chat/agent/agentLoopResume.ts";
       const { formatAgentLoopToolResult } = await import(path);
@@ -2124,7 +2385,7 @@ it.each([false, true])(
           summary: "保存された要約",
           tokensUsed: 0,
         },
-        checkpoint().limits.tokenBudget,
+        (await checkpoint()).limits.tokenBudget,
         (text: string) => text.length,
       );
       await expect(
@@ -2136,9 +2397,9 @@ it.each([false, true])(
           counters,
         }),
       ).resolves.toBe("recorded");
-      expect(checkpoint().conversation[0].results[0]).not.toHaveProperty(
-        "exposure",
-      );
+      expect(
+        (await checkpoint()).conversation[0].results[0],
+      ).not.toHaveProperty("exposure");
     }
     const f = await interruptFixture(live);
     const ledger = f.before.run.tool_call_ledger;
@@ -2158,7 +2419,7 @@ it.each([false, true])(
       tokensUsed: 0,
     };
     for (const operationId of ["first", "second", "third"]) {
-      const { version } = f.snapshot().run;
+      const { version } = (await f.snapshot()).run;
       await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject(
         {
           ok: true,
@@ -2186,7 +2447,7 @@ it.each([false, true])(
       await expect(acknowledgeFixtureResume(f, request)).resolves.toEqual(
         recorded,
       );
-      expect(checkpoint().conversation[0].results).toStrictEqual([
+      expect((await checkpoint()).conversation[0].results).toStrictEqual([
         saved ? result : { ...result, exposure: [] },
       ]);
       const { projectId, expectedWorkspacePath } = request;
@@ -2211,7 +2472,7 @@ it.each([false, true])(
       await expect(
         f.recorder.interruptSender(f.sender.id, "renderer_lost"),
       ).resolves.toEqual([]);
-      const after = f.snapshot();
+      const after = await f.snapshot();
       expect(after.run).toMatchObject({
         status: "interrupted",
         tool_call_ledger: ledger,
@@ -2303,6 +2564,7 @@ it.each([
   ["更新", "成功受領保存"],
   ["更新", "結果未着"],
   ["更新", "更新行だけに非公開 ID の露出"],
+  ["更新", "基本が非公開で段階が公開"],
 ])(
   "Codex %sを確定し、結果未着または別カード待ちで中断する（%s）",
   async (operation, which) => {
@@ -2311,7 +2573,8 @@ it.each([
     const call = update ? updateCall : createCall;
     const saved = which !== "結果未着";
     const invalidExposure = which.endsWith("非公開 ID の露出");
-    const live = await openRunFixture({ responseSource: "approval" });
+    const sceneId = which === "基本が非公開で段階が公開" ? "anchor" : null;
+    const live = await openRunFixture({ responseSource: "approval", sceneId });
     const { projectId, expectedWorkspacePath } = live.scope;
     if (update)
       await fixtureSql(live.file, {
@@ -2419,6 +2682,52 @@ it.each([
         },
       );
       await expectNoClaim(f);
+      expect(writer).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      return;
+    }
+    if (sceneId) {
+      await fixtureSql(
+        f.file,
+        {
+          sql: "UPDATE projects SET phase_resolution_mode = 'reading' WHERE id = ?",
+          params: [projectId],
+        },
+        {
+          sql: "INSERT INTO tree_nodes (id, project_id, node_type, title) VALUES (?, ?, 'scene', '場面')",
+          params: [sceneId, projectId],
+        },
+        {
+          sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, version) VALUES ('public', ?, ?, '段階', 'always', 1)",
+          params: [id, sceneId],
+        },
+        {
+          sql: "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?",
+          params: [id],
+        },
+      );
+      await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject(
+        { value: { phase: "not_resumable", reason: { kind: "interrupt" } } },
+      );
+      await expectNoClaim(f, f.request, true);
+      await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject(
+        {
+          value: {
+            phase: "not_resumable",
+            reason: { kind: "not_resumable", code: "hidden_source_read" },
+          },
+        },
+      );
+      expect(
+        await fixtureSql(f.file, {
+          sql: "SELECT content, metadata FROM chat_messages WHERE id = ?",
+          params: [live.turn.assistantMessageId],
+          mode: "get",
+        }),
+      ).toEqual([{ content: "", metadata: null }]);
+      expect((await checkpoint()).conversation[0].results).toMatchObject([
+        { toolUseId: tool.id, content: JSON.stringify({ id }), isError: false },
+      ]);
       expect(writer).toHaveBeenCalledOnce();
       expect(send).not.toHaveBeenCalled();
       return;

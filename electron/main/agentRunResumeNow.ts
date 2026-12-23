@@ -39,7 +39,12 @@ const versionReads = {
 } as const;
 
 type BasisKind = "codex_entry" | keyof typeof versionReads;
-type TreeTarget = { nodeType: string; contextMode: string | null };
+type TreeTarget = {
+  id: string;
+  nodeType: string;
+  contextMode: string | null;
+  required: boolean;
+};
 
 function assertShape(condition: unknown): asserts condition {
   if (!condition) throw new Error("Invalid resume read shape");
@@ -103,6 +108,7 @@ export async function readResumeCurrent(
     basis: readonly { sourceKind: string; sourceId: string }[];
     treeTargets?: {
       renames: ReadonlySet<string>;
+      failed: ReadonlySet<string>;
       creates: ReadonlyMap<string, { total: number; notes: number }>;
     };
   },
@@ -112,6 +118,7 @@ export async function readResumeCurrent(
       now: ResumeJudgeNow;
       current: ReadonlyMap<string, string | null>;
       treeNodes?: readonly TreeTarget[];
+      missingTreeTargets?: boolean;
     }
   | { kind: "unverifiable" }
 > {
@@ -292,6 +299,7 @@ export async function readResumeCurrent(
     }
 
     const { treeTargets } = input;
+    let missingTreeTargets = false;
     const targetIds = new Set(treeTargets?.renames);
     const created = new Map<string, string[]>();
     if (treeTargets) {
@@ -304,14 +312,13 @@ export async function readResumeCurrent(
              AND change_event_uid = id AND id IN ${idPlaceholders(ids)}`,
           [projectId, ...ids],
         );
-        assertShape(rows.length === ids.length);
         for (const { id, created_ids: json } of rows) {
-          assertShape(
-            isId(id) &&
-              ids.includes(id) &&
-              !created.has(id) &&
-              typeof json === "string",
-          );
+          assertShape(isId(id) && ids.includes(id) && !created.has(id));
+          if (json === null) {
+            missingTreeTargets = true;
+            continue;
+          }
+          assertShape(typeof json === "string");
           const nodeIds: unknown = JSON.parse(json);
           assertShape(
             Array.isArray(nodeIds) &&
@@ -326,10 +333,43 @@ export async function readResumeCurrent(
       }
     }
     const targets = new Map<string, TreeTarget>();
+    const seenTargets = new Set<string>();
+    const lookupIds = new Set([...targetIds, ...(treeTargets?.failed ?? [])]);
+    assertShape(lookupIds.size <= MAX_EXPOSURE_ITEMS);
+    for (const ids of chunks(lookupIds)) {
+      const rows = await readRows(
+        `SELECT id, node_type, context_mode, archived_at FROM tree_nodes
+         WHERE project_id = ? AND id IN ${idPlaceholders(ids)}`,
+        [projectId, ...ids],
+      );
+      for (const row of rows) {
+        const id = rowId(row, seenTargets);
+        const {
+          node_type: nodeType,
+          context_mode: contextMode,
+          archived_at: archivedAt,
+        } = row;
+        assertShape(
+          ids.includes(id) &&
+            (nodeType === "note" ||
+              nodeType === "scene" ||
+              nodeType === "folder") &&
+            (contextMode === null || typeof contextMode === "string") &&
+            (archivedAt === null || typeof archivedAt === "string"),
+        );
+        if (nodeType === "note" && archivedAt !== null) continue;
+        targets.set(id, {
+          id,
+          nodeType,
+          contextMode,
+          required: targetIds.has(id),
+        });
+      }
+    }
     const seenTree = new Set<string>();
     const treeRows: ReadInputTreeRow[] = (
       await readRows(
-        `SELECT id, parent_id, node_type, sort_order, story_time_order${treeTargets ? ", context_mode" : ""}
+        `SELECT id, parent_id, node_type, sort_order, story_time_order
         FROM tree_nodes WHERE project_id = ? AND archived_at IS NULL`,
         [projectId],
       )
@@ -347,16 +387,6 @@ export async function readResumeCurrent(
           typeof sortOrder === "string" &&
           (storyTimeOrder === null || typeof storyTimeOrder === "string"),
       );
-      if (targetIds.has(id)) {
-        const contextMode = row.context_mode;
-        assertShape(
-          (nodeType === "note" ||
-            nodeType === "scene" ||
-            nodeType === "folder") &&
-            (contextMode === null || typeof contextMode === "string"),
-        );
-        targets.set(id, { nodeType, contextMode });
-      }
       return {
         id,
         parentId,
@@ -367,13 +397,15 @@ export async function readResumeCurrent(
       };
     });
     if (treeTargets) {
-      for (const id of treeTargets.renames) assertShape(targets.has(id));
+      for (const id of treeTargets.renames)
+        if (!targets.has(id)) missingTreeTargets = true;
       for (const [requestId, { notes }] of treeTargets.creates) {
         const ids = created.get(requestId);
-        assertShape(
-          ids?.filter((id) => targets.get(id)?.nodeType === "note").length ===
-            notes,
-        );
+        if (
+          ids?.filter((id) => targets.get(id)?.nodeType === "note").length !==
+          notes
+        )
+          missingTreeTargets = true;
       }
     }
     const projectRows = await readRows(
@@ -418,7 +450,10 @@ export async function readResumeCurrent(
         resolutionMode,
       },
       current,
-      ...(treeTargets && { treeNodes: [...targets.values()] }),
+      ...(treeTargets && {
+        treeNodes: [...targets.values()],
+        missingTreeTargets,
+      }),
     };
   } catch (error) {
     if (
