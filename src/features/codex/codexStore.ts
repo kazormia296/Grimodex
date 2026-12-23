@@ -21,6 +21,7 @@ import type {
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
 import { isCodexContextModeHiddenFromAi } from "./context/codexVisibilityPolicy";
+import { registerEntryBaseContextMode } from "./phaseExclusion";
 import {
   beginEntryExclusion,
   clearEntryUnverified,
@@ -247,6 +248,11 @@ interface CodexState {
     data: StructuralPatch,
     options?: {
       baseVersion?: number;
+      /**
+       * baseVersion の版の行（保存の直前に読み直した行）。取り消しの値は、一覧の行ではなく
+       * この行から作る。省くと一覧の行から作る。
+       */
+      baseRow?: CodexEntry;
       timelapseDocument?: TimelapseDocumentRef;
     },
   ) => Promise<VersionedSaveOutcome>;
@@ -707,9 +713,14 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         return persistedVersion(writtenVersionOf(updated));
       }
 
+      // 取り消しの値は、書いた版の行（baseRow）から作る。一覧の行は外の書込みより遅れうる。
+      const undoSource = (options?.baseRow ?? before) as unknown as Record<
+        string,
+        unknown
+      >;
       const undoPatch: Record<string, unknown> = {};
       for (const key of Object.keys(data)) {
-        const v = (before as unknown as Record<string, unknown>)[key];
+        const v = undoSource[key];
         undoPatch[key] =
           key !== "summary" && historyTextFields.includes(key)
             ? (v ?? undefined)
@@ -1310,3 +1321,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     }
   },
 }));
+
+registerEntryBaseContextMode(
+  (entryId) =>
+    useCodexStore.getState().completionTargets.find((row) => row.id === entryId)
+      ?.contextMode,
+);

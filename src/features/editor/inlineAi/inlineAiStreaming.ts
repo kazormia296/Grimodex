@@ -4,7 +4,14 @@ import {
   aiPolicyStopText,
   isAiFeatureBlockedByPolicy,
 } from "@/features/ai-policy/policyGuard";
-import { readInlineAiBodySources } from "./inlineAiBodySources";
+import {
+  AiVisibilityUnconfirmedError,
+  confirmCodexSummaries,
+} from "@/features/codex/context/codexExclusionCheck";
+import {
+  readInlineAiBodySources,
+  readInlineAiCodexSources,
+} from "./inlineAiBodySources";
 import {
   assertInlineAiBodySourcesReadable,
   assertInlineAiNoteCanSend,
@@ -71,7 +78,10 @@ export interface InlineAiStreamCallbacks {
     outputTokens: number | null;
     cost?: number | null;
   }) => void;
-  onError: (message: string, cause?: InlineAiPhaseBodyBlockedError) => void;
+  onError: (
+    message: string,
+    cause?: InlineAiPhaseBodyBlockedError | AiVisibilityUnconfirmedError,
+  ) => void;
 }
 
 /**
@@ -110,6 +120,16 @@ export async function sendInlineAiStream(
   const { resolveChatAuditRoute, chatAuditRouteCoverage } =
     await loadSingleShotTransport();
   signal?.throwIfAborted();
+  const inline = requireBinding || auditContext.pathId === "inline_ai_stream";
+  let codexUnchanged: (() => boolean) | undefined;
+  if (inline) {
+    const codex = readInlineAiCodexSources(messages[0]);
+    if (!codex) throw new AiVisibilityUnconfirmedError();
+    if (codex.summaries.size) {
+      codexUnchanged = await confirmCodexSummaries(codex);
+      signal?.throwIfAborted();
+    }
+  }
   assertInlineAiPromptCanSend(messages, requireBinding);
   const route = resolveChatAuditRoute(args);
   const routeCoverage = chatAuditRouteCoverage(route);
@@ -360,10 +380,7 @@ export async function sendInlineAiStream(
   const hasBodySources = readInlineAiBodySources(messages[0])?.length;
   try {
     signal?.throwIfAborted();
-    if (
-      documentKey?.kind === "tree" &&
-      (requireBinding || auditContext.pathId === "inline_ai_stream")
-    ) {
+    if (documentKey?.kind === "tree" && inline) {
       await assertInlineAiNoteCanSend(documentKey.id);
       signal?.throwIfAborted();
     }
@@ -385,8 +402,9 @@ export async function sendInlineAiStream(
 
   const bodyBlocked = Symbol("項目の本文の送出を拒否");
   let blockedReason: string | undefined;
+  let codexBlocked = false;
   const dispatch =
-    signal || documentKey || requireBinding || hasBodySources
+    signal || documentKey || requireBinding || hasBodySources || codexUnchanged
       ? invoke<void | typeof bodyBlocked>("send_inline_ai_stream", args, {
           allow: () => {
             if (
@@ -408,6 +426,10 @@ export async function sendInlineAiStream(
                 i18next.t("aiPolicy.disabledReason.policy");
               return false;
             }
+            if (codexUnchanged && !codexUnchanged()) {
+              codexBlocked = true;
+              return false;
+            }
             if (callbacks.onDispatch?.() === false) return false;
             dispatched = true;
             return true;
@@ -424,8 +446,14 @@ export async function sendInlineAiStream(
       } catch (error) {
         console.warn("Inline AI audit cancellation failed", error);
       }
-      const error = new InlineAiPhaseBodyBlockedError(blockedReason);
-      if (uiActive) callbacks.onError(error.message, error);
+      if (!uiActive) return;
+      if (codexBlocked) {
+        const error = new AiVisibilityUnconfirmedError();
+        callbacks.onError(error.message, error);
+      } else {
+        const error = new InlineAiPhaseBodyBlockedError(blockedReason);
+        callbacks.onError(error.message, error);
+      }
     },
     (e: unknown) => {
       if (transportTerminal) return;

@@ -1073,15 +1073,158 @@ describe("buildMultiPayload", () => {
           JSON.stringify(baseCodexPayload),
         );
       }
-      // The multi-scene hash does not include Codex.
+      // 鍵には各場面の送信用 Codex だけを含める。
       expect(
         JSON.stringify(mockComputeInputHash.mock.calls[0]![0]),
       ).not.toContain("Hidden Phase");
-      expect(mockComputeInputHash.mock.calls[0]![0]).not.toHaveProperty(
-        "codex",
+      expect(mockComputeInputHash.mock.calls[0]![0].codex).toEqual(
+        result.scenes.map((scene) => JSON.parse(scene.codex_payload_json)),
       );
     },
   );
+
+  describe("校閲の入力鍵", () => {
+    const nodes = [makeNode("s1", "scene"), makeNode("s2", "scene")];
+
+    beforeEach(async () => {
+      const { computeInputHash } =
+        await vi.importActual<typeof import("./canonicalize")>(
+          "./canonicalize",
+        );
+      mockComputeInputHash.mockImplementation(computeInputHash);
+      await mockWithRealPhaseResolver();
+      mockGetState.mockReturnValue({ nodes });
+      mockPhaseGetState.mockReturnValue({
+        sceneTimeIndex: buildSceneTimeIndex(nodes),
+        resolutionMode: "reading",
+      });
+    });
+
+    function build({
+      entry = baseCodex,
+      detail = "Guide",
+      phaseBody = "Second body",
+      others = [] as (typeof baseCodex)[],
+    } = {}) {
+      mockListPhases.mockResolvedValue([
+        {
+          ...hiddenPhase("s2", null),
+          summaryOverride: null,
+          contentOverride: phaseBody,
+        },
+      ]);
+      for (const _node of nodes) {
+        mockConsistencyDb(
+          entry,
+          [
+            {
+              entryId: entry.id,
+              definitionId: "role",
+              name: "Role",
+              value: detail,
+            },
+          ],
+          "{}",
+          others,
+        );
+      }
+      return buildMultiPayload("proj-1", "project", null, "model");
+    }
+
+    it.each([
+      ["名前", { entry: { ...baseCodex, name: "Bob" } }],
+      ["要約", { entry: { ...baseCodex, summary: "New summary" } }],
+      ["本文", { entry: { ...baseCodex, content: "New body" } }],
+      ["詳細", { detail: "Reader" }],
+      ["フェーズ別の本文上書き", { phaseBody: "New second body" }],
+    ] as const)("Codex の%sを変えると鍵が変わる", async (_, change) => {
+      const before = await build();
+      const after = await build(change);
+      expect(after.inputHash).not.toBe(before.inputHash);
+    });
+
+    it("Codex 項目を hidden にすると送信対象から外れ、鍵が変わる", async () => {
+      const before = await build();
+      const after = await build({
+        entry: { ...baseCodex, contextMode: "hidden" },
+      });
+      expect(after.scenes.map((s) => s.codex_payload_json)).toEqual([
+        "[]",
+        "[]",
+      ]);
+      expect(after.inputHash).not.toBe(before.inputHash);
+    });
+
+    it("Codex 項目を追加・削除すると鍵が変わる", async () => {
+      const before = await build();
+      const added = await build({ others: [{ ...baseCodex, id: "entry-2" }] });
+      const removed = await build();
+      expect(added.inputHash).not.toBe(before.inputHash);
+      expect(removed.inputHash).not.toBe(added.inputHash);
+      expect(removed.inputHash).toBe(before.inputHash);
+    });
+
+    it("入力が同じなら同じ鍵になる", async () => {
+      const before = await build();
+      expect((await build()).inputHash).toBe(before.inputHash);
+    });
+
+    it("場面ごとの解決値を送信順に鍵へ含める", async () => {
+      const { scenes } = await build();
+      const sent = scenes.map((s) => s.codex_payload_json);
+      expect(sent.map((s) => JSON.parse(s)[0].content_plain)).toEqual([
+        baseCodex.content,
+        "Second body",
+      ]);
+      const { codex } = mockComputeInputHash.mock.calls[0][0];
+      expect(codex?.map((value: unknown) => JSON.stringify(value))).toEqual(
+        sent,
+      );
+    });
+
+    it("場面がないときは空配列を鍵へ含める", async () => {
+      mockGetState.mockReturnValue({ nodes: [] });
+      await buildMultiPayload("proj-1", "project", null, "model");
+      expect(mockComputeInputHash.mock.calls[0][0].codex).toEqual([]);
+    });
+
+    it("単場面の校閲の鍵を維持する", async () => {
+      mockConsistencyDb(baseCodex);
+      const single = await buildConsistencyPayload("proj-1", "s1", "model");
+      expect(single.inputHash).toBe(
+        "d970507473831e0e0adfbf5c2cbafc2a51d71209edaa8d1f726ffd4343cb249e",
+      );
+    });
+
+    it.each([
+      [
+        "typo_detection",
+        "6e932de274b171da5e11c730025bf35bb1b1c2aeb6ebe5a405f00d6e1ecb30e7",
+      ],
+      [
+        "review",
+        "268b66f24bc6eb214b20022912a08adee9e655b0e5b11a3af47b50fb230fe2b3",
+      ],
+      [
+        "meta_structure",
+        "33222d32809be2cfdd4946c20c698cc6a59daed6b08c05b29368133dcc1dab34",
+      ],
+      [
+        "intra_scene_consistency",
+        "70d93ea1f5ab5876b4aa894a0000baa1f45064c33bdb5fbee0d2b45a2a64ce47",
+      ],
+    ] as const)("多場面の %s の鍵を維持する", async (effect, expected) => {
+      const result = await buildMultiPayload(
+        "proj-1",
+        "project",
+        null,
+        "model",
+        effect,
+      );
+      expect(result.inputHash).toBe(expected);
+      expect(mockComputeInputHash.mock.calls[0][0]).not.toHaveProperty("codex");
+    });
+  });
 
   it("intra_scene_consistency では codex_payload_json が '[]'", async () => {
     mockGetState.mockReturnValue({
