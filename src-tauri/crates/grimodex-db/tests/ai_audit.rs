@@ -974,8 +974,9 @@ fn memory_embedding_db(input_sha256: &str) -> Database {
 
 #[test]
 fn memory_embedding_digest_matches_golden_a() {
-    let db = memory_embedding_db("54e5dfba4b952d3baa61dd51bd9479c536bd94b64fb160a54ab494bfa5321045");
-    let texts = ["本文".into(), "日本語の文。改行なし".into()];
+    let db =
+        memory_embedding_db("54e5dfba4b952d3baa61dd51bd9479c536bd94b64fb160a54ab494bfa5321045");
+    let texts = ["本文".to_string(), "日本語の文。改行なし".into()];
     let claim = |texts: &[String]| {
         db.claim_memory_embedding_ai_audit_dispatch(
             "project-1",
@@ -986,6 +987,10 @@ fn memory_embedding_digest_matches_golden_a() {
             texts,
         )
     };
+    assert!(claim(&["別の本文".into(), texts[1].clone()])
+        .unwrap_err()
+        .to_string()
+        .contains("request digest does not match"));
     assert_eq!(claim(&texts).unwrap().inserted_count, 1);
     assert!(claim(&texts)
         .unwrap_err()
@@ -999,6 +1004,24 @@ fn memory_embedding_digest_matches_golden_a() {
         .unwrap_err()
         .to_string()
         .contains("execution already has a terminal event"));
+}
+
+#[test]
+fn memory_embedding_digest_matches_golden_b() {
+    let db =
+        memory_embedding_db("78a58443ba222959bc0d823a9ce7a17051f8d13c863e39d62537b32c0ae95b47");
+    let texts = ["line1\nline2\t\"q\"\\".into(), "\u{1}\u{1f}".into()];
+    let result = db
+        .claim_memory_embedding_ai_audit_dispatch(
+            "project-1",
+            "execution-1",
+            "operation-1",
+            None,
+            "en",
+            &texts,
+        )
+        .unwrap();
+    assert_eq!(result.inserted_count, 1);
 }
 
 #[test]

@@ -150,6 +150,22 @@ test("memory_embed_failures_are_fixed_words", async (t) => {
   );
 });
 
+test("memory_embedding_digest_matches_golden_a", () => {
+  const texts = ["本文", "日本語の文。改行なし"];
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(["ja", texts])).digest("hex"),
+    "54e5dfba4b952d3baa61dd51bd9479c536bd94b64fb160a54ab494bfa5321045",
+  );
+});
+
+test("memory_embedding_digest_matches_golden_b", () => {
+  const texts = ['line1\nline2\t"q"\\', "\u0001\u001f"];
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(["en", texts])).digest("hex"),
+    "78a58443ba222959bc0d823a9ce7a17051f8d13c863e39d62537b32c0ae95b47",
+  );
+});
+
 function makeFixture(label) {
   const root = mkdtempSync(join(tmpdir(), `grimodex-semantic-${label}-`));
   const appData = join(root, "app-data");
