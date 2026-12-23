@@ -1014,9 +1014,16 @@ export function CodexManagementPanel({
   }, [setSelectedEntry]);
 
   const closeRename = useCallback(
-    (discard: boolean) => {
-      if (discard && failedRename.current?.entry.id === renameTarget?.entry.id)
-        failedRename.current = null;
+    (discard: boolean, value?: string) => {
+      const failed = failedRename.current;
+      if (failed?.draft && failed.authority === renameTarget?.authority) {
+        if (discard) failedRename.current = null;
+        else if (value !== undefined)
+          failedRename.current = {
+            ...failed,
+            draft: { ...failed.draft, value },
+          };
+      }
       setRenameTarget((current) => (current === renameTarget ? null : current));
     },
     [renameTarget],

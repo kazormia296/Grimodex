@@ -1,4 +1,4 @@
-import { useState, useLayoutEffect, useRef } from "react";
+import { useState, useLayoutEffect, useEffectEvent, useRef } from "react";
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { EntryIcon } from "./EntryIcon";
@@ -96,7 +96,7 @@ export interface EntryRename {
   id: string;
   draft?: string;
   commit: (name: string) => Promise<void>;
-  close: (discard: boolean) => void;
+  close: (discard: boolean, value?: string) => void;
 }
 
 export function EntryCard({
@@ -119,11 +119,12 @@ export function EntryCard({
   const lastAttempt = useRef<string | undefined>(undefined);
   const close = rename?.close;
   const draft = rename?.draft;
+  const readRenameValue = useEffectEvent(() => renameValue);
   useLayoutEffect(() => {
     if (!close) return;
     setRenameValue(draft ?? entry.name);
     lastAttempt.current = draft;
-    return () => close(false);
+    return () => close(false, readRenameValue());
   }, [close, draft, entry.name]);
 
   if (rename) {

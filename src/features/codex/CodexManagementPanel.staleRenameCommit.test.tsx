@@ -892,6 +892,41 @@ it.each(["折りたたみ", "絞り込み", "分類変更"])(
   },
 );
 
+it("改名の控えに編集中の名前と照合する版を保つ", async () => {
+  const input = await startRenameFromRow();
+  await enterName(input, TYPED_NAME);
+  const edited = "アリス（編集中）";
+  fireEvent.change(input, { target: { value: edited } });
+  const toggle = screen.getByTestId("codex-category-group-character");
+  fireEvent.click(toggle);
+  expect(input).not.toBeInTheDocument();
+  act(() => useCodexStore.setState({ entries: [{ ...row }] }));
+  fireEvent.click(toggle);
+  await userEvent.click(await card());
+  const reopened = startRename();
+  expect(reopened).toHaveValue(edited);
+  expect(writes()).toMatchObject([{ name: TYPED_NAME, baseVersion: 3 }]);
+  await enterName(reopened, edited);
+  expect(writes()[1]).toMatchObject({ name: edited, baseVersion: 3 });
+  fireEvent.change(reopened, { target: { value: "別の入力" } });
+  fireEvent.keyDown(reopened, { key: "Escape" });
+  await userEvent.click(await card());
+  expect(startRename()).toHaveValue(NEW_NAME);
+  expect(writes()).toHaveLength(2);
+});
+
+it("通常の改名は一覧の名前で開き直す", async () => {
+  const input = await startRenameFromRow();
+  fireEvent.change(input, { target: { value: TYPED_NAME } });
+  const toggle = screen.getByTestId("codex-category-group-character");
+  fireEvent.click(toggle);
+  expect(input).not.toBeInTheDocument();
+  fireEvent.click(toggle);
+  await userEvent.click(await card());
+  expect(startRename()).toHaveValue(OLD_NAME);
+  expect(writes()).toEqual([]);
+});
+
 it("スクロールで改名を閉じて次の行を改名する", async () => {
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(104);
   useCodexStore.getState().setSort("created");
