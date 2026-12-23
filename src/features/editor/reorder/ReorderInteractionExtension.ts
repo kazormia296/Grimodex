@@ -5,7 +5,13 @@ import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { EditorView } from "@tiptap/pm/view";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { getCurrentProjectLanguage } from "@/features/project/projectStore";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import {
+  isEditorBusyWithInlineAi,
+  isEditorLockedByInlineAiPeer,
+} from "../inlineAi/inlineAiPeerGuard";
+import { useInlineAiStore } from "../inlineAi/inlineAiStore";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
+import { isEditorViewReady } from "../isEditorViewReady";
 import type { ReorderGranularity, ReorderUnit } from "./types";
 import {
   flatRangeToPm,
@@ -300,6 +306,10 @@ function createBlockHandle(
     e.preventDefault();
     e.stopPropagation();
     if (useReorderModifierStore.getState().mode !== "alt") return;
+    if (isViewBusyWithInlineAi(view)) {
+      guardInlineAiPending();
+      return;
+    }
     const pos = typeof getPos === "function" ? getPos() : undefined;
     if (pos == null) return;
     const startIndex = view.state.doc.resolve(pos).index(0);
@@ -383,7 +393,10 @@ function trySwapBlockTowardPointer(
 function startBlockDrag(view: EditorView, startIndex: number): void {
   let draggedIndex = startIndex;
   const move = (ev: MouseEvent) => {
-    if (useReorderModifierStore.getState().mode !== "alt") {
+    if (
+      useReorderModifierStore.getState().mode !== "alt" ||
+      isViewBusyWithInlineAi(view)
+    ) {
       end();
       return;
     }
@@ -489,7 +502,7 @@ function startUnitDrag(
   const move = (ev: MouseEvent) => {
     if (
       useReorderModifierStore.getState().mode !== "altShift" ||
-      isEditorLockedByInlineAiPeer(editor)
+      isEditorBusyWithInlineAi(editor)
     ) {
       end();
       return;
@@ -536,6 +549,10 @@ function tryStartUnitDragFromMouse(
 ): boolean {
   if (useReorderModifierStore.getState().mode !== "altShift") return false;
   if (isEditorLockedByInlineAiPeer(editor)) return false;
+  if (isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return false;
+  }
   const info = view.posAtCoords({ left: event.clientX, top: event.clientY });
   if (!info) return false;
   const $pos = view.state.doc.resolve(info.pos);
@@ -582,6 +599,46 @@ function beginHistorySessionIfNeeded(view: EditorView): void {
   });
 }
 
+/** この画面（view）が、いまインライン AI の生成中・差分表示中か。 */
+function isViewBusyWithInlineAi(view: EditorView): boolean {
+  const ai = useInlineAiStore.getState();
+  return (
+    ai.status !== "idle" &&
+    isEditorViewReady(ai.activeEditor) &&
+    ai.activeEditor.view === view
+  );
+}
+
+/** この画面で、並べ替えの履歴（Alt+Shift）かドラッグが進行中か。 */
+export function isReorderActiveInEditor(editor: Editor): boolean {
+  if (!isEditorViewReady(editor)) return false;
+  const ui = reorderUiKey.getState(editor.state);
+  return (ui?.historySession ?? null) !== null || (ui?.drag ?? null) !== null;
+}
+
+/**
+ * 生成を始める前に、この画面の並べ替えを今の順で確定する（Alt+Shift を離す時と同じ確定）。
+ * 確定の後も本文が確定前と同じなら true。食い違えば false で、呼び手は生成を始めない。
+ */
+export function settleReorderForInlineAi(editor: Editor): boolean {
+  if (!isEditorViewReady(editor)) return true;
+  const { view } = editor;
+  const ui = reorderUiKey.getState(view.state);
+  const session = ui?.historySession ?? null;
+  const drag = ui?.drag ?? null;
+  if (session === null && drag === null) return true;
+  const before = view.state.doc;
+  if (drag !== null) activeDragCleanup?.();
+  commitReorderHistorySession(view, session);
+  dispatchUiMeta(view, {
+    refresh: true,
+    drag: null,
+    freeze: null,
+    historySession: null,
+  });
+  return view.state.doc.eq(before);
+}
+
 /** 修飾キー altShift 突入時に文節を先読みする。 */
 function onModifierModeChange(
   view: EditorView,
@@ -594,7 +651,9 @@ function onModifierModeChange(
   const peerLocked = isEditorLockedByInlineAiPeer(editor);
 
   if (mode === "altShift") {
-    if (!peerLocked && view.hasFocus()) beginHistorySessionIfNeeded(view);
+    if (!isEditorBusyWithInlineAi(editor) && view.hasFocus()) {
+      beginHistorySessionIfNeeded(view);
+    }
     const freeze = captureSegmentFreeze(view.state, granularity, language);
     dispatchUiMeta(view, { refresh: true, freeze });
   } else {
@@ -620,7 +679,7 @@ export const ReorderInteractionExtension = Extension.create({
       .setGranularity(readReorderGranularity(this.editor.state));
     if (
       useReorderModifierStore.getState().mode === "altShift" &&
-      !isEditorLockedByInlineAiPeer(this.editor)
+      !isEditorBusyWithInlineAi(this.editor)
     ) {
       beginHistorySessionIfNeeded(this.editor.view);
     }

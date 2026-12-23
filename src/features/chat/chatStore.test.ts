@@ -6307,6 +6307,7 @@ describe("useChatStore", () => {
       ["license", "after title generation"],
       ["allowed", "completed"],
       ["allowed", "user stop"],
+      ["題の同期の失敗", "completed"],
     ])("Codex title IPC: %s / %s", async (cause, timing) => {
       const { useLicenseStore } = await import("@/features/license/store");
       const { useSettingsStore } =
@@ -6314,7 +6315,10 @@ describe("useChatStore", () => {
       onTestFinished(registerChatTurnContextFixture());
       const actual = await vi.importActual<typeof codexAppApi>("./codexAppApi");
       const sync = vi.mocked(codexAppApi.setCodexSessionThreadName);
-      sync.mockImplementationOnce(actual.setCodexSessionThreadName);
+      const syncFailed = cause === "題の同期の失敗";
+      if (syncFailed)
+        sync.mockRejectedValueOnce(new Error("CLI_CODEX_SIGN_IN_REQUIRED"));
+      else sync.mockImplementationOnce(actual.setCodexSessionThreadName);
       const previousLicense = useLicenseStore.getState();
       const { cache } = useSettingsStore.getState();
       const { settings } = useAiSettingsStore.getState();
@@ -6365,6 +6369,7 @@ describe("useChatStore", () => {
       });
       mockSendCodexAppTurn.mockImplementationOnce(
         async (_payload, callbacks) => {
+          if (syncFailed) vi.spyOn(callbacks, "onError");
           callbacks.onTextDelta("Codex response");
           if (timing === "during reply") revoke();
           if (timing === "user stop") useChatStore.getState().stopGeneration();
@@ -6385,8 +6390,20 @@ describe("useChatStore", () => {
       }
       // The store starts sync without awaiting it. Wait for the real IPC decision.
       await vi.waitFor(() =>
-        expect(sync.mock.settledResults[0]?.type).toBe("fulfilled"),
+        expect(sync.mock.settledResults[0]?.type).toBe(
+          syncFailed ? "rejected" : "fulfilled",
+        ),
       );
+      if (syncFailed) {
+        expect(useChatStore.getState().messages.at(-1)?.content).toBe(
+          "Codex response",
+        );
+        expect(
+          mockSendCodexAppTurn.mock.calls[0][1].onError,
+        ).not.toHaveBeenCalled();
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(toast.warning).not.toHaveBeenCalled();
+      }
       expect(useChatStore.getState().sessions[0]?.title).toBe(
         generated ? "generated title" : question.slice(0, 30),
       );

@@ -30,6 +30,10 @@ import {
   type CliProcessRunner,
   type RunningCliProcess,
 } from "./cliAi.js";
+import {
+  defaultSettings,
+  unsupportedSettings,
+} from "./codexChatSettingsCases.testSupport.js";
 import * as isolatedHome from "./codexAppServer/isolatedHome.js";
 import { GRIMODEX_CODEX_CONFIG } from "./codexAppServer/isolatedHome.js";
 
@@ -953,59 +957,7 @@ describe("Codex exec の会話の home", () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    'model_provider = "local"',
-    "model_provider = 1",
-    'openai_base_url = "x"',
-    'chatgpt_base_url = "x"',
-    'cli_auth_credentials_store = "keyring"',
-    'cli_auth_credentials_store = "auto"',
-    'cli_auth_credentials_store = "ephemeral"',
-    '"model_provider" = "local"',
-    "'openai_base_url' = 'x'",
-    '"chatgpt_base_url" = "x"',
-    "'cli_auth_credentials_store' = 'auto'",
-    '[profiles.p]\nmodel_provider = "local"',
-    '[profiles."p.q"]\nopenai_base_url = "x"',
-    'profile = "a"\n[profiles.a]\n[profiles.p]\nchatgpt_base_url = "x"',
-    "[profiles.'p'.settings]\ncli_auth_credentials_store = 'auto'",
-    'profiles.p.model_provider = "local"',
-    '[profiles]\n"p" . model_provider = 1',
-    '[profiles.p]\na.openai_base_url = "x"',
-    'profiles = { p = { model = "x" } }',
-    'profiles.p = { model = "x" }',
-    '[profiles]\np = { model = "x" }',
-    'profile = "p"\n[profiles.other]',
-    "profile = 1",
-    "[model_providers.openai]",
-    'model_providers.openai.name = "x"',
-    '[model_providers]\n"openai" = {}',
-    'model_providers = { x = {}, "openai" = {name = "x"} }',
-    'model_providers = { openai.name = "x" }',
-    "model_reasoning_effort = 1",
-    'model_reasoning_effort = ""',
-    'model_reasoning_effort = "High"',
-    `model_reasoning_effort = "${"a".repeat(33)}"`,
-    "model = false",
-    'model = ""',
-    'model = "-x"',
-    'model = "x y"',
-    `model = "${"a".repeat(129)}"`,
-    'x = "a',
-    "x = '''a",
-    'x = [1, "x"',
-    "x = { a = 2",
-    "x = [1, 2}",
-    'x = "v" tail',
-    "[x]\nother",
-    "[x\na = 1",
-    "x = # a",
-    'x = 1\n"x" = 2',
-    "[x]\na = 1\n[x]\na = 2",
-    "x.y = 1\n[x]\ny = 2",
-    '"mo\\u0064el" = "x"',
-    '[profiles."p\\u0031"]',
-  ])("config の確認 %#", async (text) => {
+  it.each(unsupportedSettings)("config の確認 %#", async (text) => {
     const h = createHarness();
     writeFileSync(path.join(h.source, "config.toml"), text);
     await expectUnavailable(h, unsupported);
@@ -1013,19 +965,7 @@ describe("Codex exec の会話の home", () => {
     expect(readdirSync(h.baseDir)).toEqual(["source"]);
   });
 
-  it.each([
-    undefined,
-    'model_provider = "openai"\ncli_auth_credentials_store = "file"',
-    '[model_providers.x]\nname = "x"',
-    'model_providers.x.name = "x"',
-    'model_providers = { x = { name = "openai" } }',
-    '[other]\nopenai_base_url = "x"\nmodel = "x"\nmodel_reasoning_effort = "low"',
-    'profile = "p"\n[profiles.p]\nmodel = "x"\nmodel_provider = "openai"',
-    'profile = "p"\nprofiles.p.model = "x"',
-    'profile = "p"\n[profiles]\np.model = "x"',
-    'x = """\nmodel = "x"\nopenai_base_url = "x"\n"""',
-    `x = [\n'''\nmodel = "x"\n''',\n{model = "x"}\n]`,
-  ])("既定の指定 %#", async (text) => {
+  it.each(defaultSettings)("既定の指定 %#", async (text) => {
     const { source, manager, runner } = createHarness();
     if (text) writeFileSync(path.join(source, "config.toml"), text);
     runner.nextRunning.finish();

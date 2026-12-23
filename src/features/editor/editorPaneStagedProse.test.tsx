@@ -103,6 +103,29 @@ const harness = vi.hoisted(() => ({
   recorded: [] as unknown[][],
 }));
 
+// 並べ替えの途中かどうかを試験から立てる。立てない時は実物の判定をそのまま使う。
+const reorderHarness = vi.hoisted(() => ({
+  active: false,
+  activeEditors: new Set<unknown>(),
+}));
+vi.mock(
+  "@/features/editor/reorder/ReorderInteractionExtension",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("@/features/editor/reorder/ReorderInteractionExtension")
+      >();
+    return {
+      ...actual,
+      isReorderActiveInEditor: (
+        editor: Parameters<typeof actual.isReorderActiveInEditor>[0],
+      ) =>
+        reorderHarness.active ||
+        reorderHarness.activeEditors.has(editor) ||
+        actual.isReorderActiveInEditor(editor),
+    };
+  },
+);
 vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/timelapse/recorder")>();
@@ -252,6 +275,9 @@ let revertGate: ReturnType<typeof deferred> | null;
 let bodyReads: number;
 let discards: number;
 let saveFault: "none" | "fail";
+// 本文の保存を、開けるまで止める。止まった回数を数える。
+let bodySaveGate: ReturnType<typeof deferred> | null = null;
+let bodySaveHeld = 0;
 let acceptGate: ReturnType<typeof deferred>;
 let proposalGate: ReturnType<typeof deferred>;
 let acceptRequests: string[];
@@ -384,6 +410,10 @@ function installBridge() {
           dbVersion: body.version,
           result: "pending",
         };
+        if (bodySaveGate) {
+          bodySaveHeld += 1;
+          await bodySaveGate.promise;
+        }
         saves.push(save);
         if (
           atomic &&
@@ -711,6 +741,8 @@ beforeEach(() => {
   loseAutoReply = false;
   mode = "insert";
   acceptFault = saveFault = "none";
+  bodySaveGate = null;
+  bodySaveHeld = 0;
   acceptGate = deferred();
   proposalGate = deferred();
   acceptRequests = [];
@@ -3195,4 +3227,175 @@ describe("確定の後の取り消し", () => {
     await flushQuiescenceParticipants();
     useTrashBinStore.setState({ pendingQueue: [] });
   }, 20_000);
+
+  describe("並べ替えの途中で届いた提案", () => {
+    afterEach(() => {
+      reorderHarness.active = false;
+      reorderHarness.activeEditors.clear();
+    });
+
+    it("分割の相手の画面だけが並べ替え中なら出さず、相手の並べ替えが終わった次の変化で出す", async () => {
+      // 相手の画面は、同じ場面を分割で映す別の編集画面として登録する。
+      const peer = new Editor({ extensions: [StarterKit] });
+      const key = encodeDocumentKey(documentKeyForEditor("scene", SCENE));
+      const unregister = registerEditorDocument(
+        peer,
+        () => key,
+        () => true,
+      );
+      reorderHarness.activeEditors.add(peer);
+      try {
+        render(<Workspace />);
+        await openScene(ORIGINAL, false);
+        expect(staging).toBe("proposed");
+        expect(bodyHasProposal()).toBe(false);
+
+        // 保留中の非同期の処理を流し切ってから、相手の画面だけで並べ替えを終える。
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        });
+        reorderHarness.activeEditors.delete(peer);
+        // 相手の画面の変化が来るまでは、こちらの画面から出し直さない。
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        });
+        expect(diff()).toBeNull();
+        act(() => {
+          peer.view.dispatch(peer.state.tr.setMeta("addToHistory", false));
+        });
+        await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      } finally {
+        unregister();
+        peer.destroy();
+      }
+    });
+
+    it("並べ替えの途中では出さず、並べ替えが終わった次の変化で出す（本文の順は変わらない）", async () => {
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+      expect(bodyHasProposal()).toBe(false);
+
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      expect(applyButton()).toBeInstanceOf(HTMLButtonElement);
+    });
+
+    it("並べ替えの途中に届いた置換は、並べ替えで本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      // 並べ替えの途中で本文の先頭に字が入り、置換の範囲（先頭の 2 字）がずれる。
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      // 捨てた時も出した時も保留は外れる。出さなかったことは、状態と画面で確かめる。
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
+    it("保存の待ちの間に並べ替えが始まり、待ちが終わっても並べ替えが続いていて本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      // 本文の保存の列が終わるまで、置換は保存の待ちで止まる。
+      const gate = deferred();
+      const holding = runCoordinatedDocumentSave(
+        documentKeyForEditor("scene", SCENE),
+        async () => {
+          await gate.promise;
+        },
+      );
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      // 待ちの間に並べ替えが始まり、本文の先頭に字が入る。並べ替えはまだ続いている。
+      reorderHarness.active = true;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      await act(async () => {
+        gate.release();
+        await holding;
+      });
+      // 置換は古い範囲に出さず、保留は外れる。
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
+    it("保存が終わる前に並べ替えが始まり、保存が失敗して始められなかった置換も、並べ替えで本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      // 本文の保存は開けるまで止める。
+      bodySaveGate = deferred();
+      render(<Workspace />);
+      // 保存が要るように、提案の届く前に本文の末尾へ字を足す（置換の範囲は動かない）。
+      await openScene(ORIGINAL, false, () => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(
+          editor.state.tr.insertText("。", editor.state.doc.content.size - 1),
+        );
+      });
+      await waitFor(() => expect(bodySaveHeld).toBe(1));
+
+      // 保存の待ちの間に並べ替えが始まる。
+      reorderHarness.active = true;
+      // 保存は失敗し、置換は始められないまま決着する。並べ替えはまだ続いている。
+      saveFault = "fail";
+      await act(async () => {
+        bodySaveGate!.release();
+      });
+      await waitFor(() => expect(saves[0]?.result).toBe("failed"));
+      saveFault = "none";
+      // 並べ替えの途中で、本文の先頭に字が入る。置換の範囲が古くなる。
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
+    it("並べ替えの途中に届いた置換は、本文の順が変わらなければ、並べ替えが終わった次の変化で出す", async () => {
+      mode = "replace";
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    });
+  });
 });

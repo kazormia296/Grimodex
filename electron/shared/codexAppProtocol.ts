@@ -7,6 +7,9 @@
 
 export type JsonRpcId = string | number;
 
+export const CLI_CODEX_SETTINGS_UNSUPPORTED = "CLI_CODEX_SETTINGS_UNSUPPORTED";
+export const CLI_CODEX_SIGN_IN_REQUIRED = "CLI_CODEX_SIGN_IN_REQUIRED";
+
 /** A renderer request was captured for a workspace that is no longer active. */
 export const CODEX_APP_SERVER_WORKSPACE_STALE_CODE =
   "CODEX_APP_SERVER_WORKSPACE_STALE";
