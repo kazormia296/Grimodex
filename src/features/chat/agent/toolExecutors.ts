@@ -610,15 +610,18 @@ async function createCodexEntryTool(
         parentId: params["parentId"] ? String(params["parentId"]) : undefined,
       },
       authorization?.chatMessageId,
-      authorization
-        ? {
-            agentAuthorityCapability: authorization.capability,
-            chatMessageId: authorization.chatMessageId,
-            toolCallId: authorization.toolCallId,
-            executionId: authorization.executionId,
-            mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-          }
-        : undefined,
+      {
+        ...(authorization
+          ? {
+              agentAuthorityCapability: authorization.capability,
+              chatMessageId: authorization.chatMessageId,
+              toolCallId: authorization.toolCallId,
+              executionId: authorization.executionId,
+              mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
+            }
+          : {}),
+        sceneId: turnSceneId(context),
+      },
       recordReceipt,
     );
     let content: { id: string; name: string; type: string };
@@ -707,15 +710,18 @@ async function updateCodexEntryTool(
       authorization?.chatMessageId,
       {
         baseVersion,
-        writeOpts: authorization
-          ? {
-              agentAuthorityCapability: authorization.capability,
-              chatMessageId: authorization.chatMessageId,
-              toolCallId: authorization.toolCallId,
-              executionId: authorization.executionId,
-              mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-            }
-          : undefined,
+        writeOpts: {
+          ...(authorization
+            ? {
+                agentAuthorityCapability: authorization.capability,
+                chatMessageId: authorization.chatMessageId,
+                toolCallId: authorization.toolCallId,
+                executionId: authorization.executionId,
+                mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
+              }
+            : {}),
+          sceneId: turnSceneId(context),
+        },
       },
       recordReceipt,
     );
@@ -1308,17 +1314,20 @@ async function updateForeshadowTool(
           mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
         })
       : await agentUpdateForeshadow(input);
+    // 読み直しが得られない更新では、題や欄が無いことがある。無い欄は返さず、summary は ID で言い表す。
     const content = {
       id: item.id,
-      title: item.title,
-      payoffConfirmed: item.payoffConfirmed,
-      abandoned: item.abandoned,
+      ...(item.title !== undefined ? { title: item.title } : {}),
+      ...(item.payoffConfirmed !== undefined
+        ? { payoffConfirmed: item.payoffConfirmed }
+        : {}),
+      ...(item.abandoned !== undefined ? { abandoned: item.abandoned } : {}),
     };
     const json = JSON.stringify(content);
     return {
       name: "update_foreshadow",
       content,
-      summary: `Updated foreshadow '${item.title}'`,
+      summary: `Updated foreshadow '${item.title ?? item.id}'`,
       tokensUsed: countTokens(json),
     };
   } catch (e) {
