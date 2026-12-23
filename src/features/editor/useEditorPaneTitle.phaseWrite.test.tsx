@@ -25,7 +25,7 @@ import {
   createCodexSqliteFixture,
   resetCodexStoresFor,
   type CodexSqliteFixture,
-} from "@/test-utils/codexSqliteFixture";
+} from "@/test-utils/__fixtures__/codexSqliteFixture";
 import { useEditorPaneTitle } from "./useEditorPaneTitle";
 
 const PROJECT = "project-phase-title-write";

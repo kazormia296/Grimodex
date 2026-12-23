@@ -38,7 +38,7 @@ import {
   createCodexSqliteFixture,
   resetCodexStoresFor,
   type CodexSqliteFixture,
-} from "@/test-utils/codexSqliteFixture";
+} from "@/test-utils/__fixtures__/codexSqliteFixture";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useCodexStore } from "./codexStore";
 import { useCodexCandidateHostStore } from "./codexCandidateHostStore";
