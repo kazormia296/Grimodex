@@ -1,4 +1,4 @@
-import { summaryPlainOrNull } from "../../../../summaryDocument.js";
+import { summaryForAi } from "../../../../summaryReadSafety.js";
 import type { CodexEntryPhase } from "../../../db/schema.js";
 import { isCodexContextModeHiddenFromAi } from "./codexVisibilityPolicy.js";
 import {
@@ -26,6 +26,7 @@ import type {
 
 /** Phase 解決後の、AI へ渡してよい Codex の文（hidden でないものだけ）。 */
 export interface CodexTextForAi {
+  summaryUnreadable?: true;
   /** Base・解除済み Phase のどちらも平文化済み。 */
   summary: string | null;
   content: string;
@@ -400,8 +401,18 @@ export function decideCodexAiVisibility<
       resolved,
     );
     if (releasedResolution) released.push(entry);
+    const summary =
+      releasedResolution &&
+      (releasedResolution.summaryUnreadable ||
+        releasedResolution.summary !== null)
+        ? {
+            text: releasedResolution.summary,
+            unreadable: releasedResolution.summaryUnreadable,
+          }
+        : summaryForAi(entry.summary);
     texts.set(entry.id, {
-      summary: releasedResolution?.summary ?? summaryPlainOrNull(entry.summary),
+      summary: summary.unreadable ? null : summary.text,
+      ...(summary.unreadable && { summaryUnreadable: true }),
       content: releasedResolution ? releasedResolution.content : entry.content,
       released: releasedResolution !== undefined,
       mode,

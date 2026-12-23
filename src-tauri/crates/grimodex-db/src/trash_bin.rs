@@ -320,6 +320,7 @@ fn restored_sticky_payload(
         block_offset: value.get("blockOffset")?.as_f64()?,
         z_index: optional_i64(value, "zIndex")?,
         id: Some(format!("restored-sticky:{id_scope}:{index:04}")),
+        previous_version: None,
         project_id: project_id.to_string(),
         document_key: document_key.to_string(),
     })

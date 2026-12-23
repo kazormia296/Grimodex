@@ -6927,6 +6927,7 @@ mod tests {
     use super::*;
 
     mod ai_tree_plan_undo;
+    mod sticky_recreate;
     mod tree_create_undo;
     mod tree_delete_redo;
 

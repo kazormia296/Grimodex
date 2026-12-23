@@ -2309,6 +2309,25 @@ export async function createBrowserMock(
   };
   const createBrowserEditorSticky = (args: Record<string, unknown>) => {
     const payload = (args.payload ?? {}) as Record<string, unknown>;
+    let version = 0;
+    if (Object.hasOwn(payload, "previousVersion")) {
+      const previous = payload.previousVersion;
+      if (
+        typeof previous !== "number" ||
+        !Number.isSafeInteger(previous) ||
+        previous < 0
+      ) {
+        throw new Error("Invalid editor sticky previousVersion");
+      }
+      let latest = previous;
+      for (const sticky of editorStickyRows.values()) {
+        latest = Math.max(latest, sticky.version);
+      }
+      if (latest >= Number.MAX_SAFE_INTEGER) {
+        throw new Error("Editor sticky version overflow");
+      }
+      version = latest + 1;
+    }
     const now = new Date().toISOString();
     const row: BrowserEditorStickyRow = {
       id: String(payload.id ?? crypto.randomUUID()),
@@ -2320,7 +2339,7 @@ export async function createBrowserMock(
       inlineOffset: Number(payload.inlineOffset ?? 0),
       blockOffset: Number(payload.blockOffset ?? 0),
       zIndex: Number(payload.zIndex ?? 0),
-      version: 0,
+      version,
       createdAt: now,
       updatedAt: now,
     };

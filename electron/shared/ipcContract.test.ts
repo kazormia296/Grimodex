@@ -4058,6 +4058,54 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     }
   });
 
+  it("付箋の作り直しは次の版も安全な整数になる削除版だけを渡す", async () => {
+    const editorStickyCreate = vi.fn().mockResolvedValue("{}");
+    const { backend } = fakeBackend({
+      editorStickyCreate: editorStickyCreate as never,
+    });
+    const create = (previousVersion: unknown) =>
+      dispatchInvoke(
+        "editor_sticky_create",
+        {
+          payload: {
+            id: "a",
+            projectId: "p",
+            documentKey: "snippet:s",
+            body: "メモ",
+            paletteId: "default",
+            colorSlot: 0,
+            inlineOffset: 0,
+            blockOffset: 0,
+            zIndex: 0,
+            previousVersion,
+          },
+        },
+        { backend, shell: noShell },
+      );
+    const max = Number.MAX_SAFE_INTEGER;
+    for (const previousVersion of [0, max - 1]) {
+      expect((await create(previousVersion)).ok).toBe(true);
+      expect(editorStickyCreate).toHaveBeenLastCalledWith(
+        expect.objectContaining({ previousVersion }),
+      );
+    }
+    for (const invalid of [
+      -1,
+      0.5,
+      max,
+      max + 1,
+      NaN,
+      Infinity,
+      "1",
+      true,
+      null,
+      undefined,
+    ]) {
+      expect((await create(invalid)).ok, String(invalid)).toBe(false);
+    }
+    expect(editorStickyCreate).toHaveBeenCalledTimes(2);
+  });
+
   it("editor sticky list reports backend absence instead of falling through", async () => {
     const { backend } = fakeBackend();
     const env = await dispatchInvoke(

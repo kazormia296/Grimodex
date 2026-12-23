@@ -191,6 +191,8 @@ interface SnippetFixture {
   content: string;
 }
 
+type StickyRow = { id: string; version: number; colorSlot: number };
+
 interface StickyCapture {
   projectId: string;
   tempId: string;
@@ -284,6 +286,29 @@ interface RendererModules {
         documentKey: StickyDocumentKey;
       },
     ): Promise<TrashStickyPayload>;
+  };
+  "@/features/editor/stickies/editorStickyStore": {
+    loadEditorStickies(
+      projectId: string,
+      key: StickyDocumentKey,
+    ): Promise<void>;
+    useEditorStickyStore: {
+      getState(): {
+        getForDocument(projectId: string, key: StickyDocumentKey): StickyRow[];
+        update(
+          id: string,
+          projectId: string,
+          key: StickyDocumentKey,
+          patch: { colorSlot: number },
+        ): Promise<StickyRow>;
+        remove(
+          id: string,
+          projectId: string,
+          key: StickyDocumentKey,
+          version: number,
+        ): Promise<StickyRow>;
+      };
+    };
   };
   "@/features/editor/stickies/ownerStickyMemory": {
     createOwnerStickyMemory(projectId: string): {
@@ -1186,7 +1211,7 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     ]);
   });
 
-  it("(4) a scene with stickies still redoes its delete when nothing changed", async () => {
+  it("場面の削除を取り消し、やり直し、再度取り消した後に場面と付箋を編集できる", async () => {
     const w = await workspace();
     const api = await treeApi();
     const { useTreeStore } = await renderer("@/features/tree/treeStore");
@@ -1225,12 +1250,23 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
         zIndex: 1,
       });
     }
+    const { loadEditorStickies, useEditorStickyStore } = await renderer(
+      "@/features/editor/stickies/editorStickyStore",
+    );
+    const key = keys[0];
+    const store = useEditorStickyStore.getState;
+    const current = () => store().getForDocument(w.projectId, key)[0];
     const tree = useTreeStore.getState();
     await tree.reloadTreeOrThrow(w.projectId);
+    await loadEditorStickies(w.projectId, key);
+    const initial = current();
+    expect(initial.version).toBe(0);
     history().clear();
 
     await tree.deleteNode(id, w.projectId);
     await history().undo();
+    const first = current();
+    expect(first.version).toBeGreaterThan(initial.version);
     for (const key of keys) {
       expect(await stickyApi.listEditorStickies(w.projectId, key)).toHaveLength(
         1,
@@ -1242,6 +1278,19 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(
       await w.rows("SELECT id FROM tree_nodes WHERE id = ?", [id]),
     ).toEqual([]);
+    await history().undo();
+    expect(current().id).toBe(initial.id);
+    expect(current().version).toBeGreaterThan(first.version);
+    await tree.updateNodeTitle(id, "復元した場面");
+    expect(
+      await w.rows("SELECT title FROM tree_nodes WHERE id = ?", [id]),
+    ).toEqual([{ title: "復元した場面" }]);
+    const edited = await store().update(initial.id, w.projectId, key, {
+      colorSlot: 3,
+    });
+    expect(edited.colorSlot).toBe(3);
+    await store().remove(initial.id, w.projectId, key, edited.version);
+    expect(await stickyApi.listEditorStickies(w.projectId, key)).toEqual([]);
   });
 
   it("(4) another delete's journal does not bring back a node it did not record", async () => {

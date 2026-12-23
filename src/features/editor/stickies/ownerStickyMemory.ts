@@ -142,6 +142,7 @@ export function createOwnerStickyMemory(projectId: string) {
                 projectId,
                 documentKey: key,
                 id: sticky.id,
+                previousVersion: sticky.version,
                 body: sticky.body,
                 paletteId: sticky.paletteId,
                 colorSlot: sticky.colorSlot,
