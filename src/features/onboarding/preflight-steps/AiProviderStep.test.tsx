@@ -30,7 +30,7 @@ afterEach(() => {
   useAiSettingsStore.setState(useAiSettingsStore.getInitialState());
 });
 
-it("接続先の変更をやり直せるように選択と入力を保つ", async () => {
+it("接続先の変更が失敗した時は選択を戻してキー欄を空にする", async () => {
   vi.spyOn(api, "saveAiSettings")
     .mockRejectedValueOnce(new Error())
     .mockResolvedValueOnce(null);
@@ -43,7 +43,12 @@ it("接続先の変更をやり直せるように選択と入力を保つ", asyn
   expect(toast.error).toHaveBeenCalledExactlyOnceWith(
     i18next.t("common.saveFailed"),
   );
-  expect(screen.getByDisplayValue("draft")).toBeVisible();
+  expect(
+    screen.getByPlaceholderText(i18next.t("preflight.keyPlaceholder")),
+  ).toHaveValue("");
+  expect(
+    screen.getByRole("button", { name: i18next.t("preflight.saveKey") }),
+  ).toBeDisabled();
   await act(async () => fireEvent.click(provider));
   expect(useAiSettingsStore.getState().settings?.provider).toBe("ollama");
   expect(toast.error).toHaveBeenCalledOnce();

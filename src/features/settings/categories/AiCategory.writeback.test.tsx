@@ -22,6 +22,7 @@ import {
 } from "@/features/chat/codexAppApi";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "@/features/chat/types";
+import i18next from "@/lib/i18n";
 import { RuntimeCapabilitiesProvider } from "@/runtime/runtimeCapabilitiesContext";
 import { useSettingsStore } from "../settingsStore";
 import { AiCategory } from "./AiCategory";
@@ -36,6 +37,7 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock("@/features/chat/api", () => ({
   getAiSettings: vi.fn(),
   hasApiKey: vi.fn(),
+  saveApiKey: vi.fn(),
   saveAiSettings: vi.fn(),
 }));
 vi.mock("@/features/chat/cliApi", () => ({
@@ -109,7 +111,7 @@ async function renderCategory() {
       <AiCategory />
     </RuntimeCapabilitiesProvider>,
   );
-  await screen.findByRole("button", { name: "settings.ai.autoDetect" });
+  await screen.findByText("settings.ai.provider");
   loadModels.mockClear();
 }
 
@@ -312,6 +314,84 @@ it("プロバイダの保存をやり直すまでは元の選択を表示する"
   expect(persisted.provider).toBe("openai");
   expect(toast.error).toHaveBeenCalledOnce();
 });
+
+it("接続先の変更が競合したら読み直した接続先にはキーを引き継がない", async () => {
+  persisted = { ...initial, provider: "openai" };
+  await renderCategory();
+  fireEvent.change(screen.getByPlaceholderText("sk-..."), {
+    target: { value: "synthetic-input" },
+  });
+  const other = { ...persisted, provider: "anthropic" as const };
+  expect((await saveInMain(other, persisted)).ok).toBe(true);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "OpenRouter" })),
+  );
+  expect(useAiSettingsStore.getState().settings).toEqual(other);
+  expect(screen.getByPlaceholderText("sk-...")).toHaveValue("");
+  await act(async () =>
+    fireEvent.click(screen.getByText("settings.ai.saveKey")),
+  );
+  expect(api.saveApiKey).not.toHaveBeenCalled();
+});
+
+async function failConsecutiveEdits(input: HTMLElement, values: string[]) {
+  vi.mocked(api.saveAiSettings).mockRejectedValue(new Error());
+  for (const value of values) {
+    await act(async () => fireEvent.change(input, { target: { value } }));
+  }
+  expect(api.saveAiSettings).toHaveBeenCalledTimes(values.length);
+  expect(toast.error).toHaveBeenCalledTimes(values.length);
+  const id = vi.mocked(toast.error).mock.calls[0][1]?.id;
+  expect(id).toBeTruthy();
+  for (const [message, options] of vi.mocked(toast.error).mock.calls) {
+    expect(message).toBe(i18next.t("common.saveFailed"));
+    expect(options?.id).toBe(id);
+  }
+}
+
+it("接続先の連続入力では保存失敗の通知を一つにまとめる", async () => {
+  persisted = {
+    ...initial,
+    provider: "openai-compatible",
+    openaiCompatible: { baseUrl: "http://localhost:1234/v1" },
+  };
+  await renderCategory();
+  const input = screen.getByDisplayValue(persisted.openaiCompatible.baseUrl);
+  await failConsecutiveEdits(input, [
+    "http://localhost:1",
+    "http://localhost:12",
+  ]);
+  expect(input).toHaveValue("http://localhost:12");
+});
+
+it("sampling の連続入力では保存失敗の通知を一つにまとめる", async () => {
+  persisted = {
+    ...initial,
+    provider: "ai-novelist",
+    aiNovelist: { sampling: { badwords: "first" } },
+  };
+  await renderCategory();
+  const input = screen.getByDisplayValue("first");
+  await failConsecutiveEdits(input, ["second", "third"]);
+  expect(input).toHaveValue("third");
+});
+
+it.each([false, true])(
+  "競合後に読み直せた時だけ入力を確定値に戻す（読込失敗: %s）",
+  async (reloadFails) => {
+    await renderCategory();
+    expect((await saveInMain(foreign, initial)).ok).toBe(true);
+    if (reloadFails)
+      vi.mocked(api.getAiSettings).mockRejectedValueOnce(new Error());
+    const input = screen.getByDisplayValue("/old/codex");
+    fireEvent.change(input, { target: { value: "/typed/codex" } });
+    await act(async () => fireEvent.blur(input));
+    expect(toast.error).toHaveBeenCalledOnce();
+    expect(input).toHaveValue(reloadFails ? "/typed/codex" : "/old/codex");
+    expect(!!screen.queryByText("editor.status.unsaved")).toBe(reloadFails);
+    expect(persisted).toEqual(foreign);
+  },
+);
 
 it("still detects after saving the typed path failed", async () => {
   await renderCategory();

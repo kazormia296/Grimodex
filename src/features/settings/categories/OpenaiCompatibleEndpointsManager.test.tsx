@@ -237,8 +237,29 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
     }
   });
 
+  it("接続先の変更を保存できなければその欄のキーを消す", async () => {
+    hasApiKey.mockResolvedValue(false);
+    render(
+      <OpenaiCompatibleEndpointsManager
+        endpoints={[EP, EP2]}
+        activeId={EP.id}
+        onChange={async () => false}
+      />,
+    );
+    const [input, other] = await screen.findAllByPlaceholderText("sk-...");
+    fireEvent.change(input, { target: { value: "fake-draft" } });
+    fireEvent.change(other, { target: { value: "other-draft" } });
+    await act(async () =>
+      fireEvent.change(screen.getByDisplayValue(EP.baseUrl), {
+        target: { value: "http://localhost:4321/v1" },
+      }),
+    );
+    expect(input).toHaveValue("");
+    expect(other).toHaveValue("other-draft");
+  });
+
   it.each([false, true])(
-    "reloads a rejected key destination and keeps the draft for retry (reload fails: %s)",
+    "キーの接続先が変わった時は入力を消して読み直す（読込失敗: %s）",
     async (reloadFails) => {
       hasApiKey.mockResolvedValue(false);
       saveApiKey.mockRejectedValueOnce(
@@ -254,13 +275,14 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
           reloadSettings={reloadSettings}
         />,
       );
-      const input = (await screen.findByPlaceholderText(
-        "sk-...",
-      )) as HTMLInputElement;
+      const input = await screen.findByPlaceholderText("sk-...");
       fireEvent.change(input, { target: { value: "fake-draft" } });
-      fireEvent.click(screen.getByText("settings.ai.saveKey"));
-      await waitFor(() => expect(reloadSettings).toHaveBeenCalledOnce());
-      expect(input.value === "fake-draft").toBe(true);
+      const button = screen.getByText("settings.ai.saveKey");
+      await act(async () => fireEvent.click(button));
+      expect(reloadSettings).toHaveBeenCalledOnce();
+      expect(input).toHaveValue("");
+      await act(async () => fireEvent.click(button));
+      expect(saveApiKey).toHaveBeenCalledOnce();
     },
   );
 

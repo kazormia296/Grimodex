@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { notifyAiSaveFailure } from "@/features/chat/aiSettingsWriteback";
+import { toast } from "sonner";
+import { useAiSettingsStore } from "@/features/chat/store";
+import i18next from "@/lib/i18n";
 import type { AiSettings } from "@/features/chat/types";
 
 export function useAiSettingsDraft(
@@ -21,10 +23,18 @@ export function useAiSettingsDraft(
     try {
       const saved = await persist(next);
       if (attempt === latest.current) {
-        setTextSave(null);
-        // 競合は通知済み。読み直した値が反映されていればそちらを優先する。
-        if (!saved)
-          setLocalSettings((shown) => (shown === next ? settings : shown));
+        // 競合の通知は済んでいる。読み直しで store が更新されなければ入力を残す。
+        if (
+          !saved &&
+          keepText &&
+          useAiSettingsStore.getState().settings === settings
+        ) {
+          setTextSave("failed");
+        } else {
+          setTextSave(null);
+          if (!saved)
+            setLocalSettings((shown) => (shown === next ? settings : shown));
+        }
       }
       return saved;
     } catch {
@@ -35,7 +45,10 @@ export function useAiSettingsDraft(
           setLocalSettings((shown) => (shown === next ? previous : shown));
         }
       }
-      return notifyAiSaveFailure();
+      toast.error(i18next.t("common.saveFailed"), {
+        id: "ai-settings-save-failed",
+      });
+      return false;
     }
   }
 

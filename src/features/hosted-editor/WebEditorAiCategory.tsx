@@ -19,7 +19,6 @@ import { SettingRow } from "@/features/settings/components/SettingRow";
 import { SettingSection } from "@/features/settings/components/SettingSection";
 import { AiProjectSettings } from "@/features/settings/categories/AiProjectSettings";
 import { OpenaiCompatibleEndpointsManager } from "@/features/settings/categories/OpenaiCompatibleEndpointsManager";
-import { useAiSettingsDraft } from "@/features/settings/categories/useAiSettingsDraft";
 import { WebEditorAiProviderPicker } from "./WebEditorAiProviderPicker";
 import { WebEditorApiKeySettings } from "./WebEditorApiKeySettings";
 import { WebEditorOllamaSetup } from "./WebEditorOllamaSetup";
@@ -50,14 +49,15 @@ export function WebEditorAiCategory() {
     isLoadingModels,
     modelLoadError,
     loadSettings,
-    saveSettings: writeSettings,
+    saveSettings,
     saveApiKey,
     deleteApiKey,
     testConnection,
     loadModels,
   } = useAiSettingsStore();
-  const { localSettings, setLocalSettings, saveSettings, unsaved } =
-    useAiSettingsDraft(settings, writeSettings);
+  const [localSettings, setLocalSettings] = useState<AiSettings | null>(
+    settings,
+  );
   const [apiKeyInput, setApiKeyInput] = useState("");
   const requiresExplicitLocalConnection = isBrowserLocalEndpoint(
     activeBrowserEndpoint(localSettings),
@@ -66,6 +66,10 @@ export function WebEditorAiCategory() {
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
+
+  useEffect(() => {
+    setLocalSettings(settings);
+  }, [settings]);
 
   useEffect(() => {
     if (!settings) return;
@@ -87,19 +91,19 @@ export function WebEditorAiCategory() {
 
   const provider = localSettings.provider as AiProvider;
   const needsKey = browserProviderRequiresApiKey(provider);
-  async function persist(next: AiSettings, keepText = false) {
+  async function persist(next: AiSettings) {
     setLocalSettings(next);
-    return saveSettings(next, keepText);
+    return saveSettings(next);
   }
 
   async function selectProvider(nextProvider: AiProvider) {
-    const saved = await persist({
+    await persist({
       ...localSettings!,
       provider: nextProvider,
       model: "",
       modelApiVariant: null,
     });
-    if (saved) await loadSettings();
+    await loadSettings();
   }
 
   async function saveKey() {
@@ -121,7 +125,6 @@ export function WebEditorAiCategory() {
     );
     return persist(
       applyEndpointsToSettings(localSettings!, browserEndpoints, activeId),
-      endpoints.length === localSettings!.openaiCompatibleEndpoints?.length,
     );
   }
 
@@ -149,18 +152,6 @@ export function WebEditorAiCategory() {
       </div>
 
       <SettingSection title={t("settings.ai.provider")}>
-        {unsaved && (
-          <div className="text-sm text-destructive">
-            <span>{t("editor.status.unsaved")}</span>{" "}
-            <button
-              type="button"
-              className="underline"
-              onClick={() => void persist(localSettings, true)}
-            >
-              {t("common.retry")}
-            </button>
-          </div>
-        )}
         <WebEditorAiProviderPicker
           provider={provider}
           onSelect={(candidate) => void selectProvider(candidate)}
@@ -179,7 +170,7 @@ export function WebEditorAiCategory() {
                     model: "",
                   })
                 }
-                onBlur={() => void persist(localSettings, true)}
+                onBlur={() => void persist(localSettings)}
                 className="w-72 rounded-md border border-input bg-background px-2 py-1 text-sm"
                 placeholder="http://localhost:11434"
               />

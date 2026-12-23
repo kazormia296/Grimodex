@@ -120,6 +120,7 @@ export function AiProviderStep({ onSetupLater }: AiProviderStepProps) {
               : localSettings.modelApiVariant,
     };
     if (await saveChoice(updated)) await loadSettings();
+    else setApiKeyInput("");
   }
 
   async function handleSaveKey() {

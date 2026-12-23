@@ -356,7 +356,10 @@ export function AiCategory() {
       modelApiVariant: restored?.model ? restored.variant : baseVariant,
     };
     setLocalSettings(updated);
-    if (!(await saveSettings(updated))) return;
+    if (!(await saveSettings(updated))) {
+      setApiKeyInput("");
+      return;
+    }
     settingsStore.set(MODEL_BY_PROVIDER_KEY, JSON.stringify(modelMap));
 
     // 「チャットと同じプロバイダ」モードの機能別モデルは旧プロバイダの名前空間に

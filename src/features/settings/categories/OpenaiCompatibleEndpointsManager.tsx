@@ -137,8 +137,13 @@ export function OpenaiCompatibleEndpointsManager({
     })();
   }, [originsKey]);
 
-  const patch = (id: string, p: Partial<OpenaiCompatibleEndpoint>): void => {
-    onChange(updateEndpoint(endpoints, id, p), activeId);
+  const clearKeyInput = (id: string) => {
+    setKeyInput((s) => ({ ...s, [id]: "" }));
+  };
+
+  const patch = async (id: string, p: Partial<OpenaiCompatibleEndpoint>) => {
+    const saved = await onChange(updateEndpoint(endpoints, id, p), activeId);
+    if (!saved && p.baseUrl !== undefined) clearKeyInput(id);
   };
 
   const handleAdd = (): void => {
@@ -186,11 +191,12 @@ export function OpenaiCompatibleEndpointsManager({
     try {
       await whenSettingsSaved?.();
       await saveApiKey(PROVIDER, key, id, endpoint.baseUrl);
-      setKeyInput((s) => ({ ...s, [id]: "" }));
+      clearKeyInput(id);
       // 保存成功＝キー有りが確定しているので、全件 hasApiKey を撃ち直さない。
       setKeyPresent((s) => ({ ...s, [id]: true }));
     } catch (e) {
       if (handleAiKeyDestinationChanged(e)) {
+        clearKeyInput(id);
         await reloadSettings?.().catch(() => undefined);
       } else {
         toast.error(t("common.saveFailed"));
