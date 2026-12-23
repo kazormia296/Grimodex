@@ -456,6 +456,76 @@ it.each([
   },
 );
 
+function recheckEntry(f: ReturnType<typeof fixture>) {
+  return recheckResumeSend(
+    f.backend,
+    f.identity,
+    f.check,
+    request.projectId,
+    request.runId,
+    {
+      anchorSceneId: null,
+      complete: true,
+      items: [],
+      updateTargetIds: ["entry"],
+      reads: [],
+      stripped: new Set(),
+    },
+  );
+}
+
+it("送信前の印：初回の読みの後だけにあったゴミ箱の行も同名の項目と分けて覚える", async () => {
+  const f = fixture();
+  let trashReads = 0;
+  f.backend.dbExecute.mockImplementation(async (sql) => {
+    if (sql.includes("FROM codex_entries"))
+      return JSON.stringify({
+        rows: [
+          {
+            id: "entry",
+            version: 1,
+            context_mode: "always",
+            summary_present: null,
+          },
+        ],
+      });
+    if (sql.includes("FROM projects"))
+      return JSON.stringify({ rows: [{ phase_resolution_mode: "reading" }] });
+    if (sql.includes("FROM trash_items") && ++trashReads === 2)
+      return JSON.stringify({
+        rows: [null, "always"].map((mode) => ({
+          id: "entry",
+          original_id: "entry",
+          context_mode: "always",
+          phases_unreadable: 0,
+          context_mode_override: mode,
+        })),
+      });
+    return '{"rows":[]}';
+  });
+  await expect(recheckEntry(f)).resolves.toBe("unverifiable");
+  expect(trashReads).toBe(4);
+});
+
+it.each(["change_events", "trash_items", "codex_entries"])(
+  "送信前の印：%s の不正な行を受け付けない",
+  async (table) => {
+    const f = fixture();
+    f.backend.dbExecute.mockImplementation(async (sql) =>
+      JSON.stringify({ rows: sql.includes(`FROM ${table}`) ? [{}] : [] }),
+    );
+    await expect(recheckEntry(f)).rejects.toMatchObject({
+      status: "unavailable",
+    });
+    expect(f.backend.dbExecute).toHaveBeenLastCalledWith(
+      expect.stringContaining(`FROM ${table}`),
+      expect.any(Array),
+      "all",
+      JSON.stringify(f.identity),
+    );
+  },
+);
+
 it("claim の strip と新しい場面の strip が同時にある場合は送信しない", async () => {
   const f = fixture();
   const { checkpoint } = f.state;

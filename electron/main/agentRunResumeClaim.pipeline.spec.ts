@@ -96,6 +96,8 @@ type NativeBackend = NapiBackendLike &
   Required<
     Pick<
       NapiBackendLike,
+      | "codexUpdate"
+      | "codexMutate"
       | "seedSampleWorkspace"
       | "openWorkspace"
       | "shutdownWorkspaceLifecycle"
@@ -2054,6 +2056,7 @@ const readResult = {
 async function codexSendFixture(
   next: "承認" | "子" | "送信" | "メモ" | "更新",
   read?: "項目" | "段階" | "strip" | "検索" | "場面" | "詳細" | "調査",
+  { exposeEntry = false } = {},
 ) {
   const sceneId = read ? "read-scene" : null;
   const parent =
@@ -2062,6 +2065,7 @@ async function codexSendFixture(
     responseSource: "approval",
     aiOwnedTitle: true,
     sceneId,
+    exposeEntry,
   });
   const { projectId } = live.scope;
   const released = read === "段階";
@@ -2522,6 +2526,231 @@ it.each(["Codex", "メモ"])(
       status: "interrupted",
       not_resumable_reason: "hidden_source_read",
     });
+  },
+);
+
+function gateWrite(f: Fixture, requestId: string) {
+  return {
+    projectId: f.scope.projectId,
+    requestId,
+    eventUid: requestId,
+    sessionId: "writer-session",
+    authoritySessionId: "fixture",
+    origin: "human",
+    surface: "manual",
+    authorityRoute: "human-direct",
+    caller: "human-ui",
+    controls: [
+      "runtime-policy",
+      "actor-context",
+      "typed-writer",
+      "occ",
+      "change-event",
+      "change-feed",
+    ],
+    baseVersion: 1,
+  };
+}
+
+function hideEntry(f: Fixture, id: string) {
+  return f.native.codexUpdate({
+    ...gateWrite(f, "hide"),
+    entryId: id,
+    contextMode: "hidden",
+    canonicalPayload: { fields: ["contextMode"] },
+  });
+}
+
+async function deleteEntry(
+  f: Fixture,
+  mode: "hidden" | "always",
+  record: boolean,
+) {
+  if (mode === "hidden") await hideEntry(f, entryId);
+  await f.native.agentCodexDelete({
+    ...gateWrite(f, "delete"),
+    entryId,
+    baseVersion: mode === "hidden" ? 2 : 1,
+    canonicalPayload: { entryId },
+  });
+  if (record)
+    await f.native.trashBinCreate({
+      projectId: f.scope.projectId,
+      kind: "object",
+      subKind: "codex-entry",
+      previewText: "項目",
+      charCount: 2,
+      isInteresting: false,
+      payload: JSON.stringify({ originalId: entryId, contextMode: mode }),
+    });
+}
+
+function afterSelect(
+  f: Fixture,
+  matches: (sql: string) => boolean,
+  write: () => Promise<unknown>,
+) {
+  const db = f.native.dbExecute.bind(f.native);
+  let started = false;
+  let completed = false;
+  let failure: unknown;
+  vi.spyOn(f.native, "dbExecute").mockImplementation(async (...args) => {
+    const result = await db(...args);
+    if (!started && matches(args[0])) {
+      started = true;
+      try {
+        await write();
+        completed = true;
+      } catch (error) {
+        failure = error;
+        throw error;
+      }
+    }
+    return result;
+  });
+  return () => {
+    if (failure) throw failure;
+    expect(completed).toBe(true);
+  };
+}
+
+it.each(["項目", "段階", "メモ", "最後の存在確認"] as const)(
+  "送信前の印：%s の直後に非公開になれば送らない",
+  async (which) => {
+    const { f, send, invokeSend } = await codexSendFixture(
+      which === "メモ" ? "メモ" : "送信",
+      which === "段階" ? "段階" : undefined,
+    );
+    let existenceReads = 0;
+    const check = afterSelect(
+      f,
+      (sql) => {
+        if (which === "メモ")
+          return (
+            sql.includes("FROM tree_nodes") && sql.includes("context_mode")
+          );
+        if (which === "段階") return sql.includes("summary_override_present");
+        if (which === "最後の存在確認")
+          return (
+            sql.includes("FROM codex_entries") &&
+            !sql.includes("summary_present") &&
+            ++existenceReads === 2
+          );
+        return sql.includes("summary_present");
+      },
+      () => {
+        if (which === "メモ")
+          return f.native.treeNodePatch({
+            ...gateWrite(f, "note"),
+            nodeId: "note",
+            baseVersion: null,
+            bumpVersion: false,
+            patch: { contextMode: "hidden" },
+            updatedAt: new Date().toISOString(),
+          });
+        if (which === "段階")
+          return f.native.codexMutate({
+            ...gateWrite(f, "phase"),
+            operation: "phase.update",
+            phaseId: "detail",
+            contextModeOverride: "hidden",
+          });
+        return hideEntry(f, updateTool.input.id);
+      },
+    );
+    const result = await invokeSend();
+    check();
+    expect(send).not.toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      not_resumable_reason: "hidden_source_read",
+    });
+  },
+);
+
+it.each([
+  "非公開の記録を消す",
+  "非公開にして削除",
+  "公開の記録を消す",
+  "公開のまま削除",
+])("送信前の印：%s と印なしで中断する", async (which) => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+  });
+  const clear = which.endsWith("記録を消す");
+  const mode = which.startsWith("非公開") ? "hidden" : "always";
+  if (clear) await deleteEntry(f, mode, true);
+  const check = afterSelect(
+    f,
+    (sql) =>
+      which === "公開の記録を消す"
+        ? sql.includes("FROM trash_items") && !sql.includes("ORDER BY")
+        : sql.includes("summary_present"),
+    () =>
+      clear
+        ? f.native.trashBinClearAll(f.scope.projectId)
+        : deleteEntry(f, mode, mode === "always"),
+  );
+  const result = await invokeSend();
+  check();
+  expect(send).not.toHaveBeenCalled();
+  expect(result.ok).toBe(false);
+  expect((await f.snapshot()).run).toMatchObject({
+    status: "interrupted",
+    not_resumable_reason: null,
+  });
+});
+
+it.each([
+  ["一度", 2],
+  ["毎回", 4],
+  ["期限超過", 2],
+] as const)(
+  "送信前の印：無関係な保存（%s）で読み直す",
+  async (which, expected) => {
+    const { f, send, invokeSend } = await codexSendFixture("送信", "項目");
+    const db = f.native.dbExecute.bind(f.native);
+    const now =
+      which === "期限超過"
+        ? vi.spyOn(performance, "now").mockReturnValue(performance.now())
+        : undefined;
+    onTestFinished(() => now?.mockRestore());
+    let reads = 0;
+    let writes = 0;
+    vi.spyOn(f.native, "dbExecute").mockImplementation(async (...args) => {
+      const result = await db(...args);
+      if (
+        args[0].includes("summary_present") &&
+        (++reads === 1 || which !== "一度")
+      ) {
+        await f.native.treeNodePatch({
+          ...gateWrite(f, `save-${reads}`),
+          nodeId: "read-scene",
+          baseVersion: reads,
+          bumpVersion: true,
+          patch: { title: `保存${reads}` },
+          updatedAt: new Date().toISOString(),
+        });
+        writes++;
+        now?.mockReturnValue(performance.now() + 3_000);
+      }
+      return result;
+    });
+    const result = await invokeSend();
+    expect(writes).toBe(which === "一度" ? 1 : expected);
+    expect(reads).toBe(expected);
+    if (which === "一度") {
+      expect(result.ok).toBe(true);
+      expect(send).toHaveBeenCalledOnce();
+    } else {
+      expect(send).not.toHaveBeenCalled();
+      expect(result.ok).toBe(false);
+      expect((await f.snapshot()).run).toMatchObject({
+        status: "interrupted",
+        not_resumable_reason: null,
+      });
+    }
   },
 );
 

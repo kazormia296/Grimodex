@@ -97,6 +97,25 @@ export async function readBatchResumeStatus(
   return result.kind === "candidate";
 }
 
+function currentDeps(
+  reader: Pick<Reader, "read" | "check">,
+  backend: Pick<Backend, "dbExecute">,
+  identity: unknown,
+): Parameters<typeof readResumeCurrent>[0] {
+  return {
+    identity,
+    dbExecute: (...args) => reader.read(() => backend.dbExecute(...args)),
+    read: async (start) => {
+      reader.check();
+      try {
+        return await start();
+      } finally {
+        reader.check();
+      }
+    },
+  };
+}
+
 async function readCurrent(
   reader: Pick<Reader, "read" | "check">,
   backend: Pick<Backend, "dbExecute">,
@@ -104,18 +123,7 @@ async function readCurrent(
   input: Parameters<typeof readResumeCurrent>[1],
 ) {
   return (await import("./agentRunResumeNow.js")).readResumeCurrent(
-    {
-      identity,
-      dbExecute: (...args) => reader.read(() => backend.dbExecute(...args)),
-      read: async (start) => {
-        reader.check();
-        try {
-          return await start();
-        } finally {
-          reader.check();
-        }
-      },
-    },
+    currentDeps(reader, backend, identity),
     input,
   );
 }
@@ -131,24 +139,41 @@ export async function recheckResumeSend(
   const reader = timedRunReader(checkCurrent);
   const { judgeResumeSnapshot, resumeBasis } =
     await import("./agentRunResumeAssemble.js");
+  const { readResumeCurrent, readResumeStamp } =
+    await import("./agentRunResumeNow.js");
   const { reads, stripped, treeTargets } = targets;
-  const snapshot = await readCurrent(reader, backend, identity, {
+  const deps = currentDeps(reader, backend, identity);
+  const input = {
     projectId,
     runId,
     exposure: targets,
     treeTargets,
     basis: resumeBasis(reads),
-  });
-  reader.check();
-  const result = judgeResumeSnapshot(targets, snapshot, treeTargets, reads);
-  if (result.kind !== "strip" && result.kind !== "continue") return result.kind;
-  if (reads.some((read) => read.unknownSource)) return "unverifiable";
-  if (
-    result.kind === "strip" &&
-    !result.toolCallIds.every((id) => stripped.has(id))
-  )
-    return "strip";
-  return "continue";
+  };
+  const seen = new Set<string>();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const before = await readResumeStamp(deps, input, "before");
+    const snapshot = await readResumeCurrent(deps, input);
+    const after = await readResumeStamp(deps, input, "after");
+    for (const id of before.ids) seen.add(id);
+    for (const id of after.ids) seen.add(id);
+    reader.check();
+    if (canonicalJson(before) !== canonicalJson(after)) continue;
+    const result = judgeResumeSnapshot(targets, snapshot, treeTargets, reads);
+    if (result.kind === "blocked_hidden") return result.kind;
+    // after.ids は重複のない seen の部分集合。全試行で見た行が残っていることを確かめる。
+    if (seen.size !== after.ids.length) return "unverifiable";
+    if (result.kind !== "strip" && result.kind !== "continue")
+      return result.kind;
+    if (reads.some((read) => read.unknownSource)) return "unverifiable";
+    if (
+      result.kind === "strip" &&
+      !result.toolCallIds.every((id) => stripped.has(id))
+    )
+      return "strip";
+    return "continue";
+  }
+  return "unverifiable";
 }
 
 async function readCandidate(

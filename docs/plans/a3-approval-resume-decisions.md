@@ -688,3 +688,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 | Change Feed の書き手の検査と試験、IPC 契約の command 表・型                      | 入れる                                 |
 | `AGENT_TOOL_COMMANDS`・`AGENT_AUTHORITY_COMMANDS`、agent の承認の表・Mastra の表 | 入れない                               |
 | redo の束縛                                                                      | 変えない                               |
+
+### DR-A3R-34 再開した回の送信前の照合
+
+- 送る前の照合は、読みの前後で作品の状態が同じ時の結果を使う。

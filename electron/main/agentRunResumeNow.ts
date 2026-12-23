@@ -18,7 +18,7 @@ import {
   isCodexEntryWrite,
   isCommittedWrite,
 } from "./agentRunAdoptedCreateDigest.js";
-import { ReadFailure } from "./agentRunInterrupted.js";
+import { ReadFailure, unavailable } from "./agentRunInterrupted.js";
 import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
 import { resumeUpdateId, resumeWriteRequestId } from "./agentRunResumeBatch.js";
 
@@ -199,18 +199,48 @@ async function readCommittedVersions(
   return versions;
 }
 
+type ResumeReader = {
+  read<T>(fn: () => Promise<T>): Promise<T>;
+  dbExecute: (
+    sql: string,
+    params: unknown[],
+    mode: "get" | "all",
+    identity: string,
+  ) => Promise<unknown>;
+  identity: unknown;
+};
+
+function resumeRows(deps: ResumeReader) {
+  const identity = JSON.stringify(deps.identity);
+  assertShape(typeof identity === "string");
+  return async (sql: string, params: unknown[]) => {
+    const result = await deps.read(() =>
+      deps.dbExecute(sql, params, "all", identity),
+    );
+    assertShape(isRecord(result) && Array.isArray(result.rows));
+    const rows: unknown[] = result.rows;
+    return rows.map((row) => {
+      assertShape(isRecord(row));
+      return row;
+    });
+  };
+}
+
+function exposureIds({ updateTargetIds = [], items }: ResumeExposure) {
+  assertShape(updateTargetIds.every(isId));
+  const ids = new Set(updateTargetIds);
+  assertShape(ids.size <= MAX_EXPOSURE_ITEMS);
+  for (const { entryId } of items) {
+    assertShape(isId(entryId));
+    ids.add(entryId);
+    assertShape(ids.size <= MAX_EXPOSURE_ITEMS);
+  }
+  return ids;
+}
+
 /** 照合済みの Run の project と、その Run に束縛済みの reader を受け取る。 */
 export async function readResumeCurrent(
-  deps: {
-    read<T>(fn: () => Promise<T>): Promise<T>;
-    dbExecute: (
-      sql: string,
-      params: unknown[],
-      mode: "get" | "all",
-      identity: string,
-    ) => Promise<unknown>;
-    identity: unknown;
-  },
+  deps: ResumeReader,
   input: {
     projectId: string;
     runId?: string;
@@ -236,15 +266,7 @@ export async function readResumeCurrent(
   try {
     const { projectId, exposure, basis } = input;
     assertShape(isId(projectId));
-    const { updateTargetIds = [] } = exposure;
-    assertShape(updateTargetIds.every(isId));
-    const exposedIds = new Set(updateTargetIds);
-    assertShape(exposedIds.size <= MAX_EXPOSURE_ITEMS);
-    for (const { entryId } of exposure.items) {
-      assertShape(isId(entryId));
-      exposedIds.add(entryId);
-      assertShape(exposedIds.size <= MAX_EXPOSURE_ITEMS);
-    }
+    const exposedIds = exposureIds(exposure);
     const current = new Map<string, string | null>();
     const basisIds = new Map<BasisKind, Set<string>>();
     for (const { sourceKind, sourceId } of basis) {
@@ -257,19 +279,7 @@ export async function readResumeCurrent(
       basisIds.set(sourceKind, ids);
     }
 
-    const identity = JSON.stringify(deps.identity);
-    assertShape(typeof identity === "string");
-    const readRows = async (sql: string, params: unknown[]) => {
-      const result = await deps.read(() =>
-        deps.dbExecute(sql, params, "all", identity),
-      );
-      assertShape(isRecord(result) && Array.isArray(result.rows));
-      const rows: unknown[] = result.rows;
-      return rows.map((row) => {
-        assertShape(isRecord(row));
-        return row;
-      });
-    };
+    const readRows = resumeRows(deps);
 
     const readIds = new Set(basisIds.get("codex_entry"));
     for (const item of exposure.items)
@@ -323,47 +333,8 @@ export async function readResumeCurrent(
       [...exposedIds].filter((id) => !verifiedExposureIds.has(id)),
     );
     for (const ids of chunks(missingExposureIds)) {
-      // 空文字は長すぎる、または不正な Phase mode を表す未知の値。
-      const rows = await readRows(
-        `SELECT json_extract(snapshot, '$.originalId') AS original_id,
-          CASE WHEN json_type(snapshot, '$.contextMode') = 'text' THEN
-            CASE WHEN length(CAST(json_extract(snapshot, '$.contextMode') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
-              THEN json_extract(snapshot, '$.contextMode') ELSE '' END
-          END AS context_mode,
-          CASE WHEN json_type(snapshot, '$.phasesUnreadable') IS NULL
-            OR json_type(snapshot, '$.phasesUnreadable') = 'false' THEN 0 ELSE 1 END AS phases_unreadable,
-          CASE
-            WHEN json_type(snapshot, '$.phases') <> 'array' THEN ''
-            WHEN phase.type IS NULL THEN NULL
-            WHEN phase.type <> 'object' THEN ''
-            WHEN json_type(phase.value, '$.contextModeOverride') = 'null' THEN NULL
-            WHEN json_type(phase.value, '$.contextModeOverride') = 'text'
-              AND length(CAST(json_extract(phase.value, '$.contextModeOverride') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
-              THEN json_extract(phase.value, '$.contextModeOverride')
-            ELSE ''
-          END AS context_mode_override
-        FROM (
-          SELECT CASE WHEN json_valid(payload) THEN payload ELSE '{}' END AS snapshot
-          FROM trash_items WHERE project_id = ? AND sub_kind = 'codex-entry'
-        ) AS snapshots
-        LEFT JOIN json_each(snapshot, '$.phases') AS phase ON TRUE
-        WHERE json_type(snapshot, '$.originalId') = 'text'
-          AND json_extract(snapshot, '$.originalId') IN ${idPlaceholders(ids)}`,
-        [projectId, ...ids],
-      );
-      for (const {
-        original_id: id,
-        context_mode: mode,
-        phases_unreadable: phasesUnreadable,
-        context_mode_override: phaseMode,
-      } of rows) {
-        assertShape(
-          isId(id) &&
-            ids.includes(id) &&
-            isTrashMode(mode) &&
-            (phasesUnreadable === 0 || phasesUnreadable === 1) &&
-            isTrashMode(phaseMode),
-        );
+      const rows = await readTrashRows(readRows, projectId, ids, false);
+      for (const { originalId, mode, phasesUnreadable, phaseMode } of rows) {
         if (
           mode === null ||
           isCodexContextModeHiddenFromAi(mode) ||
@@ -371,7 +342,7 @@ export async function readResumeCurrent(
           phaseMode === "hidden" ||
           isUnknownPhaseOverride(phaseMode)
         ) {
-          trashedHiddenEntryIds.add(id);
+          trashedHiddenEntryIds.add(originalId);
         }
       }
     }
@@ -588,5 +559,130 @@ export async function readResumeCurrent(
     )
       throw error;
     return { kind: "unverifiable" };
+  }
+}
+
+async function readTrashRows(
+  readRows: ReturnType<typeof resumeRows>,
+  projectId: string,
+  ids: string[],
+  stamp: boolean,
+) {
+  // 空文字は長すぎる、または不正な Phase mode を表す未知の値。
+  const rows = await readRows(
+    `SELECT ${stamp ? "snapshots.id, " : ""}json_extract(snapshot, '$.originalId') AS original_id,
+          CASE WHEN json_type(snapshot, '$.contextMode') = 'text' THEN
+            CASE WHEN length(CAST(json_extract(snapshot, '$.contextMode') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
+              THEN json_extract(snapshot, '$.contextMode') ELSE '' END
+          END AS context_mode,
+          CASE WHEN json_type(snapshot, '$.phasesUnreadable') IS NULL
+            OR json_type(snapshot, '$.phasesUnreadable') = 'false' THEN 0 ELSE 1 END AS phases_unreadable,
+          CASE
+            WHEN json_type(snapshot, '$.phases') <> 'array' THEN ''
+            WHEN phase.type IS NULL THEN NULL
+            WHEN phase.type <> 'object' THEN ''
+            WHEN json_type(phase.value, '$.contextModeOverride') = 'null' THEN NULL
+            WHEN json_type(phase.value, '$.contextModeOverride') = 'text'
+              AND length(CAST(json_extract(phase.value, '$.contextModeOverride') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
+              THEN json_extract(phase.value, '$.contextModeOverride')
+            ELSE ''
+          END AS context_mode_override
+        FROM (
+          SELECT ${stamp ? "id, " : ""}CASE WHEN json_valid(payload) THEN payload ELSE '{}' END AS snapshot
+          FROM trash_items WHERE project_id = ? AND sub_kind = 'codex-entry'
+        ) AS snapshots
+        LEFT JOIN json_each(snapshot, '$.phases') AS phase ON TRUE
+        WHERE json_type(snapshot, '$.originalId') = 'text'
+          AND json_extract(snapshot, '$.originalId') IN ${idPlaceholders(ids)}${stamp ? " ORDER BY snapshots.id, phase.key" : ""}`,
+    [projectId, ...ids],
+  );
+  return rows.map(
+    ({
+      id: trashId,
+      original_id: id,
+      context_mode: mode,
+      phases_unreadable: phasesUnreadable,
+      context_mode_override: phaseMode,
+    }) => {
+      assertShape(
+        isId(id) &&
+          ids.includes(id) &&
+          isTrashMode(mode) &&
+          (phasesUnreadable === 0 || phasesUnreadable === 1) &&
+          isTrashMode(phaseMode),
+      );
+      return { id: trashId, originalId: id, mode, phasesUnreadable, phaseMode };
+    },
+  );
+}
+
+export async function readResumeStamp(
+  deps: ResumeReader,
+  { projectId, exposure, treeTargets }: Parameters<typeof readResumeCurrent>[1],
+  side: "before" | "after",
+) {
+  try {
+    const readRows = resumeRows(deps);
+    const readHead = async () => {
+      const rows = await readRows(
+        `SELECT id, sequence, hash FROM change_events WHERE project_id = ? ORDER BY sequence DESC LIMIT 1`,
+        [projectId],
+      );
+      const row = rows[0];
+      assertShape(
+        rows.length <= 1 &&
+          (!row ||
+            (isVersion(row.id) &&
+              row.id > 0 &&
+              isVersion(row.sequence) &&
+              isId(row.hash))),
+      );
+      return row ?? null;
+    };
+    // 通し番号で、印自身の読みも含めて挟む。
+    const head = side === "before" ? await readHead() : null;
+    const exposedIds = exposureIds(exposure);
+    const trash = [];
+    const present = new Set<string>();
+    for (const ids of chunks(exposedIds)) {
+      for (const row of await readTrashRows(readRows, projectId, ids, true)) {
+        assertShape(isId(row.id));
+        trash.push(row);
+        present.add(`trash:${row.id}`);
+      }
+    }
+    const treeIds = new Set([
+      ...(treeTargets?.renames ?? []),
+      ...(treeTargets?.failed ?? []),
+    ]);
+    assertShape(treeIds.size <= MAX_EXPOSURE_ITEMS);
+    for (const [table, targets] of [
+      ["codex_entries", exposedIds],
+      ["tree_nodes", treeIds],
+    ] as const) {
+      const active =
+        table === "tree_nodes"
+          ? " AND (node_type <> 'note' OR archived_at IS NULL)"
+          : "";
+      for (const ids of chunks(targets)) {
+        const rows = await readRows(
+          `SELECT id FROM ${table} WHERE project_id = ? AND id IN ${idPlaceholders(ids)}${active} ORDER BY id`,
+          [projectId, ...ids],
+        );
+        for (const { id } of rows) {
+          assertShape(
+            isId(id) && ids.includes(id) && !present.has(`${table}:${id}`),
+          );
+          present.add(`${table}:${id}`);
+        }
+      }
+    }
+    return {
+      head: side === "after" ? await readHead() : head,
+      trash,
+      ids: [...present],
+    };
+  } catch {
+    return unavailable();
   }
 }
