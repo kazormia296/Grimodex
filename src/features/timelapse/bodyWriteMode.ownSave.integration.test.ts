@@ -782,3 +782,36 @@ describe("EAR-18 hold を呼び手が先に開き、writer が tail に載る前
     expectReplayMatchesEditor();
   });
 });
+
+it("flush の前に止めた保存の間の step は、次の保存の後も連続して再生できる", async () => {
+  await initRecorderForProject(P);
+  createEditor("start");
+  type("-a");
+  const snapshot = editor.doc.toJSON();
+  const commit = vi.fn(async () => {
+    native.snapshots.push({ anchorSequence: native.seq, payload: snapshot });
+    return "ok";
+  });
+  const pending = runTimelapseEditorBodyWrite(
+    { projectId: P, documentIdentity: ID },
+    {
+      beforeFlush: () => ({ committed: "未発行" }),
+      commit,
+      project: async (value) => value,
+    },
+  );
+  type("-b");
+  type("-c");
+  expect(_inspectOwnSaveCapturesForTests(ID).heldCount).toBe(2);
+  await pending;
+  await flushStrict();
+  expect(commit).not.toHaveBeenCalled();
+  expect(native.snapshots).toHaveLength(1);
+  expectReplayMatchesEditor();
+  await startSave({ beforeTx: () => type("-d") });
+  type("-e");
+  await flushStrict();
+  expect(native.snapshots).toHaveLength(2);
+  expectReplayMatchesEditor();
+  expect(_inspectOwnSaveCapturesForTests(ID).activeCaptures).toBe(0);
+});
