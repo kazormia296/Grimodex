@@ -99,6 +99,7 @@ export type TreeRestoredFields = Partial<
   Pick<
     TreeNodeData,
     | "version"
+    | "sortOrder"
     | "updatedAt"
     | "povCharacterId"
     | "locationId"

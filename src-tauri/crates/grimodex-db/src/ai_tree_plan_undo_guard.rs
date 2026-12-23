@@ -35,6 +35,8 @@ pub(super) fn select_created_nodes(
 #[derive(Deserialize)]
 struct AfterSnapshot {
     created: Vec<serde_json::Map<String, Value>>,
+    #[serde(default, rename = "writtenSortOrder")]
+    written_sort_order: BTreeMap<String, String>,
 }
 
 pub(super) fn ensure_no_added_content(
@@ -70,11 +72,17 @@ pub(super) fn ensure_no_added_content(
                 == expected_versions.get(id.as_str()).copied(),
             "{CONTENT_ADDED}created node '{id}' changed version"
         );
+        let written_order = original.written_sort_order.get(id);
         let Some(original) = original_by_id.get(id.as_str()) else {
             anyhow::bail!("{CONTENT_ADDED}created node '{id}' has no journal snapshot");
         };
         anyhow::ensure!(
             current.iter().all(|(field, value)| {
+                if field == "sortOrder" {
+                    if let Some(order) = written_order {
+                        return value.as_str() == Some(order.as_str());
+                    }
+                }
                 // Redo recreates the timestamps. A POV set on the scene counts as added: the
                 // X1 /3 exception covers deleting the character, not deleting the scene.
                 matches!(field.as_str(), "createdAt" | "updatedAt")

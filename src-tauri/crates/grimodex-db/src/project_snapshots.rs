@@ -3268,6 +3268,34 @@ fn validate_insert_project(
     Ok(())
 }
 
+fn assign_tree_orders(inserts: &mut [SnapshotInsertPlan]) -> anyhow::Result<()> {
+    let targets = inserts
+        .iter()
+        .filter(|insert| insert.table == SnapshotRestoreTable::TreeNodes)
+        .map(|insert| {
+            let row = &insert.row;
+            Ok(crate::domain_writes::TreeOrderTarget {
+                id: required_snapshot_row_id(row, "id", insert.table)?,
+                parent_id: row.get("parent_id").and_then(Value::as_str),
+                sort_order: row
+                    .get("sort_order")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("restored tree row has no sort_order"))?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut changes = crate::domain_writes::adjusted_tree_orders(&targets, |_| Ok(HashSet::new()))?;
+    for insert in inserts {
+        if insert.table == SnapshotRestoreTable::TreeNodes {
+            let id = required_snapshot_row_id(&insert.row, "id", insert.table)?;
+            if let Some(key) = changes.remove(id) {
+                insert.row.insert("sort_order".into(), Value::String(key));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn apply_project_snapshot_restore(
     db: &Database,
     payload: ApplyProjectSnapshotRestorePayload,
@@ -3374,7 +3402,7 @@ pub fn apply_project_snapshot_restore(
             &scopes,
         )?;
         let restore_missing_parents::Resolved {
-            plan: canonical_inserts,
+            plan: mut canonical_inserts,
             dropped: plan_dropped,
         } = restore_missing_parents::resolve_with_dropped(
             &transaction,
@@ -3382,6 +3410,9 @@ pub fn apply_project_snapshot_restore(
             canonical_inserts,
             plan_dropped,
         )?;
+        if scopes.contains(&RestoreScope::Body) {
+            assign_tree_orders(&mut canonical_inserts)?;
+        }
         if scopes.contains(&RestoreScope::Codex) {
             let target_entry_types = canonical_inserts
                 .iter()
@@ -4066,6 +4097,33 @@ mod tests {
             scopes,
             inserts,
         }
+    }
+
+    #[test]
+    fn body_restore_assigns_distinct_live_scene_positions() -> anyhow::Result<()> {
+        let db = fixture();
+        let mut snapshot = empty_snapshot("s-order");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, archived_at)
+                 VALUES ('t3', 'p1', 'scene', 'Three', 'a', '2026-07-29T00:00:00Z')",
+                [],
+            )?;
+            let mut archived = snapshot.tree_rows[0].clone();
+            archived["node_id"] = json!("t3");
+            archived["title"] = json!("Three");
+            snapshot.tree_rows.push(archived);
+            Ok(())
+        })?;
+        create_project_snapshot(&db, snapshot)?;
+        let request = canonical_restore_payload(&db, "order", "s-order", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            let order =
+                crate::narrative_extraction::related_past_scene_ids(conn, "p1", "t3", "reading")?;
+            assert_eq!(order, ["t1"]);
+            Ok(())
+        })
     }
 
     #[test]

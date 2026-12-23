@@ -93,6 +93,10 @@ fn assert_refused_unchanged(
 #[test]
 fn ai_tree_plan_undo_accepts_untouched_scaffold_and_restores_moved_and_renamed_scene() {
     let db = fixture();
+    run_sql(
+        &db,
+        "UPDATE tree_nodes SET sort_order = 'a2' WHERE id = 'root'",
+    );
     let mut plan = scaffold("create-tree", "outline-folder", "root", "folder");
     plan.creates.push(AiTreePlanCreateInput {
         temp_id: Some("tmp:scene".to_owned()),
@@ -507,6 +511,161 @@ fn ai_tree_plan_undo_keeps_existing_version_mismatch_and_checks_it_first() {
         "UPDATE tree_nodes SET version = version + 1 WHERE id = 'ai-folder'",
     );
     assert_refused_unchanged(&db, undo, prefix, "moved", "SELECT 1");
+}
+
+fn movement(id: &str, parent: &str, key: &str) -> AiTreePlanUpdateInput {
+    AiTreePlanUpdateInput {
+        id: id.into(),
+        base_version: 0,
+        placement: Some(AiTreePlanPlacementInput {
+            parent_id: Some(parent.into()),
+            sort_order: key.into(),
+        }),
+        title: None,
+    }
+}
+
+#[test]
+fn tree_order_plan_uses_the_final_sibling_positions() -> anyhow::Result<()> {
+    let db = tree_sort_order::project()?;
+    seed_ai_tree_authority(&db, "first");
+    seed_ai_tree_authority(&db, "second");
+    let mut plan = ai_tree_payload("swap");
+    plan.creates.clear();
+    plan.updates = vec![
+        movement("second", "chapter", "a0"),
+        movement("first", "chapter", "a1"),
+    ];
+    plan.ops = Some(vec![
+        json!({"op":"move", "nodeId":"second", "newParentRef":"chapter", "pos":{}}),
+        json!({"op":"move", "nodeId":"first", "newParentRef":"chapter", "pos":{}}),
+    ]);
+    let keys = || {
+        rows(
+            &db,
+            "SELECT sort_order, version FROM tree_nodes WHERE parent_id = 'chapter' ORDER BY id",
+        )
+    };
+    let receipt = apply_ai_tree_plan(&db, plan)?;
+    assert_eq!(tree_sort_order::reading(&db)?, ["second", "first"]);
+    assert_eq!(
+        json!(keys()),
+        json!([{"sort_order":"a1", "version":1}, {"sort_order":"a0", "version":1}])
+    );
+    undo_ai_tree_plan(&db, undo_payload(&receipt, "undo"))?;
+    assert_eq!(tree_sort_order::reading(&db)?, ["first", "second"]);
+    assert_eq!(
+        json!(keys()),
+        json!([{"sort_order":"a0", "version":2}, {"sort_order":"a1", "version":2}])
+    );
+    Ok(())
+}
+
+#[test]
+fn tree_order_plan_shares_positions_between_creation_and_movement() -> anyhow::Result<()> {
+    let db = tree_sort_order::project()?;
+    seed_ai_tree_authority(&db, "second");
+    let mut plan = scaffold("place", "created", "chapter", "scene");
+    plan.kind = "reorganize".into();
+    plan.creates[0].sort_order = "a1".into();
+    plan.updates = vec![movement("second", "later", "a1")];
+    plan.ops.as_mut().unwrap().push(json!({
+        "op":"move", "nodeId":"second", "newParentRef":"later", "pos":{}
+    }));
+    let receipt = apply_ai_tree_plan(&db, plan)?;
+    assert_eq!(tree_sort_order::reading(&db)?, ["first", "created"]);
+    let key = |id| db.with_conn(|conn| select_tree_node(conn, "p1", id));
+    assert_eq!(key("created")?["sortOrder"], "a1");
+    assert_eq!(key("second")?["sortOrder"], "a1");
+    undo_ai_tree_plan(&db, undo_payload(&receipt, "undo"))?;
+    assert_eq!(key("second")?["sortOrder"], "a1");
+    assert_eq!(tree_sort_order::reading(&db)?, ["first", "second"]);
+    Ok(())
+}
+
+#[test]
+fn tree_order_undo_uses_a_free_sibling_position() -> anyhow::Result<()> {
+    let db = tree_sort_order::project()?;
+    seed_ai_tree_authority(&db, "second");
+    let mut plan = ai_tree_payload("move");
+    plan.creates.clear();
+    plan.updates = vec![movement("second", "later", "a1")];
+    plan.ops = Some(vec![
+        json!({"op":"move", "nodeId":"second", "newParentRef":"later", "pos":{}}),
+    ]);
+    let receipt = apply_ai_tree_plan(&db, plan)?;
+    tree_node_create(
+        &db,
+        tree_create_payload("new", "scene", "a1", Some("chapter")),
+    )?;
+    undo_ai_tree_plan(&db, undo_payload(&receipt, "undo"))?;
+    assert_eq!(tree_sort_order::reading(&db)?, ["first", "new", "second"]);
+    Ok(())
+}
+
+#[test]
+fn tree_order_redo_records_and_checks_the_persisted_key() -> anyhow::Result<()> {
+    let db = tree_sort_order::project()?;
+    let mut plan = scaffold("forward", "created", "chapter", "scene");
+    plan.creates[0].sort_order = "a2".into();
+    let receipt = apply_ai_tree_plan(&db, plan.clone())?;
+    assert_eq!(
+        tree_sort_order::reading(&db)?,
+        ["first", "second", "created"]
+    );
+    run_sql(
+        &db,
+        "UPDATE undo_journal SET after_json = json_remove(after_json, '$.writtenSortOrder')
+          WHERE id = 'forward'",
+    );
+    let undo = undo_payload(&receipt, "undo");
+    undo_ai_tree_plan(&db, undo.clone())?;
+    assert_eq!(tree_sort_order::reading(&db)?, ["first", "second"]);
+    tree_node_create(
+        &db,
+        tree_create_payload("new", "scene", "a2", Some("chapter")),
+    )?;
+    assert_eq!(tree_sort_order::reading(&db)?, ["first", "second", "new"]);
+    plan.request_id = "redo".into();
+    plan.original_transaction_id = Some(undo.original_transaction_id);
+    plan.undo_journal_id = Some(undo.undo_journal_id);
+    plan.authority_route = undo.authority_route;
+    plan.caller = undo.caller;
+    plan.controls = undo.controls;
+    plan.provenance = None;
+    plan.redo = true;
+    let redone = apply_ai_tree_plan(&db, plan)?;
+    assert_eq!(
+        tree_sort_order::reading(&db)?,
+        ["first", "second", "new", "created"]
+    );
+    let journal = rows(
+        &db,
+        "SELECT after_json FROM undo_journal WHERE id = 'forward'",
+    );
+    let after: Value = serde_json::from_str(journal[0]["after_json"].as_str().unwrap())?;
+    assert_eq!(after["created"][0]["sortOrder"], "a2");
+    assert_eq!(after["writtenSortOrder"]["created"], "a3");
+    let mut again = undo_payload(&receipt, "again");
+    again.expected_versions = serde_json::from_value(redone["versions"].clone())?;
+    run_sql(
+        &db,
+        "UPDATE tree_nodes SET sort_order = 'a2' WHERE id = 'created'",
+    );
+    assert_refused_unchanged(
+        &db,
+        again.clone(),
+        ai_tree_plan_undo_guard::CONTENT_ADDED,
+        "differs from the creation snapshot",
+        "SELECT 1",
+    );
+    run_sql(
+        &db,
+        "UPDATE tree_nodes SET sort_order = 'a3' WHERE id = 'created'",
+    );
+    undo_ai_tree_plan(&db, again)?;
+    assert_eq!(tree_sort_order::reading(&db)?, ["first", "second", "new"]);
+    Ok(())
 }
 
 #[test]

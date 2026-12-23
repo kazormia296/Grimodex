@@ -410,6 +410,17 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     for (const command of commands.reverse()) await command.undo();
   }
 
+  it("uses the persisted sort order for a restored scene", async () => {
+    vi.mocked(api.createNode).mockResolvedValueOnce({
+      ...sceneNode,
+      sortOrder: "a1V",
+    } as api.TreeNodeWriteResult);
+    await deleteAndUndo([sceneNode]);
+    expect(
+      useTreeStore.getState().nodes.find((n) => n.id === sceneNode.id),
+    ).toMatchObject({ sortOrder: "a1V" });
+  });
+
   it("passes the database row's columns, the source link and the note body to createNode", async () => {
     await deleteAndUndo([sceneNode, noteNode]);
     const calls = vi.mocked(api.createNode).mock.calls;

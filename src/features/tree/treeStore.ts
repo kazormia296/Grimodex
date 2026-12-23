@@ -1711,6 +1711,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           fields.sourceUri = null;
           fields.sourceMtime = null;
         }
+        if (typeof created?.sortOrder === "string") {
+          fields.sortOrder = created.sortOrder;
+        }
         if (typeof created?.version === "number") {
           fields.version = created.version;
         }
