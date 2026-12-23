@@ -107,7 +107,7 @@ pub fn build_chat_input(messages: &[(&str, &str)]) -> (String, Vec<Value>) {
 ///
 /// `call_id` は parse 時に `output[].function_call.call_id` を `ToolUse.id` に写したもの
 /// で、function_call と function_call_output のペアリングに使われる。
-pub fn build_agent_input(messages: &[AgentMessage]) -> (String, Vec<Value>) {
+pub fn build_agent_input(messages: &[AgentMessage]) -> anyhow::Result<(String, Vec<Value>)> {
     let mut instructions: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
     for msg in messages {
@@ -128,11 +128,16 @@ pub fn build_agent_input(messages: &[AgentMessage]) -> (String, Vec<Value>) {
                         continue;
                     };
                     if let (Some(id), Some(ec)) = (meta["id"].as_str(), meta["ec"].as_str()) {
-                        let after_calls = meta["afterCalls"]
-                            .as_u64()
-                            .and_then(|n| usize::try_from(n).ok())
-                            .unwrap_or(0)
-                            .min(tool_uses.len());
+                        let after_calls = match meta.get("afterCalls") {
+                            None => 0,
+                            Some(marker) => marker
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .filter(|&n| n <= tool_uses.len())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("Invalid Responses reasoning order")
+                                })?,
+                        };
                         reasoning[after_calls].push(json!({
                             "type": "reasoning",
                             "id": id,
@@ -169,7 +174,7 @@ pub fn build_agent_input(messages: &[AgentMessage]) -> (String, Vec<Value>) {
             }
         }
     }
-    (instructions.join("\n"), input)
+    Ok((instructions.join("\n"), input))
 }
 
 /// Agent ツール定義を Responses のフラット function 形へ。名前順でソートし、prefix cache
@@ -251,6 +256,55 @@ pub fn apply_reasoning(
 // Response parsing (pure / testable)
 // ---------------------------------------------------------------------------
 
+/// 診断用の写しだけを加工する。JSON 全体が壊れていても、値の終端が無ければ末尾まで省く。
+fn omit_error_ciphertext(text: &str) -> String {
+    let mut output = String::new();
+    let mut copied = 0;
+    for (start, _) in text.match_indices('"') {
+        if start < copied {
+            continue;
+        }
+        let Some((key, tail)) = text[start + 1..].split_once('"') else {
+            break;
+        };
+        let key = key.trim_end_matches('\\');
+        if key != "encrypted_content"
+            && !(key.contains("\\u")
+                && serde_json::from_str::<String>(&text[start..start + key.len() + 2])
+                    .is_ok_and(|decoded| decoded == "encrypted_content"))
+        {
+            continue;
+        }
+        let Some(value) = tail.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let Some(content) = value.trim_start_matches('\\').strip_prefix('"') else {
+            continue;
+        };
+        let offset = text.len() - content.len();
+        output.push_str(&text[copied..offset]);
+        output.push_str("[OMITTED:openai-reasoning-ciphertext]");
+
+        // error.message に埋め込まれた JSON では、引用符自体もエスケープされる。
+        let width = value.len() - content.len();
+        copied = text.len();
+        for (index, _) in content.match_indices('"') {
+            let slashes = content[..index]
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\\')
+                .count();
+            if (slashes + 1) % (2 * width) == width {
+                copied = offset + index + 1 - width;
+                break;
+            }
+        }
+    }
+    output.push_str(&text[copied..]);
+    output
+}
+
 /// `parse_output` の挙動オプション。
 pub struct ParseResponsesOptions {
     /// 低信頼 provider(OpenAI 互換 gateway 等)では mutating ツールの呼び出しを破棄する
@@ -266,7 +320,7 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
     {
-        anyhow::bail!("Responses API error: {err}");
+        anyhow::bail!("Responses API error: {}", omit_error_ciphertext(err));
     }
 
     let mut blocks: Vec<ResponseBlock> = Vec::new();
@@ -448,7 +502,7 @@ fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
                     // 安全方針の拒否は明示エラーで返す(無言の空応答にしない)。
                     if part["type"].as_str() == Some("refusal") {
                         if let Some(r) = part["refusal"].as_str() {
-                            anyhow::bail!("Responses API refusal: {r}");
+                            anyhow::bail!("Responses API refusal: {}", omit_error_ciphertext(r));
                         }
                     }
                 }
@@ -460,6 +514,7 @@ fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
         let reason = result["incomplete_details"]["reason"]
             .as_str()
             .unwrap_or("unknown");
+        let reason = omit_error_ciphertext(reason);
         anyhow::bail!(
             "Responses API returned incomplete (reason: {reason}); no output_text. max_output_tokens を増やすか reasoning を下げてください"
         );
@@ -467,7 +522,7 @@ fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
     let err = result["error"]["message"]
         .as_str()
         .unwrap_or("no output_text in Responses output");
-    anyhow::bail!("Responses API error: {err}")
+    anyhow::bail!("Responses API error: {}", omit_error_ciphertext(err))
 }
 
 // ---------------------------------------------------------------------------
@@ -536,16 +591,12 @@ pub fn interpret_stream_event(json: &Value) -> StreamAction<'_> {
         Some("response.failed") => {
             let msg = json["response"]["error"]["message"]
                 .as_str()
-                .unwrap_or("Responses stream failed")
-                .to_string();
-            StreamAction::Failed(msg)
+                .unwrap_or("Responses stream failed");
+            StreamAction::Failed(omit_error_ciphertext(msg))
         }
         Some("error") => {
-            let msg = json["message"]
-                .as_str()
-                .unwrap_or("Responses stream error")
-                .to_string();
-            StreamAction::Failed(msg)
+            let msg = json["message"].as_str().unwrap_or("Responses stream error");
+            StreamAction::Failed(omit_error_ciphertext(msg))
         }
         _ => StreamAction::Ignore,
     }
@@ -635,7 +686,7 @@ pub async fn send_with_tools(
     tools: &[AgentToolDef],
 ) -> anyhow::Result<ChatResponse> {
     let client = crate::ai_http_client()?;
-    let (instructions, input) = build_agent_input(messages);
+    let (instructions, input) = build_agent_input(messages)?;
     // 空 tools のとき `tools:[]` を送らない(一部互換 gateway が 400)。RAG 単独
     // ターン等でツール定義が空なら tools キー自体を省く。
     let tool_defs = build_tools(tools);
@@ -733,13 +784,13 @@ async fn send_and_parse_json(
         anyhow::bail!(
             "Responses API request failed (HTTP {}): {}",
             status,
-            crate::truncate_for_log(&body_text, 1500)
+            crate::truncate_for_log(&omit_error_ciphertext(&body_text), 1500)
         );
     }
     serde_json::from_str(&body_text).map_err(|e| {
         anyhow::anyhow!(
             "Responses API JSON parse failed: {e}; body: {}",
-            crate::truncate_for_log(&body_text, 500)
+            crate::truncate_for_log(&omit_error_ciphertext(&body_text), 500)
         )
     })
 }
@@ -813,7 +864,7 @@ pub async fn send_stream(
     if !resp.status().is_success() {
         let status = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!("HTTP {}: {}", status, body_text));
+        anyhow::bail!("HTTP {}: {}", status, omit_error_ciphertext(&body_text));
     }
 
     let mut stream = resp.bytes_stream();
@@ -1075,7 +1126,7 @@ mod tests {
                 is_error: false,
             },
         ];
-        let (instructions, input) = build_agent_input(&messages);
+        let (instructions, input) = build_agent_input(&messages).unwrap();
         assert_eq!(instructions, "SYS");
         // user, assistant message(本文), function_call, function_call_output の4要素。
         assert_eq!(input.len(), 4);
@@ -1100,7 +1151,7 @@ mod tests {
             tool_uses: vec![tool_use("c1", "get_scene", json!({}))],
             thinking_blocks: vec![],
         }];
-        let (_instr, input) = build_agent_input(&messages);
+        let (_instr, input) = build_agent_input(&messages).unwrap();
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["type"], "function_call");
     }
@@ -1118,7 +1169,7 @@ mod tests {
                 signature: sig,
             }],
         }];
-        let (_instr, input) = build_agent_input(&messages);
+        let (_instr, input) = build_agent_input(&messages).unwrap();
         // reasoning, assistant message, function_call の順。
         assert_eq!(input.len(), 3);
         assert_eq!(input[0]["type"], "reasoning");
@@ -1127,6 +1178,29 @@ mod tests {
         assert!(input[0]["summary"].is_array());
         assert_eq!(input[1]["role"], "assistant");
         assert_eq!(input[2]["type"], "function_call");
+    }
+
+    #[test]
+    fn build_agent_input_keeps_boundary_order_and_exact_ciphertext() {
+        let opaque = "  a+/=\"\\\n終  ";
+        let messages = [AgentMessage::Assistant {
+            content: String::new(),
+            tool_uses: vec![tool_use("c", "lookup", json!({}))],
+            thinking_blocks: [0, 1]
+                .map(|n| ThinkingPayload {
+                    thinking: String::new(),
+                    signature: json!({"id":format!("r{n}"),"ec":opaque,"afterCalls":n}).to_string(),
+                })
+                .into(),
+        }];
+        let (_, input) = build_agent_input(&messages).unwrap();
+        assert_eq!(input[0]["id"], "r0");
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[2]["id"], "r1");
+        for index in [0, 2] {
+            assert_eq!(input[index]["encrypted_content"], opaque);
+        }
+        assert!(!json!(input).to_string().contains("afterCalls"));
     }
 
     #[test]
@@ -1140,7 +1214,7 @@ mod tests {
                 signature: "opaque-anthropic-sig".to_string(),
             }],
         }];
-        let (_instr, input) = build_agent_input(&messages);
+        let (_instr, input) = build_agent_input(&messages).unwrap();
         // reasoning は出ず function_call のみ。
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["type"], "function_call");
@@ -1495,6 +1569,46 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("bad request"));
+    }
+
+    #[test]
+    fn responses_errors_omit_ciphertext_in_provider_messages() {
+        let msg = r#"bad {"encrypted_content":"opaque\"tail", "id":"rs"} end"#;
+        let safe =
+            r#"bad {"encrypted_content":"[OMITTED:openai-reasoning-ciphertext]", "id":"rs"} end"#;
+        let result = json!({"error":{"message":msg}});
+        let opts = ParseResponsesOptions {
+            block_mutating_on_native: false,
+        };
+        for error in [
+            parse_output(&result, &opts).unwrap_err(),
+            extract_first_output_text(&result).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), format!("Responses API error: {safe}"));
+        }
+        for event in [
+            json!({"type":"response.failed", "response":result}),
+            json!({"type":"error", "message":msg}),
+        ] {
+            assert_eq!(
+                interpret_stream_event(&event),
+                StreamAction::Failed(safe.into())
+            );
+        }
+    }
+
+    #[test]
+    fn responses_errors_handle_escaped_keys_and_embedded_json() {
+        let msg = r#"{"encrypted\u005fcontent":"hidden","error":"{\"encrypted_content\":\"nested\"}","ok":true}"#;
+        let event = json!({"type":"error", "message":msg});
+        let StreamAction::Failed(error) = interpret_stream_event(&event) else {
+            panic!("expected stream failure");
+        };
+        assert_eq!(
+            error,
+            msg.replace("hidden", "[OMITTED:openai-reasoning-ciphertext]")
+                .replace("nested", "[OMITTED:openai-reasoning-ciphertext]")
+        );
     }
 
     #[test]

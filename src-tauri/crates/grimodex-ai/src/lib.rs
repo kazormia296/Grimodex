@@ -9398,6 +9398,81 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn responses_errors_omit_ciphertext_before_truncating() -> anyhow::Result<()> {
+        let long = "opaque".repeat(400);
+        let body = format!(
+            r#"{{"reason":"前", "encrypted_content" : "{long}", "next":"後", "encrypted_content":"cut-off"#
+        );
+        for (status, stream, prefix) in [
+            ("400 Bad Request", false, "Responses API request failed"),
+            ("200 OK", false, "Responses API JSON parse failed"),
+            ("400 Bad Request", true, "HTTP 400"),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let mut settings = AiSettings {
+                provider: AiProvider::OpenaiCompatible,
+                ..Default::default()
+            };
+            settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
+            let mut params = anthropic_audit_test_params(&settings, "test-model");
+            params.provider = &settings.provider;
+            params.api_variant = Some("responses".to_string());
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_test_http_request(&mut socket).await?;
+                write_test_http_response(&mut socket, status, &[], &body).await
+            };
+            let send = async {
+                if stream {
+                    send_chat_stream(&params, &[], Arc::default(), &RedirectTestEmitter, "chat")
+                        .await
+                } else {
+                    send_chat_with_tools(&params, &[], &[]).await.map(|_| ())
+                }
+            };
+            let (result, served) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
+                    .await?;
+            served?;
+            let error = result.unwrap_err().to_string();
+            assert!(error.starts_with(prefix));
+            assert!(!error.contains("opaque") && !error.contains("cut-off"));
+            assert!(error.contains(r#""reason":"前""#) && error.contains(r#""next":"後""#));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_invalid_after_calls_fails_before_preparing_request() -> anyhow::Result<()> {
+        use serde_json::json;
+        let settings = AiSettings::default();
+        let mut params = anthropic_audit_test_params(&settings, "gpt-5.6");
+        params.provider = &AiProvider::OpenAI;
+        params.api_variant = Some("responses".to_string());
+        params.http_retry_observer = Some(Arc::new(RecordingHttpRetryObserver::failing_prepared()));
+        for marker in [
+            json!(-1),
+            json!(0.5),
+            json!("1"),
+            json!(null),
+            json!(false),
+            json!(2),
+        ] {
+            let signature = json!({"id":"rs", "ec":"opaque", "afterCalls":marker});
+            let message = serde_json::from_value(json!({
+                "role":"assistant", "content":"private text",
+                "thinkingBlocks":[{"thinking":"", "signature":signature.to_string()}],
+                "toolUses":[{"id":"call", "name":"lookup", "input":{}}]
+            }))?;
+            let error = send_chat_with_tools(&params, &[message], &[])
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Invalid Responses reasoning order");
+        }
+        Ok(())
+    }
+
     #[derive(Default)]
     struct RecordingHttpRetryObserver {
         prepared: Mutex<Vec<HttpPreparedRequest>>,
