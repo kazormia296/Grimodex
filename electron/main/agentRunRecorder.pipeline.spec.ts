@@ -39,6 +39,7 @@ import {
 } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import { createAgentEventDeleteGate } from "./agentApprovalEventDeleteGate.js";
 import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { Reader, RunView } from "./agentRunInterrupted.js";
@@ -100,8 +101,9 @@ vi.mock("./windows.js", async (importOriginal) => ({
   getWindow: ipc.getWindow,
 }));
 
-type NativeBackendInstance = NapiBackendLike &
-  Parameters<typeof createAgentRunRecorder>[0]["backend"] &
+type NativeBackendInstance = NapiBackendLike & {
+  agentEventDeleteCheckMain(payload: unknown): Promise<string>;
+} & Parameters<typeof createAgentRunRecorder>[0]["backend"] &
   Required<
     Pick<
       NapiBackendLike,
@@ -1201,6 +1203,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     const identity = gate.issueCallerIdentity(senderId);
     const readTarget = createAgentApprovalTargetReader({
       readDb: createMainReadDb({ backend: native, identity }),
+      eventDeleteGate: createAgentEventDeleteGate({ backend: native }),
     });
     const toolName = "delete_event";
     const modelInput = { eventId };
@@ -1252,13 +1255,18 @@ describe("AgentRun recorder against the real Native addon", () => {
           request.modelInput,
         );
         if (!canonicalInputDigest) return null;
-        return prepareAgentAuthorityCapability({
+        const prepared = prepareAgentAuthorityCapability({
           ...request,
           canonicalInputDigest,
           approvedTarget,
           origin: "approval-exchange",
           ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
         });
+        if (!prepared) return null;
+        return {
+          ...prepared,
+          activate: (ttlMs: number) => prepared.activate(undefined, ttlMs),
+        };
       },
       onPending: notify,
       setTimer: () => () => {},

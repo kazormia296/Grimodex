@@ -168,6 +168,85 @@ it("承認の印がある時だけ許可の準備に渡す", () => {
   expect(calls[1][0]).not.toHaveProperty("humanApproval");
 });
 
+it("窓が有効な間だけ許可の残り時間を渡す", () => {
+  const sender = { id: 42, isDestroyed: vi.fn(() => false) };
+  const projectId = "project";
+  vi.mocked(createAgentApprovalExchange).mockReturnValueOnce({
+    request: vi.fn(),
+    reopen: vi.fn(),
+    resolve: vi.fn(),
+    recordExecution: vi.fn(),
+    getAwaiting: vi.fn(),
+  });
+  createMainAgentApprovalExchange(
+    {
+      sender,
+      projectId,
+      profile: {
+        restricted: false,
+        activating: false,
+        unavailable: false,
+        isIssuedCallerIdentity: () => true,
+      },
+      identity: {
+        senderId: sender.id,
+        workspaceId: "workspace",
+        profileId: "profile",
+        callerId: "caller",
+        callerEpoch: 1,
+        sessionId: "session",
+      },
+      backend: { dbExecute: vi.fn() },
+    },
+    {
+      port: new FakeAgentRunApprovalPort(),
+      onPending: vi.fn(),
+      newId: vi.fn(),
+      setTimer: vi.fn(),
+    },
+  );
+  const { prepareCapability } = vi
+    .mocked(createAgentApprovalExchange)
+    .mock.calls.at(-1)![0];
+  const activate = vi.fn();
+  const grant = {
+    capability: "cap",
+    executionId: "execution",
+    chatMessageId: "message",
+    mainOwnedProvenanceId: "provenance",
+  };
+  vi.mocked(prepareAgentAuthorityCapability).mockReturnValueOnce({
+    grant,
+    activate,
+    revoke: vi.fn(),
+  });
+  const prepared = prepareCapability(
+    {
+      senderId: sender.id,
+      projectId,
+      toolCallId: "call",
+      toolName: "create_foreshadow",
+      model: null,
+      executionId: grant.executionId,
+      chatMessageId: grant.chatMessageId,
+      modelInput: { title: "Clue" },
+      observed: null,
+      run: { runId: "run", transact: vi.fn() },
+      signal: new AbortController().signal,
+    },
+    { summary: "Clue", basis: null, expected: null, baseVersions: null },
+    null,
+  );
+  if (!prepared) throw new Error("Expected a prepared capability");
+  prepared.activate(1234);
+  expect(activate).toHaveBeenCalledExactlyOnceWith(undefined, 1234);
+  sender.isDestroyed.mockReturnValue(true);
+  expect(() => prepared.activate(1234)).toThrow(
+    "AGENT_APPROVAL_OWNER_UNAVAILABLE",
+  );
+  expect(activate).toHaveBeenCalledOnce();
+});
+
 it.each([
   "window destroyed",
   "window reloaded",

@@ -86,7 +86,7 @@ export interface AgentApprovalPendingInfo {
 
 export interface PreparedAgentApprovalCapability<TGrant> {
   readonly grant: TGrant;
-  activate(): void;
+  activate(ttlMs: number): void;
   revoke(): void;
 }
 
@@ -506,6 +506,7 @@ export function createAgentApprovalExchange<
   const watchCapability = (
     request: AgentApprovalRequest,
     prepared: PreparedAgentApprovalCapability<TGrant>,
+    ttlMs: number,
   ): boolean => {
     const key = requestKey(request);
     let active = true;
@@ -533,10 +534,7 @@ export function createAgentApprovalExchange<
     request.signal.addEventListener("abort", onAbort, { once: true });
     capabilityWatches.set(key, { cleanup, revoke });
     try {
-      cancelTimer = dependencies.setTimer(
-        AGENT_APPROVAL_CAPABILITY_TTL_MS,
-        revoke,
-      );
+      cancelTimer = dependencies.setTimer(ttlMs, revoke);
       if (!active) cancelTimer();
     } catch {
       revoke();
@@ -697,31 +695,38 @@ export function createAgentApprovalExchange<
       prepared.revoke();
       return { kind: "aborted" };
     }
-    try {
-      prepared.activate();
-    } catch {
+    const now = dependencies.now?.() ?? Date.now();
+    const remainingMs =
+      AGENT_APPROVAL_CAPABILITY_TTL_MS - Math.max(0, now - acceptedAtMs);
+    if (remainingMs <= 0) {
       prepared.revoke();
-      return { kind: "refused", reason: "port_failed" };
-    }
-    if (!watchCapability(request, prepared)) {
+    } else {
       try {
-        await dependencies.port.updateToolCall(
-          request.run.runId,
-          { executionId: request.executionId, toolCallId: request.toolCallId },
-          { executionState: "failed" },
-        );
+        prepared.activate(remainingMs);
       } catch {
-        // Revocation already happened; keep the watch setup failure outcome.
+        prepared.revoke();
+        return { kind: "refused", reason: "port_failed" };
       }
-      return request.signal.aborted
-        ? { kind: "aborted" }
-        : { kind: "refused", reason: "port_failed" };
+      if (watchCapability(request, prepared, remainingMs)) {
+        return {
+          kind: "approved",
+          grant: prepared.grant,
+          interactionId: live.info.interactionId,
+        };
+      }
     }
-    return {
-      kind: "approved",
-      grant: prepared.grant,
-      interactionId: live.info.interactionId,
-    };
+    try {
+      await dependencies.port.updateToolCall(
+        request.run.runId,
+        { executionId: request.executionId, toolCallId: request.toolCallId },
+        { executionState: "failed" },
+      );
+    } catch {
+      // 期限切れでもタイマーの設定失敗でも、許可はすでに取り消している。
+    }
+    return request.signal.aborted
+      ? { kind: "aborted" }
+      : { kind: "refused", reason: "port_failed" };
   };
 
   function startWait(
