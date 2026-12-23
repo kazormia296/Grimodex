@@ -821,7 +821,8 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.deepEqual(independent, [
     "quality", "frontend", "frontend-static", "frontend-unit", "lfm-encoder-phase0", "browser", "webgl", "storybook",
     "security", "electron", "electron-windows-installer-contract",
-    "electron-macos-codex", "nir1-c-query-worker",
+    "electron-macos-codex",
+    "nir1-c-query-worker",
   ]);
   // Default/reusable callers also reach the deferred jobs: protect all owners.
   for (const id of ordinary) {
