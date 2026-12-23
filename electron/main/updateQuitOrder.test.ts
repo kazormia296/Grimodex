@@ -157,6 +157,8 @@ function setup(packageType?: "deb" | "rpm") {
   const finalize = createNarrativeMaintenanceQuitFinalizer({
     dispose: native,
     complete: { cleanup },
+    // will-quit は窓が閉じた後に来る。
+    waitForAllWindowsClosed: async () => {},
     maxAttempts: 1,
     exit,
     confirmFatalExit: () => guard.confirmBeforeFatalExit(),
