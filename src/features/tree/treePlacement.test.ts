@@ -1,0 +1,525 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import { act, renderHook } from "@testing-library/react";
+import { useGridDragController } from "@/features/grid/useGridDragController";
+import { useScenesDnd } from "./useScenesDnd";
+import { BOTTOM_DROP_ZONE_ID } from "./BottomDropZone";
+import { installChatNavigationBlockers } from "@/application/chat/chatNavigationComposition";
+import {
+  acquireQuiescenceLease,
+  _resetQuiescenceLeasesForTests,
+} from "@/application/lifecycle/quiescenceLease";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { registerSceneAuthorityCommitSink } from "@/application/tree/sceneAuthorityRegistry";
+import * as topology from "@/application/tree/treeTopologyMutationRegistry";
+import { pushCommittedWriteHistory } from "@/features/agent-writes/committedWriteHistory";
+import { agentCreateSnippet } from "@/features/agent-writes/snippet";
+import { useSnippetStore } from "@/features/snippets/snippetStore";
+import * as snippets from "@/features/snippets/api";
+import { moveScenesToChapter } from "@/features/grid/bulkSceneOps";
+import {
+  consolidateLooseIntoChapter,
+  convertLooseToChapter,
+} from "@/features/grid/looseBatchOps";
+import * as navigation from "@/lib/chatNavigationGuard";
+import { invoke } from "@/lib/tauri";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { applyAiTreePlan } from "./aiScaffold/applyPlan";
+import { updateNode } from "./api";
+import { cmpKeys } from "./fractionalIndex";
+import { useTreeStore, type TreeNodeData } from "./treeStore";
+
+vi.mock("./api", () => ({
+  updateNode: vi.fn(),
+  createNode: vi.fn(async (record) => record),
+  treeWriteReceipt: vi.fn(),
+}));
+vi.mock("@/features/ai-policy/policyGuard", () => ({
+  blockIfPolicyOff: () => false,
+}));
+vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+
+const tree = useTreeStore.getState;
+const history = useGlobalHistoryStore.getState;
+const write = vi.mocked(updateNode);
+const initial = useTreeStore.getInitialState();
+const children = (parentId: string) =>
+  tree()
+    .nodes.filter((n) => n.parentId === parentId)
+    .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder))
+    .map((n) => n.id);
+function node(id: string, sortOrder: string, parentId: string | null = null) {
+  return {
+    id,
+    sortOrder,
+    parentId,
+    projectId: "p",
+    title: id,
+    version: 1,
+    nodeType: parentId ? "scene" : "folder",
+  } as TreeNodeData;
+}
+function deferred() {
+  let finish!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  return { finish, promise };
+}
+const receipt = { updatedAt: "saved" } as NonNullable<
+  Awaited<ReturnType<typeof updateNode>>
+>;
+const chat = { isStreaming: false, agentMode: false, pending: false };
+
+beforeEach(() => {
+  publishCurrentProjectId("p");
+  history().clear();
+  write.mockReset().mockResolvedValue(receipt);
+  Object.assign(chat, { isStreaming: false, agentMode: false, pending: false });
+  installChatNavigationBlockers({
+    getState: () => ({
+      ...chat,
+      setActiveSceneId: vi.fn(),
+      stopGeneration: vi.fn(),
+    }),
+    hasPendingPersistence: () => chat.pending,
+    activeTurnSurface: () => (chat.agentMode ? "agent" : "chat"),
+  });
+  useTreeStore.setState({
+    ...initial,
+    projectId: "p",
+    nodes: [
+      node("f", "a0"),
+      node("g", "a1"),
+      node("a", "a0", "f"),
+      node("b", "a1", "f"),
+      node("c", "a2", "f"),
+      node("d", "a0", "g"),
+    ],
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  registerSceneAuthorityCommitSink(null);
+  navigation.__resetChatNavigationGuardForTests();
+  _resetQuiescenceLeasesForTests();
+  setCurrentWorkspaceIdentity(null);
+});
+
+describe("木の配置と履歴", () => {
+  it.each([
+    ["選択バー", moveScenesToChapter],
+    ["未分類列", consolidateLooseIntoChapter],
+  ] as const)("%s は一つの変更枠で移動し一件ずつ戻す", async (_, move) => {
+    const lease = vi.spyOn(topology, "tryAcquireTreeTopologyMutationLease");
+    const ids = ["c", "a", "b"];
+    await move(ids, "g");
+    expect(children("g")).toEqual(["d", ...ids]);
+    expect(lease).toHaveBeenCalledOnce();
+    expect(history().past.map((cmd) => cmd.entityId)).toEqual(ids);
+    for (const id of ids.reverse()) {
+      await history().undo();
+      expect(history().future[0]?.entityId).toBe(id);
+    }
+    expect(children("f")).toEqual(["a", "b", "c"]);
+  });
+
+  it("新しい章への変換は作成一段と移動三段を残す", async () => {
+    const ids = ["a", "b", "c"];
+    chat.isStreaming = chat.agentMode = true;
+    expect(await convertLooseToChapter(null, ids)).toBeNull();
+    expect(history().past).toEqual([]);
+    chat.isStreaming = false;
+    const lease = vi.spyOn(topology, "tryAcquireTreeTopologyMutationLease");
+    const folder = await convertLooseToChapter(null, ids);
+    expect(folder).toBeTruthy();
+    expect(lease).toHaveBeenCalledTimes(2);
+    expect(children(folder!)).toEqual(ids);
+    expect(history().past).toHaveLength(4);
+    expect(
+      history()
+        .past.slice(1)
+        .map((cmd) => cmd.entityId),
+    ).toEqual(ids);
+  });
+
+  it.each(["木", "木の末尾", "Grid"])(
+    "%s の複数 D&D で挿入順を保つ",
+    async (surface) => {
+      const lease = vi.spyOn(topology, "tryAcquireTreeTopologyMutationLease");
+      const selectedIds = ["c", "a", "b"];
+      const { nodes, moveNode } = tree();
+      const scenes = nodes.filter((n) => n.nodeType === "scene");
+      useTreeStore.setState({ selectedIds });
+      const { result, unmount } = renderHook(() => ({
+        grid: useGridDragController({
+          nodes,
+          moveNode,
+          orderedScenes: scenes,
+          flatOrder: ["b", "a", "c", "d"],
+          containerId: null,
+          selectedSceneIds: new Set(selectedIds),
+        }),
+        tree: useScenesDnd({
+          nodeMap: Object.fromEntries(nodes.map((n) => [n.id, n])),
+          childMap: { f: ["a", "b", "c"], g: ["d"] },
+          flatNodes: nodes,
+          moveNode,
+        }),
+      }));
+      act(() => {
+        if (surface === "Grid") {
+          result.current.grid.handleDragEnd({
+            active: { id: "scene-a" },
+            over: { id: "scene-drop-d", rect: { top: 0, height: 60 } },
+          } as never);
+        } else {
+          result.current.tree.onDragEnd({
+            active: { id: "a" },
+            over: {
+              id: surface === "木" ? "drop-d" : BOTTOM_DROP_ZONE_ID,
+              rect: { top: 0, height: 60 },
+            },
+          } as never);
+        }
+      });
+      await vi.waitFor(() => expect(history().past).toHaveLength(3));
+      expect(lease).toHaveBeenCalledOnce();
+      const expected =
+        surface === "木"
+          ? ["a", "b", "c", "d"]
+          : surface === "Grid"
+            ? ["d", "b", "a", "c"]
+            : ["d", "a", "b", "c"];
+      expect(children("g")).toEqual(expected);
+      unmount();
+    },
+  );
+
+  it("保存と履歴登録の完了を待って次の配置を決める", async () => {
+    const gate = deferred();
+    write.mockImplementationOnce(async () => {
+      await gate.promise;
+      return receipt;
+    });
+    const first = tree().moveNode("a", "g", undefined);
+    const next = tree().moveNode("b", "g", undefined);
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    expect(navigation.tryAcquireChatTurnAdmissionLease()).toBeNull();
+    expect(history().past).toEqual([]);
+    gate.finish();
+    await Promise.all([first, next]);
+    expect(children("g")).toEqual(["d", "a", "b"]);
+    expect(write.mock.calls.map(([id]) => id)).toEqual(["a", "b"]);
+  });
+
+  it.each(["作品", "作業場", "移動先", "挿入位置"])(
+    "待機後に%sを照合する",
+    async (what) => {
+      const gate = deferred();
+      write.mockImplementationOnce(async () => {
+        await gate.promise;
+        return receipt;
+      });
+      const first = tree().moveNode("a", null, undefined);
+      const next = tree().moveNode("b", "g", "d");
+      await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+      if (what === "作品") publishCurrentProjectId("q");
+      else if (what === "作業場")
+        setCurrentWorkspaceIdentity({ path: "w", openRevision: 2 });
+      else
+        useTreeStore.setState({
+          nodes: tree().nodes.filter(
+            (n) => n.id !== (what === "移動先" ? "g" : "d"),
+          ),
+        });
+      gate.finish();
+      await Promise.all([first, next]);
+      expect(write).toHaveBeenCalledOnce();
+      expect(toast.error).toHaveBeenCalled();
+    },
+  );
+
+  it("保存後の段を取り消す", async () => {
+    const earlier = {
+      kind: "scenes" as const,
+      label: "作成",
+      undo: vi.fn(),
+      redo: vi.fn(),
+    };
+    history().push(earlier);
+    const gate = deferred();
+    write.mockImplementationOnce(async () => {
+      await gate.promise;
+      return receipt;
+    });
+    const first = tree().moveNode("a", "g", undefined);
+    const undo = history().undo();
+    expect(earlier.undo).not.toHaveBeenCalled();
+    gate.finish();
+    await Promise.all([first, undo]);
+    expect(history().past).toEqual([earlier]);
+    expect(history().future[0]?.entityId).toBe("a");
+    expect(children("f")).toEqual(["a", "b", "c"]);
+  });
+
+  it("保存中の取り消しは後から受け付けた移動より先に実行する", async () => {
+    const gate = deferred();
+    write.mockImplementationOnce(async () => {
+      await gate.promise;
+      return receipt;
+    });
+    const first = tree().moveNode("a", "g", undefined);
+    const undo = history().undo();
+    const next = tree().moveNode("b", "g", undefined);
+    gate.finish();
+    await Promise.all([first, undo, next]);
+    expect(write.mock.calls.map(([id]) => id)).toEqual(["a", "a", "b"]);
+    expect(children("g")).toEqual(["d", "b"]);
+  });
+
+  it.each(["chat", "agent"])(
+    "%s の応答中は移動とその履歴だけを通す",
+    async (surface) => {
+      const earlier = {
+        kind: "scenes" as const,
+        label: "削除",
+        undo: vi.fn(),
+        redo: vi.fn(),
+      };
+      history().push(earlier);
+      chat.isStreaming = true;
+      chat.agentMode = surface === "agent";
+      expect(navigation.tryAcquireTreeNavigationLease()).toBeNull();
+      await tree().moveNode("a", "g", null);
+      expect(children("g")).toEqual(["a", "d"]);
+      await history().undo();
+      expect(children("g")).toEqual(["d"]);
+      await history().undo();
+      expect(earlier.undo).not.toHaveBeenCalled();
+      await history().redo();
+      expect(children("g")).toEqual(["a", "d"]);
+    },
+  );
+
+  it.each(["undo", "redo"] as const)(
+    "移動の %s 中の道具の確定分も登録する",
+    async (direction) => {
+      chat.isStreaming = chat.agentMode = true;
+      await tree().moveNode("a", "g", null);
+      if (direction === "redo") await history().undo();
+      const gate = deferred();
+      write.mockImplementationOnce(async () => {
+        await gate.promise;
+        return receipt;
+      });
+      const replay = history()[direction]();
+      expect(history().isReplaying).toBe(true);
+      try {
+        vi.spyOn(useSnippetStore.getState(), "loadEntries").mockResolvedValue(
+          undefined,
+        );
+        vi.spyOn(snippets, "getSnippet").mockRejectedValueOnce(
+          new Error("read"),
+        );
+        vi.mocked(invoke).mockResolvedValueOnce({
+          entityId: "s",
+          version: 1,
+          changeEventUid: "change",
+          undoJournalId: "snippet-journal",
+        });
+        await agentCreateSnippet({ requestId: "request", title: "題" });
+        pushCommittedWriteHistory(
+          "p",
+          {
+            kind: "codex",
+            label: "項目",
+            entityId: "external",
+            operationId: "ext",
+          },
+          vi.fn(),
+        );
+        history().invalidateForEntity("codex", "external");
+        for (const kind of ["codex", "foreshadow"] as const) {
+          pushCommittedWriteHistory(
+            "p",
+            { kind, label: kind, entityId: kind, operationId: kind },
+            vi.fn(),
+          );
+        }
+      } finally {
+        gate.finish();
+        await replay;
+      }
+      expect(history().past.map((c) => c.entityId)).not.toContain("external");
+      expect(
+        history()
+          .past.slice(-3)
+          .map((c) => c.kind),
+      ).toEqual(["snippets", "codex", "foreshadow"]);
+      expect(history().future).toEqual([]);
+    },
+  );
+
+  it("写しの静止を短時間だけ待つ", async () => {
+    vi.useFakeTimers();
+    const lease = acquireQuiescenceLease("narrative-snapshot");
+    const move = tree().moveNode("a", "g", null);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(write).not.toHaveBeenCalled();
+    lease.release();
+    await move;
+    expect(children("g")).toEqual(["a", "d"]);
+    const next = acquireQuiescenceLease("narrative-snapshot");
+    const timeout = tree().moveNode("b", "g", null);
+    await vi.advanceTimersByTimeAsync(2000);
+    await timeout;
+    next.release();
+    expect(write).toHaveBeenCalledOnce();
+    expect(toast.error).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    "project-load",
+    "window-close",
+    "data-delete",
+    "audit-export",
+  ] as const)("%s は待たずに知らせる", async (reason) => {
+    const lease = acquireQuiescenceLease(reason);
+    const move = tree().moveNode("a", "g", null);
+    lease.release();
+    await move;
+    expect(write).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledOnce();
+  });
+
+  it.each(["静止", "参照削除", "送信受付", "応答保存"])(
+    "%s中は段を残して知らせる",
+    async (reason) => {
+      await tree().moveNode("a", "g", null);
+      const lease =
+        reason === "静止"
+          ? acquireQuiescenceLease("narrative-snapshot")
+          : reason === "参照削除"
+            ? navigation.tryAcquireChatAnchorDeletionLease()
+            : reason === "送信受付"
+              ? navigation.tryAcquireChatTurnAdmissionLease()
+              : null;
+      chat.pending = reason === "応答保存";
+      await history().undo();
+      lease?.release();
+      expect(history().past).toHaveLength(1);
+      expect(history().future).toEqual([]);
+      expect(write).toHaveBeenCalledOnce();
+      expect(toast.error).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["拒否", "対象なし"])(
+    "%s の時は保存済みの配置と段だけを反映する",
+    async (failure) => {
+      const rows = new Map(tree().nodes.map((n) => [n.id, n]));
+      write.mockImplementation(async (id, patch) => {
+        if (id === "b") {
+          if (failure === "拒否") throw new Error("write refused");
+          return undefined;
+        }
+        rows.set(id, {
+          ...rows.get(id)!,
+          parentId: patch.parentId!,
+          sortOrder: patch.sortOrder!,
+        });
+        return receipt;
+      });
+      await moveScenesToChapter(["a", "b", "c"], "g");
+      expect(children("g")).toEqual(["d", "a"]);
+      for (const n of tree().nodes) {
+        expect(n.parentId).toBe(rows.get(n.id)?.parentId);
+        expect(n.sortOrder).toBe(rows.get(n.id)?.sortOrder);
+      }
+      expect(history().past.map((c) => c.entityId)).toEqual(["a"]);
+      expect(toast.error).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["構成案", "移動", "再読込を再試行"])(
+    "構成案と移動の配置・再読込・履歴を順に確定する（%s）",
+    async (order) => {
+      const planFirst = order !== "移動";
+      let retry = order === "再読込を再試行";
+      const gate = deferred();
+      let key = "";
+      vi.mocked(invoke).mockImplementationOnce(async (_, args) => {
+        key = (
+          args as {
+            payload: { updates: { placement: { sortOrder: string } }[] };
+          }
+        ).payload.updates[0]!.placement.sortOrder;
+        return {
+          versions: [{ id: "b", version: 2 }],
+          changeEventUid: "e",
+          maintenanceTransactionId: "t",
+          undoJournalId: "j",
+        };
+      });
+      useTreeStore.setState({
+        reloadTreeOrThrow: async () => {
+          const snapshot = tree().nodes.map((n) =>
+            n.id === "b" ? { ...n, parentId: "g", sortOrder: key } : n,
+          );
+          if (planFirst) await gate.promise;
+          if (retry) {
+            retry = false;
+            throw new Error("reload");
+          }
+          useTreeStore.setState({ nodes: snapshot });
+        },
+      });
+      const plan = () =>
+        applyAiTreePlan(
+          {
+            kind: "reorganize",
+            ops: [{ op: "move", nodeId: "b", newParentRef: "g" }],
+          },
+          {
+            source: "ai",
+            projectId: "p",
+            model: "m",
+            traceId: "t",
+            scope: {
+              allowedOps: ["move"],
+              editableIds: new Set(["b", "g"]),
+              rootRef: null,
+            },
+          },
+        );
+      const move = () => tree().moveNode("a", "g", undefined);
+      if (!planFirst)
+        write.mockImplementationOnce(async () => {
+          await gate.promise;
+          return receipt;
+        });
+      const first = planFirst ? plan() : move();
+      await vi.waitFor(() =>
+        expect(planFirst ? invoke : write).toHaveBeenCalled(),
+      );
+      const next = planFirst ? move() : plan();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      gate.finish();
+      await Promise.all([first, next]);
+      expect(children("g")).toEqual(
+        planFirst ? ["d", "b", "a"] : ["d", "a", "b"],
+      );
+      expect(key).not.toBe(write.mock.calls[0]![1].sortOrder);
+      expect(history().past.map((c) => c.entityId)).toEqual(
+        planFirst ? [undefined, "a"] : ["a", undefined],
+      );
+    },
+  );
+});

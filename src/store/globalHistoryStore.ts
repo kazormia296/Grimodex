@@ -16,6 +16,13 @@ import {
   isUnknownIpcOutcomeError,
 } from "@/lib/ipcOutcome";
 import { isChatNavigationBlocked } from "@/lib/chatNavigationGuard";
+import {
+  notifyTreePlacementFailure,
+  pendingTreeMove,
+  runTreePlacement,
+  TreePlacementRefused,
+} from "@/application/tree/treePlacement";
+import { TreeTopologyMutationBlockedError } from "@/application/tree/treeTopologyMutationRegistry";
 
 type AsyncFn = () => Promise<void>;
 
@@ -33,6 +40,8 @@ export type HistoryKind =
   | "editor";
 
 export interface HistoryCommand {
+  /** 表示中の場面を切り替えない、作者の移動だけに付ける。 */
+  treeMove?: true;
   kind: HistoryKind;
   label: string;
   /**
@@ -290,6 +299,9 @@ interface HistoryState {
   canUndo: boolean;
   canRedo: boolean;
   isReplaying: boolean;
+  duringMove?: HistoryCollector & {
+    invalidate(matches: (entry: HistoryCommand) => boolean): void;
+  };
   push: (cmd: HistoryCommand) => void;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
@@ -318,6 +330,67 @@ interface HistoryState {
     },
     fn: (collector: HistoryCollector) => Promise<void>,
   ) => Promise<void>;
+}
+
+function blocked(cmd: HistoryCommand): boolean {
+  if (!canScheduleQuiescenceMutation()) {
+    if (cmd.treeMove) notifyTreePlacementFailure();
+    return true;
+  }
+  return (
+    isBlockingConfirmOpen() ||
+    !!replayGuard?.() ||
+    (!cmd.treeMove && isChatNavigationBlocked())
+  );
+}
+
+/** 移動の再生と独立して確定した道具の段は、再生後に受付順で積む。 */
+function startReplay(cmd: HistoryCommand) {
+  let entries: HistoryCommand[] = [];
+  const duringMove: HistoryState["duringMove"] = cmd.treeMove
+    ? {
+        push(entry) {
+          entries.push(entry);
+        },
+        invalidate(matches) {
+          entries = entries.filter((entry) => !matches(entry));
+        },
+      }
+    : undefined;
+  useGlobalHistoryStore.setState({ isReplaying: true, duringMove });
+  return () => {
+    if (
+      !duringMove ||
+      useGlobalHistoryStore.getState().duringMove !== duringMove
+    )
+      return;
+    useGlobalHistoryStore.setState({ duringMove: undefined });
+    for (const entry of entries) useGlobalHistoryStore.getState().push(entry);
+  };
+}
+
+function inPlacementOrder(
+  direction: "undo" | "redo",
+  replay: AsyncFn,
+): AsyncFn {
+  return async () => {
+    const { past, future, isReplaying } = useGlobalHistoryStore.getState();
+    if (isReplaying || replayHoldCount > 0) return;
+    const cmd = direction === "undo" ? past.at(-1) : future[0];
+    const pending = pendingTreeMove();
+    if (!pending && !cmd?.treeMove) return replay();
+    if (!canScheduleQuiescenceMutation()) return notifyTreePlacementFailure();
+    try {
+      await runTreePlacement("replay", async () => {
+        if (!pending || (await pending)) await replay();
+      });
+    } catch (error) {
+      if (error instanceof TreePlacementRefused) {
+        return notifyTreePlacementFailure();
+      }
+      throw error;
+    }
+  };
 }
 
 export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
@@ -352,19 +425,10 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     });
   },
 
-  async undo() {
-    const { past, isReplaying } = get();
-    if (past.length === 0 || isReplaying || replayHoldCount > 0) return;
-    // Project / Workspace replacement and window close own a destructive
-    // lifecycle lease. Refuse before touching either stack so a shortcut
-    // cannot create a post-quiescence DB write or consume a no-op command.
-    if (!canScheduleQuiescenceMutation() || isBlockingConfirmOpen()) return;
-    // Tree history can replace the active Scene as part of create/delete
-    // replay. Keep the source stack intact while either editor or Chat owns
-    // authority that must not be navigated away from.
-    if (replayGuard?.() || isChatNavigationBlocked()) return;
-    const cmd = past[past.length - 1];
-    set({ isReplaying: true });
+  undo: inPlacementOrder("undo", async () => {
+    const cmd = get().past.at(-1);
+    if (!cmd || blocked(cmd)) return;
+    const finish = startReplay(cmd);
     let versionConflict = false;
     let contentAdded = false;
     let keepEntry = false;
@@ -374,7 +438,13 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     try {
       await runTrackedHistoryReplay(cmd.undo);
     } catch (err) {
-      if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
+      if (
+        err instanceof TreePlacementRefused ||
+        err instanceof TreeTopologyMutationBlockedError
+      ) {
+        keepEntry = true;
+        notifyTreePlacementFailure();
+      } else if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
         contentAdded = true;
         toast.error(i18next.t("codex.history.createUndoContentAdded"));
       } else if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
@@ -448,18 +518,15 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           isReplaying: false,
         };
       });
+      finish();
       if (droppedByConflict && !noticeHandled) historyDropHandler?.(cmd);
     }
-  },
+  }),
 
-  async redo() {
-    const { future, isReplaying } = get();
-    if (future.length === 0 || isReplaying || replayHoldCount > 0) return;
-    if (!canScheduleQuiescenceMutation() || isBlockingConfirmOpen()) return;
-    // See undo: both guards must run before consuming the future entry.
-    if (replayGuard?.() || isChatNavigationBlocked()) return;
-    const cmd = future[0];
-    set({ isReplaying: true });
+  redo: inPlacementOrder("redo", async () => {
+    const cmd = get().future[0];
+    if (!cmd || blocked(cmd)) return;
+    const finish = startReplay(cmd);
     let versionConflict = false;
     let contentAdded = false;
     let keepEntry = false;
@@ -470,7 +537,13 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     try {
       await runTrackedHistoryReplay(cmd.redo);
     } catch (err) {
-      if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
+      if (
+        err instanceof TreePlacementRefused ||
+        err instanceof TreeTopologyMutationBlockedError
+      ) {
+        keepEntry = true;
+        notifyTreePlacementFailure();
+      } else if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
         contentAdded = true;
         toast.error(i18next.t("codex.history.deleteRedoContentAdded"));
       } else if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
@@ -546,9 +619,10 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           isReplaying: false,
         };
       });
+      finish();
       if (droppedByConflict && !noticeHandled) historyDropHandler?.(cmd);
     }
-  },
+  }),
 
   clear() {
     seenOperationIds.clear();
@@ -558,6 +632,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       canUndo: false,
       canRedo: false,
       isReplaying: false,
+      duringMove: undefined,
     });
   },
 
@@ -569,6 +644,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           (affected) =>
             affected.kind === kind && affected.entityId === entityId,
         ) === true;
+      state.duringMove?.invalidate(matches);
       const past = state.past.filter((c) => !matches(c));
       const future = state.future.filter((c) => !matches(c));
       return {
@@ -586,6 +662,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         command.kind === kind ||
         command.affectedEntities?.some((affected) => affected.kind === kind) ===
           true;
+      state.duringMove?.invalidate(matches);
       const past = state.past.filter((command) => !matches(command));
       const future = state.future.filter((command) => !matches(command));
       return {

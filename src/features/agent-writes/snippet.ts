@@ -13,7 +13,7 @@ import { markCodexContentAsAi } from "./codex";
 import { pushCommittedWriteHistory } from "./committedWriteHistory";
 import { snippetStickyKeys } from "@/features/editor/stickies/ownerStickyMemory";
 import { getSnippet, type Snippet } from "@/features/snippets/api";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { writeHistorySink } from "./writeHistorySink";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -90,7 +90,7 @@ export async function projectSnippetWrite(
       .getState()
       .entries.find((item) => item.id === entityId);
   }
-  const replaying = useGlobalHistoryStore.getState().isReplaying;
+  const replaying = !writeHistorySink();
   if (authority && !isCurrentMutationAuthority(authority)) return;
   let entry: Snippet | undefined;
   try {

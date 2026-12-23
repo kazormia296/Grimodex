@@ -2,6 +2,11 @@ type ChatNavigationBlocker = () => boolean;
 
 let blocker: ChatNavigationBlocker | null = null;
 let sceneTransitionBlocker: ChatNavigationBlocker | null = null;
+let moveBlocker: ChatNavigationBlocker | null = null;
+
+export function setChatTreeMoveBlocker(next: ChatNavigationBlocker): void {
+  moveBlocker = next;
+}
 let activeTreeNavigationToken: symbol | null = null;
 let activeAnchorDeletionToken: symbol | null = null;
 const activeChatAdmissionTokens = new Set<symbol>();
@@ -59,14 +64,14 @@ export function isChatSceneTransitionBlocked(): boolean {
 }
 
 function acquireTreeNavigationLease(
-  respectActiveChatRuntime: boolean,
+  operation: "navigate" | "create" | "move",
 ): ChatNavigationLease | null {
   if (
     activeTreeNavigationToken !== null ||
     activeAnchorDeletionToken !== null ||
     activeChatAdmissionTokens.size > 0 ||
-    (sceneTransitionBlocker?.() ?? false) ||
-    (respectActiveChatRuntime && (blocker?.() ?? false))
+    (operation === "move" ? moveBlocker?.() : sceneTransitionBlocker?.()) ||
+    (operation === "navigate" && blocker?.())
   ) {
     return null;
   }
@@ -90,7 +95,12 @@ function acquireTreeNavigationLease(
  * gap before Chat publishes `isStreaming`.
  */
 export function tryAcquireTreeNavigationLease(): ChatNavigationLease | null {
-  return acquireTreeNavigationLease(true);
+  return acquireTreeNavigationLease("navigate");
+}
+
+/** 移動では表示中の場面も会話の保存先も替えない。 */
+export function tryAcquireTreeMoveLease(): ChatNavigationLease | null {
+  return acquireTreeNavigationLease("move");
 }
 
 /**
@@ -99,7 +109,7 @@ export function tryAcquireTreeNavigationLease(): ChatNavigationLease | null {
  * destructive Tree operations continue to use the stricter lease above.
  */
 export function tryAcquireTreeCreationLease(): ChatNavigationLease | null {
-  return acquireTreeNavigationLease(false);
+  return acquireTreeNavigationLease("create");
 }
 
 /**
@@ -163,6 +173,7 @@ export function isTreeNavigationLeaseActive(): boolean {
 export function __resetChatNavigationGuardForTests(): void {
   blocker = null;
   sceneTransitionBlocker = null;
+  moveBlocker = null;
   activeTreeNavigationToken = null;
   activeAnchorDeletionToken = null;
   activeChatAdmissionTokens.clear();

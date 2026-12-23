@@ -13,7 +13,7 @@ import {
 import { pushCommittedWriteHistory } from "./committedWriteHistory";
 import { codexStickyKeys } from "@/features/codex/codexStickyKeys";
 import { getCodexEntry, type CodexEntry } from "@/features/codex/api";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { writeHistorySink } from "./writeHistorySink";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -275,7 +275,7 @@ export async function projectCodexWrite(
       isCurrent ? { afterWrite: isCurrent, propagateError: true } : undefined,
     );
   if (isCurrent && !isCurrent()) return;
-  const replaying = !isCurrent && useGlobalHistoryStore.getState().isReplaying;
+  const replaying = !isCurrent && !writeHistorySink();
 
   if (updated) {
     notifySameRendererDocumentWrite(

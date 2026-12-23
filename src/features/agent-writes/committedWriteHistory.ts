@@ -7,10 +7,8 @@ import {
   createOwnerStickyMemory,
   type OwnerStickyKeys,
 } from "@/features/editor/stickies/ownerStickyMemory";
-import {
-  useGlobalHistoryStore,
-  type HistoryCommand,
-} from "@/store/globalHistoryStore";
+import type { HistoryCommand } from "@/store/globalHistoryStore";
+import { writeHistorySink } from "./writeHistorySink";
 import { applyUndoJournal } from "./undoJournal";
 
 /** The journal stays replayable after the turn ends, within its original workspace and project. */
@@ -24,8 +22,8 @@ export function pushCommittedWriteHistory(
   /** 作成の書き込み（undo が持ち主を削除する）だけに渡す。付箋の key を返す。 */
   createdOwnerStickyKeys?: () => OwnerStickyKeys,
 ) {
-  const history = useGlobalHistoryStore.getState();
-  if (history.isReplaying) return;
+  const history = writeHistorySink();
+  if (!history) return;
   const authority = captureMutationAuthority(projectId, getCurrentProjectId);
   const isCurrent = () => isCurrentMutationAuthority(authority);
   const stickies = createOwnerStickyMemory(projectId);

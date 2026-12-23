@@ -22,7 +22,7 @@ import {
 import { pushCommittedWriteHistory } from "./committedWriteHistory";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 import { getForeshadow } from "@/features/foreshadow/api";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { writeHistorySink } from "./writeHistorySink";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -112,7 +112,7 @@ async function registerForeshadowHistory(
 ): Promise<ForeshadowRow | undefined> {
   let item: ForeshadowRow | undefined;
   if (scope) {
-    const replaying = useGlobalHistoryStore.getState().isReplaying;
+    const replaying = !writeHistorySink();
     if (!isCurrentMutationAuthority(scope)) return;
     try {
       const row = await getForeshadow(entityId);
