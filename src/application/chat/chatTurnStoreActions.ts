@@ -1026,8 +1026,7 @@ export function createChatTurnStoreActions(
               outputTruncatedForContinuation =
                 mastraResult.outputTruncatedForContinuation;
             } else {
-              const executeWithUiLimit =
-                withUiOperationLimit(guardedExecuteTool);
+              const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
                 tools: agentTools,
@@ -1085,10 +1084,10 @@ export function createChatTurnStoreActions(
                     parentInputTokenDrift = totals;
                   },
                 }),
-                executeTool: executeWithUiLimit,
+                executeTool: runWithUiLimit,
                 onCheckpoint: agentRun?.checkpointFor(
                   runResearchSubagent,
-                  executeWithUiLimit,
+                  runWithUiLimit,
                   toolContext,
                 ),
                 onProgress: (progress) => {
