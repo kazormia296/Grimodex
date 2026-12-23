@@ -1,0 +1,177 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { createBrowserMock, type PersistentBrowserMock } from "./browser-mock";
+import { withCanonicalWriterTestContext } from "./browser-mock.canonical-test-context";
+
+const projectId = "phase-project";
+const sessionId = "phase-session";
+const snapshotId = "phase-snapshot";
+const phaseId = "phase";
+const entryId = "owner";
+type Row = Record<string, unknown>;
+
+describe("browser mock: phase versions after project restore", () => {
+  let mock: PersistentBrowserMock;
+
+  async function sql(statement: string, method = "all"): Promise<Row[]> {
+    const result = await mock.invoke<{ rows: Row[] }>("db_execute", {
+      sql: statement,
+      params: [],
+      method,
+    });
+    return result.rows;
+  }
+
+  function mutate(operation: string, fields: Row) {
+    return mock.invoke("agent_codex_mutate", {
+      payload: { operation, projectId, sessionId, phaseId, ...fields },
+    });
+  }
+
+  function update(baseVersion: number) {
+    return mutate("phase.update", {
+      baseVersion,
+      label: `Edit ${baseVersion}`,
+    });
+  }
+
+  async function version() {
+    const [row] = await sql(
+      "SELECT version FROM codex_entry_phases WHERE id = 'phase'",
+    );
+    return row.version;
+  }
+
+  beforeEach(async () => {
+    mock = withCanonicalWriterTestContext(
+      await createBrowserMock({ allowProtectedWriterTestFixtures: true }),
+    );
+    await sql(
+      `INSERT INTO projects (id, title) VALUES ('${projectId}', 'Project')`,
+      "run",
+    );
+    await sql(
+      `INSERT INTO codex_entries (id, project_id, type, name)
+       VALUES ('${entryId}', '${projectId}', 'character', 'Owner')`,
+      "run",
+    );
+    await mutate("phase.create", { entryId, label: "First", version: 1 });
+  });
+
+  afterEach(() => mock.close());
+
+  async function snapshot() {
+    const codexRows = await sql(
+      `SELECT '${snapshotId}' AS snapshot_id, id AS entry_id, type, name, parent_id,
+              aliases, excluded_aliases, summary, icon, context_mode, children_budget,
+              notes, NULL AS body_version_id, created_at, updated_at
+       FROM codex_entries WHERE project_id = '${projectId}'`,
+    );
+    await mock.invoke("project_snapshot_create", {
+      payload: {
+        projectId,
+        snapshotId,
+        name: "Snapshot",
+        createdAt: "2026-08-23T00:00:00Z",
+        treeRows: [],
+        codexRows,
+        snippetRows: [],
+        versionIds: [],
+      },
+    });
+  }
+
+  async function restore() {
+    expect(
+      await sql(
+        `SELECT event_id FROM narrative_change_object_heads
+       WHERE project_id = '${projectId}' AND json_extract(object_identity, '$.kind') = 'codex-phase'
+         AND json_extract(object_identity, '$.phaseId') = '${phaseId}'`,
+      ),
+    ).toHaveLength(1);
+    const scopes = ["codex"];
+    const { auxRows } = await mock.invoke<{
+      auxRows: { scope: string; payloadJson: string }[];
+    }>("project_snapshot_restore_context", { projectId, snapshotId, scopes });
+    const [row] = await sql(
+      `SELECT entry_id AS id, '${projectId}' AS project_id, type, name, parent_id,
+              aliases, excluded_aliases, summary, icon, context_mode, children_budget,
+              notes, '{}' AS content, NULL AS tags_cache, NULL AS source_chat_message_id,
+              created_at, updated_at FROM project_snapshot_codex_entries
+       WHERE snapshot_id = '${snapshotId}'`,
+    );
+    const inserts = [{ table: "codex_entries", mode: "insert", row }];
+    for (const { scope, payloadJson } of auxRows) {
+      const { rows } = JSON.parse(payloadJson) as { rows: Row[] };
+      const mode = scope === "codex_types" ? "replace" : "insert";
+      for (const row of rows) inserts.push({ table: scope, mode, row });
+    }
+    const result = await mock.invoke<{ noOp: boolean }>(
+      "project_snapshot_apply_restore",
+      {
+        payload: {
+          requestId: crypto.randomUUID(),
+          projectId,
+          snapshotId,
+          sessionId,
+          scopes,
+          inserts,
+        },
+      },
+    );
+    return result.noOp;
+  }
+
+  it("restore_advances_phase_version_past_recorded_history", async () => {
+    await update(1);
+    expect(await version()).toBe(2);
+    await snapshot();
+    for (let base = 2; base < 5; base++) await update(base);
+    expect(await version()).toBe(5);
+    expect(await restore()).toBe(false);
+    expect(await version()).toBe(6);
+    await expect(update(2)).rejects.toThrow("phase version conflict");
+    await expect(
+      mutate("phase.delete", { expectedVersion: 2 }),
+    ).rejects.toThrow("phase 'phase' version conflict");
+  });
+
+  async function restoreWithUnchangedPhase() {
+    await snapshot();
+    await sql(
+      "UPDATE codex_entry_phases SET version = 4 WHERE id = 'phase'",
+      "run",
+    );
+    await mutate("phase.create", { entryId, phaseId: "other", label: "Other" });
+    expect(await restore()).toBe(false);
+  }
+
+  it("restore_keeps_phase_version_when_row_is_unchanged", async () => {
+    await restoreWithUnchangedPhase();
+    expect(await version()).toBe(4);
+  });
+
+  it("repeated_restore_of_same_snapshot_is_a_no_op", async () => {
+    await restoreWithUnchangedPhase();
+    const first = await version();
+    expect(await restore()).toBe(true);
+    expect(await version()).toBe(first);
+    expect(first).toBe(4);
+  });
+
+  it("restore_of_deleted_phase_does_not_reuse_recorded_versions", async () => {
+    await snapshot();
+    await update(1);
+    await update(2);
+    await mutate("phase.delete", { expectedVersion: 3 });
+    await sql(
+      `UPDATE narrative_change_events SET before_version = 50
+       WHERE project_id = '${projectId}' AND mutation_kind = 'delete'
+         AND before_version = 3 AND after_version IS NULL`,
+      "run",
+    );
+    expect(await restore()).toBe(false);
+    expect(await version()).toBe(51);
+  });
+});
