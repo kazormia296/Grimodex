@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { Editor } from "@tiptap/core";
 import { undoDepth } from "@tiptap/pm/history";
 import type { Transaction } from "@tiptap/pm/state";
@@ -412,11 +414,15 @@ describe("useInlineAiDiff", () => {
     afterEach(() => {
       vi.useRealTimers();
       vi.mocked(generateInlineAi).mockReset();
+      vi.restoreAllMocks();
     });
 
-    async function start(outcome: "照合" | "提供元" | "成功" = "照合") {
+    async function start(
+      outcome: "照合" | "提供元" | "成功" = "照合",
+      caret = false,
+    ) {
       const editor = makeEditor("<p>本文</p>");
-      editor.commands.setTextSelection({ from: 1, to: 2 });
+      editor.commands.setTextSelection(caret ? 1 : { from: 1, to: 2 });
       const projection = {
         keyRef: { current: "scene-1" },
         readyRef: { current: true },
@@ -425,12 +431,14 @@ describe("useInlineAiDiff", () => {
         useInlineAiDiff(editor, null, projection),
       );
       hookUnmounts.push(unmount);
-      const command = getInlineAiCommands().find((cmd) => cmd.id === "tone")!;
+      const command = getInlineAiCommands().find(
+        (cmd) => cmd.id === (caret ? "continue" : "tone"),
+      )!;
       const context = {
         projectTitle: "",
         sceneTitle: "",
         sceneText: "本文",
-        selectedText: "本",
+        selectedText: caret ? undefined : "本",
         codexSummaries: "",
         arg: "丁寧に",
       };
@@ -481,6 +489,7 @@ describe("useInlineAiDiff", () => {
         context,
         build,
         send,
+        resume,
         finish,
         ...result.current,
       };
@@ -520,6 +529,70 @@ describe("useInlineAiDiff", () => {
       expect(build).toHaveBeenCalledTimes(1);
       expect(send).not.toHaveBeenCalled();
       expect(useInlineAiStore.getState().status).toBe("error");
+    });
+
+    describe.each(["範囲選択", "caret"])("%s", (selection) => {
+      it("選択を移した後の組み直しは送らず、知らせを出す", async () => {
+        const caret = selection === "caret";
+        const { editor, build, retry, send, finish } = await start(
+          "照合",
+          caret,
+        );
+        const { sessionId } = useInlineAiStore.getState();
+        const notice = vi.spyOn(toast, "error");
+        editor.commands.setTextSelection(caret ? 2 : { from: 2, to: 3 });
+        await finish(retry());
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(send).not.toHaveBeenCalled();
+        expect(useInlineAiStore.getState()).toMatchObject({
+          status: "error",
+          sessionId,
+        });
+        expect(notice).toHaveBeenCalledWith(
+          i18next.t("inlineAi.splitStartFailed.changed"),
+        );
+      });
+    });
+
+    it("組み直しに失敗した時は注意喚起を出す", async () => {
+      const { build, retry, send, finish } = await start();
+      const { attentionNonce, sessionId } = useInlineAiStore.getState();
+      build.mockRejectedValueOnce(new Error("照合"));
+      await finish(retry());
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(useInlineAiStore.getState()).toMatchObject({
+        status: "error",
+        sessionId,
+        attentionNonce: attentionNonce + 1,
+      });
+    });
+
+    describe.each([
+      ["照合", "作品", "changed"],
+      ["照合", "本文", "changed"],
+      ["成功", "投影", "changed"],
+      ["提供元", "別の生成", "busy"],
+    ] as const)("%s・%s", (outcome, change, reason) => {
+      it("却下の後に始められない時は、知らせを出す", async () => {
+        const { editor, projection, retry, send, build, resume, finish } =
+          await start(outcome);
+        const notice = vi.spyOn(toast, "error");
+        resume();
+        await retry();
+        expect(build).toHaveBeenCalledTimes(outcome === "照合" ? 1 : 0);
+        expect(useInlineAiStore.getState().status).toBe("idle");
+        if (change === "投影") projection.keyRef.current = "scene-2";
+        else if (change === "作品")
+          useTreeStore.setState({ projectId: "project-2" });
+        else if (change === "本文") editor.commands.insertContent("追記");
+        else useInlineAiStore.getState().setError("別の生成");
+        await finish();
+        expect(send).not.toHaveBeenCalled();
+        expect(notice).toHaveBeenCalledWith(
+          i18next.t(`inlineAi.splitStartFailed.${reason}`),
+        );
+      });
     });
 
     it("プロジェクトが変わったら、組み直さずに送らない", async () => {

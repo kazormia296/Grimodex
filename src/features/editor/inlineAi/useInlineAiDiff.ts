@@ -84,7 +84,7 @@ import {
 const SAVE_TIMEOUT_MS = 10_000;
 type InlineAiRebuild = {
   projectId: string | null;
-  build: () => Promise<InlineAiContext>;
+  build: (first: InlineAiContext) => Promise<InlineAiContext>;
 };
 type SplitPriority = {
   waiting(): boolean;
@@ -311,6 +311,8 @@ export function useInlineAiDiff(
     ownerEditor: Editor;
     projectionKey: string | null;
     sessionId: string;
+    from: number;
+    to: number;
     splitSnapshot?: EditorSendSnapshot;
     rebuild?: InlineAiRebuild;
     /** Full prompt sent to the model, captured on a successful generation so
@@ -462,6 +464,8 @@ export function useInlineAiDiff(
           ownerEditor: editor,
           projectionKey,
           sessionId,
+          from,
+          to,
           splitSnapshot,
           rebuild,
         };
@@ -1020,13 +1024,14 @@ export function useInlineAiDiff(
     if (snapshot && rebuild) {
       if (useTreeStore.getState().projectId !== rebuild.projectId) return;
       try {
-        context = await rebuild.build();
+        context = await rebuild.build(lastCall.context);
       } catch (error) {
         debugLog.warn(
           "inline-ai",
           "インライン AI の context の作成または送信に失敗した",
           errorDetail(error),
         );
+        requestInlineAiAttention();
         return;
       }
       // 同じエラーを表示している間だけ、却下と次の生成へ進む。
@@ -1041,12 +1046,12 @@ export function useInlineAiDiff(
       const { from, to } = snapshot;
       if (
         !isRebuildCurrent() ||
+        from !== lastCall.from ||
+        to !== lastCall.to ||
         (lastCall.context.selectedText !== undefined &&
-          (from === to || context.selectedText === undefined)) ||
-        (splitSnapshot &&
-          (from !== splitSnapshot.from || to !== splitSnapshot.to))
+          (from === to || context.selectedText === undefined))
       ) {
-        requestInlineAiAttention();
+        notifySplitInlineAiFailure("changed");
         return;
       }
       inheritInlineAiBodySources(lastCall.context, context);
@@ -1062,7 +1067,7 @@ export function useInlineAiDiff(
           (editor.isDestroyed ||
             !isSplitInlineAiSnapshotCurrent(editor, retryInput)))
       ) {
-        if (splitRetry) notifySplitInlineAiFailure("changed");
+        notifySplitInlineAiFailure("changed");
         return;
       }
       const current = useInlineAiStore.getState();
@@ -1071,7 +1076,7 @@ export function useInlineAiDiff(
         current.activeEditor !== null ||
         current.projectionKey !== null
       ) {
-        if (splitRetry) notifySplitInlineAiFailure("busy");
+        notifySplitInlineAiFailure("busy");
         return;
       }
       void generate(lastCall.command, context, splitSnapshot, rebuild);

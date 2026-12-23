@@ -32,6 +32,9 @@ import {
   isReproposalPriorityHeld,
 } from "@/features/agent-writes/reproposalPriority";
 import { DEFAULT_AI_POLICY } from "@/features/ai-policy/types";
+import { createCodexMatcher } from "@/features/codex/codexMatcher";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { useCodexHighlightStore } from "./codexHighlightStore";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { treeDocumentKey } from "./document/treeDocumentStorage";
@@ -144,10 +147,10 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
 vi.mock("./inlineAi/inlineAiApi", () => ({
   generateInlineAi: async (
     _command: unknown,
-    _context: unknown,
+    context: unknown,
     onChunk: (chunk: string) => void,
   ) => {
-    harness.generate();
+    harness.generate(context);
     onChunk("白い鳥が");
     onChunk("飛び立った。");
     return { stopReason: "end", model: "test-model", promptText: "" };
@@ -201,6 +204,7 @@ vi.mock("@/features/editor/SceneMetaPanel", () => ({
 }));
 
 const SCENE = "scene-manual-apply";
+const OTHER_SCENE = "scene-garden";
 const PROJECT = "project-1";
 const STAGING = "proposal-1";
 const AUTO_ID = "proposal-mcp";
@@ -338,6 +342,11 @@ function installBridge() {
   vi.stubGlobal("grimodex", {
     shell: "electron",
     invoke: async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "codex_rebuild_matcher") return success("matcher");
+      if (cmd === "codex_match_text") {
+        const match = createCodexMatcher(useCodexStore.getState().entries);
+        return success(match(String(args?.text)));
+      }
       if (
         cmd === "agent_accept_prose_stage" ||
         cmd === "agent_discard_prose_stage"
@@ -487,7 +496,15 @@ function installBridge() {
             });
           }
         }
+        if (sql.includes('from "codex_entries"')) {
+          const rows = useCodexStore
+            .getState()
+            .entries.filter(({ id }) => params.includes(id))
+            .map(({ id, summary, contextMode }) => [id, summary, contextMode]);
+          return success({ rows });
+        }
         if (sql.includes('from "prose_staging"')) {
+          if (params[1] === OTHER_SCENE) return success({ rows: [] });
           expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
           await proposalGate.promise;
           const rows =
@@ -538,6 +555,12 @@ function installBridge() {
                 ? []
                 : [["foreshadow-1", foreshadowVersion]],
           });
+        }
+        if (
+          params[0] === OTHER_SCENE &&
+          sql.startsWith('select "content", "unplaced_beats_doc"')
+        ) {
+          return success({ rows: [[paragraph(AUTO_TEXT), "[]", PROJECT, 0]] });
         }
         if (sql.includes('from "tree_nodes"') && params[0] === SCENE) {
           if (sql.startsWith('select "version" from')) {
@@ -828,6 +851,7 @@ afterEach(async () => {
     await awaitAllPendingSceneWrites().catch(() => {});
   });
   resetRenderer();
+  useCodexStore.setState({ entries: [], completionTargets: [] });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -3194,6 +3218,141 @@ describe("確定の後の取り消し", () => {
     },
     20_000,
   );
+
+  it.each([
+    ["コマンド", "continue"],
+    ["パレット", "tone"],
+  ] as const)(
+    "照合で止まった生成の再試行は、%s から始めた時も文脈を組み直す",
+    async (entry, id) => {
+      staging = null;
+      harness.generate.mockImplementationOnce(() => {
+        throw Object.assign(new Error("照合"), {
+          aiVisibilityUnconfirmed: true,
+        });
+      });
+      render(<Workspace />);
+      await openScene(ORIGINAL, false, type);
+      if (entry === "パレット")
+        act(() => {
+          editor().commands.setTextSelection({ from: 1, to: 3 });
+        });
+      await settle();
+      const command = INLINE_AI_COMMANDS.find((item) => item.id === id)!;
+      act(() => {
+        editor().view.dom.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command },
+            bubbles: true,
+          }),
+        );
+      });
+      if (entry === "パレット") {
+        const input = await screen.findByPlaceholderText(
+          i18next.t("inlineAi.additionalPrompt"),
+        );
+        fireEvent.change(input, { target: { value: "丁寧に" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      }
+      await waitFor(() =>
+        expect(useInlineAiStore.getState().errorKind).toBe(
+          "ai-visibility-unconfirmed",
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /↺/ }));
+      await waitFor(() => expect(harness.generate).toHaveBeenCalledTimes(2));
+      const [[first], [second]] = harness.generate.mock.calls;
+      expect(second).not.toBe(first);
+      expect(second).toEqual(first);
+      if (entry === "パレット") expect(second).toMatchObject({ arg: "丁寧に" });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    },
+    20_000,
+  );
+
+  it("別の画面を触った後の再試行は、最初の送信で検出した項目で組み直す", async () => {
+    staging = null;
+    const nodes = [scene, { ...scene, id: OTHER_SCENE, title: "庭の場面" }];
+    useTreeStore.setState({ nodes, scenes: nodes });
+    const entries = [
+      { id: "window", name: "窓", summary: "北向きの窓" },
+      { id: "garden", name: "庭", summary: "バラの庭" },
+    ].map((item) => ({
+      ...item,
+      projectId: PROJECT,
+      type: "location",
+      contextMode: "mentioned",
+      parentId: null,
+      aliases: null,
+      excludedAliases: null,
+      content: "{}",
+      icon: null,
+      readings: null,
+      tagsCache: null,
+      childrenBudget: "compact",
+      sourceChatMessageId: null,
+      notes: null,
+      version: 0,
+      createdAt: DATE,
+      updatedAt: DATE,
+    }));
+    useCodexStore.setState({ entries, completionTargets: entries });
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    act(() =>
+      useTabStore.setState({
+        secondaryTabs: [
+          { nodeId: OTHER_SCENE, contentType: "scene", isPreview: false },
+        ],
+        secondaryActiveTabId: OTHER_SCENE,
+        secondaryGroupOpen: true,
+      }),
+    );
+    const other = render(
+      <EditorPane
+        nodeId={OTHER_SCENE}
+        groupIndex={1}
+        contentType="scene"
+        onFocus={() => useTabStore.getState().setActiveGroup(1)}
+      />,
+    );
+    const peer = () =>
+      other.container.querySelector<HTMLElement>(".tiptap.ProseMirror")!;
+    const matched = () => useCodexHighlightStore.getState().matchedEntryIds;
+    await waitFor(() => {
+      expect(peer().textContent).toBe(AUTO_TEXT);
+      expect(peer().getAttribute("contenteditable")).toBe("true");
+      expect(matched()).toEqual(["window"]);
+    });
+    harness.generate.mockImplementationOnce(() => {
+      throw Object.assign(new Error("照合"), { aiVisibilityUnconfirmed: true });
+    });
+    const command = INLINE_AI_COMMANDS.find((item) => item.id === "continue")!;
+    act(() => {
+      editorBody()!.dispatchEvent(
+        new CustomEvent("inlineai:slash-command", {
+          detail: { command },
+          bubbles: true,
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(useInlineAiStore.getState().errorKind).toBe(
+        "ai-visibility-unconfirmed",
+      ),
+    );
+    expect(harness.generate.mock.calls[0][0].codexSummaries).toContain(
+      "北向きの窓",
+    );
+    act(() => peer().focus());
+    await waitFor(() => expect(matched()).toEqual(["garden"]));
+    fireEvent.click(screen.getByRole("button", { name: /↺/ }));
+    await waitFor(() => expect(harness.generate).toHaveBeenCalledTimes(2));
+    const [[first], [second]] = harness.generate.mock.calls;
+    expect(second.codexSummaries).toContain("北向きの窓");
+    expect(second.codexSummaries).not.toContain("バラの庭");
+    expect(second).toEqual(first);
+  }, 20_000);
 
   it("置換で外れた配置済みのビートは、取り消すと本文に戻り二重にならない", async () => {
     mode = "replace";

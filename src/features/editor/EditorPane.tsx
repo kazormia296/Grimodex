@@ -26,6 +26,7 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { bindInlineAiPrompt } from "./inlineAi/inlineAiPhaseBody";
 import { blockEnglishAb, buildAbMessages } from "./inlineAi/abSubmit";
 import { buildInlineAiContextForPane } from "@/features/editor/inlineAi/buildInlineAiContextForPane";
+import { rebuildInlineAiContextForSend } from "@/features/editor/inlineAi/inlineAiContext";
 import {
   captureEditorSendSnapshot,
   isEditorSendSnapshotCurrent,
@@ -1391,7 +1392,12 @@ export function EditorPane({
         run: (context) =>
           generate(cmd, context, undefined, {
             projectId: useTreeStore.getState().projectId,
-            build,
+            build: (first) =>
+              rebuildInlineAiContextForSend(
+                first,
+                useCodexStore.getState().entries,
+                loadedDocumentKeyRef.current,
+              ),
           }),
       });
     },
@@ -1600,7 +1606,12 @@ export function EditorPane({
         run: (context) =>
           generate(command, context, undefined, {
             projectId: useTreeStore.getState().projectId,
-            build,
+            build: (first) =>
+              rebuildInlineAiContextForSend(
+                first,
+                useCodexStore.getState().entries,
+                loadedDocumentKeyRef.current,
+              ),
           }),
       });
     },

@@ -8,7 +8,10 @@ import {
   type PrepareInlineAiSave,
 } from "@/features/editor/inlineAi/useInlineAiDiff";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
-import { buildInlineAiContextForSend } from "@/features/editor/inlineAi/inlineAiContext";
+import {
+  buildInlineAiContextForSend,
+  rebuildInlineAiContextForSend,
+} from "@/features/editor/inlineAi/inlineAiContext";
 import {
   captureEditorSendSnapshot,
   isEditorSendSnapshotCurrent,
@@ -173,7 +176,12 @@ export function useLinearInlineAi(params: {
           try {
             await generate(command, context, undefined, {
               projectId: useTreeStore.getState().projectId,
-              build,
+              build: (first) =>
+                rebuildInlineAiContextForSend(
+                  first,
+                  useCodexStore.getState().entries,
+                  projection.documentKeyRef?.current,
+                ),
             });
           } finally {
             const linear = useLinearEditorStore.getState();
@@ -187,7 +195,7 @@ export function useLinearInlineAi(params: {
         },
       });
     },
-    [inlineAiEditor, sceneId, generate],
+    [inlineAiEditor, sceneId, generate, projection],
   );
 
   const closePalette = useCallback(() => setPaletteOpen(false), []);
