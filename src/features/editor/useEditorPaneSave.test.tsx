@@ -904,6 +904,17 @@ it("書くものがない面は「不要」を同期で返す", () => {
   expect(write).not.toHaveBeenCalled();
 });
 
+it("未保存でない面は、呼び手の判定が通らなければ「不要」ではなく未発行を返す", () => {
+  const { save, write } = mount();
+  const report = vi.fn();
+  expect(save.prepareSave(() => false, report)).toBe("deferred");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "not-issued",
+  });
+  expect(write).not.toHaveBeenCalled();
+});
+
 it("前倒しで現稿が確定したら版を付けて返す", async () => {
   const { save, edit, write } = mount();
   const report = vi.fn();
@@ -913,6 +924,36 @@ it("前倒しで現稿が確定したら版を付けて返す", async () => {
     kind: "settled",
     version: 1,
   });
+  expect(write).toHaveBeenCalledOnce();
+});
+
+it("決着の判定中に編集の世代が進めば、書込み済みでも確定にしない", async () => {
+  const { save, edit, gate, row, write } = mount();
+  const report = vi.fn();
+  const commit = gate.commitSave;
+  let armed = false;
+  vi.spyOn(gate, "commitSave").mockImplementationOnce((snapshot, binding) => {
+    const committed = commit(snapshot, binding);
+    armed = committed;
+    return committed;
+  });
+  edit();
+  const generation = gate.captureSave()?.editGeneration;
+  // 書込みの確定後、決着の判定（result）で最初に呼ばれる canSave から世代を進める。
+  const canSave = () => {
+    if (armed) {
+      armed = false;
+      queueMicrotask(() => gate.markEdited());
+    }
+    return true;
+  };
+  expect(await save.prepareSave(canSave, report)).toBe("done");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "changed",
+  });
+  expect(gate.captureSave()?.editGeneration).toBe(generation! + 1);
+  expect(row).toEqual({ version: 1, text: "甲" });
   expect(write).toHaveBeenCalledOnce();
 });
 
