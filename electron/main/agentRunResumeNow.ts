@@ -337,18 +337,32 @@ export async function readResumeCurrent(
     );
     for (const ids of chunks(missingWithoutRecord)) {
       const rows = await readTrashRows(readRows, projectId, ids, false);
-      for (const { originalId, mode, phasesUnreadable, phaseMode } of rows) {
-        missingWithoutRecord.delete(originalId);
-        if (!exposedIds.has(originalId)) continue;
-        if (
+      if (!rows.length) continue;
+      const deletions = await readLatestDeletions(readRows, projectId, ids);
+      for (const {
+        originalId,
+        deletedAt,
+        mode,
+        phasesUnreadable,
+        phaseMode,
+      } of rows) {
+        const hidden =
           mode === null ||
           isCodexContextModeHiddenFromAi(mode) ||
           phasesUnreadable === 1 ||
           phaseMode === "hidden" ||
-          isUnknownPhaseOverride(phaseMode)
-        ) {
-          trashedHiddenEntryIds.add(originalId);
+          isUnknownPhaseOverride(phaseMode);
+        if (hidden) {
+          if (exposedIds.has(originalId)) trashedHiddenEntryIds.add(originalId);
+          continue;
         }
+        const timestamp = deletions.get(originalId);
+        if (
+          timestamp !== undefined &&
+          deletedAt !== null &&
+          deletedAt >= timestamp
+        )
+          missingWithoutRecord.delete(originalId);
       }
     }
 
@@ -568,6 +582,53 @@ export async function readResumeCurrent(
   }
 }
 
+async function readLatestDeletions(
+  readRows: ReturnType<typeof resumeRows>,
+  projectId: string,
+  ids: string[],
+) {
+  // domain ごとに索引を使う。SQLite の単一の MAX は同じ行の op_type と timestamp を返す。
+  const rows = await readRows(
+    `SELECT entity_id AS id, op_type, MAX(sequence) AS sequence, timestamp FROM (
+       SELECT entity_id, op_type, sequence, timestamp FROM change_events
+       WHERE project_id = ? AND domain = 'codex'
+         AND op_type IN ('entry.create', 'entry.update', 'entry.delete', 'entry.restore', 'codex.renamePropagate')
+         AND entity_id IN ${idPlaceholders(ids)}
+       UNION ALL
+       SELECT entity_id, op_type, sequence, timestamp FROM change_events
+       WHERE project_id = ? AND domain = 'trash' AND op_type = 'trash.restore'
+         AND entity_id IN ${idPlaceholders(ids)}
+     ) WHERE sequence > COALESCE((
+       SELECT MAX(sequence) FROM change_events WHERE project_id = ?
+         AND domain = 'revision' AND op_type = 'project.snapshot.restore' GROUP BY project_id
+     ), -1) GROUP BY entity_id`,
+    [projectId, ...ids, projectId, ...ids, projectId],
+  );
+  const deletions = new Map<string, number>();
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const id = rowId(row, seen);
+    assertShape(ids.includes(id) && isVersion(row.sequence));
+    if (row.op_type === "entry.delete" && isVersion(row.timestamp))
+      deletions.set(id, row.timestamp);
+  }
+  return deletions;
+}
+
+function trashTimestamp(value: unknown): number | null {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$/.test(value)
+  )
+    return null;
+  const time = Date.parse(value);
+  // 存在しない日付や 24 時を翌日に繰り上げない。
+  return Number.isFinite(time) &&
+    new Date(time).toISOString().startsWith(value.slice(0, 19))
+    ? time
+    : null;
+}
+
 async function readTrashRows(
   readRows: ReturnType<typeof resumeRows>,
   projectId: string,
@@ -576,7 +637,7 @@ async function readTrashRows(
 ) {
   // 空文字は長すぎる、または不正な Phase mode を表す未知の値。
   const rows = await readRows(
-    `SELECT ${stamp ? "snapshots.id, " : ""}json_extract(snapshot, '$.originalId') AS original_id,
+    `SELECT ${stamp ? "snapshots.id, " : ""}json_extract(snapshot, '$.originalId') AS original_id, deleted_at,
           CASE WHEN json_type(snapshot, '$.contextMode') = 'text' THEN
             CASE WHEN length(CAST(json_extract(snapshot, '$.contextMode') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
               THEN json_extract(snapshot, '$.contextMode') ELSE '' END
@@ -594,7 +655,7 @@ async function readTrashRows(
             ELSE ''
           END AS context_mode_override
         FROM (
-          SELECT ${stamp ? "id, " : ""}CASE WHEN json_valid(payload) THEN payload ELSE '{}' END AS snapshot
+          SELECT ${stamp ? "id, " : ""}deleted_at, CASE WHEN json_valid(payload) THEN payload ELSE '{}' END AS snapshot
           FROM trash_items WHERE project_id = ? AND sub_kind = 'codex-entry'
         ) AS snapshots
         LEFT JOIN json_each(snapshot, '$.phases') AS phase ON TRUE
@@ -606,6 +667,7 @@ async function readTrashRows(
     ({
       id: trashId,
       original_id: id,
+      deleted_at: deletedAt,
       context_mode: mode,
       phases_unreadable: phasesUnreadable,
       context_mode_override: phaseMode,
@@ -617,7 +679,14 @@ async function readTrashRows(
           (phasesUnreadable === 0 || phasesUnreadable === 1) &&
           isTrashMode(phaseMode),
       );
-      return { id: trashId, originalId: id, mode, phasesUnreadable, phaseMode };
+      return {
+        id: trashId,
+        originalId: id,
+        deletedAt: trashTimestamp(deletedAt),
+        mode,
+        phasesUnreadable,
+        phaseMode,
+      };
     },
   );
 }

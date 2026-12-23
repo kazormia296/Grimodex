@@ -422,17 +422,109 @@ describe("readResumeCurrent", () => {
       ).toEqual({ kind: "strip", toolCallIds: ["call-1"] });
   });
 
+  it.each([
+    ["event なし", null, "2026-12-01T00:00:00Z", false],
+    ["作り直し", "entry.create", "2026-12-01T00:00:00Z", false],
+    ["更新", "entry.update", "2026-12-01T00:00:00Z", false],
+    ["復元", "entry.restore", "2026-12-01T00:00:00Z", false],
+    ["改名", "codex.renamePropagate", "2026-12-01T00:00:00Z", false],
+    ["ゴミ箱から復元", "trash.restore", "2026-12-01T00:00:00Z", false],
+    [
+      "スナップショット復元",
+      "project.snapshot.restore",
+      "2026-12-01T00:00:00Z",
+      false,
+    ],
+    ["不明", "entry.delete", "不明", false],
+    ["空白区切り", "entry.delete", "2026-12-01 00:00:00Z", false],
+    ["UTC 以外", "entry.delete", "2026-12-01T09:00:00+09:00", false],
+    ["存在しない日", "entry.delete", "2027-02-30T00:00:00Z", false],
+    ["前", "entry.delete", "2026-11-30T23:59:59.999Z", false],
+    ["同じ時刻", "entry.delete", "2026-12-01T00:00:00+00:00", true],
+    ["後", "entry.delete", "2026-12-01T00:00:00.001Z", true],
+  ] as const)("削除の公開記録：%s", async (_, op, deletedAt, recorded) => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`CREATE TABLE change_events (project_id, domain, op_type, entity_id, sequence, timestamp);
+        CREATE TABLE trash_items (project_id, sub_kind, payload, deleted_at)`);
+      db.prepare("INSERT INTO trash_items VALUES (?, 'codex-entry', ?, ?)").run(
+        projectId,
+        JSON.stringify({ originalId: base.id, contextMode: "always" }),
+        deletedAt,
+      );
+      const insert = db.prepare(
+        "INSERT INTO change_events VALUES (?, ?, ?, ?, ?, ?)",
+      );
+      const time = Date.parse("2026-12-01T00:00:00Z");
+      insert.run(
+        projectId,
+        "revision",
+        "project.snapshot.restore",
+        null,
+        1,
+        time,
+      );
+      if (op) insert.run(projectId, "codex", "entry.delete", base.id, 2, time);
+      if (op && op !== "entry.delete") {
+        const domain =
+          op === "trash.restore"
+            ? "trash"
+            : op === "project.snapshot.restore"
+              ? "revision"
+              : "codex";
+        insert.run(
+          projectId,
+          domain,
+          op,
+          domain === "revision" ? null : base.id,
+          3,
+          time - 1,
+        );
+      }
+      insert.run(
+        "other",
+        "revision",
+        "project.snapshot.restore",
+        null,
+        4,
+        time,
+      );
+      insert.run(projectId, "codex", "entry.create", "other", 5, time);
+      insert.run(projectId, "codex", "unrelated", base.id, 6, time);
+      const f = fixture((sql, params) =>
+        /trash_items|change_events/.test(sql)
+          ? db.prepare(sql).all(...params.map(String))
+          : [],
+      );
+      expect(await f.run()).toMatchObject({
+        kind: "ok",
+        missingWithoutRecord: new Set(recorded ? [] : [base.id]),
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   it("U3 未発見の露出と根拠の両方から記録のない項目だけを返す", async () => {
-    const f = fixture((sql) =>
-      sql.includes("FROM trash_items")
-        ? ["exposed-record", "basis-record"].map((id) => ({
-            original_id: id,
-            context_mode: "always",
-            phases_unreadable: 0,
-            context_mode_override: null,
-          }))
-        : [],
-    );
+    const ids = ["exposed-record", "basis-record"];
+    const f = fixture((sql) => {
+      if (sql.includes("FROM trash_items"))
+        return ids.map((id) => ({
+          original_id: id,
+          deleted_at: "2026-12-01T00:00:00Z",
+          context_mode: "always",
+          phases_unreadable: 0,
+          context_mode_override: null,
+        }));
+      if (sql.includes("FROM change_events"))
+        return ids.map((id, i) => ({
+          id,
+          op_type: "entry.delete",
+          sequence: i + 1,
+          timestamp: 1,
+        }));
+      return [];
+    });
     const result = await f.run({
       exposure: exposure([item("exposed"), item("exposed-record")]),
       basis: ["basis", "basis-record"].map((sourceId) => ({
@@ -559,9 +651,9 @@ describe("readResumeCurrent", () => {
       const privateText = "TRASH_PRIVATE_FIXTURE";
       try {
         db.exec(`CREATE TABLE trash_items (project_id TEXT, sub_kind TEXT,
-        payload TEXT, preview_text TEXT, preview_meta TEXT)`);
+        payload TEXT, preview_text TEXT, preview_meta TEXT, deleted_at TEXT)`);
         const insert = db.prepare(
-          "INSERT INTO trash_items VALUES (?, ?, ?, ?, ?)",
+          "INSERT INTO trash_items VALUES (?, ?, ?, ?, ?, '2026-12-01T00:00:00Z')",
         );
         insert.run(
           projectId,
@@ -591,6 +683,7 @@ describe("readResumeCurrent", () => {
           for (const row of rows) {
             expect(Object.keys(row)).toEqual([
               "original_id",
+              "deleted_at",
               "context_mode",
               "phases_unreadable",
               "context_mode_override",

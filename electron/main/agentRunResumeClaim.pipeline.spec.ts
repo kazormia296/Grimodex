@@ -96,6 +96,7 @@ type NativeBackend = NapiBackendLike &
   Required<
     Pick<
       NapiBackendLike,
+      | "codexCreate"
       | "codexUpdate"
       | "codexMutate"
       | "seedSampleWorkspace"
@@ -2063,7 +2064,7 @@ async function prepareCodexResume(
   }: {
     exposeEntry?: boolean;
     otherRead?: "後の応答" | "並列";
-    deletion?: "記録なし" | "公開";
+    deletion?: "記録なし" | "公開" | "再削除";
   } = {},
 ) {
   const sceneId = read ? "read-scene" : null;
@@ -2292,7 +2293,8 @@ async function prepareCodexResume(
       sql: "UPDATE codex_entries SET version = 2 WHERE id = ?",
       params: [entryId],
     });
-  if (deletion) await deleteEntry(f, "always", deletion === "公開");
+  if (deletion === "再削除") await deleteAgain(f, "非公開");
+  else if (deletion) await deleteEntry(f, "always", deletion === "公開");
   return { f, tools, research, second };
 }
 
@@ -2670,10 +2672,12 @@ async function deleteEntry(
   mode: "hidden" | "always",
   record: boolean,
   baseVersion = 1,
+  deletedAt = new Date(Date.now() + 60_000).toISOString(),
+  requestId = "delete",
 ) {
   if (mode === "hidden") await hideEntry(f, entryId);
   await f.native.agentCodexDelete({
-    ...gateWrite(f, "delete"),
+    ...gateWrite(f, requestId),
     entryId,
     baseVersion: mode === "hidden" ? 2 : baseVersion,
     canonicalPayload: { entryId },
@@ -2686,9 +2690,96 @@ async function deleteEntry(
       previewText: "項目",
       charCount: 2,
       isInteresting: false,
+      deletedAt,
       payload: JSON.stringify({ originalId: entryId, contextMode: mode }),
     });
 }
+
+async function deleteAgain(
+  f: Fixture,
+  change: "非公開" | "公開" | "event なし" | "以前は非公開",
+) {
+  const hidden = change === "以前は非公開";
+  await deleteEntry(
+    f,
+    hidden ? "hidden" : "always",
+    true,
+    1,
+    new Date(
+      Date.now() + (change === "event なし" ? 60_000 : -60_000),
+    ).toISOString(),
+  );
+  await f.native.codexCreate({
+    ...gateWrite(f, "recreate"),
+    baseVersion: null,
+    entryId,
+    typeSlug: "character",
+    name: "項目",
+    contextMode: "always",
+    authorshipSpans: [],
+    canonicalPayload: { type: "character", name: "項目", parentId: null },
+  });
+  if (change === "event なし")
+    await fixtureSql(f.file, {
+      sql: "DELETE FROM codex_entries WHERE id = ?",
+      params: [entryId],
+    });
+  else
+    await deleteEntry(
+      f,
+      change === "非公開" ? "hidden" : "always",
+      hidden,
+      1,
+      undefined,
+      "again",
+    );
+}
+
+it.each(["非公開", "公開", "event なし", "道具の後に出力"] as const)(
+  "再削除：%s で今の記録がなければ候補・照会・claim を止める",
+  async (change) => {
+    const tool = change === "道具の後に出力";
+    const f = tool
+      ? (await prepareCodexResume("送信", "項目", { otherRead: "後の応答" })).f
+      : await openFixture({ exposeEntry: true });
+    await deleteAgain(f, tool ? "非公開" : change);
+    await expect(f.readCandidate(f.request)).resolves.toEqual({
+      kind: "stop",
+      reason: "unverifiable",
+      markHidden: false,
+    });
+    await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
+      ok: true,
+      value: { status: "found", phase: "not_resumable", resumable: false },
+    });
+    await expectNoClaim(f);
+    expect((await f.snapshot()).run.not_resumable_reason).toBeNull();
+  },
+);
+
+it("再削除：以前は非公開なら今の公開記録があっても非公開で止める", async () => {
+  const f = await openFixture({ exposeEntry: true });
+  await deleteAgain(f, "以前は非公開");
+  await expect(f.readCandidate(f.request)).resolves.toMatchObject({
+    kind: "stop",
+    reason: "blocked_hidden",
+    markHidden: true,
+  });
+  await expectNoClaim(f, f.request, true);
+});
+
+it("再削除：道具の後に出力がなければ固定文だけを送る", async () => {
+  const { claimed, send, invokeSend } = await codexSendFixture("送信", "項目", {
+    deletion: "再削除",
+  });
+  expect(JSON.stringify(claimed)).not.toContain(readResult.content);
+  await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0][0]).toHaveProperty(
+    "messages.1.content",
+    `Error: ${fixedTexts.staleResult}`,
+  );
+});
 
 it.each(["B1 注入", "B2 道具の読み"])(
   "%s：後の出力があり記録なしなら候補・照会・claim を止める",
@@ -2736,6 +2827,16 @@ it.each(["B3 注入", "B4 固定文の読み"])(
 it("B5 応答前の注入は記録なしで削除しても組み直して送れる", async () => {
   const f = await openFixture({ withLedger: false, exposeEntry: true });
   await deleteEntry(f, "always", false);
+  await sendBeforeResponse(f);
+});
+
+it("再削除：応答前の注入は組み直して送れる", async () => {
+  const f = await openFixture({ withLedger: false, exposeEntry: true });
+  await deleteAgain(f, "非公開");
+  await sendBeforeResponse(f);
+});
+
+async function sendBeforeResponse(f: Fixture) {
   await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
     value: { status: "claimed" },
   });
@@ -2763,7 +2864,7 @@ it("B5 応答前の注入は記録なしで削除しても組み直して送れ�
     }),
   ).resolves.toMatchObject({ ok: true });
   expect(send).toHaveBeenCalledOnce();
-});
+}
 
 it.each(["B6 並列のみ・記録なし", "B7 注入・公開", "B7 後の応答あり・公開"])(
   "%s：削除後も再開して送れる",
