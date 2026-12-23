@@ -29,15 +29,25 @@ import {
   invalidateChronicleToolCache,
 } from "./chronicleToolCache";
 import type { ToolResult } from "./agentTypes";
+import type { ChatToolRunContext } from "./chatTurnToolScope";
 
 type ToolReturn = Omit<ToolResult, "toolCallId">;
+
+function turnGuardFor(context?: ChatToolRunContext) {
+  return context?.shouldAbort && context.assertCurrent
+    ? { shouldAbort: context.shouldAbort, assertCurrent: context.assertCurrent }
+    : undefined;
+}
 
 function agentWriteOptions(
   requestId: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): TrackedWriteOpts {
+  const turnGuard = turnGuardFor(context);
   return {
     requestId,
+    ...(turnGuard && { turnGuard }),
     ...(authorization
       ? {
           agentAuthorityCapability: authorization.capability,
@@ -116,6 +126,7 @@ export async function createEventTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<ToolReturn> {
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
     return fail("create_event", UNSUPPORTED_EVENT_SECRET_ERROR);
@@ -169,12 +180,12 @@ export async function createEventTool(
       participantCodexIds: strArray(params["participantCodexIds"]),
       sceneIds: strArray(params["sceneIds"]),
     };
+    const options = agentWriteOptions(requestId, authorization, context);
     const ev = authorization
-      ? await agentCreateEvent(
-          input,
-          agentWriteOptions(requestId, authorization),
-        )
-      : await agentCreateEvent(input);
+      ? await agentCreateEvent(input, options)
+      : options.turnGuard
+        ? await agentCreateEvent(input, { turnGuard: options.turnGuard })
+        : await agentCreateEvent(input);
     return ok(
       "create_event",
       { id: ev.id, title: ev.title },
@@ -193,6 +204,7 @@ export async function updateEventTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<ToolReturn> {
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
     return fail("update_event", UNSUPPORTED_EVENT_SECRET_ERROR);
@@ -272,7 +284,7 @@ export async function updateEventTool(
             ? str(params["revealSceneId"])
             : undefined,
       },
-      agentWriteOptions(requestId, authorization),
+      agentWriteOptions(requestId, authorization, context),
     );
     return ok("update_event", { id: eventId }, `Updated event ${eventId}`);
   } catch (e) {
@@ -287,6 +299,7 @@ export async function deleteEventTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<ToolReturn> {
   const eventId = str(params["eventId"]);
   if (!eventId) return fail("delete_event", "eventId is required");
@@ -298,7 +311,7 @@ export async function deleteEventTool(
   try {
     await agentDeleteEvent(eventId, {
       baseVersion: visibleEvent.version,
-      ...agentWriteOptions(requestId, authorization),
+      ...agentWriteOptions(requestId, authorization, context),
     });
     return ok("delete_event", { id: eventId }, `Deleted event ${eventId}`);
   } catch (e) {
@@ -315,6 +328,7 @@ export async function stampSceneEventTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<ToolReturn> {
   const sceneId = str(params["sceneId"]);
   const eventId = str(params["eventId"]);
@@ -329,7 +343,7 @@ export async function stampSceneEventTool(
     await agentLinkSceneEvent(
       sceneId,
       eventId,
-      agentWriteOptions(requestId, authorization),
+      agentWriteOptions(requestId, authorization, context),
     );
     return ok(
       "stamp_scene_event",
@@ -348,6 +362,7 @@ export async function unstampSceneEventTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<ToolReturn> {
   const sceneId = str(params["sceneId"]);
   const eventId = str(params["eventId"]);
@@ -362,7 +377,7 @@ export async function unstampSceneEventTool(
     await agentUnlinkSceneEvent(
       sceneId,
       eventId,
-      agentWriteOptions(requestId, authorization),
+      agentWriteOptions(requestId, authorization, context),
     );
     return ok(
       "unstamp_scene_event",
@@ -381,6 +396,7 @@ export async function setEventParticipantsTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<ToolReturn> {
   const eventId = str(params["eventId"]);
   if (!eventId) return fail("set_event_participants", "eventId is required");
@@ -393,7 +409,7 @@ export async function setEventParticipantsTool(
     const codexIds = strArray(params["codexEntryIds"]);
     await agentSetEventParticipants(eventId, codexIds, {
       baseVersion: visibleEvent.version,
-      ...agentWriteOptions(requestId, authorization),
+      ...agentWriteOptions(requestId, authorization, context),
     });
     return ok(
       "set_event_participants",
@@ -412,6 +428,7 @@ export async function addEventRelationTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<ToolReturn> {
   const causeId = str(params["causeEventId"]);
   const effectId = str(params["effectEventId"]);
@@ -432,7 +449,7 @@ export async function addEventRelationTool(
     await agentAddEventRelation(
       causeId,
       effectId,
-      agentWriteOptions(requestId, authorization),
+      agentWriteOptions(requestId, authorization, context),
     );
     return ok(
       "add_event_relation",
@@ -451,6 +468,7 @@ export async function removeEventRelationTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<ToolReturn> {
   const causeId = str(params["causeEventId"]);
   const effectId = str(params["effectEventId"]);
@@ -471,7 +489,7 @@ export async function removeEventRelationTool(
     await agentRemoveEventRelation(
       causeId,
       effectId,
-      agentWriteOptions(requestId, authorization),
+      agentWriteOptions(requestId, authorization, context),
     );
     return ok(
       "remove_event_relation",
