@@ -14716,6 +14716,7 @@ impl Backend {
             };
             let spec = *request.validate()?;
             let (normalized_query, _, _) = request.normalized_query();
+            use grimodex_semantic::audit::SemanticFailureKind;
             let appender: Arc<dyn grimodex_semantic::audit::SemanticAuditAppender> =
                 pinned_database.clone();
             let mut audit = grimodex_semantic::audit::SemanticAuditSession::start(
@@ -14764,7 +14765,10 @@ impl Backend {
                     lane_entered = true;
                     let prepared = match runtime.prepare_score(&request) {
                         Ok(prepared) => prepared,
-                        Err(error) => return audit.fail_preparation(error),
+                        Err(error) => {
+                            return audit
+                                .fail_preparation(SemanticFailureKind::ArtifactPreparation, error);
+                        }
                     };
                     let model_identity = prepared.model_identity();
                     let effective_model = serde_json::json!({
@@ -14785,7 +14789,8 @@ impl Backend {
                     if let Err(error) =
                         audit.record_effective_model_before_inference(effective_model)
                     {
-                        return audit.fail_preparation(error);
+                        return audit
+                            .fail_preparation(SemanticFailureKind::EffectiveReceiptRecord, error);
                     }
                     audit.dispatch_and_run(
                         || runtime.score_prepared(request, prepared),
@@ -14801,7 +14806,9 @@ impl Backend {
                 });
             let result = match lane_result {
                 Ok(result) => result,
-                Err(error) if !lane_entered => return audit.fail_preparation(error),
+                Err(error) if !lane_entered => {
+                    return audit.fail_preparation(SemanticFailureKind::LaneUnavailable, error);
+                }
                 Err(error) => return Err(error),
             };
             Ok(serde_json::to_string(&result)?)
@@ -19691,6 +19698,29 @@ mod semantic_reranker_lane_tests {
         );
     }
 
+    fn assert_reranker_failure(
+        failed: &grimodex_db::ai_audit::AiAuditEvent,
+        dir: &std::path::Path,
+        code: &str,
+        message: &str,
+    ) {
+        assert_eq!(failed.event_type, "execution.failed");
+        let text = serde_json::to_string(failed).expect("serialize row");
+        assert!(!text.contains(dir.file_name().expect("dir").to_str().expect("name")));
+        assert!(!text.contains("originalByteLength"));
+        assert!(!text.contains("originalSha256"));
+        assert_eq!(failed.payload["captureState"], "partial");
+        assert_eq!(
+            failed.payload["limitations"],
+            serde_json::json!(["error-detail-not-retained"])
+        );
+        assert_eq!(failed.payload["redactions"], serde_json::json!([]));
+        assert_eq!(
+            failed.payload["error"],
+            serde_json::json!({ "code": code, "message": message })
+        );
+    }
+
     #[tokio::test]
     async fn pinned_project_db_records_exact_reranker_input_before_model_load_failure() {
         let dir = std::env::temp_dir().join(format!(
@@ -19810,7 +19840,12 @@ mod semantic_reranker_lane_tests {
             "not-retained"
         );
         let failed = &snapshot.events[3];
-        assert_eq!(failed.payload["captureState"], "complete");
+        assert_reranker_failure(
+            failed,
+            &dir,
+            "artifact-preparation-failed",
+            "local inference artifacts could not be prepared before inference; error details are not retained in the audit",
+        );
         assert_eq!(
             failed.payload["phase"],
             "local-inference-artifact-preparation"
@@ -19818,6 +19853,223 @@ mod semantic_reranker_lane_tests {
         assert_eq!(failed.payload["modelDispatched"], false);
         assert_eq!(failed.payload["onnxSessionRunObserved"], false);
 
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pinned_project_db_records_reranker_manifest_failure_with_fixed_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-node-reranker-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        let workspace_path = dir.join("workspace");
+        std::fs::create_dir_all(&workspace_path).expect("workspace dir");
+        let expected_workspace_path = workspace_path.to_string_lossy().into_owned();
+        let database = Arc::new(
+            grimodex_db::Database::new(&workspace_path.join("grimodex.db"))
+                .expect("open audit database"),
+        );
+        database.migrate().expect("migrate audit database");
+        database
+            .with_conn(|connection| {
+                connection.execute(
+                    "INSERT INTO projects (id, title, language) VALUES (?1, 'Audit', 'ja')",
+                    ["project-a"],
+                )?;
+                Ok(())
+            })
+            .expect("seed project");
+
+        let resources = dir.join("missing-semantic-resources");
+        let resources_root = resources.to_string_lossy().into_owned();
+        let state = AppState::new_with_reranker_root(
+            &dir.to_string_lossy(),
+            &resources.to_string_lossy(),
+            Some(resources_root.as_str()),
+        )
+        .expect("app state");
+        let database = Arc::into_inner(database).expect("database Arc must be unique");
+        let authority =
+            grimodex_db::WorkspaceAuthority::from_database_for_test(database, workspace_path)
+                .expect("authority");
+        install_test_workspace(&state, authority);
+        let backend = Backend {
+            state: Arc::new(state),
+        };
+
+        let error = backend
+            .semantic_reranker_shadow_score(serde_json::json!({
+                "requestId": "request-a",
+                "expectedWorkspacePath": expected_workspace_path,
+                "projectId": "project-a",
+                "auditPathId": "semantic_reranker_shadow",
+                "language": "ja",
+                "userMessage": "exact user message",
+                "sceneTail": "exact scene tail",
+                "candidates": [{
+                    "candidateId": "scene-a:0:10",
+                    "text": "exact candidate text",
+                }],
+            }))
+            .await
+            .expect_err("missing manifest fails after audit");
+        assert!(error.to_string().contains("missing reranker manifest"));
+
+        let snapshot = {
+            let guard = backend.state.ws.inner.lock().expect("workspace lock");
+            let active = guard.as_ref().expect("workspace still open");
+            active
+                .db()
+                .read_ai_audit_snapshot("project-a", None, None, None)
+                .expect("read native reranker audit")
+        };
+        assert_eq!(
+            snapshot
+                .events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "execution.started",
+                "request.prepared",
+                "request.dispatched",
+                "execution.failed",
+            ]
+        );
+        let prepared = &snapshot.events[1];
+        assert_eq!(prepared.path_id, "semantic_reranker_shadow");
+        assert_eq!(
+            prepared.payload["input"]["userMessage"],
+            "exact user message"
+        );
+        assert_eq!(prepared.payload["input"]["sceneTail"], "exact scene tail");
+        assert_eq!(
+            prepared.payload["input"]["normalizedQuery"],
+            "exact user message\nexact scene tail"
+        );
+        assert_eq!(
+            prepared.payload["input"]["candidates"][0]["text"],
+            "exact candidate text"
+        );
+        assert_eq!(
+            prepared.payload["model"]["modelId"],
+            "hotchpotch/japanese-reranker-xsmall-v2"
+        );
+        assert_eq!(prepared.payload["captureState"], "partial");
+        assert_eq!(
+            prepared.payload["model"]["tokenizerIdentityStatus"],
+            "pending-effective-receipt"
+        );
+        assert_eq!(
+            prepared.payload["tokenizationCapture"]["realizedTokenIds"],
+            "not-retained"
+        );
+        assert_eq!(
+            prepared.payload["tokenizationCapture"]["specialTokenExpansion"],
+            "not-retained"
+        );
+        assert_eq!(
+            prepared.payload["tokenizationCapture"]["postTruncationTokenSequence"],
+            "not-retained"
+        );
+        let failed = &snapshot.events[3];
+        assert_reranker_failure(
+            failed,
+            &dir,
+            "artifact-preparation-failed",
+            "local inference artifacts could not be prepared before inference; error details are not retained in the audit",
+        );
+        assert_eq!(
+            failed.payload["phase"],
+            "local-inference-artifact-preparation"
+        );
+        assert_eq!(failed.payload["modelDispatched"], false);
+        assert_eq!(failed.payload["onnxSessionRunObserved"], false);
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn occupied_lane_audit_row_uses_lane_unavailable_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-node-reranker-lane-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let workspace_path = dir.join("workspace");
+        std::fs::create_dir_all(&workspace_path).expect("workspace dir");
+        let expected_workspace_path = workspace_path.to_string_lossy().into_owned();
+        let database = grimodex_db::Database::new(&workspace_path.join("grimodex.db"))
+            .expect("open audit database");
+        database.migrate().expect("migrate audit database");
+        database
+            .with_conn(|connection| {
+                connection.execute(
+                    "INSERT INTO projects (id, title, language) VALUES (?1, 'Audit', 'ja')",
+                    ["project-a"],
+                )?;
+                Ok(())
+            })
+            .expect("seed project");
+        let resources = dir.join("missing-semantic-resources");
+        let state =
+            AppState::new(&dir.to_string_lossy(), &resources.to_string_lossy()).expect("app state");
+        let authority =
+            grimodex_db::WorkspaceAuthority::from_database_for_test(database, workspace_path)
+                .expect("authority");
+        install_test_workspace(&state, authority);
+        let backend = Backend {
+            state: Arc::new(state),
+        };
+        let state = Arc::clone(&backend.state);
+        let (ready, held) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            let _guard = state.semantic_reranker.lock().expect("own lane");
+            ready.send(()).expect("signal ownership");
+            resume
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release");
+        });
+        held.recv_timeout(Duration::from_secs(5)).expect("occupied");
+        let result = backend
+            .semantic_reranker_shadow_score(serde_json::json!({
+                "requestId": "request-a",
+                "expectedWorkspacePath": expected_workspace_path,
+                "projectId": "project-a",
+                "auditPathId": "semantic_reranker_shadow",
+                "language": "ja",
+                "userMessage": "exact user message",
+                "sceneTail": "exact scene tail",
+                "candidates": [{
+                    "candidateId": "scene-a:0:10",
+                    "text": "exact candidate text",
+                }],
+            }))
+            .await;
+        release.send(()).expect("release lane");
+        owner.join().expect("lane owner");
+        let error = result.expect_err("busy");
+        assert!(error.to_string().contains("RERANKER_BUSY:"));
+        let snapshot = {
+            let guard = backend.state.ws.inner.lock().expect("workspace lock");
+            let active = guard.as_ref().expect("workspace still open");
+            active
+                .db()
+                .read_ai_audit_snapshot("project-a", None, None, None)
+                .expect("read native reranker audit")
+        };
+        assert_reranker_failure(
+            snapshot.events.last().expect("terminal"),
+            &dir,
+            "reranker-lane-unavailable",
+            "the semantic reranker lane was unavailable before inference; error details are not retained in the audit",
+        );
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
