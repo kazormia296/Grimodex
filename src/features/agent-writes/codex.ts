@@ -258,7 +258,7 @@ export async function projectCodexWrite(
   if (isCurrent && !isCurrent()) return;
   const updated = tool === "update_codex_entry";
   // 書く前の版は、読み直す前の一覧から取る。書いた版が一つ先の時だけ対応づける。
-  const previousVersion = useCodexStore
+  const replacedVersion = useCodexStore
     .getState()
     .entries.find((item) => item.id === entityId)?.version;
   // 作成の段は、作成が書いた版を覚えて、やり直しが書いた版を覚えへつなぐ（取り消しは版を書かない）。
@@ -267,10 +267,10 @@ export async function projectCodexWrite(
       ? aiCreateReplayVersions(projectId, entityId, writtenVersion)
       : undefined
     : writtenVersion !== undefined &&
-        previousVersion !== undefined &&
-        writtenVersion === previousVersion + 1
+        replacedVersion !== undefined &&
+        writtenVersion === replacedVersion + 1
       ? aiUpdateReplayVersions(projectId, entityId, {
-          before: previousVersion,
+          before: replacedVersion,
           after: writtenVersion,
         })
       : undefined;
