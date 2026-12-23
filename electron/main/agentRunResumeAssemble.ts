@@ -1,7 +1,9 @@
+import { isBoundedId } from "../shared/agentRunLifecycleWire.js";
 import {
   judgeResume,
   type ResumeJudgement,
 } from "../shared/agentRunResumeJudge.js";
+import { isAgentRunReadRecord } from "../shared/agentRunResumeWire.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
 import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
@@ -83,6 +85,21 @@ export async function assembleBatchResume(
   let interactionState:
     | Awaited<ReturnType<typeof deps.readInteractionStates>>
     | undefined;
+  // 結果が届く前の中断でも、再送する更新の引数には対象 ID が残る。
+  const updateTargetIds: string[] = [];
+  for (const row of ledger) {
+    if (!isUnissuedCodexWrite(row)) continue;
+    interactionState ??= await deps.readInteractionStates();
+    const state = interactionState(row.toolCallId);
+    if (state !== "rejected" && state !== "superseded") continue;
+    closedCodexWriteIds.add(row.toolCallId);
+    if (row.name === "update_codex_entry") {
+      const args = row.canonicalArgs;
+      if (!isAgentRunReadRecord(args) || !isBoundedId(args.id))
+        return stop("unverifiable");
+      updateTargetIds.push(args.id);
+    }
+  }
   const resultsByExecution = new Map<
     string,
     Map<string, ApprovalLedgerInput["savedResult"]>
@@ -93,20 +110,9 @@ export async function assembleBatchResume(
     for (const result of response.results) {
       const { toolUseId } = result;
       if (results.has(toolUseId)) return stop("malformed");
-      const row = ledger.find(
-        (entry) =>
-          entry.executionId === response.executionId &&
-          entry.toolCallId === toolUseId,
-      );
-      if (row && isUnissuedCodexWrite(row)) {
-        // 露出の検査に先立って同じ承認行を読み、保存結果を成否の根拠から外す。
-        interactionState ??= await deps.readInteractionStates();
-        const state = interactionState(toolUseId);
-        if (state === "rejected" || state === "superseded") {
-          closedCodexWriteIds.add(toolUseId);
-          results.set(toolUseId, "none");
-          continue;
-        }
+      if (closedCodexWriteIds.has(toolUseId)) {
+        results.set(toolUseId, "none");
+        continue;
       }
       if (typeof result.isError !== "boolean") return stop("malformed");
       results.set(toolUseId, result.isError ? "error" : "success");
@@ -133,6 +139,7 @@ export async function assembleBatchResume(
     );
 
   const exposure = buildResumeExposure(checkpoint, ledger, closedCodexWriteIds);
+  if (updateTargetIds.length) exposure.updateTargetIds = updateTargetIds;
   const basis = conversation.flatMap(({ results }) =>
     results.flatMap(({ basis }) =>
       (basis ?? []).map(({ sourceKind, sourceId }) => ({
@@ -142,7 +149,9 @@ export async function assembleBatchResume(
     ),
   );
   const snapshot: Awaited<ReturnType<typeof readResumeCurrent>> =
-    exposure.items.length === 0 && basis.length === 0
+    exposure.items.length === 0 &&
+    updateTargetIds.length === 0 &&
+    basis.length === 0
       ? {
           kind: "ok",
           now: {

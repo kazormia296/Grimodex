@@ -627,7 +627,11 @@ it.each(["rejected", "superseded"] as const)(
     turn.toolUseIds.push("read");
     turn.results = [saved("call")];
     input.ledger = [
-      { ...ledgerRow("call", "update_codex_entry"), executionState: "failed" },
+      {
+        ...ledgerRow("call", "update_codex_entry"),
+        canonicalArgs: { id: entryNow.id },
+        executionState: "failed",
+      },
       ledgerRow("read", "get_codex_entry"),
     ];
     interactionState.mockImplementation((id) =>
@@ -655,6 +659,52 @@ it.each(["rejected", "superseded"] as const)(
     });
   },
 );
+
+it.each(["rejected", "superseded"] as const)(
+  "承認が %s の Codex 更新は保存結果があっても対象の可視を確かめる",
+  async (approval) => {
+    const { input, deps, interactionState } = fixture();
+    input.checkpoint.phase = "awaiting_response";
+    input.checkpoint.conversation[0].results = [saved("call")];
+    input.ledger[0] = {
+      ...ledgerRow("call", "update_codex_entry"),
+      canonicalArgs: { id: entryNow.id },
+      executionState: "failed",
+    };
+    interactionState.mockReturnValue(approval);
+    for (const [entries, reason] of [
+      [[{ ...entryNow, contextMode: "hidden" }], "blocked_hidden"],
+      [[], "unverifiable"],
+    ] as const) {
+      deps.readCurrent.mockResolvedValueOnce({
+        kind: "ok",
+        now: { ...now, entries },
+        current: new Map(),
+      });
+      await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+        kind: "stop",
+        reason,
+        markHidden: reason === "blocked_hidden",
+      });
+    }
+  },
+);
+
+it("対象 ID を読めない却下済みの Codex 更新は結果未着でも断る", async () => {
+  const { input, deps, interactionState } = fixture();
+  input.checkpoint.conversation[0].results = [];
+  input.ledger[0] = {
+    ...ledgerRow("call", "update_codex_entry"),
+    canonicalArgs: {},
+  };
+  interactionState.mockReturnValue("rejected");
+  await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+    kind: "stop",
+    reason: "unverifiable",
+    markHidden: false,
+  });
+  expect(deps.readCurrent).not.toHaveBeenCalled();
+});
 
 const updateReceipt = {
   toolUseId: "call",

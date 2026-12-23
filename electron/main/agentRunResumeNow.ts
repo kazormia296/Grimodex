@@ -112,7 +112,10 @@ export async function readResumeCurrent(
   try {
     const { projectId, exposure, basis } = input;
     assertShape(isId(projectId));
-    const exposedIds = new Set<string>();
+    const { updateTargetIds = [] } = exposure;
+    assertShape(updateTargetIds.every(isId));
+    const exposedIds = new Set(updateTargetIds);
+    assertShape(exposedIds.size <= MAX_EXPOSURE_ITEMS);
     for (const { entryId } of exposure.items) {
       assertShape(isId(entryId));
       exposedIds.add(entryId);

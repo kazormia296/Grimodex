@@ -31,6 +31,8 @@ export interface ResumeExposure {
   /** 注入の記録や Codex の結果の根拠が欠けていれば偽。 */
   complete: boolean;
   items: readonly ResumeExposureItem[];
+  /** 未発行で閉じた更新の対象。読みの記録ではなく、現在の可視性だけを確かめる。 */
+  updateTargetIds?: readonly string[];
 }
 
 export interface ResumeJudgeEntry extends ResolvableCodexContextEntry {
@@ -127,12 +129,17 @@ export function judgeResume(
     for (const id of trashedHiddenEntryIds ?? []) {
       if (!isId(id)) return { kind: "unverifiable" };
     }
-    const items: readonly ResumeExposureItem[] = exposure.items;
+    const { items, updateTargetIds = [] } = exposure;
+    if (!Array.isArray(updateTargetIds) || !updateTargetIds.every(isId))
+      return { kind: "unverifiable" };
     for (const item of items) {
       if (!isValidExposureItem(item)) return { kind: "unverifiable" };
     }
     // 他の項目が「判定できない」でも、呼び手が markHidden できるように先に見る。
-    if (items.some(({ entryId }) => trashedHiddenEntryIds?.has(entryId))) {
+    if (
+      items.some(({ entryId }) => trashedHiddenEntryIds?.has(entryId)) ||
+      updateTargetIds.some((id) => trashedHiddenEntryIds?.has(id))
+    ) {
       return { kind: "blocked_hidden" };
     }
 
@@ -171,7 +178,7 @@ export function judgeResume(
       if (!entries.has(phase.entryId)) hasOrphanPhase = true;
     }
 
-    if (items.length === 0) {
+    if (items.length === 0 && updateTargetIds.length === 0) {
       return { kind: hasOrphanPhase ? "unverifiable" : "continue" };
     }
 
@@ -192,6 +199,8 @@ export function judgeResume(
       sceneTimeIndex,
       resolutionMode,
     });
+    if (updateTargetIds.some((id) => visibility.hidden.has(id)))
+      return { kind: "blocked_hidden" };
     const anchorUnresolvable =
       visibility.anchor.kind !== "scene" ||
       !sceneTimeIndex.readingOrder.has(visibility.anchor.sceneId);
@@ -243,7 +252,11 @@ export function judgeResume(
       }
     }
 
-    if (hasOrphanPhase) return { kind: "unverifiable" };
+    if (
+      hasOrphanPhase ||
+      updateTargetIds.some((id) => !visibility.texts.has(id))
+    )
+      return { kind: "unverifiable" };
     if (strip.size > 0) {
       return {
         kind: "strip",
