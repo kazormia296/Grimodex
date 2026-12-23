@@ -1,6 +1,7 @@
 import { jsonSchema } from "ai";
 import { createTool } from "@mastra/core/tools";
 import type { AnalysisReadBasisEntryV1 } from "../../shared/agentRunTypes.js";
+import type { MastraAgentToolBinding } from "../../shared/agentToolBinding.js";
 
 import {
   AGENT_READ_FAILURE_MESSAGES,
@@ -11,25 +12,8 @@ import {
 } from "../../shared/agentToolFailure.js";
 import { formatToolResult } from "./agentLoopRules.js";
 
-export interface MastraAgentToolBinding {
-  readonly name: string;
-  readonly description: string;
-  readonly readOnly?: boolean;
-  readonly execute: (
-    args: unknown,
-    ctx: {
-      toolCallId: string;
-      signal: AbortSignal;
-      includeSourceBasis?: boolean;
-    },
-  ) => Promise<{
-    /** JSON-serialized core content, or its summary for a null result. */
-    text: string;
-    tokensUsed: number;
-    summary: string;
-    sourceBasis?: readonly AnalysisReadBasisEntryV1[];
-  }>;
-}
+// The binding's shape lives in shared (so the session-plan bridges need no adapter import).
+export type { MastraAgentToolBinding } from "../../shared/agentToolBinding.js";
 
 const PERMISSIVE_INPUT_SCHEMA = jsonSchema<unknown>({
   type: "object",
