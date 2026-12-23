@@ -834,9 +834,16 @@ const LEGACY_NO_PROJECT_CONTENT: Record<CoreReadToolName, () => unknown> = {
 };
 
 function coreReadExecutor(name: CoreReadToolName): Executor {
-  const run = CORE_READ_EXECUTORS[name];
   return async (params, _requestId, _authorization, context) => {
     try {
+      if (name === "search_snippets") {
+        const visibility = codexEntryContext(turnSceneId(context));
+        return await createReadExecutors(
+          { ...LEGACY_READ_CONTEXT, getTreeState: visibility.getTreeState },
+          visibility,
+        ).search_snippets(params);
+      }
+      const run = CORE_READ_EXECUTORS[name];
       // 版を返さない tool の executor は、2 つ目の引数を受けない。
       return await run(params, context?.includeSourceBasis);
     } catch (e) {

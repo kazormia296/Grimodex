@@ -453,7 +453,7 @@ it.each([
   "get_scene",
   "get_codex_entry",
 ])(
-  "%s が作る版の根拠なら現在版の一致を条件に履歴を再利用する",
+  "%s の結果に場面の題があれば再読し、項目だけなら同じ版を再利用する",
   async (name) => {
     const { deps, input } = fixture();
     const basis = name === "get_codex_entry" ? codexBasis : sceneBasis;
@@ -479,7 +479,7 @@ it.each([
               results: [
                 {
                   content:
-                    version === basis.version
+                    basis === codexBasis && version === basis.version
                       ? saved("call").content
                       : `Error: ${input.fixedTexts.stripped}`,
                 },

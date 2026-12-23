@@ -1,8 +1,13 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 
-import type { CoreReadContext } from "../../mastraRead/ports.js";
+import {
+  assertCoreProjectId,
+  type CoreCodexVisibilityPorts,
+  type CoreReadContext,
+} from "../../mastraRead/ports.js";
 import { snippets, treeNodes } from "../db/schema.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
+import { resolveBodyMentions } from "./codexEntryTools.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
@@ -21,7 +26,7 @@ import type { CoreToolResult } from "./toolResult.js";
  * the renderer's executors they were moved from (the PR-0 golden fixes them).
  *
  * Each tool checks its query first (an empty one is answered before the project
- * is looked at), then takes the project once (`requireCoreProjectId`), then
+ * is looked at), then takes the project once, then
  * reads. A query whose tokens are all at least three code points long goes to
  * the full-text read (`native.fts`) and is then fetched by id; any shorter token
  * sends the whole query to a LIKE-OR over the columns (the trigram index cannot
@@ -152,6 +157,7 @@ export async function searchScenes(
 export async function searchSnippets(
   ctx: CoreReadContext,
   params: Record<string, unknown>,
+  visibility?: CoreCodexVisibilityPorts,
 ): Promise<CoreToolResult> {
   const query = String(params["query"] ?? "").trim();
   if (!query)
@@ -162,7 +168,8 @@ export async function searchSnippets(
       tokensUsed: 0,
     };
 
-  const projectId = requireCoreProjectId(ctx);
+  const { projectId, activeSceneId } = ctx.getTreeState();
+  assertCoreProjectId(projectId);
   const db = ctx.getDb();
 
   // `snippets_fts` is a trigram index: a short token falls back to LIKE-OR.
@@ -229,11 +236,24 @@ export async function searchSnippets(
       .limit(SEARCH_SNIPPETS_LIMIT);
   }
 
+  const mentions = visibility
+    ? await resolveBodyMentions(
+        visibility,
+        projectId,
+        activeSceneId,
+        rows.map((row) => row.content),
+      )
+    : undefined;
   const content = rows.map((row) => ({
     id: row.id,
     title: row.title,
     tags: parseTagsCacheNames(row.tagsCache),
-    preview: snippetBodyExcerpt(row.content, tokens),
+    preview: snippetBodyExcerpt(
+      row.content,
+      tokens,
+      mentions?.names,
+      mentions?.docs.get(row.content),
+    ),
   }));
   const json = JSON.stringify(content);
   return {

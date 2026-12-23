@@ -1,6 +1,7 @@
 import type { ModelMessage } from "ai";
 import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
 import { SESSION_PLAN_READ_TOOL_NAME } from "../../shared/sessionPlanTools.js";
+import { hasTreeTitleBasis } from "../agentRunToolKind.js";
 import type { AgentWireToolUse } from "./agentWire.js";
 import type {
   MemoryStepCall,
@@ -115,7 +116,8 @@ export async function restoreDurableMastraHistory(input: {
       const output = savedOutput(result);
       if (
         disposition === "changed" ||
-        (readTools.has(toolName) && !saved.sourceBasis?.length)
+        (readTools.has(toolName) &&
+          (!saved.sourceBasis?.length || hasTreeTitleBasis(saved.sourceBasis)))
       )
         output.value = CHANGED_SOURCE_RESULT;
 

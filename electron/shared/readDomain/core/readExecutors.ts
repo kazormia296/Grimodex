@@ -1,4 +1,7 @@
-import type { CoreReadContext } from "../../mastraRead/ports.js";
+import type {
+  CoreCodexVisibilityPorts,
+  CoreReadContext,
+} from "../../mastraRead/ports.js";
 import { getForeshadowDetail, listOpenForeshadows } from "./foreshadowTools.js";
 import { getThreadScenes, listPlotThreads } from "./plotThreadTools.js";
 import { searchScenes, searchSnippets } from "./searchTools.js";
@@ -45,6 +48,7 @@ export type CoreReadToolName = (typeof CORE_READ_TOOL_NAMES)[number];
  */
 export function createReadExecutors(
   ctx: CoreReadContext,
+  visibility?: CoreCodexVisibilityPorts,
 ): Readonly<Record<CoreReadToolName, CoreReadExecutor>> {
   return Object.freeze({
     list_chapters: (_params, includeSourceBasis) =>
@@ -59,7 +63,7 @@ export function createReadExecutors(
       getScene(ctx, params, includeSourceBasis),
     search_scenes: (params, includeSourceBasis) =>
       searchScenes(ctx, params, includeSourceBasis),
-    search_snippets: (params) => searchSnippets(ctx, params),
+    search_snippets: (params) => searchSnippets(ctx, params, visibility),
     list_open_foreshadows: (params) => listOpenForeshadows(ctx, params),
     get_foreshadow_detail: (params) => getForeshadowDetail(ctx, params),
   });

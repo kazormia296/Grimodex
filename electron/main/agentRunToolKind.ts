@@ -50,6 +50,13 @@ export const AGENT_RUN_TOOL_KIND = Object.freeze({
   propose_setting_change: "ui_state",
 } satisfies Record<keyof typeof AGENT_RUN_TOOL_EXPOSURE, ToolKind>);
 
+/** 場面やノートの題を含む読み取り結果は、再開時に読み直す。 */
+export function hasTreeTitleBasis(
+  basis: readonly { sourceKind: string }[],
+): boolean {
+  return basis.some(({ sourceKind }) => sourceKind === "tree_node");
+}
+
 export function agentRunToolKind(name: string): ToolKind | undefined {
   return Object.hasOwn(AGENT_RUN_TOOL_KIND, name)
     ? AGENT_RUN_TOOL_KIND[name as keyof typeof AGENT_RUN_TOOL_KIND]

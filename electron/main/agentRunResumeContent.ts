@@ -5,7 +5,7 @@ import type {
 import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
-import { agentRunToolKind } from "./agentRunToolKind.js";
+import { agentRunToolKind, hasTreeTitleBasis } from "./agentRunToolKind.js";
 
 export function buildResumeExposure(
   checkpoint: AgentRunCheckpointV1,
@@ -72,6 +72,7 @@ export function collectBasisStrips({
       if (versions.includes(undefined)) {
         unverifiable = true;
       } else if (
+        hasTreeTitleBasis(basis) ||
         basis.some(({ version }, index) => version !== versions[index])
       ) {
         toolCallIds.push(toolUseId);

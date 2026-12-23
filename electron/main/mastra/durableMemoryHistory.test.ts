@@ -13,10 +13,10 @@ const scope = {
 
 const read = {
   toolCallId: "call-1",
-  toolName: "get_scene",
+  toolName: "get_codex_entry",
   args: { second: 2, first: 1 },
   result: "The blue cup is on the table.",
-  sourceBasis: [{ sourceKind: "tree_node", sourceId: "scene", version: "7" }],
+  sourceBasis: [{ sourceKind: "codex_entry", sourceId: "e", version: "1" }],
 } satisfies SavedMastraStep["calls"][number];
 
 type Evaluate = Parameters<typeof restoreDurableMastraHistory>[0]["evaluate"];
@@ -38,7 +38,7 @@ function restore(
     scope,
     lastCompletedStep: 1,
     steps: [step(1)],
-    toolNames: new Set(["get_scene", "create_snippet"]),
+    toolNames: new Set(["get_codex_entry", "get_scene", "create_snippet"]),
     signal: new AbortController().signal,
     evaluate: async () => "current",
     ...overrides,
@@ -112,6 +112,31 @@ describe("Mastra completed-batch history", () => {
       expect(JSON.stringify(messages)).not.toContain(read.result);
     },
   );
+
+  it("場面の題を含む項目は同じ版でも再読する", async () => {
+    const scene = { sourceKind: "tree_node", sourceId: "scene", version: "7" };
+    const { messages } = await restore({
+      steps: [
+        step(1, [
+          { ...read, sourceBasis: [...read.sourceBasis, scene] },
+          { ...read, toolCallId: "call-2" },
+          {
+            ...read,
+            toolCallId: "call-3",
+            toolName: "get_scene",
+            sourceBasis: [scene],
+          },
+        ]),
+      ],
+    });
+    expect(messages[1]).toMatchObject({
+      content: [
+        { output: { value: expect.stringContaining("source changed") } },
+        { output: { value: read.result } },
+        { output: { value: expect.stringContaining("source changed") } },
+      ],
+    });
+  });
 
   it("refuses the whole prefix when a source has become hidden", async () => {
     const evaluate = vi

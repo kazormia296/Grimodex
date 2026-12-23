@@ -118,6 +118,8 @@ describe("storedBodyPreviewText: a plain text is given as it is", () => {
 
   it.each([
     "<span>x</span>",
+    "<span の書き方と mention の違い",
+    '<span class="mentioned">mention</span>',
     "<P>x</P>",
     "<p",
     "<pp>x</pp>",
@@ -195,12 +197,49 @@ describe("storedBodyPreviewText: a stored HTML is read as its text", () => {
     expect(html("<p>a<rt>b")).toBe("a");
   });
 
-  it("keeps the text of a mention, which the editor writes with its @", () => {
+  it("解決した名前だけを言及の位置に置く", () => {
     expect(
       html(
         `<p><span class="mention" data-entry-id="e2" data-role="mentioned">@人物</span>が来た</p>`,
       ),
-    ).toBe("@人物が来た\n");
+    ).toBe("が来た\n");
+    const names = { codex: new Map([["e2", "現在名"]]), scene: new Map() };
+    expect(
+      storedBodyPreviewText(
+        '<span data-label="A>B" data-type="mention" data-id="e2">旧</span>',
+        names,
+      ),
+    ).toBe("@現在名");
+    expect(
+      storedBodyPreviewText('<span data-entry-id="e2" data-label="旧'),
+    ).toBe("");
+    for (const [span, expected] of [
+      [
+        '<span data-type="mention" data-id="e2" data-label="x>y">旧</span>',
+        "@現在名",
+      ],
+      ['<span data-entry-id="e2" data-kind="unknown">旧</span>', ""],
+      ['<span data-entry-id="other" data-id="e2">旧</span>', ""],
+      ['<span class="mention" data-label=\'data-id="e2"\'>旧</span>', ""],
+      ['<span class="mention" data-entry-id="e2">旧', ""],
+    ]) {
+      expect(storedBodyPreviewText(`<p>${span}</p>`, names).trim()).toBe(
+        expected,
+      );
+    }
+  });
+
+  it("平文の mention と言及のノードを区別する", () => {
+    for (const raw of ["[メモ] mention の説明 ", "{メモ} mention と \\u0061"]) {
+      expect(storedBodyPreviewText(raw)).toBe(raw);
+    }
+    for (const raw of [
+      '{"type":"doc","content":[{"type":"mention","attrs":{"label":"旧"}}',
+      String.raw`[{"t\u0079pe" : "m\u0065ntion","attrs":{"label":"旧"}}`,
+      '[{"type":"mention","attrs":{"label":"旧"}}]',
+    ]) {
+      expect(storedBodyPreviewText(raw)).toBe("");
+    }
   });
 
   it("keeps the text inside the inline tags and drops the tags", () => {

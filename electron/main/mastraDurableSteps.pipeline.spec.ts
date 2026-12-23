@@ -131,6 +131,19 @@ function requestBytes(request: AgentWireArgs) {
   });
 }
 
+function expectSceneReread(replay: AgentWireArgs, reference: AgentWireArgs) {
+  const messages = reference.messages.map((message) =>
+    message.role === "tool_result"
+      ? {
+          ...message,
+          content:
+            "This result was removed because its source changed while the run was paused. Read the source again if needed.",
+        }
+      : message,
+  );
+  expect(requestBytes(replay)).toBe(requestBytes({ ...reference, messages }));
+}
+
 async function inspectDatabase(file: string, runId: string) {
   const db = await openSqliteInChildProcess(file, { readOnly: true });
   try {
@@ -220,7 +233,7 @@ function digest(value: unknown) {
   );
 }
 
-it("reproduces the continuous tool-only request from durable batches after process exit, and scrubs terminal and backup bodies", async () => {
+it("再開時に場面の題を読み直し、終了時とバックアップでは本文を除く", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-durable-steps-"));
   try {
     const continuous = await runTurn(root, "continuous");
@@ -290,9 +303,7 @@ it("reproduces the continuous tool-only request from durable batches after proce
     expect(replay.executions).toBe(0);
     expect(replay.external).toEqual([]);
     expect(replay.requests).toHaveLength(1);
-    expect(requestBytes(replay.requests[0])).toBe(
-      requestBytes(reference.request),
-    );
+    expectSceneReread(replay.requests[0], reference.request);
     expect(requestBytes(cut.sends.at(-1)!.request)).toBe(
       requestBytes(reference.request),
     );
@@ -308,16 +319,7 @@ it("reproduces the continuous tool-only request from durable batches after proce
     expect(changed.executions).toBe(0);
     expect(changed.external).toEqual([]);
     expect(changed.requests).toHaveLength(1);
-    expect(changed.requests[0].messages).toEqual(
-      reference.request.messages.map((message) => {
-        if (message.role === "tool_result" && message.toolUseId === "call-beta")
-          return {
-            ...message,
-            content: expect.stringContaining("source changed"),
-          };
-        return message;
-      }),
-    );
+    expectSceneReread(changed.requests[0], reference.request);
     expect(requestBytes(changed.requests[0])).not.toContain("body for beta");
     await expect(
       replayToolOnlyHistory({
@@ -376,7 +378,7 @@ it("reproduces the continuous tool-only request from durable batches after proce
   }
 });
 
-it("uses current Native scene revisions to remove changed and deleted results from the next request", async () => {
+it("場面の版や削除の有無によらず再開時に題を読み直す", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-scene-replay-"));
   try {
     const cut = await runTurn(root, "interrupt", "scene-revision");
@@ -414,7 +416,7 @@ it("uses current Native scene revisions to remove changed and deleted results fr
       expect(replay.executions).toBe(0);
       expect(replay.external).toEqual([]);
       expect(replay.requests).toHaveLength(1);
-      expect(requestBytes(replay.requests[0])).toBe(requestBytes(reference));
+      expectSceneReread(replay.requests[0], reference);
 
       await reopened.treeNodePatch({
         ...fixtureTreeMutation(scope.projectId, "mp9-change-beta"),
@@ -433,20 +435,7 @@ it("uses current Native scene revisions to remove changed and deleted results fr
       expect(changed.executions).toBe(0);
       expect(changed.external).toEqual([]);
       expect(changed.requests).toHaveLength(1);
-      expect(changed.requests[0].messages).toEqual(
-        reference.messages.map((message) => {
-          if (
-            message.role === "tool_result" &&
-            (message.toolUseId === "call-beta" ||
-              message.toolUseId === "call-gamma")
-          )
-            return {
-              ...message,
-              content: expect.stringContaining("source changed"),
-            };
-          return message;
-        }),
-      );
+      expectSceneReread(changed.requests[0], reference);
       expect(requestBytes(changed.requests[0])).not.toContain("body for beta");
       expect(requestBytes(changed.requests[0])).not.toContain("body for gamma");
     } finally {

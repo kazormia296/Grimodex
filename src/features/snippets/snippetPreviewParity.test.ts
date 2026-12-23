@@ -34,6 +34,7 @@ const editor = new Editor({ extensions: getEditorExtensions() });
 afterAll(() => editor.destroy());
 
 const fold = (text: string): string => text.replace(/\s+/g, " ").trim();
+const names = { codex: new Map([["e2", "人物"]]), scene: new Map() };
 
 /** 断片の詳細欄が保存する HTML（中央の schema の出力）。 */
 function savedHtml(json: JSONContent): string {
@@ -65,7 +66,7 @@ const MENTION: JSONContent = {
 
 /** 両側が同じ畳んだ文字を返すこと。 */
 function expectSame(raw: string | null | undefined): void {
-  expect(fold(storedBodyPreviewText(raw)), String(raw)).toBe(
+  expect(fold(storedBodyPreviewText(raw, names)), String(raw)).toBe(
     fold(snippetBodyText(raw)),
   );
 }
@@ -175,7 +176,7 @@ describe("断片が保存する HTML（中央の schema の出力）", () => {
     const html = savedHtml(NOTATION_DOC);
     expectSame(html);
     // 両側が空や生の HTML で一致していないことの確認。
-    const shared = fold(storedBodyPreviewText(html));
+    const shared = fold(storedBodyPreviewText(html, names));
     expect(shared).toContain(
       "大事な本文の一段落目。漢字傍点の文12@人物意味の語",
     );
@@ -285,9 +286,32 @@ describe("断片が保存する HTML（中央の schema の出力）", () => {
     expect(fold(storedBodyPreviewText(html))).toBe("前漢字後");
   });
 
-  it("mention の文字は @名", () => {
-    const html = savedHtml(doc(paragraph(MENTION, text("が来た"))));
-    expect(fold(storedBodyPreviewText(html))).toBe("@人物が来た");
+  it("保存した言及は項目の現在名と場面の今の題を使う", () => {
+    const html = savedHtml(
+      doc(
+        paragraph(
+          MENTION,
+          { type: "mention", attrs: { id: "s", kind: "scene", label: "旧題" } },
+          { type: "mention", attrs: { id: "other", label: "別作品" } },
+          text("が来た"),
+        ),
+      ),
+    );
+    expect(html).toBe(
+      readFileSync(
+        "src/features/snippets/mentionSnippet.fixture.html",
+        "utf8",
+      ).trimEnd(),
+    );
+    expect(fold(storedBodyPreviewText(html))).toBe("が来た");
+    expect(
+      fold(
+        storedBodyPreviewText(html, {
+          codex: new Map([["e2", "現在名"]]),
+          scene: new Map([["s", "今の題"]]),
+        }),
+      ),
+    ).toBe("@現在名@今の題が来た");
   });
 });
 

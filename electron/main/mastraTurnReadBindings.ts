@@ -137,7 +137,7 @@ export async function createTurnReadBindings(
     getUiLanguage: () => request.loop.language,
   });
   const executors: Readonly<Record<M4ReadToolName, CoreReadExecutor>> = {
-    ...createReadExecutors(readContext),
+    ...createReadExecutors(readContext, codexEntry),
     ...createCodexReadExecutors(
       createMainCodexReadContext({
         db,

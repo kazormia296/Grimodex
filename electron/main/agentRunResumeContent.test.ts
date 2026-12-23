@@ -259,7 +259,24 @@ const codexBasis = {
 } as const;
 
 it.each([
-  ["版が同じ", [sceneBasis], [["tree_node:id", "7"]], false, false],
+  ["get_codex_entry", [codexBasis, sceneBasis], [result.toolUseId]],
+  ["get_codex_entry", [codexBasis], []],
+  ["get_scene", [sceneBasis], [result.toolUseId]],
+] as const)("%s の場面の題を含む項目は再読する（%j）", (name, basis, ids) => {
+  expect(
+    collectBasisStrips({
+      conversation: [response({ ...result, basis })],
+      ledger: [ledgerEntry(name)],
+      current: new Map([
+        ["tree_node:id", "7"],
+        ["codex_entry:id", "12"],
+      ]),
+    }),
+  ).toEqual({ toolCallIds: ids, unverifiable: false });
+});
+
+it.each([
+  ["題を渡した同じ版", [sceneBasis], [["tree_node:id", "7"]], true, false],
   ["版の文字列表現が違う", [sceneBasis], [["tree_node:id", "07"]], true, false],
   ["消失", [sceneBasis], [["tree_node:id", null]], true, false],
   ["現在の版が未取得", [sceneBasis], [], false, true],

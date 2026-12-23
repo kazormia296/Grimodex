@@ -17,6 +17,7 @@ import {
 import { assembleCodexEntry, getCodexEntry } from "./codexEntryTools.js";
 import { createCodexToolExposure } from "./codexToolExposure.js";
 import { createCoreReadDb } from "./readDb.js";
+import { createReadExecutors } from "./readExecutors.js";
 import { buildReadInputs } from "./readInputs.js";
 
 const T = "2026-01-01T00:00:00.000Z";
@@ -318,7 +319,7 @@ describe("get_codex_entry の共有 core", () => {
   it.each([
     ["基本設定で非公開", "e-hidden", "n-s2", ""],
     ["公開する時期の前", "e-release", "n-s1", ""],
-    ["現在の場面で言及を抑制", "target", "n-s2", ""],
+    ["現在の場面で言及を抑制", "target", "n-s2", "@登場人物"],
     ["抑制する時期の前", "target", "n-s1", "@登場人物"],
   ])(
     "言及の可否を現在の場面で判定する（%s）",
@@ -346,6 +347,47 @@ describe("get_codex_entry の共有 core", () => {
       ).toBe(!!expected);
     },
   );
+
+  it.each([
+    ["suppress", "@抑制"],
+    ["e-child", "@子"],
+    ["e-release", "@解除"],
+    ["e-hidden", ""],
+    ["unknown", ""],
+    ["unknown-phase", ""],
+    ["deleted", ""],
+    ["foreign", ""],
+  ])("項目の読み取りと名前の可否が一致する（%s）", async (id, expected) => {
+    const { ctx, sqlite } = harness();
+    sqlite.exec(`
+      INSERT INTO codex_entries (id, project_id, type, name, context_mode, version) VALUES
+        ('suppress', 'p-main', 'character', '抑制', 'suppress', 1),
+        ('unknown', 'p-main', 'character', '不明', 'unknown', 1),
+        ('unknown-phase', 'p-main', 'character', '判定不能', 'always', 1),
+        ('deleted', 'p-main', 'character', '削除前', 'mentioned', 1),
+        ('foreign', 'p-other', 'character', '他作品', 'always', 1);
+      DELETE FROM codex_entries WHERE id = 'deleted';
+      INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, context_mode_override, version)
+        VALUES ('ph-unknown', 'unknown-phase', 'n-s2', 'unknown', 1);
+      UPDATE codex_entry_phases SET summary_override = '時期の概要', content_override = '時期の本文'
+        WHERE id = 'ph-child-hide';
+      INSERT INTO codex_phase_detail_overrides VALUES ('ph-child-hide', 'd-age', '時期の詳細');
+    `);
+    setMentions(sqlite, id);
+    const entry = await getCodexEntry(ctx, { id });
+    const parent = await getCodexEntry(ctx, { id: "e-public" });
+    expect(entry.content !== null).toBe(!!expected);
+    expect(parent.content).toMatchObject({ details: [{ value: expected }] });
+    if (id === "e-child") {
+      expect(entry.content).toMatchObject({
+        name: "子",
+        summary: "子要約",
+        body: "子本文",
+        details: [{ value: null }],
+      });
+      expect(JSON.stringify([entry, parent])).not.toContain("時期の");
+    }
+  });
 
   it("時期で公開された詳細の言及だけを読み、基本値と対象外の詳細は読まない", async () => {
     const { ctx, sqlite, sent } = harness();
@@ -511,7 +553,7 @@ describe("get_codex_entry の共有 core", () => {
     expect(result.content).toMatchObject({ details: [{ value: "@子" }] });
   });
 
-  it("詳細は空の doc だけ空にし、平文・旧 HTML・壊れた値はそのまま返す", async () => {
+  it("詳細は空の doc を空にし、平文はそのまま返す", async () => {
     const { ctx, sqlite } = harness();
     const update = sqlite.prepare(
       "UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'",
@@ -524,7 +566,11 @@ describe("get_codex_entry の共有 core", () => {
       "{}",
       "[1]",
       " 選択肢 ",
-      "<p>旧</p>",
+      "<前> mention の説明 ",
+      "<pre2>後</pre2>",
+      " <p>前</p>",
+      "[メモ] mention の説明 ",
+      "{メモ} mention と \\u0061",
       '{"type":"doc",',
       '{"type":"doc","content":[null]}',
       String.raw`{"type":"doc","text":"\ud800"}`,
@@ -1013,6 +1059,39 @@ describe("場面の言及は今の題を渡し、AI に出さない節点は空�
     return h;
   }
 
+  it.each(["人", "登場人物"])(
+    "断片の抜粋は回の場面で言及を解決する（%s）",
+    async (query) => {
+      const { ctx, sqlite } = sceneHarness();
+      sqlite.exec(`
+      CREATE TABLE snippets (id text, project_id text, title text, tags_cache text, content text);
+      INSERT INTO snippets VALUES ('sn', 'p-main', '登場人物', null,
+        '<p>前<span class="mention" data-entry-id="e-release">@旧名</span><span data-type="mention" data-id="s-now" data-kind="scene">旧題</span><span data-entry-id="n-hidden" data-kind="scene">旧</span><span data-entry-id="e-hidden">旧</span>後</p>');
+    `);
+      const executors = createReadExecutors(
+        {
+          ...ctx,
+          body: {
+            barrier: "none",
+            readSceneBody: async () => "",
+            readSceneBodies: async () => new Map(),
+          },
+          native: {
+            fts: async () => [{ sourceType: "snippet", id: "sn" }],
+            foreshadowOpen: async () => ({ foreshadows: [], setups: [] }),
+            foreshadowListWithLabels: async () => ({
+              foreshadows: [],
+              setups: [],
+            }),
+          },
+        },
+        ctx,
+      );
+      const result = await executors.search_snippets({ query });
+      expect(result.content).toMatchObject([{ preview: "前@解除@今の題後" }]);
+    },
+  );
+
   function setSceneDetail(sqlite: DatabaseSync, ids: readonly string[]) {
     const content = ids.map((id) => ({
       type: "mention",
@@ -1054,6 +1133,41 @@ describe("場面の言及は今の題を渡し、AI に出さない節点は空�
     const result = await getCodexEntry(ctx, { id: "e-public" });
     expect(result.content).toMatchObject({ details: [{ value: expected }] });
   });
+
+  it.each(["e-public", "e-release"])(
+    "%s の本文と詳細で保存 HTML の言及を読む",
+    async (id) => {
+      const { ctx, sqlite } = sceneHarness();
+      const html =
+        '<p>　前<span class="mention" data-entry-id="e-child">@旧名</span>' +
+        '<span data-type="mention" data-id="s-now" data-kind="scene">@旧題</span>' +
+        '<span class="mention" data-entry-id="n-hidden" data-kind="scene">@旧ノート</span>後</p>';
+      const released = id === "e-release";
+      sqlite
+        .prepare(
+          released
+            ? "UPDATE codex_entry_phases SET content_override = ? WHERE id = 'ph-release'"
+            : "UPDATE codex_entries SET content = ? WHERE id = 'e-public'",
+        )
+        .run(html);
+      sqlite
+        .prepare(
+          released
+            ? "UPDATE codex_phase_detail_overrides SET value = ? WHERE phase_id = 'ph-release'"
+            : "UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'",
+        )
+        .run(html);
+      const result = await getCodexEntry(ctx, { id }, true);
+      const expected = "　前@子@今の題後";
+      expect(result.content).toMatchObject({
+        body: expected,
+        details: [{ value: expected }],
+      });
+      expect(
+        result.sourceBasis?.filter((row) => row.sourceKind === "tree_node"),
+      ).toEqual([{ sourceKind: "tree_node", sourceId: "s-now", version: "3" }]);
+    },
+  );
 
   it("渡した場面の題は tree_node の版として基点に残し、除外したノートは残さない", async () => {
     const { ctx, sqlite } = sceneHarness();

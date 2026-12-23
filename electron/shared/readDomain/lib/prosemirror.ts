@@ -1,3 +1,15 @@
+import {
+  mentionText,
+  type MentionNames,
+} from "../features/codex/mentionText.js";
+
+export type StoredNode = {
+  type?: string;
+  text?: string;
+  attrs?: { base?: unknown; id?: unknown; kind?: unknown } | null;
+  content?: unknown[];
+};
+
 /** Convert a ProseMirror JSON content string to plain text. */
 export function prosemirrorToText(content: string): string {
   try {
@@ -25,14 +37,13 @@ export function tiptapContentFromDb(
   }
 }
 
-function extractText(node: {
-  type?: string;
-  text?: string;
-  content?: unknown[];
-}): string {
+export function extractText(node: StoredNode, names?: MentionNames): string {
+  if (names && node.type === "mention") return mentionText(node.attrs, names);
   if (node.text) return node.text;
   if (!node.content) return "";
-  const parts = node.content.map((child) => extractText(child as typeof node));
+  const parts = node.content.map((child) =>
+    extractText(child as StoredNode, names),
+  );
   if (node.type === "paragraph" || node.type === "heading") {
     return parts.join("") + "\n";
   }

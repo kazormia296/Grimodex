@@ -16,8 +16,8 @@ import {
   type CodexAiVisibility,
   type CodexTextForAi,
 } from "../features/codex/context/codexAiVisibility.js";
+import { isCodexContextModeHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import {
-  canIncludeResolvedCodexContext,
   resolveCodexContexts,
   type ResolvableCodexContextEntry,
 } from "../features/codex/context/resolvedCodexContext.js";
@@ -186,10 +186,7 @@ async function resolveCore(
   });
   for (const id of decision.hidden) hidden.add(id);
   for (const [id, text] of decision.texts) {
-    if (
-      forMentions &&
-      !canIncludeResolvedCodexContext(text.mode, "current-mention")
-    ) {
+    if (forMentions && isCodexContextModeHiddenFromAi(text.mode)) {
       hidden.add(id);
     } else {
       texts.set(id, text);

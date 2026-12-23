@@ -1,4 +1,10 @@
-import { prosemirrorToText } from "./prosemirror.js";
+import type { MentionNames } from "../features/codex/mentionText.js";
+import { extractText, type StoredNode } from "./prosemirror.js";
+
+export const EMPTY_MENTION_NAMES: MentionNames = {
+  codex: new Map(),
+  scene: new Map(),
+};
 
 /**
  * The text of a snippet body as the model is shown it (`search_snippets`' preview).
@@ -10,19 +16,24 @@ import { prosemirrorToText } from "./prosemirror.js";
  * The result is the raw text: the caller folds the white space and cuts the length.
  *
  * - empty, null, or "{}" (the renderer reads "{}" as an empty body): ""
- * - a doc JSON: exactly what `prosemirrorToText` gave before (ruby, hardBreak and mention
- *   have no text in a doc, and the text of a doc is never read as HTML)
+ * - a doc JSON: its text and resolved mentions (the text is never read as HTML)
  * - a stored HTML: its text (see `htmlText`)
  * - anything else, which includes a body that only looks like JSON ("2024", "true", "null",
  *   `{"a":1}`, `[1]`): the string itself
  */
-export function storedBodyPreviewText(raw: string | null | undefined): string {
+export function storedBodyPreviewText(
+  raw: string | null | undefined,
+  names = EMPTY_MENTION_NAMES,
+  parsed?: StoredNode | string,
+): string {
   if (raw == null || raw === "" || raw === "{}") return "";
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("{") && isDocJson(trimmed)) {
-    return prosemirrorToText(raw);
+  const body = parsed ?? parseStoredBody(raw);
+  if (typeof body === "string") return body;
+  try {
+    return extractText(body, names);
+  } catch {
+    return hasDetailAtom(body, false) ? "" : raw;
   }
-  return isStoredBodyHtml(raw) ? htmlText(raw) : raw;
 }
 
 /**
@@ -38,16 +49,44 @@ export const STORED_HTML_START =
 export const isStoredBodyHtml = (text: string): boolean =>
   STORED_HTML_START.test(text);
 
-function isDocJson(trimmed: string): boolean {
+// 生の JSON に戻す前は、表示対象外の属性や配列でない content も調べる。
+export function hasDetailAtom(doc: StoredNode, includeRuby = true): boolean {
+  const stack: unknown[] = [doc];
+  while (stack.length) {
+    const value = stack.pop();
+    if (value === null || typeof value !== "object") continue;
+    if (
+      "type" in value &&
+      (value.type === "mention" || (includeRuby && value.type === "ruby"))
+    ) {
+      return true;
+    }
+    for (const child of Object.values(value)) stack.push(child);
+  }
+  return false;
+}
+
+export function parseStoredBody(raw: string): StoredNode | string {
+  if (isStoredBodyHtml(raw)) return htmlText(raw);
+  // ブロックの外に保存された言及も、通常の span や平文と区別する。
+  if (
+    raw.trimStart().startsWith("<") &&
+    raw.includes("<span") &&
+    (raw.includes("data-entry-id") ||
+      (raw.includes("mention") && raw.includes("=")))
+  ) {
+    return htmlText(raw, true);
+  }
+  if (!/^\s*[[{]/u.test(raw)) return raw;
   try {
-    const value: unknown = JSON.parse(trimmed);
-    return (
-      typeof value === "object" &&
-      value !== null &&
-      (value as { type?: unknown }).type === "doc"
-    );
+    const doc = JSON.parse(raw) as StoredNode;
+    if (doc.type === "doc") return doc;
+    return hasDetailAtom(doc, false) ? "" : raw;
   } catch {
-    return false;
+    const decoded = raw.replace(/\\u00([\da-f]{2})/giu, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+    return /"type"\s*:\s*"mention"/u.test(decoded) ? "" : raw;
   }
 }
 
@@ -211,6 +250,20 @@ function readReference(
   return text === undefined ? null : { text, next: j + 1 };
 }
 
+// 保存形式の引用符付き属性を順に読む。属性値の中の文字は別の属性として扱わない。
+function spanAttrs(tag: string): Map<string, string> | undefined {
+  const attrs = new Map<string, string>();
+  const attr = /\s*([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/uy;
+  const end = tag.trimEnd().length;
+  attr.lastIndex = 5;
+  while (attr.lastIndex < end) {
+    const match = attr.exec(tag);
+    if (!match || attrs.has(match[1]!)) return;
+    attrs.set(match[1]!, match[2] ?? match[3]!);
+  }
+  return attrs;
+}
+
 /**
  * The text of a stored HTML, in one forward scan (every character is read a bounded
  * number of times, so a long run of "<" or a tag that never closes cannot make it slow).
@@ -226,8 +279,14 @@ function readReference(
  *   (once: `&amp;lt;` is the text "&lt;"); a number that is no character gives U+FFFD; any
  *   other `&` is left as it is.
  */
-function htmlText(html: string): string {
+function htmlText(html: string, requireMention = false): StoredNode | string {
+  let hasMention = false;
+  const content: StoredNode[] = [];
   const out: string[] = [];
+  const flush = () => {
+    if (out.length) content.push({ type: "text", text: out.join("") });
+    out.length = 0;
+  };
   let endsWithNewline = false;
   const push = (text: string): void => {
     if (text === "") return;
@@ -267,11 +326,40 @@ function htmlText(html: string): string {
     if (isLetter(next)) {
       const end = findTagEnd(html, i + 1);
       if (end < 0) {
+        if (requireMention) return "";
         resume = length;
       } else {
         resume = end + 1;
         const name = tagNameAt(html, i + 1);
-        if (name === "br") {
+        if (name === "span") {
+          const tag = html.slice(i, end);
+          if (tag.includes("mention") || tag.includes("data-entry-id")) {
+            const attrs = spanAttrs(tag);
+            if (!attrs) return "";
+            const entry = attrs.get("data-entry-id");
+            if (
+              entry !== undefined ||
+              attrs.get("data-type") === "mention" ||
+              attrs.get("class")?.split(/\s+/u).includes("mention")
+            ) {
+              hasMention = true;
+              const close = html.indexOf("<", resume);
+              if (close < 0 || !html.startsWith("</span>", close)) return "";
+              push(html.slice(textStart, i));
+              flush();
+              const id = attrs.get("data-id") ?? entry;
+              if (id && (entry === undefined || id === entry)) {
+                content.push({
+                  type: "mention",
+                  attrs: { id, kind: attrs.get("data-kind") ?? "codex" },
+                });
+                endsWithNewline = false;
+              }
+              i = textStart = close + 7;
+              continue;
+            }
+          }
+        } else if (name === "br") {
           worth = "break";
         } else if (name === "hr") {
           worth = "block";
@@ -315,6 +403,8 @@ function htmlText(html: string): string {
     i = resume;
     textStart = i;
   }
+  if (requireMention && !hasMention) return html;
   push(html.slice(textStart));
-  return out.join("");
+  flush();
+  return { type: "html", content };
 }

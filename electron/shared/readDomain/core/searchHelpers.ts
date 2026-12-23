@@ -1,6 +1,7 @@
 import { like, or, type AnyColumn, type SQL } from "drizzle-orm";
 
-import { prosemirrorToText } from "../lib/prosemirror.js";
+import type { MentionNames } from "../features/codex/mentionText.js";
+import { prosemirrorToText, type StoredNode } from "../lib/prosemirror.js";
 import { storedBodyPreviewText } from "../lib/storedBodyText.js";
 
 /**
@@ -58,13 +59,18 @@ export function plainTextExcerpt(content: unknown, tokens: string[]): string {
 
 /**
  * The same excerpt of a snippet body, which is stored as a doc JSON, a plain text or an
- * HTML (`storedBodyPreviewText` reads each; a doc JSON gives what `plainTextExcerpt` gives).
+ * HTML. Resolve mentions before locating the excerpt.
  * Only `search_snippets` reads a body this way: `search_scenes` keeps `plainTextExcerpt`.
  */
-export function snippetBodyExcerpt(content: unknown, tokens: string[]): string {
+export function snippetBodyExcerpt(
+  content: unknown,
+  tokens: string[],
+  names?: MentionNames,
+  parsed?: StoredNode | string,
+): string {
   const raw = typeof content === "string" ? content : "";
   if (!raw) return "";
-  return cutExcerpt(storedBodyPreviewText(raw), tokens);
+  return cutExcerpt(storedBodyPreviewText(raw, names, parsed), tokens);
 }
 
 /** The white space folded, then cut to `EXCERPT_MAX_CHARS` around the first token that is found. */

@@ -360,8 +360,7 @@ describe("search_snippets: the preview of each stored form of a body", () => {
         { type: "paragraph", content: [{ type: "text", text: "<b>x</b>" }] },
       ],
     });
-    // Same as before: ruby, hardBreak and mention have no text in a doc JSON, and the text of a
-    // doc is not read as HTML.
+    // 未解決の言及は空にし、本文中の文字を HTML としては読まない。
     expect(await previewOf(rich)).toBe("前後 <b>x</b>");
   });
 
@@ -377,7 +376,7 @@ describe("search_snippets: the preview of each stored form of a body", () => {
       `<span class="mention" data-entry-id="e2" data-role="mentioned">@人物</span></p>` +
       `<p>&lt;言った&gt; &amp; 去った &quot;&#39;</p>`;
     expect(await previewOf(html)).toBe(
-      `老魔術師 前漢字後 @人物 <言った> & 去った "'`,
+      `老魔術師 前漢字後 <言った> & 去った "'`,
     );
   });
 
