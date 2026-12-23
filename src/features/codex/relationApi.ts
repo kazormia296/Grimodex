@@ -4,6 +4,7 @@ import { eq, and } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 import { announceOwnWrite } from "./announceOwnWrite";
+import { CodexVersionConflictError } from "./occ";
 
 /**
  * List all dismissed relation IDs for a given entry.
@@ -56,17 +57,25 @@ export async function undismissRelation(
 export async function setParentRelation(
   childId: string,
   parentId: string | null,
-): Promise<void> {
+  options?: { expectedParentId?: string | null },
+): Promise<{ previousParentId: string | null } | null> {
   const current = await db
     .select({
       projectId: codexEntries.projectId,
+      parentId: codexEntries.parentId,
       version: codexEntries.version,
     })
     .from(codexEntries)
     .where(eq(codexEntries.id, childId))
     .limit(1);
   const entry = current[0];
-  if (!entry) return;
+  if (!entry) return null;
+  if (
+    options?.expectedParentId !== undefined &&
+    entry.parentId !== options.expectedParentId
+  ) {
+    throw new CodexVersionConflictError(childId);
+  }
   const written = await invoke<{ version: number } | null>("codex_update", {
     payload: {
       ...createCanonicalWriteContext(),
@@ -83,4 +92,5 @@ export async function setParentRelation(
     },
   });
   if (written) announceOwnWrite("codex", childId, written.version);
+  return { previousParentId: entry.parentId };
 }
