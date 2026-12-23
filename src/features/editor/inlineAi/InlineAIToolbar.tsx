@@ -146,6 +146,7 @@ export function InlineAIToolbar({
   const projectionKey = useInlineAiStore((s) => s.projectionKey);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const error = useInlineAiStore((s) => s.error);
+  const errorKind = useInlineAiStore((s) => s.errorKind);
   const uncertain = useInlineAiStore((s) => s.stagedProseUncertain);
   const attentionNonce = useInlineAiStore((s) => s.attentionNonce);
   const reduced = useReducedMotion();
@@ -299,7 +300,9 @@ export function InlineAIToolbar({
             <AlertTriangle className="h-3 w-3" aria-hidden />
             {/* D-10 (a), DR-DA2-34: the activation's AI terminal has its
                 reason; any other failure keeps the fixed text. */}
-            {aiFailureText(error) ?? t("inlineAi.generateFailed")}
+            {errorKind === "ai-visibility-unconfirmed"
+              ? t("aiVisibility.unconfirmed")
+              : (aiFailureText(error) ?? t("inlineAi.generateFailed"))}
           </span>
         )}
       </motion.div>

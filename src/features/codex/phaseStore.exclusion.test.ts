@@ -10,6 +10,12 @@ import {
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { useCodexStore } from "./codexStore";
+import { codexSettingsStamp } from "./context/codexExclusionCheck";
+import {
+  beginEntryExclusion,
+  clearEntryUnverified,
+  markEntryUnverified,
+} from "./entryExclusion";
 import * as api from "./phaseApi";
 import {
   beginPhaseExclusion,
@@ -153,6 +159,7 @@ beforeEach(() => {
 
 afterEach(() => {
   clearPhaseUnverified("S");
+  clearEntryUnverified("entry");
   vi.restoreAllMocks();
   history().clear();
   useCodexStore.setState({ completionTargets: [] });
@@ -657,4 +664,244 @@ it("一覧に無い Phase の確定後の読み直しが失敗した時も、確
   expect(stacks()).toEqual([0, 0]);
   show({ ...db, ...visible });
   expectBlocked("phaseVisibilityUnavailable");
+});
+
+function setBase(contextMode: string | null) {
+  useCodexStore.setState({
+    completionTargets: useCodexStore
+      .getState()
+      .completionTargets.map((target) => ({
+        ...target,
+        // 行の型は null を含まない。読み込みで null が来た時の扱いを見るため、型を外して入れる。
+        contextMode: contextMode as never,
+      })),
+  });
+}
+
+it("基本が非公開の項目で、Phase の公開を継承へ戻す保存の間は印を付ける", async () => {
+  setBase("hidden");
+  const hold = pause();
+  const done = store().updatePhase(
+    "S",
+    { contextModeOverride: null },
+    { baseVersion: db.version },
+  );
+  await hold.entered;
+  const during = isPhaseExclusionPending("S");
+  hold.open();
+  await done;
+  expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+});
+
+it("基本が非公開の項目で、Phase の起点を外す保存の間は印を付ける", async () => {
+  setBase("hidden");
+  const hold = pause();
+  const done = store().updatePhase(
+    "S",
+    { anchorNodeId: null },
+    { baseVersion: db.version },
+  );
+  await hold.entered;
+  const during = isPhaseExclusionPending("S");
+  hold.open();
+  await done;
+  expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+});
+
+it("基本が公開の項目で、Phase の公開を継承へ戻す保存は印を付けない", async () => {
+  setBase("always");
+  const hold = pause();
+  const done = store().updatePhase(
+    "S",
+    { contextModeOverride: null },
+    { baseVersion: db.version },
+  );
+  await hold.entered;
+  const during = isPhaseExclusionPending("S");
+  hold.open();
+  await done;
+  expect([during, isPhaseExclusionPending("S")]).toEqual([false, false]);
+});
+
+it("基本が非公開の項目で、公開が広がるだけの保存は印を付けない", async () => {
+  setBase("hidden");
+  db = { ...db, ...hidden };
+  show();
+  const hold = pause();
+  const done = store().updatePhase("S", visible, { baseVersion: db.version });
+  await hold.entered;
+  const during = isPhaseExclusionPending("S");
+  hold.open();
+  await done;
+  expect([during, isPhaseExclusionPending("S")]).toEqual([false, false]);
+});
+
+it("基本が非公開の項目で、継承へ戻す保存が失敗したら、保存中の印を残さない", async () => {
+  setBase("hidden");
+  const hold = pause(write, "失敗");
+  const done = store()
+    .updatePhase(
+      "S",
+      { contextModeOverride: null },
+      { baseVersion: db.version },
+    )
+    .catch(() => undefined);
+  await hold.entered;
+  const during = isPhaseExclusionPending("S");
+  hold.open();
+  await done;
+  expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+});
+
+it("基本が非公開の項目で、Phase の公開を継承へ戻す保存の間は、送信前の設定の確認が止まる", async () => {
+  setBase("hidden");
+  const before = codexSettingsStamp(["entry"]);
+  const hold = pause();
+  const done = store().updatePhase(
+    "S",
+    { contextModeOverride: null },
+    { baseVersion: db.version },
+  );
+  await hold.entered;
+  const during = codexSettingsStamp(["entry"]);
+  hold.open();
+  await done;
+  expect([
+    before !== null,
+    during,
+    codexSettingsStamp(["entry"]) !== null,
+  ]).toEqual([true, null, true]);
+});
+
+it("基本が非公開の項目で、公開が広がるだけの保存の間は、送信前の設定の確認が止まらない", async () => {
+  setBase("hidden");
+  db = { ...db, ...hidden };
+  show();
+  const hold = pause();
+  const done = store().updatePhase("S", visible, { baseVersion: db.version });
+  await hold.entered;
+  const during = codexSettingsStamp(["entry"]);
+  hold.open();
+  await done;
+  expect(during !== null).toBe(true);
+});
+
+// 基本設定が不明な状態を作る。項目の行が無いか、公開範囲が null。
+function setUnknownBase(kind: string) {
+  if (kind === "行が無い") useCodexStore.setState({ completionTargets: [] });
+  else setBase(null);
+}
+
+// 基本設定の保存中・未確認の印を立て、外す関数を返す（codexStore が保存の前後に行うのと同じ）。
+function setUnsettledBase(state: string): () => void {
+  if (state === "保存中") return beginEntryExclusion("entry");
+  markEntryUnverified("entry");
+  return () => clearEntryUnverified("entry");
+}
+
+it.each(["行が無い", "公開範囲が null"])(
+  "基本設定が不明（%s）の項目で、Phase の公開を継承に変える保存の間は印を付ける",
+  async (kind) => {
+    setUnknownBase(kind);
+    const hold = pause();
+    const done = store().updatePhase(
+      "S",
+      { contextModeOverride: null },
+      { baseVersion: db.version },
+    );
+    await hold.entered;
+    const during = isPhaseExclusionPending("S");
+    hold.open();
+    await done;
+    expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+  },
+);
+
+it.each(["保存中", "未確認"])(
+  "基本設定が%sの間は、Phase の公開を継承に変える保存で印を付ける",
+  async (state) => {
+    setBase("always");
+    const unsettle = setUnsettledBase(state);
+    try {
+      const hold = pause();
+      const done = store().updatePhase(
+        "S",
+        { contextModeOverride: null },
+        { baseVersion: db.version },
+      );
+      await hold.entered;
+      const during = isPhaseExclusionPending("S");
+      hold.open();
+      await done;
+      expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+    } finally {
+      unsettle();
+    }
+  },
+);
+
+it("基本が非公開の項目で、継承から公開に変えた保存を取り消す間は印を付ける", async () => {
+  setBase("hidden");
+  db = { ...db, contextModeOverride: null };
+  show();
+  await store().updatePhase("S", visible);
+  const hold = pause();
+  const done = history().undo();
+  await hold.entered;
+  const during = isPhaseExclusionPending("S");
+  hold.open();
+  await done;
+  expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+});
+
+it("基本が非公開の項目で、Phase の公開を継承に変えた保存をやり直す間は印を付ける", async () => {
+  setBase("hidden");
+  await store().updatePhase(
+    "S",
+    { contextModeOverride: null },
+    { baseVersion: db.version },
+  );
+  await history().undo();
+  const hold = pause();
+  const done = history().redo();
+  await hold.entered;
+  const during = isPhaseExclusionPending("S");
+  hold.open();
+  await done;
+  expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+});
+
+it("基本が非公開の項目で、Phase の起点を別の場面へ動かす保存の間は印を付ける", async () => {
+  setBase("hidden");
+  const hold = pause();
+  const done = store().updatePhase(
+    "S",
+    { anchorNodeId: "P" },
+    { baseVersion: db.version },
+  );
+  await hold.entered;
+  const during = isPhaseExclusionPending("S");
+  hold.open();
+  await done;
+  expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+});
+
+it("基本設定が保存中の項目で、Phase の起点を別の場面へ動かす保存の間は印を付ける", async () => {
+  setBase("always");
+  const unsettle = setUnsettledBase("保存中");
+  try {
+    const hold = pause();
+    const done = store().updatePhase(
+      "S",
+      { anchorNodeId: "P" },
+      { baseVersion: db.version },
+    );
+    await hold.entered;
+    const during = isPhaseExclusionPending("S");
+    hold.open();
+    await done;
+    expect([during, isPhaseExclusionPending("S")]).toEqual([true, false]);
+  } finally {
+    unsettle();
+  }
 });
