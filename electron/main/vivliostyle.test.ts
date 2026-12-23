@@ -573,7 +573,9 @@ describe("VivliostyleManager build / output token", () => {
     expect(h.events.some((event) => event.channel === "vivliostyle:done")).toBe(
       false,
     );
-    expect(existsSync(spec?.cwd ?? "")).toBe(false);
+    // The error event precedes the finally-block temp cleanup; Windows rm
+    // can finish later, so wait for the cleanup itself.
+    await vi.waitFor(() => expect(existsSync(spec?.cwd ?? "")).toBe(false));
   });
 
   it("saveはopaque tokenだけを受け、cancel時は再試行可・成功時だけ消費する", async () => {

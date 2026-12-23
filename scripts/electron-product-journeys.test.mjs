@@ -5143,7 +5143,10 @@ test("paused CI keeps every product journey job definition available", async () 
     // and (like rust-aggregate) is skipped when its first child is; its admission is still the ordinary guard.
     const aggregate = jobId === "frontend" ? /^!cancelled\(\) && \((.+)\) && needs\.frontend-static\.result != 'skipped'$/su.exec(unwrapIf(job.if)) : null;
     if (jobId === "frontend") assert.ok(aggregate, "frontend aggregate must run after a failed split job");
-    const ordinaryGuard = aggregate ? aggregate[1] : selected ? selected[2] : unwrapIf(guardSource);
+    // The Browser aggregate has the same shape over its matrix of shards.
+    const shards = jobId === "browser" ? /^!cancelled\(\) && \((.+)\) && needs\.browser-shard\.result != 'skipped'$/su.exec(unwrapIf(job.if)) : null;
+    if (jobId === "browser") assert.ok(shards, "Browser aggregate must run after a failed shard");
+    const ordinaryGuard = (aggregate ?? shards) ? (aggregate ?? shards)[1] : selected ? selected[2] : unwrapIf(guardSource);
     assert.equal(
       ordinaryGuard,
       jobId === "electron"
