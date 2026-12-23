@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,6 +92,8 @@ test("keeps the summary out of the app-server stdin", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "grim-process-"));
   const sourceCodexHomeDir = path.join(root, "source");
   await mkdir(sourceCodexHomeDir);
+  await writeFile(path.join(sourceCodexHomeDir, "auth.json"), "{}");
+  const home = { chatLaunchBaseDir: root, sourceCodexHomeDir };
   const lines: string[] = [];
   const fixture = fileURLToPath(
     new URL("../test-fixtures/fake-codex-app-server.mjs", import.meta.url),
@@ -110,9 +112,10 @@ test("keeps the summary out of the app-server stdin", async () => {
     return child;
   });
   const manager = createCodexAppServerManager({
+    ...home,
     createProcess: () =>
       new CodexAppServerProcess({
-        sourceCodexHomeDir,
+        ...home,
         codexHomeDir: path.join(root, "isolated"),
         runner: {
           run: async () => ({

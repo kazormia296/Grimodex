@@ -11085,7 +11085,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           const comparable = BigInt(value.textSame) + title + note + both;
           const total = comparable + BigInt(value.textNotComparable);
           if (
-            total === BigInt(value.matchedConfirmed) + BigInt(value.matchedNotConfirmed) &&
+            total ===
+              BigInt(value.matchedConfirmed) +
+                BigInt(value.matchedNotConfirmed) &&
             title + both <= value.titleCompared &&
             note + both <= value.noteCompared &&
             value.titleCompared <= comparable &&

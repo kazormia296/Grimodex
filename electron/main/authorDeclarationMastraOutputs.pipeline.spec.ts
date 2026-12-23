@@ -264,7 +264,9 @@ async function runTurn() {
 
 it("keeps the summary out of the Mastra agent send", async () => {
   await runTurn();
-  expect(summaryTraces("private-marker-mastra-note", [])).toEqual(["work text"]);
+  expect(summaryTraces("private-marker-mastra-note", [])).toEqual([
+    "work text",
+  ]);
   expect(summaryTraces(JSON.stringify(sent), [1543])).toEqual([]);
 });
 

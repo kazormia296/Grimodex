@@ -61,7 +61,10 @@ function failure(response: unknown, error: string, unavailable = false) {
 describe(command, () => {
   it("passes only the project id and returns exactly the counts", async () => {
     const authorDeclarationSummary = vi.fn(async () => JSON.stringify(value));
-    const result = await invoke({ authorDeclarationSummary }, { projectId, sample });
+    const result = await invoke(
+      { authorDeclarationSummary },
+      { projectId, sample },
+    );
     expect(result).toStrictEqual({ ok: true, value });
     for (const word of [projectId, ...sample.split(" ")]) {
       expect(JSON.stringify(result)).not.toContain(word);
@@ -91,16 +94,19 @@ describe(command, () => {
     );
   });
 
-  it.each(["native", "database", "revision"])("hides %s errors", async (kind) => {
-    failure(
-      await invoke({
-        authorDeclarationSummary: async () => {
-          throw new Error(`${kind} ${projectId} ${sample}`);
-        },
-      }),
-      "AUTHOR_DECLARATION_SUMMARY_FAILED",
-    );
-  });
+  it.each(["native", "database", "revision"])(
+    "hides %s errors",
+    async (kind) => {
+      failure(
+        await invoke({
+          authorDeclarationSummary: async () => {
+            throw new Error(`${kind} ${projectId} ${sample}`);
+          },
+        }),
+        "AUTHOR_DECLARATION_SUMMARY_FAILED",
+      );
+    },
+  );
 
   it.each([
     "{",
