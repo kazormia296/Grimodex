@@ -329,9 +329,13 @@ it("あとでを選んだ行は開き直した時に先頭で表示する", asyn
   expect(ai().stagingId).toBe("two");
 });
 
-it.each(["初読前", "再読中"])(
+it.each([
+  ["初読前", 0],
+  ["初読中", 1],
+  ["再読中", 2],
+] as const)(
   "分割の相手が%sに枠を使ったら、空いた後に DB だけの提案を一度表示する",
-  async (when) => {
+  async (when, before) => {
     split("b");
     const task = saving();
     const left = open("a", 0);
@@ -340,21 +344,23 @@ it.each(["初読前", "再読中"])(
     const reads = () => h.latest.mock.calls.filter(([id]) => id === "b").length;
     h.latest.mockImplementation(async (scene) => {
       if (scene !== "b") return null;
-      if (reads() === 2) await reading.promise;
+      if (reads() === before) await reading.promise;
       return db;
     });
     if (when === "初読前") await arrive("one");
     const right = open("b", 1);
     await tick();
-    const before = when === "初読前" ? 0 : 2;
     expect(reads()).toBe(before);
-    if (when === "再読中") await arrive("one");
-    await act(async () => reading.resolve());
+    if (when !== "初読前") await arrive("one");
+    if (when !== "初読中") await act(async () => reading.resolve());
     expect(state().pending?.stagingId).toBe("one");
     await task.done();
     expect(shown).toEqual(["one"]);
     expect(ai().activeEditor).toBe(left.editor);
+    if (when === "初読中") await act(async () => reading.resolve());
+    expect(reads()).toBe(before);
     await left.reject();
+    expect(shown).toEqual(["one", "db"]);
     await right.change();
     expect(shown).toEqual(["one", "db"]);
     expect(ai().activeEditor).toBe(right.editor);
@@ -600,6 +606,31 @@ it.each(["帯", "変換", "保存", "ビート", "並べ替え", "排他"])(
   },
 );
 
+it("期限後の照合中に再び未保存になったら、次の保存まで照合を繰り返さない", async () => {
+  const task = saving();
+  open();
+  await arrive("one");
+  await tick(10_000);
+  const reading = wait();
+  h.read.mockClear().mockImplementationOnce(async () => {
+    await reading.promise;
+    return row("one");
+  });
+  await task.done();
+  expect(h.read).toHaveBeenCalledOnce();
+  act(() => dirty());
+  await act(async () => reading.resolve());
+  await tick(10_000);
+  expect(h.read).toHaveBeenCalledOnce();
+  expect(shown).toEqual([]);
+  act(() => dirty(false));
+  await tick();
+  expect(h.read).toHaveBeenCalledTimes(2);
+  expect(shown).toEqual(["one"]);
+  expect(h.save).toHaveBeenCalledOnce();
+  expect(notices()).toEqual([i18next.t(first)]);
+});
+
 it("期限後に保存済みになっても proposed でなくなった先頭は表示しない", async () => {
   const task = saving();
   const pane = open();
@@ -622,12 +653,15 @@ it("期限後に保存済みになっても proposed でなくなった先頭は
   expect(gate()?.streak).toBe(1);
 });
 
-it.each([false, true])(
-  "期限をまたいだ並べ替えの後、置換は元の本文にだけ出す（変更 %s）",
-  async (moved) => {
+it.each(["変更なし", "本文変更", "受取画面の切替"])(
+  "期限をまたいだ並べ替えの後、置換は開き直すまで出さない（%s）",
+  async (change) => {
     const task = wait();
     const saved = runCoordinatedDocumentSave(key, () => task.promise);
-    const pane = open();
+    const switching = change === "受取画面の切替";
+    if (switching) split();
+    const pane = open("a", 0);
+    const other = switching ? open("a", 1) : null;
     await arrive("one", "a", {
       ...row("one"),
       mode: "replace",
@@ -639,14 +673,27 @@ it.each([false, true])(
       task.resolve();
       await saved;
     });
+    h.read.mockClear();
     await tick(10_000);
-    if (moved) act(() => void pane.editor.commands.insertContentAt(1, "字"));
+    const recipient = other ?? pane;
+    if (change !== "変更なし")
+      act(() => void recipient.editor.commands.insertContentAt(1, "字"));
+    if (other) act(() => useTabStore.setState({ activeGroupIndex: 1 }));
     h.reorder = false;
-    await pane.change();
-    expect(shown).toEqual(moved ? [] : ["one"]);
+    await recipient.change();
+    expect(shown).toEqual([]);
+    expect(h.read).not.toHaveBeenCalled();
     expect(state().pending).toBeNull();
-    expect(isAutoApplyUnapplied("one")).toBe(moved);
+    expect(isAutoApplyUnapplied("one")).toBe(true);
     expect(notices()).toEqual([i18next.t(first)]);
+    expect(h.discard).not.toHaveBeenCalled();
+    if (other) pane.unmount();
+    await recipient.reopen();
+    expect(h.read).toHaveBeenCalledExactlyOnceWith("one", {
+      projectId: getCurrentProjectId(),
+      sceneId: "a",
+    });
+    expect(shown).toEqual(["one"]);
   },
 );
 

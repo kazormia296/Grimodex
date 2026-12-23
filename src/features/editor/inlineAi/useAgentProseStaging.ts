@@ -364,6 +364,9 @@ export function useAgentProseStaging(
         reeval((n) => n + 1);
         return;
       }
+      // 受取画面が替わると置換元の稿を比べられない。開き直すまで列に残す。
+      if (head.mode === "replace")
+        return setAutoApplyUnapplied(head.stagingId, true);
       // 保存待ちで始まった期限は延ばさない。列へ戻った後は保存を発行せず、
       // 待ちが解けた時にだけ通常の先頭の照合に戻す。
       if (!editor || editor.isDestroyed) return;
@@ -422,16 +425,8 @@ export function useAgentProseStaging(
         if (waiting) {
           if (!editor || state().queue[sceneId].length > 1 || blocked(editor))
             return;
-          const attempt = failedAttempt.current;
-          if (attempt?.pending.stagingId === head.stagingId) {
+          if (failedAttempt.current?.pending.stagingId === head.stagingId)
             failedAttempt.current = null;
-            if (
-              row &&
-              head.mode === "replace" &&
-              replacementBaseMoved(editor, attempt.doc, isSplit)
-            )
-              return discard(head);
-          }
         }
         if (!row) s.removeHead(sceneId);
         else s.commitHead(sceneId, row);
@@ -497,19 +492,18 @@ export function useAgentProseStaging(
         visit !== pane.current.visit ||
         !isCurrentMutationAuthority(authority) ||
         notice?.cancelled();
+      const retryWhenIdle = () => {
+        if (notice || pane.current.sceneId !== targetSceneId) return;
+        blockedLatest.current = () => {
+          if (cancelled()) return;
+          void surface(targetSceneId, isCancelled).catch(warnLoadFailure);
+        };
+      };
       const occupied = () => {
         if (notice) return false;
         if (state().peekHead(targetSceneId)) return true;
         if (!pendingOccupied()) return false;
-        if (
-          pane.current.sceneId === targetSceneId &&
-          state().pending?.sceneId !== targetSceneId
-        ) {
-          blockedLatest.current = () => {
-            if (cancelled()) return;
-            void surface(targetSceneId, isCancelled).catch(warnLoadFailure);
-          };
-        }
+        if (state().pending?.sceneId !== targetSceneId) retryWhenIdle();
         return true;
       };
       if (occupied()) return;
@@ -526,11 +520,24 @@ export function useAgentProseStaging(
       const proposal = await load();
       if (cancelled()) return;
       if (!proposal) return notice?.release("no-target");
-      if (
-        isDeferredHere(proposal.stagingId) ||
-        useInlineAiStore.getState().status !== "idle"
-      )
+      if (isDeferredHere(proposal.stagingId))
         return notice?.release("suppressed");
+      const ai = useInlineAiStore.getState();
+      if (ai.status !== "idle") {
+        // 初読中に別場面の差分が出ると、相手の pending は既に空いている。
+        if (
+          ai.status === "diffShown" &&
+          ai.activeEditorGroup !== null &&
+          ai.activeEditorGroup !== pane.current.groupIndex &&
+          !isSceneDisplayedInGroup(
+            targetSceneId,
+            ai.activeEditorGroup,
+            useTabStore.getState(),
+          )
+        )
+          retryWhenIdle();
+        return notice?.release("suppressed");
+      }
       if (
         isHeadlessAppliable(proposal) &&
         !isAutoApplyUnapplied(proposal.stagingId) &&
@@ -765,14 +772,6 @@ export function useAgentProseStaging(
       if (state().pending !== pending) return;
       hold?.release("expired");
       attempting = false;
-      // 期限をまたいでも、置換の範囲は保存待ちに入った稿と比べる。
-      if (replacementBase)
-        failedAttempt.current = {
-          editor,
-          pending,
-          doc: replacementBase,
-          unsaved: hasUnsaved(),
-        };
       replacementBase = null;
       if (state().pending === pending) clearPending();
       state().returnToHead(pending);
