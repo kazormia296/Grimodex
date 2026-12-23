@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { createResearchExposureUnion } from "../../src/application/chat/researchExposure.js";
 import type { CheckpointExposureItem } from "../shared/agentRunCheckpointWire.js";
@@ -1222,6 +1223,149 @@ for (const [name, action, approval, executionState] of [
     },
   );
 }
+
+const treeTool = "apply_ai_tree_plan";
+const createNote = {
+  op: "create",
+  nodeType: "note",
+  tempId: "tmp:note",
+  parentRef: "tmp:folder",
+  title: "メモ",
+  synopsis: "概要",
+};
+const createFolder = {
+  op: "create",
+  nodeType: "folder",
+  tempId: "tmp:folder",
+  parentRef: null,
+  title: "章",
+};
+const rename = { op: "rename", nodeId: "note", title: "改名" };
+
+async function treeFixture(
+  ops: unknown[],
+  executionState: "pending" | "failed" | "committed",
+  approval: Parameters<typeof endedWriteFixture>[1],
+) {
+  const f = await endedWriteFixture(treeTool, approval);
+  const input = { kind: "reorganize", ops };
+  const row = {
+    ...f.ledgerEntry,
+    canonicalArgs: input,
+    executionState,
+    capabilityState:
+      executionState === "committed" ? "consumed" : "awaiting_approval",
+  };
+  f.state.ledger = [row];
+  const id = agentAuthorityRequestId({ projectId, ...row, toolName: treeTool });
+  const db = new DatabaseSync(":memory:");
+  onTestFinished(() => db.close());
+  db.exec(`CREATE TABLE undo_journal (id, project_id, entity_kind, change_event_uid, after_json);
+    CREATE TABLE tree_nodes (id, project_id, node_type, context_mode, archived_at, parent_id, sort_order, story_time_order);
+    CREATE TABLE projects (id, phase_resolution_mode);
+    INSERT INTO projects VALUES ('project', 'reading');
+    INSERT INTO tree_nodes VALUES ('note', 'project', 'note', NULL, NULL, NULL, 'a0', NULL),
+      ('other', 'project', 'note', 'hidden', NULL, NULL, 'a1', NULL),
+      ('folder', 'project', 'folder', 'hidden', NULL, NULL, 'a2', NULL);`);
+  db.prepare("INSERT INTO undo_journal VALUES (?, ?, 'tree_batch', ?, ?)").run(
+    id,
+    projectId,
+    id,
+    JSON.stringify({ createdIds: ["folder", "note"] }),
+  );
+  const dbExecute = f.backend.dbExecute.getMockImplementation()!;
+  f.backend.dbExecute.mockImplementation(async (sql, params) =>
+    sql.includes("ai_policy")
+      ? dbExecute(sql, params)
+      : JSON.stringify({ rows: db.prepare(sql).all(...params.map(String)) }),
+  );
+  return { f, input, db };
+}
+
+for (const [op, action, state, approval, text] of [
+  ["create", "fixed_executed", "committed", "approved", ja.alreadyExecuted],
+  ["rename", "fixed_executed", "committed", "approved", ja.alreadyExecuted],
+  ["rename", "fixed_unexecuted", "pending", "none", ja.notExecuted],
+  ["rename", "fixed_expired", "pending", "expired", ja.notExecuted],
+  ["rename", "fixed_failed", "failed", "approved", ja.executionFailed],
+  ["rename", "fixed_rejected", "failed", "rejected", ja.rejected],
+  ["rename", "fixed_superseded", "failed", "superseded", ja.notExecuted],
+] as const) {
+  it.each(visibilityCases)(
+    `木の引数 ${op} ${action}：%s`,
+    async (condition, mode) => {
+      const { f, input, db } = await treeFixture(
+        op === "create" ? [createNote, createFolder] : [rename],
+        state,
+        approval,
+      );
+      const hide = () =>
+        db.exec(
+          "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 'note'",
+        );
+      if (mode === "hidden") hide();
+      if (mode === "deleted")
+        db.exec("UPDATE tree_nodes SET archived_at = 'now' WHERE id = 'note'");
+      if (mode === "invalid")
+        db.exec("UPDATE tree_nodes SET context_mode = 1 WHERE id = 'note'");
+      if (condition === "claim 後に非公開") f.afterClaim(hide);
+      const error = state !== "committed";
+      await checkWriteResume(
+        f,
+        condition,
+        expectedSend(treeTool, input, error ? `Error: ${text}` : text, error),
+      );
+    },
+  );
+}
+
+it.each([
+  "DELETE FROM undo_journal",
+  "UPDATE undo_journal SET project_id = 'other'",
+  "UPDATE undo_journal SET change_event_uid = 'other'",
+  "UPDATE undo_journal SET after_json = '{}'",
+  `UPDATE undo_journal SET after_json = '{"createdIds":["note","note"]}'`,
+  `UPDATE undo_journal SET after_json = '{"createdIds":["folder"]}'`,
+])(
+  "木の引数 作成記録を照合できなければ保存結果の ID を使わない：%s",
+  async (sql) => {
+    const { f, db } = await treeFixture(
+      [createNote, createFolder],
+      "committed",
+      "approved",
+    );
+    db.exec(sql);
+    const { checkpoint } = f.state;
+    checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
+    checkpoint.conversation.at(-1)!.results = [
+      {
+        toolUseId: "call",
+        content: JSON.stringify({ createdIds: ["folder", "note"] }),
+        summary: "作成",
+        tokensUsed: 1,
+        isError: false,
+      },
+    ];
+    f.refreshDigest();
+    await checkWriteResume(f, "検証不能", Buffer.alloc(0));
+  },
+);
+
+it.each([
+  ["未確定の作成", "pending", [createNote, createFolder]],
+  [
+    "場面・章の作成",
+    "committed",
+    [createFolder, { ...createNote, nodeType: "scene" }],
+  ],
+  ["移動", "committed", [{ op: "move", nodeId: "other", newParentRef: null }]],
+] as const)("木の引数 %s は対象を読まない", async (_, state, ops) => {
+  const { f } = await treeFixture([...ops], state, "approved");
+  await expect(f.resume()).resolves.toMatchObject({ status: "claimed" });
+  expect(
+    f.backend.dbExecute.mock.calls.every(([sql]) => sql.includes("ai_policy")),
+  ).toBe(true);
+});
 
 it.each(["rejected", "superseded"] as const)(
   "%s の Codex 更新だけが指す対象も claim 後に非公開なら採用せず中断する",

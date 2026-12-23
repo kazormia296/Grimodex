@@ -39,6 +39,7 @@ const versionReads = {
 } as const;
 
 type BasisKind = "codex_entry" | keyof typeof versionReads;
+type TreeTarget = { nodeType: string; contextMode: string | null };
 
 function assertShape(condition: unknown): asserts condition {
   if (!condition) throw new Error("Invalid resume read shape");
@@ -100,12 +101,17 @@ export async function readResumeCurrent(
     projectId: string;
     exposure: ResumeExposure;
     basis: readonly { sourceKind: string; sourceId: string }[];
+    treeTargets?: {
+      renames: ReadonlySet<string>;
+      creates: ReadonlyMap<string, { total: number; notes: number }>;
+    };
   },
 ): Promise<
   | {
       kind: "ok";
       now: ResumeJudgeNow;
       current: ReadonlyMap<string, string | null>;
+      treeNodes?: readonly TreeTarget[];
     }
   | { kind: "unverifiable" }
 > {
@@ -285,10 +291,45 @@ export async function readResumeCurrent(
       }
     }
 
+    const { treeTargets } = input;
+    const targetIds = new Set(treeTargets?.renames);
+    const created = new Map<string, string[]>();
+    if (treeTargets) {
+      assertShape(targetIds.size <= MAX_EXPOSURE_ITEMS);
+      for (const ids of chunks(new Set(treeTargets.creates.keys()))) {
+        const rows = await readRows(
+          `SELECT id, CASE WHEN json_type(after_json, '$.createdIds') = 'array'
+            THEN json_extract(after_json, '$.createdIds') END AS created_ids
+           FROM undo_journal WHERE project_id = ? AND entity_kind = 'tree_batch'
+             AND change_event_uid = id AND id IN ${idPlaceholders(ids)}`,
+          [projectId, ...ids],
+        );
+        assertShape(rows.length === ids.length);
+        for (const { id, created_ids: json } of rows) {
+          assertShape(
+            isId(id) &&
+              ids.includes(id) &&
+              !created.has(id) &&
+              typeof json === "string",
+          );
+          const nodeIds: unknown = JSON.parse(json);
+          assertShape(
+            Array.isArray(nodeIds) &&
+              nodeIds.length === treeTargets.creates.get(id)?.total &&
+              nodeIds.every(isId) &&
+              new Set(nodeIds).size === nodeIds.length,
+          );
+          created.set(id, nodeIds);
+          for (const nodeId of nodeIds) targetIds.add(nodeId);
+          assertShape(targetIds.size <= MAX_EXPOSURE_ITEMS);
+        }
+      }
+    }
+    const targets = new Map<string, TreeTarget>();
     const seenTree = new Set<string>();
     const treeRows: ReadInputTreeRow[] = (
       await readRows(
-        `SELECT id, parent_id, node_type, sort_order, story_time_order
+        `SELECT id, parent_id, node_type, sort_order, story_time_order${treeTargets ? ", context_mode" : ""}
         FROM tree_nodes WHERE project_id = ? AND archived_at IS NULL`,
         [projectId],
       )
@@ -306,6 +347,16 @@ export async function readResumeCurrent(
           typeof sortOrder === "string" &&
           (storyTimeOrder === null || typeof storyTimeOrder === "string"),
       );
+      if (targetIds.has(id)) {
+        const contextMode = row.context_mode;
+        assertShape(
+          (nodeType === "note" ||
+            nodeType === "scene" ||
+            nodeType === "folder") &&
+            (contextMode === null || typeof contextMode === "string"),
+        );
+        targets.set(id, { nodeType, contextMode });
+      }
       return {
         id,
         parentId,
@@ -315,6 +366,16 @@ export async function readResumeCurrent(
         archivedAt: null,
       };
     });
+    if (treeTargets) {
+      for (const id of treeTargets.renames) assertShape(targets.has(id));
+      for (const [requestId, { notes }] of treeTargets.creates) {
+        const ids = created.get(requestId);
+        assertShape(
+          ids?.filter((id) => targets.get(id)?.nodeType === "note").length ===
+            notes,
+        );
+      }
+    }
     const projectRows = await readRows(
       "SELECT phase_resolution_mode FROM projects WHERE id = ?",
       [projectId],
@@ -357,6 +418,7 @@ export async function readResumeCurrent(
         resolutionMode,
       },
       current,
+      ...(treeTargets && { treeNodes: [...targets.values()] }),
     };
   } catch (error) {
     if (

@@ -4,6 +4,7 @@ import {
   type ResumeJudgement,
 } from "../shared/agentRunResumeJudge.js";
 import { isAgentRunReadRecord } from "../shared/agentRunResumeWire.js";
+import { isNoteHiddenFromAi } from "../shared/readDomain/features/codex/context/codexVisibilityPolicy.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
 import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
@@ -88,6 +89,8 @@ export async function assembleBatchResume(
     | Awaited<ReturnType<typeof deps.readInteractionStates>>
     | undefined;
   const updateTargetIds: string[] = [];
+  const renames = new Set<string>();
+  const creates = new Map<string, { total: number; notes: number }>();
   for (const row of ledger) {
     if (isUnissuedCodexWrite(row)) {
       interactionState ??= await deps.readInteractionStates();
@@ -109,6 +112,26 @@ export async function assembleBatchResume(
       updateTargetIds.push(
         `codex-entry:${resumeWriteRequestId(projectId, row)}`,
       );
+    } else if (row.name === "apply_ai_tree_plan") {
+      const args = row.canonicalArgs;
+      if (!isAgentRunReadRecord(args) || !Array.isArray(args.ops))
+        return stop("unverifiable");
+      let total = 0;
+      let notes = 0;
+      for (const op of args.ops) {
+        if (!isAgentRunReadRecord(op)) return stop("unverifiable");
+        if (op.op === "rename") {
+          if (!isBoundedId(op.nodeId)) return stop("unverifiable");
+          renames.add(op.nodeId);
+        } else if (op.op === "create") {
+          total++;
+          if (op.nodeType === "note") notes++;
+          else if (op.nodeType !== "scene" && op.nodeType !== "folder")
+            return stop("unverifiable");
+        } else if (op.op !== "move") return stop("unverifiable");
+      }
+      if (committed && notes)
+        creates.set(resumeWriteRequestId(projectId, row), { total, notes });
     }
   }
   const resultsByExecution = new Map<
@@ -159,7 +182,10 @@ export async function assembleBatchResume(
       })),
     ),
   );
+  const treeTargets =
+    renames.size || creates.size ? { renames, creates } : undefined;
   const snapshot: Awaited<ReturnType<typeof readResumeCurrent>> =
+    !treeTargets &&
     exposure.items.length === 0 &&
     updateTargetIds.length === 0 &&
     basis.length === 0
@@ -173,12 +199,17 @@ export async function assembleBatchResume(
           },
           current: new Map(),
         }
-      : await deps.readCurrent({ projectId, exposure, basis });
+      : await deps.readCurrent({ projectId, exposure, basis, treeTargets });
   if (snapshot.kind === "unverifiable") return stop("unverifiable");
 
   const visibility = judgeResume(exposure, snapshot.now);
   if (visibility.kind !== "continue" && visibility.kind !== "strip") {
     return stop(visibility.kind);
+  }
+  if (treeTargets) {
+    if (!snapshot.treeNodes?.length) return stop("unverifiable");
+    if (snapshot.treeNodes.some(isNoteHiddenFromAi))
+      return stop("blocked_hidden");
   }
   const basisStrips = collectBasisStrips({
     conversation,
