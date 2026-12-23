@@ -10,6 +10,7 @@ import {
   isSameBatchCandidate,
   readBatchResumeBeforeClaim,
   readBatchResumeCandidate,
+  recheckResumeSend,
 } from "./agentRunResumeBatchCandidate.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
@@ -336,6 +337,7 @@ it.each([
     f.state.checkpoint.phase = "approval";
     f.state.checkpoint.counters.totalCalls = 1;
     f.state.checkpoint.turn.effectiveSceneId = "scene";
+    if (outcome === "strip") exposeEntry(f);
     const saved = {
       toolUseId: search.toolCallId,
       content: "テストの結果",
@@ -364,16 +366,15 @@ it.each([
         },
       ],
     });
+    const entry = {
+      id: "entry",
+      version,
+      context_mode: contextMode,
+      summary_present: "",
+    };
     f.backend.dbExecute.mockImplementation(async (sql) => {
       const rows = sql.includes("FROM codex_entries")
-        ? [
-            {
-              id: "entry",
-              version,
-              context_mode: contextMode,
-              summary_present: "",
-            },
-          ]
+        ? [entry]
         : sql.includes("FROM tree_nodes")
           ? [
               {
@@ -414,6 +415,27 @@ it.each([
     }
     if (candidate.kind !== "candidate") throw new Error(candidate.reason);
     expect(candidate.reissueCardToolCallId).toBe(approval.toolCallId);
+    const { sendTargets } = candidate;
+    if (!sendTargets) throw new Error("読みの送信前照合が必要です");
+    expect(sendTargets.items.map(({ source }) => source)).toEqual([
+      outcome === "strip" ? "injection" : "tool",
+    ]);
+    const recheck = () =>
+      recheckResumeSend(
+        f.backend,
+        f.identity,
+        f.check,
+        request.projectId,
+        sendTargets,
+      );
+    await expect(recheck()).resolves.toBe("continue");
+    if (outcome === "keep") {
+      entry.version++;
+      await expect(recheck()).resolves.toBe("strip");
+    }
+    // 検索結果を外しても、同じ項目の注入は照合する。
+    entry.context_mode = "hidden";
+    await expect(recheck()).resolves.toBe("blocked_hidden");
     expect(candidate.strippedToolCallIds).toEqual(
       outcome === "strip" ? [search.toolCallId] : [],
     );

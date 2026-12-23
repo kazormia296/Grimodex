@@ -570,7 +570,10 @@ export function createAgentRunRecorder({
     const { runId, version, status } = state;
     run.state = { runId, version, status };
     if (!isResumeAckStatus(status)) clearTimeout(run.resumeAck?.timer);
-    if (!activeStatuses.has(status)) run.checkpoint = undefined;
+    if (!activeStatuses.has(status)) {
+      run.checkpoint = undefined;
+      run.resumeSend = undefined;
+    }
     return state;
   }
 

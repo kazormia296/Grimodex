@@ -125,7 +125,7 @@ export async function recheckResumeSend(
   identity: unknown,
   checkCurrent: () => void,
   projectId: string,
-  { anchorSceneId, updateTargetIds, treeTargets }: ResumeSendTargets,
+  { anchorSceneId, items, updateTargetIds, treeTargets }: ResumeSendTargets,
 ) {
   const reader = timedRunReader(checkCurrent);
   const { judgeResumeSnapshot } = await import("./agentRunResumeAssemble.js");
@@ -133,7 +133,7 @@ export async function recheckResumeSend(
     anchorSceneId,
     updateTargetIds,
     complete: true,
-    items: [],
+    items,
   };
   const snapshot = await readCurrent(reader, backend, identity, {
     projectId,

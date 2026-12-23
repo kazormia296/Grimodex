@@ -2037,16 +2037,62 @@ it.each([
   },
 );
 
-async function codexSendFixture(next: "承認" | "子" | "送信" | "メモ") {
+const codexRead = {
+  id: "read",
+  name: "get_codex_entry",
+  input: { id: "parent" },
+};
+const readResult = {
+  toolUseId: codexRead.id,
+  content: "項目の読み",
+  isError: false,
+};
+
+async function codexSendFixture(
+  next: "承認" | "子" | "送信" | "メモ",
+  read?: "項目" | "段階" | "strip",
+) {
+  const sceneId = read ? "read-scene" : null;
   const live = await openRunFixture({
     responseSource: "approval",
     aiOwnedTitle: true,
+    sceneId,
   });
   const { projectId } = live.scope;
+  const released = read === "段階";
   await fixtureSql(live.file, {
     sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
-    params: [updateTool.input.id, projectId],
+    params: [read ? codexRead.input.id : updateTool.input.id, projectId],
   });
+  if (sceneId) {
+    // 引数は親だけ。結果に含まれた子の読みを照合する。
+    await fixtureSql(
+      live.file,
+      {
+        sql: "INSERT INTO codex_entries (id, project_id, parent_id, context_mode, version) VALUES (?, ?, ?, ?, 1)",
+        params: [
+          entryId,
+          projectId,
+          codexRead.input.id,
+          released ? "hidden" : "always",
+        ],
+      },
+      {
+        sql: "UPDATE projects SET phase_resolution_mode = 'reading' WHERE id = ?",
+        params: [projectId],
+      },
+      {
+        sql: "INSERT INTO tree_nodes (id, project_id, node_type, title) VALUES (?, ?, 'scene', '場面')",
+        params: [sceneId, projectId],
+      },
+    );
+    if (released)
+      await fixtureSql(live.file, {
+        sql: `INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, content_override, version)
+          VALUES ('release', ?, ?, '公開', 'always', NULL, 1), ('detail', ?, ?, '詳細', NULL, '詳細', 1)`,
+        params: [entryId, sceneId, entryId, sceneId],
+      });
+  }
   const research = {
     id: "child",
     name: "run_research",
@@ -2071,8 +2117,53 @@ async function codexSendFixture(next: "承認" | "子" | "送信" | "メモ") {
     メモ: [rename],
     送信: [],
   };
-  const tools = [updateTool, ...remaining[next]];
+  const tools = [read ? codexRead : updateTool, ...remaining[next]];
   await sendFixtureResponse(live, tools);
+  if (read) {
+    await expect(
+      live.recorder.recordCheckpointCut(live.turn, {
+        kind: "tool_result",
+        ...readResult,
+        summary: "概要",
+        tokensUsed: 1,
+        exposure: [
+          {
+            entryId: codexRead.input.id,
+            entryVersion: 1,
+            appliedPhases: [],
+            released: false,
+          },
+          {
+            entryId,
+            entryVersion: 1,
+            released,
+            appliedPhases: released
+              ? ["release", "detail"].map((phaseId) => ({
+                  phaseId,
+                  phaseVersion: 1,
+                }))
+              : [],
+          },
+        ],
+        basis: [codexRead.input.id, entryId].map((sourceId) => ({
+          sourceKind: "codex_entry",
+          sourceId,
+          version: "1",
+        })),
+      }),
+    ).resolves.toBe("recorded");
+  }
+  if (read && next === "送信") {
+    const { counters } = JSON.parse(
+      (await live.snapshot()).run.checkpoint!,
+    ) as AgentRunCheckpointV1;
+    await expect(
+      live.recorder.recordCheckpointCut(live.turn, {
+        kind: "counters",
+        counters: { ...counters, totalCalls: 1 },
+      }),
+    ).resolves.toBe("recorded");
+  }
   const pending =
     next === "承認"
       ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall)
@@ -2082,6 +2173,11 @@ async function codexSendFixture(next: "承認" | "子" | "送信" | "メモ") {
   if (pending)
     await expect(raceDeadline(pending, 5_000)).resolves.toMatchObject({
       value: { kind: "aborted" },
+    });
+  if (read === "strip")
+    await fixtureSql(f.file, {
+      sql: "UPDATE codex_entries SET version = 2 WHERE id = ?",
+      params: [entryId],
     });
   await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
     value: { status: "claimed" },
@@ -2093,6 +2189,16 @@ async function codexSendFixture(next: "承認" | "子" | "送信" | "メモ") {
   const checkpoint = JSON.parse(
     (await f.snapshot()).run.checkpoint!,
   ) as AgentRunCheckpointV1;
+  const messages: unknown[] = [
+    { role: "assistant", content: "", toolUses: tools },
+  ];
+  if (read) {
+    const { toolUseId, content, isError } =
+      checkpoint.conversation[0].results[0];
+    if (read !== "strip")
+      expect({ toolUseId, content, isError }).toEqual(readResult);
+    messages.push({ role: "tool_result", toolUseId, content, isError });
+  }
   const cut = (cut: unknown) =>
     f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
       projectId,
@@ -2108,7 +2214,7 @@ async function codexSendFixture(next: "承認" | "子" | "送信" | "メモ") {
       generation: f.request.expectedVersion + 1,
     }),
   ).resolves.toEqual(recorded);
-  if (next === "送信")
+  if (!read && next === "送信")
     await expect(
       cut({
         kind: "counters",
@@ -2129,7 +2235,7 @@ async function codexSendFixture(next: "承認" | "子" | "送信" | "メモ") {
       messages:
         next === "子"
           ? [{ role: "user", content: research.input.task }]
-          : [{ role: "assistant", content: "", toolUses: tools }],
+          : messages,
       tools: [],
       chatMessageId: next === "子" ? null : f.turn.assistantMessageId,
       auditContext: {
@@ -2144,10 +2250,27 @@ async function codexSendFixture(next: "承認" | "子" | "送信" | "メモ") {
   return { f, hide, send, invokeSend, cut };
 }
 
-it.each(["承認", "送信", "子"] as const)(
-  "Codex 送信関門：%s の待ちで非公開にしたら次の Native 送信は 0 回",
-  async (next) => {
-    const { f, hide, send, invokeSend, cut } = await codexSendFixture(next);
+it.each([
+  ["子", "更新対象"],
+  ["承認", "更新対象"],
+  ["送信", "更新対象"],
+  ["承認", "段階を非公開"],
+  ["承認", "項目を非公開"],
+  ["承認", "項目を削除"],
+  ["送信", "段階を非公開"],
+  ["送信", "項目を非公開"],
+  ["送信", "項目を削除"],
+] as const)(
+  "Codex 送信関門：%s の待ち（%s）で次の Native 送信は 0 回",
+  async (next, change) => {
+    const { f, hide, send, invokeSend, cut } = await codexSendFixture(
+      next,
+      change === "更新対象"
+        ? undefined
+        : change === "段階を非公開"
+          ? "段階"
+          : "項目",
+    );
     if (next === "子") await hide();
     else {
       if (next === "送信") {
@@ -2160,7 +2283,18 @@ it.each(["承認", "送信", "子"] as const)(
       }
       const call =
         next === "承認" ? writeCall : { ...writeCall, executionId: "next" };
-      const grant = await approveFixtureWrite(f, call, hide);
+      const grant = await approveFixtureWrite(f, call, async () => {
+        if (change === "更新対象") return hide();
+        await fixtureSql(f.file, {
+          sql:
+            change === "段階を非公開"
+              ? "UPDATE codex_entry_phases SET context_mode_override = 'hidden' WHERE entry_id = ? AND id = 'detail'"
+              : change === "項目を非公開"
+                ? "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?"
+                : "DELETE FROM codex_entries WHERE id = ?",
+          params: [entryId],
+        });
+      });
       await expect(
         writeFixtureForeshadow(f, grant, call),
       ).resolves.toMatchObject({ ok: true });
@@ -2181,8 +2315,30 @@ it.each(["承認", "送信", "子"] as const)(
     expect((await f.snapshot()).run).toMatchObject({
       status: "interrupted",
       interrupt_reason: "renderer_lost",
-      not_resumable_reason: "hidden_source_read",
+      not_resumable_reason:
+        change === "項目を削除" ? null : "hidden_source_read",
     });
+  },
+);
+
+it.each(["段階", "strip"] as const)(
+  "Codex 送信関門：claim 時の読みが変わらなければ同じ結果を送る（%s）",
+  async (read) => {
+    const { send, invokeSend } = await codexSendFixture("送信", read);
+    await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toHaveProperty("messages", [
+      { role: "assistant", content: "", toolUses: [codexRead] },
+      {
+        role: "tool_result",
+        toolUseId: codexRead.id,
+        content:
+          read === "strip"
+            ? `Error: ${fixedTexts.staleResult}`
+            : readResult.content,
+        isError: read === "strip",
+      },
+    ]);
   },
 );
 

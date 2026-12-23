@@ -48,6 +48,7 @@ const stop = (reason: AssembleStopReason) => ({
 
 export type ResumeSendTargets = {
   anchorSceneId: string | null;
+  items: ResumeExposure["items"];
   updateTargetIds: readonly string[];
   treeTargets?: Parameters<typeof readResumeCurrent>[1]["treeTargets"];
 };
@@ -257,12 +258,11 @@ export async function assembleBatchResume(
     current: snapshot.current,
   });
   if (basisStrips.unverifiable) return stop("unverifiable");
-  const strippedToolCallIds = [
-    ...new Set([
-      ...(visibility.kind === "strip" ? visibility.toolCallIds : []),
-      ...basisStrips.toolCallIds,
-    ]),
-  ];
+  const stripped = new Set([
+    ...(visibility.kind === "strip" ? visibility.toolCallIds : []),
+    ...basisStrips.toolCallIds,
+  ]);
+  const strippedToolCallIds = [...stripped];
 
   // collectBasisStrips が応答をまたぐ ID の重複と台帳の曖昧な照合を拒否済み。
   const tools = new Map<
@@ -328,10 +328,15 @@ export async function assembleBatchResume(
     notes.size || failed.size
       ? { renames: notes, failed, creates: new Map() }
       : undefined;
+  // 外した結果だけを呼び出し単位で除き、同じ項目の注入や他の読みは残す。
+  const items = exposure.items.filter(
+    (item) => item.source !== "tool" || !stripped.has(item.toolCallId),
+  );
   const sendTargets =
-    updateTargetIds.length || sendTree
+    items.length || updateTargetIds.length || sendTree
       ? {
           anchorSceneId: exposure.anchorSceneId,
+          items,
           updateTargetIds,
           treeTargets: sendTree,
         }
