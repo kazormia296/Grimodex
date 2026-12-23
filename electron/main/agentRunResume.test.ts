@@ -856,6 +856,7 @@ async function endedWriteFixture(
   outcome: "rejected" | "superseded",
 ) {
   const f = await batchFixture();
+  if (name === "update_codex_entry") f.setEntryMode("mentioned");
   const ledgerEntry: AgentRunLedgerEntry = {
     ...f.ledgerEntry,
     name,
@@ -1049,6 +1050,22 @@ for (const [name, saved] of [
     },
   );
 }
+
+it.each(["rejected", "superseded"] as const)(
+  "%s の Codex 更新だけが指す対象も claim 後に非公開なら採用せず中断する",
+  async (outcome) => {
+    const f = await endedWriteFixture("update_codex_entry", outcome);
+    await f.saveError();
+    f.afterClaim(() => f.setEntryMode("hidden"));
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    expect(f.markHidden).toHaveBeenCalledExactlyOnceWith(
+      request.runId,
+      "running",
+    );
+    expect(f.adoptResume).not.toHaveBeenCalled();
+    expect(f.interruptClaim).toHaveBeenCalledOnce();
+  },
+);
 
 it.each([
   ["台帳なし", "rejected", null],

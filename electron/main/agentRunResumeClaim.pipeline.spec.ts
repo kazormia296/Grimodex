@@ -1871,6 +1871,152 @@ const updateTool = {
 };
 const updateCall = { executionId, toolCallId: updateTool.id };
 
+async function closedCodexUpdate(
+  reason: "方針" | "却下" | "対象変更",
+  readTarget = false,
+) {
+  const live = await openRunFixture({ responseSource: "approval" });
+  const { projectId } = live.scope;
+  const { id } = updateTool.input;
+  fixtureSql(live.file, {
+    sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
+    params: [id, projectId],
+  });
+  const read = { id: "read", name: "get_codex_entry", input: { id } };
+  await sendFixtureResponse(
+    live,
+    readTarget ? [read, updateTool] : [updateTool],
+  );
+  const send = vi
+    .spyOn(live.native, "sendAgentMessage")
+    .mockRejectedValue(new Error("再開判定では送信しない"));
+  if (readTarget) {
+    await expect(
+      live.recorder.recordCheckpointCut(live.turn, {
+        kind: "tool_result",
+        toolUseId: read.id,
+        content: "対象の読み",
+        summary: "概要",
+        isError: false,
+        tokensUsed: 1,
+        exposure: [
+          { entryId: id, entryVersion: 1, appliedPhases: [], released: false },
+        ],
+        basis: [{ sourceKind: "codex_entry", sourceId: id, version: "1" }],
+      }),
+    ).resolves.toBe("recorded");
+  }
+  const begin = live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, updateCall);
+  const interactionId = await readFixtureApproval(live, updateCall);
+  if (reason === "対象変更")
+    fixtureSql(live.file, {
+      sql: "UPDATE codex_entries SET version = version + 1 WHERE project_id = ? AND id = ?",
+      params: [projectId, id],
+    });
+  if (reason === "方針") {
+    // 承認を押した後、許可を発行する直前の再検査で書込みとチャットを禁止する。
+    const db = live.native.dbExecute.bind(live.native);
+    vi.spyOn(live.native, "dbExecute").mockImplementationOnce((...args) => {
+      expect(args[0]).toContain("SELECT ai_policy");
+      fixtureSql(live.file, {
+        sql: `UPDATE projects SET ai_policy = json_set(ai_policy, '$.toggles.knowledgeWrite', json('false'), '$.toggles.chat', json('false')) WHERE id = ?`,
+        params: [projectId],
+      });
+      return db(...args);
+    });
+  }
+  await expect(
+    live.invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
+      projectId,
+      interactionId,
+      decision: reason === "却下" ? "rejected" : "approved",
+    }),
+  ).resolves.toEqual({ ok: true, value: "accepted" });
+  await expect(raceDeadline(begin, 5_000)).resolves.toEqual({
+    ok: true,
+    value: { kind: reason === "却下" ? "rejected" : "superseded" },
+  });
+  const f = await interruptFixture(live);
+  expect(f.before.interactions).toMatchObject([
+    reason === "却下"
+      ? { status: "resolved", resolution: "rejected" }
+      : { status: "superseded", resolution: null },
+  ]);
+  expect(JSON.parse(f.before.run.tool_call_ledger)).toContainEqual(
+    expect.objectContaining({
+      ...updateCall,
+      capabilityState: "awaiting_approval",
+      executionState: "failed",
+    }),
+  );
+  return { f, send };
+}
+
+it.each(["前", "後"])(
+  "承認後に方針で superseded になった Codex 更新を claim %sの禁止で送らない",
+  async (when) => {
+    const { f, send } = await closedCodexUpdate("方針");
+    if (when === "後") {
+      setFixtureChatPolicy(f, true);
+      const claim = f.native.agentRunClaim.bind(f.native);
+      vi.spyOn(f.native, "agentRunClaim").mockImplementationOnce(
+        async (input) => {
+          const result = await claim(input);
+          setFixtureChatPolicy(f, false);
+          return result;
+        },
+      );
+    }
+    await expect(f.invoke(resume, f.request)).resolves.toEqual({
+      ok: true,
+      value: { status: "blocked", reason: "ai_policy" },
+    });
+    expect(send).not.toHaveBeenCalled();
+    const after = f.snapshot();
+    if (when === "前") {
+      expect(after).toEqual({
+        ...f.before,
+        run: {
+          ...f.before.run,
+          resume_block_detail: "ai_policy",
+          resume_blocked_at: expect.any(String),
+        },
+      });
+    } else {
+      expect(after.claims).toMatchObject([{ request_id: f.request.requestId }]);
+      expect(after.run).toMatchObject({
+        status: "interrupted",
+        version: f.before.run.version + 2,
+        checkpoint: f.before.run.checkpoint,
+        tool_call_ledger: f.before.run.tool_call_ledger,
+      });
+    }
+  },
+);
+
+it.each([
+  ["却下", true],
+  ["却下", false],
+  ["対象変更", true],
+  ["対象変更", false],
+] as const)(
+  "%s で閉じた Codex 更新は中断後に対象が非公開なら送らない（読みの記録: %s）",
+  async (reason, readTarget) => {
+    const { f, send } = await closedCodexUpdate(reason, readTarget);
+    expect((await f.readCandidate(f.request)).kind).toBe("candidate");
+    fixtureSql(f.file, {
+      sql: "UPDATE codex_entries SET context_mode = 'hidden', version = version + 1 WHERE project_id = ? AND id = ?",
+      params: [f.scope.projectId, updateTool.input.id],
+    });
+    await expect(f.readCandidate(f.request)).resolves.toMatchObject({
+      kind: "stop",
+      reason: "blocked_hidden",
+    });
+    await expectNoClaim(f, f.request, true);
+    expect(send).not.toHaveBeenCalled();
+  },
+);
+
 function reserveFixtureCodexWriter(f: RunFixture, update = false) {
   const { projectId, chatSessionId } = f.scope;
   const checkpoint = JSON.parse(
