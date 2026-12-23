@@ -12,6 +12,9 @@ beforeEach(() => {
 });
 const getNode = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({ getNode }));
+vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: async () => ({ contextMode: "always" }),
+}));
 const auditMocks = vi.hoisted(() => ({
   begin: vi.fn(async (input: Record<string, unknown>) => ({
     ...input,
