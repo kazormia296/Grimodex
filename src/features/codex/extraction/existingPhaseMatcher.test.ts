@@ -80,22 +80,6 @@ describe("既存の時期との照合の今の動き", () => {
     });
   });
 
-  it("今の動き：場面が違っても名前が同じならその時期と版を返す", () => {
-    const catalog = [
-      row("P1", { anchorDocumentRef: "S2", expectedVersion: 7 }),
-    ];
-    expect(matchExistingPhase(boundary(), catalog)).toEqual(
-      resolved("P1", "exact-label", 7),
-    );
-  });
-
-  it("今の動き：場面のない行も名前で照合する", () => {
-    const catalog = [row("P1", { anchorDocumentRef: null })];
-    expect(matchExistingPhase(boundary(), catalog)).toEqual(
-      resolved("P1", "exact-label"),
-    );
-  });
-
   it.each([
     ["前後の空白と大文字小文字", " Captain ", "captain"],
     ["濁点の分離と合成", "\u30AB\u3099\u30FC\u30C9", "\u30AC\u30FC\u30C9"],

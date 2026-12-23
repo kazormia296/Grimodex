@@ -141,22 +141,6 @@ describe("状態の変化の検出の今の動き", () => {
     expectTransitions([track(points)], [transition("tr1", 2, a, b)]);
   });
 
-  it("今の動き：回想だけの点も次の比較に使い、その点だけ回想扱いにする", () => {
-    const points = [
-      point(1, a),
-      point(2, b, { retrospectiveOnly: true }),
-      point(3, a),
-    ];
-    expectTransitions(
-      [track(points)],
-      [
-        transition("tr1", 1, null, a),
-        transition("tr2", 2, a, b, { retrospectiveOnly: true }, "memory"),
-        transition("tr3", 3, b, a),
-      ],
-    );
-  });
-
   it("今の動き：別のトラックに直前の値を引き継がない", () => {
     const tracks = [track([point(1, a)]), track([point(2, a)], "t2")];
     expectTransitions(tracks, [

@@ -299,7 +299,7 @@ Event の時刻系は次の対で持つ（`schema.ts:1394-1406`）:
 - 両方が空なら印を付けない。出来事に結び付いた場面からは補わない。選んだ開示の場面が読む順にないときも印を付けない。
 - 読む道具が返す印 `revealScene` には、開示の場面の `id` と `title` が入る。読む順で今の場面が開示の場面より前なら `revealedToReader` は `false`、開示の場面そのものか、それより後なら `true`。今の場面が未指定か読む順にないときは、この判定を省く。
 - MCP の `list_events`・`get_event_detail`・`get_character_timeline` は `scene_id` を省略できる。`get_chronicle_state` は `scene_id` が必須で、指定した場面を基準にする。
-- 自動のまとめでは `revealedToReader` が `false` の出来事に「（読者にはまだ明かされていない）」を添え、読者が知っていることとして書かないよう求める 1 行を先頭に置く。
+- 自動のまとめでは `revealedToReader` が `false` の出来事の行に「（読者にはまだ明かされていない）」を添え（因果の行には付かない）、読者が知っていることとして書かないよう求める 1 行を先頭に置く。
 
 **年表に残る秘匿の印は Codex の hidden だけ**。hidden の項目は主な人物・場所・参加者・人物の状況の欄から外すが、出来事そのものは残す。Phase の扱いは ADR 013 の追補（2026-12-03）に従う。
 
@@ -312,8 +312,8 @@ Event の時刻系は次の対で持つ（`schema.ts:1394-1406`）:
 
 ### データ（2 列）
 
-- `events.secret`（boolean・default false・`schema.ts:1409`）。現在も列と既存の値は移行せずに残しているが、AI に渡すかどうかの判定には使わず、新たに秘匿を設定する手段もない。
-- `events.reveal_scene_id`（→ `tree_nodes.id` ON DELETE SET NULL・`schema.ts:1412`）。廃止前は読む順の開示アンカー（明示上書き専用、null=自動導出 or 恒久秘匿）だった。現在は「開示シーン」として開示の場面の印に使う。
+- `events.secret`（boolean・default false・`electron/shared/readDomain/db/schema.ts` の `events`）。現在も列と既存の値は移行せずに残しているが、AI に渡すかどうかの判定には使わず、新たに秘匿を設定する手段もない。
+- `events.reveal_scene_id`（→ `tree_nodes.id` ON DELETE SET NULL・`schema.ts` の `events`）。廃止前は読む順の開示アンカー（明示上書き専用、null=自動導出 or 恒久秘匿）だった。現在は「開示シーン」として開示の場面の印に使う。
 - `events.author_reveal_scene_id`（後から追加）= 「作者の開示場面」。作者だけが画面で設定でき、`reveal_scene_id` より優先する。
 
 ### 2 軸の分離（最重要）
