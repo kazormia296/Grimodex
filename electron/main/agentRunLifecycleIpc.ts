@@ -20,11 +20,13 @@ import {
   readInterruptedStatus,
 } from "./agentRunInterrupted.js";
 import {
+  hasResponseAudit,
   resumeInterruptedRun,
   type AgentRunResumeDeps,
 } from "./agentRunResume.js";
 import { readBatchResumeStatus } from "./agentRunResumeBatchCandidate.js";
 import {
+  allowsAgentRunProvider,
   notifyAgentRun,
   recordAgentRunCheckpoint,
 } from "./agentRunLifecycleRoute.js";
@@ -103,8 +105,16 @@ export function dispatchAgentRunInvoke(
             context,
             gate,
             backend
-              ? (reader, scope, row) =>
-                  readBatchResumeStatus(reader, scope, row, backend)
+              ? {
+                  canResumeBatch: (reader, scope, row) =>
+                    readBatchResumeStatus(reader, scope, row, backend),
+                  // 送信制限中は agent_runs も読めないため、再開時の門に任せる。
+                  hasResponseAudit: async (reader, scope, view) =>
+                    allowsAgentRunProvider(
+                      gate,
+                      reader.context.callerIdentity,
+                    ) && hasResponseAudit(reader, scope, { view }, backend),
+                }
               : undefined,
           ),
       ),
