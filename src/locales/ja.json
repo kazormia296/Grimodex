@@ -267,6 +267,7 @@
     "unitWords": "語",
     "cancel": "キャンセル",
     "save": "保存",
+    "saving": "保存中…",
     "delete": "削除",
     "copy": "コピー",
     "close": "閉じる",
@@ -450,6 +451,7 @@
       "novelcrafter": "Novelcrafter",
       "kakuyomu": "カクヨム",
       "markdown": "Markdown",
+      "scan": "Grimodex Scan",
       "novel": "AIのべりすと"
     },
     "target": {
