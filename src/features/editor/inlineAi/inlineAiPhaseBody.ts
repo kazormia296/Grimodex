@@ -6,6 +6,10 @@ import {
 } from "@/features/tree/noteAiVisibility";
 import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { useCodexStore } from "@/features/codex/codexStore";
+import {
+  isEntryExclusionPending,
+  isEntryUnverified,
+} from "@/features/codex/entryExclusion";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
   isCodexContextModeHiddenFromAi,
@@ -73,6 +77,12 @@ export function assertInlineAiPhaseBodyCanSend(
   }
   if (isCodexContextModeHiddenFromAi(contextMode)) {
     blockPhaseBody("inlineAi.entryBodyHidden");
+  }
+  if (
+    isEntryExclusionPending(documentKey.id) ||
+    isEntryUnverified(documentKey.id)
+  ) {
+    blockPhaseBody("inlineAi.entryVisibilityUnavailable");
   }
   if (documentKey.phaseId === null) return;
   const phase = usePhaseStore

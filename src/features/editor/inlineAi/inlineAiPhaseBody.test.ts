@@ -4,6 +4,7 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { beginPhaseExclusion } from "@/features/codex/phaseExclusion";
+import { beginEntryExclusion } from "@/features/codex/entryExclusion";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/types";
 import {
@@ -128,6 +129,28 @@ afterEach(() => {
 });
 
 describe("インライン AI への項目本文の送信判定", () => {
+  it.each(["本体", "Phase"])("保存中の項目の%sは送れない", (view) => {
+    const key = view === "本体" ? baseKey : documentKey;
+    const other = { ...baseKey, id: "other" };
+    setPhases({ ...publicPhase, contentOverride: "本文" });
+    useCodexStore.setState({
+      completionTargets: [documentKey.id, other.id].map((id) => ({
+        ...matchTarget,
+        id,
+        contextMode: "always",
+      })),
+    });
+    const finish = beginEntryExclusion(documentKey.id);
+    try {
+      expectAllowed(other);
+      expectBlocked(entryUnavailableToast, key);
+      setBaseMode("hidden");
+      expectBlocked(entryHiddenToast, key);
+    } finally {
+      finish();
+    }
+  });
+
   it.each(["hidden", "weird"])(
     "基本設定が %s の項目は base の本文を送れない",
     (mode) => {
