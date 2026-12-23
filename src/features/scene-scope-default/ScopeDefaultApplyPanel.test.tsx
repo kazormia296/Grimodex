@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -119,6 +120,74 @@ describe("ScopeDefaultApplyPanel（PR-2 review P2-1）", () => {
 });
 
 describe("ChapterScopeDefaultDialog（SDEF/1 R16）", () => {
+  it.each([1, 0])(
+    "shows the chapter warning only for a positive unset count (%i)",
+    async (unknown) => {
+      useWorkspaceStore.setState({ activeWorkspacePath: "/workspace" });
+      useTreeStore.setState({
+        nodes: [
+          {
+            id: "ch",
+            parentId: null,
+            nodeType: "folder",
+            projectId: "project-1",
+          },
+          {
+            id: "s1",
+            parentId: "ch",
+            nodeType: "scene",
+            projectId: "project-1",
+          },
+        ],
+      } as never);
+      h.count.mockReset().mockResolvedValue({
+        unknown,
+        legacyAbsent: 0,
+        explicit: 1 - unknown,
+        failed: 0,
+      });
+      render(
+        <ChapterScopeDefaultDialog
+          folderId="ch"
+          title="chapter"
+          onClose={vi.fn()}
+        />,
+      );
+      expect(
+        screen.queryByTestId("scope-default-apply-unset-warning"),
+      ).toBeNull();
+      fireEvent.click(screen.getByTestId("scope-default-apply-unset"));
+      if (!unknown) {
+        expect(
+          (
+            await screen.findByTestId(
+              "scope-default-apply-message",
+              {},
+              { timeout: 3000 },
+            )
+          ).textContent,
+        ).toBe("settings.project.sceneScopeApplyNone");
+        expect(screen.queryByTestId("scope-default-apply-confirm")).toBeNull();
+        expect(
+          screen.queryByTestId("scope-default-apply-unset-warning"),
+        ).toBeNull();
+        return;
+      }
+      const confirm = await screen.findByTestId(
+        "scope-default-apply-confirm",
+        {},
+        { timeout: 3000 },
+      );
+      expect(
+        within(confirm).queryByTestId("scope-default-apply-unset-warning")
+          ?.textContent,
+      ).toBe("editor.sceneDetail.scopeApplyUnsetWarning");
+      expect(confirm.textContent).not.toContain(
+        "editor.sceneDetail.scopeApplyLegacyWarning",
+      );
+    },
+  );
+
   it("applies only to the chapter's Scenes and offers no earlier-scene action", async () => {
     useWorkspaceStore.setState({ activeWorkspacePath: "/workspace" } as never);
     useTreeStore.setState({
