@@ -23,6 +23,7 @@ import * as api from "./api";
 import { useCodexStore } from "./codexStore";
 import { CodexVersionConflictError } from "./occ";
 import { usePhaseStore } from "./phaseStore";
+import { searchCodexEntries } from "./search";
 import { attachWrittenVersion } from "./writtenVersion";
 
 const { capture, phases } = vi.hoisted(() => ({
@@ -72,6 +73,7 @@ const visible = { contextMode: "always" };
 const write = vi.fn();
 const list = vi.fn();
 const readback = vi.fn();
+const response = vi.fn();
 const dropped = vi.fn();
 const conflict = vi.fn();
 const targets = vi.fn();
@@ -139,6 +141,8 @@ beforeEach(() => {
   write.mockReset().mockResolvedValue(true);
   list.mockReset();
   readback.mockReset().mockResolvedValue(true);
+  response.mockReset();
+  vi.mocked(searchCodexEntries).mockReset();
   setHistoryDropHandler(dropped);
   setUndoConflictHandler(conflict);
   targets.mockReset();
@@ -228,6 +232,7 @@ beforeEach(() => {
           saved.version,
           new Error("読込み失敗"),
         );
+      await response();
       return saved;
     },
   );
@@ -607,6 +612,203 @@ it.each(["作品", "作業場所"])(
 function failReadback() {
   readback.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
 }
+
+it("一覧の読込み中に非表示を保存すると、読み直した行で判定する", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  await store().update(id, hidden);
+  expect(blocked()).toBe(true);
+  hold.open();
+  await load;
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(store().entries).toMatchObject([hidden]);
+  expectBlocked("entryBodyHidden");
+});
+
+it.each(["成功", "失敗"])(
+  "保存の確認待ちになった項目を一覧で読み直し、結果を共有する（%s）",
+  async (result) => {
+    const hold = pause(list);
+    const load = store().loadEntries();
+    await hold.entered;
+    const joined = store().loadEntries({ propagateError: true });
+    failReadback();
+    await store().update(id, hidden);
+    expectBlocked("entryVisibilityUnavailable");
+    if (result === "失敗") list.mockRejectedValueOnce(failure);
+    hold.open();
+    if (result === "失敗") await expect(joined).rejects.toBe(failure);
+    else await joined;
+    expectBlocked(
+      result === "失敗" ? "entryVisibilityUnavailable" : "entryBodyHidden",
+    );
+    await load;
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(isEntryUnverified(id)).toBe(result === "失敗");
+  },
+);
+
+it.each(["成功", "失敗"])(
+  "改名の応答より先に非表示を反映した場合は一覧で確認する（保存時の読込み%s）",
+  async (result) => {
+    const hold = pause(response);
+    const rename = store().update(id, { name: "名称" });
+    await hold.entered;
+    expect(row().name).toBe("名称");
+    if (result === "失敗") failReadback();
+    await store().update(id, hidden);
+    const { entries, selectedEntry, completionTargets } = store();
+    expect(isEntryUnverified(id)).toBe(result === "失敗");
+    list.mockRejectedValueOnce(failure);
+    hold.open();
+    expect(await rename).toEqual({ persisted: true, version: 2 });
+    await vi.waitFor(() => expect(store().isLoading).toBe(false));
+    expectBlocked(
+      result === "失敗" ? "entryVisibilityUnavailable" : "entryBodyHidden",
+    );
+    expect(isEntryUnverified(id)).toBe(true);
+    expect(store().entries).toBe(entries);
+    expect(store().selectedEntry).toBe(selectedEntry);
+    expect(store().completionTargets).toBe(completionTargets);
+    expect(list).toHaveBeenCalledOnce();
+  },
+);
+
+it("改名の応答後、一覧の読込み開始から確認まで本文を送れない", async () => {
+  const hold = pause(response);
+  const rename = store().update(id, { name: "名称" });
+  await hold.entered;
+  failReadback();
+  await store().update(id, hidden);
+  const reload = gate();
+  const atStart: boolean[] = [];
+  list.mockImplementationOnce(() => {
+    atStart.push(isEntryUnverified(id));
+    return reload.wait;
+  });
+  hold.open();
+  await rename;
+  expect(atStart).toEqual([true]);
+  expect(store().isLoading).toBe(true);
+  expectBlocked("entryVisibilityUnavailable");
+  reload.open();
+  await store().ensureEntriesLoaded();
+  expectBlocked("entryBodyHidden");
+});
+
+it("保存の応答を待つ間に一覧が確定したら、確認待ちにしてから読み直す", async () => {
+  const hold = pause(response);
+  const rename = store().update(id, { name: "名称" });
+  await hold.entered;
+  put({ ...row(), ...hidden });
+  await store().loadEntries();
+  const atStart: boolean[] = [];
+  list.mockImplementationOnce(() => {
+    atStart.push(isEntryUnverified(id));
+  });
+  hold.open();
+  await rename;
+  expect(atStart).toEqual([true]);
+  await vi.waitFor(() => expect(store().isLoading).toBe(false));
+  expectBlocked("entryBodyHidden");
+});
+
+it("一覧の読込み中に削除が確定すると、一覧と照合行は空になる", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  const removal = store().remove(id);
+  await vi.waitFor(() => expect(db.size).toBe(0));
+  hold.open();
+  await Promise.all([load, removal]);
+  expect(store().entries).toEqual([]);
+  expect(store().completionTargets).toEqual([]);
+  expect(blocked()).toBe(true);
+});
+
+it("afterWrite は進行中の一覧とは別に確定後の行を読む", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  put({ ...row(), ...hidden });
+  const next = store().loadEntries({ afterWrite: () => true });
+  expect(list).toHaveBeenCalledTimes(2);
+  await next;
+  hold.open();
+  await load;
+  expect(store().entries).toMatchObject([hidden]);
+  expectBlocked("entryBodyHidden");
+});
+
+it("保存と重ならない一覧は一度で全行を反映し、確認を終える", async () => {
+  failReadback();
+  await store().update(id, hidden);
+  expect(isEntryUnverified(id)).toBe(true);
+  put({ ...row(), ...visible, name: "新名称" });
+  put({ ...row(), id: crypto.randomUUID() });
+  await store().loadEntries();
+  expect(list).toHaveBeenCalledOnce();
+  expect(targets).toHaveBeenCalledOnce();
+  expect(store().entries).toEqual([...db.values()]);
+  expect(store().completionTargets).toEqual([...db.values()]);
+  expect(isEntryUnverified(id)).toBe(false);
+  expect(blocked()).toBe(false);
+});
+
+it("一覧の読込み中に作成した項目を一覧と照合行に含める", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  const created = await store().create({ type: "character", name: "新規" });
+  hold.open();
+  await load;
+  expect(store().entries.map((e) => e.id)).toContain(created.id);
+  expect(store().completionTargets.map((e) => e.id)).toContain(created.id);
+});
+
+it("各読込み中に保存が確定したら、三回で一覧を終了し確認待ちを維持する", async () => {
+  list.mockImplementation(async () => {
+    if (list.mock.calls.length > 3) return;
+    failReadback();
+    await store().update(id, hidden);
+  });
+  await store().loadEntries();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(targets).toHaveBeenCalledTimes(3);
+  expect(store().isLoading).toBe(false);
+  expect(store().entries).toEqual([row()]);
+  expect(isEntryUnverified(id)).toBe(true);
+  expectBlocked("entryVisibilityUnavailable");
+});
+
+it.each(["検索", "空の検索", "絞り込み"])(
+  "%sの間に保存が確定したら、同じ条件で読み直す",
+  async (route) => {
+    const hold = pause(list);
+    if (route === "検索") {
+      vi.mocked(searchCodexEntries).mockImplementation(async () => {
+        const snapshot = row();
+        await list();
+        return [snapshot];
+      });
+    }
+    const load =
+      route === "絞り込み"
+        ? store().setFilterType("character")
+        : store().search(route === "検索" ? "項目" : "");
+    await hold.entered;
+    await store().update(id, hidden);
+    hold.open();
+    await load;
+    const calls = vi.mocked(
+      route === "検索" ? searchCodexEntries : api.listCodexEntries,
+    ).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(calls[0]);
+    expect(store().entries).toEqual([row()]);
+  },
+);
 
 function expectBlocked(reason: string, phaseId: string | null = null) {
   expect(blocked(phaseId)).toBe(true);

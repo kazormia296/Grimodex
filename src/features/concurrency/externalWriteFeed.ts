@@ -345,7 +345,7 @@ async function fanOut(
     if (!isAuthoritative()) return;
   }
   if (domains.has("codex")) {
-    await useCodexStore.getState().loadEntries();
+    await useCodexStore.getState().loadEntries({ afterWrite: isAuthoritative });
     if (!isAuthoritative()) return;
     scheduleImeExportRefresh(projectId);
   }
