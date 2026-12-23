@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { readableSummaries } from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 // ---------------------------------------------------------------------------
@@ -361,6 +362,22 @@ describe("buildMultiPayload", () => {
       expect(result.codexPayload).toEqual(visible ? baseCodexPayload : []);
       expect(mockComputeInputHash).toHaveBeenCalledWith(
         expect.objectContaining({ codex: visible ? baseCodexPayload : [] }),
+      );
+    },
+  );
+
+  it.each(readableSummaries)(
+    "整合性の概要 JSON: $name",
+    async ({ stored, plain }) => {
+      await mockWithRealPhaseResolver();
+      mockConsistencyDb({ ...baseCodex, summary: stored });
+      const result = await buildConsistencyPayload(
+        "proj-1",
+        "scene-1",
+        "model",
+      );
+      expect(result.codexPayloadJson).toBe(
+        JSON.stringify([{ ...baseCodexPayload[0], summary: plain }]),
       );
     },
   );

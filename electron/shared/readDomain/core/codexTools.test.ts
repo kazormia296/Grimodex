@@ -16,6 +16,7 @@ import {
 } from "../../mastraRead/ports.js";
 import { checkReadSql } from "../../mastraRead/sql.js";
 import { MAIN_READ_TABLE_SET } from "../../mastraRead/tables.js";
+import { readableSummaries } from "../../summaryTestCases.js";
 import { summaryDocFromPlain } from "../../summaryDocument.js";
 import { fuseCodexHybrid } from "../features/chat/agent/codexHybridSearch.js";
 import { CHRONICLE_READ_TOOL_NAMES } from "./chronicleReadExecutors.js";
@@ -324,6 +325,39 @@ describe("the order of the checks: arguments, then the project, then the reads",
     expect(h.log.filter((entry) => entry === "tree")).toHaveLength(2);
   });
 });
+
+async function summaryRows(summary: string | null) {
+  const { ctx } = harness({
+    entries: [
+      { id: "pub", name: "Pub", summary },
+      { id: "src", name: "Pu", type: "place" },
+    ],
+  });
+  return (
+    await Promise.all([
+      searchCodex(ctx, { query: "ub" }),
+      listCodexByType(ctx, { type: "character" }),
+      searchCodexByTags(ctx, { tags: ["magic"] }),
+      findRelatedEntries(ctx, { id: "src" }),
+    ])
+  ).map((r) => JSON.stringify(r.content));
+}
+
+function expectedRows(fields: { summary: string; summary_unreadable?: true }) {
+  const row = { id: "pub", name: "Pub", type: "character", ...fields };
+  return [row, { id: "pub", name: "Pub", ...fields, tags: [] }, row, row].map(
+    (r) => JSON.stringify([r]),
+  );
+}
+
+it.each(readableSummaries)(
+  "検索・一覧・タグ・関連の概要の出力: $name",
+  async ({ stored, plain }) => {
+    expect(await summaryRows(stored)).toEqual(
+      expectedRows({ summary: plain ?? "" }),
+    );
+  },
+);
 
 describe("result strings and shape", () => {
   it("search_codex: key order name, type, summary after the ids; tokensUsed counts the JSON", async () => {

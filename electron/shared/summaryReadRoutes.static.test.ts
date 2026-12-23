@@ -13,7 +13,12 @@ const nonSceneSource =
 const mcpDb = "src-tauri/crates/grimodex-mcp/src/db.rs";
 const agentIds = ["chat_agent_main", "agent_research_subagent"];
 const searchAndListIds = [...agentIds, "context_creator"];
+const copyAction = {
+  path: "src/application/chat/chatContextStoreActions.ts",
+  anchor: "createChatContextStoreActions",
+};
 const contextIds = [
+  "chat_agent_main",
   "chat_stream_non_agent",
   "ab_chat",
   "cli_chat_stream",
@@ -129,12 +134,7 @@ const routes = [
   {
     id: "A10",
     surface: "chat",
-    files: [
-      {
-        path: "src/features/chat/components/ChatInput.tsx",
-        anchor: "buildPromptForCopy",
-      },
-    ],
+    files: [copyAction],
     registryIds: [],
   },
   {
@@ -149,16 +149,30 @@ const routes = [
     registryIds: ["agent_research_subagent"],
   },
   {
+    id: "A12",
+    surface: "chat",
+    files: [copyAction],
+    registryIds: ["ab_chat"],
+  },
+  {
+    id: "A13",
+    surface: "chat",
+    files: [
+      { path: nonSceneSource, anchor: "buildResolvedCodexScopeBlocks" },
+      {
+        path: "src/features/chat/contextBuilder.ts",
+        anchor: "buildSystemPrompt",
+      },
+    ],
+    registryIds: contextIds,
+  },
+  {
     id: "B1",
     surface: "feature",
     files: [
       { path: "src/features/foreshadow/api.ts", anchor: "detectRelatedCodex" },
     ],
-    registryIds: [
-      "foreshadow_audit_chapter",
-      "foreshadow_propose_past_setups",
-      "foreshadow_evaluate_setup_strength",
-    ],
+    registryIds: ["foreshadow_audit_chapter", "foreshadow_propose_past_setups"],
   },
   {
     id: "B2",
@@ -210,6 +224,7 @@ const routes = [
   },
   {
     id: "B6",
+    stage: 3, // 影響度レビューの差分は3段目で扱う。
     surface: "feature",
     files: [
       {
@@ -225,6 +240,22 @@ const routes = [
     registryIds: ["post_effect_impact_review"],
   },
   {
+    id: "B6a",
+    stage: 3, // 候補場面の検索は3段目で扱う。
+    surface: "feature",
+    files: [
+      {
+        path: "src/features/impact-review/runImpactReview.ts",
+        anchor: "runImpactReview",
+      },
+      {
+        path: "src/features/impact-review/narrowing.ts",
+        anchor: "narrowCandidateScenes",
+      },
+    ],
+    registryIds: ["semantic_search"],
+  },
+  {
     id: "B7",
     surface: "feature",
     files: [
@@ -233,7 +264,18 @@ const routes = [
         anchor: "canonical_codex_text",
       },
     ],
-    registryIds: ["narrative_entity_resolve"],
+    registryIds: [],
+  },
+  {
+    id: "R-03",
+    surface: "feature",
+    files: [
+      {
+        path: "electron/native/grimodex-node/src/nir1_prepared_request.rs",
+        anchor: "render_plain_chat_payload_from_material",
+      },
+    ],
+    registryIds: ["nir1_local_generation_writing"],
   },
   {
     id: "C1",
@@ -243,8 +285,10 @@ const routes = [
         path: "src-tauri/crates/grimodex-semantic/src/codex_search.rs",
         anchor: "load_codex_chunk_from_db",
       },
+      { path: codexTools, anchor: "searchCodex" },
+      { path: codexVisibility, anchor: "dropHiddenCodexRows" },
     ],
-    registryIds: [],
+    registryIds: ["semantic_search"],
   },
   {
     id: "C2",
@@ -257,6 +301,17 @@ const routes = [
       },
     ],
     registryIds: [],
+  },
+  {
+    id: "C3",
+    surface: "index",
+    files: [
+      {
+        path: "src-tauri/crates/grimodex-semantic/src/codex_index.rs",
+        anchor: "read_codex_for_index",
+      },
+    ],
+    registryIds: ["semantic_embedding_index"],
   },
   {
     id: "D1",
@@ -307,10 +362,14 @@ const routes = [
   },
 ];
 
-it("概要を読む26経路に一意のIDがあり、用途別の件数が一致する", () => {
-  expect(routes).toHaveLength(26);
-  expect(new Set(routes.map(({ id }) => id)).size).toBe(26);
-  const counts = { chat: 11, feature: 7, index: 2, mcp: 6 };
+it("概要を読む31経路に一意のIDがあり、用途別の件数が一致する", () => {
+  expect(routes).toHaveLength(31);
+  expect(new Set(routes.map(({ id }) => id)).size).toBe(31);
+  expect(routes.filter((r) => r.stage === 3).map((r) => r.id)).toEqual([
+    "B6",
+    "B6a",
+  ]);
+  const counts = { chat: 13, feature: 9, index: 3, mcp: 6 };
   for (const [surface, count] of Object.entries(counts)) {
     expect(routes.filter((route) => route.surface === surface)).toHaveLength(
       count,

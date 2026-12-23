@@ -502,6 +502,36 @@ mod tests {
             .cases
     }
 
+    fn ai_cases() -> Vec<ReadSafetyCase> {
+        #[derive(Deserialize)]
+        struct Fixture {
+            cases: Vec<ReadSafetyCase>,
+        }
+        serde_json::from_str::<Fixture>(include_str!("../tests/fixtures/summary_for_ai_cases.json"))
+            .unwrap()
+            .cases
+    }
+
+    #[test]
+    fn summary_document_characterizes_json_limits() {
+        for case in ai_cases() {
+            let stored = case.stored.unwrap();
+            let expected = match case.name.as_str() {
+                "pair" | "emoji" => "😀",
+                "escaped" => r"\ud800",
+                _ => &stored,
+            };
+            assert_eq!(summary_plain(&stored), expected, "{}", case.name);
+            assert_eq!(is_readable_stored_summary(Some(&stored)), case.readable);
+        }
+        let deep = format!("{}{}", "[".repeat(160), "]".repeat(160));
+        for value in ["1e400", &deep] {
+            let doc = format!(r#"{{"type":"doc","content":{value},"content":[]}}"#);
+            assert_eq!(summary_plain(&doc), doc);
+            assert!(!is_readable_stored_summary(Some(&doc)));
+        }
+    }
+
     #[test]
     fn summary_read_safety_matches_expected_readability() {
         let failures: Vec<_> = read_safety_cases()

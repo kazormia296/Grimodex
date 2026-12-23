@@ -1,0 +1,71 @@
+{
+  "cases": [
+    {
+      "name": "text-high",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\uD800\"}]}]}",
+      "readable": false
+    },
+    {
+      "name": "text-low",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\udfff\"}]}]}",
+      "readable": false
+    },
+    {
+      "name": "text-reverse",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\uDC00\\udbff\"}]}]}",
+      "readable": false
+    },
+    {
+      "name": "timestamp-high",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ok\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"\\ud800\"}}]}]}]}",
+      "readable": false
+    },
+    {
+      "name": "timestamp-low",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ok\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"\\udfff\"}}]}]}]}",
+      "readable": false
+    },
+    {
+      "name": "timestamp-reverse",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ok\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"\\udc00\\ud800\"}}]}]}]}",
+      "readable": false
+    },
+    {
+      "name": "key-high",
+      "stored": "{\"type\":\"doc\",\"\\ud800\":1}",
+      "readable": false
+    },
+    {
+      "name": "key-low",
+      "stored": "{\"type\":\"doc\",\"\\udc00\":1}",
+      "readable": false
+    },
+    {
+      "name": "key-reverse",
+      "stored": "{\"type\":\"doc\",\"\\udc00\\ud800\":1}",
+      "readable": false
+    },
+    {
+      "name": "duplicate",
+      "stored": "{\"type\":\"doc\",\"content\":\"\\ud800\",\"content\":[]}",
+      "readable": false
+    },
+    {
+      "name": "pair",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\ud83d\\ude00\"}]}]}",
+      "readable": true
+    },
+    {
+      "name": "emoji",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"😀\"}]}]}",
+      "readable": true
+    },
+    {
+      "name": "escaped",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\\\ud800\"}]}]}",
+      "readable": true
+    },
+    { "name": "plain", "stored": "abc\\ud800", "readable": true },
+    { "name": "other", "stored": "{\"text\":\"\\ud800\"}", "readable": true }
+  ]
+}

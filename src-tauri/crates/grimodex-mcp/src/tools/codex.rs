@@ -1176,6 +1176,8 @@ mod tests {
             .to_string()
     }
 
+    mod summary_outputs;
+
     #[tokio::test]
     async fn get_codex_entry_omits_hidden_phases_and_keeps_null_phases_by_id_and_name() {
         let server = make_writable_server();

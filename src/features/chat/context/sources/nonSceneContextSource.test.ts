@@ -14,6 +14,7 @@ import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { CodexRelationRow } from "@/features/codex/codexRelationApi";
 import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import { readableSummaries } from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { Snippet } from "@/features/snippets/api";
@@ -203,6 +204,59 @@ describe("collectNonSceneContext", () => {
             fetchProjectContext: async () => ({ title: "P", language: "ja" }),
           }),
         ),
+      );
+    },
+  );
+
+  async function focusPrompt(
+    summary: string | null,
+    override?: string,
+    language = "en",
+  ) {
+    const selected = codexEntry("selected", {
+      summary,
+      content: doc("BODY-7Q2-DETAIL"),
+    });
+    const child = codexEntry("child", {
+      name: "Child",
+      parentId: selected.id,
+      summary,
+      content: doc("BODY-7Q2-FALLBACK"),
+    });
+    const anchor = scene("scene-1", "a0");
+    const result = await collectNonSceneContext(
+      request({
+        scope: { kind: "codex", entryId: selected.id },
+        containerScope: "codex",
+        scopeAnchorId: selected.id,
+      }),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "P", language }),
+        listCodexEntries: async () => [selected, child],
+        getTemporalResolution: () => ({
+          sceneTimeIndex: buildSceneTimeIndex([anchor]),
+          resolutionMode: "reading",
+        }),
+        listPhases: async () =>
+          override === undefined
+            ? []
+            : [
+                phase("p", selected.id, anchor.id, {
+                  summaryOverride: override,
+                }),
+              ],
+      }),
+    );
+    return buildSystemPrompt(result.promptInput).prompt;
+  }
+
+  it.each(readableSummaries)(
+    "場面外の主題と子の文脈: $name",
+    async ({ stored, plain }) => {
+      const prompt = await focusPrompt(stored);
+      const template = await focusPrompt(plain?.trim() ? "FIXED" : null);
+      expect(prompt).toBe(
+        template.replaceAll("FIXED", () => plain?.trim() ?? ""),
       );
     },
   );

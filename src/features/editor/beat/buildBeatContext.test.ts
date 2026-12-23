@@ -21,6 +21,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import type { CodexEntry } from "@/features/codex/api";
+import { readableSummaries } from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   buildBeatCodexSummaries,
@@ -187,6 +188,11 @@ describe("buildBeatContextForGeneration — codexSummaries", () => {
 });
 
 describe("buildBeatCodexSummaries", () => {
+  it.each(readableSummaries)("ビートの概要行: $name", ({ stored, plain }) => {
+    expect(
+      buildBeatCodexSummaries(["a"], [{ id: "a", name: "A", summary: stored }]),
+    ).toBe(plain?.trim() ? `- A: ${plain.trim()}` : "");
+  });
   it("matchedIds が空なら空文字", () => {
     expect(buildBeatCodexSummaries([], [makeEntry("a", "A", "s")])).toBe("");
   });

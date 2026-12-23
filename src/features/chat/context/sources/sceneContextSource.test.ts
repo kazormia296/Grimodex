@@ -13,6 +13,7 @@ vi.mock(
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "@/db/schema";
 import type { CodexContextEntry } from "@/features/codex/api";
 import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import { readableSummaries } from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -364,6 +365,42 @@ describe("collectSceneContext", () => {
     ]);
     expect(excludedAutoIds).toEqual(new Set(["x", "note"]));
   });
+
+  async function sceneSummaryPrompt(summary: string | null) {
+    const parent = entry({
+      id: "parent",
+      name: "Parent",
+      contextMode: "always",
+      summary,
+    });
+    const child = entry({
+      id: "child",
+      name: "Child",
+      parentId: parent.id,
+      summary,
+      content: doc("BODY-7Q2-FALLBACK"),
+    });
+    const manual = entry({ id: "manual", name: "Pin", summary });
+    const result = await collectSceneContext(
+      request({ entries: [parent, child, manual], sessionId: "session-1" }),
+      {
+        ...phaseDeps([]),
+        listPinnedCodex: async () => [pinnedCodex(manual, "manual")],
+      },
+    );
+    return buildSystemPrompt(result.promptInput).prompt;
+  }
+
+  it.each(readableSummaries)(
+    "場面・子・pin の文脈: $name",
+    async ({ stored, plain }) => {
+      const prompt = await sceneSummaryPrompt(stored);
+      const template = await sceneSummaryPrompt(plain?.trim() ? "FIXED" : null);
+      expect(prompt).toBe(
+        template.replaceAll("FIXED", () => plain?.trim() ?? ""),
+      );
+    },
+  );
 
   it("renders document summaries for base, child and manual Phase contexts as plain text", async () => {
     const parent = entry({

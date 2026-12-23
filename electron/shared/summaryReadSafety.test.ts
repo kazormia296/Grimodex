@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { assert, it } from "vitest";
+import { assert, expect, it } from "vitest";
+import { summaryPlain } from "./summaryDocument.js";
 import { isReadableStoredSummary } from "./summaryReadSafety.js";
 
 const fixture = new URL(
@@ -9,6 +10,39 @@ const fixture = new URL(
 const { cases } = JSON.parse(readFileSync(fixture, "utf8")) as {
   cases: { name: string; stored: string | null; readable: boolean }[];
 };
+
+const aiCases = (
+  JSON.parse(
+    readFileSync(new URL("summary_for_ai_cases.json", fixture), "utf8"),
+  ) as { cases: typeof cases }
+).cases;
+
+it.each(aiCases)(
+  "保存値を平文化した文字列: $name",
+  ({ name, stored, readable }) => {
+    const expected: Record<string, string> = {
+      "text-high": "\ud800",
+      "text-low": "\udfff",
+      "text-reverse": "\udc00\udbff",
+      pair: "😀",
+      emoji: "😀",
+      escaped: "\\ud800",
+    };
+    expect(summaryPlain(stored!)).toBe(
+      expected[name] ??
+        (readable ? stored : name.startsWith("timestamp") ? "ok" : ""),
+    );
+    expect(isReadableStoredSummary(stored)).toBe(!name.startsWith("key"));
+  },
+);
+
+it("重複キーの末尾を用いた平文化と可読性", () => {
+  for (const value of ["1e400", "[".repeat(160) + "]".repeat(160)]) {
+    const doc = `{"type":"doc","content":${value},"content":[]}`;
+    expect(summaryPlain(doc)).toBe("");
+    expect(isReadableStoredSummary(doc)).toBe(true);
+  }
+});
 
 it.each(cases)(
   "保存済みの概要の可読性を判定する: $name",

@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntry } from "@/features/codex/api";
+import { readableSummaries } from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 vi.mock("@/features/chat/chatApi", () => ({
@@ -82,6 +83,20 @@ describe("detectRelatedCodex", () => {
       resolutionMode: "reading",
     });
   });
+
+  it.each(readableSummaries)(
+    "伏線の概要行: $name",
+    async ({ stored, plain }) => {
+      setEntries([makeEntry({ summary: stored })]);
+      expect(JSON.stringify(await detectRelatedCodex("朱音"))).toBe(
+        JSON.stringify(
+          plain?.trim()
+            ? [{ id: "c-1", name: "朱音", summary: plain.trim() }]
+            : [],
+        ),
+      );
+    },
+  );
 
   it("テキストに言及されたエントリを id/name/summary で返す", async () => {
     setEntries([

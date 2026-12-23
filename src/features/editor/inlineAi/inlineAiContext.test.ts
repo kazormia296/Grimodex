@@ -3,6 +3,7 @@ import { EditorState } from "@tiptap/pm/state";
 import { schema } from "prosemirror-schema-basic";
 import { TextSelection } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/core";
+import { readableSummaries } from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 import { buildInlineAiContext } from "./inlineAiContext";
@@ -49,6 +50,25 @@ describe("buildInlineAiContext", () => {
     });
     expect(ctx.selectedText).toBe("hello");
     expect(ctx.cursorContext).toBeUndefined();
+  });
+
+  function lines(...summaries: (string | null)[]) {
+    const codexEntries = summaries.map((summary, i) => ({
+      id: String(i),
+      name: String(i),
+      summary,
+    }));
+    return buildInlineAiContext({
+      editor: editorLike("x", 1, 1),
+      projectTitle: "P",
+      sceneTitle: "S",
+      matchedCodexIds: codexEntries.map((e) => e.id),
+      codexEntries,
+    }).codexSummaries;
+  }
+
+  it.each(readableSummaries)("行内 AI の概要行: $name", ({ stored, plain }) => {
+    expect(lines(stored)).toBe(plain?.trim() ? `- 0: ${plain.trim()}` : "");
   });
 
   it("projects matched codex entries into a summary list", () => {
