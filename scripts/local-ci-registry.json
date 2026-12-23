@@ -1415,6 +1415,10 @@
       "releaseOnly": true,
       "reason": "Requires a Windows runner and final NSIS compilation; retained in manual and release Full CI."
     },
+    "electron-macos-codex": {
+      "releaseOnly": true,
+      "reason": "Requires a macOS runner for Codex launch tests; retained in manual and release Full CI."
+    },
     "electron-native": {
       "localStage": "electron-native"
     },

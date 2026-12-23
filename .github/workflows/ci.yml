@@ -1729,6 +1729,39 @@ jobs:
             exit 1
           }
 
+  electron-macos-codex:
+    name: Electron macOS (Codex launch unit test)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.windows != 'false' }}
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Electron tests on macOS
+        run: |
+          report="$RUNNER_TEMP/codex-launch.json"
+          pnpm test:electron --run electron/main/codexAppServer electron/main/cliAi electron/main/codexChatLaunch --reporter=default --reporter=json --outputFile.json="$report"
+          node -e '
+            const { numTotalTests, numPassedTests, testResults } = require(process.argv[1]);
+            console.log({ numTotalTests, numPassedTests });
+            const files = testResults.filter(file => file.assertionResults.some(test => test.status === "passed"));
+            if (!(numPassedTests > 0) ||
+                !files.some(file => file.name.includes("/codexAppServer/")) ||
+                !files.some(file => file.name.includes("/cliAi"))) process.exit(1);
+          ' "$report"
+
   electron-native:
     name: Electron native (N-API / release features / MCP)
     needs: [changes]

@@ -490,7 +490,7 @@ test("local CI registry accounts for every hosted Full CI job", async () => {
       !rustSplitJobs.includes(id) &&
       !frontendSplitJobs.includes(id),
   );
-  assert.equal(ordinaryJobs.length, 15);
+  assert.equal(ordinaryJobs.length, 16);
   for (const id of [...productJourneySplitJobs, ...rustSplitJobs, ...frontendSplitJobs]) {
     assert.ok(Object.hasOwn(workflow.jobs, id), id);
   }
@@ -779,7 +779,7 @@ test("quick and full profiles resolve deterministic command plans", async () => 
   );
   assert.deepEqual(
     full.releaseOnlyJobs.map((job) => job.id),
-    ["electron-windows-installer-contract"],
+    ["electron-windows-installer-contract", "electron-macos-codex"],
   );
   assert.deepEqual(quick.coverage, {
     completeness: "complete",

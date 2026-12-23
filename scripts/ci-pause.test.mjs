@@ -796,10 +796,10 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   const value = (expression, inputs, event = "workflow_dispatch", changes = {}) => evaluateIf(expression, { inputs, event, changes });
   const defaults = Object.fromEntries(Object.entries(dispatch).map(([name, input]) => [name, input.default ?? ""]));
   const ordinary = Object.keys(ci.jobs).filter((id) => id !== "canonical" && id !== "existing-os-suitability");
-  // 20 product jobs (`frontend` is an aggregate over frontend-static and
+  // 21 product jobs (`frontend` is an aggregate over frontend-static and
   // frontend-unit), the shared Rust aggregate (the required check name of the
   // three `rust` shards) and the pull-request `changes` job.
-  assert.equal(ordinary.length, 22);
+  assert.equal(ordinary.length, 23);
   const admitted = (inputs, event, changes) => Object.entries(ci.jobs).filter(([, job]) => value(job.if, inputs, event, changes)).map(([id]) => id);
   assert.deepEqual(admitted(defaults), ordinary);
   assert.deepEqual(admitted({ product_journey_mode: "all" }, "workflow_call"), ordinary);
@@ -821,7 +821,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.deepEqual(independent, [
     "quality", "frontend", "frontend-static", "frontend-unit", "lfm-encoder-phase0", "browser", "webgl", "storybook",
     "security", "electron", "electron-windows-installer-contract",
-    "nir1-c-query-worker",
+    "electron-macos-codex", "nir1-c-query-worker",
   ]);
   // Default/reusable callers also reach the deferred jobs: protect all owners.
   for (const id of ordinary) {

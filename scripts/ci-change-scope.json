@@ -96,7 +96,7 @@
         "experiments/lfm25-encoder-phase0/local/**",
         "scripts/local-ci*"
       ],
-      "gatedJobs": ["electron-windows-installer-contract"]
+      "gatedJobs": ["electron-windows-installer-contract", "electron-macos-codex"]
     },
     "browser": {
       "mode": "neutral",
