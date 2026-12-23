@@ -15,6 +15,7 @@ import {
   readCodexPhases,
 } from "./codexReaders.js";
 import { assembleCodexEntry, getCodexEntry } from "./codexEntryTools.js";
+import { createCodexToolExposure } from "./codexToolExposure.js";
 import { createCoreReadDb } from "./readDb.js";
 import { buildReadInputs } from "./readInputs.js";
 
@@ -187,7 +188,7 @@ describe("get_codex_entry の共有 core", () => {
   const after = { type: "text", text: "後" };
   const mention = {
     type: "mention",
-    attrs: { id: "MENTION_ID", label: "ラベル" },
+    attrs: { id: "e-child", label: "ラベル" },
   };
   const ruby = {
     type: "ruby",
@@ -195,20 +196,10 @@ describe("get_codex_entry の共有 core", () => {
   };
 
   it.each([
-    [
-      "言及の表示名を残す",
-      "e-public",
-      [before, mention, after],
-      "前 @ラベル 後",
-    ],
-    ["言及だけでも空にしない", "e-public", [mention], "@ラベル"],
+    ["言及の現在名を残す", "e-public", [before, mention, after], "前 @子 後"],
+    ["言及だけでも空にしない", "e-public", [mention], "@子"],
     ["ルビの親文字を残す", "e-public", [before, ruby, after], "前 親文字 後"],
-    [
-      "released の言及とルビを残す",
-      "e-release",
-      [mention, ruby],
-      "@ラベル 親文字",
-    ],
+    ["released の言及とルビを残す", "e-release", [mention, ruby], "@子 親文字"],
     [
       "名前が空の言及は id で補わない",
       "e-public",
@@ -243,6 +234,152 @@ describe("get_codex_entry の共有 core", () => {
     expect(JSON.stringify(result.content)).not.toContain("MENTION_ID");
   });
 
+  function setMentions(sqlite: DatabaseSync, ...ids: string[]) {
+    const content = ids.map((id) => ({
+      type: "mention",
+      attrs: {
+        kind: "codex",
+        id,
+        label: "旧名",
+        summary: "概要",
+        details: "詳細",
+      },
+    }));
+    sqlite
+      .prepare("UPDATE codex_detail_values SET value = ? WHERE id = 'v-public'")
+      .run(JSON.stringify({ type: "doc", content }));
+  }
+
+  it("同じ作品の言及をまとめて解決し、渡した名前の版と解除の時期を記録する", async () => {
+    const { ctx, sqlite, sent } = harness();
+    sqlite.exec(`
+      INSERT INTO codex_entries (id, project_id, name, context_mode, version)
+        VALUES ('visible', 'p-main', '現在名', 'always', 7),
+               ('foreign', 'p-other', '別作品', 'mentioned', 8),
+               ('deleted', 'p-main', '削除前', 'mentioned', 9);
+      DELETE FROM codex_entries WHERE id = 'deleted';
+    `);
+    setMentions(
+      sqlite,
+      "visible",
+      "e-release",
+      "visible",
+      "foreign",
+      "deleted",
+      "missing",
+    );
+    const exposure = createCodexToolExposure();
+    const result = await getCodexEntry(
+      { ...ctx, exposure },
+      { id: "e-public" },
+      true,
+    );
+    expect(result.content).toMatchObject({
+      details: [{ value: "@現在名 @解除 @現在名" }],
+    });
+    expect(
+      result.sourceBasis?.filter((row) =>
+        ["visible", "e-release", "foreign", "deleted", "missing"].includes(
+          row.sourceId,
+        ),
+      ),
+    ).toEqual([
+      { sourceKind: "codex_entry", sourceId: "visible", version: "7" },
+      { sourceKind: "codex_entry", sourceId: "e-release", version: "0" },
+    ]);
+    expect(exposure.finish()?.exposure).toEqual(
+      expect.arrayContaining([
+        {
+          entryId: "visible",
+          entryVersion: 7,
+          released: false,
+          appliedPhases: [],
+        },
+        {
+          entryId: "e-release",
+          entryVersion: 0,
+          released: true,
+          appliedPhases: [{ phaseId: "ph-release", phaseVersion: 0 }],
+        },
+      ]),
+    );
+    expect(
+      sent.filter(({ params }) => (params as unknown[]).includes("visible")),
+    ).toHaveLength(2);
+    sqlite.exec(
+      "UPDATE codex_entries SET name = '新名', version = 10 WHERE id = 'visible'",
+    );
+    const renamed = await getCodexEntry(ctx, { id: "e-public" });
+    expect(renamed.content).toMatchObject({
+      details: [{ value: "@新名 @解除 @新名" }],
+    });
+  });
+
+  it.each([
+    ["基本設定で非公開", "e-hidden", "n-s2", ""],
+    ["公開する時期の前", "e-release", "n-s1", ""],
+    ["現在の場面で言及を抑制", "target", "n-s2", ""],
+    ["抑制する時期の前", "target", "n-s1", "@登場人物"],
+  ])(
+    "言及の可否を現在の場面で判定する（%s）",
+    async (_, id, scene, expected) => {
+      const { ctx, sqlite } = harness({ scenes: [scene] });
+      sqlite.exec(`
+      INSERT INTO codex_entries (id, project_id, name, context_mode, version)
+        VALUES ('target', 'p-main', '登場人物', 'mentioned', 1);
+      INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, context_mode_override, version)
+        VALUES ('suppress', 'target', 'n-s2', 'suppress', 1);
+    `);
+      setMentions(sqlite, id);
+      const exposure = createCodexToolExposure();
+      const result = await getCodexEntry(
+        { ...ctx, exposure },
+        { id: "e-public" },
+        true,
+      );
+      expect(result.content).toMatchObject({ details: [{ value: expected }] });
+      expect(result.sourceBasis?.some((row) => row.sourceId === id)).toBe(
+        !!expected,
+      );
+      expect(
+        exposure.finish()?.exposure.some((row) => row.entryId === id),
+      ).toBe(!!expected);
+    },
+  );
+
+  it("時期で公開された詳細の言及だけを読み、基本値と対象外の詳細は読まない", async () => {
+    const { ctx, sqlite, sent } = harness();
+    const base = JSON.stringify({
+      type: "doc",
+      content: [{ type: "mention", attrs: { id: "base-only" } }],
+    });
+    sqlite
+      .prepare(
+        "UPDATE codex_detail_values SET value = ? WHERE id = 'v-release-base'",
+      )
+      .run(base);
+    sqlite
+      .prepare(
+        "INSERT INTO codex_phase_detail_overrides VALUES ('ph-release', 'd-private', ?)",
+      )
+      .run(base);
+    sqlite
+      .prepare(
+        "UPDATE codex_phase_detail_overrides SET value = ? WHERE definition_id = 'd-age'",
+      )
+      .run(
+        JSON.stringify({
+          type: "doc",
+          content: [{ type: "mention", attrs: { id: "e-public" } }],
+        }),
+      );
+    const result = await getCodexEntry(ctx, { id: "e-release" }, true);
+    expect(result.content).toMatchObject({ details: [{ value: "@親" }] });
+    expect(
+      sent.some(({ params }) => (params as unknown[]).includes("base-only")),
+    ).toBe(false);
+  });
+
   const nonArrayDoc =
     '{"type":"doc","content":{"type":"paragraph","content":[{"type":"text","text":"本文"}]}}';
   const named = {
@@ -263,19 +400,43 @@ describe("get_codex_entry の共有 core", () => {
     ],
     ["配列でない content の本文を元の値に残す", nonArrayDoc, nonArrayDoc],
     [
-      "単独サロゲートを含む文字と言及の名前を残す",
-      String.raw`{"type":"doc","content":[{"type":"text","text":"a\ud800b"},{"type":"mention","attrs":{"id":"ID1","label":"L"}}]}`,
-      "a\ud800b @L",
+      "単独サロゲートを含む文字と言及の現在名を残す",
+      String.raw`{"type":"doc","content":[{"type":"text","text":"a\ud800b"},{"type":"mention","attrs":{"id":"e-release","label":"L"}}]}`,
+      "a\ud800b @解除",
     ],
     [
-      "言及から名前だけを渡す",
+      "項目以外の言及は渡さない",
       JSON.stringify({ type: "doc", content: [named] }),
-      "@L",
+      "",
     ],
     [
-      "壊れた doc でも言及から名前だけを渡す",
-      JSON.stringify({ type: "doc", content: [null, named] }),
-      "@L",
+      "壊れた doc でも非公開や未解決の言及は渡さない",
+      JSON.stringify({
+        type: "doc",
+        content: [
+          null,
+          named,
+          {
+            type: "mention",
+            attrs: { id: "e-hidden", label: "旧名" },
+            text: "秘密",
+            content: [before],
+          },
+          { type: "mention", attrs: { label: "識別子なし" } },
+        ],
+      }),
+      "",
+    ],
+    ["ルートのない言及は返さない", JSON.stringify([named]), ""],
+    [
+      "文書の種類が欠けても言及は返さない",
+      JSON.stringify({ content: [named] }),
+      "",
+    ],
+    [
+      "途中で切れた言及を生の JSON で返さない",
+      `{"type":"doc","content":[${JSON.stringify(named)}`,
+      "",
     ],
     [
       "属性内だけにある言及を生の JSON で返さない",
@@ -347,7 +508,7 @@ describe("get_codex_entry の共有 core", () => {
       .run(raw);
     const result = await getCodexEntry(ctx, { id: "e-public" });
     expect(JSON.stringify(result.content).includes("MENTION_ID")).toBe(false);
-    expect(result.content).toMatchObject({ details: [{ value: "@ラベル" }] });
+    expect(result.content).toMatchObject({ details: [{ value: "@子" }] });
   });
 
   it("詳細は空の doc だけ空にし、平文・旧 HTML・壊れた値はそのまま返す", async () => {

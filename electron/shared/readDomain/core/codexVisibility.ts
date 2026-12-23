@@ -17,6 +17,7 @@ import {
   type CodexTextForAi,
 } from "../features/codex/context/codexAiVisibility.js";
 import {
+  canIncludeResolvedCodexContext,
   resolveCodexContexts,
   type ResolvableCodexContextEntry,
 } from "../features/codex/context/resolvedCodexContext.js";
@@ -102,13 +103,17 @@ export interface CodexAiVisibilityResult {
   readonly texts: Map<string, CodexTextForAi>;
 }
 
-type VisibilityEntry = ResolvableCodexContextEntry;
+type VisibilityEntry = ResolvableCodexContextEntry & {
+  name?: string;
+  version?: number;
+};
 
 interface CoreResolution
   extends CodexAiVisibilityResult, Pick<ChronicleCodexVisibility, "evidence"> {
   readonly phases: CodexEntryPhase[];
   readonly state?: CorePhaseState;
   readonly decision?: CodexAiVisibility<VisibilityEntry>;
+  readonly entries?: ReadonlyMap<string, VisibilityEntry>;
 }
 
 /**
@@ -121,9 +126,11 @@ interface CoreResolution
 async function resolveCore(
   deps: CoreCodexVisibilityPorts & CodexExposureContext,
   request: CodexAiVisibilityRequest,
-  includeEvidence = false,
+  purpose?: "evidence" | "current-mention",
 ): Promise<CoreResolution> {
   assertCoreProjectId(request.projectId);
+  const includeEvidence = purpose === "evidence";
+  const forMentions = purpose === "current-mention";
   const ids = [...new Set(request.entryIds)];
   const hidden = new Set<string>();
   const texts = new Map<string, CodexTextForAi>();
@@ -136,32 +143,26 @@ async function resolveCore(
   // (DR-MP4-41 (b)); only a live store has one (`getProjectEpoch`, PR-8b).
   const startEpoch = deps.getProjectEpoch?.();
 
-  const found = new Set<string>();
-  const entries: VisibilityEntry[] = [];
+  const entries = new Map<string, VisibilityEntry>();
   for (const chunk of chunks(ids)) {
     const rows = await readCodexVisibilityEntries(
       deps.getDb(),
       request.projectId,
       chunk,
       request.withContent === true,
-      !!deps.exposure || includeEvidence,
+      !!deps.exposure || includeEvidence || forMentions,
+      forMentions,
     );
     deps.exposure?.read(rows);
     evidence?.rows.push(...rows.map(({ id, version }) => ({ id, version })));
     for (const row of rows) {
-      found.add(row.id);
-      entries.push({
-        id: row.id,
-        summary: row.summary,
-        contextMode: row.contextMode,
-        content: "content" in row ? (row.content ?? "") : "",
-      });
+      entries.set(row.id, { ...row, content: row.content ?? "" });
     }
   }
-  for (const id of ids) if (!found.has(id)) hidden.add(id);
-  if (entries.length === 0) return { hidden, texts, phases, evidence };
+  for (const id of ids) if (!entries.has(id)) hidden.add(id);
+  if (entries.size === 0) return { hidden, texts, phases, evidence };
 
-  for (const chunk of chunks(entries.map((entry) => entry.id))) {
+  for (const chunk of chunks([...entries.keys()])) {
     phases.push(...(await deps.codex.listPhases(chunk)));
   }
   const state = deps.getPhaseState();
@@ -176,17 +177,47 @@ async function resolveCore(
     );
   }
   const decision = decideCodexAiVisibility({
-    entries,
+    entries: [...entries.values()],
     phases,
     sceneId: request.sceneId,
     sceneTimeIndex: state.sceneTimeIndex,
     resolutionMode: state.resolutionMode,
     includeExposure: !!deps.exposure || includeEvidence,
   });
-  deps.exposure?.visible(decision.texts, phases);
   for (const id of decision.hidden) hidden.add(id);
-  for (const [id, text] of decision.texts) texts.set(id, text);
-  return { hidden, texts, phases, state, decision, evidence };
+  for (const [id, text] of decision.texts) {
+    if (
+      forMentions &&
+      !canIncludeResolvedCodexContext(text.mode, "current-mention")
+    ) {
+      hidden.add(id);
+    } else {
+      texts.set(id, text);
+    }
+  }
+  deps.exposure?.visible(texts, phases);
+  return { hidden, texts, phases, state, decision, evidence, entries };
+}
+
+/** 名前と版は可視判定と同じ行から取り、言及先の本文や詳細は読まない。 */
+export async function resolveCodexMentions(
+  deps: CoreCodexVisibilityPorts & CodexExposureContext,
+  request: Omit<CodexAiVisibilityRequest, "withContent">,
+) {
+  const { entries, texts } = await resolveCore(
+    deps,
+    request,
+    "current-mention",
+  );
+  const names = new Map<string, string>();
+  const sources: { id: string; version?: number }[] = [];
+  for (const id of request.entryIds) {
+    const row = entries?.get(id);
+    if (!texts.has(id) || !row?.name) continue;
+    names.set(id, row.name);
+    sources.push({ id, version: row.version });
+  }
+  return { names, sources };
 }
 
 /** Codex の可視性を共有 core で解決する。既存 caller の結果と順序は変えない。 */
@@ -275,7 +306,7 @@ export async function listHiddenCodexIdsWithEvidence(
   deps: CoreCodexVisibilityPorts,
   request: Omit<CodexAiVisibilityRequest, "withContent">,
 ): Promise<ChronicleCodexVisibility> {
-  const { hidden, evidence } = await resolveCore(deps, request, true);
+  const { hidden, evidence } = await resolveCore(deps, request, "evidence");
   return { hidden, evidence };
 }
 

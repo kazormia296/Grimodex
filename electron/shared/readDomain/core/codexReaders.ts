@@ -25,6 +25,7 @@ import {
 /** A row of the entries select. `content` is there only when it was asked for. */
 export type CodexVisibilityEntryRow = {
   id: string;
+  name?: string;
   summary: string | null;
   contextMode: string;
   version?: number;
@@ -43,12 +44,14 @@ export async function readCodexVisibilityEntries(
   ids: readonly string[],
   withContent: boolean,
   withVersion?: boolean,
+  withName?: boolean,
 ): Promise<CodexVisibilityEntryRow[]> {
   const baseColumns = {
     id: codexEntries.id,
     summary: codexEntries.summary,
     contextMode: codexEntries.contextMode,
     ...(withVersion && { version: codexEntries.version }),
+    ...(withName && { name: codexEntries.name }),
   };
   return db
     .select(

@@ -11,10 +11,15 @@ import {
 } from "../db/schema.js";
 import type { CodexTextForAi } from "../features/codex/context/codexAiVisibility.js";
 import {
+  collectMentionIds,
+  mentionText,
+} from "../features/codex/mentionText.js";
+import {
   codexToolRow,
   dropHiddenCodexRows,
   resolveCodexAiVisibility,
   resolveCodexAiVisibilityWithDetails,
+  resolveCodexMentions,
   type CodexExposureContext,
 } from "./codexVisibility.js";
 import { requireCoreProjectId } from "./readContext.js";
@@ -49,23 +54,25 @@ function entryNotFound(): CoreToolResult {
 type DetailNode = {
   type?: unknown;
   text?: unknown;
-  attrs?: { label?: unknown; base?: unknown } | null;
+  attrs?: { base?: unknown } | null;
   content?: unknown;
 };
 
-function mentionText(label: unknown): string {
-  return typeof label === "string" && label ? `@${label}` : "";
-}
+type DetailMentions = {
+  docs: ReadonlyMap<string, DetailNode | string>;
+  names: ReadonlyMap<string, string>;
+  sources: readonly { id: string; version?: number }[];
+};
 
 // 生の JSON に戻す前は、表示対象外の属性や配列でない content も調べる。
-function hasDetailAtom(doc: DetailNode): boolean {
+function hasDetailAtom(doc: DetailNode, includeRuby = true): boolean {
   const stack: unknown[] = [doc];
   while (stack.length) {
     const value = stack.pop();
     if (value === null || typeof value !== "object") continue;
     if (
       "type" in value &&
-      (value.type === "mention" || value.type === "ruby")
+      (value.type === "mention" || (includeRuby && value.type === "ruby"))
     ) {
       return true;
     }
@@ -75,7 +82,7 @@ function hasDetailAtom(doc: DetailNode): boolean {
 }
 
 // 深い doc を再帰的な JSON.stringify や抽出器に渡さず、表示順の text だけにする。
-function detailTextNodes(doc: DetailNode) {
+function detailTextNodes(doc: DetailNode, names: ReadonlyMap<string, string>) {
   const stack: (DetailNode | null)[] = [doc];
   const content: { type: "text"; text: string }[] = [];
   const loneSurrogate = /[\uD800-\uDFFF]/u;
@@ -88,7 +95,7 @@ function detailTextNodes(doc: DetailNode) {
     }
     let text = node.text;
     if (node.type === "mention") {
-      text = mentionText(node.attrs?.label);
+      text = mentionText(node.attrs, names);
     } else if (node.type === "ruby") {
       text = node.attrs?.base;
     } else if (Array.isArray(node.content)) {
@@ -105,21 +112,35 @@ function detailTextNodes(doc: DetailNode) {
   return { content, malformed };
 }
 
+function parseDetail(raw: string): DetailNode | string {
+  if (!/^\s*[[{]/u.test(raw)) return raw;
+  try {
+    // reviver も深い入れ子で再帰するため、復号後に走査する。
+    const doc = JSON.parse(raw) as DetailNode;
+    if (doc.type === "doc") return doc;
+    return hasDetailAtom(doc, false) ? "" : raw;
+  } catch {
+    // 復号できない言及を属性ごと返さない。ノード名の Unicode エスケープも対象。
+    return /mention|\\u00/u.test(raw) ? "" : raw;
+  }
+}
+
 function detailValueText(
   raw: string,
   ctx: Pick<CoreCodexEntryContext, "extractPlainText">,
+  mentions?: DetailMentions,
 ): string {
-  if (!raw.trim().startsWith("{")) return raw;
-  let doc: DetailNode | undefined;
+  const doc = mentions?.docs.get(raw) ?? parseDetail(raw);
+  if (typeof doc === "string") return doc;
   try {
-    // reviver も深い入れ子で再帰するため、復号後に走査する。
-    doc = JSON.parse(raw) as DetailNode;
-    if (doc.type !== "doc") return raw;
-    const { content, malformed } = detailTextNodes(doc);
+    const { content, malformed } = detailTextNodes(
+      doc,
+      mentions?.names ?? new Map(),
+    );
     if (malformed && !hasDetailAtom(doc)) return raw;
     return ctx.extractPlainText(JSON.stringify({ type: "doc", content }));
   } catch {
-    return doc && hasDetailAtom(doc) ? "" : raw;
+    return hasDetailAtom(doc) ? "" : raw;
   }
 }
 
@@ -132,6 +153,7 @@ export function assembleCodexEntry(
   children: readonly CodexEntryChild[],
   ctx: Pick<CoreCodexEntryContext, "countTokens" | "extractPlainText">,
   includeSourceBasis = false,
+  mentions?: DetailMentions,
 ): CoreToolResult {
   if (!text) return entryNotFound();
   if (text.released && !text.detailValues) {
@@ -163,7 +185,7 @@ export function assembleCodexEntry(
         const raw = text.detailValues!.get(definition.id);
         return {
           field: definition.name,
-          value: raw == null ? null : detailValueText(raw, ctx),
+          value: raw == null ? null : detailValueText(raw, ctx, mentions),
         };
       }
       const value = values.find(
@@ -172,7 +194,10 @@ export function assembleCodexEntry(
       if (value) recordSource("codex_detail_value", value);
       return {
         field: definition.name,
-        value: value?.value == null ? null : detailValueText(value.value, ctx),
+        value:
+          value?.value == null
+            ? null
+            : detailValueText(value.value, ctx, mentions),
       };
     });
   const result = {
@@ -193,6 +218,12 @@ export function assembleCodexEntry(
       };
     }),
   };
+  if (sourceBasis && mentions?.sources.length) {
+    const recorded = new Set([entry.id, ...children.map((child) => child.id)]);
+    for (const source of mentions.sources) {
+      if (!recorded.has(source.id)) recordSource("codex_entry", source);
+    }
+  }
   const json = JSON.stringify(result);
   return {
     name: "get_codex_entry",
@@ -262,16 +293,23 @@ export async function getCodexEntry(
         : eq(codexDetailValues.entryId, id),
     );
   const references = new Map<string, string>();
+  const docs = new Map<string, DetailNode | string>();
+  const mentionIds = new Set<string>();
   for (const definition of definitions) {
-    if (
-      !definition.includeInContext ||
-      definition.fieldType !== "codex_reference"
-    )
-      continue;
-    const target = text.released
+    if (!definition.includeInContext) continue;
+    const raw = text.released
       ? text.detailValues?.get(definition.id)
       : values.find((value) => value.definitionId === definition.id)?.value;
-    if (target != null) references.set(definition.id, target);
+    if (raw == null) continue;
+    if (definition.fieldType === "codex_reference") {
+      references.set(definition.id, raw);
+    } else if (!docs.has(raw)) {
+      const doc = parseDetail(raw);
+      docs.set(raw, doc);
+      if (typeof doc !== "string") {
+        for (const id of collectMentionIds(doc)) mentionIds.add(id);
+      }
+    }
   }
   const { texts: visibleReferences } = await resolveCodexAiVisibility(ctx, {
     entryIds: [...new Set(references.values())],
@@ -282,6 +320,11 @@ export async function getCodexEntry(
     if (definition.fieldType !== "codex_reference") return true;
     const target = references.get(definition.id);
     return target !== undefined && visibleReferences.has(target);
+  });
+  const mentions = await resolveCodexMentions(ctx, {
+    entryIds: [...mentionIds],
+    projectId,
+    sceneId,
   });
   const childRows = await db
     .select({
@@ -311,5 +354,6 @@ export async function getCodexEntry(
     children,
     ctx,
     includeSourceBasis,
+    { docs, ...mentions },
   );
 }
