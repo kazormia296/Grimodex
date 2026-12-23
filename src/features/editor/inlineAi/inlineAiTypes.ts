@@ -1,5 +1,7 @@
 export type InlineAiStatus = "idle" | "generating" | "diffShown" | "error";
 export type InlineAiMode = "insert" | "replace";
+/** 失敗の種類。文言の一致ではなく、停止の原因の型で表示を分ける。 */
+export type InlineAiErrorKind = "ai-visibility-unconfirmed";
 
 export interface InlineAiCommand {
   id: string;
@@ -49,6 +51,8 @@ export interface InlineAiState {
   /** Absolute range of generated text in the doc (set after insertion) */
   generatedRange: { from: number; to: number } | null;
   error: string | null;
+  /** error の種類。種類が無い失敗（提供元の失敗など）は null。 */
+  errorKind: InlineAiErrorKind | null;
   model: string | null;
   stagingId: string | null;
   /** Projection token captured when this session started. */

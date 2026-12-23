@@ -2407,6 +2407,142 @@ describe("応答に添える道具の許可", () => {
   });
 });
 
+describe("承認の許可期限", () => {
+  const call = {
+    senderId: 724,
+    projectId: "p1",
+    toolName: "create_foreshadow",
+    toolCallId: "call-1",
+    executionId: "execution-1",
+    chatMessageId: "message-1",
+    model: "gpt-test",
+    modelInput: { title: "Clue" },
+  };
+  const canonicalInputDigest = agentToolInputDigest(
+    call.toolName,
+    call.modelInput,
+  )!;
+  function prepare() {
+    const prepared = prepareAgentAuthorityCapability({
+      ...call,
+      canonicalInputDigest,
+      ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+      origin: "approval-exchange",
+      approvedTarget: { baseVersions: null, expected: null },
+    });
+    if (!prepared) throw new Error("Expected a prepared capability");
+    return prepared;
+  }
+  function consume(grant: AgentAuthorityCapabilityGrant) {
+    return consumeAgentAuthorityCapability(
+      "agent_foreshadow_create",
+      agentCapabilityPayload(
+        { ...grant, requestId: agentAuthorityRequestId(call) },
+        { ...call.modelInput, foreshadowId: grant.expectedEntityId },
+      ),
+      call.senderId,
+    );
+  }
+
+  it.each([999, 1_000])("残り 1 秒の許可を %i ms 後に使う", (elapsed) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const prepared = prepare();
+    prepared.activate(undefined, 1_000);
+    vi.setSystemTime(Date.now() + elapsed);
+    expect(consume(prepared.grant) !== null).toBe(elapsed < 1_000);
+  });
+
+  it.each([0, -1, 0.5, NaN, Infinity, 60_001])(
+    "無効な残り時間 %s では許可を登録しない",
+    (ttlMs) => {
+      const prepared = prepare();
+      expect(() => prepared.activate(undefined, ttlMs)).toThrow(
+        "Invalid capability TTL",
+      );
+      expect(consume(prepared.grant)).toBeNull();
+    },
+  );
+
+  it.each([59_999, 60_000])(
+    "記録に 40 秒かけて受理後 %i ms に書込みの許可を使う",
+    async (elapsed) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const port = new FakeAgentRunApprovalPort();
+      const runId = "run-expiry";
+      port.createRunningRun(runId);
+      await port.appendToolCalls(runId, [
+        {
+          ...call,
+          name: call.toolName,
+          canonicalArgs: call.modelInput,
+          argsDigest: canonicalInputDigest,
+          mainOwnedProvenanceId: "",
+          capabilityState: "not_issued",
+          executionState: "pending",
+        },
+      ]);
+      const interactionId = "approval-expiry";
+      const onPending = vi.fn();
+      const exchange = createMainAgentApprovalExchange(
+        {
+          projectId: call.projectId,
+          sender: { id: call.senderId, isDestroyed: () => false },
+          backend: { dbExecute: async () => policyRow(true, true) },
+          identity: {
+            senderId: call.senderId,
+            profileId: "profile",
+            callerId: "caller",
+            callerEpoch: 1,
+            workspaceId: "workspace",
+            sessionId: "session",
+          },
+          profile: {
+            isIssuedCallerIdentity: () => true,
+            restricted: false,
+            activating: false,
+            unavailable: false,
+          },
+        },
+        {
+          port,
+          onPending,
+          setTimer: () => () => {},
+          newId: () => interactionId,
+        },
+      );
+      const approve = await exchange.observeResponse(call);
+      if (!approve) throw new Error("Expected an observed target");
+      const controller = new AbortController();
+      const pending = approve(
+        { runId, transact: (op) => op(port.readRun(runId).version) },
+        controller.signal,
+      );
+      try {
+        await vi.waitFor(() => expect(onPending).toHaveBeenCalledOnce());
+        const update = port.updateToolCall.bind(port);
+        vi.spyOn(port, "updateToolCall").mockImplementation(
+          (id, key, patch) => {
+            if (patch.capabilityState === "issued")
+              vi.setSystemTime(Date.now() + 40_000);
+            return update(id, key, patch);
+          },
+        );
+        const acceptedAt = Date.now();
+        expect(
+          exchange.resolve({ ...call, interactionId, decision: "approved" }),
+        ).toBe("accepted");
+        const result = await pending;
+        if (result.kind !== "approved") throw new Error("Expected approval");
+        expect(Date.now()).toBe(acceptedAt + 40_000);
+        vi.setSystemTime(acceptedAt + elapsed);
+        expect(consume(result.grant) !== null).toBe(elapsed < 60_000);
+      } finally {
+        controller.abort();
+      }
+    },
+  );
+});
+
 describe("Agent approval capability exchange helpers", () => {
   it.each([
     ["structureWrite", null, false],
@@ -3323,7 +3459,11 @@ describe("Agent approval capability exchange helpers", () => {
             expected: approvedTarget.expected,
           },
         });
-        return prepared;
+        if (!prepared) return null;
+        return {
+          ...prepared,
+          activate: (ttlMs: number) => prepared.activate(undefined, ttlMs),
+        };
       },
       onPending: () => {},
       setTimer: () => () => {},
@@ -3413,7 +3553,11 @@ describe("Agent approval capability exchange helpers", () => {
             expected: approvedTarget.expected,
           },
         });
-        return prepared;
+        if (!prepared) return null;
+        return {
+          ...prepared,
+          activate: (ttlMs: number) => prepared.activate(undefined, ttlMs),
+        };
       },
       onPending: () => {},
       setTimer: () => () => {},

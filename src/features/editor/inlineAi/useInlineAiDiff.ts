@@ -23,6 +23,7 @@ import {
   assertInlineAiNoteCanSend,
   assertInlineAiPhaseBodyCanSend,
   InlineAiPhaseBodyBlockedError,
+  isAiVisibilityUnconfirmed,
 } from "./inlineAiPhaseBody";
 import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -784,7 +785,14 @@ export function useInlineAiDiff(
         if (!isProjectionWritable(projection)) {
           rollback(sessionId);
         } else {
-          useInlineAiStore.getState().setError(msg);
+          useInlineAiStore
+            .getState()
+            .setError(
+              msg,
+              isAiVisibilityUnconfirmed(err)
+                ? "ai-visibility-unconfirmed"
+                : null,
+            );
         }
       }
     },

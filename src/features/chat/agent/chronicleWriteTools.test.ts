@@ -1,4 +1,6 @@
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "@/../electron/shared/agentRunFixedTextLocales";
+import i18next from "@/lib/i18n";
 import { IpcInvokeError } from "@/lib/tauri";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
@@ -282,17 +284,30 @@ describe("update/delete", () => {
       }),
     ],
     ["接頭辞付き", new Error(`agent_event_delete: ${denial}`)],
-  ])("delete_event は明かす場面の削除拒否を案内する: %s", async (_, error) => {
+  ])("delete_event の削除の断りは固定の文を返す: %s", async (_, error) => {
+    await i18next.changeLanguage("ja");
     m.agentDeleteEvent.mockRejectedValueOnce(error);
     const result = await deleteEventTool({ eventId: "e1" }, "delete-request");
-    const message =
-      "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen.";
+    const message = AGENT_RUN_FIXED_TEXT_LOCALES.ja.executionFailed;
     expect(result).toMatchObject({
       error: message,
       summary: message,
       content: null,
     });
   });
+
+  it.each(["ja", "en"] as const)(
+    "delete_event の書込みの断りは固定の文を返す: %s",
+    async (language) => {
+      await i18next.changeLanguage(language);
+      m.agentDeleteEvent.mockRejectedValueOnce(
+        new Error("NEX_FIELD_AUTHORITY_DENIED: denied"),
+      );
+      const result = await deleteEventTool({ eventId: "e1" }, "delete-request");
+      const message = AGENT_RUN_FIXED_TEXT_LOCALES[language].executionFailed;
+      expect(result).toMatchObject({ error: message, summary: message });
+    },
+  );
 
   it("delete_event は版の競合の文をそのまま返す", async () => {
     m.agentDeleteEvent.mockRejectedValueOnce(new Error("version conflict"));

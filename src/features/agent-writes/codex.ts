@@ -50,6 +50,7 @@ export interface AgentCodexCreateInput {
 }
 
 export interface TrackedWriteOpts {
+  turnGuard?: { shouldAbort(): boolean; assertCurrent(): void };
   /** undo_journal/change-event に記録する書き込み面。 */
   surface?: string;
   /** AI policy gate を UI の手動編集経路では省略する。 */
@@ -307,6 +308,64 @@ export async function projectCodexWrite(
   return returnable ? entry : undefined;
 }
 
+const TURN_STOPPED = Symbol("turn-stopped");
+
+function dispatchGuard(turn: TrackedWriteOpts["turnGuard"]) {
+  if (!turn) return;
+  let stopped: { error: unknown } | undefined;
+  return {
+    allow() {
+      try {
+        if (!turn.shouldAbort()) return true;
+        turn.assertCurrent();
+      } catch (error) {
+        stopped = { error };
+      }
+      return false;
+    },
+    cancelledValue: TURN_STOPPED,
+    failure: () =>
+      stopped
+        ? stopped.error
+        : new Error("agent tool mutation authority changed"),
+  } as const;
+}
+
+type WriteOutcome = CodexWriteResult | CodexWriteCommit | typeof TURN_STOPPED;
+
+async function runCodexWrite(
+  projectId: string,
+  bodyEntryId: string | undefined,
+  write: () => Promise<WriteOutcome>,
+  guard: ReturnType<typeof dispatchGuard>,
+) {
+  const options = guard
+    ? { didCommit: (value: WriteOutcome) => value !== TURN_STOPPED }
+    : undefined;
+  const outcome =
+    bodyEntryId !== undefined
+      ? await runOrdinaryTimelapseBodyReplacement(
+          {
+            projectId,
+            documentIdentity: {
+              projectId,
+              domain: "codex",
+              entityType: "codex_entry",
+              entityId: bodyEntryId,
+            },
+          },
+          { commit: write, project: async (entry) => entry, ...options },
+        )
+      : await runOrdinaryTimelapseMutation(
+          projectId,
+          write,
+          ...(options ? [options] : []),
+        );
+  // 静止処理の待つ書込みは正常に終え、停止の例外は道具だけに返す。
+  if (outcome === TURN_STOPPED) throw guard!.failure();
+  return outcome;
+}
+
 export function agentCreateCodexEntry(
   input: AgentCodexCreateInput,
   chatMessageId?: string | null,
@@ -360,9 +419,10 @@ export async function agentCreateCodexEntry(
     writeOpts,
   );
 
-  const write = async () => {
+  const guard = dispatchGuard(writeOpts?.turnGuard);
+  const write = async (): Promise<WriteOutcome> => {
     const authority = captureMutationAuthority(projectId, getCurrentProjectId);
-    const result = await invoke<AgentWriteResult>("agent_codex_create", {
+    const args = {
       payload: {
         ...writeContext,
         canonicalPayload: {
@@ -388,7 +448,13 @@ export async function agentCreateCodexEntry(
         traceId: input.traceId ?? null,
         authorshipSpans,
       },
-    });
+    };
+    const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+      "agent_codex_create",
+      args,
+      ...(guard ? [guard] : []),
+    );
+    if (result === TURN_STOPPED) return result;
 
     const entry = await projectCodexWrite(
       "create_codex_entry",
@@ -413,21 +479,12 @@ export async function agentCreateCodexEntry(
       }
     );
   };
-  if (input.content !== undefined) {
-    return runOrdinaryTimelapseBodyReplacement(
-      {
-        projectId,
-        documentIdentity: {
-          projectId,
-          domain: "codex",
-          entityType: "codex_entry",
-          entityId: entryId,
-        },
-      },
-      { commit: write, project: async (entry) => entry },
-    );
-  }
-  return runOrdinaryTimelapseMutation(projectId, write);
+  return runCodexWrite(
+    projectId,
+    input.content !== undefined ? entryId : undefined,
+    write,
+    guard,
+  );
 }
 
 type CodexUpdateOptions = {
@@ -493,7 +550,8 @@ export async function agentUpdateCodexEntry(
     options?.writeOpts,
   );
 
-  const write = async () => {
+  const guard = dispatchGuard(options?.writeOpts?.turnGuard);
+  const write = async (): Promise<WriteOutcome> => {
     const before = useCodexStore
       .getState()
       .entries.find((e) => e.id === input.entryId);
@@ -501,7 +559,7 @@ export async function agentUpdateCodexEntry(
       throw new Error(`Codex entry ${input.entryId} not found`);
     }
     const authority = captureMutationAuthority(projectId, getCurrentProjectId);
-    const result = await invoke<AgentWriteResult>("agent_codex_update", {
+    const args = {
       payload: {
         ...writeContext,
         canonicalPayload: {
@@ -566,7 +624,13 @@ export async function agentUpdateCodexEntry(
           ? spanLanes(authorshipSpans)
           : null,
       },
-    });
+    };
+    const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+      "agent_codex_update",
+      args,
+      ...(guard ? [guard] : []),
+    );
+    if (result === TURN_STOPPED) return result;
     const entry = await projectCodexWrite(
       "update_codex_entry",
       projectId,
@@ -590,19 +654,10 @@ export async function agentUpdateCodexEntry(
       }
     );
   };
-  if (input.content !== undefined) {
-    return runOrdinaryTimelapseBodyReplacement(
-      {
-        projectId,
-        documentIdentity: {
-          projectId,
-          domain: "codex",
-          entityType: "codex_entry",
-          entityId: input.entryId,
-        },
-      },
-      { commit: write, project: async (entry) => entry },
-    );
-  }
-  return runOrdinaryTimelapseMutation(projectId, write);
+  return runCodexWrite(
+    projectId,
+    input.content !== undefined ? input.entryId : undefined,
+    write,
+    guard,
+  );
 }
