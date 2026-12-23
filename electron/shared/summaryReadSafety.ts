@@ -1,3 +1,51 @@
+import { isSummaryDocument, summaryPlain } from "./summaryDocument.js";
+
+export function summaryForAi(stored: string | null): {
+  text: string | null;
+  unreadable: boolean;
+} {
+  if (stored === null) return { text: null, unreadable: false };
+  if (!isReadableStoredSummary(stored) || hasLoneSurrogate(stored)) {
+    return { text: null, unreadable: true };
+  }
+  return { text: summaryPlain(stored), unreadable: false };
+}
+
+// 重複キーの先の値も含め、エスケープされたバックスラッシュと正しい対を除いて調べる。
+function hasLoneSurrogate(stored: string): boolean {
+  const surrogate = /\\ud[89a-f][\da-f]{2}/iu;
+  return (
+    surrogate.test(stored) &&
+    isSummaryDocument(stored) &&
+    surrogate.test(
+      stored.replace(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}/giu, " "),
+    )
+  );
+}
+
+export function unreadableSummaryMark(lang?: string | null): string {
+  return lang?.startsWith("en")
+    ? "(summary exists but cannot be read)"
+    : "（概要はあるが、読めない）";
+}
+
+export function summaryLineForAi(
+  entry: { id: string; summary: string | null },
+  lang: string | null | undefined,
+  resolved?: ReadonlyMap<string, string | null>,
+  unreadable?: ReadonlySet<string>,
+): string {
+  if (resolved?.has(entry.id)) {
+    return unreadable?.has(entry.id)
+      ? unreadableSummaryMark(lang)
+      : (resolved.get(entry.id)?.trim() ?? "");
+  }
+  const value = summaryForAi(entry.summary);
+  return value.unreadable
+    ? unreadableSummaryMark(lang)
+    : (value.text?.trim() ?? "");
+}
+
 export function isReadableStoredSummary(
   stored: string | null | undefined,
 ): boolean {

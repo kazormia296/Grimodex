@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { readableSummaries } from "@/../electron/shared/summaryTestCases";
+import {
+  readableSummaries,
+  unreadableSummary,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 // ---------------------------------------------------------------------------
@@ -365,6 +368,50 @@ describe("buildMultiPayload", () => {
       );
     },
   );
+
+  it("整合性の読めない概要は null と印にし、本文は保つ", async () => {
+    await mockWithRealPhaseResolver();
+    mockConsistencyDb({
+      ...baseCodex,
+      summary: unreadableSummary,
+      content: "BODY-7Q2-DETAIL",
+    });
+    const result = await buildConsistencyPayload("proj-1", "scene-1", "model");
+    expect(JSON.parse(result.codexPayloadJson)).toStrictEqual([
+      {
+        ...baseCodexPayload[0],
+        summary: null,
+        summary_unreadable: true,
+        content_plain: "BODY-7Q2-DETAIL",
+      },
+    ]);
+  });
+
+  it("整合性の印を JSON 全体の上限に数える", async () => {
+    await mockWithRealPhaseResolver();
+    const row = {
+      ...baseCodex,
+      summary: unreadableSummary,
+      content: "x".repeat(4096),
+    };
+    mockConsistencyDb(
+      row,
+      [],
+      "{}",
+      Array.from({ length: 6 }, (_, i) => ({ ...row, id: `other-${i}` })),
+    );
+    const { codexPayload, codexPayloadJson } = await buildConsistencyPayload(
+      "proj-1",
+      "scene-1",
+      "model",
+    );
+    expect(codexPayload).toHaveLength(6);
+    expect(codexPayloadJson.length).toBeLessThanOrEqual(24000);
+    expect(codexPayloadJson.match(/"summary_unreadable":true/gu)).toHaveLength(
+      6,
+    );
+    expect(codexPayloadJson).not.toMatch(/TEXT-|-TAIL|EXTRA-|-META/u);
+  });
 
   it.each(readableSummaries)(
     "整合性の概要 JSON: $name",

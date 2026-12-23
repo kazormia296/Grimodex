@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { assert, expect, it } from "vitest";
 import { summaryPlain } from "./summaryDocument.js";
-import { isReadableStoredSummary } from "./summaryReadSafety.js";
+import { isReadableStoredSummary, summaryForAi } from "./summaryReadSafety.js";
 
 const fixture = new URL(
   "../../src-tauri/crates/grimodex-core/tests/fixtures/summary_read_safety.json",
@@ -43,6 +43,16 @@ it("重複キーの末尾を用いた平文化と可読性", () => {
     expect(isReadableStoredSummary(doc)).toBe(true);
   }
 });
+
+it.each([...aiCases, ...cases])(
+  "AI へ渡す概要と可読性: $name",
+  ({ stored, readable }) => {
+    expect(summaryForAi(stored)).toStrictEqual({
+      text: readable && stored !== null ? summaryPlain(stored) : null,
+      unreadable: !readable,
+    });
+  },
+);
 
 it.each(cases)(
   "保存済みの概要の可読性を判定する: $name",

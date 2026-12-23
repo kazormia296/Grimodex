@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Node } from "@xyflow/react";
-import { readableSummaries } from "@/../electron/shared/summaryTestCases";
+import {
+  readableSummaries,
+  unreadableSummary,
+  unreadableMark,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import {
@@ -283,6 +287,18 @@ describe("fetchActiveSessionSpotlight（今の形）", () => {
       await fetchActiveSessionSpotlight(),
     ].map((rows) => JSON.stringify(rows));
   }
+
+  it("構造図の読めない概要は種と pin に印だけを載せる", async () => {
+    const expected = JSON.stringify([
+      {
+        type: "codex",
+        title: "name-a",
+        body: unreadableMark,
+        codexEntryId: "a",
+      },
+    ]);
+    expect(await seedAndPin(unreadableSummary)).toEqual([expected, expected]);
+  });
 
   it.each(readableSummaries)(
     "構造図の種と pin: $name",

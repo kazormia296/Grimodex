@@ -208,6 +208,7 @@ export interface CodexPayloadEntry {
   name: string;
   type: string;
   summary: string | null;
+  summary_unreadable?: true;
   /** PM JSON converted to plain text via phaseResolver */
   content_plain: string;
   /** Detail values where includeInContext=1 */

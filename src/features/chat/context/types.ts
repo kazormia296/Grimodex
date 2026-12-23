@@ -1,16 +1,31 @@
+import { unreadableSummaryMark } from "@/../electron/shared/summaryReadSafety";
 import type { ContextItem, ContextPlan } from "@/features/ai-context/types";
 import type {
+  BuildSystemPromptInput,
   CodexContext,
   NoteContext,
   PinnedSnippetContext,
   PinnedStickyContext,
 } from "../contextBuilder";
 
-/** L4 の概要行と、その項目の参照ピルが表示する同じ平文。 */
-export function codexContextSummary(entry: CodexContext): string {
-  return entry.relationVia
-    ? ""
-    : entry.summary.trim() || entry.contentFallback || "";
+/** 参照ピルでは平文、AI の概要行では指定言語の印を使う。 */
+export function codexContextSummary(
+  entry: CodexContext,
+  promptLang?: string,
+): string {
+  if (entry.relationVia) return "";
+  if (promptLang !== undefined && entry.summaryUnreadable)
+    return unreadableSummaryMark(promptLang);
+  return entry.summary.trim() || entry.contentFallback || "";
+}
+
+/** L3 は先頭を削って末尾を残す。参照タブの印だけが途中から残ったら、その断片を除く。 */
+export function trimActiveTabMark(
+  text: string,
+  tab: BuildSystemPromptInput["activeTabContent"],
+): string {
+  if (!tab?.summaryUnreadable || text.endsWith(tab.content)) return text;
+  return text.slice(0, text.lastIndexOf("\n") + 1);
 }
 
 export type ChatContextPayload =

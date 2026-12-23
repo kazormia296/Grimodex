@@ -4,7 +4,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { getProject } from "@/features/project/api";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import { summaryLineForAi } from "@/../electron/shared/summaryReadSafety";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 // NOTE: findBeatById must come from "./insertBeatStream" — generateBeatOnce's
 // tests mock that module and assert the call goes through the mock.
@@ -51,6 +51,8 @@ export function buildBeatCodexSummaries(
   entries: ReadonlyArray<{ id: string; name: string; summary: string | null }>,
   /** Phase 解決後の要約（id 単位）。あれば entries の base の要約より優先する。 */
   resolvedSummaries?: ReadonlyMap<string, string | null>,
+  unreadable?: ReadonlySet<string>,
+  lang?: string,
 ): string {
   if (matchedIds.length === 0) return "";
   const idSet = new Set(matchedIds);
@@ -58,11 +60,12 @@ export function buildBeatCodexSummaries(
   let total = 0;
   for (const entry of entries) {
     if (!idSet.has(entry.id)) continue;
-    const summary = (
-      resolvedSummaries?.has(entry.id)
-        ? (resolvedSummaries.get(entry.id) ?? "")
-        : summaryPlain(entry.summary ?? "")
-    ).trim();
+    const summary = summaryLineForAi(
+      entry,
+      lang,
+      resolvedSummaries,
+      unreadable,
+    );
     if (!summary) continue;
     const line = `- ${entry.name}: ${summary}`;
     if (total + line.length + 1 > CODEX_SUMMARIES_LIMIT) break;
@@ -146,6 +149,8 @@ export async function buildBeatContextForGeneration(
     visible.ids,
     codexEntries ?? [],
     visible.summaries,
+    visible.unreadable,
+    lang,
   );
 
   let povName: string | null = null;

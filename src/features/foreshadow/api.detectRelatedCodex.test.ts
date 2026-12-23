@@ -1,7 +1,11 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntry } from "@/features/codex/api";
-import { readableSummaries } from "@/../electron/shared/summaryTestCases";
+import {
+  readableSummaries,
+  unreadableSummary,
+  unreadableMark,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 vi.mock("@/features/chat/chatApi", () => ({
@@ -295,6 +299,28 @@ describe("detectRelatedCodex", () => {
         expect(prompt).toContain("- 項目: テストの概要");
         expect(prompt).not.toContain('"content":');
         expect(prompt).not.toContain("秘匿");
+      },
+    );
+
+    it.each([true, false])(
+      "伏線の読めない概要を印にする 公開=%s",
+      async (released) => {
+        setEntries([
+          makeEntry({
+            contextMode: released ? "hidden" : "mentioned",
+            summary: released ? "基本" : unreadableSummary,
+          }),
+        ]);
+        if (released)
+          h.phases = [
+            phase("c-1", {
+              summaryOverride: unreadableSummary,
+              contextModeOverride: "mentioned",
+            }),
+          ];
+        expect(
+          await detectRelatedCodex("朱音", { sceneIds: ["scene-2"] }),
+        ).toStrictEqual([{ id: "c-1", name: "朱音", summary: unreadableMark }]);
       },
     );
 

@@ -21,7 +21,11 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import type { CodexEntry } from "@/features/codex/api";
-import { readableSummaries } from "@/../electron/shared/summaryTestCases";
+import {
+  readableSummaries,
+  unreadableMark,
+  unreadableSummary,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   buildBeatCodexSummaries,
@@ -188,6 +192,11 @@ describe("buildBeatContextForGeneration — codexSummaries", () => {
 });
 
 describe("buildBeatCodexSummaries", () => {
+  it("ビートの読めない概要は印の行にする", () => {
+    expect(
+      buildBeatCodexSummaries(["a"], [makeEntry("a", "A", unreadableSummary)]),
+    ).toBe(`- A: ${unreadableMark}`);
+  });
   it.each(readableSummaries)("ビートの概要行: $name", ({ stored, plain }) => {
     expect(
       buildBeatCodexSummaries(["a"], [{ id: "a", name: "A", summary: stored }]),
