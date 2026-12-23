@@ -15,8 +15,10 @@ import {
   findEffectiveOverridePhase,
   resolveApplicablePhases,
 } from "@/features/codex/context/resolveApplicablePhases";
+import { getCodexEntry } from "@/features/codex/api";
 import { getPhase } from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   addInlineAiBodySources,
   readInlineAiBodySources,
@@ -107,6 +109,35 @@ export async function assertInlineAiPhaseReadable(
   }
   if (phase.contextModeOverride === "hidden") {
     blockPhaseBody("inlineAi.phaseBodyHidden");
+  }
+}
+
+/**
+ * 設定資料の本文を「チャットで調べる」へ渡す前に、保存済みの項目と段階の設定を読み直す。
+ * 項目の行は段階の有無にかかわらず先に見る（送信時の門と同じ順）。
+ */
+export async function assertInlineAiCodexBodyReadable(
+  documentKey: DocumentKey | null | undefined,
+): Promise<void> {
+  if (documentKey?.kind !== "codex") return;
+  await assertInlineAiEntryReadable(documentKey.id);
+  await assertInlineAiPhaseReadable(documentKey);
+}
+
+async function assertInlineAiEntryReadable(entryId: string): Promise<void> {
+  let entry;
+  try {
+    entry = await getCodexEntry(getCurrentProjectId(), entryId);
+  } catch {
+    blockPhaseBody("inlineAi.entryVisibilityUnavailable");
+  }
+  const contextMode = entry?.contextMode;
+  if (contextMode == null) {
+    blockPhaseBody("inlineAi.entryVisibilityUnavailable");
+  }
+  // 不明な値は隠し扱い（resolveCodexContextExposure が閉じた側に倒す）。
+  if (isCodexContextModeHiddenFromAi(contextMode)) {
+    blockPhaseBody("inlineAi.entryBodyHidden");
   }
 }
 

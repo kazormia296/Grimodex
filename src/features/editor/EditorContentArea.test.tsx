@@ -2,6 +2,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { Editor } from "@tiptap/react";
+import type { DocumentKey } from "@/features/editor/document/documentKey";
 import type { EditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 
@@ -105,6 +106,15 @@ vi.mock("@/features/editor/ZenAmbientBackdrop", () => ({
   ZenAmbientBackdrop: () => <div data-zen-ambient aria-hidden="true" />,
 }));
 
+vi.mock("@/features/editor/EditorContextMenu", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("@/features/editor/EditorContextMenu")
+    >();
+  return { ...actual, EditorContextMenu: vi.fn(actual.EditorContextMenu) };
+});
+
+import { EditorContextMenu } from "@/features/editor/EditorContextMenu";
 import { EditorContentArea } from "./EditorContentArea";
 
 function makeSettings(spellCheck: boolean): EditorSettings {
@@ -162,6 +172,7 @@ function renderArea(
     verticalMode?: boolean;
     loadFailure?: { nodeId: string; hideBody: boolean } | null;
     handleTitleEditStart?: () => void;
+    documentKey?: DocumentKey | null;
   } = {},
 ) {
   const settings = makeSettings(spellCheck);
@@ -195,10 +206,25 @@ function renderArea(
         isSceneContentLoading={options.isSceneContentLoading ?? false}
         sceneId="scene-1"
         zenMode={zenMode}
+        documentKey={options.documentKey ?? null}
       />
     </WorkspaceViewportProvider>,
   );
 }
+
+describe("EditorContentArea のチャット検索の配線", () => {
+  it("設定資料の文書の鍵を右クリックメニューへ渡す", () => {
+    const documentKey = {
+      kind: "codex",
+      id: "entry-1",
+      phaseId: "phase-1",
+    } as const;
+    vi.mocked(EditorContextMenu).mockClear();
+    renderArea(false, null, false, { documentKey });
+    const props = vi.mocked(EditorContextMenu).mock.lastCall?.[0];
+    expect(props?.documentKey).toEqual(documentKey);
+  });
+});
 
 describe("EditorContentArea spellcheck wiring", () => {
   it("reflects editor.spellCheck=false on the content wrapper", () => {

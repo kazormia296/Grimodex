@@ -311,6 +311,7 @@ export function EditorContentArea({
                               ? sceneId
                               : false
                         }
+                        documentKey={documentKey}
                         containerRef={editorContainerRef}
                         toolbarActionsRef={toolbarActionsRef}
                         canEditCodexSemanticLink={canEditCodexSemanticLink}
