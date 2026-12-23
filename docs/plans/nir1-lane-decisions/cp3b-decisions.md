@@ -194,6 +194,8 @@ DR-CP3B-8 と引継ぎ 1 の「D7 (B) か同等のもの」を、次の (B+) で
 - **信頼境界**：新しい送信先、保存先、authority は無い。報告は boolean 1 つで、text・path・ID を含まず、Main が引数を厳密（`{ hasUnsaved: boolean }`）に再検証する。event は Main 専用で、renderer からは送れない。
 - **到達性の注記**：window が既に閉じた後（close veto を通った quit）は、renderer の閉じるときの失敗ダイアログ（再試行・復旧用ファイルの書き出し・破棄）が先に未保存を扱うので、Main は閉じた窓について尋ねない（destroyed の owner は無視し、flag を捨てる）。尋ねるのは `will-quit` の時点で窓が生きているとき（`app.quit()` 等が close veto を待たずに `will-quit` に入る経路。`index.ts` の `rendererTeardown` の注記）に限る。
 
+- **独立の後始末の期限の追補**：主窓の teardown と全窓の閉鎖が済んでからの 30 秒で独立の後始末が終わらない場合も `confirmFatalExit` を通す。生存中の窓に未保存がある場合だけ尋ねる点は変えない。`stay` 後の次の quit では窓を数え直す。
+
 ### DR-PUBG-36-1 の追補（Opus 受入れ後の修正。2026-11-06）
 
 - **P2-1（lifecycle。直した）**：Main の確認 dialog は親窓を持たないので、表示中も renderer を操作できる。その間に renderer の閉じるときの失敗ダイアログで「破棄」を選ぶと窓が閉じ、`window-all-closed` → `app.quit()` → `will-quit` と進むが、`finalizationStarted` が true なので veto だけで消費される。そのあと dialog が「戻る」で閉じると窓も quit の発行元も無くなり、lease と single-instance lock を握った窓の無い process が残り、再起動もできない（quarantine に限らず、未保存がある致命終了の全般）。**(b) だけを残した（Opus 受入れ後の P3 で (a) を外した）**。当初の (a)「確認中に `will-quit` が再入したら『戻る』でも `exit(1)`」は、窓が生きていて未保存が残るのに確認中の Ctrl+Q の再入で未保存を失わせるので外した。窓 0 の場合は (b) が拾うので (a) は要らず、外す方が簡潔（finalizer は再入の `will-quit` を veto して消費するだけ）。(b) guard は「戻る」の後に生存している窓（`liveWindowCount`）と未保存を報告している生存 owner を数え直し、どちらかが 0 なら `exit` にする（窓が閉じた、または保存が済んだ）。その場合 sticky の通知は送らない。窓が生きていて未保存が残るときは従来どおり `stay`。保存先・保存範囲・IPC の契約は変えない。

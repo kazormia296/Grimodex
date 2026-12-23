@@ -24,9 +24,10 @@ The change keeps the PR #600 Graph, SQL, source, measurement, canonical
 Freshness, Semantic Epoch, A2, Human Decision, D1, backup, WAL, CAS rollback,
 and existing file-lease semantics. It does not add a new persistent journal,
 schema, NIR lane, semantic authority, Graph dispatch path, or generic agent
-framework. The shutdown value of 30 seconds is only the main-process budget
-for observing Native termination. It is not a build deadline, a cleanup
-deadline, or a promise that the whole application exits within 30 seconds.
+framework. The 30-second Native observation budget is not a build deadline
+or a promise that the whole application exits within 30 seconds.
+
+追補：Main の独立の後始末は Native の観測と並行して開始する。`rendererTeardown` が解決し、パネルを含め `BrowserWindow.getAllWindows()` が空になってから、未完了の後始末に別枠で 30 秒の期限を設ける。期限切れは未完了の固定名だけを一行に記録し、終了失敗として `confirmFatalExit` に渡す。Native の終了を証明したことにはせず、`shutdownWorkspaceLifecycle` を追加で呼ばない。
 
 ## Ownership and non-negotiable boundaries
 
