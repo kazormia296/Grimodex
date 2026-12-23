@@ -1,10 +1,12 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const h = vi.hoisted(() => ({
   blockIfPolicyOff: vi.fn(() => false),
   invoke: vi.fn(),
   load: vi.fn().mockResolvedValue(undefined),
   items: [] as Array<Record<string, unknown>>,
+  getForeshadow: vi.fn(),
   push: vi.fn(),
   isReplaying: false,
   applyUndoJournal: vi.fn().mockResolvedValue(undefined),
@@ -23,6 +25,9 @@ vi.mock("@/features/timelapse/recorder", () => ({
 }));
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectId: () => h.projectId,
+}));
+vi.mock("@/features/foreshadow/api", () => ({
+  getForeshadow: h.getForeshadow,
 }));
 vi.mock("@/features/foreshadow/foreshadowStore", () => ({
   reloadForeshadowsAfterCommit: h.reloadAfterCommit,
@@ -64,6 +69,14 @@ const storedItem = {
   loadBearing: null,
   version: 1,
 };
+
+beforeEach(() => {
+  h.getForeshadow
+    .mockReset()
+    .mockImplementation(
+      async (id: string) => h.items.find((item) => item.id === id) ?? null,
+    );
+});
 
 describe("projectMastraForeshadowWrite", () => {
   beforeEach(() => {
@@ -291,14 +304,56 @@ describe("agentCreateForeshadow", () => {
     expect(h.push).not.toHaveBeenCalled();
   });
 
-  it("throws when the created row is missing after reload", async () => {
+  it("読みが失敗しても作成した ID と入力を返す", async () => {
+    h.getForeshadow.mockRejectedValueOnce(new Error("read"));
+    await expect(
+      agentCreateForeshadow({ requestId: "create", title: "New" }),
+    ).resolves.toStrictEqual({
+      id: "f1",
+      title: "New",
+      version: 1,
+      changeEventUid: "uid-1",
+    });
+    expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
+    expect(h.push).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ entityId: "f1", operationId: "j1" }),
+    );
+  });
+
+  it("作成中の開き直しでは個別の読みと記録を省く", async () => {
+    setCurrentWorkspaceIdentity({ path: "/work", openRevision: 1 });
+    h.invoke.mockImplementationOnce(async () => {
+      setCurrentWorkspaceIdentity({ path: "/work", openRevision: 2 });
+      return writeResult;
+    });
+    await expect(
+      agentCreateForeshadow({ requestId: "create", title: "New" }),
+    ).resolves.toMatchObject({ id: "f1", title: "New" });
+    expect(h.load).toHaveBeenCalledExactlyOnceWith("p1");
+    expect(h.getForeshadow).not.toHaveBeenCalled();
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("別作品の行は結果や記録に使わない", async () => {
+    h.getForeshadow.mockResolvedValueOnce({
+      ...storedItem,
+      projectId: "other",
+    });
+    await expect(
+      agentCreateForeshadow({ requestId: "create", title: "New" }),
+    ).resolves.toMatchObject({ id: "f1", title: "New" });
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("行がなければ作成した ID を返し、記録しない", async () => {
     h.items = [];
     await expect(
       agentCreateForeshadow({
         requestId: "agent-tool:create-ghost",
         title: "ghost",
       }),
-    ).rejects.toThrow();
+    ).resolves.toMatchObject({ id: "f1", title: "ghost" });
+    expect(h.push).not.toHaveBeenCalled();
   });
 });
 
@@ -312,6 +367,71 @@ describe("agentUpdateForeshadow", () => {
     h.push.mockClear();
     h.items = [{ ...storedItem, payoffConfirmed: true }];
     h.isReplaying = false;
+  });
+
+  it("更新後の読みが失敗しても返り値は入力と確定した ID と版だけになる", async () => {
+    h.getForeshadow.mockRejectedValueOnce(new Error("read"));
+    await expect(
+      agentUpdateForeshadow({
+        requestId: "update",
+        foreshadowId: "f1",
+        baseVersion: 1,
+        payoffConfirmed: false,
+      }),
+    ).resolves.toStrictEqual({
+      id: "f1",
+      payoffConfirmed: false,
+      version: 1,
+      changeEventUid: "uid-1",
+    });
+    expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
+    expect(h.push).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ entityId: "f1", operationId: "j1" }),
+    );
+  });
+
+  it("更新後の行がなければ、返り値は入力と確定した ID と版だけになる", async () => {
+    h.getForeshadow.mockResolvedValueOnce(null);
+    await expect(
+      agentUpdateForeshadow({
+        requestId: "update-missing",
+        foreshadowId: "f1",
+        baseVersion: 1,
+        title: "改題",
+        abandoned: true,
+      }),
+    ).resolves.toStrictEqual({
+      id: "f1",
+      title: "改題",
+      abandoned: true,
+      version: 1,
+      changeEventUid: "uid-1",
+    });
+    expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("別作品の行は返り値に使わず、入力と確定した ID と版だけを返す", async () => {
+    h.getForeshadow.mockResolvedValueOnce({
+      ...storedItem,
+      projectId: "other",
+      title: "別作品の題",
+    });
+    await expect(
+      agentUpdateForeshadow({
+        requestId: "update-other",
+        foreshadowId: "f1",
+        baseVersion: 1,
+        abandoned: true,
+      }),
+    ).resolves.toStrictEqual({
+      id: "f1",
+      abandoned: true,
+      version: 1,
+      changeEventUid: "uid-1",
+    });
+    expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
+    expect(h.push).not.toHaveBeenCalled();
   });
 
   it("is gated by knowledgeWrite", async () => {

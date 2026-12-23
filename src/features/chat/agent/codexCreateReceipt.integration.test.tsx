@@ -11,6 +11,7 @@ import { beginAgentApproval } from "@/lib/agentApprovalApi";
 import { rebuildAgentLoopResume } from "./agentLoopResume";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { CodexManagementPanel } from "@/features/codex/CodexManagementPanel";
 import * as api from "@/features/codex/api";
 import * as typeApi from "@/features/codex/typeApi";
@@ -23,11 +24,18 @@ import { countTokens } from "../contextBuilder";
 import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
 import { executeTool } from "./toolExecutors";
 
-const { native, index, ime, notify } = vi.hoisted(() => ({
+const { native, index, ime, notify, canResolve } = vi.hoisted(() => ({
   native: vi.fn(),
   index: vi.fn(),
   ime: vi.fn(),
   notify: vi.fn(),
+  canResolve: vi.fn(async () => true),
+}));
+vi.mock("@/features/chat/agent/codexEntryReadContext", async (original) => ({
+  ...(await original<
+    typeof import("@/features/chat/agent/codexEntryReadContext")
+  >()),
+  canResolveCodexEntry: canResolve,
 }));
 vi.mock("@/application/chat/agentApprovalAvailability", () => ({
   AGENT_APPROVAL_ENABLED: true,
@@ -82,14 +90,12 @@ const row = {
 const commit = { entityId: id, version: 2, undoJournalId: "undo" };
 const list = () => vi.mocked(api.listCodexEntries);
 const version = () => vi.mocked(versions.getCodexEntryVersion);
+// 判定の読みは canResolve の mock が決める。場面は turn の値として渡す（省略すると行は返さない）。
 const create = (includeSourceBasis?: boolean) =>
-  executeTool(
-    tool,
-    "call",
-    params,
-    grant,
-    includeSourceBasis === undefined ? undefined : { includeSourceBasis },
-  );
+  executeTool(tool, "call", params, grant, {
+    currentSceneId: "scene-1",
+    ...(includeSourceBasis === undefined ? {} : { includeSourceBasis }),
+  });
 const loadEntries = useCodexStore.getState().loadEntries;
 
 function expected(record: boolean) {
@@ -136,7 +142,13 @@ beforeEach(() => {
   useGlobalHistoryStore.getState().clear();
   useCodexStore.getState().resetForProject();
   useCodexStore.setState({ loadEntries: vi.fn(loadEntries) });
+  canResolve.mockReset();
+  canResolve.mockResolvedValue(true);
   native.mockResolvedValue(commit);
+  vi.spyOn(api, "getCodexEntry").mockResolvedValue({
+    ...row,
+    contextMode: "mentioned",
+  });
   vi.spyOn(api, "listCodexEntries").mockResolvedValue([row]);
   vi.spyOn(api, "listCodexMatchTargets").mockResolvedValue([
     { id, type: "DB-T", name: "DB-N", aliases: null, excludedAliases: null },
@@ -148,6 +160,45 @@ beforeEach(() => {
 afterEach(() => {
   useCodexStore.setState({ loadEntries });
   vi.restoreAllMocks();
+});
+
+it("判定が除外の項目には入力の名前と種類を返す", async () => {
+  vi.mocked(api.getCodexEntry).mockResolvedValueOnce(row);
+  canResolve.mockResolvedValueOnce(false);
+  const result = await create(false);
+  expect(canResolve).toHaveBeenCalledWith("p", "scene-1", id);
+  expect(result.content).toStrictEqual({ id, name: "N", type: "T" });
+  expect(JSON.stringify(result)).not.toContain("DB-");
+  expect(version()).not.toHaveBeenCalled();
+});
+
+it("作成：ターンの場面で除外の項目は、書込みの途中で画面の場面が公開に変わっても、入力の名前と種類を返す", async () => {
+  const savedScene = useTreeStore.getState().activeSceneId;
+  native.mockImplementationOnce(() => {
+    useTreeStore.setState({ activeSceneId: "scene-2" });
+    return commit;
+  });
+  canResolve.mockResolvedValueOnce(false);
+  try {
+    const result = await create(false);
+    expect(canResolve).toHaveBeenCalledWith("p", "scene-1", id);
+    expect(result.content).toStrictEqual({ id, name: "N", type: "T" });
+    expect(native).toHaveBeenCalledOnce();
+  } finally {
+    useTreeStore.setState({ activeSceneId: savedScene });
+  }
+});
+
+it("同じ作成依頼には同じ項目 ID を送る", async () => {
+  const ids = new Set<string>();
+  native.mockImplementation(({ payload }) => {
+    ids.add(payload.entryId);
+    return commit;
+  });
+  expect(await create(false)).toStrictEqual(expected(false));
+  expect(await create(false)).toStrictEqual(expected(false));
+  expect(native).toHaveBeenCalledTimes(2);
+  expect(ids).toEqual(new Set([id]));
 });
 
 it.each([true, false, undefined])(
@@ -261,7 +312,9 @@ it("先行一覧に作成行がなくても、元の作品と ID の個別版で
   expect(native).toHaveBeenCalledOnce();
   expect(list()).toHaveBeenCalledOnce();
   expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
-  expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+  expect(useGlobalHistoryStore.getState().past).toMatchObject([
+    { entityId: id, operationId: "undo" },
+  ]);
 });
 
 it.each([
@@ -273,7 +326,7 @@ it.each([
   ["空検索", false],
   ["空検索", undefined],
 ] as const)(
-  "後発の %s が先に完了しても記録時だけ直接確認する（記録 %s）",
+  "後発の %s が先に完了しても個別の読みで結果を返す（記録 %s）",
   async (action, record) => {
     const first = deferred<api.CodexEntry[]>();
     list().mockReturnValueOnce(first.promise);
@@ -292,7 +345,10 @@ it.each([
     first.resolve([row]);
     const result = await pending;
     if (record) expect(result).toStrictEqual(expected(true));
-    else failed(result, `Created codex entry ${id} not found after reload`);
+    else expect(result).toStrictEqual(expected(false));
+    expect(useGlobalHistoryStore.getState().past).toMatchObject([
+      { entityId: id, operationId: "undo" },
+    ]);
     expect(list()).toHaveBeenCalledTimes(action === "reset" ? 1 : 2);
     expect(useCodexStore.getState().entries).toEqual([]);
     expect(native).toHaveBeenCalledOnce();
@@ -689,7 +745,9 @@ it.each(loopOutcomes)(
         filterType: "other",
         isLoading: false,
       });
-      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+      expect(useGlobalHistoryStore.getState().past).toMatchObject([
+        { entityId: id, operationId: "undo" },
+      ]);
     }
     if (search) {
       expect(useCodexStore.getState()).toMatchObject({
