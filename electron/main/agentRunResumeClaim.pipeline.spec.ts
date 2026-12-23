@@ -2054,7 +2054,7 @@ const readResult = {
 };
 
 async function prepareCodexResume(
-  next: "承認" | "子" | "送信" | "メモ" | "更新",
+  next: "承認" | "子" | "送信" | "メモ" | "改名失敗" | "更新",
   read?: "項目" | "段階" | "strip" | "検索" | "場面" | "詳細" | "調査",
   {
     exposeEntry = false,
@@ -2130,7 +2130,7 @@ async function prepareCodexResume(
       ops: [{ op: "rename", nodeId: "note", title: "改名" }],
     },
   };
-  if (next === "メモ")
+  if (next === "メモ" || next === "改名失敗")
     await fixtureSql(live.file, {
       sql: "INSERT INTO tree_nodes (id, project_id, node_type, title) VALUES ('note', ?, 'note', 'メモ')",
       params: [projectId],
@@ -2140,6 +2140,7 @@ async function prepareCodexResume(
     更新: [updateTool],
     子: [research],
     メモ: [rename],
+    改名失敗: [rename],
     送信: [],
   };
   const first = !read
@@ -2153,11 +2154,30 @@ async function prepareCodexResume(
           : { ...codexRead, input: { id: parent } };
   const second = { ...readTool, id: "read2", input: { sceneId } };
   const tools = [
-    first,
+    ...(next === "改名失敗" ? [] : [first]),
     ...remaining[next],
     ...(otherRead === "並列" ? [second] : []),
   ];
   await sendFixtureResponse(live, tools);
+  if (next === "改名失敗") {
+    const call = { executionId, toolCallId: rename.id };
+    await approveFixtureWrite(live, call);
+    await live.native.agentRunUpdateToolCall({
+      ...call,
+      runId: live.runId,
+      executionState: "failed",
+    });
+    await expect(
+      live.recorder.recordCheckpointCut(live.turn, {
+        kind: "tool_result",
+        toolUseId: rename.id,
+        content: `Error: ${fixedTexts.executionFailed}`,
+        summary: fixedTexts.executionFailed,
+        isError: true,
+        tokensUsed: 0,
+      }),
+    ).resolves.toBe("recorded");
+  }
   if (read) {
     const basis = [
       ...[parent, entryId].map((sourceId) => ({
@@ -2221,7 +2241,7 @@ async function prepareCodexResume(
       }),
     ).resolves.toBe("recorded");
   }
-  if (read && next === "送信") {
+  if ((read && next === "送信") || next === "改名失敗") {
     const { counters } = JSON.parse(
       (await live.snapshot()).run.checkpoint!,
     ) as AgentRunCheckpointV1;
@@ -2293,12 +2313,18 @@ async function codexSendFixture(
   const messages: unknown[] = [
     { role: "assistant", content: "", toolUses: tools },
   ];
-  if (read) {
+  if (read || next === "改名失敗") {
     const { toolUseId, content, isError } =
       checkpoint.conversation[0].results[0];
     if (deletion || read === "strip" || read === "検索" || read === "調査")
       expect({ content, isError }).toEqual({
         content: `Error: ${fixedTexts.staleResult}`,
+        isError: true,
+      });
+    else if (next === "改名失敗")
+      expect({ toolUseId, content, isError }).toEqual({
+        toolUseId: "rename",
+        content: `Error: ${fixedTexts.executionFailed}`,
         isError: true,
       });
     else expect({ toolUseId, content, isError }).toEqual(readResult);
@@ -2619,6 +2645,17 @@ function gateWrite(f: Fixture, requestId: string) {
   };
 }
 
+function hideNote(f: Fixture) {
+  return f.native.treeNodePatch({
+    ...gateWrite(f, "note"),
+    nodeId: "note",
+    baseVersion: null,
+    bumpVersion: false,
+    patch: { contextMode: "hidden" },
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 function hideEntry(f: Fixture, id: string) {
   return f.native.codexUpdate({
     ...gateWrite(f, "hide"),
@@ -2803,15 +2840,7 @@ it.each(["項目", "段階", "メモ", "最後の存在確認"] as const)(
         return sql.includes("summary_present");
       },
       () => {
-        if (which === "メモ")
-          return f.native.treeNodePatch({
-            ...gateWrite(f, "note"),
-            nodeId: "note",
-            baseVersion: null,
-            bumpVersion: false,
-            patch: { contextMode: "hidden" },
-            updatedAt: new Date().toISOString(),
-          });
+        if (which === "メモ") return hideNote(f);
         if (which === "段階")
           return f.native.codexMutate({
             ...gateWrite(f, "phase"),
@@ -2832,6 +2861,52 @@ it.each(["項目", "段階", "メモ", "最後の存在確認"] as const)(
     });
   },
 );
+
+it("送信前の照合中に項目が非公開になり別の項目が消えたら、非公開の印を付けて中断する", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+  });
+  const check = afterSelect(
+    f,
+    (sql) => sql.includes("summary_present"),
+    async () => {
+      await hideEntry(f, updateTool.input.id);
+      await deleteEntry(f, "always", false);
+    },
+  );
+  const result = await invokeSend();
+  check();
+  expect(send).not.toHaveBeenCalled();
+  expect(result.ok).toBe(false);
+  expect((await f.snapshot()).run).toMatchObject({
+    status: "interrupted",
+    not_resumable_reason: "hidden_source_read",
+  });
+});
+
+it("改名に失敗したメモが送信前の照合中に非公開になって消えたら送らない", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("改名失敗");
+  const check = afterSelect(
+    f,
+    (sql) => sql.includes("FROM tree_nodes") && sql.includes("context_mode"),
+    async () => {
+      await hideNote(f);
+      await f.native.treeNodeDelete({
+        ...gateWrite(f, "delete-note"),
+        nodeId: "note",
+        baseVersion: null,
+      });
+    },
+  );
+  const result = await invokeSend();
+  check();
+  expect(send).not.toHaveBeenCalled();
+  expect(result.ok).toBe(false);
+  expect((await f.snapshot()).run).toMatchObject({
+    status: "interrupted",
+    not_resumable_reason: null,
+  });
+});
 
 it.each([
   "非公開の記録を消す",
