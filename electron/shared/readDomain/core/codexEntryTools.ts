@@ -46,6 +46,44 @@ function entryNotFound(): CoreToolResult {
   };
 }
 
+function isDocValue(raw: string): boolean {
+  if (!raw.trim().startsWith("{")) return false;
+  try {
+    // JSON.parse は単独サロゲートも受け入れるので、復号した文字列を確認する。
+    const loneSurrogate = /[\uD800-\uDFFF]/u;
+    const doc: unknown = JSON.parse(raw, (key, value: unknown) => {
+      if (
+        loneSurrogate.test(key) ||
+        (typeof value === "string" && loneSurrogate.test(value))
+      ) {
+        throw new SyntaxError();
+      }
+      return value;
+    });
+    return (
+      typeof doc === "object" &&
+      doc !== null &&
+      "type" in doc &&
+      doc.type === "doc"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function detailValueText(
+  raw: string,
+  ctx: Pick<CoreCodexEntryContext, "extractPlainText">,
+): string {
+  if (!isDocValue(raw)) return raw;
+  try {
+    return ctx.extractPlainText(raw);
+  } catch {
+    // 壊れた子ノードがあっても他の詳細を失わない。
+    return raw;
+  }
+}
+
 /** legacy と同じ key 順・文字列で、可視性判定を通った値だけを組み立てる。 */
 export function assembleCodexEntry(
   entry: CodexEntryIdentity,
@@ -83,16 +121,20 @@ export function assembleCodexEntry(
     .map((definition) => {
       recordSource("codex_detail_definition", definition);
       if (text.released) {
+        const raw = text.detailValues!.get(definition.id);
         return {
           field: definition.name,
-          value: text.detailValues!.get(definition.id) ?? null,
+          value: raw == null ? null : detailValueText(raw, ctx),
         };
       }
       const value = values.find(
         (candidate) => candidate.definitionId === definition.id,
       );
       if (value) recordSource("codex_detail_value", value);
-      return { field: definition.name, value: value?.value ?? null };
+      return {
+        field: definition.name,
+        value: value?.value == null ? null : detailValueText(value.value, ctx),
+      };
     });
   const result = {
     id: entry.id,

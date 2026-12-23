@@ -44,8 +44,14 @@ const p = (...content: JSONContent[]): JSONContent => ({
   type: "paragraph",
   content,
 });
-const doc = (...content: JSONContent[]): JSONContent => ({ type: "doc", content });
-const item = (value: string) => ({ type: "listItem", content: [p(text(value))] });
+const doc = (...content: JSONContent[]): JSONContent => ({
+  type: "doc",
+  content,
+});
+const item = (value: string) => ({
+  type: "listItem",
+  content: [p(text(value))],
+});
 
 // 同じ 3 つ組を grimodex-mcp の reader_text.rs でも検査する。
 const cases: [string, JSONContent, string, string][] = [

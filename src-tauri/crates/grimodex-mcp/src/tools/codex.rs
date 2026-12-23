@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::convert::prosemirror_to_markdown;
 use crate::db::{self, CodexEntryFull, CodexFilter};
+use crate::reader_text;
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
 
@@ -65,7 +66,7 @@ pub async fn get_codex_entry(
         ));
     };
 
-    // Convert ProseMirror JSON content/notes to Markdown
+    // Convert ProseMirror documents to Markdown after visibility filtering.
     let entries: Vec<serde_json::Value> = entries
         .into_iter()
         .map(|mut e| {
@@ -76,6 +77,13 @@ pub async fn get_codex_entry(
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(notes) {
                     e.notes = Some(prosemirror_to_markdown(&v));
                 }
+            }
+            for phase in &mut e.phases {
+                phase.content_override =
+                    phase.content_override.as_deref().map(reader_text::doc_text);
+            }
+            for detail in &mut e.detail_values {
+                detail.value = detail.value.as_deref().map(reader_text::doc_text);
             }
             serde_json::to_value(e).unwrap_or(serde_json::Value::Null)
         })

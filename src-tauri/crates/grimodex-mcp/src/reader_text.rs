@@ -1,13 +1,176 @@
+use crate::convert::prosemirror_to_markdown;
+
 pub(crate) fn doc_text(raw: &str) -> String {
-    raw.to_owned()
+    if !raw.trim_start().starts_with('{') {
+        return raw.to_owned();
+    }
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(doc) if doc["type"] == "doc" => prosemirror_to_markdown(&doc),
+        _ => raw.to_owned(),
+    }
 }
 
 pub(crate) fn snippet_text(raw: &str) -> String {
-    raw.to_owned()
+    if raw == "{}" || raw.trim().is_empty() {
+        return String::new();
+    }
+    // storedBodyText.ts の STORED_HTML_START と同じく、保存値の先頭で判定する。
+    if raw
+        .strip_prefix('<')
+        .map(tag_name)
+        .is_some_and(|name| is_text_block(name) || matches!(name, "ul" | "ol" | "table" | "hr"))
+    {
+        return html_text(raw).unwrap_or_else(|| raw.to_owned());
+    }
+    doc_text(raw)
 }
 
-fn html_text(html: &str) -> Option<String> {
-    Some(html.to_owned())
+// 名前の途中に次のタグが続いても、探す範囲は TS の tagNameAt と同じく有限にする。
+fn tag_name(tag: &str) -> &str {
+    let end = tag
+        .bytes()
+        .take(16)
+        .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
+    end.map_or("", |i| &tag[..i])
+}
+
+fn is_text_block(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "div" | "pre"
+    )
+}
+
+fn is_block_end(name: &str) -> bool {
+    is_text_block(name) || matches!(name, "li" | "tr" | "td" | "th")
+}
+
+// 属性値の引用符内の '>' では切らない。タグ本体と残りを返す。
+fn split_tag(tag: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut after_equals = false;
+    for (i, byte) in tag.bytes().enumerate() {
+        if let Some(q) = quote {
+            if byte == q {
+                quote = None;
+            }
+        } else if byte == b'>' {
+            return Some(tag.split_at(i + 1));
+        } else if after_equals && matches!(byte, b'\'' | b'"') {
+            quote = Some(byte);
+            after_equals = false;
+        } else if !byte.is_ascii_whitespace() {
+            after_equals = byte == b'=';
+        }
+    }
+    None
+}
+
+fn skip_contents<'a>(html: &'a str, name: &str) -> Option<&'a str> {
+    let annotation = matches!(name, "rt" | "rp");
+    for (i, _) in html.match_indices("</") {
+        let tag = &html[i + 2..];
+        let close = tag_name(tag).to_ascii_lowercase();
+        if annotation && (close == "ruby" || is_block_end(&close)) {
+            // 注釈の閉じタグが省略された場合、外側の閉じタグは本文側で読む。
+            return Some(&html[i..]);
+        }
+        if close == name || (annotation && matches!(close.as_str(), "rt" | "rp")) {
+            return Some(split_tag(tag)?.1);
+        }
+    }
+    None
+}
+
+fn read_reference(tail: &str) -> Option<(char, &str)> {
+    // 最長は #x + 10 桁 + ';'。不明な参照では '&' だけを本文として消費する。
+    let end = tail.bytes().take(13).position(|b| b == b';')?;
+    let ch = match &tail[..end] {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        reference => {
+            let number = reference.strip_prefix('#')?;
+            let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (number, 10),
+            };
+            if digits.is_empty() || digits.len() > 10 {
+                return None;
+            }
+            let mut value = 0u32;
+            for digit in digits.chars() {
+                value = value
+                    .saturating_mul(radix)
+                    .saturating_add(digit.to_digit(radix)?);
+            }
+            char::from_u32(value)
+                .filter(|&c| c != '\0')
+                .unwrap_or(char::REPLACEMENT_CHARACTER)
+        }
+    };
+    Some((ch, &tail[end + 1..]))
+}
+
+// storedBodyText.ts の htmlText と同じ前方走査。閉じない構文では残りを捨てず生の値に戻す。
+fn html_text(mut html: &str) -> Option<String> {
+    let mut out = String::with_capacity(html.len());
+    while let Some(i) = html.find(['<', '&']) {
+        out.push_str(&html[..i]);
+        let tail = &html[i + 1..];
+        if html.as_bytes()[i] == b'&' {
+            let (ch, rest) = read_reference(tail).unwrap_or(('&', tail));
+            out.push(ch);
+            html = rest;
+            continue;
+        }
+        if tail.starts_with("!--") {
+            // <!--> と <!---> も空コメントなので最初の '-' から探す。
+            html = tail[1..].split_once("-->")?.1;
+            continue;
+        }
+        let tag = tail.strip_prefix('/').unwrap_or(tail);
+        if !tag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            if tail.starts_with(['!', '?', '/']) {
+                html = tail.split_once('>')?.1;
+            } else {
+                out.push('<');
+                html = tail;
+            }
+            continue;
+        }
+        let (tag, rest) = split_tag(tag)?;
+        html = rest;
+        let name = tag_name(tag).to_ascii_lowercase();
+        let block = if tail.starts_with('/') {
+            is_block_end(&name)
+        } else {
+            match name.as_str() {
+                "br" => {
+                    out.push('\n');
+                    continue;
+                }
+                "hr" => true,
+                "rt" | "rp" | "script" | "style" => {
+                    html = skip_contents(html, &name)?;
+                    false
+                }
+                "div" if tag.contains("scene-break") => {
+                    html = skip_contents(html, &name)?;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if block && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(html);
+    Some(out.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -103,15 +266,26 @@ pub(crate) mod tests {
         ] {
             let parsed = serde_json::from_str(doc).unwrap();
             assert_eq!(snippet_text(html), text, "{html}");
-            assert_eq!(snippet_text(doc), crate::convert::prosemirror_to_markdown(&parsed));
+            assert_eq!(
+                snippet_text(doc),
+                crate::convert::prosemirror_to_markdown(&parsed)
+            );
         }
     }
 
     fn assert_no_metadata(value: &str) {
         let lower = value.to_ascii_lowercase();
         for forbidden in [
-            "\"type\"", "\"attrs\"", "\"content\"", "mark_", "data-", "chatmessageid", "traceid",
-            "timestamp", "model=", "source=",
+            "\"type\"",
+            "\"attrs\"",
+            "\"content\"",
+            "mark_",
+            "data-",
+            "chatmessageid",
+            "traceid",
+            "timestamp",
+            "model=",
+            "source=",
         ] {
             assert!(!lower.contains(forbidden), "{forbidden}: {value}");
         }
@@ -136,9 +310,19 @@ pub(crate) mod tests {
     #[test]
     fn non_docs_and_unreadable_json_stay_verbatim() {
         for raw in [
-            "123", "true", "null", "[1]", r#"{"a":1}"#, r#"{"type":"paragraph"}"#,
-            " 選択肢 ", "<P>上</P>", " <p>前</p>", "<pre2>後</pre2>", "<span>字</span>",
-            r#"{"type":"doc","content":["#, r#"{"type":"doc","text":"\ud800"}"#,
+            "123",
+            "true",
+            "null",
+            "[1]",
+            r#"{"a":1}"#,
+            r#"{"type":"paragraph"}"#,
+            " 選択肢 ",
+            "<P>上</P>",
+            " <p>前</p>",
+            "<pre2>後</pre2>",
+            "<span>字</span>",
+            r#"{"type":"doc","content":["#,
+            r#"{"type":"doc","text":"\ud800"}"#,
         ] {
             assert_eq!(doc_text(raw), raw);
             assert_eq!(snippet_text(raw), raw);
@@ -149,8 +333,20 @@ pub(crate) mod tests {
     #[test]
     fn stored_html_start_matches_editor_blocks_and_delimiters() {
         for tag in [
-            "p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "ul", "ol", "pre", "table",
-            "div", "hr",
+            "p",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "blockquote",
+            "ul",
+            "ol",
+            "pre",
+            "table",
+            "div",
+            "hr",
         ] {
             for sep in [" ", "\t", "\r", "\n", "\x0c", "/", ""] {
                 let html = format!("<{tag}{sep}>文");
@@ -184,7 +380,9 @@ pub(crate) mod tests {
     #[test]
     fn annotations_end_at_rp_rt_ruby_or_block() {
         assert_eq!(
-            snippet_text("<p><ruby>字<rp>(</rp><rt><i>じ</i></rt><rp>)</ruby>後<rt>注</p><p>続</p>"),
+            snippet_text(
+                "<p><ruby>字<rp>(</rp><rt><i>じ</i></rt><rp>)</ruby>後<rt>注</p><p>続</p>"
+            ),
             "字後\n続"
         );
     }
@@ -217,9 +415,18 @@ pub(crate) mod tests {
     #[test]
     fn unclosed_constructs_preserve_the_entire_snippet() {
         for html in [
-            "<p>abc</p><p", "<p>abc</p", "<p>abc<span title='>'", "<p>abc<!--注>",
-            "<p>abc<!", "<p>abc<?", "<p>abc</1", "<p>abc<rt>注", "<p>abc<rp>注</rt",
-            "<p>abc<rt>注</ruby", "<p>abc<script>注", "<p>abc<style>注</style",
+            "<p>abc</p><p",
+            "<p>abc</p",
+            "<p>abc<span title='>'",
+            "<p>abc<!--注>",
+            "<p>abc<!",
+            "<p>abc<?",
+            "<p>abc</1",
+            "<p>abc<rt>注",
+            "<p>abc<rp>注</rt",
+            "<p>abc<rt>注</ruby",
+            "<p>abc<script>注",
+            "<p>abc<style>注</style",
             "<div class='scene-break'>* * *",
         ] {
             assert_eq!(html_text(html), None, "{html}");

@@ -5,8 +5,8 @@ use rmcp::ErrorData;
 use schemars;
 use serde::{Deserialize, Serialize};
 
-use crate::convert::prosemirror_to_markdown;
 use crate::db;
+use crate::reader_text;
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
 
@@ -45,22 +45,15 @@ pub async fn list_snippets(
 
     let results: Vec<SnippetResult> = raw
         .into_iter()
-        .map(|s| {
-            let content = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s.content) {
-                prosemirror_to_markdown(&v)
-            } else {
-                s.content
-            };
-            SnippetResult {
-                id: s.id,
-                title: s.title,
-                content,
-                tags_cache: s.tags_cache,
-                scene_id: s.scene_id,
-                usage_count: s.usage_count,
-                created_at: s.created_at,
-                updated_at: s.updated_at,
-            }
+        .map(|s| SnippetResult {
+            id: s.id,
+            title: s.title,
+            content: reader_text::snippet_text(&s.content),
+            tags_cache: s.tags_cache,
+            scene_id: s.scene_id,
+            usage_count: s.usage_count,
+            created_at: s.created_at,
+            updated_at: s.updated_at,
         })
         .collect();
 

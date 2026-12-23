@@ -198,12 +198,16 @@ describe("get_codex_entry の共有 core", () => {
       " 選択肢 ",
       "<p>旧</p>",
       '{"type":"doc",',
+      '{"type":"doc","content":[null]}',
       String.raw`{"type":"doc","text":"\ud800"}`,
     ]) {
       update.run(raw);
       const result = await getCodexEntry(ctx, { id: "e-public" });
       expect(result.content).toMatchObject({ details: [{ value: raw }] });
     }
+    update.run(document("🚀"));
+    const paired = await getCodexEntry(ctx, { id: "e-public" });
+    expect(paired.content).toMatchObject({ details: [{ value: "🚀" }] });
     update.run(' {"type":"doc","content":[]} ');
     const empty = await getCodexEntry(ctx, { id: "e-public" });
     expect(empty.content).toMatchObject({ details: [{ value: "" }] });
