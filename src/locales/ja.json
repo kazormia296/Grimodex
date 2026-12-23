@@ -5515,6 +5515,9 @@
     "loadModels": "モデルを取得",
     "connected": "接続済み"
   },
+  "aiVisibility": {
+    "unconfirmed": "AI に見せてよいかを確かめられなかったため、送りませんでした。最初から生成し直してください。続く時は、作品を開き直してください。"
+  },
   "aiTree": {
     "scaffoldTitle": "AI でアウトラインを生成",
     "reorganizeTitle": "AI で構成を再編",

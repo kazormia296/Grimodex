@@ -50,6 +50,7 @@ import {
   type MastraAgentTurnStartRequest,
   type MastraAgentTurnStartResult,
   MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
+  MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX,
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
   parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnQuestionPayload,
@@ -114,6 +115,7 @@ import {
   projectAiChatPolicyAllows,
   projectAiChatPolicyDamaged,
 } from "./mastraChatPolicy.js";
+import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
   SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
   type SessionPlanLinkResult,
@@ -941,6 +943,15 @@ export function createMastraTurnOwner(
     assertLive(turn);
     turn.assertCurrentMemoryRun?.();
   };
+
+  /** Whether reply text may go to this turn's window now. Reads only: unlike `assertLive`, it ends nothing. */
+  const mayShowReplyText = (turn: Turn): boolean =>
+    !turn.finished &&
+    turn.forcedCause === null &&
+    !turn.userStop &&
+    !profileClosed() &&
+    !turn.sender.isDestroyed() &&
+    options.profile.isIssuedCallerIdentity(turn.identity);
 
   // -------------------------------------------------------------------------
   // The turn's reads (DR-MP4-5, W11): the hooks `runNativeRead` puts around a
@@ -1836,6 +1847,9 @@ export function createMastraTurnOwner(
     const citations: MastraAgentTurnCitation[] = [];
     let finalThinkingBlocks: MastraAgentTurnThinkingBlock[] = [];
     let terminalSent = false;
+    // One response that is not shown closes the rest: what the window has is
+    // always the start of `finalText`.
+    let replyTextOpen = true;
     let historyUnavailableReported = false;
     let preparedSendProgress: {
       sendIndex: number;
@@ -2301,13 +2315,11 @@ export function createMastraTurnOwner(
             assertActionLive(turn);
             if (win.isDestroyed()) throw new MastraTurnAborted("sender-gone");
             turn.writeDispatched = true;
-            const content = await spec.run(
-              backend,
-              { payload: bound },
-              {
-                backend,
-                shell: {},
-              },
+            const content = await runMastraWriteForAgent(
+              command,
+              request.loop.language,
+              () =>
+                spec.run(backend, { payload: bound }, { backend, shell: {} }),
             );
             if (
               !content ||
@@ -2565,6 +2577,19 @@ export function createMastraTurnOwner(
               ? [{ thinking: block.content, signature: block.signature }]
               : [],
           );
+          if (responseText && replyTextOpen) {
+            try {
+              replyTextOpen =
+                finalText.length <= MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX &&
+                mayShowReplyText(turn);
+              if (replyTextOpen) {
+                progress.send({ kind: "response-text", text: responseText });
+              }
+            } catch {
+              // Showing text never changes how the turn ends.
+              replyTextOpen = false;
+            }
+          }
         },
         onToolStart: ({ toolCallId, toolName }) => {
           const key = toolCallKey(turn.handle?.executionId, toolCallId);

@@ -174,6 +174,13 @@ describe("the owner module", () => {
     expect(OWNER).toMatch(/JSON\.stringify\(result\.content\)/);
   });
 
+  it("書込みに命令と言語を一度だけ渡す", () => {
+    expect(OWNER.match(/runMastraWriteForAgent\(/g)).toHaveLength(1);
+    expect(OWNER).toMatch(
+      /runMastraWriteForAgent\(\s*command,\s*request\.loop\.language,/,
+    );
+  });
+
   it("binds approved main-owned writes and routes tree/body tools through their existing writers", () => {
     expect([...MASTRA_AGENT_WRITE_TOOL_NAMES]).toEqual([
       "create_codex_entry",
@@ -214,16 +221,17 @@ describe("the owner module", () => {
     expect(OWNER).toMatch(/createMastraWriteToolDefinitions\(\)/);
     expect(OWNER).toMatch(/MASTRA_AGENT_WRITE_TOOL_NAMES\.find/);
     expect(OWNER).toMatch(/options\.bindWriteCapability\(/);
-    expect(OWNER).toMatch(/await spec\.run\( backend, \{ payload: bound \},/);
+    const run = /\(\) => spec\.run\(\s*backend,\s*\{ payload: bound \}/;
+    expect(OWNER).toMatch(run);
     expect(OWNER.indexOf("options.bindWriteCapability(")).toBeLessThan(
-      OWNER.indexOf("await spec.run( backend, { payload: bound },"),
+      OWNER.search(run),
     );
     expect(OWNER).toMatch(/sendWriteCompleted\(turn\.senderId/);
     expect(OWNER).toMatch(/content: writeResult\.content/);
     expect(OWNER).toMatch(/undoId: writeResult\.undoId/);
-    const writer = OWNER.slice(
-      OWNER.indexOf("const content = await spec.run("),
-    );
+    const start = /const content = await runMastraWriteForAgent\(\s*/;
+    expect(OWNER).toMatch(start);
+    const writer = OWNER.slice(OWNER.search(start));
     expect(writer.indexOf("writeToolResults.set(")).toBeLessThan(
       writer.indexOf("assertLive(turn);"),
     );

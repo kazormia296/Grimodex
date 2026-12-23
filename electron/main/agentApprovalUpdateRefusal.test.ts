@@ -178,6 +178,39 @@ async function openCard(saved: boolean) {
 describe("update_event", () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it("項目が true の承認の要る下見は、承認の値を準備に渡す", async () => {
+    const approvalFields = [{ eventId: modelInput.eventId, path: "/title" }];
+    const { exchange, request, pending, prepare } = await setup({
+      ...allow,
+      classification: "needs-approval",
+      approvalFields,
+      updateApprovalEnabled: true,
+    });
+    const completion = exchange.request(request);
+    await Promise.race([pending, completion]);
+    const answer = {
+      senderId: request.senderId,
+      projectId: request.projectId,
+      interactionId: "new",
+      decision: "approved",
+    } as const;
+    expect(exchange.getAwaiting(answer)?.card).toMatchObject({
+      layout: "fields",
+      toolName: "update_event",
+      fields: [
+        { field: "title", after: { text: modelInput.title } },
+        { field: "note", after: { text: modelInput.note } },
+      ],
+    });
+    expect(exchange.resolve(answer)).toBe("accepted");
+    await expect(completion).resolves.toMatchObject({ kind: "approved" });
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ approvedPaths: approvalFields }),
+    );
+  });
+
   it.each(["request", "reopen"])(
     "%s で下見が allow のままなら印なしで承認する",
     async (entry) => {

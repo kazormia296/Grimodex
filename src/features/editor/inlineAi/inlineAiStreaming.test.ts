@@ -39,7 +39,14 @@ vi.mock("@/features/ai-audit/api", () => ({
 const auditContext = { projectId: "project-1", pathId: "inline_ai_stream" };
 
 import { failAiAuditExecution } from "@/features/ai-audit/api";
+import { setInlineAiCodexSources } from "./inlineAiBodySources";
 import { sendInlineAiStream, abortInlineAiStream } from "./inlineAiStreaming";
+
+function messages(content = "hi") {
+  const message = { role: "user", content };
+  setInlineAiCodexSources(message, { summaries: new Map() });
+  return [message];
+}
 
 function emit(event: string, payload: unknown) {
   const handler = listeners.get(event);
@@ -60,11 +67,11 @@ describe("inlineAiStreaming", () => {
     const onDone = vi.fn();
     const onError = vi.fn();
 
-    const cleanup = await sendInlineAiStream(
-      [{ role: "user", content: "hi" }],
-      auditContext,
-      { onTextDelta, onDone, onError },
-    );
+    const cleanup = await sendInlineAiStream(messages(), auditContext, {
+      onTextDelta,
+      onDone,
+      onError,
+    });
 
     emit("inline-ai:stream-chunk", {
       streamId: "execution-test",
@@ -110,7 +117,7 @@ describe("inlineAiStreaming", () => {
     const onDone = vi.fn();
     const onError = vi.fn();
 
-    await sendInlineAiStream([{ role: "user", content: "hi" }], auditContext, {
+    await sendInlineAiStream(messages(), auditContext, {
       onTextDelta,
       onDone,
       onError,
@@ -129,7 +136,7 @@ describe("inlineAiStreaming", () => {
     invokeMock.mockResolvedValue(undefined);
     vi.mocked(failAiAuditExecution).mockClear();
     const onError = vi.fn();
-    await sendInlineAiStream([{ role: "user", content: "hi" }], auditContext, {
+    await sendInlineAiStream(messages(), auditContext, {
       onTextDelta: vi.fn(),
       onDone: vi.fn(),
       onError,
@@ -158,11 +165,11 @@ describe("inlineAiStreaming", () => {
     );
     vi.mocked(failAiAuditExecution).mockClear();
     const onError = vi.fn();
-    const cleanup = await sendInlineAiStream(
-      [{ role: "user", content: "hi" }],
-      auditContext,
-      { onTextDelta: vi.fn(), onDone: vi.fn(), onError },
-    );
+    const cleanup = await sendInlineAiStream(messages(), auditContext, {
+      onTextDelta: vi.fn(),
+      onDone: vi.fn(),
+      onError,
+    });
     cleanup();
     emit("inline-ai:stream-error", {
       streamId: "execution-test",
@@ -214,7 +221,7 @@ describe("inlineAiStreaming", () => {
   it("calls send_inline_ai_stream with the expected shape", async () => {
     invokeMock.mockResolvedValue(undefined);
 
-    await sendInlineAiStream([{ role: "user", content: "hi" }], auditContext, {
+    await sendInlineAiStream(messages(), auditContext, {
       onTextDelta: vi.fn(),
       onDone: vi.fn(),
       onError: vi.fn(),
@@ -253,7 +260,7 @@ describe("inlineAiStreaming", () => {
     });
 
     await sendInlineAiStream(
-      [{ role: "user", content: "first event must be observable" }],
+      messages("first event must be observable"),
       auditContext,
       {
         onTextDelta: vi.fn(),
