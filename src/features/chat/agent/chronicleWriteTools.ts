@@ -88,11 +88,20 @@ function strArray(v: unknown): string[] {
 function optNum(v: unknown): number | null {
   return typeof v === "number" ? v : null;
 }
-/** 出来事の詳細の読みを AI に案内する。id は AI が渡した値のまま。 */
-const readDetailFirst = (name: string, eventId: string): ToolReturn =>
+/**
+ * 出来事の詳細の読みを AI に案内する。全部の欄が渡らなかった詳細は、同じ読みを勧めない。
+ * id は AI が渡した値のまま。
+ */
+const readDetailFirst = (
+  name: string,
+  eventId: string,
+  loop: AgentToolLoop,
+): ToolReturn =>
   fail(
     name,
-    `Read event '${eventId}' with get_event_detail before changing its note or participants, or deleting it.`,
+    loop.wasDetailCut(eventId)
+      ? `Event '${eventId}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. Ask the author to edit it in the app. Its title, kind and start date can still be changed (if that fails, read list_events again).`
+      : `Read event '${eventId}' with get_event_detail before changing its note or participants, or deleting it.`,
   );
 /** ループの中では、版が合わない失敗も詳細の読みへ案内する。 */
 const failEventWrite = (
@@ -102,7 +111,7 @@ const failEventWrite = (
   e: unknown,
 ): ToolReturn =>
   loop && isVersionConflictError(e)
-    ? readDetailFirst(name, eventId)
+    ? readDetailFirst(name, eventId, loop)
     : failFrom(name, e);
 
 /** 一覧だけを渡した出来事でも更新できる引数。ほかは詳細の読みが要る。 */
@@ -228,7 +237,7 @@ export async function createEventTool(
         ? await agentCreateEvent(input, createOptions)
         : await agentCreateEvent(input);
     if (createdVersion != null) {
-      loop?.noteWritten(ev.id, createdVersion, true);
+      loop?.noteWritten(ev.id, createdVersion);
     }
     return ok(
       "create_event",
@@ -329,14 +338,20 @@ export async function updateEventTool(
     const needsDetail = Object.entries(input).some(
       ([field, value]) => value !== undefined && !LIST_UPDATE_FIELDS.has(field),
     );
-    if (needsDetail && loop && !loop.seenInFull(eventId)) {
-      return readDetailFirst("update_event", eventId);
+    if (needsDetail && loop) {
+      const fullVersion = loop.fullVersionFor(eventId);
+      if (fullVersion === undefined) {
+        return readDetailFirst("update_event", eventId, loop);
+      }
+      input.baseVersion = fullVersion;
     }
     const result = await agentUpdateEvent(
       input,
       agentWriteOptions(requestId, authorization, context),
     );
-    if (result?.version != null) loop?.noteWritten(eventId, result.version);
+    if (result?.version != null) {
+      loop?.noteWritten(eventId, result.version, input.baseVersion);
+    }
     return ok("update_event", { id: eventId }, `Updated event ${eventId}`);
   } catch (e) {
     return failEventWrite("update_event", eventId, loop, e);
@@ -360,12 +375,13 @@ export async function deleteEventTool(
     return fail("delete_event", "request identity is required");
   }
   const loop = agentToolLoopOf(params);
-  if (loop && !loop.seenInFull(eventId)) {
-    return readDetailFirst("delete_event", eventId);
+  const fullVersion = loop?.fullVersionFor(eventId);
+  if (loop && fullVersion === undefined) {
+    return readDetailFirst("delete_event", eventId, loop);
   }
   try {
     await agentDeleteEvent(eventId, {
-      baseVersion: loop?.versionFor(eventId) ?? visibleEvent.version,
+      baseVersion: fullVersion ?? visibleEvent.version,
       ...agentWriteOptions(requestId, authorization, context),
     });
     loop?.forget(eventId);
@@ -464,16 +480,20 @@ export async function setEventParticipantsTool(
     return fail("set_event_participants", "request identity is required");
   }
   const loop = agentToolLoopOf(params);
-  if (loop && !loop.seenInFull(eventId)) {
-    return readDetailFirst("set_event_participants", eventId);
+  const fullVersion = loop?.fullVersionFor(eventId);
+  if (loop && fullVersion === undefined) {
+    return readDetailFirst("set_event_participants", eventId, loop);
   }
   try {
     const codexIds = strArray(params["codexEntryIds"]);
+    const baseVersion = fullVersion ?? visibleEvent.version;
     const result = await agentSetEventParticipants(eventId, codexIds, {
-      baseVersion: loop?.versionFor(eventId) ?? visibleEvent.version,
+      baseVersion,
       ...agentWriteOptions(requestId, authorization, context),
     });
-    if (result?.version != null) loop?.noteWritten(eventId, result.version);
+    if (result?.version != null) {
+      loop?.noteWritten(eventId, result.version, baseVersion);
+    }
     return ok(
       "set_event_participants",
       { eventId, count: codexIds.length },

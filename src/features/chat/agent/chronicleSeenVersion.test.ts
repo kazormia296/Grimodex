@@ -253,6 +253,18 @@ function expectAuthor(reply: string, id = "e1") {
   expectAuthorRow(id);
   expect.soft(reply).toBe(readFirst(id));
 }
+const cannotReadInFull = (id = "e1") =>
+  `Error: Event '${id}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. Ask the author to edit it in the app. Its title, kind and start date can still be changed (if that fails, read list_events again).`;
+/** 詳細の参加者の欄の終わりが、ちょうど収まるトークン予算からの差で決める。 */
+async function detailBudget(offset: number) {
+  const [whole] = await run([[detail]]);
+  const marker = '"participants":[]';
+  return {
+    whole,
+    end: whole.indexOf(marker) + marker.length,
+    tokenBudget: (whole.indexOf(marker) + marker.length + offset) * 4,
+  };
+}
 /** 書込み先を呼ばずに、詳細の読みを案内する。 */
 function expectReadFirst(reply: string, id = "e1") {
   expect.soft(writes).not.toHaveBeenCalled();
@@ -559,7 +571,7 @@ describe("詳細を渡した出来事への書込み", () => {
     },
   );
 
-  it.each([update(), ...detailWrites()])(
+  it.each(detailWrites())(
     "詳細の後に作者が直した出来事への $name は、一覧を読んでも書かれない",
     async (write) => {
       const replies = await run([[detail], [list], [write]], {
@@ -604,19 +616,73 @@ describe("詳細を渡した出来事への書込み", () => {
     },
   );
 
-  it("版が合わなかった後は、一覧では版を進めず詳細の読みで進める", async () => {
-    const replies = await run(
-      [[list], [update()], [list], [update()], [detail], [update()]],
-      { afterFirst: () => edit() },
-    );
-    expect(replies[1]).toBe(readFirst());
-    expect(replies[3]).toBe(readFirst());
-    expect(replies[5]).toBe('{"id":"e1"}');
-    expect(bases()).toEqual([
-      ["e1", 1],
-      ["e1", 1],
-      ["e1", 2],
-    ]);
+  it.each([
+    ["title", "AI"],
+    ["startTime", 4],
+  ])(
+    "版が合わなかった後は、一覧を読み直せば %s を更新できる",
+    async (field, value) => {
+      const write = call("update_event", { eventId: "e1", [field]: value });
+      const replies = await run([[list], [write], [list], [write]], {
+        afterFirst: () => edit(),
+      });
+      expect(replies[1]).toBe(readFirst());
+      expect(replies[3]).toBe('{"id":"e1"}');
+      expect(bases()).toEqual([
+        ["e1", 1],
+        ["e1", 2],
+      ]);
+    },
+  );
+
+  it.each(detailWrites())(
+    "一覧を読み直して版が進んでも、一覧だけの出来事への $name は書かない",
+    async (write) => {
+      const replies = await run([[list], [update()], [list], [write]], {
+        afterFirst: () => edit(),
+      });
+      expect(replies[3]).toBe(readFirst());
+      expect(bases()).toEqual([["e1", 1]]);
+      expectAuthorRow();
+    },
+  );
+
+  it.each(detailWrites())(
+    "詳細の後の一覧で題を更新しても、読んでいない内容への $name は書かれない",
+    async (write) => {
+      const replies = await run([[detail], [list], [update()], [write]], {
+        afterFirst: () => edit(),
+      });
+      expect(replies[2]).toBe('{"id":"e1"}');
+      expect(replies[3]).toBe(readFirst());
+      expect(bases().at(-1)).toEqual(["e1", 1]);
+      expect(row("e1")).toMatchObject({ note: "作者のメモ", version: 3 });
+    },
+  );
+
+  it.each([call("get_character_timeline", { codexId: "c1" }), state])(
+    "$name の読み直しでは版を進めない",
+    async (read) => {
+      const replies = await run([[list], [read], [update()]], {
+        afterFirst: () => edit(),
+      });
+      expect(replies[2]).toBe(readFirst());
+      expect(bases()).toEqual([["e1", 1]]);
+    },
+  );
+
+  it.each([
+    ["行の終わりまで", 0, true],
+    ["行の途中まで", -1, false],
+  ])("読み直した一覧が%s渡った場合の版", async (_, offset, advances) => {
+    const [whole] = await run([[list]]);
+    const end = whole.indexOf("}", whole.indexOf('{"id":"e1"')) + 1;
+    const replies = await run([[list], [list], [update()]], {
+      tokenBudget: (end + offset) * 4,
+      afterFirst: () => replace("e1", { title: "作者の題" }),
+    });
+    expect(replies[1]).toContain("...[truncated:");
+    expect(bases()).toEqual([["e1", advances ? 2 : 1]]);
   });
 
   it.each([
@@ -698,17 +764,91 @@ describe("詳細を渡した出来事への書込み", () => {
     ["参加者の終わりの手前まで", -1, false],
   ])("切り詰めた詳細が%s渡った場合の扱い", async (_, offset, full) => {
     rows = [{ ...event("e1", 1), note: "長".repeat(2000) }];
-    const [whole] = await run([[detail]]);
-    const marker = '"participants":[]';
-    const end = whole.indexOf(marker) + marker.length;
-    expect(whole.indexOf(marker)).toBeGreaterThan(2000);
-    const [content, reply] = await run([[detail], [remove()]], {
-      tokenBudget: (end + offset) * 4,
-    });
+    const { whole, end, tokenBudget } = await detailBudget(offset);
+    expect(end).toBeGreaterThan(2000);
+    const [content, reply] = await run([[detail], [remove()]], { tokenBudget });
     expect(content.startsWith(whole.slice(0, end + offset) + "...")).toBe(true);
     if (full) {
       expect(reply).toBe('{"id":"e1"}');
       expect(bases()).toEqual([["e1", 1]]);
-    } else expectReadFirst(reply);
+    } else {
+      expect(writes).not.toHaveBeenCalled();
+      expect(reply).toBe(cannotReadInFull());
+    }
   });
+});
+
+describe("詳細を全部は渡せない出来事", () => {
+  beforeEach(() => {
+    rows = [{ ...event("e1", 1), note: "長".repeat(2000) }];
+  });
+
+  it.each(detailWrites())(
+    "$name は書かず、この回では変えられないと返す",
+    async (write) => {
+      const { tokenBudget } = await detailBudget(-1);
+      const replies = await run([[detail, write], [write]], { tokenBudget });
+      expect(writes).not.toHaveBeenCalled();
+      expect(replies.slice(1)).toEqual([
+        cannotReadInFull(),
+        cannotReadInFull(),
+      ]);
+    },
+  );
+
+  it("一覧が返す欄は更新できる", async () => {
+    const { tokenBudget } = await detailBudget(-1);
+    const replies = await run([[detail], [update()]], { tokenBudget });
+    expect(replies[1]).toBe('{"id":"e1"}');
+    expect(bases()).toEqual([["e1", 1]]);
+  });
+
+  it("版が合わなかった一覧の欄は、一覧を読み直して更新できる", async () => {
+    const { tokenBudget } = await detailBudget(-1);
+    const replies = await run([[detail], [update()], [list], [update()]], {
+      tokenBudget,
+      afterFirst: () => replace("e1", { title: "作者" }),
+    });
+    expect(replies[1]).toBe(cannotReadInFull());
+    expect(replies[3]).toBe('{"id":"e1"}');
+    expect(bases()).toEqual([
+      ["e1", 1],
+      ["e1", 2],
+    ]);
+  });
+
+  it("後から全部を渡せたら、note を更新できる", async () => {
+    const { tokenBudget } = await detailBudget(-1);
+    const replies = await run([[detail], [detail], [noteUpdate()]], {
+      tokenBudget,
+      afterFirst: () => replace("e1", { note: "短いメモ" }),
+    });
+    expect(replies[2]).toBe('{"id":"e1"}');
+    expect(bases()).toEqual([["e1", 2]]);
+  });
+
+  it("後から全部を渡せたら、版が合わない時は詳細の読みを案内する", async () => {
+    const { tokenBudget } = await detailBudget(-1);
+    const replies = await run([[detail], [detail], [ask, noteUpdate()]], {
+      tokenBudget,
+      afterFirst: () => replace("e1", { note: "短いメモ" }),
+      onWait: () => edit(),
+    });
+    expect(replies[3]).toBe(readFirst());
+  });
+
+  it.each(detailWrites())(
+    "全部を渡した後に長くなった出来事への $name は、この回では変えられないと返す",
+    async (write) => {
+      rows = [event("e1", 1)];
+      const replies = await run([[detail], [detail], [write]], {
+        tokenBudget: 4000,
+        afterFirst: () => replace("e1", { note: "長".repeat(2000) }),
+      });
+      expect(replies[1]).toContain("...[truncated:");
+      expect(replies[2]).toBe(cannotReadInFull());
+      expect(bases()).toEqual([["e1", 1]]);
+      expect(row("e1")?.version).toBe(2);
+    },
+  );
 });

@@ -83,7 +83,10 @@ function observeEvents(
     offset = start + row.length;
     const field = `"${key}":${JSON.stringify(id)}`;
     const end = start + row.indexOf(field) + field.length;
-    loop.observe(id, version, json.slice(0, end), fullPrefix);
+    // 一覧が返す欄をすべて持つ行だけを、一覧の読み直しとして数える。
+    const listPrefix =
+      name === "list_events" ? json.slice(0, offset) : undefined;
+    loop.observe(id, version, json.slice(0, end), { listPrefix, fullPrefix });
   }
 }
 
