@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   act,
   render,
@@ -11,6 +11,7 @@ import { useRef } from "react";
 import type { Editor } from "@tiptap/react";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
+import { recordLoadedPhaseBodySource } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 
 // vi.hoisted ensures these are available when vi.mock factories run
 const {
@@ -731,5 +732,98 @@ describe("EditorContextMenu - 設定資料の本文のチャット検索", () =>
     expect(useChatStore.getState().pendingLookupText).toBeNull();
     expect(mockShowPanel).not.toHaveBeenCalled();
     expect(mockToastInfo).not.toHaveBeenCalled();
+  });
+
+  describe("本文を継ぐ段階の継ぎ元", () => {
+    let usePhaseStore: (typeof import("@/features/codex/phaseStore"))["usePhaseStore"];
+    // 継ぎ元 phase-0 の保存済みの行を、押した時に読み直す。出所の記録は文書の鍵の
+    // 同一性で引くので、試験ごとに新しい鍵を作る。
+    const inheritingDoc = () =>
+      ({ kind: "codex", id: "entry-1", phaseId: "phase-1" }) as const;
+
+    beforeEach(async () => {
+      ({ usePhaseStore } = await import("@/features/codex/phaseStore"));
+      usePhaseStore.setState({
+        phasesByEntry: {
+          "entry-1": [
+            {
+              id: "phase-1",
+              entryId: "entry-1",
+              anchorNodeId: "b",
+              label: "段階",
+              contentOverride: null,
+              contextModeOverride: "always",
+            } as never,
+          ],
+        },
+      });
+    });
+
+    afterEach(() => {
+      usePhaseStore.setState(usePhaseStore.getInitialState());
+    });
+
+    it("継ぎ元の段階が非表示なら、入力欄に入れず知らせを 1 回出す", async () => {
+      const doc = inheritingDoc();
+      recordLoadedPhaseBodySource(doc, "phase-0");
+      mockGetCodexEntry.mockResolvedValue(visibleEntry);
+      mockGetPhase.mockImplementation(async (id: string) =>
+        id === "phase-0"
+          ? { id, entryId: "entry-1", contextModeOverride: "hidden" }
+          : { id, entryId: "entry-1", contextModeOverride: "always" },
+      );
+      render(
+        <Wrapper
+          editor={makeEditor("選択")}
+          treeNodeId={null}
+          documentKey={doc}
+        />,
+      );
+      await pressLookUpInChat();
+      await expectBlockedOnce("inlineAi.phaseBodyInheritedHidden");
+    });
+
+    it("継ぎ元の段階を読めないなら、入力欄に入れず知らせを 1 回出す", async () => {
+      const doc = inheritingDoc();
+      recordLoadedPhaseBodySource(doc, "phase-0");
+      mockGetCodexEntry.mockResolvedValue(visibleEntry);
+      mockGetPhase.mockImplementation(async (id: string) => {
+        if (id === "phase-0") throw new Error("read failed");
+        return { id, entryId: "entry-1", contextModeOverride: "always" };
+      });
+      render(
+        <Wrapper
+          editor={makeEditor("選択")}
+          treeNodeId={null}
+          documentKey={doc}
+        />,
+      );
+      await pressLookUpInChat();
+      await expectBlockedOnce("inlineAi.phaseBodyInheritedHidden");
+    });
+
+    it("継ぎ元の段階が可視なら、選んだ文をチャットの入力に入れる", async () => {
+      const doc = inheritingDoc();
+      recordLoadedPhaseBodySource(doc, "phase-0");
+      mockGetCodexEntry.mockResolvedValue(visibleEntry);
+      mockGetPhase.mockImplementation(async (id: string) => ({
+        id,
+        entryId: "entry-1",
+        contextModeOverride: "always",
+      }));
+      render(
+        <Wrapper
+          editor={makeEditor("選択")}
+          treeNodeId={null}
+          documentKey={doc}
+        />,
+      );
+      await pressLookUpInChat();
+      await waitFor(() =>
+        expect(useChatStore.getState().pendingLookupText).toBe("選択"),
+      );
+      expect(mockShowPanel).toHaveBeenCalledWith("chat");
+      expect(mockToastInfo).not.toHaveBeenCalled();
+    });
   });
 });

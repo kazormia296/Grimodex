@@ -113,15 +113,20 @@ export async function assertInlineAiPhaseReadable(
 }
 
 /**
- * 設定資料の本文を「チャットで調べる」へ渡す前に、保存済みの項目と段階の設定を読み直す。
- * 項目の行は段階の有無にかかわらず先に見る（送信時の門と同じ順）。
+ * 設定資料の本文を「チャットで調べる」へ渡す前に、保存済みの設定を読み直す。
+ * 項目の行は段階の有無にかかわらず先に見る（送信時の門と同じ順）。本文を継ぐ段階は、
+ * 送出時と同じ関数で継ぎ元を集め、継ぎ元の保存済みの行を読み直す。
  */
 export async function assertInlineAiCodexBodyReadable(
   documentKey: DocumentKey | null | undefined,
 ): Promise<void> {
   if (documentKey?.kind !== "codex") return;
+  // 継ぎ元は押した時点の表示で集める（送出時に bind する時と同じ関数）。
+  const carrier: object = {};
+  addInlineAiBodySources(carrier, captureInlineAiBodySources(documentKey));
   await assertInlineAiEntryReadable(documentKey.id);
   await assertInlineAiPhaseReadable(documentKey);
+  await assertInlineAiBodySourcesReadable(carrier);
 }
 
 async function assertInlineAiEntryReadable(entryId: string): Promise<void> {
