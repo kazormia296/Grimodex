@@ -708,6 +708,7 @@ async function openFixture() {
     const getByCall = () =>
       invoke(AGENT_APPROVAL_GET_COMMAND, { projectId, ...call });
     return {
+      call,
       openApproval,
       approve,
       reserveAssistantMessage,
@@ -851,6 +852,7 @@ async function openFixture() {
   return {
     backend,
     profile,
+    runs,
     recording,
     root,
     workspacePath,
@@ -1054,6 +1056,94 @@ it("closes lookups and answers for a finished or unknown interaction", async () 
       decision: "approved",
     }),
   ).resolves.toEqual({ ok: true, value: "unknown" });
+});
+
+async function startDeletion(edited: boolean) {
+  const fixture = await openFixture();
+  const { backend, projectId, runs } = fixture;
+  const eventId = randomUUID();
+  const created = JSON.parse(
+    await backend.agentEventCreate({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: "create",
+          sessionId: "seed-session",
+          executionId: "seed-execution",
+          mainOwnedProvenanceId: "seed-provenance",
+        },
+        "interactive-agent-command",
+      ),
+      eventId,
+      title: originalTitle,
+      startTime: 0,
+    }),
+  );
+  if (edited) {
+    await backend.eventUpdate!({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: "edit",
+          eventUid: "edit-event",
+          sessionId: "author-session",
+          origin: "human",
+          surface: "manual",
+          originalTransactionId: null,
+          undoJournalId: null,
+        },
+        "human-direct",
+      ),
+      eventId,
+      baseVersion: created.version,
+      title: updatedTitle,
+    });
+  }
+  const hold = vi.spyOn(runs, "hold");
+  const write = vi.spyOn(backend, "agentEventDelete");
+  const turn = await fixture.startTurn({
+    name: "delete_event",
+    input: { eventId },
+    fields: () => ({ eventId }),
+    card: {
+      layout: "delete",
+      toolName: "delete_event",
+      target: { id: eventId },
+    },
+  });
+  return { fixture, turn, hold, write };
+}
+
+async function expectDeletionUnavailable(attempts: number) {
+  const { fixture, turn, hold, write } = await startDeletion(true);
+  expect(hold).not.toHaveBeenCalled();
+  for (let i = 0; i < attempts; i++) {
+    const reply = await fixture.invoke(AGENT_APPROVAL_BEGIN_COMMAND, turn.call);
+    expect(valueOf(reply)).toEqual({ kind: "refused", reason: "unavailable" });
+  }
+  expect(
+    fixture.changed.mock.calls.some(
+      ([, name]) => name === AGENT_APPROVAL_CHANGED_EVENT,
+    ),
+  ).toBe(false);
+  expect(write).not.toHaveBeenCalled();
+}
+
+it("人が編集した出来事に保留もカードの通知も作らない", async () => {
+  await expectDeletionUnavailable(1);
+});
+
+it("消せる出来事に保留を作り、承認の待ちを通知する", async () => {
+  const { turn, hold, write } = await startDeletion(false);
+  expect(hold).toHaveReturnedWith(true);
+  const approval = await turn.openApproval();
+  expect(valueOf(await approval.answer("rejected"))).toBe("accepted");
+  expect(await approval.result()).toEqual({ kind: "rejected" });
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("人が編集した出来事への削除は、製品の経路でも断られる", async () => {
+  await expectDeletionUnavailable(2);
 });
 
 it("creates an event, updates it and sets its participants through approval grants", async () => {
