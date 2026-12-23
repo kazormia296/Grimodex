@@ -2797,6 +2797,116 @@ fn next_calendar_restore_version(
         .ok_or_else(|| anyhow::anyhow!("project_calendar version overflow during restore"))
 }
 
+fn restore_head_version(
+    tx: &Transaction<'_>,
+    project: &str,
+    identity: &str,
+) -> anyhow::Result<i64> {
+    let mut statement = tx.prepare_cached(
+        "SELECT COALESCE(h.after_version, e.before_version, 0)
+           FROM narrative_change_object_heads h
+           LEFT JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
+          WHERE h.project_id = ?1 AND h.object_identity = ?2",
+    )?;
+    Ok(statement
+        .query_row([project, identity], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn next_restore_version(baseline: i64) -> anyhow::Result<i64> {
+    baseline
+        .checked_add(1)
+        .filter(|v| *v <= JS_SAFE_INTEGER_MAX as i64)
+        .ok_or_else(|| anyhow::anyhow!("restore version exceeds the safe integer range"))
+}
+
+fn next_codex_phase_restore_versions<'a>(
+    tx: &Transaction<'_>,
+    project: &str,
+    inserts: &'a [SnapshotInsertPlan],
+    tail: i64,
+) -> anyhow::Result<BTreeMap<&'a str, i64>> {
+    use SnapshotRestoreTable::{CodexEntryPhases, CodexPhaseDetailOverrides};
+    let mut versions = BTreeMap::new();
+    let phases = inserts.iter().filter(|i| i.table == CodexEntryPhases);
+    if phases.clone().next().is_none() {
+        return Ok(versions);
+    }
+    anyhow::ensure!(tail >= 0, "negative change sequence during phase restore");
+
+    // All phase columns except version have TEXT affinity, including both timestamps.
+    let text = |row: &RawRow, column: &str| -> anyhow::Result<String> {
+        match sql_value(row.get(column).unwrap_or(&Value::Null), column)? {
+            SqlValue::Null => Ok(String::new()),
+            SqlValue::Text(value) => Ok(value),
+            number => Ok(tx.query_row("SELECT CAST(?1 AS TEXT)", [number], |row| row.get(0))?),
+        }
+    };
+    let mut incoming = HashMap::<_, HashSet<_>>::new();
+    for insert in inserts
+        .iter()
+        .filter(|i| i.table == CodexPhaseDetailOverrides)
+    {
+        let phase = required_snapshot_row_id(&insert.row, "phase_id", insert.table)?;
+        incoming.entry(phase).or_default().insert((
+            text(&insert.row, "definition_id")?,
+            text(&insert.row, "value")?,
+        ));
+    }
+    let mut columns = table_columns(tx, CodexEntryPhases.as_str())?;
+    columns.remove("version");
+    let mut phase = tx.prepare(
+        "SELECT p.* FROM codex_entry_phases p JOIN codex_entries e ON e.id = p.entry_id
+          WHERE p.id = ?1 AND e.project_id = ?2",
+    )?;
+    let mut details = tx.prepare(
+        "SELECT definition_id, COALESCE(value, '') FROM codex_phase_detail_overrides WHERE phase_id = ?1",
+    )?;
+    for insert in phases {
+        let id = required_snapshot_row_id(&insert.row, "id", insert.table)?;
+        let captured = restore_row_version(&insert.row)?;
+        let mut rows = phase.query([id, project])?;
+        let live = rows.next()?;
+        let current = live
+            .map(|row| row.get::<_, i64>("version"))
+            .transpose()?
+            .unwrap_or(0);
+        anyhow::ensure!(current >= 0, "negative live phase version during restore");
+        let baseline = current.max(captured).max(tail);
+        anyhow::ensure!(
+            baseline <= JS_SAFE_INTEGER_MAX as i64,
+            "restore version exceeds the safe integer range"
+        );
+        if let Some(row) = live {
+            let mut same = true;
+            for column in &columns {
+                let value: Option<String> = row.get(column.as_str())?;
+                if value.unwrap_or_default() != text(&insert.row, column)? {
+                    same = false;
+                    break;
+                }
+            }
+            let overrides = details
+                .query_map([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            if same && overrides == incoming.remove(id).unwrap_or_default() {
+                versions.insert(id, current);
+                continue;
+            }
+        }
+        let key = narrative_object_key("codex_entry_phase", id);
+        let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+        let head = restore_head_version(tx, project, &identity)?;
+        anyhow::ensure!(head >= 0, "negative recorded phase version during restore");
+        let version = next_restore_version(baseline.max(head))?;
+        versions.insert(id, version);
+    }
+    Ok(versions)
+}
+
 const RESTORE_METADATA: [&str; 2] = ["version", "updated_at"];
 
 fn same_restore_content(table: SnapshotRestoreTable, live: &RawRow, insert: &RawRow) -> bool {
@@ -2966,28 +3076,18 @@ impl RestoreFloor {
         captured: i64,
         changed: bool,
     ) -> anyhow::Result<i64> {
-        let mut statement = tx.prepare_cached(
-            "SELECT COALESCE(h.after_version, e.before_version, 0)
-               FROM narrative_change_object_heads h
-               LEFT JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
-              WHERE h.project_id = ?1 AND h.object_identity = ?2",
-        )?;
-        let head = statement
-            .query_row([project, identity], |row| row.get(0))
-            .optional()?
-            .unwrap_or(0);
+        let head = restore_head_version(tx, project, identity)?;
         if !changed {
             return Ok(current);
         }
-        current
-            .max(captured)
-            .max(head)
-            .max(self.tail)
-            .max(self.live_max)
-            .max(self.undo_max)
-            .checked_add(1)
-            .filter(|v| *v <= JS_SAFE_INTEGER_MAX as i64)
-            .ok_or_else(|| anyhow::anyhow!("restore version exceeds the safe integer range"))
+        next_restore_version(
+            current
+                .max(captured)
+                .max(head)
+                .max(self.tail)
+                .max(self.live_max)
+                .max(self.undo_max),
+        )
     }
 }
 
@@ -3001,6 +3101,7 @@ struct DetachedRow {
 
 #[derive(Default)]
 struct RestoreVersions<'a> {
+    phases: BTreeMap<&'a str, i64>,
     inserts: HashMap<(SnapshotRestoreTable, &'a str), (i64, String)>,
     detached: Vec<DetachedRow>,
 }
@@ -3052,7 +3153,10 @@ fn prepare_restore_versions<'a>(
         [project],
         |row| row.get(0),
     )?;
-    let mut versions = RestoreVersions::default();
+    let mut versions = RestoreVersions {
+        phases: next_codex_phase_restore_versions(tx, project, inserts, tail)?,
+        ..RestoreVersions::default()
+    };
     let (live_spans, incoming_spans) = live_and_incoming_spans(tx, project, inserts)?;
     for table in [TreeNodes, CodexEntries, Snippets] {
         let replacing = shape.scopes.contains(&table.owner());
@@ -3474,6 +3578,13 @@ pub fn apply_project_snapshot_restore(
             {
                 row.insert("version".to_string(), Value::from(version));
                 row.insert("updated_at".to_string(), Value::from(updated_at));
+            }
+            if insert.table == SnapshotRestoreTable::CodexEntryPhases {
+                let id = required_snapshot_row_id(&row, "id", insert.table)?;
+                let version = versions.phases.get(id).ok_or_else(|| {
+                    anyhow::anyhow!("codex_entry_phases restore version was not prepared")
+                })?;
+                row.insert("version".to_string(), Value::from(*version));
             }
             if insert.table == SnapshotRestoreTable::ProjectCalendar {
                 let version = calendar_restore_version.ok_or_else(|| {
