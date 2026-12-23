@@ -281,6 +281,7 @@ it("A3 再送時刻後の受付待ちでも停止は一つだけ", async () => {
     expect(state().isRateLimitRetryPending).toBe(true);
     expect(state().isStreaming).toBe(true);
     expect(screen.getAllByTestId("chat-stop")).toHaveLength(1);
+    expect(screen.queryByTestId("chat-send")).toBeNull();
   } finally {
     await act(async () => pending.release());
   }
@@ -298,6 +299,7 @@ it("A4 停止ボタンで元の文を戻し、10 秒後も再送しない", asyn
     expect(state().isRateLimitRetryPending).toBe(false);
     expect(screen.queryByTestId("chat-stop")).toBeNull();
     await advance();
+    expect(editor().view.dom).toHaveFocus();
     expect(editor().getText()).toBe(A);
     expect(send).toHaveBeenCalledOnce();
   } finally {
@@ -1053,6 +1055,7 @@ it("A8 モバイルで下書きがあっても停止ボタンは送信しない"
   fireEvent.click(button);
   await advance();
   expect(send).toHaveBeenCalledOnce();
+  expect(screen.getByRole("textbox")).toHaveValue(`${A}\n\n${B}`);
   expect(button).toHaveAttribute("type", "button");
 });
 

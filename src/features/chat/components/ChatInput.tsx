@@ -1300,7 +1300,10 @@ export function ChatInput({
                 data-testid="chat-stop"
                 variant="destructive"
                 size="icon"
-                onClick={() => stopGeneration()}
+                onClick={() => {
+                  stopGeneration();
+                  editor?.commands.focus();
+                }}
                 aria-label={t("chat.stopAriaLabel")}
                 title={t("chat.stopTitle")}
                 className="size-8 rounded-full active:scale-95 transition-transform duration-75"
