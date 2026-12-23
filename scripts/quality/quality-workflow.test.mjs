@@ -1979,6 +1979,29 @@ test("agent operation contracts keep candidate evidence and bounded identity che
     trace,
     /The `ci\.yml` run of the `master` push of a docs-only merge that does not succeed is also a red master and is handled by the same rules/i,
   );
+  // Pushes to `master` share one concurrency group, so the watched run can be
+  // replaced while it waits. Only a run that never started a job is passed over,
+  // and only for a replacing run that contains the merge commit.
+  assert.match(
+    trace,
+    /The one exception is a run replaced before it started\. Pushes to `master` share one concurrency group that keeps only the newest waiting run, so this run can end `cancelled` without any job having started \(its `attempt` is 1, and in `gh run view <run-id> --json jobs` no job has a step, or the list is empty\) because a newer `master` push replaced it\. Such a run is not red\./i,
+  );
+  assert.match(
+    trace,
+    /The party watches in its place the `push` run of the replacing push, a newer `master` commit that has the merge commit as an ancestor \(after `git fetch origin master`, `git merge-base --is-ancestor "\$MERGE_SHA" "\$HEAD_SHA"` succeeds for that run's `headSha` as `HEAD_SHA`\), writes both run ids in the completion report, and judges that run by the same rules, moving on to the next run when it is replaced in the same way\./i,
+  );
+  assert.match(
+    trace,
+    /A run that had started any job and then failed, was cancelled, or timed out is a red master as before\. When the replacing run cannot be found, or the ancestry cannot be confirmed \(including a failing fetch\), nothing is confirmed, and it is handled as a red master\./i,
+  );
+  assert.match(
+    trace,
+    /A run replaced before it started, as described above, is not red in itself: the replacing run takes its place under these rules\./i,
+  );
+  assert.match(
+    trace,
+    /A push that changes a worker path and whose waiting run is replaced by a newer `master` push before it starts a job leaves the same kind of gap, because the replacing run decides from its own push's diff and may skip the macOS and Windows legs; the nightly run and the release workflow's call run them \(a manual dispatch can do so earlier\)\./i,
+  );
   // The release path keeps its Full-based evidence untouched by the exceptions.
   const releaseParagraph = trace.slice(
     trace.indexOf("A release PR's initial merge Full first confirms"),
@@ -2195,6 +2218,14 @@ test("agent operation contracts keep candidate evidence and bounded identity che
     runbookExceptions,
     /Both still need the complete Quick and a local Node 22 `pnpm -s verify:quality`, a docs-only PR dispatches no master Full after its merge and has the `ci\.yml` of its `master` push watched instead, and neither applies to a release PR\. GDX-TRACE-001 is the source of truth for the conditions/,
   );
+  assert.match(
+    runbookExceptions,
+    /an intermediate master commit may have no run of its own\. The next completed run of a later master commit runs every lane on a tree that contains it, but it decides the C-query worker's macOS and Windows legs from its own push's diff only \(see the known gaps below\)/,
+  );
+  assert.match(
+    runbookExceptions,
+    /A similar gap: when a push changes a worker path and its waiting run is replaced by a newer `master` push before it starts a job, the replacing run also diffs only its own `before\.\.after`, so it can skip the macOS and Windows legs\. The nightly run and the release workflow's call \(a tag push\) run them; a manual dispatch can do so earlier\./,
+  );
   await assertLocalMarkdownLink(
     "docs/local-ci-runner.md",
     "policies/quality/iron-laws.md",
@@ -2221,6 +2252,10 @@ test("agent operation contracts keep candidate evidence and bounded identity che
   assert.match(
     setupExceptions,
     /どちらもcompleteなQuickに加えて、Node 22のローカルの`pnpm -s verify:quality`の成功が必要で、 ?docs-onlyのPRではmerge後のmasterのFullをdispatchせず、そのmerge commitのmasterのpushの`ci\.yml`を見届けます。 ?release PRには適用しません。条件の詳細は同じ正本に従います/,
+  );
+  assert.match(
+    setupExceptions,
+    /見届けるrunがjobを1つも始めないまま新しいmasterのpushに置き換えられて`cancelled`になった場合は、赤ではありません。 ?そのmerge commitを祖先に含む置き換えた側のpushのrunを代わりに見届け、両方のrun idを報告します（それも同じ形で ?置き換えられたら次のrunで繰り返します）。jobを始めた後の`cancelled`・failure・timed outは赤のままで、置き換えた ?runや祖先を確認できないときも赤と同じに扱います。/,
   );
   assert.doesNotMatch(
     setupGuide,
@@ -3259,6 +3294,27 @@ test("high-risk work keeps threat models user-confirmed and candidate evidence r
   assert.match(
     shipMasterFull,
     /見届けは、終わるまで待てる担当ならこの担当、待てない担当（短命のsubagentなど）なら呼び出し元（integratorまたは依頼したユーザー）に引き継ぐ。 ?そのrunがsuccess以外（failure、cancelled、timed outなど）で終わったら、masterの赤として本節5〜6に従う。/,
+  );
+  // A run replaced before it started is the only non-success that is not red.
+  assert.match(
+    shipMasterFull,
+    /例外は、始まる前に置き換えられたrunだけである。masterへのpushは1つのconcurrency groupを使い、待っているrunは最新の1つだけが残るので、 ?そのrunがjobを1つも始めないまま（`attempt`が1で、`gh run view <run-id> --json jobs`のどのjobにもstepが無いか、jobが1件も無い）、より新しいmasterのpushに置き換えられて`cancelled`になることがある。これは赤ではない。/,
+  );
+  assert.match(
+    shipMasterFull,
+    /置き換えた側のpushのrun（より新しいmasterのcommitで、`git fetch origin master`の後に`git merge-base --is-ancestor <merge-sha> <そのrunのheadSha>`が成功するもの）を代わりに見届け、両方のrun idを完了報告に書く。 ?代わりのrunは同じ規則で判定し、それも同じ形で置き換えられたら、次のrunに同じ事を繰り返す。/,
+  );
+  assert.match(
+    shipMasterFull,
+    /jobを1つでも始めた後に`cancelled`、failure、timed outになったrunは、今までどおり赤である。置き換えたrunが見つからない、または祖先の確認ができない（fetchの失敗を含む）ときは、確認できたことにせず、赤と同じに扱う。/,
+  );
+  assert.match(
+    normalizeSection(ship),
+    /success以外で終われば§8\.5の赤として扱う。始まる前に置き換えられたrunの扱いは§8の冒頭に従う。/,
+  );
+  assert.match(
+    normalizeSection(ship),
+    /worker関係のpathを変えたpushの待ちのrunがjobを始めないまま置き換えられた場合も、置き換えた側は自分のpushの差分で決めるのでlegを省くことがあり、受け皿は夜間のrunとreleaseの呼び出し（手動のdispatchなら先に確かめられる）である。/,
   );
   assert.match(
     shipMasterFull,

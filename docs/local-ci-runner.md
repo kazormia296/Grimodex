@@ -237,8 +237,9 @@ lane. A lane skipped this way was **not verified** by that pull request run: it
 is skipped, not passed. Its evidence comes from the master push run and the
 canonical Quick and Full runs. Pushes to master share one concurrency group: a running
 run always finishes, and only the newest waiting run is kept, so an intermediate master
-commit may have no run of its own and is covered by the next completed run of a later
-master commit. The job summary and the `ci-change-scope-*`
+commit may have no run of its own. The next completed run of a later master commit runs
+every lane on a tree that contains it, but it decides the C-query worker's macOS and Windows
+legs from its own push's diff only (see the known gaps below). The job summary and the `ci-change-scope-*`
 artifact record each lane's reason.
 Two lanes were added in the second stage. The frontend lane skips for a docs-only
 change (the docs set: `docs/**`, root `*.md`, `public/RELEASE_NOTES/**`, `experiments/**`);
@@ -305,6 +306,11 @@ a pull request that adds a new `../` external reference to a crate is not checke
 by the derivation test in the Quick of a Rust-only pull request, and a `master`
 push that creates no run (such as `[skip ci]`) and changes a worker path is not
 seen by the next push's decision, which diffs only its own `before..after`.
+A similar gap: when a push changes a worker path and its waiting run is replaced
+by a newer `master` push before it starts a job, the replacing run also diffs
+only its own `before..after`, so it can skip the macOS and Windows legs. The
+nightly run and the release workflow's call (a tag push) run them; a manual
+dispatch can do so earlier.
 The `electron-runtime-performance` job (the 50k-character / 20-Beat gate) is not a pull request
 check: its absolute-time thresholds are unstable on a shared hosted VM, so a pull request
 event never runs it (it is skipped, not passed). The `master` push, manual dispatch and reusable

@@ -213,6 +213,10 @@ merge後のrelease commitそのもの）には、cleanな現在HEADでFullを最
 どちらもcompleteなQuickに加えて、Node 22のローカルの`pnpm -s verify:quality`の成功が必要で、
 docs-onlyのPRではmerge後のmasterのFullをdispatchせず、そのmerge commitのmasterのpushの`ci.yml`を見届けます。
 release PRには適用しません。条件の詳細は同じ正本に従います。
+見届けるrunがjobを1つも始めないまま新しいmasterのpushに置き換えられて`cancelled`になった場合は、赤ではありません。
+そのmerge commitを祖先に含む置き換えた側のpushのrunを代わりに見届け、両方のrun idを報告します（それも同じ形で
+置き換えられたら次のrunで繰り返します）。jobを始めた後の`cancelled`・failure・timed outは赤のままで、置き換えた
+runや祖先を確認できないときも赤と同じに扱います。
 Fullは依存audit、Rust/N-API、Browser/WebGL/Storybook、Electron performance、全product journeyを
 含むため、初回は長時間かかります。`uv`、Rust toolchain、`cargo-audit`、Playwrightと
 Electronのホスト依存を先に導入してください。Fullを証跡にできるのは、GitHub-hostedの

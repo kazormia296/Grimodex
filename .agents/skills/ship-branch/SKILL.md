@@ -100,7 +100,7 @@ master の Full（§8）は `--ref master` で dispatch し、`candidate_head` �
    Shared Rustのintegration shardが製品構成のfeature `native-current-human-capture`で回すgrimodex-dbの試験はmasterのpushで検査される。shardのfilterが名指ししないfeature限定の試験は、impactを含むどのjobも回さない。
    PRの`ci.yml`はmerge ref（`github.sha`）を測り、Quickは候補headを測る。Quickの後に進んだmasterとの組合せは、PRのrunではimpactで検査されない（mergeの後は夜間のrunが全suiteを回すので、組合せの破損は通常1日あまり後（GitHubのscheduleの遅延や欠落で延びる）に夜間のrunで見つかり、masterの赤として§8に従う）。
    PRの`ci.yml`は`Change scope` jobが変更範囲で省くlaneも持つ。docsだけ（`docs/lp`・`docs/screenshots`・`public`を除く）ならFrontend（`frontend`集約を含む）、renderer code（`src`のTS／TSX／CSS。fixture・`__fixtures__`・`parity`を除く）だけならShared Rust（`rust-aggregate`を含む）・C-query worker・Gate A2を省く。skippedは検証していない（passではない）。laneで省かれた集約checkがあっても、GitHub上のrunの結論は`success`のまま。現在、check名を必須にするprotectionは無い。省いた分の証拠はmasterのpushの`ci.yml`（pushは全laneを走らせる）で、PRのcheckがgreenでもその証拠にならない。
-   PRのcheckがgreenでも、macOS／Windowsのworkerの失敗は、worker関係のpathを変えたpushならそのmasterのpushの`ci.yml`で、そうでなければ次の夜間のrun（または手動のdispatch）で、mergeの後に見つかり、masterの赤として§8に従う。macOS／Windowsのlegを省いたpushは、それらを検証していない（passではない）。
+   PRのcheckがgreenでも、macOS／Windowsのworkerの失敗は、worker関係のpathを変えたpushならそのmasterのpushの`ci.yml`で、そうでなければ次の夜間のrun（または手動のdispatch）で、mergeの後に見つかり、masterの赤として§8に従う。macOS／Windowsのlegを省いたpushは、それらを検証していない（passではない）。worker関係のpathを変えたpushの待ちのrunがjobを始めないまま置き換えられた場合も、置き換えた側は自分のpushの差分で決めるのでlegを省くことがあり、受け皿は夜間のrunとreleaseの呼び出し（手動のdispatchなら先に確かめられる）である。
    Electron runtime performance jobは共有VMの絶対時間が不安定なため、PRの`ci.yml`では走らせない。PRのcheckがgreenでもその証拠にならず、失敗はmergeの後にmasterのpushの`ci.yml`とmasterのFullで見つかり、masterの赤として§8に従う。
 6. release PRでmergeまでがゴールでCIが許可されている場合だけ、Fullを要求する。初回Fullの前提として`git fetch origin master`後のcurrent `origin/master`がcandidate HEADの
    祖先であることを確認する。branchが遅れていれば安全に更新してレビュー対象を取り直し、cleanなcommit済みHEADで最初のstageから
@@ -247,7 +247,7 @@ master の Full（§8）は `--ref master` で dispatch し、`candidate_head` �
       条件は、completeなQuick receipt、ローカルのNode 22での`pnpm -s verify:quality`の成功、review gateである。
       `candidate_head`の`ci.yml`は、上の「例外2の候補head」で扱う。
       mergeの後にmasterのFullをdispatchしない（§8の冒頭）。かわりに、そのmerge commitのmasterのpushの`ci.yml`のrun idを完了報告に書いて見届けを引き継ぎ、
-      success以外で終われば§8.5の赤として扱う。
+      success以外で終われば§8.5の赤として扱う。始まる前に置き換えられたrunの扱いは§8の冒頭に従う。
 
 ## 3. Branch を push する
 
@@ -373,6 +373,11 @@ docs-only PR（§2.10の例外2）をmergeした場合は、masterへのpushで`
 かわりに、そのmerge commitのmasterのpushで走った`ci.yml`のrunを、`gh run list --workflow ci.yml --event push --branch master --commit <merge-sha> --json databaseId,status,conclusion,attempt`で特定し、
 run idを完了報告に書く。見届けは、終わるまで待てる担当ならこの担当、待てない担当（短命のsubagentなど）なら呼び出し元（integratorまたは依頼したユーザー）に引き継ぐ。
 そのrunがsuccess以外（failure、cancelled、timed outなど）で終わったら、masterの赤として本節5〜6に従う。
+例外は、始まる前に置き換えられたrunだけである。masterへのpushは1つのconcurrency groupを使い、待っているrunは最新の1つだけが残るので、
+そのrunがjobを1つも始めないまま（`attempt`が1で、`gh run view <run-id> --json jobs`のどのjobにもstepが無いか、jobが1件も無い）、より新しいmasterのpushに置き換えられて`cancelled`になることがある。これは赤ではない。
+置き換えた側のpushのrun（より新しいmasterのcommitで、`git fetch origin master`の後に`git merge-base --is-ancestor <merge-sha> <そのrunのheadSha>`が成功するもの）を代わりに見届け、両方のrun idを完了報告に書く。
+代わりのrunは同じ規則で判定し、それも同じ形で置き換えられたら、次のrunに同じ事を繰り返す。
+jobを1つでも始めた後に`cancelled`、failure、timed outになったrunは、今までどおり赤である。置き換えたrunが見つからない、または祖先の確認ができない（fetchの失敗を含む）ときは、確認できたことにせず、赤と同じに扱う。
 その赤は、そのrunの再実行の成功、より新しいmasterのpushの`ci.yml`の成功、または原因の修正かrevertが`origin/master`に入ったときに解ける。
 無関係なflakeの例外とその記録の要件は、本節5と同じである。
 赤の原因がC-queryのmacOS／Windowsのworkerなら、より新しいmasterのpushの成功は、そのpushがmacOS／Windowsのlegを実際に走らせて成功したときだけ解く。legを省いたpushの成功は解かない。解く手段は、そのrunの再実行の成功、macOS／Windowsのlegを走らせたより新しいpushの成功、または修正かrevertのmergeである。修正の確認には、修正のbranchで`canonical_profile=c-query-workers`をdispatchするのが最も安い（3 OSのworkerだけが走る）。
