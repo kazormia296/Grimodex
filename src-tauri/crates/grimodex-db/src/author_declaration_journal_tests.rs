@@ -1,5 +1,5 @@
 use super::*;
-use crate::narrative_extraction::change_feed::insert_restore_fixture;
+use crate::narrative_extraction::change_feed::restore_fixture_tests::insert_restore_fixture;
 use crate::narrative_extraction::chronicle_event_origin::chronicle_event_origin;
 use ExtractionStatus::Confirmed;
 use FieldMark::Undeterminable;

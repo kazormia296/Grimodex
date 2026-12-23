@@ -2,7 +2,7 @@ use super::*;
 use crate::narrative_extraction::{
     author_declaration_reconcile::*,
     author_declaration_summary::{read_input, summary},
-    change_feed::restore_marker_count,
+    change_feed::restore_fixture_tests::restore_marker_count,
     create_epoch_in_tx,
 };
 use crate::project_snapshots::{
