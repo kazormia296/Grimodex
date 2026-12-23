@@ -68,6 +68,15 @@ vi.mock("@/features/timelapse/recorder", () => ({
   })),
   flushStrict: vi.fn(async () => {}),
 }));
+// この spec は意味検索の索引化を検証しない。予約を残すと、
+// 埋め込みモデルのない環境で警告が試験の出力に混ざる。
+vi.mock("@/features/semantic-search/scheduler", async (original) => ({
+  ...(await original<object>()),
+  scheduleCodexIndex: vi.fn(),
+  scheduleSceneIndex: vi.fn(),
+  scheduleEventIndex: vi.fn(),
+  scheduleChatIndex: vi.fn(),
+}));
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const ADDON = path.join(
