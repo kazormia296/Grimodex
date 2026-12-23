@@ -21,6 +21,13 @@ import {
 } from "@/features/native-writes/writeContext";
 import { pushCommittedWriteHistory } from "./committedWriteHistory";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
+import { getForeshadow } from "@/features/foreshadow/api";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+  type MutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 
 export type AgentForeshadowLoadBearing = "critical" | "supporting" | "optional";
 
@@ -84,17 +91,45 @@ function assertLoadBearing(value: string | undefined): void {
 
 type ForeshadowWriteTool = "create_foreshadow" | "update_foreshadow";
 
-function registerForeshadowHistory(
+type ForeshadowCreateResult =
+  | ForeshadowRow
+  | (Pick<ForeshadowRow, "id" | "title"> &
+      Pick<AgentWriteResult, "version" | "changeEventUid">);
+
+/** 読み直しが得られない時は、入力に含めた欄と書込みの応答だけで組む。 */
+type ForeshadowUpdateResult =
+  | ForeshadowRow
+  | (Pick<ForeshadowRow, "id"> &
+      Partial<Pick<ForeshadowRow, "title" | "payoffConfirmed" | "abandoned">> &
+      Pick<AgentWriteResult, "version" | "changeEventUid">);
+
+async function registerForeshadowHistory(
   tool: ForeshadowWriteTool,
   projectId: string,
   entityId: string,
   journalId: string,
-): ForeshadowRow {
-  const item = useForeshadowStore
-    .getState()
-    .items.find((i) => i.id === entityId && i.projectId === projectId);
-  if (!item) {
-    throw new Error(`Foreshadow ${entityId} not found after reload`);
+  scope?: MutationAuthority,
+): Promise<ForeshadowRow | undefined> {
+  let item: ForeshadowRow | undefined;
+  if (scope) {
+    const replaying = useGlobalHistoryStore.getState().isReplaying;
+    if (!isCurrentMutationAuthority(scope)) return;
+    try {
+      const row = await getForeshadow(entityId);
+      if (row?.projectId !== projectId) return;
+      item = row;
+    } catch {
+      // 読みの失敗時も確定した記録を使う。
+    }
+    if (!isCurrentMutationAuthority(scope)) return;
+    if (replaying) return item;
+  } else {
+    item = useForeshadowStore
+      .getState()
+      .items.find((i) => i.id === entityId && i.projectId === projectId);
+    if (!item) {
+      throw new Error(`Foreshadow ${entityId} not found after reload`);
+    }
   }
   pushCommittedWriteHistory(
     projectId,
@@ -123,13 +158,13 @@ export async function projectMastraForeshadowWrite(
   if (!isCurrent()) return;
   await reloadForeshadowsAfterCommit(projectId, isCurrent);
   if (!isCurrent()) return;
-  registerForeshadowHistory(tool, projectId, entityId, journalId);
+  await registerForeshadowHistory(tool, projectId, entityId, journalId);
 }
 
 export async function agentCreateForeshadow(
   input: AgentForeshadowCreateInput,
   authority?: AgentAuthorityWriteOptions,
-): Promise<ForeshadowRow> {
+): Promise<ForeshadowCreateResult> {
   if (blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
   }
@@ -157,6 +192,7 @@ export async function agentCreateForeshadow(
       },
     },
   );
+  const scope = captureMutationAuthority(projectId, getCurrentProjectId);
   const result = await invoke<AgentWriteResult>("agent_foreshadow_create", {
     payload: {
       ...writeContext,
@@ -173,18 +209,27 @@ export async function agentCreateForeshadow(
   });
 
   await useForeshadowStore.getState().load(projectId);
-  return registerForeshadowHistory(
+  const item = await registerForeshadowHistory(
     "create_foreshadow",
     projectId,
     result.entityId,
     result.undoJournalId,
+    scope,
+  );
+  return (
+    item ?? {
+      id: result.entityId,
+      title: input.title,
+      version: result.version,
+      changeEventUid: result.changeEventUid,
+    }
   );
 }
 
 export async function agentUpdateForeshadow(
   input: AgentForeshadowUpdateInput,
   authority?: AgentAuthorityWriteOptions,
-): Promise<ForeshadowRow> {
+): Promise<ForeshadowUpdateResult> {
   if (blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
   }
@@ -225,6 +270,7 @@ export async function agentUpdateForeshadow(
       },
     },
   );
+  const scope = captureMutationAuthority(projectId, getCurrentProjectId);
   const result = await invoke<AgentWriteResult>("agent_foreshadow_update", {
     payload: {
       ...writeContext,
@@ -244,10 +290,24 @@ export async function agentUpdateForeshadow(
   });
 
   await useForeshadowStore.getState().load(projectId);
-  return registerForeshadowHistory(
+  const item = await registerForeshadowHistory(
     "update_foreshadow",
     projectId,
     result.entityId,
     result.undoJournalId,
+    scope,
+  );
+  // 読み直しが得られなければ、入力に含めた欄と書込みの応答だけで返す。
+  return (
+    item ?? {
+      id: result.entityId,
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.payoffConfirmed !== undefined
+        ? { payoffConfirmed: input.payoffConfirmed }
+        : {}),
+      ...(input.abandoned !== undefined ? { abandoned: input.abandoned } : {}),
+      version: result.version,
+      changeEventUid: result.changeEventUid,
+    }
   );
 }
