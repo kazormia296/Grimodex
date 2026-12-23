@@ -7,7 +7,7 @@ import {
 import { tiptapContentFromDb } from "@/lib/prosemirror";
 
 /** 表示名は CodexMentionExtension と同じ順で引くが、名前の代わりに ID は出さない。 */
-export function createMentionText() {
+function createMentionText() {
   let resolve: ReturnType<typeof currentCodexMentionResolver> | undefined;
   return (attrs: Record<string, unknown> = {}) => {
     const { id, label, kind } = attrs;
@@ -23,11 +23,12 @@ export function createMentionText() {
 const inline = new Set(["text", "hardBreak", "ruby", "mention"]);
 
 /** 断片コピーと地図 JSON 専用。平文は改行コードも変えず、保存 HTML と doc だけを変換する。 */
-export function exportPlainText(raw: string): string {
-  const doc = isStoredHtml(raw)
-    ? readStoredBody(raw)
-    : tiptapContentFromDb(raw);
-  if (typeof doc === "string" || doc.type !== "doc") return raw;
+export function exportPlainText(raw: string, liveDoc?: JSONContent): string {
+  const doc =
+    liveDoc ??
+    (isStoredHtml(raw) ? readStoredBody(raw) : tiptapContentFromDb(raw));
+  if (typeof doc === "string") return doc;
+  if (doc.type !== "doc") return raw;
 
   const mention = createMentionText();
   const parts: string[] = [];
@@ -35,16 +36,22 @@ export function exportPlainText(raw: string): string {
   let firstBlock = true;
   while (stack.length) {
     const node = stack.pop();
-    if (!node) continue;
+    if (!node || typeof node.type !== "string" || !node.type) return raw;
     const { type, attrs, text, content } = node;
-    if (type === "text" && typeof text === "string") parts.push(text);
-    else if (type === "hardBreak") parts.push("\n");
+    if (type === "text") {
+      if (typeof text !== "string" || content !== undefined) return raw;
+      parts.push(text);
+      continue;
+    }
+    if (text !== undefined) return raw;
+    if (content !== undefined && !Array.isArray(content)) return raw;
+    if (type === "hardBreak") parts.push("\n");
     else if (type === "ruby" && typeof attrs?.base === "string")
       parts.push(attrs.base);
     else if (type === "mention") parts.push(mention(attrs ?? {}));
 
     // 表や引用などの入れ物ではなく、文字を持つ block の間だけを区切る。
-    const children = Array.isArray(content) ? content : [];
+    const children = content ?? [];
     if (
       type === "paragraph" ||
       type === "heading" ||

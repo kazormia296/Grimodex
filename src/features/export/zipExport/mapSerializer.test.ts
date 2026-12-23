@@ -152,6 +152,25 @@ describe("地図 JSON の本文", () => {
     expect(stickyText(body)).toBe("奥");
   });
 
+  it.each([
+    ["{}", ""],
+    ['{"type":"doc","content":{}}', '{"type":"doc","content":{}}'],
+    [
+      '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+      '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+    ],
+  ])("断片・付箋の既定値は空、壊れた doc は原文を出す: %s", (raw, expected) => {
+    const nodes = [
+      { id: "a", type: "snippet", position, data: { content: raw } },
+      { id: "b", type: "sticky", position, data: { body: raw } },
+    ];
+    const output = JSON.parse(buildMapJSON(nodes, [])).nodes;
+    expect([output[0].data.content, output[1].data.body]).toEqual([
+      expected,
+      expected,
+    ]);
+  });
+
   it("平文は改行・字下げごとそのまま出す", () => {
     expect(stickyText("\r\n　先頭　\r\n")).toBe("\r\n　先頭　\r\n");
   });

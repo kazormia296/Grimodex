@@ -818,8 +818,8 @@ export function renderCodexNotesMarkdown(
   }
   if (doc.type !== "doc") return notes;
   try {
-    if (!Array.isArray(doc.content) || !hasNodeShape(doc)) return raw;
-    const empty = doc.content.every(
+    if (!hasNodeShape(doc)) return raw;
+    const empty = (doc.content ?? []).every(
       (block) =>
         block.type === "paragraph" &&
         (block.content ?? []).every(

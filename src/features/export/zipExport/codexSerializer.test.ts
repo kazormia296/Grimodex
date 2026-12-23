@@ -83,6 +83,14 @@ describe("serializeCodexEntries の Notes", () => {
     );
   });
 
+  it("content のない doc は Notes 節を出さない", () => {
+    const [file] = serializeCodexEntries(
+      [fakeEntry({ notes: '{"type":"doc"}' })],
+      DEFAULT_ZIP_EXPORT_SETTINGS,
+    );
+    expect(file.content.split("---\n").at(-1)).toBe("\n");
+  });
+
   it("消去後に残る空段落だけなら Notes 見出しも出さない", () => {
     const [file] = serializeCodexEntries(
       [fakeEntry({ notes: '{"type":"doc","content":[{"type":"paragraph"}]}' })],

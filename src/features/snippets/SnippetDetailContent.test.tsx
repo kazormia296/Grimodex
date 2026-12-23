@@ -59,8 +59,7 @@ const snippetStoreStateMock = vi.hoisted(() => ({
 // and resets the title state via setTitle(snippet.title).
 const stableEditor = {
   getHTML: () => editorHtml,
-  getJSON: () => editorJson,
-  getText: vi.fn(() => ""),
+  getJSON: vi.fn(() => editorJson),
   // 写しと再読込は chain().setMeta().setContent().run() で当てる。
   chain: () => {
     const chain = {
@@ -705,7 +704,17 @@ describe("SnippetDetailContent — コピー時の source 伝搬", () => {
 
   it("読める時は編集中の文字を再解釈せずコピーする", () => {
     const text = "  <p>編集中</p>\n\n続き  ";
-    stableEditor.getText.mockReturnValueOnce(text);
+    stableEditor.getJSON.mockReturnValueOnce({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "  <p>編集中</p>" }],
+        },
+        { type: "paragraph" },
+        { type: "paragraph", content: [{ type: "text", text: "続き  " }] },
+      ],
+    });
     const { getByTestId } = renderDetail({});
     fireEvent.click(getByTestId("snippet-copy-button"));
     expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");

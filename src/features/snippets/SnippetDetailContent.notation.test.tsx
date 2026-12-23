@@ -265,6 +265,39 @@ describe("断片の詳細欄の記法", () => {
     expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
   });
 
+  it.each([
+    ["<ul><li><p>一</p></li><li><p>二</p></li></ul>", "一\n二"],
+    [
+      "<table><tbody><tr><td><p>左</p></td><td><p>右</p></td></tr></tbody></table>",
+      "左\n右",
+    ],
+    ["<p>前</p><blockquote><p>引用</p></blockquote><p>後</p>", "前\n引用\n後"],
+    ["<p></p><p>中</p><p></p><p>末尾</p><p></p>", "中\n\n末尾"],
+  ])("編集中のコピーで入れ物と前後に改行を足さない: %s", async (html, text) => {
+    await open("<p>保存済み</p>");
+    act(() => {
+      currentEditor().commands.setContent(html);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("snippet-copy-button"));
+    });
+    expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
+  });
+
+  it.each([
+    ["　平文\r\n", "　平文\r\n"],
+    [
+      '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+      '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+    ],
+  ])("未編集の平文と壊れた段落は原文をコピーする: %s", async (raw, text) => {
+    await open(raw);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("snippet-copy-button"));
+    });
+    expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
+  });
+
   it("編集中のコピーにもルビの親文字と言及の表示名だけを残す", async () => {
     await open(
       centralHtml({

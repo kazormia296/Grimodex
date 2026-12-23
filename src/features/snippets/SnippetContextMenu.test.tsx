@@ -104,6 +104,21 @@ describe("SnippetContextMenu", () => {
     );
   });
 
+  it.each([
+    ["{}", ""],
+    ['{"type":"doc","content":{}}', '{"type":"doc","content":{}}'],
+    [
+      '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+      '{"type":"doc","content":[{"type":"paragraph","text":"残す"}]}',
+    ],
+  ])("既定値は空、壊れた doc は原文をコピーする: %s", async (content, text) => {
+    render(
+      <SnippetContextMenu snippet={fakeSnippet({ content })} {...baseProps} />,
+    );
+    await userEvent.click(screen.getByTestId("snippet-context-copy"));
+    expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
+  });
+
   it("平文の字下げと末尾の改行もコピーする", async () => {
     render(
       <SnippetContextMenu
