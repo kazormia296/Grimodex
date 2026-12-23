@@ -494,6 +494,72 @@ describe("チャット比較の実行直前の照合", () => {
       build.mockRejectedValueOnce(new Error("失敗"));
       expect(await mocks.guardRef?.current?.recheck()).toBe("changed");
     });
+
+    it("組み直せなかった照合は、開いた後に公開の設定が変わっていても文の変化として返す", async () => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      build.mockResolvedValueOnce(original);
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      build.mockRejectedValueOnce(new Error("失敗"));
+      expect(await mocks.guardRef?.current?.recheck()).toBe("changed");
+    });
+
+    it("押下の時に組み直せなかった時は、開いた後に公開の設定が変わっていても組み立て失敗の文で出す", async () => {
+      const { run } = await openComparison();
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      build.mockRejectedValueOnce(new Error("失敗"));
+      await expectBlocked(run);
+    });
+
+    it("開いた後に公開の設定が変わり、照合で文が違う時は新しい文として返す", async () => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      build.mockResolvedValueOnce(original);
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      mocks.entries.mockResolvedValue([{ ...entry, contextMode: "hidden" }]);
+      expect(await mocks.guardRef?.current?.recheck()).toBe("visibility");
+    });
+
+    it("文が同じで会話だけ替わった時は、開いた後に公開の設定が変わっていても組み立て失敗の文で出す", async () => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      const pending = nextPrompt();
+      fireEvent.click(run);
+      expect(build).toHaveBeenCalledTimes(2);
+      act(() => useChatStore.setState({ activeSessionId: "chat-b" }));
+      await act(async () => pending.resolve(original));
+      await waitFor(() =>
+        expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("abTest.buildPromptFailed"),
+        ),
+      );
+      expect(mocks.dispatch).not.toHaveBeenCalled();
+    });
   });
 
   it.each(["provider", "endpoint", "同じ設定"])(
