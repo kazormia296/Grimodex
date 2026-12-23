@@ -402,21 +402,40 @@ describe("再送処理の読込み", () => {
     "%i ms で読込みを終え、予約時刻で送信を判定する",
     async (ms) => {
       const pending = gate();
+      // 読込みの進み方に依らず判定するため、実 module の読込みと、
+      // 読込み後の続きが走ったことを合図で待つ。
+      const loaded = gate();
+      const created = gate();
       vi.doMock(
         "@/application/chat/chatRateLimitRetryRun",
         async (original) => {
           // 実 module は先に読み、解放後に残る待ちを microtask だけにする。
-          const module = await original();
+          const module =
+            await original<
+              typeof import("@/application/chat/chatRateLimitRetryRun")
+            >();
+          loaded.release();
           await pending.promise;
-          return module;
+          return {
+            ...module,
+            createRetryRun: (
+              ...args: Parameters<typeof module.createRetryRun>
+            ) => {
+              const run = module.createRetryRun(...args);
+              created.release();
+              return run;
+            },
+          };
         },
       );
       const send = setup();
       await wait(send);
+      await loaded.promise;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(ms);
         pending.release();
-        await vi.dynamicImportSettled();
+        if (ms < 10_000) await created.promise;
+        else await vi.dynamicImportSettled();
       });
       expect(send).toHaveBeenCalledOnce();
       await advance(1);
