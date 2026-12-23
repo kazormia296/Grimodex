@@ -11,6 +11,7 @@ export type ChatStopCause = Extract<
  */
 export interface ActiveTurnStopper {
   isActive(): boolean;
+  cancelPendingRetry?(): void;
   stop(cause?: ChatStopCause): void;
 }
 

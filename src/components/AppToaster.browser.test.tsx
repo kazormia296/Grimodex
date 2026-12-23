@@ -85,7 +85,7 @@ function Phone({
         >
           <PhoneChatSurface
             messages={[{ id: "m1", role: "user", text: "hello" }]}
-            onSend={() => {}}
+            onSend={async () => {}}
             disabledHint="AI is not configured"
           />
         </div>

@@ -48,6 +48,7 @@ interface CaptureCallbacks {
   failBeforeTransport: (error: unknown) => void;
   preserveFailedCaptureCancellation: (error: unknown) => void;
   onAccepted?: () => void;
+  onSaved?: () => void;
 }
 
 interface ChatTurnLifecycleDependencies {
@@ -386,6 +387,7 @@ export function createChatTurnLifecycle(
           throw new Error("IPC_CAPTURE_RESULT_BINDING_MISMATCH");
         }
         captureCommitted = receipt.status === "accepted";
+        if (captureCommitted) callbacks.onSaved?.();
       } catch (error) {
         try {
           await cancelCurrentCapture();

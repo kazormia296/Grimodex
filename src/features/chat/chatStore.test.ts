@@ -8,6 +8,8 @@ import {
   vi,
 } from "vitest";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { generateSessionTitle } from "./chatContentGeneration";
 import {
   __discardPendingCompletedChatTurnsForTests,
@@ -2282,6 +2284,62 @@ describe("useChatStore", () => {
         vi.unstubAllGlobals();
       }
     });
+
+    it.each(["legacy-only", "accepted"])(
+      "再送の capture 中の停止で %s の保存結果を反映する",
+      async (status) => {
+        const previousSettings = useAiSettingsStore.getState().settings;
+        vi.useFakeTimers();
+        const active = configurePlainCaptureTurn();
+        useProjectStore.setState({ currentProjectId: active.projectId });
+        const tree = useTreeStore.getState();
+        vi.mocked(useTreeStore.getState).mockReturnValue({
+          ...tree,
+          projectId: active.projectId,
+        });
+        const pending = deferred<void>();
+        const restore = vi.fn(() => true);
+        let captures = 0;
+        installChatCaptureBridge(async (command, args) => {
+          if (command === "capture_current_chat_input") {
+            if (++captures === 2) {
+              await pending.promise;
+              if (status === "accepted") return captureAcceptedEnvelope(args);
+            }
+            return { ok: true, value: { status: "legacy-only" } };
+          }
+          if (command === "cancel_current_chat_input") {
+            const submission = args?.submission as Record<string, string>;
+            return { ok: true, value: { ...submission, status: "cancelled" } };
+          }
+          return { ok: true, value: [] };
+        });
+        mockStreamError("429");
+        try {
+          await useChatStore.getState().sendMessage("質問A", undefined, {
+            _onCliNoResponse: restore,
+          });
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(captures).toBe(2);
+          getActiveTurnStopper()!.stop();
+          expect(restore).not.toHaveBeenCalled();
+          pending.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+          if (status === "accepted") expect(restore).not.toHaveBeenCalled();
+          else
+            expect(restore).toHaveBeenCalledExactlyOnceWith(active.id, {
+              text: "質問A",
+            });
+          expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+        } finally {
+          vi.mocked(useTreeStore.getState).mockReturnValue(tree);
+          vi.clearAllTimers();
+          vi.useRealTimers();
+          useAiSettingsStore.setState({ settings: previousSettings });
+          vi.unstubAllGlobals();
+        }
+      },
+    );
 
     it("preserves the legacy 429 retry after Native reports legacy-only", async () => {
       const previousSettings = useAiSettingsStore.getState().settings;

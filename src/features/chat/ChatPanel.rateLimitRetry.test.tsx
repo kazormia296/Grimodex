@@ -1,0 +1,745 @@
+// @vitest-environment happy-dom
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import type { Editor } from "@tiptap/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import "./cliFailureTranslations";
+import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
+import { createChatTurnRuntime } from "@/application/chat/chatTurnRuntime";
+import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+  type QuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
+import { acquireQuiescenceLeaseAfterTimelapseGenesis as acquire } from "@/features/timelapse/genesisQuiescence";
+import {
+  createQuiescenceProviderId,
+  registerQuiescenceProvider,
+} from "@/lib/quiescenceProviders";
+import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import { PhoneChatSurface } from "@/features/layout/adaptive/mobile/PhoneChatSurface";
+import { getProject } from "@/features/project/api";
+import { useProjectStore } from "@/features/project/projectStore";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { ChatPanel } from "./ChatPanel";
+import { resetChatInputReturnsForTests } from "./chatInputReturns";
+import * as chatApi from "./chatApi";
+import { useChatStore } from "./chatStore";
+import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "./store";
+import { cliApi } from "./lazyRuntimeApi";
+import {
+  purgeChatInputDrafts,
+  resetChatInputDraftPurgesForTests,
+} from "./chatInputDraftPurge";
+import { chatInputDraftKey, readChatInputDraft } from "./chatInputDraftStorage";
+
+// 保存の打ち切りと再送時刻を別々に進める。
+vi.mock("@/../electron/shared/ipcCallerTimeouts", async (original) => ({
+  ...(await original<
+    typeof import("@/../electron/shared/ipcCallerTimeouts")
+  >()),
+  IPC_TIMEOUT_MS: 20_000,
+}));
+const mastraMocks = vi.hoisted(() => ({ start: vi.fn(), cancel: vi.fn() }));
+vi.mock("@/lib/mastraAgentTurn", () => ({
+  startMastraAgentTurn: mastraMocks.start,
+  cancelMastraAgentTurn: mastraMocks.cancel,
+}));
+vi.mock("./useChatSessionLifecycle", () => ({
+  useChatSessionLifecycle: vi.fn(),
+}));
+vi.mock("@/application/chat/chatTurnRuntime", async (original) => {
+  const actual =
+    await original<typeof import("@/application/chat/chatTurnRuntime")>();
+  return {
+    ...actual,
+    createChatTurnRuntime: vi.fn(actual.createChatTurnRuntime),
+  };
+});
+vi.mock("./contextBuilder", async (original) => ({
+  ...(await original<typeof import("./contextBuilder")>()),
+  ensureTokenizer: async () => {},
+}));
+vi.mock("@/features/project/api", async (original) => ({
+  ...(await original<typeof import("@/features/project/api")>()),
+  getProject: vi.fn(),
+}));
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
+vi.mock("@/features/editor/useCodexHighlight", () => ({
+  useCodexHighlight: vi.fn(),
+}));
+vi.mock("@/features/editor/CodexPopover", () => ({ CodexPopover: () => null }));
+
+const runtime = vi.mocked(createChatTurnRuntime).mock.results[0]
+  .value as ReturnType<typeof createChatTurnRuntime>;
+const A = "質問A";
+const B = "質問B";
+const long = A + "あ".repeat(22_000);
+const session = {
+  id: "s1",
+  projectId: "p",
+  nodeId: null,
+  codexAnchorId: null,
+  snippetAnchorId: null,
+  title: "会話",
+  titleManual: 1,
+  model: "gpt-5",
+  createdAt: "2026-01-01",
+  updatedAt: "2026-01-01",
+};
+const history = ["user", "assistant"].map((role, index) => ({
+  id: String(index),
+  sessionId: "s1",
+  role: role as "user" | "assistant",
+  content: `会話${index}`,
+  createdAt: session.createdAt,
+}));
+const project = { id: "p", title: "作品", language: "ja" } as never;
+const state = useChatStore.getState;
+const leases: QuiescenceLease[] = [];
+const off: Array<() => void> = [];
+registerChatContextPreparation(chatContextPreparationComposition);
+
+beforeEach(() => {
+  resetChatInputDraftPurgesForTests();
+  setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
+  useProjectStore.setState({
+    currentProjectId: "p",
+    projects: [{ id: "p", aiPolicy: null }] as never,
+  });
+  useTreeStore.setState({ projectId: "p" });
+  useChatStore.setState({
+    activeProjectId: "p",
+    activeSessionId: "s1",
+    sessions: [session, { ...session, id: "s2" }],
+    chatScope: "project",
+    messages: history,
+    agentMode: false,
+    ragEnabled: false,
+    error: null,
+    isStreaming: false,
+    streamingDraft: null,
+    refreshContextLayers: vi.fn(async () => null),
+  });
+  vi.mocked(getProject).mockReset().mockResolvedValue(project);
+  vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
+  vi.spyOn(chatApi, "listSummaries").mockResolvedValue([]);
+  vi.spyOn(chatApi, "addMessage").mockResolvedValue(history[0]);
+  vi.spyOn(chatApi, "saveMessagePrompt").mockResolvedValue(undefined as never);
+  vi.spyOn(chatApi, "deleteMessage").mockResolvedValue(undefined);
+  vi.spyOn(toast, "error").mockReturnValue(1);
+  vi.spyOn(toast, "warning").mockReturnValue(1);
+});
+
+afterEach(async () => {
+  off.splice(0).forEach((unsubscribe) => unsubscribe());
+  leases.splice(0).forEach((lease) => lease.release());
+  _resetQuiescenceLeasesForTests();
+  if (state().isStreaming || state().isRateLimitRetryPending) await stop();
+  cleanup();
+  resetChatInputReturnsForTests();
+  localStorage.clear();
+  if (vi.isFakeTimers()) vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  setCurrentWorkspaceIdentity(null);
+});
+
+function setup(transport: "cli" | "http" = "http") {
+  useAiSettingsStore.setState({
+    settings:
+      transport === "cli"
+        ? {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "cli",
+            cli: { kind: "codex", model: "gpt-5", binaryPath: "/bin/codex" },
+          }
+        : {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+          },
+    hasApiKey: true,
+  });
+  return (transport === "cli"
+    ? vi.spyOn(cliApi, "sendCliChatStream")
+    : vi.spyOn(chatApi, "sendChatMessageStream")) as unknown as ReturnType<
+    typeof vi.fn
+  >;
+}
+function saved(sessionId = "s1", projectId = "p") {
+  const key = chatInputDraftKey({
+    workspacePath: "/ws",
+    projectId,
+    sessionId,
+    scopeSlot: "project:::",
+  });
+  return readChatInputDraft(key)
+    ?.doc.content?.map((p) => p.content?.map((n) => n.text).join(""))
+    .join("\n\n");
+}
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { release, promise };
+}
+const editor = () =>
+  (screen.getByRole("textbox") as HTMLElement & { editor: Editor }).editor;
+const type = (text: string) =>
+  act(() => {
+    editor().commands.insertContent(text);
+  });
+const sendClick = () =>
+  act(async () => {
+    fireEvent.click(screen.getByTestId("chat-send"));
+  });
+const stop = () =>
+  act(async () => {
+    getActiveTurnStopper()!.stop();
+  });
+const advance = (ms = 10_000) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+const move = (activeSessionId: string, activeProjectId = "p") =>
+  act(() => useChatStore.setState({ activeSessionId, activeProjectId }));
+async function submit(send: ReturnType<typeof vi.fn>, text = A) {
+  send.mockReset().mockResolvedValue(() => {});
+  render(<ChatPanel />);
+  type(text);
+  await sendClick();
+  expect(send).toHaveBeenCalledOnce();
+  vi.useFakeTimers();
+}
+const rateLimit = (send: ReturnType<typeof vi.fn>) =>
+  act(async () => {
+    send.mock.lastCall![2].onError("429");
+  });
+async function wait(send: ReturnType<typeof vi.fn>, text = A) {
+  await submit(send, text);
+  await rateLimit(send);
+  expect(state().messages).toEqual(history);
+  expect(editor().isEmpty).toBe(true);
+}
+
+describe.each(["http", "cli"] as const)("再送の取り消し（%s）", (transport) => {
+  it.each(["Escape", "停止の口", "agentMode"])(
+    "%s で元の欄へ戻す",
+    async (method) => {
+      const send = setup(transport);
+      await wait(send);
+      if (method === "agentMode")
+        act(() => useChatStore.setState({ agentMode: true }));
+      if (method === "停止の口") await stop();
+      else
+        await act(async () => {
+          editor().commands.keyboardShortcut("Escape");
+        });
+      await advance();
+      expect(send).toHaveBeenCalledOnce();
+      expect(mastraMocks.start).not.toHaveBeenCalled();
+      expect(editor().getText()).toBe(A);
+      expect(state().isRateLimitRetryPending).toBe(false);
+    },
+  );
+  it("受付後の停止で利用者の行を保存する", async () => {
+    const send = setup(transport);
+    await wait(send);
+    await advance();
+    expect(send).toHaveBeenCalledTimes(2);
+    await stop();
+    expect(chatApi.addMessage).toHaveBeenCalledExactlyOnceWith(
+      "s1",
+      "user",
+      A,
+      expect.anything(),
+    );
+    expect(editor().getText()).toBe("");
+    expect(state().isRateLimitRetryPending).toBe(false);
+  });
+});
+
+it("返答中の pagehide と再表示で前の本文を下書きから読む", async () => {
+  const send = setup();
+  await wait(send);
+  type(B);
+  await sendClick();
+  expect(state().isStreaming).toBe(true);
+  fireEvent(window, new Event("pagehide"));
+  expect(saved()).toBe(A);
+  cleanup();
+  render(<ChatPanel />);
+  expect(editor().getText()).toBe(A);
+  await advance();
+  expect(send).toHaveBeenCalledTimes(2);
+});
+it.each([B, A])("受付を見送った %s と戻す文を順に並べる", async (text) => {
+  const send = setup();
+  await wait(send);
+  type(text);
+  vi.mocked(getProject).mockRejectedValueOnce(new Error("project"));
+  await sendClick();
+  expect(editor().getText()).toBe(`${A}\n\n${text}`);
+  expect(saved()).toBe(editor().getText());
+  expect(state().messages).toEqual(history);
+  await advance();
+  expect(send).toHaveBeenCalledOnce();
+});
+it("受付待ちの pagehide で欄と戻す文を一緒に保存する", async () => {
+  const send = setup();
+  await wait(send);
+  type(B);
+  const pending = gate();
+  vi.mocked(getProject).mockReturnValueOnce(
+    pending.promise.then(() => project),
+  );
+  await sendClick();
+  fireEvent(window, new Event("pagehide"));
+  const draft = saved();
+  expect(editor().getText()).toBe(B);
+  await act(async () => pending.release());
+  expect(draft).toBe(`${A}\n\n${B}`);
+  expect(editor().getText()).toBe(A);
+});
+it("欄を破棄した後の静止で元の鍵に保存する", async () => {
+  const send = setup();
+  await wait(send);
+  type(B);
+  cleanup();
+  leases.push(await acquire("window-close"));
+  expect(saved()).toBe(`${A}\n\n${B}`);
+  render(<ChatPanel />);
+  expect(editor().getText()).toBe(saved());
+});
+it("新しい CLI の受付後の応答なしで両方の本文を一つずつ戻す", async () => {
+  const send = setup("cli");
+  await wait(send);
+  type(B);
+  await sendClick();
+  expect(send.mock.lastCall![0].prompt).not.toContain(A);
+  await act(async () => {
+    send.mock.lastCall![2].onError("ENOENT");
+  });
+  expect(state().messages).toEqual(history);
+  expect(editor().getText().split("\n\n").sort()).toEqual([A, B]);
+});
+it.each([
+  "narrative-snapshot",
+  "audit-export",
+  "window-close",
+  "workspace-restore",
+  "workspace-open",
+  "data-delete",
+] as const)("%s の入口で戻す", async (reason) => {
+  const send = setup();
+  await wait(send);
+  await act(async () => {
+    leases.push(await acquire(reason));
+  });
+  await advance();
+  expect(send).toHaveBeenCalledOnce();
+  expect(editor().getText()).toBe(A);
+});
+it.each(["予約後", "予約前"])(
+  "%s の作品切り替えの保存中に再送時刻を迎える",
+  async (timing) => {
+    const send = setup();
+    const drain = gate();
+    const flushing = gate();
+    off.push(
+      registerQuiescenceProvider({
+        id: createQuiescenceProviderId("retry-writer"),
+        stage: "autosave",
+        flush: () => {
+          flushing.release();
+          return drain.promise;
+        },
+      }),
+    );
+    if (timing === "予約後") {
+      await wait(send);
+      await advance(9_999);
+    }
+    const switching = acquire("project-load");
+    await flushing.promise;
+    if (timing === "予約前") await wait(send);
+    await advance(timing === "予約後" ? 2 : 10_001);
+    if (timing === "予約前") vi.useRealTimers();
+    drain.release();
+    leases.push(await switching);
+    expect(send).toHaveBeenCalledOnce();
+    expect(editor().getText()).toBe(A);
+  },
+);
+it.each(["workspace", "tree", "loaded", "lease", "再送の受付見送り"])(
+  "再送の宛先と受付を照合する（%s）",
+  async (boundary) => {
+    const send = setup();
+    await wait(send);
+    act(() => {
+      if (boundary === "workspace")
+        setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 2 });
+      if (boundary === "tree") useTreeStore.setState({ projectId: "q" });
+      if (boundary === "loaded")
+        useProjectStore.setState({ currentProjectId: "q" });
+      if (boundary === "lease")
+        leases.push(acquireQuiescenceLease("project-load"));
+      if (boundary === "再送の受付見送り")
+        vi.mocked(getProject).mockRejectedValueOnce(new Error("project"));
+    });
+    await advance();
+    expect(send).toHaveBeenCalledOnce();
+    expect(editor().getText()).toBe(A);
+    expect(state().isRateLimitRetryPending).toBe(false);
+  },
+);
+it("再送の受付前の 429 は次の札が本文を持つ", async () => {
+  const send = setup();
+  await wait(send);
+  vi.mocked(state().refreshContextLayers).mockRejectedValueOnce(
+    new Error("429"),
+  );
+  await advance();
+  expect(state().isRateLimitRetryPending).toBe(true);
+  expect(editor().isEmpty).toBe(true);
+  await stop();
+  expect(editor().getText()).toBe(A);
+});
+it.each(["停止", "project-load"])("再送前の読込み中の %s", async (method) => {
+  const send = setup();
+  await wait(send);
+  const pending = gate();
+  vi.mocked(getProject).mockReturnValueOnce(
+    pending.promise.then(() => project),
+  );
+  await advance();
+  expect(runtime.coordinator.current()?.transportStarted).toBe(false);
+  if (method === "停止") await stop();
+  else
+    await act(async () => {
+      leases.push(await acquire("project-load"));
+    });
+  await act(async () => pending.release());
+  expect(send).toHaveBeenCalledOnce();
+  expect(editor().getText()).toBe(A);
+});
+it("受付のための保存待ちを抜けるときにも停止を反映する", async () => {
+  const send = setup();
+  await wait(send);
+  const pending = gate();
+  vi.spyOn(runtime, "hasPendingCompletedTurnPersistence").mockReturnValueOnce(
+    true,
+  );
+  const retry = vi
+    .spyOn(runtime, "retryPendingCompletedTurns")
+    .mockReturnValueOnce(pending.promise);
+  await advance();
+  expect(retry).toHaveBeenCalledOnce();
+  await stop();
+  await act(async () => pending.release());
+  expect(send).toHaveBeenCalledOnce();
+  expect(editor().getText()).toBe(A);
+});
+it("初回の読込み中に停止した本文は欄にある", async () => {
+  const send = setup().mockReset();
+  const pending = gate();
+  vi.mocked(getProject).mockReturnValueOnce(
+    pending.promise.then(() => project),
+  );
+  render(<ChatPanel />);
+  type(A);
+  await sendClick();
+  await stop();
+  await act(async () => pending.release());
+  expect(send).not.toHaveBeenCalled();
+  expect(editor().getText()).toBe(A);
+});
+it.each([1, 2])("%i 回目の onError の同期通知から停止する", async (attempt) => {
+  const send = setup();
+  await submit(send);
+  if (attempt === 2) {
+    await rateLimit(send);
+    await advance();
+  }
+  const timer = vi.spyOn(globalThis, "setTimeout").mockClear();
+  const unsubscribe = useChatStore.subscribe((next, prev) => {
+    if (prev.streamingDraft && !next.streamingDraft) {
+      unsubscribe();
+      getActiveTurnStopper()!.stop();
+    }
+  });
+  off.push(unsubscribe);
+  await rateLimit(send);
+  expect(timer.mock.calls.some(([, ms]) => ms === 10_000)).toBe(false);
+  await advance();
+  expect(send).toHaveBeenCalledTimes(attempt);
+  expect(editor().getText()).toBe(A);
+  expect(state().messages).toEqual(history);
+});
+it.each([1, 2])(
+  "%i 回目の送信 Promise の 429 の同期通知から停止する",
+  async (attempt) => {
+    const send = setup().mockRejectedValue(new Error("429"));
+    render(<ChatPanel />);
+    type(A);
+    vi.useFakeTimers();
+    const unsubscribe = useChatStore.subscribe((next, prev) => {
+      if (
+        send.mock.calls.length === attempt &&
+        prev.streamingDraft &&
+        !next.streamingDraft
+      ) {
+        unsubscribe();
+        getActiveTurnStopper()!.stop();
+      }
+    });
+    off.push(unsubscribe);
+    await sendClick();
+    if (attempt === 2) await advance();
+    await advance();
+    expect(send).toHaveBeenCalledTimes(attempt);
+    expect(editor().getText()).toBe(A);
+    expect(state().messages).toEqual(history);
+    expect(chatApi.addMessage).not.toHaveBeenCalled();
+  },
+);
+it("429 を受けた時点の静止を反映する", async () => {
+  const send = setup();
+  await submit(send);
+  await act(async () => {
+    const lease = acquireQuiescenceLease("audit-export");
+    try {
+      send.mock.lastCall![2].onError("429");
+    } finally {
+      lease.release();
+    }
+  });
+  await advance();
+  expect(send).toHaveBeenCalledOnce();
+  expect(editor().getText()).toBe(A);
+});
+it("変換が終わったときに元の欄で受け取る", async () => {
+  const send = setup();
+  await wait(send);
+  const composing = vi
+    .spyOn(editor().view, "composing", "get")
+    .mockReturnValue(true);
+  await stop();
+  expect(editor().isEmpty).toBe(true);
+  fireEvent(window, new Event("pagehide"));
+  expect(saved()).toBe(A);
+  composing.mockReturnValue(false);
+  await act(async () => {
+    fireEvent.compositionEnd(editor().view.dom);
+  });
+  expect(editor().getText()).toBe(A);
+});
+it("各回の完了を越えて次の予約を保ち、上限で一度戻す", async () => {
+  const send = setup();
+  await wait(send);
+  type(B);
+  for (let i = 0; i < 3; i++) {
+    expect(state().isRateLimitRetryPending).toBe(true);
+    expect(editor().getText()).toBe(B);
+    await advance();
+    expect(state().isRateLimitRetryPending).toBe(false);
+    await rateLimit(send);
+  }
+  await advance();
+  expect(send).toHaveBeenCalledTimes(4);
+  expect(editor().getText()).toBe(`${A}\n\n${B}`);
+  expect(state().isRateLimitRetryPending).toBe(false);
+});
+it("会話の往復で打ち足しとともに元の鍵だけで読む", async () => {
+  const send = setup();
+  await wait(send);
+  type("打ち足し");
+  for (let i = 0; i < 2; i++) {
+    move("s2");
+    expect(saved()).toBe(`${A}\n\n打ち足し`);
+    expect(editor().isEmpty).toBe(true);
+    expect(saved("s2")).toBeUndefined();
+    move("s1");
+    expect(editor().getText()).toBe(saved());
+  }
+  await advance();
+  expect(send).toHaveBeenCalledOnce();
+});
+it("鍵の往復後に編集して保存上限を超えた戻り文を元の会話に残す", async () => {
+  const send = setup();
+  await wait(send);
+  await stop();
+  move("s2");
+  move("s1");
+  expect(editor().getText()).toBe(A);
+  type(long);
+  const expected = editor().getText();
+  move("s2");
+  expect(editor().isEmpty).toBe(true);
+  move("s1");
+  expect(editor().getText() === expected).toBe(true);
+});
+it.each(["会話", "作品", "編集後", "破棄"])(
+  "保存上限を超える本文を元の鍵で扱う（%s）",
+  async (mode) => {
+    const send = setup();
+    await wait(send, long);
+    await stop();
+    expect(editor().getText() === long).toBe(true);
+    if (mode === "編集後") type(B);
+    const expected = editor().getText();
+    if (mode === "破棄") {
+      cleanup();
+      render(<ChatPanel />);
+    } else {
+      const id = mode === "作品" ? "q" : "p";
+      move("s2", id);
+      expect(editor().isEmpty).toBe(true);
+      expect(saved("s2", id)).toBeUndefined();
+      move("s1");
+    }
+    expect(editor().getText() === expected).toBe(true);
+  },
+);
+it("合成が上限を超えるときは空欄で受け取る", async () => {
+  const send = setup();
+  await wait(send, long);
+  type(B);
+  await advance(1000);
+  await stop();
+  expect(editor().getText()).toBe(B);
+  expect(saved()).toBe(B);
+  move("s2");
+  expect(editor().isEmpty).toBe(true);
+  move("s1");
+  act(() => {
+    editor().commands.clearContent();
+  });
+  expect(editor().getText() === long).toBe(true);
+});
+it("会話の削除を予約と下書きに反映する", async () => {
+  const send = setup();
+  await wait(send);
+  purgeChatInputDrafts("/ws", "p", "s1");
+  move("s2");
+  move("s1");
+  await advance();
+  expect(send).toHaveBeenCalledOnce();
+  expect(editor().isEmpty).toBe(true);
+  expect(saved()).toBeUndefined();
+});
+it("再生成の待ちを停止して履歴を保つ", async () => {
+  const send = setup().mockRejectedValue(new Error("429"));
+  render(<ChatPanel />);
+  vi.useFakeTimers();
+  await act(async () => state().regenerate("1"));
+  expect(send).toHaveBeenCalledOnce();
+  await stop();
+  await advance();
+  expect(send).toHaveBeenCalledOnce();
+  expect(editor().isEmpty).toBe(true);
+  expect(state().messages).toEqual(history);
+});
+
+function Phone() {
+  const id = useChatStore((s) => s.activeSessionId);
+  return (
+    <PhoneChatSurface
+      messages={[]}
+      activeSessionId={id}
+      onSend={(text, _onAccepted, _onCliNoResponse) =>
+        state().sendMessage(text, undefined, { _onAccepted, _onCliNoResponse })
+      }
+    />
+  );
+}
+const phoneType = (value: string) =>
+  fireEvent.change(screen.getByRole("textbox"), { target: { value } });
+const phoneSend = () =>
+  act(async () => {
+    fireEvent.submit(screen.getByRole("textbox").closest("form")!);
+  });
+async function phoneWait() {
+  const send = setup("cli").mockResolvedValue(() => {});
+  render(<Phone />);
+  phoneType(A);
+  await phoneSend();
+  vi.useFakeTimers();
+  await rateLimit(send);
+  return send;
+}
+it("モバイルの Escape と広い画面の下書き", async () => {
+  const send = await phoneWait();
+  fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
+  await advance();
+  expect(send).toHaveBeenCalledOnce();
+  expect(screen.getByRole("textbox")).toHaveValue(A);
+  expect(saved()).toBe(A);
+});
+it("モバイルの会話の移動で未取り込みと取り込み後の編集を分ける", async () => {
+  await phoneWait();
+  phoneType(B);
+  move("s2");
+  expect(screen.getByRole("textbox")).toHaveValue(B);
+  move("s1");
+  expect(screen.getByRole("textbox")).toHaveValue(`${A}\n\n${B}`);
+  phoneType(`${A}\n\n${B}!`);
+  move("s2");
+  expect(screen.getByRole("textbox")).toHaveValue("");
+  move("s1");
+  expect(screen.getByRole("textbox")).toHaveValue(`${A}\n\n${B}!`);
+});
+it("モバイルの会話の往復後に戻した本文を送ると保存も終える", async () => {
+  await phoneWait();
+  await stop();
+  move("s2");
+  expect(screen.getByRole("textbox")).toHaveValue("");
+  move("s1");
+  expect(screen.getByRole("textbox")).toHaveValue(A);
+  await phoneSend();
+  expect(saved()).toBeUndefined();
+});
+it("モバイルの戻り文の編集を広い画面から一度読む", async () => {
+  await phoneWait();
+  await stop();
+  phoneType(`${A}!`);
+  expect(saved()).toBe(`${A}!`);
+  cleanup();
+  render(<ChatPanel />);
+  expect(editor().getText()).toBe(`${A}!`);
+});
+it("モバイルの新しい CLI の応答なしで両方の本文を一つずつ戻す", async () => {
+  const send = await phoneWait();
+  phoneType(B);
+  await phoneSend();
+  await act(async () => {
+    send.mock.lastCall![2].onError("ENOENT");
+  });
+  expect(state().messages).toEqual(history);
+  expect(saved()?.split("\n\n").sort()).toEqual([A, B]);
+  expect(screen.getByRole("textbox")).toHaveValue(saved());
+});
+it("モバイルで新しい文の受付と再送の受付を通して前の本文を一度保持する", async () => {
+  const send = await phoneWait();
+  phoneType(B);
+  await phoneSend();
+  expect(send.mock.lastCall![0].prompt).not.toContain(A);
+  expect(screen.getByRole("textbox")).toHaveValue(A);
+  expect(saved()).toBe(A);
+  await rateLimit(send);
+  await advance();
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(saved()).toBe(A);
+});

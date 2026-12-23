@@ -84,6 +84,30 @@ function storage(): Storage | null {
   }
 }
 
+export function fitsChatInputDraft(
+  key: string,
+  { doc, commandId }: ChatInputDraftContent,
+): boolean {
+  try {
+    const store = storage();
+    if (!store) return false;
+    store.getItem(key);
+    const value: StoredChatInputDraft = {
+      v: 1,
+      key,
+      updatedAt: Date.now(),
+      doc,
+      commandId,
+    };
+    return (
+      new TextEncoder().encode(JSON.stringify(value)).length <=
+      CHAT_INPUT_DRAFT_MAX_BYTES
+    );
+  } catch {
+    return false;
+  }
+}
+
 function parseStored(
   raw: string | null,
   key: string,

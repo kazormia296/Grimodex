@@ -389,12 +389,12 @@ it.each(["上限", "会話の変更"])(
     const options = { _onCliNoResponse: notify, _onAccepted: vi.fn() };
     await state().sendMessage("質問A", undefined, options);
     if (end === "会話の変更") useChatStore.setState({ activeSessionId: "s2" });
-    const count = end === "上限" ? 3 : 1;
+    const count = end === "上限" ? 3 : 0;
     for (let attempt = 0; attempt < count; ++attempt) {
       expect(notify).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(10_000);
     }
-    expect(notify).toHaveBeenCalledExactlyOnceWith("s1");
+    expect(notify).toHaveBeenCalledExactlyOnceWith("s1", { text: "質問A" });
     expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(
       end === "上限" ? 4 : 1,
     );
@@ -413,7 +413,7 @@ it("CLI の 429 の上限で終わり、入力欄への戻しが断られた時�
   for (let attempt = 0; attempt < 3; ++attempt) {
     await vi.advanceTimersByTimeAsync(10_000);
   }
-  expect(notify).toHaveBeenCalledExactlyOnceWith("s1");
+  expect(notify).toHaveBeenCalledExactlyOnceWith("s1", { text: "質問A" });
   expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(4);
   expect(state().messages).toEqual(history);
   vi.useRealTimers();
@@ -603,15 +603,15 @@ it("CLI の 429 の上限で終わる回で、待つ間に入力欄へ新しい�
   }
   expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(4);
   expect(state().messages).toEqual(history);
-  expect(editor.getText()).toBe("質問B");
+  expect(editor.getText()).toBe("@場面質問A\n\n質問B");
+  expect(editor.getJSON().content?.[0].content?.[0].type).toBe("mention");
   vi.useRealTimers();
   vi.mocked(cliApi.sendCliChatStream).mockResolvedValue(() => {});
   await act(async () => {
     editor.commands.keyboardShortcut("Enter");
   });
   const prompt = vi.mocked(cliApi.sendCliChatStream).mock.calls[4][0].prompt;
-  expect(prompt).toContain("質問B");
-  expect(prompt).not.toContain("質問A");
+  expect(prompt).toContain("質問A\n\n質問B");
   await act(async () => {
     vi.mocked(cliApi.sendCliChatStream).mock.calls[4][2].onError("ENOENT");
   });

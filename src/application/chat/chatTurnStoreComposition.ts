@@ -42,6 +42,7 @@ import {
   type ChatTurnStoreActionCompositionPorts,
 } from "./chatTurnStoreActions";
 import type { ChatState } from "./chatStoreTypes";
+import { createChatRateLimitRetry } from "./chatRateLimitRetry";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import {
   checkAgentRunEntry,
@@ -72,9 +73,17 @@ import {
 
 export function createConfiguredChatTurnStoreActions(
   ports: ChatTurnStoreActionCompositionPorts,
-): Pick<ChatState, "sendMessage" | "stopGeneration"> {
+): Pick<
+  ChatState,
+  | "sendMessage"
+  | "stopGeneration"
+  | "cancelRateLimitRetry"
+  | "isRateLimitRetryPending"
+> {
+  const retry = createChatRateLimitRetry(ports);
   const actions = createChatTurnStoreActions({
     ...ports,
+    retry,
     chatApi,
     cliApi,
     codexAppApi,
@@ -102,6 +111,22 @@ export function createConfiguredChatTurnStoreActions(
     errorDetail,
     toast,
     i18next,
+  });
+  const compose = (send: ChatState["sendMessage"]) => ({
+    isRateLimitRetryPending: false,
+    cancelRateLimitRetry: () => retry.cancel(),
+    stopGeneration: (cause?: Parameters<ChatState["stopGeneration"]>[0]) => {
+      retry.cancel(true);
+      actions.stopGeneration(cause);
+    },
+    sendMessage: (
+      content: string,
+      instruction?: string,
+      options?: AgentRunSendOptions,
+    ) => {
+      if (!options?._rateLimitRetry && content.trim()) retry.cancel();
+      return send(content, instruction, options);
+    },
   });
   if (AGENT_RUN_NOTIFY_ENABLED) {
     const interruptedRunRefresh = loadAgentRunInterruptionGate().then(
@@ -133,80 +158,74 @@ export function createConfiguredChatTurnStoreActions(
       actions.sendMessage,
       ports.turnRuntime,
     );
-    return {
-      ...actions,
-      sendMessage: (content, instruction, options?: AgentRunSendOptions) => {
-        const workspace = getCurrentWorkspaceIdentity();
-        const projectId = getLoadedProjectId();
-        const { interruptedContinuation, beforeAdmittedSend, ...sendOptions } =
-          options ?? {};
-        const admittedSend = () => {
-          const result = sendMessage(content, instruction, sendOptions);
-          // 終端の保存まで含む追跡 Promise が完了してから読み直す。
-          const refresh = async () => {
-            const refreshInterruptedRun = await interruptedRunRefresh;
-            if (
-              workspace &&
-              isCurrentWorkspaceIdentity(workspace) &&
-              projectId === getLoadedProjectId()
-            ) {
-              await refreshInterruptedRun?.();
-            }
-          };
-          void result.then(refresh, refresh);
-          return result;
+    return compose((content, instruction, options?: AgentRunSendOptions) => {
+      const workspace = getCurrentWorkspaceIdentity();
+      const projectId = getLoadedProjectId();
+      const { interruptedContinuation, beforeAdmittedSend, ...sendOptions } =
+        options ?? {};
+      const admittedSend = () => {
+        const result = sendMessage(content, instruction, sendOptions);
+        // 終端の保存まで含む追跡 Promise が完了してから読み直す。
+        const refresh = async () => {
+          const refreshInterruptedRun = await interruptedRunRefresh;
+          if (
+            workspace &&
+            isCurrentWorkspaceIdentity(workspace) &&
+            projectId === getLoadedProjectId()
+          ) {
+            await refreshInterruptedRun?.();
+          }
         };
-        const send = () =>
-          beforeAdmittedSend
-            ? beforeAdmittedSend().then((ready) => {
-                if (ready) return admittedSend();
-              })
-            : admittedSend();
-        const replacement = sendOptions._replaceAssistantMessageId;
-        if (!content.trim()) return send();
-        const messages = ports.get().messages;
-        const source = replacement
-          ? regenerationSourceUser(messages, replacement)
-          : null;
-        const target = replacement
-          ? messages.find(({ id }) => id === replacement)
-          : null;
-        const targetIsCurrent = () => {
-          if (interruptedContinuation) return interruptedContinuation();
-          if (!replacement) return true;
-          const { messages } = ports.get();
-          const currentSource = regenerationSourceUser(messages, replacement);
-          const currentTarget = messages.find(({ id }) => id === replacement);
-          return (
-            !!source &&
-            !!target &&
-            currentSource?.id === source.id &&
-            currentSource.content === content &&
-            currentSource.metadata === source.metadata &&
-            currentTarget?.role === "assistant" &&
-            currentTarget.content === target.content
-          );
-        };
-        const decision = checkAgentRunEntry(
-          interruptedContinuation
-            ? "continue"
-            : replacement
-              ? "regenerate"
-              : "send",
-          ports.get,
-          targetIsCurrent,
+        void result.then(refresh, refresh);
+        return result;
+      };
+      const send = () =>
+        beforeAdmittedSend
+          ? beforeAdmittedSend().then((ready) => {
+              if (ready) return admittedSend();
+            })
+          : admittedSend();
+      const replacement = sendOptions._replaceAssistantMessageId;
+      if (!content.trim()) return send();
+      const messages = ports.get().messages;
+      const source = replacement
+        ? regenerationSourceUser(messages, replacement)
+        : null;
+      const target = replacement
+        ? messages.find(({ id }) => id === replacement)
+        : null;
+      const targetIsCurrent = () => {
+        if (interruptedContinuation) return interruptedContinuation();
+        if (!replacement) return true;
+        const { messages } = ports.get();
+        const currentSource = regenerationSourceUser(messages, replacement);
+        const currentTarget = messages.find(({ id }) => id === replacement);
+        return (
+          !!source &&
+          !!target &&
+          currentSource?.id === source.id &&
+          currentSource.content === content &&
+          currentSource.metadata === source.metadata &&
+          currentTarget?.role === "assistant" &&
+          currentTarget.content === target.content
         );
-        // 確認待ちには送信の admission を取らない。
-        return decision === true
-          ? send()
-          : decision.then((ok) => {
-              if (ok) return send();
-            });
-      },
-    };
+      };
+      const decision = checkAgentRunEntry(
+        interruptedContinuation
+          ? "continue"
+          : replacement
+            ? "regenerate"
+            : "send",
+        ports.get,
+        targetIsCurrent,
+      );
+      // 確認待ちには送信の admission を取らない。
+      return decision === true
+        ? send()
+        : decision.then((ok) => {
+            if (ok) return send();
+          });
+    });
   }
-  return {
-    ...actions,
-    sendMessage: withChatTurnAdmission(actions.sendMessage, ports.turnRuntime),
-  };
+  return compose(withChatTurnAdmission(actions.sendMessage, ports.turnRuntime));
 }

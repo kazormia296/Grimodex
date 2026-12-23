@@ -1,3 +1,4 @@
+import { flushUnboundChatInputReturns } from "@/features/chat/chatInputReturns";
 import type { ChatState } from "./chatStoreTypes";
 import { isChatAuthorityMutationBlocked } from "./chatScopeStoreActions";
 import {
@@ -10,7 +11,8 @@ import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 type ChatNavigationState = Pick<
   ChatState,
   "agentMode" | "isStreaming" | "setActiveSceneId" | "stopGeneration"
->;
+> &
+  Partial<Pick<ChatState, "cancelRateLimitRetry">>;
 
 export function installChatNavigationBlockers(input: {
   getState: () => ChatNavigationState;
@@ -40,6 +42,10 @@ export function installChatNavigationBlockers(input: {
   // 終了や切替の前の確認（chatStopConfirm）が使う。
   registerActiveTurnStopper({
     isActive: () => input.getState().isStreaming,
+    cancelPendingRetry: () => {
+      input.getState().cancelRateLimitRetry?.();
+      flushUnboundChatInputReturns();
+    },
     stop: (cause) => input.getState().stopGeneration(cause),
   });
 }

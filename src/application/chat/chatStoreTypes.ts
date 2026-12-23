@@ -107,6 +107,8 @@ export interface ChatState {
    */
   streamingDraft: { messageId: string; content: string } | null;
   isStreaming: boolean;
+  isRateLimitRetryPending: boolean;
+  cancelRateLimitRetry: () => boolean;
   error: string | null;
   activeSceneId: string;
   activeProjectId: string | null;
@@ -331,9 +333,13 @@ export interface ChatState {
       /** 429 リトライの内部カウンタ（外部呼び出しでは指定しない）。
        * 上限は MAX_RATE_LIMIT_RETRIES。 */
       _rateLimitRetry?: number;
+      _retryTurn?: { current(): boolean; saved(): void; aborted(): void };
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;
-      _onCliNoResponse?: (sessionId: string) => boolean;
+      _onCliNoResponse?: (
+        sessionId: string,
+        returnAs?: { text: string },
+      ) => boolean;
     },
   ) => Promise<void>;
   buildPromptForCopy: (

@@ -24,6 +24,11 @@ import { resolveScopeSessionKey } from "../chatScope";
 import { CHAT_COMMANDS } from "../extensions/chatCommands";
 import { getChatInputDraftPurges } from "../chatInputDraftPurge";
 import {
+  putChatInputReturn,
+  receiveChatInputReturns,
+  subscribeChatInputReturns,
+} from "../chatInputReturns";
+import {
   chatInputDraftKey,
   hasChatInputDraft,
   isChatInputDraftPurged,
@@ -71,6 +76,7 @@ interface DraftBinding {
    * 上限超過のときに移り先の保存を消さない。
    */
   protectStored: boolean;
+  returned?: boolean;
 }
 
 /** 送信の直前の保存先と、そのときに既にあった session の id。 */
@@ -79,6 +85,7 @@ export interface ChatInputDraftSendCapture {
   commandId: string | null;
   sessionIds: ReadonlySet<string>;
   onCliNoResponse: (sessionId: string) => boolean;
+  returnInput: (sessionId: string, text: string) => boolean;
 }
 
 export interface ChatInputDraftController {
@@ -95,6 +102,7 @@ export interface ChatInputDraftController {
   discardCurrent: () => void;
   /** editor の update 以外の変化（保留中の slash command）を保存の予約に載せる。 */
   scheduleSave: () => void;
+  receive: () => void;
 }
 
 function isDraftDocEmpty(doc: ProseMirrorNode): boolean {
@@ -115,6 +123,7 @@ function resetBinding(binding: DraftBinding, keepStored = false): void {
   binding.carriedFromSend = false;
   binding.protectStored = false;
   binding.lastResult = "removed";
+  binding.returned = false;
 }
 
 function draftScopeSlot(...args: Parameters<typeof resolveScopeSessionKey>) {
@@ -353,6 +362,62 @@ export function useChatInputDraftPersistence(
     };
   }, [editor, targetKey, target, pendingCommandRef, clearTimer, flush]);
 
+  const receive = useCallback(
+    (mode?: "pagehide") => {
+      const binding = bindingRef.current;
+      if (!binding || !isEditorViewReady(editor)) return;
+      receiveChatInputReturns({
+        key: binding.key,
+        mode,
+        busy: submittingRef.current || editor.view.composing,
+        read: () =>
+          isDraftDocEmpty(editor.state.doc)
+            ? null
+            : {
+                doc: editor.getJSON(),
+                text: editor.getText(),
+                commandId: pendingCommandRef.current,
+              },
+        write: ({ doc, commandId }) => {
+          editor.commands.setContent(doc);
+          pendingCommandRef.current = restoredCommandId(commandId);
+          latestDocRef.current = editor.state.doc;
+          binding.returned = true;
+          save();
+        },
+      });
+    },
+    [editor, pendingCommandRef, save, submittingRef],
+  );
+
+  const parkReturn = useCallback(() => {
+    const binding = bindingRef.current;
+    const doc = latestDocRef.current;
+    if (!binding?.returned || !doc || isDraftDocEmpty(doc)) return;
+    if (binding.lastResult === "purged") return;
+    const { key, target, purgeIndex } = binding;
+    const content = { doc: doc.toJSON(), commandId: pendingCommandRef.current };
+    const stored =
+      binding.lastResult === "saved"
+        ? stageChatInputDraft(binding, content)
+        : null;
+    putChatInputReturn({
+      target,
+      purgeIndex,
+      ...content,
+      text: doc.textBetween(0, doc.content.size, "\n\n"),
+      staged:
+        stored && typeof stored !== "string"
+          ? {
+              isStored: stored.isStored,
+              rollback: () => {
+                if (stored.isStored()) removeChatInputDraft(key);
+              },
+            }
+          : undefined,
+    });
+  }, [pendingCommandRef]);
+
   // 入力の変化と flush の契機。
   useEffect(() => {
     if (!editor) return;
@@ -365,7 +430,9 @@ export function useChatInputDraftPersistence(
       latestDocRef.current = updated.state.doc;
       const binding = bindingRef.current;
       if (!binding) return;
-      if (isDraftDocEmpty(updated.state.doc)) {
+      const empty = isDraftDocEmpty(updated.state.doc);
+      if (empty) {
+        binding.returned = false;
         binding.protectStored = false;
         // 受付時に送った稿だけを処理済み。欄を空にするための削除は予約しない。
         if (binding.carry === "sent") {
@@ -374,14 +441,22 @@ export function useChatInputDraftPersistence(
         }
       }
       scheduleSave();
+      if (empty) receive();
     };
+    const onPageHide = () => {
+      flush();
+      receive("pagehide");
+    };
+    const onCompositionEnd = () => queueMicrotask(receive);
+    const dom = isEditorViewReady(editor) ? editor.view.dom : null;
+    dom?.addEventListener("compositionend", onCompositionEnd);
     const onVisibility = () => {
       if (document.visibilityState === "hidden") flush();
     };
     editor.on("update", onUpdate);
     editor.on("blur", flush);
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("pagehide", flush);
+    window.addEventListener("pagehide", onPageHide);
     window.addEventListener("beforeunload", flush);
     const unregister = registerDiscardPreparation(() => {
       const binding = bindingRef.current;
@@ -432,10 +507,11 @@ export function useChatInputDraftPersistence(
       editor.off("update", onUpdate);
       editor.off("blur", flush);
       document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("pagehide", flush);
+      dom?.removeEventListener("compositionend", onCompositionEnd);
+      window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("beforeunload", flush);
     };
-  }, [editor, flush, clearTimer, scheduleSave, pendingCommandRef]);
+  }, [editor, flush, clearTimer, scheduleSave, pendingCommandRef, receive]);
 
   // 保存先の bind と、保存先が変わったときの入れ替え・復元。
   useEffect(() => {
@@ -499,7 +575,8 @@ export function useChatInputDraftPersistence(
         (previous.lastResult === "saved" ||
           previous.lastResult === "restored" ||
           previous.lastResult === "purged");
-      if (carriesToCreatedSession || !storedUnderPrevious) {
+      if (previous?.returned) parkReturn();
+      else if (carriesToCreatedSession || !storedUnderPrevious) {
         bindingRef.current = next;
         // 最初の bind 前に打った内容は、この会話の入力として保存する。
         if (!previous) {
@@ -556,7 +633,14 @@ export function useChatInputDraftPersistence(
     scheduleSave,
     pendingCommandRef,
     submittingRef,
+    parkReturn,
   ]);
+
+  useEffect(() => {
+    if (editor && targetKey)
+      return subscribeChatInputReturns(targetKey, receive);
+  }, [editor, targetKey, receive]);
+  useEffect(() => () => parkReturn(), [editor, parkReturn]);
 
   const captureForSend = useCallback((): ChatInputDraftSendCapture | null => {
     const binding = bindingRef.current;
@@ -574,6 +658,13 @@ export function useChatInputDraftPersistence(
       sessionIds: new Set(
         useChatStore.getState().sessions.map((session) => session.id),
       ),
+      returnInput: (sessionId, text) =>
+        putChatInputReturn({
+          target: { ...target, sessionId },
+          purgeIndex,
+          text,
+          ...content,
+        }),
       onCliNoResponse: (sessionId) => {
         const destination = { ...target, sessionId };
         const key = chatInputDraftKey(destination);
@@ -660,7 +751,15 @@ export function useChatInputDraftPersistence(
       discardAfterSend,
       discardCurrent,
       scheduleSave,
+      receive,
     }),
-    [editor, captureForSend, discardAfterSend, discardCurrent, scheduleSave],
+    [
+      editor,
+      captureForSend,
+      discardAfterSend,
+      discardCurrent,
+      scheduleSave,
+      receive,
+    ],
   );
 }

@@ -1,5 +1,22 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  getCurrentWorkspaceIdentity,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import {
+  putChatInputReturn,
+  receiveChatInputReturns,
+  subscribeChatInputReturns,
+  textDraft,
+} from "@/features/chat/chatInputReturns";
+import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useChatStore } from "@/features/chat/chatStore";
 import { getChatInputDraftPurges } from "@/features/chat/chatInputDraftPurge";
@@ -8,6 +25,7 @@ import {
   hasChatInputDraft,
   isChatInputDraftPurged,
   stageChatInputDraft,
+  type ChatInputDraftContent,
 } from "@/features/chat/chatInputDraftStorage";
 import { useTranslation } from "react-i18next";
 
@@ -35,8 +53,11 @@ interface Props {
   onSend: (
     text: string,
     onAccepted: (() => void) | undefined,
-    onCliNoResponse: (sessionId: string) => boolean,
-  ) => void;
+    onCliNoResponse: (
+      sessionId: string,
+      returnAs?: { text: string },
+    ) => boolean,
+  ) => Promise<void>;
   disabled?: boolean;
   sendDisabled?: boolean;
   disabledHint?: string | null;
@@ -69,8 +90,18 @@ export function PhoneChatSurface({
   };
   const pending = useRef(new Map<string, () => void>());
   // 別の会話へ移った時に書いた保存先。textarea の文が変わるか、送信が受け付けられた時に消す。
-  const keptDraft = useRef<{ rollback: () => void } | null>(null);
-  const workspacePath = getCurrentWorkspaceIdentity()?.path ?? null;
+  const keptDraft = useRef<{
+    rollback: () => void;
+    isStored: () => boolean;
+  } | null>(null);
+  const returned = useRef<ChatInputDraftContent | null>(null);
+  const keepReturn = useRef<(content: ChatInputDraftContent) => void>(() => {});
+  const submitting = useRef(false);
+  const receive = useRef<() => void>(() => {});
+  const workspacePath = useSyncExternalStore(
+    subscribeCurrentWorkspaceIdentity,
+    () => getCurrentWorkspaceIdentity()?.path ?? null,
+  );
   const projectId =
     useChatStore((s) => s.activeProjectId) ?? getCurrentProjectId();
   useEffect(() => {
@@ -84,6 +115,70 @@ export function PhoneChatSurface({
     pending.current.get(key)?.();
     pending.current.delete(key);
   }, [activeSessionId, projectId, workspacePath]);
+  useLayoutEffect(() => {
+    if (!activeSessionId || !workspacePath || hideComposer) return;
+    const target = {
+      workspacePath,
+      projectId,
+      sessionId: activeSessionId,
+      scopeSlot: "",
+    };
+    const key = chatInputDraftKey(target);
+    const purgeIndex = getChatInputDraftPurges().length;
+    const binding = { key, target, purgeIndex };
+    keepReturn.current = (content) => {
+      keptDraft.current?.rollback();
+      returned.current = content;
+      const stored = stageChatInputDraft(binding, content);
+      keptDraft.current = typeof stored === "string" ? null : stored;
+    };
+    const take = (mode?: "pagehide") => {
+      const chat = useChatStore.getState();
+      if (
+        chat.activeSessionId !== activeSessionId ||
+        (chat.activeProjectId ?? getCurrentProjectId()) !== projectId ||
+        getCurrentWorkspaceIdentity()?.path !== workspacePath
+      )
+        return;
+      receiveChatInputReturns({
+        key,
+        mode,
+        phone: true,
+        busy: submitting.current,
+        read: () =>
+          current.current
+            ? {
+                text: current.current,
+                ...(returned.current ?? textDraft(current.current)),
+              }
+            : null,
+        write: ({ text, doc, commandId }) => {
+          keepReturn.current({ doc, commandId });
+          setDraft(text);
+        },
+      });
+    };
+    receive.current = take;
+    const unsubscribe = subscribeChatInputReturns(key, take);
+    const onPageHide = () => take("pagehide");
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("pagehide", onPageHide);
+      receive.current = () => {};
+      if (!returned.current) return;
+      putChatInputReturn({
+        target,
+        purgeIndex,
+        text: current.current,
+        ...returned.current,
+        staged: keptDraft.current ?? undefined,
+      });
+      returned.current = null;
+      keptDraft.current = null;
+      setDraft("");
+    };
+  }, [activeSessionId, projectId, workspacePath, hideComposer]);
   const disabledHintId = useId();
   const showSessionControls =
     sessions.length > 0 ||
@@ -95,14 +190,26 @@ export function PhoneChatSurface({
   const sessionMutationsDisabled = interactionDisabled;
   const submit = (form: HTMLFormElement) => {
     const text = draft.trim();
-    if (!text || interactionDisabled || sendDisabled) return;
+    if (!text || interactionDisabled || sendDisabled || submitting.current)
+      return;
+    submitting.current = true;
+    const cancelled = useChatStore.getState().cancelRateLimitRetry();
     const purgeIndex = getChatInputDraftPurges().length;
     let accepted = false;
+    const settle = () => {
+      submitting.current = false;
+      receive.current();
+    };
     const accept = () => {
-      if (!accepted && current.current === draft) setDraft("");
+      if (accepted) return;
       accepted = true;
-      keptDraft.current?.rollback();
-      keptDraft.current = null;
+      if (current.current === draft) {
+        setDraft("");
+        returned.current = null;
+        keptDraft.current?.rollback();
+        keptDraft.current = null;
+      }
+      settle();
     };
     const restore = (sessionId: string) => {
       const target = { workspacePath, projectId, sessionId, scopeSlot: "" };
@@ -143,7 +250,19 @@ export function PhoneChatSurface({
       });
       return true;
     };
-    onSend(text, accept, restore);
+    const done = () => {
+      if (!accepted) settle();
+    };
+    const send = onSend(text, accept, (sessionId, returnAs) => {
+      if (!returnAs && restore(sessionId)) return true;
+      if (!workspacePath || (!returnAs && !cancelled)) return false;
+      return putChatInputReturn({
+        target: { workspacePath, projectId, sessionId, scopeSlot: "" },
+        purgeIndex,
+        text: returnAs?.text ?? draft,
+      });
+    });
+    void Promise.resolve(send).then(done, done);
   };
   return (
     <section
@@ -240,10 +359,21 @@ export function PhoneChatSurface({
             aria-label={t("mobileWorkspace.surfaces.ai.message")}
             aria-describedby={disabledHint ? disabledHintId : undefined}
             value={draft}
+            onKeyDown={(event) => {
+              if (
+                event.key === "Escape" &&
+                useChatStore.getState().isRateLimitRetryPending
+              )
+                getActiveTurnStopper()?.stop();
+            }}
             onChange={(event) => {
               keptDraft.current?.rollback();
               keptDraft.current = null;
-              setDraft(event.target.value);
+              const value = event.target.value;
+              if (!value) returned.current = null;
+              else if (returned.current) keepReturn.current(textDraft(value));
+              setDraft(value);
+              if (!value) receive.current();
             }}
             disabled={interactionDisabled}
             rows={2}

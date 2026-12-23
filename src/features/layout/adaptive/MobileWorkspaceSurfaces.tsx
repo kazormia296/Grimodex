@@ -610,7 +610,7 @@ function ConnectedAiSurface({
       hideComposer={chatGate.presentation === "hidden"}
       onOpenSettings={onOpenSettings}
       onSend={(text, _onAccepted, _onCliNoResponse) =>
-        void sendMessage(text, undefined, { _onAccepted, _onCliNoResponse })
+        sendMessage(text, undefined, { _onAccepted, _onCliNoResponse })
       }
     />
   );
