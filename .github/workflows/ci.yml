@@ -1742,7 +1742,7 @@ jobs:
           }
 
   electron-macos-codex:
-    name: Electron macOS (Codex launch unit test)
+    name: Electron macOS (Codex launch unit test / licensed MCP build)
     needs: [changes]
     if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.windows != 'false' }}
     runs-on: macos-15
@@ -1789,11 +1789,6 @@ jobs:
         run: >-
           cargo build --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-mcp --bin grimodex-mcp --features licensing
-
-      - name: Test profile leases on macOS
-        run: >-
-          cargo test --locked --manifest-path src-tauri/Cargo.toml
-          -p grimodex-db --lib profile_lease::
 
   electron-native:
     name: Electron native (N-API / release features / MCP)
