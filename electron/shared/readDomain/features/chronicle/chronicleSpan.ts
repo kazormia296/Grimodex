@@ -105,7 +105,7 @@ function yearLengthKnown(cal: ChronicleCalendar): boolean {
 }
 
 /** その日が入る月の、初日から末日まで。月の定義が無ければ null。 */
-function monthSpanOf(
+export function monthSpanOf(
   day: number,
   cal: ChronicleCalendar,
 ): ChronicleSpan | null {
@@ -122,7 +122,10 @@ function monthSpanOf(
 }
 
 /** その日が入る年の、初日から末日まで。1 年の日数が決まらなければ null。 */
-function yearSpanOf(day: number, cal: ChronicleCalendar): ChronicleSpan | null {
+export function yearSpanOf(
+  day: number,
+  cal: ChronicleCalendar,
+): ChronicleSpan | null {
   if (!yearLengthKnown(cal)) return null;
   const date = dayNumberToDate(day, cal);
   const first = day - date.dayOfYear;
@@ -151,7 +154,7 @@ function sortedSeasonStarts(boundaries: SeasonBoundary[]): number[] {
  * seasonOf と同じ巻き込みの規則：最初の境界より前の通日は、前の年の最後の境界から続く季節。
  * 最後の季節は、次の年の最初の境界まで続く（年をまたぐ）。境界が無ければ null。
  */
-function seasonSpanOf(
+export function seasonSpanOf(
   day: number,
   cal: ChronicleCalendar,
 ): ChronicleSpan | null {
