@@ -678,6 +678,7 @@ fn inference_error_records_unknown_onnx_dispatch_facts() {
         .iter()
         .find(|event| event.event_type == "execution.failed")
         .expect("failed terminal");
+    assert_eq!(failed.payload["phase"], "local-inference-pipeline");
     assert_eq!(failed.payload["modelDispatched"], serde_json::Value::Null);
     assert_eq!(
         failed.payload["onnxSessionRunObserved"],
