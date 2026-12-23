@@ -33,6 +33,9 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: vi.fn(),
 }));
 vi.mock("@/lib/tauri", { spy: true });
+vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: async () => ({ contextMode: "always" }),
+}));
 
 const BASE = { kind: "codex", id: "entry", phaseId: null } as const;
 const RESPONSE = { ok: true, value: undefined };
