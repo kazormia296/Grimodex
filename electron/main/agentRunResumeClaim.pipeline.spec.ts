@@ -63,6 +63,9 @@ import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import { getWindow } from "./windows.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
+// 監査の経路の名前（IPC の命令名ではない）。
+const RESEARCH_PATH_ID = "agent_research_subagent";
+
 const ipc = vi.hoisted(() => ({
   getWindow: vi.fn(),
   fromWebContents: vi.fn(),
@@ -2296,7 +2299,7 @@ async function codexSendFixture(
         operationId,
         executionId: id,
         parentExecutionId: id === "second" ? "next" : executionId,
-        pathId: next === "子" ? "agent_research_subagent" : "chat_agent_main",
+        pathId: next === "子" ? RESEARCH_PATH_ID : "chat_agent_main",
       },
     });
   return { f, hide, send, invokeSend, cut, messages, claimed };
