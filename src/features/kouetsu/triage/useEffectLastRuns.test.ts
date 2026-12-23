@@ -75,6 +75,31 @@ describe("useEffectLastRuns", () => {
     expect(Object.keys(result.current.lastRuns)).toHaveLength(8);
   });
 
+  it("整合性の失敗行も返し、最終完了日時は完了行から選ぶ", async () => {
+    const done = makeRun({ effectType: "consistency" });
+    const failed = makeRun({
+      id: "run-2",
+      effectType: "consistency",
+      status: "failed",
+      startedAt: "2026-07-06T00:02:00.000Z",
+      completedAt: "2026-07-06T00:03:00.000Z",
+    });
+    const intra = makeRun({
+      id: "run-3",
+      effectType: "intra_scene_consistency",
+    });
+    listPostEffectRuns.mockImplementation(async ({ effectType }) => {
+      if (effectType === "consistency") return [failed, done];
+      if (effectType === "intra_scene_consistency") return [intra];
+      return [makeRun({ effectType })];
+    });
+    const { result } = renderHook(() => useEffectLastRuns());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.consistencyRuns).toEqual([failed, done, intra]);
+    expect(result.current.lastRuns.consistency).toBe(done.completedAt);
+    expect(listPostEffectRuns).toHaveBeenCalledTimes(8);
+  });
+
   it("入力鍵が null の整合性チェックも完了日時を表示する", async () => {
     const run = makeRun({ effectType: "consistency", inputHash: null });
     listPostEffectRuns.mockImplementation(async ({ effectType }) =>

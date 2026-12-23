@@ -23,9 +23,9 @@ import { useFullCheckStore, type FullCheckStepId } from "./fullCheckStore";
 
 /** 1 ステップの正規化結果。 */
 export interface StepResult {
-  /** 追加された指摘数（成功/スキップ時のみ）。 */
+  /** 追加された指摘数（部分失敗で得られた指摘も含む）。 */
   count?: number;
-  /** ハード失敗の理由（あれば failures へ積む）。 */
+  /** 失敗の理由（あれば failures へ積む）。 */
   error?: string;
   /** ガード拒否（全体を即中断。failures には積まない）。 */
   blocked?: boolean;
@@ -54,6 +54,10 @@ function normalizePair(
   let count = 0;
   if ("count" in codex) count += codex.count;
   if ("count" in intra) count += intra.count;
+  if ("summary" in codex && codex.summary)
+    return { error: codex.summary, count };
+  if ("summary" in intra && intra.summary)
+    return { error: intra.summary, count };
   return { count };
 }
 
