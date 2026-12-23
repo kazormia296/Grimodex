@@ -77,7 +77,10 @@ afterAll(() => {
 
 describe("取り込んだ出来事の人物と場所", () => {
   it("同じ人物が同じ日に別の場所にいる二件を ID 順で示す", () => {
-    const conflicts = findTwoPlacesConflicts({ events: rows.slice(0, 2) });
+    // 逆順で渡して、製品側の ID 順の並べ替えを確かめる。
+    const conflicts = findTwoPlacesConflicts({
+      events: rows.slice(0, 2).reverse(),
+    });
     expect(conflicts).toEqual([
       {
         eventA: "event-a",
