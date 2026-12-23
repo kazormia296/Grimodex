@@ -440,6 +440,42 @@ describe("agent approval target reader through the real Native addon", () => {
     ).toEqual(await participantRows());
   });
 
+  it("人が作った出来事の題を変える下見は、更新の旗が閉じている間はカードに渡さない", async () => {
+    const { backend, projectId, readDb } = await startWorkspace();
+    const eventId = `human-event-${projectId}`;
+    await backend.agentEventCreate({
+      ...agentWriteContext(projectId, "human-event-create", "human"),
+      surface: "manual",
+      eventId,
+      title: "人の題",
+      startTime: 0,
+    });
+    const title = "AI の題";
+    const preview = JSON.parse(
+      await backend.agentEventUpdatePreview!({
+        projectId,
+        eventId,
+        payload: { title },
+      }),
+    );
+    expect(preview).toMatchObject({
+      status: "preview",
+      classification: "needs-approval",
+      approvalFields: [{ eventId, path: "/title" }],
+    });
+    expect(Object.hasOwn(preview, "updateApprovalEnabled")).toBe(false);
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend },
+    });
+    const target = await read({
+      projectId,
+      toolName: "update_event",
+      modelInput: { eventId, title },
+    });
+    expect(target!.cardFacts).toBeUndefined();
+  });
+
   it("matches Native rows and writers, then reaches pending in the real exchange", async () => {
     const ws = await startWorkspace();
     const { backend, projectId, readDb } = ws;

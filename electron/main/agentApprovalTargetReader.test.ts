@@ -516,6 +516,107 @@ describe("event approval previews", () => {
     },
   );
 
+  const needsApproval = { ...plannedPreview, classification: "needs-approval" };
+  const enabled = { ...needsApproval, updateApprovalEnabled: true };
+
+  async function readUpdateFacts(preview: unknown) {
+    const { readDb } = makeDb();
+    const agentEventUpdatePreview = vi.fn(async () => JSON.stringify(preview));
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventUpdatePreview } },
+    });
+    const target = await read(
+      requestFor("p1", "update_event", eventUpdateInput),
+    );
+    expect(agentEventUpdatePreview).toHaveBeenCalledOnce();
+    return target!.cardFacts;
+  }
+
+  it("承認の要る更新の下見から旗の項目を除いてカードに渡す", async () => {
+    const facts = await readUpdateFacts(enabled);
+    expect(facts?.refLabels).toEqual(new Map());
+    expect(Object.hasOwn(facts!.eventPreview!, "updateApprovalEnabled")).toBe(
+      false,
+    );
+    expect(facts?.eventPreview).toEqual(needsApproval);
+  });
+
+  it("版が違う更新の下見は通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, eventVersion: 8 }),
+    ).toBeUndefined();
+  });
+
+  it("承認の要る参加者の下見は更新の旗が開いていても通さない", async () => {
+    const { readDb } = makeDb();
+    const agentEventParticipantsPreview = vi.fn(async () =>
+      JSON.stringify({
+        ...participantsPreview,
+        classification: "needs-approval",
+        updateApprovalEnabled: true,
+      }),
+    );
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventParticipantsPreview } },
+    });
+    const target = await read(
+      requestFor("p1", "set_event_participants", eventParticipantsInput),
+    );
+    expect(agentEventParticipantsPreview).toHaveBeenCalledOnce();
+    expect(target!.cardFacts).toBeUndefined();
+  });
+
+  it.each([
+    ["event_field_locked", { ...enabled, classification: "locked" }],
+    ["event_no_change", { ...enabled, status: "no-change" }],
+  ] as const)(
+    "更新の旗が開いていても断り %s だけを返す",
+    async (reason, preview) => {
+      expect(await readUpdateFacts(preview)).toStrictEqual({
+        refLabels: new Map(),
+        updateRefusal: reason,
+      });
+    },
+  );
+
+  it("分類が不明な更新の下見は通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, classification: "unexpected" }),
+    ).toBeUndefined();
+  });
+
+  it("旗の項目が無い承認の要る更新は通さない", async () => {
+    expect(await readUpdateFacts(needsApproval)).toBeUndefined();
+  });
+
+  it.each(["true", 1, null])(
+    "旗の項目が真偽値でない更新は通さない（%j）",
+    async (updateApprovalEnabled) => {
+      expect(
+        await readUpdateFacts({ ...enabled, updateApprovalEnabled }),
+      ).toBeUndefined();
+    },
+  );
+
+  it("旗の項目が false の承認の要る更新は通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, updateApprovalEnabled: false }),
+    ).toBeUndefined();
+  });
+
+  it("allow の下見からも旗の項目を除いてカードに渡す", async () => {
+    const facts = await readUpdateFacts({
+      ...plannedPreview,
+      updateApprovalEnabled: true,
+    });
+    expect(Object.hasOwn(facts!.eventPreview!, "updateApprovalEnabled")).toBe(
+      false,
+    );
+    expect(facts?.eventPreview).toEqual(plannedPreview);
+  });
+
   const locked = {
     ...plannedPreview,
     classification: "locked",
