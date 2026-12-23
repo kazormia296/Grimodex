@@ -1894,6 +1894,19 @@ describe("parseMastraAgentTurnLoopResult", () => {
 });
 
 describe("parseMastraAgentTurnProgressPayload", () => {
+  it("keeps the wire parser closed to reply text", () => {
+    expect(
+      parseMastraAgentTurnProgressPayload(
+        progress({ kind: "response-text", text: "A" }),
+      ),
+    ).toEqual({ ok: false, issue: "progress-event" });
+    expect(
+      parseMastraAgentTurnProgressPayload(
+        progress({ kind: "stopped", reason: "user-stop" }),
+      ).ok,
+    ).toBe(true);
+  });
+
   it("accepts bounded progress events without arbitrary text", () => {
     const events = [
       {

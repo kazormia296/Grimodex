@@ -1262,6 +1262,7 @@ const TRASH_RESTORE_ONLY_FIELDS = [
   "stickies",
   "phases",
   "phasesUnreadable",
+  "readings",
 ] as const;
 
 function withoutTrashRestoreOnlyFields(

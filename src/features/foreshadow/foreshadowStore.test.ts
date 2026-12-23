@@ -7,6 +7,8 @@ import {
 import type { ForeshadowRow, ForeshadowSetupRow } from "./types";
 import { attachCreateResultMetadata } from "@/lib/createResultMetadata";
 import { IpcInvokeError } from "@/lib/tauri";
+import { debugLog } from "@/lib/debugLog";
+import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
 // ── Fixtures ────────────────────────────────────────────────────────
@@ -382,6 +384,35 @@ describe("foreshadowStore", () => {
   // ── create ────────────────────────────────────────────────────────
 
   describe("create", () => {
+    async function createWithoutLineage() {
+      const metadata = vi.mocked(getNativeMutationMetadata, { partial: true });
+      const original = metadata.getMockImplementation()!;
+      metadata.mockImplementation(() => ({}));
+      try {
+        const row = makeRow();
+        mockCreateForeshadow.mockResolvedValue(row);
+        return await useForeshadowStore.getState().create(row);
+      } finally {
+        metadata.mockImplementation(original);
+      }
+    }
+
+    it("作成の確定後に系譜が無くても、作成は成功として返り、一覧に入る", async () => {
+      const item = await createWithoutLineage();
+      expect(item.id).toBe("f-1");
+      expect(useForeshadowStore.getState().items).toEqual([item]);
+    });
+
+    it("系譜が無い作成は、取り消しの記録を積まず、警告の記録だけを残す", async () => {
+      await createWithoutLineage();
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(debugLog.error).toHaveBeenCalledExactlyOnceWith(
+        "ForeshadowStore",
+        "create lineage missing",
+      );
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
     it("returns ForeshadowWithLabel and prepends to items", async () => {
       const row = makeRow();
       mockCreateForeshadow.mockResolvedValue(row);

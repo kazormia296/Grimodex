@@ -347,6 +347,7 @@ fn tree_create_undo_refuses_stickies_and_snippet_links() {
         &db,
         editor_stickies::CreatePayload {
             id: None,
+            previous_version: None,
             project_id: "p1".into(),
             document_key: "tree:database:linked".into(),
             body: "Remember".into(),

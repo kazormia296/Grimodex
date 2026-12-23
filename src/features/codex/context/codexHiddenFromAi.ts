@@ -240,6 +240,7 @@ export async function visibleCodexForAi(
 ): Promise<{
   ids: string[];
   summaries: Map<string, string | null>;
+  unreadable?: Set<string>;
   /** 渡してよいもののうち、Phase 解決後の mode が suppress の id（呼び側が必要なら除く）。 */
   suppressed: Set<string>;
 }> {
@@ -252,11 +253,20 @@ export async function visibleCodexForAi(
     });
     const summaries = new Map<string, string | null>();
     const suppressed = new Set<string>();
+    const unreadable = new Set<string>();
     for (const [id, text] of texts) {
-      if (text.released) summaries.set(id, text.summary);
+      if (text.released) {
+        summaries.set(id, text.summary);
+        if (text.summaryUnreadable) unreadable.add(id);
+      }
       if (text.mode === "suppress") suppressed.add(id);
     }
-    return { ids: ids.filter((id) => !hidden.has(id)), summaries, suppressed };
+    return {
+      ids: ids.filter((id) => !hidden.has(id)),
+      summaries,
+      suppressed,
+      ...(unreadable.size > 0 && { unreadable }),
+    };
   } catch (error) {
     debugLog.warn(
       "codex-hidden",

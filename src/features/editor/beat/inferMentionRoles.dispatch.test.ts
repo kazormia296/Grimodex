@@ -33,6 +33,8 @@ vi.mock("@/features/project/api", () => ({
 }));
 vi.mock("@/lib/tauri", { spy: true });
 
+const getEntry = vi.hoisted(() => vi.fn());
+vi.mock("@/features/codex/api", () => ({ getCodexEntry: getEntry }));
 const getPhase = vi.hoisted(() =>
   vi.fn<(id: string) => Promise<CodexEntryPhase | undefined>>(),
 );
@@ -78,6 +80,7 @@ function setPhaseMode(contextModeOverride: "mentioned" | "hidden") {
 describe("beat role IPC dispatch", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getEntry.mockReset().mockResolvedValue({ contextMode: "always" });
     getPhase.mockReset().mockResolvedValue(visiblePhase);
     useTreeStore.setState({ projectId: "project" });
     useWorkspaceStore.setState({
@@ -122,6 +125,21 @@ describe("beat role IPC dispatch", () => {
         .mocked(invoke)
         .mock.calls.filter(([cmd]) => cmd === "send_chat_message");
     }
+
+    it.each([null, PHASE.phaseId])(
+      "別の窓で項目を非表示にしたら送らない（%s）",
+      async (phaseId) => {
+        getEntry.mockResolvedValue({ contextMode: "hidden" });
+        const result = await inferMentionRoles({
+          ...input,
+          documentKey: { ...PHASE, phaseId },
+        });
+        expect(sent()).toHaveLength(0);
+        expect(result).toEqual([]);
+        expect(getEntry).toHaveBeenCalledOnce();
+        expect(audit.beginAiAuditExecution).not.toHaveBeenCalled();
+      },
+    );
 
     it.each(["非表示", "行なし", "別の項目", "不明な値", "読取失敗"])(
       "保存済みの設定が非表示・行なし・別の項目・不明な値・読取失敗のときは送らない（%s）",
