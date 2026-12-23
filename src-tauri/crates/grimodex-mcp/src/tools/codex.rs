@@ -1207,6 +1207,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_codex_entry_reads_phase_mention_in_place() {
+        let server = make_writable_server();
+        seed_phase_entry(&server);
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE codex_entry_phases SET content_override = ?1 WHERE id = 'ph-ok'",
+                [crate::reader_text::tests::MENTION_DOC],
+            )
+            .unwrap();
+        let json = get_codex_json(&server, Some("e-aria"), None).await;
+        let entries: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(entries[0]["phases"][0]["content_override"], "前@言及後");
+    }
+
+    #[tokio::test]
     async fn get_codex_entry_reads_only_detail_docs_as_markdown() {
         use crate::reader_text::tests::{assert_markdown, MARKED_DOC};
 

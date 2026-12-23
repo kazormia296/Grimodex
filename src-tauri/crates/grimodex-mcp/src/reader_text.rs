@@ -1,11 +1,36 @@
 use crate::convert::prosemirror_to_markdown;
+use serde_json::Value;
+
+// 共通変換が扱えないエディタの node だけを、読み取り用の doc 上で置き換える。
+fn normalize_reader_nodes(doc: &mut Value) {
+    let mut pending = vec![doc];
+    while let Some(node) = pending.pop() {
+        match node["type"].as_str() {
+            Some("mention") => {
+                let text = match node["attrs"]["label"].as_str() {
+                    Some(label) if !label.is_empty() => format!("@{label}"),
+                    _ => String::new(),
+                };
+                *node = serde_json::json!({ "type": "text", "text": text });
+            }
+            Some("sceneBeat") => node["type"] = "paragraph".into(),
+            _ => {}
+        }
+        if let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) {
+            pending.extend(children);
+        }
+    }
+}
 
 pub(crate) fn doc_text(raw: &str) -> String {
     if !raw.trim_start().starts_with('{') {
         return raw.to_owned();
     }
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(doc) if doc["type"] == "doc" => prosemirror_to_markdown(&doc),
+    match serde_json::from_str::<Value>(raw) {
+        Ok(mut doc) if doc["type"] == "doc" => {
+            normalize_reader_nodes(&mut doc);
+            prosemirror_to_markdown(&doc)
+        }
         _ => raw.to_owned(),
     }
 }
@@ -305,6 +330,72 @@ pub(crate) mod tests {
             assert_eq!(doc_text(raw), raw);
             assert_eq!(snippet_text(raw), "");
         }
+    }
+
+    pub(crate) const MENTION_DOC: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[
+        {"type":"text","text":"前","marks":[{"type":"authorship","attrs":{"source":"ai","model":"MARK_MODEL","chatMessageId":"MARK_CHAT","traceId":"MARK_TRACE","timestamp":"MARK_TS"}}]},
+        {"type":"mention","attrs":{"id":"MARK_ID","label":"言及","role":"actor"}},
+        {"type":"mention","attrs":{"id":"MARK_NO_LABEL"}},
+        {"type":"mention","attrs":{"id":"MARK_NULL","label":null}},
+        {"type":"mention","attrs":{"id":"MARK_EMPTY","label":""}},
+        {"type":"text","text":"後"}
+    ]}]}"#;
+
+    #[test]
+    fn phase_and_snippet_docs_keep_only_mention_labels_in_place() {
+        assert_eq!(
+            [doc_text(MENTION_DOC), snippet_text(MENTION_DOC)],
+            ["前@言及後"; 2]
+        );
+    }
+
+    #[test]
+    fn phase_and_snippet_docs_keep_scene_beat_inlines_and_boundaries() {
+        let doc = r#"{"type":"doc","content":[
+            {"type":"paragraph","content":[{"type":"text","text":"前段"}]},
+            {"type":"sceneBeat","attrs":{"id":"MARK_ID","model":"MARK_MODEL"},"content":[
+                {"type":"text","text":"指示","marks":[{"type":"bold"},{"type":"authorship","attrs":{"source":"ai","model":"MARK_MODEL","chatMessageId":"MARK_CHAT","traceId":"MARK_TRACE","timestamp":"MARK_TS"}}]},
+                {"type":"mention","attrs":{"id":"MARK_ENTRY","label":"言及"}},
+                {"type":"hardBreak"},
+                {"type":"ruby","attrs":{"base":"空","annotation":"そら"}},
+                {"type":"text","text":"へ"}
+            ]},
+            {"type":"paragraph","content":[{"type":"text","text":"後段"}]}
+        ]}"#;
+        assert_eq!(
+            [doc_text(doc), snippet_text(doc)],
+            ["前段\n**指示**@言及\n{空|そら}へ\n後段"; 2]
+        );
+    }
+
+    #[test]
+    fn phase_and_snippet_docs_keep_generated_prose_blocks_and_nested_mentions() {
+        let doc = r#"{"type":"doc","content":[
+            {"type":"generatedProseBlock","attrs":{"beatId":"MARK_ID"},"content":[
+                {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"見出し"}]},
+                {"type":"paragraph","content":[{"type":"mention","attrs":{"id":"MARK_ENTRY","label":"人物"}},{"type":"text","text":"の話"}]}
+            ]}
+        ]}"#;
+        assert_eq!(
+            [doc_text(doc), snippet_text(doc)],
+            ["## 見出し\n@人物の話"; 2]
+        );
+    }
+
+    #[test]
+    fn deeply_nested_docs_keep_mentions_or_fall_back_to_unreadable_input() {
+        let beat =
+            r#"{"type":"sceneBeat","content":[{"type":"mention","attrs":{"label":"言及"}}]}"#;
+        let nested = |depth| {
+            let open = r#"{"type":"generatedProseBlock","content":["#.repeat(depth);
+            let close = "]}".repeat(depth);
+            format!(r#"{{"type":"doc","content":[{open}{beat}{close}]}}"#)
+        };
+        let too_deep = nested(4096);
+        assert_eq!(doc_text(&too_deep), too_deep);
+        assert_eq!(snippet_text(&too_deep), too_deep);
+        let doc = nested(56);
+        assert_eq!([doc_text(&doc), snippet_text(&doc)], ["@言及"; 2]);
     }
 
     #[test]
