@@ -205,6 +205,19 @@ export async function reloadForeshadowsAfterCommit(
   }
 }
 
+/**
+ * 伏線の作成と更新の段が、再生の版を画面の覚えに進めるための口。覚えが無い時は `before` が undefined を
+ * 返し、進めない。
+ */
+export function foreshadowReplayVersions(projectId: string, id: string) {
+  return {
+    before: () =>
+      foreshadowHistoryVersions.get(foreshadowHistoryKey(projectId, id)),
+    settle: (_direction: "undo" | "redo", written: number) =>
+      setForeshadowHistoryVersion({ projectId, id, version: written }),
+  };
+}
+
 export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   items: [],
   isLoading: false,
@@ -337,9 +350,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         const originalTransactionId =
           getNativeMutationMetadata(row)?.maintenanceTransactionId;
         if (!originalTransactionId) {
-          throw new Error(
-            "foreshadow create did not return maintenance transaction lineage",
-          );
+          debugLog.error("ForeshadowStore", "create lineage missing");
+          return item;
         }
         const cap = { ...row };
         let deleteJournalId: string | undefined;

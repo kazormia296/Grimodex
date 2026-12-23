@@ -144,6 +144,9 @@ beforeEach(() => {
       undoJournalId: "journal",
     },
   };
+  vi.mocked(api.getCodexEntry)
+    .mockReset()
+    .mockImplementation(async () => entry);
   vi.mocked(api.listCodexEntries).mockImplementation(async () => [entry]);
   vi.mocked(api.listCodexMatchTargets).mockImplementation(async () => [entry]);
   vi.mocked(api.createCodexEntry).mockImplementation(
@@ -183,10 +186,16 @@ afterEach(() => {
   usePhaseStore.setState(usePhaseStore.getInitialState());
   publishCurrentProjectId(null);
   vi.unstubAllGlobals();
+  // clearAllMocks は once の実装を消さない。未消費の once を次の件へ渡さないよう、ここで落とす。
+  mark.mockReset();
+  vi.mocked(api.updateCodexEntry).mockReset();
+  vi.mocked(api.deleteCodexEntry).mockReset();
+  vi.mocked(api.listCodexEntries).mockReset();
+  vi.mocked(api.listCodexMatchTargets).mockReset();
   vi.restoreAllMocks();
 });
 
-function start(path: string, view: string) {
+function start(path: string, view: string, signal?: AbortSignal) {
   const key = {
     kind: "codex" as const,
     id: entry.id,
@@ -229,7 +238,7 @@ function start(path: string, view: string) {
         { summaries: new Map() },
       ),
       vi.fn(),
-      undefined,
+      signal,
       "ja",
       key,
     );
@@ -247,6 +256,91 @@ function start(path: string, view: string) {
     },
   );
 }
+
+it.each(
+  ["生成", "比較"].flatMap((path) =>
+    ["本体", "公開の段階"].flatMap((view) =>
+      ["別の窓で非表示", "読取失敗", "行なし", "不明な値", "公開"].map(
+        (mode) => [path, view, mode],
+      ),
+    ),
+  ),
+)(
+  "送る直前に項目の公開設定を確かめる（%s・%s・%s）",
+  async (path, view, mode) => {
+    useCodexStore.setState({ entries: [entry], completionTargets: [entry] });
+    mark.mockImplementationOnce(async () => {
+      if (mode === "別の窓で非表示") entry = { ...entry, ...hidden };
+      if (mode === "不明な値") entry = { ...entry, contextMode: "unknown" };
+      if (mode === "行なし")
+        vi.mocked(api.getCodexEntry).mockResolvedValueOnce(undefined);
+      if (mode === "読取失敗")
+        vi.mocked(api.getCodexEntry).mockRejectedValueOnce(new Error(mode));
+    });
+    const result = await start(path, view).catch((error: unknown) => error);
+    expect(store().entries[0]).toMatchObject(visible);
+    expect(store().completionTargets[0]).toMatchObject(visible);
+    if (mode === "公開") {
+      expect(sent).toHaveBeenCalledOnce();
+      expect(audit.completeAiAuditExecution).toHaveBeenCalledOnce();
+      expect(audit.cancelAiAuditExecution).not.toHaveBeenCalled();
+    } else {
+      expect(sent).not.toHaveBeenCalled();
+      expect(audit.cancelAiAuditExecution).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        {
+          reason: "inline-ai-phase-body-blocked",
+          metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
+        },
+      );
+      expect(recordAiUsage).not.toHaveBeenCalled();
+      if (path === "生成")
+        expect(result).toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+      else expect(result).toMatchObject({ ok: false });
+    }
+    expect(api.getCodexEntry).toHaveBeenCalledExactlyOnceWith(
+      "project",
+      entry.id,
+    );
+    expect(listeners.size).toBe(0);
+  },
+);
+
+it.each(
+  ["本体", "公開の段階"].flatMap((view) => [
+    [view, "生成", "中止"],
+    [view, "生成", "非表示"],
+    [view, "比較", "非表示"],
+  ]),
+)(
+  "項目の読み直し中に送信を止める（%s・%s・%s）",
+  async (view, path, change) => {
+    useCodexStore.setState({ entries: [entry], completionTargets: [entry] });
+    const controller = new AbortController();
+    vi.mocked(api.getCodexEntry).mockImplementationOnce(async () => {
+      await Promise.resolve();
+      if (change === "中止") controller.abort();
+      else
+        useCodexStore.setState({
+          completionTargets: [{ ...entry, ...hidden }],
+        });
+      return entry;
+    });
+    const result = await start(path, view, controller.signal).catch(
+      (error: unknown) => error,
+    );
+    await vi.waitFor(() =>
+      expect(audit.cancelAiAuditExecution).toHaveBeenCalledOnce(),
+    );
+    expect(sent).not.toHaveBeenCalled();
+    if (change === "中止")
+      expect(result).toMatchObject({ stopReason: "stopped" });
+    else if (path === "比較") expect(result).toMatchObject({ ok: false });
+    else expect(result).toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+    expect(listeners.size).toBe(0);
+    expect(recordAiUsage).not.toHaveBeenCalled();
+  },
+);
 
 async function prepare(route: string) {
   if (route === "公開の取り消し") entry = { ...entry, ...hidden };
@@ -389,3 +483,35 @@ it.each(["非表示", "削除"])(
   (route) => dispatch(route, "生成", "IPC 待ち", "本体", true),
 );
 it("公開への変更の間は一度だけ送る", () => dispatch("公開"));
+
+it("照合行を読んだ後に別の窓で非表示になった選択行は送らない", async () => {
+  useCodexStore.setState({
+    entries: [entry],
+    completionTargets: [entry],
+    selectedEntry: entry,
+  });
+  const saved = gate();
+  const response = gate();
+  vi.mocked(api.updateCodexEntry).mockImplementationOnce(async () => {
+    entry = { ...entry, name: "新名称", version: 2 };
+    saved.open();
+    await response.wait;
+    return entry;
+  });
+  const rename = store().update(entry.id, { name: "新名称" });
+  await saved.wait;
+  await store().loadEntries();
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([]);
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(async () => {
+    entry = { ...entry, ...hidden, version: 3 };
+    return entry;
+  });
+  response.open();
+  await rename;
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toEqual(entry);
+  const result = await start("生成", "本体").catch((error: unknown) => error);
+  expect(sent).not.toHaveBeenCalled();
+  expect(result).toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+  expect(store().completionTargets[0]).toMatchObject(hidden);
+});

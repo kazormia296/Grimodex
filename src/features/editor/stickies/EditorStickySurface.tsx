@@ -324,6 +324,7 @@ export function EditorStickySurface({
             .getState()
             .create(projectId, document, {
               id: snapshot.id,
+              previousVersion: snapshot.version,
               body: snapshot.body,
               paletteId: snapshot.paletteId,
               colorSlot: snapshot.colorSlot,
@@ -340,9 +341,10 @@ export function EditorStickySurface({
             .getForDocument(projectId, document)
             .find((item) => item.id === snapshot.id);
           if (!current) return;
-          await useEditorStickyStore
+          const removed = await useEditorStickyStore
             .getState()
             .remove(current.id, projectId, document, current.version);
+          snapshot.version = removed.version;
           setSelectedId((currentId) =>
             currentId === snapshot.id ? null : currentId,
           );

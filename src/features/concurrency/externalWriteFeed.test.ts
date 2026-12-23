@@ -191,6 +191,19 @@ describe("externalWriteFeed fan-out", () => {
     expect(h.loadCodex).toHaveBeenCalledTimes(1);
   });
 
+  it("Codex の読込みに通知の有効性を渡す", async () => {
+    await processExternalEventsForTest([ev({ domain: "codex" })], "p1");
+    expect(h.loadCodex).toHaveBeenCalledWith({
+      afterWrite: expect.any(Function),
+      propagateError: true,
+      forFeed: true,
+    });
+    const [{ afterWrite }] = h.loadCodex.mock.calls[0];
+    expect(afterWrite()).toBe(true);
+    stopExternalWriteFeed();
+    expect(afterWrite()).toBe(false);
+  });
+
   it("reloads tree on grid domain events", async () => {
     await processExternalEventsForTest([ev({ domain: "grid" })], "p1");
     expect(h.reloadTree).toHaveBeenCalledWith("p1");

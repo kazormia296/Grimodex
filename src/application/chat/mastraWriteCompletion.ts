@@ -120,6 +120,7 @@ export async function receiveMastraWriteCompletions(
         op: changeEvents.opType,
         domain: changeEvents.domain,
         entityKind: undoJournal.entityKind,
+        resultVersion: undoJournal.resultVersion,
         refreshIme: sql<number>`CASE WHEN ${changeEvents.opType} = 'entry.update' THEN EXISTS (
           SELECT 1 FROM json_each(${changeEvents.payload}, '$.fields')
           WHERE type = 'text' AND value IN ('name', 'aliases')
@@ -182,6 +183,9 @@ export async function receiveMastraWriteCompletions(
         undoId,
         tool === "create_codex_entry" || row.refreshIme === 1,
         isCurrent,
+        undefined,
+        undefined,
+        row.resultVersion,
       );
     } else if (tool === "create_foreshadow" || tool === "update_foreshadow") {
       await projectMastraForeshadowWrite(

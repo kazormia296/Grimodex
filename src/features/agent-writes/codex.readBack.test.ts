@@ -5,6 +5,7 @@ import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { _resetTimelapseGenesisBarriersForTests } from "@/features/timelapse/genesisBarrier";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import type { HistoryCommand } from "@/store/globalHistoryStore";
 
 import { agentCreateCodexEntry, agentUpdateCodexEntry } from "./codex";
 
@@ -25,23 +26,38 @@ interface FakeEntry {
   contextMode: string;
 }
 
-const h = vi.hoisted(() => ({
-  entries: [] as FakeEntry[],
-  phases: [] as Array<Record<string, unknown>>,
-  storeEntries: [] as Array<Record<string, unknown>>,
-  readEntry: vi.fn(),
-  invoke: vi.fn(),
-  push: vi.fn(),
-  dbFails: false,
-  activeSceneId: "scene-1" as string | null,
-  writeResult: {
-    entityId: "e-1",
-    version: 5,
-    changeEventUid: "change-1",
-    undoJournalId: "undo-1",
-    maintenanceTransactionId: "maint-1",
-  },
-}));
+// 履歴の store の代わり。実物と同じく、積んだ段は残り、同じ操作は二度積まず、
+// 指定の段は参照で外す。残った段を records で見る。
+const h = vi.hoisted(() => {
+  const records: HistoryCommand[] = [];
+  return {
+    entries: [] as FakeEntry[],
+    phases: [] as Array<Record<string, unknown>>,
+    storeEntries: [] as Array<Record<string, unknown>>,
+    readEntry: vi.fn(),
+    invoke: vi.fn(),
+    records,
+    push: vi.fn((command: HistoryCommand): boolean => {
+      if (records.some((r) => r.operationId === command.operationId))
+        return false;
+      records.push(command);
+      return true;
+    }),
+    discard: vi.fn((command: HistoryCommand): void => {
+      const index = records.lastIndexOf(command);
+      if (index >= 0) records.splice(index, 1);
+    }),
+    dbFails: false,
+    activeSceneId: "scene-1" as string | null,
+    writeResult: {
+      entityId: "e-1",
+      version: 5,
+      changeEventUid: "change-1",
+      undoJournalId: "undo-1",
+      maintenanceTransactionId: "maint-1",
+    },
+  };
+});
 
 vi.mock("i18next", () => ({ default: { t: (key: string) => key } }));
 vi.mock("@/lib/tauri", () => ({ invoke: h.invoke }));
@@ -64,7 +80,12 @@ vi.mock("@/features/codex/codexStore", () => ({
 }));
 vi.mock("@/store/globalHistoryStore", () => ({
   useGlobalHistoryStore: {
-    getState: () => ({ isReplaying: false, push: h.push }),
+    getState: () => ({
+      isReplaying: false,
+      push: h.push,
+      discard: h.discard,
+    }),
+    subscribe: () => () => undefined,
   },
 }));
 vi.mock("@/features/attribution/aiAuthorship", () => ({
@@ -267,7 +288,9 @@ beforeEach(() => {
   h.activeSceneId = "scene-1";
   h.readEntry.mockReset();
   h.readEntry.mockResolvedValue(readBackRow("e-1", "mentioned"));
-  h.push.mockReset();
+  h.push.mockClear();
+  h.discard.mockClear();
+  h.records.splice(0);
   h.invoke.mockReset();
   h.invoke.mockResolvedValue(h.writeResult);
   usePhaseStore.setState({
@@ -412,10 +435,13 @@ describe("書込みの後の読み直し：AI へ返すかは共通の判定で�
     expect(h.push).toHaveBeenCalledTimes(1);
   });
 
-  it("読み直しで行が見つからなければ、取り消しの記録は積まず、入力と ID だけで成功の形を返す", async () => {
+  it("読み直しで行が見つからなければ、取り消しの記録は残さず、入力と ID だけで成功の形を返す", async () => {
     h.readEntry.mockResolvedValue(undefined);
     await expect(update()).resolves.toEqual(ack("e-1", "入力の名前", ""));
-    expect(h.push).not.toHaveBeenCalled();
+    // 書込みの応答の直後に積み、行が無いと分かったら、その段だけを外す。
+    expect(h.push).toHaveBeenCalledTimes(1);
+    expect(h.discard).toHaveBeenCalledTimes(1);
+    expect(h.records).toEqual([]);
   });
 
   it("作成：判定が通れば、読み直した行を返す", async () => {

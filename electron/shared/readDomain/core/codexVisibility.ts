@@ -7,6 +7,7 @@ import {
   type CoreTreeState,
 } from "../../mastraRead/ports.js";
 import { summaryPlainOrNull } from "../../summaryDocument.js";
+import { summaryForAi } from "../../summaryReadSafety.js";
 import type {
   CodexEntryPhase,
   CodexPhaseDetailOverride,
@@ -283,7 +284,24 @@ export function codexToolRow<T extends { storedSummary: string | null }>({
   storedSummary,
   ...fields
 }: T) {
-  return { ...fields, summary: summaryPlainOrNull(storedSummary) };
+  const summary = summaryForAi(storedSummary);
+  // LIKE と版の照合には元の平文を使う。
+  return {
+    ...fields,
+    summary: summary.unreadable
+      ? summaryPlainOrNull(storedSummary)
+      : summary.text,
+    ...(summary.unreadable && { summaryUnreadable: true as const }),
+  };
+}
+
+export function toolSummary(row: {
+  summary: string | null;
+  summaryUnreadable?: true;
+}) {
+  return row.summaryUnreadable
+    ? { summary: "", summary_unreadable: true }
+    : { summary: row.summary ?? "" };
 }
 
 /**
@@ -291,12 +309,15 @@ export function codexToolRow<T extends { storedSummary: string | null }>({
  * kept. Result rows already carry display text; a released phase replaces it.
  * Nothing is read for an empty list.
  */
-export async function dropHiddenCodexRows<T extends { id: string }>(
+export async function dropHiddenCodexRows<
+  T extends { id: string; summaryUnreadable?: true },
+>(
   deps: CoreCodexVisibilityPorts & CodexExposureContext,
   rows: readonly T[],
   options: {
     readonly projectId: string;
     readonly sceneId: string | null | undefined;
+    readonly denseIds?: ReadonlySet<string>;
   },
 ): Promise<T[]> {
   if (rows.length === 0) return [];
@@ -310,11 +331,22 @@ export async function dropHiddenCodexRows<T extends { id: string }>(
   for (const row of rows) {
     if (hidden.has(row.id)) continue;
     const text = texts.get(row.id);
-    out.push(
-      text?.released && "summary" in row
-        ? { ...row, summary: text.summary }
-        : row,
-    );
+    if (
+      text &&
+      "summary" in row &&
+      (text.released || options.denseIds?.has(row.id))
+    ) {
+      const current = { ...row, summary: text.summary };
+      if (text.summaryUnreadable) current.summaryUnreadable = true;
+      else delete current.summaryUnreadable;
+      out.push(current);
+    } else {
+      out.push(
+        options.denseIds && text?.summaryUnreadable
+          ? { ...row, summaryUnreadable: true }
+          : row,
+      );
+    }
   }
   return out;
 }
