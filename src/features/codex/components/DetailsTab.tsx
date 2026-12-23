@@ -21,6 +21,7 @@ import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { getPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { useCodexStore } from "../codexStore";
+import { isEntryExclusionPending, isEntryUnverified } from "../entryExclusion";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { resolveCodexState } from "../phaseResolver";
@@ -1227,6 +1228,16 @@ export function DetailsTab({
                     entry.name,
                     plainText,
                     summaryOwner,
+                    () =>
+                      !isEntryExclusionPending(entry.id) &&
+                      !isEntryUnverified(entry.id) &&
+                      useCodexStore
+                        .getState()
+                        .completionTargets.some((row) => row.id === entry.id) &&
+                      !summaryHidden(
+                        draftContextModeRef.current,
+                        useCodexStore.getState(),
+                      ),
                   );
                   onSummaryChange(generated);
                 } catch {
