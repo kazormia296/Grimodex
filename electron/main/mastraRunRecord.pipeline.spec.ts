@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
+import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   IPC,
   type CommandArgs,
@@ -594,6 +595,90 @@ async function expectLegacyRefused(f: Fixture) {
   });
   expect(f.record).not.toHaveBeenCalled();
 }
+
+it.each([false, true])(
+  "応答後に窓を閉じた回を一度だけ中断する（終了: %s）",
+  async (quit) => {
+    const f = await fixture();
+    const interrupt = vi.spyOn(f.recorder!, "interrupt");
+    const reason = quit ? "app_shutdown" : "renderer_lost";
+    expect(await f.run()).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+    expect(f.sender.listenerCount("destroyed")).toBe(1);
+    if (quit) await f.owner.shutdown();
+    f.sender.emit("destroyed");
+    f.sender.emit("render-process-gone");
+    await vi.waitFor(() => expect(isMastraRunRegistered(f.key)).toBe(false));
+    expect(interrupt).toHaveBeenCalledExactlyOnceWith(
+      { ...f.key, projectId: f.request.projectId },
+      reason,
+    );
+    expect(await f.runs()).toMatchObject([
+      { status: "interrupted", interrupt_reason: reason },
+    ]);
+    expect(f.sender.listenerCount("destroyed")).toBe(0);
+  },
+);
+
+it("完了の通知を記録した回は窓を閉じても版が同じ", async () => {
+  const f = await fixture();
+  const interrupt = vi.spyOn(f.recorder!, "interrupt");
+  await f.run();
+  expect(f.sender.listenerCount("destroyed")).toBe(1);
+  const scope = {
+    operationId: f.key.operationId,
+    projectId: f.request.projectId,
+    expectedWorkspacePath: f.workspace,
+  };
+  for (const payload of [
+    {
+      ...scope,
+      event: "finalizing",
+      word: "completed",
+      assistantMessageId: f.request.chatMessageId,
+    },
+    { ...scope, event: "finalized" },
+  ]) {
+    expect(
+      await f.invoke({ sender: f.sender }, AGENT_RUN_NOTIFY_COMMAND, payload),
+    ).toEqual({
+      ok: true,
+      value: { status: "recorded" },
+    });
+  }
+  const completed = await f.runs();
+  expect(completed).toMatchObject([{ status: "completed" }]);
+  expect(isMastraRunRegistered(f.key)).toBe(false);
+  f.sender.emit("destroyed");
+  expect(await f.runs()).toEqual(completed);
+  expect(interrupt).not.toHaveBeenCalled();
+});
+
+it("終端を認識した記録器は中断を断り、登録だけを外す", async () => {
+  const f = await fixture();
+  await f.run();
+  const key = { ...f.key, projectId: f.request.projectId };
+  await f.recorder!.finishWithoutMessages(key, "completed");
+  const completed = await f.runs();
+  expect(completed).toMatchObject([{ status: "completed" }]);
+  await expect(
+    closeRegistered(key, () => f.recorder!.interrupt(key, "renderer_lost")),
+  ).rejects.toThrow("AGENT_RUN_TERMINAL");
+  expect(isMastraRunRegistered(key)).toBe(false);
+  expect(await f.runs()).toEqual(completed);
+});
+
+it("切替成功時は返却済みの回の監視と登録を外す", async () => {
+  const f = await fixture();
+  await f.run();
+  expect(f.sender.listenerCount("destroyed")).toBe(1);
+  const lease = await f.recorder!.beginSwitch("workspace_switched");
+  await lease.resume(true);
+  expect(f.sender.listenerCount("destroyed")).toBe(0);
+  expect(isMastraRunRegistered(f.key)).toBe(false);
+});
 
 it("送信中の窓の終了で記録を一度だけ中断する", async () => {
   const f = await fixture();

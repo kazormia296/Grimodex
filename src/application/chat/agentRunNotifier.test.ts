@@ -45,13 +45,20 @@ const w0 = {
 function setup(enabled = true) {
   const notify = vi.fn<Deps["notify"]>().mockResolvedValue("recorded");
   const workspacePath = vi.fn(() => scope.expectedWorkspacePath);
-  const { forTurn, adopt } = createAgentRunNotifier({
+  const { forTurn, adopt, retryTerminals } = createAgentRunNotifier({
     enabled,
     notify,
     workspacePath,
     waitMs: { start: 20, terminal: 30 },
   });
-  return { forTurn, adopt, turn: forTurn(identity), notify, workspacePath };
+  return {
+    forTurn,
+    adopt,
+    retryTerminals,
+    turn: forTurn(identity),
+    notify,
+    workspacePath,
+  };
 }
 
 function heldReply() {
@@ -285,6 +292,80 @@ describe("createAgentRunNotifier", () => {
       expect(events(notify)).toEqual(["start", "finalizing"]);
     },
   );
+
+  const mastra = { ...identity, ...scope, mastra: true } as const;
+  it("Mastra の保留を同じ会話の次の送信前に順に再送する", async () => {
+    const { adopt, notify, retryTerminals } = setup();
+    const turn = adopt(mastra);
+    notify.mockResolvedValue("unrecorded");
+    await turn.finalizing("completed");
+    await turn.finalized();
+    expect(events(notify)).toEqual(["finalizing", "finalized"]);
+    await retryTerminals("other");
+    expect(notify).toHaveBeenCalledTimes(2);
+    notify
+      .mockResolvedValueOnce("unrecorded")
+      .mockResolvedValueOnce("recorded");
+    await retryTerminals(identity.chatSessionId);
+    await retryTerminals(identity.chatSessionId);
+    expect(events(notify)).toEqual([
+      "finalizing",
+      "finalized",
+      "finalizing",
+      "finalized",
+    ]);
+    expect(notify.mock.calls.slice(2)).toEqual(notify.mock.calls.slice(0, 2));
+  });
+
+  it.each(["interrupted", "not_recording", "invalid", "refused"] as const)(
+    "Mastra の終端が %s なら再送しない",
+    async (status) => {
+      const { adopt, notify, retryTerminals } = setup();
+      const turn = adopt(mastra);
+      notify.mockResolvedValue(status);
+      await turn.finalizing("completed");
+      await turn.finalized();
+      const sent =
+        status === "interrupted" ? ["finalizing"] : ["finalizing", "finalized"];
+      expect(events(notify)).toEqual(sent);
+      await retryTerminals(identity.chatSessionId);
+      expect(events(notify)).toEqual(sent);
+    },
+  );
+
+  it("再送の最初の通知が期限に達しても次の開始より先に完了を通知する", async () => {
+    vi.useFakeTimers();
+    const { adopt, notify, retryTerminals } = setup();
+    const turn = adopt(mastra);
+    notify.mockResolvedValue("unrecorded");
+    await turn.finalizing("completed");
+    await turn.finalized();
+    const held = heldReply();
+    notify.mockReturnValueOnce(held.promise);
+    const beforeStart = retryTerminals(identity.chatSessionId)!.then(() =>
+      events(notify),
+    );
+    await vi.advanceTimersByTimeAsync(20);
+    expect(await beforeStart).toEqual([
+      "finalizing",
+      "finalized",
+      "finalizing",
+      "finalized",
+    ]);
+    held.resolve("unrecorded");
+  });
+
+  it("Mastra の保留を五分で破棄する", async () => {
+    vi.useFakeTimers();
+    const { adopt, notify, retryTerminals } = setup();
+    notify.mockResolvedValue("unrecorded");
+    await adopt(mastra).closed("record_failed");
+    await vi.advanceTimersByTimeAsync(299_999);
+    await retryTerminals(identity.chatSessionId);
+    await vi.advanceTimersByTimeAsync(1);
+    await retryTerminals(identity.chatSessionId);
+    expect(events(notify)).toEqual(["closed", "closed"]);
+  });
 
   it("bounds the start and terminal waits even when IPC stays pending", async () => {
     vi.useFakeTimers();

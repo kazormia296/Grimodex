@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { ipcMain } from "electron";
 import { describe, expect, it, vi } from "vitest";
 import { deferred } from "../test-fixtures/deferred.js";
@@ -33,8 +34,11 @@ import {
 } from "./ipc.js";
 import {
   closeRegistered,
+  forgetMastraRun,
   isMastraRunRegistered,
   registerMastraRun,
+  returnedMastraRuns,
+  watchReturnedMastraRun,
 } from "./mastraRunRegistry.js";
 
 vi.mock("electron", () => ({
@@ -129,6 +133,53 @@ describe("Mastra の登録と中断の確認", () => {
     expect(isMastraRunRegistered(key)).toBe(false);
     await expect(closeRegistered(key, interrupt)).resolves.toBeUndefined();
     expect(interrupt).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "除去後に閉じ口が終了しても登録しない（例外: %s）",
+    async (fail) => {
+      const key = { senderId: sender.id, operationId: "closing" };
+      registerMastraRun(key);
+      const pending = deferred<AgentRunState>();
+      const result = closeRegistered(key, () => pending.promise);
+      await Promise.resolve();
+      forgetMastraRun(key);
+      if (fail) {
+        pending.reject(new Error("busy"));
+        await expect(result).rejects.toThrow("busy");
+      } else {
+        pending.resolve({ ...interrupted, status: "running" });
+        await result;
+      }
+      expect(isMastraRunRegistered(key)).toBe(false);
+    },
+  );
+
+  it("発火で監視を外し、再試行用の識別子だけを保つ", () => {
+    const key = {
+      senderId: sender.id,
+      operationId: "returned",
+      projectId,
+      chatSessionId: "chat",
+    };
+    const context = { sender: new EventEmitter(), win: new EventEmitter() };
+    const gone = vi.fn();
+    registerMastraRun(key);
+    const binding = { ...key, assistantMessageId: "assistant" };
+    watchReturnedMastraRun(binding, context, gone);
+    expect(context.sender.listenerCount("destroyed")).toBe(1);
+    context.sender.emit("render-process-gone");
+    context.win.emit("closed");
+    expect(context.sender.eventNames()).toEqual([]);
+    expect(context.win.eventNames()).toEqual([]);
+    expect(gone).toHaveBeenCalledExactlyOnceWith({
+      senderId: sender.id,
+      operationId: key.operationId,
+      projectId,
+    });
+    expect(returnedMastraRuns(key)).toStrictEqual([key]);
+    forgetMastraRun(key);
+    expect(returnedMastraRuns(key)).toEqual([]);
   });
 
   it.each(["completed", "failed", "cancelled", "discarded"] as const)(

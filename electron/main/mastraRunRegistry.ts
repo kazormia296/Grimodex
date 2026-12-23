@@ -36,6 +36,114 @@ export function isMastraRunRegistered(key: RunKey): boolean {
   return registered.has(operationKey(key));
 }
 
+interface ReturnedKey extends RunKey {
+  projectId: string;
+  chatSessionId: string;
+}
+
+type Navigation = { isMainFrame?: boolean; isSameDocument?: boolean };
+interface SenderContext {
+  sender: {
+    on(
+      event: "destroyed" | "render-process-gone",
+      listener: () => void,
+    ): unknown;
+    on(
+      event: "did-start-navigation",
+      listener: (details?: Navigation) => void,
+    ): unknown;
+    removeListener(
+      event: string,
+      listener: (details?: Navigation) => void,
+    ): unknown;
+  };
+  win: {
+    on(event: "closed", listener: () => void): unknown;
+    removeListener(event: "closed", listener: () => void): unknown;
+  } | null;
+}
+
+export function listenForSenderExit(
+  { sender, win }: SenderContext,
+  gone: () => void,
+) {
+  const navigate = (details?: Navigation) => {
+    if (details?.isMainFrame !== false && !details?.isSameDocument) gone();
+  };
+  sender.on("destroyed", gone);
+  sender.on("render-process-gone", gone);
+  sender.on("did-start-navigation", navigate);
+  win?.on("closed", gone);
+  return () => {
+    sender.removeListener("destroyed", gone);
+    sender.removeListener("render-process-gone", gone);
+    sender.removeListener("did-start-navigation", navigate);
+    win?.removeListener("closed", gone);
+  };
+}
+
+const returned = new Map<string, ReturnedKey>();
+const watches = new Map<number, { ids: Set<string>; unwatch(): void }>();
+
+export function returnedMastraRuns({
+  senderId,
+  projectId,
+  chatSessionId,
+}: Omit<ReturnedKey, "operationId">) {
+  return [...returned.values()].filter(
+    (row) =>
+      row.senderId === senderId &&
+      row.projectId === projectId &&
+      row.chatSessionId === chatSessionId,
+  );
+}
+
+export function watchReturnedMastraRun(
+  { senderId, operationId, projectId, chatSessionId }: ReturnedKey,
+  context: SenderContext,
+  interrupt: (key: RunKey & { projectId: string }) => void,
+): void {
+  const id = operationKey({ senderId, operationId });
+  if (!registered.has(id)) return;
+  returned.set(id, { senderId, operationId, projectId, chatSessionId });
+  const current = watches.get(senderId);
+  if (current) {
+    current.ids.add(id);
+    return;
+  }
+  const ids = new Set([id]);
+  const unwatch = listenForSenderExit(context, () => {
+    if (watches.get(senderId)?.ids !== ids) return;
+    watches.delete(senderId);
+    unwatch();
+    for (const rowId of ids) {
+      const row = returned.get(rowId);
+      if (row)
+        interrupt({
+          senderId,
+          operationId: row.operationId,
+          projectId: row.projectId,
+        });
+    }
+  });
+  watches.set(senderId, { ids, unwatch });
+}
+
+export function forgetReturnedMastraRun(key: RunKey): void {
+  if (returned.has(operationKey(key))) forgetMastraRun(key);
+}
+
+export function forgetMastraRun(key: RunKey): void {
+  const id = operationKey(key);
+  registered.delete(id);
+  if (!returned.delete(id)) return;
+  const watch = watches.get(key.senderId);
+  if (watch?.ids.delete(id) && !watch.ids.size) {
+    watches.delete(key.senderId);
+    watch.unwatch();
+  }
+}
+
 export function closeRegistered(
   key: RunKey,
   interrupt: () => Closing,
@@ -48,16 +156,18 @@ export function closeRegistered(
     .then(interrupt)
     .then(
       (state) => {
-        if (state && closedStatuses.has(state.status)) registered.delete(id);
+        if (registered.get(id) !== closing) return state;
+        if (state && closedStatuses.has(state.status)) forgetMastraRun(key);
         else registered.set(id, null);
         return state;
       },
       (error: unknown) => {
+        if (registered.get(id) !== closing) throw error;
         if (
           error instanceof Error &&
           error.message.includes("AGENT_RUN_TERMINAL")
         )
-          registered.delete(id);
+          forgetMastraRun(key);
         else registered.set(id, null);
         throw error;
       },

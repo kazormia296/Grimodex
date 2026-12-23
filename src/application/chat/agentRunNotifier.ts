@@ -29,7 +29,10 @@ type TerminalFields = {
     keyof Scope
   >;
 }[TerminalEvent];
-type AdoptedTurn = Scope & Pick<Turn, "chatSessionId" | "assistantMessageId">;
+type AdoptedTurn = Scope &
+  Pick<Turn, "chatSessionId" | "assistantMessageId"> & {
+    mastra?: true;
+  };
 
 // 暫定の待ち上限。開始・保存に見える遅延を測ってから確定する。
 const DEFAULT_WAIT_MS = { start: 2_000, terminal: 3_000 } as const;
@@ -120,7 +123,55 @@ export function createAgentRunNotifier({
     }
   }
 
+  function queueSession<T>(
+    chatSessionId: string,
+    session: Session,
+    event: Event | "checkpoint",
+    run: () => Promise<T>,
+    previousForTurn?: Promise<void>,
+  ) {
+    const previous = session.tail;
+    const previousStart = session.startTail;
+    const beforeStart = event === "start" ? [...session.terminals] : [];
+    const task = Promise.resolve()
+      .then(async () => {
+        if (event === "start") {
+          await previousStart;
+          if (previous && previous !== previousStart) {
+            await waitFor(previous, waitMs.start);
+          }
+          const retained = beforeStart.filter((terminal) =>
+            session.terminals.has(terminal),
+          );
+          // Claim queued terminals before awaiting a retry so their initial queue jobs cannot overtake it.
+          for (const terminal of retained) terminal.claimed = true;
+          for (const terminal of retained) await terminal.retry();
+        } else {
+          await previous;
+          if (previousForTurn !== previous) await previousForTurn;
+        }
+        return run();
+      })
+      .catch(() => undefined);
+    const tail = task.then(() => {
+      if (session.startTail === tail) session.startTail = undefined;
+      if (session.tail === tail) session.tail = undefined;
+      forgetIdleSession(chatSessionId, session);
+    });
+    session.tail = tail;
+    if (event === "start") session.startTail = tail;
+    return task;
+  }
+
   const notifier = {
+    retryTerminals(chatSessionId: string) {
+      if (!enabled) return;
+      expireTerminals();
+      const session = sessions.get(chatSessionId);
+      if (!session?.terminals.size) return;
+      // 各再送の待ちは transmit で区切り、最後の通知より先に開始しない。
+      return queueSession(chatSessionId, session, "start", noop);
+    },
     forTurn(turn: Turn | AdoptedTurn): TurnNotifier & {
       start(): Promise<void>;
       closeUnconfirmed(word?: AgentRunStopWord): Promise<void>;
@@ -149,7 +200,9 @@ export function createAgentRunNotifier({
             expectedWorkspacePath: turn.expectedWorkspacePath,
           }
         : undefined;
-      // adopt は再開 ACK が記録された後にだけ呼ばれる。
+      // Mastra は main で開始するため、採用した器からは開始を通知しない。
+      const mastra = adopted && turn.mastra;
+      let pendingFinalizing: PendingTerminal | undefined;
       let startResult: Status | undefined = adopted ? "recorded" : undefined;
       let finalizingSent = false;
       let ending = false;
@@ -169,37 +222,8 @@ export function createAgentRunNotifier({
         event: Event | "checkpoint",
         run: () => Promise<T>,
       ) {
-        const previous = session.tail;
-        const previousStart = session.startTail;
-        const previousForTurn = turnTail;
-        const beforeStart = event === "start" ? [...session.terminals] : [];
-        const task = Promise.resolve()
-          .then(async () => {
-            if (event === "start") {
-              await previousStart;
-              if (previous && previous !== previousStart) {
-                await waitFor(previous, waitMs.start);
-              }
-              const retained = beforeStart.filter((terminal) =>
-                session.terminals.has(terminal),
-              );
-              // Claim queued terminals before awaiting a retry so their initial queue jobs cannot overtake it.
-              for (const terminal of retained) terminal.claimed = true;
-              for (const terminal of retained) await terminal.retry();
-            } else {
-              await previous;
-              if (previousForTurn !== previous) await previousForTurn;
-            }
-            return run();
-          })
-          .catch(() => undefined);
-        const tail = task.then(() => {
-          if (session.startTail === tail) session.startTail = undefined;
-          if (session.tail === tail) session.tail = undefined;
-          forgetIdleSession(chatSessionId, session);
-        });
-        session.tail = turnTail = tail;
-        if (event === "start") session.startTail = tail;
+        const task = queueSession(chatSessionId, session, event, run, turnTail);
+        turnTail = session.tail;
         return task;
       }
 
@@ -231,7 +255,11 @@ export function createAgentRunNotifier({
           await calls.start;
           if (replay ? !session.terminals.has(pending) : pending.claimed)
             return;
-          if (stopped || (event === "finalized" && !finalizingSent)) {
+          if (
+            stopped ||
+            (mastra && replay && pending.expiresAt <= Date.now()) ||
+            (event === "finalized" && !finalizingSent)
+          ) {
             session.terminals.delete(pending);
             return;
           }
@@ -239,11 +267,15 @@ export function createAgentRunNotifier({
           sent = true;
           if (event === "finalizing") finalizingSent = true;
           const actual = send(request).then((status) => {
-            if (status !== undefined) session.terminals.delete(pending);
+            if (status !== undefined && !(mastra && status === "unrecorded")) {
+              session.terminals.delete(pending);
+              if (event === "finalized" && pendingFinalizing)
+                session.terminals.delete(pendingFinalizing);
+            }
             if (
-              first &&
+              (first || mastra) &&
               event === "finalizing" &&
-              (status === "interrupted" || status === "unrecorded")
+              (status === "interrupted" || (!mastra && status === "unrecorded"))
             ) {
               stopped = true;
             }
@@ -252,6 +284,7 @@ export function createAgentRunNotifier({
           await waitFor(actual, replay ? waitMs.start : waitMs.terminal);
         }
 
+        if (mastra && event === "finalizing") pendingFinalizing = pending;
         session.terminals.add(pending);
         return (calls[event] = waitFor(
           queue(session, event, () => transmit(false)),

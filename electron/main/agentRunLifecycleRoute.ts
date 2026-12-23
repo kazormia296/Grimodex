@@ -21,7 +21,7 @@ import {
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
-import { isMastraRunRegistered } from "./mastraRunRegistry.js";
+import { forgetMastraRun, isMastraRunRegistered } from "./mastraRunRegistry.js";
 import type { SenderLike } from "./agentRunRecording.js";
 import type {
   MainIssuedCallerIdentity,
@@ -402,6 +402,11 @@ export async function notifyAgentRun(
       if (recorded.get(eventKey) === context.callerIdentity) return "recorded";
       const status = await run();
       if (!expired && status === "recorded") {
+        if (
+          (request.event === "finalized" || request.event === "closed") &&
+          isMastraRunRegistered(key)
+        )
+          forgetMastraRun(key);
         recorded.set(eventKey, context.callerIdentity);
         if (recorded.size > RECORDED_EVENT_LIMIT) {
           const oldest = recorded.keys().next().value;

@@ -153,10 +153,13 @@ import {
   closeRegistered,
   interruptAfterMastraStart,
   isMastraRunRegistered,
+  listenForSenderExit,
   MASTRA_REGISTERED_TURN_FAILED,
   MASTRA_WRITE_REFUSED,
   MASTRA_WRITE_REFUSED_SUMMARY,
   registerMastraRun,
+  returnedMastraRuns,
+  watchReturnedMastraRun,
 } from "./mastraRunRegistry.js";
 import type {
   AgentAuditCompletion,
@@ -1206,6 +1209,23 @@ export function createMastraTurnOwner(
       try {
         const binding = resolveAgentRunBinding(credentials.settings, args);
         if (binding && !binding.reason && lifecycle) {
+          let remaining = returnedMastraRuns(key);
+          for (let i = 0; remaining.length && i < 3; i++) {
+            await Promise.all(
+              remaining.map(({ senderId, operationId, projectId }) =>
+                interruptReturned(
+                  { senderId, operationId, projectId },
+                  "renderer_lost",
+                ),
+              ),
+            );
+            assertActionLive(turn);
+            remaining = remaining.filter(isMastraRunRegistered);
+          }
+          if (remaining.length) {
+            turn.recordingRefused = true;
+            return;
+          }
           const result = await lifecycle.start({
             ...key,
             ...binding,
@@ -1497,32 +1517,34 @@ export function createMastraTurnOwner(
     return { instructions: first.content, messages };
   }
 
-  function attachListeners(turn: Turn, context: MastraTurnInvokeContext): void {
-    const { sender, win } = context;
-    const onGone = (): void => {
-      void forceAbort(turn, "sender-gone");
-    };
-    const onNavigation = (details?: {
-      isMainFrame?: boolean;
-      isSameDocument?: boolean;
-    }): void => {
-      // A frame of the page, or a same-document change (history API), does not
-      // end the renderer's own session; a reload or a new document does.
-      if (details?.isMainFrame === false || details?.isSameDocument === true) {
-        return;
+  async function interruptReturned(
+    key: Pick<RegistryKey, "senderId" | "operationId" | "projectId">,
+    reason: "app_shutdown" | "renderer_lost" = closed === "quit"
+      ? "app_shutdown"
+      : "renderer_lost",
+  ): Promise<void> {
+    if (!lifecycle) return;
+    try {
+      await raceDeadline(
+        closeRegistered(key, () => lifecycle.interrupt(key, reason)),
+        2_000,
+      );
+    } catch {
+      // A known terminal also removes the registration.
+    }
+    if (isMastraRunRegistered(key)) {
+      try {
+        log("warn", "MASTRA_RUN_INTERRUPT_FAILED");
+      } catch {
+        // The window has no caller left to handle a logging error.
       }
-      onGone();
-    };
-    sender.on("destroyed", onGone);
-    sender.on("render-process-gone", onGone);
-    sender.on("did-start-navigation", onNavigation);
-    win?.on("closed", onGone);
-    turn.detach = () => {
-      sender.removeListener("destroyed", onGone);
-      sender.removeListener("render-process-gone", onGone);
-      sender.removeListener("did-start-navigation", onNavigation);
-      win?.removeListener("closed", onGone);
-    };
+    }
+  }
+
+  function markReturned(turn: Turn, context: MastraTurnInvokeContext) {
+    turn.returned = true;
+    if (turn.registryKey)
+      watchReturnedMastraRun(turn.registryKey, context, interruptReturned);
   }
 
   async function requestUiTool(
@@ -1982,7 +2004,9 @@ export function createMastraTurnOwner(
     attached.set(turn.turnId, turn);
     bySession.set(turn.sessionKey, turn);
     slots.add(turn);
-    attachListeners(turn, context);
+    turn.detach = listenForSenderExit(context, () => {
+      void forceAbort(turn, "sender-gone");
+    });
     const progress = createMastraAgentTurnProgressSender(sender, turn.turnId);
     let loopState = createAgentLoopRuleState({
       tokenBudget: request.loop.tokenBudget,
@@ -2916,7 +2940,7 @@ export function createMastraTurnOwner(
           "MASTRA_AGENT_TURN_NO_RESPONSE: the turn ended without a provider response",
         );
       }
-      turn.returned = true;
+      markReturned(turn, context);
       return {
         status: "completed",
         turnId: turn.turnId,
@@ -2985,7 +3009,7 @@ export function createMastraTurnOwner(
         }
         loopState = markAgentLoopAborted(loopState);
         if (sendTerminalProgress({ kind: "stopped", reason: "user-stop" })) {
-          turn.returned = true;
+          markReturned(turn, context);
           return {
             status: "completed",
             turnId: turn.turnId,

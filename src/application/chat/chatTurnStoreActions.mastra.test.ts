@@ -2,6 +2,7 @@ import {
   afterEach,
   beforeAll,
   beforeEach,
+  onTestFinished,
   describe,
   expect,
   it,
@@ -18,6 +19,8 @@ import { ensureTokenizer } from "@/features/chat/contextBuilder";
 import * as bridge from "@/lib/tauri";
 import * as engine from "./chatTurnMastraEngine";
 import * as reservations from "./chatAssistantRowReservation";
+import * as runWiring from "./agentRunTurnWiring";
+import { pendingCompletedTurnPersistence as pending } from "./pendingCompletedTurnPersistence";
 import { useChatStore } from "@/features/chat/chatStore";
 import * as chatApi from "@/features/chat/chatApi";
 import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
@@ -47,6 +50,8 @@ import {
 
 const mastraMocks = vi.hoisted(() => ({
   start: vi.fn(),
+  notifyEnabled: false,
+  notify: vi.fn<typeof import("@/lib/agentRunNotifyApi").notifyAgentRun>(),
   cancel: vi.fn(),
   registerQuestion: vi.fn(),
   listenProgress: vi.fn(),
@@ -56,6 +61,15 @@ const mastraMocks = vi.hoisted(() => ({
   ),
 }));
 
+vi.mock("./agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return mastraMocks.notifyEnabled;
+  },
+}));
+vi.mock("@/lib/agentRunNotifyApi", async (original) => ({
+  ...(await original<typeof import("@/lib/agentRunNotifyApi")>()),
+  notifyAgentRun: mastraMocks.notify,
+}));
 vi.mock("@/features/project/api", async (original) => ({
   ...(await original<typeof import("@/features/project/api")>()),
   getProject: async () => ({ id: "project-1", title: "test", language: "ja" }),
@@ -137,15 +151,31 @@ const fixturePath = "@/../electron/main/mastraTurnOwner.stopWrite.testSupport";
 const eventsPath = "@/../electron/main/events";
 const registryPath = "@/../electron/main/mastraRunRegistry";
 const profilePath = "@/../electron/main/profileEgress";
+type RunKey = { senderId: number; operationId: string };
 const {
   MASTRA_REGISTERED_TURN_FAILED,
   MASTRA_WRITE_REFUSED,
   MASTRA_WRITE_REFUSED_SUMMARY,
-}: Record<string, string> = await import(registryPath);
+  registerMastraRun,
+  watchReturnedMastraRun,
+  forgetMastraRun,
+}: {
+  MASTRA_REGISTERED_TURN_FAILED: string;
+  MASTRA_WRITE_REFUSED: string;
+  MASTRA_WRITE_REFUSED_SUMMARY: string;
+  registerMastraRun(key: RunKey): void;
+  watchReturnedMastraRun(
+    key: RunKey & { projectId: string; chatSessionId: string },
+    context: MainFixture["context"],
+    gone: () => void,
+  ): void;
+  forgetMastraRun(key: RunKey): void;
+} = await import(registryPath);
 const { D2A_EGRESS_DENIED_MARKER }: Record<string, string> = await import(
   profilePath
 );
 interface MainFixture {
+  context: { sender: { id: number } };
   start(): Promise<MastraAgentTurnStartResult>;
   backend: Pick<NapiBackendLike, "sendAgentMessage">;
   writer: ReturnType<typeof vi.fn>;
@@ -678,17 +708,71 @@ describe("Mastra の道具だけの返答の保存", () => {
       .value as Promise<MastraAgentTurnStartOutcome>;
   }
 
-  function recordedFixture() {
+  function recordedFixture(calls = [writes[0]!]) {
+    type StartResult =
+      | { kind: "recorded"; runId: string }
+      | { kind: "unrecorded" };
     const recorder = {
-      start: vi.fn(async () => ({ kind: "recorded", runId: "fixture" })),
+      start: vi
+        .fn<(key: RunKey) => Promise<StartResult>>()
+        .mockResolvedValue({ kind: "recorded", runId: "fixture" }),
       recordResponse: vi.fn(async () => "recorded"),
+      interrupt: vi.fn().mockRejectedValue(new Error("busy")),
     };
+    onTestFinished(() => {
+      for (const [key] of recorder.start.mock.calls) forgetMastraRun(key);
+    });
     const runRecording = {
       recordingState: "recording",
       legacyRunRecording: { enabled: true, recorder, lifecycle: { recorder } },
     };
-    return { recorder, main: fixture([writes[0]!], "", { runRecording }) };
+    return { recorder, main: fixture(calls, "", { runRecording }) };
   }
+
+  it.each([
+    ["cleanup", true],
+    ["cleanup", false],
+    ["unrecorded", true],
+    ["unrecorded", false],
+  ] as const)(
+    "%s の回は書込みを試みた時にだけ理由を表示する（書込み: %s）",
+    async (cause, write) => {
+      const { main, recorder } = recordedFixture(write ? [writes[0]!] : []);
+      if (cause === "cleanup") {
+        const prior = {
+          senderId: main.context.sender.id,
+          operationId: "prior",
+          projectId: "test-project",
+          chatSessionId: "chat",
+        };
+        registerMastraRun(prior);
+        watchReturnedMastraRun(prior, main.context, vi.fn());
+        onTestFinished(() => forgetMastraRun(prior));
+      } else {
+        recorder.start.mockResolvedValueOnce({ kind: "unrecorded" });
+      }
+      expect((await sendThroughMain(main)).kind).toBe("completed");
+      expect(recorder.interrupt).toHaveBeenCalledTimes(
+        cause === "cleanup" ? 3 : 0,
+      );
+      expect(recorder.start).toHaveBeenCalledTimes(cause === "cleanup" ? 0 : 1);
+      expect(main.writer).not.toHaveBeenCalled();
+      const { metadata } = lastReply();
+      expect(savedAssistants()[0]![3]!.metadata).toBe(metadata);
+      const records = JSON.parse(metadata!).tool_calls;
+      if (write) {
+        const shown = renderToStaticMarkup(
+          createElement(ToolCallBlock, { record: records[0] }),
+        );
+        expect(shown).toContain(`└─ ${MASTRA_WRITE_REFUSED_SUMMARY}`);
+      } else {
+        expect(records).toEqual([]);
+        expect(JSON.stringify(lastReply())).not.toContain(
+          MASTRA_WRITE_REFUSED_SUMMARY,
+        );
+      }
+    },
+  );
 
   it("記録中も Main の設定の値は応答と表示に含めない", async () => {
     const { recorder, main } = recordedFixture();
@@ -842,6 +926,138 @@ describe("Mastra の道具だけの返答の保存", () => {
     stoppedReason: "aborted",
     finalText: "A",
   } as const;
+
+  describe("返答を保存した回の通知", () => {
+    const { notify } = mastraMocks;
+    beforeEach(() => {
+      mastraMocks.notifyEnabled = true;
+      notify.mockReset().mockResolvedValue("recorded");
+    });
+    afterEach(() => {
+      mastraMocks.notifyEnabled = false;
+      pending.discard();
+    });
+
+    it.each(["completed", "author_stop"] as const)(
+      "両方の行の保存の後で %s を通知する",
+      async (word) => {
+        const order: string[] = [];
+        const create = vi.spyOn(runWiring, "createTurnAgentRun");
+        const save = vi.mocked(chatApi.addMessage).getMockImplementation()!;
+        vi.mocked(chatApi.addMessage).mockImplementation(async (...args) => {
+          const result = await save(...args);
+          order.push(args[1]);
+          return result;
+        });
+        notify.mockImplementation(async ({ event }) => {
+          order.push(event);
+          return "recorded";
+        });
+        if (word === "author_stop")
+          respond(aborted, () => {
+            reply("A");
+            stopButton();
+          });
+        await send();
+        expect(create.mock.results[0]!.value?.recorded()).toBe(false);
+        const request = mastraMocks.start.mock.calls[0]![0];
+        const scope = {
+          operationId: request.turnId,
+          projectId: session.projectId,
+          expectedWorkspacePath: "/workspace",
+        };
+        expect(order).toEqual(["user", "assistant", "finalizing", "finalized"]);
+        expect(notify.mock.calls).toEqual([
+          [
+            {
+              ...scope,
+              event: "finalizing",
+              word,
+              assistantMessageId: savedAssistants()[0]![3]!.id,
+            },
+          ],
+          [{ ...scope, event: "finalized" }],
+        ]);
+      },
+    );
+
+    it.each([false, true])(
+      "再試行を終えた時に一度だけ通知する（破棄: %s）",
+      async (discard) => {
+        respond({ finalText: "A", toolCallRecords: [] });
+        const save = vi.mocked(chatApi.addMessage).getMockImplementation()!;
+        vi.mocked(chatApi.addMessage)
+          .mockImplementationOnce(save)
+          .mockRejectedValueOnce(new Error("busy"));
+        await send();
+        expect(pending.has()).toBe(true);
+        expect(notify).not.toHaveBeenCalled();
+        if (discard) {
+          expect(pending.discard()).toBe(1);
+          expect(pending.discard()).toBe(0);
+          await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+          expect(notify).toHaveBeenCalledWith(
+            expect.objectContaining({ event: "closed", word: "record_failed" }),
+          );
+        } else {
+          const now = Date.now();
+          vi.spyOn(Date, "now").mockReturnValue(now + 301_000);
+          await pending.retry();
+          expect(savedAssistants()).toHaveLength(2);
+          expect(notify.mock.calls.map(([r]) => r.event)).toEqual([
+            "finalizing",
+            "finalized",
+          ]);
+        }
+      },
+    );
+
+    it("保存の再試行中に破棄した回の終端を一度に限る", async () => {
+      vi.mocked(chatApi.addMessage).mockRejectedValueOnce(new Error("busy"));
+      await send();
+      expect(notify).not.toHaveBeenCalled();
+      const retry = pending.retry();
+      expect(pending.discard()).toBe(1);
+      await retry;
+      expect(notify).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ event: "closed", word: "record_failed" }),
+      );
+    });
+
+    it("本文も道具もない回は利用者の行を保存して閉じる", async () => {
+      respond({ toolCallRecords: [] });
+      await send();
+      expect(savedAssistants()).toHaveLength(0);
+      expect(notify).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ event: "closed", word: "completed" }),
+      );
+      expect(chatApi.addMessage).toHaveBeenCalledBefore(notify);
+    });
+
+    it("同じ会話の保留を次の Mastra の開始前に通知する", async () => {
+      notify
+        .mockResolvedValueOnce("unrecorded")
+        .mockResolvedValueOnce("unrecorded");
+      await send();
+      const first = notify.mock.calls.slice();
+      expect(first).toHaveLength(2);
+      await send();
+      expect(notify.mock.calls.slice(2, 4)).toEqual(first);
+      expect(notify.mock.invocationCallOrder[3]).toBeLessThan(
+        mastraMocks.start.mock.invocationCallOrder[1]!,
+      );
+    });
+
+    it("通知が無効なら採用も再送待ちもしない", async () => {
+      mastraMocks.notifyEnabled = false;
+      const adopt = vi.spyOn(runWiring, "adoptTurnAgentRun");
+      const retry = vi.spyOn(runWiring, "retryTurnTerminals");
+      await send();
+      expect(adopt).not.toHaveBeenCalled();
+      expect(retry).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+    });
+  });
 
   async function failAfterReply(
     stop?: () => void,

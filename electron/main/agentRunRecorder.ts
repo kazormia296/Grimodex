@@ -53,6 +53,7 @@ import {
 } from "./agentRunResumeAck.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
+import { forgetReturnedMastraRun } from "./mastraRunRegistry.js";
 
 type RunBackend = Required<
   Pick<
@@ -1152,8 +1153,10 @@ export function createAgentRunRecorder({
 
   function forgetAll() {
     heartbeat?.stop();
-    for (const run of workspace.runs.values())
+    for (const run of workspace.runs.values()) {
       clearTimeout(run.resumeAck?.timer);
+      if (run.mastraMemoryTurn) forgetReturnedMastraRun(run.binding);
+    }
     workspace.operations.clear();
     workspace.runs.clear();
     workspace.executions.clear();
