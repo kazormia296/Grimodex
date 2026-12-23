@@ -39,6 +39,7 @@ import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
 import { documentKeyForEditor } from "@/features/editor/document/documentKey";
 import {
   awaitCoordinatedDocumentMutationsForDocuments,
+  DocumentQuiescenceLimitError,
   hasPendingCoordinatedDocumentMutation,
   isExclusiveDocumentLeaseActive,
   subscribeExclusiveDocumentLease,
@@ -560,14 +561,25 @@ export function useAgentProseStaging(
           getCurrentProjectId,
         );
         const resume = () => {
-          attempting = false;
-          if (isCurrentMutationAuthority(authority)) retry(true);
-          else hold?.release("workspace-reset");
+          // 先に積まれた再試行は決着後の再照合を通らないので、順番が来るまで始めさせない。
+          if (isCurrentMutationAuthority(authority))
+            queueMicrotask(() => {
+              attempting = false;
+              tryShow(true);
+            });
+          else {
+            attempting = false;
+            hold?.release("workspace-reset");
+          }
         };
         void awaitCoordinatedDocumentMutationsForDocuments([key]).then(
           resume,
-          () => {
-            if (hold && state().reproposalHold === hold)
+          (error) => {
+            if (
+              !(error instanceof DocumentQuiescenceLimitError) &&
+              hold &&
+              state().reproposalHold === hold
+            )
               hold.release("save-failed");
             resume();
           },
@@ -760,19 +772,59 @@ export function useAgentProseStaging(
     [sceneId, stagedProse, surfaceLatestProposal],
   );
 
+  const beginApplying = useCallback((sessionId: string | null) => {
+    if (sessionId != null) {
+      applying.current = sessionId;
+      setApplyingSession(sessionId);
+    }
+    return () => {
+      if (sessionId == null || applying.current !== sessionId) return;
+      applying.current = null;
+      setApplyingSession((id) => (id === sessionId ? null : id));
+    };
+  }, []);
+
+  // accept / rejectOrAbort は呼出し時の差分を操作するので、送信した差分と照合する。
+  const beginDecision = useCallback(
+    (stagingId: string) => {
+      const { sessionId, activeEditor } = useInlineAiStore.getState();
+      const deferred = deferredInScene.current;
+      const key = pane.current.projection?.keyRef.current;
+      const authority = captureMutationAuthority(
+        getCurrentProjectId(),
+        getCurrentProjectId,
+      );
+      return {
+        release: beginApplying(sessionId),
+        isCurrent: () => {
+          const current = useInlineAiStore.getState();
+          return (
+            current.sessionId === sessionId &&
+            current.activeEditor === activeEditor &&
+            diffApi.getActiveStagingId() === stagingId &&
+            deferredInScene.current === deferred &&
+            pane.current.projection?.keyRef.current === key &&
+            isCurrentMutationAuthority(authority)
+          );
+        },
+      };
+    },
+    [beginApplying, diffApi],
+  );
+
   const acceptWithStaging = useCallback(async () => {
-    if (applying.current) return;
+    const { sessionId } = useInlineAiStore.getState();
+    if (applying.current !== null && applying.current === sessionId) return;
     const stagingId = diffApi.getActiveStagingId();
     if (stagingId && stagedProse) {
       const base = stagedBase.current;
       if (
         !base ||
         base.proposal.stagingId !== stagingId ||
-        base.sessionId !== useInlineAiStore.getState().sessionId
+        base.sessionId !== sessionId
       )
         return;
-      applying.current = base.sessionId;
-      setApplyingSession(base.sessionId);
+      const release = beginApplying(base.sessionId);
       try {
         const result = await applyStagedProse(
           base,
@@ -788,15 +840,17 @@ export function useAgentProseStaging(
           });
         }
       } finally {
-        applying.current = null;
-        setApplyingSession(null);
+        release();
       }
       return;
     }
-    if (stagingId) {
+    if (!stagingId) return diffApi.accept();
+    const { isCurrent, release } = beginDecision(stagingId);
+    try {
       try {
         await agentAcceptProseStage(stagingId);
       } catch (err) {
+        if (!isCurrent()) return;
         if (isRowNotProposedError(err)) {
           // Backstop: 行は既に accept/discard 済み (典型は surface 判定レース
           // をすり抜けた「drain/poller が先に適用した行」の幽霊 diff)。適用
@@ -813,31 +867,50 @@ export function useAgentProseStaging(
         console.warn("[proseStaging] accept finalize failed", err);
         return;
       }
+      if (!isCurrent()) return;
+      diffApi.accept();
+      surfaceNextInChain();
+    } finally {
+      release();
     }
-    diffApi.accept();
-    if (stagingId) surfaceNextInChain();
-  }, [diffApi, surfaceNextInChain, stagedProse, enqueue]);
+  }, [
+    diffApi,
+    surfaceNextInChain,
+    stagedProse,
+    enqueue,
+    beginApplying,
+    beginDecision,
+  ]);
 
   const rejectWithStaging = useCallback(async () => {
-    if (applying.current || useInlineAiStore.getState().stagedProseUncertain)
+    const { sessionId, stagedProseUncertain } = useInlineAiStore.getState();
+    if (
+      (applying.current !== null && applying.current === sessionId) ||
+      stagedProseUncertain
+    )
       return;
     const stagingId = diffApi.getActiveStagingId();
-    if (stagingId) {
+    if (!stagingId) return diffApi.rejectOrAbort();
+    const { isCurrent, release } = beginDecision(stagingId);
+    try {
       try {
         await agentDiscardProseStage(stagingId);
       } catch (err) {
         console.warn("[proseStaging] discard finalize failed", err);
       }
+      if (!isCurrent()) return;
+      diffApi.rejectOrAbort();
+      surfaceNextInChain();
+    } finally {
+      release();
     }
-    diffApi.rejectOrAbort();
-    if (stagingId) surfaceNextInChain();
-  }, [diffApi, surfaceNextInChain]);
+  }, [diffApi, surfaceNextInChain, beginDecision]);
 
   const deferWithStaging = useCallback(async () => {
     const { sessionId, status, stagedProseUncertain, activeEditor } =
       useInlineAiStore.getState();
     if (
-      applying.current ||
+      (applying.current !== null && applying.current === sessionId) ||
       stagedProseUncertain ||
       status !== "diffShown" ||
       !sessionId ||
@@ -848,8 +921,7 @@ export function useAgentProseStaging(
     if (!stagingId) return;
 
     const deferred = deferredInScene.current;
-    applying.current = sessionId;
-    setApplyingSession(sessionId);
+    const release = beginApplying(sessionId);
     const isCurrent = () =>
       deferred === deferredInScene.current &&
       useInlineAiStore.getState().sessionId === sessionId;
@@ -870,10 +942,9 @@ export function useAgentProseStaging(
       diffApi.rejectOrAbort();
       toast.success(i18next.t("inlineAi.deferDone"));
     } finally {
-      applying.current = null;
-      setApplyingSession(null);
+      release();
     }
-  }, [clearPending, diffApi, editor, sceneId]);
+  }, [clearPending, diffApi, editor, sceneId, beginApplying]);
 
   const isApplyingStagedProse = useInlineAiStore(
     (s) => applyingSession !== null && s.sessionId === applyingSession,
