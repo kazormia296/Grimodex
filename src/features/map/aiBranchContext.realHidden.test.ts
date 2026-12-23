@@ -415,6 +415,31 @@ describe("L1 入口と判定：seed・Spotlight の hidden（実物の判定・�
     }
   });
 
+  it("場面なしの言及と地図の判定は、どちらも不明な Phase override の項目を閉じる", async () => {
+    await put(E.phaseHidden);
+    await put(E.open);
+    await putPhase(E.phaseHidden.id, "phase-unknown", "hidden");
+    const ids = [E.phaseHidden.id, E.open.id];
+    const phases = await phaseApi.listPhasesByEntryIds(ids);
+    vi.spyOn(phaseApi, "listPhasesByEntryIds").mockResolvedValue(
+      phases.map((phase) => ({
+        ...phase,
+        contextModeOverride: "unknown" as typeof phase.contextModeOverride,
+      })),
+    );
+
+    const visible = await hiddenFromAi.visibleCodexForAi(ids, {
+      projectId: P1,
+      sceneId: null,
+    });
+    const closed = await anyPhase.listCodexIdsClosedForAiWithoutScene({
+      projectId: P1,
+      entryIds: ids,
+    });
+    expect(visible.ids).toEqual([E.open.id]);
+    expect(closed).toEqual(new Set([E.phaseHidden.id]));
+  });
+
   it("H2（listCodexIdsHiddenFromAi）が空を返しても、不明な Phase override の項目は落ちる", async () => {
     await put(E.phaseHidden);
     await put(E.open);
