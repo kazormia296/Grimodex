@@ -595,6 +595,39 @@ async function expectLegacyRefused(f: Fixture) {
   expect(f.record).not.toHaveBeenCalled();
 }
 
+it("送信中の窓の終了で記録を一度だけ中断する", async () => {
+  const f = await fixture();
+  const interrupt = vi.spyOn(f.recorder!, "interrupt");
+  const sent = deferred<void>();
+  const pending = deferred<string>();
+  f.send.mockImplementationOnce(() => {
+    sent.resolve();
+    return pending.promise;
+  });
+  const result = f.run();
+  await Promise.race([sent.promise, result]);
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(isMastraRunRegistered(f.key)).toBe(true);
+  expect(await f.runs()).toMatchObject([
+    { route: "mastra", status: "running" },
+  ]);
+  f.sender.emit("destroyed");
+  expect(await result).toMatchObject({
+    ok: false,
+    error: expect.stringContaining("sender-gone"),
+  });
+  pending.resolve(JSON.stringify(response(write)));
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining(f.key),
+    "renderer_lost",
+  );
+  expect(await f.runs()).toMatchObject([
+    { status: "interrupted", interrupt_reason: "renderer_lost", version: 1 },
+  ]);
+  expect(isMastraRunRegistered(f.key)).toBe(false);
+  expect(f.issue).not.toHaveBeenCalled();
+});
+
 it("切替の時に保留中の記録の開始（recorder.start）を確かめ、中断の版を固定する", async () => {
   const f = await fixture();
   const hold = await pendingStart(f);
@@ -870,6 +903,54 @@ it("会話の未完了状態ごとに Native と旧経路の開始結果を照�
     ok: true,
     value: { agentAuthorityCapabilities: { [write.id]: expect.any(Object) } },
   });
+});
+
+it("別の持ち主が残した実行中の Mastra の行を回収する", async () => {
+  const f = await fixture();
+  const recorder = f.recorder!;
+  const { path: other } = JSON.parse(
+    await f.native.seedSampleWorkspace("ja", policy),
+  ) as { path: string };
+  expect(other).not.toBe(f.workspace);
+  const open = async (path: string) => {
+    expect(
+      await f.invoke({ sender: f.sender }, "open_workspace", { path }),
+    ).toMatchObject({ ok: true });
+  };
+  const started = await recorder.start({
+    ...f.turn(f.request.chatSessionId),
+    route: "mastra",
+    mastraMemoryTurn: true,
+  });
+  if (started.kind !== "recorded") throw new Error("Missing fixture run");
+  const { runId } = started;
+  const running = { run_id: runId, route: "mastra", status: "running" };
+  expect(await f.runs()).toMatchObject([running]);
+
+  const interrupt = vi
+    .spyOn(f.native, "agentRunInterrupt")
+    .mockRejectedValue(new Error("interrupt refused"));
+  try {
+    await open(other);
+    expect(interrupt).toHaveBeenCalledWith(
+      expect.objectContaining({ runId, reason: "workspace_switched" }),
+    );
+  } finally {
+    interrupt.mockRestore();
+  }
+  await open(f.workspace);
+  expect(await f.runs()).toMatchObject([running]);
+  const status = JSON.parse(await f.native.agentRunGetStatus({ runId }));
+  expect(status).toMatchObject({ ownedByCaller: false });
+  expect(await recorder.recoverWorkspace({ minActivityAgeSecs: 0 })).toEqual({
+    kind: "done",
+    results: [{ runId, outcome: "interrupted" }],
+    ownLeftovers: [],
+    ownerFailures: 0,
+  });
+  expect(await f.runs()).toMatchObject([
+    { ...running, status: "interrupted", interrupt_reason: "app_shutdown" },
+  ]);
 });
 
 it("前の起動のロックと活動時刻の両方を確かめて実行中の行だけを回収する", async () => {

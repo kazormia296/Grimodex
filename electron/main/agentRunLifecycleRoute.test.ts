@@ -9,6 +9,7 @@ import {
   type AgentRunLifecycle,
 } from "./agentRunLifecycleRoute.js";
 import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
+import { closeRegistered, registerMastraRun } from "./mastraRunRegistry.js";
 
 const scope = {
   operationId: "operation",
@@ -791,6 +792,44 @@ describe("agent_run_notify route", () => {
       await expect(first).resolves.toEqual({ status: "recorded" });
       await expect(duplicate).resolves.toEqual({ status: "recorded" });
       expect(recorder[method]).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([true, false])(
+    "登録中の Mastra だけ応答 ID ごとに finalizing を照合する（登録: %s）",
+    async (registered) => {
+      const { notify, recorder } = fixture();
+      if (registered) registerMastraRun(key);
+      try {
+        const recorded = { status: "recorded" };
+        await expect(notify(finalizing)).resolves.toEqual(recorded);
+        await expect(notify(finalizing)).resolves.toEqual(recorded);
+        expect(recorder.beginFinalizing).toHaveBeenCalledOnce();
+
+        recorder.beginFinalizing.mockResolvedValueOnce(undefined);
+        const other = {
+          ...finalizing,
+          assistantMessageId: "another-assistant",
+        };
+        await expect(notify(other)).resolves.toEqual({
+          status: registered ? "unrecorded" : "recorded",
+        });
+        expect(recorder.beginFinalizing).toHaveBeenCalledTimes(
+          registered ? 2 : 1,
+        );
+        if (registered) {
+          expect(recorder.beginFinalizing).toHaveBeenLastCalledWith(
+            projectKey,
+            "user_stop",
+            other.assistantMessageId,
+          );
+        }
+      } finally {
+        if (registered)
+          await closeRegistered(key, () =>
+            recorder.finishFinalizing(projectKey),
+          );
+      }
     },
   );
 

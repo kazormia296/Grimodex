@@ -7,7 +7,15 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 const writeCalls = vi.hoisted(() => ({ open: 0, start: 0 }));
 vi.mock("./agentWriteTicket.js", async (importOriginal) => {
@@ -1067,6 +1075,13 @@ function recording() {
     recordResponse: vi
       .fn<Recorder["recordResponse"]>()
       .mockResolvedValue("recorded"),
+    finishWithoutMessages: vi
+      .fn<Recorder["finishWithoutMessages"]>()
+      .mockResolvedValue({
+        runId: recorded.runId,
+        status: "failed",
+        version: 1,
+      }),
     interrupt: vi.fn<Recorder["interrupt"]>().mockResolvedValue({
       runId: recorded.runId,
       status: "interrupted",
@@ -1498,6 +1513,219 @@ describe("Mastra の回の記録", () => {
     expect(recorder.recordResponse).toHaveBeenCalledOnce();
   });
 
+  function recordedTurn(overrides: Parameters<typeof harness>[0] = {}) {
+    const { runRecording, recorder } = recording();
+    const h = harness({ runRecording, ...overrides });
+    const key = { senderId: 37, operationId: TURN_A };
+    const { context, sender } = h.newContext(key.senderId);
+    const start = () => h.owner.start(context, startRequest(TURN_A));
+    const stop = () => h.owner.cancel(context, { turnId: TURN_A });
+    const registered = () => registry.isMastraRunRegistered(key);
+    onTestFinished(async () => {
+      await registry.closeRegistered(key, async () => ({
+        runId: recorded.runId,
+        status: "interrupted",
+        version: 1,
+      }));
+    });
+    return { h, recorder, key, sender, start, stop, registered };
+  }
+
+  it.each([
+    ["sender-gone", "renderer_lost"],
+    ["workspace-switch", "workspace_switched"],
+  ] as const)("送信中に一度だけ中断する: %s", async (cause, reason) => {
+    const { h, recorder, key, sender, start, registered } = recordedTurn({
+      native: "hold",
+    });
+    const result = start();
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    expect(registered()).toBe(true);
+    const aborted = expect(result).rejects.toThrow(cause);
+    if (cause === "sender-gone") sender.emit("destroyed");
+    else await h.owner.quiesceForWorkspaceSwitch();
+    await aborted;
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    await flush();
+    expect(recorder.interrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining(key),
+      reason,
+    );
+    expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+    expect(registered()).toBe(false);
+  });
+
+  it("窓の終了で中断が失敗しても同じ理由で再試行する", async () => {
+    const { h, recorder, key, sender, start, registered } = recordedTurn({
+      native: "hold",
+    });
+    recorder.interrupt.mockRejectedValueOnce(new Error("busy"));
+    const result = start();
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    sender.emit("destroyed");
+    await expect(result).rejects.toThrow("sender-gone");
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    const call = [expect.objectContaining(key), "renderer_lost"];
+    expect(recorder.interrupt.mock.calls).toEqual([call, call]);
+    expect(h.logs).toEqual(["MASTRA_RUN_INTERRUPT_FAILED"]);
+    expect(registered()).toBe(false);
+  });
+
+  it("閉じ口の例外と未確定の結果を合わせて三回で打ち切り、送信の例外を伝える", async () => {
+    const log = vi.fn(() => {
+      throw new Error("log failed");
+    });
+    const { recorder, start, registered } = recordedTurn({
+      sendError: () => new Error("provider 500"),
+      log,
+    });
+    recorder.finishWithoutMessages
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({
+        runId: recorded.runId,
+        status: "running",
+        version: 0,
+      });
+    await expect(start()).rejects.toThrow("provider 500");
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(3);
+    expect(log.mock.calls).toEqual(
+      Array(3).fill(["warn", "MASTRA_RUN_INTERRUPT_FAILED"]),
+    );
+    expect(registered()).toBe(true);
+  });
+
+  it("未完了の閉じ口を共有し、二秒ずつ計六秒で待機を終える", async () => {
+    vi.useFakeTimers();
+    const { h, recorder, start, registered } = recordedTurn({
+      sendError: () => new Error("provider 500"),
+    });
+    const pending =
+      deferred<Awaited<ReturnType<Recorder["finishWithoutMessages"]>>>();
+    recorder.finishWithoutMessages.mockReturnValue(pending.promise);
+    const settled = vi.fn();
+    void start().then(settled, settled);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledOnce();
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(settled).not.toHaveBeenCalled();
+      expect(h.logs).toHaveLength(attempt - 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.logs).toEqual(
+        Array(attempt).fill("MASTRA_RUN_INTERRUPT_FAILED"),
+      );
+    }
+    expect(settled).toHaveBeenCalledExactlyOnceWith(new Error("provider 500"));
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledOnce();
+    expect(registered()).toBe(true);
+    pending.resolve({ runId: recorded.runId, status: "failed", version: 1 });
+    await flush();
+    expect(registered()).toBe(false);
+  });
+
+  it("切替の後に登録された回でも中断を再試行する", async () => {
+    const { h, recorder, start, registered } = recordedTurn();
+    const pending = deferred<typeof recorded>();
+    recorder.start.mockReturnValue(pending.promise);
+    recorder.interrupt.mockRejectedValueOnce(new Error("busy"));
+    const result = start();
+    await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
+    const aborted = expect(result).rejects.toThrow("workspace-switch");
+    await h.owner.quiesceForWorkspaceSwitch();
+    await aborted;
+    expect(registered()).toBe(false);
+    pending.resolve(recorded);
+    await flush();
+    expect(recorder.interrupt).toHaveBeenCalledTimes(2);
+    expect(registered()).toBe(false);
+    expect(h.sends).toHaveLength(0);
+  });
+
+  it.each([false, true])("応答を返す回は閉じない: %s", async (cancel) => {
+    const { recorder, start, stop, registered } = recordedTurn({
+      responses: cancel ? [tools("get_scene")] : undefined,
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        if (cancel) {
+          stop();
+          await sendPreparedRequest(input, request, 1);
+        }
+      },
+    });
+    const reply = completed(await start());
+    if (cancel) expect(reply.loopResult?.stoppedReason).toBe("aborted");
+    expect(recorder.interrupt).not.toHaveBeenCalled();
+    expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+    expect(registered()).toBe(true);
+  });
+
+  it("送信後の文脈上限超過で回を閉じ、上限超過を返す", async () => {
+    const { h, recorder, start, registered, key } = recordedTurn({
+      responses: [tools("get_scene")],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        await sendPreparedRequest(
+          input,
+          {
+            ...request,
+            messages: [
+              ...request.messages,
+              { role: "user", content: "x".repeat(8_000) },
+            ],
+          },
+          1,
+        );
+      },
+    });
+    await expect(start()).resolves.toMatchObject({
+      status: "context-window-exceeded",
+    });
+    expect(h.sends).toHaveLength(1);
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining(key),
+      "context_window_exceeded",
+    );
+    expect(registered()).toBe(false);
+  });
+
+  it.each([true, false])("開始待ちの停止で送信しない: %s", async (success) => {
+    const { h, recorder, start, stop, registered, key } = recordedTurn();
+    const pending = deferred<typeof recorded>();
+    recorder.start.mockReturnValue(pending.promise);
+    if (!success)
+      recorder.finishWithoutMessages.mockRejectedValue(new Error("busy"));
+    const result = start();
+    await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
+    expect(stop()).toMatchObject({ found: true });
+    pending.resolve(recorded);
+    await expect(result).rejects.toThrow("MASTRA_AGENT_TURN_CANCELLED");
+    expect(h.sends).toHaveLength(0);
+    expect(recorder.interrupt).not.toHaveBeenCalled();
+    expect(recorder.finishWithoutMessages.mock.calls).toEqual(
+      Array(success ? 1 : 3).fill([expect.objectContaining(key), "user_stop"]),
+    );
+    expect(registered()).toBe(!success);
+  });
+
+  it.each([false, true])("送信失敗時の停止の印: %s", async (cancel) => {
+    const { h, recorder, start, stop, registered, key } = recordedTurn({
+      native: "hold",
+    });
+    const result = start();
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    if (cancel) stop();
+    h.nativeSends[0]!.reject(new Error("provider 500"));
+    await expect(result).rejects.toThrow("provider 500");
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining(key),
+      cancel ? "user_stop" : "provider_error",
+    );
+    expect(registered()).toBe(false);
+  });
+
   it.each(["recorded", "unrecorded", "not_recording", "throw"] as const)(
     "記録の開始（recorder.start）の待機中に切替を受けたら送信しない: %s",
     async (kind) => {
@@ -1566,14 +1794,21 @@ describe("Mastra の回の記録", () => {
       pending.resolve(recorded);
       await flush();
       expect(h.sends).toHaveLength(0);
-      expect(close).toHaveBeenCalledOnce();
       if (cause === "unknown") {
+        expect(close).toHaveBeenCalledTimes(3);
         expect(recorder.interrupt).not.toHaveBeenCalled();
+        expect(
+          registry.isMastraRunRegistered({
+            senderId: sender.id,
+            operationId: TURN_A,
+          }),
+        ).toBe(true);
         await expect(close.mock.results[0]!.value).rejects.toThrow(
           "MASTRA_RUN_UNKNOWN_ABORT",
         );
-        expect(h.logs).toEqual(["MASTRA_RUN_INTERRUPT_FAILED"]);
+        expect(h.logs).toEqual(Array(3).fill("MASTRA_RUN_INTERRUPT_FAILED"));
       } else {
+        expect(close).toHaveBeenCalledOnce();
         const reason =
           cause === "sender-gone"
             ? "renderer_lost"

@@ -131,6 +131,29 @@ describe("Mastra の登録と中断の確認", () => {
     expect(interrupt).toHaveBeenCalledOnce();
   });
 
+  it.each(["completed", "failed", "cancelled", "discarded"] as const)(
+    "終端の状態 %s で登録を外す",
+    async (status) => {
+      const key = { senderId: sender.id, operationId: status };
+      registerMastraRun(key);
+      const state = { ...interrupted, status };
+      await expect(closeRegistered(key, async () => state)).resolves.toBe(
+        state,
+      );
+      expect(isMastraRunRegistered(key)).toBe(false);
+    },
+  );
+
+  it("既に終端なら登録を外し、同じ例外を伝える", async () => {
+    const key = { senderId: sender.id, operationId: "terminal" };
+    registerMastraRun(key);
+    const error = new Error("recorder: AGENT_RUN_TERMINAL");
+    await expect(
+      closeRegistered(key, () => Promise.reject(error)),
+    ).rejects.toBe(error);
+    expect(isMastraRunRegistered(key)).toBe(false);
+  });
+
   it.each([
     "running",
     "waiting_user",

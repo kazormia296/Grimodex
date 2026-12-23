@@ -21,6 +21,7 @@ import {
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
+import { isMastraRunRegistered } from "./mastraRunRegistry.js";
 import type { SenderLike } from "./agentRunRecording.js";
 import type {
   MainIssuedCallerIdentity,
@@ -394,6 +395,9 @@ export async function notifyAgentRun(
         expectedWorkspacePath,
         projectId,
         request.event,
+        ...(request.event === "finalizing" && isMastraRunRegistered(key)
+          ? [request.assistantMessageId]
+          : []),
       ]);
       if (recorded.get(eventKey) === context.callerIdentity) return "recorded";
       const status = await run();

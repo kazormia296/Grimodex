@@ -15,6 +15,13 @@ interface RunKey {
 }
 
 type Closing = Promise<AgentRunState | undefined>;
+const closedStatuses = new Set<AgentRunState["status"]>([
+  "interrupted",
+  "completed",
+  "failed",
+  "cancelled",
+  "discarded",
+]);
 // The legacy route checks the operation, independently of the turn's attachment.
 const registered = new Map<string, Closing | null>();
 const operationKey = ({ senderId, operationId }: RunKey) =>
@@ -41,12 +48,17 @@ export function closeRegistered(
     .then(interrupt)
     .then(
       (state) => {
-        if (state?.status === "interrupted") registered.delete(id);
+        if (state && closedStatuses.has(state.status)) registered.delete(id);
         else registered.set(id, null);
         return state;
       },
       (error: unknown) => {
-        registered.set(id, null);
+        if (
+          error instanceof Error &&
+          error.message.includes("AGENT_RUN_TERMINAL")
+        )
+          registered.delete(id);
+        else registered.set(id, null);
         throw error;
       },
     );

@@ -148,8 +148,11 @@ import type { MastraMemoryRunLookup } from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 import { AGENT_APPROVAL_PROTECTED_TOOLS } from "./agentApprovalProtectedTools.js";
+import { raceDeadline } from "./workspaceSwitchOutcome.js";
 import {
+  closeRegistered,
   interruptAfterMastraStart,
+  isMastraRunRegistered,
   MASTRA_REGISTERED_TURN_FAILED,
   MASTRA_WRITE_REFUSED,
   MASTRA_WRITE_REFUSED_SUMMARY,
@@ -462,6 +465,10 @@ export interface MastraTurnOwner {
 
 type MemoryRunWait = "waiting_user" | "waiting_approval";
 
+type RegistryKey = Parameters<
+  MastraMemoryRunLookup["resolveMastraMemoryRun"]
+>[0];
+
 interface Turn {
   readonly turnId: string;
   readonly sender: MastraTurnSender;
@@ -493,6 +500,10 @@ interface Turn {
   writeDispatched: boolean;
   recordingStarted?: { runId: string; modelId: string };
   recordingRefused: boolean;
+  registryKey?: RegistryKey;
+  returned: boolean;
+  closeWord: "provider_error" | "context_window_exceeded";
+  closeAttempts: number;
   userStop: boolean;
   /** A guard ended the turn as cancelled (the user's stop before the dispatch). */
   cancelObserved: boolean;
@@ -1143,6 +1154,43 @@ export function createMastraTurnOwner(
     }
   };
 
+  // A late start and the caller's finally share the same attempt budget.
+  async function closeTurnRow(turn: Turn): Promise<void> {
+    const { registryKey: key, forcedCause } = turn;
+    if (!key || !lifecycle) return;
+    const quitting = closed === "quit";
+    const reason =
+      turn.userStop || turn.cancelObserved ? "user_stop" : turn.closeWord;
+    while (turn.closeAttempts < 3 && isMastraRunRegistered(key)) {
+      turn.closeAttempts += 1;
+      try {
+        const attempt =
+          forcedCause !== null
+            ? interruptAfterMastraStart(
+                key,
+                forcedCause,
+                quitting,
+                lifecycle,
+                log,
+              )
+            : closeRegistered(key, () =>
+                lifecycle.finishWithoutMessages(key, reason),
+              );
+        await raceDeadline<unknown>(attempt, 2_000);
+      } catch {
+        // The registry also recognizes an already terminal row.
+      }
+      if (!isMastraRunRegistered(key)) return;
+      if (forcedCause === null) {
+        try {
+          log("warn", "MASTRA_RUN_INTERRUPT_FAILED");
+        } catch {
+          // Logging must not change the turn's outcome.
+        }
+      }
+    }
+  }
+
   const sendFor = (
     turn: Turn,
     backend: MastraTurnBackend,
@@ -1150,7 +1198,7 @@ export function createMastraTurnOwner(
     capabilities: Map<string, AgentWireCapabilityGrant>,
     announceSendAccepted: () => void,
     sameResponseDone: Set<string> | undefined,
-    key: Parameters<MastraMemoryRunLookup["resolveMastraMemoryRun"]>[0],
+    key: RegistryKey,
     userMessageId: string,
   ): AgentSend => {
     let starting: Promise<void> | undefined;
@@ -1167,6 +1215,7 @@ export function createMastraTurnOwner(
           });
           if (result.kind === "recorded") {
             registerMastraRun(key);
+            turn.registryKey = key;
             turn.recordingStarted = {
               runId: result.runId,
               modelId: binding.modelId,
@@ -1196,14 +1245,11 @@ export function createMastraTurnOwner(
         try {
           assertActionLive(turn);
         } catch (error) {
-          if (turn.recordingStarted && turn.forcedCause !== null) {
-            await interruptAfterMastraStart(
-              key,
-              turn.forcedCause,
-              closed === "quit",
-              lifecycle,
-              log,
-            );
+          if (
+            turn.recordingStarted &&
+            (turn.forcedCause !== null || turn.cancelObserved)
+          ) {
+            await closeTurnRow(turn);
           }
           throw error;
         }
@@ -1909,6 +1955,9 @@ export function createMastraTurnOwner(
       backgroundExecutions: new Map(),
       writes: createAgentWriteCounter({ now: Date.now }),
       writeDispatched: false,
+      returned: false,
+      closeWord: "provider_error",
+      closeAttempts: 0,
       recordingRefused:
         options.runRecording !== undefined &&
         (!lifecycle ||
@@ -2867,6 +2916,7 @@ export function createMastraTurnOwner(
           "MASTRA_AGENT_TURN_NO_RESPONSE: the turn ended without a provider response",
         );
       }
+      turn.returned = true;
       return {
         status: "completed",
         turnId: turn.turnId,
@@ -2935,6 +2985,7 @@ export function createMastraTurnOwner(
         }
         loopState = markAgentLoopAborted(loopState);
         if (sendTerminalProgress({ kind: "stopped", reason: "user-stop" })) {
+          turn.returned = true;
           return {
             status: "completed",
             turnId: turn.turnId,
@@ -2956,6 +3007,7 @@ export function createMastraTurnOwner(
         turn.cancelObserved = true;
       }
       if (overflow && turn.forcedCause === null && !turn.cancelObserved) {
+        turn.closeWord = "context_window_exceeded";
         const usage = progressUsage(
           overflow.usage,
           request.loop.contextWindow,
@@ -2988,6 +3040,7 @@ export function createMastraTurnOwner(
         bySession.delete(turn.sessionKey);
       turn.detach();
       releaseSlotIfIdle(turn);
+      if (!turn.returned) await closeTurnRow(turn);
     }
   }
 
