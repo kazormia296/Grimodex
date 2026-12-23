@@ -10,6 +10,7 @@ import {
   type AgentApprovalRequest,
   type AgentApprovalRunHandle,
 } from "./agentApprovalExchange.js";
+import { readAgentApprovalEventPreview } from "./agentApprovalEventPreview.js";
 import { AGENT_APPROVAL_PROTECTED_TOOLS } from "./agentApprovalProtectedTools.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import type {
@@ -512,6 +513,95 @@ describe("event approval previews", () => {
           eventPreviews: { backend },
         })(request),
       ).toEqual(await createAgentApprovalTargetReader({ readDb })(request));
+    },
+  );
+
+  const locked = {
+    ...plannedPreview,
+    classification: "locked",
+    eventTitle: "private-title",
+    plannedState: {
+      fields: [{ path: "/primaryCodexId", after: "private-entry" }],
+    },
+  };
+
+  it.each([
+    [{ status: "no-change" }, "event_no_change"],
+    [locked, "event_field_locked"],
+  ] as const)(
+    "keeps only the update refusal for %j",
+    async (preview, reason) => {
+      const { readDb, statements } = makeDb();
+      const request = requestFor("p1", "update_event", eventUpdateInput);
+      const baseline = await createAgentApprovalTargetReader({ readDb })(
+        request,
+      );
+      const read = createAgentApprovalTargetReader({
+        readDb,
+        eventPreviews: {
+          backend: {
+            agentEventUpdatePreview: async () => JSON.stringify(preview),
+          },
+        },
+      });
+      const target = await read(request);
+      expect(JSON.stringify(target)).not.toContain("private-");
+      expect(target).toStrictEqual({
+        ...baseline,
+        cardFacts: { refLabels: new Map(), updateRefusal: reason },
+      });
+      expect(statements).toEqual([statements[0], statements[0]]);
+    },
+  );
+
+  it.each([
+    ["update_event", eventUpdateInput, { ...locked, eventVersion: 8 }],
+    ["create_event", eventCreateInput, { status: "no-change" }],
+    ["set_event_participants", eventParticipantsInput, { status: "no-change" }],
+  ] as const)(
+    "keeps the original %s target for %j and %j",
+    async (tool, input, result) => {
+      const { readDb } = makeDb();
+      const preview = vi.fn().mockResolvedValue(JSON.stringify(result));
+      const backend = {
+        agentEventCreatePreview: preview,
+        agentEventUpdatePreview: preview,
+        agentEventParticipantsPreview: preview,
+      };
+      const request = requestFor("p1", tool, input);
+      const read = createAgentApprovalTargetReader({
+        readDb,
+        eventPreviews: { backend },
+      });
+      expect(await read(request)).toStrictEqual(
+        await createAgentApprovalTargetReader({ readDb })(request),
+      );
+      expect(preview).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  // The reader discards facts without a participant hash, so check before that filter too.
+  it.each([
+    { status: "no-change" },
+    { ...participantsPreview, classification: "locked" },
+  ])(
+    "does not mark a participant preview as an update refusal: %j",
+    async (preview) => {
+      const backend = {
+        agentEventParticipantsPreview: async () => JSON.stringify(preview),
+      };
+      expect(
+        await readAgentApprovalEventPreview(
+          { backend },
+          {
+            projectId: "p1",
+            toolName: "set_event_participants",
+            modelInput: eventParticipantsInput,
+            event: { id: "event-1", version: 7 },
+          },
+          vi.fn(),
+        ),
+      ).toBeUndefined();
     },
   );
 

@@ -554,4 +554,55 @@ describe("useAbComparison", () => {
     act(() => result.current.invalidate("s2"));
     expect(result.current.state.chosenId).toBeNull();
   });
+
+  it("候補の照会は、同じ実行の同じ枠だけを今の候補とみなす", async () => {
+    const dispatch = vi.fn(okDispatch);
+    const { result } = renderHook(() =>
+      useAbComparison({ surface: "inline", dispatch }),
+    );
+    const slots = [
+      { id: "baseline", config: {} },
+      { id: "s2", config: { model: "b" } },
+    ];
+    const run = () => result.current.run(BASE, slots);
+    const track = () => result.current.trackCandidate("baseline");
+    expect(track()()).toBe(false);
+    await act(run);
+    const first = track();
+    act(() => result.current.invalidate("s2"));
+    expect(first()).toBe(true);
+
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockImplementationOnce(async (...args) => {
+      await wait;
+      return okDispatch(...args);
+    });
+    let retry!: ReturnType<typeof run>;
+    act(() => {
+      retry = run();
+    });
+    expect(first()).toBe(false);
+    await waitFor(() => expect(result.current.state.running).toBe(true));
+    const reused = track();
+    expect(reused()).toBe(true);
+    await act(async () => {
+      release();
+      await retry;
+    });
+    expect(dispatch).toHaveBeenCalledTimes(3);
+    expect(first()).toBe(false);
+    expect(reused()).toBe(false);
+    const next = track();
+    expect(next()).toBe(true);
+    act(() => result.current.invalidate("baseline"));
+    expect(next()).toBe(false);
+    await act(run);
+    const last = track();
+    expect(last()).toBe(true);
+    act(() => result.current.reset());
+    expect(last()).toBe(false);
+  });
 });

@@ -1666,7 +1666,7 @@ export function EditorPane({
   }, [abInline, setAbInline]);
 
   const handleAdoptAb = useCallback(
-    (text: string) => {
+    (text: string, isCandidateCurrent: () => boolean) => {
       const isCurrent = () =>
         abInline !== null &&
         abInlineRef.current === abInline &&
@@ -1690,13 +1690,13 @@ export function EditorPane({
         mode: abInline.mode,
         originalRange: abInline.originalRange ?? undefined,
         insertPos: abInline.insertPos ?? undefined,
-        isCurrent,
+        isCurrent: () => isCurrent() && isCandidateCurrent(),
       });
-      // 画面が 1 つのときは同期で返り、今までどおり閉じる。分割のときは両側の
-      // 保存を待つので、始められなければ閉じずに残す。
+      // 単一ペインでは同期、分割では保存後に成否が決まる。
+      // 開始できたときだけこの要求を閉じ、比較画面にも同じ結果を返す。
       if (typeof started === "boolean") {
-        closeAbInline();
-        return;
+        if (started) closeAbInline();
+        return started;
       }
       return started.then((ok) => {
         if (ok) closeAbInline();

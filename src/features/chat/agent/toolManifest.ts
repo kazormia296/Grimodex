@@ -1,7 +1,14 @@
 import manifest from "../../../../agent-tool-manifest.json";
+import { SESSION_PLAN_UPDATE_TOOL_NAME } from "../../../../electron/shared/sessionPlanTools";
 
 export type ToolCapability = "read" | "write" | "destructive";
-export type ToolEffect = "read" | "stage" | "mutate" | "destructive" | "ui";
+export type ToolEffect =
+  | "read"
+  | "stage"
+  | "mutate"
+  | "destructive"
+  | "ui"
+  | "plan";
 export type ToolApprovalMode = "none" | "task-scope" | "always";
 const TOOL_EFFECTS: readonly string[] = [
   "read",
@@ -9,6 +16,7 @@ const TOOL_EFFECTS: readonly string[] = [
   "mutate",
   "destructive",
   "ui",
+  "plan",
 ];
 const TOOL_APPROVAL_MODES: readonly string[] = ["none", "task-scope", "always"];
 const UI_TOOL_NAMES = new Set([
@@ -57,6 +65,17 @@ export function validateAgentToolManifest(
     }
     if (tool.effect === "ui" && !UI_TOOL_NAMES.has(tool.name)) {
       throw new Error(`ui effect is not allowed for ${tool.name}`);
+    }
+    // 手順の効果は、名指しの 1 本だけ（2026-12-20 の決定）。その 1 本は、ほかの効果を使えない。
+    if (tool.effect === "plan") {
+      if (
+        tool.name !== SESSION_PLAN_UPDATE_TOOL_NAME ||
+        tool.capability !== "write"
+      ) {
+        throw new Error(`plan effect is not allowed for ${tool.name}`);
+      }
+    } else if (tool.name === SESSION_PLAN_UPDATE_TOOL_NAME) {
+      throw new Error(`${tool.name} must use the plan effect`);
     }
   }
 }
