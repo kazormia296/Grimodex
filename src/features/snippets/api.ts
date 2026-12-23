@@ -1,4 +1,5 @@
 import { attachWrittenVersion } from "@/features/codex/writtenVersion";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { db } from "@/db/client";
 import { snippets } from "@/db/schema";
 import { eq, and, sql, desc } from "drizzle-orm";
@@ -36,23 +37,29 @@ export type SnippetWriteResult = Snippet & {
   __writeReceipt: CanonicalWriteReceipt;
 };
 
+export type SnippetCommitStub = Pick<Snippet, "id" | "projectId"> & {
+  title?: Snippet["title"];
+  readBack: "unavailable";
+  __writeReceipt: CanonicalWriteReceipt;
+};
+
 interface NativeSnippetWriteResult extends CanonicalWriteReceipt {
   entityId: string;
   version: number;
   undoJournalId: string;
 }
 
-function attachWriteReceipt(
-  snippet: Snippet,
+function attachWriteReceipt<T extends object>(
+  snippet: T,
   receipt: CanonicalWriteReceipt,
-): SnippetWriteResult {
+): T & { __writeReceipt: CanonicalWriteReceipt } {
   Object.defineProperty(snippet, "__writeReceipt", {
     value: receipt,
     configurable: false,
     enumerable: false,
     writable: false,
   });
-  return snippet as SnippetWriteResult;
+  return snippet as T & { __writeReceipt: CanonicalWriteReceipt };
 }
 
 function nativeNullable(value: string | null | undefined): string | undefined {
@@ -90,10 +97,10 @@ export async function createSnippet(
         "tagsCache" | "sceneId" | "sourceChatMessageId" | "contentSource"
       >
     >,
-  opts?: { writeContext?: CanonicalWriteContext },
-): Promise<SnippetWriteResult> {
+  opts?: { writeContext?: CanonicalWriteContext; strictReadBack?: boolean },
+): Promise<SnippetWriteResult | SnippetCommitStub> {
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
-  const write = async (): Promise<SnippetWriteResult> => {
+  const write = async (): Promise<SnippetWriteResult | SnippetCommitStub> => {
     const result = await invoke<NativeSnippetWriteResult>("snippet_create", {
       payload: {
         ...writeContext,
@@ -111,13 +118,34 @@ export async function createSnippet(
         },
       },
     });
-    const created = await getSnippet(data.projectId, result.entityId);
-    if (!created) throw new Error(`Snippet ${result.entityId} was not created`);
-    return attachWriteReceipt(created, {
+    const receipt = {
       changeEventUid: result.changeEventUid,
       maintenanceTransactionId: result.maintenanceTransactionId,
       undoJournalId: result.undoJournalId,
-    });
+    };
+    let created: Snippet | undefined;
+    try {
+      created = await getSnippet(data.projectId, result.entityId);
+    } catch (error) {
+      if (
+        writeContext.origin !== "human" ||
+        opts?.strictReadBack ||
+        getCurrentProjectId() !== data.projectId
+      ) {
+        throw error;
+      }
+      return attachWriteReceipt<Omit<SnippetCommitStub, "__writeReceipt">>(
+        {
+          id: result.entityId,
+          projectId: data.projectId,
+          ...(data.title === undefined ? {} : { title: data.title }),
+          readBack: "unavailable",
+        },
+        receipt,
+      );
+    }
+    if (!created) throw new Error(`Snippet ${result.entityId} was not created`);
+    return attachWriteReceipt(created, receipt);
   };
   return runOrdinaryTimelapseBodyReplacement(
     {
