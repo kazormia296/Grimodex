@@ -224,7 +224,6 @@ const routes = [
   },
   {
     id: "B6",
-    stage: 3, // 影響度レビューの差分は3段目で扱う。
     surface: "feature",
     files: [
       {
@@ -236,12 +235,16 @@ const routes = [
         anchor: "computeCodexDiff",
       },
       { path: "src/features/impact-review/diff.ts", anchor: "diffPhases" },
+      {
+        path: "src/features/impact-review/runImpactReview.ts",
+        anchor: "runImpactReview",
+      },
     ],
     registryIds: ["post_effect_impact_review"],
   },
   {
     id: "B6a",
-    stage: 3, // 候補場面の検索は3段目で扱う。
+    stage: 3, // 端末内の検索の入力で、外部の AI へ送らない。
     surface: "feature",
     files: [
       {
@@ -365,10 +368,7 @@ const routes = [
 it("概要を読む31経路に一意のIDがあり、用途別の件数が一致する", () => {
   expect(routes).toHaveLength(31);
   expect(new Set(routes.map(({ id }) => id)).size).toBe(31);
-  expect(routes.filter((r) => r.stage === 3).map((r) => r.id)).toEqual([
-    "B6",
-    "B6a",
-  ]);
+  expect(routes.filter((r) => r.stage === 3).map((r) => r.id)).toEqual(["B6a"]);
   const counts = { chat: 13, feature: 9, index: 3, mcp: 6 };
   for (const [surface, count] of Object.entries(counts)) {
     expect(routes.filter((route) => route.surface === surface)).toHaveLength(
@@ -388,6 +388,16 @@ it("B4 に進行中のセッションから概要を読む箇所を含む", () =
     path: "src/features/map/aiBranchContext.ts",
     anchor: "fetchActiveSessionSpotlight",
   });
+});
+
+it("B6 の送信差分には現在の概要の判定と段階 ID を渡す", () => {
+  const source = readFileSync(
+    path.join(repoRoot, "src/features/impact-review/runImpactReview.ts"),
+    "utf8",
+  );
+  expect(source).toMatch(
+    /const diffPayload: ImpactDiffPayload = \{[^}]*changes:\s*changesForAi\(\s*changes,\s*phaseSummaryIds,\s*built,\s*lang,?\s*\)/u,
+  );
 });
 
 const registry = readFileSync(
