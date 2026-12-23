@@ -11,6 +11,10 @@ type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Listener>();
 const getNode = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({ getNode }));
+vi.mock("@/features/codex/phaseApi", () => ({
+  getPhase: async (id: string) =>
+    usePhaseStore.getState().phasesByEntry.entry?.find((p) => p.id === id),
+}));
 vi.mock("@/features/project/api", () => ({
   getProject: async () => ({ language: "ja" }),
 }));

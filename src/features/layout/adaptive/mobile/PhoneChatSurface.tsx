@@ -108,6 +108,7 @@ export function PhoneChatSurface({
     subscribeCurrentWorkspaceIdentity,
     () => getCurrentWorkspaceIdentity()?.path ?? null,
   );
+  const retryWaiting = useChatStore((s) => s.isRateLimitRetryPending);
   const projectId =
     useChatStore((s) => s.activeProjectId) ?? getCurrentProjectId();
   const scopeSlot = useChatStore((s) =>
@@ -425,6 +426,28 @@ export function PhoneChatSurface({
             rows={2}
             className="min-h-11 min-w-0 flex-1 resize-none rounded border p-2"
           />
+          {retryWaiting && (
+            <button
+              type="button"
+              data-phone-chat-stop
+              aria-label={t("chat.stopAriaLabel")}
+              title={t("chat.stopTitle")}
+              className="bg-destructive text-white"
+              onClick={() => getActiveTurnStopper()?.stop()}
+            >
+              <svg
+                aria-hidden="true"
+                width="24"
+                height="24"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+              </svg>
+            </button>
+          )}
           <button
             type="submit"
             className="min-h-11 min-w-11 rounded bg-primary px-3 text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40"
