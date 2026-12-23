@@ -166,11 +166,44 @@ export function createChatResearchSubagentHandler({
   let callCount = initialCallCount;
   const maxCalls = 4;
 
+  /** run_research の読みの失敗の返答。停止の合図が立っている時の停止の例外だけ、記録を出さない。 */
+  const researchFailure = async (
+    toolCallId: string,
+    error: unknown,
+  ): Promise<ToolResult> => {
+    const failureLog =
+      await import("@/features/chat/agent/agentToolFailureLog").catch(
+        () => null,
+      );
+    const reply = failureLog
+      ? failureLog.readFailureReply(RESEARCH_SUBAGENT_TOOL, error, {
+          stopping: signal.aborted || shouldAbortTurn(),
+        })
+      : {
+          error:
+            "read_failed: The read did not complete. Retry at most once; if it fails again, tell the user.",
+          summary: `Error: ${i18next.t("common.error")}`,
+        };
+    return {
+      toolCallId,
+      name: RESEARCH_SUBAGENT_TOOL,
+      content: null,
+      tokensUsed: 0,
+      ...reply,
+    };
+  };
+
   const run = async (
     toolCallId: string,
     params: Record<string, unknown>,
   ): Promise<ToolResult> => {
-    const task = String(params?.["task"] ?? "").trim();
+    let task: string;
+    try {
+      task = String(params?.["task"] ?? "").trim();
+    } catch (error) {
+      // 文字列にできない task も、読みの失敗と同じ固定文で返し、親の turn を続ける。
+      return researchFailure(toolCallId, error);
+    }
     if (!task) {
       const msg = "run_research requires a non-empty 'task'.";
       return {
@@ -300,20 +333,7 @@ export function createChatResearchSubagentHandler({
         }
       }
     } catch (error) {
-      const redact = AGENT_RUN_NOTIFY_ENABLED;
-      const msg = redact
-        ? i18next.t("common.error")
-        : error instanceof Error
-          ? error.message
-          : String(error);
-      return {
-        toolCallId,
-        name: RESEARCH_SUBAGENT_TOOL,
-        content: null,
-        summary: redact ? msg : `Research sub-agent failed: ${msg}`,
-        tokensUsed: 0,
-        error: msg,
-      };
+      return researchFailure(toolCallId, error);
     } finally {
       if (isCurrentTurn()) set({ subAgentProgress: null });
     }
@@ -404,7 +424,13 @@ export function alreadyInjectedCodexEntryResult(
   fullyInjectedIds: ReadonlySet<string>,
 ): ToolResult | null {
   if (name !== "get_codex_entry") return null;
-  const id = String(params?.["id"] ?? "");
+  let id: string;
+  try {
+    id = String(params?.["id"] ?? "");
+  } catch {
+    // 文字列にできない id は注入済みかどうかを判定できない。道具の本体へ回し、そこで固定文の返答にする。
+    return null;
+  }
   if (!id || !fullyInjectedIds.has(id)) return null;
   const note =
     "This entry is already fully injected in the system prompt — refer to the 登場キャラクター・設定情報 section above (id, aliases, summary, custom details, full body are all there). Do not call get_codex_entry on this id again.";
