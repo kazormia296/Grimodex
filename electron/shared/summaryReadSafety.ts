@@ -15,7 +15,7 @@ export function summaryForAi(stored: string | null): {
   return { text: summaryPlain(stored), unreadable: false };
 }
 
-// JSON.parse で消える重複キーの先の値も、serde_json の深さと数値の範囲で判定する。
+// JSON.parse が捨てる重複キーの先の値も、serde_json の深さと数値の範囲で判定する。
 function exceedsJsonLimits(stored: string): boolean {
   // 長い文字列は正規表現の後戻りの限界に当たるので、前から 1 字ずつ読み飛ばす。
   const number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
