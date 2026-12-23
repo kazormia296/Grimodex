@@ -12,7 +12,7 @@
  * happy-dom は flex/grid の実寸を計算しないため、このスイートは実ブラウザ必須。
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, act, waitFor } from "@testing-library/react";
+import { render, act } from "@testing-library/react";
 import type { PanelId } from "./panelIds";
 import { LayoutStoryPanelStub } from "./stories/LayoutStoryPanelStub";
 
@@ -404,21 +404,36 @@ describe("panel zoom geometry invariants (real Chromium)", () => {
     const cell = container.querySelector<HTMLElement>(
       '[data-zoom-cell="left"]',
     )!;
-    maximize("scenes");
+    // 混雑でフレームが遅れても同じ結果になるように、時刻と rAF を試験から進める
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((callback) => frames.push(callback));
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+    const step = (now: number) => {
+      for (const callback of frames.splice(0)) act(() => callback(now));
+    };
+    try {
+      maximize("scenes");
 
-    // reveal 開始直後は対象セルに inline clip-path（First 矩形の inset）が乗る
-    const startClip = cell.style.clipPath;
-    expect(startClip).toContain("inset(");
+      // reveal 開始直後は対象セルに inline clip-path（First 矩形の inset）が乗る
+      const startClip = cell.style.clipPath;
+      expect(startClip).toContain("inset(");
 
-    // 実際に進行する（開始値でスタックしない）。inset の 1値/4値構造
-    // 不一致で文字列補間が discrete に落ちる回帰の gate。
-    await new Promise((r) => setTimeout(r, 100));
-    expect(cell.style.clipPath).not.toBe(startClip);
+      // 実際に進行する（開始値でスタックせず、終点へも跳ばない）。inset の
+      // 1値/4値構造不一致で文字列補間が discrete に落ちる回帰の gate。
+      step(1_050);
+      expect(cell.style.clipPath).toContain("inset(");
+      expect(cell.style.clipPath).not.toBe(startClip);
+      expect(cell.style.clipPath).not.toContain("-200px");
 
-    // アニメ完了で inline clip-path は除去される（残留 clip の禁止）
-    await waitFor(() => expect(cell.style.clipPath).toBe(""), {
-      timeout: 2000,
-    });
+      // アニメ完了で inline clip-path は除去される（残留 clip の禁止）
+      step(100_000);
+      expect(cell.style.clipPath).toBe("");
+    } finally {
+      clock.mockRestore();
+      raf.mockRestore();
+    }
 
     // 解除後も残留しない
     clearMaximize();

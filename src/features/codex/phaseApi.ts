@@ -17,6 +17,7 @@ import {
   markImpactBaselinePhaseVisibleDeleted,
 } from "./impactBaselineVisibility";
 import { PhaseVersionConflictError } from "./phaseOcc";
+import { PhaseEntryWriteUnverifiedError } from "./phaseExclusion";
 import {
   createCanonicalWriteContext,
   type CanonicalWriteContext,
@@ -202,6 +203,11 @@ export async function createPhase(
   });
 }
 
+// 確定した書込みの通知を済ませてから、読み直しの結果を呼び手に伝える。
+class PhaseEntryUnverifiedMarker {
+  constructor(readonly error: PhaseEntryWriteUnverifiedError) {}
+}
+
 export async function updatePhase(
   id: string,
   data: Partial<
@@ -230,7 +236,7 @@ export async function updatePhase(
       .limit(1)
   )[0]?.projectId;
   if (!projectId) return undefined;
-  return runOrdinaryTimelapseMutation(
+  const outcome = await runOrdinaryTimelapseMutation(
     projectId,
     async () => {
       if (data.contentOverride !== undefined) {
@@ -273,7 +279,18 @@ export async function updatePhase(
         }
         throw error;
       }
-      const updated = await getPhase(id);
+      let updated: CodexEntryPhase | undefined;
+      try {
+        updated = await getPhase(id);
+      } catch (cause) {
+        try {
+          updated = await getPhase(id);
+        } catch {
+          return new PhaseEntryUnverifiedMarker(
+            new PhaseEntryWriteUnverifiedError(id, written?.version, cause),
+          );
+        }
+      }
       if (!updated) return undefined;
       if (changesContextMode && isAiVisibleMode(nextContextMode)) {
         // Post-write failure remains fail-closed: Impact will keep redacting.
@@ -288,6 +305,8 @@ export async function updatePhase(
       didCommit: (updated) => updated !== undefined,
     },
   );
+  if (outcome instanceof PhaseEntryUnverifiedMarker) throw outcome.error;
+  return outcome;
 }
 
 export async function deletePhase(
