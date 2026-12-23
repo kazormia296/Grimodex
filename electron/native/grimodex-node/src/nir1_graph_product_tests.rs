@@ -1802,37 +1802,238 @@ async fn quarantine_participant_shutdown_never_completes() {
     );
 }
 
+const DAY: Duration = Duration::from_secs(24 * 3600);
+const WINDOW: Duration = Duration::from_millis(400);
+
+fn ready_with_window(window: Duration) -> ProductFixture {
+    let f = ProductFixture::new();
+    f.state.nir1_graph.set_config_for_test(GraphOwnerConfig {
+        rebuild_min_interval: window,
+        idle_retire_after: DAY * 2,
+        cache_ttl: DAY,
+        ..fast_config()
+    });
+    f.warm();
+    f
+}
+
+fn other_project(f: &ProductFixture) -> GraphQuery {
+    GraphQuery {
+        project_id: "other-project".into(),
+        ..f.query("entity")
+    }
+}
+
+fn ready_deadline(f: &ProductFixture) -> Option<Instant> {
+    let slot = lock(&f.state.nir1_graph.shared.slot);
+    assert!(matches!(slot.phase, Phase::Ready));
+    slot.session.as_ref().unwrap().retire_by
+}
+
+fn busy_then_idle(deferred: bool) {
+    let f = ready_with_window(WINDOW);
+    let graph = &f.state.nir1_graph;
+    let start = Instant::now();
+    lock(&graph.shared.slot)
+        .session
+        .as_mut()
+        .unwrap()
+        .last_demand = start;
+    let result = if deferred {
+        graph.begin_deferred(&f.state, other_project(&f))
+    } else {
+        graph.begin(&f.state, other_project(&f))
+    };
+    assert!(matches!(
+        result,
+        GraphBegin::Unavailable(GraphUnavailable::Busy)
+    ));
+    {
+        let slot = lock(&graph.shared.slot);
+        if start.elapsed() < WINDOW {
+            assert!(matches!(slot.phase, Phase::Ready));
+            assert_eq!(
+                slot.session.as_ref().unwrap().retire_by,
+                Some(start + WINDOW)
+            );
+        }
+    }
+    wait_until("other project's idle deadline", || {
+        f.kind() == GraphSlotKind::Empty
+    });
+    assert!(start.elapsed() >= WINDOW);
+    assert_eq!(f.plan.retires.load(Ordering::SeqCst), 1);
+    assert_eq!(f.plan.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(f.diagnostics().retired_idle, 1);
+}
+
+#[test]
+fn ready_window_busy_retires_without_another_begin() {
+    busy_then_idle(false);
+}
+
+#[test]
+fn ready_window_busy_retires_without_another_deferred_begin() {
+    busy_then_idle(true);
+}
+
+#[test]
+fn ready_window_reuse_clears_the_other_projects_deadline() {
+    let f = ready_with_window(WINDOW);
+    let graph = &f.state.nir1_graph;
+    let start = Instant::now();
+    lock(&graph.shared.slot)
+        .session
+        .as_mut()
+        .unwrap()
+        .last_demand = start;
+    assert!(matches!(
+        graph.begin(&f.state, other_project(&f)),
+        GraphBegin::Unavailable(GraphUnavailable::Busy)
+    ));
+    assert_eq!(ready_deadline(&f), Some(start + WINDOW));
+    let ticket = pending(f.begin("entity"));
+    assert!(matches!(
+        ticket.wait_timeout(Duration::from_secs(2)),
+        Some(GraphTicketOutcome::Available(_))
+    ));
+    ticket.finish(GraphTicketUse::Used);
+    wait_until("rebuilt after the first deadline", || {
+        start.elapsed() > WINDOW && f.kind() == GraphSlotKind::Ready
+    });
+    assert_eq!(ready_deadline(&f), None);
+    assert_eq!(f.plan.creates.load(Ordering::SeqCst), 2);
+    assert_eq!(f.plan.retires.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn ready_window_ends_at_the_deadline() {
+    let now = Instant::now();
+    assert!(!retirement_due(None, now));
+    assert!(!retirement_due(Some(now + WINDOW), now));
+    assert!(retirement_due(Some(now), now));
+    assert!(retirement_due(Some(now), now + WINDOW));
+}
+
+#[test]
+fn ready_window_expired_before_begin_rekeys_without_a_query() {
+    let f = ready_with_window(WINDOW);
+    let shared = &f.state.nir1_graph.shared;
+    wait_until("owner waiting on the long idle deadline", || {
+        shared.waiting_for_test.load(Ordering::SeqCst)
+    });
+    lock(&shared.slot).session.as_mut().unwrap().retire_by = Some(Instant::now() - WINDOW);
+    assert!(matches!(
+        f.begin("entity"),
+        GraphBegin::Unavailable(GraphUnavailable::Warming)
+    ));
+    wait_until("rebuilt READY", || f.kind() == GraphSlotKind::Ready);
+    assert_eq!(f.plan.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(f.plan.creates.load(Ordering::SeqCst), 2);
+    assert_eq!(f.diagnostics().retired_idle, 0);
+    assert_eq!(ready_deadline(&f), None);
+}
+
+fn ready_with_unfinished_ticket() -> (ProductFixture, GraphTicket) {
+    let f = ready_with_window(WINDOW);
+    let ticket = pending(f.begin("entity"));
+    assert!(matches!(
+        ticket.wait_timeout(Duration::from_secs(2)),
+        Some(GraphTicketOutcome::Available(_))
+    ));
+    wait_until("rebuilt READY", || f.kind() == GraphSlotKind::Ready);
+    (f, ticket)
+}
+
+#[test]
+fn ready_window_same_project_cache_hit_preserves_the_deadline() {
+    let (f, ticket) = ready_with_unfinished_ticket();
+    let graph = &f.state.nir1_graph;
+    graph.set_config_for_test(GraphOwnerConfig {
+        rebuild_min_interval: DAY,
+        ..graph.shared.config()
+    });
+    assert!(matches!(
+        graph.begin(&f.state, other_project(&f)),
+        GraphBegin::Unavailable(GraphUnavailable::Busy)
+    ));
+    let deadline = ready_deadline(&f).unwrap();
+    ticket.finish(GraphTicketUse::Unused);
+    assert!(matches!(f.begin("entity"), GraphBegin::Cached(_)));
+    assert_eq!(ready_deadline(&f), Some(deadline));
+}
+
+#[test]
+fn ready_window_other_project_cache_hit_sets_the_deadline() {
+    let (f, ticket) = ready_with_unfinished_ticket();
+    let graph = &f.state.nir1_graph;
+    wait_until("outside rebuild window", || {
+        lock(&graph.shared.slot)
+            .session
+            .as_ref()
+            .unwrap()
+            .last_demand
+            .elapsed()
+            >= WINDOW
+    });
+    assert!(matches!(
+        graph.begin(&f.state, other_project(&f)),
+        GraphBegin::Unavailable(GraphUnavailable::Busy)
+    ));
+    wait_until("other project's READY", || {
+        f.kind() == GraphSlotKind::Ready && f.plan.creates.load(Ordering::SeqCst) == 3
+    });
+    graph.set_config_for_test(GraphOwnerConfig {
+        rebuild_min_interval: DAY,
+        ..graph.shared.config()
+    });
+    assert_eq!(ready_deadline(&f), None);
+    let last = lock(&graph.shared.slot)
+        .session
+        .as_ref()
+        .unwrap()
+        .last_demand;
+    ticket.finish(GraphTicketUse::Unused);
+    assert!(matches!(f.begin("entity"), GraphBegin::Cached(_)));
+    assert_eq!(ready_deadline(&f), Some(last + DAY));
+}
+
 #[test]
 fn other_key_demand_retires_after_min_interval_and_rekeys() {
-    let fixture = ProductFixture::new();
-    let first_demand = Instant::now();
-    fixture.warm();
-    // The idle limit must outlast the 500 ms window, or the first session would
-    // retire for idleness instead of by the rekey this case checks.
-    fixture
-        .state
-        .nir1_graph
-        .set_config_for_test(GraphOwnerConfig {
-            rebuild_min_interval: Duration::from_millis(400),
-            idle_retire_after: Duration::from_secs(5),
-            ..fast_config()
-        });
-    let other = GraphQuery {
-        project_id: "other-project".into(),
-        ..fixture.query("entity")
-    };
+    let window = Duration::from_secs(60);
+    let fixture = ready_with_window(window);
+    let graph = &fixture.state.nir1_graph;
+    let other = other_project(&fixture);
+    let last = Instant::now() + DAY;
+    lock(&graph.shared.slot)
+        .session
+        .as_mut()
+        .unwrap()
+        .last_demand = last;
     // Inside the window the other key is refused and READY stays on the first key.
     assert!(matches!(
         fixture.state.nir1_graph.begin(&fixture.state, other.clone()),
         GraphBegin::Unavailable(GraphUnavailable::Busy)
     ));
-    if first_demand.elapsed() < Duration::from_millis(400) {
-        assert_eq!(fixture.kind(), GraphSlotKind::Ready);
+    assert_eq!(fixture.kind(), GraphSlotKind::Ready);
+    {
+        let mut slot = lock(&graph.shared.slot);
+        let session = slot.session.as_mut().unwrap();
+        assert_eq!(session.retire_by, Some(last + window));
+        session.retire_by = Some(Instant::now());
+        session.commands.try_send(Command::Wake).unwrap();
     }
-    thread::sleep(Duration::from_millis(500).saturating_sub(first_demand.elapsed()));
-    // Past the window a demand for the other key starts the rekey. Under load the
-    // first demand may already have started it, so this outcome is not asserted.
-    let _ = fixture.state.nir1_graph.begin(&fixture.state, other.clone());
+    wait_until("idle retirement", || {
+        fixture.kind() == GraphSlotKind::Empty && fixture.plan.retires.load(Ordering::SeqCst) == 1
+    });
+    graph.set_config_for_test(GraphOwnerConfig {
+        rebuild_min_interval: fast_config().rebuild_min_interval,
+        ..graph.shared.config()
+    });
+    let _ = fixture
+        .state
+        .nir1_graph
+        .begin(&fixture.state, other.clone());
     wait_until("rekeyed READY", || {
         fixture.plan.retires.load(Ordering::SeqCst) == 1
             && fixture.plan.creates.load(Ordering::SeqCst) == 2
