@@ -274,6 +274,7 @@ export function formatCloseVetoMark(mark: CloseVetoMark): string {
 }
 
 export interface CloseVetoHooks {
+  cancelled?(): void;
   requestClose(request: CloseRequest): void;
   issue(action: "close" | "discard" | "force"): void;
   canIssue(): boolean;
@@ -351,6 +352,11 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
   function cancel() {
     const previous = reset();
     if (!previous) return;
+    try {
+      hooks.cancelled?.();
+    } catch {
+      // 通知の結果によらず取消しを続ける。
+    }
     note({ event: "cancel", phase: previous.waitPhase }, previous);
     if (previous.sent) cancelled.add(previous.requestId);
     // 担当不在中の未送信要求を取り消した時も、旧番号の再送を再開する。
@@ -608,14 +614,15 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
       if (current?.phase !== "issued" && !current?.unavailable) cancel();
     },
     stoppedLoading() {
-      if (current?.unavailable && hooks.canIssue()) reset();
+      if (current?.unavailable && hooks.canIssue()) return cancel();
       notifyCancelled();
     },
     dispose() {
       registered = hung = false;
+      if (current?.phase === "issued") reset();
+      else cancel();
       clearTimeout(retry);
       cancelled.clear();
-      reset();
     },
   };
 }

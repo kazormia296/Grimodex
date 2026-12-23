@@ -4,7 +4,10 @@ import { pushCommittedWriteHistory } from "./committedWriteHistory";
 const h = vi.hoisted(() => ({
   capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
   restore: vi.fn(async (_id: string) => undefined),
-  apply: vi.fn(async (_journal: string, _direction: string) => undefined),
+  apply: vi.fn(
+    async (_journal: string, _direction: string) =>
+      undefined as number | undefined,
+  ),
   pushed: undefined as
     | { undo: () => Promise<void>; redo: () => Promise<void> }
     | undefined,
@@ -64,5 +67,48 @@ describe("pushCommittedWriteHistory and editor stickies", () => {
     await h.pushed!.redo();
 
     expect(h.capture).not.toHaveBeenCalled();
+  });
+});
+
+describe("pushCommittedWriteHistory and the remembered version", () => {
+  const memory = (before: number | undefined) => ({
+    before: vi.fn((_direction: "undo" | "redo") => before),
+    settle: vi.fn((_direction: "undo" | "redo", _written: number) => undefined),
+  });
+
+  it("settles the version when the replay wrote the one right after the remembered version", async () => {
+    const versions = memory(3);
+    h.apply.mockResolvedValueOnce(4);
+    pushCommittedWriteHistory("p1", command, vi.fn(), undefined, versions);
+
+    await h.pushed!.undo();
+    expect(versions.settle).toHaveBeenCalledWith("undo", 4);
+  });
+
+  it("does not settle when the replay wrote nothing", async () => {
+    const versions = memory(3);
+    h.apply.mockResolvedValueOnce(undefined);
+    pushCommittedWriteHistory("p1", command, vi.fn(), undefined, versions);
+
+    await h.pushed!.redo();
+    expect(versions.settle).not.toHaveBeenCalled();
+  });
+
+  it("does not settle when the written version is not one past the remembered version", async () => {
+    const versions = memory(3);
+    h.apply.mockResolvedValueOnce(5);
+    pushCommittedWriteHistory("p1", command, vi.fn(), undefined, versions);
+
+    await h.pushed!.undo();
+    expect(versions.settle).not.toHaveBeenCalled();
+  });
+
+  it("does not settle without a remembered version", async () => {
+    const versions = memory(undefined);
+    h.apply.mockResolvedValueOnce(4);
+    pushCommittedWriteHistory("p1", command, vi.fn(), undefined, versions);
+
+    await h.pushed!.undo();
+    expect(versions.settle).not.toHaveBeenCalled();
   });
 });
