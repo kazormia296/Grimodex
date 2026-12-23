@@ -325,32 +325,161 @@ it.each(["保存", "keep", "reload", "未知属性"])(
   },
 );
 
+function mockSummaryRead(reject: () => boolean) {
+  const original = Object.getOwnPropertyDescriptor(
+    Editor.prototype,
+    "commands",
+  )!.get!;
+  const commands = vi
+    .spyOn(Editor.prototype, "commands", "get")
+    .mockImplementation(function (this: Editor) {
+      const commands = original.call(this);
+      if (
+        reject() &&
+        this.options.editorProps.attributes &&
+        "data-ui-typography" in this.options.editorProps.attributes
+      )
+        commands.setContent = () => {
+          throw new Error("summary read");
+        };
+      return commands;
+    });
+  onTestFinished(() => {
+    commands.mockRestore();
+  });
+}
+
+it.each(["生成", "再表示"])(
+  "読込み失敗中は予約した概要を自動保存も書き切りもしない（%s）",
+  async (mode) => {
+    let reject = false;
+    mockSummaryRead(() => reject);
+    if (mode === "生成") row = { ...row, summary: "" };
+    const view = render(detail());
+    if (mode === "生成") {
+      reject = true;
+      generate.mockResolvedValueOnce("生成");
+      await act(async () => {
+        fireEvent.click(button());
+      });
+    } else {
+      appendSummary(field(), "追");
+      view.rerender(detail("research"));
+      reject = true;
+      view.rerender(detail());
+    }
+    const expected = mode === "生成" ? plain("生成") : edited;
+    expect(isSummaryEditable(field())).toBe(false);
+    expect(summaryText(field())).toBe(summaryDisplay(expected));
+    await tick(1100);
+    expect(writes).toEqual([]);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+    await expect(flushAllAutoSaves()).rejects.toThrow();
+    expect(writes).toEqual([]);
+    view.rerender(detail("research"));
+    reject = false;
+    view.rerender(detail());
+    expect(isSummaryEditable(field())).toBe(true);
+    expect(summaryMarks(field())).toEqual(mode === "生成" ? [] : spans);
+    await tick(1100);
+    expect(writes).toEqual([expected]);
+    expect(dirty()).toBe(false);
+  },
+);
+
+it("照合を待つ間に読込みが失敗した概要を送らない", async () => {
+  let reject = false;
+  mockSummaryRead(() => reject);
+  const create = vi.spyOn(drafts, "createCodexDraftBase");
+  onTestFinished(() => {
+    create.mockRestore();
+  });
+  const view = render(detail());
+  const base = create.mock.results[0].value;
+  let finish!: () => void;
+  vi.spyOn(base, "assertStillBased").mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  appendSummary(field(), "追");
+  const flush = flushAllAutoSaves();
+  await tick();
+  view.rerender(detail("research"));
+  reject = true;
+  view.rerender(detail());
+  expect(isSummaryEditable(field())).toBe(false);
+  await act(async () => {
+    finish();
+    await expect(flush).rejects.toThrow();
+  });
+  expect(writes).toEqual([]);
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+  view.rerender(detail("research"));
+  reject = false;
+  view.rerender(detail());
+  await tick(1100);
+  expect(writes).toEqual([edited]);
+});
+
+it.each(["作成直後", "読込み後"])(
+  "破棄済みの editor を使わず、新しい欄で全文を読み直す（%s）",
+  (when) => {
+    const onChange = vi.fn();
+    const read = vi.fn();
+    const show = () => (
+      <SummaryField
+        value={marked}
+        onChange={onChange}
+        onReadState={read}
+        readOnly={false}
+        rows={3}
+        ariaLabel="概要"
+        placeholder=""
+        testId="codex-detail-summary"
+      />
+    );
+    if (when === "作成直後") {
+      const mount = Editor.prototype.mount;
+      const spy = vi
+        .spyOn(Editor.prototype, "mount")
+        .mockImplementationOnce(function (this: Editor, el) {
+          mount.call(this, el);
+          this.destroy();
+        });
+      onTestFinished(() => {
+        spy.mockRestore();
+      });
+      expect(() => render(show())).not.toThrow();
+    } else {
+      const view = render(show());
+      const old = (field() as HTMLElement & { editor: Editor }).editor;
+      old.destroy();
+      view.rerender(show());
+      expect((field() as HTMLElement & { editor: Editor }).editor).not.toBe(
+        old,
+      );
+    }
+    expect(read.mock.calls).toEqual(
+      when === "作成直後" ? [[true]] : [[true], [true]],
+    );
+    expect(summaryText(field())).toBe("甲乙丙丁");
+    expect(summaryMarks(field())).toEqual(spans);
+    expect(onChange).not.toHaveBeenCalled();
+    appendSummary(field(), "追");
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(edited);
+  },
+);
+
 it.each([true, false])(
   "読み込めない文書を上書きせず、再読で編集可に戻る（初回 %s）",
   async (initial) => {
     let reject = initial;
-    const original = Object.getOwnPropertyDescriptor(
-      Editor.prototype,
-      "commands",
-    )!.get!;
-    const commands = vi
-      .spyOn(Editor.prototype, "commands", "get")
-      .mockImplementation(function (this: Editor) {
-        const commands = original.call(this);
-        if (
-          reject &&
-          this.options.editorProps.attributes &&
-          "data-ui-typography" in this.options.editorProps.attributes
-        )
-          commands.setContent = () => {
-            throw new Error("summary read");
-          };
-        return commands;
-      });
+    mockSummaryRead(() => reject);
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     onTestFinished(() => {
-      commands.mockRestore();
       error.mockRestore();
       warn.mockRestore();
     });
@@ -442,6 +571,21 @@ it.each(invalid)(
     expect(summaryMarks(field())).toEqual(spans);
   },
 );
+
+it("競合で下書きと同じ概要を再読込みした後は以前の文に戻さない", async () => {
+  render(detail());
+  appendSummary(field(), "追");
+  row = { ...row, summary: stored(edited), version: 2 };
+  showConflict();
+  await choose("reload");
+  expect(conflict()).toBeNull();
+  undoSummary(field());
+  expect(summaryText(field())).toBe("甲乙丙丁追");
+  expect(summaryMarks(field())).toEqual(spans);
+  await tick(1100);
+  expect(writes).toEqual([]);
+  expect(dirty()).toBe(false);
+});
 
 it.each(["甲乙丙丁", "更新"])(
   "外からの読み直しだけでは書かず、新しい出典を残す（%s）",

@@ -130,6 +130,26 @@ it.each(
   );
 });
 
+it.each([
+  { prefix: "", attrs: ai },
+  { prefix: "前", attrs: { ...unknown, manualOverride: true } },
+])(
+  "Backspace の直後に打った一字は無印になる（%#）",
+  async ({ prefix, attrs }) => {
+    const human = { ...ai, source: "human" };
+    const before = prefix ? [run(prefix, human)] : [];
+    open(line(...before, run("甲", attrs)));
+    await select(prefix.length + 1);
+    await userEvent.keyboard("{Backspace}");
+    expect(summaryText(field())).toBe(prefix);
+    await userEvent.keyboard("x");
+    await frame();
+    expect(summaryText(field())).toBe(prefix + "x");
+    expect(summaryMarks(field())).toEqual(prefix ? [span(0, 1, human)] : []);
+    expect(props.onChange).toHaveBeenLastCalledWith(line(...before, run("x")));
+  },
+);
+
 function data(plain: string) {
   const transfer = new DataTransfer();
   transfer.setData(
@@ -291,6 +311,24 @@ it("欄を含まない選択だけ太字を保つ", async () => {
   await key("c");
   expect(await readPaste()).toEqual({ "text/plain": selected });
 });
+it("欄の外から選択をドラッグすると宛先には平文だけが届く", async () => {
+  transferFields();
+  const label = screen.getByTestId("source").querySelector("strong")!;
+  const sink = screen.getByTestId("sink");
+  sink.style.height = "40px";
+  const selected = outsideSelection();
+  expect(selected).toBe("前\n甲乙\n丙丁\n戊己\n後");
+  const received: Record<string, string> = {};
+  sink.addEventListener("dragover", (event) => event.preventDefault());
+  sink.addEventListener("drop", (event) => {
+    event.preventDefault();
+    for (const type of event.dataTransfer!.types)
+      received[type] = event.dataTransfer!.getData(type);
+  });
+  await userEvent.dragAndDrop(label, sink);
+  expect(received).toEqual({ "text/plain": selected });
+});
+
 it.each([false, true])(
   "欄の文字を含むドラッグの宛先には平文だけを渡す（外から %s）",
   async (outside) => {

@@ -86,6 +86,7 @@ interface DetailsTabProps {
   draftContextModeRef: React.RefObject<string>;
   /** Base の下書き。表示の平文はこの中で作る。 */
   summary: SummaryDraft;
+  summaryReloadToken?: number;
   /** 表示中の概要を読み出した行が空の文書だったか。 */
   summaryFromBlankDoc?: boolean;
   onSummaryChange: (value: SummaryDraft) => void;
@@ -121,6 +122,7 @@ export function DetailsTab({
   summaryOwner,
   draftContextModeRef,
   summary: summaryDraft,
+  summaryReloadToken,
   summaryFromBlankDoc,
   onSummaryChange,
   onSummaryReadState,
@@ -1186,6 +1188,7 @@ export function DetailsTab({
           <SummaryField
             testId="codex-detail-summary"
             value={summaryDraft}
+            reloadToken={summaryReloadToken}
             onChange={onSummaryChange}
             onReadState={(readable) => {
               readableRef.current = readable;

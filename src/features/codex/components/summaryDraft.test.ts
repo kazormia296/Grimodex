@@ -41,6 +41,8 @@ const valid = [
   doc(paragraph()),
   doc(paragraph(br)),
   doc(paragraph(ai("甲"), ai(""), ai("乙"))),
+  doc(paragraph(ai("甲\ud83d"), ai(""), ai("\ude0a乙"))),
+  doc(paragraph(text("\ud83d"), text("\ude0a"))),
   doc(paragraph(ai("甲\r\n乙\n丙\r"), br, text("後"))),
   doc(paragraph(ai("甲\r"), text("\n乙"))),
   doc(paragraph(ai("甲\r")), paragraph(text("乙"))),
@@ -137,6 +139,13 @@ it.each(plain)("平文の入力を文書として解釈しない（%#）", (s) =
 
 it.each([
   doc(text("字")),
+  doc(paragraph(ai("\ud83d"), text("\ude0a"))),
+  ...["9007199254740990.5", "1.0", "1e0", "1e-400"].map((token) =>
+    doc(paragraph(ai("字"))).replace(
+      '"source":"ai"',
+      `"source":"ai","originalLength":${token}`,
+    ),
+  ),
   doc(paragraph(paragraph())),
   doc({ ...paragraph(), attrs: { x: 1 } }),
   doc({ ...paragraph(), marks: [mark] }),

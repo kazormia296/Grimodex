@@ -23,10 +23,16 @@ import { toast } from "sonner";
 const h = vi.hoisted(() => ({
   editors: [] as unknown[],
   row: null as null | Record<string, unknown>,
+  other: null as null | Record<string, unknown>,
   /** Phase の試験だけが持つ Phase の行。 */
   phase: null as null | Record<string, unknown>,
   /** codex_update の記録。 */
-  saves: [] as { content?: string; summary?: string; ok: boolean }[],
+  saves: [] as {
+    entryId?: string;
+    content?: string;
+    summary?: string;
+    ok: boolean;
+  }[],
   /** true の間は本文の保存を失敗させる。 */
   failContent: false,
   /** true の間は項目の読込みを失敗させる。 */
@@ -131,7 +137,9 @@ function installBridge() {
       cmd: string,
       args?: {
         sql?: string;
+        params?: unknown[];
         payload?: {
+          entryId: string;
           content?: string;
           summary?: string;
           baseVersion?: number;
@@ -152,7 +160,10 @@ function installBridge() {
         ) {
           if (h.failRead) return { ok: false, error: "read failed" };
           const row: Record<string, unknown> = {};
-          const source = h.oldRead ?? h.row;
+          const source =
+            h.other && args?.params?.includes(h.other.id)
+              ? h.other
+              : (h.oldRead ?? h.row);
           for (const [key, column] of columns) {
             row[column.name] = key in source ? source[key] : null;
           }
@@ -215,7 +226,7 @@ function installBridge() {
         return { ok: true, value: { tailSequence: h.seq } };
       }
       if (cmd === "codex_update") {
-        const { content, summary, baseVersion } = args!.payload!;
+        const { entryId, content, summary, baseVersion } = args!.payload!;
         const extra = args!.payload as {
           notes?: string;
           name?: string;
@@ -229,14 +240,17 @@ function installBridge() {
         ) {
           await h.holdText;
         }
-        const version = Number(h.row!.version);
+        const target = h.other && h.other.id === entryId ? "other" : "row";
+        const current = h[target]!;
+        const version = Number(current.version);
         const failed =
           (content !== undefined && h.failContent) ||
           ((summary !== undefined || extra.notes !== undefined) && h.failText);
-        const ok = !failed && Number(baseVersion) === version;
+        const ok =
+          entryId === current.id && !failed && Number(baseVersion) === version;
         h.saves.push({
           ...(content !== undefined ? { content: textOf(content) } : {}),
-          ...(summary !== undefined ? { summary } : {}),
+          ...(summary !== undefined ? { entryId, summary } : {}),
           ok,
         });
         if (!ok) {
@@ -247,8 +261,8 @@ function installBridge() {
               : `version conflict: expected ${baseVersion} but database has ${version}`,
           };
         }
-        h.row = {
-          ...h.row,
+        h[target] = {
+          ...current,
           ...(content !== undefined ? { content } : {}),
           ...(summary !== undefined ? { summary } : {}),
           ...(extra.notes !== undefined ? { notes: extra.notes } : {}),
@@ -262,7 +276,7 @@ function installBridge() {
         return {
           ok: true,
           value: {
-            entityId: h.row.id,
+            entityId: entryId,
             version: version + 1,
             changeEventUid: `ev-${version}`,
             maintenanceTransactionId: `tx-${version}`,
@@ -305,6 +319,7 @@ async function setup(
     updatedAt: stamp,
   };
   h.row = row;
+  h.other = null;
   h.editors.length = 0;
   h.saves.length = 0;
   h.failContent = false;
@@ -578,12 +593,41 @@ describe("概要欄でのキー操作と変換", () => {
         });
         expect(s.field()).toBeInstanceOf(HTMLTextAreaElement);
       }
-      if (mode === "別の項目")
+      if (mode === "別の項目") {
+        const other = {
+          ...h.row,
+          id: "other",
+          name: "別項目",
+          content: doc("本文"),
+          summary: line(text("別", ai)),
+        } as CodexEntry;
+        h.other = { ...other };
         act(() =>
           useCodexStore.setState({
-            selectedEntry: { ...h.row, id: "other" } as CodexEntry,
+            entries: [h.row as CodexEntry, other],
+            selectedEntry: other,
           }),
         );
+        await s.detailReady("本文");
+        await sleep(1300);
+        expect(h.saves).toEqual([
+          { entryId: s.id, summary: expected, ok: true },
+        ]);
+        expect(h.row).toMatchObject({
+          id: s.id,
+          summary: expected,
+          version: 1,
+        });
+        expect(h.other).toEqual(other);
+        expect(
+          summaryDraftFromEditor(
+            (
+              s.field() as HTMLElement & { editor: TiptapEditor }
+            ).editor.getJSON(),
+          ),
+        ).toBe(other.summary);
+        return;
+      }
       if (mode === "書き切り")
         await act(async () => {
           await flushAllAutoSaves();
@@ -600,7 +644,30 @@ describe("概要欄でのキー操作と変換", () => {
       expect(saves().length).toBeGreaterThan(0);
       for (const value of saves()) expect(value).toBe(expected);
       expect(h.row!.summary).toBe(expected);
-      if (mode !== "別の項目") expect(summaryText(s.field())).toBe("甲字乙丙");
+      expect(summaryText(s.field())).toBe("甲字乙丙");
+    },
+    T,
+  );
+  it(
+    "無印から AI にまたがる再変換の確定後も欄と保存の出典が一致する",
+    async () => {
+      const s = await open(line(text("甲"), text("乙丁", ai)));
+      s.select(1, 3);
+      await compose("甲丙");
+      await sleep(80);
+      expect(s.editor.view.composing).toBe(true);
+      await send("Input.insertText", { text: "甲丙" });
+      await sleep(1300);
+      const expected = line(text("甲丙"), text("丁", ai));
+      expect(summaryDraftFromEditor(s.editor.getJSON())).toBe(expected);
+      expect(saves()).toEqual([expected]);
+      s.select(4);
+      await userEvent.keyboard("x");
+      await act(async () => flushAllAutoSaves());
+      expect(saves()).toEqual([
+        expected,
+        line(text("甲丙"), text("丁", ai), text("x")),
+      ]);
     },
     T,
   );
@@ -621,14 +688,26 @@ describe("概要欄でのキー操作と変換", () => {
       await sleep(80);
       expect(s.editor.view.composing).toBe(true);
       if (commit) await send("Input.insertText", { text: "乙" });
-      else if (insert) await compose("");
       else {
-        // 再変換の取り消しで IME が元の文字を戻してから空の終端通知を送る。
-        await compose(restored);
-        await sleep(50);
-        s.field().dispatchEvent(
-          new CompositionEvent("compositionend", { bubbles: true, data: "" }),
+        const keydown = vi.fn();
+        s.field().addEventListener("keydown", keydown, { once: true });
+        await userEvent.keyboard("{Escape}");
+        expect(keydown).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ key: "Escape", isTrusted: true }),
         );
+        // CDP の変換には OS の IME がいない。Esc で終了しなければ、IME の応答だけを補う。
+        if (s.editor.view.composing) {
+          await compose(restored);
+          if (!insert) {
+            await sleep(50);
+            s.field().dispatchEvent(
+              new CompositionEvent("compositionend", {
+                bubbles: true,
+                data: "",
+              }),
+            );
+          }
+        }
       }
       await sleep(1300);
       const expected = commit

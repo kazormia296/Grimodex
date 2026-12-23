@@ -302,6 +302,7 @@ export function CodexDetailContent({
   const [sourceSessionTitle, setSourceSessionTitle] = useState<string | null>(
     null,
   );
+  const [summaryReloadToken, setSummaryReloadToken] = useState(0);
   const [contentReloadToken, setContentReloadToken] = useState(0);
   const [bodyReloadToken, setBodyReloadToken] = useState(0);
   const [draftTokens, setDraftTokens] = useState({ content: 0, notes: 0 });
@@ -328,6 +329,7 @@ export function CodexDetailContent({
   const summaryReadableRef = useRef<{
     draft: SummaryDraft;
     readable: boolean;
+    deferred?: boolean;
   } | null>(null);
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
@@ -441,6 +443,7 @@ export function CodexDetailContent({
       showStructural(latest, preserveName ? { name: true } : {});
       summaryRef.current = summaryDraftFromStored(latest.summary);
       setSummary(summaryRef.current);
+      setSummaryReloadToken((token) => token + 1);
       setSummaryFromBlankDoc(isBlankSummaryDoc(latest.summary));
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
@@ -751,6 +754,16 @@ export function CodexDetailContent({
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
             await draftBase.assertStillBased(data);
+            // 書込み列や土台の照合を待つ間にも、概要の欄は作り直される。
+            const read = summaryReadableRef.current;
+            if (
+              data.summary !== undefined &&
+              read?.draft === data.summary &&
+              !read.readable
+            ) {
+              read.deferred = true;
+              throw new AlreadyNotifiedSaveError("Summary is not readable");
+            }
             const result = await updateText(entry.id, data, {
               baseVersion,
               ...(data.content !== undefined && timelapseDocumentRef.current
@@ -883,9 +896,12 @@ export function CodexDetailContent({
     schedule: scheduleSummarySave,
     cancel: cancelSummarySave,
     pause: pauseSummarySave,
-    resume: resumeSummarySave,
+    resume: resumeSummary,
     flush: flushSummarySave,
   } = summaryAutoSave;
+  const resumeSummarySave = useCallback(() => {
+    if (summaryReadableRef.current?.readable !== false) resumeSummary();
+  }, [resumeSummary]);
 
   // Auto-save: content (2 second debounce)
   const contentAutoSave = useAutoSave(
@@ -1212,13 +1228,15 @@ export function CodexDetailContent({
       // 書くと版が進み、中央の保存が拒まれる。
       const summary = summaryRef.current;
       const notes = notesRef.current;
+      const saveSummary =
+        local.has("summary") && summaryReadableRef.current?.readable !== false;
       const texted = {
-        ...(local.has("summary") && { summary }),
+        ...(saveSummary && { summary }),
         ...(local.has("notes") && { notes }),
       };
       if (Object.keys(texted).length > 0) await persistTextPatch(texted);
       // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
-      if (local.has("summary") && summaryRef.current === summary) {
+      if (saveSummary && summaryRef.current === summary) {
         cancelSummarySave();
       }
       if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
@@ -1591,7 +1609,21 @@ export function CodexDetailContent({
   };
 
   const handleSummaryReadState = (draft: SummaryDraft, readable: boolean) => {
+    const previous = summaryReadableRef.current;
+    if (previous?.draft === draft && previous.readable === readable) return;
     summaryReadableRef.current = { draft, readable };
+    if (!readable) {
+      pauseSummarySave();
+    } else if (previous?.readable === false) {
+      // 照合後に送らず止めた分にはタイマーが残っていない。
+      if (
+        previous.deferred &&
+        previous.draft === draft &&
+        summaryAutoSave.status() === "unsaved"
+      )
+        scheduleSummarySave();
+      if (!hasExternalConflict && !isReloading) resumeSummarySave();
+    }
   };
 
   const handleSummaryChange = (value: SummaryDraft) => {
@@ -1810,6 +1842,7 @@ export function CodexDetailContent({
             summaryOwner={summaryOwner}
             draftContextModeRef={draftContextModeRef}
             summary={summary}
+            summaryReloadToken={summaryReloadToken}
             summaryFromBlankDoc={summaryFromBlankDoc}
             onSummaryChange={handleSummaryChange}
             onSummaryReadState={handleSummaryReadState}

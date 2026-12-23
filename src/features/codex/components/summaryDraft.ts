@@ -6,7 +6,19 @@ export type SummaryDraft = string;
 
 function parseSummaryDoc(value: string): JSONContent | null {
   try {
-    const node = JSON.parse(value);
+    const node = JSON.parse(
+      value,
+      (key, v: unknown, context?: { source?: string }) => {
+        // 小数・指数表記が整数に丸められても、元の数値表記で判定する。
+        if (
+          key === "originalLength" &&
+          typeof v === "number" &&
+          context?.source !== String(v)
+        )
+          return false;
+        return v;
+      },
+    );
     return node?.type === "doc" ? node : null;
   } catch {
     return null;
@@ -111,9 +123,7 @@ function canonical(doc: JSONContent, editor = false): SummaryDraft | null {
       if (!node.text) continue;
       const value: string = cr ? node.text.replace(/^\n/, "") : node.text;
       cr = value.endsWith("\r");
-      for (const [i, text] of summaryLF(scalarText(value))
-        .split("\n")
-        .entries()) {
+      for (const [i, text] of summaryLF(value).split("\n").entries()) {
         if (i) line.push({ type: "hardBreak" });
         if (!text) continue;
         const last = line.at(-1);
@@ -122,9 +132,19 @@ function canonical(doc: JSONContent, editor = false): SummaryDraft | null {
           JSON.stringify(last.marks) === JSON.stringify(marks)
         )
           last.text += text;
-        else line.push({ type: "text", text, ...(marks && { marks }) });
+        else {
+          // 一文字に二つの異なる出典がかかる場合は編集しない。
+          if (
+            last?.text &&
+            /[\ud800-\udbff]$/.test(last.text) &&
+            /^[\udc00-\udfff]/.test(text)
+          )
+            return null;
+          line.push({ type: "text", text, ...(marks && { marks }) });
+        }
       }
     }
+    for (const node of line) if (node.text) node.text = scalarText(node.text);
     if (cr && content.length + 1 < doc.content!.length) line.pop();
     content.push(paragraph(line));
   }

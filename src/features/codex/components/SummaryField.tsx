@@ -20,6 +20,7 @@ import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { useAttributionStore } from "@/features/attribution/attributionStore";
 import { useAttribution } from "@/features/attribution/useAttribution";
 import { resetPeerUndo } from "@/features/editor/document/applyPeerDocument";
+import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import {
   isEditableSummaryDraft,
   summaryDraftFromEditor,
@@ -30,6 +31,7 @@ import {
 
 export interface SummaryFieldProps {
   value: SummaryDraft;
+  reloadToken?: number;
   onChange: (next: SummaryDraft) => void;
   onReadState: (readable: boolean) => void;
   readOnly: boolean;
@@ -85,6 +87,14 @@ const extensions = [
     trailingNode: false,
   }),
   AuthorshipMark.extend({
+    dispatchTransaction({ transaction, next }) {
+      // 削除後に次の入力用として残された AI・不明の印は引き継がない。
+      for (const mark of transaction.storedMarks ?? []) {
+        if (mark.type.name === this.name && mark.attrs.source !== "human")
+          transaction.removeStoredMark(mark);
+      }
+      next(transaction);
+    },
     addAttributes() {
       const attributes: Attributes = this.parent!();
       for (const name of [
@@ -218,6 +228,7 @@ export function SummaryField(props: SummaryFieldProps) {
 
 function SummaryEditor({
   value,
+  reloadToken,
   onChange,
   onReadState,
   rows,
@@ -226,7 +237,11 @@ function SummaryEditor({
   testId,
   bind,
 }: SummaryFieldProps & { bind: React.RefCallback<HTMLDivElement> }) {
-  const last = useRef<SummaryDraft | null>(null);
+  const last = useRef<{
+    editor: Editor;
+    value: SummaryDraft;
+    reloadToken?: number;
+  } | null>(null);
   const reading = useRef(onReadState);
   reading.current = onReadState;
   const composition = useRef<{ from: number; to: number } | null>(null);
@@ -254,8 +269,8 @@ function SummaryEditor({
       doc = tr.doc;
     }
     const next = summaryDraftFromEditor(doc.toJSON());
-    if (next !== last.current) {
-      last.current = next;
+    if (next !== last.current?.value) {
+      last.current = { editor, value: next, reloadToken };
       onChange(next);
     }
   }
@@ -356,23 +371,29 @@ function SummaryEditor({
   });
   useAttribution(editor);
   useLayoutEffect(() => {
-    if (!editor || last.current === value) return;
+    if (!isEditorViewReady(editor)) return;
+    const same =
+      last.current?.editor === editor && last.current.value === value;
+    if (same && last.current?.reloadToken === reloadToken) return;
     composition.current = null;
     try {
-      editor.commands.setContent(summaryEditorDoc(value), {
-        emitUpdate: false,
-        errorOnInvalidContent: true,
-      });
+      if (!same) {
+        editor.commands.setContent(summaryEditorDoc(value), {
+          emitUpdate: false,
+          errorOnInvalidContent: true,
+        });
+      }
       resetPeerUndo(editor);
-      last.current = value;
+      last.current = { editor, value, reloadToken };
     } catch {
       reading.current(false);
       return;
     }
     reading.current(true);
-  }, [editor, value]);
+  }, [editor, value, reloadToken]);
   useLayoutEffect(
-    () => (editor ? captureSelection(editor.view.dom) : undefined),
+    () =>
+      isEditorViewReady(editor) ? captureSelection(editor.view.dom) : undefined,
     [editor],
   );
   return (
