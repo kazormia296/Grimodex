@@ -98,6 +98,7 @@ import {
 import {
   shouldClearRetainedEditorRecoveryDraft,
   type EditorSaveAttemptResult,
+  type SaveAheadResult,
 } from "@/features/editor/document/editorSaveResult";
 import type { RefObject } from "react";
 import type { EditorInstanceId } from "./document/documentKey";
@@ -386,8 +387,9 @@ export function useEditorPaneSave({
           finish();
         }
       }
+      const version = result.binding.loadedVersion;
       if (staged && !staged.isCurrentScope()) {
-        return { persisted: true, committed: false };
+        return { persisted: true, committed: false, version };
       }
       const persistedForeshadows = result.persistedSceneBody?.foreshadowRows;
       const currentEditor = editorRef.current;
@@ -506,7 +508,7 @@ export function useEditorPaneSave({
             .getNumber("revision.keepCount", 50),
         });
       }
-      const attempt = { persisted: true, committed };
+      const attempt = { persisted: true, committed, version };
       if (confirm && shouldClearRetainedEditorRecoveryDraft(attempt)) {
         const saved = {
           binding: result.binding,
@@ -560,6 +562,7 @@ export function useEditorPaneSave({
             saveLatestFn(saveContext, discardCountAtIssue, undefined, direct);
       if (!saveKey) {
         const result = await saveLatest(context);
+        if (result.persisted) context?.reportPersisted?.(result);
         if (!result.persisted && isDirtyRef.current) {
           throw new Error("Cannot save an editor document before it is loaded");
         }
@@ -571,6 +574,7 @@ export function useEditorPaneSave({
         ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
         ...(context?.background ? { background: true } : {}),
       });
+      if (result.persisted) context?.reportPersisted?.(result);
       if (shouldClearRetainedEditorRecoveryDraft(result)) {
         clearRetainedEditorRecoveryDraft(saveKey, editorInstanceIdRef.current);
       }
@@ -593,24 +597,63 @@ export function useEditorPaneSave({
   });
   const { schedule, cancel, pause, resume, flush } = autoSave;
   const { prepare, captureReservation, status } = autoSave;
+  // 変換中と入力中の条件は呼び手の canSave が持つ。
   const prepareSave = useCallback(
-    (canSave?: () => boolean) => {
+    (canSave?: () => boolean, report?: (result: SaveAheadResult) => void) => {
       const key = activeLoadedDocumentKey;
       const snapshot = mutationGate.captureSave();
-      if (!key || !snapshot) return "deferred";
-      return prepare(
-        () => isDirtyRef.current,
-        () =>
-          loadedDocumentKeyRef.current === key &&
-          inputProjectionReadyRef.current &&
-          mutationGate.captureSave()?.editGeneration ===
-            snapshot.editGeneration &&
-          !hasExternalEditConflictForStateKey(externalDocumentStateKey(key)) &&
-          !(status() === "saving"
-            ? isExclusiveDocumentLeaseActive(key)
-            : hasPendingCoordinatedDocumentMutation(key)) &&
-          canSave?.() !== false,
-      );
+      if (!key || !snapshot) {
+        report?.({ kind: "unsettled", reason: "not-issued" });
+        return "deferred";
+      }
+      const dirty = () => isDirtyRef.current;
+      const current = () =>
+        loadedDocumentKeyRef.current === key &&
+        inputProjectionReadyRef.current &&
+        mutationGate.captureSave()?.editGeneration ===
+          snapshot.editGeneration &&
+        !hasExternalEditConflictForStateKey(externalDocumentStateKey(key)) &&
+        !(status() === "saving"
+          ? isExclusiveDocumentLeaseActive(key)
+          : hasPendingCoordinatedDocumentMutation(key)) &&
+        canSave?.() !== false;
+      if (!report) return prepare(dirty, current);
+
+      const initial = status();
+      const wasDirty = dirty();
+      let attempt: EditorSaveAttemptResult | undefined;
+      const prepared = prepare(dirty, current, (result) => {
+        attempt = result;
+      });
+      const waiting = typeof prepared !== "string";
+      const finish = (state: Awaited<typeof prepared>) => {
+        if (state === "failed") {
+          report({ kind: "unsettled", reason: "failed" });
+        } else if (attempt?.persisted) {
+          const latest = mutationGate.captureSave();
+          if (
+            state === "done" &&
+            attempt.committed &&
+            latest?.editGeneration === snapshot.editGeneration &&
+            attempt.version === latest.binding.loadedVersion
+          ) {
+            report({ kind: "settled", version: attempt.version });
+          } else {
+            report({ kind: "unsettled", reason: "changed" });
+          }
+        } else if (
+          (initial === "saving" && waiting) ||
+          (initial === "unsaved" && !wasDirty && state === "done")
+        ) {
+          report({ kind: "unsettled", reason: "other-save" });
+        } else if (initial === "clean" && !wasDirty && state === "done") {
+          report({ kind: "unneeded" });
+        } else {
+          report({ kind: "unsettled", reason: "not-issued" });
+        }
+        return state;
+      };
+      return waiting ? prepared.then(finish) : finish(prepared);
     },
     [
       activeLoadedDocumentKey,
@@ -696,6 +739,11 @@ export function useEditorPaneSave({
         prosemirror: editor.getJSON(),
       };
     };
+    const captureRecoveryBinding = () =>
+      useInlineAiStore.getState().activeEditor !== editorRef.current &&
+      loadedDocumentKeyRef.current === activeLoadedDocumentKey
+        ? mutationGate.captureSave()?.binding
+        : undefined;
     registerRecoveryDraftProvider(
       activeLoadedDocumentKey,
       editorInstanceId,
@@ -998,13 +1046,7 @@ export function useEditorPaneSave({
       deferredPeerPersistRef.current = null;
       const draft = recoveryProvider();
       if (draft) {
-        const pendingDiff =
-          useInlineAiStore.getState().activeEditor === editorRef.current;
-        const binding =
-          !pendingDiff &&
-          loadedDocumentKeyRef.current === activeLoadedDocumentKey
-            ? mutationGate.captureSave()?.binding
-            : undefined;
+        const binding = captureRecoveryBinding();
         retainEditorRecoveryDraft(
           activeLoadedDocumentKey,
           editorInstanceId,
