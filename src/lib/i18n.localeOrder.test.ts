@@ -172,7 +172,9 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
 
 const SRC_ROOT = path.resolve(__dirname, "..");
 
-function sourceFilesCallingAddResourceBundle(): string[] {
+function sourceFiles(
+  matches: (file: string) => boolean = () => true,
+): string[] {
   const found: string[] = [];
   const walk = (directory: string) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -181,8 +183,8 @@ function sourceFilesCallingAddResourceBundle(): string[] {
         walk(absolute);
       } else if (
         /\.tsx?$/u.test(entry.name) &&
-        !/\.(test|stories)\.tsx?$/u.test(entry.name) &&
-        readFileSync(absolute, "utf8").includes("addResourceBundle(")
+        !/\.(test|stories)\./u.test(entry.name) &&
+        matches(absolute)
       ) {
         found.push(path.relative(SRC_ROOT, absolute).split(path.sep).join("/"));
       }
@@ -190,6 +192,12 @@ function sourceFilesCallingAddResourceBundle(): string[] {
   };
   walk(SRC_ROOT);
   return found.sort();
+}
+
+function sourceFilesCallingAddResourceBundle(): string[] {
+  return sourceFiles((file) =>
+    readFileSync(file, "utf8").includes("addResourceBundle("),
+  );
 }
 
 async function englishResourcesAfter(
@@ -254,6 +262,48 @@ describe("英語の辞書と feature の追加翻訳の登録順", () => {
       projectUnavailable:
         "AI writing was stopped because the project is not loaded.",
     });
+  });
+
+  it("t に直接指定したキーには英訳または英語の単数形と複数形がある", async () => {
+    const keys = new Set<string>();
+    function collect(value: unknown, prefix = "") {
+      if (value && typeof value === "object") {
+        for (const [name, child] of Object.entries(value)) {
+          collect(child, prefix ? `${prefix}.${name}` : name);
+        }
+      } else {
+        keys.add(prefix);
+      }
+    }
+    collect(await englishResourcesAfter("locale-first"));
+
+    const missing = new Map<string, string[]>();
+    const call = /(?<![\w$])t\(\s*"([A-Za-z][\w]*(?:\.[\w]+)+)"/gu;
+    for (const file of sourceFiles()) {
+      // コメントを除いても呼び出し元の行番号は変えない。
+      const source = readFileSync(path.join(SRC_ROOT, file), "utf8").replace(
+        /\/\*[\s\S]*?\*\/|^[ \t]*\/\/.*$/gmu,
+        (comment) => comment.replace(/[^\n]/gu, " "),
+      );
+      for (const match of source.matchAll(call)) {
+        const key = match[1];
+        if (
+          keys.has(key) ||
+          (keys.has(`${key}_one`) && keys.has(`${key}_other`))
+        )
+          continue;
+        const sites = missing.get(key) ?? [];
+        if (sites.length < 3) {
+          const line = source.slice(0, match.index).split("\n").length;
+          sites.push(`${file}:${line}`);
+          missing.set(key, sites);
+        }
+      }
+    }
+    const details = [...missing].map(
+      ([key, sites]) => `${key}: ${sites.join(", ")}`,
+    );
+    expect(missing.size, details.join("\n")).toBe(0);
   });
 });
 
