@@ -1264,6 +1264,15 @@ pub fn get_attribution_report(
         )
     };
 
+    // 全体の集計と概要の差し引きは、同じ読み取り時点にそろえる。
+    let snapshot = if scene_id.is_none() && conn.is_autocommit() {
+        Some(rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Deferred,
+        )?)
+    } else {
+        None
+    };
     let mut stmt = conn.prepare(&sql_global)?;
     let mut rows: Vec<AttributionSourceSummary> = if let Some(sid) = scene_id {
         stmt.query_map(params![sid, project_id], |row| {
@@ -1336,6 +1345,9 @@ pub fn get_attribution_report(
         Vec::new()
     };
 
+    if let Some(snapshot) = snapshot {
+        snapshot.commit()?;
+    }
     Ok(AttributionReport {
         total_char_count,
         by_source: rows,
@@ -4936,6 +4948,56 @@ pub(crate) mod tests {
             Some((chars, spans))
         );
         assert_eq!(report.total_char_count, chars);
+    }
+
+    #[test]
+    fn get_attribution_report_reads_spans_and_summaries_from_one_snapshot() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let path =
+            std::env::temp_dir().join(format!("mcp-attribution-{}.db", uuid::Uuid::new_v4()));
+        let seed = make_simple_db();
+        plain_summary_entries(&seed);
+        seed.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
+        .unwrap();
+        let mut reader = open_db(&path).unwrap();
+        let writer_path = path.clone();
+        // 元の集計が終わり、概要の SELECT を準備する時に別接続で保存する。
+        reader
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "codex_entries",
+                    column_name: "summary",
+                } = ctx.action
+                {
+                    let mut writer = Connection::open(&writer_path).unwrap();
+                    let tx = writer.transaction().unwrap();
+                    tx.execute(
+                        "UPDATE codex_entries SET summary = ?1 WHERE id = 'E3'",
+                        [summary_doc(&["ABC"], "ai")],
+                    )
+                    .unwrap();
+                    tx.execute(
+                        "DELETE FROM authorship_spans WHERE codex_entry_id = 'E3'",
+                        [],
+                    )
+                    .unwrap();
+                    tx.commit().unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert_ai_report(&reader, "p1", 2, 1);
+        reader
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert_ai_report(&reader, "p1", 3, 1);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

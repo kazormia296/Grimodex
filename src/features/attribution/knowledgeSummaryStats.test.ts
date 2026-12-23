@@ -1,10 +1,15 @@
-import { describe, expect, it } from "vitest";
+import type { SQLInputValue } from "node:sqlite";
+import { describe, expect, it, vi } from "vitest";
+import { loadKnowledgeSummaryAdjust } from "./knowledgeSummaryRead";
 import {
   computeKnowledgeSummaryAdjust,
   mergeKnowledgeSummaryStats,
   type KnowledgeSummaryInput,
 } from "./knowledgeSummaryStats";
 import type { KnowledgeAttributionStats } from "./projectStats";
+
+const execute = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/tauri", () => ({ invoke: execute }));
 
 function doc(lines: string[], source: "ai" | "human" | null = "ai") {
   const attrs = source === "ai" ? { source, model: "test-model" } : { source };
@@ -94,8 +99,42 @@ describe("knowledge summary attribution", () => {
     expect(row.modelBreakdown).toEqual({ "test-model": 2 });
   });
 
-  it("includes hidden entries in the view", () => {
-    expect(stats(p1)["codex:E5"]?.ai ?? 0).toBe(2);
+  it("includes hidden entries and phases in the view", async ({
+    onTestFinished,
+  }) => {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const sqlite = new DatabaseSync(":memory:");
+    onTestFinished(() => {
+      execute.mockReset();
+      sqlite.close();
+    });
+    sqlite.exec(`
+      CREATE TABLE codex_entries (id, project_id, context_mode, summary);
+      CREATE TABLE codex_entry_phases (entry_id, context_mode_override, summary_override);
+      CREATE TABLE authorship_spans (codex_entry_id, from_pos, to_pos, model, phase_id, source);
+      INSERT INTO codex_entries VALUES ('E1', 'p1', 'mentioned', NULL);
+    `);
+    sqlite
+      .prepare("INSERT INTO codex_entries VALUES ('E5', 'p1', 'hidden', ?)")
+      .run(doc(["WX"]));
+    sqlite
+      .prepare("INSERT INTO codex_entry_phases VALUES ('E1', 'hidden', ?)")
+      .run(doc(["UV"]));
+    execute.mockImplementation(
+      async (
+        command,
+        { sql, params }: { sql: string; params: SQLInputValue[] },
+      ) => {
+        expect(command).toBe("db_execute");
+        return { rows: sqlite.prepare(sql).all(...params) };
+      },
+    );
+
+    const adjust = await loadKnowledgeSummaryAdjust("p1");
+    const result = mergeKnowledgeSummaryStats({}, adjust);
+    expect(result["codex:E5"]?.ai ?? 0).toBe(2);
+    expect(result["codex:E1"]?.ai ?? 0).toBe(2);
+    expect(Object.values(result).reduce((sum, row) => sum + row.ai, 0)).toBe(4);
   });
 
   it("counts UTF-16 units", () => {
