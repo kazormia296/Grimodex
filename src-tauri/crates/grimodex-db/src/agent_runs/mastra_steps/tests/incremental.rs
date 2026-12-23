@@ -146,6 +146,22 @@ fn save(db: &Database, id: &str, role: &str) -> Result<Value> {
 }
 
 #[test]
+fn 旗が閉じたマストラの実行中は記憶の新規行の番号を控えない() {
+    let db = current_schema_memory().unwrap();
+    seed_sessions(&db);
+    start(&db, "m", "s", RunRoute::Mastra, false);
+    save(&db, "copy", "user").unwrap();
+    assert!(scalar::<bool>(
+        &db,
+        "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id='copy' AND session_id='s')"
+    ));
+    assert!(scalar::<bool>(
+        &db,
+        "SELECT checkpoint IS NULL FROM agent_runs WHERE run_id='m' AND status='running'"
+    ));
+}
+
+#[test]
 fn processを落としても記憶の新規行だけに同じ取引で番号が残る() {
     let dir = temp_workspace();
     let path = dir.join("grimodex.db");

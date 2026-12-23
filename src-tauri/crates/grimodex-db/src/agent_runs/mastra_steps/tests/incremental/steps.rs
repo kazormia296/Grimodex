@@ -369,9 +369,15 @@ fn 開く埋める閉じる順序と再送は段と数を二度変えない() {
         } else {
             read_open(&db, 1).unwrap();
         }
-        let mut other = filling(1);
-        other["result"] = Value::Null;
-        rejected(fill(&db, other), "MASTRA_STEP_REPLAY_MISMATCH");
+        for (path, value) in [
+            ("/result", Value::Null),
+            ("/sourceBasis/0/version", json!("8")),
+            ("/exposure/0/entryVersion", json!(4)),
+        ] {
+            let mut other = filling(1);
+            *other.pointer_mut(path).unwrap() = value;
+            rejected(fill(&db, other), "MASTRA_STEP_REPLAY_MISMATCH");
+        }
         for path in [
             "/sdkMessageId",
             "/calls/0/toolName",
