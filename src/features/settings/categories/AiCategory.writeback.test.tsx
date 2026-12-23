@@ -393,6 +393,184 @@ it.each([false, true])(
   },
 );
 
+it("入力中に設定を読み直しても打ち始めた時の接続と照合する", async () => {
+  await renderCategory();
+  const input = screen.getByDisplayValue("/old/codex");
+  fireEvent.change(input, { target: { value: "/typed/codex" } });
+  expect((await saveInMain(foreign, initial)).ok).toBe(true);
+  await act(() => useAiSettingsStore.getState().loadSettings());
+  await act(async () => fireEvent.blur(input));
+  expect(api.saveAiSettings).not.toHaveBeenCalled();
+  expect(input).toHaveValue("/typed/codex");
+  expect(screen.getByText("editor.status.unsaved")).toBeVisible();
+});
+
+async function failPathSave() {
+  await renderCategory();
+  const input = screen.getByDisplayValue("/old/codex");
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  fireEvent.change(input, { target: { value: "/typed/codex" } });
+  await act(async () => fireEvent.blur(input));
+  vi.mocked(api.saveAiSettings).mockClear();
+  vi.mocked(toast.error).mockClear();
+  return input;
+}
+
+async function retryDraft() {
+  await act(async () => fireEvent.click(screen.getByText("common.retry")));
+}
+
+it.each([false, true])(
+  "接続設定が変わったら再試行を断り入力を残す（再読込済み: %s）",
+  async (reloaded) => {
+    const input = await failPathSave();
+    expect((await saveInMain(foreign, initial)).ok).toBe(true);
+    if (reloaded) await act(() => useAiSettingsStore.getState().loadSettings());
+    await retryDraft();
+    expect(api.saveAiSettings).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("settings.ai.connectionSettingsConflict"),
+      expect.objectContaining({ id: "ai-connection-settings-conflict" }),
+    );
+    expect(input).toHaveValue("/typed/codex");
+    expect(screen.getByText("editor.status.unsaved")).toBeVisible();
+    await retryDraft();
+    expect(api.saveAiSettings).not.toHaveBeenCalled();
+    expect(persisted).toEqual(foreign);
+  },
+);
+
+it("再試行の読込中に始まった保存も確定してから接続を比べる", async () => {
+  const input = await failPathSave();
+  let finishRead!: () => void;
+  vi.mocked(api.getAiSettings).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finishRead = () => resolve(initial);
+    }),
+  );
+  await retryDraft();
+  const save = vi.mocked(api.saveAiSettings);
+  const submit = save.getMockImplementation()!;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  save.mockImplementationOnce(async (...args) => {
+    await pending;
+    return submit(...args);
+  });
+  const writing = useAiSettingsStore.getState().saveSettings(foreign);
+  await act(async () => finishRead());
+  await act(async () => {
+    release();
+    await writing;
+  });
+  expect(save).toHaveBeenCalledOnce();
+  expect(persisted).toEqual(foreign);
+  expect(input).toHaveValue("/typed/codex");
+  expect(screen.getByText("editor.status.unsaved")).toBeVisible();
+});
+
+it("競合後にパスを打ち直すと直近の設定を基準に保存する", async () => {
+  const input = await failPathSave();
+  expect((await saveInMain(foreign, initial)).ok).toBe(true);
+  await act(() => useAiSettingsStore.getState().loadSettings());
+  await retryDraft();
+  fireEvent.change(input, { target: { value: "/reviewed/codex" } });
+  await act(async () => fireEvent.blur(input));
+  expect(persisted).toEqual({
+    ...foreign,
+    cli: { ...foreign.cli, binaryPath: "/reviewed/codex" },
+  });
+  expect(screen.queryByText("editor.status.unsaved")).toBeNull();
+});
+
+it("提供元が変わったら未保存の入力をリセットして今の設定を編集できる", async () => {
+  const input = await failPathSave();
+  const other = { ...initial, provider: "ollama" as const };
+  expect((await saveInMain(other, initial)).ok).toBe(true);
+  await retryDraft();
+  expect(input).toHaveValue("/typed/codex");
+  fireEvent.click(screen.getByText("common.reset"));
+  const endpoint = screen.getByDisplayValue(other.ollamaEndpoint);
+  fireEvent.change(endpoint, { target: { value: foreign.ollamaEndpoint } });
+  await act(async () => fireEvent.blur(endpoint));
+  expect(persisted).toEqual({
+    ...other,
+    ollamaEndpoint: foreign.ollamaEndpoint,
+  });
+});
+
+it("URL を打ち直した時は現在の接続先一覧と既定の選択を使う", async () => {
+  const first = { id: "a", label: "A", baseUrl: "http://localhost:1234/v1" };
+  const second = { id: "b", label: "B", baseUrl: "http://localhost:2345/v1" };
+  persisted = {
+    ...initial,
+    provider: "openai-compatible",
+    openaiCompatible: { baseUrl: first.baseUrl },
+    openaiCompatibleEndpoints: [first, second],
+    activeOpenaiCompatibleEndpointId: first.id,
+  };
+  await renderCategory();
+  const input = screen.getByDisplayValue(first.baseUrl);
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.change(input, { target: { value: "http://localhost:1" } }),
+  );
+  const other = {
+    ...persisted,
+    openaiCompatible: { baseUrl: second.baseUrl },
+    openaiCompatibleEndpoints: [second, first],
+    activeOpenaiCompatibleEndpointId: second.id,
+  };
+  expect((await saveInMain(other, persisted)).ok).toBe(true);
+  await act(() => useAiSettingsStore.getState().loadSettings());
+  await retryDraft();
+  expect(input).toHaveValue("http://localhost:1");
+  const baseUrl = "http://localhost:1567/v1";
+  await act(async () =>
+    fireEvent.change(input, { target: { value: baseUrl } }),
+  );
+  expect(persisted).toEqual({
+    ...other,
+    openaiCompatibleEndpoints: [second, { ...first, baseUrl }],
+  });
+});
+
+it("sampling の再試行では入力した欄だけを最新の設定に反映する", async () => {
+  persisted = {
+    ...initial,
+    provider: "ai-novelist",
+    aiNovelist: { sampling: { badwords: "first", top_a: 0.2 } },
+  };
+  await renderCategory();
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.change(screen.getByDisplayValue("first"), {
+      target: { value: "second" },
+    }),
+  );
+  const other = {
+    ...persisted,
+    thinkingEnabled: false,
+    aiNovelist: {
+      multilingualMode: true,
+      sampling: { badwords: "first", top_a: 0.4 },
+    },
+  };
+  expect((await saveInMain(other, persisted)).ok).toBe(true);
+  await act(() => useAiSettingsStore.getState().loadSettings());
+  await retryDraft();
+  expect(persisted).toEqual({
+    ...other,
+    aiNovelist: {
+      multilingualMode: true,
+      sampling: { badwords: "second", top_a: 0.4 },
+    },
+  });
+  expect(screen.queryByText("editor.status.unsaved")).toBeNull();
+});
+
 it("still detects after saving the typed path failed", async () => {
   await renderCategory();
   vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error("disk full"));

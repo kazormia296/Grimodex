@@ -18,6 +18,7 @@ import { getProviderLabel } from "@/features/chat/providerLabels";
 import { applyModelWhitelistToModels } from "@/features/chat/chatModelCatalog";
 import { FusionSettingsSection } from "./FusionSettingsSection";
 import { useAiSettingsDraft } from "./useAiSettingsDraft";
+import { retypeEndpoint } from "./aiSettingsDraft";
 import {
   AI_PROVIDERS,
   DEFAULT_OPENAI_COMPATIBLE_SETTINGS,
@@ -264,8 +265,16 @@ export function AiCategory() {
   const roleCatalog = useChatModelCatalog(true);
 
   const [apiKeyInput, setApiKeyInput] = useState("");
-  const { localSettings, setLocalSettings, saveSettings, unsaved } =
-    useAiSettingsDraft(settings, persist);
+  const {
+    localSettings,
+    setLocalSettings,
+    saveSettings,
+    editText,
+    textBase,
+    resetDraft,
+    conflict,
+    unsaved,
+  } = useAiSettingsDraft(settings, persist);
   const [showKey, setShowKey] = useState(false);
   const [whitelistFilter, setWhitelistFilter] = useState("");
   // Web 検索ドメインの textarea バッファ（null = settingsStore から再同期）。
@@ -380,13 +389,17 @@ export function AiCategory() {
     list: OpenaiCompatibleEndpoint[],
     activeId: string | null,
   ) {
-    if (!localSettings) return false;
-    const updated = applyEndpointsToSettings(localSettings, list, activeId);
-    setLocalSettings(updated);
-    return saveSettings(
-      updated,
-      list.length === getOpenaiCompatibleEndpoints(localSettings).length,
-    );
+    if (!localSettings || !textBase) return false;
+    const editing =
+      list.length === getOpenaiCompatibleEndpoints(localSettings).length;
+    const updated =
+      conflict && editing
+        ? retypeEndpoint(localSettings, list, textBase)
+        : applyEndpointsToSettings(localSettings, list, activeId);
+    if (!updated) return false;
+    if (editing) editText(updated);
+    else setLocalSettings(updated);
+    return saveSettings(updated, editing);
   }
 
   async function handleSaveKey() {
@@ -454,8 +467,9 @@ export function AiCategory() {
     await saveSettings(updated);
   }
 
-  async function handleEndpointChange(endpoint: string) {
-    setLocalSettings((s) => (s ? { ...s, ollamaEndpoint: endpoint } : s));
+  function handleEndpointChange(endpoint: string) {
+    if (textBase?.provider === "ollama")
+      editText({ ...textBase, ollamaEndpoint: endpoint });
   }
 
   async function saveTextDraft() {
@@ -463,8 +477,8 @@ export function AiCategory() {
   }
 
   function handleOllamaContextLengthChange(rawValue: string) {
-    const current = localSettings;
-    if (!current?.model) return;
+    const current = textBase;
+    if (current?.provider !== "ollama" || !current.model) return;
     const model = current.model;
     const settingKeys = ollamaContextLengthSettingKeys(
       current.ollamaEndpoint,
@@ -497,7 +511,7 @@ export function AiCategory() {
           ? Math.min(parsed, modelMaximum)
           : parsed;
     }
-    setLocalSettings({ ...current, ollamaContextLengths: next });
+    editText({ ...current, ollamaContextLengths: next });
   }
 
   async function handleSaveOllamaContextLength() {
@@ -570,6 +584,19 @@ export function AiCategory() {
           <button type="button" className="underline" onClick={saveTextDraft}>
             {t("common.retry")}
           </button>
+          {conflict && (
+            <button
+              type="button"
+              className="ml-2 underline"
+              onClick={() => {
+                if (settings?.provider !== localSettings.provider)
+                  setApiKeyInput("");
+                resetDraft();
+              }}
+            >
+              {t("common.reset")}
+            </button>
+          )}
         </div>
       )}
       {/* Provider */}
@@ -731,8 +758,8 @@ export function AiCategory() {
                       key,
                       localSettings.aiNovelist?.sampling?.[key],
                       (next) => {
-                        const current =
-                          localSettings.aiNovelist?.sampling ?? {};
+                        if (textBase?.provider !== "ai-novelist") return;
+                        const current = textBase.aiNovelist?.sampling ?? {};
                         const merged = { ...current };
                         if (next === undefined) {
                           delete merged[key];
@@ -740,13 +767,13 @@ export function AiCategory() {
                           merged[key] = next;
                         }
                         const updated = {
-                          ...localSettings,
+                          ...textBase,
                           aiNovelist: {
-                            ...localSettings.aiNovelist,
+                            ...textBase.aiNovelist,
                             sampling: merged,
                           },
                         };
-                        setLocalSettings(updated);
+                        editText(updated);
                         void saveSettings(updated, true);
                       },
                       () => {
@@ -803,15 +830,10 @@ export function AiCategory() {
               model: "",
             };
             const updateCliLocal = (patch: Partial<typeof cli>): void => {
-              setLocalSettings((s) => {
-                if (!s) return s;
-                const current = s.cli ?? {
-                  kind: "claude" as CliKind,
-                  binaryPath: "",
-                  model: "",
-                };
-                return { ...s, cli: { ...current, ...patch } };
-              });
+              if (textBase?.provider !== "cli") return;
+              const current = textBase.cli ?? { kind: "claude" as const };
+              if (current.kind !== cli.kind) return;
+              editText({ ...textBase, cli: { ...current, ...patch } });
             };
             const updateCli = async (
               patch: Partial<typeof cli>,
