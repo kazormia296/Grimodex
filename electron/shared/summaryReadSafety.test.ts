@@ -24,6 +24,8 @@ it.each(aiCases)(
       "text-high": "\ud800",
       "text-low": "\udfff",
       "text-reverse": "\udc00\udbff",
+      "duplicate-number": "",
+      "duplicate-depth": "",
       pair: "😀",
       emoji: "😀",
       escaped: "\\ud800",
@@ -36,12 +38,20 @@ it.each(aiCases)(
   },
 );
 
-it("重複キーの末尾を用いた平文化と可読性", () => {
-  for (const value of ["1e400", "[".repeat(160) + "]".repeat(160)]) {
-    const doc = `{"type":"doc","content":${value},"content":[]}`;
-    expect(summaryPlain(doc)).toBe("");
-    expect(isReadableStoredSummary(doc)).toBe(true);
-  }
+it.each([
+  ["1e308", true],
+  ["1e309", false],
+  ["[".repeat(126) + "]".repeat(126), true],
+  ["[".repeat(127) + "]".repeat(127), false],
+  [JSON.stringify('"\\1e309' + "[".repeat(127)), true],
+] as const)("重複キーの数値と深さの境界: %s", (value, readable) => {
+  const doc = `{"type":"doc","content":${value},"content":[]}`;
+  expect(summaryPlain(doc)).toBe("");
+  expect(isReadableStoredSummary(doc)).toBe(true);
+  expect(summaryForAi(doc)).toEqual({
+    text: readable ? "" : null,
+    unreadable: !readable,
+  });
 });
 
 it.each([...aiCases, ...cases])(

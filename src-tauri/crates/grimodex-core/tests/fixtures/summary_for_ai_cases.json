@@ -51,6 +51,16 @@
       "readable": false
     },
     {
+      "name": "duplicate-number",
+      "stored": "{\"type\":\"doc\",\"content\":1e309,\"content\":[]}",
+      "readable": false
+    },
+    {
+      "name": "duplicate-depth",
+      "stored": "{\"type\":\"doc\",\"content\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"content\":[]}",
+      "readable": false
+    },
+    {
       "name": "pair",
       "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"\\ud83d\\ude00\"}]}]}",
       "readable": true

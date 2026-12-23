@@ -5,10 +5,31 @@ export function summaryForAi(stored: string | null): {
   unreadable: boolean;
 } {
   if (stored === null) return { text: null, unreadable: false };
-  if (!isReadableStoredSummary(stored) || hasLoneSurrogate(stored)) {
+  if (
+    !isReadableStoredSummary(stored) ||
+    (isSummaryDocument(stored) &&
+      (hasLoneSurrogate(stored) || exceedsJsonLimits(stored)))
+  ) {
     return { text: null, unreadable: true };
   }
   return { text: summaryPlain(stored), unreadable: false };
+}
+
+// JSON.parse で消える重複キーの先の値も、serde_json の深さと数値の範囲で判定する。
+function exceedsJsonLimits(stored: string): boolean {
+  let depth = 0;
+  const tokens = /"(?:[^"\\]|\\.)*"|[{}[\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/gu;
+  for (const [token] of stored.matchAll(tokens)) {
+    if (token[0] === '"') continue;
+    if (token === "{" || token === "[") {
+      if (++depth >= 128) return true;
+    } else if (token === "}" || token === "]") {
+      depth--;
+    } else if (!Number.isFinite(Number(token))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // 重複キーの先の値も含め、エスケープされたバックスラッシュと正しい対を除いて調べる。
@@ -16,7 +37,6 @@ function hasLoneSurrogate(stored: string): boolean {
   const surrogate = /\\ud[89a-f][\da-f]{2}/iu;
   return (
     surrogate.test(stored) &&
-    isSummaryDocument(stored) &&
     surrogate.test(
       stored.replace(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}/giu, " "),
     )

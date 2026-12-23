@@ -535,6 +535,7 @@ mod tests {
         for case in ai_cases() {
             let stored = case.stored.unwrap();
             let expected = match case.name.as_str() {
+                "duplicate-number" | "duplicate-depth" => &stored,
                 "pair" | "emoji" => "😀",
                 "escaped" => r"\ud800",
                 _ => &stored,
@@ -542,11 +543,22 @@ mod tests {
             assert_eq!(summary_plain(&stored), expected, "{}", case.name);
             assert_eq!(is_readable_stored_summary(Some(&stored)), case.readable);
         }
-        let deep = format!("{}{}", "[".repeat(160), "]".repeat(160));
-        for value in ["1e400", &deep] {
+    }
+
+    #[test]
+    fn summary_for_ai_checks_duplicate_value_limits() {
+        let nested = |n| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        for (value, readable) in [
+            ("1e308", true),
+            ("1e309", false),
+            (&nested(126), true),
+            (&nested(127), false),
+        ] {
             let doc = format!(r#"{{"type":"doc","content":{value},"content":[]}}"#);
-            assert_eq!(summary_plain(&doc), doc);
-            assert!(!is_readable_stored_summary(Some(&doc)));
+            assert_eq!(summary_plain(&doc), if readable { "" } else { &doc });
+            let result = summary_for_ai(Some(&doc));
+            assert_eq!(result.unreadable, !readable);
+            assert_eq!(result.text.as_deref(), readable.then_some(""));
         }
     }
 
