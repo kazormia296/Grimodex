@@ -155,6 +155,60 @@ fn nir1_document_tokenizer_failure_is_terminal_before_dispatch() {
         .any(|event| event.event_type == "request.dispatched"));
 }
 
+fn assert_document_failure(request: &SemanticRequest, expected: (&str, &str)) {
+    let audit = request
+        .db()
+        .read_ai_audit_snapshot("p", None, None, None)
+        .expect("audit");
+    let failed = audit.events.last().expect("terminal");
+    assert_eq!(failed.event_type, "execution.failed");
+    crate::audit_tests::assert_fixed_failure(failed, &failed.payload, expected);
+}
+
+#[test]
+fn nir1_document_tokenizer_failure_row_uses_artifact_code() {
+    struct BrokenTokenizer;
+    impl Nir1DocumentPipeline for BrokenTokenizer {
+        type Prepared = ();
+        fn prepare(&mut self, _: &str) -> Result<()> {
+            Err(anyhow!("synthetic tokenizer failure"))
+        }
+        fn embed(&mut self, _: ()) -> Result<Vec<f32>> {
+            panic!("must not enter ORT")
+        }
+    }
+    let (runtime, request) = fixture();
+    assert!(run(&runtime, &request, &input(), &mut BrokenTokenizer).is_err());
+    assert_document_failure(&request, crate::audit_tests::ARTIFACT_FAILURE);
+}
+
+#[test]
+fn nir1_document_recheck_failure_row_uses_currentness_code() {
+    struct RotateEpoch<'a>(&'a SemanticRuntime);
+    impl Nir1DocumentPipeline for RotateEpoch<'_> {
+        type Prepared = ();
+        fn prepare(&mut self, _: &str) -> Result<()> {
+            self.0.rotate_workspace_epoch();
+            Ok(())
+        }
+        fn embed(&mut self, _: ()) -> Result<Vec<f32>> {
+            panic!("must not enter ORT")
+        }
+    }
+    let (runtime, request) = fixture();
+    let error = run(&runtime, &request, &input(), &mut RotateEpoch(&runtime))
+        .err()
+        .expect("stale request");
+    assert!(error.to_string().contains("SEMANTIC_QUERY_STALE"));
+    assert_document_failure(
+        &request,
+        (
+            "request-not-current",
+            "the document request was no longer current before inference; error details are not retained in the audit",
+        ),
+    );
+}
+
 #[test]
 fn nir1_document_exact_input_and_result_remain_bound_to_one_durable_execution() {
     let (runtime, request) = fixture();

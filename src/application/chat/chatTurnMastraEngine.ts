@@ -60,12 +60,14 @@ export async function loadMastraTurnEngineDependencies() {
     aiAuditExecutionRegistry,
     pendingSceneWrites,
     mastraTurnAuthorityWatcher,
+    mastraAgentAiPolicyDamaged,
   ] = await Promise.all([
     import("@/lib/mastraAgentTurn"),
     import("./mastraAgentTurnResponder"),
     import("@/features/ai-audit/executionRegistry"),
     import("@/features/tree/pendingSceneWrites"),
     import("./mastraTurnAuthorityWatcher"),
+    import("./mastraAgentAiPolicyDamaged"),
   ]);
   return {
     ...mastraAgentTurn,
@@ -73,6 +75,7 @@ export async function loadMastraTurnEngineDependencies() {
     ...aiAuditExecutionRegistry,
     ...pendingSceneWrites,
     ...mastraTurnAuthorityWatcher,
+    ...mastraAgentAiPolicyDamaged,
   };
 }
 
@@ -156,6 +159,8 @@ export interface MastraTurnExecutionContext {
 
 export interface MastraTurnAttempt {
   preflight: Promise<boolean>;
+  /** この回の要約を送らないときだけ true。 */
+  skip: () => boolean;
   recoverAssistant: (
     current: ChatMessage | undefined,
     responseText: string | undefined,
@@ -373,6 +378,7 @@ export function createMastraTurnAttempt(
 
   return {
     preflight,
+    skip: () => dependencies.summaryDeferred(input.projectId),
 
     recoverAssistant(current, responseText, model, metadata) {
       if (
@@ -629,6 +635,10 @@ export function createMastraTurnAttempt(
           return context.cancelBeforeTransport()
             ? { kind: "cancelled" }
             : { kind: "fallback" };
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("MASTRA_AI_POLICY_DAMAGED")) {
+          throw new Error("MASTRA_AI_POLICY_DAMAGED", { cause: error });
         }
         throw error;
       } finally {

@@ -11,7 +11,15 @@ export type ChatStopCause = Extract<
  */
 export interface ActiveTurnStopper {
   isActive(): boolean;
+  cancelPendingRetry?(): void;
   stop(cause?: ChatStopCause): void;
+}
+
+// 入力欄の chunk が置き場を作った後だけ、静止の入口から同期で書き出す。
+export let flushUnboundChatInputReturns: (() => void) | undefined;
+
+export function registerChatInputReturnFlush(flush: () => void): void {
+  flushUnboundChatInputReturns = flush;
 }
 
 let stopper: ActiveTurnStopper | null = null;
