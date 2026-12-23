@@ -14,6 +14,11 @@ import {
   parseAgentApprovalBeginResult,
   parseAgentApprovalGetResult,
 } from "../shared/agentApprovalChannel.js";
+import {
+  buildAiAuditBeginEvents,
+  buildAiAuditCancelledEvents,
+  buildAiAuditDispatchedEvent,
+} from "../shared/aiAuditEvents.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
@@ -1112,6 +1117,128 @@ it.each([
   },
 );
 
+it.each(["空の cut", "組み直し前", "組み直し後", "応答前の監査 cancel"])(
+  "再開の送信前に中断：%s で abandoned に戻した回をもう一度 claim できる",
+  async (when) => {
+    const beforeResponse = when === "応答前の監査 cancel";
+    const rebuild = when === "組み直し前" || when === "組み直し後";
+    const f = await openFixture({
+      withLedger: !beforeResponse,
+      writeOnly: rebuild,
+    });
+    const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+      f.request;
+    const scope = { operationId, projectId, expectedWorkspacePath };
+    await fixtureSql(f.file, {
+      sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES ('first', ?, 'always', 1), ('second', ?, 'always', 1)",
+      params: [projectId, projectId],
+    });
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: { status: "claimed", version: expectedVersion + 1 },
+    });
+    await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+      recorded,
+    );
+    const injection = (id?: string) =>
+      expect(
+        f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+          ...scope,
+          cut: {
+            kind: "injection",
+            items: id
+              ? [
+                  {
+                    entryId: id,
+                    entryVersion: 1,
+                    appliedPhases: [],
+                    released: false,
+                  },
+                ]
+              : [],
+            unrecorded: false,
+            generation: expectedVersion + 1,
+          },
+        }),
+      ).resolves.toEqual(recorded);
+    if (when === "空の cut") await injection();
+    else await injection("first");
+    if (rebuild) {
+      const { counters } = JSON.parse(
+        (await f.snapshot()).run.checkpoint!,
+      ) as AgentRunCheckpointV1;
+      await expect(
+        f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+          ...scope,
+          cut: { kind: "counters", counters: { ...counters, totalCalls: 1 } },
+        }),
+      ).resolves.toEqual(recorded);
+      if (when === "組み直し後") await injection("second");
+      const saved = JSON.parse(
+        (await f.snapshot()).run.checkpoint!,
+      ) as AgentRunCheckpointV1;
+      expect(saved.injection?.items.map(({ entryId }) => entryId)).toEqual(
+        when === "組み直し後" ? ["first", "second"] : ["first"],
+      );
+    }
+    if (beforeResponse) {
+      const audit = {
+        operationId,
+        executionId: "first-attempt",
+        parentExecutionId: null,
+        pathId: "chat_agent_main",
+        appVersion: "test",
+      };
+      const now = Date.now();
+      await expect(
+        f.invoke("ai_audit_append_batch", {
+          projectId,
+          expectedWorkspacePath,
+          events: [
+            ...buildAiAuditBeginEvents(audit, { request: selection }, now),
+            buildAiAuditDispatchedEvent(audit, {}, now),
+            ...buildAiAuditCancelledEvents(
+              audit,
+              { value: "send-authority-lost", redactions: [] },
+              {},
+              now,
+            ),
+          ],
+        }),
+      ).resolves.toMatchObject({ ok: true });
+    }
+    await expect(
+      f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+        ...scope,
+        event: "closed",
+        word: "abandoned",
+      }),
+    ).resolves.toEqual(recorded);
+    await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "found",
+        runStatus: "interrupted",
+        version: expectedVersion + 2,
+        phase: "resumable",
+        resumable: true,
+        resumeKind: beforeResponse ? "before_response" : "batch_resume",
+      },
+    });
+    await expect(
+      f.invoke(resume, {
+        ...f.request,
+        expectedVersion: expectedVersion + 2,
+        operationId: "second-resume",
+        requestId: "second-request",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      value: { status: "claimed", version: expectedVersion + 3 },
+    });
+  },
+);
+
 it("世代の違う注入は保存せず、次の再開は注入の到着待ちで止まる", async () => {
   const f = await openFixture();
   const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
@@ -2043,6 +2170,15 @@ it.each([
   },
 );
 
+const askTool = {
+  id: "ask",
+  name: "ask_user",
+  input: {
+    questions: [
+      { question: "続けますか？", kind: "single", options: ["はい", "いいえ"] },
+    ],
+  },
+};
 const codexRead = {
   id: "read",
   name: "get_codex_entry",
@@ -2055,7 +2191,7 @@ const readResult = {
 };
 
 async function prepareCodexResume(
-  next: "承認" | "子" | "送信" | "メモ" | "改名失敗" | "更新",
+  next: "承認" | "子" | "送信" | "メモ" | "改名失敗" | "更新" | "質問",
   read?: "項目" | "段階" | "strip" | "検索" | "場面" | "詳細" | "調査",
   {
     exposeEntry = false,
@@ -2142,6 +2278,7 @@ async function prepareCodexResume(
     承認: [writeTool],
     更新: [updateTool],
     子: [research],
+    質問: [askTool],
     メモ: [rename],
     改名失敗: [rename],
     送信: [],
@@ -2451,6 +2588,80 @@ it.each([
     });
   }
 });
+
+it.each(["非公開", "欄の除外", "不変"])(
+  "保存済みの読みと ask_user の再開：質問待ちの間に%s",
+  async (change) => {
+    const { f, send, invokeSend, cut, messages, claimed } =
+      await codexSendFixture("質問", "詳細");
+    expect(claimed).toMatchObject({
+      value: {
+        bundle: {
+          batch: {
+            phase: "batch",
+            turns: [
+              {
+                toolUses: [codexRead, askTool],
+                results: [readResult],
+              },
+            ],
+          },
+        },
+      },
+    });
+    // 再開した質問は画面で待ち、question の cut は発行しない。
+    const waiting = (await f.snapshot()).run;
+    expect(waiting.status).toBe("running");
+    const { counters } = JSON.parse(
+      waiting.checkpoint!,
+    ) as AgentRunCheckpointV1;
+    if (change === "非公開") await hideEntry(f, entryId);
+    if (change === "欄の除外")
+      await fixtureSql(f.file, {
+        sql: "UPDATE codex_detail_definitions SET include_in_context = 0 WHERE id = 'def'",
+        params: [],
+      });
+    expect((await f.snapshot()).run.status).toBe("running");
+    const answer = { toolUseId: askTool.id, content: "はい", isError: false };
+    await expect(
+      cut({ kind: "tool_result", ...answer, summary: "回答", tokensUsed: 1 }),
+    ).resolves.toEqual(recorded);
+    messages.push({ role: "tool_result", ...answer });
+    await expect(
+      cut({
+        kind: "counters",
+        counters: {
+          ...counters,
+          totalCalls: 1,
+          userQuestionCalls: 1,
+          totalTokens: 2,
+        },
+      }),
+    ).resolves.toEqual(recorded);
+    await expect(
+      cut({
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: f.request.expectedVersion + 1,
+      }),
+    ).resolves.toEqual(recorded);
+    expect(send).not.toHaveBeenCalled();
+    const result = await invokeSend();
+    if (change === "不変") {
+      expect(result.ok).toBe(true);
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0][0]).toHaveProperty("messages", messages);
+    } else {
+      expect(result.ok).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+      expect((await f.snapshot()).run).toMatchObject({
+        status: "interrupted",
+        not_resumable_reason: change === "非公開" ? "hidden_source_read" : null,
+      });
+    }
+  },
+);
 
 it.each(["確定版", "作者の更新", "非公開", "受領なし", "受領不正"])(
   "Codex 読んだ項目の更新を再開後に承認：%s",
@@ -3648,7 +3859,7 @@ it.each([
               : [],
           },
         }),
-      ).resolves.toEqual(recorded);
+      ).resolves.toEqual(invalidExposure ? unrecordedAck : recorded);
     const pending = saved
       ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall)
       : undefined;
