@@ -12,6 +12,16 @@ import type { Editor } from "@tiptap/react";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
 import { recordLoadedPhaseBodySource } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import {
+  beginEntryExclusion,
+  clearEntryUnverified,
+  markEntryUnverified,
+} from "@/features/codex/entryExclusion";
+import {
+  beginPhaseExclusion,
+  clearPhaseUnverified,
+  markPhaseUnverified,
+} from "@/features/codex/phaseExclusion";
 
 // vi.hoisted ensures these are available when vi.mock factories run
 const {
@@ -757,6 +767,69 @@ describe("EditorContextMenu - 設定資料の本文のチャット検索", () =>
     expect(mockShowPanel).not.toHaveBeenCalled();
   });
 
+  describe("保存の最中や読み直しを確認できていない設定資料は、入力欄に入れない", () => {
+    // 保存の状態は module に持つので、各試験は try/finally で必ず戻す。
+    function renderWith(documentKey: DocumentKey) {
+      render(
+        <Wrapper
+          editor={makeEditor("選択")}
+          treeNodeId={null}
+          documentKey={documentKey}
+        />,
+      );
+    }
+
+    it("項目の保存が進行中なら、入力欄に入れず知らせを 1 回出す", async () => {
+      const end = beginEntryExclusion(entryDoc.id);
+      try {
+        mockGetCodexEntry.mockResolvedValue(visibleEntry);
+        renderWith(entryDoc);
+        await pressLookUpInChat();
+        await expectBlockedOnce("inlineAi.entryVisibilityUnavailable");
+      } finally {
+        end();
+      }
+    });
+
+    it("項目が読み直しを確認できていないなら、入力欄に入れず知らせを 1 回出す", async () => {
+      markEntryUnverified(entryDoc.id);
+      try {
+        mockGetCodexEntry.mockResolvedValue(visibleEntry);
+        renderWith(entryDoc);
+        await pressLookUpInChat();
+        await expectBlockedOnce("inlineAi.entryVisibilityUnavailable");
+      } finally {
+        clearEntryUnverified(entryDoc.id);
+      }
+    });
+
+    it("段階の保存が進行中なら、入力欄に入れず知らせを 1 回出す", async () => {
+      const end = beginPhaseExclusion(phaseDoc.phaseId);
+      try {
+        mockGetCodexEntry.mockResolvedValue(visibleEntry);
+        mockGetPhase.mockResolvedValue(visiblePhase);
+        renderWith(phaseDoc);
+        await pressLookUpInChat();
+        await expectBlockedOnce("inlineAi.phaseVisibilityUnavailable");
+      } finally {
+        end();
+      }
+    });
+
+    it("段階が読み直しを確認できていないなら、入力欄に入れず知らせを 1 回出す", async () => {
+      markPhaseUnverified(phaseDoc.phaseId);
+      try {
+        mockGetCodexEntry.mockResolvedValue(visibleEntry);
+        mockGetPhase.mockResolvedValue(visiblePhase);
+        renderWith(phaseDoc);
+        await pressLookUpInChat();
+        await expectBlockedOnce("inlineAi.phaseVisibilityUnavailable");
+      } finally {
+        clearPhaseUnverified(phaseDoc.phaseId);
+      }
+    });
+  });
+
   describe("本文を継ぐ段階の継ぎ元", () => {
     let usePhaseStore: (typeof import("@/features/codex/phaseStore"))["usePhaseStore"];
     // 継ぎ元 phase-0 の保存済みの行を、押した時に読み直す。出所の記録は文書の鍵の
@@ -847,6 +920,56 @@ describe("EditorContextMenu - 設定資料の本文のチャット検索", () =>
       );
       expect(mockShowPanel).toHaveBeenCalledWith("chat");
       expect(mockToastInfo).not.toHaveBeenCalled();
+    });
+
+    it("継ぎ元の段階の保存が進行中なら、入力欄に入れず知らせを 1 回出す", async () => {
+      const doc = inheritingDoc();
+      recordLoadedPhaseBodySource(doc, "phase-0");
+      mockGetCodexEntry.mockResolvedValue(visibleEntry);
+      mockGetPhase.mockImplementation(async (id: string) => ({
+        id,
+        entryId: "entry-1",
+        contextModeOverride: "always",
+      }));
+      const end = beginPhaseExclusion("phase-0");
+      try {
+        render(
+          <Wrapper
+            editor={makeEditor("選択")}
+            treeNodeId={null}
+            documentKey={doc}
+          />,
+        );
+        await pressLookUpInChat();
+        await expectBlockedOnce("inlineAi.phaseBodyInheritedHidden");
+      } finally {
+        end();
+      }
+    });
+
+    it("継ぎ元の段階が読み直しを確認できていないなら、入力欄に入れず知らせを 1 回出す", async () => {
+      const doc = inheritingDoc();
+      recordLoadedPhaseBodySource(doc, "phase-0");
+      mockGetCodexEntry.mockResolvedValue(visibleEntry);
+      mockGetPhase.mockImplementation(async (id: string) => ({
+        id,
+        entryId: "entry-1",
+        contextModeOverride: "always",
+      }));
+      markPhaseUnverified("phase-0");
+      try {
+        render(
+          <Wrapper
+            editor={makeEditor("選択")}
+            treeNodeId={null}
+            documentKey={doc}
+          />,
+        );
+        await pressLookUpInChat();
+        await expectBlockedOnce("inlineAi.phaseBodyInheritedHidden");
+      } finally {
+        clearPhaseUnverified("phase-0");
+      }
     });
   });
 });

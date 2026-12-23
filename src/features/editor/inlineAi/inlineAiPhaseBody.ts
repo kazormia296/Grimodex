@@ -6,6 +6,10 @@ import {
 } from "@/features/tree/noteAiVisibility";
 import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { useCodexStore } from "@/features/codex/codexStore";
+import {
+  isEntryExclusionPending,
+  isEntryUnverified,
+} from "@/features/codex/entryExclusion";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
   isCodexContextModeHiddenFromAi,
@@ -16,7 +20,11 @@ import {
   resolveApplicablePhases,
 } from "@/features/codex/context/resolveApplicablePhases";
 import { getCodexEntry } from "@/features/codex/api";
-import { getPhase } from "@/features/codex/phaseApi";
+import { getPhase, type CodexEntryPhase } from "@/features/codex/phaseApi";
+import {
+  isPhaseExclusionPending,
+  isPhaseUnverified,
+} from "@/features/codex/phaseExclusion";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
@@ -72,17 +80,23 @@ export function assertInlineAiPhaseBodyCanSend(
   if (isCodexContextModeHiddenFromAi(contextMode)) {
     blockPhaseBody("inlineAi.entryBodyHidden");
   }
+  if (
+    isEntryExclusionPending(documentKey.id) ||
+    isEntryUnverified(documentKey.id)
+  ) {
+    blockPhaseBody("inlineAi.entryVisibilityUnavailable");
+  }
   if (documentKey.phaseId === null) return;
   const phase = usePhaseStore
     .getState()
     .phasesByEntry[
       documentKey.id
     ]?.find(({ id }) => id === documentKey.phaseId);
-  if (!phase || isUnknownPhaseOverride(phase.contextModeOverride)) {
+  if (!phase || phaseBodyExcluded(phase)) {
+    if (phase?.contextModeOverride === "hidden") {
+      blockPhaseBody("inlineAi.phaseBodyHidden");
+    }
     blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
-  }
-  if (phase.contextModeOverride === "hidden") {
-    blockPhaseBody("inlineAi.phaseBodyHidden");
   }
   if (phase.contentOverride === null) {
     assertSourcesVisible(captureInlineAiBodySources(documentKey));
@@ -116,6 +130,8 @@ export async function assertInlineAiPhaseReadable(
  * 設定資料の本文を「チャットで調べる」へ渡す前に、保存済みの設定を読み直す。
  * 項目の行は段階の有無にかかわらず先に見る（送信時の門と同じ順）。本文を継ぐ段階は、
  * 送出時と同じ関数で継ぎ元を集め、継ぎ元の保存済みの行を読み直す。
+ * 保存の最中か読み直しを確認できていない項目・段階・継ぎ元は、押した時と読み直した後の
+ * どちらで見ても入れない（入力欄の文は利用者の操作で AI に届くため）。
  */
 export async function assertInlineAiCodexBodyReadable(
   documentKey: DocumentKey | null | undefined,
@@ -124,9 +140,41 @@ export async function assertInlineAiCodexBodyReadable(
   // 継ぎ元は押した時点の表示で集める（送出時に bind する時と同じ関数）。
   const carrier: object = {};
   addInlineAiBodySources(carrier, captureInlineAiBodySources(documentKey));
+  const atPress = settlingState(documentKey.id, documentKey.phaseId, carrier);
   await assertInlineAiEntryReadable(documentKey.id);
   await assertInlineAiPhaseReadable(documentKey);
   await assertInlineAiBodySourcesReadable(carrier);
+  const afterRead = settlingState(documentKey.id, documentKey.phaseId, carrier);
+  if (atPress.entry || afterRead.entry) {
+    blockPhaseBody("inlineAi.entryVisibilityUnavailable");
+  }
+  if (atPress.phase || afterRead.phase) {
+    blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
+  }
+  if (atPress.sources || afterRead.sources) {
+    blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
+  }
+}
+
+type SettlingState = { entry: boolean; phase: boolean; sources: boolean };
+
+/** 保存中か、保存後の読み直しを確認できていないか。送信の門と同じ述語を id で引く。 */
+function settlingState(
+  entryId: string,
+  phaseId: string | null,
+  carrier: object,
+): SettlingState {
+  return {
+    entry: isEntryExclusionPending(entryId) || isEntryUnverified(entryId),
+    phase: phaseId !== null && isPhaseSettling(phaseId),
+    sources: (readInlineAiBodySources(carrier) ?? []).some(({ phaseId: id }) =>
+      isPhaseSettling(id),
+    ),
+  };
+}
+
+function isPhaseSettling(phaseId: string): boolean {
+  return isPhaseExclusionPending(phaseId) || isPhaseUnverified(phaseId);
 }
 
 async function assertInlineAiEntryReadable(entryId: string): Promise<void> {
@@ -170,12 +218,20 @@ export function captureInlineAiBodySources(
   return ids.map((phaseId) => ({ entryId: documentKey.id, phaseId }));
 }
 
+function phaseBodyExcluded(phase: CodexEntryPhase): boolean {
+  return (
+    isHiddenOrUnknownPhaseOverride(phase.contextModeOverride) ||
+    isPhaseExclusionPending(phase.id) ||
+    isPhaseUnverified(phase.id)
+  );
+}
+
 function assertSourcesVisible(ids: ReturnType<typeof readInlineAiBodySources>) {
   for (const { entryId, phaseId } of ids ?? []) {
     const phase = usePhaseStore
       .getState()
       .phasesByEntry[entryId]?.find(({ id }) => id === phaseId);
-    if (!phase || isHiddenOrUnknownPhaseOverride(phase.contextModeOverride)) {
+    if (!phase || phaseBodyExcluded(phase)) {
       blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
     }
   }
