@@ -339,8 +339,10 @@ describe("再送処理の読込み", () => {
       vi.doMock(
         "@/application/chat/chatRateLimitRetryRun",
         async (original) => {
+          // 実 module は先に読み、解放後に残る待ちを microtask だけにする。
+          const module = await original();
           await pending.promise;
-          return original();
+          return module;
         },
       );
       const send = setup();
