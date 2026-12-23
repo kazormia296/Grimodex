@@ -4,6 +4,7 @@ import {
   type CodexTextForAi,
 } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { canIncludeResolvedCodexContext } from "@/../electron/shared/readDomain/features/codex/context/codexVisibilityPolicy";
+import { unreadableSummaryMark } from "@/../electron/shared/summaryReadSafety";
 import type { SceneTimeIndex } from "@/../electron/shared/readDomain/features/codex/context/sceneTimeIndex";
 import type { CodexEntryPhase } from "@/../electron/shared/readDomain/db/schema";
 import type {
@@ -136,7 +137,11 @@ function compareText(a: string, b: string): number {
 }
 
 function charCountOf(text: CodexTextForAi): number {
-  return (text.summary ?? "").length + text.content.length;
+  // 計画時には言語が未定なので、長い方の印で数える。
+  const summary = text.summaryUnreadable
+    ? unreadableSummaryMark("en")
+    : (text.summary ?? "");
+  return summary.length + text.content.length;
 }
 
 function assertBudget(budget: ChronicleExtractionBudget): void {

@@ -2656,6 +2656,14 @@ export function registerIpcRouter(
                     isNonEmptyTrimmedString(operationId)
                       ? legacyRunRecording.lifecycle?.recorder.prepareResumeSend?.(
                           { senderId: event.sender.id, operationId, projectId },
+                          {
+                            backend,
+                            callerIdentity,
+                            isCurrent: (binding) =>
+                              approvalOwnerIsCurrent() &&
+                              legacyRunRecording.lifecycle?.switching?.currentBindingToken() ===
+                                binding,
+                          },
                         )
                       : undefined
                 : undefined,

@@ -4597,6 +4597,15 @@ function requireEditorStickyCreatePayload(args: CommandArgs): CommandArgs {
   if (Object.hasOwn(payload, "id")) {
     requireNonEmptyString(payload, "id", command);
   }
+  if (Object.hasOwn(payload, "previousVersion")) {
+    requireIntegerInRange(
+      payload,
+      "previousVersion",
+      0,
+      Number.MAX_SAFE_INTEGER - 1,
+      command,
+    );
+  }
   for (const key of ["projectId", "documentKey", "body", "paletteId"]) {
     requireNonEmptyString(payload, key, command);
   }
@@ -14362,7 +14371,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
       );
       const audit = requireNativeAiAuditContext(a, "send_agent_message");
-      const assertResumeEndpoint = d.prepareLegacyAgentSend?.(audit);
+      const resumeGate = d.prepareLegacyAgentSend?.(audit);
       const sendAgentMessage = requireNapiMethod(
         b,
         b.sendAgentMessage,
@@ -14375,7 +14384,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
         true,
       );
-      assertResumeEndpoint?.(settings, a);
+      if (resumeGate?.reread) await resumeGate.reread();
+      resumeGate?.assertCurrent(settings, a);
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
       let authorityArgs = a;
       if (d.recordLegacyAgentResponse) {
@@ -14800,9 +14810,12 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
-  prepareLegacyAgentSend?: (
-    audit: CommandArgs,
-  ) => ((settings: unknown, args: CommandArgs) => void) | undefined;
+  prepareLegacyAgentSend?: (audit: CommandArgs) =>
+    | {
+        reread?: () => Promise<void>;
+        assertCurrent(settings: unknown, args: CommandArgs): void;
+      }
+    | undefined;
   /** Only the legacy send records before Main considers issuing tool capabilities. */
   recordLegacyAgentResponse?: (
     args: CommandArgs,

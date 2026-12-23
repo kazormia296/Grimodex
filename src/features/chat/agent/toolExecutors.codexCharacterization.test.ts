@@ -733,7 +733,7 @@ describe("search_codex：fts・dense の hit の扱い", () => {
     });
   });
 
-  it("dense の hit が DB に無い id は hidden に数えて落とす。dense の summary は released でない項目でそのまま出る（DB の summary と違っても）。released の項目は Phase 解決後の summary", async () => {
+  it("dense は DB に無い id を落とし、保存値の概要を返す。公開された項目は段階の概要を返す", async () => {
     await setWorld(MAIN_S3);
     ftsReturns(["c-tower"]);
     legacyReadInvokeBridge.override("codex_semantic_search", () => [
@@ -762,9 +762,7 @@ describe("search_codex：fts・dense の hit の扱い", () => {
     const result = await run("search_codex", { query: "魔法の塔" });
     const rows = result.content as Array<{ id: string; summary: string }>;
     expect(rows.map((r) => r.id)).toEqual(["c-tower", "c-mage", "c-released"]);
-    expect(rows.find((r) => r.id === "c-mage")?.summary).toBe(
-      "dense 側の要約（DB と違う）",
-    );
+    expect(rows.find((r) => r.id === "c-mage")?.summary).toBe("塔に住む魔術師");
     expect(rows.find((r) => r.id === "c-released")?.summary).toBe(
       "n-s3 で正体が明らかになる騎士。",
     );

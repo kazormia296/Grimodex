@@ -1,3 +1,4 @@
+import { summaryLineForAi } from "@/../electron/shared/summaryReadSafety";
 import i18next from "@/lib/i18n";
 import { useCodexStore } from "../codexStore";
 import { isEntryExclusionPending, isEntryUnverified } from "../entryExclusion";
@@ -68,6 +69,7 @@ export async function confirmCodexSummaries({
   summaries,
   released,
   mentionIds = [],
+  lang,
   projectId,
   sceneId,
 }: CodexSummarySources) {
@@ -86,7 +88,13 @@ export async function confirmCodexSummaries({
     // 名前だけを出す言及は、見せてよいことを確かめれば足りる（送る文の出所はない）。
     if (!summaries.has(id) && named.has(id)) return true;
     return now.summaries.has(id)
-      ? (now.summaries.get(id) ?? "").trim() === summaries.get(id)
+      ? // 送る文を作った関数で読み直す（読めない概要はどちらも印）。
+        summaryLineForAi(
+          { id, summary: null },
+          lang,
+          now.summaries,
+          now.unreadable,
+        ) === summaries.get(id)
       : !releasedIds.has(id);
   });
   if (!allowed || !unchanged()) throw new AiVisibilityUnconfirmedError();

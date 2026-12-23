@@ -739,7 +739,12 @@ export async function deleteCodexEntry(
   id: string,
   opts?: { writeContext?: CanonicalWriteContext; baseVersion?: number },
 ): Promise<
-  (CanonicalWriteReceipt & { deletedContextMode?: string }) | undefined
+  | (CanonicalWriteReceipt & {
+      deletedEntry?: CodexEntry;
+      deletedContextMode?: string;
+      deletedReadings?: string | null;
+    })
+  | undefined
 > {
   const deletionAuthority = tryAcquireChatAnchorDeletionLease();
   if (!deletionAuthority) throw new ChatAnchorDeletionBlockedError();
@@ -767,7 +772,11 @@ export async function deleteCodexEntry(
       scheduleImeExportRefresh(projectId);
       return {
         ...(existing?.version === baseVersion
-          ? { deletedContextMode: existing.contextMode }
+          ? {
+              deletedEntry: existing,
+              deletedContextMode: existing.contextMode,
+              deletedReadings: existing.readings,
+            }
           : {}),
         changeEventUid: result.changeEventUid,
         maintenanceTransactionId: result.maintenanceTransactionId,

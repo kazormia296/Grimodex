@@ -112,6 +112,8 @@ export function buildInlineAiContext(
     codexSummaries: buildCodexSummaries(
       input.matchedCodexIds,
       input.codexEntries,
+      undefined,
+      { lang: useSettingsStore.getState().projectLanguage },
     ),
   };
 }
@@ -159,11 +161,12 @@ export async function buildInlineAiContextForSend(
   // 要約の対象は検出済みの Codex だけ。本文の言及だけの項目の要約は送らない。
   const matched = new Set(rest.matchedCodexIds);
   const summaries = new Map<string, string>();
+  const lang = useSettingsStore.getState().projectLanguage;
   base.codexSummaries = buildCodexSummaries(
     visible.ids.filter((id) => matched.has(id)),
     rest.codexEntries,
     visible.summaries,
-    summaries,
+    { unreadable: visible.unreadable, lang, included: summaries },
   );
   const released = new Set(
     [...summaries.keys()].filter((id) => visible.summaries.has(id)),
@@ -184,6 +187,7 @@ export async function buildInlineAiContextForSend(
     released,
     // 送る文に名前を出した言及は、送信の直前に見せてよいままかを確かめる。
     mentionIds: [...names.keys()],
+    lang,
     projectId,
     sceneId,
   });

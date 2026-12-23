@@ -19,6 +19,7 @@ import {
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
   contextSummary,
+  contextSummaryForAi,
 } from "@/features/codex/context/resolvedCodexContext";
 import {
   getDescendantsBFS,
@@ -407,10 +408,16 @@ function buildChildrenContextForEntry(
   entry: Pick<CodexContextEntry, "id" | "childrenBudget">,
   allEntries: CodexContextEntry[],
   l4Budget: number,
+  lang?: string | null,
   excludeIds?: Set<string>,
   resolvedById?: ReadonlyMap<
     string,
-    { summary: string | null; content: string; contextMode: string }
+    {
+      summary: string | null;
+      summaryUnreadable?: true;
+      content: string;
+      contextMode: string;
+    }
   >,
   exposure?: InjectionExposureEvidence,
 ): string | undefined {
@@ -428,10 +435,10 @@ function buildChildrenContextForEntry(
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
-    const resolvedSummary = contextSummary(descendant, resolved);
+    const resolvedSummary = contextSummaryForAi(descendant, resolved, lang);
     const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
-      resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
+      resolvedSummary.content.trim() || extractPlainText(resolvedContent) || "";
     const line =
       canIncludeResolvedCodexContext(mode, "child") && summary
         ? `  - ${descendant.name}: ${summary}`
@@ -865,7 +872,7 @@ export async function collectSceneContext(
   const buildCodexContext = (entry: CodexContextEntry): CodexContext => {
     const aliases = parseAliases(entry.aliases);
     const resolved = resolvedById.get(entry.id);
-    const summary = contextSummary(entry, resolved) ?? "";
+    const summary = contextSummary(entry, resolved);
     const phases = phasesByEntry.get(entry.id) ?? [];
     const activePhase = resolved?.activePhaseId
       ? phases.find((phase) => phase.id === resolved.activePhaseId)
@@ -874,8 +881,8 @@ export async function collectSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary,
-      contentFallback: summary.trim()
+      ...summary,
+      contentFallback: summary.summary.trim()
         ? undefined
         : extractPlainText(entry.content) || undefined,
       ...(aliases ? { aliases } : {}),
@@ -890,6 +897,7 @@ export async function collectSceneContext(
       full,
       automaticChildEntries,
       l4Budget,
+      project?.language,
       allPinnedIds,
       resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -939,7 +947,7 @@ export async function collectSceneContext(
         id: child.id,
         type: child.type,
         name: child.name,
-        summary: contextSummary(child, childResolved) ?? "",
+        ...contextSummary(child, childResolved),
         fullContent: extractPlainText(child.content) || undefined,
         ...(aliases ? { aliases } : {}),
         ...(tags ? { tags } : {}),
@@ -954,6 +962,7 @@ export async function collectSceneContext(
       entry,
       automaticChildEntries,
       l4Budget,
+      project?.language,
       automaticChildExclusions,
       resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -969,7 +978,7 @@ export async function collectSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary: contextSummary(entry, resolved) ?? "",
+      ...contextSummary(entry, resolved),
       fullContent: extractPlainText(entry.content) || undefined,
       withChildren,
       children: withChildren ? children : undefined,
@@ -1181,10 +1190,12 @@ export async function collectSceneContext(
         activeTabContent = {
           type: "codex",
           title: entry.name,
-          content:
-            extractPlainText(entry.content) ||
-            contextSummary(entry, resolvedById.get(entry.id)) ||
-            "",
+          ...contextSummaryForAi(
+            entry,
+            resolvedById.get(entry.id),
+            project?.language,
+            extractPlainText(entry.content),
+          ),
         };
       }
     } else if (request.activeTab?.contentType === "snippet") {
