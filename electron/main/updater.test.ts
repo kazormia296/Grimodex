@@ -446,6 +446,10 @@ describe("終了確認の後の更新", () => {
           throw Object.assign(new Error(value), { code: value });
         return value;
       });
+      const autoAtRelease: boolean[] = [];
+      h.releaseSingleInstanceLock.mockImplementation(() => {
+        autoAtRelease.push(h.updater.autoInstallOnAppQuit);
+      });
       await h.manager.handlers.updater_install({});
       expect(h.releaseSingleInstanceLock).not.toHaveBeenCalled();
       h.manager.finishQuit({ liveWindowCount: () => 0, quit: vi.fn() });
@@ -453,6 +457,7 @@ describe("終了確認の後の更新", () => {
         false,
         true,
       );
+      expect(autoAtRelease).toEqual(release ? [false] : []);
       if (release)
         expect(h.releaseSingleInstanceLock).toHaveBeenCalledBefore(
           h.updater.quitAndInstall,
@@ -521,6 +526,7 @@ describe("終了確認の後の更新", () => {
       expect(h.warn).toHaveBeenCalledBefore(quit);
       expect(quit).toHaveBeenCalledOnce();
       expect(h.updater.autoInstallOnAppQuit).toBe(false);
+      await h.manager.handlers.updater_install({});
       h.manager.finishQuit({ liveWindowCount: () => 0, quit });
       expect(h.updater.quitAndInstall).toHaveBeenCalledOnce();
     },

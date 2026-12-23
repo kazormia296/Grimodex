@@ -12,6 +12,7 @@ import { app } from "electron";
 import { autoUpdater } from "electron-updater";
 
 import type { ShellCommandHandlers } from "../shared/ipcContract.js";
+import type { UnsavedEditsGuard } from "./unsavedEditsGuard.js";
 
 const UPDATE_PROGRESS_CHANNEL = "updater:download-progress";
 export const PACKAGE_CHANNEL_MARKER = "grimodex-package-channel";
@@ -56,7 +57,9 @@ export interface ElectronUpdateInfo {
 
 export interface ElectronUpdaterManager {
   handlers: ShellCommandHandlers;
-  /** will-quit 向け。listener と進行中 operation の待機を回収する。 */
+  cancelPendingInstall(): void;
+  finishQuit(options: { liveWindowCount(): number; quit(): void }): void;
+  /** listener と進行中 operation の待機を回収する。 */
   dispose(): void;
 }
 
@@ -65,7 +68,9 @@ interface ElectronUpdaterDependencies {
   isPackaged?: boolean;
   availability?: ElectronUpdaterAvailability;
   warn?: (message: string, cause?: unknown) => void;
-  /** quitAndInstall が起動済みだが close veto された場合の再終了要求。 */
+  platform?: NodeJS.Platform;
+  releaseSingleInstanceLock?: () => void;
+  linuxPackageType?: () => string;
   quitApplication?: () => void;
   subscribeBeforeQuit?: (listener: () => void) => () => void;
 }
@@ -127,6 +132,31 @@ export function resolveElectronUpdaterAvailability(
     enabled: false,
     reason: `Electron updater package channel is unsupported: ${channel || "<empty>"}`,
   };
+}
+
+export function cancelInstallOnStay(
+  guard: UnsavedEditsGuard,
+  manager: Pick<ElectronUpdaterManager, "cancelPendingInstall">,
+): UnsavedEditsGuard {
+  return {
+    ...guard,
+    async confirmBeforeFatalExit() {
+      const decision = await guard.confirmBeforeFatalExit();
+      if (decision === "stay") manager.cancelPendingInstall();
+      return decision;
+    },
+  };
+}
+
+function isAppImage(
+  readType = () =>
+    readFileSync(path.join(process.resourcesPath, "package-type"), "utf8"),
+): boolean {
+  try {
+    return !["deb", "rpm", "pacman"].includes(readType().trim());
+  } catch (cause) {
+    return (cause as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
 }
 
 function toError(cause: unknown): Error {
@@ -208,6 +238,10 @@ export function createElectronUpdaterManager(
     ((message: string, cause?: unknown) => {
       console.warn(message, cause);
     });
+  const platform = dependencies.platform ?? process.platform;
+  const releaseSingleInstanceLock =
+    dependencies.releaseSingleInstanceLock ??
+    (() => app.releaseSingleInstanceLock());
   const quitApplication = dependencies.quitApplication ?? (() => app.quit());
   const subscribeBeforeQuit =
     dependencies.subscribeBeforeQuit ??
@@ -223,6 +257,7 @@ export function createElectronUpdaterManager(
   let disposed = false;
   let availableUpdate: ElectronUpdateInfo | null = null;
   let downloaded = false;
+  let pendingInstall = false;
   let installerStarted = false;
   let quitAttemptObserved = false;
   let downloadActive = false;
@@ -234,9 +269,8 @@ export function createElectronUpdaterManager(
   const onUpdaterError: UpdaterListener = (cause) => {
     const error = toError(cause);
     if (errorWaiters.size === 0) {
-      if (installerStarted && downloaded) {
-        // NSIS の spawn/openPath 失敗は quitAndInstall が戻った後に届く場合がある。
-        // installer 起動済みフラグだけを戻し、downloaded artifact は再試行用に保持。
+      if (platform === "darwin" && installerStarted && downloaded) {
+        // macOS は取得済みの更新を保ち、次の起動要求を受け付ける。
         installerStarted = false;
         quitAttemptObserved = false;
         resetElectronUpdaterInstallGuard();
@@ -434,6 +468,17 @@ export function createElectronUpdaterManager(
     }
 
     const operation = (async (): Promise<null> => {
+      if (platform !== "darwin") {
+        if (pendingInstall || installerStarted) return null;
+        pendingInstall = true;
+        try {
+          quitApplication();
+        } catch (cause) {
+          pendingInstall = false;
+          throw cause;
+        }
+        return null;
+      }
       if (installerStarted) {
         // 最初の quitAndInstall は installer を既に spawn 済み。close veto 後の
         // 再試行で同メソッドを呼ぶと electron-updater 内部 guard に無視されるため、
@@ -454,9 +499,7 @@ export function createElectronUpdaterManager(
         return null;
       }
 
-      // electron-updater は install spawn 失敗を throw せず同期 `error` event で
-      // 通知する実装もある。NSIS の ChildProcess error は次の event-loop turn に
-      // 届くため、そこまで operation scope を保って caller の reject へ変換する。
+      // 次の turn までに届く error は、この起動要求の reject に変換する。
       quitAttemptObserved = false;
       try {
         await runWithUpdaterErrors("install", async () => {
@@ -490,9 +533,39 @@ export function createElectronUpdaterManager(
       updater_download: () => download(),
       updater_install: () => install(),
     },
+    cancelPendingInstall() {
+      pendingInstall = false;
+    },
+    finishQuit({ liveWindowCount, quit }) {
+      const reserved = pendingInstall;
+      pendingInstall = false;
+      const finish = () => {
+        try {
+          quit();
+        } catch (cause) {
+          warn("Electron updater quit failed", cause);
+        }
+      };
+      try {
+        if (platform === "darwin" || !reserved || liveWindowCount() > 0) {
+          return finish();
+        }
+        installerStarted = true;
+        updater.autoInstallOnAppQuit = false;
+        if (platform === "linux" && isAppImage(dependencies.linuxPackageType)) {
+          releaseSingleInstanceLock();
+        }
+        updater.quitAndInstall(false, true);
+      } catch (cause) {
+        warn("Electron updater install failed", cause);
+      }
+      // NSIS の spawn 結果と昇格の処理に 1 turn 渡してから終了する。
+      setImmediate(finish);
+    },
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      pendingInstall = false;
       downloadActive = false;
       const error = new Error("Electron updater manager has been disposed");
       for (const reject of [...errorWaiters]) reject(error);

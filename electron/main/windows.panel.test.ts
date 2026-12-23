@@ -659,14 +659,17 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
     const cancelled = vi.fn();
     setWindowCloseCancelledListener(cancelled);
     const { win } = pendingPanel("panel-cancel");
-    expect(cancelled).not.toHaveBeenCalled();
-    if (reason === "close の拒否") {
-      win.on("close", (e) => (e as Electron.Event).preventDefault());
-      approve(win);
-    } else win.web(reason);
-    expect(win.isDestroyed()).toBe(false);
-    expect(cancelled).toHaveBeenCalledOnce();
-    win.destroy();
+    try {
+      expect(cancelled).not.toHaveBeenCalled();
+      if (reason === "close の拒否") {
+        win.on("close", (e) => (e as Electron.Event).preventDefault());
+        approve(win);
+      } else win.web(reason);
+      expect(win.isDestroyed()).toBe(false);
+      expect(cancelled).toHaveBeenCalledOnce();
+    } finally {
+      win.destroy();
+    }
     expect(cancelled).toHaveBeenCalledOnce();
   });
 
