@@ -141,6 +141,13 @@ describe("状態の変化の検出の今の動き", () => {
     expectTransitions([track(points)], [transition("tr1", 2, a, b)]);
   });
 
+  it("回想だけの点の変化は、回想の印と記憶の枠を引き継ぐ", () => {
+    expectTransitions(
+      [track([point(1, a, { retrospectiveOnly: true })])],
+      [transition("tr1", 1, null, a, { retrospectiveOnly: true }, "memory")],
+    );
+  });
+
   it("今の動き：別のトラックに直前の値を引き継がない", () => {
     const tracks = [track([point(1, a)]), track([point(2, a)], "t2")];
     expectTransitions(tracks, [
