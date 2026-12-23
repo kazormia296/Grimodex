@@ -4595,6 +4595,15 @@ function requireEditorStickyCreatePayload(args: CommandArgs): CommandArgs {
   if (Object.hasOwn(payload, "id")) {
     requireNonEmptyString(payload, "id", command);
   }
+  if (Object.hasOwn(payload, "previousVersion")) {
+    requireIntegerInRange(
+      payload,
+      "previousVersion",
+      0,
+      Number.MAX_SAFE_INTEGER - 1,
+      command,
+    );
+  }
   for (const key of ["projectId", "documentKey", "body", "paletteId"]) {
     requireNonEmptyString(payload, key, command);
   }
