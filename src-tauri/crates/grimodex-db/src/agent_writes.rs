@@ -4732,21 +4732,35 @@ fn codex_stickies_for_deletion(
     conn: &rusqlite::Connection,
     project_id: &str,
     entry_id: &str,
-) -> anyhow::Result<Vec<Value>> {
-    collect_json_rows(
-        conn,
-        "SELECT json_object(
-             'id', id, 'projectId', project_id,
-             'documentKey', json_object('kind', 'codex', 'id', codex_entry_id, 'phaseId', phase_id),
-             'body', body, 'paletteId', palette_id, 'colorSlot', color_slot,
-             'inlineOffset', inline_offset, 'blockOffset', block_offset, 'zIndex', z_index,
-             'version', version, 'createdAt', created_at, 'updatedAt', updated_at
-         ) FROM editor_stickies
+) -> anyhow::Result<(Vec<Value>, bool)> {
+    let mut statement = conn.prepare(
+        "SELECT id, project_id, document_key, phase_id, body, palette_id, color_slot,
+                inline_offset, block_offset, z_index, version, created_at, updated_at
+         FROM editor_stickies
          WHERE project_id = ?1 AND codex_entry_id = ?2
            AND (phase_id IS NULL OR phase_id IN (SELECT id FROM codex_entry_phases WHERE entry_id = ?2))
          ORDER BY z_index, created_at, id",
-        rusqlite::params![project_id, entry_id],
-    )
+    )?;
+    let mut rows = statement.query(rusqlite::params![project_id, entry_id])?;
+    let mut stickies = Vec::new();
+    let mut unreadable = false;
+    while let Some(row) = rows.next()? {
+        let (Ok(sticky), Ok(phase_id)) = (
+            crate::editor_stickies::row_to_entry(row),
+            row.get::<_, Option<String>>("phase_id"),
+        ) else {
+            unreadable = true;
+            continue;
+        };
+        if !sticky.inline_offset.is_finite() || !sticky.block_offset.is_finite() {
+            unreadable = true;
+            continue;
+        }
+        let mut value = serde_json::to_value(sticky)?;
+        value["documentKey"] = json!({"kind": "codex", "id": entry_id, "phaseId": phase_id});
+        stickies.push(value);
+    }
+    Ok((stickies, unreadable))
 }
 
 fn agent_codex_delete_internal(
@@ -4994,8 +5008,11 @@ fn agent_codex_delete_internal(
                     if let Some(phases) = deleted_phases {
                         receipt["deletedPhases"] = Value::Array(phases);
                     }
-                    if let Some(stickies) = deleted_stickies {
+                    if let Some((stickies, unreadable)) = deleted_stickies {
                         receipt["deletedStickies"] = Value::Array(stickies);
+                        if unreadable {
+                            receipt["deletedStickiesUnreadable"] = Value::Bool(true);
+                        }
                     }
                     Ok(receipt)
                 } else {
@@ -15956,6 +15973,107 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn codex_delete_経路ごとに応答の欄を確かめる() -> anyhow::Result<()> {
+        use NarrativeChangeOrigin::{AiApply, Import, Migration};
+        for (route, caller, origin) in [
+            ("interactive-agent-command", "chat-tool-executor", AiApply),
+            ("import-apply", "import-session", Import),
+            ("restore-or-migration", "migration-runner", Migration),
+            ("mcp", "", AiApply),
+        ] {
+            let db = test_db();
+            let project = insert_project(&db);
+            tracked_codex_create(&db, &project, "entry", "A", 1);
+            grant_agent_codex_authority(&db, &project, "entry");
+            seed_hidden_writer_phase_with_value(&db, &project, "entry", "phase");
+            db.execute(
+                "INSERT INTO editor_stickies (id, project_id, document_key, codex_entry_id, body)
+                 VALUES ('note', ?1, 'codex:entry:base', 'entry', 'memo'),
+                        ('other', ?1, 'codex:entry:base', 'entry', x'ff')",
+                &[json!(project)],
+                "run",
+            )?;
+            let payload = AgentCodexDeletePayload {
+                project_id: project,
+                session_id: "sess".into(),
+                surface: None,
+                entry_id: "entry".into(),
+                base_version: 1,
+            };
+            let receipt = if route == "mcp" {
+                agent_codex_delete_impl(&db, payload)?
+            } else {
+                let mut context = renderer_agent_context("delete", "delete:event");
+                (context.authority_route, context.caller, context.controls) =
+                    renderer_authority_fields(route, caller);
+                context.origin = origin;
+                if origin != AiApply {
+                    context.provenance = None;
+                }
+                renderer_codex_delete_impl(&db, payload, context)?
+            };
+            assert_eq!(receipt["entityId"], "entry", "{route}");
+            for key in [
+                "deletedPhases",
+                "deletedStickies",
+                "deletedStickiesUnreadable",
+            ] {
+                assert!(receipt.get(key).is_none(), "{route}: {key}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_delete_読めた付箋と読み取りの印を返す() -> anyhow::Result<()> {
+        use NarrativeChangeOrigin::{Human, Redo, Undo};
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "entry";
+        codex_history_renderer_create(&db, &project, entry, Human, None)?;
+        let mut deleted = None;
+        let mut version = 1;
+        for origin in [Human, Redo] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO editor_stickies
+                     (id, project_id, document_key, codex_entry_id, body, inline_offset, z_index)
+                     VALUES ('first', ?1, 'codex:entry:base', 'entry', 'A', 0, 1),
+                            ('middle', ?1, 'codex:entry:base', 'entry',
+                             CASE WHEN ?2 THEN x'ff' ELSE 'B' END, CASE WHEN ?2 THEN 0 ELSE 1e999 END, 2),
+                            ('last', ?1, 'codex:entry:base', 'entry', 'C', 0, 3)",
+                    rusqlite::params![project, origin == Human],
+                )?;
+                Ok(())
+            })?;
+            let receipt = codex_history_renderer_delete(
+                &db,
+                &project,
+                entry,
+                version,
+                origin,
+                deleted.as_ref(),
+            )?;
+            assert_eq!(j1_entry_type(&db, entry), None);
+            assert_eq!(receipt["deletedStickiesUnreadable"], true);
+            let notes = receipt["deletedStickies"].as_array().expect("付箋");
+            assert_eq!(notes.len(), 2);
+            assert_eq!(notes[0]["body"], "A");
+            assert_eq!(notes[1]["body"], "C");
+            if origin == Human {
+                assert_eq!(receipt["deletedPhases"], json!([]));
+                deleted = Some(receipt);
+                let restored =
+                    codex_history_renderer_create(&db, &project, entry, Undo, deleted.as_ref())?;
+                version = restored["version"].as_i64().expect("版");
+            } else {
+                assert!(receipt.get("deletedPhases").is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn codex_delete_別の窓で非表示にした段階をゴミ箱と取り消しで復元する() -> anyhow::Result<()> {
         use crate::codex_writes::agent_codex_mutate_impl;
         use crate::trash_bin;
@@ -16059,6 +16177,7 @@ pub(crate) mod tests {
             phase["detailOverrides"],
             json!([{"definitionId":"fact","value":"detail"}])
         );
+        assert!(receipt.get("deletedStickiesUnreadable").is_none());
         let sticky = &receipt["deletedStickies"][0];
         assert_eq!(sticky["body"], "memo");
         assert_eq!(

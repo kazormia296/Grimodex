@@ -747,6 +747,7 @@ export async function deleteCodexEntry(
       deletedEntry?: CodexEntry;
       deletedPhases?: DeletedCodexPhase[] | "unreadable";
       deletedStickies?: CodexDeleteResult["deletedStickies"];
+      deletedStickiesUnreadable?: boolean;
       deletedContextMode?: string;
       deletedReadings?: string | null;
     })
@@ -791,6 +792,7 @@ export async function deleteCodexEntry(
             ? phases
             : ("unreadable" as const),
         deletedStickies: result.deletedStickies,
+        deletedStickiesUnreadable: result.deletedStickiesUnreadable,
         ...(existing?.version === baseVersion
           ? {
               deletedEntry: existing,

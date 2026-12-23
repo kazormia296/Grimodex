@@ -1435,6 +1435,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           iconName: matchedType?.icon ?? null,
           tempId: trashTempId,
           stickies: stickies.captured(id),
+          stickiesUnreadable: deletionReceipt.deletedStickiesUnreadable,
           phases: deletionReceipt.deletedPhases ?? "unreadable",
         });
         useGlobalHistoryStore.getState().push({

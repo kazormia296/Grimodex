@@ -55,6 +55,7 @@ it("削除結果の段階と付箋を控えに渡す", async () => {
       detailOverrides: [],
     };
     vi.mocked(invoke).mockResolvedValueOnce({
+      deletedStickiesUnreadable: true,
       deletedPhases: [phase],
       deletedStickies: [
         {
@@ -64,6 +65,7 @@ it("削除結果の段階と付箋を控えに渡す", async () => {
       ],
     });
     expect(await deleteCodexEntry("project", "entry")).toMatchObject({
+      deletedStickiesUnreadable: true,
       deletedPhases: [phase],
       deletedStickies: [
         {

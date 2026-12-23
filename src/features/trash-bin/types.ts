@@ -83,6 +83,7 @@ export interface TrashCodexPhasePayload extends DeletedCodexPhase {
 export interface CodexEntryPayload {
   originalId: string;
   stickies?: TrashStickyPayload[];
+  stickiesUnreadable?: true;
   /**
    * 削除時の段階（hidden を含む全列）。読めて 0 件なら空配列。
    * 旧い記録（この欄の追加前）には無く、復元は今まで通りフェーズなしで戻す。

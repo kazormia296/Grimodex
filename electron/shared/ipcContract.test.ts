@@ -11530,14 +11530,44 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       entryId: "entry",
       baseVersion: 1,
     };
-    const receipt = {
+    const base = {
       entityId: "entry",
       version: 1,
       changeEventUid: "event-delete",
       maintenanceTransactionId: "transaction",
       undoJournalId: "journal",
-      deletedPhases: [{ id: "phase", contextModeOverride: "hidden" }],
-      deletedStickies: [{ id: "note", body: "memo" }],
+    };
+    const dates = { createdAt: "2026-01-01", updatedAt: "2026-01-02" };
+    const phase = {
+      ...dates,
+      id: "phase",
+      entryId: payload.entryId,
+      label: "後半",
+      anchorNodeId: null,
+      contextModeOverride: "hidden",
+      summaryOverride: null,
+      contentOverride: null,
+      version: 1,
+      detailOverrides: [{ definitionId: "fact", value: null }],
+    };
+    const sticky = {
+      ...dates,
+      id: "note",
+      projectId: payload.projectId,
+      documentKey: { kind: "codex", id: payload.entryId, phaseId: phase.id },
+      body: "memo",
+      paletteId: "paper",
+      colorSlot: 0,
+      inlineOffset: 1.5,
+      blockOffset: -2,
+      zIndex: -1,
+      version: 0,
+    };
+    const receipt = {
+      ...base,
+      deletedPhases: [phase],
+      deletedStickies: [sticky],
+      deletedStickiesUnreadable: true,
     };
     const codexDelete = vi.fn(async () => JSON.stringify(receipt));
     const handlers = { backend: { ...backend, codexDelete }, shell: noShell };
@@ -11555,6 +11585,35 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     );
     expect(denied.ok).toBe(false);
     expect(codexDelete).toHaveBeenCalledTimes(1);
+
+    for (const [wire, expected] of [
+      [base, base],
+      [{ ...base, deletedPhases: {}, deletedStickies: null }, base],
+      [
+        {
+          ...receipt,
+          deletedPhases: [
+            phase,
+            { ...phase, detailOverrides: [{ definitionId: 1 }] },
+          ],
+        },
+        { ...base, deletedStickies: [sticky], deletedStickiesUnreadable: true },
+      ],
+      [
+        {
+          ...receipt,
+          deletedStickies: [{ ...sticky, documentKey: { kind: "scene" } }],
+          deletedStickiesUnreadable: "true",
+        },
+        { ...base, deletedPhases: [phase] },
+      ],
+      [{ ...base, deletedStickies: [{ ...sticky, inlineOffset: null }] }, base],
+    ]) {
+      codexDelete.mockResolvedValueOnce(JSON.stringify(wire));
+      expect(
+        await dispatchInvoke("codex_delete", { payload }, handlers),
+      ).toStrictEqual({ ok: true, value: expected });
+    }
   });
 
   it("renderer Chronicle aliases dispatch to their non-Agent N-API methods", async () => {

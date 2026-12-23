@@ -660,6 +660,7 @@ describe("ゴミ箱の記録に Codex のフェーズを残す", () => {
     ];
     captureCodexDeletion({ ...base, entry: makeCodex(), phases });
     expect(payloadOf().phases).toStrictEqual(phases);
+    expect(payloadOf()).not.toHaveProperty("stickiesUnreadable");
     expect(payloadOf()).not.toHaveProperty("phasesUnreadable");
   });
 
@@ -694,6 +695,19 @@ describe("ゴミ箱の記録に Codex のフェーズを残す", () => {
     captureCodexDeletion({ ...base, entry: blank(), phases: "unreadable" });
     expect(enqueueSpy).toHaveBeenCalledTimes(1);
     expect(payloadOf().phasesUnreadable).toBe(true);
+  });
+
+  it("付箋の読み取り不可の印だけでも記録する", () => {
+    captureCodexDeletion({
+      ...base,
+      entry: blank(),
+      phases: [],
+      stickies: [],
+      stickiesUnreadable: true,
+    });
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect(payloadOf().stickiesUnreadable).toBe(true);
+    expect(payloadOf()).not.toHaveProperty("stickies");
   });
 
   it("本文と概要が空で、フェーズが 0 件なら保存しない（今まで通り）", () => {
