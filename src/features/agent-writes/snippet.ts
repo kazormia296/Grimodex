@@ -104,6 +104,30 @@ export async function projectSnippetWrite(
   return entry;
 }
 
+const TURN_STOPPED = Symbol("turn-stopped");
+type TurnGuard = { shouldAbort(): boolean; assertCurrent(): void };
+
+function dispatchGuard(turn?: TurnGuard) {
+  if (!turn) return;
+  let stopped: { error: unknown } | undefined;
+  return {
+    allow() {
+      try {
+        if (!turn.shouldAbort()) return true;
+        turn.assertCurrent();
+      } catch (error) {
+        stopped = { error };
+      }
+      return false;
+    },
+    cancelledValue: TURN_STOPPED,
+    failure: () =>
+      stopped
+        ? stopped.error
+        : new Error("agent tool mutation authority changed"),
+  } as const;
+}
+
 export async function agentCreateSnippet(
   input: AgentSnippetCreateInput,
   chatMessageId?: string | null,
@@ -115,6 +139,7 @@ export async function agentCreateSnippet(
     | "executionId"
     | "mainOwnedProvenanceId"
   >,
+  turnGuard?: TurnGuard,
 ): Promise<SnippetWriteResult> {
   if (blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
@@ -156,9 +181,11 @@ export async function agentCreateSnippet(
     },
   );
 
-  const write = async () => {
+  const guard = dispatchGuard(turnGuard);
+  type WriteOutcome = SnippetWriteResult | typeof TURN_STOPPED;
+  const write = async (): Promise<WriteOutcome> => {
     const scope = captureMutationAuthority(projectId, getCurrentProjectId);
-    const result = await invoke<AgentWriteResult>("agent_snippet_create", {
+    const args = {
       payload: {
         ...authorityContext,
         requestId: input.requestId,
@@ -174,7 +201,13 @@ export async function agentCreateSnippet(
         traceId: input.traceId ?? null,
         authorshipSpans,
       },
-    });
+    };
+    const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+      "agent_snippet_create",
+      args,
+      ...(guard ? [guard] : []),
+    );
+    if (result === TURN_STOPPED) return result;
 
     const entry = await projectSnippetWrite(
       projectId,
@@ -192,19 +225,28 @@ export async function agentCreateSnippet(
       }
     );
   };
-  if (input.content !== undefined) {
-    return runOrdinaryTimelapseBodyReplacement(
-      {
-        projectId,
-        documentIdentity: {
+  const options = guard
+    ? { didCommit: (value: WriteOutcome) => value !== TURN_STOPPED }
+    : undefined;
+  const outcome =
+    input.content !== undefined
+      ? await runOrdinaryTimelapseBodyReplacement(
+          {
+            projectId,
+            documentIdentity: {
+              projectId,
+              domain: "snippet",
+              entityType: "snippet",
+              entityId: snippetId,
+            },
+          },
+          { commit: write, project: async (entry) => entry, ...options },
+        )
+      : await runOrdinaryTimelapseMutation(
           projectId,
-          domain: "snippet",
-          entityType: "snippet",
-          entityId: snippetId,
-        },
-      },
-      { commit: write, project: async (entry) => entry },
-    );
-  }
-  return runOrdinaryTimelapseMutation(projectId, write);
+          write,
+          ...(options ? [options] : []),
+        );
+  if (outcome === TURN_STOPPED) throw guard!.failure();
+  return outcome;
 }

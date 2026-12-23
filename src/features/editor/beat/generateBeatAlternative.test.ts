@@ -200,6 +200,7 @@ describe("generateBeatAlternative", () => {
     usePhaseStore.setState({ phasesByEntry: {} });
     useAiSettingsStore.setState({ settings: null });
     seedWritableProject();
+    stubOpenedPhaseRead();
   });
 
   const phaseDocument = {
@@ -208,6 +209,22 @@ describe("generateBeatAlternative", () => {
     phaseId: "phase",
   } as const;
   const phaseContext = { sceneId: "entry", documentKey: phaseDocument };
+
+  // 送る前の読み直しは、窓と同じ entryId の保存済みの段階の行を返す。
+  // 窓の hidden は store の判定だけで扱うので、保存済みの行は変えない。
+  function stubOpenedPhaseRead() {
+    vi.spyOn(phaseApi, "getPhase")
+      .mockReset()
+      .mockImplementation(async (id) =>
+        id === phaseDocument.phaseId
+          ? ({
+              id,
+              entryId: phaseDocument.id,
+              contextModeOverride: "mentioned",
+            } as CodexEntryPhase)
+          : undefined,
+      );
+  }
 
   function setBaseMode(contextMode: string) {
     const target = {
@@ -752,9 +769,16 @@ describe("generateBeatAlternative", () => {
       recordLoadedPhaseBodySource(key, source.id);
       const read = vi
         .spyOn(phaseApi, "getPhase")
-        .mockImplementation(async (id) =>
-          id === source.id ? source : undefined,
-        );
+        .mockImplementation(async (id) => {
+          if (id === source.id) return source;
+          return id === key.phaseId
+            ? ({
+                id,
+                entryId: key.id,
+                contextModeOverride: "mentioned",
+              } as CodexEntryPhase)
+            : undefined;
+        });
       const hide = () => {
         source = { ...source, contextModeOverride: "hidden" };
         setBody(JSON.stringify(editor.getJSON()));
