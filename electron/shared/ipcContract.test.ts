@@ -11523,6 +11523,40 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  it("手動削除の応答に段階と付箋の控えを添える", async () => {
+    const { backend } = fakeBackend();
+    const payload = {
+      ...mutationIdentity("delete"),
+      entryId: "entry",
+      baseVersion: 1,
+    };
+    const receipt = {
+      entityId: "entry",
+      version: 1,
+      changeEventUid: "event-delete",
+      maintenanceTransactionId: "transaction",
+      undoJournalId: "journal",
+      deletedPhases: [{ id: "phase", contextModeOverride: "hidden" }],
+      deletedStickies: [{ id: "note", body: "memo" }],
+    };
+    const codexDelete = vi.fn(async () => JSON.stringify(receipt));
+    const handlers = { backend: { ...backend, codexDelete }, shell: noShell };
+    expect(await dispatchInvoke("codex_delete", { payload }, handlers)).toEqual(
+      {
+        ok: true,
+        value: receipt,
+      },
+    );
+    expect(codexDelete).toHaveBeenCalledWith(payload);
+    const denied = await dispatchInvoke(
+      "agent_codex_delete",
+      { payload },
+      handlers,
+    );
+    expect(denied.ok).toBe(false);
+    expect(codexDelete).toHaveBeenCalledTimes(1);
+  });
+
   it("renderer Chronicle aliases dispatch to their non-Agent N-API methods", async () => {
     const { backend, calls } = fakeBackend();
     const identity = mutationIdentity("renderer-chronicle-1");

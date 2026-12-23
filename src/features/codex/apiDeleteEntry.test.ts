@@ -38,6 +38,62 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleCodexIndex: vi.fn(),
 }));
 
+it("削除結果の段階と付箋を控えに渡す", async () => {
+  publishCurrentProjectId("project");
+  try {
+    const phase = {
+      id: "phase",
+      entryId: entry.id,
+      anchorNodeId: null,
+      label: "後半",
+      summaryOverride: null,
+      contentOverride: null,
+      contextModeOverride: "hidden",
+      version: 2,
+      createdAt: "2026-01-01",
+      updatedAt: "2026-01-02",
+      detailOverrides: [],
+    };
+    vi.mocked(invoke).mockResolvedValueOnce({
+      deletedPhases: [phase],
+      deletedStickies: [
+        {
+          documentKey: { kind: "codex", id: entry.id, phaseId: phase.id },
+          body: "memo",
+        },
+      ],
+    });
+    expect(await deleteCodexEntry("project", "entry")).toMatchObject({
+      deletedPhases: [phase],
+      deletedStickies: [
+        {
+          documentKey: { kind: "codex", id: entry.id, phaseId: phase.id },
+          body: "memo",
+        },
+      ],
+    });
+    vi.mocked(invoke).mockResolvedValueOnce({ deletedPhases: [] });
+    expect(await deleteCodexEntry("project", "entry")).toHaveProperty(
+      "deletedPhases",
+      [],
+    );
+    for (const deletedPhases of [
+      undefined,
+      [null],
+      [{ ...phase, contextModeOverride: undefined }],
+    ]) {
+      vi.mocked(invoke).mockResolvedValueOnce({ deletedPhases });
+      expect(await deleteCodexEntry("project", "entry")).toHaveProperty(
+        "deletedPhases",
+        "unreadable",
+      );
+    }
+  } finally {
+    vi.mocked(invoke).mockClear();
+    publishCurrentProjectId(null);
+  }
+});
+
 it("削除の戻り値は、削除した行の設定を持つ", async () => {
   publishCurrentProjectId("project");
   try {

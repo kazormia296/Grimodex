@@ -80,8 +80,14 @@ export function createOwnerStickyMemory(projectId: string) {
     }
   }
 
+  /** 削除時の付箋と、準備時に読み込んだ文書のキーを両方保持する。 */
+  function rememberDeleted(ownerId: string, stickies: EditorSticky[]): void {
+    const keys = remembered.get(ownerId)?.keys ?? [];
+    remembered.set(ownerId, { keys, stickies });
+  }
+
   /**
-   * 直前の `capture` で読めた付箋。ゴミ箱の記録に写すために使う。
+   * 削除のために控えた付箋。ゴミ箱の記録に写すために使う。
    * 読めなかった時と `capture` していない時は空。
    */
   function captured(ownerId: string): readonly EditorSticky[] {
@@ -168,5 +174,5 @@ export function createOwnerStickyMemory(projectId: string) {
     return false;
   }
 
-  return { capture, captured, restore, changedSinceCapture };
+  return { capture, rememberDeleted, captured, restore, changedSinceCapture };
 }

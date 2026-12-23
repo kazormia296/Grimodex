@@ -4710,6 +4710,45 @@ pub fn renderer_codex_delete_impl(
     agent_codex_delete_internal(db, payload, Some(context))
 }
 
+fn codex_phases_for_trash(
+    conn: &rusqlite::Connection,
+    cascade: &CodexDeleteCascadeSnapshot,
+) -> anyhow::Result<Vec<Value>> {
+    // 詳細値を含む台帳用の写しに、ゴミ箱で使う日時を添える。
+    let mut phases = cascade.phase_feed.clone();
+    let mut dates =
+        conn.prepare("SELECT created_at, updated_at FROM codex_entry_phases WHERE id = ?1")?;
+    for phase in &mut phases {
+        let (created, updated): (String, String) =
+            dates.query_row([phase["id"].as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        phase["createdAt"] = Value::String(created);
+        phase["updatedAt"] = Value::String(updated);
+    }
+    phases.sort_by(|a, b| a["createdAt"].as_str().cmp(&b["createdAt"].as_str()));
+    Ok(phases)
+}
+
+fn codex_stickies_for_deletion(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entry_id: &str,
+) -> anyhow::Result<Vec<Value>> {
+    collect_json_rows(
+        conn,
+        "SELECT json_object(
+             'id', id, 'projectId', project_id,
+             'documentKey', json_object('kind', 'codex', 'id', codex_entry_id, 'phaseId', phase_id),
+             'body', body, 'paletteId', palette_id, 'colorSlot', color_slot,
+             'inlineOffset', inline_offset, 'blockOffset', block_offset, 'zIndex', z_index,
+             'version', version, 'createdAt', created_at, 'updatedAt', updated_at
+         ) FROM editor_stickies
+         WHERE project_id = ?1 AND codex_entry_id = ?2
+           AND (phase_id IS NULL OR phase_id IN (SELECT id FROM codex_entry_phases WHERE entry_id = ?2))
+         ORDER BY z_index, created_at, id",
+        rusqlite::params![project_id, entry_id],
+    )
+}
+
 fn agent_codex_delete_internal(
     db: &Database,
     payload: AgentCodexDeletePayload,
@@ -4745,6 +4784,9 @@ fn agent_codex_delete_internal(
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut check_surfaces = false;
+        // 控えはコミット後の応答にだけ添える。
+        let mut deleted_phases = None;
+        let mut deleted_stickies = None;
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = idempotency_request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
@@ -4789,6 +4831,21 @@ fn agent_codex_delete_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
+            if let Some(context) = &renderer_context {
+                if context.authority_route == "human-direct" {
+                    deleted_phases = Some(codex_phases_for_trash(conn, &cascade_snapshot)?);
+                }
+                if matches!(
+                    context.authority_route.as_str(),
+                    "human-direct" | "history-replay"
+                ) {
+                    deleted_stickies = Some(codex_stickies_for_deletion(
+                        conn,
+                        &payload.project_id,
+                        &payload.entry_id,
+                    )?);
+                }
+            }
             let mut journal_entry = before_snapshot.clone();
             journal_entry["authorshipSpans"] =
                 grimodex_core::snapshots::codex_span_items(conn, &payload.entry_id, true, true)?;
@@ -4932,7 +4989,15 @@ fn agent_codex_delete_internal(
             Ok(res) => {
                 commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 if renderer_context.is_some() {
-                    attach_maintenance_transaction_id(conn, &payload.project_id, &res)
+                    let mut receipt =
+                        attach_maintenance_transaction_id(conn, &payload.project_id, &res)?;
+                    if let Some(phases) = deleted_phases {
+                        receipt["deletedPhases"] = Value::Array(phases);
+                    }
+                    if let Some(stickies) = deleted_stickies {
+                        receipt["deletedStickies"] = Value::Array(stickies);
+                    }
+                    Ok(receipt)
                 } else {
                     Ok(serde_json::to_value(res)?)
                 }
@@ -14440,6 +14505,8 @@ pub(crate) mod tests {
             },
         )
         .expect("an entry with a writer-created phase must delete");
+        assert!(result.get("deletedPhases").is_none());
+        assert!(result.get("deletedStickies").is_none());
         let transaction_id = result["maintenanceTransactionId"]
             .as_str()
             .expect("maintenance transaction id");
@@ -15886,6 +15953,119 @@ pub(crate) mod tests {
             },
             context,
         )
+    }
+
+    #[test]
+    fn codex_delete_別の窓で非表示にした段階をゴミ箱と取り消しで復元する() -> anyhow::Result<()> {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        use crate::trash_bin;
+
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "entry";
+        tracked_codex_create(&db, &project, entry, "A", 1);
+        grant_agent_codex_authority(&db, &project, entry);
+        db.execute(
+            "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+             VALUES ('fact', ?1, 'character', 'Fact')",
+            &[json!(project)],
+            "run",
+        )?;
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project,
+                "phase.create",
+                "initial",
+                "phase",
+                json!({
+                    "entryId": entry, "label": "Later", "contextModeOverride": "always",
+                    "detailOverrides": [{"definitionId": "fact", "value": "detail"}]
+                }),
+            ),
+        )?;
+        let version = codex_root_and_spans(&db, entry)["version"]
+            .as_i64()
+            .expect("項目の版");
+        let phase_mode = |id: &str| -> anyhow::Result<Value> {
+            Ok(db.execute(
+                "SELECT context_mode_override AS mode FROM codex_entry_phases WHERE entry_id = ?1",
+                &[json!(id)],
+                "get",
+            )?[0]["mode"]
+                .clone())
+        };
+        assert_eq!(phase_mode(entry)?, "always");
+        let mut update = writer_phase_mutation(
+            &project,
+            "phase.update",
+            "hide",
+            "phase",
+            json!({"baseVersion": 0, "contextModeOverride": "hidden"}),
+        );
+        update.session_id = "other-window".into();
+        agent_codex_mutate_impl(&db, update)?;
+        assert_eq!(codex_root_and_spans(&db, entry)["version"], version);
+        db.execute(
+            "INSERT INTO editor_stickies (id, project_id, document_key, codex_entry_id, phase_id, body)
+             VALUES ('note', ?1, 'codex:entry:phase:phase', 'entry', 'phase', 'memo')",
+            &[json!(project)],
+            "run",
+        )?;
+        let receipt = codex_history_renderer_delete(
+            &db,
+            &project,
+            entry,
+            version,
+            NarrativeChangeOrigin::Human,
+            None,
+        )?;
+        codex_history_renderer_create(
+            &db,
+            &project,
+            entry,
+            NarrativeChangeOrigin::Undo,
+            Some(&receipt),
+        )?;
+        assert_eq!(phase_mode(entry)?, "hidden");
+
+        let fields = json!({
+            "originalId": entry, "name": "A", "category": "character", "contextMode": "mentioned",
+            "phases": receipt["deletedPhases"]
+        });
+        trash_bin::create(
+            &db,
+            serde_json::from_value(json!({
+                "id": "item", "projectId": project, "kind": "structure-item", "subKind": "codex-entry",
+                "previewText": "A", "payload": fields.to_string(), "charCount": 1, "isInteresting": true
+            }))?,
+        )?;
+        let restored = trash_bin::restore(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": project, "itemId": "item", "requestId": "restore", "sessionId": "sess"
+            }))?,
+        )?;
+        assert!(
+            restored.broken_links.is_empty(),
+            "{:?}",
+            restored.broken_links
+        );
+        assert_eq!(phase_mode(&restored.new_id)?, "hidden");
+        let phase = &receipt["deletedPhases"][0];
+        assert_eq!(phase["version"], 1);
+        assert!(phase["createdAt"].is_string() && phase["updatedAt"].is_string());
+        assert_eq!(
+            phase["detailOverrides"],
+            json!([{"definitionId":"fact","value":"detail"}])
+        );
+        let sticky = &receipt["deletedStickies"][0];
+        assert_eq!(sticky["body"], "memo");
+        assert_eq!(
+            sticky["documentKey"],
+            json!({"kind":"codex", "id":entry, "phaseId":"phase"})
+        );
+        Ok(())
     }
 
     #[test]

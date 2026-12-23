@@ -740,6 +740,44 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   };
 }
 
+export interface DeletedCodexPhase {
+  id: string;
+  entryId: string;
+  anchorNodeId: string | null;
+  label: string;
+  summaryOverride: string | null;
+  contentOverride: string | null;
+  contextModeOverride: string | null;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+  detailOverrides: { definitionId: string; value: string | null }[];
+}
+
+/** codex_delete の応答。控えは削除を実行した時だけ添える。 */
+export interface CodexDeleteResult {
+  entityId: string;
+  version: number;
+  changeEventUid: string;
+  maintenanceTransactionId: string;
+  undoJournalId: string;
+  deletedPhases?: DeletedCodexPhase[];
+  deletedStickies?: {
+    id: string;
+    projectId: string;
+    documentKey: { kind: "codex"; id: string; phaseId: string | null };
+    body: string;
+    paletteId: string;
+    colorSlot: number;
+    inlineOffset: number;
+    blockOffset: number;
+    zIndex: number;
+    version: number;
+    createdAt: string;
+    updatedAt: string;
+  }[];
+}
+
 /** Identity correction fields on Codex Entity rows in the Native review bundle. */
 export interface CodexEntityIdentityReviewFlags {
   /** The canonical name from the proposal's first revision. */
