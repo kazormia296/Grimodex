@@ -280,8 +280,9 @@ function expectHistory(
   );
 }
 
-it("keeps two writes, their one-shot grants, request IDs, undo IDs and token counts in the real SDK loop", async () => {
-  const h = fixture(writes);
+async function expectTwoWrites(toolCallId: string) {
+  const calls = writes.map((call) => ({ ...call, id: toolCallId }));
+  const h = fixture(calls);
   const loop = await h.run();
   expect(h.writer).toHaveBeenCalledTimes(2);
   expect(h.bind).toHaveBeenCalledTimes(2);
@@ -298,20 +299,20 @@ it("keeps two writes, their one-shot grants, request IDs, undo IDs and token cou
       toolName: write,
       projectId,
       executionId,
-      toolCallId: id,
+      toolCallId,
     });
     const expected = {
-      ...writes[i]!.input,
+      ...calls[i]!.input,
       executionId,
       requestId,
-      toolCallId: id,
+      toolCallId,
     };
     expect(args[1]).toMatchObject(expected);
     expect(h.writer.mock.calls[i]![0]).toMatchObject(expected);
     expect(await consumeAndBindAgentAuthorityCapability(...args)).toBeNull();
   }
   expect(loop.toolCallRecords).toMatchObject(
-    writes.map(({ name, input }, i) => ({
+    calls.map(({ name, input }, i) => ({
       name,
       params: input,
       content: receipts[i],
@@ -326,8 +327,14 @@ it("keeps two writes, their one-shot grants, request IDs, undo IDs and token cou
       0,
     ),
   );
-  expectHistory(h.sends, writes, receipts);
-});
+  expectHistory(h.sends, calls, receipts);
+}
+
+it("keeps two writes, their one-shot grants, request IDs, undo IDs and token counts in the real SDK loop", () =>
+  expectTwoWrites(id));
+
+it("実 SDK の 2 回の書込みと履歴で呼出し ID __proto__ を保つ", () =>
+  expectTwoWrites("__proto__"));
 
 it.each(["grant", "input"])(
   "a mismatched %s does not authorize the second write or retry it",

@@ -13,7 +13,6 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -48,6 +47,10 @@ import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import { createMainAgentAuditSink } from "./mastra/agentAuditSink.js";
 import type { AgentWireArgs, AgentAuditRequest } from "./mastra/agentWire.js";
+import {
+  openSqliteInChildProcess,
+  type SqliteChildDb,
+} from "./sqliteChildProcess.testSupport.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -347,18 +350,19 @@ describe("the main agent audit sink against the real audit ledger", () => {
         await sink.ambiguous(handle, { cause: "quit" });
         await expect(closing).resolves.toMatchObject({ status: "closed" });
 
-        const db = new DatabaseSync(path.join(workspacePath, "grimodex.db"), {
-          readOnly: true,
-        });
+        const db = await openSqliteInChildProcess(
+          path.join(workspacePath, "grimodex.db"),
+          { readOnly: true },
+        );
         try {
-          const rows = db
+          const rows = await db
             .prepare(
               "SELECT event_type FROM ai_audit_events WHERE project_id=? AND path_id=? AND execution_id=? ORDER BY sequence",
             )
             .all(projectId, pathId, handle.executionId);
           expect(rows.map((row) => row.event_type)).toEqual(kinds);
         } finally {
-          db.close();
+          await db.close();
         }
       } finally {
         server.closeAllConnections();
@@ -533,7 +537,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
   let owner: import("./mastraTurnOwner.js").MastraTurnOwner;
   let workspacePath: string;
   let sampleProjectId: string;
-  let db: DatabaseSync;
+  let db: SqliteChildDb;
   let guard: NetworkGuard | undefined;
   let startRequest: StartRequest;
   let invoke: (
@@ -549,7 +553,9 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
   beforeAll(async () => {
     const seeded = await seededWorkspace();
     ({ backend: native, projectId: sampleProjectId, workspacePath } = seeded);
-    db = new DatabaseSync(path.join(workspacePath, "grimodex.db"));
+    db = await openSqliteInChildProcess(
+      path.join(workspacePath, "grimodex.db"),
+    );
     const { loadMastraForTest } =
       await import("./mastra/agentModel.testSupport.js");
     guard = (await loadMastraForTest()).guard;
@@ -665,16 +671,18 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
           deferActivation,
           { issuer: "mastra" },
         ),
-      bindWriteCapability: (...args) => {
+      bindWriteCapability: async (...args) => {
         const payload = args[1];
         if (payload.toolCallId === "restrict-after-issue") {
           expect(payload.agentAuthorityCapability).toBeTruthy();
           expect(
-            db
-              .prepare(
-                "UPDATE projects SET ai_policy=json_set(ai_policy,'$.toggles.knowledgeWrite',json('false')) WHERE id=?",
-              )
-              .run(payload.projectId as string).changes,
+            (
+              await db
+                .prepare(
+                  "UPDATE projects SET ai_policy=json_set(ai_policy,'$.toggles.knowledgeWrite',json('false')) WHERE id=?",
+                )
+                .run(payload.projectId as string)
+            ).changes,
           ).toBe(1);
         }
         return consumeAndBindAgentAuthorityCapability(...args);
@@ -711,7 +719,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     vi.mocked(BrowserWindow.fromWebContents).mockReturnValue(null);
     vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([]);
     guard?.restore();
-    db?.close();
+    await db?.close();
     delete (globalThis as Record<string, unknown>).window;
   });
 
@@ -734,16 +742,19 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     const projectId = randomUUID();
     const chatSessionId = randomUUID();
     const chatMessageId = randomUUID();
-    db.prepare(
-      "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
-    ).run(projectId, "Synthetic project", sampleProjectId);
-    db.prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)").run(
-      chatSessionId,
-      projectId,
-    );
-    db.prepare(
-      "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
-    ).run(chatMessageId, chatSessionId);
+    await db
+      .prepare(
+        "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+      )
+      .run(projectId, "Synthetic project", sampleProjectId);
+    await db
+      .prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)")
+      .run(chatSessionId, projectId);
+    await db
+      .prepare(
+        "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
+      )
+      .run(chatMessageId, chatSessionId);
     const writesBefore = nativeWrites;
     const sent: AgentWireArgs[] = [];
     send = async (request) => {
@@ -787,9 +798,9 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       }),
     );
     expect(nativeWrites).toBe(writesBefore);
-    expect(db.prepare(query).all(projectId)).toEqual([]);
+    expect(await db.prepare(query).all(projectId)).toEqual([]);
     expect(
-      db
+      await db
         .prepare("SELECT id FROM undo_journal WHERE project_id=?")
         .all(projectId),
     ).toEqual([]);
@@ -812,21 +823,26 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       const projectId = randomUUID();
       const chatSessionId = randomUUID();
       const chatMessageId = randomUUID();
-      db.prepare(
-        "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
-      ).run(projectId, "Synthetic project", sampleProjectId);
+      await db
+        .prepare(
+          "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+        )
+        .run(projectId, "Synthetic project", sampleProjectId);
       if (!knowledgeWrite)
-        db.prepare(
-          "UPDATE projects SET ai_policy=json_set(ai_policy,'$.toggles.knowledgeWrite',json('false')) WHERE id=?",
-        ).run(projectId);
-      db.prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)").run(
-        chatSessionId,
-        projectId,
-      );
+        await db
+          .prepare(
+            "UPDATE projects SET ai_policy=json_set(ai_policy,'$.toggles.knowledgeWrite',json('false')) WHERE id=?",
+          )
+          .run(projectId);
+      await db
+        .prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)")
+        .run(chatSessionId, projectId);
       if (reserved)
-        db.prepare(
-          "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
-        ).run(chatMessageId, chatSessionId);
+        await db
+          .prepare(
+            "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
+          )
+          .run(chatMessageId, chatSessionId);
       const sent: AgentWireArgs[] = [];
       const entity = db.prepare(query);
       send = async (request) => {
@@ -858,7 +874,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
           );
         }
         expect(nativeWrites - writesBefore).toBe(knowledgeWrite ? 1 : 0);
-        expect(entity.all(projectId)).toEqual(
+        expect(await entity.all(projectId)).toEqual(
           committed
             ? [
                 {
@@ -891,13 +907,14 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       expect(sent).toHaveLength(2);
       const record = answer.loopResult?.toolCallRecords[0];
       expect(record?.name).toBe(name);
-      const undo = db
+      const undo = await db
         .prepare("SELECT id, entity_id FROM undo_journal WHERE project_id=?")
         .all(projectId);
       if (committed) {
         expect(record?.undoId).toEqual(expect.any(String));
+        const entityRow = await entity.get(projectId);
         expect(undo).toEqual([
-          { id: record?.undoId, entity_id: entity.get(projectId)?.id },
+          { id: record?.undoId, entity_id: entityRow?.id },
         ]);
       } else {
         expect(record?.undoId).toBeUndefined();
@@ -1188,7 +1205,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     const count =
       "SELECT count(*) AS value FROM snippets WHERE source_chat_message_id = ?";
     const saved = legacyDenials
-      ? db.prepare(count).get(chatMessageId)
+      ? await db.prepare(count).get(chatMessageId)
       : (await sql(count, [chatMessageId], "all"))[0];
     return { ended, message, snippets: saved!.value, requests, records };
   }
@@ -1278,26 +1295,29 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     ).toMatchObject({ ended: "fallback", requests: 0 });
   });
 
-  const seedProject = () => {
+  const seedProject = async () => {
     const ids = {
       projectId: randomUUID(),
       chatSessionId: randomUUID(),
       chatMessageId: randomUUID(),
       turnId: randomUUID(),
     };
-    db.prepare(
-      "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
-    ).run(ids.projectId, "Synthetic project", sampleProjectId);
-    db.prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)").run(
-      ids.chatSessionId,
-      ids.projectId,
-    );
-    db.prepare(
-      "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
-    ).run(ids.chatMessageId, ids.chatSessionId);
+    await db
+      .prepare(
+        "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+      )
+      .run(ids.projectId, "Synthetic project", sampleProjectId);
+    await db
+      .prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)")
+      .run(ids.chatSessionId, ids.projectId);
+    await db
+      .prepare(
+        "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?,?,'assistant','')",
+      )
+      .run(ids.chatMessageId, ids.chatSessionId);
     return ids;
   };
-  const runTurn = async (ids: ReturnType<typeof seedProject>) => {
+  const runTurn = async (ids: Awaited<ReturnType<typeof seedProject>>) => {
     let count = 0;
     send = async () =>
       JSON.stringify(
@@ -1382,7 +1402,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     expect([...first.events, ...second.events]).toEqual(events);
     expect(await verify(projectId)).toMatchObject({ ok: true });
   };
-  const appendOther = async (ids: ReturnType<typeof seedProject>) => {
+  const appendOther = async (ids: Awaited<ReturnType<typeof seedProject>>) => {
     const other = {
       executionId: randomUUID(),
       operationId: ids.turnId,
@@ -1400,7 +1420,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     return other;
   };
   const mixedLedger = async () => {
-    const ids = seedProject();
+    const ids = await seedProject();
     const sink = createMainAgentAuditSink({
       backend: native,
       appVersion: "0.0.0-test",
@@ -1536,7 +1556,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
 
   // Main の実行が失敗で終わった後に、同じ操作 ID の別の実行が続く記録。
   const failedThenOther = async () => {
-    const ids = seedProject();
+    const ids = await seedProject();
     const sent: AgentWireArgs[] = [];
     send = async (request) => {
       sent.push(request as AgentWireArgs);
@@ -1594,22 +1614,24 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
   });
 
   it("操作 ID を書き換えた行は、照合で見つかる", async () => {
-    const ids = seedProject();
+    const ids = await seedProject();
     await runTurn(ids);
     expect(await verify(ids.projectId)).toMatchObject({ ok: true });
     const target = (await readPage(ids.projectId)).events[2]!;
-    const write = (operationId: string) =>
-      db
-        .prepare(
-          "UPDATE ai_audit_events SET operation_id=? WHERE project_id=? AND sequence=?",
-        )
-        .run(operationId, ids.projectId, target.sequence).changes;
-    expect(write(randomUUID())).toBe(1);
+    const write = async (operationId: string) =>
+      (
+        await db
+          .prepare(
+            "UPDATE ai_audit_events SET operation_id=? WHERE project_id=? AND sequence=?",
+          )
+          .run(operationId, ids.projectId, target.sequence)
+      ).changes;
+    expect(await write(randomUUID())).toBe(1);
     expect(await verify(ids.projectId)).toMatchObject({
       ok: false,
       brokenAtSequence: target.sequence,
     });
-    expect(write(target.operationId)).toBe(1);
+    expect(await write(target.operationId)).toBe(1);
     expect(await verify(ids.projectId)).toMatchObject({ ok: true });
   });
 

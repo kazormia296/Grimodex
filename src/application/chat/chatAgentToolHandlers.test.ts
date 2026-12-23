@@ -1,4 +1,5 @@
 import { DrizzleQueryError } from "drizzle-orm/errors";
+import { AGENT_READ_FAILURE_MESSAGE } from "@/../electron/shared/agentToolFailure";
 import i18next from "i18next";
 import {
   afterEach,
@@ -325,7 +326,7 @@ describe("createChatResearchSubagentHandler", () => {
     expect(recorded.parent).toStrictEqual({ ...plain.parent, exposure: [] });
   });
 
-  it("子の search_codex で記録用の版照合だけが失敗しても hidden の ID を送らず親の露出を省く", async ({
+  it("子の search_codex で記録用の版照合だけが失敗したら親の露出を省く", async ({
     onTestFinished,
   }) => {
     const { LEGACY_CODEX_READ_CONTEXT: ctx } =
@@ -380,14 +381,18 @@ describe("createChatResearchSubagentHandler", () => {
         ],
         stopReason: "tool_use",
       });
-      const parent = await createTurn(executeReadOnlyTool)(
-        "run_research",
-        "child",
-        { task: "調査" },
-      );
+      const read = vi.fn(executeReadOnlyTool);
+      const parent = await createTurn(read)("run_research", "child", {
+        task: "調査",
+      });
       const message = send.mock.calls[1]![0].find(
         (m) => m.role === "tool_result",
       );
+      if (message?.isError) {
+        expect(read.mock.settledResults[0]!.value.summary).toBe(
+          `Error: ${i18next.t("common.error")}`,
+        );
+      }
       return { parent, message };
     }
     const plain = await research(false);
@@ -411,17 +416,13 @@ describe("createChatResearchSubagentHandler", () => {
     );
     expect(failed.parent).not.toHaveProperty("exposure");
 
-    // 記録と無関係な検索段階でも、通知時は例外の文面だけを置き換える。
     fts.mockRejectedValue(new Error("fts unavailable"));
     const unavailable = await research(false);
-    expect(unavailable.message?.content).toBe("Error: fts unavailable");
-    expect(await research(true)).toStrictEqual({
-      ...unavailable,
-      message: {
-        ...unavailable.message,
-        content: `Error: ${i18next.t("common.error")}`,
-      },
-    });
+    expect(unavailable.message?.content).toBe(
+      `Error: ${AGENT_READ_FAILURE_MESSAGE}`,
+    );
+    expect(JSON.stringify(unavailable)).not.toContain("fts unavailable");
+    expect(await research(true)).toStrictEqual(unavailable);
   });
 
   async function ftsFailure() {
@@ -436,7 +437,7 @@ describe("createChatResearchSubagentHandler", () => {
   }
 
   it.for(["search_codex", "search_scenes", "search_snippets"])(
-    "%s の fts_search が失敗したら通知時だけ親と子の結果から SQL を除く",
+    "%s の fts_search が失敗したら親と子の返答を固定の文にする",
     async (name, { onTestFinished }) => {
       const tauri = await import("@/lib/tauri");
       const { executeTool, executeReadOnlyTool } =
@@ -449,13 +450,17 @@ describe("createChatResearchSubagentHandler", () => {
       const input = { query: "test" };
       for (const notify of [false, true]) {
         gate.notify = notify;
-        const expected = `Error: ${notify ? i18next.t("common.error") : failure.message}`;
+        const expected = `Error: ${AGENT_READ_FAILURE_MESSAGE}`;
         const parent = await executeTool(name, "read", input, undefined, {
           ...(notify && { includeSourceBasis: true }),
         });
-        expect(parent.summary).toBe(expected);
+        expect(parent.summary).toBe(`Error: ${i18next.t("common.error")}`);
         const cut = formatAgentLoopToolResult(parent, 4_000, (s) => s.length);
-        expect(cut).toMatchObject({ content: expected, isError: true });
+        expect(cut.content).toBe(expected);
+        expect(cut.isError).toBe(true);
+        expect(JSON.stringify([parent, cut])).not.toMatch(
+          /hidden-id|select|params/i,
+        );
         const { createTurn, send } = setup();
         send.mockResolvedValueOnce({
           blocks: [{ type: "tool_use", name, id: "read", input }],
@@ -478,7 +483,7 @@ describe("createChatResearchSubagentHandler", () => {
   );
 
   it.for(["codex_entries", "codex_entry_phases"])(
-    "子の list_codex_tags の %s 照会失敗で次の送信に hidden の ID を渡さない",
+    "子の list_codex_tags の %s 照会失敗は次の送信で固定の文にする",
     async (table, { onTestFinished }) => {
       const tauri = await import("@/lib/tauri");
       const { executeReadOnlyTool } =
@@ -527,10 +532,13 @@ describe("createChatResearchSubagentHandler", () => {
       expect(JSON.stringify(messages)).not.toMatch(
         /hidden-id|select|params|照会失敗/i,
       );
+      expect(messages.find((m) => m.role === "tool_result")?.content).toBe(
+        `Error: ${AGENT_READ_FAILURE_MESSAGE}`,
+      );
       expect(messages).toContainEqual({
         role: "tool_result",
         toolUseId: "tags",
-        content: `Error: ${i18next.t("common.error")}`,
+        content: `Error: ${AGENT_READ_FAILURE_MESSAGE}`,
         isError: true,
       });
     },
@@ -554,7 +562,7 @@ describe("createChatResearchSubagentHandler", () => {
       failures.map((failure) => ({ name, ...failure })),
     ),
   )(
-    "記録指定なしでも通知時は親と子の例外を定型文にする（$name・$kind）",
+    "記録指定なしでも親と子の例外を固定の文にする（$name・$kind）",
     async ({ name, create }, { onTestFinished }) => {
       const { executeTool, executeReadOnlyTool } =
         await import("@/features/chat/agent/toolExecutors");
@@ -580,7 +588,6 @@ describe("createChatResearchSubagentHandler", () => {
       };
       for (const notify of [false, true]) {
         gate.notify = notify;
-        const expected = notify ? i18next.t("common.error") : failure.message;
         for (const dispatch of [executeTool, executeReadOnlyTool]) {
           const result = await dispatch(name, "read", params);
           const cut = formatAgentLoopToolResult(
@@ -588,19 +595,16 @@ describe("createChatResearchSubagentHandler", () => {
             4_000,
             (text) => text.length,
           );
-          expect(cut).toMatchObject({
-            isError: true,
-            content: `Error: ${expected}`,
-            summary: `Error: ${expected}`,
-          });
-          if (notify)
-            expect(JSON.stringify(cut)).not.toMatch(/hidden-id|select|params/i);
+          expect(cut.isError).toBe(true);
+          expect(cut.content).toBe(`Error: ${AGENT_READ_FAILURE_MESSAGE}`);
+          expect(cut.summary).toBe(`Error: ${i18next.t("common.error")}`);
+          expect(JSON.stringify(cut)).not.toMatch(/hidden-id|select|params/i);
         }
       }
     },
   );
 
-  it("list_open_foreshadows の引数の例外も通知時だけ定型文にする", async () => {
+  it("list_open_foreshadows の引数の例外は旗に依らず案内の文を返す", async () => {
     const { executeTool, executeReadOnlyTool } =
       await import("@/features/chat/agent/toolExecutors");
     for (const notify of [false, true]) {
@@ -609,16 +613,12 @@ describe("createChatResearchSubagentHandler", () => {
         const result = await dispatch("list_open_foreshadows", "read", {
           includeSettled: "true",
         });
-        expect(result.error).toBe(
-          notify
-            ? i18next.t("common.error")
-            : "includeSettled must be a boolean",
-        );
+        expect(result.error).toBe("includeSettled must be a boolean");
       }
     }
   });
 
-  it("通知時は文字列・ラップ済み・文字列化できない例外も定型文にする", async ({
+  it("文字列・ラップ済み・文字列化できない例外も固定の文にする", async ({
     onTestFinished,
   }) => {
     const { executeReadOnlyTool } =
@@ -642,9 +642,15 @@ describe("createChatResearchSubagentHandler", () => {
       state.mockImplementation(() => {
         throw failure;
       });
-      gate.notify = true;
-      const result = await executeReadOnlyTool("list_chapters", "read", {});
-      expect(result.error).toBe(i18next.t("common.error"));
+      for (const notify of [false, true]) {
+        gate.notify = notify;
+        const result = await executeReadOnlyTool("list_chapters", "read", {});
+        expect(result.error).toBe(AGENT_READ_FAILURE_MESSAGE);
+        expect(result.summary).toBe(`Error: ${i18next.t("common.error")}`);
+        expect(JSON.stringify(result)).not.toMatch(
+          /hidden-id|select|照会失敗/i,
+        );
+      }
     }
   });
 
@@ -662,7 +668,7 @@ describe("createChatResearchSubagentHandler", () => {
     expect(parent).not.toHaveProperty("exposure");
   });
 
-  it("通知時に読みなしなら空配列、子のループが失敗したら欄なし", async () => {
+  it("読みなしの露出は空配列、子のループが失敗したら欄なし", async () => {
     gate.notify = true;
     const { createTurn, send } = setup();
     const run = createTurn();
@@ -673,12 +679,14 @@ describe("createChatResearchSubagentHandler", () => {
     );
     send.mockRejectedValueOnce(new Error("送信失敗"));
     const failed = await run("run_research", "failed", task);
-    expect(failed?.error).toBe(i18next.t("common.error"));
+    expect(failed?.error).toBe(AGENT_READ_FAILURE_MESSAGE);
+    expect(failed?.summary).toBe(`Error: ${i18next.t("common.error")}`);
+    expect(JSON.stringify(failed)).not.toContain("送信失敗");
     expect(failed).not.toHaveProperty("exposure");
   });
 
   it.for(["送信", "監査保存"])(
-    "run_research 自身の%s失敗は通知時だけ親の記録と次の送信で定型文にする",
+    "run_research 自身の%s失敗は親の記録と次の送信で固定の文にする",
     async (source, { onTestFinished }) => {
       const audit = await import("@/features/ai-audit/api");
       const { sendAgentMessage } = await import("@/features/chat/chatApi");
@@ -728,8 +736,8 @@ describe("createChatResearchSubagentHandler", () => {
           callLimitMessage: "",
           tokenBudgetMessage: "",
         });
-        const error = notify ? i18next.t("common.error") : failure.message;
-        const summary = notify ? error : `Research sub-agent failed: ${error}`;
+        const error = AGENT_READ_FAILURE_MESSAGE;
+        const summary = `Error: ${i18next.t("common.error")}`;
         const result = executeTool.mock.settledResults[0]!.value;
         const messages = sendToLLM.mock.calls[1]![0];
         expect(result).toMatchObject({
@@ -746,10 +754,17 @@ describe("createChatResearchSubagentHandler", () => {
           content: `Error: ${error}`,
           isError: true,
         });
-        if (notify)
-          expect(JSON.stringify([result, messages])).not.toMatch(
-            /hidden-id|insert into|params/i,
-          );
+        expect(result.error).toBe(AGENT_READ_FAILURE_MESSAGE);
+        expect(result.summary).toBe(summary);
+        expect(messages.find((m) => m.role === "tool_result")?.content).toBe(
+          `Error: ${AGENT_READ_FAILURE_MESSAGE}`,
+        );
+        expect(JSON.stringify([result, messages])).not.toContain(
+          failure.message,
+        );
+        expect(JSON.stringify([result, messages])).not.toMatch(
+          /hidden-id|insert into|params/i,
+        );
       }
       expect(begin).toHaveBeenCalledTimes(source === "監査保存" ? 2 : 0);
     },
