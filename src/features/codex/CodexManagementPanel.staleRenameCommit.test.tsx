@@ -14,7 +14,12 @@ import { toast } from "sonner";
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { ReadingsBackfillSection } from "@/features/settings/categories/ReadingsBackfillSection";
 import { useCodexStore } from "./codexStore";
-import type { CodexEntry } from "./api";
+import { listCodexMatchTargets, type CodexEntry } from "./api";
+import {
+  clearEntryUnverified,
+  isEntryUnverified,
+  markEntryUnverified,
+} from "./entryExclusion";
 import { projectCodexWrite } from "@/features/agent-writes/codex";
 import { announceOwnWrite } from "./announceOwnWrite";
 import {
@@ -26,6 +31,7 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { readCodexPhasesForTrash } from "@/features/trash-bin/codexPhaseSnapshot";
 import { useTabStore } from "@/features/editor/tabStore";
+import { claimCenterBody } from "@/features/editor/centerBodyClaims";
 import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
 import {
   getLoadedProjectId,
@@ -562,6 +568,68 @@ it("同じ項目の選び直しでは表示中の要約の版で削除を照合�
   expect(captureCodexDeletion).not.toHaveBeenCalled();
 });
 
+it("開き直した詳細欄の要約と選び直した行を照合する", async () => {
+  const panel = await selectCurrent();
+  panel.unmount();
+  row = { ...row, summary: "開き直した要約", version: 5 };
+  await useCodexStore.getState().loadEntries();
+  await act(async () => {
+    render(<CodexManagementPanel />);
+  });
+  expect(screen.getByTestId("codex-detail-summary")).toHaveValue(row.summary);
+  row = entryRow(NEW_NAME, 6);
+  await act(() => useCodexStore.getState().loadEntries());
+  expect(await card()).toHaveTextContent("主人公");
+  await userEvent.click(await card());
+  expect(screen.getByTestId("codex-detail-summary")).toHaveValue(
+    "開き直した要約",
+  );
+  expect(useCodexStore.getState().selectedActionBase?.version).toBe(4);
+  await userEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: 4 }),
+  });
+  expect(exists).toBe(true);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+});
+
+it("中央で本文を開いている間の選び直しは選択時の版を保つ", async () => {
+  const claim = claimCenterBody("codex", ENTRY_ID);
+  try {
+    await selectCurrent();
+    row = entryRow("外の名前", 5);
+    await act(() => useCodexStore.getState().loadEntries());
+    expect(screen.getByTestId("codex-detail-name")).toHaveValue(row.name);
+    await userEvent.click(await card());
+    expect(useCodexStore.getState().selectedActionBase?.version).toBe(4);
+  } finally {
+    act(() => claim.release());
+  }
+});
+
+it("選び直した未確認の項目を一覧と照合行で再確認する", async () => {
+  await selectCurrent();
+  row = { ...row, summary: "保存した要約", version: 5 };
+  markEntryUnverified(ENTRY_ID);
+  try {
+    act(() =>
+      useCodexStore.setState({
+        entries: [{ ...row }],
+        selectedEntry: { ...row },
+      }),
+    );
+    vi.mocked(listCodexMatchTargets).mockResolvedValueOnce([{ ...row }]);
+    listEntriesMock.mockClear();
+    await userEvent.click(await card());
+    expect(listEntriesMock).toHaveBeenCalledOnce();
+    expect(isEntryUnverified(ENTRY_ID)).toBe(false);
+    expect(useCodexStore.getState().selectedActionBase?.version).toBe(4);
+  } finally {
+    clearEntryUnverified(ENTRY_ID);
+  }
+});
+
 it("名前の入力中に同じ項目を開く要求では選択時の版を保つ", async () => {
   await selectCurrent();
   const name = screen.getByTestId("codex-detail-name");
@@ -986,6 +1054,34 @@ it("改名の控えに編集中の名前と照合する版を保つ", async () =
   expect(startRename()).toHaveValue(NEW_NAME);
   expect(writes()).toHaveLength(2);
 });
+
+it.each(["未送信", "送信済み", "競合"])(
+  "改名の控えを開き直して欄を離れると未送信の名前だけを送る（%s）",
+  async (mode) => {
+    const input = await startRenameFromRow();
+    if (mode === "未送信") {
+      row = { ...listed };
+      invokeMock.mockRejectedValueOnce(new Error("保存を中断"));
+    }
+    await enterName(input, TYPED_NAME);
+    const edit = mode !== "送信済み";
+    const value = edit ? "別の入力" : TYPED_NAME;
+    if (edit) fireEvent.change(input, { target: { value } });
+    const toggle = screen.getByTestId("codex-category-group-character");
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await userEvent.click(await card());
+    const reopened = startRename();
+    expect(reopened).toHaveValue(value);
+    await act(async () => screen.getByTestId("codex-search-input").focus());
+    expect(reopened).not.toHaveFocus();
+    expect(writes()).toMatchObject([
+      { name: TYPED_NAME, baseVersion: 3 },
+      ...(edit ? [{ name: value, baseVersion: 3 }] : []),
+    ]);
+    expect(row.name).toBe(mode === "未送信" ? value : NEW_NAME);
+  },
+);
 
 it("通常の改名は一覧の名前で開き直す", async () => {
   const input = await startRenameFromRow();

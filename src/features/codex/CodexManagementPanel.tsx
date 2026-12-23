@@ -527,7 +527,7 @@ interface CodexManagementPanelProps extends SlotPanelProps {
 interface RenameTarget {
   entry: CodexEntry;
   authority: MutationAuthority;
-  draft?: { value: string; base: CodexEntry };
+  draft?: { value: string; lastAttempt: string; base: CodexEntry };
 }
 
 export function CodexManagementPanel({
@@ -644,6 +644,7 @@ export function CodexManagementPanel({
     ensureEntriesLoaded();
   }, [ensureEntriesLoaded]);
 
+  const matchesDetail = useRef<((row: CodexEntry) => boolean) | null>(null);
   const handleSelectEntry = useCallback(
     (entry: CodexEntry, tab?: string) => {
       if (tab !== undefined) setActiveDetailTab(tab);
@@ -655,12 +656,16 @@ export function CodexManagementPanel({
         base.projectId === entry.projectId &&
         base.version !== entry.version
       ) {
-        // 同じ項目の詳細欄は名前に追従し、要約などは手元の値を保つ。
-        const name = containerRef.current?.querySelector<HTMLTextAreaElement>(
-          '[data-testid="codex-detail-name"]',
-        )?.value;
-        const { version, updatedAt } = entry;
-        if (!shallow({ ...base, name, version, updatedAt }, entry)) return;
+        if (isEntryUnverified(entry.id)) {
+          void useCodexStore.getState().loadEntries({ afterWrite: () => true });
+          return;
+        }
+        const { name, version, updatedAt } = entry;
+        if (
+          !shallow({ ...base, name, version, updatedAt }, entry) ||
+          !matchesDetail.current?.(entry)
+        )
+          return;
       }
       setSelectedEntry(entry);
     },
@@ -1057,7 +1062,7 @@ export function CodexManagementPanel({
         if (!outcome.persisted) {
           failedRename.current = {
             ...renameTarget,
-            draft: { value, base: seen },
+            draft: { value, lastAttempt: value, base: seen },
           };
           return;
         }
@@ -1232,7 +1237,7 @@ export function CodexManagementPanel({
     rename: renameTarget
       ? {
           id: renameTarget.entry.id,
-          draft: renameTarget.draft?.value,
+          draft: renameTarget.draft,
           commit: handleRenameCommit,
           close: closeRename,
         }
@@ -1276,6 +1281,7 @@ export function CodexManagementPanel({
   const detailPanelContent = selectedEntry ? (
     <CodexDetailContent
       key={selectedEntry.id}
+      matchesDetail={matchesDetail}
       center={detailCenter}
       onCenterReady={handleCenterReady}
       entry={selectedEntry}

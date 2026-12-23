@@ -94,7 +94,7 @@ export function EntryCardBody({
 
 export interface EntryRename {
   id: string;
-  draft?: string;
+  draft?: { value: string; lastAttempt: string };
   commit: (name: string) => Promise<void>;
   close: (discard: boolean, value?: string) => void;
 }
@@ -122,8 +122,8 @@ export function EntryCard({
   const readRenameValue = useEffectEvent(() => renameValue);
   useLayoutEffect(() => {
     if (!close) return;
-    setRenameValue(draft ?? entry.name);
-    lastAttempt.current = draft;
+    setRenameValue(draft?.value ?? entry.name);
+    lastAttempt.current = draft?.lastAttempt;
     return () => close(false, readRenameValue());
   }, [close, draft, entry.name]);
 
