@@ -1366,18 +1366,19 @@ export function EditorPane({
       // ときは送らない）。
       // 別のインライン AI が進行中なら、送らずに注意喚起だけ出す（generate の従来の通知）。
       if (requestAttentionIfInlineAiBusy()) return;
+      const build = () =>
+        buildInlineAiContextForPane({
+          editor: ed,
+          nodeId,
+          documentKey: loadedDocumentKeyRef.current,
+        });
       sendWhenFresh({
         onAbandon: requestInlineAiAttention,
         capture: () => ({
           ...captureEditorSendSnapshot(ed),
           projectionKey: inputProjectionKeyRef.current,
         }),
-        build: () =>
-          buildInlineAiContextForPane({
-            editor: ed,
-            nodeId,
-            documentKey: loadedDocumentKeyRef.current,
-          }),
+        build,
         isFresh: (snapshot) =>
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
@@ -1387,7 +1388,11 @@ export function EditorPane({
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
           inputProjectionKeyRef.current === snapshot.projectionKey,
-        run: (context) => generate(cmd, context),
+        run: (context) =>
+          generate(cmd, context, undefined, {
+            projectId: useTreeStore.getState().projectId,
+            build,
+          }),
       });
     },
     [dbNativeEditor, nodeId, generate],
@@ -1569,19 +1574,20 @@ export function EditorPane({
       // 変わっていたら今の状態で 1 回だけ作り直す（別の文書へ移ったときは送らない）。
       // 別のインライン AI が進行中なら、送らずに注意喚起だけ出す（generate の従来の通知）。
       if (requestAttentionIfInlineAiBusy()) return;
+      const build = () =>
+        buildInlineAiContextForPane({
+          editor,
+          nodeId,
+          documentKey: loadedDocumentKeyRef.current,
+          arg: prompt || undefined,
+        });
       sendWhenFresh({
         onAbandon: requestInlineAiAttention,
         capture: () => ({
           ...captureEditorSendSnapshot(editor),
           projectionKey: inputProjectionKeyRef.current,
         }),
-        build: () =>
-          buildInlineAiContextForPane({
-            editor,
-            nodeId,
-            documentKey: loadedDocumentKeyRef.current,
-            arg: prompt || undefined,
-          }),
+        build,
         isFresh: (snapshot) =>
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
@@ -1591,7 +1597,11 @@ export function EditorPane({
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
           inputProjectionKeyRef.current === snapshot.projectionKey,
-        run: (context) => generate(command, context),
+        run: (context) =>
+          generate(command, context, undefined, {
+            projectId: useTreeStore.getState().projectId,
+            build,
+          }),
       });
     },
     [editor, generate, nodeId],

@@ -79,6 +79,10 @@ import {
 } from "./generatedInsertCursor";
 
 const SAVE_TIMEOUT_MS = 10_000;
+type InlineAiRebuild = {
+  projectId: string | null;
+  build: () => Promise<InlineAiContext>;
+};
 type SplitPriority = {
   waiting(): boolean;
   shown(): boolean;
@@ -305,6 +309,7 @@ export function useInlineAiDiff(
     projectionKey: string | null;
     sessionId: string;
     splitSnapshot?: EditorSendSnapshot;
+    rebuild?: InlineAiRebuild;
     /** Full prompt sent to the model, captured on a successful generation so
      * the process-disclosure export can show it. Set after generateInlineAi
      * resolves; absent on abort/error. */
@@ -382,6 +387,7 @@ export function useInlineAiDiff(
       command: InlineAiCommand,
       context: InlineAiContext,
       retrySnapshot?: EditorSendSnapshot,
+      rebuild?: InlineAiRebuild,
     ) => {
       if (!editor || editor.isDestroyed || currentEditor.current !== editor)
         return;
@@ -454,6 +460,7 @@ export function useInlineAiDiff(
           projectionKey,
           sessionId,
           splitSnapshot,
+          rebuild,
         };
         return useInlineAiStore.getState().startGeneration({
           commandId: command.id,
@@ -1015,7 +1022,12 @@ export function useInlineAiDiff(
         if (splitRetry) notifySplitInlineAiFailure("busy");
         return;
       }
-      void generate(lastCall.command, lastCall.context, lastCall.splitSnapshot);
+      void generate(
+        lastCall.command,
+        lastCall.context,
+        lastCall.splitSnapshot,
+        lastCall.rebuild,
+      );
     }, 50);
   }, [editor, generate, projection, reject, splitSceneKey]);
 
