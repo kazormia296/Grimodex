@@ -598,12 +598,17 @@ export async function buildMultiPayload(
             ? META_STRUCTURE_PROMPT_VERSION
             : INTRA_CONSISTENCY_PROMPT_VERSION;
 
+  const codexPerScene =
+    effectType === "consistency"
+      ? scenes.map((s) => JSON.parse(s.codex_payload_json) as unknown)
+      : undefined;
   const inputHash = await computeInputHash({
     promptVersion,
     model,
     effectType,
     provider: route?.provider,
     endpointId: route?.endpointId,
+    ...(effectType === "consistency" ? { codex: codexPerScene } : {}),
     scene: scenes.map((s) => normalizeText(s.scene_text)).join("|"),
     scope: `${scopeType}:${scopeTargetId ?? "all"}${kouetsuScopeSuffix(customInstruction)}`,
   });
