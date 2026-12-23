@@ -979,7 +979,7 @@ it.each([false, true])(
 it.each([
   [
     first,
-    "本文の保存を確認できず、この提案は表示しませんでした。場面を開き直すと表示されることがあります。",
+    "本文の保存を確認できず、この提案は表示を見送りました。場面を開き直すと表示される場合があります。",
     "This suggestion wasn't shown because the text couldn't be confirmed as saved. It may appear again when you reopen the scene.",
   ],
   [
