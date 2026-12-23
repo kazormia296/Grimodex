@@ -19,12 +19,8 @@ export function recountAgentLoopState(input: {
   readonly limitNoticeSend: number | null;
 }): AgentLoopRuleState {
   const { steps, limits, tokensUsed, limitNoticeSend } = input;
-  // 保存値にキーがない場合だけ、従来どおり undefined を引き継ぐ。
-  if (
-    "tokensUsed" in input &&
-    (!Number.isInteger(tokensUsed) || tokensUsed < 0)
-  )
-    throw invalidHistory();
+  // 欠けも断る。段がまだ無い回の 0 は、呼び手が渡す。
+  if (!Number.isInteger(tokensUsed) || tokensUsed < 0) throw invalidHistory();
   if (
     limitNoticeSend !== null &&
     (!Number.isInteger(limitNoticeSend) ||

@@ -135,10 +135,11 @@ describe("recountAgentLoopState", () => {
     },
   );
 
-  it("tokensUsed が欠けていると従来どおり undefined を返す", () => {
+  it("tokensUsed が欠けていると拒否する", () => {
     // @ts-expect-error 保存値に必須キーがない場合を再現する
-    const state = recountAgentLoopState(history);
-    expect(state).toHaveProperty("tokensUsed", undefined);
+    expect(() => recountAgentLoopState(history)).toThrow(
+      "MASTRA_MEMORY_REENTRY_HISTORY_INVALID",
+    );
   });
 
   it.each([0, 7, limits.tokenBudget + 1, Number.MAX_SAFE_INTEGER + 1])(
