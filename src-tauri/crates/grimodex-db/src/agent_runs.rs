@@ -19,9 +19,12 @@ use crate::Database;
 mod commit_evidence;
 mod mastra_steps;
 pub use commit_evidence::{read_tool_commit_evidence, ToolCommitEvidence};
+#[cfg(any(test, feature = "native-current-human-capture"))]
+pub(crate) use mastra_steps::record_written_message;
 pub use mastra_steps::{
-    persist_mastra_step, read_mastra_step, MastraStepCall, MastraStepRead, MastraStepReceipt,
-    MastraStepWrite,
+    close_mastra_step, fill_mastra_step, open_mastra_step, persist_mastra_step, read_mastra_step,
+    read_open_mastra_step, MastraStepCall, MastraStepFill, MastraStepOpen, MastraStepRead,
+    MastraStepReceipt, MastraStepWrite,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,11 +259,26 @@ pub fn start_run_with_checkpoint(
     checkpoint: &Value,
     digest: &str,
 ) -> Result<RunState> {
+    start_checkpoint_with_routes(db, run, checkpoint, digest, &ResumeRoutes::Released)
+}
+
+fn start_checkpoint_with_routes(
+    db: &Database,
+    run: &RunStart<'_>,
+    checkpoint: &Value,
+    digest: &str,
+    routes: &ResumeRoutes,
+) -> Result<RunState> {
     immediate(db, |tx| {
-        ensure!(!run.mastra_memory_turn, "AGENT_RUN_CHECKPOINT_INVALID");
+        if run.mastra_memory_turn {
+            let write = mastra_steps::prepare_origin(run, checkpoint, digest)?;
+            let state = start_run_in_tx(tx, run, routes)?;
+            write(tx)?;
+            return Ok(state);
+        }
         let write =
             prepare_checkpoint_write(run.run_id, run.execution_owner, 1, checkpoint, digest)?;
-        let state = start_run_in_tx(tx, run, &ResumeRoutes::Released)?;
+        let state = start_run_in_tx(tx, run, routes)?;
         write(tx)?;
         Ok(state)
     })

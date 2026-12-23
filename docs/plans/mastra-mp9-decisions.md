@@ -26,6 +26,10 @@
 - **DR-MP9-8 embedding。** M turn は Mastra の `mastra_memory_vectors` を使い、旧 `chat_message_chunks` との二重 embedding を直ちに止める案。作者には M turn の semantic recall が Mastra の索引から返る。legacy の旧索引は MP-14 まで保持する。M turn が Mastra vectors のみを使う契約は第 7 節で確認する。
 - **DR-MP9-9 A3 durable AgentRun との保存合意（2026-11-27）。** (1) 旗 M の turn では tool の呼び出しと結果を段ごとに `mastra_message_parts` に本文付きで保存する（問 14 の承認）。A3 checkpoint は MP-9 message への参照と未解決 1 件だけを持ち、本文を重複保持しない（DR-A3-8）。(2) 各 tool 結果には、場面 revision や Codex 版など、読み取り元 source の印を parts に持たせる。値は read core が返す版を使い、設計は実装 PR で決める。(3) 段ごとの本文は Run 終端まで残し、終端時に MP-8 の DR-MP8-4 と同じ digest に置き換える。完了 turn の本文は残さず、A3 port の終端記録から置き換えを呼べる口を設け、Mastra 経路は owner が呼ぶ。(4) backup、復元前退避、migration 前 snapshot では未完了 Run の途中段本文を空にする（問 19・21、A3 脅威モデル確定）。grimodex-db の backup 写し処理で行い、復元された中断 Run は続行不可とする。(5) 実 Mastra の保存回数（計画 R-2、1〜8 回は未確認）と各段が確実に残ることを試験で確かめる。MP-9 と再入の実証までは A3 が Mastra Run を `resumable=false` で記録する。
 
+  - **2026-12-23 改訂。** (1) の「参照と未解決 1 件だけ」を改める。旗 M は閉じたまま、`agent_runs.checkpoint` に開始時の起点（依頼文・active/effective の場面 ID・言語・tokenBudget/maxToolCalls/maxUserQuestions・injectedItems）と段ごとの数（tokensUsed・limitNoticeSend）を併合する。段には順序付きの文・考え（content/summary/signature）・呼び出し ID、道具名・引数・結果・sourceBasis・exposure を残す。読んだ項目は ID と版・適用 phase の ID と版・released だけ。終端で checkpoint と応答を消し、引数・結果は digest にする。写しには checkpoint も未終了回の段も残さない。
+  - `writtenMessageIds` は記憶が実行中に新規作成した会話行を後で消すためだけの ID。checkpoint と同じ寿命で、終端・写し・会話や作品の削除で消える。
+  - 呼び手の PR で `electron/main/agentRunInterrupted.ts:221` を直す。開始時の起点だけでなく、起点なしで既存の記憶保存が ID を控えた時にも、段 0 で checkpoint が非 NULL になり得る。
+
 ## 4. owner／lifecycle（案）
 
 | 対象                                                    | owner                                                   | 終了・失敗                                                                                                                                    |
