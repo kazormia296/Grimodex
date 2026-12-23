@@ -1,0 +1,569 @@
+// @vitest-environment happy-dom
+import { createElement } from "react";
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  screen,
+} from "@testing-library/react";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { createInlineAbDispatcher } from "@/features/ab-test/abDispatchers";
+import type { AbDispatcher, AbMessage } from "@/features/ab-test/abHarness";
+import { useAbComparison } from "@/features/ab-test/useAbComparison";
+import * as audit from "@/features/ai-audit/api";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import { useAiSettingsStore } from "@/features/chat/store";
+import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { useCodexStore } from "@/features/codex/codexStore";
+import {
+  beginEntryExclusion,
+  clearEntryUnverified,
+  markEntryUnverified,
+} from "@/features/codex/entryExclusion";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import {
+  beginPhaseExclusion,
+  clearPhaseUnverified,
+  markPhaseUnverified,
+} from "@/features/codex/phaseExclusion";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useTreeStore } from "@/features/tree/treeStore";
+import i18next from "@/lib/i18n";
+import { invoke } from "@/lib/tauri";
+import { makeNodeData } from "@/test-utils/nodeFixture";
+import { seedWritableProject } from "@/test-utils/writableProject";
+import { buildAbMessages } from "./abSubmit";
+import { generateInlineAi } from "./inlineAiApi";
+import { buildInlineAiContextForSend } from "./inlineAiContext";
+import {
+  bindInlineAiPrompt,
+  InlineAiPhaseBodyBlockedError,
+} from "./inlineAiPhaseBody";
+import { useInlineAiStore } from "./inlineAiStore";
+import { InlineAIToolbar } from "./InlineAIToolbar";
+import { streamInlineAiText } from "./inlineAiTransport";
+import type { InlineAiContext } from "./inlineAiTypes";
+import { sendWhenFresh } from "./sendWhenFresh";
+import { useInlineAiDiff } from "./useInlineAiDiff";
+
+vi.mock("@/lib/tauri", { spy: true });
+vi.mock("@/features/project/api", () => ({
+  getProject: async () => ({ language: "ja" }),
+}));
+vi.mock("@/features/tree/api", () => ({
+  getNode: async () => ({ nodeType: "scene" }),
+}));
+vi.mock("@/features/ab-test/api", () => ({
+  createAbRun: async () => ({ id: "run" }),
+}));
+vi.mock("@/db/client", () => ({
+  db: { select: () => ({ from: () => ({ where: readRows }) }) },
+}));
+vi.mock("@/features/codex/phaseApi", () => ({
+  listPhasesByEntryIds: () => readPhases(),
+}));
+vi.mock("@/features/ai-audit/api", () => ({
+  snapshotAiAuditWorkspacePath: () => "/test.gdx",
+  beginAiAuditExecutionInWorkspace: vi.fn(),
+  cacheHitAiAuditExecution: vi.fn(),
+  beginAiAuditExecution: vi.fn(async (input) => ({
+    ...input,
+    expectedWorkspacePath: "/test.gdx",
+    operationId: "operation",
+    executionId: crypto.randomUUID(),
+    parentExecutionId: null,
+    startedAt: 1,
+  })),
+  markAiAuditDispatched: vi.fn(),
+  recordAiAuditPartials: vi.fn(),
+  completeAiAuditExecution: vi.fn(),
+  cancelAiAuditExecution: vi.fn(),
+  failAiAuditExecution: vi.fn(),
+}));
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
+
+const kagari = {
+  id: "sample-kagari",
+  name: "試見カガリ",
+  summary: "SAMPLE-7F3A 灯台の鍵を持つ",
+};
+const minato = {
+  id: "sample-minato",
+  name: "試見ミナト",
+  summary: "SAMPLE-KEEP-1B2C 港の案内役",
+};
+const key = { kind: "tree", id: "scene-1", storage: "database" } as const;
+const command = {
+  id: "continue",
+  label: "続ける",
+  description: "",
+  mode: "insert",
+  needsSelection: false,
+} as const;
+const phase = {
+  id: "phase",
+  entryId: kagari.id,
+  anchorNodeId: key.id,
+  label: "岬",
+  summaryOverride: null,
+  contentOverride: null,
+  contextModeOverride: null,
+  version: 0,
+  createdAt: "2026-01-01",
+  updatedAt: "2026-01-01",
+};
+let editor: Editor;
+let rows: (typeof kagari & { contextMode: string })[];
+let phases: CodexEntryPhase[];
+const readRows = vi.fn(async () => rows);
+const readPhases = vi.fn(async () => phases);
+const sent: string[] = [];
+const listeners = new Map<string, (payload: unknown) => void>();
+const listen = vi.fn((event: string, handler: (payload: unknown) => void) => {
+  listeners.set(event, handler);
+  return () => listeners.delete(event);
+});
+let busy: Promise<void>;
+const release: (() => void)[] = [];
+
+function updateStore() {
+  useCodexStore.setState({
+    completionTargets: rows.map((row) => ({
+      ...row,
+      type: "character",
+      aliases: null,
+      excludedAliases: null,
+    })),
+  });
+  usePhaseStore.setState({ phasesByEntry: { [kagari.id]: phases } });
+}
+
+function buildBeforeChange(mode: string) {
+  if (mode === "Phase") {
+    // 基本設定が非公開で、この場面の Phase だけが要約を公開している。
+    rows[0].contextMode = "hidden";
+    phases = [
+      {
+        ...phase,
+        contextModeOverride: "mentioned",
+        summaryOverride: kagari.summary,
+      },
+    ];
+    updateStore();
+  }
+  return build();
+}
+
+function exclude(mode: string) {
+  if (mode === "Phase") phases = [{ ...phase, contextModeOverride: "hidden" }];
+  else rows[0] = { ...kagari, contextMode: "hidden" };
+  if (mode !== "DB") updateStore();
+}
+
+function build(codexEntries = [kagari, minato]) {
+  return buildInlineAiContextForSend({
+    editor,
+    documentKey: key,
+    projectTitle: "作品",
+    sceneTitle: "岬",
+    matchedCodexIds: codexEntries.map(({ id }) => id),
+    codexEntries,
+    projectId: "project",
+    sceneId: key.id,
+  });
+}
+
+const generate = (context: InlineAiContext) =>
+  generateInlineAi(command, context, vi.fn(), undefined, "ja", key);
+const messages = (context: InlineAiContext) =>
+  bindInlineAiPrompt(buildAbMessages(command, context, "ja"), key);
+const failure = () => ({
+  ok: false,
+  error: i18next.t("abTest.buildPromptFailed"),
+});
+const dispatch = createInlineAbDispatcher("project");
+const slot = (input: AbMessage[], slotIndex = 0) =>
+  dispatch(
+    input,
+    {},
+    {
+      projectId: "project",
+      expectedWorkspacePath: "/test.gdx",
+      operationId: "operation",
+      slotIndex,
+      configFingerprint: String(slotIndex),
+    },
+  );
+
+function expectBlocked(started = false) {
+  expect(sent.map((text) => text.includes(kagari.summary))).toEqual([]);
+  expect(audit.beginAiAuditExecution).toHaveBeenCalledTimes(+started);
+  expect(audit.cancelAiAuditExecution).toHaveBeenCalledTimes(+started);
+  expect(audit.completeAiAuditExecution).not.toHaveBeenCalled();
+  expect(audit.failAiAuditExecution).not.toHaveBeenCalled();
+  expect(listen).toHaveBeenCalledTimes(started ? 3 : 0);
+  expect(listeners.size).toBe(0);
+  expect(recordAiUsage).not.toHaveBeenCalled();
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  sent.length = 0;
+  rows = [kagari, minato].map((entry) => ({
+    ...entry,
+    contextMode: "mentioned",
+  }));
+  phases = [];
+  updateStore();
+  usePhaseStore.getState().recomputeSceneOrder([makeNodeData({ id: key.id })]);
+  useTreeStore.setState({ projectId: "project" });
+  publishCurrentProjectId("project");
+  seedWritableProject();
+  useAiSettingsStore.setState({
+    settings: {
+      ...DEFAULT_AI_SETTINGS,
+      provider: "openrouter",
+      model: "gpt-5.6",
+    },
+  });
+  editor = new Editor({
+    extensions: [StarterKit],
+    content: "<p>岬の灯台に霧が出た。</p>",
+  });
+  vi.stubGlobal("grimodex", {
+    shell: "electron",
+    listen,
+    async invoke(
+      cmd: string,
+      args: { streamId: string; messages: AbMessage[] },
+    ) {
+      if (cmd === "busy_mutation") await busy;
+      if (cmd === "send_inline_ai_stream") {
+        sent.push(args.messages.map(({ content }) => content).join("\n"));
+        const { streamId } = args;
+        listeners.get("inline-ai:stream-chunk")?.({
+          streamId,
+          delta: "生成文",
+          block_type: "text",
+        });
+        listeners.get("inline-ai:stream-done")?.({
+          streamId,
+          stop_reason: "end_turn",
+        });
+      }
+      return { ok: true, value: undefined };
+    },
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+  editor.destroy();
+  useInlineAiStore.getState().reset();
+  release.splice(0).forEach((end) => end());
+  clearEntryUnverified(kagari.id);
+  clearPhaseUnverified(phase.id);
+  readRows.mockReset();
+  listeners.clear();
+  publishCurrentProjectId(null);
+  usePhaseStore.setState(usePhaseStore.getInitialState());
+  useCodexStore.setState({ completionTargets: [] });
+  vi.unstubAllGlobals();
+});
+
+it.each(["基本設定", "Phase", "DB", "編集", "除外の解除"])(
+  "再試行は送る時点の公開の設定で扱う（%s）",
+  async (mode) => {
+    const projection = {
+      keyRef: { current: "scene" },
+      readyRef: { current: true },
+      documentKeyRef: { current: key },
+    };
+    const { result } = renderHook(() =>
+      useInlineAiDiff(editor, null, projection),
+    );
+    const context = await buildBeforeChange(mode);
+    await act(() => result.current.generate(command, context));
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+    expect(sent).toHaveLength(1);
+    expect(sent.pop()).toContain(kagari.summary);
+    vi.clearAllMocks();
+    if (mode === "編集") {
+      rows[0] = {
+        ...kagari,
+        name: "カガリ",
+        summary: "鍵",
+        contextMode: "always",
+      };
+      updateStore();
+    } else {
+      exclude(mode);
+      if (mode === "除外の解除") {
+        rows[0].contextMode = "mentioned";
+        updateStore();
+      }
+    }
+    vi.useFakeTimers();
+    await act(async () => {
+      await result.current.retry();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    vi.useRealTimers();
+    await vi.waitFor(() =>
+      expect(useInlineAiStore.getState().status).toMatch(/^(diffShown|error)$/),
+    );
+    if (mode === "編集" || mode === "除外の解除") {
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain(kagari.summary);
+      return;
+    }
+    expectBlocked();
+    render(
+      createElement(InlineAIToolbar, {
+        editor,
+        isOwner: true,
+        anchorRef: { current: document.body },
+        onAccept: vi.fn(),
+        onReject: vi.fn(),
+        onRetry: vi.fn(),
+      }),
+    );
+    expect(screen.getByText(i18next.t("inlineAi.generateFailed"))).toBeTruthy();
+  },
+);
+
+it.each(["基本設定", "Phase"])(
+  "本文の比較の各枠は公開の設定で扱う（%s）",
+  async (mode) => {
+    const input = messages(await buildBeforeChange(mode));
+    expect(input.some(({ content }) => content.includes(kagari.summary))).toBe(
+      true,
+    );
+    exclude(mode);
+    const results = [await slot(input), await slot(input, 1)];
+    expectBlocked();
+    expect(results).toEqual([failure(), failure()]);
+  },
+);
+
+it.each(["表示中", "閉じた後"])(
+  "本文の比較の次の枠と再実行（%s）",
+  async (mode) => {
+    const input = messages(await build());
+    const send = vi.fn<AbDispatcher>(async (...args) => {
+      const result = await dispatch(...args);
+      if (args[2].slotIndex === 0) {
+        if (mode === "閉じた後") hook.unmount();
+        exclude("DB");
+      }
+      return result;
+    });
+    const hook = renderHook(() =>
+      useAbComparison({
+        surface: "inline",
+        projectId: "project",
+        dispatch: send,
+      }),
+    );
+    await act(async () => {
+      await hook.result.current.run({ messages: input }, [
+        { id: "first", config: {} },
+        { id: "second", config: { promptVariant: "追記" } },
+      ]);
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0].at(-1)?.content).toBe("追記");
+    expect(sent[0]).toContain(kagari.summary);
+    const rerun = await slot(input);
+    expect(sent).toHaveLength(1);
+    expect(await send.mock.results[1].value).toEqual(failure());
+    expect(rerun).toEqual(failure());
+    expect(audit.beginAiAuditExecution).toHaveBeenCalledOnce();
+    expect(audit.cancelAiAuditExecution).not.toHaveBeenCalled();
+    expect(listen).toHaveBeenCalledTimes(3);
+    expect(listeners.size).toBe(0);
+    expect(recordAiUsage).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["読込失敗", "行なし", "不明な値", "作品切替", "読込中の設定変更"])(
+  "送信時の項目の照合（%s）",
+  async (mode) => {
+    const context = await build();
+    readRows.mockImplementationOnce(async () => {
+      if (mode === "読込失敗") throw new Error("read");
+      if (mode === "行なし") return rows.slice(1);
+      if (mode === "不明な値") rows[0].contextMode = "unknown";
+      if (mode === "作品切替")
+        usePhaseStore.setState((s) => ({ projectEpoch: s.projectEpoch + 1 }));
+      const snapshot = rows.slice();
+      if (mode === "読込中の設定変更") exclude("基本設定");
+      return snapshot;
+    });
+    const result = await generate(context).catch((error: Error) => error);
+    expectBlocked();
+    expect(result).toEqual(new Error(failure().error));
+  },
+);
+
+it.each(["項目の保存中", "Phase の保存中", "項目の未確認", "Phase の未確認"])(
+  "項目と Phase の保存状態を照合する（%s）",
+  async (mode) => {
+    phases = [phase];
+    updateStore();
+    const context = await build();
+    if (mode === "項目の保存中") release.push(beginEntryExclusion(kagari.id));
+    if (mode === "Phase の保存中") release.push(beginPhaseExclusion(phase.id));
+    if (mode === "項目の未確認") markEntryUnverified(kagari.id);
+    if (mode === "Phase の未確認") markPhaseUnverified(phase.id);
+    const result = await slot(messages(context));
+    expectBlocked();
+    expect(result).toEqual(failure());
+  },
+);
+
+it.each([
+  ["監査", "基本設定"],
+  ["監査", "保存中"],
+  ["IPC", "Phase"],
+  ["IPC", "保存中"],
+])("%s 待ちの公開の設定を送出時に扱う（%s）", async (stage, change) => {
+  const context = await build();
+  let resume!: () => void;
+  busy = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const pending =
+    stage === "IPC"
+      ? Array.from({ length: 4 }, () => invoke("busy_mutation"))
+      : [];
+  if (stage === "監査")
+    vi.mocked(audit.markAiAuditDispatched).mockReturnValueOnce(busy);
+  const result = generateInlineAi(command, context, vi.fn()).catch(
+    (error: Error) => error,
+  );
+  try {
+    if (stage === "監査") {
+      await vi.waitFor(() =>
+        expect(audit.markAiAuditDispatched).toHaveBeenCalledOnce(),
+      );
+    } else {
+      await vi.waitFor(() =>
+        expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+          "send_inline_ai_stream",
+        ),
+      );
+    }
+    if (change === "保存中") release.push(beginEntryExclusion(kagari.id));
+    else exclude(change);
+    expect(sent).toHaveLength(0);
+  } finally {
+    resume();
+    await Promise.all(pending);
+  }
+  expect(await result).not.toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+  expectBlocked(true);
+  expect(await result).toEqual(new Error(failure().error));
+});
+
+it("Phase で公開した要約は平文が同じ時に送る", async () => {
+  const context = await build();
+  exclude("基本設定");
+  phases = [
+    { ...phase, contextModeOverride: "mentioned", summaryOverride: "別の文" },
+  ];
+  updateStore();
+  const result = await slot(messages(context));
+  expectBlocked();
+  expect(result).toEqual(failure());
+  phases[0].summaryOverride = ` ${kagari.summary} `;
+  expect(await slot(messages(context))).toMatchObject({ ok: true });
+  expect(sent).toHaveLength(1);
+});
+
+it.each(["生成", "比較"])(
+  "要約の控えのない要求を判別する（%s）",
+  async (path) => {
+    const context = { ...(await build()) };
+    if (path === "生成")
+      await expect(generate(context)).rejects.toThrow(failure().error);
+    else expect(await slot(messages(context))).toEqual(failure());
+    expectBlocked();
+  },
+);
+
+it("公開のままなら生成と比較で同じ文を一度ずつ送る", async () => {
+  const context = await build();
+  await generate(context);
+  expect(await slot(messages(context))).toMatchObject({ ok: true });
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toBe(sent[1]);
+  expect(sent[0]).toContain(kagari.summary);
+  expect(sent[0]).toContain(minato.summary);
+});
+
+it.each(["行なし", "ビート"])(
+  "要約を読まずに一度だけ送る（%s）",
+  async (path) => {
+    if (path === "行なし") await generate(await build([]));
+    else
+      await streamInlineAiText([{ role: "user", content: "岬" }], {
+        auditPathId: "beat_alternative",
+      });
+    expect(readRows).not.toHaveBeenCalled();
+    expect(readPhases).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(1);
+  },
+);
+
+it("作り直した要求はその時点の項目で組み立てる", async () => {
+  let attempt = 0;
+  const context = await new Promise<InlineAiContext>((resolve) =>
+    sendWhenFresh({
+      capture: () => ++attempt,
+      build: (n) => build([n === 1 ? kagari : minato]),
+      isFresh: (n) => n === 2,
+      run: resolve,
+    }),
+  );
+  exclude("基本設定");
+  await generate(context);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).not.toContain(kagari.summary);
+  expect(sent[0]).toContain(minato.summary);
+});
+
+it("送信中に設定のない Phase が読み込まれても一度だけ送る", async () => {
+  usePhaseStore.setState({ phasesByEntry: {} });
+  vi.mocked(audit.markAiAuditDispatched).mockImplementationOnce(async () => {
+    phases = [phase];
+    rows[0] = {
+      ...kagari,
+      name: "カガリ",
+      summary: "鍵",
+      contextMode: "always",
+    };
+    updateStore();
+  });
+  await generate(await build());
+  expect(sent).toHaveLength(1);
+});
+
+it.each([" ", "字".repeat(3000)])(
+  "要約の行を出した項目だけを扱う（%#）",
+  async (summary) => {
+    const context = await build([minato, { ...kagari, summary }]);
+    exclude("基本設定");
+    await generate(context);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain(minato.summary);
+    expect(sent[0]).not.toContain(kagari.name);
+  },
+);

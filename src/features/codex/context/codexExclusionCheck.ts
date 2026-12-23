@@ -1,0 +1,73 @@
+import i18next from "@/lib/i18n";
+import { useCodexStore } from "../codexStore";
+import { isEntryExclusionPending, isEntryUnverified } from "../entryExclusion";
+import { isPhaseExclusionPending, isPhaseUnverified } from "../phaseExclusion";
+import { usePhaseStore } from "../phaseStore";
+import { readAiPhaseModeValue } from "./aiPhaseResolution";
+import { visibleCodexForAi } from "./codexHiddenFromAi";
+import type { CodexSummarySources } from "./codexSummaryLines";
+import { isCodexContextModeHiddenFromAi } from "./codexVisibilityPolicy";
+
+/** 公開の設定だけを比較する。ID の指定がない場合は読込済みの全項目が対象。 */
+export function codexSettingsStamp(ids?: readonly string[]): string | null {
+  const state = usePhaseStore.getState();
+  const modes = new Map(
+    useCodexStore
+      .getState()
+      .completionTargets.map(({ id, contextMode }) => [id, contextMode]),
+  );
+  const targets =
+    ids ??
+    [...new Set([...modes.keys(), ...Object.keys(state.phasesByEntry)])].sort();
+  const entries = [];
+  for (const id of targets) {
+    if (isEntryExclusionPending(id) || isEntryUnverified(id)) return null;
+    const overrides = [];
+    for (const phase of state.phasesByEntry[id] ?? []) {
+      if (isPhaseExclusionPending(phase.id) || isPhaseUnverified(phase.id))
+        return null;
+      if (phase.contextModeOverride != null) {
+        overrides.push([
+          phase.id,
+          phase.contextModeOverride,
+          phase.anchorNodeId,
+        ] as const);
+      }
+    }
+    if (!modes.has(id) && !overrides.length) continue;
+    overrides.sort(([a], [b]) => a.localeCompare(b));
+    const mode = modes.get(id);
+    entries.push([
+      id,
+      mode == null ? null : isCodexContextModeHiddenFromAi(mode),
+      overrides,
+    ]);
+  }
+  return JSON.stringify([
+    state.projectEpoch,
+    readAiPhaseModeValue(state),
+    entries,
+  ]);
+}
+
+export async function confirmCodexSummaries({
+  summaries,
+  projectId,
+  sceneId,
+}: CodexSummarySources) {
+  const ids = [...summaries.keys()];
+  const before = codexSettingsStamp(ids);
+  const now = await visibleCodexForAi(ids, { projectId, sceneId });
+  const visible = new Set(now.ids);
+  const unchanged = () => before !== null && codexSettingsStamp(ids) === before;
+  // 基本設定が非公開で Phase が公開の場合は、その Phase の要約だけを使える。
+  const allowed = ids.every(
+    (id) =>
+      visible.has(id) &&
+      (!now.summaries.has(id) ||
+        (now.summaries.get(id) ?? "").trim() === summaries.get(id)),
+  );
+  if (!allowed || !unchanged())
+    throw new Error(i18next.t("abTest.buildPromptFailed"));
+  return unchanged;
+}

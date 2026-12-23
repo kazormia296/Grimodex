@@ -1,5 +1,8 @@
 import type { Editor } from "@tiptap/core";
-import { addInlineAiBodySources } from "./inlineAiBodySources";
+import {
+  addInlineAiBodySources,
+  setInlineAiCodexSources,
+} from "./inlineAiBodySources";
 import {
   assertInlineAiBodySourcesCanSend,
   captureInlineAiBodySources,
@@ -123,10 +126,12 @@ export async function buildInlineAiContextForSend(
   if (treeId) await assertInlineAiNoteCanSend(treeId);
   assertInlineAiPhaseBodyCanSend(documentKey);
   assertInlineAiBodySourcesCanSend(base);
+  const summaries = new Map<string, string>();
   base.codexSummaries = buildCodexSummaries(
     visible.ids,
     rest.codexEntries,
     visible.summaries,
+    summaries,
   );
-  return base;
+  return setInlineAiCodexSources(base, { summaries, projectId, sceneId });
 }
