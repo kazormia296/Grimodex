@@ -432,6 +432,16 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
       cause: ChatStopCause = "author_stop",
       change?: () => void,
       errors: Partial<Record<number, string>> = {},
+      options: {
+        // 停止ボタンからの停止（作者の停止の印を立てる）。
+        origin?: "author_button";
+        // 停止の前に行う処理（描画フレームを進めるなど）。
+        beforeStop?: () => void;
+        // 本文が画面に出るのを待つか（既定は待つ）。
+        waitForRender?: boolean;
+        // 停止の処理を差し替える（切替の action で止める）。
+        stop?: () => void;
+      } = {},
     ) {
       const tools = names.map((name, i) => ({
         type: "tool_use",
@@ -464,8 +474,9 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
         );
       m.tool.mockReset().mockImplementation(async (name, toolCallId) => {
         if (toolCallId === tools.at(-1)!.id) {
+          options.beforeStop?.();
           // 本文ありの回は描画フレームで本文が反映されてから停止する。
-          if (text) {
+          if (text && options.waitForRender !== false) {
             await vi.waitFor(
               () => {
                 expect(useChatStore.getState().messages.at(-1)?.content).toBe(
@@ -475,7 +486,8 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
               { timeout: process.env.CI ? 5000 : 1000 },
             );
           }
-          useChatStore.getState().stopGeneration(cause);
+          if (options.stop) options.stop();
+          else useChatStore.getState().stopGeneration(cause, options.origin);
           change?.();
         }
         const error = errors[Number(toolCallId.slice("call-".length))];
@@ -675,6 +687,124 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
         ]);
       },
     );
+
+    // 描画フレームを手で進める。進めるまで、届いた本文は画面に出ない。
+    function stubFrames() {
+      const pending: Array<() => void> = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: () => void) =>
+        pending.push(callback),
+      );
+      vi.stubGlobal("cancelAnimationFrame", () => undefined);
+      return () => pending.splice(0).forEach((callback) => callback());
+    }
+
+    it("描画の前に作者が止めた本文も、描画の後に止めた回と同じ本文と道具の記録で保存する", async () => {
+      const renderFrames = stubFrames();
+      const rendered = await stopDuringTool(
+        ["update_event"],
+        "応答",
+        "author_stop",
+        undefined,
+        {},
+        { origin: "author_button", beforeStop: renderFrames },
+      );
+      setup(false);
+      stubFrames();
+      const pending = await stopDuringTool(
+        ["update_event"],
+        "応答",
+        "author_stop",
+        undefined,
+        {},
+        { origin: "author_button", waitForRender: false },
+      );
+      expect(rendered.metadata.tool_calls).toMatchObject([
+        { name: "update_event", resultSummary: "成功" },
+      ]);
+      expect(rendered.assistant?.content).toBe("応答");
+      expect(pending.assistant?.content).toBe(rendered.assistant?.content);
+      expect(pending.metadata.tool_calls).toEqual(rendered.metadata.tool_calls);
+      expect(pending.metadata.tool_calls).toEqual(pending.loop.toolCallRecords);
+    });
+
+    // 作者が止めた後に場面を切り替え、切り替えの直後に描画フレームを進める。
+    // 本文の反映が走っても、新しい画面へ入らないことを見る。道具は書込みと読み取りの二通り。
+    it.each(["update_event", "list_events"] as const)(
+      "作者が止めた後に場面を切り替えても、描画の前の本文を新しい画面へ入れない（道具=%s）",
+      async (name) => {
+        const renderFrames = stubFrames();
+        let assistantId: string | undefined;
+        await stopDuringTool(
+          [name],
+          "応答",
+          "author_stop",
+          () => {
+            assistantId = useChatStore
+              .getState()
+              .messages.find((message) => message.role === "assistant")?.id;
+            useChatStore.getState().setActiveSceneId("other-scene");
+            renderFrames();
+          },
+          {},
+          { origin: "author_button", waitForRender: false },
+        );
+        expect(useChatStore.getState().activeSceneId).toBe("other-scene");
+        expect(assistantId).toBeDefined();
+        const { messages } = useChatStore.getState();
+        expect(messages.some((message) => message.id === assistantId)).toBe(
+          false,
+        );
+        expect(
+          messages.some((message) => message.content.includes("応答")),
+        ).toBe(false);
+      },
+    );
+
+    it("作品・会話の切替で止まった回は、描画の前の本文を画面に入れない", async () => {
+      const renderFrames = stubFrames();
+      await stopDuringTool(
+        ["update_event"],
+        "応答",
+        "author_stop",
+        undefined,
+        {},
+        {
+          waitForRender: false,
+          stop: () => {
+            useChatStore.getState().setActiveSceneId("other-scene");
+            renderFrames();
+          },
+        },
+      );
+      expect(useChatStore.getState().activeSceneId).toBe("other-scene");
+      expect(
+        useChatStore
+          .getState()
+          .messages.some((message) => message.content.includes("応答")),
+      ).toBe(false);
+    });
+
+    // 作者のボタン以外の停止（origin なし）は、描画の前の本文を画面にも保存にも入れない。
+    it("作者のボタン以外の停止では、描画の前の本文を画面にも保存にも入れない", async () => {
+      stubFrames();
+      const { assistant } = await stopDuringTool(
+        ["update_event"],
+        "応答",
+        "author_stop",
+        undefined,
+        {},
+        {
+          waitForRender: false,
+          stop: () => useChatStore.getState().stopGeneration(),
+        },
+      );
+      expect(
+        useChatStore
+          .getState()
+          .messages.some((message) => message.content.includes("応答")),
+      ).toBe(false);
+      expect(assistant?.content ?? "").not.toContain("応答");
+    });
   });
 
   // 道具の書込みが送られる直前で権限を変え、送信されたかと通知の数を返す。

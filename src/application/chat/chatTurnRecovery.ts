@@ -82,7 +82,7 @@ async function persistStoppedAgentTurn(
 // 保存する列は、停止の前に完了した道具（読み取り・失敗・成功を含む。基点の保存と同じ）と、
 // 停止の後に完了した出典の道具の成功だけ。停止の後の書込みは画面の記録にだけ残す。
 export function createAuthorStopToolRecords(
-  control: Pick<TurnControl, "aborted" | "stopCause">,
+  control: Pick<TurnControl, "aborted" | "stopCause" | "authorStopRequested">,
   input: {
     // 保存の列を使ってよいか（Mastra の経路と batch 再開では使わない）。
     savesStoppedTools: () => boolean;
@@ -113,6 +113,10 @@ export function createAuthorStopToolRecords(
     // 停止の後に完了した呼び出しは、停止の後も残す書込み（afterStop）だけ画面へ入れる。
     dropsToolCompletion: (afterStop?: boolean): boolean =>
       control.aborted && !(afterStop === true && isAuthorStop()),
+    // 作者の停止ボタンによる停止では、描画の前に届いた本文も画面へ反映してから保存を判定する。
+    // ほかの停止（作品・会話の切替など）の後は、未反映の本文を画面へ入れない。
+    dropsPendingText: (): boolean =>
+      control.aborted && control.authorStopRequested !== true,
   };
 }
 
