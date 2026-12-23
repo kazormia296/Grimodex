@@ -89,7 +89,7 @@ import {
   computeTypewriterScrollLeft,
   verticalColumnCenterX,
 } from "@/features/editor/useTypewriterScroll";
-import { rollbackInlineAiSession } from "@/features/editor/inlineAi/useInlineAiDiff";
+import { rollbackActiveInlineAi } from "@/features/editor/inlineAi/useInlineAiDiff";
 import { useEditorPaneInlineAi } from "./inlineAi/useEditorPaneInlineAi";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
@@ -727,10 +727,7 @@ export function EditorPane({
     inlineAiProjectionKeySeenRef.current = inputTargetProjectionKey;
     if (!projectionChanged && inputProjectionReady && editorWritable) return;
 
-    const ai = useInlineAiStore.getState();
-    if (ai.activeEditor === editor && ai.status !== "idle") {
-      rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId);
-    }
+    rollbackActiveInlineAi(editor, inlineAiProjection, projectionChanged);
     setAbInline(null);
     setPaletteOpen(false);
     setPalettePreselect(null);
@@ -849,10 +846,7 @@ export function EditorPane({
   }, [editorWritable, inputProjectionReady]);
   useEffect(() => {
     return () => {
-      const ai = useInlineAiStore.getState();
-      if (ai.status !== "idle" && ai.activeEditor === editor) {
-        rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId);
-      }
+      rollbackActiveInlineAi(editor, inlineAiProjection, true);
     };
     // nodeId も依存に含める: EditorPane は activeTabId 変更で remount せず同じ
     // editor インスタンスに別 doc をロードしうる。通常はナビゲーションガードが
@@ -1666,7 +1660,7 @@ export function EditorPane({
   }, [abInline, setAbInline]);
 
   const handleAdoptAb = useCallback(
-    (text: string) => {
+    (text: string, isCandidateCurrent: () => boolean) => {
       const isCurrent = () =>
         abInline !== null &&
         abInlineRef.current === abInline &&
@@ -1690,13 +1684,13 @@ export function EditorPane({
         mode: abInline.mode,
         originalRange: abInline.originalRange ?? undefined,
         insertPos: abInline.insertPos ?? undefined,
-        isCurrent,
+        isCurrent: () => isCurrent() && isCandidateCurrent(),
       });
-      // 画面が 1 つのときは同期で返り、今までどおり閉じる。分割のときは両側の
-      // 保存を待つので、始められなければ閉じずに残す。
+      // 単一ペインでは同期、分割では保存後に成否が決まる。
+      // 開始できたときだけこの要求を閉じ、比較画面にも同じ結果を返す。
       if (typeof started === "boolean") {
-        closeAbInline();
-        return;
+        if (started) closeAbInline();
+        return started;
       }
       return started.then((ok) => {
         if (ok) closeAbInline();

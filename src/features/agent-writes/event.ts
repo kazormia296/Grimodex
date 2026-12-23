@@ -203,6 +203,8 @@ async function trackedEventWrite(
     throw new Error(`${command}: requestId is required`);
   }
   const authorityOrigin = eventWriteAuthorityOrigin(opts?.surface);
+  const aiTool =
+    opts?.commandFamily !== "renderer" && authorityOrigin === "ai-apply";
   const authorityContext = requestId
     ? authorityOrigin === "ai-apply"
       ? createCanonicalWriteContext("ai-apply", undefined, requestId, {
@@ -259,21 +261,28 @@ async function trackedEventWrite(
         commandKind === "agent_event_create" &&
         isCurrentMutationAuthority(authority)
       ) {
-        const version = await getEventVersion(projectId, result.entityId);
+        const version = await getEventVersion(projectId, result.entityId).catch(
+          (error: unknown) => {
+            if (!aiTool) throw error;
+          },
+        );
         if (version === null) {
+          if (aiTool) return { result, project: false };
           throw new Error(
             `Created event '${result.entityId}' not found after replay`,
           );
         }
       }
-      return result;
+      return { result, project: true };
     },
     { preexistingDraft: opts?.preexistingDraft },
   );
   if (outcome.status === "stale" || !isCurrentMutationAuthority(authority)) {
+    if (aiTool && outcome.value) return outcome.value.result;
     throw new Error("event write authority changed");
   }
-  const result = outcome.value;
+  const { result, project } = outcome.value;
+  if (!project) return result;
   projectChronicleWrite(
     command,
     result,

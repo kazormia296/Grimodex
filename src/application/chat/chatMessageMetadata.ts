@@ -11,3 +11,8 @@ export function parseMetadataRecord(
     return {};
   }
 }
+
+/** 再開の途中の印（resuming）。chatAgentResumeBatch と ChatMessage が同じ判定で読む。 */
+export function isResuming(metadata: { readonly resuming?: unknown }): boolean {
+  return metadata.resuming === true || metadata.resuming === 1;
+}

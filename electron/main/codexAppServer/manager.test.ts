@@ -1,5 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -9,14 +15,60 @@ import type {
   JsonRpcId,
   StartCodexAppTurnPayload,
 } from "../../shared/codexAppProtocol.js";
-import { createCodexAppServerManager } from "./manager.js";
+import {
+  createCodexAppServerManager as createManager,
+  type CodexAppServerManagerOptions,
+} from "./manager.js";
 import type {
   AdvanceHistoryRevisionRequest,
   RuntimeThreadBindingStore,
 } from "./threadBindingStore.js";
 import { CodexAppServerTerminationUnconfirmedError } from "./process.js";
 
+// 判定（checkCodexAppChat）の await の最中に、中止・workspace の切り替え・dispose を起こす口。
+// arm した回数目の判定で run を走らせ、判定は通す（null）。それ以外は本物の判定を使う。
+const judgmentProbe = vi.hoisted(() => ({
+  nth: 0,
+  seen: 0,
+  run: null as null | (() => Promise<void>),
+}));
+
+vi.mock("../codexChatLaunch.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../codexChatLaunch.js")>();
+  return {
+    ...actual,
+    checkCodexAppChat: vi.fn<typeof actual.checkCodexAppChat>(
+      async (...args) => {
+        judgmentProbe.seen += 1;
+        if (judgmentProbe.run && judgmentProbe.seen === judgmentProbe.nth) {
+          await judgmentProbe.run();
+          return null;
+        }
+        return actual.checkCodexAppChat(...args);
+      },
+    ),
+  };
+});
+
 const TEST_WORKSPACE = process.cwd();
+let home: { chatLaunchBaseDir: string; sourceCodexHomeDir: string };
+
+beforeEach(() => {
+  const root = mkdtempSync(path.join(tmpdir(), "grimodex-codex-manager-"));
+  home = {
+    chatLaunchBaseDir: root,
+    sourceCodexHomeDir: path.join(root, "source"),
+  };
+  mkdirSync(home.sourceCodexHomeDir);
+  writeFileSync(path.join(home.sourceCodexHomeDir, "auth.json"), "{}");
+  return () => rmSync(root, { recursive: true, force: true });
+});
+
+function createCodexAppServerManager(
+  options: Omit<CodexAppServerManagerOptions, "chatLaunchBaseDir">,
+) {
+  return createManager({ ...home, ...options });
+}
 
 class FakeProcess {
   readonly writes: Array<Record<string, unknown>> = [];
@@ -30,6 +82,7 @@ class FakeProcess {
   turnResponseIdOverride: string | null = null;
   earlyTurnStartedIdOverride: string | null = null;
   turnStartError: string | null = null;
+  onMcpError?: () => void;
   modelPages: Array<{
     cursor: string | null;
     response: Record<string, unknown>;
@@ -78,6 +131,7 @@ class FakeProcess {
         Object.hasOwn(config, "mcp_servers")
       ) {
         queueMicrotask(() => {
+          this.onMcpError?.();
           this.emitData(
             JSON.stringify({
               id,
@@ -311,6 +365,308 @@ function modelAffectingWrites(
     ),
   );
 }
+
+describe("App Server の送信前の確認", () => {
+  const configure = (text = 'model_provider = "local"') =>
+    writeFileSync(path.join(home.sourceCodexHomeDir, "config.toml"), text);
+  const rejection = {
+    status: "rejected-before-turn",
+    code: "CODEX_APP_SERVER_PRE_TURN",
+    message: "CLI_CODEX_SETTINGS_UNSUPPORTED",
+  };
+
+  async function ready({ resume = false, relative = false, mcp = false } = {}) {
+    const process = new FakeProcess(mcp);
+    const bindings = createBindings();
+    const workspace = { path: TEST_WORKSPACE };
+    if (resume) {
+      bindings.rows.set("p1/s1/codex-app-server", {
+        projectId: "p1",
+        sessionId: "s1",
+        runtime: "codex-app-server",
+        externalThreadId: "thread-existing",
+        historyRevision: "rev",
+        lastTurnId: "turn-existing",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+    }
+    const manager = createManager({
+      ...home,
+      chatLaunchBaseDir: relative ? "relative" : home.chatLaunchBaseDir,
+      createProcess: () => process,
+      threadBindings: bindings,
+      getWorkspacePath: async () => workspace.path,
+      getReadOnlyMcpServer: async () =>
+        mcp ? { command: "mcp", args: [] } : null,
+    });
+    await manager.listModels();
+    process.writes.length = 0;
+    const methods = () => process.writes.map((item) => item.method);
+    const send = () => manager.handlers.codex_app_start_turn(input("rev"));
+    return { manager, bindings, process, methods, send, workspace };
+  }
+
+  it("確定した thread の再開と設定の再確認", async () => {
+    const { manager, process, methods, send } = await ready({ resume: true });
+    configure();
+    await expect(send()).resolves.toEqual(rejection);
+    expect(methods()).toEqual([]);
+    configure("");
+    await expect(send()).resolves.toMatchObject({
+      status: "started",
+      reusedThread: true,
+    });
+    expect(methods()).toEqual(["thread/resume", "turn/start"]);
+    process.emitData(
+      JSON.stringify({
+        method: "turn/completed",
+        params: {
+          threadId: "thread-existing",
+          turn: { id: "turn-1", status: "completed", items: [] },
+        },
+      }) + "\n",
+    );
+    await expect(
+      manager.advanceHistoryRevision({
+        ...input("rev"),
+        codexThreadId: "thread-existing",
+        codexTurnId: "turn-1",
+        expectedHistoryRevision: "rev",
+        nextHistoryRevision: "next",
+      }),
+    ).resolves.toEqual({ status: "advanced" });
+    process.writes.length = 0;
+    configure();
+    await expect(
+      manager.handlers.codex_app_start_turn(input("next")),
+    ).resolves.toEqual(rejection);
+    expect(methods()).toEqual([]);
+    configure("");
+    await expect(manager.startTurn(input("next"))).resolves.toMatchObject({
+      reusedThread: true,
+    });
+    expect(methods()).toEqual(["thread/resume", "turn/start"]);
+    expect(process.startCalls).toBe(1);
+    await manager.dispose();
+  });
+
+  it("新しい session の thread の確認", async () => {
+    const { manager, process, methods, send } = await ready();
+    configure();
+    await expect(send()).resolves.toEqual(rejection);
+    expect(methods()).toEqual([]);
+    rmSync(path.join(home.sourceCodexHomeDir, "auth.json"));
+    configure("");
+    await expect(send()).resolves.toEqual({
+      ...rejection,
+      message: "CLI_CODEX_SIGN_IN_REQUIRED",
+    });
+    expect(methods()).toEqual([]);
+    expect(process.startCalls).toBe(1);
+    await manager.dispose();
+  });
+
+  it("MCP 指定を除いた再試行の確認", async () => {
+    const { manager, process, methods, send } = await ready({ mcp: true });
+    process.onMcpError = configure;
+    await expect(send()).resolves.toEqual(rejection);
+    expect(methods()).toEqual(["thread/start"]);
+    await manager.dispose();
+  });
+
+  it.each([false, true])(
+    "binding 更新後の turn の確認（再開: %s）",
+    async (resume) => {
+      const { manager, bindings, methods, send } = await ready({ resume });
+      const upsert = bindings.upsert;
+      vi.spyOn(bindings, "upsert").mockImplementation(async (...args) => {
+        await upsert(...args);
+        configure();
+      });
+      await expect(send()).resolves.toEqual(rejection);
+      expect(methods()).toEqual(
+        resume ? ["thread/resume"] : ["thread/start", "thread/archive"],
+      );
+      expect(bindings.rows.get("p1/s1/codex-app-server")?.historyRevision).toBe(
+        "__grimodex_pending_v1__:grim-rev",
+      );
+      await manager.dispose();
+    },
+  );
+
+  it("相対パスの時の再開と題の確認", async () => {
+    const { manager, methods, send } = await ready({
+      resume: true,
+      relative: true,
+    });
+    await expect(send()).resolves.toMatchObject({
+      status: rejection.status,
+      code: rejection.code,
+    });
+    await expect(
+      manager.setThreadName({ ...input("rev"), name: "題" }),
+    ).resolves.toBeUndefined();
+    expect(methods()).toEqual([]);
+    await manager.dispose();
+  });
+
+  it("接続中の中止と一覧の確認", async () => {
+    const { manager, process, methods, send } = await ready();
+    await expect(send()).resolves.toMatchObject({ status: "started" });
+    process.writes.length = 0;
+    configure();
+    await manager.interruptTurn(input("rev"));
+    await manager.listModels();
+    expect(methods()).toEqual(["turn/interrupt", "model/list"]);
+    expect(process.startCalls).toBe(1);
+    await manager.dispose();
+  });
+
+  it("接続中の題とアーカイブの確認", async () => {
+    const { manager, process, methods } = await ready({ resume: true });
+    const title = { ...input("rev"), name: "題" };
+    configure();
+    await expect(manager.setThreadName(title)).resolves.toBeUndefined();
+    expect(methods()).toEqual([]);
+    expect(manager.getStatus().state).toBe("ready");
+    configure("");
+    await manager.setThreadName(title);
+    configure();
+    await manager.archiveSessionThread(title);
+    expect(methods()).toEqual(["thread/name/set", "thread/archive"]);
+    expect(process.startCalls).toBe(1);
+    await manager.dispose();
+  });
+
+  describe("判定を待つ間の再確認", () => {
+    const interrupted = "Codex turn was interrupted before it started";
+    const workspaceChanged = {
+      status: "rejected-before-turn",
+      code: "CODEX_APP_SERVER_PRE_TURN",
+      message: "Active workspace changed while the Codex turn was starting",
+    };
+    const otherWorkspace = () => home.chatLaunchBaseDir;
+    const arm = (nth: number, run: () => Promise<void>) => {
+      judgmentProbe.seen = 0;
+      judgmentProbe.nth = nth;
+      judgmentProbe.run = run;
+    };
+
+    beforeEach(() => {
+      judgmentProbe.nth = 0;
+      judgmentProbe.seen = 0;
+      judgmentProbe.run = null;
+    });
+
+    it("thread の再開の判定を待つ間に中止されたら、再開を送らない", async () => {
+      const { manager, methods, send } = await ready({ resume: true });
+      arm(1, async () => {
+        await manager.interruptTurn(input("rev"));
+      });
+      await expect(send()).rejects.toThrow(interrupted);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("thread の再開の判定を待つ間に workspace が変わったら、再開を送らない", async () => {
+      const { manager, workspace, methods, send } = await ready({
+        resume: true,
+      });
+      arm(1, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(send()).resolves.toEqual(workspaceChanged);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("新しい thread の判定を待つ間に中止されたら、thread/start を送らない", async () => {
+      const { manager, methods, send } = await ready();
+      arm(1, async () => {
+        await manager.interruptTurn(input("rev"));
+      });
+      await expect(send()).rejects.toThrow(interrupted);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("新しい thread の判定を待つ間に workspace が変わったら、thread/start を送らない", async () => {
+      const { manager, workspace, methods, send } = await ready();
+      arm(1, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(send()).resolves.toEqual(workspaceChanged);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("MCP 指定を除く再試行の判定を待つ間に中止されたら、再試行を送らない", async () => {
+      const { manager, methods, send } = await ready({ mcp: true });
+      arm(2, async () => {
+        await manager.interruptTurn(input("rev"));
+      });
+      await expect(send()).rejects.toThrow(interrupted);
+      expect(methods()).toEqual(["thread/start"]);
+      await manager.dispose();
+    });
+
+    it("MCP 指定を除く再試行の判定を待つ間に workspace が変わったら、再試行を送らない", async () => {
+      const { manager, workspace, methods, send } = await ready({ mcp: true });
+      arm(2, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(send()).resolves.toEqual(workspaceChanged);
+      expect(methods()).toEqual(["thread/start"]);
+      await manager.dispose();
+    });
+
+    it("turn の判定を待つ間に中止されたら、turn/start を送らない", async () => {
+      const { manager, methods, send } = await ready();
+      arm(2, async () => {
+        await manager.interruptTurn(input("rev"));
+      });
+      await expect(send()).rejects.toThrow(interrupted);
+      expect(methods()).toEqual(["thread/start", "thread/archive"]);
+      await manager.dispose();
+    });
+
+    it("turn の判定を待つ間に workspace が変わったら、turn/start を送らない", async () => {
+      const { manager, workspace, methods, send } = await ready();
+      arm(2, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(send()).resolves.toEqual(workspaceChanged);
+      expect(methods()).toEqual(["thread/start", "thread/archive"]);
+      await manager.dispose();
+    });
+
+    it("題の判定を待つ間に workspace が変わったら、thread/name/set を送らない", async () => {
+      const { manager, workspace, methods } = await ready({ resume: true });
+      arm(1, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(
+        manager.setThreadName({ ...input("rev"), name: "題" }),
+      ).rejects.toThrow(workspaceChanged.message);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("判定を待つ間に dispose されたら、thread/start を送らない", async () => {
+      const { manager, methods, send } = await ready();
+      arm(1, async () => {
+        manager.dispose().catch(() => undefined);
+      });
+      await expect(send()).resolves.toMatchObject({
+        status: "rejected-before-turn",
+        code: "CODEX_APP_SERVER_PRE_TURN",
+      });
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+  });
+});
 
 describe("Codex App Server manager", () => {
   it("durably ACKs exact effective requests before each model-affecting RPC", async () => {
@@ -1514,6 +1870,10 @@ describe("Codex App Server manager", () => {
       broadcast: (_channel, payload) => events.push(payload),
     });
     await manager.startTurn(input("rev-approval"));
+    writeFileSync(
+      path.join(home.sourceCodexHomeDir, "config.toml"),
+      'model_provider = "local"',
+    );
 
     expect(
       process.writes.find((item) => item.method === "thread/start")?.params,

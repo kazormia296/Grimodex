@@ -27,6 +27,13 @@ const IPC = codeOf("electron/main/ipc.ts");
 const OWNER = codeOf("electron/main/mastraTurnOwner.ts");
 const ADAPTER = codeOf("electron/main/mastra/agentToolAdapter.ts");
 
+describe("index.ts: the session-plan link is wired only through the flag (D61, D66)", () => {
+  it("passes the link port only while the constant is true, and no option can open the tools", () => {
+    expect(INDEX).toMatch(/sessionPlanProposal:\s*SESSION_PLAN_TOOLS_OPEN\b/);
+    expect(INDEX).not.toContain("sessionPlanToolsOpen");
+  });
+});
+
 describe("index.ts: the owner is an egress participant, a quit step and an event observer", () => {
   it("is registered as a main egress participant with both its quiesce (taking the gate's context) and its force stop", () => {
     expect(INDEX).toMatch(

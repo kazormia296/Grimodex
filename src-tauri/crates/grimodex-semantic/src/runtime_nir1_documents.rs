@@ -1,7 +1,8 @@
 use super::audited_query::strict_project_spec;
 use super::*;
 use crate::audit::{
-    embedding_output_payload, sha256_hex, ModelArtifactIdentity, TokenizerIdentity,
+    embedding_output_payload, sha256_hex, ModelArtifactIdentity, SemanticFailureKind,
+    TokenizerIdentity,
 };
 use crate::embedding::{CompleteDocumentEncoding, DocumentTokenLimit};
 
@@ -160,11 +161,11 @@ pub(super) fn embed_document_with<P: Nir1DocumentPipeline>(
                         audit_binding,
                     });
                 }
-                return audit.fail_preparation(error);
+                return audit.fail_preparation(SemanticFailureKind::ArtifactPreparation, error);
             }
         };
     if let Err(error) = validate_current(runtime, request, project_id, &identity) {
-        return audit.fail_preparation(error);
+        return audit.fail_preparation(SemanticFailureKind::CurrentnessCheck, error);
     }
     audit.dispatch_prepared()?;
     let vector = audit.dispatch_and_run(

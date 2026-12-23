@@ -167,6 +167,28 @@ describe("Mastra completed-batch history", () => {
     },
   );
 
+  it("replaces a saved get_session_plan result even when no source basis was saved (D16)", async () => {
+    const { messages } = await restore({
+      toolNames: new Set(["get_session_plan"]),
+      steps: [
+        step(1, [
+          { ...read, toolName: "get_session_plan", args: {}, sourceBasis: [] },
+        ]),
+      ],
+    });
+    expect(messages[1]).toMatchObject({
+      role: "tool",
+      content: [
+        {
+          toolCallId: "call-1",
+          toolName: "get_session_plan",
+          output: { value: expect.stringContaining("source changed") },
+        },
+      ],
+    });
+    expect(JSON.stringify(messages)).not.toContain(read.result);
+  });
+
   it("does not return a request prefix after cancellation during source resolution", async () => {
     const controller = new AbortController();
     await expect(

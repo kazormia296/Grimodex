@@ -724,7 +724,11 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
                 grant.chatMessageId,
                 {
                   baseVersion: target.version,
-                  writeOpts: { ...ids, agentAuthorityCapability: capability },
+                  writeOpts: {
+                    ...ids,
+                    agentAuthorityCapability: capability,
+                    sceneId: currentSceneId,
+                  },
                 },
                 includeSourceBasis,
               );

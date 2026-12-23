@@ -44,6 +44,7 @@
     { "name": "ask_user", "capability": "read", "effect": "read", "approvalMode": "none", "requiredPolicy": null, "allowedChannels": ["agent", "hermes", "native"], "requiresUserConfirmation": false },
     { "name": "run_app_command", "capability": "write", "effect": "ui", "approvalMode": "none", "requiredPolicy": "chat", "allowedChannels": ["agent", "native"], "requiresUserConfirmation": false },
     { "name": "apply_layout_preset", "capability": "write", "effect": "ui", "approvalMode": "none", "requiredPolicy": "chat", "allowedChannels": ["agent", "native"], "requiresUserConfirmation": false },
-    { "name": "propose_setting_change", "capability": "write", "effect": "ui", "approvalMode": "none", "requiredPolicy": "chat", "allowedChannels": ["agent", "native"], "requiresUserConfirmation": true }
+    { "name": "propose_setting_change", "capability": "write", "effect": "ui", "approvalMode": "none", "requiredPolicy": "chat", "allowedChannels": ["agent", "native"], "requiresUserConfirmation": true },
+    { "name": "update_session_plan", "capability": "write", "effect": "plan", "approvalMode": "none", "requiredPolicy": "chat", "allowedChannels": ["agent"], "requiresUserConfirmation": false }
   ]
 }
