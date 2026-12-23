@@ -108,6 +108,8 @@ interface ChatTurnPreflightRuntimePorts {
 }
 
 export interface ChatTurnPreflightOptions {
+  relationPath?: ChatContextTurnSeed["relationPath"];
+  _rateLimitRetry?: number;
   overrideAgentMode?: boolean;
   _replaceAssistantMessageId?: string;
 }
@@ -516,6 +518,12 @@ export function createChatTurnPreflight(
         const contextStateAtTurnStart = get();
         const preparationSeed: ChatContextTurnSeed = {
           projectId: turnProjectId,
+          ...(options?.relationPath && {
+            relationPath: {
+              ...options.relationPath,
+              resend: (options._rateLimitRetry ?? 0) >= 1,
+            },
+          }),
           ...(turnWorkspaceIdentity
             ? {
                 workspaceIdentity: {

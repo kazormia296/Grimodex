@@ -458,6 +458,23 @@ it("英語の指示文が未読込なら、claim の前に止め、書込みの 
 
 it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して保存する", async () => {
   const { resume, chat } = await setup();
+  const { useRelationPathAttachmentStore } =
+    await import("@/features/chat/relationPath/relationPathAttachmentStore");
+  useRelationPathAttachmentStore.getState().offer({
+    id: "chosen",
+    entryIds: ["entry-a", "entry-b"],
+    shownText: "甲と乙は友人。",
+    shownDecisions: [],
+    target: {
+      workspacePath: "/workspace",
+      workspaceOpenRevision: 1,
+      projectId: "project",
+      chatScope: "scene",
+      activeSceneId: "scene",
+      scopeAnchorId: null,
+      sessionId: "session",
+    },
+  });
   const ack = deferred<{ status: string }>();
   const base = notify;
   notify = (request) =>
@@ -469,6 +486,8 @@ it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して
   ack.resolve({ status: "recorded" });
   await task;
   const input = mocks.prepare.mock.calls[0]?.[0];
+  expect(input).not.toHaveProperty("relationPath");
+  expect(JSON.stringify(input)).not.toMatch(/甲と乙|entry-a|entry-b/);
   expect(input).toMatchObject({
     activeSceneId: "origin",
     effectiveSceneId: "origin",
