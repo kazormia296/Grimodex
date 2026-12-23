@@ -17,7 +17,11 @@ import {
   ResizablePanel,
   ResizableHandle,
 } from "@/components/ui/resizable";
-import { useCodexStore, type CodexSortOrder } from "./codexStore";
+import {
+  useCodexStore,
+  watchEntryActionBase,
+  type CodexSortOrder,
+} from "./codexStore";
 import { getCodexEntry, listCodexMatchTargets } from "./api";
 import { isEntryUnverified } from "./entryExclusion";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
@@ -54,11 +58,6 @@ import * as chatApi from "@/features/chat/chatApi";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { EditorPane } from "@/features/editor/EditorPane";
-import { createEditorInstanceId } from "@/features/editor/document/documentKey";
-import {
-  registerPersistedBindingHandler,
-  unregisterPersistedBindingHandler,
-} from "@/features/editor/editorSaveRegistry";
 import { useMatrixStore } from "@/features/matrix/matrixStore";
 import { useDropTarget } from "@/features/trash-bin/useDropTarget";
 import {
@@ -83,65 +82,28 @@ const FALLBACK_TYPE_COLORS: Record<string, string> = {
 };
 
 // 表示は開始時の行に固定し、照合と履歴に使う行だけをこの窓の保存通知で進める。
-function useEntryActionBase(
-  opened: CodexEntry | null | undefined,
-  onAdvance?: (seen: CodexEntry, written: CodexEntry) => void,
-) {
+function useEntryActionBase(opened: CodexEntry | null | undefined) {
   const base = useRef(opened);
   useLayoutEffect(() => {
     base.current = opened;
     if (!opened) return;
-    const key = { kind: "codex", id: opened.id, phaseId: null } as const;
-    const instance = createEditorInstanceId("codex-action");
-    const authority = captureMutationAuthority(
-      opened.projectId,
-      getCurrentProjectId,
-    );
-    registerPersistedBindingHandler(
-      key,
-      instance,
-      (binding, _content, _context, _from, compared) => {
-        const seen = base.current;
-        if (
-          !seen ||
-          binding.kind !== "codex" ||
-          binding.id !== seen.id ||
-          binding.phaseId !== null ||
-          compared !== seen.version ||
-          binding.loadedVersion !== compared + 1 ||
-          !isCurrentMutationAuthority(authority)
-        )
-          return;
-        const { entries, selectedEntry } = useCodexStore.getState();
-        const written =
-          selectedEntry?.id === seen.id
-            ? selectedEntry
-            : entries.find((row) => row.id === seen.id);
-        base.current =
-          written?.projectId === seen.projectId &&
-          written.version === binding.loadedVersion
-            ? written
-            : { ...seen, version: binding.loadedVersion };
-        onAdvance?.(seen, base.current);
-      },
-    );
-    return () => unregisterPersistedBindingHandler(key, instance);
-  }, [opened, onAdvance]);
+    return watchEntryActionBase(opened, (_, written) => {
+      base.current = written;
+    });
+  }, [opened]);
   return base;
 }
 
-function advanceSelectedBase(seen: CodexEntry, written: CodexEntry) {
-  const { selectedActionBase, selectedEntry } = useCodexStore.getState();
-  if (
-    (selectedActionBase ?? selectedEntry) !== seen ||
-    isEntryUnverified(seen.id) ||
-    hasExternalEditConflictForId(seen.id)
-  )
-    return;
-  useCodexStore.setState({ selectedActionBase: written });
+function selectedActionBase(state: ReturnType<typeof useCodexStore.getState>) {
+  const { selectedEntry, selectedActionBase: base } = state;
+  return base &&
+    base.id === selectedEntry?.id &&
+    base.projectId === selectedEntry.projectId
+    ? base
+    : selectedEntry;
 }
 
-function useEntryMenu(selected: CodexEntry | null) {
+function useEntryMenu() {
   const [contextMenu, setContextMenu] = useState<{
     entry: CodexEntry;
     selection?: CodexEntry;
@@ -153,6 +115,7 @@ function useEntryMenu(selected: CodexEntry | null) {
   const selectionBase = useEntryActionBase(contextMenu?.selection);
   const openMenu = (event: React.MouseEvent, entry: CodexEntry) => {
     event.preventDefault();
+    const selected = selectedActionBase(useCodexStore.getState());
     setContextMenu({
       entry,
       selection:
@@ -216,7 +179,7 @@ function VirtualizedEntryList({
   const { t } = useTranslation();
   const parentRef = useRef<HTMLDivElement>(null);
   const { contextMenu, setContextMenu, openMenu, renameBase, menuBase } =
-    useEntryMenu(selectedEntry);
+    useEntryMenu();
   const virtualizer = useVirtualizer({
     count: entries.length,
     getScrollElement: () => parentRef.current,
@@ -371,7 +334,7 @@ function CategoryGroupedList({
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const { contextMenu, setContextMenu, openMenu, renameBase, menuBase } =
-    useEntryMenu(selectedEntry);
+    useEntryMenu();
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
     {},
   );
@@ -608,21 +571,18 @@ export function CodexManagementPanel({
   // パネルを閉じたりして subtree が unmount されても選択を保持するため
   // （local state だと失われる）。
   const selected = useCodexStore((s) => s.selectedEntry);
-  const base = useCodexStore((s) => s.selectedActionBase);
-  const selectedBase =
-    base && base.id === selected?.id && base.projectId === selected.projectId
-      ? base
-      : selected;
-  useEntryActionBase(selectedBase, advanceSelectedBase);
-  // 親の変更は、通知と同じ版の行で表示を揃える。
+  const selectedBase = useCodexStore(selectedActionBase);
+  // 一覧だけを読み直した時も詳細欄には新しい行を表示する。
   const selectedEntry =
-    selectedBase && selectedBase.version !== selected?.version
+    selected &&
+    !isEntryUnverified(selected.id) &&
+    !hasExternalEditConflictForId(selected.id)
       ? (listed.find(
           (row) =>
-            row.id === selectedBase.id &&
-            row.projectId === selectedBase.projectId &&
-            row.version === selectedBase.version,
-        ) ?? selectedBase)
+            row.id === selected.id &&
+            row.projectId === selected.projectId &&
+            row.version > selected.version,
+        ) ?? selected)
       : selected;
   const setSelectedEntry = useCodexStore((s) => s.setSelectedEntry);
   // 別窓と同一 entry を編集中なら read-only にする advisory lock（先勝ち）。
@@ -902,7 +862,7 @@ export function CodexManagementPanel({
       }
       if (
         e.key === "Delete" &&
-        selectedEntry &&
+        selectedBase &&
         !renamingEntry &&
         !deleteTarget
       ) {
@@ -914,7 +874,7 @@ export function CodexManagementPanel({
           ae?.contentEditable === "true"
         )
           return;
-        setDeleteTarget(selectedEntry);
+        setDeleteTarget(selectedBase);
         return;
       }
     };
@@ -923,6 +883,7 @@ export function CodexManagementPanel({
   }, [
     navigableEntries,
     selectedEntry,
+    selectedBase,
     renamingEntry,
     deleteTarget,
     startRename,
@@ -1307,7 +1268,7 @@ export function CodexManagementPanel({
       center={detailCenter}
       onCenterReady={handleCenterReady}
       entry={selectedEntry}
-      onDelete={() => setDeleteTarget(selectedEntry)}
+      onDelete={() => setDeleteTarget(selectedBase)}
       onBack={isStackMode ? handleBack : undefined}
       activeTab={activeDetailTab}
       onTabChange={setActiveDetailTab}

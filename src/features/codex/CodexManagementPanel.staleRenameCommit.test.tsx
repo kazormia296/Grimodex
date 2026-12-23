@@ -22,6 +22,7 @@ import {
 } from "@/runtime/workspaceIdentity";
 import { flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { readCodexPhasesForTrash } from "@/features/trash-bin/codexPhaseSnapshot";
 import { useTabStore } from "@/features/editor/tabStore";
 import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
@@ -314,8 +315,9 @@ it("種類の変更はメニューを開いた行の版で照合する", async (
 
 async function selectCurrent() {
   listEntriesMock.mockImplementation(async () => (exists ? [{ ...row }] : []));
-  render(<CodexManagementPanel />);
+  const panel = render(<CodexManagementPanel />);
   await userEvent.click(await card());
+  return panel;
 }
 
 function startRename() {
@@ -368,6 +370,8 @@ it.each(["親の解除", "取り消し", "やり直し"])(
     });
     expect(useCodexStore.getState().selectedEntry).toBeNull();
     expect(captureCodexDeletion).toHaveBeenCalledOnce();
+    const [captured] = vi.mocked(captureCodexDeletion).mock.calls[0];
+    expect(captured.entry).toMatchObject({ parentId: row.parentId, version });
   },
 );
 
@@ -524,6 +528,71 @@ it("要約の保存が返した版で削除を照合する", async () => {
   expect(captureCodexDeletion).not.toHaveBeenCalled();
 });
 
+it.each(["保存前", "保存後"])("%sの外部更新を区別する", async (when) => {
+  const panel = await selectCurrent();
+  panel.unmount();
+  const store = useCodexStore.getState();
+  const beforeSave = when === "保存前";
+  if (beforeSave) {
+    row = entryRow("外の名前", 5);
+    await store.loadEntries();
+  } else {
+    const invoke = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command, args) => {
+      const result = await invoke(command, args);
+      if (command === "codex_update") row = entryRow("外の名前", 6);
+      return result;
+    });
+  }
+  await store.update(ENTRY_ID, { name: TYPED_NAME });
+  expect(writes()).toMatchObject([{ baseVersion: beforeSave ? 5 : 4 }]);
+  render(<CodexManagementPanel />);
+  (await card()).focus();
+  expect(screen.getByTestId("codex-detail-name")).toHaveValue(row.name);
+  fireEvent.keyDown(document, { key: "Delete" });
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: beforeSave ? 4 : 5 }),
+  });
+  expect(exists).toBe(true);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+});
+
+it("自分の要約を残して新しい名前と親を表示する", async () => {
+  const parent = { ...listed, id: "parent", name: "親" };
+  listEntriesMock.mockImplementation(async () => [{ ...row }, parent]);
+  render(<CodexManagementPanel />);
+  await userEvent.click(await card());
+  const summary = screen.getByTestId("codex-detail-summary");
+  fireEvent.change(summary, { target: { value: "自分の要約" } });
+  row = { ...entryRow("外の名前", 5), parentId: parent.id };
+  act(() =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: { kind: "codex", id: ENTRY_ID, phaseId: null },
+      sceneId: ENTRY_ID,
+      domain: "codex",
+      opType: "codex.update",
+      entityId: ENTRY_ID,
+    }),
+  );
+  await userEvent.click(screen.getByTestId("external-edit-keep"));
+  await act(() => flushAllAutoSaves());
+  expect(writes()).toMatchObject([{ baseVersion: 5, summary: "自分の要約" }]);
+  expect(summary).toHaveValue("自分の要約");
+  expect(screen.getByTestId("codex-detail-name")).toHaveValue(row.name);
+  await userEvent.click(screen.getByTestId("detail-tab-relations"));
+  expect(
+    screen.getByTitle(i18next.t("codex.relation.removeParent")),
+  ).toBeInTheDocument();
+  await userEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: 4 }),
+  });
+  expect(exists).toBe(true);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+});
+
 it("更新を取り消した項目を選び直して削除する", async () => {
   await projectCodexWrite(
     "update_codex_entry",
@@ -536,6 +605,7 @@ it("更新を取り消した項目を選び直して削除する", async () => {
   await selectCurrent();
   await act(() => useGlobalHistoryStore.getState().undo());
   expect(await card()).toHaveTextContent(OLD_NAME);
+  expect(screen.getByTestId("codex-detail-name")).toHaveValue(OLD_NAME);
   await userEvent.click(screen.getByTestId("codex-detail-delete"));
   await userEvent.click(confirm());
   expect(invokeMock).toHaveBeenCalledWith("codex_delete", {

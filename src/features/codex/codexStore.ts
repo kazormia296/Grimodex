@@ -32,6 +32,11 @@ import {
 import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
 import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
 import { announceOwnWrite } from "./announceOwnWrite";
+import { createEditorInstanceId } from "@/features/editor/document/documentKey";
+import {
+  registerPersistedBindingHandler,
+  unregisterPersistedBindingHandler,
+} from "@/features/editor/editorSaveRegistry";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -320,6 +325,65 @@ const entryCounts = new Map<string, number>();
 const pendingSelectedRefreshes = new Map<string, "waiting" | "unavailable">();
 let refreshFailureNotified = false;
 
+export function watchEntryActionBase(
+  opened: CodexEntry,
+  advance: (seen: CodexEntry, written: CodexEntry) => void,
+) {
+  const key = { kind: "codex", id: opened.id, phaseId: null } as const;
+  const instance = createEditorInstanceId("codex-action");
+  const authority = captureMutationAuthority(
+    opened.projectId,
+    getCurrentProjectId,
+  );
+  let seen = opened;
+  registerPersistedBindingHandler(
+    key,
+    instance,
+    (binding, _content, _context, _from, compared) => {
+      if (
+        binding.kind !== "codex" ||
+        binding.id !== seen.id ||
+        binding.phaseId !== null ||
+        compared !== seen.version ||
+        binding.loadedVersion !== compared + 1 ||
+        !isCurrentMutationAuthority(authority)
+      )
+        return;
+      const { entries, selectedEntry } = useCodexStore.getState();
+      const row =
+        selectedEntry?.id === seen.id
+          ? selectedEntry
+          : entries.find((entry) => entry.id === seen.id);
+      const written =
+        row?.projectId === seen.projectId &&
+        row.version === binding.loadedVersion
+          ? row
+          : { ...seen, version: binding.loadedVersion };
+      advance(seen, written);
+      seen = written;
+    },
+  );
+  return () => unregisterPersistedBindingHandler(key, instance);
+}
+
+// 選択を保持する間はパネルを閉じても保存通知を受け取る。
+let stopWatchingSelection: (() => void) | undefined;
+function trackSelection(entry: CodexEntry | null) {
+  stopWatchingSelection?.();
+  stopWatchingSelection = entry
+    ? watchEntryActionBase(entry, (seen, written) => {
+        if (
+          useCodexStore.getState().selectedActionBase !== seen ||
+          isEntryUnverified(seen.id) ||
+          hasExternalEditConflictForId(seen.id)
+        )
+          return;
+        useCodexStore.setState({ selectedActionBase: written });
+      })
+    : undefined;
+  return { selectedEntry: entry, selectedActionBase: entry };
+}
+
 function pendingSelectionId() {
   const id = useCodexStore.getState().selectedEntry?.id;
   return id && pendingSelectedRefreshes.has(id) ? id : undefined;
@@ -423,7 +487,7 @@ async function refreshPendingSelectedRow(
   if (!stillPending()) return;
   const clearSelection = () => {
     if (source === "exhausted" && !hasExternalEditConflictForId(selectedId)) {
-      useCodexStore.setState({ selectedEntry: null, selectedActionBase: null });
+      useCodexStore.setState(trackSelection(null));
     }
   };
   const start = entryCount(selectedId);
@@ -628,7 +692,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     ) {
       return;
     }
-    set({ selectedEntry: entry, selectedActionBase: entry });
+    set(trackSelection(entry));
     if (entry && isEntryUnverified(entry.id)) {
       void get().loadEntries({ afterWrite: () => true });
     }
@@ -1535,8 +1599,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       searchQuery: "",
       filterType: null,
       pendingEntryId: null,
-      selectedEntry: null,
-      selectedActionBase: null,
+      ...trackSelection(null),
       previewPhaseByEntry: {},
       isLoading: false,
     });
