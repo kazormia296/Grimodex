@@ -135,6 +135,26 @@ export function isUnissuedCodexWrite(row: AgentRunLedgerEntry): boolean {
   );
 }
 
+export function resumeWriteRequestId(
+  projectId: string,
+  row: AgentRunLedgerEntry,
+) {
+  return agentAuthorityRequestId({
+    projectId,
+    executionId: row.executionId,
+    toolCallId: row.toolCallId,
+    toolName: row.name,
+  });
+}
+
+export function resumeUpdateId(args: Record<string, unknown>): string {
+  try {
+    return String(args.id ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
 function canResumeCodexWrite(
   projectId: string,
   row: AgentRunLedgerEntry,
@@ -157,7 +177,7 @@ function canResumeCodexWrite(
   if (!isCommittedWrite(row) || (saved && !Array.isArray(saved.exposure)))
     return false;
   const update = row.name === "update_codex_entry";
-  const target = update ? String(args.id ?? "").trim() : "";
+  const target = update ? resumeUpdateId(args) : "";
   const name = typeof args.name === "string" && args.name.trim();
   const type = typeof args.type === "string" && args.type.trim();
   if (update ? !target || !target.isWellFormed() : !name || !type) return false;
@@ -177,20 +197,13 @@ function canResumeCodexWrite(
   )
     return true;
 
-  // 改名の有無にかかわらず、更新の受領は承認対象の ID だけ。現在の項目を読み直さない。
   if (update) {
     return (
       saved.content === JSON.stringify({ id: target }) &&
       saved.summary === `Updated codex entry ${target}`
     );
   }
-  const requestId = agentAuthorityRequestId({
-    projectId,
-    executionId: row.executionId,
-    toolCallId: row.toolCallId,
-    toolName: row.name,
-  });
-  const id = `codex-entry:${requestId}`;
+  const id = `codex-entry:${resumeWriteRequestId(projectId, row)}`;
   return (
     saved.content === JSON.stringify({ id, name, type }) &&
     saved.summary === `Created codex entry '${name}' (${type})` &&

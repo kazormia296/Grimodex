@@ -154,7 +154,14 @@ function fixture() {
   } satisfies Input;
   const readCurrent = vi.fn<Deps["readCurrent"]>().mockResolvedValue({
     kind: "ok",
-    now,
+    now: {
+      ...now,
+      entries: [
+        entryNow,
+        { ...entryNow, id: "target" },
+        { ...entryNow, id: createdId },
+      ],
+    },
     current: new Map([["tree_node:scene", "1"]]),
   });
   const interactionState = vi
@@ -763,7 +770,9 @@ for (const history of [false, true]) {
             }
           : saved,
       ]);
-      expect(deps.readCurrent).not.toHaveBeenCalled();
+      expect(
+        deps.readCurrent.mock.calls[0][0].exposure.updateTargetIds,
+      ).toEqual(["target"]);
     },
   );
 
@@ -836,7 +845,14 @@ for (const history of [false, true]) {
             : "unverifiable_result",
         markHidden: false,
       });
-      expect(deps.readCurrent).not.toHaveBeenCalled();
+      const skip = [
+        "非空露出",
+        "basis",
+        "common.error",
+        "別 execution",
+        "空 ID",
+      ].includes(mode);
+      expect(deps.readCurrent).toHaveBeenCalledTimes(skip ? 0 : 1);
     },
   );
 }

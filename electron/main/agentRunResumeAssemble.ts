@@ -14,6 +14,8 @@ import {
 import {
   foldBatchResume,
   isUnissuedCodexWrite,
+  resumeUpdateId,
+  resumeWriteRequestId,
   type AgentRunResumeBatch,
   type FoldedBatchResult,
 } from "./agentRunResumeBatch.js";
@@ -85,19 +87,28 @@ export async function assembleBatchResume(
   let interactionState:
     | Awaited<ReturnType<typeof deps.readInteractionStates>>
     | undefined;
-  // 結果が届く前の中断でも、再送する更新の引数には対象 ID が残る。
   const updateTargetIds: string[] = [];
   for (const row of ledger) {
-    if (!isUnissuedCodexWrite(row)) continue;
-    interactionState ??= await deps.readInteractionStates();
-    const state = interactionState(row.toolCallId);
-    if (state !== "rejected" && state !== "superseded") continue;
-    closedCodexWriteIds.add(row.toolCallId);
+    if (isUnissuedCodexWrite(row)) {
+      interactionState ??= await deps.readInteractionStates();
+      const state = interactionState(row.toolCallId);
+      if (state === "rejected" || state === "superseded")
+        closedCodexWriteIds.add(row.toolCallId);
+    }
+    const committed = row.executionState === "committed";
     if (row.name === "update_codex_entry") {
       const args = row.canonicalArgs;
-      if (!isAgentRunReadRecord(args) || !isBoundedId(args.id))
-        return stop("unverifiable");
-      updateTargetIds.push(args.id);
+      if (!isAgentRunReadRecord(args)) return stop("unverifiable");
+      const id = closedCodexWriteIds.has(row.toolCallId)
+        ? args.id
+        : resumeUpdateId(args);
+      if (!isBoundedId(id))
+        return stop(committed ? "unverifiable_result" : "unverifiable");
+      updateTargetIds.push(id);
+    } else if (row.name === "create_codex_entry" && committed) {
+      updateTargetIds.push(
+        `codex-entry:${resumeWriteRequestId(projectId, row)}`,
+      );
     }
   }
   const resultsByExecution = new Map<

@@ -31,7 +31,7 @@ export interface ResumeExposure {
   /** 注入の記録や Codex の結果の根拠が欠けていれば偽。 */
   complete: boolean;
   items: readonly ResumeExposureItem[];
-  /** 未発行で閉じた更新の対象。読みの記録ではなく、現在の可視性だけを確かめる。 */
+  /** 書込みの引数を送る前に対象の可視を読み直す。 */
   updateTargetIds?: readonly string[];
 }
 

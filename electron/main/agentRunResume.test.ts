@@ -759,7 +759,11 @@ async function batchFixture() {
       .sort((a, b) => a.index - b.index)
       .map(({ name }) => name);
   const dbExecute = f.backend.dbExecute.getMockImplementation()!;
-  const setEntryMode = (mode: "mentioned" | "hidden", releasedAt?: string) => {
+  const setEntryMode = (
+    mode: "mentioned" | "hidden" | "deleted" | "invalid",
+    releasedAt?: string,
+    id = "entry",
+  ) => {
     f.backend.dbExecute.mockImplementation(async (sql, params) => {
       if (sql.includes("ai_policy")) return dbExecute(sql, params);
       if (sql.includes("phase_resolution_mode"))
@@ -792,16 +796,18 @@ async function batchFixture() {
           ],
         });
       return JSON.stringify({
-        rows: sql.includes("FROM codex_entries")
-          ? [
-              {
-                id: "entry",
-                version: mode === "hidden" ? 2 : 1,
-                context_mode: mode,
-                summary_present: "",
-              },
-            ]
-          : [],
+        rows:
+          sql.includes("FROM codex_entries") && mode !== "deleted"
+            ? [
+                {
+                  id,
+                  version:
+                    mode === "invalid" ? null : mode === "hidden" ? 2 : 1,
+                  context_mode: mode,
+                  summary_present: "",
+                },
+              ]
+            : [],
       });
     });
   };
@@ -853,7 +859,7 @@ function fixedResult(toolUseId: string, key: keyof typeof ja, summary: string) {
 
 async function endedWriteFixture(
   name: string,
-  outcome: "rejected" | "superseded",
+  outcome: "rejected" | "superseded" | "none" | "approved" | "expired",
 ) {
   const f = await batchFixture();
   if (name === "update_codex_entry") f.setEntryMode("mentioned");
@@ -869,7 +875,7 @@ async function endedWriteFixture(
   };
   f.state.ledger = [ledgerEntry];
   const setApproval = (
-    state: "none" | "approved" | "rejected" | "superseded" | "expired",
+    state: typeof outcome,
     toolCallId = ledgerEntry.toolCallId,
   ) => {
     const resolved = state === "approved" || state === "rejected";
@@ -1047,6 +1053,172 @@ for (const [name, saved] of [
         expect(f.state.ledger).toStrictEqual(ledger);
         expect(updateLedger).not.toHaveBeenCalled();
       }
+    },
+  );
+}
+
+async function resumeAndSend(f: Awaited<ReturnType<typeof batchFixture>>) {
+  const sendToLLM = vi
+    .fn()
+    .mockResolvedValue({ stopReason: "end_turn", blocks: [] });
+  const response = await f.resume();
+  if (
+    isAgentRunResumeResponse(AGENT_RUN_RESUME_COMMANDS.resume, response) &&
+    response.status === "claimed" &&
+    response.bundle.batch
+  ) {
+    const { batch } = response.bundle;
+    const resumePath = "../../src/features/chat/agent/agentLoopResume.ts";
+    const loopPath = "../../src/features/chat/agent/agentLoop.ts";
+    const { rebuildAgentLoopResume } = await import(resumePath);
+    const { runAgentLoop } = await import(loopPath);
+    const limits = { callLimitMessage: "", tokenBudgetMessage: "" };
+    const executeTool = vi.fn();
+    await runAgentLoop({
+      ...rebuildAgentLoopResume({
+        ...batch,
+        ...limits,
+        currentLimits: batch.savedLimits,
+      }),
+      ...limits,
+      tools: [{ name: batch.turns.at(-1)!.toolUses[0].name }],
+      executeTool,
+      sendToLLM,
+      onProgress: vi.fn(),
+      onTextChunk: vi.fn(),
+    });
+    expect(executeTool).not.toHaveBeenCalled();
+  }
+  return { response, sendToLLM };
+}
+
+function expectedSend(
+  name: string,
+  input: unknown,
+  content: string,
+  isError: boolean,
+) {
+  return Buffer.from(
+    JSON.stringify([
+      [
+        { role: "assistant", content: "道具を使う前の応答", toolUses: [] },
+        {
+          role: "assistant",
+          content: "応答",
+          toolUses: [{ id: "call", name, input }],
+        },
+        { role: "tool_result", toolUseId: "call", content, isError },
+      ],
+      [{ name }],
+    ]),
+  );
+}
+
+const visibilityCases = [
+  ["公開", "mentioned"],
+  ["非公開", "hidden"],
+  ["削除済み", "deleted"],
+  ["検証不能", "invalid"],
+  ["claim 後に非公開", "mentioned"],
+] as const;
+
+async function checkWriteResume(
+  f: Awaited<ReturnType<typeof batchFixture>>,
+  condition: string,
+  expected: Buffer,
+) {
+  const { response, sendToLLM } = await resumeAndSend(f);
+  if (condition === "公開") {
+    expect(sendToLLM).toHaveBeenCalledOnce();
+    expect(Buffer.from(JSON.stringify(sendToLLM.mock.calls[0]))).toEqual(
+      expected,
+    );
+    return;
+  }
+  const after = condition === "claim 後に非公開";
+  expect(f.claim).toHaveBeenCalledTimes(after ? 1 : 0);
+  expect(f.adoptResume).not.toHaveBeenCalled();
+  expect(sendToLLM).not.toHaveBeenCalled();
+  expect(response).toEqual(notResumable);
+  expect(f.interruptClaim).toHaveBeenCalledTimes(after ? 1 : 0);
+  const hidden = after || condition === "非公開";
+  expect(f.markHidden).toHaveBeenCalledTimes(hidden ? 1 : 0);
+  await expect(
+    f.readCandidate.mock.results.at(-1)!.value,
+  ).resolves.toMatchObject({
+    reason: hidden ? "blocked_hidden" : "unverifiable",
+  });
+}
+
+for (const [name, action, approval, executionState] of [
+  ["update_codex_entry", "fixed_executed", "approved", "committed"],
+  ["update_codex_entry", "fixed_unexecuted", "none", "pending"],
+  ["update_codex_entry", "fixed_expired", "expired", "pending"],
+  ["update_codex_entry", "fixed_failed", "approved", "failed"],
+  ["update_codex_entry", "reuse_result", "none", "committed"],
+  ["create_codex_entry", "fixed_executed", "approved", "committed"],
+  ["create_codex_entry", "fixed_executed", "none", "committed"],
+  ["create_codex_entry", "reuse_result", "none", "committed"],
+] as const) {
+  it.each(visibilityCases)(
+    `Codex 引数 ${name} ${action} ${approval}：%s`,
+    async (condition, mode) => {
+      const f = await endedWriteFixture(name, approval);
+      const update = name === "update_codex_entry";
+      const input = update
+        ? {
+            id: executionState === "committed" ? " entry " : "entry",
+            name: "名前",
+          }
+        : { id: "model-id", name: "名前", type: "T" };
+      const row = {
+        ...f.ledgerEntry,
+        canonicalArgs: input,
+        executionState,
+        capabilityState:
+          executionState === "pending" ? "awaiting_approval" : "consumed",
+      };
+      f.state.ledger = [row];
+      const id = update
+        ? "entry"
+        : `codex-entry:${agentAuthorityRequestId({ projectId, ...row, toolName: name })}`;
+      const receipt = JSON.stringify(
+        update ? { id } : { id, name: "名前", type: "T" },
+      );
+      if (action === "reuse_result") {
+        f.state.checkpoint.counters = {
+          ...f.state.checkpoint.counters,
+          totalCalls: 1,
+        };
+        f.state.checkpoint.conversation.at(-1)!.results = [
+          {
+            toolUseId: "call",
+            content: receipt,
+            isError: false,
+            tokensUsed: 1,
+            exposure: [],
+            summary: update
+              ? "Updated codex entry entry"
+              : "Created codex entry '名前' (T)",
+          },
+        ];
+        f.refreshDigest();
+      }
+      f.setEntryMode(mode, undefined, id);
+      if (condition === "claim 後に非公開")
+        f.afterClaim(() => f.setEntryMode("hidden", undefined, id));
+      const content = {
+        fixed_executed: ja.alreadyExecuted,
+        fixed_failed: `Error: ${ja.executionFailed}`,
+        fixed_expired: `Error: ${ja.notExecuted}`,
+        fixed_unexecuted: `Error: ${ja.notExecuted}`,
+        reuse_result: receipt,
+      }[action];
+      await checkWriteResume(
+        f,
+        condition,
+        expectedSend(name, input, content, executionState !== "committed"),
+      );
     },
   );
 }
@@ -1399,9 +1571,14 @@ it.each([
 const candidateReads = ["persistence", "checkpoint", "interactions"];
 const gateReads = ["license", "db", "settings"];
 
-function waitForApproval(f: Awaited<ReturnType<typeof batchFixture>>) {
-  const toolName = "update_foreshadow";
-  const canonicalArgs = { id: "foreshadow", baseVersion: 1, title: "伏線" };
+function waitForApproval(
+  f: Awaited<ReturnType<typeof batchFixture>>,
+  toolName = "update_foreshadow",
+) {
+  const canonicalArgs =
+    toolName === "update_codex_entry"
+      ? { id: "entry", name: "名前" }
+      : { id: "foreshadow", baseVersion: 1, title: "伏線" };
   const argsDigest = agentToolInputDigest(toolName, canonicalArgs)!;
   const { executionId, toolCallId } = f.ledgerEntry;
   const ledgerEntry: AgentRunLedgerEntry = {
@@ -1888,17 +2065,19 @@ it.each(["未完了応答", "完了履歴", "claim 後の再読"])(
       f.refreshDigest();
     };
     const afterClaim = when === "claim 後の再読";
-    if (afterClaim) f.afterClaim(invalidReceipt);
-    else invalidReceipt();
+    if (afterClaim) {
+      f.setEntryMode("mentioned", undefined, id);
+      f.afterClaim(invalidReceipt);
+    } else invalidReceipt();
     await expect(f.status()).resolves.toMatchObject({ resumable: afterClaim });
     await expect(f.resume()).resolves.toEqual(notResumable);
     expect(f.markHidden).not.toHaveBeenCalled();
     expect(f.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
     expect(
-      f.backend.dbExecute.mock.calls.some(([sql]) =>
+      f.backend.dbExecute.mock.calls.filter(([sql]) =>
         sql.includes("FROM codex_entries"),
       ),
-    ).toBe(false);
+    ).toHaveLength(afterClaim ? 2 : 0);
     expect(f.claim).toHaveBeenCalledTimes(afterClaim ? 1 : 0);
     expect(f.interruptClaim).toHaveBeenCalledTimes(afterClaim ? 1 : 0);
     expect(f.adoptResume).not.toHaveBeenCalled();
@@ -2204,12 +2383,17 @@ it("最後の turn の結果がすべて固定された場合は executionId を
 });
 
 it.each(
-  ["受領", "未着", "固定文のみ", "common.error", "再claim後に旧digest"].flatMap(
-    (which) => [
-      { operation: "作成", which },
-      { operation: "更新", which },
-    ],
-  ),
+  [
+    "受領",
+    "未着",
+    "固定文のみ",
+    "common.error",
+    "再claim後に旧digest",
+    "再claim後に非公開",
+  ].flatMap((which) => [
+    { operation: "作成", which },
+    { operation: "更新", which },
+  ]),
 )(
   "別カード待ちで中断した Codex $operation：$which の照会・採用・再々開",
   async ({ operation, which }) => {
@@ -2253,6 +2437,7 @@ it.each(
     const id = update
       ? "entry"
       : `codex-entry:${agentAuthorityRequestId({ projectId, ...entry, toolName: entry.name })}`;
+    f.setEntryMode("mentioned", undefined, id);
     const fixed = fixedResult(
       entry.toolCallId,
       "alreadyExecuted",
@@ -2343,7 +2528,17 @@ it.each(
       expectedVersion: f.row.version,
       fixedTexts: en,
     };
-    if (which === "再claim後に旧digest") {
+    if (which === "再claim後に非公開") {
+      f.afterClaim(() => f.setEntryMode("hidden", undefined, id));
+      await expect(f.resume(retry)).resolves.toEqual(notResumable);
+      expect(f.claim).toHaveBeenCalledTimes(2);
+      expect(f.adoptResume).toHaveBeenCalledOnce();
+      expect(f.interruptClaim).toHaveBeenCalledOnce();
+      expect(f.markHidden).toHaveBeenCalledExactlyOnceWith(
+        request.runId,
+        "waiting_approval",
+      );
+    } else if (which === "再claim後に旧digest") {
       await expect(f.status()).resolves.toMatchObject({ resumable: true });
       f.afterClaim(f.refreshDigest);
       await expect(f.resume(retry)).resolves.toEqual(notResumable);
@@ -2738,6 +2933,23 @@ it("先に承認を決着できる順なら決着後だけ子を再送でき、�
   expect(f.reopen).toHaveBeenCalledOnce();
   expect(sendAgentMessage).toHaveBeenCalledOnce();
 });
+
+it.each(["公開", "非公開", "claim 後に非公開"])(
+  "Codex 引数 reissue_card：%s",
+  async (condition) => {
+    const f = await batchFixture();
+    waitForApproval(f, "update_codex_entry");
+    f.setEntryMode(condition === "非公開" ? "hidden" : "mentioned");
+    if (condition === "claim 後に非公開")
+      f.afterClaim(() => f.setEntryMode("hidden"));
+    const result = await f.resume();
+    expect(f.claim).toHaveBeenCalledTimes(condition === "非公開" ? 0 : 1);
+    expect(f.adoptResume).toHaveBeenCalledTimes(condition === "公開" ? 1 : 0);
+    if (condition === "公開")
+      expect(result).toMatchObject({ status: "claimed" });
+    else expect(result).toEqual(notResumable);
+  },
+);
 
 it("最後の応答に再発行するカードがあると実状態と承認の控えを渡す", async () => {
   const f = await batchFixture();
