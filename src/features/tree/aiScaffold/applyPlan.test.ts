@@ -315,6 +315,12 @@ describe("applyAiTreePlan — orchestration", () => {
     expect((invoke as Mock).mock.calls[0][0]).toBe("ai_tree_plan_apply");
     expect(h.pushed).toBeDefined();
     expect(res.createdIds).toHaveLength(1);
+    expect(res.createdIds[0]).toBe(
+      (invoke as Mock).mock.calls[0][1].payload.creates[0].id,
+    );
+    expect(res.undoId).toBe("tree-journal-1");
+    expect(h.reloadImpl).toHaveBeenCalledOnce();
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
   });
 
   it("does NOT record or push when the forward commit itself fails (rolled back)", async () => {

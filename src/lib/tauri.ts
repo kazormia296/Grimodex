@@ -307,6 +307,8 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["list_backups", IPC_TIMEOUT_MS],
   ["list_system_fonts", IPC_TIMEOUT_MS],
   ["foreshadow_load_anchors_for_scene", IPC_TIMEOUT_MS],
+  // 伏線 1 件の読み取り（ID で読む。書込みはしない）。
+  ["foreshadow_get", IPC_TIMEOUT_MS],
   ["list_annotations_for_scene", IPC_TIMEOUT_MS],
   ["fts_search", IPC_TIMEOUT_MS],
   ["nir1_evidence_qualify", IPC_TIMEOUT_MS],

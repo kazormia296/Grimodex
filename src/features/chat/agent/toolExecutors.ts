@@ -608,15 +608,18 @@ async function createCodexEntryTool(
         parentId: params["parentId"] ? String(params["parentId"]) : undefined,
       },
       authorization?.chatMessageId,
-      authorization
-        ? {
-            agentAuthorityCapability: authorization.capability,
-            chatMessageId: authorization.chatMessageId,
-            toolCallId: authorization.toolCallId,
-            executionId: authorization.executionId,
-            mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-          }
-        : undefined,
+      {
+        ...(authorization
+          ? {
+              agentAuthorityCapability: authorization.capability,
+              chatMessageId: authorization.chatMessageId,
+              toolCallId: authorization.toolCallId,
+              executionId: authorization.executionId,
+              mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
+            }
+          : {}),
+        sceneId: turnSceneId(context),
+      },
       recordReceipt,
     );
     let content: { id: string; name: string; type: string };
@@ -705,15 +708,18 @@ async function updateCodexEntryTool(
       authorization?.chatMessageId,
       {
         baseVersion,
-        writeOpts: authorization
-          ? {
-              agentAuthorityCapability: authorization.capability,
-              chatMessageId: authorization.chatMessageId,
-              toolCallId: authorization.toolCallId,
-              executionId: authorization.executionId,
-              mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-            }
-          : undefined,
+        writeOpts: {
+          ...(authorization
+            ? {
+                agentAuthorityCapability: authorization.capability,
+                chatMessageId: authorization.chatMessageId,
+                toolCallId: authorization.toolCallId,
+                executionId: authorization.executionId,
+                mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
+              }
+            : {}),
+          sceneId: turnSceneId(context),
+        },
       },
       recordReceipt,
     );

@@ -9,21 +9,25 @@ const {
   mockInvoke,
   mockLoadEntries,
   mockGetCodexEntryVersion,
+  readEntry,
   mockNotifySameRendererDocumentWrite,
   mockScheduleCodexIndex,
   mockScheduleImeExportRefresh,
   mockEntries,
   history,
   mockApplyUndoJournal,
+  mockCanResolve,
 } = vi.hoisted(() => ({
   history: {
     isReplaying: true,
     push: vi.fn<(command: HistoryCommand) => void>(),
   },
   mockApplyUndoJournal: vi.fn(),
+  mockCanResolve: vi.fn(async () => true),
   mockInvoke: vi.fn(),
   mockLoadEntries: vi.fn(),
   mockGetCodexEntryVersion: vi.fn(),
+  readEntry: vi.fn(),
   mockNotifySameRendererDocumentWrite: vi.fn(),
   mockScheduleCodexIndex: vi.fn(),
   mockScheduleImeExportRefresh: vi.fn(),
@@ -79,6 +83,10 @@ vi.mock("./authorshipSpans", () => ({
   syntheticAiSpans: () => [],
 }));
 vi.mock("./undoJournal", () => ({ applyUndoJournal: mockApplyUndoJournal }));
+vi.mock("@/features/codex/api", () => ({ getCodexEntry: readEntry }));
+vi.mock("@/features/chat/agent/codexEntryReadContext", () => ({
+  canResolveCodexEntry: mockCanResolve,
+}));
 vi.mock("@/features/codex/version", () => ({
   getCodexEntryVersion: mockGetCodexEntryVersion,
 }));
@@ -188,6 +196,150 @@ describe("agentUpdateCodexEntry document notification", () => {
     });
     mockLoadEntries.mockResolvedValue(undefined);
     mockGetCodexEntryVersion.mockResolvedValue(4);
+  });
+
+  describe("確定した項目の確認", () => {
+    const create = () =>
+      agentCreateCodexEntry(
+        { requestId: "request", name: "N", type: "T" },
+        null,
+        { sceneId: "scene-1" },
+      );
+    const ack = {
+      id: "created",
+      name: "N",
+      type: "T",
+      version: 5,
+      changeEventUid: "change-1",
+    };
+    const row = {
+      id: "created",
+      name: "DB-N",
+      type: "DB-T",
+      contextMode: "mentioned",
+    };
+    function recorded(entityId: string) {
+      expect(history.push).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ entityId, operationId: "undo-1" }),
+      );
+    }
+    beforeEach(() => {
+      history.isReplaying = false;
+      history.push.mockClear();
+      readEntry.mockReset().mockResolvedValue(row);
+      mockInvoke.mockResolvedValue({
+        entityId: "created",
+        version: 5,
+        changeEventUid: "change-1",
+        undoJournalId: "undo-1",
+      });
+    });
+
+    it("作成した ID の行を返し、取り消しの記録を積む", async () => {
+      await expect(create()).resolves.toBe(row);
+      expect(readEntry).toHaveBeenCalledExactlyOnceWith("project-1", "created");
+      expect(mockCanResolve).toHaveBeenCalledWith(
+        "project-1",
+        "scene-1",
+        "created",
+      );
+      recorded("created");
+    });
+
+    it("作成後の読みが失敗したら確定した ID と入力を返す", async () => {
+      readEntry.mockRejectedValueOnce(new Error("read"));
+      await expect(create()).resolves.toStrictEqual(ack);
+      recorded("created");
+    });
+
+    it("作成後の判定が除外なら、入力だけを名前と種類に使う", async () => {
+      readEntry.mockResolvedValueOnce({ ...row, contextMode: "hidden" });
+      mockCanResolve.mockResolvedValueOnce(false);
+      await expect(create()).resolves.toStrictEqual(ack);
+      recorded("created");
+    });
+
+    it.each([null, undefined])(
+      "作成後の行が %s なら記録しない",
+      async (missing) => {
+        readEntry.mockResolvedValueOnce(missing);
+        await expect(create()).resolves.toStrictEqual(ack);
+        expect(history.push).not.toHaveBeenCalled();
+      },
+    );
+
+    it("更新後の読みが失敗したら、入力だけを名前と種類に使う", async () => {
+      mockInvoke.mockResolvedValueOnce({
+        entityId: "entry-1",
+        undoJournalId: "undo-1",
+        version: 5,
+        changeEventUid: "change-1",
+      });
+      readEntry.mockRejectedValueOnce(new Error("read"));
+      await expect(
+        agentUpdateCodexEntry({ entryId: "entry-1", name: "After" }),
+      ).resolves.toStrictEqual({
+        ...ack,
+        id: "entry-1",
+        name: "After",
+        type: "",
+      });
+      expect(readEntry).toHaveBeenCalledExactlyOnceWith("project-1", "entry-1");
+      recorded("entry-1");
+    });
+
+    it("更新後の判定が除外なら、更新前の名前と種類を使わない", async () => {
+      mockInvoke.mockResolvedValueOnce({
+        entityId: "entry-1",
+        undoJournalId: "undo-1",
+        version: 5,
+        changeEventUid: "change-1",
+      });
+      readEntry.mockResolvedValueOnce({
+        ...row,
+        id: "entry-1",
+        contextMode: "hidden",
+      });
+      mockCanResolve.mockResolvedValueOnce(false);
+      await expect(
+        agentUpdateCodexEntry({ entryId: "entry-1", summary: "S" }, null, {
+          writeOpts: { sceneId: "scene-1" },
+        }),
+      ).resolves.toStrictEqual({ ...ack, id: "entry-1", name: "", type: "" });
+      expect(mockCanResolve).toHaveBeenCalledWith(
+        "project-1",
+        "scene-1",
+        "entry-1",
+      );
+      recorded("entry-1");
+    });
+
+    it.each(["invoke", "read"])(
+      "%s 中の開き直しでは記録しない",
+      async (when) => {
+        const reopen = () =>
+          setCurrentWorkspaceIdentity({
+            path: "/workspace/codex-rich-text.test.gdx",
+            openRevision: 2,
+          });
+        if (when === "invoke")
+          mockInvoke.mockImplementationOnce(async () => {
+            reopen();
+            return { entityId: "entry-1", undoJournalId: "undo-1" };
+          });
+        else
+          readEntry.mockImplementationOnce(async () => {
+            reopen();
+            return row;
+          });
+        await expect(create()).rejects.toThrow(
+          "mutation authority is not current",
+        );
+        expect(mockLoadEntries).toHaveBeenCalledOnce();
+        expect(readEntry).toHaveBeenCalledTimes(when === "invoke" ? 0 : 1);
+        expect(history.push).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it("notifies the exact base-document key after a successful update", async () => {
