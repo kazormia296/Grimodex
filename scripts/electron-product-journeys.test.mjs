@@ -6031,10 +6031,10 @@ test("journey close timeout only includes framed close-veto lines from this laun
     await assert.rejects(harness.close(app, page, "restart"), (error) => {
       const prefix = "restart app close timed out: ";
       assert.ok(error.message.startsWith(prefix));
-      assert.deepEqual(JSON.parse(error.message.slice(prefix.length)).closeVetoLines, [
-        "[close-veto] event=dialog-open",
-        veto,
-      ]);
+      assert.deepEqual(
+        JSON.parse(error.message.slice(prefix.length)).closeVetoLines,
+        ["[close-veto] event=dialog-open", veto],
+      );
       return true;
     });
   } finally {
@@ -6047,11 +6047,13 @@ test("journey close timeout only includes framed close-veto lines from this laun
 for (const skip of [true, false]) {
   test(`journey pre-close screenshot records ${skip ? "skipped" : "timeout"} without blocking close`, async (t) => {
     const key = "GRIMODEX_PRODUCT_JOURNEY_SKIP_PRE_CLOSE_SCREENSHOT";
-    const previous = process.env[key];
-    process.env[key] = skip ? "1" : "0";
+    const { env } = globalThis.process;
+    const previous = env[key];
+    if (skip) env[key] = "1";
+    else delete env[key];
     t.after(() => {
-      if (previous === undefined) delete process.env[key];
-      else process.env[key] = previous;
+      if (previous === undefined) delete env[key];
+      else env[key] = previous;
     });
     const artifactRoot = await mkdtemp(path.join(os.tmpdir(), "pre-close-"));
     const events = [];
@@ -6074,7 +6076,10 @@ for (const skip of [true, false]) {
     await harness.captureFailureArtifact("restart");
     const timeline = JSON.parse(
       await readFile(
-        path.join(artifactRoot, "restart/runtime/diagnostics/authority-timeline.json"),
+        path.join(
+          artifactRoot,
+          "restart/runtime/diagnostics/authority-timeline.json",
+        ),
         "utf8",
       ),
     );

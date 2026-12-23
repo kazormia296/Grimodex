@@ -3,6 +3,7 @@ const PROCESS_EXIT_GRACE_MS = 1_000;
 const PAGE_DIAGNOSTICS_TIMEOUT_MS = 2_000;
 const QUIESCENCE_DIAGNOSTICS_GLOBAL_KEY = "__grimodexQuiescenceDiagnostics";
 export const MAX_QUIESCENCE_DIAGNOSTICS = 16;
+export const MAX_CLOSE_VETO_LINES = 20;
 
 const POST_EXIT_CLOSE_ERROR_METADATA = new WeakMap();
 const PLAYWRIGHT_POST_EXIT_DISPOSAL_MESSAGE =
@@ -231,7 +232,8 @@ function normalizePageDiagnostics(value, timeoutMs) {
     "quiescenceMarks",
   ]) {
     const marks = readOwnDataProperty(value, key);
-    if (marks !== undefined) normalized[key] = copyBoundedStringArray(marks, 40);
+    if (marks !== undefined)
+      normalized[key] = copyBoundedStringArray(marks, 40);
   }
 
   const pageInspectionError = readOwnDataProperty(value, "pageInspectionError");
@@ -593,13 +595,21 @@ export async function closeElectronAppWithDiagnostics(
   let closeOutcome;
   let closeStartedAt;
   const inspectPage = () =>
-    collectPageDiagnostics(page, pageDiagnosticsTimeoutMs, closeStartedAt).catch(
-      () => ({ pageInspectionError: "page inspection failed", quiescenceDiagnostics: [] }),
-    );
+    collectPageDiagnostics(
+      page,
+      pageDiagnosticsTimeoutMs,
+      closeStartedAt,
+    ).catch(() => ({
+      pageInspectionError: "page inspection failed",
+      quiescenceDiagnostics: [],
+    }));
   const timeoutError = (pageDiagnostics) =>
     new Error(
       `${phase} app close timed out: ${JSON.stringify({
-        closeVetoLines: copyBoundedStringArray(closeVetoLines, 20),
+        closeVetoLines: copyBoundedStringArray(
+          closeVetoLines,
+          MAX_CLOSE_VETO_LINES,
+        ),
         ...pageDiagnostics,
         process: processSnapshot(childProcess),
       })}`,
@@ -621,7 +631,8 @@ export async function closeElectronAppWithDiagnostics(
       .then(() => {
         // Compare clock origins without waiting on a potentially busy renderer.
         try {
-          closeStartedAt = globalThis.performance.timeOrigin + globalThis.performance.now();
+          closeStartedAt =
+            globalThis.performance.timeOrigin + globalThis.performance.now();
         } catch {
           // Leave marks unclassified rather than prevent close.
         }

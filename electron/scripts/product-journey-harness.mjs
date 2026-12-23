@@ -4456,7 +4456,8 @@ export function createProductJourneyHarness({
     const recordLine = (message) => {
       if (message.startsWith("[close-veto] ")) {
         closeVetoLines.push(message.slice(0, 256).trimEnd());
-        if (closeVetoLines.length > MAX_CLOSE_VETO_LINES) closeVetoLines.shift();
+        if (closeVetoLines.length > MAX_CLOSE_VETO_LINES)
+          closeVetoLines.shift();
       }
       recordMainProcessDiagnostic(phase, message, { launchId });
     };
@@ -5666,12 +5667,16 @@ export function createProductJourneyHarness({
       let status = "skipped";
       if (
         !closePhase ||
-        globalThis.process.env.GRIMODEX_PRODUCT_JOURNEY_SKIP_PRE_CLOSE_SCREENSHOT !== "1"
+        globalThis.process.env
+          .GRIMODEX_PRODUCT_JOURNEY_SKIP_PRE_CLOSE_SCREENSHOT !== "1"
       ) {
         status = "timeout";
         retainedRendererScreenshotPromise = settleWithin(
           Promise.resolve().then(async () => {
-            await page.screenshot({ path: retainedRendererPath, fullPage: true });
+            await page.screenshot({
+              path: retainedRendererPath,
+              fullPage: true,
+            });
             status = "completed";
           }),
           PRODUCT_JOURNEY_SCREENSHOT_TIMEOUT_MS,

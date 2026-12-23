@@ -41,6 +41,12 @@ function pendingPromise() {
   return new Promise(() => {});
 }
 
+test("the product journey harness imports with the close helper", async () => {
+  const { createProductJourneyHarness } =
+    await import("./product-journey-harness.mjs");
+  assert.equal(typeof createProductJourneyHarness, "function");
+});
+
 test("quiescence diagnostics keep only the bounded allowlisted projection", () => {
   const input = [
     diagnostic({
@@ -305,6 +311,33 @@ test("throwing diagnostics preserve the original close timeout and cleanup", asy
     (error) => {
       assert.match(error.message, /^restart app close timed out: .*"pid":1234/);
       assert.doesNotMatch(error.message, /diagnostic failure/);
+      return true;
+    },
+  );
+  assert.equal(childProcess.listenerCount("exit"), 0);
+});
+
+test("a stalled page inspection keeps the close timeout and main evidence", async () => {
+  const childProcess = new FakeElectronProcess();
+  const veto = "[close-veto] event=dialog-open";
+  await assert.rejects(
+    closeElectronAppWithDiagnostics(
+      { process: () => childProcess, close: pendingPromise },
+      { isClosed: () => false, evaluate: pendingPromise },
+      "reopen",
+      {
+        timeoutMs: 5,
+        processExitGraceMs: 5,
+        pageDiagnosticsTimeoutMs: 5,
+        closeVetoLines: [veto],
+      },
+    ),
+    (error) => {
+      const prefix = "reopen app close timed out: ";
+      assert.ok(error.message.startsWith(prefix));
+      const payload = JSON.parse(error.message.slice(prefix.length));
+      assert.equal(payload.pageInspectionError, "timed out after 5ms");
+      assert.deepEqual(payload.closeVetoLines, [veto]);
       return true;
     },
   );
