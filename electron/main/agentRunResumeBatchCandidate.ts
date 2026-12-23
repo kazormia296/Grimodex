@@ -210,6 +210,7 @@ async function readCandidate(
   const adopted = buildAdoptedBatchCheckpoint(
     verifiedCheckpoint,
     assembled.batch,
+    assembled.emptyExposureToolCallIds,
   );
   if (!adopted) return stop("invalid_adopted_checkpoint");
   if (!interactionStateOf) return unavailable();
