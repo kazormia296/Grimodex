@@ -77,6 +77,8 @@ export const MASTRA_AGENT_TURN_CI_ENV_NAMES = [
 const UUID_V4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
+export const MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN = false as const;
+
 export type MastraAgentTurnCiSeam =
   | { readonly active: false }
   | { readonly active: true; readonly nonce: string };
