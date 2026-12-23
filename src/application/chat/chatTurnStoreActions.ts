@@ -731,7 +731,7 @@ export function createChatTurnStoreActions(
               turnProjectId,
               sendTurnId,
               prevMessages,
-              budgets.l5,
+              mastraTurnAttempt?.skip() ? Number.POSITIVE_INFINITY : budgets.l5,
               projectCtxLang,
               set,
               () => !shouldAbortTurn(),

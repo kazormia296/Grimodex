@@ -110,7 +110,10 @@ import {
   type MainAgentAuditHandle,
   type MainAgentAuditSink,
 } from "./mastra/agentAuditSink.js";
-import { projectAiChatPolicyAllows } from "./mastraChatPolicy.js";
+import {
+  projectAiChatPolicyAllows,
+  projectAiChatPolicyDamaged,
+} from "./mastraChatPolicy.js";
 import {
   SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
   type SessionPlanLinkResult,
@@ -226,6 +229,14 @@ class MastraTurnCancelled extends Error {
   constructor() {
     super("MASTRA_AGENT_TURN_CANCELLED: the turn was stopped before dispatch");
     this.name = "MastraTurnCancelled";
+  }
+}
+
+class MastraAiPolicyDamaged extends MastraTurnCancelled {
+  constructor() {
+    super();
+    this.message =
+      "MASTRA_AI_POLICY_DAMAGED: the AI usage policy is damaged; the turn was stopped before dispatch";
   }
 }
 
@@ -465,6 +476,7 @@ interface Turn {
   userStop: boolean;
   /** A guard ended the turn as cancelled (the user's stop before the dispatch). */
   cancelObserved: boolean;
+  policyDamage?: MastraAiPolicyDamaged;
   forcedCause: MainAgentAmbiguousCause | null;
   forcedTerminal: Promise<void> | null;
   rejectForced: (error: Error) => void;
@@ -1009,9 +1021,11 @@ export function createMastraTurnOwner(
     if (!projectAiChatPolicyAllows(rawPolicy)) {
       turn.userStop = true;
       turn.cancelObserved = true;
+      if (turn.completed === null && projectAiChatPolicyDamaged(rawPolicy))
+        turn.policyDamage = new MastraAiPolicyDamaged();
       const refusal =
         turn.completed === null
-          ? new MastraTurnCancelled()
+          ? (turn.policyDamage ?? new MastraTurnCancelled())
           : new MastraAgentLoopStopped();
       chatPolicyRefusals.add(refusal);
       throw refusal;
@@ -1531,7 +1545,8 @@ export function createMastraTurnOwner(
     // sink's guards throw, so the error's class is not what tells the cause.
     if (turn.forcedCause !== null)
       return new MastraTurnAborted(turn.forcedCause);
-    if (turn.cancelObserved) return new MastraTurnCancelled();
+    if (turn.cancelObserved)
+      return turn.policyDamage ?? new MastraTurnCancelled();
     if (error instanceof MastraTurnCancelled) return error;
     if (error instanceof MastraTurnAborted) return error;
     // The adapter wraps a send's failure. Check the message the renderer sees.
