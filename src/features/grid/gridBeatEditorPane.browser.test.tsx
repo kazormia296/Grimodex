@@ -465,11 +465,11 @@ afterEach(async () => {
     proposalRead = undefined;
     write?.release();
     staging().clear();
-    ai().reset();
     discardAllAutoSaves();
     discardAllRegisteredEditorDrafts();
   });
   cleanup();
+  ai().reset();
   await act(async () => {});
   useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
   // 前の試験の保留（場面ごとの入力状態）と回復の登録を残さない。残すと後の試験が保留のまま始まる。

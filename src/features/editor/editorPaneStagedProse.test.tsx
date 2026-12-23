@@ -619,12 +619,13 @@ function installBridge() {
       }
       if (cmd === "list_annotations_for_scene")
         return success({ annotations: [] });
+      if (cmd === "lint_text")
+        return success({ diagnostics: [], warnings: [], computed_at: 0 });
       if (
         [
           "editor_sticky_list",
           "foreshadow_load_anchors_for_scene",
           "lint_ignore_list_scene",
-          "lint_text",
         ].includes(cmd)
       )
         return success([]);
