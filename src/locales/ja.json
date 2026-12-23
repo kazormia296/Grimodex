@@ -2757,7 +2757,9 @@
       "backfillRunning": "推定中… ({{done}}/{{total}})",
       "backfillNone": "推定が必要な表記はありません",
       "backfillDone": "{{count}} 件の読みを登録しました",
-      "backfillFailed": "読みの一括推定に失敗しました"
+      "backfillPartial": "{{count}} 件の読みを追加しました。{{failed}} 件は保存できませんでした。もう一度実行すると保存できることがあります。",
+      "backfillFailed": "読みの一括推定に失敗しました",
+      "backfillInterrupted": "読みの追加に失敗しました（{{count}} 件は追加済みです）。"
     },
     "mentions": {
       "sourceChat": "抽出元チャット: {{title}}"
