@@ -1957,7 +1957,8 @@ describe("runRoleInference (C-7)", () => {
       phaseId: "phase",
     } as const;
     const phase = {
-      id: "phase",
+      id: documentKey.phaseId,
+      entryId: documentKey.id,
       contextModeOverride: "mentioned",
     } as CodexEntryPhase;
     const previousPhases = usePhaseStore.getState().phasesByEntry;
@@ -1975,6 +1976,10 @@ describe("runRoleInference (C-7)", () => {
       ],
     });
     usePhaseStore.setState({ phasesByEntry: { entry: [phase] } });
+    const read = vi
+      .spyOn(phaseApi, "getPhase")
+      .mockReset()
+      .mockResolvedValue(phase);
     auditMocks.complete.mockImplementationOnce(async () => {
       usePhaseStore.setState({
         phasesByEntry: { entry: [{ ...phase, contextModeOverride: "hidden" }] },
@@ -1991,6 +1996,7 @@ describe("runRoleInference (C-7)", () => {
       await runGeneration(result);
       expect(inferMentionRolesMock).not.toHaveBeenCalled();
     } finally {
+      read.mockRestore();
       editor.destroy();
       useCodexStore.setState({ completionTargets });
       usePhaseStore.setState({ phasesByEntry: previousPhases });

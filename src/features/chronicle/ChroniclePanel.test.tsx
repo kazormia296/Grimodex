@@ -810,6 +810,77 @@ describe("ChroniclePanel keepalive activity", () => {
   });
 });
 
+describe("ChroniclePanel 手動の作成", () => {
+  const existing = makeEvent();
+  const created = makeEvent({ id: "new", ordinal: "a1" });
+
+  beforeEach(async () => {
+    apiMocks.listEvents.mockResolvedValue([existing]);
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    expect(await screen.findByTestId("viewport")).toHaveAttribute(
+      "data-ids",
+      "ea",
+    );
+  });
+
+  function expectCreatedEvent() {
+    expect(screen.getByTestId("viewport")).toHaveAttribute(
+      "data-ids",
+      "ea,new",
+    );
+  }
+
+  it("作成が確定した後は、一覧に新しい項目が出て、操作の知らせは出ない", async () => {
+    eventMocks.uiCreateEvent.mockImplementationOnce(async () => {
+      apiMocks.listEvents.mockResolvedValue([existing, created]);
+      useChronicleStore.getState().bumpRevision();
+      return { id: created.id, title: created.title };
+    });
+    fireEvent.click(screen.getByTestId("toolbar-new"));
+    await waitFor(expectCreatedEvent);
+    expect(apiMocks.listEvents).toHaveBeenCalledTimes(2);
+    expect(useChronicleStore.getState().selectedEventId).toBe("new");
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it("作成の書込みが失敗したら、操作の知らせを 1 回出し、選択は変えない", async () => {
+    eventMocks.uiCreateEvent.mockRejectedValueOnce(new Error("write"));
+    fireEvent.click(screen.getByTestId("select-range-anchor-btn"));
+    expect(useChronicleStore.getState().selectedEventId).toBe("ea");
+
+    fireEvent.click(screen.getByTestId("toolbar-new"));
+    await waitFor(() =>
+      expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+        "操作に失敗しました",
+      ),
+    );
+    expect(useChronicleStore.getState().selectedEventId).toBe("ea");
+    expect(screen.getByTestId("viewport")).toHaveAttribute("data-ids", "ea");
+    expect(apiMocks.listEvents).toHaveBeenCalledOnce();
+  });
+
+  it("一覧の再取得が失敗しても、操作の知らせは出ず、年表の帯が出る", async () => {
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("create-subday-btn"));
+    });
+    expect(eventMocks.uiCreateEvent).toHaveBeenCalledOnce();
+
+    apiMocks.listEvents
+      .mockRejectedValueOnce(new Error("refresh"))
+      .mockResolvedValue([existing, created]);
+    act(() => useChronicleStore.getState().bumpRevision());
+    expect(await screen.findByTestId("chronicle-query-error")).toBeVisible();
+    expect(apiMocks.listEvents).toHaveBeenCalledTimes(2);
+    expect(toastMocks.error).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "再試行" }));
+    await waitFor(expectCreatedEvent);
+    expect(screen.queryByTestId("chronicle-query-error")).toBeNull();
+    expect(apiMocks.listEvents).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe("ChroniclePanel mixed dated/undated axis", () => {
   it("undated proxy の選択を位置表示やToolbar新規作成へ流出させない", async () => {
     apiMocks.listEvents.mockResolvedValue([

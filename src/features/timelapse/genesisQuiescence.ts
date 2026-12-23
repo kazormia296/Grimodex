@@ -13,6 +13,9 @@ import { isInlineAiBlockingLeave } from "@/features/editor/inlineAi/pendingGuard
 import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { settleCurrentTimelapseGenesisBeforeQuiescence } from "./genesisBarrier";
 
+let preparingSwitches = 0;
+export const isPreparingChatSwitch = () => preparingSwitches > 0;
+
 interface LeaseAfterGenesisOptions {
   transition?: LifecycleTransitionInput;
   signal?: AbortSignal;
@@ -30,6 +33,7 @@ export function acquireQuiescenceLeaseAfterTimelapseGenesis(
   reason: QuiescenceLeaseReason,
   options?: LeaseAfterGenesisOptions,
 ): Promise<QuiescenceLease> {
+  getActiveTurnStopper()?.cancelPendingRetry?.();
   const switching = reason === "project-load" || reason === "workspace-open";
   // 呼び手の入口と同じ条件にする。確かめられない提案の差分は切替を止めないので、流す。
   const pendingDiff = isInlineAiBlockingLeave;
@@ -46,10 +50,15 @@ export function acquireQuiescenceLeaseAfterTimelapseGenesis(
   const refuseIfAiStarted = () => {
     if (startedAi()) throw switchRefusedError();
   };
-  return drainWritersBeforeReadSeal(startedAi).then(() => {
-    refuseIfAiStarted();
-    return acquireAfterGenesis(reason, options, refuseIfAiStarted);
-  });
+  preparingSwitches++;
+  return drainWritersBeforeReadSeal(startedAi)
+    .then(() => {
+      refuseIfAiStarted();
+      return acquireAfterGenesis(reason, options, refuseIfAiStarted);
+    })
+    .finally(() => {
+      preparingSwitches--;
+    });
 }
 
 function acquireAfterGenesis(

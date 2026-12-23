@@ -28,6 +28,15 @@ import { useAttributionStore } from "@/features/attribution/attributionStore";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  encodeDocumentKey,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
+import {
+  assertInlineAiCodexBodyReadable,
+  InlineAiPhaseBodyBlockedError,
+} from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
 import type { ToolbarActions } from "@/features/editor/Toolbar";
 
@@ -40,6 +49,8 @@ interface EditorContextMenuProps {
   editor: Editor | null;
   /** null はツリー以外、false は文書が未確定。 */
   treeNodeId?: string | null | false;
+  /** 設定資料などツリー以外の文書の鍵。押した時の保存済み設定の読み直しに使う。 */
+  documentKey?: DocumentKey | null;
   containerRef: React.RefObject<HTMLElement | null>;
   toolbarActionsRef?: React.RefObject<ToolbarActions | null>;
   /** DB-backed sceneだけが明示Codexリンクを作成できる。 */
@@ -59,6 +70,7 @@ interface EditorContextMenuProps {
 export function EditorContextMenu({
   editor,
   treeNodeId,
+  documentKey,
   containerRef,
   toolbarActionsRef,
   canEditCodexSemanticLink = false,
@@ -104,6 +116,10 @@ export function EditorContextMenu({
   const showAttribution = useAttributionStore((s) => s.showAttribution);
   const setPendingLookupText = useChatStore((s) => s.setPendingLookupText);
   const chatGate = useAiGate("chat");
+  // 読み直しの待ちの間に文書・エディタが替わった（または画面から外れた）かを数える。
+  // 替わった時は、待っていた選択を入力欄へ入れない。
+  const documentIdentity = documentKey ? encodeDocumentKey(documentKey) : null;
+  const documentEpochRef = useRef(0);
   const openForeshadowPicker = useCursorSettingsStore(
     (s) => s.openForeshadowPicker,
   );
@@ -146,6 +162,23 @@ export function EditorContextMenu({
     setPos(null);
     setContextTarget(null);
   }, []);
+
+  // 開いているかを、文書の替わりの効果から読むための ref。pos を依存に入れると、開いた時に閉じてしまう。
+  const posRef = useRef(pos);
+  useEffect(() => {
+    posRef.current = pos;
+  }, [pos]);
+
+  // 文書・エディタが替わったら、開いているメニューを閉じ、待ちの選択も捨てる。
+  // 読み直しの待ちは epoch で落とすので、替わった後の鍵で前の選択は入らない。
+  // 閉じている時は何もしない（不要な状態の更新を出さない）。
+  useEffect(() => {
+    documentEpochRef.current += 1;
+    if (posRef.current !== null) close();
+    return () => {
+      documentEpochRef.current += 1;
+    };
+  }, [close, editor, documentIdentity]);
 
   // Context menu handler
   useEffect(() => {
@@ -336,8 +369,36 @@ export function EditorContextMenu({
     editor?.commands.selectAll();
   };
 
+  /**
+   * 設定資料の本文は、押した時に保存済みの項目と段階を読み直してから入力欄へ渡す。
+   * 拒んだ理由は判定の中で一度だけ知らせ済みなので、ここでは入力しないだけにする。
+   */
+  const lookUpCodexBodyInChat = (key: DocumentKey, text: string) => {
+    const epoch = documentEpochRef.current;
+    const projectId = getCurrentProjectId();
+    void assertInlineAiCodexBodyReadable(key).then(
+      () => {
+        if (
+          documentEpochRef.current !== epoch ||
+          getCurrentProjectId() !== projectId
+        ) {
+          return;
+        }
+        useLayoutStore.getState().showPanel("chat");
+        setPendingLookupText(text);
+      },
+      (error: unknown) => {
+        if (!(error instanceof InlineAiPhaseBodyBlockedError)) throw error;
+      },
+    );
+  };
+
   const handleLookUpInChat = () => {
     close();
+    if (documentKey?.kind === "codex") {
+      lookUpCodexBodyInChat(documentKey, selectedText);
+      return;
+    }
     if (!pos?.lookup) {
       notifyHiddenNote();
       return;

@@ -750,9 +750,14 @@ export function renderPmDocToArchiveMarkdown(
   contentJson: string,
   options: ArchiveMarkdownOptions = {},
 ): string {
+  const ctx = archiveMarkdownContext(options);
+  return renderSceneContent(contentJson, ctx).trimEnd() + "\n";
+}
+
+function archiveMarkdownContext(options: ArchiveMarkdownOptions): RenderCtx {
   const rubyStyle = options.rubyStyle ?? "parentheses";
   const emphasisDotsStyle = options.emphasisDotsStyle ?? "double-angle";
-  const ctx: RenderCtx = {
+  return {
     settings: {
       format: "markdown",
       paragraphIndent: "none",
@@ -784,7 +789,50 @@ export function renderPmDocToArchiveMarkdown(
     tateChuYokoPolicy: "2",
     resolveMentionName: options.resolveMentionName,
   };
-  return renderSceneContent(contentJson, ctx).trimEnd() + "\n";
+}
+
+function hasNodeShape(node: PMNode): boolean {
+  if (!node || typeof node.type !== "string" || !node.type) return false;
+  if (node.type === "text") {
+    return typeof node.text === "string" && node.content === undefined;
+  }
+  if (node.text !== undefined) return false;
+  return (
+    node.content === undefined ||
+    (Array.isArray(node.content) && node.content.every(hasNodeShape))
+  );
+}
+
+/** Notes では空段落と変換失敗を区別する。場面用の失敗時の空行には置き換えない。 */
+export function renderCodexNotesMarkdown(
+  raw: string,
+  options: ArchiveMarkdownOptions,
+): string {
+  const notes = raw.trim();
+  if (!notes.startsWith("{")) return notes;
+  let doc: PMNode;
+  try {
+    doc = JSON.parse(notes);
+  } catch {
+    return notes;
+  }
+  if (doc.type !== "doc") return notes;
+  try {
+    if (!hasNodeShape(doc)) return raw;
+    const empty = (doc.content ?? []).every(
+      (block) =>
+        block.type === "paragraph" &&
+        (block.content ?? []).every(
+          (child) =>
+            child.type === "hardBreak" ||
+            (child.type === "text" && !child.text?.trim()),
+        ),
+    );
+    if (empty) return "";
+    return renderNode(doc, archiveMarkdownContext(options)).trim() || raw;
+  } catch {
+    return raw;
+  }
 }
 
 function htmlToPlainText(html: string): string {
