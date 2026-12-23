@@ -733,10 +733,16 @@ fn snapshot_body_restore_keeps_typed_revision_ineligible_when_the_token_returns(
         },
     )?;
 
-    assert_ne!(
-        body_token(&db, "a3-source")?,
-        token_at_approval,
-        "the restored row advances past the token it had at approval"
+    let version_of = |token: &str| {
+        token
+            .strip_prefix('v')
+            .and_then(|rest| rest.split_once('@'))
+            .map(|(version, _)| version.parse::<i64>().expect("token version"))
+            .expect("body token")
+    };
+    assert!(
+        version_of(&body_token(&db, "a3-source")?) > version_of(&token_at_approval),
+        "the restored row advances past the version it had at approval"
     );
     // Put the approval-time token back so the check below still covers a
     // returning token.

@@ -137,6 +137,7 @@ fn new_summary_update_and_delete_round_trip() {
     let first = r.save("first");
     r.ai("later", T2, json!({"summary":"乙"}));
     r.restore(&first);
+    let restored_version = r.version();
     let fresh = r.ai("fresh", T3, json!({"summary":"丙"}));
     legacy_summary(&r, &fresh, "丙", "fresh", T3);
     let written = r.spans();
@@ -152,7 +153,7 @@ fn new_summary_update_and_delete_round_trip() {
     let deleted = r.delete_undo();
     let restored = codex_spans(&db, ENTRY);
     let summary_time = r.spans()[1][6].clone();
-    codex_history_renderer_delete(&db, PROJECT, ENTRY, r.version(), Redo, Some(&deleted)).unwrap();
+    codex_history_renderer_delete(&db, PROJECT, ENTRY, restored_version + 4, Redo, Some(&deleted)).unwrap();
     assert_eq!(table_count(&db, "codex_entries"), 0);
     assert_eq!(undone, first.spans);
     assert_eq!(redone, written);
@@ -169,6 +170,7 @@ fn manual_summary_and_name_replays_keep_the_recorded_summary() {
     let first = r.save("first");
     r.ai("later", T2, json!({"summary":"乙"}));
     r.restore(&first);
+    let restored_version = r.version();
     let patch = r.edit(json!({"typeSlug":"character","summary":"丙"}));
     legacy_summary(&r, &patch, "丙", "first", T1);
     r.ui(json!({"summary":"甲"}), Undo, Some(&patch));
@@ -180,7 +182,8 @@ fn manual_summary_and_name_replays_keep_the_recorded_summary() {
     assert_eq!(r.spans(), first.spans);
     let version = r.version();
     r.delete_undo();
-    assert_eq!(r.version(), version + 1);
+    assert_eq!(version + 1, restored_version + 6);
+    assert_eq!(r.version(), restored_version + 6);
     assert_eq!(r.spans(), first.spans);
 }
 
@@ -265,4 +268,17 @@ fn old_drift_does_not_copy_a_pre_restore_summary_time() {
 #[test]
 fn a_post_restore_copy_can_supply_the_missing_time_across_versions() {
     assert_eq!(undo_without_recorded_time(T2, true), T2);
+}
+
+#[test]
+fn restoring_the_same_snapshot_twice_keeps_the_version() {
+    let db = test_db();
+    let r = Run::new(&db);
+    r.ai("first", T1, json!({"content":CODE,"summary":"甲"}));
+    let first = r.save("first");
+    r.ai("later", T2, json!({"summary":"乙"}));
+    r.restore(&first);
+    let version = r.version();
+    r.restore(&first);
+    assert_eq!(r.version(), version);
 }

@@ -1337,7 +1337,6 @@ fn undo_of_a_snippet_create_is_refused_after_a_restore() {
     assert!(restored > result, "restored={restored}, undo={error:#}");
 }
 
-
 fn location_of(db: &Database, id: &str) -> Option<String> {
     get(db, "SELECT location_id FROM tree_nodes WHERE id=?", [id])
 }
@@ -1533,4 +1532,56 @@ fn restoring_the_same_attribution_under_another_id_keeps_the_version() {
     assert!(restore(&db, &[Codex]).unwrap());
     assert_eq!(stamp(&db, ENTRY, "R"), before);
     assert_eq!(markers(&db), count);
+}
+
+// 控えの印を入れて控えを取り、今の印だけを書き換える。件数や持ち主が同じでも中身が違えば版を進める。
+fn changed_spans_advance(prepare: &[&str], change: &str) {
+    let db = database();
+    entry(&db, "R");
+    for statement in prepare {
+        sql(&db, statement, []);
+    }
+    snapshot(&db);
+    sql(&db, change, []);
+    let before = stamp(&db, ENTRY, "R");
+    let count = markers(&db);
+    assert!(!restore(&db, &[Codex]).unwrap());
+    let after = stamp(&db, ENTRY, "R");
+    assert!(after.0 > before.0, "{after:?} <= {before:?}");
+    assert_eq!(markers(&db), count + 1);
+}
+
+const ENTRY_SPAN: &str = "INSERT INTO authorship_spans(id,codex_entry_id,from_pos,to_pos,source)
+     VALUES ('a','R',0,1,'ai')";
+
+#[test]
+fn restoring_a_different_span_with_the_same_count_advances_the_version() {
+    changed_spans_advance(&[ENTRY_SPAN], "UPDATE authorship_spans SET to_pos=2");
+}
+
+#[test]
+fn restoring_a_different_number_of_equal_spans_advances_the_version() {
+    changed_spans_advance(
+        &[
+            ENTRY_SPAN,
+            "INSERT INTO authorship_spans(id,codex_entry_id,from_pos,to_pos,source)
+             VALUES ('b','R',0,1,'ai')",
+        ],
+        "DELETE FROM authorship_spans WHERE id='b'",
+    );
+}
+
+#[test]
+fn restoring_only_detail_value_attribution_advances_the_entry_version() {
+    changed_spans_advance(
+        &[
+            "INSERT INTO codex_detail_definitions(id,project_id,type_slug,name)
+             SELECT 'd','p',type,'detail' FROM codex_entries WHERE id='R'",
+            "INSERT INTO codex_detail_values(id,entry_id,definition_id,value)
+             VALUES ('v','R','d','x')",
+            "INSERT INTO authorship_spans(id,detail_value_id,from_pos,to_pos,source)
+             VALUES ('a','v',0,1,'ai')",
+        ],
+        "UPDATE authorship_spans SET to_pos=2",
+    );
 }
