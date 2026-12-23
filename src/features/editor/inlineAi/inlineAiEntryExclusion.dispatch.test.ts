@@ -17,6 +17,7 @@ import { invoke } from "@/lib/tauri";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { generateInlineAi } from "./inlineAiApi";
+import { setInlineAiCodexSources } from "./inlineAiBodySources";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
@@ -218,19 +219,24 @@ function start(path: string, view: string) {
         mode: "insert",
         needsSelection: false,
       },
-      {
-        projectTitle: "作品",
-        sceneTitle: "項目",
-        sceneText: "本文",
-        codexSummaries: "",
-      },
+      setInlineAiCodexSources(
+        {
+          projectTitle: "作品",
+          sceneTitle: "項目",
+          sceneText: "本文",
+          codexSummaries: "",
+        },
+        { summaries: new Map() },
+      ),
       vi.fn(),
       undefined,
       "ja",
       key,
     );
+  const message = { role: "user", content: "本文" };
+  setInlineAiCodexSources(message, { summaries: new Map() });
   return createInlineAbDispatcher("project")(
-    bindInlineAiPrompt([{ role: "user", content: "本文" }], key),
+    bindInlineAiPrompt([message], key),
     {},
     {
       operationId: "operation",
