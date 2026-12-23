@@ -10,9 +10,8 @@ import { useTranslation } from "react-i18next";
 import type { useEditor } from "@tiptap/react";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
-import { Toolbar } from "@/features/editor/Toolbar";
-import type { ToolbarActions } from "@/features/editor/Toolbar";
-import { useTreeStore } from "@/features/tree/treeStore";
+import { Toolbar, type ToolbarActions } from "@/features/editor/Toolbar";
+import { useTreeStore, type SceneStatus } from "@/features/tree/treeStore";
 import {
   applyPendingForeshadowRefresh,
   installCompositionIdleListener,
@@ -114,7 +113,6 @@ import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore"
 import { findChunkInDoc } from "@/features/semantic-search/findChunkInDoc";
 import { usePendingSemanticJump } from "@/features/semantic-search/usePendingSemanticJump";
 import { markStart, markEnd, recordMark } from "@/lib/perfLog";
-import type { SceneStatus } from "@/features/tree/treeStore";
 import type { GroupIndex, TabContentType } from "@/features/editor/tabStore";
 import { useParagraphReorderOverlay } from "@/features/editor/reorder/useParagraphReorderOverlay";
 import { useBeatDragDrop } from "@/features/editor/useBeatDragDrop";
