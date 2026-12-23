@@ -212,7 +212,7 @@ fn sealed_plan(
     })
 }
 
-fn other_project(db: &Database, project: &str, scene: &str) -> anyhow::Result<()> {
+pub(super) fn other_project(db: &Database, project: &str, scene: &str) -> anyhow::Result<()> {
     db.with_conn(|conn| {
         conn.execute("INSERT INTO projects(id,title) VALUES(?1,'Other')",[project])?;
         create_epoch_in_tx(conn,project,"manual-rebuild",None)?;
@@ -221,7 +221,7 @@ fn other_project(db: &Database, project: &str, scene: &str) -> anyhow::Result<()
     })
 }
 
-fn project_answer(
+pub(super) fn project_answer(
     db: &Database,
     project: &str,
     scene: &str,

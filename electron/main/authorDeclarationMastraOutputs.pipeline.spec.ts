@@ -218,7 +218,9 @@ beforeAll(async () => {
     INSERT INTO projects(id, title, ai_policy) SELECT '${projectId}', 'Output project', ai_policy FROM projects WHERE id='${seed.projectId}';
     INSERT INTO events(id, project_id, title)
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1543)
-    SELECT 'output-event-' || printf('%06d', i), '${projectId}', 'output-title-' || printf('%06d', i) FROM n;`);
+    SELECT 'output-event-' || printf('%06d', i), '${projectId}', 'output-title-' || printf('%06d', i) FROM n;
+    UPDATE events SET id='private-marker-mastra-id', title='private-marker-mastra-title',
+      note='private-marker-mastra-note', detail='private-marker-mastra-detail' WHERE id='output-event-000001';`);
 });
 afterAll(async () => {
   kit?.guard.restore();
@@ -262,6 +264,7 @@ async function runTurn() {
 
 it("keeps the summary out of the Mastra agent send", async () => {
   await runTurn();
+  expect(summaryTraces("private-marker-mastra-note", [])).toEqual(["work text"]);
   expect(summaryTraces(JSON.stringify(sent), [1543])).toEqual([]);
 });
 

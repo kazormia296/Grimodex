@@ -15,6 +15,13 @@ export const SUMMARY_SAMPLE = {
   fieldsUndeterminable: 7340411,
   matchedConfirmed: 7340513,
   matchedNotConfirmed: 7340617,
+  textSame: 2936101,
+  titleOnlyDiffers: 2936203,
+  noteOnlyDiffers: 2936309,
+  titleAndNoteDiffer: 2936411,
+  textNotComparable: 2936106,
+  titleCompared: 8808614,
+  noteCompared: 8808720,
   candidatePending: 7340719,
   notComparable: 7340821,
   notComparableByReason: {
@@ -40,6 +47,16 @@ const WORDS = [
   ...Object.keys(SUMMARY_SAMPLE),
   ...Object.keys(notComparableByReason).filter((key) => key !== "unknown"),
 ];
+const textKeys = [
+  "textSame",
+  "titleOnlyDiffers",
+  "noteOnlyDiffers",
+  "titleAndNoteDiffer",
+  "textNotComparable",
+  "titleCompared",
+  "noteCompared",
+];
+const marker = "private-marker-";
 const UUID = /[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/giu;
 
 export function summaryTraces(
@@ -54,6 +71,7 @@ export function summaryTraces(
   const withoutIds = both.replace(UUID, "");
   return [
     ...WORDS.filter((word) => both.includes(word)),
+    ...(both.includes(marker) ? ["work text"] : []),
     ...counts
       .filter((count) =>
         new RegExp(
@@ -76,6 +94,8 @@ export async function exerciseSummary(
     backend.authorDeclarationSummary = authorDeclarationSummary;
     return dispatchInvoke(COMMAND, { projectId }, { backend, shell });
   };
+  expect(summaryTraces(textKeys.join(" "), [])).toEqual(textKeys);
+  expect(summaryTraces(`${marker}sample-note`, [])).toEqual(["work text"]);
   const success = await invoke(async () => JSON.stringify(SUMMARY_SAMPLE));
   expect(success).toEqual({ ok: true, value: SUMMARY_SAMPLE });
   expect(summaryTraces(JSON.stringify(success), COUNTS)).toEqual(
@@ -83,7 +103,7 @@ export async function exerciseSummary(
   );
   expect(
     await invoke(async () => {
-      throw new Error(`${projectId} Output project`);
+      throw new Error(`${projectId} Output project ${marker}sample-note`);
     }),
   ).toStrictEqual(FAILURE);
 }

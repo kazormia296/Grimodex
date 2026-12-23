@@ -33,7 +33,9 @@ async fn background_memory_request_excludes_the_summary() -> anyhow::Result<()> 
         let execute = |sql: &str| ws.db().with_conn(|conn| Ok(conn.execute_batch(sql)?));
         execute(&format!("INSERT INTO events(id, project_id, title)
             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1543)
-            SELECT 'output-event-' || printf('%06d', i), '{PROJECT}', 'output-title-' || printf('%06d', i) FROM n;"))?;
+            SELECT 'output-event-' || printf('%06d', i), '{PROJECT}', 'output-title-' || printf('%06d', i) FROM n;
+            UPDATE events SET id='private-marker-memory-id', title='private-marker-memory-title',
+                note='private-marker-memory-note', detail='private-marker-memory-detail' WHERE id='output-event-000001';"))?;
         let read = || backend.author_declaration_summary(PROJECT.into());
         let success = read().await?;
         assert_eq!(
@@ -79,12 +81,7 @@ async fn background_memory_request_excludes_the_summary() -> anyhow::Result<()> 
         .1
         .contains("BACKGROUND-SAMPLE"));
     for request in requests.iter() {
-        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
-        let line = headers.lines().next().unwrap();
-        assert_eq!(
-            traces(&format!("{line}\r\n\r\n{body}"), 1543),
-            Vec::<String>::new()
-        );
+        assert_eq!(traces(request, 1543), Vec::<String>::new());
     }
     drop(backend);
     std::fs::remove_dir_all(root)?;
@@ -172,6 +169,14 @@ const WORDS: &[&str] = &[
     "fieldsUndeterminable",
     "matchedConfirmed",
     "matchedNotConfirmed",
+    "textSame",
+    "titleOnlyDiffers",
+    "noteOnlyDiffers",
+    "titleAndNoteDiffer",
+    "textNotComparable",
+    "titleCompared",
+    "noteCompared",
+    "private-marker-",
     "candidatePending",
     "notComparable",
     "notComparableByReason",
@@ -182,6 +187,24 @@ const WORDS: &[&str] = &[
     "bodyVersionMismatch",
     "noBoundScene",
 ];
+
+#[test]
+fn detects_text_keys_and_work_marker() {
+    let keys = [
+        "textSame",
+        "titleOnlyDiffers",
+        "noteOnlyDiffers",
+        "titleAndNoteDiffer",
+        "textNotComparable",
+        "titleCompared",
+        "noteCompared",
+    ];
+    assert_eq!(traces(&serde_json::json!(keys).to_string(), 1543), keys);
+    assert_eq!(
+        traces(r#""private-marker-memory-note""#, 1543),
+        ["private-marker-"]
+    );
+}
 
 fn traces(text: &str, count: i64) -> Vec<String> {
     // 元の JSON の数値に加え、鍵と文字列のエスケープを解いた形も調べる。

@@ -56,7 +56,9 @@ fn exercise_summary(path: &Path) -> anyhow::Result<()> {
     execute("INSERT INTO projects(id, title) VALUES ('output-project', 'Output project');
         INSERT INTO events(id, project_id, title)
         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1543)
-        SELECT 'output-event-' || printf('%06d', i), 'output-project', 'output-title-' || printf('%06d', i) FROM n;")?;
+        SELECT 'output-event-' || printf('%06d', i), 'output-project', 'output-title-' || printf('%06d', i) FROM n;
+        UPDATE events SET id='private-marker-diagnostics-id', title='private-marker-diagnostics-title',
+            note='private-marker-diagnostics-note', detail='private-marker-diagnostics-detail' WHERE id='output-event-000001';")?;
     let read = || summary(&db, "output-project");
     let success = read()?;
     assert_eq!(success["undeterminable"], 1543);
@@ -80,6 +82,14 @@ const WORDS: &[&str] = &[
     "fieldsUndeterminable",
     "matchedConfirmed",
     "matchedNotConfirmed",
+    "textSame",
+    "titleOnlyDiffers",
+    "noteOnlyDiffers",
+    "titleAndNoteDiffer",
+    "textNotComparable",
+    "titleCompared",
+    "noteCompared",
+    "private-marker-",
     "candidatePending",
     "notComparable",
     "notComparableByReason",
@@ -90,6 +100,24 @@ const WORDS: &[&str] = &[
     "bodyVersionMismatch",
     "noBoundScene",
 ];
+
+#[test]
+fn detects_text_keys_and_work_marker() {
+    let keys = [
+        "textSame",
+        "titleOnlyDiffers",
+        "noteOnlyDiffers",
+        "titleAndNoteDiffer",
+        "textNotComparable",
+        "titleCompared",
+        "noteCompared",
+    ];
+    assert_eq!(traces(&serde_json::json!(keys).to_string(), 1543), keys);
+    assert_eq!(
+        traces(r#""private-marker-diagnostics-note""#, 1543),
+        ["private-marker-"]
+    );
+}
 
 fn traces(text: &str, count: i64) -> Vec<String> {
     // 元の JSON の数値に加え、鍵と文字列のエスケープを解いた形も調べる。

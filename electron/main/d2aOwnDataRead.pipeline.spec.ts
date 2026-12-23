@@ -763,6 +763,13 @@ function readCalls(ws: Workspace): ReadCall[] {
         fieldsUndeterminable: 0,
         matchedConfirmed: 0,
         matchedNotConfirmed: 0,
+        textSame: 0,
+        titleOnlyDiffers: 0,
+        noteOnlyDiffers: 0,
+        titleAndNoteDiffer: 0,
+        textNotComparable: 0,
+        titleCompared: 0,
+        noteCompared: 0,
         candidatePending: 0,
         notComparable: 0,
         notComparableByReason: {

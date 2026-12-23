@@ -11,6 +11,13 @@ const value = {
   fieldsUndeterminable: 4,
   matchedConfirmed: 5,
   matchedNotConfirmed: 6,
+  textSame: 1,
+  titleOnlyDiffers: 2,
+  noteOnlyDiffers: 3,
+  titleAndNoteDiffer: 4,
+  textNotComparable: 1,
+  titleCompared: 8,
+  noteCompared: 9,
   candidatePending: 7,
   notComparable: 21,
   notComparableByReason: {
@@ -54,9 +61,11 @@ function failure(response: unknown, error: string, unavailable = false) {
 describe(command, () => {
   it("passes only the project id and returns exactly the counts", async () => {
     const authorDeclarationSummary = vi.fn(async () => JSON.stringify(value));
-    expect(
-      await invoke({ authorDeclarationSummary }, { projectId, sample }),
-    ).toStrictEqual({ ok: true, value });
+    const result = await invoke({ authorDeclarationSummary }, { projectId, sample });
+    expect(result).toStrictEqual({ ok: true, value });
+    for (const word of [projectId, ...sample.split(" ")]) {
+      expect(JSON.stringify(result)).not.toContain(word);
+    }
     expect(authorDeclarationSummary.mock.calls).toEqual([[projectId]]);
   });
 
@@ -82,7 +91,7 @@ describe(command, () => {
     );
   });
 
-  it.each(["native", "database"])("hides %s errors", async (kind) => {
+  it.each(["native", "database", "revision"])("hides %s errors", async (kind) => {
     failure(
       await invoke({
         authorDeclarationSummary: async () => {
@@ -99,6 +108,24 @@ describe(command, () => {
     "[]",
     "{}",
     ...[
+      { ...value, textSame: 2 },
+      { ...value, titleCompared: 5 },
+      { ...value, noteCompared: 6 },
+      { ...value, titleCompared: 11 },
+      { ...value, noteCompared: 11 },
+      { ...value, declarationOnly: undefined, declarationOnlyX: 8 },
+      { ...value, noteCompared: undefined, noteComparedX: 9 },
+      {
+        ...value,
+        textSame: 7,
+        titleOnlyDiffers: 0,
+        titleAndNoteDiffer: 0,
+        titleCompared: undefined,
+      },
+      { ...value, titleCompared: "8" },
+      { ...value, titleCompared: -1 },
+      { ...value, titleCompared: 8.5 },
+      { ...value, extra: 1 },
       { ...value, extra: sample },
       { ...value, matchedConfirmed: undefined },
       { ...value, notHandMade: "1" },

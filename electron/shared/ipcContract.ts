@@ -11040,13 +11040,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           command,
         );
         const reasons = requireRecord(value, "notComparableByReason", command);
-        const counts = (record: CommandArgs, keys: string[]) =>
+        const counts = <K extends string>(
+          record: CommandArgs,
+          keys: K[],
+        ): record is CommandArgs & Record<K, number> =>
           keys.every((key) => {
             const n = record[key];
             return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
           });
         if (
-          Object.keys(value).length === 10 &&
+          Object.keys(value).length === 17 &&
           Object.keys(reasons).length === 6 &&
           counts(value, [
             "notHandMade",
@@ -11055,6 +11058,13 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "fieldsUndeterminable",
             "matchedConfirmed",
             "matchedNotConfirmed",
+            "textSame",
+            "titleOnlyDiffers",
+            "noteOnlyDiffers",
+            "titleAndNoteDiffer",
+            "textNotComparable",
+            "titleCompared",
+            "noteCompared",
             "candidatePending",
             "notComparable",
             "declarationOnly",
@@ -11067,8 +11077,22 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "unknown",
             "noBoundScene",
           ])
-        )
-          return value;
+        ) {
+          // 各値が安全な整数でも、合計はその範囲を超えうる。
+          const title = BigInt(value.titleOnlyDiffers);
+          const note = BigInt(value.noteOnlyDiffers);
+          const both = BigInt(value.titleAndNoteDiffer);
+          const comparable = BigInt(value.textSame) + title + note + both;
+          const total = comparable + BigInt(value.textNotComparable);
+          if (
+            total === BigInt(value.matchedConfirmed) + BigInt(value.matchedNotConfirmed) &&
+            title + both <= value.titleCompared &&
+            note + both <= value.noteCompared &&
+            value.titleCompared <= comparable &&
+            value.noteCompared <= comparable
+          )
+            return value;
+        }
       } catch {
         // Native の例外と不正な応答は同じ固定の失敗にする。
       }

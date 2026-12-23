@@ -20,6 +20,7 @@ use fixtures::*;
 
 mod cases {
     include!("author_declaration_cases_tests.rs");
+    include!("author_declaration_text_tests.rs");
 }
 
 fn database() -> anyhow::Result<Database> {
