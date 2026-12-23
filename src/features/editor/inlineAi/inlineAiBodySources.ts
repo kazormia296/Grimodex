@@ -1,5 +1,22 @@
+import type { CodexSummarySources } from "@/features/codex/context/codexSummaryLines";
+
 type BodySource = { entryId: string; phaseId: string };
-const sources = new WeakMap<object, { body?: readonly BodySource[] }>();
+const sources = new WeakMap<
+  object,
+  { body?: readonly BodySource[]; codex?: CodexSummarySources }
+>();
+
+export function readInlineAiCodexSources(carrier: object) {
+  return sources.get(carrier)?.codex;
+}
+
+export function setInlineAiCodexSources<T extends object>(
+  carrier: T,
+  codex: CodexSummarySources,
+): T {
+  sources.set(carrier, { ...sources.get(carrier), codex });
+  return carrier;
+}
 
 export function readInlineAiBodySources(carrier: object) {
   return sources.get(carrier)?.body;
