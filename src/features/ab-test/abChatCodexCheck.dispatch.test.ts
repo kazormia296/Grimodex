@@ -7,7 +7,7 @@ import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import i18next from "@/lib/i18n";
 import { invoke } from "@/lib/tauri";
-import { createChatAbDispatcher } from "./abDispatchers";
+import { createChatAbDispatcher, type AbRecheckResult } from "./abDispatchers";
 import { runAbComparison } from "./abHarness";
 
 vi.mock("@/lib/tauri", { spy: true });
@@ -38,10 +38,20 @@ let busy: Promise<void>;
 let resume: () => void;
 let rest: Promise<void>;
 let resumeRest: () => void;
-const recheck = vi.fn(async () => stored === prompt && canSend);
+// 再照合の理由：設定が変わった（visibility）／文だけが変わった（changed）。
+const recheck = vi.fn(
+  async (): Promise<AbRecheckResult> =>
+    !canSend ? "visibility" : stored === prompt ? "ok" : "changed",
+);
+// 文だけが変わった・組み立てが変わった時の文（照合ではない理由）。
 const failure = () => ({
   ok: false,
   error: i18next.t("abTest.buildPromptFailed"),
+});
+// AI に見せてよいかの照合で止めた時の文。
+const visibilityFailure = () => ({
+  ok: false,
+  error: i18next.t("aiVisibility.unconfirmed"),
 });
 
 function run(count: number) {
@@ -137,7 +147,7 @@ it.each(["監査", "IPC"])(
     }
     const [slot] = await result;
     expect(sent).toEqual([]);
-    expect(slot.result).toEqual(failure());
+    expect(slot.result).toEqual(visibilityFailure());
     expect(audit.beginAiAuditExecution).toHaveBeenCalledOnce();
     expect(audit.cancelAiAuditExecution).toHaveBeenCalledExactlyOnceWith(
       expect.anything(),
@@ -148,7 +158,7 @@ it.each(["監査", "IPC"])(
   },
 );
 
-it.each(["同じ設定", "DB の変更", "4 枠"])(
+it.each(["同じ設定", "DB の変更", "公開の設定", "4 枠"])(
   "先の枠の応答後の照合（%s）",
   async (mode) => {
     const result = run(mode === "4 枠" ? 4 : 5);
@@ -156,6 +166,7 @@ it.each(["同じ設定", "DB の変更", "4 枠"])(
       await vi.waitFor(() => expect(sent).toHaveLength(4), { timeout: 5000 });
       expect(recheck).not.toHaveBeenCalled();
       if (mode === "DB の変更") stored = "";
+      if (mode === "公開の設定") canSend = false;
       resume();
       if (mode !== "4 枠") {
         await vi.waitFor(() =>
@@ -177,5 +188,7 @@ it.each(["同じ設定", "DB の変更", "4 枠"])(
     expect(recordAiUsage).toHaveBeenCalledTimes(count);
     expect(recheck).toHaveBeenCalledTimes(mode === "4 枠" ? 0 : 1);
     if (mode === "DB の変更") expect(slots[4].result).toEqual(failure());
+    if (mode === "公開の設定")
+      expect(slots[4].result).toEqual(visibilityFailure());
   },
 );

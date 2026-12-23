@@ -8,6 +8,20 @@ import { visibleCodexForAi } from "./codexHiddenFromAi";
 import type { CodexSummarySources } from "./codexSummaryLines";
 import { isCodexContextModeHiddenFromAi } from "./codexVisibilityPolicy";
 
+/**
+ * AI に見せてよいかを送信の直前に確かめられなかった時の停止（項目を「AI に見せない」に変えた直後、
+ * または設定を読み直せなかった時）。文言では見分けず、この型と印で見分ける。
+ */
+export class AiVisibilityUnconfirmedError extends Error {
+  /** 遅延の境界をまたいで class を import せず、型の印だけで見分けるための印。 */
+  readonly aiVisibilityUnconfirmed = true;
+
+  constructor() {
+    super(i18next.t("aiVisibility.unconfirmed"));
+    this.name = "AiVisibilityUnconfirmedError";
+  }
+}
+
 /** 公開の設定だけを比較する。ID の指定がない場合は読込済みの全項目が対象。 */
 export function codexSettingsStamp(ids?: readonly string[]): string | null {
   const state = usePhaseStore.getState();
@@ -71,7 +85,6 @@ export async function confirmCodexSummaries({
         ? (now.summaries.get(id) ?? "").trim() === summaries.get(id)
         : !releasedIds.has(id)),
   );
-  if (!allowed || !unchanged())
-    throw new Error(i18next.t("abTest.buildPromptFailed"));
+  if (!allowed || !unchanged()) throw new AiVisibilityUnconfirmedError();
   return unchanged;
 }

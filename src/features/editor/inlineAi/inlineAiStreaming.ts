@@ -4,7 +4,10 @@ import {
   aiPolicyStopText,
   isAiFeatureBlockedByPolicy,
 } from "@/features/ai-policy/policyGuard";
-import { confirmCodexSummaries } from "@/features/codex/context/codexExclusionCheck";
+import {
+  AiVisibilityUnconfirmedError,
+  confirmCodexSummaries,
+} from "@/features/codex/context/codexExclusionCheck";
 import {
   readInlineAiBodySources,
   readInlineAiCodexSources,
@@ -74,7 +77,10 @@ export interface InlineAiStreamCallbacks {
     outputTokens: number | null;
     cost?: number | null;
   }) => void;
-  onError: (message: string, cause?: InlineAiPhaseBodyBlockedError) => void;
+  onError: (
+    message: string,
+    cause?: InlineAiPhaseBodyBlockedError | AiVisibilityUnconfirmedError,
+  ) => void;
 }
 
 /**
@@ -117,7 +123,7 @@ export async function sendInlineAiStream(
   let codexUnchanged: (() => boolean) | undefined;
   if (inline) {
     const codex = readInlineAiCodexSources(messages[0]);
-    if (!codex) throw new Error(i18next.t("abTest.buildPromptFailed"));
+    if (!codex) throw new AiVisibilityUnconfirmedError();
     if (codex.summaries.size) {
       codexUnchanged = await confirmCodexSummaries(codex);
       signal?.throwIfAborted();
@@ -439,7 +445,8 @@ export async function sendInlineAiStream(
       }
       if (!uiActive) return;
       if (codexBlocked) {
-        callbacks.onError(i18next.t("abTest.buildPromptFailed"));
+        const error = new AiVisibilityUnconfirmedError();
+        callbacks.onError(error.message, error);
       } else {
         const error = new InlineAiPhaseBodyBlockedError(blockedReason);
         callbacks.onError(error.message, error);

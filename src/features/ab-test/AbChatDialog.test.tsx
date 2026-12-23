@@ -329,7 +329,13 @@ describe("チャット比較の実行直前の照合", () => {
     };
   });
 
-  async function expectBlocked(run: HTMLElement) {
+  // 既定の文は「組み立て」の文。AI に見せてよいかの照合で止めた時だけ text を渡す。
+  // 注：DB だけが変わり、公開の設定の印（ストア）が変わらない停止は、チャットでは
+  // 文の変化と区別できず今の文のまま。
+  async function expectBlocked(
+    run: HTMLElement,
+    text = i18next.t("abTest.buildPromptFailed"),
+  ) {
     fireEvent.click(run);
     await waitFor(() =>
       expect(
@@ -338,9 +344,7 @@ describe("チャット比較の実行直前の照合", () => {
     );
     expect(mocks.dispatch).not.toHaveBeenCalled();
     expect(mocks.cacheHit).not.toHaveBeenCalled();
-    expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
-      i18next.t("abTest.buildPromptFailed"),
-    );
+    expect(mocks.error).toHaveBeenCalledExactlyOnceWith(text);
   }
 
   function nextPrompt() {
@@ -377,7 +381,7 @@ describe("チャット比較の実行直前の照合", () => {
             ? beginEntryExclusion(entry.id)
             : beginPhaseExclusion(phase.id);
         try {
-          await expectBlocked(run);
+          await expectBlocked(run, i18next.t("aiVisibility.unconfirmed"));
         } finally {
           end();
         }
@@ -398,6 +402,57 @@ describe("チャット比較の実行直前の照合", () => {
         end();
         return original;
       });
+      await expectBlocked(run, i18next.t("aiVisibility.unconfirmed"));
+    });
+
+    it("開いた後に公開の設定が変わり、組み直した文も違う時は新しい文で出す", async () => {
+      const { run } = await openComparison();
+      expect(await build.mock.results[0].value).toContain(entry.summary);
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      mocks.entries.mockResolvedValue([{ ...entry, contextMode: "hidden" }]);
+      await expectBlocked(run, i18next.t("aiVisibility.unconfirmed"));
+    });
+
+    it("mount 時に保留だった設定は、後で確定しても公開の設定の変化とは数えない", async () => {
+      const end = beginEntryExclusion(entry.id);
+      const { run } = await openComparison();
+      end();
+      const original = await build.mock.results[0].value;
+      build.mockImplementationOnce(async () => {
+        useAiSettingsStore.setState({ settings: null });
+        return original;
+      });
+      await expectBlocked(run);
+    });
+
+    it("送信の途中で押下の時の公開の設定が外れた時は、新しい文で出す", async () => {
+      const { run } = await openComparison();
+      let end = () => {};
+      mocks.workspace.mockImplementationOnce(() => {
+        end = beginEntryExclusion(entry.id);
+        return workspacePath;
+      });
+      try {
+        await expectBlocked(run, i18next.t("aiVisibility.unconfirmed"));
+      } finally {
+        end();
+      }
+    });
+
+    it("開いた後に公開の設定だけが変わり、会話を替えた時は今の文で出す", async () => {
+      const { run } = await openComparison();
+      useCodexStore.setState(({ completionTargets }) => ({
+        completionTargets: completionTargets.map((row) => ({
+          ...row,
+          contextMode: "hidden",
+        })),
+      }));
+      act(() => useChatStore.setState({ activeSessionId: "chat-b" }));
       await expectBlocked(run);
     });
 
@@ -421,13 +476,23 @@ describe("チャット比較の実行直前の照合", () => {
       const end = beginEntryExclusion(entry.id);
       try {
         expect(guard?.canSend()).toBe(false);
+        expect(await guard?.recheck()).toBe("visibility");
       } finally {
         end();
       }
       expect(guard?.canSend()).toBe(true);
-      expect(await guard?.recheck()).toBe(true);
+      expect(await guard?.recheck()).toBe("ok");
+      // DB だけが変わった時は、公開の設定の印が変わらないので文の変化として返す。
       mocks.entries.mockResolvedValue([{ ...entry, contextMode: "hidden" }]);
-      expect(await guard?.recheck()).toBe(false);
+      expect(await guard?.recheck()).toBe("changed");
+    });
+
+    it("組み直せなかった照合は文の変化として返す", async () => {
+      const { run } = await openComparison();
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      build.mockRejectedValueOnce(new Error("失敗"));
+      expect(await mocks.guardRef?.current?.recheck()).toBe("changed");
     });
   });
 

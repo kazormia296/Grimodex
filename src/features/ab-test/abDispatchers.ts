@@ -29,9 +29,24 @@ import type {
 } from "./abHarness";
 import { resolveSlotApiVariant } from "./abConfig";
 
+/**
+ * 送信前の再照合の結果。`visibility` は AI に見せてよいかの設定が変わった（または読めない）時、
+ * `changed` は文の組み立てが変わった時（照合で止めた時とは別の理由）。
+ */
+export type AbRecheckResult = "ok" | "visibility" | "changed";
+
 export interface ChatAbGuard {
   canSend: () => boolean;
-  recheck: () => Promise<boolean>;
+  recheck: () => Promise<AbRecheckResult>;
+}
+
+/** 照合で止めた時だけ、AI に見せてよいかの文を出す。ほかの理由は今の文のまま。 */
+function chatStopText(reason: Exclude<AbRecheckResult, "ok">): string {
+  return i18next.t(
+    reason === "visibility"
+      ? "aiVisibility.unconfirmed"
+      : "abTest.buildPromptFailed",
+  );
 }
 
 const PARALLEL_SENDS = 4; // src/lib/ipcQueue.ts の MAX_CONCURRENT と同じ本数。
@@ -67,8 +82,8 @@ export function createChatAbDispatcher(
     const guard = guardRef?.current;
     while (guard && active.size >= PARALLEL_SENDS) {
       await Promise.race(active);
-      if (!(await guard.recheck()))
-        return { ok: false, error: i18next.t("abTest.buildPromptFailed") };
+      const recheck = await guard.recheck();
+      if (recheck !== "ok") return { ok: false, error: chatStopText(recheck) };
     }
     const task = sendOne(messages, config, context, guard);
     active.add(task);
@@ -135,8 +150,8 @@ export function createChatAbDispatcher(
       });
       return { ok: true, text: res.text };
     } catch (err) {
-      if (blocked)
-        return { ok: false, error: i18next.t("abTest.buildPromptFailed") };
+      // 送出の直前の canSend（押下時の設定）が外れた時は、AI に見せてよいかの照合で止めた。
+      if (blocked) return { ok: false, error: chatStopText("visibility") };
       return {
         ok: false,
         error: err instanceof Error ? err.message : String(err),

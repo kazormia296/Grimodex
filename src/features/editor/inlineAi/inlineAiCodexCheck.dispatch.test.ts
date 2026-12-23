@@ -130,6 +130,8 @@ const listen = vi.fn((event: string, handler: (payload: unknown) => void) => {
   return () => listeners.delete(event);
 });
 let busy: Promise<void>;
+// 提供元の失敗を流す時のメッセージ（照合の停止ではない失敗の試験に使う）。
+let providerError: string | null = null;
 const release: (() => void)[] = [];
 
 function updateStore() {
@@ -183,9 +185,10 @@ const generate = (context: InlineAiContext) =>
   generateInlineAi(command, context, vi.fn(), undefined, "ja", key);
 const messages = (context: InlineAiContext) =>
   bindInlineAiPrompt(buildAbMessages(command, context, "ja"), key);
+// この file の停止はすべて AI に見せてよいかの照合で止めた場合。
 const failure = () => ({
   ok: false,
-  error: i18next.t("abTest.buildPromptFailed"),
+  error: i18next.t("aiVisibility.unconfirmed"),
 });
 const dispatch = createInlineAbDispatcher("project");
 const slot = (input: AbMessage[], slotIndex = 0) =>
@@ -215,6 +218,7 @@ function expectBlocked(started = false) {
 beforeEach(() => {
   vi.clearAllMocks();
   sent.length = 0;
+  providerError = null;
   rows = [kagari, minato].map((entry) => ({
     ...entry,
     contextMode: "mentioned",
@@ -247,6 +251,13 @@ beforeEach(() => {
       if (cmd === "send_inline_ai_stream") {
         sent.push(args.messages.map(({ content }) => content).join("\n"));
         const { streamId } = args;
+        if (providerError) {
+          listeners.get("inline-ai:stream-error")?.({
+            streamId,
+            message: providerError,
+          });
+          return { ok: true, value: undefined };
+        }
         listeners.get("inline-ai:stream-chunk")?.({
           streamId,
           delta: "生成文",
@@ -339,7 +350,9 @@ it.each(["基本設定", "Phase", "DB", "編集", "除外の解除"])(
         onRetry: vi.fn(),
       }),
     );
-    expect(screen.getByText(i18next.t("inlineAi.generateFailed"))).toBeTruthy();
+    expect(
+      screen.getByText(i18next.t("aiVisibility.unconfirmed")),
+    ).toBeTruthy();
   },
 );
 
@@ -413,7 +426,11 @@ it.each(["読込失敗", "行なし", "不明な値", "作品切替", "読込中
     });
     const result = await generate(context).catch((error: Error) => error);
     expectBlocked();
-    expect(result).toEqual(new Error(failure().error));
+    // 文だけでなく、照合の停止であることを型の印で確かめる。
+    expect(result).toMatchObject({
+      message: failure().error,
+      aiVisibilityUnconfirmed: true,
+    });
   },
 );
 
@@ -477,7 +494,26 @@ it.each([
   }
   expect(await result).not.toBeInstanceOf(InlineAiPhaseBodyBlockedError);
   expectBlocked(true);
-  expect(await result).toEqual(new Error(failure().error));
+  expect(await result).toMatchObject({
+    message: failure().error,
+    aiVisibilityUnconfirmed: true,
+  });
+});
+
+it("提供元の失敗は、照合の停止の種類を付けず従来の文の扱いのまま", async () => {
+  providerError = "provider failed";
+  const projection = {
+    keyRef: { current: "scene" },
+    readyRef: { current: true },
+    documentKeyRef: { current: key },
+  };
+  const { result } = renderHook(() =>
+    useInlineAiDiff(editor, null, projection),
+  );
+  const context = await buildBeforeChange("基本設定");
+  await act(() => result.current.generate(command, context));
+  expect(useInlineAiStore.getState().status).toBe("error");
+  expect(useInlineAiStore.getState().errorKind).toBeNull();
 });
 
 it("Phase で公開した要約は平文が同じ時に送る", async () => {
