@@ -2169,6 +2169,14 @@ describe("CliAiManager", () => {
       ]);
 
       runner.nextRunning = new FakeRunningProcess();
+      const started = new Promise<void>((resolve) => {
+        const start = runner.start.bind(runner);
+        vi.spyOn(runner, "start").mockImplementationOnce((spec) => {
+          const running = start(spec);
+          resolve();
+          return running;
+        });
+      });
       const next = manager.handlers.send_cli_chat_stream({
         streamId: "stream-codex",
         payload: {
@@ -2177,7 +2185,8 @@ describe("CliAiManager", () => {
           prompt: "next",
         },
       });
-      await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+      await Promise.race([started, next]);
+      expect(runner.startCalls).toHaveLength(1);
       runner.nextRunning.finish();
       await expect(next).resolves.toBeNull();
     },
@@ -3586,7 +3595,9 @@ describe("CliAiManager", () => {
     const capture = manager.handlers.test_cli_connection({
       binaryPath: "/usr/local/bin/claude",
     });
-    await expect(capture).rejects.toThrow("CLI command timed out after 10000ms");
+    await expect(capture).rejects.toThrow(
+      "CLI command timed out after 10000ms",
+    );
 
     await expect(manager.quiesceForProfileEgress()).rejects.toThrow(
       "CLI egress transport did not quiesce",
