@@ -36,6 +36,10 @@ import {
   normalizeText,
   type HashRoute,
 } from "./canonicalize";
+import {
+  listChangedEntryIds,
+  readExposureInputs,
+} from "./consistencyExposureRead";
 import { kouetsuScopeSuffix } from "./customInstruction";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -523,6 +527,7 @@ export interface MultiSceneEntry {
 export interface MultiPayloadResult {
   scenes: MultiSceneEntry[];
   inputHash: string;
+  excludedCount: number;
 }
 
 export function getSceneIdsForScope(
@@ -559,10 +564,13 @@ export async function buildMultiPayload(
   customInstruction: string = "",
   route?: HashRoute,
 ): Promise<MultiPayloadResult> {
+  const base =
+    effectType === "consistency" ? await readExposureInputs(projectId) : null;
   const temporal = captureTemporalResolution();
   const nodes = useTreeStore.getState().nodes.map((node) => ({ ...node }));
   const sceneIds = getSceneIdsForScope(nodes, scopeType, scopeTargetId);
 
+  const payloadIds = new Set<string>();
   const scenes: MultiSceneEntry[] = [];
   for (const sceneId of sceneIds) {
     const { sceneText, semanticEntryIds } = await getSceneBodySnapshot(sceneId);
@@ -574,6 +582,7 @@ export async function buildMultiPayload(
         semanticEntryIds,
         temporal,
       );
+      for (const { id } of codexPayload) payloadIds.add(id);
       scenes.push({
         scene_id: sceneId,
         codex_payload_json: JSON.stringify(codexPayload),
@@ -600,10 +609,38 @@ export async function buildMultiPayload(
             ? META_STRUCTURE_PROMPT_VERSION
             : INTRA_CONSISTENCY_PROMPT_VERSION;
 
-  const codexPerScene =
-    effectType === "consistency"
-      ? scenes.map((s) => JSON.parse(s.codex_payload_json) as unknown)
-      : undefined;
+  let excludedCount = 0;
+  let filtered = false;
+  let codexPerScene: CodexPayloadEntry[][] | undefined;
+  if (base) {
+    const now = await readExposureInputs(projectId);
+    const changes = listChangedEntryIds(base, now, payloadIds);
+    excludedCount = changes.excludedCount;
+    codexPerScene = scenes.map((scene) => {
+      const payload = JSON.parse(
+        scene.codex_payload_json,
+      ) as CodexPayloadEntry[];
+      if (changes.changedIds.size === 0) return payload;
+      const kept = payload.filter(({ id }) => !changes.changedIds.has(id));
+      let changed = kept.length !== payload.length;
+      for (const entry of kept) {
+        const details = entry.detail_values.filter(
+          ({ value }) =>
+            !changes.changedIds.has(value) ||
+            (!base.entries.has(value) && !now.entries.has(value)),
+        );
+        if (details.length !== entry.detail_values.length) {
+          entry.detail_values = details;
+          changed = true;
+        }
+      }
+      if (changed) {
+        filtered = true;
+        scene.codex_payload_json = JSON.stringify(kept);
+      }
+      return kept;
+    });
+  }
   const inputHash = await computeInputHash({
     promptVersion,
     model,
@@ -612,8 +649,8 @@ export async function buildMultiPayload(
     endpointId: route?.endpointId,
     ...(effectType === "consistency" ? { codex: codexPerScene } : {}),
     scene: scenes.map((s) => normalizeText(s.scene_text)).join("|"),
-    scope: `${scopeType}:${scopeTargetId ?? "all"}${kouetsuScopeSuffix(customInstruction)}`,
+    scope: `${scopeType}:${scopeTargetId ?? "all"}${kouetsuScopeSuffix(customInstruction)}${filtered ? crypto.randomUUID() : ""}`,
   });
 
-  return { scenes, inputHash };
+  return { scenes, inputHash, excludedCount };
 }
