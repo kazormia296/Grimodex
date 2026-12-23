@@ -47,8 +47,72 @@ pub fn summary_plain_opt(value: Option<&str>) -> Option<String> {
 }
 
 pub fn is_readable_stored_summary(value: Option<&str>) -> bool {
-    let _ = value;
-    true
+    value
+        .and_then(parse_summary_document)
+        .is_none_or(|doc| readable_summary_node(&doc, None))
+}
+
+fn readable_summary_node(node: &Value, parent: Option<&str>) -> bool {
+    let Some(fields) = node.as_object() else {
+        return false;
+    };
+    let Some(kind) = node["type"].as_str() else {
+        return false;
+    };
+    match (parent, kind) {
+        (None, "doc") | (Some("doc"), "paragraph") | (Some("paragraph"), "hardBreak") => {}
+        (Some("paragraph"), "text") if node["text"].is_string() => {}
+        _ => return false,
+    }
+    fields.iter().all(|(key, value)| match key.as_str() {
+        "type" => true,
+        "text" => kind == "text",
+        "attrs" => value.as_object().is_some_and(|attrs| attrs.is_empty()),
+        "content" => value.as_array().is_some_and(|children| {
+            children
+                .iter()
+                .all(|child| readable_summary_node(child, Some(kind)))
+        }),
+        "marks" => value.as_array().is_some_and(|marks| {
+            marks.len() <= 1
+                && marks
+                    .iter()
+                    .all(|mark| kind == "text" && readable_authorship_mark(mark))
+        }),
+        _ => false,
+    })
+}
+
+fn readable_authorship_mark(mark: &Value) -> bool {
+    let Some(fields) = mark.as_object() else {
+        return false;
+    };
+    if fields.len() != 2 || mark["type"] != "authorship" {
+        return false;
+    }
+    let Some(attrs) = mark["attrs"].as_object() else {
+        return false;
+    };
+    if !matches!(
+        attrs.get("source").and_then(Value::as_str),
+        Some("human" | "ai" | "unknown")
+    ) {
+        return false;
+    }
+    attrs.iter().all(|(key, value)| match key.as_str() {
+        "source" => true,
+        "timestamp" | "model" | "chatMessageId" | "traceId" | "toolName" | "toolVersion" => {
+            value.is_null() || value.is_string()
+        }
+        "manualOverride" => value.is_boolean(),
+        "originalLength" => {
+            value.is_null()
+                || value
+                    .as_f64()
+                    .is_some_and(|n| n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
+        }
+        _ => false,
+    })
 }
 
 pub fn summary_doc_from_plain(plain: &str) -> String {
