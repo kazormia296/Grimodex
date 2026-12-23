@@ -201,14 +201,29 @@ it.each(["メニュー", "ドラッグ"])(
   },
 );
 
-it("空の Beat を未配置へ移すと、置き場の content は null の行になり、その行を掴んでもドラッグ表示は落ちない", async () => {
-  const { editor } = await openScene("");
-  await unplace("メニュー");
-  expect(findBeatById(editor, beatId)).toBeNull();
-  const [shown] = beats();
-  expect(shown?.id).toBe(beatId);
-  // 文の無い Beat は本文から外すと content が null で入る（置き場の正当な形）。
-  expect(shown?.content).toBeNull();
+it.each(["メニュー", "ドラッグ"])(
+  "%sで空の Beat を外すと、置き場に content が null の行を保存し、ドラッグ時に Beat と表示する",
+  async (via) => {
+    const { editor, storage } = await openScene("");
+    await unplace(via);
+    expect(findBeatById(editor, beatId)).toBeNull();
+    const expected = [
+      {
+        id: beatId,
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: null,
+      },
+    ];
+    expect(beats()).toStrictEqual(expected);
+    await flush();
+    expect(JSON.parse(storage.row.unplacedBeatsDoc)).toStrictEqual(expected);
+    await checkDragPreview();
+  },
+);
+
+async function checkDragPreview() {
   // 直接の onDragStart では dnd-kit のドラッグが始まらず表示が描かれないので、掴み口をポインターで操作する。
   const handle = screen.getByRole("button", {
     name: i18next.t("editor.beat.unplacedDragHandle"),
@@ -229,4 +244,4 @@ it("空の Beat を未配置へ移すと、置き場の content は null の行�
   });
   // 文の無い行のドラッグ表示は「Beat」。content が null でも表示が描かれる。
   expect(await screen.findByText("Beat")).toBeInTheDocument();
-});
+}
