@@ -235,7 +235,10 @@ unclassified path, a forced-all path (workflows, lockfiles, manifests,
 than `pull_request` (push, schedule, manual dispatch, reusable call) run every
 lane. A lane skipped this way was **not verified** by that pull request run: it
 is skipped, not passed. Its evidence comes from the master push run and the
-canonical Quick and Full runs. The job summary and the `ci-change-scope-*`
+canonical Quick and Full runs. Pushes to master share one concurrency group: a running
+run always finishes, and only the newest waiting run is kept, so an intermediate master
+commit may have no run of its own and is covered by the next completed run of a later
+master commit. The job summary and the `ci-change-scope-*`
 artifact record each lane's reason.
 Two lanes were added in the second stage. The frontend lane skips for a docs-only
 change (the docs set: `docs/**`, root `*.md`, `public/RELEASE_NOTES/**`, `experiments/**`);

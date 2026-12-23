@@ -108,11 +108,16 @@ test("hosted CI runs automatically on PRs, master pushes, and nightly", async ()
   );
 });
 
-test("only superseded PR runs are cancelled", async () => {
+test("running CI is cancelled only for superseded PR heads", async () => {
   const ci = await readWorkflow(".github/workflows/ci.yml");
 
-  assert.match(ci.concurrency.group, /github\.event\.pull_request\.number/);
-  assert.match(ci.concurrency.group, /github\.run_id/);
+  // Master pushes share one group (the newest waiting run is kept). A release
+  // call from a tag push, schedule and dispatch fall through to run_id.
+  assert.equal(
+    ci.concurrency.group,
+    "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master-push') || github.run_id }}",
+  );
+  assert.equal(ci.concurrency.queue, undefined);
   assert.equal(
     ci.concurrency["cancel-in-progress"],
     "${{ github.event_name == 'pull_request' }}",

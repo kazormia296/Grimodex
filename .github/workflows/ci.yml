@@ -70,10 +70,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same PR supersedes its in-flight run. Every other event
-# (master push, schedule, dispatch, release call) gets its own group.
+# A newer push to the same PR supersedes its in-flight run. Pushes to master share
+# one group without cancel-in-progress: the running run finishes and only the
+# newest waiting run is kept. Every other event (schedule, dispatch, release call
+# from a tag push) gets its own group.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master-push') || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
