@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -7,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { inspect } from "node:util";
 import path from "node:path";
 
 import type {
@@ -24,6 +26,7 @@ import type {
   RuntimeThreadBindingStore,
 } from "./threadBindingStore.js";
 import { CodexAppServerTerminationUnconfirmedError } from "./process.js";
+import { authIdentity, readAuthIdentity } from "./authIdentity.js";
 
 // 判定（checkCodexAppChat）の await の最中に、中止・workspace の切り替え・dispose を起こす口。
 // arm した回数目の判定で run を走らせ、判定は通す（null）。それ以外は本物の判定を使う。
@@ -60,7 +63,7 @@ beforeEach(() => {
     sourceCodexHomeDir: path.join(root, "source"),
   };
   mkdirSync(home.sourceCodexHomeDir);
-  writeFileSync(path.join(home.sourceCodexHomeDir, "auth.json"), "{}");
+  writeAuth();
   return () => rmSync(root, { recursive: true, force: true });
 });
 
@@ -79,6 +82,7 @@ class FakeProcess {
   deferTurnStartResponse = false;
   deferThreadStartResponse = false;
   resumeThreadIdOverride: string | null = null;
+  rejectResume = false;
   turnResponseIdOverride: string | null = null;
   earlyTurnStartedIdOverride: string | null = null;
   turnStartError: string | null = null;
@@ -98,8 +102,13 @@ class FakeProcess {
     private readonly threadStartConfigError: boolean | string = false,
   ) {}
 
+  #identity: string | null = null;
+  matchesAuth(identity: string): boolean {
+    return this.#identity === identity;
+  }
   async start(): Promise<void> {
     this.startCalls += 1;
+    this.#identity = await readAuthIdentity(home.sourceCodexHomeDir);
   }
   async dispose(): Promise<void> {
     this.disposeCalls += 1;
@@ -150,6 +159,13 @@ class FakeProcess {
       this.threadNumber += 1;
       result = { thread: { id: `thread-${this.threadNumber}` } };
     } else if (method === "thread/resume") {
+      if (this.rejectResume) {
+        const error = { code: -32000, message: "thread unavailable" };
+        queueMicrotask(() =>
+          this.emitData(JSON.stringify({ id, error }) + "\n"),
+        );
+        return;
+      }
       result = {
         thread: {
           id:
@@ -366,6 +382,513 @@ function modelAffectingWrites(
   );
 }
 
+const authFile = () => path.join(home.sourceCodexHomeDir, "auth.json");
+const writeAuth = (key = "sk-fake-A") =>
+  writeFileSync(
+    authFile(),
+    JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: key }),
+  );
+const changeAuth = () => writeAuth("sk-fake-B");
+const unavailable = {
+  code: "CODEX_APP_SERVER_PRE_TURN",
+  preTurn: true,
+  message: "Codex App Server cannot start this turn right now.",
+};
+const signIn = { ...unavailable, message: "CLI_CODEX_SIGN_IN_REQUIRED" };
+const otherTurn = { ...input("other"), sessionId: "s2" };
+const turns = (child: FakeProcess) =>
+  child.writes.filter((item) => item.method === "turn/start").length;
+
+function barrier() {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { wait, release };
+}
+
+function scenario(options: Partial<CodexAppServerManagerOptions> = {}) {
+  const first = new FakeProcess();
+  const second = new FakeProcess();
+  const bindings = createBindings();
+  const codexHomeDir = path.join(home.chatLaunchBaseDir, "isolated");
+  mkdirSync(codexHomeDir);
+  const copy = path.join(codexHomeDir, "auth.json");
+  const create = vi.fn(() => second).mockReturnValueOnce(first);
+  const manager = createCodexAppServerManager({
+    getWorkspacePath: async () => TEST_WORKSPACE,
+    createProcess: create,
+    threadBindings: bindings,
+    codexHomeDir,
+    ...options,
+  });
+  const send = () => manager.startTurn(input("rev"));
+  return { manager, first, second, create, send, copy, bindings };
+}
+
+describe("App Server の子と認証の照合", () => {
+  // ChatGPT 型は仮の形。
+  const chat = (
+    account = "fake-account",
+    user = "fake-user",
+    key: string | null = null,
+  ) => ({
+    auth_mode: "chatgpt",
+    OPENAI_API_KEY: key,
+    tokens: { account_id: account, user_id: user, access_token: "fake-token" },
+  });
+
+  it.each(["鍵", "全体", "種別", "アカウント", "利用者", "併記の鍵"])(
+    "組または全体が異なる時の接続と close: %s",
+    async (field) => {
+      const { manager, first, second, create, send } = scenario();
+      const value = chat(undefined, undefined, "sk-fake-A");
+      if (field === "全体") writeFileSync(authFile(), "{}");
+      else if (field !== "鍵") writeFileSync(authFile(), JSON.stringify(value));
+      await manager.listModels();
+      if (field === "鍵") changeAuth();
+      else if (field === "全体") writeFileSync(authFile(), "{ }");
+      else {
+        if (field === "種別") value.auth_mode = "apikey";
+        if (field === "アカウント") value.tokens.account_id = "other";
+        if (field === "利用者") value.tokens.user_id = "other";
+        if (field === "併記の鍵") value.OPENAI_API_KEY = "sk-fake-B";
+        writeFileSync(authFile(), JSON.stringify(value));
+      }
+      await send();
+      expect(first.disposeCalls).toBe(1);
+      expect([turns(first), turns(second)]).toEqual([0, 1]);
+      first.emitClose();
+      await manager.listModels();
+      expect(second.writes.at(-1)?.method).toBe("model/list");
+      expect(create).toHaveBeenCalledTimes(2);
+      await manager.dispose();
+    },
+  );
+
+  it.each(["同じ", "token"])("組が同じ時の接続: %s", async (kind) => {
+    const { manager, first, create, send } = scenario();
+    const value = chat();
+    writeFileSync(authFile(), JSON.stringify(value));
+    await manager.listModels();
+    if (kind === "token") value.tokens.access_token = "fake-updated";
+    writeFileSync(authFile(), JSON.stringify(value));
+    await send();
+    expect(create).toHaveBeenCalledOnce();
+    expect(turns(first)).toBe(1);
+    await manager.dispose();
+  });
+
+  it("活動中の session と別の session の断りと中止", async () => {
+    const { manager, first, create, send } = scenario();
+    await send();
+    changeAuth();
+    await expect(manager.startTurn(input("next"))).rejects.toMatchObject({
+      code: "CODEX_APP_SERVER_TURN_ACTIVE",
+      preTurn: false,
+    });
+    await expect(manager.startTurn(otherTurn)).rejects.toMatchObject(
+      unavailable,
+    );
+    await manager.interruptTurn(input("rev"));
+    expect(first.writes.at(-1)?.method).toBe("turn/interrupt");
+    expect(first.disposeCalls).toBe(0);
+    expect(turns(first)).toBe(1);
+    expect(create).toHaveBeenCalledOnce();
+    await manager.dispose();
+  });
+
+  it("別 session が接続を取得して開始を待っている間の照合", async () => {
+    const entered = barrier();
+    const resume = barrier();
+    const { manager, first, send } = scenario({
+      getAllowApprovals: vi
+        .fn(async () => false)
+        .mockImplementationOnce(async () => {
+          entered.release();
+          await resume.wait;
+          return false;
+        }),
+    });
+    const starting = send();
+    await entered.wait;
+    changeAuth();
+    await expect(manager.startTurn(otherTurn)).rejects.toMatchObject(
+      unavailable,
+    );
+    expect(first.disposeCalls).toBe(0);
+    expect(turns(first)).toBe(0);
+    writeAuth();
+    resume.release();
+    await starting;
+    await manager.dispose();
+  });
+
+  it.each([false, true])(
+    "接続取得前の 2 session での起動の共有（失敗: %s）",
+    async (fails) => {
+      const { manager, first, second, create, send } = scenario();
+      await manager.listModels();
+      if (fails)
+        vi.spyOn(second, "start").mockRejectedValue(
+          new Error("start declined"),
+        );
+      changeAuth();
+      const results = await Promise.allSettled([
+        send(),
+        manager.startTurn(otherTurn),
+      ]);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(first.disposeCalls).toBe(1);
+      expect([turns(first), turns(second)]).toEqual([0, fails ? 0 : 2]);
+      for (const result of results) {
+        if (fails)
+          expect(result).toMatchObject({
+            status: "rejected",
+            reason: {
+              preTurn: true,
+              message: "Codex App Serverとの接続に失敗しました: start declined",
+            },
+          });
+        else expect(result.status).toBe("fulfilled");
+      }
+      await manager.dispose();
+    },
+  );
+
+  it.each(["dispose", "中止", "再照合"])(
+    "作り直しの待ちと %s",
+    async (action) => {
+      const { manager, first, second, create, send } = scenario();
+      await manager.listModels();
+      changeAuth();
+      const entered = barrier();
+      const resume = barrier();
+      vi.spyOn(first, "dispose").mockImplementation(async () => {
+        entered.release();
+        await resume.wait;
+      });
+      if (action === "再照合") {
+        vi.spyOn(second, "start").mockImplementation(async () => {
+          await FakeProcess.prototype.start.call(second);
+          writeAuth();
+        });
+      }
+      const result = send().catch((error: unknown) => error);
+      await Promise.race([entered.wait, result]);
+      expect(turns(first)).toBe(0);
+      const closing = action === "dispose" ? manager.dispose() : null;
+      if (action === "中止") await manager.interruptTurn(input("rev"));
+      resume.release();
+      if (action === "再照合") expect(await result).toMatchObject(unavailable);
+      else if (action === "中止")
+        expect(await result).toMatchObject({
+          code: "CODEX_APP_SERVER_TURN_CANCELLED",
+        });
+      else expect(await result).toBeInstanceOf(Error);
+      expect(create).toHaveBeenCalledTimes(closing ? 1 : 2);
+      expect(turns(second)).toBe(0);
+      await (closing ?? manager.dispose());
+    },
+  );
+
+  it("認証が無い時の停止を待つ終了処理と断り", async () => {
+    const { manager, first, create, copy, send } = scenario();
+    await manager.listModels();
+    writeFileSync(copy, "{}");
+    rmSync(authFile());
+    const entered = barrier();
+    const resume = barrier();
+    vi.spyOn(first, "dispose").mockImplementation(async () => {
+      entered.release();
+      await resume.wait;
+    });
+    const result = send();
+    await entered.wait;
+    const closing = manager.dispose();
+    expect(existsSync(copy)).toBe(true);
+    resume.release();
+    await expect(result).rejects.toMatchObject(signIn);
+    await closing;
+    expect(existsSync(copy)).toBe(false);
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it("作り直しの間の一覧と接続確認も停止を待つ", async () => {
+    const { manager, first, second, create, send } = scenario();
+    await manager.listModels();
+    changeAuth();
+    const entered = barrier();
+    const resume = barrier();
+    vi.spyOn(first, "dispose").mockImplementation(async () => {
+      entered.release();
+      await resume.wait;
+    });
+    const sending = send();
+    await entered.wait;
+    const listing = manager.listModels();
+    const testing = manager.handlers.codex_app_test_connection({});
+    await Promise.resolve();
+    expect(create).toHaveBeenCalledOnce();
+    resume.release();
+    await Promise.all([sending, listing, testing]);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(second.writes.some((item) => item.method === "model/list")).toBe(
+      true,
+    );
+    expect(turns(second)).toBe(1);
+    await manager.dispose();
+  });
+
+  it("検出時の停止が未確認なら、次の入口でも子を作らない", async () => {
+    const { manager, first, create, send } = scenario();
+    const failure = new CodexAppServerTerminationUnconfirmedError(
+      "termination unconfirmed",
+    );
+    vi.spyOn(first, "start").mockRejectedValue(failure);
+    await expect(manager.listModels()).rejects.toThrow(
+      "termination unconfirmed",
+    );
+    await expect(send()).rejects.toMatchObject(unavailable);
+    await expect(manager.listModels()).rejects.toMatchObject(unavailable);
+    expect(create).toHaveBeenCalledOnce();
+    await expect(manager.dispose()).rejects.toBe(failure);
+  });
+
+  it.each([false, true])(
+    "停止の確認ができない時の次の操作（認証なし: %s）",
+    async (missing) => {
+      const { manager, first, create, copy, send } = scenario();
+      await manager.listModels();
+      writeFileSync(copy, "{}");
+      vi.spyOn(first, "dispose").mockRejectedValue(
+        new Error("termination unconfirmed"),
+      );
+      if (missing) rmSync(authFile());
+      else changeAuth();
+      await expect(send()).rejects.toMatchObject(
+        missing ? signIn : unavailable,
+      );
+      expect(manager.getStatus()).toMatchObject({
+        state: "failed",
+        lastError: unavailable.message,
+      });
+      await expect(manager.listModels()).rejects.toMatchObject(unavailable);
+      if (!missing) rmSync(authFile());
+      await expect(send()).rejects.toMatchObject(signIn);
+      expect(existsSync(copy)).toBe(true);
+      changeAuth();
+      await expect(send()).rejects.toMatchObject(unavailable);
+      expect(create).toHaveBeenCalledOnce();
+      expect(turns(first)).toBe(0);
+      expect(first.dispose).toHaveBeenCalledOnce();
+      await expect(manager.dispose()).rejects.toThrow(
+        "termination unconfirmed",
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "認証が無い時の写しと停止の順序（起動済み: %s）",
+    async (ready) => {
+      const { manager, first, create, copy, send } = scenario();
+      if (ready) await manager.listModels();
+      writeFileSync(copy, "{}");
+      let presentAtClose = false;
+      vi.spyOn(first, "dispose").mockImplementation(async () => {
+        await Promise.resolve();
+        presentAtClose = existsSync(copy);
+      });
+      rmSync(authFile());
+      await expect(send()).rejects.toMatchObject(signIn);
+      expect(presentAtClose).toBe(ready);
+      expect(existsSync(copy)).toBe(false);
+      expect(manager.getStatus().state).toBe("stopped");
+      expect(turns(first)).toBe(0);
+      expect(create).toHaveBeenCalledTimes(ready ? 1 : 0);
+      await manager.dispose();
+    },
+  );
+
+  it.each([false, true])(
+    "写しの片付けを次の入口で再確認（起動済み: %s）",
+    async (ready) => {
+      const { manager, copy, send, create } = scenario();
+      if (ready) await manager.listModels();
+      mkdirSync(copy);
+      rmSync(authFile());
+      await expect(send()).rejects.toMatchObject(signIn);
+      expect(manager.getStatus().state).toBe("stopped");
+      changeAuth();
+      await expect(send()).rejects.toMatchObject(unavailable);
+      expect(create).toHaveBeenCalledTimes(ready ? 1 : 0);
+      rmSync(copy, { recursive: true });
+      writeFileSync(copy, "{}");
+      await send();
+      expect(existsSync(copy)).toBe(false);
+      await manager.dispose();
+    },
+  );
+
+  it("認証が無い時の活動中の turn と完了後の入口", async () => {
+    const { manager, first, copy, send } = scenario();
+    await send();
+    writeFileSync(copy, "{}");
+    rmSync(authFile());
+    await expect(manager.startTurn(otherTurn)).rejects.toMatchObject(signIn);
+    expect(first.disposeCalls).toBe(0);
+    expect(existsSync(copy)).toBe(true);
+    first.emitData(
+      JSON.stringify({
+        method: "turn/completed",
+        params: {
+          threadId: "thread-1",
+          turn: { id: "turn-1", status: "completed", items: [] },
+        },
+      }) + "\n",
+    );
+    await expect(manager.startTurn(otherTurn)).rejects.toMatchObject(signIn);
+    expect(first.disposeCalls).toBe(1);
+    expect(existsSync(copy)).toBe(false);
+    await manager.dispose();
+  });
+
+  it("利用者側がリンクの時の断りと接続", async (context) => {
+    const { manager, first, send } = scenario();
+    await manager.listModels();
+    rmSync(authFile());
+    try {
+      symlinkSync("target", authFile());
+    } catch (error) {
+      if (
+        process.platform === "win32" &&
+        (error as NodeJS.ErrnoException).code === "EPERM"
+      ) {
+        await manager.dispose();
+        return context.skip("Windows で symlink 作成権限がないため");
+      }
+      throw error;
+    }
+    await expect(send()).rejects.toMatchObject(unavailable);
+    expect(first.disposeCalls).toBe(0);
+    expect(turns(first)).toBe(0);
+    await manager.dispose();
+  });
+
+  it.each([false, true])(
+    "作り直した子での再開（RPC 失敗: %s）",
+    async (fails) => {
+      const { manager, first, second, bindings, send } = scenario();
+      await manager.listModels();
+      bindings.rows.set("p1/s1/codex-app-server", {
+        projectId: "p1",
+        sessionId: "s1",
+        runtime: "codex-app-server",
+        externalThreadId: "thread-existing",
+        historyRevision: "rev",
+        lastTurnId: "t",
+        createdAt: "2026-01-01",
+        updatedAt: "2026-01-01",
+      });
+      changeAuth();
+      second.rejectResume = fails;
+      await expect(send()).resolves.toMatchObject({ reusedThread: !fails });
+      expect(modelAffectingWrites(first)).toHaveLength(0);
+      const requests = second.writes.filter(
+        (item) => item.method !== "initialize" && item.method !== "initialized",
+      );
+      expect(requests[0]?.params).toMatchObject({
+        threadId: "thread-existing",
+      });
+      expect(requests.map((item) => item.method)).toEqual(
+        fails
+          ? ["thread/resume", "thread/archive", "thread/start", "turn/start"]
+          : ["thread/resume", "turn/start"],
+      );
+      await manager.dispose();
+    },
+  );
+
+  it("子がない入口と起動直後の再照合", async () => {
+    const { manager, first, create, send } = scenario();
+    await send();
+    expect(create).toHaveBeenCalledOnce();
+    expect(first.disposeCalls).toBe(0);
+    expect(turns(first)).toBe(1);
+    await manager.dispose();
+  });
+
+  it.each(["識別なし", "変更"])("初回の起動直後の再照合: %s", async (kind) => {
+    const { manager, first, create, send } = scenario();
+    vi.spyOn(first, "start").mockImplementation(async () => {
+      if (kind === "変更") {
+        await FakeProcess.prototype.start.call(first);
+        changeAuth();
+      }
+    });
+    await expect(send()).rejects.toMatchObject(unavailable);
+    expect(create).toHaveBeenCalledOnce();
+    expect(modelAffectingWrites(first)).toHaveLength(0);
+    await manager.dispose();
+  });
+
+  it("識別を比較した時の通知・状態・例外・出力の内容", async () => {
+    const events: unknown[] = [];
+    const { manager, send } = scenario({
+      broadcast: (_, event) => events.push(event),
+    });
+    const value = chat(
+      "fake-account-marker",
+      "fake-user-marker",
+      "sk-fake-marker",
+    );
+    const marker = "fake-parse-marker";
+    const logs = (["log", "info", "debug", "warn", "error"] as const).map(
+      (method) => vi.spyOn(console, method).mockImplementation(() => {}),
+    );
+    try {
+      const valid = Buffer.from(JSON.stringify(value));
+      const invalid = Buffer.from(`{"field": ${marker}}`);
+      writeFileSync(authFile(), valid);
+      await send();
+      expect(events.length).toBeGreaterThan(0);
+      writeFileSync(authFile(), invalid);
+      const error = await manager
+        .startTurn(otherTurn)
+        .catch((cause: unknown) => cause);
+      const ipc = await manager.handlers.codex_app_start_turn(otherTurn);
+      const output = inspect(
+        [
+          events,
+          manager.getStatus(),
+          error,
+          ipc,
+          logs.map((log) => log.mock.calls),
+        ],
+        { depth: null },
+      );
+      const privateValues = [
+        value.tokens.account_id,
+        value.tokens.user_id,
+        value.OPENAI_API_KEY!,
+        marker,
+        authIdentity(valid),
+        authIdentity(invalid),
+      ];
+      expect(privateValues.some((item) => output.includes(item))).toBe(false);
+      expect(error).toMatchObject(unavailable);
+      expect((error as Error).cause).toBeUndefined();
+      expect(ipc).toMatchObject({
+        status: "rejected-before-turn",
+        message: unavailable.message,
+      });
+    } finally {
+      for (const log of logs) log.mockRestore();
+      await manager.dispose();
+    }
+  });
+});
+
 describe("App Server の送信前の確認", () => {
   const configure = (text = 'model_provider = "local"') =>
     writeFileSync(path.join(home.sourceCodexHomeDir, "config.toml"), text);
@@ -558,6 +1081,32 @@ describe("App Server の送信前の確認", () => {
       judgmentProbe.seen = 0;
       judgmentProbe.run = null;
     });
+
+    it.each(["再開", "開始", "再試行", "turn", "題"])(
+      "%s の門で認証が異なる時の照合",
+      async (gate) => {
+        const { manager, process, methods, send } = await ready({
+          resume: gate === "再開" || gate === "題",
+          mcp: gate === "再試行",
+        });
+        arm(gate === "turn" || gate === "再試行" ? 2 : 1, async () => {
+          changeAuth();
+          if (gate === "再試行") process.writes.length = 0;
+        });
+        if (gate === "題")
+          await manager.setThreadName({ ...input("rev"), name: "題" });
+        else
+          await expect(send()).resolves.toEqual({
+            ...rejection,
+            message: unavailable.message,
+          });
+        if (gate === "turn") expect(turns(process)).toBe(0);
+        else expect(methods()).toEqual([]);
+        expect(process.disposeCalls).toBe(0);
+        expect(process.startCalls).toBe(1);
+        await manager.dispose();
+      },
+    );
 
     it("thread の再開の判定を待つ間に中止されたら、再開を送らない", async () => {
       const { manager, methods, send } = await ready({ resume: true });

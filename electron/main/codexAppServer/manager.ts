@@ -27,9 +27,16 @@ import { mapCodexNotification } from "./eventMapper.js";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
-import { checkCodexAppChat } from "../codexChatLaunch.js";
+import {
+  checkCodexAppChat,
+  readCodexChatSettings,
+} from "../codexChatLaunch.js";
 import { CODEX_FEATURES_UNVERIFIED } from "../codexFeatureFlags.js";
-import { resolveUserCodexHome } from "./isolatedHome.js";
+import { readAuthIdentity, TURN_UNAVAILABLE } from "./authIdentity.js";
+import {
+  removeIsolatedAuthCopy,
+  resolveUserCodexHome,
+} from "./isolatedHome.js";
 import { JsonRpcConnection, JsonRpcRemoteError } from "./jsonRpcConnection.js";
 import {
   CodexAppServerProcess,
@@ -94,6 +101,8 @@ function instructionsForTurn(allowApprovals: boolean): string {
 
 interface CodexAppServerProcessLike {
   start(model: string | null): Promise<void>;
+  matchesAuth(identity: string): boolean;
+  readonly authCleanupPending?: boolean;
   dispose(): Promise<void>;
   write(line: string): void;
   onData(listener: (chunk: Buffer | string) => void): () => void;
@@ -149,6 +158,7 @@ interface StartingTurn {
   grimodexTurnId: string;
   interruptRequested: boolean;
   interruptSent: boolean;
+  hasRpc: boolean;
   /** True immediately before the first `turn/start` request is dispatched. */
   turnStartDispatched: boolean;
 }
@@ -740,6 +750,10 @@ export function createCodexAppServerManager(
   let process: CodexAppServerProcessLike | null = null;
   let connection: JsonRpcConnection | null = null;
   let startFlight: Promise<void> | null = null;
+  let renewFlight: Promise<void> | null = null;
+  // 読み取り中に完了した起動も、同じ結果を共有する。
+  let latestFlight: Promise<void> | null = null;
+  let pendingCleanup = false;
   const startTurnFlights = new Set<Promise<unknown>>();
   let disposeFlight: Promise<void> | null = null;
   let disposed = false;
@@ -761,6 +775,7 @@ export function createCodexAppServerManager(
     const tracked = operation.catch((cause) => {
       const error = cause instanceof Error ? cause : new Error(String(cause));
       teardownFailure ??= error;
+      status = { ...status, state: "failed", lastError: TURN_UNAVAILABLE };
       throw error;
     });
     teardownFlights.add(tracked);
@@ -1298,7 +1313,13 @@ export function createCodexAppServerManager(
     if (disposed) throw new Error("Codex App Server manager is disposed");
   };
 
-  const checkBeforeRequest = async (model: string | null): Promise<void> => {
+  const refuseTurn = (message = TURN_UNAVAILABLE) =>
+    new CodexAppServerError(message, CODEX_APP_SERVER_PRE_TURN_CODE, true);
+
+  const checkBeforeRequest = async (
+    model: string | null,
+    child: CodexAppServerProcessLike,
+  ): Promise<void> => {
     try {
       const reason = await checkCodexAppChat(
         chatLaunchBaseDir,
@@ -1308,22 +1329,27 @@ export function createCodexAppServerManager(
         () => disposed,
       ).finally(ensureManagerActive);
       if (reason) throw new Error(reason);
+      const identity =
+        await readAuthIdentity(source).finally(ensureManagerActive);
+      if (identity === null) throw new Error(CLI_CODEX_SIGN_IN_REQUIRED);
+      if (!child.matchesAuth(identity)) throw new Error(TURN_UNAVAILABLE);
     } catch (cause) {
-      throw new CodexAppServerError(
-        cause instanceof Error ? cause.message : String(cause),
-        CODEX_APP_SERVER_PRE_TURN_CODE,
-        true,
-      );
+      throw refuseTurn(cause instanceof Error ? cause.message : String(cause));
     }
   };
 
-  const ensureReady = async (
-    model: string | null = null,
-  ): Promise<JsonRpcConnection> => {
-    ensureManagerActive();
-    if (connection && status.state === "ready") return connection;
+  const stopUnconfirmed = () => {
+    status = { ...status, state: "failed", lastError: TURN_UNAVAILABLE };
+    return refuseTurn();
+  };
+
+  const startProcess = (model: string | null): Promise<void> => {
     if (!startFlight) {
       startFlight = (async () => {
+        await awaitTeardowns().catch(() => {
+          throw stopUnconfirmed();
+        });
+        ensureManagerActive();
         status = { ...status, state: "starting", lastError: null };
         let child: CodexAppServerProcessLike;
         try {
@@ -1349,7 +1375,12 @@ export function createCodexAppServerManager(
             onNotification: emitMappedNotification,
             onServerRequest: handleServerRequest,
             onClosed: (cause) => {
-              if (status.state !== "closing" && !disposed) {
+              if (
+                connection &&
+                connection === nextConnection &&
+                status.state !== "closing" &&
+                !disposed
+              ) {
                 status = {
                   ...status,
                   state: "failed",
@@ -1397,20 +1428,145 @@ export function createCodexAppServerManager(
           rememberStartFlightTerminationFailure(cause);
           connection?.dispose();
           connection = null;
-          await beginTeardown(child);
-          if (process === child) process = null;
+          if (options.codexHomeDir && child.authCleanupPending)
+            pendingCleanup = true;
+          if (process === child) {
+            process = null;
+            await beginTeardown(child).catch(() => {
+              throw stopUnconfirmed();
+            });
+          }
           if (disposed) throw cause;
           throw setFailure(cause);
         }
       })().finally(() => {
         startFlight = null;
       });
+      if (!renewFlight) latestFlight = startFlight;
     }
-    await startFlight;
+    return startFlight;
+  };
+
+  const ensureReady = async (
+    model: string | null = null,
+    starting?: StartingTurn,
+  ) => {
+    ensureManagerActive();
+    while (renewFlight || startFlight) await (renewFlight ?? startFlight);
+    ensureManagerActive();
+    if (teardownFailure || startFlightTerminationFailure)
+      throw stopUnconfirmed();
     if (!connection || status.state !== "ready") {
+      if (pendingCleanup) throw refuseTurn();
+      await startProcess(model);
+    }
+    ensureManagerActive();
+    if (!connection || !process || status.state !== "ready") {
       throw setFailure(new Error("Codex App Server is not ready"));
     }
-    return connection;
+    if (starting) starting.hasRpc = true;
+    return { rpc: connection, child: process };
+  };
+
+  const renew = (model: string | null, logout: boolean) => {
+    const child = process;
+    const rpc = connection;
+    // 先に flight を登録し、接続を切り離してから停止の完了を待つ。
+    renewFlight = Promise.resolve()
+      .then(async () => {
+        if (child) void beginTeardown(child);
+        try {
+          await awaitTeardowns();
+        } catch {
+          const error = stopUnconfirmed();
+          throw logout ? refuseTurn(CLI_CODEX_SIGN_IN_REQUIRED) : error;
+        }
+        // 終了処理も、認証が無いと確かめた送信の片付けを待つ。
+        if (!logout) ensureManagerActive();
+        if (!disposed) {
+          status = {
+            state: "stopped",
+            version: null,
+            startedAt: null,
+            lastError: null,
+          };
+        }
+        if (logout && !child && !pendingCleanup) {
+          // 子のない起動では設定による断りを先に確かめる。
+          const settings = await readCodexChatSettings(
+            chatLaunchBaseDir,
+            source,
+            platform,
+            model,
+            () => disposed,
+          );
+          if (settings === CLI_CODEX_SETTINGS_UNSUPPORTED)
+            throw refuseTurn(settings);
+        }
+        if ((logout || pendingCleanup) && options.codexHomeDir) {
+          try {
+            await removeIsolatedAuthCopy({
+              sourceCodexHomeDir: source,
+              codexHomeDir: options.codexHomeDir,
+              retryPendingCleanup: pendingCleanup,
+            });
+            pendingCleanup = false;
+          } catch {
+            pendingCleanup = true;
+          }
+        }
+        if (logout) throw refuseTurn(CLI_CODEX_SIGN_IN_REQUIRED);
+        if (pendingCleanup) throw refuseTurn();
+        ensureManagerActive();
+        await startProcess(model);
+      })
+      .finally(() => {
+        renewFlight = null;
+      });
+    latestFlight = renewFlight;
+    if (child) status = { ...status, state: "closing" };
+    connection = null;
+    process = null;
+    rpc?.dispose();
+    return renewFlight;
+  };
+
+  const readyForTurn = async (model: string | null, starting: StartingTurn) => {
+    let rechecking = false;
+    for (;;) {
+      ensureManagerActive();
+      const flight = renewFlight ?? startFlight;
+      if (flight) {
+        await flight;
+        rechecking = true;
+        continue;
+      }
+      const observed = latestFlight;
+      const identity = await readAuthIdentity(source).catch(() => undefined);
+      ensureManagerActive();
+      if (observed !== latestFlight) {
+        await latestFlight;
+        rechecking = true;
+        continue;
+      }
+      if (identity === undefined) throw refuseTurn();
+      if (identity !== null && process?.matchesAuth(identity)) {
+        return ensureReady(model, starting);
+      }
+      const busy =
+        process &&
+        (activeTurns.size > 0 ||
+          pendingRequests.size > 0 ||
+          [...startingTurns.values()].some((turn) => turn.hasRpc));
+      if (identity === null) {
+        if (!busy) await renew(model, true);
+        throw refuseTurn(CLI_CODEX_SIGN_IN_REQUIRED);
+      }
+      if (busy || rechecking) throw refuseTurn();
+      if (process || pendingCleanup) await renew(model, false);
+      else await startProcess(model);
+      rechecking = true;
+    }
   };
 
   const archiveExternalThread = async (threadId: string): Promise<void> => {
@@ -1426,7 +1582,7 @@ export function createCodexAppServerManager(
   const getStatus = (): CodexAppServerStatus => ({ ...status });
 
   const listModels = async (): Promise<CodexModel[]> => {
-    const rpc = await ensureReady();
+    const { rpc } = await ensureReady();
     const models = new Map<string, CodexModel>();
     const seenCursors = new Set<string>();
     let cursor: string | null = null;
@@ -1495,7 +1651,7 @@ export function createCodexAppServerManager(
     }
     assertExpectedWorkspacePath(input.expectedWorkspacePath, cwd, true);
     const model = input.model ?? null;
-    const rpc = await ensureReady(model);
+    const { rpc, child } = await readyForTurn(model, starting);
     throwIfTurnStartInterrupted(starting);
     await assertWorkspaceStillActive(cwd);
     const allowApprovals = options.getAllowApprovals
@@ -1626,7 +1782,7 @@ export function createCodexAppServerManager(
             },
           }),
         );
-        await checkBeforeRequest(model);
+        await checkBeforeRequest(model, child);
         await assertWorkspaceStillActive(cwd);
         throwIfTurnStartInterrupted(starting);
         const resumed = await rpc.request(
@@ -1732,7 +1888,7 @@ export function createCodexAppServerManager(
             },
           }),
         );
-        await checkBeforeRequest(model);
+        await checkBeforeRequest(model, child);
         await assertWorkspaceStillActive(cwd);
         throwIfTurnStartInterrupted(starting);
         started = await rpc.request("thread/start", threadStartParams, {
@@ -1773,7 +1929,7 @@ export function createCodexAppServerManager(
             },
           }),
         );
-        await checkBeforeRequest(model);
+        await checkBeforeRequest(model, child);
         await assertWorkspaceStillActive(cwd);
         throwIfTurnStartInterrupted(starting);
         started = await rpc.request("thread/start", withoutMcp, {
@@ -1842,7 +1998,7 @@ export function createCodexAppServerManager(
       throwIfTurnStartInterrupted(starting);
       await assertWorkspaceStillActive(cwd);
       throwIfTurnStartInterrupted(starting);
-      await checkBeforeRequest(model);
+      await checkBeforeRequest(model, child);
       await assertWorkspaceStillActive(cwd);
       throwIfTurnStartInterrupted(starting);
     } catch (cause) {
@@ -2025,6 +2181,7 @@ export function createCodexAppServerManager(
       grimodexTurnId: input.grimodexTurnId,
       interruptRequested: false,
       interruptSent: false,
+      hasRpc: false,
       turnStartDispatched: false,
     };
     startingTurns.set(turnKey, starting);
@@ -2286,7 +2443,7 @@ export function createCodexAppServerManager(
         expectedWorkspacePath,
       );
       if (!binding) return;
-      const rpc = await ensureReady();
+      const { rpc } = await ensureReady();
       await assertWorkspaceStillActive(expectedWorkspacePath);
       await rpc.request(
         "thread/archive",
@@ -2331,10 +2488,10 @@ export function createCodexAppServerManager(
       expectedWorkspacePath,
     );
     if (!binding) return;
-    const rpc = await ensureReady();
+    const { rpc, child } = await ensureReady();
     await assertWorkspaceStillActive(expectedWorkspacePath);
     try {
-      await checkBeforeRequest(null);
+      await checkBeforeRequest(null, child);
     } catch {
       return;
     }
@@ -2396,7 +2553,7 @@ export function createCodexAppServerManager(
     pendingRequests.clear();
     connection?.dispose();
     connection = null;
-    const flight = startFlight;
+    const flight = renewFlight ?? startFlight;
     const currentProcess = process;
     const currentStartTurns = [...startTurnFlights];
     disposeFlight = (async () => {
