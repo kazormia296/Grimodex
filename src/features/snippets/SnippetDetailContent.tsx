@@ -39,6 +39,8 @@ import {
 } from "@/features/editor/detailEditorExtensions";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
 import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
+import { isStoredHtml } from "@/features/editor/document/readStoredBody";
+import { exportPlainText } from "@/features/export/exportPlainText";
 import {
   copyWithAttribution,
   handleCopyWithAttribution,
@@ -754,6 +756,8 @@ export function SnippetDetailContent({
       }
       if (saveContent && content === (editor && !editor.isDestroyed ? editor.getHTML() : latestContentRef.current)) {
         contentDirtyRef.current = false;
+        // 保存した本文が手元と同じなら、読み直した原文は持たない（コピーは保存後の本文から取る）。
+        reloadedContentRef.current = null;
       }
       if (
         editGenerationRef.current === saveGeneration &&
@@ -1030,12 +1034,9 @@ export function SnippetDetailContent({
     if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
   }
 
-  /** 履歴とコピーに渡す本文。読めない間は editor の中身ではなく原文。 */
-  function currentContent(read: (live: NonNullable<typeof editor>) => string) {
-    if (unreadableRef.current) {
-      return reloadedContentRef.current ?? snippet.content;
-    }
-    return editor ? read(editor) : snippet.content;
+  /** 読めない間は editor の中身ではなく原文。 */
+  function storedContent() {
+    return reloadedContentRef.current ?? snippet.content;
   }
 
   function handleInsertAtCursor() {
@@ -1060,8 +1061,16 @@ export function SnippetDetailContent({
 
   async function handleCopy() {
     try {
+      const raw = storedContent();
+      // 開くだけで正規化される平文の改行や壊れた段落は、編集前なら原文から取り出す。
+      const liveDoc =
+        editor &&
+        !unreadableRef.current &&
+        (isStoredHtml(raw) || !holdsBodyRef.current(raw))
+          ? editor.getJSON()
+          : undefined;
       await copyWithAttribution(
-        currentContent((live) => live.getText()),
+        exportPlainText(raw, liveDoc),
         (snippet.contentSource as AuthorshipSource) ?? "human",
       );
       toast.success(t("snippets.copied"));
@@ -1154,7 +1163,9 @@ export function SnippetDetailContent({
               type="button"
               data-testid="snippet-detail-history"
               onClick={() => {
-                const content = currentContent((live) => live.getHTML());
+                const content = unreadableRef.current
+                  ? storedContent()
+                  : (editor?.getHTML() ?? snippet.content);
                 useRevisionStore
                   .getState()
                   .openHistory("snippet", snippet.id, content);

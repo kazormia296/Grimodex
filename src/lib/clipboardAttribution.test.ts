@@ -1,5 +1,11 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeAll } from "vitest";
+import { createElement } from "react";
+import { fireEvent, render } from "@testing-library/react";
+import { centralSchema } from "@/features/editor/document/readStoredBody";
+import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
+import { SnippetContextMenu } from "@/features/snippets/SnippetContextMenu";
+import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import {
   handleCopyWithAttribution,
   parseClipboardHtml,
@@ -29,6 +35,64 @@ function stubSelection(text: string) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+describe("断片の copyWithAttribution → parseClipboardHtml", () => {
+  beforeAll(installSnippetBodyReader);
+
+  it.each(["human", "ai"])(
+    "本文をエスケープし、出典は %s だけを渡す",
+    async (source) => {
+      const schema = centralSchema();
+      const mark = schema.mark("authorship", {
+        source: "ai",
+        model: "MARK_MODEL",
+        chatMessageId: "MARK_CHAT",
+        traceId: "MARK_TRACE",
+        timestamp: "MARK_TS",
+      });
+      const text = '一 & "二" <三>';
+      const doc = schema.node("doc", null, [
+        schema.node("paragraph", null, [schema.text(text, [mark])]),
+      ]);
+      const content =
+        source === "ai" ? serializeSnippet(doc) : JSON.stringify(doc);
+      const { getByTestId } = render(
+        createElement(SnippetContextMenu, {
+          snippet: {
+            id: "s1",
+            projectId: "p1",
+            title: "断片",
+            content,
+            contentSource: source,
+            tagsCache: null,
+            sceneId: null,
+            sourceChatMessageId: null,
+            usageCount: 0,
+            version: 0,
+            createdAt: "2026-01-01",
+            updatedAt: "2026-01-01",
+          },
+          x: 0,
+          y: 0,
+          onClose: vi.fn(),
+          onEdit: vi.fn(),
+          onDelete: vi.fn(),
+        }),
+      );
+      fireEvent.click(getByTestId("snippet-context-copy"));
+      const [item] = await navigator.clipboard.read();
+      const plain = await (await item.getType("text/plain")).text();
+      const html = await (await item.getType("text/html")).text();
+      expect(plain).toBe(text);
+      expect(html).toBe(
+        `<span data-grimodex-source="${source}">一 &amp; &quot;二&quot; &lt;三&gt;</span>`,
+      );
+      expect(parseClipboardHtml(html)).toEqual([
+        { text, source, model: null, chatMessageId: null },
+      ]);
+    },
+  );
+});
 
 // handleCopyWithAttribution (producer) ↔ parseClipboardHtml (consumer) の契約。
 // Sticky の onCopy はこの producer を呼ぶので、ここが緑なら paste 側
