@@ -2061,8 +2061,10 @@ async function prepareCodexResume(
     exposeEntry = false,
     otherRead,
     deletion,
+    definition,
   }: {
     exposeEntry?: boolean;
+    definition?: "対象" | "別の型" | "除外済み";
     otherRead?: "後の応答" | "並列";
     deletion?: "記録なし" | "公開" | "再削除";
   } = {},
@@ -2293,6 +2295,14 @@ async function prepareCodexResume(
       sql: "UPDATE codex_entries SET version = 2 WHERE id = ?",
       params: [entryId],
     });
+  if (definition) {
+    await createDefinition(
+      f,
+      "injected",
+      definition === "別の型" ? "lore" : "character",
+    );
+    if (definition === "除外済み") await changeDefinition(f, "除外");
+  }
   if (deletion === "再削除") await deleteAgain(f, "非公開");
   else if (deletion) await deleteEntry(f, "always", deletion === "公開");
   return { f, tools, research, second };
@@ -2753,7 +2763,9 @@ it.each(["非公開", "公開", "event なし", "道具の後に出力"] as cons
       value: { status: "found", phase: "not_resumable", resumable: false },
     });
     await expectNoClaim(f);
-    expect((await f.snapshot()).run.not_resumable_reason).toBeNull();
+    expect((await f.snapshot()).run).toMatchObject({
+      not_resumable_reason: null,
+    });
   },
 );
 
@@ -2805,6 +2817,61 @@ it.each(["B1 注入", "B2 道具の読み"])(
     });
   },
 );
+
+function createDefinition(f: Fixture, definitionId: string, typeSlug: string) {
+  return f.native.codexMutate({
+    ...gateWrite(f, definitionId),
+    operation: "detail.definition.create",
+    definitionId,
+    typeSlug,
+    name: definitionId,
+    includeInContext: 1,
+  });
+}
+
+function changeDefinition(f: Fixture, change: "除外" | "削除" | "改名") {
+  return f.native.codexMutate({
+    ...gateWrite(f, "change"),
+    definitionId: "injected",
+    baseVersion: 0,
+    operation:
+      change === "削除"
+        ? "detail.definition.delete"
+        : "detail.definition.update",
+    ...(change === "改名" ? { name: "別名" } : { includeInContext: 0 }),
+  });
+}
+
+it.each([
+  "除外",
+  "削除",
+  "不変",
+  "除外済み",
+  "改名",
+  "追加",
+  "別の型",
+] as const)("注入の送信前照合：欄の定義・%s", async (change) => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+    definition: change === "別の型" || change === "除外済み" ? change : "対象",
+  });
+  if (change === "追加") await createDefinition(f, "another", "character");
+  else if (change === "別の型") await changeDefinition(f, "除外");
+  else if (change !== "不変" && change !== "除外済み")
+    await changeDefinition(f, change);
+  const result = await invokeSend();
+  if (change === "除外" || change === "削除") {
+    expect(send).not.toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      not_resumable_reason: null,
+    });
+  } else {
+    expect(result.ok).toBe(true);
+    expect(send).toHaveBeenCalledOnce();
+  }
+});
 
 it.each(["B3 注入", "B4 固定文の読み"])(
   "%s：claim 後に記録なしで削除したら送らない",

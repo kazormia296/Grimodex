@@ -148,7 +148,13 @@ export async function recheckResumeSend(
     runId,
     exposure: targets,
     treeTargets,
-    basis: resumeBasis(reads),
+    basis: [
+      ...resumeBasis(reads),
+      ...Array.from(targets.injectedDefinitionIds, (sourceId) => ({
+        sourceKind: "codex_detail_definition",
+        sourceId,
+      })),
+    ],
   };
   const seen = new Set<string>();
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -174,6 +180,10 @@ export async function recheckResumeSend(
     if (snapshot.kind !== "ok") return "unverifiable";
     for (const id of targets.injectedEntryIds) {
       if (!snapshot.injectedEntryIds?.has(id)) return "unverifiable";
+    }
+    for (const id of targets.injectedDefinitionIds) {
+      if (!snapshot.current.get(`codex_detail_definition:${id}`))
+        return "unverifiable";
     }
     if (reads.some((read) => read.unknownSource)) return "unverifiable";
     if (

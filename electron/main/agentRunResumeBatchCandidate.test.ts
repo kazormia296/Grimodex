@@ -471,6 +471,7 @@ function recheckEntry(f: ReturnType<typeof fixture>) {
       reads: [],
       entriesWithLaterOutput: new Set(),
       injectedEntryIds: new Set(),
+      injectedDefinitionIds: new Set(),
       stripped: new Set(),
     },
   );
@@ -713,8 +714,15 @@ it("非公開に変わった露出は markHidden を返して承認を読まな�
     "all",
     JSON.stringify(f.identity),
   );
-  f.expectReads(2, 4);
-  expect(f.check).toHaveBeenCalledTimes(20);
+  expect(f.backend.dbExecute).toHaveBeenNthCalledWith(
+    2,
+    expect.stringContaining("FROM codex_detail_definitions"),
+    [request.projectId, "entry"],
+    "all",
+    JSON.stringify(f.identity),
+  );
+  f.expectReads(2, 5);
+  expect(f.check).toHaveBeenCalledTimes(24);
 });
 
 it.each([

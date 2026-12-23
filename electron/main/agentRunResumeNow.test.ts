@@ -361,6 +361,33 @@ describe("readResumeCurrent", () => {
     }
   });
 
+  it.each(["上限超過", "読み失敗"])(
+    "注入の欄の定義が検証できないときは続けない：%s",
+    async (reason) => {
+      const f = fixture((sql) => {
+        if (sql.includes("codex_detail_definitions")) {
+          if (reason === "読み失敗") throw new Error("read failure");
+          return Array.from({ length: 4097 }, (_, i) => ({ id: `def-${i}` }));
+        }
+        if (sql.includes("FROM codex_entries")) return [entryRow(base)];
+        return [];
+      });
+      expect(
+        await f.run({
+          exposure: exposure([
+            {
+              source: "injection",
+              entryId: base.id,
+              entryVersion: 1,
+              appliedPhases: [],
+              released: false,
+            },
+          ]),
+        }),
+      ).toEqual({ kind: "unverifiable" });
+    },
+  );
+
   it.each(["exposure", "basis"] as const)(
     "%s の異なり数が 4097 なら読み始めない",
     async (field) => {

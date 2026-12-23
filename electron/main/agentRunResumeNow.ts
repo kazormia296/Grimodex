@@ -258,6 +258,7 @@ export async function readResumeCurrent(
       now: ResumeJudgeNow;
       current: ReadonlyMap<string, string | null>;
       injectedEntryIds?: ReadonlySet<string>;
+      injectedDefinitionIds?: ReadonlySet<string>;
       missingWithoutRecord?: ReadonlySet<string>;
       committed?: ReadonlyMap<string, ReadonlySet<number>>;
       treeNodes?: readonly TreeTarget[];
@@ -336,6 +337,24 @@ export async function readResumeCurrent(
     for (const item of exposure.items) {
       if (item.source === "injection" && verifiedExposureIds.has(item.entryId))
         injectedEntryIds.add(item.entryId);
+    }
+    const injectedDefinitionIds = new Set<string>();
+    // 送信前（runId あり）は控えた定義を basis で直接照合する。
+    if (!input.runId) {
+      for (const ids of chunks(injectedEntryIds)) {
+        const rows = await readRows(
+          `SELECT DISTINCT d.id FROM codex_detail_definitions d
+           JOIN codex_entries e ON e.project_id = d.project_id AND e.type = d.type_slug
+           WHERE d.project_id = ? AND d.include_in_context = 1
+             AND e.id IN ${idPlaceholders(ids)} LIMIT ${MAX_BASIS_ITEMS + 1}`,
+          [projectId, ...ids],
+        );
+        for (const { id } of rows) {
+          assertShape(isId(id));
+          injectedDefinitionIds.add(id);
+          assertShape(injectedDefinitionIds.size <= MAX_BASIS_ITEMS);
+        }
+      }
     }
     const trashedHiddenEntryIds = new Set<string>();
     const missingWithoutRecord = new Set(
@@ -571,7 +590,7 @@ export async function readResumeCurrent(
         resolutionMode,
       },
       current,
-      ...(injectedEntryIds.size && { injectedEntryIds }),
+      ...(injectedEntryIds.size && { injectedEntryIds, injectedDefinitionIds }),
       missingWithoutRecord,
       ...(committed && { committed }),
       ...(treeTargets && {
