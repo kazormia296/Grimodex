@@ -649,3 +649,37 @@ it.each([null, "b"])(
     ]);
   },
 );
+
+it("marks unknown precision without changing the order", async () => {
+  const unsure = { ...points[1], precision: "unknown" };
+  const result = await compute({ pairs: [order], events: [points[0], unsure] });
+  expect(result.results).toMatchObject([{ basis: "dates", kind: "after" }]);
+  expect(result.annotations.map(({ kind }) => kind)).toEqual([
+    "borrowed-time-axis",
+    "date-conflict",
+    "unknown-precision",
+  ]);
+  const scenePair = await compute({
+    scenes: [
+      { ...scene("S3", alternate, "a", 8), chroniclePrecision: "unknown" },
+      scene("S4", alternate, "b", 12),
+    ],
+    pairs: [story],
+  });
+  expect(scenePair.annotations).toEqual([
+    { orderId: "story", kind: "unknown-precision" },
+  ]);
+});
+
+it("keeps two different alternate axes apart", async () => {
+  const other = scopeDefaultAxes({ ...MAIN_LINE_REFS, timeline: "B" });
+  const result = await compute({
+    scenes: [scene("S3", alternate, "a"), scene("S4", other, "b")],
+    pairs: [order],
+    events: points,
+  });
+  expect(result.results).toEqual([]);
+  expect(result.undetermined).toEqual([
+    { orderId: "order", reason: "cross-axis" },
+  ]);
+});

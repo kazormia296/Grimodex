@@ -85,7 +85,11 @@ interface Undetermined {
 }
 interface Annotation {
   readonly orderId: string;
-  readonly kind: "date-conflict" | "provisional-date" | "borrowed-time-axis";
+  readonly kind:
+    | "date-conflict"
+    | "provisional-date"
+    | "borrowed-time-axis"
+    | "unknown-precision";
 }
 
 export type AuthorOrderGraphsResult =
@@ -161,6 +165,14 @@ function marks({
     )
   )
     annotations.push({ orderId, kind: "provisional-date" });
+  if (
+    [before, after].some(
+      (row) =>
+        ("sceneId" in row ? row.chroniclePrecision : row.precision) ===
+        "unknown",
+    )
+  )
+    annotations.push({ orderId, kind: "unknown-precision" });
   return annotations;
 }
 
