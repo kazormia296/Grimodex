@@ -60,6 +60,8 @@ mod snippet_history_feed_tests;
 #[cfg(test)]
 #[path = "agent_writes/author_reveal_tests.rs"]
 mod author_reveal_tests;
+pub mod event_delete_check;
+#[cfg(test)] #[path = "agent_writes/event_delete_check_tests.rs"] mod event_delete_check_tests;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

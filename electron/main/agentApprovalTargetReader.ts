@@ -5,6 +5,7 @@ import {
   readAgentApprovalEventPreview,
   type AgentApprovalEventPreviewDependencies,
 } from "./agentApprovalEventPreview.js";
+import type { AgentEventDeleteGate } from "./agentApprovalEventDeleteGate.js";
 import type {
   AgentApprovalRequest,
   AgentApprovalTarget,
@@ -466,8 +467,10 @@ async function readTreeCardFacts(
 export function createAgentApprovalTargetReader({
   readDb,
   eventPreviews,
+  eventDeleteGate,
 }: {
   readonly readDb: CoreReadDbClient;
+  readonly eventDeleteGate?: AgentEventDeleteGate;
   readonly eventPreviews?: AgentApprovalEventPreviewDependencies;
 }): (request: TargetRequest) => Promise<AgentApprovalTarget | null> {
   return async ({ projectId, toolName, modelInput }) => {
@@ -631,7 +634,10 @@ export function createAgentApprovalTargetReader({
       if (toolName === "delete_event") {
         const id = modelInput.eventId;
         if (!isId(id)) return null;
-        return await readEventDeleteTarget(readDb, projectId, id);
+        const target = await readEventDeleteTarget(readDb, projectId, id);
+        if (target === null || !eventDeleteGate) return null;
+        const verdict = await eventDeleteGate({ projectId, eventId: id });
+        return verdict === "deletable" ? target : null;
       }
 
       if (

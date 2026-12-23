@@ -114,6 +114,7 @@ import {
   projectAiChatPolicyAllows,
   projectAiChatPolicyDamaged,
 } from "./mastraChatPolicy.js";
+import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
   SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
   type SessionPlanLinkResult,
@@ -2301,13 +2302,11 @@ export function createMastraTurnOwner(
             assertActionLive(turn);
             if (win.isDestroyed()) throw new MastraTurnAborted("sender-gone");
             turn.writeDispatched = true;
-            const content = await spec.run(
-              backend,
-              { payload: bound },
-              {
-                backend,
-                shell: {},
-              },
+            const content = await runMastraWriteForAgent(
+              command,
+              request.loop.language,
+              () =>
+                spec.run(backend, { payload: bound }, { backend, shell: {} }),
             );
             if (
               !content ||
