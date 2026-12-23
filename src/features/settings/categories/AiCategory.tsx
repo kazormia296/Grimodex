@@ -36,6 +36,8 @@ import type {
   ToolProtocolMode,
 } from "@/features/chat/types";
 import { detectCliBinary, testCliConnection } from "@/features/chat/cliApi";
+import { cliFailureText } from "@/features/chat/cliFailureText";
+import "@/features/chat/cliFailureTranslations";
 import {
   archiveCodexSessionThread,
   testCodexAppServerConnection,
@@ -1024,7 +1026,8 @@ export function AiCategory() {
                                   {
                                     error:
                                       e instanceof Error
-                                        ? e.message
+                                        ? (cliFailureText(e.message) ??
+                                          e.message)
                                         : String(e),
                                   },
                                 ),
