@@ -35,7 +35,11 @@ import {
   MAX_CLOSE_VETO_LINES,
 } from "./close-electron-app.mjs";
 import { C2ZC_RENDERER_DML_PHASE_ALLOWLIST } from "./c2zc-renderer-mcp-dml-denial-product-journey.mjs";
-import { createNativeBBusOwner, nativeBElectronEnvironment, startPrivateSessionBus } from "./product-journey-native-b.mjs";
+import {
+  createNativeBBusOwner,
+  nativeBElectronEnvironment,
+  startPrivateSessionBus,
+} from "./product-journey-native-b.mjs";
 
 const NATIVE_B_RECEIPT = "/run/grimodex-native-b/admission.json";
 
@@ -3540,12 +3544,18 @@ export function createProductJourneyHarness({
   // the native B root the actual Linux Editor consumer must own the qualified
   // bus; canonical Full always runs it there. Ordinary CI outside that root
   // runs Editor persistence as an ordinary journey (no native B claim).
-  const nativeBus = process.platform === "linux" && journeyId === "editor-persistence" && electronLauncher === _electron &&
+  const nativeBus =
+    process.platform === "linux" &&
+    journeyId === "editor-persistence" &&
+    electronLauncher === _electron &&
     existsSync(NATIVE_B_RECEIPT)
-    ? createNativeBBusOwner({
-        signal: harnessAbortController.signal,
-        onFailure: () => { void requestAbort("native-b-daemon-failure").catch(() => undefined); },
-      }) : null;
+      ? createNativeBBusOwner({
+          signal: harnessAbortController.signal,
+          onFailure: () => {
+            void requestAbort("native-b-daemon-failure").catch(() => undefined);
+          },
+        })
+      : null;
   let signalHandlersInstalled = false;
   let disposed = false;
   let privateSessionBusPromise = null;
@@ -4044,8 +4054,13 @@ export function createProductJourneyHarness({
       await capture.catch(() => undefined);
       await closeActiveResources(`failure:${reason}`).catch(() => undefined);
       await killTrackedChildren();
-      if (nativeBus && (trackedChildren.size || lateLaunchTasks.size || launchContexts.size)) {
-        throw new Error("native B app retirement unverified; owner quarantined");
+      if (
+        nativeBus &&
+        (trackedChildren.size || lateLaunchTasks.size || launchContexts.size)
+      ) {
+        throw new Error(
+          "native B app retirement unverified; owner quarantined",
+        );
       }
       await nativeBus?.retire();
       await retirePrivateSessionBus();
@@ -5185,9 +5200,13 @@ export function createProductJourneyHarness({
     if (!nativeBus) return;
     if (disposed) throw new Error("product journey harness admission closed");
     installSignalHandlers();
-    await runHarnessOperation("native-b:qualification", () => nativeBus.qualify(), {
-      phase: "native-b/pre-case",
-    });
+    await runHarnessOperation(
+      "native-b:qualification",
+      () => nativeBus.qualify(),
+      {
+        phase: "native-b/pre-case",
+      },
+    );
     if (disposed || harnessAbortController.signal.aborted) {
       throw new Error("native B pre-case admission closed");
     }
@@ -5262,8 +5281,12 @@ export function createProductJourneyHarness({
       : { ...process.env };
     // Without a usable user bus (hosted runners, the native B root) each
     // other journey gets its own private locked-down session bus.
-    if (!nativeBus && electronLauncher === _electron && process.platform === "linux" &&
-        !analyzeDbusAddress(env.DBUS_SESSION_BUS_ADDRESS).supportedLocalUnix) {
+    if (
+      !nativeBus &&
+      electronLauncher === _electron &&
+      process.platform === "linux" &&
+      !analyzeDbusAddress(env.DBUS_SESSION_BUS_ADDRESS).supportedLocalUnix
+    ) {
       privateSessionBusPromise ??= startPrivateSessionBus();
       env.DBUS_SESSION_BUS_ADDRESS = (await privateSessionBusPromise).address;
     }
@@ -6235,7 +6258,9 @@ export function createProductJourneyHarness({
     if (nativeBus) {
       await killTrackedChildren();
       if (trackedChildren.size || lateLaunchTasks.size || launchContexts.size) {
-        throw new Error("native B app retirement unverified; owner quarantined");
+        throw new Error(
+          "native B app retirement unverified; owner quarantined",
+        );
       }
     }
     await nativeBus?.retire();

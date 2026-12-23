@@ -243,9 +243,9 @@ function createFakeTreeUi({
         calls.push(`click ${name}`);
         const node = addNode(
           {
-            "新しいシーン": "scene",
-            "新しいノート": "note",
-            "新しいフォルダー": "folder",
+            新しいシーン: "scene",
+            新しいノート: "note",
+            新しいフォルダー: "folder",
           }[name],
         );
         await afterMenuItemClick({ clickIndex: clicks, node, addNode });
@@ -271,7 +271,9 @@ function createFakeTreeUi({
       return {
         rows: nodes
           .filter((node) => node.nodeType === nodeType)
-          .filter((node) => !sql.includes("AND id = ?") || node.id === params[0])
+          .filter(
+            (node) => !sql.includes("AND id = ?") || node.id === params[0],
+          )
           .reverse()
           .map(({ id, projectId, title, content }) => ({
             id,
@@ -308,7 +310,10 @@ test("note autosave requires saved status and the new note's SQLite body", async
     "note-created-1",
   );
 
-  for (const options of [{ noteSavedStatus: false }, { persistNoteBody: false }]) {
+  for (const options of [
+    { noteSavedStatus: false },
+    { persistNoteBody: false },
+  ]) {
     const incomplete = createFakeTreeUi(options);
     await assert.rejects(
       writeNoteAndAssertAutosave(incomplete.harness, incomplete.page),
@@ -4742,14 +4747,20 @@ test("CI prepares candidate-bound C2-ZC product evidence before journeys", async
   ]) {
     assert.ok(packageStep.run.includes(output), output);
   }
-  assert.match(packageStep.run, /tar -cf "\$RUNNER_TEMP\/product-journey-build\.tar"/);
+  assert.match(
+    packageStep.run,
+    /tar -cf "\$RUNNER_TEMP\/product-journey-build\.tar"/,
+  );
   assert.ok(
     build.steps.indexOf(appBuild) < build.steps.indexOf(packageStep) &&
       build.steps.indexOf(mcpBuild) < build.steps.indexOf(packageStep),
     "packaging must follow all selected artifact builds",
   );
   for (const job of [shards, aggregate]) {
-    assert.doesNotMatch(runCommands(job), /napi:build|electron:build|mcp:build|cargo /);
+    assert.doesNotMatch(
+      runCommands(job),
+      /napi:build|electron:build|mcp:build|cargo /,
+    );
   }
 
   // The evidence job resolves origin/master once and every consumer verifies
@@ -4763,7 +4774,10 @@ test("CI prepares candidate-bound C2-ZC product evidence before journeys", async
     pinBase.run,
     /echo "sha=\$\(git rev-parse 'origin\/master\^\{commit\}'\)" >> "\$GITHUB_OUTPUT"/,
   );
-  assert.equal(c2zc.outputs?.["c2zc-base-sha"], "${{ steps.c2zc-base.outputs.sha }}");
+  assert.equal(
+    c2zc.outputs?.["c2zc-base-sha"],
+    "${{ steps.c2zc-base.outputs.sha }}",
+  );
   for (const job of [shards, aggregate]) {
     assert.equal(
       job.env.GRIMODEX_C2ZC_RUST_REQUESTED_BASE,
@@ -4825,10 +4839,15 @@ test("CI prepares candidate-bound C2-ZC product evidence before journeys", async
   );
 
   const shardEvidence = assertRestoresSharedEvidence(shards, "each shard");
-  const aggregateEvidence = assertRestoresSharedEvidence(aggregate, "aggregate");
+  const aggregateEvidence = assertRestoresSharedEvidence(
+    aggregate,
+    "aggregate",
+  );
   const shardRun = namedStep(shards, "Product journey shard");
   const gate = namedStep(aggregate, "Product journey gate");
-  assert.ok(shards.steps.indexOf(shardEvidence) < shards.steps.indexOf(shardRun));
+  assert.ok(
+    shards.steps.indexOf(shardEvidence) < shards.steps.indexOf(shardRun),
+  );
   assert.ok(
     aggregate.steps.indexOf(aggregateEvidence) < aggregate.steps.indexOf(gate),
   );
@@ -4874,7 +4893,10 @@ test("CI prepares candidate-bound C2-ZC product evidence before journeys", async
     FIXED_PRODUCT_JOURNEY_SHARDS.map((_, index) => index + 1),
   );
   assert.equal(shards.strategy["fail-fast"], false);
-  assert.match(runCommands(shards), /pnpm exec playwright install-deps chromium/);
+  assert.match(
+    runCommands(shards),
+    /pnpm exec playwright install-deps chromium/,
+  );
   // Shards 2-7 run inside the canonical private Xvfb wrapper; shard 1 keeps
   // editor-persistence on plain Xvfb instead of the canonical-only native B.
   assert.match(
@@ -5034,7 +5056,10 @@ test("CI keeps automatic triggers alongside manual and reusable controls", async
     (step) => step.name === "Upload product journey build outputs",
   );
   assert.ok(uploadIndex > nativeDependenciesIndex);
-  for (const step of job.steps.slice(nativeDependenciesIndex, uploadIndex + 1)) {
+  for (const step of job.steps.slice(
+    nativeDependenciesIndex,
+    uploadIndex + 1,
+  )) {
     if (step.name === "Build selected MCP journey dependency") continue;
     assert.equal(
       step.if,
@@ -5105,7 +5130,10 @@ test("paused CI keeps every product journey job definition available", async () 
     }
     // Like canonical, the OS-suitability owner runs only for its own profiles.
     if (jobId === "existing-os-suitability") {
-      assert.equal(job.if, "${{ startsWith(inputs.canonical_profile, 'os-') }}");
+      assert.equal(
+        job.if,
+        "${{ startsWith(inputs.canonical_profile, 'os-') }}",
+      );
       continue;
     }
     // The pull-request change scope runs wherever the journeys run, so a
@@ -5118,35 +5146,84 @@ test("paused CI keeps every product journey job definition available", async () 
     // aggregate and runtime-performance keep their guard and skip through needs.
     const gate = stripScopeGate(job.if);
     if (productJourneyJobIds.includes(jobId)) {
-      const isRoot = ["electron-product-journeys-build", "electron-product-journeys-c2zc"].includes(jobId);
+      const isRoot = [
+        "electron-product-journeys-build",
+        "electron-product-journeys-c2zc",
+      ].includes(jobId);
       assert.equal(gate.lane, isRoot ? "journeys" : undefined, jobId);
-      assert.equal(unwrapIf(gate.original), unwrapIf(PRODUCT_JOURNEY_GUARD), jobId);
+      assert.equal(
+        unwrapIf(gate.original),
+        unwrapIf(PRODUCT_JOURNEY_GUARD),
+        jobId,
+      );
       continue;
     }
-    const independentExclusion = ["electron-runtime-performance", "electron-native", "rust", "rust-aggregate", "migration-recovery-gate"].includes(jobId)
-      ? " && !inputs.independent_gates" : "";
+    const independentExclusion = [
+      "electron-runtime-performance",
+      "electron-native",
+      "rust",
+      "rust-aggregate",
+      "migration-recovery-gate",
+    ].includes(jobId)
+      ? " && !inputs.independent_gates"
+      : "";
     // The runtime-performance job is not a pull request check (thresholds are absolute times on a shared VM).
-    const eventCondition = jobId === "electron-runtime-performance"
-      ? "github.event_name != 'schedule' && github.event_name != 'pull_request'"
-      : "github.event_name != 'schedule'";
+    const eventCondition =
+      jobId === "electron-runtime-performance"
+        ? "github.event_name != 'schedule' && github.event_name != 'pull_request'"
+        : "github.event_name != 'schedule'";
     // A job may additionally be selected by its own exact canonical profiles;
     // its ordinary guard must still be the exact grouped alternative. The
     // change-scope gate, when present, is peeled off first.
     // `rust-aggregate` wraps the same expression in `!cancelled() && (...) && needs.rust.result != 'skipped'`.
-    const aggregateWrap = jobId === "rust-aggregate"
-      ? /^\$\{\{ !cancelled\(\) && \((.+)\) && needs\.rust\.result != 'skipped' \}\}$/su.exec(job.if ?? "")
-      : null;
-    if (jobId === "rust-aggregate") assert.ok(aggregateWrap, "rust-aggregate must wrap its guard in the shard-result gate");
-    const guardSource = aggregateWrap ? `\${{ ${aggregateWrap[1]} }}` : gate.gated ? `\${{ ${gate.original} }}` : job.if ?? "";
-    const selected = /^\$\{\{ ((?:inputs\.canonical_profile == '[a-z0-9-]+' \|\| )+)\((.+)\) \}\}$/u.exec(guardSource);
+    const aggregateWrap =
+      jobId === "rust-aggregate"
+        ? /^\$\{\{ !cancelled\(\) && \((.+)\) && needs\.rust\.result != 'skipped' \}\}$/su.exec(
+            job.if ?? "",
+          )
+        : null;
+    if (jobId === "rust-aggregate")
+      assert.ok(
+        aggregateWrap,
+        "rust-aggregate must wrap its guard in the shard-result gate",
+      );
+    const guardSource = aggregateWrap
+      ? `\${{ ${aggregateWrap[1]} }}`
+      : gate.gated
+        ? `\${{ ${gate.original} }}`
+        : (job.if ?? "");
+    const selected =
+      /^\$\{\{ ((?:inputs\.canonical_profile == '[a-z0-9-]+' \|\| )+)\((.+)\) \}\}$/u.exec(
+        guardSource,
+      );
     // The frontend aggregate adds `!cancelled()` so a failed split job turns the check red instead of skipped,
     // and (like rust-aggregate) is skipped when its first child is; its admission is still the ordinary guard.
-    const aggregate = jobId === "frontend" ? /^!cancelled\(\) && \((.+)\) && needs\.frontend-static\.result != 'skipped'$/su.exec(unwrapIf(job.if)) : null;
-    if (jobId === "frontend") assert.ok(aggregate, "frontend aggregate must run after a failed split job");
+    const aggregate =
+      jobId === "frontend"
+        ? /^!cancelled\(\) && \((.+)\) && needs\.frontend-static\.result != 'skipped'$/su.exec(
+            unwrapIf(job.if),
+          )
+        : null;
+    if (jobId === "frontend")
+      assert.ok(
+        aggregate,
+        "frontend aggregate must run after a failed split job",
+      );
     // The Browser aggregate has the same shape over its matrix of shards.
-    const shards = jobId === "browser" ? /^!cancelled\(\) && \((.+)\) && needs\.browser-shard\.result != 'skipped'$/su.exec(unwrapIf(job.if)) : null;
-    if (jobId === "browser") assert.ok(shards, "Browser aggregate must run after a failed shard");
-    const ordinaryGuard = (aggregate ?? shards) ? (aggregate ?? shards)[1] : selected ? selected[2] : unwrapIf(guardSource);
+    const shards =
+      jobId === "browser"
+        ? /^!cancelled\(\) && \((.+)\) && needs\.browser-shard\.result != 'skipped'$/su.exec(
+            unwrapIf(job.if),
+          )
+        : null;
+    if (jobId === "browser")
+      assert.ok(shards, "Browser aggregate must run after a failed shard");
+    const ordinaryGuard =
+      (aggregate ?? shards)
+        ? (aggregate ?? shards)[1]
+        : selected
+          ? selected[2]
+          : unwrapIf(guardSource);
     assert.equal(
       ordinaryGuard,
       jobId === "electron"
