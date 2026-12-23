@@ -72,8 +72,29 @@ it.each([
   ["adjacent minutes", ten, event(151, "time", 601), before],
   ["year before next January first", year, event(365), before],
   ["day before next midnight", june, event(152, "time", 0), before],
+  [
+    "10:01 after 10:00 on the same day",
+    event(151, "time", 601),
+    ten,
+    borrowed("after"),
+  ],
+  [
+    "midnight after the previous whole day",
+    event(152, "time", 0),
+    june,
+    borrowed("after"),
+  ],
 ] as const)("compares start spans: %s", (_, left, right, result) => {
   expect(eventTimeAxisOrder(left, right, scenes, calendar)).toEqual(result);
+});
+it("keeps a whole month when it is compared with its last day", () => {
+  const lastDayOfJune = event(180);
+  expect(
+    eventTimeAxisOrder(event(151, "month"), lastDayOfJune, scenes, calendar),
+  ).toEqual(unknown);
+  expect(
+    eventTimeAxisOrder(lastDayOfJune, event(151, "month"), scenes, calendar),
+  ).toEqual(unknown);
 });
 
 const war = { ...march, endTime: 272, endMinute: null, endGranularity: "day" };
@@ -178,6 +199,14 @@ it("compares days but not calendar periods without a calendar", () => {
   expect(eventTimeAxisOrder(event(0), event(200), scenes, null)).toEqual(
     before,
   );
+});
+it("does not compare a month without a calendar by its saved day", () => {
+  expect(
+    eventTimeAxisOrder(event(59, "month"), event(200), scenes, null),
+  ).toEqual(unknown);
+  expect(
+    eventTimeAxisOrder(event(200), event(59, "month"), scenes, null),
+  ).toEqual(unknown);
 });
 it.each([
   ["year", 0, 365, 0],
