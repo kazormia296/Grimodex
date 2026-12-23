@@ -118,7 +118,7 @@ function tagNameAt(html: string, pos: number): string {
  * never closed. A quoted attribute value (the quote follows "=") may hold a ">": the
  * ruby's `data-annotation` and a mention's label are the author's own characters.
  */
-function findTagEnd(html: string, from: number): number {
+export function findTagEnd(html: string, from: number): number {
   let quote = 0;
   let afterEquals = false;
   for (let j = from; j < html.length; j += 1) {

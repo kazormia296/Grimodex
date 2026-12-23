@@ -39,7 +39,11 @@ import {
 } from "@/features/tree/treeStore";
 import type { Snippet } from "@/features/snippets/api";
 // 断片の本文を読む口（登録は起動時。trash-bin の読み手と同じ文字になる）。
-import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
+import {
+  readSnippetBodyForAi,
+  readSnippetMentionIdsForAi,
+} from "@/features/trash-bin/snippetBodyReader";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionText";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,
@@ -1133,20 +1137,11 @@ export async function collectNonSceneContext(
     return context ? [context] : [];
   });
 
-  let pinnedSnippets: PinnedSnippetContext[] = [];
-  if (request.sessionId) {
-    const snippetItems = await deps.listPinnedSnippets(request.sessionId);
-    pinnedSnippets = snippetItems.map((snippet) => ({
-      id: snippet.id,
-      title: snippet.title,
-      content: readSnippetBody(snippet.content) || snippet.title,
-    }));
-  }
-  if (snippetAnchor) {
-    pinnedSnippets = pinnedSnippets.filter(
-      (snippet) => snippet.id !== snippetAnchor?.id,
-    );
-  }
+  const snippets = request.sessionId
+    ? (await deps.listPinnedSnippets(request.sessionId)).filter(
+        (s) => s.id !== snippetAnchor?.id,
+      )
+    : [];
 
   const explicitlyVisibleIds = new Set([
     ...visiblePinnedIds,
@@ -1292,6 +1287,7 @@ export async function collectNonSceneContext(
     mapIdentityEligibleIndexEntries,
     { effectiveIndexEntries, excludedAutoIds },
   );
+  let activeSnippet: Snippet | undefined;
   let activeTabContent: BuildSystemPromptInput["activeTabContent"];
   try {
     if (visibleActiveTabCodexId) {
@@ -1318,17 +1314,11 @@ export async function collectNonSceneContext(
         request.scope.snippetId === request.activeTab.nodeId
       )
     ) {
-      const snippet = await deps.getSnippet(
+      activeSnippet = await deps.getSnippet(
         request.projectId,
         request.activeTab.nodeId,
       );
-      if (snippet) {
-        activeTabContent = {
-          type: "snippet",
-          title: snippet.title,
-          content: readSnippetBody(snippet.content) || snippet.title,
-        };
-      } else {
+      if (!activeSnippet) {
         diagnostics.push({
           source: "active-tab",
           severity: "warning",
@@ -1347,6 +1337,28 @@ export async function collectNonSceneContext(
       cause,
     });
     activeTabContent = undefined;
+  }
+  const names = await visibleMentionNames(
+    [...snippets, activeSnippet, snippetAnchor].flatMap((s) =>
+      readSnippetMentionIdsForAi(s?.content),
+    ),
+    indexEntries,
+    request.projectId,
+    [request.activeSceneId.trim() || null],
+  );
+  const pinnedSnippets: PinnedSnippetContext[] = snippets.map((snippet) => ({
+    id: snippet.id,
+    title: snippet.title,
+    content: readSnippetBodyForAi(snippet.content, names) || snippet.title,
+  }));
+  if (activeSnippet) {
+    activeTabContent = {
+      type: "snippet",
+      title: activeSnippet.title,
+      content:
+        readSnippetBodyForAi(activeSnippet.content, names) ||
+        activeSnippet.title,
+    };
   }
   let focusSubject: BuildSystemPromptInput["focusSubject"];
   let scopeAnchor: NonSceneScopeAnchor | null = null;
@@ -1367,7 +1379,7 @@ export async function collectNonSceneContext(
     focusSubject = {
       kind: "snippet",
       name: snippetAnchor.title,
-      body: readSnippetBody(snippetAnchor.content),
+      body: readSnippetBodyForAi(snippetAnchor.content, names),
     };
     scopeAnchor = {
       kind: "snippet",

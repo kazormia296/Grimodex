@@ -6,6 +6,11 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
+import { mentionIdsInHtml } from "@/../electron/shared/readDomain/lib/codexMentionSpans";
+import {
+  intentForAi,
+  visibleMentionNames,
+} from "@/features/codex/context/codexMentionText";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
 import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { summaryLineForAi } from "@/../electron/shared/summaryReadSafety";
@@ -1303,6 +1308,15 @@ function isValidCandidate(candidate: unknown): candidate is ProposedSetup {
   );
 }
 
+function intentNames(ids: string[], sceneIds: (string | null)[]) {
+  return visibleMentionNames(
+    ids,
+    useCodexStore.getState().entries,
+    useTreeStore.getState().projectId,
+    sceneIds,
+  );
+}
+
 export async function proposePastSetups(
   req: ProposeRequest,
 ): Promise<ProposedSetup[]> {
@@ -1333,7 +1347,10 @@ export async function proposePastSetups(
   const prompt = getPromptCatalog(
     _lang,
   ).foreshadow.buildProposePastSetupsPrompt({
-    intent: req.intent,
+    intent: intentForAi(
+      req.intent,
+      await intentNames(mentionIdsInHtml(req.intent), [req.payoffSceneId]),
+    ),
     payoffSceneId: req.payoffSceneId,
     payoffExcerpt: req.payoffExcerpt,
     sceneSummary,
@@ -1382,6 +1399,22 @@ export interface EvaluateStrengthRequest {
   foreshadowIntent: string;
 }
 
+async function setupIntentNames(req: EvaluateStrengthRequest) {
+  const ids = mentionIdsInHtml(req.foreshadowIntent);
+  if (ids.length) {
+    try {
+      const [setup] = await db
+        .select({ sceneId: foreshadowSetups.sceneId })
+        .from(foreshadowSetups)
+        .where(eq(foreshadowSetups.id, req.setupId));
+      if (setup) return intentNames(ids, [setup.sceneId || null]);
+    } catch {
+      // 設置の場面が確認できない時は名前を付けない。
+    }
+  }
+  return new Map<string, string>();
+}
+
 export async function evaluateSetupStrength(
   req: EvaluateStrengthRequest,
 ): Promise<AiEvaluation | null> {
@@ -1397,7 +1430,10 @@ export async function evaluateSetupStrength(
   const prompt = getPromptCatalog(
     _project?.language ?? "ja",
   ).foreshadow.buildEvaluateSetupStrengthPrompt({
-    foreshadowIntent: req.foreshadowIntent,
+    foreshadowIntent: intentForAi(
+      req.foreshadowIntent,
+      await setupIntentNames(req),
+    ),
     setupExcerpt: req.setupExcerpt,
     customInstruction: getForeshadowCustomInstruction(),
   });
@@ -1497,12 +1533,16 @@ export async function auditChapter(
     )
     .join("\n\n");
 
+  const names = await intentNames(
+    req.existingForeshadows.flatMap((f) => mentionIdsInHtml(f.intent ?? "")),
+    req.scenes.map((s) => s.sceneId),
+  );
   const existingList =
     req.existingForeshadows.length > 0
       ? req.existingForeshadows
           .map(
             (f) =>
-              `- id=${f.id}, title=${f.title}, intent=${f.intent ?? "(未設定)"}`,
+              `- id=${f.id}, title=${f.title}, intent=${intentForAi(f.intent ?? "(未設定)", names)}`,
           )
           .join("\n")
       : "(なし)";

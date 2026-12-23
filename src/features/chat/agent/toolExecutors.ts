@@ -29,6 +29,7 @@ import {
   type CoreReadContext,
 } from "@/../electron/shared/mastraRead/ports";
 import { countTokens } from "../contextBuilder";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionText";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
@@ -110,6 +111,7 @@ import {
   passesIrExclusionApproximation,
 } from "@/features/chronicle/chronicleReadingPosition";
 import {
+  getSharedCodexNameRows,
   getSharedEvents,
   getSharedSceneEvents,
   getSharedReadingOrder,
@@ -780,6 +782,15 @@ type Executor = (
  * `loadSceneContent(s)`（未着の書込みを待ってから SELECT する）のまま。
  */
 const LEGACY_READ_CONTEXT: CoreReadContext = {
+  visibleCodexNames: async (projectId, ids) => {
+    const sceneId = useTreeStore.getState().activeSceneId?.trim() || null;
+    try {
+      const rows = await getSharedCodexNameRows(projectId);
+      return visibleMentionNames(ids, rows, projectId, [sceneId]);
+    } catch {
+      return new Map();
+    }
+  },
   getDb: () => db,
   getTreeState: () => useTreeStore.getState(),
   body: {
