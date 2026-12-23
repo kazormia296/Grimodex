@@ -2948,7 +2948,7 @@ mod tests {
             assert_eq!(legacy.compatibility_marker, NarrativeScopeCompatibilityMarkerV1::LegacyAbsent);
             conn.execute_batch(
                 "DELETE FROM narrative_scene_scope_bindings WHERE scene_id = 'missing';
-                 UPDATE narrative_scene_scope_bindings SET source_token = 'invalid' WHERE scene_id = 'bad';",
+                 UPDATE narrative_scene_scope_bindings SET source_token = 'sha256:' || hex(zeroblob(32)) WHERE scene_id = 'bad';",
             )?;
             let value = temporal_json(conn, "p1")?;
             assert_eq!(value["events"][0]["startTime"], 23);
@@ -2962,7 +2962,7 @@ mod tests {
                 assert_eq!(scene["sceneId"], id);
                 assert_eq!(scene.get("queryIdentity"), Some(&Value::Null));
             }
-            conn.execute("UPDATE narrative_scope_registries SET source_token = 'invalid' WHERE project_id = 'p1'", [])?;
+            conn.execute("UPDATE narrative_scope_registries SET source_token = 'sha256:' || hex(zeroblob(32)) WHERE project_id = 'p1'", [])?;
             assert!(temporal_json(conn, "p1").expect_err("invalid registry").to_string().contains("REGISTRY_SOURCE_TOKEN_INVALID"));
             assert!(temporal_json(conn, "absent").expect_err("missing project").to_string().contains("NEX_SOURCE_MISSING"));
             Ok(())
