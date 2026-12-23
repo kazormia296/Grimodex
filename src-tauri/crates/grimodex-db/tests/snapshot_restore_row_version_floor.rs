@@ -517,6 +517,28 @@ fn restored_snippet_rejects_base_from_before_restore() {
 }
 
 #[test]
+fn saving_a_reread_snippet_after_restore_advances_its_version_once() {
+    let db = database();
+    snippet(&db, "N", 0);
+    snapshot(&db);
+    save_snippet(&db, "N", 0, "B").unwrap();
+    let before = version(&db, SNIP, "N");
+    assert!(!restore(&db, &[Snippet]).unwrap());
+    let restored = version(&db, SNIP, "N");
+    assert!(restored > before);
+    assert_eq!(
+        get::<String>(&db, "SELECT title FROM snippets WHERE id='N'", []),
+        "A"
+    );
+    save_snippet(&db, "N", restored, "C").unwrap();
+    assert_eq!(version(&db, SNIP, "N"), restored + 1);
+    assert_eq!(
+        get::<String>(&db, "SELECT title FROM snippets WHERE id='N'", []),
+        "C"
+    );
+}
+
+#[test]
 fn restored_scene_structure_rejects_base_from_before_restore() {
     let db = database();
     let nodes = ["scene", "note", "folder"];

@@ -94,19 +94,25 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn incarnation(db: &Database, scene_id: &str, has_uri: bool) -> String {
+    fn incarnation_and_version(db: &Database, scene_id: &str, has_uri: bool) -> (String, i64) {
         db.with_conn(|conn| {
             Ok(conn.query_row(
-                "SELECT b.scene_incarnation_id FROM tree_nodes t
+                "SELECT b.scene_incarnation_id, t.version FROM tree_nodes t
                    JOIN narrative_scene_scope_bindings b
                      ON b.project_id = t.project_id AND b.scene_id = t.id
-                  WHERE t.project_id = 'p1' AND t.id = ?1 AND t.version = 0
+                  WHERE t.project_id = 'p1' AND t.id = ?1
                     AND (t.source_uri IS NOT NULL) = ?2 AND t.archived_at IS NULL",
                 (scene_id, has_uri),
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?)
         })
         .unwrap()
+    }
+
+    fn incarnation(db: &Database, scene_id: &str, has_uri: bool) -> String {
+        let (id, version) = incarnation_and_version(db, scene_id, has_uri);
+        assert_eq!(version, 0);
+        id
     }
 
     pub(crate) fn assert_replaced_scene_rejects_beats(
@@ -118,7 +124,9 @@ pub(crate) mod tests {
         let mut patch = beat_patch();
         patch.node_id = scene_id.to_owned();
         replace();
-        assert_ne!(incarnation(db, scene_id, false), original);
+        let (current, version) = incarnation_and_version(db, scene_id, false);
+        assert_ne!(current, original);
+        patch.base_version = Some(version);
         let before = snapshot(db);
         let expected = json!({"liveSceneFileBacked": false, "sceneIncarnationId": original});
         let result = tree_node_patch_with_expected_fields(db, patch, None, expected.as_object());
@@ -151,6 +159,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         });
+        assert_eq!(incarnation_and_version(&db, "s1", false).1, 0);
     }
 
     fn beat_expectations(db: &Database, file_backed: bool) -> Value {

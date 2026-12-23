@@ -568,27 +568,60 @@ fn snapshot_all(db: &Database) -> BTreeMap<&'static str, Vec<String>> {
         .collect()
 }
 
-/// The rows of a table after a restore that took `vanished` (ids of parents
-/// that exist no longer) away: a row that names one is gone, except in an
-/// `ON DELETE SET NULL` table, where only the cell becomes NULL.
-fn expected_after(rows: &[String], vanished: &[&str], set_null: bool) -> Vec<String> {
+fn dump_column(db: &Database, table: &str, column: &str) -> usize {
+    // The dump starts with rowid, followed by all table columns.
+    scalar_i64(
+        db,
+        &format!("SELECT cid + 1 FROM pragma_table_info('{table}') WHERE name = '{column}'"),
+    ) as usize
+}
+
+fn expect_kept_proposal(db: &Database, rows: &mut [String], tail: i64) {
+    let restored = version(db, "tree_nodes", "s1");
+    assert_eq!(restored, tail + 1);
+    let row = rows.iter_mut().find(|row| row.contains("|ps1|")).unwrap();
+    let mut cells: Vec<_> = row.split('|').map(str::to_owned).collect();
+    cells[dump_column(db, "prose_staging", "base_version")] = restored.to_string();
+    *row = cells.join("|");
+}
+
+/// Cascades remove rows; SET NULL clears references and advances the affected scene or snippet.
+fn expected_after(
+    db: &Database,
+    group: &Group,
+    rows: &[String],
+    vanished: &[&str],
+    tail: i64,
+) -> Vec<String> {
     let mut out = Vec::new();
     for row in rows {
-        let cells: Vec<&str> = row.split('|').collect();
-        let hit = |c: &&str| vanished.contains(c);
-        if cells.iter().any(hit) {
-            if set_null {
-                out.push(
-                    cells
-                        .iter()
-                        .map(|c| if hit(c) { "∅" } else { c })
-                        .collect::<Vec<_>>()
-                        .join("|"),
-                );
+        let mut cells: Vec<_> = row.split('|').map(str::to_owned).collect();
+        if cells.iter().any(|c| vanished.contains(&c.as_str())) {
+            if !group.set_null {
+                continue;
             }
-        } else {
-            out.push(row.clone());
+            for cell in &mut cells {
+                if vanished.contains(&cell.as_str()) {
+                    *cell = "∅".to_owned();
+                }
+            }
+            let table = group.name;
+            if matches!(table, "tree_nodes" | "snippets") {
+                let id = &cells[dump_column(db, table, "id")];
+                let time = dump_column(db, table, "updated_at");
+                let after = one_string(
+                    db,
+                    &format!("SELECT updated_at FROM {table} WHERE id = ?1"),
+                    &[id],
+                )
+                .unwrap();
+                let instant = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+                assert!(instant(&after) > instant(&cells[time]));
+                cells[time] = after;
+                cells[dump_column(db, table, "version")] = (tail + 1).to_string();
+            }
         }
+        out.push(cells.join("|"));
     }
     out.sort();
     out
@@ -927,18 +960,12 @@ fn assert_unselected_scopes_untouched(scopes: &[RestoreScope]) {
             continue;
         }
         if body && g.name == "prose_staging" {
-            // ps2 (s2's proposal) goes with s2's changed body; ps1 stays
-            // exactly as it was, rowid included.
-            let without_ps2 = |rows: &[String]| {
-                rows.iter()
-                    .filter(|row| !row.contains("|ps2|"))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
+            let mut expected = before[g.name].clone();
+            expected.retain(|row| !row.contains("|ps2|"));
+            expect_kept_proposal(&db, &mut expected, max_change_seq);
             assert_eq!(
-                without_ps2(&before[g.name]),
-                after[g.name],
-                "{scopes:?}: the proposal of the scene whose body is the snapshot's is untouched"
+                expected, after[g.name],
+                "{scopes:?}: only ps1's base version changes"
             );
             assert_eq!(
                 after[g.name].len() + 1,
@@ -1049,6 +1076,7 @@ fn assert_only_the_gone_links_fall_away(
         change_after_snapshot(&db, *scope);
     }
     exec(&db, after_snapshot);
+    let tail = scalar_i64(&db, "SELECT MAX(sequence) FROM change_events");
     let before = snapshot_all(&db);
     let r = restore(&db, "r1", "S1", scopes);
     assert!(
@@ -1069,7 +1097,7 @@ fn assert_only_the_gone_links_fall_away(
         }
         assert_eq!(
             after[g.name],
-            expected_after(&before[g.name], vanished, g.set_null),
+            expected_after(&db, &g, &before[g.name], vanished, tail),
             "{scopes:?}: `{}` loses only what pointed at {vanished:?}",
             g.name
         );
@@ -1087,7 +1115,7 @@ fn codex_restore_drops_only_the_links_to_entries_it_removes() {
              INSERT INTO codex_entry_phases (id, entry_id, label) VALUES ('ph2','c1','Phase 2');
              INSERT INTO event_participants (event_id, codex_entry_id, role) VALUES ('e1','c3','participant');
              INSERT INTO events (id, project_id, title, ordinal, primary_codex_id) VALUES ('e2','{P}','Event 2','a1','c3');
-             UPDATE tree_nodes SET pov_character_id = 'c3' WHERE id = 's2';
+             UPDATE tree_nodes SET pov_character_id = 'c3', updated_at = '2099-01-01T00:00:00Z' WHERE id = 's2';
              INSERT INTO scene_codex_pins (scene_id, entry_id, created_at) VALUES ('s2','c3','t');
              INSERT INTO scene_codex_mentions (scene_id, codex_entry_id, source) VALUES ('s2','c3','auto');
              INSERT INTO scene_beat_pov_cache (scene_id, pov_character_id) VALUES ('s2','c3');
@@ -1124,7 +1152,7 @@ fn body_restore_drops_only_the_links_to_scenes_it_removes() {
         "INSERT INTO tree_nodes (id, project_id, node_type, title, content, created_at, updated_at, version)
            VALUES ('s3','{P}','scene','Scene 3','{{}}','t','t',0);
          INSERT INTO snippets (id, project_id, title, content, scene_id, usage_count, version, created_at, updated_at)
-           VALUES ('sn2','{P}','Snippet 2','{{}}','s3',0,0,'t','t');
+           VALUES ('sn2','{P}','Snippet 2','{{}}','s3',0,0,'t','2099-01-01T00:00:00Z');
          INSERT INTO foreshadows (id, project_id, title, payoff_scene_id, created_at, updated_at) VALUES ('fs2','{P}','Foreshadow 2','s3',1,1);
          INSERT INTO foreshadow_setups (id, foreshadow_id, scene_id, from_pos, to_pos, kind, semantic_key, created_at, updated_at)
            VALUES ('su2','fs1','s3',0,1,'plant','k-su2',1,1);
@@ -1153,6 +1181,7 @@ fn body_restore_drops_only_the_links_to_scenes_it_removes() {
     change_after_snapshot(&db, RestoreScope::Body);
     exec(&db, &db_sql);
     append_events(&db, &[Some("s3"), Some("s1")], "after");
+    let tail = scalar_i64(&db, "SELECT MAX(sequence) FROM change_events");
     let before = snapshot_all(&db);
     let events_before = dump_sql(
         &db,
@@ -1182,10 +1211,11 @@ fn body_restore_drops_only_the_links_to_scenes_it_removes() {
         if g.owner == Some(RestoreScope::Body) {
             continue;
         }
-        let mut expected = expected_after(&before[g.name], &["s3"], g.set_null);
+        let mut expected = expected_after(&db, &g, &before[g.name], &["s3"], tail);
         if g.name == "prose_staging" {
             // ps2 is dropped on top: s2's body is not what the snapshot has.
             expected.retain(|row| !row.contains("|ps2|"));
+            expect_kept_proposal(&db, &mut expected, tail);
         }
         assert_eq!(
             after[g.name], expected,
@@ -1793,8 +1823,7 @@ fn version(db: &Database, table: &str, id: &str) -> i64 {
 #[test]
 fn a_codex_restore_that_changes_nothing_leaves_events_and_scenes_writable() {
     let db = new_db();
-    // Codex entries made directly keep version 0, so a restore of them is a
-    // net no-op (a writer-made entry has version 1 and the restore resets it).
+    // A restore keeps the version of an unchanged entry.
     exec(
         &db,
         &format!(

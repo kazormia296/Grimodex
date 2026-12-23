@@ -2163,30 +2163,68 @@ fn nex_summary_record_chain_through_null_empty_formatted_and_plain_round_trips()
     }
 }
 
-// 補完の記録つき commit は、復元の後の編集で版が commit の版（4）に並んでも取り消しが拒まれ、概要・版・概要行は変わらず、項目は残る。
-#[test]
-fn nex_summary_record_refuses_undo_after_restore_and_later_edit_of_a_fill_and_keeps_the_entry() {
+fn edited_fill_after_restore() -> (Database, String, i64) {
     let db = migrated_db();
     record_seed_entry(&db);
     snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
     snapshot_restore::snapshot(&db, "project-1", "snap-record-fill");
     let commit = record_apply_fill(&db);
-    restore_codex(&db, "restore-record-fill", "snap-record-fill");
-    for base in 0..4 {
-        product_codex_update(&db, RECORD_ENTRY, base, &format!("復元の後の編集{base}"));
+    let restored =
+        restore_edited_entry(&db, RECORD_ENTRY, "restore-record-fill", "snap-record-fill");
+    for i in 0..4 {
+        product_codex_update(
+            &db,
+            RECORD_ENTRY,
+            entry_version(&db, RECORD_ENTRY),
+            &format!("復元の後の編集{i}"),
+        );
     }
-    assert_eq!(entry_state(&db, RECORD_ENTRY), "復元の後の編集3|[]|v4");
+    let current = entry_version(&db, RECORD_ENTRY);
+    assert_eq!(current, restored + 4);
+    assert_eq!(
+        entry_state(&db, RECORD_ENTRY),
+        format!("復元の後の編集3|[]|v{current}")
+    );
+    (db, commit, current)
+}
+
+#[test]
+fn nex_summary_record_checks_the_fill_version_before_feed_continuity() {
+    let (db, commit, current) = edited_fill_after_restore();
+    assert!(
+        record_journal_entity(&db, &commit)["version"]
+            .as_i64()
+            .unwrap()
+            < current
+    );
+    let before = record_state(&db, &commit);
+    assert_refused(
+        record_undo(&db, &commit, "record-undo-original-version"),
+        &["NEX_COMMIT_ENTRY_EDITED"],
+        "undo with the original fill version",
+    );
+    assert_eq!(record_state(&db, &commit), before);
+}
+
+#[test]
+fn nex_summary_record_refuses_undo_after_restore_and_later_edit_of_a_fill_and_keeps_the_entry() {
+    let (db, commit, current) = edited_fill_after_restore();
+    // 取り消しの照合版だけを現在版に合わせ、取り込み時の内容で連続性を検査する。
+    record_edit_journal(&db, &commit, |entity| entity["version"] = json!(current));
     let summary = record_raw_summary(&db);
     let rows = record_live_times(&db);
     assert!(rows.is_empty());
     assert_refused(
         record_undo(&db, &commit, "record-undo-after-restore-and-edits"),
         &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
-        "undo after the restore and later edits to the commit's version",
+        "undo with the current version after the restore and later edits",
     );
     assert_eq!(record_raw_summary(&db), summary);
     assert_eq!(record_live_times(&db), rows);
-    assert_eq!(entry_state(&db, RECORD_ENTRY), "復元の後の編集3|[]|v4");
+    assert_eq!(
+        entry_state(&db, RECORD_ENTRY),
+        format!("復元の後の編集3|[]|v{current}")
+    );
 }
 
 #[test]
@@ -4324,9 +4362,20 @@ fn assert_refused(result: anyhow::Result<Value>, codes: &[&str], what: &str) {
     );
 }
 
-/// 取り込み（Codex の項目の作成）→ スナップショット → 編集 → Codex の復元 → 取り消し。
-/// 復元は Codex の項目の版を 0 に戻す（復元の行に版が無い）ので、取り込んだ時の版（1）と
-/// 一致せず、取り消しは拒まれる（編集が無くても。拒まれるのは安全な側）。
+fn restore_edited_entry(db: &Database, id: &str, request: &str, snapshot: &str) -> i64 {
+    // この項目だけを編集した作品では、現在版と記録の末尾の大きい方が基準。
+    let tail = count_rows(
+        db,
+        "SELECT COALESCE(MAX(sequence), 0) FROM change_events WHERE project_id = 'project-1'",
+    );
+    let expected = entry_version(db, id).max(tail) + 1;
+    restore_codex(db, request, snapshot);
+    let restored = entry_version(db, id);
+    assert_eq!(restored, expected);
+    restored
+}
+
+/// 作成の取り消しは復元直後の項目の版を照合する。
 #[test]
 fn undo_of_a_created_entry_right_after_a_codex_restore_is_refused_on_the_version() {
     let db = migrated_db();
@@ -4335,8 +4384,8 @@ fn undo_of_a_created_entry_right_after_a_codex_restore_is_refused_on_the_version
     snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
     snapshot_restore::snapshot(&db, "project-1", "snap-rc1");
     product_codex_update(&db, "entry-rc1", 1, "復元の前の編集");
-    restore_codex(&db, "restore-rc1", "snap-rc1");
-    assert_eq!(entry_state(&db, "entry-rc1"), "|[]|v0");
+    let restored = restore_edited_entry(&db, "entry-rc1", "restore-rc1", "snap-rc1");
+    assert_eq!(entry_state(&db, "entry-rc1"), format!("|[]|v{restored}"));
 
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
@@ -4346,39 +4395,34 @@ fn undo_of_a_created_entry_right_after_a_codex_restore_is_refused_on_the_version
         &["NEX_COMMIT_ENTRY_EDITED"],
         "undo right after the Codex restore",
     );
-    assert_eq!(entry_state(&db, "entry-rc1"), "|[]|v0");
+    assert_eq!(entry_state(&db, "entry-rc1"), format!("|[]|v{restored}"));
 }
 
-/// (e) 取り込み → スナップショット → 編集 → Codex の復元 → 編集 → 取り消し。復元の後の編集で
-/// 版が 1 に戻り、取り込んだ時の版と偶然一致する。専用の守り（版だけを比べる）は通るが、
-/// 変更の記録の連続性の検査が止める（取り消しの before は取り込んだ時の状態で、head は復元の
-/// 後の編集）。編集は残り、項目は消えない。
 #[test]
-fn undo_of_a_created_entry_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed() {
+fn undo_of_a_created_entry_after_a_codex_restore_and_a_later_edit_checks_the_version() {
     let db = migrated_db();
     let commit = apply_entry_commit(&db, "rc2", "entry-rc2");
     snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
     snapshot_restore::snapshot(&db, "project-1", "snap-rc2");
     product_codex_update(&db, "entry-rc2", 1, "復元の前の編集");
-    restore_codex(&db, "restore-rc2", "snap-rc2");
-    product_codex_update(&db, "entry-rc2", 0, "復元の後の編集");
-    assert_eq!(entry_state(&db, "entry-rc2"), "復元の後の編集|[]|v1");
+    let restored = restore_edited_entry(&db, "entry-rc2", "restore-rc2", "snap-rc2");
+    product_codex_update(&db, "entry-rc2", restored, "復元の後の編集");
+    let edited = format!("復元の後の編集|[]|v{}", restored + 1);
+    assert_eq!(entry_state(&db, "entry-rc2"), edited);
 
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
             &db,
             commit_replay_payload(&commit, "rc2-undo"),
         ),
-        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        &["NEX_COMMIT_ENTRY_EDITED"],
         "undo after the Codex restore and a later edit",
     );
-    assert_eq!(entry_state(&db, "entry-rc2"), "復元の後の編集|[]|v1");
+    assert_eq!(entry_state(&db, "entry-rc2"), edited);
 }
 
-/// (e) patch の commit も同じ：復元の後の編集で版が取り込んだ時の版と一致しても、
-/// 取り消しは変更の記録の連続性の検査で止まり、復元の後の編集（要約）は残る。
 #[test]
-fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed() {
+fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_checks_the_version() {
     let db = migrated_db();
     seed_existing_entry(&db, "entry-rc3", 0);
     let items = [(
@@ -4405,13 +4449,10 @@ fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed
     snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
     snapshot_restore::snapshot(&db, "project-1", "snap-rc3");
     product_codex_update(&db, "entry-rc3", 1, "復元の前の編集");
-    restore_codex(&db, "restore-rc3", "snap-rc3");
-    assert_eq!(
-        entry_state(&db, "entry-rc3"),
-        "作者の要約|[\"旧\",\"新\"]|v0"
-    );
+    let restored = restore_edited_entry(&db, "entry-rc3", "restore-rc3", "snap-rc3");
+    let restored_state = format!("作者の要約|[\"旧\",\"新\"]|v{restored}");
+    assert_eq!(entry_state(&db, "entry-rc3"), restored_state);
 
-    // 復元の直後は、版が 0 で、取り込んだ時の版（1）と一致しない。
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
             &db,
@@ -4421,24 +4462,19 @@ fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed
         "undo of the patch right after the Codex restore",
     );
 
-    // 復元の後の編集で、版が 1 に戻って一致する。守りは連続性の検査。
-    product_codex_update(&db, "entry-rc3", 0, "復元の後の編集");
-    assert_eq!(
-        entry_state(&db, "entry-rc3"),
-        "復元の後の編集|[\"旧\",\"新\"]|v1"
-    );
+    assert_eq!(entry_state(&db, "entry-rc3"), restored_state);
+    product_codex_update(&db, "entry-rc3", restored, "復元の後の編集");
+    let edited = format!("復元の後の編集|[\"旧\",\"新\"]|v{}", restored + 1);
+    assert_eq!(entry_state(&db, "entry-rc3"), edited);
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
             &db,
             commit_replay_payload(&commit, "rc3-undo-2"),
         ),
-        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        &["NEX_COMMIT_ENTRY_EDITED"],
         "undo of the patch after the Codex restore and a later edit",
     );
-    assert_eq!(
-        entry_state(&db, "entry-rc3"),
-        "復元の後の編集|[\"旧\",\"新\"]|v1"
-    );
+    assert_eq!(entry_state(&db, "entry-rc3"), edited);
 }
 
 // --- detail value の patch の commit と復元（確認 88 の条件を、版だけを比べる種類にも当てる） ---

@@ -4471,15 +4471,12 @@ mod tests {
     /// incarnation, the default (unapproved) A1, generation 1 and then 2 for the
     /// restore's own refresh. Nothing of the binding before the restore
     /// survives, so an earlier A1 approval or generation cannot match again.
-    /// The restored row can carry the very body Source token
-    /// (`v{version}@{updated_at}`) it had when it was captured; that is outside
-    /// the monotonic guarantee, which holds inside one restore epoch.
+    /// The edited Scene gets a new body Source token on restore.
     #[test]
     fn snapshot_body_restore_rebuilds_bindings() {
         let db = fixture();
         seed_referenced_character(&db);
-        // The captured row is the live row as of the snapshot (version 0, the
-        // snapshot's timestamp), so a restore puts that exact token back.
+        // Align the live Scene with the captured timestamp.
         db.with_conn(|conn| {
             conn.execute(
                 "UPDATE tree_nodes SET updated_at = '2026-07-30T00:00:00.000Z' WHERE id = 't1'",
@@ -4495,16 +4492,17 @@ mod tests {
         create_project_snapshot(&db, empty_snapshot("s-bindings")).expect("create snapshot");
 
         // The live Scene moves on: a body-version bump and a title edit.
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE tree_nodes SET title = 'Edited', version = version + 1,
+        let (live_version, live_time): (i64, String) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "UPDATE tree_nodes SET title = 'Edited', version = version + 1,
                         updated_at = '2026-08-01T00:00:00.000Z'
-                  WHERE id = 't1'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("edit the live Scene");
+                  WHERE id = 't1' RETURNING version, updated_at",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .expect("edit the live Scene");
         assert_ne!(tree_body_token(&db, "t1"), token_at_capture);
 
         let restore = canonical_restore_payload(
@@ -4525,8 +4523,14 @@ mod tests {
         );
         assert_eq!(after.2, 2, "generation 1 plus the restore's own refresh");
         assert_ne!(after.3, before.3, "a new v1 source token");
-        // The restored row's body Source token is the one it had at capture.
-        assert_eq!(tree_body_token(&db, "t1"), token_at_capture);
+        let token = tree_body_token(&db, "t1");
+        assert_ne!(token, token_at_capture);
+        let (version, time) = token.split_once('@').unwrap();
+        assert_eq!(version, format!("v{}", live_version + 1));
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(time).unwrap()
+                > chrono::DateTime::parse_from_rfc3339(&live_time).unwrap()
+        );
         db.with_conn(|conn| {
             let epochs: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM narrative_semantic_epochs WHERE reason = 'restore'",

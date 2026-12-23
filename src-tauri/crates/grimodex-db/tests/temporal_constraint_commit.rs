@@ -1378,10 +1378,7 @@ fn human_edited_scene_after_commit_blocks_undo() {
 
 // --- 場面・出来事の Chronicle patch の commit と、スナップショットの復元（確認 88 の条件） ---
 //
-// Body の復元は、場面（tree_nodes）の版を 0 に戻し、出来事（events）の版をスナップショットの
-// 版に戻す。取り込みの専用の守り（undo.rs の preflight）は、この 2 種類を版だけで比べる。
-// 復元の後の編集で版が commit の版と偶然一致しても、取り消しが復元の後の編集を巻き戻さない
-// ことを、実際の復元を通して確かめる。守りは変更の記録の連続性の検査（head 経由）。
+// Body の復元後の取り消しで、場面と出来事の版の照合と変更記録の連続性を確かめる。
 
 mod commit_undo_after_restore {
     use super::*;
@@ -1435,6 +1432,34 @@ mod commit_undo_after_restore {
         )
     }
 
+    fn scene_version(db: &Database, id: &str) -> i64 {
+        db.with_conn(|conn| {
+            Ok(
+                conn.query_row("SELECT version FROM tree_nodes WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap()
+    }
+
+    fn restore_edited_scene(db: &Database, id: &str, request: &str, snapshot: &str) -> i64 {
+        let tail: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT MAX(sequence) FROM change_events WHERE project_id = 'project-1'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let expected = scene_version(db, id).max(tail) + 1;
+        restore_body(db, request, snapshot);
+        let restored = scene_version(db, id);
+        assert_eq!(restored, expected);
+        restored
+    }
+
     #[test]
     fn undo_of_pre_restore_scene_chronicle_patch_is_refused_after_author_writes() {
         let db = migrated_db();
@@ -1442,16 +1467,7 @@ mod commit_undo_after_restore {
         seed_scene(&db, id, "Scene");
         snapshot_restore::seed_restore_prerequisites(&db, "project-1", RESTORE_SESSION);
         snapshot_restore::snapshot(&db, "project-1", "before-chronicle");
-        let version = || -> i64 {
-            db.with_conn(|conn| {
-                Ok(
-                    conn.query_row("SELECT version FROM tree_nodes WHERE id = ?1", [id], |r| {
-                        r.get(0)
-                    })?,
-                )
-            })
-            .unwrap()
-        };
+        let version = || scene_version(&db, id);
         let applied = apply_items(
             &db,
             "patch-chronicle",
@@ -1507,12 +1523,7 @@ mod commit_undo_after_restore {
         .expect("event state")
     }
 
-    /// (a) 場面の Chronicle patch の commit（版 0 → 1）。スナップショットは commit の前（版 0）。
-    /// Body の復元（版 0）→ 復元の後の編集（版 1 = commit の版と一致）→ 取り消し。
-    /// 専用の守り（版だけ）は通るが、連続性の検査が止め、編集は残る。
-    #[test]
-    fn undo_of_a_scene_chronicle_patch_after_a_body_restore_and_a_later_edit_is_stopped_by_the_feed(
-    ) {
+    fn edited_scene_after_restore() -> (Database, String, i64) {
         let db = migrated_db();
         seed_scene(&db, "scene-rs", "Scene RS");
         snapshot_restore::seed_restore_prerequisites(&db, "project-1", RESTORE_SESSION);
@@ -1522,8 +1533,11 @@ mod commit_undo_after_restore {
         let commit = applied["commitId"].as_str().unwrap().to_string();
         assert_eq!(scene_state(&db, "scene-rs"), "Scene RS|5|v1");
 
-        restore_body(&db, "restore-rs", "snap-rs");
-        assert_eq!(scene_state(&db, "scene-rs"), "Scene RS|-1|v0");
+        let restored = restore_edited_scene(&db, "scene-rs", "restore-rs", "snap-rs");
+        assert_eq!(
+            scene_state(&db, "scene-rs"),
+            format!("Scene RS|-1|v{restored}")
+        );
 
         tree_node_patch(
             &db,
@@ -1537,7 +1551,7 @@ mod commit_undo_after_restore {
                     .as_object()
                     .expect("patch")
                     .clone(),
-                base_version: Some(0),
+                base_version: Some(restored),
                 bump_version: true,
                 updated_at: "2026-11-22T00:00:00.000Z".to_string(),
                 change_event: None,
@@ -1551,13 +1565,53 @@ mod commit_undo_after_restore {
             },
         )
         .expect("author edits the scene after the restore");
-        assert_eq!(scene_state(&db, "scene-rs"), "AUTHOR AFTER RESTORE|-1|v1");
+        let current = scene_version(&db, "scene-rs");
+        assert_eq!(current, restored + 1);
+        assert_eq!(
+            scene_state(&db, "scene-rs"),
+            format!("AUTHOR AFTER RESTORE|-1|v{current}")
+        );
+        (db, commit, current)
+    }
 
+    #[test]
+    fn scene_chronicle_undo_checks_the_version_before_feed_continuity() {
+        let (db, commit, current) = edited_scene_after_restore();
+        let error = undo_result(&db, &commit, "rs-scene-undo-original").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("NEX_COMMIT_SCENE_EDITED"),
+            "{error:#}"
+        );
+        assert_eq!(
+            scene_state(&db, "scene-rs"),
+            format!("AUTHOR AFTER RESTORE|-1|v{current}")
+        );
+    }
+
+    #[test]
+    fn undo_of_a_scene_chronicle_patch_after_a_body_restore_and_a_later_edit_is_stopped_by_the_feed(
+    ) {
+        let (db, commit, current) = edited_scene_after_restore();
+        // 取り消しの照合版だけを現在版に合わせる。
+        db.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE narrative_commit_journals
+                    SET after_json = json_replace(after_json, '$.entities[0].version', ?1)
+                  WHERE commit_id = ?2 AND json_extract(after_json, '$.entities[0].entityId') = 'scene-rs'
+                    AND json_extract(after_json, '$.entities[0].version') = 1",
+                (current, &commit),
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        }).unwrap();
         assert_feed_discontinuity(
             undo_result(&db, &commit, "rs-scene-undo"),
             "undo after the Body restore and a later scene edit",
         );
-        assert_eq!(scene_state(&db, "scene-rs"), "AUTHOR AFTER RESTORE|-1|v1");
+        assert_eq!(
+            scene_state(&db, "scene-rs"),
+            format!("AUTHOR AFTER RESTORE|-1|v{current}")
+        );
     }
 
     /// (b) 出来事の Chronicle patch の commit（版 0 → 1）。スナップショットは commit の前（版 0）。
@@ -1615,16 +1669,8 @@ mod commit_undo_after_restore {
         );
         assert_eq!(event_state(&db, "event-rs"), "AUTHOR AFTER RESTORE|0|v1");
     }
-    // --- 復元の後に作者が書いていない object で、版が取り込みの時と一致する筋書き（確認 88 の点検） ---
-    //
-    // 場面（tree_nodes）の版は、復元で 0 に戻る（復元の行に版が無い）。取り込みの patch は版を
-    // 0 以上から 1 以上へ進めるので、復元の直後の場面の版は取り込んだ時の版と一致しない。
-    // 出来事（events）の版は、スナップショットの版のまま戻る。復元は枝を作れる（S0 へ戻して
-    // 取り込み、別の枝の S1 へ戻す）ので、版は一致し得る。どちらの種類も、復元の後に誰も書いて
-    // いない object の取り消しが、復元の後の状態を黙って取り込みの前へ巻き戻してはならない。
 
-    /// 場面：復元の直後（作者は書いていない）は、版が 0 で取り込んだ時の版（1）と一致せず、拒まれる。
-    /// 別の枝を経由しても、場面の版は 0 に戻るので、一致しない。
+    /// 別の枝を復元した直後の場面は、取り込み時より版が進んでいる。
     #[test]
     fn undo_of_a_scene_chronicle_patch_right_after_body_restores_is_refused_and_keeps_the_restored_scene(
     ) {
@@ -1659,23 +1705,32 @@ mod commit_undo_after_restore {
         )
         .expect("author edits the scene on a branch");
         snapshot_restore::snapshot(&db, "project-1", "snap-ru1");
-        restore_body(&db, "restore-ru0", "snap-ru0");
-        assert_eq!(scene_state(&db, "scene-ru"), "Scene RU|-1|v0");
+        let restored = restore_edited_scene(&db, "scene-ru", "restore-ru0", "snap-ru0");
+        assert_eq!(
+            scene_state(&db, "scene-ru"),
+            format!("Scene RU|-1|v{restored}")
+        );
 
-        let applied = apply_items(&db, "ru-scene", &[chronicle_patch_item("scene-ru", 0)]);
+        let applied = apply_items(
+            &db,
+            "ru-scene",
+            &[chronicle_patch_item("scene-ru", restored)],
+        );
         let commit = applied["commitId"].as_str().unwrap().to_string();
-        assert_eq!(scene_state(&db, "scene-ru"), "Scene RU|5|v1");
-        restore_body(&db, "restore-ru1", "snap-ru1");
-        assert_eq!(scene_state(&db, "scene-ru"), "BRANCH|-1|v0");
+        assert_eq!(
+            scene_state(&db, "scene-ru"),
+            format!("Scene RU|5|v{}", restored + 1)
+        );
+        let branch = restore_edited_scene(&db, "scene-ru", "restore-ru1", "snap-ru1");
+        assert_eq!(scene_state(&db, "scene-ru"), format!("BRANCH|-1|v{branch}"));
 
         let error = undo_result(&db, &commit, "ru-scene-undo").expect_err("undo is refused");
         let message = format!("{error:#}");
         assert!(
-            message.contains("NEX_COMMIT_SCENE_EDITED")
-                || message.contains("NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE"),
+            message.contains("NEX_COMMIT_SCENE_EDITED"),
             "unexpected refusal: {message}"
         );
-        assert_eq!(scene_state(&db, "scene-ru"), "BRANCH|-1|v0");
+        assert_eq!(scene_state(&db, "scene-ru"), format!("BRANCH|-1|v{branch}"));
     }
 
     /// 出来事：S0（版 0）→ 作者が編集（版 1、BRANCH）→ S1 を取る → S0 へ復元 → 取り込みの
@@ -1743,12 +1798,20 @@ mod commit_undo_after_restore {
 
         apply_items(&db, "rf-1", &[chronicle_patch_item("scene-rf", 0)]);
         assert_eq!(scene_state(&db, "scene-rf"), "Scene RF|5|v1");
-        restore_body(&db, "restore-rf", "snap-rf");
-        assert_eq!(scene_state(&db, "scene-rf"), "Scene RF|-1|v0");
+        let restored = restore_edited_scene(&db, "scene-rf", "restore-rf", "snap-rf");
+        assert_eq!(
+            scene_state(&db, "scene-rf"),
+            format!("Scene RF|-1|v{restored}")
+        );
 
-        let first = apply_items(&db, "rf-2", &[chronicle_patch_item("scene-rf", 0)]);
+        let first = apply_items(&db, "rf-2", &[chronicle_patch_item("scene-rf", restored)]);
         assert_eq!(first["status"], "applied");
-        assert_eq!(scene_state(&db, "scene-rf"), "Scene RF|5|v1");
+        let current = scene_version(&db, "scene-rf");
+        assert_eq!(current, restored + 1);
+        assert_eq!(
+            scene_state(&db, "scene-rf"),
+            format!("Scene RF|5|v{current}")
+        );
         let second = apply_items(
             &db,
             "rf-3",
@@ -1756,7 +1819,7 @@ mod commit_undo_after_restore {
                 "temporal.scene.metadata.patch",
                 json!({
                     "sceneId": "scene-rf",
-                    "baseVersion": 1,
+                    "baseVersion": current,
                     "startTime": 6,
                     "startMinute": 0,
                     "startGranularity": "time",
@@ -1768,7 +1831,10 @@ mod commit_undo_after_restore {
             )],
         );
         assert_eq!(second["status"], "applied");
-        assert_eq!(scene_state(&db, "scene-rf"), "Scene RF|6|v2");
+        assert_eq!(
+            scene_state(&db, "scene-rf"),
+            format!("Scene RF|6|v{}", current + 1)
+        );
     }
 }
 
