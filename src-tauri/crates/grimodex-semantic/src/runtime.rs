@@ -69,6 +69,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 #[cfg(feature = "semantic-embedding")]
 use std::sync::Condvar;
+#[cfg(feature = "semantic-embedding")]
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "semantic-embedding")]
 #[path = "runtime_embedder_admission.rs"]
@@ -378,6 +380,10 @@ impl std::fmt::Display for MemoryEmbeddingError {
 
 impl std::error::Error for MemoryEmbeddingError {}
 
+// 値は仮。実測で決める。
+#[cfg(feature = "semantic-embedding")]
+const MEMORY_EMBED_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[cfg(feature = "semantic-embedding")]
 fn memory_embed_failure_log_kind(error: &MemoryEmbeddingError) -> Option<&'static str> {
     match error {
@@ -418,6 +424,17 @@ impl SemanticRuntime {
         language: &str,
         texts: &[String],
     ) -> std::result::Result<MemoryEmbeddings, MemoryEmbeddingError> {
+        let deadline = Instant::now() + MEMORY_EMBED_ADMISSION_TIMEOUT;
+        self.memory_embed_texts_within(language, texts, deadline)
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    fn memory_embed_texts_within(
+        &self,
+        language: &str,
+        texts: &[String],
+        deadline: Instant,
+    ) -> std::result::Result<MemoryEmbeddings, MemoryEmbeddingError> {
         use crate::spec::{SPEC_EN, SPEC_JA};
         if !(1..=64).contains(&texts.len()) {
             return Err(MemoryEmbeddingError::InvalidCount);
@@ -434,7 +451,7 @@ impl SemanticRuntime {
             _ => return Err(MemoryEmbeddingError::InvalidLanguage),
         };
         let vectors = self
-            .with_embedder(spec, |embedder| {
+            .with_embedder_within(spec, deadline, |embedder| {
                 texts
                     .iter()
                     .map(|text| embedder.embed_document(text))
@@ -447,6 +464,7 @@ impl SemanticRuntime {
                     MemoryEmbeddingError::Inference(error.to_string())
                 }
             })
+            .and_then(|vectors| vectors.ok_or(MemoryEmbeddingError::AdmissionTimeout))
             .inspect_err(|error| {
                 if let Some(kind) = memory_embed_failure_log_kind(error) {
                     eprintln!("memory embed failed: kind={kind}");
@@ -1150,6 +1168,17 @@ impl SemanticRuntime {
     ) -> Result<T> {
         self.embedder_admission
             .foreground(|| self.with_admitted_embedder(spec, operation))
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    fn with_embedder_within<T>(
+        &self,
+        spec: &'static EmbeddingModelSpec,
+        deadline: Instant,
+        operation: impl FnOnce(&mut Embedder) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.embedder_admission
+            .foreground_until(deadline, || self.with_admitted_embedder(spec, operation))
     }
 
     /// Caller holds an admission permit for the complete operation.
@@ -2241,6 +2270,79 @@ mod tests {
             memory_embed_failure_log_kind(&MemoryEmbeddingError::ModelUnavailable),
             None
         );
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    fn hold_admission(runtime: &Arc<SemanticRuntime>) -> impl FnOnce() {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let runtime = Arc::clone(runtime);
+        let holder = std::thread::spawn(move || {
+            runtime
+                .embedder_admission
+                .foreground(|| {
+                    held_tx.send(()).unwrap();
+                    let _ = release_rx
+                        .recv_timeout(MEMORY_EMBED_ADMISSION_TIMEOUT + Duration::from_secs(60));
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        move || {
+            drop(release_tx);
+            holder.join().unwrap();
+        }
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn memory_embed_stops_waiting_at_the_deadline_without_running() {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let release = hold_admission(&runtime);
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let result = runtime.memory_embed_texts_within("ja", &["試験文".into()], deadline);
+        release();
+        assert_eq!(result.unwrap_err(), MemoryEmbeddingError::AdmissionTimeout);
+        assert!(runtime.embedders.lock().unwrap().is_empty());
+        assert_eq!(runtime.embedder_admission.foreground_waiters_for_test(), 0);
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn memory_embed_texts_waits_no_longer_than_the_constant() {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let release = hold_admission(&runtime);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            tx.send(runtime.memory_embed_texts("ja", &["試験文".into()]))
+                .unwrap();
+        });
+        let result = rx.recv_timeout(MEMORY_EMBED_ADMISSION_TIMEOUT + Duration::from_secs(30));
+        release();
+        waiter.join().unwrap();
+        assert_eq!(
+            result.unwrap().unwrap_err(),
+            MemoryEmbeddingError::AdmissionTimeout
+        );
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn memory_embed_without_model_starts_no_download() {
+        let events = Arc::new(RecordingEvents::default());
+        let runtime = runtime(Arc::clone(&events));
+        let result = runtime.memory_embed_texts("ja", &["試験文".into()]);
+        assert_eq!(result.unwrap_err(), MemoryEmbeddingError::ModelUnavailable);
+        assert!(!events
+            .values
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(channel, _)| channel.starts_with("semantic:model_download")));
+        assert!(runtime.downloads_inflight.lock().unwrap().is_empty());
+        let root = &runtime.paths().models_root;
+        assert!(!root.try_exists().unwrap() || root.read_dir().unwrap().next().is_none());
     }
 
     #[cfg(feature = "semantic-embedding")]
