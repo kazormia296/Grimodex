@@ -19,6 +19,14 @@ function doc(text: string, id = "private-attribute") {
   });
 }
 
+// 概要は属性の無い doc だけを読める（属性付きの doc は読めない扱いになる）ので、概要の固定値はこちらを使う。
+function summaryDoc(text: string) {
+  return JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+}
+
 function plainText(value: string): string {
   return value.startsWith("{")
     ? JSON.parse(value).content[0].content[0].text
@@ -181,7 +189,7 @@ describe("D4 の Codex 選別", () => {
     };
     const last = phase("灯", 2, {
       contextModeOverride: "always",
-      summaryOverride: doc("末"),
+      summaryOverride: summaryDoc("末"),
       contentOverride: doc("後"),
     });
     expect((await select({ ...input, phases: [last] })).codexEntries).toEqual(
@@ -628,7 +636,10 @@ describe("D4 の Codex 選別", () => {
   });
 
   it("平文の要約・本文・詳細値だけを数え、件数到達後も先に字数超過で丸ごと落とす", async () => {
-    const row = { summary: doc("短"), details: [detail("説明", doc("赤"))] };
+    const row = {
+      summary: summaryDoc("短"),
+      details: [detail("説明", doc("赤"))],
+    };
     const result = await select({
       scenes: [scene("ABC")],
       entries: [
@@ -645,6 +656,25 @@ describe("D4 の Codex 選別", () => {
       overEntryBudget: 1,
     });
     expect(result.estimate).toEqual({ scenes: 1, totalChars: 7 });
+  });
+
+  it("読めない概要（属性付きの doc）は概要を null にし、原文を結果に出さない", async () => {
+    const result = await select({
+      entries: [entry("灯", { summary: doc("秘密の概要") })],
+    });
+    expect(result.codexEntries).toEqual([
+      {
+        id: "id-灯",
+        name: "灯",
+        summary: null,
+        content: "本文",
+        mode: "mentioned",
+        details: [],
+      },
+    ]);
+    expect(JSON.stringify(result)).not.toMatch(
+      /秘密の概要|private-attribute|paragraph/,
+    );
   });
 
   it("場面が残らない場合は照合せず、空の選別にも摘要を付ける", async () => {
