@@ -30,6 +30,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { copyWithAttribution } from "@/lib/clipboardAttribution";
+import { exportPlainText } from "@/features/export/exportPlainText";
 import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import {
   NOTATION_DOC,
@@ -197,11 +198,12 @@ async function open(content: string) {
       version: 1,
     }),
   );
-  render(
+  const onDelete = vi.fn();
+  const view = render(
     <SnippetDetailContent
       snippet={snippet(content)}
       onSave={onSave}
-      onDelete={vi.fn()}
+      onDelete={onDelete}
     />,
   );
   await settle();
@@ -209,7 +211,16 @@ async function open(content: string) {
     onSave.mock.calls
       .map((call) => (call[1] as { content?: string }).content)
       .filter((value): value is string => value !== undefined);
-  return { onSave, savedContents };
+  /** 保存の後に store が詳細欄へ渡す保存済みの行と同じ prop を渡し直す。 */
+  const rerender = (next: Snippet) =>
+    view.rerender(
+      <SnippetDetailContent
+        snippet={next}
+        onSave={onSave}
+        onDelete={onDelete}
+      />,
+    );
+  return { onSave, savedContents, rerender };
 }
 
 const send = async (content: JSONContent) => {
@@ -296,6 +307,55 @@ describe("断片の詳細欄の記法", () => {
       fireEvent.click(screen.getByTestId("snippet-copy-button"));
     });
     expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
+  });
+
+  it.each([
+    ["平文", "　平文\r\n", TYPED + "　平文"],
+    [
+      "JSON doc",
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"残す"}]}]}',
+      TYPED + "残す",
+    ],
+  ])(
+    "編集した%s の断片のコピーは、編集後の文になる",
+    async (_name, raw, text) => {
+      await open(raw);
+      typeAtStart();
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("snippet-copy-button"));
+      });
+      expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
+    },
+  );
+
+  it("再読込の平文を打って消して保存した後のコピーは、一覧のコピーと同じ", async () => {
+    const { savedContents, rerender } = await open("<p>元の内容</p>");
+    h.getSnippet.mockResolvedValue(snippet("a\n"));
+    act(() => {
+      useExternalWriteStore.getState().bumpReloadNonce(KEY);
+    });
+    await settle();
+    expect(currentEditor().state.doc.textContent).toBe("a");
+    const editor = currentEditor();
+
+    typeAtStart();
+    act(() => {
+      currentEditor().commands.deleteRange({ from: 1, to: 1 + TYPED.length });
+    });
+    await flush();
+    const saved = savedContents().at(-1) ?? "";
+    // 保存された本文は、今の editor の内容と同じ（この欄の保存の条件）。
+    expect(saved).toBe(currentEditor().getHTML());
+
+    rerender({ ...snippet(saved), version: 1 });
+    expect(currentEditor()).toBe(editor);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("snippet-copy-button"));
+    });
+    // 一覧のコピーは、保存された行の本文を exportPlainText で写したもの。
+    const listCopy = exportPlainText(saved);
+    expect(listCopy).toBe("a");
+    expect(copyWithAttribution).toHaveBeenLastCalledWith(listCopy, "human");
   });
 
   it("編集中のコピーにもルビの親文字と言及の表示名だけを残す", async () => {

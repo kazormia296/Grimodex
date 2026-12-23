@@ -756,6 +756,8 @@ export function SnippetDetailContent({
       }
       if (saveContent && content === (editor && !editor.isDestroyed ? editor.getHTML() : latestContentRef.current)) {
         contentDirtyRef.current = false;
+        // 保存した本文が手元と同じなら、読み直した原文は持たない（コピーは保存後の本文から取る）。
+        reloadedContentRef.current = null;
       }
       if (
         editGenerationRef.current === saveGeneration &&
