@@ -115,12 +115,26 @@ import {
 } from "./inlineAiPhaseBody";
 import { sendInlineAiStream } from "./inlineAiStreaming";
 import { generateInlineAi } from "./inlineAiApi";
+import { setInlineAiCodexSources } from "./inlineAiBodySources";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import * as transport from "@/features/chat/lazyTransportApi";
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: vi.fn(),
 }));
+
+function prompt(content = "prompt") {
+  const message = { role: "user", content };
+  setInlineAiCodexSources(message, { summaries: new Map() });
+  return [message];
+}
+
+function noteContext() {
+  return setInlineAiCodexSources(
+    { projectTitle: "", sceneTitle: "", sceneText: "本文", codexSummaries: "" },
+    { summaries: new Map() },
+  );
+}
 
 const note = { kind: "tree", id: "note", storage: "database" } as const;
 function generateNote(signal?: AbortSignal) {
@@ -133,7 +147,7 @@ function generateNote(signal?: AbortSignal) {
       mode: "insert",
       needsSelection: false,
     },
-    { projectTitle: "", sceneTitle: "", sceneText: "本文", codexSummaries: "" },
+    noteContext(),
     vi.fn(),
     signal,
     "ja",
@@ -216,10 +230,7 @@ describe("inline stream audit contracts", () => {
   }
 
   function phaseMessages() {
-    return bindInlineAiPrompt(
-      [{ role: "user", content: "Phase body" }],
-      phaseKey,
-    );
+    return bindInlineAiPrompt(prompt("Phase body"), phaseKey);
   }
 
   it("A/B は先行枠の後に hidden にした Phase の本文を次の枠で送らない", async () => {
@@ -289,7 +300,7 @@ describe("inline stream audit contracts", () => {
         pathId === "inline_ai_stream"
           ? generateNote()
           : sendInlineAiStream(
-              bindInlineAiPrompt([{ role: "user", content: "本文" }], note),
+              bindInlineAiPrompt(prompt("本文"), note),
               abContext,
               callbacks,
             ),
@@ -319,7 +330,7 @@ describe("inline stream audit contracts", () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
         const pending = sendInlineAiStream(
-          bindInlineAiPrompt([{ role: "user", content: "本文" }], note),
+          bindInlineAiPrompt(prompt("本文"), note),
           abContext,
           callbacks,
           { signal: controller.signal },
@@ -371,12 +382,7 @@ describe("inline stream audit contracts", () => {
             mode: "insert",
             needsSelection: false,
           },
-          {
-            projectTitle: "",
-            sceneTitle: "",
-            sceneText: "本文",
-            codexSummaries: "",
-          },
+          noteContext(),
         ),
       );
       expect(cancelMock).toHaveBeenCalledOnce();
@@ -438,7 +444,7 @@ describe("inline stream audit contracts", () => {
     const onDone = vi.fn();
     const onTextDelta = vi.fn(() => order.push("ui:text"));
     const cleanup = await sendInlineAiStream(
-      bindInlineAiPrompt([{ role: "user", content: `prompt:${pathId}` }], null),
+      bindInlineAiPrompt(prompt(`prompt:${pathId}`), null),
       { projectId: "project-1", pathId, operationId: "operation-inline" },
       {
         onTextDelta,
@@ -508,7 +514,7 @@ describe("inline stream audit contracts", () => {
     const onTextDelta = vi.fn(() => order.push("ui:text"));
     const onError = vi.fn(() => order.push("ui:error"));
     await sendInlineAiStream(
-      [{ role: "user", content: "prompt" }],
+      prompt(),
       { projectId: "project-1", pathId: "inline_ai_stream" },
       { onTextDelta, onDone: vi.fn(), onError },
     );
@@ -527,7 +533,7 @@ describe("inline stream audit contracts", () => {
     order.length = 0;
     vi.clearAllMocks();
     const cleanup = await sendInlineAiStream(
-      [{ role: "user", content: "prompt" }],
+      prompt(),
       { projectId: "project-1", pathId: "inline_ai_stream" },
       { onTextDelta, onDone: vi.fn(), onError },
     );
@@ -590,7 +596,7 @@ describe("inline stream audit contracts", () => {
         }),
     );
     const cleanup = await sendInlineAiStream(
-      bindInlineAiPrompt([{ role: "user", content: "prompt" }], null),
+      bindInlineAiPrompt(prompt(), null),
       abContext,
       { onTextDelta: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
     );
@@ -622,7 +628,7 @@ describe("inline stream audit contracts", () => {
 
   it("records a rejected local abort command without claiming a provider receipt", async () => {
     const cleanup = await sendInlineAiStream(
-      [{ role: "user", content: "prompt" }],
+      prompt(),
       { projectId: "project-1", pathId: "inline_ai_stream" },
       { onTextDelta: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
     );
@@ -654,7 +660,7 @@ describe("inline stream audit contracts", () => {
     const onTextDelta = vi.fn();
     const onError = vi.fn();
     await sendInlineAiStream(
-      [{ role: "user", content: "prompt" }],
+      prompt(),
       { projectId: "project-1", pathId: "inline_ai_stream" },
       { onTextDelta, onDone: vi.fn(), onError },
     );

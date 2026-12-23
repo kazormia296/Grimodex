@@ -362,7 +362,7 @@ export interface ChatState {
         })
       | null,
   ) => void;
-  stopGeneration: (cause?: ChatStopCause) => void;
+  stopGeneration: (cause?: ChatStopCause, origin?: "author_button") => void;
   deleteMessage: (
     messageId: string,
     edit?: {

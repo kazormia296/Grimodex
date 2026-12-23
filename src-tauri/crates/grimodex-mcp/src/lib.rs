@@ -12,7 +12,7 @@ mod tools;
 // Re-export the `Parser` trait so the main app's `mcp` subcommand branch can
 // call `grimodex_mcp::Cli::parse_from(...)` without taking a direct clap dep.
 pub use clap::Parser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(name = "grimodex-mcp", about = "Grimodex MCP server")]
@@ -96,64 +96,13 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     );
     let license_file_path = license_gate::resolve_license_file_path(cli.license_file)?;
 
-    // Validate workspace
-    let db_path = cli.workspace.join("grimodex.db");
-    if !db_path.exists() {
-        anyhow::bail!(
-            "grimodex.db not found in workspace: {}",
-            cli.workspace.display()
-        );
-    }
-    // Hold a shared workspace lease for the MCP process lifetime so Electron
-    // migration / restore cannot replace the live DB out from under us.
-    let _workspace_lease = grimodex_db::workspace_lease::try_acquire_shared(&cli.workspace)
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "failed to acquire workspace shared lease ({}): {error}",
-                error.code()
-            )
-        })?;
-
-    // Open DB
-    let conn = db::open_db(&db_path)?;
-
-    // Schema skew guard: MCP opens the DB without the desktop migration
-    // supervisor, so writes require the current SCHEMA_VERSION marker and a
-    // complete current-schema checkpoint (including Native-owned tables such
-    // as narrative_runtime_policy). Previous markers stay read-only until a
-    // full desktop migration advances the stamp.
-    let user_version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let mut readonly = cli.readonly;
-    let schema_write_compatible = match schema_allows_writes(&conn, user_version) {
-        Ok(compatible) => compatible,
-        Err(error) => {
-            tracing::warn!(
-                user_version,
-                expected = grimodex_core::SCHEMA_VERSION,
-                error = %error,
-                "Schema compatibility probe failed; forcing readonly mode"
-            );
-            false
-        }
-    };
-    if !schema_write_compatible {
-        tracing::warn!(
-            user_version,
-            expected = grimodex_core::SCHEMA_VERSION,
-            "Schema version or checkpoint mismatch; forcing readonly mode"
-        );
-        readonly = true;
-    }
-
-    // Resolve the initial project. In --all-projects mode this is just the
-    // starting "current" project (the agent can switch via select_project);
-    // --project is honored as the initial selection when given.
-    let project_id = match cli.project {
-        Some(id) => id,
-        None => db::get_first_project_id(&conn)?,
-    };
-
-    let policy = startup_policy_snapshot(&conn, &project_id)?;
+    let OpenedWork {
+        _workspace_lease,
+        conn,
+        readonly,
+        project_id,
+        policy,
+    } = open_work(&cli.workspace, cli.project, cli.readonly)?;
     let session_id = uuid::Uuid::new_v4().to_string();
 
     tracing::info!(
@@ -183,6 +132,85 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     service.waiting().await?;
 
     Ok(())
+}
+
+struct OpenedWork {
+    conn: rusqlite::Connection,
+    readonly: bool,
+    project_id: String,
+    policy: grimodex_core::policy::AiPolicyToggles,
+    _workspace_lease: grimodex_db::workspace_lease::WorkspaceLease,
+}
+
+fn open_work(
+    workspace: &Path,
+    project: Option<String>,
+    mut readonly: bool,
+) -> anyhow::Result<OpenedWork> {
+    // Validate workspace
+    let db_path = workspace.join("grimodex.db");
+    if !db_path.exists() {
+        anyhow::bail!(
+            "grimodex.db not found in workspace: {}",
+            workspace.display()
+        );
+    }
+    // Hold a shared workspace lease for the MCP process lifetime so Electron
+    // migration / restore cannot replace the live DB out from under us.
+    let _workspace_lease =
+        grimodex_db::workspace_lease::try_acquire_shared(workspace).map_err(|error| {
+            anyhow::anyhow!(
+                "failed to acquire workspace shared lease ({}): {error}",
+                error.code()
+            )
+        })?;
+
+    // Open DB
+    let conn = db::open_db(&db_path)?;
+
+    // Schema skew guard: MCP opens the DB without the desktop migration
+    // supervisor, so writes require the current SCHEMA_VERSION marker and a
+    // complete current-schema checkpoint (including Native-owned tables such
+    // as narrative_runtime_policy). Previous markers stay read-only until a
+    // full desktop migration advances the stamp.
+    let user_version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let schema_write_compatible = match schema_allows_writes(&conn, user_version) {
+        Ok(compatible) => compatible,
+        Err(error) => {
+            tracing::warn!(
+                user_version,
+                expected = grimodex_core::SCHEMA_VERSION,
+                error = %error,
+                "Schema compatibility probe failed; forcing readonly mode"
+            );
+            false
+        }
+    };
+    if !schema_write_compatible {
+        tracing::warn!(
+            user_version,
+            expected = grimodex_core::SCHEMA_VERSION,
+            "Schema version or checkpoint mismatch; forcing readonly mode"
+        );
+        readonly = true;
+    }
+
+    // Resolve the initial project. In --all-projects mode this is just the
+    // starting "current" project (the agent can switch via select_project);
+    // --project is honored as the initial selection when given.
+    let project_id = match project {
+        Some(id) => id,
+        None => db::get_first_project_id(&conn)?,
+    };
+
+    let policy = startup_policy_snapshot(&conn, &project_id)?;
+    Ok(OpenedWork {
+        conn,
+        readonly,
+        project_id,
+        policy,
+        _workspace_lease,
+    })
 }
 
 fn schema_allows_writes(conn: &rusqlite::Connection, user_version: i32) -> anyhow::Result<bool> {
@@ -548,5 +576,64 @@ mod policy_snapshot_tests {
     fn startup_snapshot_keeps_database_errors_fatal() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         assert!(startup_policy_snapshot(&conn, "p1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod open_work_tests {
+    use super::open_work;
+    use grimodex_db::workspace_lease::{acquire_exclusive, LeaseError};
+    use grimodex_db::Database;
+    use std::{fs, path::PathBuf, time::Duration};
+
+    fn empty_workspace() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("grimodex-mcp-work-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).expect("create test directory");
+        dir
+    }
+
+    fn workspace_with_project() -> PathBuf {
+        let workspace = empty_workspace();
+        let database = Database::new(&workspace.join("grimodex.db")).expect("open fixture");
+        database.migrate().expect("create current schema");
+        database
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, title) VALUES ('p1', 'Novel')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("seed project");
+        workspace
+    }
+
+    #[test]
+    fn open_work_holds_the_workspace_lease_while_the_work_is_open() {
+        let workspace = workspace_with_project();
+        let work = open_work(&workspace, None, false).expect("open work");
+        assert!(matches!(
+            acquire_exclusive(&workspace, Duration::ZERO),
+            Err(LeaseError::Busy { .. })
+        ));
+        drop(work);
+        fs::remove_dir_all(workspace).expect("remove test directory");
+    }
+
+    #[test]
+    fn open_work_releases_the_workspace_lease_when_dropped() {
+        let workspace = workspace_with_project();
+        let work = open_work(&workspace, None, false).expect("open work");
+        drop(work);
+        acquire_exclusive(&workspace, Duration::ZERO).expect("acquire exclusive lease");
+        fs::remove_dir_all(workspace).expect("remove test directory");
+    }
+
+    #[test]
+    fn open_work_leaves_no_lease_when_the_work_cannot_be_opened() {
+        let workspace = empty_workspace();
+        assert!(open_work(&workspace, None, false).is_err());
+        acquire_exclusive(&workspace, Duration::ZERO).expect("acquire exclusive lease");
+        fs::remove_dir_all(workspace).expect("remove test directory");
     }
 }
