@@ -14,6 +14,7 @@ import {
   PhaseEntryWriteUnverifiedError,
   readEntryBaseContextMode,
 } from "./phaseExclusion";
+import { isEntryExclusionPending, isEntryUnverified } from "./entryExclusion";
 import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "./phaseApi";
@@ -312,7 +313,8 @@ function findStoredPhase(
 /**
  * 保存で、場面での項目の公開が除外へ変わり得るか。次のいずれかに当たる時に真とする：
  * 変更前の行が分からない、変更後の公開の指定が除外、変更前が公開の明示指定で基本設定が
- * 非公開（または不明）の時（継承へ戻す・起点の変更で、基本設定の非公開へ戻り得る）。
+ * 非公開（または不明。基本設定の保存が進行中・未確認の時も不明とする）の時
+ * （継承へ戻す・起点の変更で、基本設定の非公開へ戻り得る）。
  * 公開が広がるだけの保存と、基本設定が公開の項目の保存は対象外。
  */
 function mayHideEntryInScene(
@@ -337,7 +339,11 @@ function mayHideEntryInScene(
     before.contextModeOverride != null &&
     !isCodexContextModeHiddenFromAi(before.contextModeOverride);
   if (!explicitlyPublic) return false;
-  const base = readEntryBaseContextMode(before.entryId);
+  // 基本設定の保存が進行中・未確認の間は、読む値を確かめられないので不明として扱う。
+  const base =
+    isEntryExclusionPending(before.entryId) || isEntryUnverified(before.entryId)
+      ? undefined
+      : readEntryBaseContextMode(before.entryId);
   return typeof base !== "string" || isCodexContextModeHiddenFromAi(base);
 }
 
