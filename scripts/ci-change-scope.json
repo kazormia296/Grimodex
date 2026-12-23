@@ -96,12 +96,13 @@
         "experiments/lfm25-encoder-phase0/local/**",
         "scripts/local-ci*"
       ],
-      "gatedJobs": ["electron-windows-installer-contract"]
+      "gatedJobs": ["electron-windows-installer-contract", "electron-macos-codex"]
     },
     "browser": {
       "mode": "neutral",
       "neutral": ["docs", "ci-and-ai"],
-      "gatedJobs": ["browser", "webgl", "storybook"]
+      "gatedJobs": ["browser-shard", "webgl", "storybook"],
+      "cascadeJobs": ["browser"]
     },
     "lfm": {
       "mode": "trigger",

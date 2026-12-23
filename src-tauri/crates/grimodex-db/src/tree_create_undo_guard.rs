@@ -112,9 +112,8 @@ fn empty_unplaced_beats(value: &Value) -> bool {
             && beat.get("beatType").and_then(Value::as_str) == Some("free")
             && beat.get("pov").is_some_and(Value::is_null)
             && beat.get("collapsed").is_some_and(Value::is_boolean)
-            && beat
-                .get("content")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
+            && beat.get("content").is_some_and(|content| {
+                content.is_null() || content.as_array().is_some_and(Vec::is_empty)
+            })
     })
 }

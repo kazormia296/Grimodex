@@ -798,7 +798,7 @@ describe("ContextBar グループ化", () => {
         "context-decision-policy-hidden-hint",
       );
       expect(hint).toHaveTextContent(
-        "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のものです。",
+        "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       );
     });
 
@@ -1044,11 +1044,15 @@ describe("ContextBar グループ化", () => {
           expect(screen.queryByText(child.summary)).not.toBeInTheDocument();
         }
         await user.unhover(button);
-        await waitFor(() =>
-          expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+        // 混雑時は概要が閉じるまでが既定の 1 秒を超える。
+        await waitFor(
+          () => expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+          { timeout: 5000 },
         );
       }
     },
+    // 上の待ちを 3 回まわすので、手元の既定の 5 秒では足りない。
+    15_000,
   );
 
   it("7件以上ではグループ化ピルを表示する", () => {

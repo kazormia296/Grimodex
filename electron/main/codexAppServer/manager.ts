@@ -7,6 +7,8 @@ import {
   type AdvanceCodexHistoryRevisionPayload,
   type AdvanceCodexHistoryRevisionResult,
   buildCodexTurnInput,
+  CLI_CODEX_SETTINGS_UNSUPPORTED,
+  CLI_CODEX_SIGN_IN_REQUIRED,
   CODEX_APP_SERVER_WORKSPACE_STALE_CODE,
   type CodexAppAuditContext,
   type CodexAppEventEnvelope,
@@ -25,7 +27,9 @@ import { mapCodexNotification } from "./eventMapper.js";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
+import { checkCodexAppChat } from "../codexChatLaunch.js";
 import { CODEX_FEATURES_UNVERIFIED } from "../codexFeatureFlags.js";
+import { resolveUserCodexHome } from "./isolatedHome.js";
 import { JsonRpcConnection, JsonRpcRemoteError } from "./jsonRpcConnection.js";
 import {
   CodexAppServerProcess,
@@ -50,8 +54,8 @@ const MAX_WORKSPACE_PATH_BYTES = 32 * 1024;
 // 画面の固定文に対応する CLI の失敗の識別子。前置きを付けると、固定文との完全一致から外れる。
 const CLI_FAILURE_IDENTIFIERS: ReadonlySet<string> = new Set([
   CODEX_FEATURES_UNVERIFIED,
-  "CLI_CODEX_SETTINGS_UNSUPPORTED",
-  "CLI_CODEX_SIGN_IN_REQUIRED",
+  CLI_CODEX_SETTINGS_UNSUPPORTED,
+  CLI_CODEX_SIGN_IN_REQUIRED,
 ]);
 
 const MAX_PACKET_BYTES = 8 * 1024 * 1024;
@@ -89,7 +93,7 @@ function instructionsForTurn(allowApprovals: boolean): string {
 }
 
 interface CodexAppServerProcessLike {
-  start(): Promise<void>;
+  start(model: string | null): Promise<void>;
   dispose(): Promise<void>;
   write(line: string): void;
   onData(listener: (chunk: Buffer | string) => void): () => void;
@@ -168,6 +172,9 @@ export interface CodexMcpServerConfig {
 }
 
 export interface CodexAppServerManagerOptions {
+  chatLaunchBaseDir: string;
+  sourceCodexHomeDir?: string;
+  platform?: NodeJS.Platform;
   broadcast?: (channel: string, payload: unknown) => void;
   sendToOwner?: (ownerId: number, channel: string, payload: unknown) => void;
   createProcess?: () =>
@@ -710,10 +717,16 @@ export function createCodexAppServerManager(
     }
     broadcast(channel, payload);
   };
+  const { chatLaunchBaseDir } = options;
+  const source = options.sourceCodexHomeDir ?? resolveUserCodexHome();
+  const platform = options.platform ?? globalThis.process.platform;
   const createProcess =
     options.createProcess ??
     (() =>
       new CodexAppServerProcess({
+        chatLaunchBaseDir,
+        sourceCodexHomeDir: source,
+        platform,
         authorizeExecutable: options.authorizeExecutable,
         getConfiguredExecutable: options.getConfiguredExecutable,
         codexHomeDir: options.codexHomeDir,
@@ -1281,8 +1294,33 @@ export function createCodexAppServerManager(
     return approvalResult.value;
   };
 
-  const ensureReady = async (): Promise<JsonRpcConnection> => {
+  const ensureManagerActive = () => {
     if (disposed) throw new Error("Codex App Server manager is disposed");
+  };
+
+  const checkBeforeRequest = async (model: string | null): Promise<void> => {
+    try {
+      const reason = await checkCodexAppChat(
+        chatLaunchBaseDir,
+        source,
+        platform,
+        model,
+        () => disposed,
+      ).finally(ensureManagerActive);
+      if (reason) throw new Error(reason);
+    } catch (cause) {
+      throw new CodexAppServerError(
+        cause instanceof Error ? cause.message : String(cause),
+        CODEX_APP_SERVER_PRE_TURN_CODE,
+        true,
+      );
+    }
+  };
+
+  const ensureReady = async (
+    model: string | null = null,
+  ): Promise<JsonRpcConnection> => {
+    ensureManagerActive();
     if (connection && status.state === "ready") return connection;
     if (!startFlight) {
       startFlight = (async () => {
@@ -1301,7 +1339,7 @@ export function createCodexAppServerManager(
         }
         process = child;
         try {
-          await child.start();
+          await child.start(model);
           if (disposed) {
             throw new Error("Codex App Server manager is disposed");
           }
@@ -1456,7 +1494,8 @@ export function createCodexAppServerManager(
       );
     }
     assertExpectedWorkspacePath(input.expectedWorkspacePath, cwd, true);
-    const rpc = await ensureReady();
+    const model = input.model ?? null;
+    const rpc = await ensureReady(model);
     throwIfTurnStartInterrupted(starting);
     await assertWorkspaceStillActive(cwd);
     const allowApprovals = options.getAllowApprovals
@@ -1587,6 +1626,9 @@ export function createCodexAppServerManager(
             },
           }),
         );
+        await checkBeforeRequest(model);
+        await assertWorkspaceStillActive(cwd);
+        throwIfTurnStartInterrupted(starting);
         const resumed = await rpc.request(
           "thread/resume",
           {
@@ -1690,6 +1732,9 @@ export function createCodexAppServerManager(
             },
           }),
         );
+        await checkBeforeRequest(model);
+        await assertWorkspaceStillActive(cwd);
+        throwIfTurnStartInterrupted(starting);
         started = await rpc.request("thread/start", threadStartParams, {
           retry: false,
         });
@@ -1728,6 +1773,9 @@ export function createCodexAppServerManager(
             },
           }),
         );
+        await checkBeforeRequest(model);
+        await assertWorkspaceStillActive(cwd);
+        throwIfTurnStartInterrupted(starting);
         started = await rpc.request("thread/start", withoutMcp, {
           retry: false,
         });
@@ -1792,6 +1840,9 @@ export function createCodexAppServerManager(
       // of resuming remote context that the local DB never committed.
       await options.threadBindings.upsert(binding, cwd);
       throwIfTurnStartInterrupted(starting);
+      await assertWorkspaceStillActive(cwd);
+      throwIfTurnStartInterrupted(starting);
+      await checkBeforeRequest(model);
       await assertWorkspaceStillActive(cwd);
       throwIfTurnStartInterrupted(starting);
     } catch (cause) {
@@ -2281,6 +2332,12 @@ export function createCodexAppServerManager(
     );
     if (!binding) return;
     const rpc = await ensureReady();
+    await assertWorkspaceStillActive(expectedWorkspacePath);
+    try {
+      await checkBeforeRequest(null);
+    } catch {
+      return;
+    }
     await assertWorkspaceStillActive(expectedWorkspacePath);
     await rpc.request(
       "thread/name/set",

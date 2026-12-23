@@ -167,6 +167,11 @@ export function ScopeDefaultApplyPanel({
               value: phase.value,
             })}
           </p>
+          {phase.target === "unknown" && (
+            <p data-testid="scope-default-apply-unset-warning">
+              {t("editor.sceneDetail.scopeApplyUnsetWarning")}
+            </p>
+          )}
           {phase.target === "legacy-absent" && (
             <p>{t("editor.sceneDetail.scopeApplyLegacyWarning")}</p>
           )}

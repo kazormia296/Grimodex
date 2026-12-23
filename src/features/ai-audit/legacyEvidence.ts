@@ -47,6 +47,7 @@ import {
   undoJournal,
 } from "@/db/schema";
 import { sanitizeAiAuditDiagnostic } from "./api";
+import { exportedChatMetadata, REASONING_LIMITATION } from "./exportReasoning";
 import { compareUnicodeCodePoints } from "./reportCoverage";
 import type { AiAuditRedactionRecord } from "./types";
 
@@ -1172,6 +1173,7 @@ function ownerRowIsAiAttributed(
       return (
         inspectPmAiMark(row.content).hasAiMark ||
         inspectPmAiMark(row.notes).hasAiMark ||
+        inspectPmAiMark(row.summary).hasAiMark ||
         hasAssistantSourceLink(row, context)
       );
     case "codex_detail_values":
@@ -1499,17 +1501,23 @@ async function buildArtifact(
 ): Promise<LegacyEvidenceArtifact> {
   assertRowsAreProjectScoped(descriptor.sourceTable, projectId, rows);
 
+  let omittedReasoning = false;
   const lines = await Promise.all(
-    rows.map(async ({ row }) =>
-      JSON.stringify(
-        canonicalize(
-          await sanitizeLegacyDiagnosticFields(
-            descriptor.sourceTable,
-            projectLegacyEvidenceRow(descriptor.sourceTable, row),
-          ),
-        ),
-      ),
-    ),
+    rows.map(async ({ row }) => {
+      let projected = projectLegacyEvidenceRow(descriptor.sourceTable, row);
+      if (descriptor.sourceTable === "chat_messages") {
+        const metadata = exportedChatMetadata(row.metadata);
+        if (metadata !== row.metadata) {
+          projected = { ...row, metadata };
+          omittedReasoning = true;
+        }
+      }
+      const sanitized = await sanitizeLegacyDiagnosticFields(
+        descriptor.sourceTable,
+        projected,
+      );
+      return JSON.stringify(canonicalize(sanitized));
+    }),
   );
   lines.sort(compareUnicodeCodePoints);
 
@@ -1517,9 +1525,11 @@ async function buildArtifact(
     file: `legacy-evidence/${descriptor.sourceTable}.jsonl`,
     sourceTable: descriptor.sourceTable,
     schema: `grimodex/ai-use-legacy-evidence/${descriptor.sourceTable}/v1`,
-    captureClass: descriptor.captureClass,
+    captureClass: omittedReasoning ? "partial" : descriptor.captureClass,
     rowCount: lines.length,
-    limitations: descriptor.limitations,
+    limitations: omittedReasoning
+      ? [...descriptor.limitations, REASONING_LIMITATION]
+      : descriptor.limitations,
     ...(diagnostics === undefined ? {} : { diagnostics }),
     jsonl: lines.length === 0 ? "" : `${lines.join("\n")}\n`,
   };

@@ -780,6 +780,7 @@ describe("caller timeout policy（electron 分岐）", () => {
   });
 
   it.each([
+    "foreshadow_get",
     "foreshadow_load_anchors_for_scene",
     "list_annotations_for_scene",
     // モデル能力の registry の写し（PR-C2）：読み取り専用の 1 本も同じ 10 秒枠。
@@ -980,6 +981,7 @@ describe("caller timeout policy（electron 分岐）", () => {
     "nir1_change_review_read",
     "codex_state_history_list",
     "narrative_structure_health_list",
+    "foreshadow_get",
     "narrative_scene_body_declaration_state",
     "get_model_capability_snapshot",
   ])(

@@ -165,6 +165,7 @@ export async function createTurnReadBindings(
     return {
       name,
       description: definition.description,
+      readOnly: true,
       async execute(args, context) {
         if (
           name === "get_codex_entry" &&

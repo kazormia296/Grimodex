@@ -195,6 +195,7 @@ fn run_transition_allowed(from: NarrativeRunStatus, to: NarrativeRunStatus) -> b
 /// Task transition graph: queued -> running; running -> any terminal state;
 /// queued -> cancelled directly (a Run can be cancelled/superseded before a
 /// Task is ever claimed).
+/// The moved idle-checkpoint close (DR-JF-16) also writes queued -> failed in SQL.
 fn task_transition_allowed(from: NarrativeTaskStatus, to: NarrativeTaskStatus) -> bool {
     use NarrativeTaskStatus::{Cancelled, Completed, Failed, Queued, Running};
     matches!(

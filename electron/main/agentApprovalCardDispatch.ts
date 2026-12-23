@@ -50,6 +50,9 @@ export function buildAgentApprovalCard(
 
       case "update_event":
       case "set_event_participants": {
+        if (tool === "update_event" && facts.updateRefusal) {
+          return { kind: "refused", reason: facts.updateRefusal };
+        }
         const { eventId } = modelInput;
         const { eventPreview: preview } = facts;
         if (!isId(eventId) || preview === undefined) return unsupported;
