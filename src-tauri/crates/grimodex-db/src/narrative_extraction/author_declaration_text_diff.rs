@@ -207,6 +207,26 @@ mod tests {
     }
 
     #[test]
+    fn counts_a_matched_note_difference_even_when_extraction_is_unconfirmed() {
+        let events = [EventResult {
+            event_id: "event".into(),
+            outcome: EventOutcome::Matched {
+                proposal_ids: vec!["missing".into(), "proposal".into()],
+                declared: NOTE,
+                extraction_confirmed: false,
+            },
+        }];
+        let pairs = [pair("event", "proposal", false, false)];
+        assert_eq!(
+            count_text_differences(&events, &pairs),
+            TextDiffCounts {
+                note_only: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
     fn pairs_for_other_events_or_proposals_leave_event_outside() {
         let events = [matched("event", BOTH, &["proposal"])];
         let pairs = [
