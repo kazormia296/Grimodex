@@ -33,7 +33,17 @@ vi.mock("@/features/project/api", () => ({
 }));
 vi.mock("@/lib/tauri", { spy: true });
 
-const PHASE = { kind: "codex", id: "entry", phaseId: "phase" } as const;
+const getPhase = vi.hoisted(() =>
+  vi.fn<(id: string) => Promise<CodexEntryPhase | undefined>>(),
+);
+vi.mock("@/features/codex/phaseApi", () => ({ getPhase }));
+
+const PHASE = { kind: "codex", id: "entry", phaseId: "P" } as const;
+const visiblePhase = {
+  id: PHASE.phaseId,
+  entryId: PHASE.id,
+  contextModeOverride: "mentioned",
+} as CodexEntryPhase;
 const INPUT = {
   beatInstructions: "花子が扉を開ける",
   generatedProse: "花子は扉を開けた。",
@@ -60,7 +70,7 @@ const CHAT_RESPONSE = {
 function setPhaseMode(contextModeOverride: "mentioned" | "hidden") {
   usePhaseStore.setState({
     phasesByEntry: {
-      entry: [{ id: PHASE.phaseId, contextModeOverride } as CodexEntryPhase],
+      entry: [{ ...visiblePhase, contextModeOverride }],
     },
   });
 }
@@ -68,6 +78,7 @@ function setPhaseMode(contextModeOverride: "mentioned" | "hidden") {
 describe("beat role IPC dispatch", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getPhase.mockReset().mockResolvedValue(visiblePhase);
     useTreeStore.setState({ projectId: "project" });
     useWorkspaceStore.setState({
       activeWorkspacePath: "/test.gdx",
@@ -96,6 +107,73 @@ describe("beat role IPC dispatch", () => {
   });
 
   afterEach(() => vi.unstubAllGlobals());
+
+  describe("送る前に保存済みの段階の設定を読み直す", () => {
+    const input = { ...INPUT, documentKey: PHASE };
+    beforeEach(() => {
+      vi.stubGlobal("grimodex", {
+        shell: "electron",
+        invoke: vi.fn(async () => CHAT_RESPONSE),
+      });
+    });
+
+    function sent() {
+      return vi
+        .mocked(invoke)
+        .mock.calls.filter(([cmd]) => cmd === "send_chat_message");
+    }
+
+    it.each(["非表示", "行なし", "別の項目", "不明な値", "読取失敗"])(
+      "保存済みの設定が非表示・行なし・別の項目・不明な値・読取失敗のときは送らない（%s）",
+      async (mode) => {
+        if (mode === "読取失敗") getPhase.mockRejectedValue(new Error(mode));
+        else if (mode === "行なし") getPhase.mockResolvedValue(undefined);
+        else if (mode === "別の項目")
+          getPhase.mockResolvedValue({ ...visiblePhase, entryId: "other" });
+        else
+          getPhase.mockResolvedValue({
+            ...visiblePhase,
+            contextModeOverride: mode === "非表示" ? "hidden" : "unknown",
+          });
+        const result = await inferMentionRoles(input);
+        expect(sent()).toHaveLength(0);
+        expect(getPhase).toHaveBeenCalledWith("P");
+        expect(result).toEqual([]);
+      },
+    );
+
+    it("窓と保存済みの設定が見えるときは送る", async () => {
+      await inferMentionRoles(input);
+      expect(sent()).toHaveLength(1);
+      expect(getPhase).toHaveBeenCalledWith("P");
+    });
+
+    it("読み直しの間に isDocumentCurrent が false になったら送らない", async () => {
+      let current = true;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      getPhase.mockImplementation(async () => {
+        await gate;
+        return visiblePhase;
+      });
+      const result = inferMentionRoles({
+        ...input,
+        isDocumentCurrent: () => current,
+      });
+      try {
+        await vi.waitFor(() => expect(getPhase).toHaveBeenCalledWith("P"), {
+          timeout: 1000,
+        });
+        current = false;
+      } finally {
+        release();
+      }
+      expect(await result).toEqual([]);
+      expect(sent()).toHaveLength(0);
+    });
+  });
 
   it.each(["becomes hidden", "is replaced by another Phase"] as const)(
     "cancels the audit when the source Phase %s while IPC is queued",
