@@ -97,6 +97,35 @@ fn 起点は段ゼロで一度だけ書き今の形の一括保存でも保つ()
         .is_none());
 }
 
+#[test]
+fn 今の形の開始は保ち新しい起点は旗付きのマストラだけに限る() {
+    let db = current_schema_memory().unwrap();
+    seed_sessions(&db);
+    for (route, memory) in [
+        (RunRoute::Mastra, false),
+        (RunRoute::Legacy, false),
+        (RunRoute::Legacy, true),
+    ] {
+        let input = run_start("m", "s", route, memory);
+        rejected(
+            runs::start_run_with_checkpoint(&db, &input, &initial(), "digest"),
+            "AGENT_RUN_CHECKPOINT_INVALID",
+        );
+        assert!(runs::get_run_status(&db, "m").unwrap().is_none());
+    }
+    let ordinary = json!({"v":1,"route":"legacy"});
+    let input = run_start("m", "s", RunRoute::Legacy, false);
+    runs::start_run_with_checkpoint(&db, &input, &ordinary, "digest").unwrap();
+    assert_eq!(
+        scalar::<i64>(&db, "SELECT checkpoint_step FROM agent_runs"),
+        1
+    );
+    assert_eq!(
+        scalar::<String>(&db, "SELECT checkpoint FROM agent_runs"),
+        ordinary.to_string()
+    );
+}
+
 fn save(db: &Database, id: &str, role: &str) -> Result<Value> {
     message_write(
         db,

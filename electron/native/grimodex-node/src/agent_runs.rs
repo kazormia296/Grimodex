@@ -758,7 +758,7 @@ impl RunStatusWire {
 #[serde(deny_unknown_fields)]
 struct EmptyPayload {}
 
-// serde の型エラーには入力本文が含まれ得る。新しい段操作では値を返さない。
+// serde の型エラーには入力本文が含まれ得る。段操作では値を返さない。
 fn step_payload<T: DeserializeOwned + Serialize>(payload: Value) -> anyhow::Result<T> {
     let input = T::deserialize(&payload)
         .ok()
@@ -803,7 +803,12 @@ impl Backend {
     /// Persist one Mastra step under the pinned workspace and its AgentRun owner.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_step_persist(&self, env: Env, payload: Value) -> Result<JsObject> {
-        self.agent_run_operation(env, payload, |db, owner, step| {
+        self.agent_run_operation(env, payload, |db, owner, input: Value| {
+            // 既存の owner 拒否と sourceBasis: null の扱いは変えない。
+            anyhow::ensure!(input.get("owner").is_none(), "unknown field `owner`");
+            let step = serde_json::from_value(input)
+                .ok()
+                .context("MASTRA_STEP_PAYLOAD_INVALID")?;
             db_runs::persist_mastra_step(db, &owner.id, step)
         })
     }
@@ -811,8 +816,8 @@ impl Backend {
     /// Read one Mastra step under the pinned workspace and its AgentRun owner.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_step_read(&self, env: Env, payload: Value) -> Result<JsObject> {
-        self.agent_run_operation(env, payload, |db, owner, step| {
-            db_runs::read_mastra_step(db, &owner.id, step)
+        self.agent_run_operation(env, payload, |db, owner, input| {
+            db_runs::read_mastra_step(db, &owner.id, step_payload(input)?)
         })
     }
 

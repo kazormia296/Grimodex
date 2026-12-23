@@ -143,6 +143,24 @@ fn 欄を閉じる起点区画読んだ項目と今の形() {
 }
 
 #[test]
+fn 壊れた行になる深さの引数や結果は保存しない() {
+    let db = started();
+    let deep = (0..124).fold(json!("private-deep"), |v, _| Value::Array(vec![v]));
+    let mut first = opening(1);
+    first["calls"][0]["args"]["deep"] = deep.clone();
+    let before = changes(&db);
+    rejected(open(&db, first), "MASTRA_STEP_BODY_INVALID");
+    assert_eq!(changes(&db), before);
+    open(&db, opening(1)).unwrap();
+    let mut result = filling(1);
+    result["result"] = deep;
+    let before = changes(&db);
+    rejected(fill(&db, result), "MASTRA_STEP_BODY_INVALID");
+    assert_eq!(changes(&db), before);
+    assert!(read_open(&db, 1).unwrap().is_some());
+}
+
+#[test]
 fn 上限ちょうどと一超過の引数と段と呼び出し() {
     for (limit, kind) in [
         (256 * 1024, "args"),

@@ -890,6 +890,14 @@ test("N-API: 型違いの拒否は依頼文・考え・結果を含まない固�
     ["memoryStepFill", { ...filling, exposure: "private-result" }],
     ["memoryStepClose", { ...stepKey, owner: "private-request" }],
     ["memoryStepOpenRead", { ...stepKey, stepNumber: "private-result" }],
+    ["memoryStepRead", { ...stepKey, stepNumber: "private-request" }],
+    [
+      "memoryStepPersist",
+      {
+        ...memoryStep,
+        calls: [{ ...memoryStep.calls[0], exposure: "private-result" }],
+      },
+    ],
   ]) {
     await assert.rejects(backend[method](payload), (error) => {
       assert.match(error.message, /MASTRA_STEP_PAYLOAD_INVALID/);
@@ -897,6 +905,23 @@ test("N-API: 型違いの拒否は依頼文・考え・結果を含まない固�
       return true;
     });
   }
+});
+
+test("N-API: 今の形の読みは format 2 のまま、新しい欄は一括保存できない", async (t) => {
+  const backend = await openWorkspace(t);
+  await backend.agentRunStart(memoryRun);
+  for (const payload of [
+    { ...memoryStep, response: opening.response },
+    { ...memoryStep, calls: [{ ...memoryStep.calls[0], exposure: [] }] },
+    { ...memoryStep, calls: [{ ...memoryStep.calls[0], state: "result" }] },
+  ]) {
+    await assert.rejects(backend.memoryStepPersist(payload), /MASTRA_STEP_/);
+  }
+  await backend.memoryStepPersist(memoryStep);
+  assert.equal(
+    await backend.memoryStepRead(stepKey),
+    JSON.stringify(memoryStep),
+  );
 });
 
 test("N-API: 別 process の持ち主は未完の段を読めない", async (t) => {

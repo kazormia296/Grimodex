@@ -276,6 +276,11 @@ fn start_checkpoint_with_routes(
             write(tx)?;
             return Ok(state);
         }
+        // 新形式の起点を通常の checkpoint として段 1 に保存させない。
+        ensure!(
+            checkpoint["format"] != mastra_steps::FORMAT,
+            "AGENT_RUN_CHECKPOINT_INVALID"
+        );
         let write =
             prepare_checkpoint_write(run.run_id, run.execution_owner, 1, checkpoint, digest)?;
         let state = start_run_in_tx(tx, run, routes)?;

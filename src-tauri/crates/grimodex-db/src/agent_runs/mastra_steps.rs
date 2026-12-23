@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
-const FORMAT: &str = "mastra-resume-1";
+pub(super) const FORMAT: &str = "mastra-resume-1";
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_PARTS_BYTES: usize = 8 * 1024 * 1024;
 const INVALID: &str = "MASTRA_CHECKPOINT_INVALID";
@@ -485,10 +485,11 @@ impl StoredParts {
     fn encode(&self) -> Result<String> {
         self.validate()?;
         let encoded = serde_json::to_string(self)?;
-        ensure!(
-            self.format == 2 || encoded.len() <= MAX_PARTS_BYTES,
-            "MASTRA_STEP_TOO_LARGE"
-        );
+        if self.format == 3 {
+            ensure!(encoded.len() <= MAX_PARTS_BYTES, "MASTRA_STEP_TOO_LARGE");
+            // 引数・結果が格納用の外枠を足した深さでも読み戻せることを確かめる。
+            serde_json::from_str::<Value>(&encoded).map_err(|_| anyhow::anyhow!(BODY))?;
+        }
         Ok(encoded)
     }
 
