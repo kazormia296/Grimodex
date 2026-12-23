@@ -12,7 +12,7 @@
 // E6: 新しい table・column・row の種類が増えていない（宣言と取消が書く table の集合が閉じている）。
 //
 // 実 Native の addon が要るので `vitest.electron-native.config.ts` だけが拾う。
-import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   mkdirSync,
@@ -37,6 +37,8 @@ import type {
 } from "../../src/features/editor/sceneMeta/bodyDeclaration/bodyDeclarationTypes.js";
 import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -137,29 +139,23 @@ const CONTROLS = [
 ];
 
 /** Rows of the workspace database, read in a separate process. */
-function queryRows<T = Record<string, unknown>>(
+async function queryRows<T = Record<string, unknown>>(
   workspacePath: string,
   sql: string,
-): T[] {
-  const script = `
-const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(process.argv[1], { readOnly: true });
-process.stdout.write(JSON.stringify(db.prepare(process.argv[2]).all(), (_k, v) => (typeof v === "bigint" ? String(v) : v)));
-db.close();
-`;
-  return JSON.parse(
-    execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        script,
-        path.join(workspacePath, "grimodex.db"),
-        sql,
-      ],
-      { encoding: "utf8", timeout: 30_000 },
-    ),
-  ) as T[];
+): Promise<T[]> {
+  const db = await openSqliteInChildProcess(
+    path.join(workspacePath, "grimodex.db"),
+    { readOnly: true },
+  );
+  try {
+    const rows = await db.prepare(sql).all();
+    // 従来どおり JSON の形を通す（BigInt は文字列）。
+    return JSON.parse(
+      JSON.stringify(rows, (_k, v) => (typeof v === "bigint" ? String(v) : v)),
+    ) as T[];
+  } finally {
+    await db.close();
+  }
 }
 
 interface Fixture {
@@ -444,13 +440,13 @@ const SCOPE_ROW_SQL = `SELECT version, source_token AS sourceToken, updated_at A
        FROM narrative_scene_scope_bindings
       WHERE project_id = '${PROJECT}' AND scene_id = '${SCENE}'`;
 
-function scopeRow(workspace: string): ScopeRow {
-  const [row] = queryRows<ScopeRow>(workspace, SCOPE_ROW_SQL);
+async function scopeRow(workspace: string): Promise<ScopeRow> {
+  const [row] = await queryRows<ScopeRow>(workspace, SCOPE_ROW_SQL);
   return row;
 }
 
-function declareArgs(workspace: string, requestId = unique("declare")) {
-  const row = scopeRow(workspace);
+async function declareArgs(workspace: string, requestId = unique("declare")) {
+  const row = await scopeRow(workspace);
   return {
     expectedWorkspacePath: workspace,
     payload: {
@@ -515,69 +511,87 @@ function okValue<T>(envelope: Envelope): T {
  * one child process and one read-only connection, so the number of launches
  * does not grow with the number of tables.
  */
-function snapshot(workspace: string) {
-  const script = `
-const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(process.argv[1], { readOnly: true });
-const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((row) => row.name);
-const counts = {};
-for (const table of tables) {
-  counts[table] = db.prepare('SELECT count(*) AS n FROM "' + table.replaceAll('"', '""') + '"').get().n;
-}
-const schema = db.prepare("SELECT name, sql FROM sqlite_master ORDER BY type, name").all();
-const scope = db.prepare(process.argv[2]).all();
-process.stdout.write(JSON.stringify({ counts, schema, scope }, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
-db.close();
-`;
-  const result = JSON.parse(
-    execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        script,
-        path.join(workspace, "grimodex.db"),
-        SCOPE_ROW_SQL,
-      ],
-      { encoding: "utf8", timeout: 30_000 },
-    ),
-  ) as {
-    counts: Record<string, number>;
-    schema: Array<{ name: string; sql: string | null }>;
-    scope: ScopeRow[];
-  };
-  return {
-    counts: result.counts,
-    schema: result.schema,
-    scope: result.scope[0],
-  };
+async function snapshot(workspace: string) {
+  const db = await openSqliteInChildProcess(
+    path.join(workspace, "grimodex.db"),
+    { readOnly: true },
+  );
+  try {
+    const tables = (
+      await db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .all()
+    ).map((row) => String(row.name));
+    const counts: Record<string, number> = {};
+    for (const table of tables) {
+      const [row] = await db
+        .prepare(
+          'SELECT count(*) AS n FROM "' + table.replaceAll('"', '""') + '"',
+        )
+        .all();
+      counts[table] = Number(row?.n);
+    }
+    const schema = await db
+      .prepare("SELECT name, sql FROM sqlite_master ORDER BY type, name")
+      .all();
+    const scope = await db.prepare(SCOPE_ROW_SQL).all();
+    const result = JSON.parse(
+      JSON.stringify({ counts, schema, scope }, (_k, v) =>
+        typeof v === "bigint" ? String(v) : v,
+      ),
+    ) as {
+      counts: Record<string, number>;
+      schema: Array<{ name: string; sql: string | null }>;
+      scope: ScopeRow[];
+    };
+    return {
+      counts: result.counts,
+      schema: result.schema,
+      scope: result.scope[0],
+    };
+  } finally {
+    await db.close();
+  }
 }
 
 /**
  * A digest of every row of every table (not only counts), read with a separate
  * read-only process. Two equal digests mean nothing in the database changed.
  */
-function dataDigest(workspace: string): string {
-  const script = `
-const { DatabaseSync } = require("node:sqlite");
-const { createHash } = require("node:crypto");
-const db = new DatabaseSync(process.argv[1], { readOnly: true });
-const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((row) => row.name);
-const hash = createHash("sha256");
-for (const table of tables) {
-  const rows = db.prepare('SELECT * FROM "' + table.replaceAll('"', '""') + '"').all()
-    .map((row) => JSON.stringify(row, (_k, v) => (typeof v === "bigint" ? String(v) : v)))
-    .sort();
-  hash.update(table + "\\n" + rows.join("\\n") + "\\n");
-}
-process.stdout.write(hash.digest("hex"));
-db.close();
-`;
-  return execFileSync(
-    process.execPath,
-    ["--no-warnings", "-e", script, path.join(workspace, "grimodex.db")],
-    { encoding: "utf8", timeout: 30_000 },
+async function dataDigest(workspace: string): Promise<string> {
+  const db = await openSqliteInChildProcess(
+    path.join(workspace, "grimodex.db"),
+    { readOnly: true },
   );
+  try {
+    const tables = (
+      await db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .all()
+    ).map((row) => String(row.name));
+    const hash = createHash("sha256");
+    for (const table of tables) {
+      const rows = (
+        await db
+          .prepare('SELECT * FROM "' + table.replaceAll('"', '""') + '"')
+          .all()
+      )
+        .map((row) =>
+          JSON.stringify(row, (_k, v) =>
+            typeof v === "bigint" ? String(v) : v,
+          ),
+        )
+        .sort();
+      hash.update(table + "\n" + rows.join("\n") + "\n");
+    }
+    return hash.digest("hex");
+  } finally {
+    await db.close();
+  }
 }
 
 beforeEach(() => {
@@ -611,13 +625,15 @@ describe("E1 a normal or packaged launch refuses the declaration entries before 
         const main = await launch(fixture, { restricted, ...launchOptions });
         expect(main.seamStarted).toBe(false);
         expect(readdirSync(fixture.userData)).toEqual([]);
-        const before = snapshot(fixture.workspace);
+        const before = await snapshot(fixture.workspace);
         expect(before.scope.json).toBeNull();
         expect(before.scope.token).toBeNull();
 
         // Declaration: no preview is made and no dialog is shown.
         expect(
-          failureOf(await main.invoke(DECLARE, declareArgs(fixture.workspace))),
+          failureOf(
+            await main.invoke(DECLARE, await declareArgs(fixture.workspace)),
+          ),
         ).toContain(GATE_CLOSED);
         // The state read is closed by the same gate, before the database.
         expect(
@@ -632,7 +648,7 @@ describe("E1 a normal or packaged launch refuses the declaration entries before 
         expect(mocks.showMessageBox).not.toHaveBeenCalled();
 
         // A renderer that supplies its own grant-shaped fields changes nothing.
-        const forged = declareArgs(fixture.workspace);
+        const forged = await declareArgs(fixture.workspace);
         Object.assign(forged, {
           grant: { grantId: "g", senderId: 7, windowId: 11 },
           grantId: "g",
@@ -644,7 +660,7 @@ describe("E1 a normal or packaged launch refuses the declaration entries before 
         expect(mocks.showMessageBox).not.toHaveBeenCalled();
 
         // Nothing was written, created or stored.
-        expect(snapshot(fixture.workspace)).toEqual(before);
+        expect(await snapshot(fixture.workspace)).toEqual(before);
         await main.shutdown();
       });
     }
@@ -657,23 +673,23 @@ describe("E2 / E3 the seam-enabled launch declares and revokes through the real 
       const fixture = await newFixture("e2");
       const first = await launch(fixture, { restricted, seam: {} });
       expect(first.seamStarted).toBe(true);
-      const before = snapshot(fixture.workspace);
+      const before = await snapshot(fixture.workspace);
       expect(before.scope.marker).toBe("explicit");
 
       // E3 (nothing to revoke): no grant, no write.
       expect(
         okValue(await first.invoke(REVOKE, revokeArgs(fixture.workspace, "t"))),
       ).toEqual({ outcome: "no-declaration" });
-      expect(snapshot(fixture.workspace)).toEqual(before);
+      expect(await snapshot(fixture.workspace)).toEqual(before);
 
       // E2: the declaration goes through preview, the seam's confirmation,
       // issue, consume and the writer. The product's dialog is never shown.
-      const request = declareArgs(fixture.workspace);
+      const request = await declareArgs(fixture.workspace);
       expect(okValue(await first.invoke(DECLARE, request))).toEqual({
         outcome: "declared",
       });
       expect(mocks.showMessageBox).not.toHaveBeenCalled();
-      const declared = snapshot(fixture.workspace);
+      const declared = await snapshot(fixture.workspace);
       expect(declared.scope.json).not.toBeNull();
       expect(declared.scope.token).not.toBeNull();
       expect(declared.scope.json).not.toContain(BODY);
@@ -706,7 +722,7 @@ describe("E2 / E3 the seam-enabled launch declares and revokes through the real 
       ).toEqual([]);
       expect(changed).toContain("idempotency_requests");
       expect(changed).toContain("narrative_change_events");
-      const domains = queryRows<{ domain: string }>(
+      const domains = await queryRows<{ domain: string }>(
         fixture.workspace,
         "SELECT DISTINCT domain FROM idempotency_requests WHERE domain LIKE 'scene_body_declaration_%'",
       );
@@ -728,14 +744,14 @@ describe("E2 / E3 the seam-enabled launch declares and revokes through the real 
       expect(failureOf(await first.invoke(DECLARE, request))).toContain(
         "NEX_BODY_DECLARATION_REFUSED:",
       );
-      expect(snapshot(fixture.workspace).scope).toEqual(declared.scope);
+      expect((await snapshot(fixture.workspace)).scope).toEqual(declared.scope);
       first.exit();
 
       // A restart without the seam: the declaration is still there and the
       // gate is closed again (nothing, not even a revoke, runs).
       const restarted = await launch(fixture, { restricted, seam: "none" });
       expect(restarted.gate.restricted).toBe(restricted);
-      expect(snapshot(fixture.workspace).scope).toEqual(declared.scope);
+      expect((await snapshot(fixture.workspace)).scope).toEqual(declared.scope);
       expect(
         failureOf(
           await restarted.invoke(
@@ -744,7 +760,7 @@ describe("E2 / E3 the seam-enabled launch declares and revokes through the real 
           ),
         ),
       ).toContain(GATE_CLOSED);
-      expect(snapshot(fixture.workspace).scope).toEqual(declared.scope);
+      expect((await snapshot(fixture.workspace)).scope).toEqual(declared.scope);
       restarted.exit();
 
       // A restart with a new seam launch: revoke works without any grant and
@@ -758,7 +774,7 @@ describe("E2 / E3 the seam-enabled launch declares and revokes through the real 
           ),
         ),
       ).toEqual({ outcome: "declaration-changed" });
-      expect(snapshot(fixture.workspace).scope).toEqual(declared.scope);
+      expect((await snapshot(fixture.workspace)).scope).toEqual(declared.scope);
       expect(
         okValue(
           await evaluated.invoke(
@@ -767,7 +783,7 @@ describe("E2 / E3 the seam-enabled launch declares and revokes through the real 
           ),
         ),
       ).toEqual({ outcome: "revoked" });
-      const revoked = snapshot(fixture.workspace);
+      const revoked = await snapshot(fixture.workspace);
       expect(revoked.scope.json).toBeNull();
       expect(revoked.scope.token).toBeNull();
       for (const key of [
@@ -780,7 +796,7 @@ describe("E2 / E3 the seam-enabled launch declares and revokes through the real 
       }
       expect(revoked.schema).toEqual(before.schema);
       // Nothing left to revoke: nothing is written.
-      const afterRevoke = snapshot(fixture.workspace);
+      const afterRevoke = await snapshot(fixture.workspace);
       expect(
         okValue(
           await evaluated.invoke(
@@ -789,7 +805,7 @@ describe("E2 / E3 the seam-enabled launch declares and revokes through the real 
           ),
         ),
       ).toEqual({ outcome: "no-declaration" });
-      expect(snapshot(fixture.workspace)).toEqual(afterRevoke);
+      expect(await snapshot(fixture.workspace)).toEqual(afterRevoke);
       expect(mocks.showMessageBox).not.toHaveBeenCalled();
       await evaluated.shutdown();
     });
@@ -804,24 +820,26 @@ describe("N-13 the state read follows a declaration through the real router", ()
       // A state read writes nothing: every row of every table is the same
       // before and after it (the digest is taken by a separate process).
       const readState = async (): Promise<StateAnswer> => {
-        const digest = dataDigest(fixture.workspace);
+        const digest = await dataDigest(fixture.workspace);
         const answer = okValue<StateAnswer>(
           await main.invoke(STATE, stateArgs(fixture.workspace)),
         );
-        expect(dataDigest(fixture.workspace)).toBe(digest);
+        expect(await dataDigest(fixture.workspace)).toBe(digest);
         return answer;
       };
       const none = await readState();
       expect(none.state).toEqual({ kind: "none", blocker: null });
       expect(none.declarationToken).toBeNull();
-      const row = scopeRow(fixture.workspace);
+      const row = await scopeRow(fixture.workspace);
       expect(none.occ).toEqual({
         scopeVersion: row.version,
         scopeToken: row.sourceToken,
       });
 
       expect(
-        okValue(await main.invoke(DECLARE, declareArgs(fixture.workspace))),
+        okValue(
+          await main.invoke(DECLARE, await declareArgs(fixture.workspace)),
+        ),
       ).toEqual({ outcome: "declared" });
       const declared = await readState();
       expect(declared.state).toEqual({
@@ -830,14 +848,16 @@ describe("N-13 the state read follows a declaration through the real router", ()
         expiredBy: [],
         blocker: null,
       });
-      expect(declared.declarationToken).toBe(scopeRow(fixture.workspace).token);
+      expect(declared.declarationToken).toBe(
+        (await scopeRow(fixture.workspace)).token,
+      );
       const wire = JSON.stringify(declared);
       for (const secret of [BODY, TITLE, SCENE, PROJECT]) {
         expect(wire).not.toContain(secret);
       }
 
       // The body is saved: still declared, no longer in effect.
-      const [{ version }] = queryRows<{ version: number }>(
+      const [{ version }] = await queryRows<{ version: number }>(
         fixture.workspace,
         `SELECT version FROM tree_nodes WHERE id = '${SCENE}'`,
       );
@@ -1079,10 +1099,12 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
     };
   }
 
-  const bodyOf = (workspace: string) =>
-    queryRows<{ content: string }>(
-      workspace,
-      `SELECT content FROM tree_nodes WHERE id = '${SCENE}'`,
+  const bodyOf = async (workspace: string) =>
+    (
+      await queryRows<{ content: string }>(
+        workspace,
+        `SELECT content FROM tree_nodes WHERE id = '${SCENE}'`,
+      )
     )[0]!.content;
 
   afterAll(() => {
@@ -1126,7 +1148,7 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
       expect((await renderer.read()).state.kind).toBe("none");
       const text = "Saved while the dialog is open.";
       await renderer.saveBody(text);
-      expect(bodyOf(fixture.workspace)).toContain(text);
+      expect(await bodyOf(fixture.workspace)).toContain(text);
       expect(await peek(declaring)).toBe(PENDING);
 
       // W2: a second confirmation is refused at once; no second dialog.
@@ -1140,9 +1162,9 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
       // the one they confirmed, so Native refuses and nothing is declared.
       dialog.press(1);
       expect(await declaring).toEqual({ ok: false, code: "grant-failed" });
-      expect(scopeRow(fixture.workspace).json).toBeNull();
+      expect((await scopeRow(fixture.workspace)).json).toBeNull();
       expect((await renderer.read()).state.kind).toBe("none");
-      expect(bodyOf(fixture.workspace)).toContain(text);
+      expect(await bodyOf(fixture.workspace)).toContain(text);
       await main.shutdown();
     });
 
@@ -1161,7 +1183,7 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
         expiredBy: [],
         blocker: null,
       });
-      expect(scopeRow(fixture.workspace).json).not.toBeNull();
+      expect((await scopeRow(fixture.workspace)).json).not.toBeNull();
       await main.shutdown();
     });
 
@@ -1211,13 +1233,13 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
 
     it(`${label}: W4 Cancel, the 60 s limit and closing the window each end the wait with nothing written and free the next declaration`, async () => {
       const { fixture, main, dialogs, renderer } = await start("dl-c");
-      const digest = dataDigest(fixture.workspace);
+      const digest = await dataDigest(fixture.workspace);
       // Cancel.
       const cancelled = renderer.declare();
       await until(() => dialogs.shown.length === 1, "the first dialog");
       dialogs.shown[0]!.press(0);
       expect(await cancelled).toEqual({ ok: false, code: "grant-cancelled" });
-      expect(dataDigest(fixture.workspace)).toBe(digest);
+      expect(await dataDigest(fixture.workspace)).toBe(digest);
 
       // The 60 s limit (Native's `expiresInMs`; Main's timer aborts the dialog).
       // Only timers are faked; Native and the queue's promises are real.
@@ -1234,7 +1256,7 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
       } finally {
         vi.useRealTimers();
       }
-      expect(dataDigest(fixture.workspace)).toBe(digest);
+      expect(await dataDigest(fixture.workspace)).toBe(digest);
 
       // The window is closed while the dialog is open.
       const closing = renderer.declare();
@@ -1242,7 +1264,7 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
       main.window.emit("closed");
       expect(await closing).toEqual({ ok: false, code: "grant-revoked" });
       expect(dialogs.shown[2]!.options.signal!.aborted).toBe(true);
-      expect(dataDigest(fixture.workspace)).toBe(digest);
+      expect(await dataDigest(fixture.workspace)).toBe(digest);
 
       // Nothing is left held: the next declaration opens a dialog and is approved.
       const next = renderer.declare();
