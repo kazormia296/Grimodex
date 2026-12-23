@@ -473,7 +473,7 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
     });
     const notified = vi.spyOn(toast, "error");
     await useChatStore.getState().sendMessage("依頼");
-    // 会話の保存は遅れて届くことがあるので、短く待ってから 0 件を見る。
+    // 保存の呼出しは非同期なので、20ms 置いてから件数を調べる。
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(m.write).toHaveBeenCalledOnce();
     return { sent, notified };
