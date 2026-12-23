@@ -2202,6 +2202,13 @@ mod tests {
 
     #[cfg(feature = "semantic-embedding")]
     #[test]
+    fn memory_embed_error_display_is_a_fixed_word() {
+        let error = MemoryEmbeddingError::Inference("failed to load /models/test.onnx".into());
+        assert_eq!(error.to_string(), "MEMORY_EMBED_INFERENCE_FAILED");
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
     fn memory_embedding_returns_vectors_or_typed_missing_model_error() {
         let runtime = runtime(Arc::new(RecordingEvents::default()));
         let result = runtime.memory_embed_texts("ja", &["試験文".to_string()]);

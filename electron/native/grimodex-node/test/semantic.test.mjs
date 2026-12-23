@@ -98,8 +98,8 @@ test("memoryEmbedTexts checks the scoped durable audit before loading a model", 
     1,
   );
   assert.equal(
-    concurrent.filter(({ reason }) =>
-      /already has a memory embedding dispatch claim/.test(String(reason)),
+    concurrent.filter(
+      ({ reason }) => reason.message === "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
     ).length,
     1,
   );
@@ -114,7 +114,40 @@ test("memoryEmbedTexts checks the scoped durable audit before loading a model", 
       },
     ],
   );
-  await assert.rejects(embed(), /execution already has a terminal event/);
+  await assert.rejects(embed(), {
+    message: "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+  });
+});
+
+test("memory_embed_failures_are_fixed_words", async (t) => {
+  const { root, backend, cleanup } = makeFixture("memory-words");
+  t.after(cleanup);
+  const audit = {
+    expectedWorkspacePath: join(root, "workspace"),
+    projectId: "default-project",
+    executionId: "memory-embedding-test",
+    operationId: "memory-embedding-turn",
+    parentExecutionId: null,
+  };
+  const embed = (context) => backend.memoryEmbedTexts("ja", ["本文"], context);
+  await assert.rejects(backend.memoryEmbedTexts("ja", Array(65).fill("本文")), {
+    message: "MEMORY_EMBED_INVALID_INPUT",
+  });
+  await assert.rejects(embed(), { message: "MEMORY_EMBED_AUDIT_REQUIRED" });
+  await assert.rejects(embed({}), { message: "MEMORY_EMBED_INVALID_AUDIT" });
+  await assert.rejects(embed(audit), { message: "No workspace is open" });
+
+  await backend.openWorkspace(audit.expectedWorkspacePath);
+  await assert.rejects(embed(audit), {
+    message: "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+  });
+  await assert.rejects(embed({ ...audit, expectedWorkspacePath: root }), {
+    message: "SEMANTIC_INDEX_WORKSPACE_CHANGED",
+  });
+  await assert.rejects(
+    embed({ ...audit, expectedWorkspacePath: join(root, "missing") }),
+    { message: "MEMORY_EMBED_INFERENCE_FAILED" },
+  );
 });
 
 function makeFixture(label) {
