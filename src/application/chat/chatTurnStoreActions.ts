@@ -947,7 +947,7 @@ export function createChatTurnStoreActions(
           const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
           let parentInputTokenDrift = createInputTokenDriftTotals();
           const agentTextBatcher = createAgentTextBatcher((text) => {
-            if (!isCurrentTurn() || sendControl.aborted) return;
+            if (!isCurrentTurn() || authorStop.dropsPendingText()) return;
             set((s) => {
               const msgs = [...s.messages];
               const index = msgs.findIndex(
