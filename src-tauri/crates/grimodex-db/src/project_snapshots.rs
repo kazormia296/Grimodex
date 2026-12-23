@@ -2815,8 +2815,9 @@ fn same_restore_content(table: SnapshotRestoreTable, live: &RawRow, insert: &Raw
     })
 }
 
-/// The attribution rows of each scene, entry or snippet, without their null
-/// columns so that a column absent from a snapshot row equals a stored NULL.
+/// The attribution rows of each scene, entry or snippet. Null columns are left
+/// out so that a column absent from a snapshot row equals a stored NULL, and so
+/// is the surrogate id, which every save assigns again.
 type RestoreSpans = HashMap<String, Vec<String>>;
 
 fn restore_spans<'a>(
@@ -2835,7 +2836,7 @@ fn restore_spans<'a>(
         };
         let stored = row
             .iter()
-            .filter(|(_, value)| !value.is_null())
+            .filter(|(name, value)| *name != "id" && !value.is_null())
             .collect::<BTreeMap<_, _>>();
         spans
             .entry(owner.to_owned())

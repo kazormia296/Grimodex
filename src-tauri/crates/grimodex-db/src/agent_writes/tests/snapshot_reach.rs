@@ -137,15 +137,20 @@ impl<'a> Run<'a> {
 
     fn restore(&self, target: &Saved) {
         let before = self.root();
+        let spans_before = self.spans();
         let applied = self.restore_scope(target, RestoreScope::Codex);
         let root = self.root();
-        // 内容が変わる行の版は進み、版は下がらない。
+        // 内容か出典の印が変わる行の版は進み、変わらない行の版は同じ。
         let version = before["version"].as_i64().unwrap();
-        if ["content", "summary", "name"].iter().any(|field| before[*field] != target.root[*field]) {
+        let changed = ["content", "summary", "name"].iter().any(|field| before[*field] != target.root[*field])
+            || spans_before != target.spans
+            // 控えに無い列は、復元で空になる。
+            || !before["sourceChatMessageId"].is_null();
+        if changed {
             assert!(applied);
             assert!(self.version() > version, "{} <= {version}", self.version());
         } else {
-            assert!(self.version() >= version, "{} < {version}", self.version());
+            assert_eq!(self.version(), version);
         }
         for field in ["id", "projectId", "content", "summary", "name"] {
             assert_eq!(root[field], target.root[field], "{field}");

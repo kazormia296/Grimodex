@@ -1337,9 +1337,6 @@ fn undo_of_a_snippet_create_is_refused_after_a_restore() {
     assert!(restored > result, "restored={restored}, undo={error:#}");
 }
 
-// tests/snapshot_restore_row_version_floor.rs の末尾に追記する。
-// 追加の use は不要（domain_writes・snippet_writes・from_value・json・Body・Codex・Snippet は既存の use で足りる）。
-// 追加する helper（location_of・tree_undo_term・snippet_undo_term）は既存の fn 名と重ならない。
 
 fn location_of(db: &Database, id: &str) -> Option<String> {
     get(db, "SELECT location_id FROM tree_nodes WHERE id=?", [id])
@@ -1516,4 +1513,24 @@ fn restoring_only_entry_attribution_advances_the_version_and_is_recorded() {
 #[test]
 fn restoring_only_snippet_attribution_advances_the_version_and_is_recorded() {
     attribution_only_difference(SNIP, "snippet_id", Snippet);
+}
+
+// 印の中身が同じなら、行の id が違っても版を進めない。
+#[test]
+fn restoring_the_same_attribution_under_another_id_keeps_the_version() {
+    let db = database();
+    entry(&db, "R");
+    sql(
+        &db,
+        "INSERT INTO authorship_spans(id,codex_entry_id,from_pos,to_pos,source)
+         VALUES ('a','R',0,1,'ai')",
+        [],
+    );
+    snapshot(&db);
+    sql(&db, "UPDATE authorship_spans SET id='b'", []);
+    let before = stamp(&db, ENTRY, "R");
+    let count = markers(&db);
+    assert!(restore(&db, &[Codex]).unwrap());
+    assert_eq!(stamp(&db, ENTRY, "R"), before);
+    assert_eq!(markers(&db), count);
 }
