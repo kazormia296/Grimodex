@@ -58,18 +58,14 @@ function importsPathValue(file: string, source: string) {
 }
 
 it("添付の型だけの参照と値の読込みを区別する", () => {
-  expect(
-    importsPathValue("a.ts", 'import type { A } from "./relationPath/a"'),
-  ).toBe(false);
-  expect(
-    importsPathValue("a.ts", 'import { type A } from "./relationPath/a"'),
-  ).toBe(false);
-  expect(importsPathValue("a.ts", 'import { A } from "./relationPath/a"')).toBe(
-    true,
-  );
-  expect(importsPathValue("a.ts", 'void import("./relationPath/a")')).toBe(
-    true,
-  );
+  // 仮の読込み先は組み立てる（試験の対象を探す走査に、実在の読込みと読ませない）。
+  const specifier = JSON.stringify(["", "relationPath", "a"].join("/"));
+  const check = (head: string, tail = "") =>
+    importsPathValue("a.ts", head + specifier + tail);
+  expect(check("import type { A } from ")).toBe(false);
+  expect(check("import { type A } from ")).toBe(false);
+  expect(check("import { A } from ")).toBe(true);
+  expect(check("void import(", ")")).toBe(true);
 });
 
 it("添付を作って指定する呼び手を識別する", () => {
