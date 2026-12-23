@@ -20,6 +20,8 @@ import {
 import type { AiAuditExecutionHandle } from "@/features/ai-audit/types";
 import { debugLog } from "@/lib/debugLog";
 import { invoke, listen } from "@/lib/tauri";
+import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
+import { AI_REQUEST_STOPPED_BY_USER } from "@/../electron/shared/aiRequestStop";
 import type { ThinkingParams } from "./agent/modelLimits";
 import {
   chatAuditRouteCoverage,
@@ -470,7 +472,7 @@ export async function runStoppableAgentSend<T>(
     if (
       signal?.aborted &&
       error instanceof Error &&
-      error.message === "AI_REQUEST_STOPPED_BY_USER"
+      error.message === AI_REQUEST_STOPPED_BY_USER
     ) {
       const receipt = await aborting;
       await cancelAiAuditExecution(audit, {
@@ -482,9 +484,15 @@ export async function runStoppableAgentSend<T>(
           providerAbortReceiptObserved: false,
         },
       });
-    } else {
-      await failAiAuditExecution(audit, { error: auditErrorSnapshot(error) });
+      // 利用者の停止の拒否は名前も code も持たない（IPC では UNKNOWN）。読みの失敗の
+      // 記録が停止として読めるよう、停止の印を付けて投げ直す。message・name・原因は保つ。
+      throw Object.assign(new Error(error.message), {
+        name: error.name,
+        code: AGENT_TOOL_STOP_CODE,
+        cause: error,
+      });
     }
+    await failAiAuditExecution(audit, { error: auditErrorSnapshot(error) });
     throw error;
   } finally {
     signal?.removeEventListener("abort", requestAbort);

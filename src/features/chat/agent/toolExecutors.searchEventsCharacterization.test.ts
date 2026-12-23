@@ -95,7 +95,7 @@ vi.mock("@/features/agent-writes/snippet", () => ({}));
 vi.mock("@/features/agent-writes/foreshadow", () => ({}));
 vi.mock("@/features/agent-writes/event", () => ({}));
 
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import { debugLog } from "@/lib/debugLog";
 import type { ChatTurnToolScope } from "./chatTurnToolScope";
 import { executeTool } from "./toolExecutors";
 
@@ -476,10 +476,14 @@ describe("dense の握り", () => {
         expect(result.content).toEqual([]);
         expect(result.summary).toBe("0 events found");
         expect(warn).toHaveBeenCalledTimes(1);
+        const kind = failure instanceof Error ? "Error" : "unknown";
         expect(warn).toHaveBeenCalledWith(
-          "search_events",
-          "dense events search failed (empty fallback)",
-          errorDetail(failure),
+          "ChatAgent",
+          `read_failed tool=search_events kind=${kind}`,
+          {
+            sensitivity: "safe",
+            fields: { tool: "search_events", code: "read_failed", kind },
+          },
         );
         expect(h.log).toEqual([
           "dense",
