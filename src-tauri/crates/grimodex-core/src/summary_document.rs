@@ -46,6 +46,11 @@ pub fn summary_plain_opt(value: Option<&str>) -> Option<String> {
     value.map(summary_plain)
 }
 
+pub fn is_readable_stored_summary(value: Option<&str>) -> bool {
+    let _ = value;
+    true
+}
+
 pub fn summary_doc_from_plain(plain: &str) -> String {
     doc_from_plain(plain, None)
 }
@@ -385,6 +390,46 @@ mod tests {
             "../tests/fixtures/summary_document_cases.json"
         ))
         .expect("valid summary document fixture")
+    }
+
+    #[derive(Deserialize)]
+    struct ReadSafetyCase {
+        name: String,
+        stored: Option<String>,
+        readable: bool,
+    }
+
+    fn read_safety_cases() -> Vec<ReadSafetyCase> {
+        #[derive(Deserialize)]
+        struct Fixture {
+            cases: Vec<ReadSafetyCase>,
+        }
+        serde_json::from_str::<Fixture>(include_str!("../tests/fixtures/summary_read_safety.json"))
+            .expect("valid summary read safety fixture")
+            .cases
+    }
+
+    #[test]
+    fn summary_read_safety_matches_expected_readability() {
+        let failures: Vec<_> = read_safety_cases()
+            .into_iter()
+            .filter(|case| is_readable_stored_summary(case.stored.as_deref()) != case.readable)
+            .map(|case| case.name)
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join(", "));
+    }
+
+    #[test]
+    fn summary_read_safety_covers_readable_and_required_unreadable_cases() {
+        let cases = read_safety_cases();
+        assert!(cases.iter().filter(|case| case.readable).count() >= 10);
+        for i in 1..=23 {
+            let name = format!("U{i}");
+            assert!(
+                cases.iter().any(|c| c.name == name && !c.readable),
+                "{name}"
+            );
+        }
     }
 
     #[test]
