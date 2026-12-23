@@ -215,17 +215,17 @@ afterEach(() => {
 });
 
 describe("executeTool — main authorization for protected writes", () => {
-  it("the legacy loop dispatches only the tool call named by the main grant", async () => {
+  async function expectGrantedWrite(toolCallId: string) {
     const name = "create_snippet";
     const sendToLLM = vi
       .fn<AgentLoopOptions["sendToLLM"]>()
       .mockResolvedValueOnce({
         blocks: [
           { type: "tool_use", id: "first", name, input: { title: "Skipped" } },
-          { type: "tool_use", id: "second", name, input: { title: "Kept" } },
+          { type: "tool_use", id: toolCallId, name, input: { title: "Kept" } },
         ],
         stopReason: "tool_use",
-        agentAuthorityCapabilities: { second: mainGrant },
+        agentAuthorityCapabilities: { [toolCallId]: mainGrant },
       })
       .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
     mockAgentCreateSnippet
@@ -248,7 +248,7 @@ describe("executeTool — main authorization for protected writes", () => {
       expect.objectContaining({ title: "Kept" }),
       mainGrant.chatMessageId,
       expect.objectContaining({
-        toolCallId: "second",
+        toolCallId,
         agentAuthorityCapability: mainGrant.capability,
       }),
     );
@@ -258,7 +258,14 @@ describe("executeTool — main authorization for protected writes", () => {
       content: "Error: Tool execution requires authorization.",
       isError: true,
     });
-  });
+  }
+
+  it("the legacy loop dispatches only the tool call named by the main grant", () =>
+    expectGrantedWrite("second"));
+
+  it("画面のループは許可の付いた呼出し ID __proto__ だけを書込みに渡す", () =>
+    expectGrantedWrite("__proto__"));
+
   const protectedTools = AGENT_TOOL_MANIFEST.filter(
     ({ effect }) => effect === "mutate" || effect === "destructive",
   );
@@ -343,6 +350,39 @@ describe("executeTool — propose_scene_body staging", () => {
     expect(mockInvoke).not.toHaveBeenCalled();
     expect(result.error).toBeUndefined();
   });
+
+  it.each([
+    ["replace", "append"],
+    [undefined, "append"],
+    ["other", "append"],
+    ["insert", "insert"],
+  ] as const)(
+    "本文の提案の種類は追記と挿入だけを送る（%s）",
+    async (mode, expected) => {
+      mockAgentProposeSceneBody.mockClear().mockResolvedValue({
+        stagingId: "stage-1",
+        sceneId: "scene-1",
+        status: "proposed",
+      });
+      const result = await executeTool("propose_scene_body", "call-proposal", {
+        sceneId: "scene-1",
+        text: "New prose",
+        ...(mode !== undefined && { mode }),
+        replaceFrom: 1,
+        replaceTo: 3,
+      });
+      expect(result.error).toBeUndefined();
+      expect(mockAgentProposeSceneBody).toHaveBeenCalledOnce();
+      for (const proposal of [
+        mockAgentProposeSceneBody.mock.calls[0]![0],
+        useProseStagingStore.getState().pending,
+      ]) {
+        expect(proposal.mode).toBe(expected);
+        expect(proposal.replaceFrom).toBeUndefined();
+        expect(proposal.replaceTo).toBeUndefined();
+      }
+    },
+  );
 
   it("passes no requestId to the proposal writer without a grant", async () => {
     mockAgentProposeSceneBody.mockClear().mockResolvedValue({

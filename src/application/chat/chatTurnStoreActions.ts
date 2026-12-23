@@ -41,6 +41,7 @@ import {
   resolveResearchTransportOverride,
 } from "./chatAgentToolHandlers";
 import {
+  stopTurnForAuthorityChange,
   isCapturedProjectCurrent,
   type isCapturedWorkspaceCurrent,
 } from "./chatSessionAuthority";
@@ -362,8 +363,7 @@ export function createChatTurnStoreActions(
           // Emit the specific user-facing reason once at the transport boundary.
           blockIfPolicyOff("chat");
           blockIfUnlicensed();
-          sendControl.aborted = true;
-          throw new Error("chat turn authority changed");
+          throw stopTurnForAuthorityChange(sendControl);
         }
       };
       const removeOwnedTurnMessages = (): void => {
