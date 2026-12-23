@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { computeInputHash } from "./canonicalize";
 import { readExposureInputs } from "./consistencyExposureRead";
@@ -8,16 +9,25 @@ import {
   CONSISTENCY_PROMPT_VERSION,
 } from "./consistencyPayloadBuilder";
 
+vi.mock(import("./canonicalize"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, computeInputHash: vi.fn(actual.computeInputHash) };
+});
+vi.mock(import("@/features/codex/context/resolveCodexContextsForAi"), {
+  spy: true,
+});
 vi.mock(import("./consistencyExposureRead"), async (importOriginal) => ({
   ...(await importOriginal()),
   readExposureInputs: vi.fn(),
 }));
 const read = vi.mocked(readExposureInputs);
-const nodes = [
+const initialNodes = [
   makeNodeData({ id: "folder", nodeType: "folder" }),
   makeNodeData({ id: "s1", parentId: "folder", sortOrder: "s1" }),
   makeNodeData({ id: "s2", parentId: "folder", sortOrder: "s2" }),
 ];
+let nodes = initialNodes;
+let resolutionMode = "reading";
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => ({ nodes }) },
 }));
@@ -25,7 +35,7 @@ vi.mock("@/features/codex/phaseStore", () => ({
   usePhaseStore: {
     getState: () => ({
       sceneTimeIndex: buildSceneTimeIndex(nodes),
-      resolutionMode: "reading",
+      resolutionMode,
     }),
   },
 }));
@@ -38,6 +48,15 @@ const entries = ["a", "b"].map((id) => ({
   content: "{}",
   contextMode: "always",
 }));
+let candidates = entries;
+let details: {
+  entryId: string;
+  definitionId: string;
+  name: string;
+  value: string | null;
+  fieldType: string;
+}[] = [];
+let phaseOnly = false;
 const select = vi.hoisted(() =>
   vi.fn((fields?: object) => ({
     from() {
@@ -49,13 +68,27 @@ const select = vi.hoisted(() =>
     leftJoin() {
       return this;
     },
-    where: async () => (fields ? [] : entries),
+    where: async () =>
+      !fields ? candidates : "definitionId" in fields ? details : [],
   })),
 );
 vi.mock("@/db/client", () => ({ db: { select } }));
 vi.mock("@/features/codex/phaseApi", () => ({
-  listPhasesByEntryIds: async () => [],
-  listDetailOverridesByPhaseIds: async () => [],
+  listPhasesByEntryIds: async () =>
+    phaseOnly
+      ? [
+          {
+            id: "ph1",
+            entryId: "a",
+            anchorNodeId: "s1",
+            contextModeOverride: "always",
+            summaryOverride: null,
+            contentOverride: null,
+          },
+        ]
+      : [],
+  listDetailOverridesByPhaseIds: async () =>
+    phaseOnly ? [{ phaseId: "ph1", definitionId: "d", value: "青" }] : [],
 }));
 
 function inputs({
@@ -79,6 +112,8 @@ function inputs({
       ["s2", null, "scene", "s2", null, null],
     ],
     resolutionMode: mode,
+    includedDefinitions: new Set<string>(),
+    detailOwners: [] as { entryId: string; definitionId: string }[],
   };
 }
 
@@ -91,11 +126,51 @@ const payload = entries.map(({ id, name, type, summary }) => ({
   detail_values: [],
 }));
 const build = () => buildMultiPayload("p", "project", null, "model");
+const fixedHash = (codex: unknown[]) =>
+  computeInputHash({
+    promptVersion: CONSISTENCY_PROMPT_VERSION,
+    model: "model",
+    effectType: "consistency",
+    codex: [codex, codex],
+    scene: "|",
+    scope: "project:all",
+  });
+
+async function checkFiltered(
+  base: ReturnType<typeof inputs>,
+  now: ReturnType<typeof inputs>,
+  kept: unknown[],
+  count: number,
+) {
+  const original = await fixedHash(kept);
+  const hashes = [];
+  for (let i = 0; i < 2; i++) {
+    read.mockResolvedValueOnce(base).mockResolvedValueOnce(now);
+    const { scenes, excludedCount, inputHash } = await build();
+    expect(scenes.map((s) => s.codex_payload_json)).toEqual([
+      JSON.stringify(kept),
+      JSON.stringify(kept),
+    ]);
+    expect(excludedCount).toBe(count);
+    expect(computeInputHash).toHaveBeenLastCalledWith(
+      expect.objectContaining({ codex: [kept, kept] }),
+    );
+    expect(inputHash).not.toBe(original);
+    hashes.push(inputHash);
+  }
+  expect(hashes[0]).not.toBe(hashes[1]);
+}
 
 describe("章と作品の校閲の公開指定", () => {
   beforeEach(() => {
+    nodes = initialNodes;
+    resolutionMode = "reading";
+    candidates = entries;
+    details = [];
+    phaseOnly = false;
     read.mockReset();
     select.mockClear();
+    vi.mocked(resolveCodexContextsForAi).mockClear();
   });
 
   it.each([
@@ -106,28 +181,101 @@ describe("章と作品の校閲の公開指定", () => {
   ] as const)(
     "%sの変更を全場面と入力鍵に反映する",
     async (_, change, count) => {
-      read
-        .mockResolvedValueOnce(inputs())
-        .mockResolvedValueOnce(inputs(change));
-      const { scenes, excludedCount, inputHash } = await build();
-      const kept = [payload[1]];
-      expect(scenes.map((s) => s.codex_payload_json)).toEqual([
-        JSON.stringify(kept),
-        JSON.stringify(kept),
-      ]);
-      expect(excludedCount).toBe(count);
-      expect(inputHash).toBe(
-        await computeInputHash({
-          promptVersion: CONSISTENCY_PROMPT_VERSION,
-          model: "model",
-          effectType: "consistency",
-          codex: [kept, kept],
-          scene: "|",
-          scope: "project:all",
-        }),
-      );
+      await checkFiltered(inputs(), inputs(change), [payload[1]], count);
     },
   );
+
+  it("基準を読んだ後の木と Phase 設定を組み立てに使う", async () => {
+    read
+      .mockImplementationOnce(async () => {
+        nodes = [makeNodeData({ id: "s3" })];
+        resolutionMode = "story";
+        return inputs();
+      })
+      .mockResolvedValue(inputs());
+    expect((await build()).scenes.map((s) => s.scene_id)).toEqual(["s3"]);
+    const [{ sceneTimeIndex, resolutionMode: mode }] = vi.mocked(
+      resolveCodexContextsForAi,
+    ).mock.calls[0];
+    expect([...sceneTimeIndex.readingOrder.keys()]).toEqual(["s3"]);
+    expect(mode).toBe("story");
+  });
+
+  it.each([true, false])(
+    "参照先の変更を全場面と鍵に反映する（項目の選定: %s）",
+    async (selected) => {
+      const base = inputs();
+      const now = inputs({ contextMode: "hidden" });
+      if (!selected) {
+        candidates = [{ ...entries[0], contextMode: "mentioned" }, entries[1]];
+        base.entries.get("a")!.contextMode = "mentioned";
+      }
+      details = ["a", "文字", "b"].map((value) => ({
+        entryId: "b",
+        definitionId: value,
+        name: value,
+        value,
+        fieldType: value === "文字" ? "text" : "codex_reference",
+      }));
+      read.mockResolvedValue(base);
+      const before = JSON.parse((await build()).scenes[0].codex_payload_json);
+      expect(before.at(-1).detail_values).toContainEqual({
+        name: "a",
+        value: "a",
+      });
+      const kept = [
+        {
+          ...payload[1],
+          detail_values: [
+            { name: "文字", value: "文字" },
+            { name: "b", value: "b" },
+          ],
+        },
+      ];
+      await checkFiltered(base, now, kept, selected ? 1 : 0);
+    },
+  );
+
+  it.each(["含めない", "定義を削除", "Phase のみ", "値を追加"])(
+    "詳細欄の指定を全場面と鍵に反映する（%s）",
+    async (change) => {
+      const base = inputs();
+      const now = inputs();
+      base.includedDefinitions.add("d");
+      phaseOnly = change === "Phase のみ";
+      details = [
+        {
+          entryId: "a",
+          definitionId: "d",
+          name: "色",
+          value: phaseOnly ? null : "青",
+          fieldType: "text",
+        },
+      ];
+      read.mockResolvedValue(base);
+      const before = await build();
+      for (const scene of before.scenes) {
+        expect(JSON.parse(scene.codex_payload_json)[0].detail_values).toEqual([
+          { name: "色", value: "青" },
+        ]);
+      }
+      const owner = { entryId: "a", definitionId: "d" };
+      if (change !== "値を追加") base.detailOwners.push(owner);
+      if (change !== "定義を削除") now.detailOwners.push(owner);
+      await checkFiltered(base, now, [payload[1]], 1);
+    },
+  );
+
+  it("詳細欄を含める変更では入力鍵を保つ", async () => {
+    const base = inputs();
+    const now = inputs();
+    now.includedDefinitions.add("d");
+    now.detailOwners.push({ entryId: "a", definitionId: "d" });
+    read.mockResolvedValueOnce(base).mockResolvedValueOnce(now);
+    const result = await build();
+    expect(result.excludedCount).toBe(0);
+    expect(result.inputHash).toBe(await fixedHash(payload));
+  });
 
   it("片方にない項目を両場面から外し、項目ごとに数える", async () => {
     const base = inputs();
@@ -146,7 +294,7 @@ describe("章と作品の校閲の公開指定", () => {
 
   it("場面の組み立て前後で同じ指定なら文字列を保つ", async () => {
     read.mockResolvedValue(inputs());
-    const { scenes, excludedCount } = await build();
+    const { scenes, excludedCount, inputHash } = await build();
     expect(read.mock.calls).toEqual([["p"], ["p"]]);
     expect(read).toHaveBeenCalledBefore(select);
     expect(read.mock.invocationCallOrder[1]).toBeGreaterThan(
@@ -157,6 +305,8 @@ describe("章と作品の校閲の公開指定", () => {
       JSON.stringify(payload),
     ]);
     expect(excludedCount).toBe(0);
+    expect(inputHash).toBe(await fixedHash(payload));
+    expect((await build()).inputHash).toBe(inputHash);
   });
 
   it.each([1, 2])("%i 回目の読みの失敗を返す", async (step) => {

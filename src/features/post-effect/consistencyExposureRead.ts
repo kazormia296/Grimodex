@@ -1,6 +1,13 @@
-import { eq } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
 import { db } from "@/db/client";
-import { codexEntries, type CodexEntryPhase } from "@/db/schema";
+import {
+  codexDetailDefinitions,
+  codexDetailValues,
+  codexEntries,
+  codexEntryPhases,
+  codexPhaseDetailOverrides,
+  type CodexEntryPhase,
+} from "@/db/schema";
 import { listPhasesByEntryIds } from "@/features/codex/phaseApi";
 import {
   readProjectModeRow,
@@ -47,7 +54,54 @@ export async function readExposureInputs(projectId: string) {
     ]);
   const project = await readProjectModeRow(db, projectId);
   if (!project) throw new Error("Project not found");
-  return { entries, tree, resolutionMode: project.phaseResolutionMode };
+
+  const definitions = await db
+    .select({ id: codexDetailDefinitions.id })
+    .from(codexDetailDefinitions)
+    .where(
+      and(
+        eq(codexDetailDefinitions.projectId, projectId),
+        eq(codexDetailDefinitions.includeInContext, 1),
+      ),
+    );
+  // 定義の削除で値も消えるため、値そのものではなく両時点の所属を控える。
+  const values = await db
+    .select({
+      entryId: codexDetailValues.entryId,
+      definitionId: codexDetailValues.definitionId,
+    })
+    .from(codexDetailValues)
+    .innerJoin(codexEntries, eq(codexEntries.id, codexDetailValues.entryId))
+    .where(
+      and(
+        eq(codexEntries.projectId, projectId),
+        isNotNull(codexDetailValues.value),
+      ),
+    );
+  const overrides = await db
+    .select({
+      entryId: codexEntryPhases.entryId,
+      definitionId: codexPhaseDetailOverrides.definitionId,
+    })
+    .from(codexPhaseDetailOverrides)
+    .innerJoin(
+      codexEntryPhases,
+      eq(codexEntryPhases.id, codexPhaseDetailOverrides.phaseId),
+    )
+    .innerJoin(codexEntries, eq(codexEntries.id, codexEntryPhases.entryId))
+    .where(
+      and(
+        eq(codexEntries.projectId, projectId),
+        isNotNull(codexPhaseDetailOverrides.value),
+      ),
+    );
+  return {
+    entries,
+    tree,
+    resolutionMode: project.phaseResolutionMode,
+    includedDefinitions: new Set(definitions.map(({ id }) => id)),
+    detailOwners: values.concat(overrides),
+  };
 }
 
 type ExposureInputs = Awaited<ReturnType<typeof readExposureInputs>>;
@@ -61,18 +115,35 @@ export function listChangedEntryIds(
     base.resolutionMode !== now.resolutionMode ||
     JSON.stringify(base.tree) !== JSON.stringify(now.tree);
   const changedIds = new Set<string>();
+  for (const snapshot of [base, now]) {
+    for (const { entryId, definitionId } of snapshot.detailOwners) {
+      if (
+        base.includedDefinitions.has(definitionId) &&
+        !now.includedDefinitions.has(definitionId)
+      ) {
+        changedIds.add(entryId);
+      }
+    }
+  }
+  // 参照欄の対象は、場面に選ばれていない項目も含む。
+  const candidates = new Set([
+    ...ids,
+    ...base.entries.keys(),
+    ...now.entries.keys(),
+  ]);
   let excludedCount = 0;
-  for (const id of ids) {
+  for (const id of candidates) {
     const before = base.entries.get(id);
     const after = now.entries.get(id);
     if (
+      changedIds.has(id) ||
       !before ||
       !after ||
       before.contextMode !== after.contextMode ||
       JSON.stringify(before.phases) !== JSON.stringify(after.phases)
     ) {
       changedIds.add(id);
-      excludedCount++;
+      if (ids.has(id)) excludedCount++;
     } else if (
       orderChanged &&
       before.phases.some((phase) => phase.contextModeOverride !== null)

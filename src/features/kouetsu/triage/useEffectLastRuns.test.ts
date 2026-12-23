@@ -75,6 +75,16 @@ describe("useEffectLastRuns", () => {
     expect(Object.keys(result.current.lastRuns)).toHaveLength(8);
   });
 
+  it("入力鍵が null の整合性チェックも完了日時を表示する", async () => {
+    const run = makeRun({ effectType: "consistency", inputHash: null });
+    listPostEffectRuns.mockImplementation(async ({ effectType }) =>
+      effectType === "consistency" ? [run] : [],
+    );
+    const { result } = renderHook(() => useEffectLastRuns());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.lastRuns.consistency).toBe(run.completedAt);
+  });
+
   it("completed 以外が混ざる配列では最初の completed の completedAt を選ぶ", async () => {
     listPostEffectRuns.mockImplementation(
       async (params: { effectType: string }) => {
