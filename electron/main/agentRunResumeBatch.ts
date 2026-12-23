@@ -7,6 +7,7 @@ import { AGENT_RUN_TOOL_EXPOSURE } from "../shared/agentRunToolExposure.js";
 import {
   isAlreadyExecuted,
   isCodexEntryWrite,
+  isCommittedWrite,
 } from "./agentRunAdoptedCreateDigest.js";
 import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
@@ -56,6 +57,7 @@ export type FoldedBatchResult =
       batch: AgentRunResumeBatch;
       hasReissueCard: boolean;
       adoptedCreateIds: string[];
+      emptyExposureToolCallIds: ReadonlySet<string>;
     }
   | { kind: "stop"; reason: FoldStopReason };
 
@@ -124,6 +126,35 @@ function hasValidLimits(value: unknown): boolean {
   );
 }
 
+export function isUnissuedCodexWrite(row: AgentRunLedgerEntry): boolean {
+  return (
+    isCodexEntryWrite(row.name) &&
+    (row.capabilityState === "not_issued" ||
+      row.capabilityState === "awaiting_approval") &&
+    (row.executionState === "pending" || row.executionState === "failed")
+  );
+}
+
+export function resumeWriteRequestId(
+  projectId: string,
+  row: AgentRunLedgerEntry,
+) {
+  return agentAuthorityRequestId({
+    projectId,
+    executionId: row.executionId,
+    toolCallId: row.toolCallId,
+    toolName: row.name,
+  });
+}
+
+export function resumeUpdateId(args: Record<string, unknown>): string {
+  try {
+    return String(args.id ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
 function canResumeCodexWrite(
   projectId: string,
   row: AgentRunLedgerEntry,
@@ -132,12 +163,21 @@ function canResumeCodexWrite(
   adopted: boolean,
   saved: Checkpoint["conversation"][number]["results"][number] | undefined,
 ): boolean {
-  const committed =
-    row.capabilityState === "consumed" && row.executionState === "committed";
+  if (
+    saved &&
+    (Object.hasOwn(saved, "basis") ||
+      Object.hasOwn(saved, "contentOmitted") ||
+      (Object.hasOwn(saved, "exposure") &&
+        (!Array.isArray(saved.exposure) || saved.exposure.length !== 0)))
+  )
+    return false;
+  if (action === "fixed_rejected" || action === "fixed_superseded")
+    return isUnissuedCodexWrite(row);
   if (!saved && action !== "fixed_executed") return true;
-  if (!committed) return false;
+  if (!isCommittedWrite(row) || (saved && !Array.isArray(saved.exposure)))
+    return false;
   const update = row.name === "update_codex_entry";
-  const target = update ? String(args.id ?? "").trim() : "";
+  const target = update ? resumeUpdateId(args) : "";
   const name = typeof args.name === "string" && args.name.trim();
   const type = typeof args.type === "string" && args.type.trim();
   if (update ? !target || !target.isWellFormed() : !name || !type) return false;
@@ -145,11 +185,7 @@ function canResumeCodexWrite(
   if (
     (action !== "reuse_result" && action !== "fixed_executed") ||
     saved.isError !== false ||
-    !isCount(saved.tokensUsed) ||
-    !Array.isArray(saved.exposure) ||
-    saved.exposure.length !== 0 ||
-    Object.hasOwn(saved, "basis") ||
-    Object.hasOwn(saved, "contentOmitted")
+    !isCount(saved.tokensUsed)
   )
     return false;
   if (
@@ -161,20 +197,13 @@ function canResumeCodexWrite(
   )
     return true;
 
-  // 改名の有無にかかわらず、更新の受領は承認対象の ID だけ。現在の項目を読み直さない。
   if (update) {
     return (
       saved.content === JSON.stringify({ id: target }) &&
       saved.summary === `Updated codex entry ${target}`
     );
   }
-  const requestId = agentAuthorityRequestId({
-    projectId,
-    executionId: row.executionId,
-    toolCallId: row.toolCallId,
-    toolName: row.name,
-  });
-  const id = `codex-entry:${requestId}`;
+  const id = `codex-entry:${resumeWriteRequestId(projectId, row)}`;
   return (
     saved.content === JSON.stringify({ id, name, type }) &&
     saved.summary === `Created codex entry '${name}' (${type})` &&
@@ -230,6 +259,7 @@ export function foldBatchResume(input: {
     if (actionById.size !== actions.length) return stop("malformed");
     const turns: AgentRunResumeBatch["turns"] = [];
     const adoptedCreateIds: string[] = [];
+    const emptyExposureToolCallIds = new Set<string>();
     let hasReissueCard = false;
     for (const [index, response] of conversation.entries()) {
       const { executionId, text, toolUseIds } = response;
@@ -284,7 +314,7 @@ export function foldBatchResume(input: {
 
         const reconciled = actionById.get(id);
         if (!reconciled) return stop("malformed");
-        const saved = savedResults.get(id);
+        const recorded = savedResults.get(id);
         // 履歴の再利用でも固定文への置換でも、保存済みの受領を先に検証する。
         const codexWrite = isCodexEntryWrite(name);
         if (
@@ -296,19 +326,28 @@ export function foldBatchResume(input: {
               canonicalArgs,
               reconciled,
               input.adoptedCreateIds?.has(id) === true,
-              saved,
+              recorded,
             ))
         ) {
           return stop("unverifiable_result");
         }
+        // 未発行で閉じた Codex の結果は履歴でも保存文を再利用しない。
+        const closed =
+          codexWrite &&
+          (reconciled === "fixed_rejected" ||
+            reconciled === "fixed_superseded");
+        const saved = closed ? undefined : recorded;
         const action =
-          pending || (saved?.isError && reconciled === "fixed_executed")
+          pending ||
+          closed ||
+          (saved?.isError && reconciled === "fixed_executed")
             ? reconciled
             : "reuse_result";
-        // 上で照合した受領の置換、またはその採用行の引継ぎだけを ACK の digest に結ぶ。
+        // 上で照合した成功受領の置換、またはその採用行の引継ぎだけを ACK の digest に結ぶ。
         if (
           codexWrite &&
           saved &&
+          !saved.isError &&
           (action === "fixed_executed" || input.adoptedCreateIds?.has(id))
         )
           adoptedCreateIds.push(id);
@@ -359,8 +398,11 @@ export function foldBatchResume(input: {
             continue;
           }
           case "fixed_rejected":
-          case "fixed_unexecuted":
           case "fixed_superseded":
+            if (codexWrite && !recorded) emptyExposureToolCallIds.add(id);
+            fixed = action;
+            break;
+          case "fixed_unexecuted":
           case "fixed_expired":
           case "fixed_failed":
           case "fixed_executed":
@@ -394,7 +436,13 @@ export function foldBatchResume(input: {
     if (Buffer.byteLength(JSON.stringify(batch), "utf8") > maxBytes) {
       return stop("too_large");
     }
-    return { kind: "ok", batch, hasReissueCard, adoptedCreateIds };
+    return {
+      kind: "ok",
+      batch,
+      hasReissueCard,
+      adoptedCreateIds,
+      emptyExposureToolCallIds,
+    };
   } catch {
     return stop("malformed");
   }

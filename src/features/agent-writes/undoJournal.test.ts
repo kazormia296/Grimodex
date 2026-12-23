@@ -88,3 +88,30 @@ describe("applyUndoJournal request identity lease", () => {
     expect(requestIds()).toEqual(["caller-request-1", "caller-request-1"]);
   });
 });
+
+describe("applyUndoJournal version result", () => {
+  it("returns the version the replay wrote for the same journal", async () => {
+    (invoke as Mock).mockResolvedValueOnce({
+      undoJournalId: "journal-version",
+      resultVersion: 7,
+    });
+    await expect(applyUndoJournal("journal-version", "undo")).resolves.toBe(7);
+  });
+
+  it("returns nothing for another journal or a response without a version", async () => {
+    (invoke as Mock).mockResolvedValueOnce({
+      undoJournalId: "other-journal",
+      resultVersion: 7,
+    });
+    await expect(
+      applyUndoJournal("journal-version", "undo"),
+    ).resolves.toBeUndefined();
+
+    (invoke as Mock).mockResolvedValueOnce({
+      undoJournalId: "journal-version",
+    });
+    await expect(
+      applyUndoJournal("journal-version", "redo"),
+    ).resolves.toBeUndefined();
+  });
+});
