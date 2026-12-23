@@ -1934,6 +1934,26 @@ describe("AgentRun recorder against the real Native addon", () => {
       gate.observeWorkspaceOpenResult?.(openResult, workspacePath);
       // 照合の読みは、製品と同じく main が発行した呼び手の身元で行う。
       const callerIdentity = gate.issueCallerIdentity(turn.senderId);
+      // 台帳の書込みは記録だけなので、書いた後にある筈の項目を置く。
+      if (create || update) {
+        const db = await openSqliteInChildProcess(
+          path.join(workspacePath, "grimodex.db"),
+        );
+        try {
+          await db
+            .prepare(
+              "INSERT INTO codex_entries (id, project_id, type, name, context_mode, version) VALUES (?, ?, 'character', 'N', 'always', 1)",
+            )
+            .run(
+              update
+                ? "entry"
+                : `codex-entry:${agentAuthorityRequestId({ projectId: turn.projectId, toolName, ...call })}`,
+              turn.projectId,
+            );
+        } finally {
+          await db.close();
+        }
+      }
       const port = recorder.openInterruptedRun();
       const read = async (start: () => Promise<string>): Promise<unknown> =>
         JSON.parse(await start());
