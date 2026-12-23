@@ -5211,6 +5211,134 @@ mod abort_registry_tests {
     }
 }
 
+#[derive(PartialEq)]
+struct PhaseVisibility {
+    id: String,
+    anchor_node_id: Option<String>,
+    context_mode_override: Option<String>,
+}
+
+#[derive(PartialEq)]
+struct ResolutionNode {
+    id: String,
+    parent_id: Option<String>,
+    node_type: String,
+    sort_order: String,
+    story_time_order: Option<String>,
+    archived_at: Option<String>,
+}
+
+#[derive(Default, PartialEq)]
+struct CodexVisibility {
+    modes: HashMap<String, String>,
+    phases: HashMap<String, Vec<PhaseVisibility>>,
+    tree: Vec<ResolutionNode>,
+    resolution_mode: String,
+}
+
+fn read_codex_visibility(
+    runtime: &impl PostEffectRuntime,
+    project_id: &str,
+) -> Result<CodexVisibility, AppError> {
+    runtime.with_db(|db| {
+        db.with_conn(|conn| {
+            // 別の接続からの更新があっても、4 つの読みは同じ時点で揃える。
+            let tx = conn.unchecked_transaction()?;
+            let resolution_mode = tx.query_row(
+                "SELECT phase_resolution_mode FROM projects WHERE id = ?",
+                [project_id],
+                |row| row.get(0),
+            )?;
+            let modes = tx
+                .prepare("SELECT id, context_mode FROM codex_entries WHERE project_id = ?")?
+                .query_map([project_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut phases: HashMap<String, Vec<PhaseVisibility>> = HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT p.entry_id, p.id, p.anchor_node_id, p.context_mode_override
+                       FROM codex_entry_phases p JOIN codex_entries e ON e.id = p.entry_id
+                      WHERE e.project_id = ? ORDER BY p.entry_id, p.id",
+                )?;
+                let mut rows = stmt.query([project_id])?;
+                while let Some(row) = rows.next()? {
+                    phases
+                        .entry(row.get(0)?)
+                        .or_default()
+                        .push(PhaseVisibility {
+                            id: row.get(1)?,
+                            anchor_node_id: row.get(2)?,
+                            context_mode_override: row.get(3)?,
+                        });
+                }
+            }
+            let tree = tx
+                .prepare(
+                    "SELECT id, parent_id, node_type, sort_order, story_time_order, archived_at
+                       FROM tree_nodes WHERE project_id = ? ORDER BY id",
+                )?
+                .query_map([project_id], |row| {
+                    Ok(ResolutionNode {
+                        id: row.get(0)?,
+                        parent_id: row.get(1)?,
+                        node_type: row.get(2)?,
+                        sort_order: row.get(3)?,
+                        story_time_order: row.get(4)?,
+                        archived_at: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            tx.commit()?;
+            Ok(CodexVisibility {
+                modes,
+                phases,
+                tree,
+                resolution_mode,
+            })
+        })
+    })
+}
+
+fn consistency_scene_codex(
+    runtime: &impl PostEffectRuntime,
+    project_id: &str,
+    baseline: &Result<CodexVisibility, AppError>,
+    payload: String,
+) -> anyhow::Result<String> {
+    let mut entries: Vec<Value> = serde_json::from_str(&payload)?;
+    if entries.is_empty() {
+        return Ok(payload);
+    }
+    let baseline = baseline.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let current = read_codex_visibility(runtime, project_id)?;
+    let resolution_changed =
+        baseline.resolution_mode != current.resolution_mode || baseline.tree != current.tree;
+    let count = entries.len();
+    entries.retain(|entry| {
+        let Some(id) = entry["id"].as_str() else {
+            return false;
+        };
+        let Some(mode) = baseline.modes.get(id) else {
+            return false;
+        };
+        let phases = baseline.phases.get(id);
+        if current.modes.get(id) != Some(mode) || current.phases.get(id) != phases {
+            return false;
+        }
+        // 両時点の Phase が一致するので、上書きの有無は片方で確認できる。
+        !resolution_changed
+            || !phases.is_some_and(|rows| {
+                rows.iter()
+                    .any(|phase| phase.context_mode_override.is_some())
+            })
+    });
+    if entries.len() == count {
+        Ok(payload)
+    } else {
+        Ok(serde_json::to_string(&entries)?)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_multi_task<R, A>(
     runtime: R,
@@ -5239,6 +5367,11 @@ async fn run_multi_task<R, A>(
         "[post_effect] run_multi_task START"
     );
 
+    let baseline = if effect_type == "consistency" {
+        read_codex_visibility(&runtime, &project_id)
+    } else {
+        Ok(CodexVisibility::default())
+    };
     let mut scene_iter = scenes.into_iter().enumerate();
     while let Some((idx, scene)) = scene_iter.next() {
         if runtime.is_aborted(&run_id) {
@@ -5321,19 +5454,28 @@ async fn run_multi_task<R, A>(
 
         let result = match effect_type.as_str() {
             "consistency" => {
-                process_consistency_scene(
-                    &runtime,
-                    &ai,
-                    &run_id,
-                    &project_id,
-                    &scene.scene_id,
-                    &scene.codex_payload_json,
-                    &scene.scene_text,
-                    &system_prompt,
-                    model_override.as_deref(),
-                    &prov,
-                    |_p, _s| {},
-                )
+                async {
+                    let codex = consistency_scene_codex(
+                        &runtime,
+                        &project_id,
+                        &baseline,
+                        scene.codex_payload_json,
+                    )?;
+                    process_consistency_scene(
+                        &runtime,
+                        &ai,
+                        &run_id,
+                        &project_id,
+                        &scene.scene_id,
+                        &codex,
+                        &scene.scene_text,
+                        &system_prompt,
+                        model_override.as_deref(),
+                        &prov,
+                        |_p, _s| {},
+                    )
+                    .await
+                }
                 .await
             }
             "typo_detection" => {
@@ -7226,6 +7368,206 @@ mod runtime_contract_tests {
         assert_eq!(skipped.payload["sceneId"], "scene-own");
         assert_eq!(skipped.payload["modelDispatched"], false);
         assert_eq!(skipped.payload["reason"], "empty_scene");
+    }
+
+    const CODEX_PAIR: &str = r#"[ {"name":"Alpha","id":"x"}, {"name":"Beta","id":"y"} ]"#;
+    const ONLY_Y: &str = r#"[{"name":"Beta","id":"y"}]"#;
+    const RENAME_PHASES: &str = "ALTER TABLE codex_entry_phases RENAME TO saved_phases";
+
+    fn consistency_sql(db: &Database, sql: &str) {
+        db.with_conn(|conn| Ok(conn.execute_batch(sql)?)).unwrap();
+    }
+
+    fn consistency_runtime() -> FakeRuntime {
+        let runtime = current_schema_runtime();
+        insert_run(&runtime, "pair", "running", "pair-hash");
+        consistency_sql(
+            &runtime.db,
+            "UPDATE post_effect_runs SET effect_type = 'consistency', scope_type = 'project',
+                scope_target_id = NULL, prompt_version = 'consistency_v1.4' WHERE id = 'pair';
+             INSERT INTO tree_nodes (id, project_id, node_type, sort_order)
+                VALUES ('scene-next', 'default-project', 'scene', 'a1');
+             INSERT INTO codex_entries (id, project_id, type, name) VALUES
+                ('x', 'default-project', 'character', 'Alpha'),
+                ('y', 'default-project', 'character', 'Beta');
+             INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, context_mode_override)
+                VALUES ('initial', 'x', 'scene-own', 'mentioned');",
+        );
+        runtime
+    }
+
+    #[derive(Clone)]
+    struct ConsistencyAi {
+        db: PinnedWorkspaceDb,
+        first_change: &'static str,
+        sent: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PostEffectAiClient for ConsistencyAi {
+        fn resolve_audit_route(&self, _: &PostEffectAiRequest<'_>) -> PostEffectAiResolvedRoute {
+            fake_audit_route("fake")
+        }
+
+        fn call<'a>(&'a self, request: PostEffectAiRequest<'a>) -> PostEffectAiCallFuture<'a> {
+            Box::pin(async move {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(request.codex_content.unwrap().to_owned());
+                if sent.len() == 1 {
+                    consistency_sql(&self.db, self.first_change);
+                }
+                Ok(PostEffectAiOutput {
+                    raw_response: r#"{"violations":[]}"#.into(),
+                    detected_model: "fake".into(),
+                })
+            })
+        }
+    }
+
+    async fn consistency_pair(
+        runtime: &FakeRuntime,
+        run_id: &str,
+        first_change: &'static str,
+        payloads: [&str; 2],
+    ) -> Vec<String> {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ai = ConsistencyAi {
+            db: runtime.db.clone(),
+            first_change,
+            sent: sent.clone(),
+        };
+        let scenes = ["scene-own", "scene-next"]
+            .into_iter()
+            .zip(payloads)
+            .map(|(id, payload)| ScenePayload {
+                scene_id: id.into(),
+                codex_payload_json: payload.into(),
+                scene_text: id.into(),
+            })
+            .collect();
+        run_multi_task(
+            runtime.clone(),
+            ai,
+            run_id.into(),
+            PROJECT.into(),
+            "consistency".into(),
+            scenes,
+            "consistency".into(),
+            None,
+            RoleProviderOverride::default(),
+        )
+        .await;
+        Arc::try_unwrap(sent).unwrap().into_inner().unwrap()
+    }
+
+    async fn consistency_after(sql: &'static str) -> Vec<String> {
+        consistency_pair(&consistency_runtime(), "pair", sql, [CODEX_PAIR; 2]).await
+    }
+
+    #[tokio::test]
+    async fn consistency_context_mode_change() {
+        let sql = "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'x'";
+        assert_eq!(consistency_after(sql).await, [CODEX_PAIR, ONLY_Y]);
+    }
+
+    #[tokio::test]
+    async fn consistency_phase_addition() {
+        let sql =
+            "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, context_mode_override)
+                   VALUES ('next', 'x', 'scene-next', 'hidden')";
+        assert_eq!(consistency_after(sql).await, [CODEX_PAIR, ONLY_Y]);
+    }
+
+    #[tokio::test]
+    async fn consistency_tree_order_change() {
+        let sql = "UPDATE tree_nodes SET sort_order = 'a2' WHERE id = 'scene-own'";
+        assert_eq!(consistency_after(sql).await, [CODEX_PAIR, ONLY_Y]);
+    }
+
+    #[tokio::test]
+    async fn consistency_resolution_mode_change() {
+        let sql =
+            "UPDATE projects SET phase_resolution_mode = 'story' WHERE id = 'default-project'";
+        assert_eq!(consistency_after(sql).await, [CODEX_PAIR, ONLY_Y]);
+    }
+
+    #[tokio::test]
+    async fn consistency_phase_read_error() {
+        assert_eq!(consistency_after(RENAME_PHASES).await, [CODEX_PAIR]);
+    }
+
+    #[tokio::test]
+    async fn consistency_partial_runs_repeat_both_scenes() {
+        let runtime = consistency_runtime();
+        let done_summaries = |id: &str| {
+            runtime
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(channel, e)| channel == "post_effect:done" && e["run_id"] == id)
+                .map(|(_, e)| e["summary"].clone())
+                .collect::<Vec<_>>()
+        };
+        let mut id = "pair".to_owned();
+        for _ in 0..2 {
+            let sent = consistency_pair(&runtime, &id, RENAME_PHASES, [CODEX_PAIR; 2]).await;
+            assert_eq!(sent, [CODEX_PAIR]);
+            assert_eq!(run_status(&runtime, &id), "failed");
+            assert_eq!(
+                done_summaries(&id),
+                [concat!(
+                    "1/2 シーンの解析に失敗しました（他 1 シーンは完了）。",
+                    "最初のエラー: no such table: codex_entry_phases"
+                )]
+            );
+            consistency_sql(
+                &runtime.db,
+                "ALTER TABLE saved_phases RENAME TO codex_entry_phases",
+            );
+            let EnsureRunOutcome::Created(next) = ensure_post_effect_run(
+                &runtime,
+                PROJECT,
+                "consistency",
+                "project",
+                None,
+                "audit-model",
+                CONSISTENCY_PROMPT_VERSION,
+                "pair-hash",
+                None,
+            )
+            .unwrap() else {
+                panic!("expected a new run");
+            };
+            id = next;
+        }
+        let sent = consistency_pair(&runtime, &id, "", [CODEX_PAIR; 2]).await;
+        assert_eq!(sent, [CODEX_PAIR; 2]);
+        assert_eq!(run_status(&runtime, &id), "completed");
+        assert_eq!(done_summaries(&id), [Value::Null]);
+    }
+
+    #[tokio::test]
+    async fn consistency_preserves_original_json() {
+        assert_eq!(consistency_after("").await, [CODEX_PAIR; 2]);
+    }
+
+    #[tokio::test]
+    async fn consistency_initial_read_error_allows_only_empty_array() {
+        let runtime = consistency_runtime();
+        consistency_sql(&runtime.db, RENAME_PHASES);
+        let restore = "ALTER TABLE saved_phases RENAME TO codex_entry_phases";
+        let sent = consistency_pair(&runtime, "pair", restore, ["[ ]", CODEX_PAIR]).await;
+        assert_eq!(sent, ["[ ]"]);
+        assert_eq!(run_status(&runtime, "pair"), "failed");
+    }
+
+    #[tokio::test]
+    async fn consistency_checks_array_and_entry_ids_per_scene() {
+        let runtime = consistency_runtime();
+        let entries = r#"[{}, {"id":1}, {"id":"other"}]"#;
+        let sent = consistency_pair(&runtime, "pair", "", ["{}", entries]).await;
+        assert_eq!(sent, ["[]"]);
+        assert_eq!(run_status(&runtime, "pair"), "failed");
     }
 
     #[tokio::test]
