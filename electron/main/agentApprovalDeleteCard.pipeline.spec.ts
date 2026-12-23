@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -31,8 +30,13 @@ import type {
   PendingApproval,
 } from "./agentRunRecorderPort.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
-import { agentAuthorityRequestId, registerIpcRouter } from "./ipc.js";
+import {
+  AGENT_TOOL_COMMANDS,
+  agentAuthorityRequestId,
+  registerIpcRouter,
+} from "./ipc.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const ipc = vi.hoisted(() => ({
   handle: vi.fn(),
@@ -328,7 +332,7 @@ async function fixture() {
       executionId: grant.executionId,
       toolCallId: call.toolCallId,
     });
-    const result = await invoke("agent_event_delete", {
+    const result = await invoke(AGENT_TOOL_COMMANDS[toolName].command, {
       payload: {
         eventId,
         projectId,
@@ -521,25 +525,20 @@ it("カード表示後に版を変えず題名の権限だけを人に移すと�
   const { outcome } = await f.show();
   const before = await f.events();
   expect(before).toHaveLength(1);
-  // Native と node:sqlite のハンドルを別プロセスに分ける。
-  execFileSync(
-    process.execPath,
-    [
-      "--no-warnings",
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-       const db = new DatabaseSync(process.argv[1]);
-       db.exec("PRAGMA busy_timeout = 10000");
-       const { changes } = db.prepare("UPDATE narrative_field_authority SET owner_kind = 'human' WHERE project_id = ? AND entity_kind = 'event' AND entity_id = ? AND field_path = '/title' AND owner_kind = 'ai' AND explicit_lock = 0")
-         .run(process.argv[2], process.argv[3]);
-       db.close();
-       if (changes !== 1) throw new Error("Expected one title");`,
-      path.join(f.workspace, "grimodex.db"),
-      f.projectId,
-      eventId,
-    ],
-    { timeout: 15_000 },
+  // Native と SQLite のハンドルを別プロセスに分ける（試験の DB は子 process で開く）。
+  const db = await openSqliteInChildProcess(
+    path.join(f.workspace, "grimodex.db"),
   );
+  try {
+    const { changes } = await db
+      .prepare(
+        "UPDATE narrative_field_authority SET owner_kind = 'human' WHERE project_id = ? AND entity_kind = 'event' AND entity_id = ? AND field_path = '/title' AND owner_kind = 'ai' AND explicit_lock = 0",
+      )
+      .run(f.projectId, eventId);
+    if (changes !== 1) throw new Error("Expected one title");
+  } finally {
+    await db.close();
+  }
   expect(await f.events()).toEqual(before);
   f.check.mockClear();
   expect(f.answer()).toBe("accepted");
