@@ -12,6 +12,7 @@ const nonSceneSource =
   "src/features/chat/context/sources/nonSceneContextSource.ts";
 const mcpDb = "src-tauri/crates/grimodex-mcp/src/db.rs";
 const agentIds = ["chat_agent_main", "agent_research_subagent"];
+const searchAndListIds = [...agentIds, "context_creator"];
 const contextIds = [
   "chat_stream_non_agent",
   "ab_chat",
@@ -46,7 +47,7 @@ const routes = [
       { path: codexTools, anchor: "readCodexLikeRows" },
       { path: codexTools, anchor: "searchCodex" },
     ],
-    registryIds: agentIds,
+    registryIds: searchAndListIds,
   },
   {
     id: "A4",
@@ -57,7 +58,7 @@ const routes = [
       { path: codexTools, anchor: "findRelatedEntries" },
       { path: codexVisibility, anchor: "codexToolRow" },
     ],
-    registryIds: agentIds,
+    registryIds: searchAndListIds,
   },
   {
     id: "A5",
@@ -189,6 +190,10 @@ const routes = [
         path: "src/features/map/aiBranchContext.ts",
         anchor: "collectAiBranchSeeds",
       },
+      {
+        path: "src/features/map/aiBranchContext.ts",
+        anchor: "fetchActiveSessionSpotlight",
+      },
     ],
     registryIds: ["map_branch"],
   },
@@ -313,6 +318,19 @@ it("概要を読む26経路に一意のIDがあり、用途別の件数が一致
   }
 });
 
+it.each(["A3", "A4"])("%s に Context Creator の検索・一覧を含む", (id) => {
+  expect(routes.find((route) => route.id === id)?.registryIds).toContain(
+    "context_creator",
+  );
+});
+
+it("B4 に進行中のセッションから概要を読む箇所を含む", () => {
+  expect(routes.find((route) => route.id === "B4")?.files).toContainEqual({
+    path: "src/features/map/aiBranchContext.ts",
+    anchor: "fetchActiveSessionSpotlight",
+  });
+});
+
 const registry = readFileSync(
   path.join(repoRoot, "src/features/ai-verification/aiPathRegistry.ts"),
   "utf8",
@@ -322,14 +340,18 @@ const registered = new Set(
 );
 
 it.each(routes)(
-  "$id のファイルに関数名があり、対応するAI経路が登録されている",
+  "$id のファイルに定義があり、対応するAI経路が登録されている",
   ({ files, registryIds }) => {
     for (const { path: file, anchor } of files) {
-      const source = readFileSync(path.join(repoRoot, file), "utf8");
-      assert(
-        new RegExp(`\\b${anchor}\\b`, "u").test(source),
-        `${file}: ${anchor}`,
+      const source = readFileSync(path.join(repoRoot, file), "utf8").replace(
+        /\/\*[\s\S]*?\*\//gu,
+        "",
       );
+      const definition = new RegExp(
+        `^\\s*(?:export |pub )?(?:async )?(?:fn|function|const) +${anchor}\\b`,
+        "mu",
+      );
+      assert(definition.test(source), `${file}: ${anchor}`);
     }
     for (const id of registryIds) assert(registered.has(id), id);
   },
