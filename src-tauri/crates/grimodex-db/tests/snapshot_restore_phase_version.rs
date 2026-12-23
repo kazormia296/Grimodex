@@ -160,6 +160,124 @@ fn restore(db: &Database, id: &str) -> anyhow::Result<bool> {
     Ok(apply_project_snapshot_restore(db, payload(db, id)?)?.no_op)
 }
 
+fn saved_phase() -> anyhow::Result<Database> {
+    let db = new_db()?;
+    create_phase(&db)?;
+    snapshot(&db, "saved")?;
+    Ok(db)
+}
+
+fn set_captured_version(db: &Database, value: Value) -> anyhow::Result<()> {
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.execute(
+                "UPDATE project_snapshot_aux
+                 SET payload_json = json_set(payload_json, '$.rows[0].version', json(?1))
+                 WHERE snapshot_id = 'saved' AND scope = 'codex_entry_phases'",
+                [value.to_string()],
+            )?,
+            1
+        );
+        Ok(())
+    })
+}
+
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+#[test]
+fn restore_advances_past_the_largest_live_phase_version() -> anyhow::Result<()> {
+    let db = saved_phase()?;
+    db.execute(
+        "UPDATE codex_entry_phases SET label = 'Live', version = ? WHERE id = 'phase'",
+        &[json!(MAX_SAFE_INTEGER - 1)],
+        "run",
+    )?;
+    assert!(!restore(&db, "saved")?);
+    assert_eq!(version(&db, "phase")?, MAX_SAFE_INTEGER);
+    Ok(())
+}
+
+#[test]
+fn restore_advances_past_the_largest_captured_phase_version() -> anyhow::Result<()> {
+    let db = saved_phase()?;
+    update(&db, 1)?;
+    set_captured_version(&db, json!(50))?;
+    assert!(!restore(&db, "saved")?);
+    assert_eq!(version(&db, "phase")?, 51);
+    Ok(())
+}
+
+#[test]
+fn restore_advances_past_the_largest_phase_head_after_version() -> anyhow::Result<()> {
+    let db = saved_phase()?;
+    update(&db, 1)?;
+    let key = narrative_object_key("codex_entry_phase", "phase");
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.execute(
+                "UPDATE narrative_change_object_heads SET after_version = 50
+                 WHERE project_id = 'p' AND object_identity = ? AND after_version = 2",
+                [key.to_string()],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    assert!(!restore(&db, "saved")?);
+    assert_eq!(version(&db, "phase")?, 51);
+    Ok(())
+}
+
+#[test]
+fn restore_rejects_invalid_captured_phase_versions() -> anyhow::Result<()> {
+    let db = saved_phase()?;
+    for value in [
+        Value::Null,
+        json!("no-such-parent"),
+        json!(""),
+        json!("1"),
+        json!(1.5),
+        json!(-1),
+        json!(true),
+        json!(["x"]),
+        json!(MAX_SAFE_INTEGER + 1),
+    ] {
+        set_captured_version(&db, value.clone())?;
+        assert!(restore(&db, "saved").is_err(), "accepted {value}");
+        assert_eq!(version(&db, "phase")?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_is_atomic_when_the_next_phase_version_is_unsafe() -> anyhow::Result<()> {
+    let db = saved_phase()?;
+    db.execute(
+        "UPDATE codex_entry_phases SET label = 'Live', version = ? WHERE id = 'phase'",
+        &[json!(MAX_SAFE_INTEGER)],
+        "run",
+    )?;
+    db.execute("UPDATE codex_entries SET name = 'Live owner'", &[], "run")?;
+    let state = || {
+        db.execute(
+            "SELECT p.*, e.name, e.version AS entry_version,
+                    (SELECT count(*) FROM change_events) AS events,
+                    (SELECT count(*) FROM narrative_change_events) AS feed
+             FROM codex_entry_phases p JOIN codex_entries e ON e.id = p.entry_id",
+            &[],
+            "all",
+        )
+    };
+    let before = state()?;
+    let error = restore(&db, "saved").unwrap_err();
+    assert!(
+        error.to_string().contains("safe integer range"),
+        "{error:#}"
+    );
+    assert_eq!(state()?, before);
+    Ok(())
+}
+
 #[test]
 fn restore_advances_phase_version_past_recorded_history() -> anyhow::Result<()> {
     let db = new_db()?;

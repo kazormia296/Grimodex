@@ -2814,6 +2814,13 @@ fn restore_head_version(
         .unwrap_or(0))
 }
 
+fn next_restore_version(baseline: i64) -> anyhow::Result<i64> {
+    baseline
+        .checked_add(1)
+        .filter(|v| *v <= JS_SAFE_INTEGER_MAX as i64)
+        .ok_or_else(|| anyhow::anyhow!("restore version exceeds the safe integer range"))
+}
+
 fn next_codex_phase_restore_versions<'a>(
     tx: &Transaction<'_>,
     project: &str,
@@ -2866,6 +2873,11 @@ fn next_codex_phase_restore_versions<'a>(
             .transpose()?
             .unwrap_or(0);
         anyhow::ensure!(current >= 0, "negative live phase version during restore");
+        let baseline = current.max(captured).max(tail);
+        anyhow::ensure!(
+            baseline <= JS_SAFE_INTEGER_MAX as i64,
+            "restore version exceeds the safe integer range"
+        );
         if let Some(row) = live {
             let mut same = true;
             for column in &columns {
@@ -2889,12 +2901,7 @@ fn next_codex_phase_restore_versions<'a>(
         let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
         let head = restore_head_version(tx, project, &identity)?;
         anyhow::ensure!(head >= 0, "negative recorded phase version during restore");
-        let version = current
-            .max(captured)
-            .max(head)
-            .max(tail)
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("codex_entry_phases version overflow during restore"))?;
+        let version = next_restore_version(baseline.max(head))?;
         versions.insert(id, version);
     }
     Ok(versions)
@@ -3073,15 +3080,14 @@ impl RestoreFloor {
         if !changed {
             return Ok(current);
         }
-        current
-            .max(captured)
-            .max(head)
-            .max(self.tail)
-            .max(self.live_max)
-            .max(self.undo_max)
-            .checked_add(1)
-            .filter(|v| *v <= JS_SAFE_INTEGER_MAX as i64)
-            .ok_or_else(|| anyhow::anyhow!("restore version exceeds the safe integer range"))
+        next_restore_version(
+            current
+                .max(captured)
+                .max(head)
+                .max(self.tail)
+                .max(self.live_max)
+                .max(self.undo_max),
+        )
     }
 }
 
