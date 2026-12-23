@@ -25,6 +25,31 @@ import type {
 } from "./threadBindingStore.js";
 import { CodexAppServerTerminationUnconfirmedError } from "./process.js";
 
+// 判定（checkCodexAppChat）の await の最中に、中止・workspace の切り替え・dispose を起こす口。
+// arm した回数目の判定で run を走らせ、判定は通す（null）。それ以外は本物の判定を使う。
+const judgmentProbe = vi.hoisted(() => ({
+  nth: 0,
+  seen: 0,
+  run: null as null | (() => Promise<void>),
+}));
+
+vi.mock("../codexChatLaunch.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../codexChatLaunch.js")>();
+  return {
+    ...actual,
+    checkCodexAppChat: vi.fn<typeof actual.checkCodexAppChat>(
+      async (...args) => {
+        judgmentProbe.seen += 1;
+        if (judgmentProbe.run && judgmentProbe.seen === judgmentProbe.nth) {
+          await judgmentProbe.run();
+          return null;
+        }
+        return actual.checkCodexAppChat(...args);
+      },
+    ),
+  };
+});
+
 const TEST_WORKSPACE = process.cwd();
 let home: { chatLaunchBaseDir: string; sourceCodexHomeDir: string };
 
@@ -353,6 +378,7 @@ describe("App Server の送信前の確認", () => {
   async function ready({ resume = false, relative = false, mcp = false } = {}) {
     const process = new FakeProcess(mcp);
     const bindings = createBindings();
+    const workspace = { path: TEST_WORKSPACE };
     if (resume) {
       bindings.rows.set("p1/s1/codex-app-server", {
         projectId: "p1",
@@ -370,7 +396,7 @@ describe("App Server の送信前の確認", () => {
       chatLaunchBaseDir: relative ? "relative" : home.chatLaunchBaseDir,
       createProcess: () => process,
       threadBindings: bindings,
-      getWorkspacePath: async () => TEST_WORKSPACE,
+      getWorkspacePath: async () => workspace.path,
       getReadOnlyMcpServer: async () =>
         mcp ? { command: "mcp", args: [] } : null,
     });
@@ -378,7 +404,7 @@ describe("App Server の送信前の確認", () => {
     process.writes.length = 0;
     const methods = () => process.writes.map((item) => item.method);
     const send = () => manager.handlers.codex_app_start_turn(input("rev"));
-    return { manager, bindings, process, methods, send };
+    return { manager, bindings, process, methods, send, workspace };
   }
 
   it("確定した thread の再開と設定の再確認", async () => {
@@ -511,6 +537,134 @@ describe("App Server の送信前の確認", () => {
     expect(methods()).toEqual(["thread/name/set", "thread/archive"]);
     expect(process.startCalls).toBe(1);
     await manager.dispose();
+  });
+
+  describe("判定を待つ間の再確認", () => {
+    const interrupted = "Codex turn was interrupted before it started";
+    const workspaceChanged = {
+      status: "rejected-before-turn",
+      code: "CODEX_APP_SERVER_PRE_TURN",
+      message: "Active workspace changed while the Codex turn was starting",
+    };
+    const otherWorkspace = () => home.chatLaunchBaseDir;
+    const arm = (nth: number, run: () => Promise<void>) => {
+      judgmentProbe.seen = 0;
+      judgmentProbe.nth = nth;
+      judgmentProbe.run = run;
+    };
+
+    beforeEach(() => {
+      judgmentProbe.nth = 0;
+      judgmentProbe.seen = 0;
+      judgmentProbe.run = null;
+    });
+
+    it("thread の再開の判定を待つ間に中止されたら、再開を送らない", async () => {
+      const { manager, methods, send } = await ready({ resume: true });
+      arm(1, async () => {
+        await manager.interruptTurn(input("rev"));
+      });
+      await expect(send()).rejects.toThrow(interrupted);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("thread の再開の判定を待つ間に workspace が変わったら、再開を送らない", async () => {
+      const { manager, workspace, methods, send } = await ready({
+        resume: true,
+      });
+      arm(1, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(send()).resolves.toEqual(workspaceChanged);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("新しい thread の判定を待つ間に中止されたら、thread/start を送らない", async () => {
+      const { manager, methods, send } = await ready();
+      arm(1, async () => {
+        await manager.interruptTurn(input("rev"));
+      });
+      await expect(send()).rejects.toThrow(interrupted);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("新しい thread の判定を待つ間に workspace が変わったら、thread/start を送らない", async () => {
+      const { manager, workspace, methods, send } = await ready();
+      arm(1, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(send()).resolves.toEqual(workspaceChanged);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("MCP 指定を除く再試行の判定を待つ間に中止されたら、再試行を送らない", async () => {
+      const { manager, methods, send } = await ready({ mcp: true });
+      arm(2, async () => {
+        await manager.interruptTurn(input("rev"));
+      });
+      await expect(send()).rejects.toThrow(interrupted);
+      expect(methods()).toEqual(["thread/start"]);
+      await manager.dispose();
+    });
+
+    it("MCP 指定を除く再試行の判定を待つ間に workspace が変わったら、再試行を送らない", async () => {
+      const { manager, workspace, methods, send } = await ready({ mcp: true });
+      arm(2, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(send()).resolves.toEqual(workspaceChanged);
+      expect(methods()).toEqual(["thread/start"]);
+      await manager.dispose();
+    });
+
+    it("turn の判定を待つ間に中止されたら、turn/start を送らない", async () => {
+      const { manager, methods, send } = await ready();
+      arm(2, async () => {
+        await manager.interruptTurn(input("rev"));
+      });
+      await expect(send()).rejects.toThrow(interrupted);
+      expect(methods()).toEqual(["thread/start", "thread/archive"]);
+      await manager.dispose();
+    });
+
+    it("turn の判定を待つ間に workspace が変わったら、turn/start を送らない", async () => {
+      const { manager, workspace, methods, send } = await ready();
+      arm(2, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(send()).resolves.toEqual(workspaceChanged);
+      expect(methods()).toEqual(["thread/start", "thread/archive"]);
+      await manager.dispose();
+    });
+
+    it("題の判定を待つ間に workspace が変わったら、thread/name/set を送らない", async () => {
+      const { manager, workspace, methods } = await ready({ resume: true });
+      arm(1, async () => {
+        workspace.path = otherWorkspace();
+      });
+      await expect(
+        manager.setThreadName({ ...input("rev"), name: "題" }),
+      ).rejects.toThrow(workspaceChanged.message);
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
+
+    it("判定を待つ間に dispose されたら、thread/start を送らない", async () => {
+      const { manager, methods, send } = await ready();
+      arm(1, async () => {
+        manager.dispose().catch(() => undefined);
+      });
+      await expect(send()).resolves.toMatchObject({
+        status: "rejected-before-turn",
+        code: "CODEX_APP_SERVER_PRE_TURN",
+      });
+      expect(methods()).toEqual([]);
+      await manager.dispose();
+    });
   });
 });
 

@@ -442,13 +442,13 @@ describe("CodexAppServerProcess", () => {
     await h.manager.dispose();
   });
 
-  it.each(["既定", "残る制限: auth.json の期限", "turn の model"])(
+  it.each(["既定", "auth.json の期限の値", "turn の model"])(
     "起動と再接続の確認: %s",
     async (kind) => {
       const h = await setupFeatureListTurn(nodeProcess.platform, 2_000);
       const model = kind === "turn の model" ? "app" : undefined;
       if (model) await writeFile(h.config, 'model = "-x"');
-      if (kind === "残る制限: auth.json の期限")
+      if (kind === "auth.json の期限の値")
         await writeFile(h.auth, '{"expires_at":"2000-01-01T00:00:00Z"}');
       const fixture = fileURLToPath(
         new URL(
