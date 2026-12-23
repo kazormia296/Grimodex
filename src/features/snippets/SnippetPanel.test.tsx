@@ -1,5 +1,8 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { centralSchema } from "@/features/editor/document/readStoredBody";
+import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
+import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type React from "react";
@@ -120,6 +123,8 @@ const fakeSnippet = (overrides: Partial<Snippet> = {}): Snippet => ({
 });
 
 describe("SnippetPanel", () => {
+  beforeAll(installSnippetBodyReader);
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(copyWithAttribution).mockResolvedValue(undefined);
@@ -199,6 +204,54 @@ describe("SnippetPanel", () => {
       "tabindex",
       "-1",
     );
+  });
+
+  it.each(["HTML", "doc"])("%s の本文だけをコピーする", async (form) => {
+    const schema = centralSchema();
+    const mark = schema.mark("authorship", {
+      source: "ai",
+      model: "MARK_MODEL",
+      chatMessageId: "MARK_CHAT",
+      traceId: "MARK_TRACE",
+      timestamp: "MARK_TS",
+    });
+    const text = (value: string) => schema.text(value, [mark]);
+    const doc = schema.node("doc", null, [
+      schema.node("paragraph", null, [
+        text("  一"),
+        schema.node("hardBreak"),
+        text("二"),
+      ]),
+      schema.node("paragraph", null, [text("三  ")]),
+    ]);
+    const content =
+      form === "HTML" ? serializeSnippet(doc) : JSON.stringify(doc);
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "s1", content, contentSource: "ai" })],
+    });
+    render(<SnippetPanel />);
+    await userEvent.click(screen.getByTestId("snippet-copy-s1"));
+    expect(vi.mocked(copyWithAttribution).mock.calls[0][0]).toBe(
+      "  一\n二\n三  ",
+    );
+  });
+
+  it("平文の字下げと末尾の改行もコピーする", async () => {
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "s1", content: "　字下げ\n" })],
+    });
+    render(<SnippetPanel />);
+    await userEvent.click(screen.getByTestId("snippet-copy-s1"));
+    expect(copyWithAttribution).toHaveBeenCalledWith("　字下げ\n", "human");
+  });
+
+  it("空の段落は空文字をコピーする", async () => {
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "s1", content: "<p></p>" })],
+    });
+    render(<SnippetPanel />);
+    await userEvent.click(screen.getByTestId("snippet-copy-s1"));
+    expect(copyWithAttribution).toHaveBeenCalledWith("", "human");
   });
 
   it("Ctrl+C copies the focused snippet via an explicit keyboard handler", async () => {
