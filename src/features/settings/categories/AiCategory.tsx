@@ -17,6 +17,7 @@ import { ModelPicker } from "@/features/chat/ModelPicker";
 import { getProviderLabel } from "@/features/chat/providerLabels";
 import { applyModelWhitelistToModels } from "@/features/chat/chatModelCatalog";
 import { FusionSettingsSection } from "./FusionSettingsSection";
+import { useAiSettingsDraft } from "./useAiSettingsDraft";
 import {
   AI_PROVIDERS,
   DEFAULT_OPENAI_COMPATIBLE_SETTINGS,
@@ -248,7 +249,7 @@ export function AiCategory() {
     models,
     isLoadingModels,
     loadSettings,
-    saveSettings,
+    saveSettings: persist,
     setModelInfoAutoUpdate,
     saveApiKey,
     deleteApiKey,
@@ -263,7 +264,8 @@ export function AiCategory() {
   const roleCatalog = useChatModelCatalog(true);
 
   const [apiKeyInput, setApiKeyInput] = useState("");
-  const [localSettings, setLocalSettings] = useState(settings);
+  const { localSettings, setLocalSettings, saveSettings, unsaved } =
+    useAiSettingsDraft(settings, persist);
   const [showKey, setShowKey] = useState(false);
   const [whitelistFilter, setWhitelistFilter] = useState("");
   // Web 検索ドメインの textarea バッファ（null = settingsStore から再同期）。
@@ -274,12 +276,6 @@ export function AiCategory() {
   useEffect(() => {
     loadSettings();
   }, [loadSettings]);
-
-  useEffect(() => {
-    if (settings) {
-      setLocalSettings(settings);
-    }
-  }, [settings]);
 
   const handleLoadModels = useCallback(
     (force = false) => {
@@ -384,12 +380,15 @@ export function AiCategory() {
     if (!localSettings) return false;
     const updated = applyEndpointsToSettings(localSettings, list, activeId);
     setLocalSettings(updated);
-    return saveSettings(updated);
+    return saveSettings(
+      updated,
+      list.length === getOpenaiCompatibleEndpoints(localSettings).length,
+    );
   }
 
   async function handleSaveKey() {
     if (!apiKeyInput.trim()) return;
-    await saveApiKey(apiKeyInput.trim());
+    if (!(await saveApiKey(apiKeyInput.trim()))) return;
     setApiKeyInput("");
     handleLoadModels();
   }
@@ -456,8 +455,8 @@ export function AiCategory() {
     setLocalSettings((s) => (s ? { ...s, ollamaEndpoint: endpoint } : s));
   }
 
-  async function handleSaveEndpoint() {
-    if (localSettings) await saveSettings(localSettings);
+  async function saveTextDraft() {
+    if (localSettings) await saveSettings(localSettings, true);
   }
 
   function handleOllamaContextLengthChange(rawValue: string) {
@@ -529,10 +528,10 @@ export function AiCategory() {
         ollamaContextLengths: nextContextLengths,
       };
       setLocalSettings(normalized);
-      await saveSettings(normalized);
+      await saveSettings(normalized, true);
       return;
     }
-    await saveSettings(localSettings);
+    await saveSettings(localSettings, true);
   }
 
   // Context budget
@@ -562,6 +561,14 @@ export function AiCategory() {
   return (
     <div className="p-6">
       <SettingScopeHeader title={t("settings.scopeGlobal")} />
+      {unsaved && (
+        <div className="sticky top-0 z-10 bg-background text-sm text-destructive">
+          <span>{t("editor.status.unsaved")}</span>{" "}
+          <button type="button" className="underline" onClick={saveTextDraft}>
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
       {/* Provider */}
       <SettingSection title={t("settings.ai.provider")}>
         <div className="flex flex-wrap gap-2 mb-3">
@@ -591,7 +598,7 @@ export function AiCategory() {
               type="text"
               value={localSettings.ollamaEndpoint}
               onChange={(e) => handleEndpointChange(e.target.value)}
-              onBlur={handleSaveEndpoint}
+              onBlur={saveTextDraft}
               className="w-48 rounded-md border border-input bg-background px-2 py-1 text-sm focus:outline-none"
               placeholder="http://localhost:11434"
             />
@@ -737,7 +744,7 @@ export function AiCategory() {
                           },
                         };
                         setLocalSettings(updated);
-                        void saveSettings(updated);
+                        void saveSettings(updated, true);
                       },
                       () => {
                         /* onBlur は no-op: onChange で同期保存済み */
@@ -801,12 +808,6 @@ export function AiCategory() {
                   model: "",
                 };
                 return { ...s, cli: { ...current, ...patch } };
-              });
-            };
-            const persistCliSettings = (): void => {
-              setLocalSettings((s) => {
-                if (s) void saveSettings(s);
-                return s;
               });
             };
             const updateCli = async (
@@ -919,7 +920,7 @@ export function AiCategory() {
                       onChange={(e) =>
                         updateCliLocal({ binaryPath: e.target.value })
                       }
-                      onBlur={persistCliSettings}
+                      onBlur={saveTextDraft}
                       className="w-72 rounded-md border border-input bg-background px-2 py-1 text-sm font-mono focus:outline-none"
                       placeholder={t("settings.ai.binaryPathPlaceholder", {
                         kind: cli.kind,

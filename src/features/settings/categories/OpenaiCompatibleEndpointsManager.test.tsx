@@ -206,28 +206,63 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
     expect(hasApiKey).toHaveBeenCalledTimes(1);
   });
 
-  it("reloads a rejected key destination and keeps the draft for retry", async () => {
-    hasApiKey.mockResolvedValue(false);
-    saveApiKey.mockRejectedValueOnce(
-      Object.assign(new Error(), { code: "AI_KEY_DESTINATION_CHANGED" }),
-    );
-    const reloadSettings = vi.fn(async () => {});
-    render(
-      <OpenaiCompatibleEndpointsManager
-        endpoints={[EP]}
-        activeId={EP.id}
-        onChange={async () => true}
-        reloadSettings={reloadSettings}
-      />,
-    );
-    const input = (await screen.findByPlaceholderText(
-      "sk-...",
-    )) as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "fake-draft" } });
-    fireEvent.click(screen.getByText("settings.ai.saveKey"));
-    await waitFor(() => expect(reloadSettings).toHaveBeenCalledOnce());
-    expect(input.value === "fake-draft").toBe(true);
+  it("キー保存の通知には固定文を使い、入力欄から再試行できる", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+    try {
+      hasApiKey.mockResolvedValue(false);
+      saveApiKey
+        .mockRejectedValueOnce(new Error("synthetic-input"))
+        .mockResolvedValueOnce(undefined);
+      render(
+        <OpenaiCompatibleEndpointsManager
+          endpoints={[EP]}
+          activeId={EP.id}
+          onChange={async () => true}
+        />,
+      );
+      const input = await screen.findByPlaceholderText("sk-...");
+      fireEvent.change(input, { target: { value: "synthetic-input" } });
+      const button = screen.getByText("settings.ai.saveKey");
+      await act(async () => fireEvent.click(button));
+      expect(notify).toHaveBeenCalledExactlyOnceWith("common.saveFailed");
+      expect(document.body.textContent?.includes("synthetic-input")).toBe(
+        false,
+      );
+      expect(input).toHaveValue("synthetic-input");
+      fireEvent.click(button);
+      await screen.findByText("settings.ai.keySet");
+      expect(notify).toHaveBeenCalledOnce();
+    } finally {
+      notify.mockRestore();
+    }
   });
+
+  it.each([false, true])(
+    "reloads a rejected key destination and keeps the draft for retry (reload fails: %s)",
+    async (reloadFails) => {
+      hasApiKey.mockResolvedValue(false);
+      saveApiKey.mockRejectedValueOnce(
+        Object.assign(new Error(), { code: "AI_KEY_DESTINATION_CHANGED" }),
+      );
+      const reloadSettings = vi.fn(async () => {});
+      if (reloadFails) reloadSettings.mockRejectedValueOnce(new Error());
+      render(
+        <OpenaiCompatibleEndpointsManager
+          endpoints={[EP]}
+          activeId={EP.id}
+          onChange={async () => true}
+          reloadSettings={reloadSettings}
+        />,
+      );
+      const input = (await screen.findByPlaceholderText(
+        "sk-...",
+      )) as HTMLInputElement;
+      fireEvent.change(input, { target: { value: "fake-draft" } });
+      fireEvent.click(screen.getByText("settings.ai.saveKey"));
+      await waitFor(() => expect(reloadSettings).toHaveBeenCalledOnce());
+      expect(input.value === "fake-draft").toBe(true);
+    },
+  );
 
   it("URL の接続先が変わったら、設定の保存を待ってからその endpoint のキー有無を取り直す", async () => {
     hasApiKey.mockResolvedValue(true);

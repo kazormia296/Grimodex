@@ -2,6 +2,8 @@
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { WebEditorAiCategory } from "./WebEditorAiCategory";
 
 const mocks = vi.hoisted(() => ({
@@ -59,6 +61,36 @@ vi.mock("@/features/settings/components/SettingRow", () => ({
 
 describe("WebEditorAiCategory", () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it("URL の保存を再試行でき、成功すると未保存の表示を消す", async () => {
+    const notice = vi.spyOn(toast, "error").mockReturnValue(1);
+    try {
+      mocks.saveSettings.mockRejectedValueOnce(new Error());
+      render(<WebEditorAiCategory />);
+      const input = screen.getByDisplayValue(mocks.settings.ollamaEndpoint);
+      const url = "http://localhost:12345";
+      fireEvent.change(input, { target: { value: url } });
+      fireEvent.blur(input);
+      const marker = await screen.findByText(
+        i18next.t("editor.status.unsaved"),
+      );
+      expect(notice).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("common.saveFailed"),
+      );
+      expect(input).toHaveValue(url);
+      fireEvent.click(
+        screen.getByRole("button", { name: i18next.t("common.retry") }),
+      );
+      await waitFor(() => expect(marker).not.toBeInTheDocument());
+      expect(mocks.saveSettings).toHaveBeenCalledTimes(2);
+      expect(mocks.saveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ ollamaEndpoint: url }),
+      );
+      expect(notice).toHaveBeenCalledOnce();
+    } finally {
+      notice.mockRestore();
+    }
+  });
 
   it("keeps project AI policy controls reachable", () => {
     render(<WebEditorAiCategory />);

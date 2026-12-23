@@ -23,6 +23,7 @@ import {
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "@/features/chat/types";
 import { RuntimeCapabilitiesProvider } from "@/runtime/runtimeCapabilitiesContext";
+import { useSettingsStore } from "../settingsStore";
 import { AiCategory } from "./AiCategory";
 
 vi.mock("react-i18next", async (importOriginal) => ({
@@ -285,27 +286,67 @@ it("still saves the detected path after an auto-update toggle during the wait", 
   expect(persisted.cli?.binaryPath).toBe("/detected/codex");
 });
 
+it("競合後の再読込が終わらない時も通知は一度で元の選択に戻る", async () => {
+  await renderCategory();
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(
+    Object.assign(new Error(), { code: "AI_SETTINGS_CONFLICT" }),
+  );
+  vi.mocked(api.getAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "OpenAI" })),
+  );
+  expect(toast.error).toHaveBeenCalledOnce();
+  expect(screen.getByDisplayValue("/old/codex")).toBeVisible();
+});
+
+it("プロバイダの保存をやり直すまでは元の選択を表示する", async () => {
+  await renderCategory();
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  const button = screen.getByRole("button", { name: "OpenAI" });
+  await act(async () => fireEvent.click(button));
+  expect(toast.error).toHaveBeenCalledOnce();
+  expect(screen.getByDisplayValue("/old/codex")).toBeVisible();
+  expect(persisted.provider).toBe("cli");
+  await act(async () => fireEvent.click(button));
+  useSettingsStore.getState().discardPending();
+  expect(persisted.provider).toBe("openai");
+  expect(toast.error).toHaveBeenCalledOnce();
+});
+
 it("still detects after saving the typed path failed", async () => {
-  const { saveSettings } = useAiSettingsStore.getState();
-  // パス欄の保存は結果を待たないので、ここで失敗を受け止める。
-  useAiSettingsStore.setState({
-    saveSettings: (next) => saveSettings(next).catch(() => false),
-  });
-  try {
-    await renderCategory();
-    vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error("disk full"));
-    const input = screen.getByDisplayValue("/old/codex");
-    fireEvent.change(input, { target: { value: "/typed/codex" } });
-    await act(async () => {
+  await renderCategory();
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error("disk full"));
+  const input = screen.getByDisplayValue("/old/codex");
+  fireEvent.change(input, { target: { value: "/typed/codex" } });
+  await act(async () => fireEvent.blur(input));
+  expect(persisted.cli?.binaryPath).toBe("/old/codex");
+  expect(toast.error).toHaveBeenCalledOnce();
+  expect(input).toHaveValue("/typed/codex");
+  expect(screen.getByText("editor.status.unsaved")).toBeVisible();
+  const finish = detectLater();
+  await act(async () => finish());
+  expect(persisted.cli?.binaryPath).toBe("/detected/codex");
+  expect(screen.queryByText("editor.status.unsaved")).toBeNull();
+});
+
+it("保存を続けて頼んだ時も最後に入力したパスで再試行できる", async () => {
+  await renderCategory();
+  const save = vi.mocked(api.saveAiSettings);
+  save.mockImplementationOnce(save.getMockImplementation()!);
+  save.mockRejectedValueOnce(new Error());
+  const input = screen.getByDisplayValue("/old/codex");
+  await act(async () => {
+    for (const value of ["/first/codex", "/second/codex"]) {
+      fireEvent.change(input, { target: { value } });
       fireEvent.blur(input);
-    });
-    expect(persisted.cli?.binaryPath).toBe("/old/codex");
-    const finish = detectLater();
-    await act(async () => finish());
-    expect(persisted.cli?.binaryPath).toBe("/detected/codex");
-  } finally {
-    useAiSettingsStore.setState({ saveSettings });
-  }
+    }
+  });
+  expect(toast.error).toHaveBeenCalledOnce();
+  expect(persisted.cli?.binaryPath).toBe("/first/codex");
+  expect(input).toHaveValue("/second/codex");
+  await act(async () => fireEvent.blur(input));
+  expect(persisted.cli?.binaryPath).toBe("/second/codex");
+  expect(toast.error).toHaveBeenCalledOnce();
 });
 
 it("announces detection and reloads models once the path has been saved", async () => {

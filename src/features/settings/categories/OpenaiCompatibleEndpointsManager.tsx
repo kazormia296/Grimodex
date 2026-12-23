@@ -191,10 +191,9 @@ export function OpenaiCompatibleEndpointsManager({
       setKeyPresent((s) => ({ ...s, [id]: true }));
     } catch (e) {
       if (handleAiKeyDestinationChanged(e)) {
-        await reloadSettings?.();
+        await reloadSettings?.().catch(() => undefined);
       } else {
-        // 入力値は消さずに残し（再試行可能）、失敗理由を明示する。
-        setError(id, errMessage(e));
+        toast.error(t("common.saveFailed"));
       }
     }
   };
