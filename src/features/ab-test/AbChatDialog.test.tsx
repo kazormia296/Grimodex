@@ -24,7 +24,11 @@ import { turnErrorText } from "@/application/chat/chatStoreSupport";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { beginEntryExclusion } from "@/features/codex/entryExclusion";
+import { beginPhaseExclusion } from "@/features/codex/phaseExclusion";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import type { ChatAbGuard } from "./abDispatchers";
 import type { AbDispatcher } from "./abHarness";
 import { loadAgentRunInterruptionGate } from "@/application/chat/agentRunInterruptionEntry";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -48,6 +52,7 @@ const mocks = vi.hoisted(() => ({
   success: vi.fn(),
   choose: vi.fn(),
   dispatch: vi.fn<AbDispatcher>(async () => ({ ok: true, text: "比較の返答" })),
+  guardRef: undefined as { current: ChatAbGuard | null } | undefined,
   entries: vi.fn(),
   snapshot: vi.fn(),
   full: vi.fn(),
@@ -151,7 +156,10 @@ vi.mock("sonner", () => ({
   toast: { error: mocks.error, success: mocks.success },
 }));
 vi.mock("./abDispatchers", () => ({
-  createChatAbDispatcher: () => mocks.dispatch,
+  createChatAbDispatcher: (_project: string, ref: typeof mocks.guardRef) => {
+    mocks.guardRef = ref;
+    return mocks.dispatch;
+  },
 }));
 vi.mock("./api", () => ({
   createAbRun: async () => ({ id: "比較履歴" }),
@@ -346,6 +354,82 @@ describe("チャット比較の実行直前の照合", () => {
     );
     return { resolve, reject };
   }
+
+  describe("比較の公開設定", () => {
+    beforeEach(() => {
+      useCodexStore.setState({
+        completionTargets: [{ ...entry, aliases: null, excludedAliases: null }],
+      });
+      usePhaseStore.setState({
+        phasesByEntry: {
+          [entry.id]: [{ ...phase, version: 0, createdAt: "", updatedAt: "" }],
+        },
+      });
+      return () => useCodexStore.setState({ completionTargets: [] });
+    });
+
+    it.each(["項目", "Phase"])(
+      "実行時の保存状態を全枠で扱う（%s）",
+      async (kind) => {
+        const { run } = await openComparison();
+        const end =
+          kind === "項目"
+            ? beginEntryExclusion(entry.id)
+            : beginPhaseExclusion(phase.id);
+        try {
+          await expectBlocked(run);
+        } finally {
+          end();
+        }
+      },
+    );
+
+    it("文脈の組み立て中に保存した設定を全枠で扱う", async () => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      build.mockImplementationOnce(async () => {
+        const end = beginEntryExclusion(entry.id);
+        useCodexStore.setState(({ completionTargets }) => ({
+          completionTargets: completionTargets.map((row) => ({
+            ...row,
+            contextMode: "hidden",
+          })),
+        }));
+        end();
+        return original;
+      });
+      await expectBlocked(run);
+    });
+
+    it("設定が同じなら各枠は一度ずつ送る", async () => {
+      const { run } = await openComparison();
+      build.mockClear();
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      expect(
+        mocks.dispatch.mock.calls.map((args) => args[2].slotIndex),
+      ).toEqual([0, 1]);
+      expect(build).toHaveBeenCalledOnce();
+      expect(mocks.error).not.toHaveBeenCalled();
+    });
+
+    it("各枠で実行後の保存状態と文脈を照合する", async () => {
+      const { run } = await openComparison();
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      const guard = mocks.guardRef?.current;
+      const end = beginEntryExclusion(entry.id);
+      try {
+        expect(guard?.canSend()).toBe(false);
+      } finally {
+        end();
+      }
+      expect(guard?.canSend()).toBe(true);
+      expect(await guard?.recheck()).toBe(true);
+      mocks.entries.mockResolvedValue([{ ...entry, contextMode: "hidden" }]);
+      expect(await guard?.recheck()).toBe(false);
+    });
+  });
 
   it.each(["provider", "endpoint", "同じ設定"])(
     "組み直しを待って設定を照合する（%s）",

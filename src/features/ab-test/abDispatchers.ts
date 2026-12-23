@@ -20,8 +20,21 @@ import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { streamInlineAiText } from "@/features/editor/beat/streamInlineAiText";
 import { inlineAiPromptDocument } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
-import type { AbDispatcher, AbRunResult } from "./abHarness";
+import type {
+  AbConfig,
+  AbDispatchContext,
+  AbDispatcher,
+  AbMessage,
+  AbRunResult,
+} from "./abHarness";
 import { resolveSlotApiVariant } from "./abConfig";
+
+export interface ChatAbGuard {
+  canSend: () => boolean;
+  recheck: () => Promise<boolean>;
+}
+
+const PARALLEL_SENDS = 4; // src/lib/ipcQueue.ts の MAX_CONCURRENT と同じ本数。
 
 function resolveAbProjectAuthority(
   factoryProjectId: string | null | undefined,
@@ -47,10 +60,33 @@ function resolveAbProjectAuthority(
  */
 export function createChatAbDispatcher(
   projectId?: string | null,
+  guardRef?: { readonly current: ChatAbGuard | null },
 ): AbDispatcher {
-  return async (messages, config, context): Promise<AbRunResult> => {
+  const active = new Set<Promise<AbRunResult>>();
+  return async (messages, config, context) => {
+    const guard = guardRef?.current;
+    while (guard && active.size >= PARALLEL_SENDS) {
+      await Promise.race(active);
+      if (!(await guard.recheck()))
+        return { ok: false, error: i18next.t("abTest.buildPromptFailed") };
+    }
+    const task = sendOne(messages, config, context, guard);
+    active.add(task);
     try {
-      const slotContext = context;
+      return await task;
+    } finally {
+      active.delete(task);
+    }
+  };
+
+  async function sendOne(
+    messages: AbMessage[],
+    config: AbConfig,
+    slotContext: AbDispatchContext,
+    guard: ChatAbGuard | null | undefined,
+  ): Promise<AbRunResult> {
+    let blocked = false;
+    try {
       const auditProjectId = resolveAbProjectAuthority(
         projectId,
         slotContext.projectId,
@@ -70,6 +106,15 @@ export function createChatAbDispatcher(
           expectedWorkspacePath: slotContext.expectedWorkspacePath,
           pathId: "ab_chat",
           operationId: slotContext.operationId,
+          ...(guard && {
+            ipcDispatchGuard: {
+              allow: () => {
+                blocked = !guard.canSend();
+                return !blocked;
+              },
+              cancellationReason: "send-authority-lost",
+            },
+          }),
           metadata: {
             slotIndex: slotContext.slotIndex,
             configFingerprint: slotContext.configFingerprint,
@@ -90,12 +135,14 @@ export function createChatAbDispatcher(
       });
       return { ok: true, text: res.text };
     } catch (err) {
+      if (blocked)
+        return { ok: false, error: i18next.t("abTest.buildPromptFailed") };
       return {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       };
     }
-  };
+  }
 }
 
 /**

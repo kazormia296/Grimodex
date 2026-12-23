@@ -10,12 +10,13 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { useAiSettingsStore } from "@/features/chat/store";
+import { codexSettingsStamp } from "@/features/codex/context/codexExclusionCheck";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { AiProvider } from "@/features/chat/types";
 import { AbConfigForm } from "./AbConfigForm";
 import { AbComparePanel, type AbCompareColumnView } from "./AbComparePanel";
 import { currentAbSettingsAuthority, useAbComparison } from "./useAbComparison";
-import { createChatAbDispatcher } from "./abDispatchers";
+import { createChatAbDispatcher, type ChatAbGuard } from "./abDispatchers";
 import {
   createBaselineSlot,
   createVariantSlot,
@@ -83,8 +84,9 @@ export function AbChatDialog({
     }),
   ]);
 
+  const guardRef = useRef<ChatAbGuard | null>(null);
   const dispatch = useMemo(
-    () => createChatAbDispatcher(projectId),
+    () => createChatAbDispatcher(projectId, guardRef),
     [projectId],
   );
   const { state, run, adopt, reset, invalidate } = useAbComparison({
@@ -161,6 +163,13 @@ export function AbChatDialog({
     pendingRun.current = token;
     setPending(true);
     try {
+      const stamp = codexSettingsStamp();
+      const canSend = () => stamp !== null && codexSettingsStamp() === stamp;
+      guardRef.current = {
+        canSend,
+        recheck: async () =>
+          (await rebuildPrompt().catch(() => null)) === basePrompt && canSend(),
+      };
       const settingsAuthority = currentAbSettingsAuthority();
       // 既定の提供元は、照合に使う押下の時の設定と同じ読みから取る (描画時の値は使わない)。
       const defaultProviderAtPress =
@@ -187,7 +196,8 @@ export function AbChatDialog({
           config: normalizeAbConfig(s.config, true, defaultProviderAtPress),
         })),
         settingsAuthority,
-        () => pendingRun.current === token && isConversationCurrent(),
+        () =>
+          pendingRun.current === token && isConversationCurrent() && canSend(),
       );
       if (result === "mismatch" && pendingRun.current === token) {
         toast.error(t("abTest.buildPromptFailed"));
