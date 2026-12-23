@@ -1366,6 +1366,181 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(afterException.bound).toBe(true);
   });
 
+  async function extractAndApplyFatherRelation() {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-father-"));
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const { path: workspacePath, projectId } = ok<{
+      path: string;
+      projectId: string;
+    }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: workspacePath }));
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const openRevision = 1;
+    setCurrentWorkspaceIdentity({ path: workspacePath, openRevision });
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { createNode } = await renderer("@/features/tree/api");
+    const { createCodexEntry, listCodexEntries } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore: store } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+    const folderId = "csx-father-folder";
+    const sceneId = "csx-father-scene";
+    await createNode({
+      id: folderId,
+      projectId,
+      nodeType: "folder",
+      title: "試験用",
+      sortOrder: "zz-father",
+    });
+    await createNode({
+      id: sceneId,
+      projectId,
+      parentId: folderId,
+      nodeType: "scene",
+      title: "二人",
+      sortOrder: "zz-father",
+      content: JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            // UniDic が「ベルカ」を固有名詞として拾うよう、同じ文に敬称付きの用例も置く。
+            content: [
+              {
+                type: "text",
+                text: "ベルカはライカの父だとベルカさんが言った。",
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    const codexEntries = [
+      { id: "csx-laika", type: "character", name: "ライカ", summary: "" },
+      { id: "csx-belka", type: "character", name: "ベルカ", summary: "" },
+    ];
+    for (const entry of codexEntries) {
+      await createCodexEntry({ projectId, ...entry });
+    }
+    const extract = async () => {
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries: await listCodexEntries(projectId),
+        projectTypes: await listCodexTypes(projectId),
+      });
+      store.getState().clearProjection();
+      return api.startCodexStructureExtraction({
+        projectId,
+        workspacePath,
+        openRevision,
+        folderId,
+        sceneIds: [sceneId],
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: await readExistingRelationCatalog(projectId),
+      });
+    };
+    const review = await extract();
+    expect(review.relationProposals).toMatchObject([
+      { evidence: [{ quote: "ベルカはライカの父", sceneId }] },
+    ]);
+    store.getState().setProjection(review);
+    const entries = await listCodexEntries(projectId);
+    for (const { proposalId } of review.proposals) {
+      await api.decideCodexStructureProposal({
+        proposalId,
+        status: "approved",
+        kind: "entity",
+        entries,
+      });
+    }
+    await api.decideCodexStructureProposal({
+      proposalId: review.relationProposals[0].proposalId,
+      status: "approved",
+      kind: "relation",
+    });
+    const policy = ok<Record<string, unknown> & { version: number }>(
+      await route("narrative_runtime_policy_get", {}),
+    );
+    ok(
+      await route("narrative_runtime_policy_set", {
+        payload: {
+          expectedVersion: policy.version,
+          runtimeMode: "manual-apply",
+          maintenanceEnabled: policy.maintenanceEnabled,
+          genericImportEnabled: policy.genericImportEnabled,
+          backgroundAiEnabled: policy.backgroundAiEnabled,
+        },
+      }),
+    );
+    await api.applyCodexStructureExtractionReview({ projectId, entries });
+    return { projectId, sceneId, codexEntries, extract };
+  }
+
+  it("抽出して取り込んだ父の関係を AI への文でもベルカはライカの父と読む", async () => {
+    const { projectId, sceneId, codexEntries } =
+      await extractAndApplyFatherRelation();
+    const { listCodexRelations } = await renderer(
+      "@/features/codex/codexRelationApi",
+    );
+    const { collectIntraContextRelations } = await renderer(
+      "@/features/codex/relationExpansion",
+    );
+    const { buildSystemPrompt } = await renderer(
+      "@/features/chat/contextBuilder",
+    );
+    const { prompt } = buildSystemPrompt({
+      scene: { id: sceneId, title: "二人", content: "" },
+      codexEntries,
+      intraContextRelations: collectIntraContextRelations(
+        codexEntries.map(({ id }) => id),
+        await listCodexRelations(projectId),
+        codexEntries,
+      ),
+    });
+    expect(prompt).toMatch(/^ *関係: ベルカはライカの父$/m);
+    expect(prompt).not.toContain("ライカはベルカの父");
+  });
+
+  it("父の関係を取り込んで同じ本文を解析し直すと登録済みになる", async () => {
+    const { extract } = await extractAndApplyFatherRelation();
+    const review = await extract();
+    expect(review.relationProposals).toMatchObject([
+      { applicability: "already-satisfied" },
+    ]);
+  });
+
   it("この提案だけ結び直すと適用不要の関係が実 Native で改版され未確認に戻る", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-reopen-"));
     roots.push(root);
