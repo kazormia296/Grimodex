@@ -9,9 +9,11 @@ import {
   bindCanonicalAuthorityContext,
   dispatchInvoke,
   type CommandArgs,
+  type Envelope,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import type { EventRow } from "../shared/readDomain/features/chronicle/eventRows.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 // The Native CI job does not build the Scan workspace package's dist exports.
 vi.mock("@grimodex/scan-contract", () =>
@@ -56,7 +58,7 @@ const { uiCreateEvent } = await renderer<{
   uiCreateEvent(data: {
     title: string;
     startTime: number;
-  }): Promise<{ id: string }>;
+  }): Promise<{ id: string; title: string }>;
 }>("@/features/agent-writes/event");
 const { createEvent, listEvents } = await renderer<{
   createEvent(
@@ -73,6 +75,13 @@ const { createScanImportOperations } = await renderer<{
     ): Promise<unknown>;
   };
 }>("@/features/import/scan/scanImportOperations");
+const { useGlobalHistoryStore } = await renderer<{
+  useGlobalHistoryStore: {
+    getState(): {
+      past: { kind: string; entityId?: string; operationId?: string }[];
+    };
+  };
+}>("@/store/globalHistoryStore");
 
 const legacyVectors = (vectors as [string | null, string[]][]).filter(
   (entry): entry is [string, string[]] =>
@@ -98,6 +107,9 @@ function scanEvent(
     evidence: [],
   };
 }
+
+/** The preload bridge stub set in `beforeAll`: every command goes to Native. */
+type BridgeInvoke = (cmd: string, args?: CommandArgs) => Promise<Envelope>;
 
 describe("Chronicle event ordinals through Native", () => {
   let root: string;
@@ -193,4 +205,64 @@ describe("Chronicle event ordinals through Native", () => {
       ]);
     },
   );
+
+  it("作成の確定後に版の読みの応答が誤っても、作成は成功として返り、出来事と取り消しの記録は各 1 件", async () => {
+    const projectId = "manual-read-after-commit";
+    await createProject({ id: projectId, title: projectId });
+    publishCurrentProjectId(projectId);
+
+    // 差し込むのは、作成の後の版の読みの応答だけ。作成の書込みは実 Native が通す。
+    const bridge = (
+      globalThis as unknown as {
+        window: { grimodex: { invoke: BridgeInvoke } };
+      }
+    ).window.grimodex;
+    const invoke = bridge.invoke;
+    const reads: string[] = [];
+    const refused: Envelope = { ok: false, error: "version read refused" };
+    bridge.invoke = async (cmd, args) => {
+      if (cmd !== "event_get_version") return invoke.call(bridge, cmd, args);
+      reads.push(cmd);
+      return refused;
+    };
+    const created = await uiCreateEvent({
+      title: "Manual",
+      startTime: 1,
+    }).finally(() => {
+      bridge.invoke = invoke;
+    });
+
+    expect(created.title).toBe("Manual");
+    expect(reads).toStrictEqual(["event_get_version"]);
+    expect((await listEvents(projectId)).map(({ id }) => id)).toStrictEqual([
+      created.id,
+    ]);
+
+    // 取り消しの記録は履歴に 1 件で、DB の undo_journal の 1 行の id を指す。
+    const history = useGlobalHistoryStore
+      .getState()
+      .past.filter((entry) => entry.entityId === created.id);
+    expect(history).toHaveLength(1);
+    expect(history[0]?.kind).toBe("chronicle");
+    const db = await openSqliteInChildProcess(
+      join(root, "workspace", "grimodex.db"),
+      { readOnly: true },
+    );
+    try {
+      expect(
+        await db
+          .prepare("SELECT id, title FROM events WHERE project_id = ?")
+          .all(projectId),
+      ).toStrictEqual([{ id: created.id, title: "Manual" }]);
+      expect(
+        await db
+          .prepare(
+            "SELECT id FROM undo_journal WHERE project_id = ? AND entity_id = ?",
+          )
+          .all(projectId, created.id),
+      ).toStrictEqual([{ id: history[0]?.operationId }]);
+    } finally {
+      await db.close();
+    }
+  });
 });

@@ -294,7 +294,7 @@ async function trackedEventWrite(
       ) {
         const version = await getEventVersion(projectId, result.entityId).catch(
           (error: unknown) => {
-            if (!aiTool) throw error;
+            if (!aiTool && authorityOrigin !== "human") throw error;
           },
         );
         if (version === null) {
