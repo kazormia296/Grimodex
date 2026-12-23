@@ -17,6 +17,10 @@ import {
   getCurrentProjectId,
   getCurrentProjectLanguage,
 } from "@/features/project/projectStore";
+import {
+  getCurrentWorkspaceIdentity,
+  isSameWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
@@ -27,7 +31,12 @@ import { CodexStructureCarryoverNote } from "./CodexStructureCarryoverNote";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
+import { flushRelationDrafts, settleRelationEdits } from "./relationEditQueue";
 import { CodexStatePhaseReview } from "./extraction-ui/CodexStatePhaseReview";
+import type {
+  CodexRelationReviewProposal,
+  CodexStructureExtractionReviewProjection,
+} from "./codexStructureExtractionStore";
 import { useCodexStructureExtractionStore } from "./codexStructureExtractionStore";
 import {
   applyCodexStructureExtractionReview,
@@ -52,6 +61,101 @@ import type { NativeNarrativeRuntimePolicy } from "@/features/narrative-extracti
 function summarizeNames(names: readonly string[], limit = 5): string {
   if (names.length <= limit) return names.join(", ");
   return `${names.slice(0, limit).join(", ")} +${names.length - limit}`;
+}
+
+/**
+ * 承認済みで、適用の対象になっている項目の印（種類と ID）。承認数と同じ一覧・同じ条件で数える。
+ * 押した時の印と、待った後の印を比べ、押した時の承認が全部残っているかを見る。
+ */
+function approvedApplicableKeys(
+  projection: CodexStructureExtractionReviewProjection | null,
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  if (!projection) return keys;
+  const collect = (
+    kind: string,
+    items: readonly {
+      readonly proposalId: string;
+      readonly status: string;
+      readonly applicability: string;
+      readonly application?: unknown;
+    }[],
+  ) => {
+    for (const item of items) {
+      if (
+        item.applicability === "applicable" &&
+        item.status === "approved" &&
+        !item.application
+      ) {
+        keys.add(`${kind}:${item.proposalId}`);
+      }
+    }
+  };
+  collect("entity", projection.proposals);
+  collect("relation", projection.relationProposals);
+  collect("detail", projection.baseDetailProposals);
+  collect("phase", projection.phaseProposals);
+  return keys;
+}
+
+/** 関係の内容（端・向き・名前）の印。直し・端の入れ替え・双方向への変更で変わる。 */
+function relationContentSignature(item: CodexRelationReviewProposal): string {
+  const { subjectEntityId, objectEntityId, relation } = item.proposal.payload;
+  return JSON.stringify([
+    subjectEntityId,
+    objectEntityId,
+    relation.directionality,
+    relation.forwardLabel,
+    relation.inverseLabel,
+  ]);
+}
+
+/**
+ * 押した時に承認されていた関係の、内容の印（関係の提案 ID ごと）。
+ * 待った後に、内容が変わって承認が外れたかを見るために使う。
+ */
+function approvedRelationContents(
+  projection: CodexStructureExtractionReviewProjection | null,
+): ReadonlyMap<string, string> {
+  const contents = new Map<string, string>();
+  if (!projection) return contents;
+  for (const item of projection.relationProposals) {
+    if (
+      item.applicability === "applicable" &&
+      item.status === "approved" &&
+      !item.application
+    ) {
+      contents.set(item.proposalId, relationContentSignature(item));
+    }
+  }
+  return contents;
+}
+
+/**
+ * 押した時に承認されていた関係が、待った後に内容を直されて承認が外れた（未確認に戻った）か。
+ * 内容の印が変わっていて、まだ承認の対象（applicable）の時だけ真にする。
+ * 登録済みになった時は承認し直せないので含めない（別の扱い）。
+ */
+function approvalLostByEdit(
+  pressedContents: ReadonlyMap<string, string>,
+  projection: CodexStructureExtractionReviewProjection | null,
+  approvedAfterWait: ReadonlySet<string>,
+): boolean {
+  for (const [proposalId, pressedContent] of pressedContents) {
+    if (approvedAfterWait.has(`relation:${proposalId}`)) continue;
+    const current = projection?.relationProposals.find(
+      (item) => item.proposalId === proposalId,
+    );
+    if (
+      current &&
+      current.applicability === "applicable" &&
+      current.status === "unreviewed" &&
+      relationContentSignature(current) !== pressedContent
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -297,9 +401,58 @@ export function CodexStructureExtractDialog({
   const handleApply = async () => {
     const projectId = getCurrentProjectId();
     if (!projectId || !projection || approvedCount === 0) return;
+    const generation = generationRef.current;
+    // 押した時の作業場（path と開き直しの番号）。待った後に別の作業場へ替わっていれば、適用しない。
+    const pressedWorkspace = getCurrentWorkspaceIdentity();
+    // 押した時に承認されていた項目（待った後に、外れていないかを比べる）と、その関係の内容の印。
+    const pressedProjection =
+      useCodexStructureExtractionStore.getState().projection;
+    const pressedApproved = approvedApplicableKeys(pressedProjection);
+    const pressedRelationContents = approvedRelationContents(pressedProjection);
     setApplying(true);
     setError(null);
     try {
+      // 名前欄の打ちかけを送り、送信中の関係の直し・判断（承認を含む）が済むまで待つ（上限まで）。失敗・上限超えでは適用しない
+      // （失敗の知らせは送った時に出ている。上限超えは、ここで知らせる）。待つ間は適用ボタンが処理中の表示になる。
+      // 変換中の名前欄は送っていない。適用は、変換が終わって押し直してから行う。
+      if (flushRelationDrafts() === "composing") return;
+      const settlement = await settleRelationEdits({ includeDecisions: true });
+      // 待つ間に閉じた・フォルダを選び直した・作品を切り替えた・作業場が替わった時は、適用も知らせもしない（開き直して押し直す）。
+      if (
+        generationRef.current !== generation ||
+        getCurrentProjectId() !== projectId ||
+        !isSameWorkspaceIdentity(pressedWorkspace)
+      ) {
+        return;
+      }
+      if (settlement !== "saved") {
+        // 失敗の知らせは送った時に出ている。上限を超えた時は、ここで知らせる。
+        if (settlement === "timeout") {
+          toast.error(t("codex.structureReview.relationReview.saveFailed"));
+        }
+        return;
+      }
+      // 待つ間に、押した時に承認されていた項目が 1 つでも外れていたら、取り込まず、画面も閉じない
+      // （承認数が同じでも、別の項目に入れ替わっていることがあるので、件数では比べない）。
+      // 外れた項目は承認待ちとして残るので、承認し直してから押し直す。
+      const afterProjection =
+        useCodexStructureExtractionStore.getState().projection;
+      const approvedAfterWait = approvedApplicableKeys(afterProjection);
+      if ([...pressedApproved].some((key) => !approvedAfterWait.has(key))) {
+        // 内容の直しで外れた時だけ、承認し直す知らせを出す（送信の失敗・上限超えでは、上の知らせのまま）。
+        if (
+          approvalLostByEdit(
+            pressedRelationContents,
+            afterProjection,
+            approvedAfterWait,
+          )
+        ) {
+          toast.warning(
+            t("codex.structureReview.relationReview.approvalLostOnApply"),
+          );
+        }
+        return;
+      }
       let excludedCount = 0;
       // 画面の store は検索・種別で絞られうるので、Apply の前の古さの検査には DB から読んだ
       // プロジェクト全体の Entry を使う。読めなければ空にして、検査を飛ばす（従来どおり）。
@@ -548,6 +701,7 @@ export function CodexStructureExtractDialog({
                 <CodexRelationProposalReview
                   boundToStore
                   onEvidenceClick={handleEvidenceClick}
+                  applying={applying}
                 />
               ) : (
                 <CodexStatePhaseReview boundToStore />
