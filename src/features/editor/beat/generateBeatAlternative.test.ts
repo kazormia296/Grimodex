@@ -6,6 +6,8 @@ const listeners = new Map<string, ListenHandler>();
 const invokeMock = vi.fn();
 const getNode = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({ getNode }));
+const getEntry = vi.hoisted(() => vi.fn());
+vi.mock("@/features/codex/api", () => ({ getCodexEntry: getEntry }));
 const beforeBridgeMock = vi.fn();
 const auditMocks = vi.hoisted(() => ({
   begin: vi.fn(async (input: Record<string, unknown>) => ({
@@ -200,6 +202,7 @@ describe("generateBeatAlternative", () => {
     usePhaseStore.setState({ phasesByEntry: {} });
     useAiSettingsStore.setState({ settings: null });
     seedWritableProject();
+    getEntry.mockReset().mockResolvedValue({ contextMode: "always" });
     stubOpenedPhaseRead();
   });
 
@@ -346,6 +349,31 @@ describe("generateBeatAlternative", () => {
         emit("inline-ai:stream-done", { stop_reason: "end_turn" });
         dispose();
         notify.mockRestore();
+      }
+    },
+  );
+
+  it.each(["regenerate", "generate-alternative"])(
+    "別の窓で項目を非表示にしたら公開の段階も送らない（%s）",
+    async (action) => {
+      setPhaseMode("mentioned");
+      getEntry.mockResolvedValue({ contextMode: "hidden" });
+      const dispose = renderPhaseBeat();
+      try {
+        fireEvent.click(await screen.findByTestId("beat-menu-btn"));
+        fireEvent.click(await screen.findByTestId(`beat-menu-${action}`));
+        await waitFor(() =>
+          expect(
+            auditMocks.cancel.mock.calls.length + invokeMock.mock.calls.length,
+          ).toBeGreaterThan(0),
+        );
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(auditMocks.cancel).toHaveBeenCalledOnce();
+        expect(getEntry).toHaveBeenCalledOnce();
+        expect(listeners.size).toBe(0);
+      } finally {
+        emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+        dispose();
       }
     },
   );
@@ -564,6 +592,21 @@ describe("generateBeatAlternative", () => {
     expect(callArg.contentSource).toBe("ai");
     expect(onDone).toHaveBeenCalledOnce();
     editor.destroy();
+  });
+
+  it("代案の自動保存は、読み直しの失敗を失敗として返す指定（strictReadBack）を付けて保存する", async () => {
+    const editor = createEditorWithBeat("b1");
+    try {
+      invokeMock.mockImplementation(async (command) => {
+        if (command !== "send_inline_ai_stream") return;
+        emit("inline-ai:stream-chunk", { delta: "代案", block_type: "text" });
+        emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+      });
+      await generateBeatAlternative(editor, "b1", "scene-1");
+      expect(createMock.mock.calls[0][1]).toEqual({ strictReadBack: true });
+    } finally {
+      editor.destroy();
+    }
   });
 
   it("snippet のタイトルは生成テキストの先頭から作られる", async () => {
