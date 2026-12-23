@@ -367,7 +367,6 @@ export function createChatTurnStoreActions(
         if (!transportStarted && options?._retryTurn?.current() === false)
           sendControl.aborted = true;
         if (shouldAbortTurn()) {
-          // Emit the specific user-facing reason once at the transport boundary.
           blockIfPolicyOff("chat");
           blockIfUnlicensed();
           throw stopTurnForAuthorityChange(sendControl);
@@ -877,6 +876,7 @@ export function createChatTurnStoreActions(
             workspacePath: turnWorkspaceIdentity?.path ?? null,
             sceneOrigin: { activeSceneId, effectiveSceneId },
             tokenBudget,
+            shouldAbortTurn,
             assertTurnAuthority,
           });
           const runResearchSubagent = createChatResearchSubagentHandler({

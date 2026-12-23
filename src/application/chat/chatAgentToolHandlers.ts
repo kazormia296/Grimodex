@@ -625,6 +625,7 @@ export function createChatTurnToolContext(input: {
   sceneOrigin: ResearchTools["sceneOrigin"];
   tokenBudget: number;
   initialIrCounts?: ChatIrCapability["counter"];
+  shouldAbortTurn?: () => boolean;
   assertTurnAuthority: () => void;
 }): {
   executeTool: ExecuteTool;
@@ -638,10 +639,17 @@ export function createChatTurnToolContext(input: {
     Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
   );
   const counter = { chars: 0, calls: 0, ...input.initialIrCounts };
+  const turn = input.shouldAbortTurn
+    ? {
+        shouldAbort: input.shouldAbortTurn,
+        assertCurrent: input.assertTurnAuthority,
+      }
+    : {};
   if (!CHAT_AGENT_IR_ENABLED || !input.enabled) {
     return {
       executeTool: (name, toolCallId, params, authorization) =>
         input.executeTool(name, toolCallId, params, authorization, {
+          ...turn,
           currentSceneId,
           resultTokenCap,
           ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
@@ -682,6 +690,7 @@ export function createChatTurnToolContext(input: {
     irCounts: () => ({ ...ir.counter }),
     executeTool: (name, toolCallId, params, authorization) =>
       executeTool(name, toolCallId, params, authorization, {
+        ...turn,
         currentSceneId,
         resultTokenCap,
         scope,
