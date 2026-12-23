@@ -14,6 +14,7 @@ import type { ApplyResult } from "@/features/tree/aiScaffold/types";
 export async function agentApplyTreePlan(
   plan: AiTreePlan,
   opts: {
+    turnGuard?: { shouldAbort(): boolean; assertCurrent(): void };
     model?: string | null;
     traceId?: string | null;
     requestId?: string;
@@ -61,6 +62,7 @@ export async function agentApplyTreePlan(
   return applyAiTreePlan(plan, {
     projectId,
     source: "ai",
+    ...(opts.turnGuard && { turnGuard: opts.turnGuard }),
     model: opts.model ?? null,
     traceId: opts.traceId ?? crypto.randomUUID(),
     requestId: opts.requestId,
