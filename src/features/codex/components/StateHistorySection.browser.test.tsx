@@ -135,6 +135,7 @@ async function renderHistory(
     </div>,
   );
   const name = i18next.t("codex.stateHistory.title");
+  // 混雑時は節の初回の描画が既定の 1 秒を超える。
   const heading = await screen.findByRole(
     "heading",
     { name },
@@ -355,6 +356,14 @@ describe.each(["ja", "en"])("年表タブの変化の履歴（%s）", (language)
         return [message, button];
       });
       await document.fonts.ready;
+      // 2 つの失敗が同じ表示に落ちていないことを、理由ごとのボタンで確かめる。
+      expect(footer[1]).toHaveTextContent(
+        i18next.t(
+          reason === "InvalidCursor"
+            ? "codex.stateHistory.reloadFirst"
+            : "codex.stateHistory.loadMore",
+        ),
+      );
       expectFooter(history, footer);
       expectFits(history);
     },
