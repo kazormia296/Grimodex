@@ -28,6 +28,11 @@ import type {
 import { CodexAppServerTerminationUnconfirmedError } from "./process.js";
 import { authIdentity, readAuthIdentity } from "./authIdentity.js";
 
+vi.mock("./authIdentity.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./authIdentity.js")>();
+  return { ...original, readAuthIdentity: vi.fn(original.readAuthIdentity) };
+});
+
 // 判定（checkCodexAppChat）の await の最中に、中止・workspace の切り替え・dispose を起こす口。
 // arm した回数目の判定で run を走らせ、判定は通す（null）。それ以外は本物の判定を使う。
 const judgmentProbe = vi.hoisted(() => ({
@@ -3705,5 +3710,38 @@ describe("Codex App Server manager", () => {
       "detector dispose failed",
     );
     await expect(manager.quiesceForProfileEgress()).resolves.toBeUndefined();
+  });
+});
+
+describe("認証の読みの間に始まった作り直し", () => {
+  it("合流した送信は、1 回作り直せる", async () => {
+    const { manager, first, second, create, send } = scenario();
+    await manager.listModels();
+    const third = new FakeProcess();
+    create.mockReturnValueOnce(second).mockReturnValueOnce(third);
+    vi.spyOn(second, "start").mockImplementation(async () => {
+      await FakeProcess.prototype.start.call(second);
+      writeAuth("sk-fake-C");
+    });
+    changeAuth();
+    const original = vi.mocked(readAuthIdentity).getMockImplementation()!;
+    const entered = barrier();
+    const resume = barrier();
+    vi.mocked(readAuthIdentity).mockImplementationOnce(async (source) => {
+      entered.release();
+      await resume.wait;
+      return original(source);
+    });
+    const joinedResult = manager.startTurn(otherTurn).then(
+      () => "sent",
+      (error: unknown) => (error as Error).message,
+    );
+    await entered.wait;
+    await expect(send()).rejects.toMatchObject(unavailable);
+    resume.release();
+    expect(await joinedResult).toBe("sent");
+    expect(create).toHaveBeenCalledTimes(3);
+    expect([turns(first), turns(second), turns(third)]).toEqual([0, 0, 1]);
+    await manager.dispose();
   });
 });
