@@ -236,7 +236,7 @@ export interface AgentAuditHandle {
 
 /** audit に渡す完了の値。`chatApi.sendAgentMessage` が `completeAiAuditExecution` に渡す値と同じ（逆算なし）。 */
 export interface AgentAuditCompletion {
-  /** 応答の生の値。capability（bearer）は audit に残さないので除く。 */
+  /** capability（bearer）を除いた応答。OpenAI の推論の暗号文は監査の保存時に省く。 */
   readonly response: Omit<AgentWireResponse, "agentAuthorityCapabilities">;
   readonly usage: {
     readonly inputTokens: number | null;
