@@ -2775,7 +2775,9 @@
       "backfillRunning": "Estimating… ({{done}}/{{total}})",
       "backfillNone": "No surfaces need estimation",
       "backfillDone": "Registered {{count}} readings",
-      "backfillFailed": "Bulk reading estimation failed"
+      "backfillPartial": "Added {{count}} readings. {{failed}} could not be saved. Running it again may save them.",
+      "backfillFailed": "Bulk reading estimation failed",
+      "backfillInterrupted": "Failed to add readings ({{count}} were already added)."
     },
     "mentions": {
       "sourceChat": "Source chat: {{title}}"
