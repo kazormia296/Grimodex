@@ -381,6 +381,14 @@ it("開いていない場面への到着中も準備を続ける", async () => {
   expect(shown).toEqual(["one"]);
 });
 
+it("開く前の場面に届いた提案は開くと表示する", async () => {
+  await arrive("one", "b");
+  expect(queue("b")).toEqual(["one"]);
+  open("b");
+  await tick();
+  expect(shown).toEqual(["one"]);
+});
+
 it.each(["解除", "場面の切替"])(
   "%s の前の保存待ちを開き直した時に先に表示する",
   async (exit) => {
