@@ -519,7 +519,9 @@ export const MAIN_EVENT_CHANNEL_ALLOWLIST = [
   AGENT_APPROVAL_CHANGED_EVENT,
   MASTRA_AGENT_TURN_QUESTION_EVENT,
   MASTRA_AGENT_WRITE_COMPLETED_EVENT,
-  // Mastra agent turn progress is a numeric / identifier-only main event.
+  // Mastra agent turn progress goes from Main to the window that started the
+  // turn. Only `response-text` carries reply text; the rest is numeric /
+  // identifier-only.
   MASTRA_AGENT_TURN_PROGRESS_EVENT,
   // electron-updater の byte progress（Phase 4）
   "updater:download-progress",

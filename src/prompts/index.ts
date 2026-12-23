@@ -18,6 +18,7 @@ import {
   buildAuditChapterPromptJa,
 } from "./ja/foreshadow";
 import { buildProposePlotThreadsPromptJa } from "./ja/plotThread";
+import { buildPlotReviewExtractionPromptJa } from "./ja/plotThread";
 import {
   buildSynopsisFromContentPromptJa,
   buildSessionTitlePromptJa,
@@ -61,6 +62,7 @@ const JA_CATALOG = {
   },
   plotThread: {
     buildProposePlotThreadsPrompt: buildProposePlotThreadsPromptJa,
+    buildPlotReviewExtractionPrompt: buildPlotReviewExtractionPromptJa,
   },
   chatApi: {
     buildSynopsisFromContentPrompt: buildSynopsisFromContentPromptJa,

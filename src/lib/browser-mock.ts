@@ -16752,6 +16752,89 @@ export async function createBrowserMock(
     ];
   }
 
+  function browserPhaseRestoreVersions(
+    projectId: string,
+    inserts: BrowserSnapshotInsertPlan[],
+  ) {
+    const phases = inserts.filter((i) => i.table === "codex_entry_phases");
+    const versions = new Map<string, number>();
+    if (!phases.length) return { versions, tail: null };
+
+    const checked = (value: unknown): number => {
+      if (
+        typeof value !== "number" ||
+        !Number.isSafeInteger(value) ||
+        value < 0
+      ) {
+        throw new Error(
+          "phase restore version must be a non-negative safe integer",
+        );
+      }
+      return value;
+    };
+    const tail = checked(readTimelapseTail(projectId).sequence);
+    const columns = browserTableColumns(db, "codex_entry_phases").filter(
+      (column) => column !== "version",
+    );
+    const text = (value: SqlValue | undefined) => String(value ?? "");
+    const incoming = new Map<string, Map<string, string>>();
+    for (const { table, row } of inserts) {
+      if (table !== "codex_phase_detail_overrides") continue;
+      const id = browserSnapshotRequiredRowId(table, row, "phase_id");
+      const details = incoming.get(id) ?? new Map<string, string>();
+      details.set(text(row.definition_id), text(row.value));
+      incoming.set(id, details);
+    }
+    for (const { table, row } of phases) {
+      const phaseId = browserSnapshotRequiredRowId(table, row, "id");
+      const captured = row.version === undefined ? 0 : checked(row.version);
+      const live = queryOne(
+        `SELECT p.* FROM codex_entry_phases p JOIN codex_entries e ON e.id = p.entry_id
+          WHERE p.id = ? AND e.project_id = ?`,
+        [phaseId, projectId],
+      );
+      const current = live ? checked(live.version) : 0;
+      if (
+        live &&
+        columns.every((column) => text(row[column]) === text(live[column]))
+      ) {
+        const details = incoming.get(phaseId);
+        const overrides = queryAll(
+          "SELECT definition_id, value FROM codex_phase_detail_overrides WHERE phase_id = ?",
+          [phaseId],
+        );
+        if (
+          overrides.length === (details?.size ?? 0) &&
+          overrides.every(
+            (item) =>
+              details?.get(text(item.definition_id)) === text(item.value),
+          )
+        ) {
+          versions.set(phaseId, current);
+          continue;
+        }
+      }
+      const head = queryOne(
+        `SELECT COALESCE(h.after_version, e.before_version, 0) AS version
+           FROM narrative_change_object_heads h
+           LEFT JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
+          WHERE h.project_id = ? AND h.object_identity = ?`,
+        [
+          projectId,
+          browserNarrativeObjectIdentity({ kind: "codex-phase", phaseId }),
+        ],
+      );
+      const baseline = Math.max(
+        current,
+        captured,
+        head ? checked(head.version) : 0,
+        tail,
+      );
+      versions.set(phaseId, checked(baseline + 1));
+    }
+    return { versions, tail };
+  }
+
   async function handleProjectSnapshotApplyRestore(
     args: Record<string, unknown>,
   ): Promise<{
@@ -16995,6 +17078,10 @@ export async function createBrowserMock(
       calendarRestoreUpdatedAt = new Date().toISOString();
     }
 
+    const phaseRestore = browserPhaseRestoreVersions(
+      projectId,
+      canonicalInserts,
+    );
     const treePrefix = `__grimodex_snapshot_tree_${snapshotId}__`;
     const codexPrefix = `__grimodex_snapshot_codex_${snapshotId}__`;
     const statements: Array<{
@@ -17121,7 +17208,7 @@ export async function createBrowserMock(
     }
 
     for (const insert of canonicalInserts) {
-      const row =
+      let row =
         insert.table === "project_calendar"
           ? {
               ...insert.row,
@@ -17131,6 +17218,16 @@ export async function createBrowserMock(
           : insert.table === "scene_events"
             ? { ...insert.row, incarnation_token: crypto.randomUUID() }
             : insert.row;
+      if (insert.table === "codex_entry_phases") {
+        const id = browserSnapshotRequiredRowId(insert.table, row, "id");
+        const version = phaseRestore.versions.get(id);
+        if (version === undefined) {
+          throw new Error(
+            "codex_entry_phases restore version was not prepared",
+          );
+        }
+        row = { ...row, version };
+      }
       statements.push(
         browserSnapshotInsertStatement(insert.table, row, insert.mode),
       );
@@ -17241,6 +17338,15 @@ export async function createBrowserMock(
           return insideReplay;
         }
         browserSnapshotOwned(projectId, snapshotId);
+        // A queued write may have advanced a phase while this restore waited for the ledger.
+        if (
+          phaseRestore.tail !== null &&
+          readTimelapseTail(projectId).sequence !== phaseRestore.tail
+        ) {
+          throw new Error(
+            "TIMELAPSE_TAIL_DRIFT: change-event tail changed during phase restore",
+          );
+        }
         const feedBefore = captureBrowserSnapshotFeedState(projectId, scopes);
         for (const statement of statements) {
           executeBrowserDbStatement(db, statement.sql, statement.params);
