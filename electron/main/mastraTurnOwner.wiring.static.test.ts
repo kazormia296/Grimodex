@@ -61,7 +61,7 @@ describe("index.ts: the owner is an egress participant, a quit step and an event
     );
     // complete: the same call, in the list of independent cleanups.
     expect(INDEX).toMatch(
-      /runIndependentShutdownCleanups\(\[[^\]]*\(\) => mastraTurnOwner\.shutdown\(\),? \]\)/,
+      /complete: \{ [^}]*mastraTurnOwner: \(\) => mastraTurnOwner\.shutdown\(\),? \},/,
     );
   });
 
