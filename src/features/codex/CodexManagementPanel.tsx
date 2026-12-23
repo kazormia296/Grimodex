@@ -17,7 +17,11 @@ import {
   ResizableHandle,
 } from "@/components/ui/resizable";
 import { useCodexStore, type CodexSortOrder } from "./codexStore";
-import { listCodexMatchTargets } from "./api";
+import { getCodexEntry, listCodexMatchTargets } from "./api";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { collectTakenSurfaces, pickUntitledName } from "./newEntryName";
 import { toast } from "sonner";
 import { CodexIntegrityReport } from "./CodexIntegrityReport";
@@ -99,7 +103,7 @@ function VirtualizedEntryList({
   onDelete: (id: string) => void;
   onDuplicate: (id: string) => void;
   onFindInScenes: (id: string) => void;
-  onChangeType: (id: string, newType: string) => void;
+  onChangeType: (entry: CodexEntry, newType: string) => void;
   onPinToChat?: (id: string) => void;
   codexTypes: CodexType[];
   searchQuery?: string;
@@ -278,7 +282,7 @@ function CategoryGroupedList({
   onDelete: (id: string) => void;
   onDuplicate: (id: string) => void;
   onFindInScenes: (id: string) => void;
-  onChangeType: (id: string, newType: string) => void;
+  onChangeType: (entry: CodexEntry, newType: string) => void;
   onPinToChat?: (id: string) => void;
   codexTypes: CodexType[];
   renamingEntryId?: string | null;
@@ -511,7 +515,22 @@ export function CodexManagementPanel({
     label: t(opt.key),
   }));
 
-  const entries = useCodexStore((s) => s.entries);
+  const listed = useCodexStore((s) => s.entries);
+  const [renamingEntry, setRenamingEntry] = useState<CodexEntry | null>(null);
+  // 入力中は改名欄の初期値と所属グループを維持する。
+  const entries = useMemo(
+    () =>
+      renamingEntry
+        ? listed.map((row) =>
+            row.id === renamingEntry.id ? renamingEntry : row,
+          )
+        : listed,
+    [listed, renamingEntry],
+  );
+  useEffect(() => {
+    if (renamingEntry && !entries.includes(renamingEntry))
+      setRenamingEntry(null);
+  }, [entries, renamingEntry]);
   const previewPhaseByEntry = useCodexStore((s) => s.previewPhaseByEntry);
   const filterType = useCodexStore((s) => s.filterType);
   const sortOrder = useCodexStore((s) => s.sortOrder);
@@ -552,10 +571,7 @@ export function CodexManagementPanel({
     new Map(),
   );
   const [, setRefCountLoading] = useState(false);
-  // M2: inline rename
-  const [renamingEntryId, setRenamingEntryId] = useState<string | null>(null);
-  // Delete confirmation dialog
-  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<CodexEntry | null>(null);
   // S3: active chat session
   const activeSessionId = useChatStore((s) => s.activeSessionId);
 
@@ -671,9 +687,12 @@ export function CodexManagementPanel({
     isWideMode ? selectedEntry?.id : undefined,
   );
 
-  const initiateDelete = useCallback((id: string) => {
-    setDeleteConfirmId(id);
-  }, []);
+  const startRename = useCallback(
+    (id: string) => {
+      setRenamingEntry(entries.find((entry) => entry.id === id) ?? null);
+    },
+    [entries],
+  );
 
   // S1: tag-filtered entries
   const tagFilteredEntries = useMemo(() => {
@@ -779,11 +798,16 @@ export function CodexManagementPanel({
         e.preventDefault();
         return;
       }
-      if (e.key === "F2" && selectedEntry) {
-        setRenamingEntryId(selectedEntry.id);
+      if (e.key === "F2" && selectedEntry && !renamingEntry) {
+        startRename(selectedEntry.id);
         return;
       }
-      if (e.key === "Delete" && selectedEntry && !renamingEntryId) {
+      if (
+        e.key === "Delete" &&
+        selectedEntry &&
+        !renamingEntry &&
+        !deleteTarget
+      ) {
         // Don't intercept Delete while editing text in an input/textarea/contenteditable
         const ae = document.activeElement as HTMLElement | null;
         if (
@@ -792,7 +816,7 @@ export function CodexManagementPanel({
           ae?.contentEditable === "true"
         )
           return;
-        initiateDelete(selectedEntry.id);
+        setDeleteTarget(selectedEntry);
         return;
       }
     };
@@ -801,8 +825,9 @@ export function CodexManagementPanel({
   }, [
     navigableEntries,
     selectedEntry,
-    renamingEntryId,
-    initiateDelete,
+    renamingEntry,
+    deleteTarget,
+    startRename,
     handleSelectEntry,
   ]);
 
@@ -863,10 +888,10 @@ export function CodexManagementPanel({
   );
 
   const confirmDelete = useCallback(async () => {
-    const id = deleteConfirmId;
-    if (!id) return;
-    setDeleteConfirmId(null);
-    await remove(id);
+    if (!deleteTarget) return;
+    const { id } = deleteTarget;
+    setDeleteTarget(null);
+    if (!(await remove(id, deleteTarget))) return;
     setSelectedEntry(null);
     if (isStackMode) setShowDetail(false);
     // Close editor tab if open
@@ -874,27 +899,36 @@ export function CodexManagementPanel({
     if (tabState.tabs.some((t) => t.nodeId === id)) tabState.closeTab(id);
     if (tabState.secondaryTabs.some((t) => t.nodeId === id))
       tabState.closeSecondaryTab(id);
-  }, [deleteConfirmId, remove, isStackMode, setSelectedEntry]);
-
-  const handleDelete = initiateDelete;
+  }, [deleteTarget, remove, isStackMode, setSelectedEntry]);
 
   const handleDuplicate = useCallback(
     async (id: string) => {
-      const entry = entries.find((e) => e.id === id);
-      if (!entry) return;
+      const authority = captureMutationAuthority(
+        getCurrentProjectId(),
+        getCurrentProjectId,
+      );
+      const entry = await getCodexEntry(authority.projectId, id).catch(
+        () => undefined,
+      );
+      if (!isCurrentMutationAuthority(authority)) return;
+      if (!entry) {
+        toast.error(t("codex.store.loadFailed"));
+        return;
+      }
       const newEntry = await create({
         type: entry.type as CodexEntryType,
         name: `${entry.name} (copy)`,
         summary: entry.summary ?? undefined,
         aliases: entry.aliases ?? undefined,
         excludedAliases: entry.excludedAliases ?? undefined,
-      });
+      }).catch(() => undefined);
+      if (!newEntry) return;
       setActiveDetailTab("details");
       setSelectedEntry(newEntry);
       setScrollToEntryId(newEntry.id);
       if (isStackMode) setShowDetail(true);
     },
-    [create, entries, isStackMode, setSelectedEntry],
+    [create, isStackMode, setSelectedEntry, t],
   );
 
   const handleFindInScenes = useCallback(
@@ -908,8 +942,8 @@ export function CodexManagementPanel({
   );
 
   const handleChangeType = useCallback(
-    async (id: string, newType: string) => {
-      await update(id, { type: newType as CodexEntryType });
+    async (seen: CodexEntry, newType: string) => {
+      await update(seen.id, { type: newType as CodexEntryType }, { seen });
     },
     [update],
   );
@@ -919,14 +953,13 @@ export function CodexManagementPanel({
     setSelectedEntry(null);
   }, [setSelectedEntry]);
 
-  // M2: inline rename
   const handleRenameCommit = useCallback(
     async (id: string, name: string) => {
-      setRenamingEntryId(null);
-      if (!name) return;
-      await update(id, { name });
+      setRenamingEntry(null);
+      if (!renamingEntry || !name || name === renamingEntry.name.trim()) return;
+      await update(id, { name }, { seen: renamingEntry });
     },
-    [update],
+    [renamingEntry, update],
   );
 
   // S3: pin to chat
@@ -1086,19 +1119,20 @@ export function CodexManagementPanel({
 
   // Shared props for both list components
   const listProps = {
-    isLoading,
+    isLoading: isLoading && !renamingEntry,
     selectedEntryId: selectedEntry?.id ?? null,
     onSelect: handleSelectEntry,
-    onDelete: handleDelete,
+    onDelete: (id: string) =>
+      setDeleteTarget(entries.find((entry) => entry.id === id) ?? null),
     onDuplicate: handleDuplicate,
     onFindInScenes: handleFindInScenes,
     onChangeType: handleChangeType,
     onPinToChat: activeSessionId ? handlePinToChat : undefined,
     codexTypes,
-    renamingEntryId,
+    renamingEntryId: renamingEntry?.id,
     onRenameCommit: handleRenameCommit,
-    onRenameCancel: () => setRenamingEntryId(null),
-    onStartRename: (id: string) => setRenamingEntryId(id),
+    onRenameCancel: () => setRenamingEntry(null),
+    onStartRename: startRename,
     scrollToEntryId,
     onScrollComplete: () => setScrollToEntryId(null),
     customSets: matrixCustomSets.length > 0 ? matrixCustomSets : undefined,
@@ -1140,7 +1174,7 @@ export function CodexManagementPanel({
       center={detailCenter}
       onCenterReady={handleCenterReady}
       entry={selectedEntry}
-      onDelete={handleDelete}
+      onDelete={() => setDeleteTarget(selectedEntry)}
       onBack={isStackMode ? handleBack : undefined}
       activeTab={activeDetailTab}
       onTabChange={setActiveDetailTab}
@@ -1260,7 +1294,7 @@ export function CodexManagementPanel({
         </ResizablePanelGroup>
       )}
 
-      {deleteConfirmId && (
+      {deleteTarget && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-background/80">
           <div className="w-72 rounded-lg border border-border bg-popover p-4 shadow-xl">
             <p className="mb-1 text-sm font-medium">
@@ -1268,14 +1302,14 @@ export function CodexManagementPanel({
             </p>
             <p className="mb-4 text-xs text-muted-foreground">
               {t("codex.deleteConfirmDesc", {
-                name: entries.find((e) => e.id === deleteConfirmId)?.name ?? "",
+                name: deleteTarget.name,
               })}
             </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 className="rounded border border-border px-3 py-1 text-xs hover:bg-accent"
-                onClick={() => setDeleteConfirmId(null)}
+                onClick={() => setDeleteTarget(null)}
               >
                 {t("common.cancel")}
               </button>

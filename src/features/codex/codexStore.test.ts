@@ -593,7 +593,35 @@ describe("codexStore", () => {
   });
 
   describe("update", () => {
+    it("一覧の行から続けて変更すると保存した版で次の変更を送る", async () => {
+      const first = { ...mockEntry, version: 4 };
+      useCodexStore.setState({ entries: [first] });
+      mockUpdateCodexEntry
+        .mockResolvedValueOnce({ ...first, name: "改名", version: 5 })
+        .mockResolvedValueOnce({ ...first, name: "再改名", version: 6 });
+      const { update } = useCodexStore.getState();
+      expect(await update(first.id, { name: "改名" })).toEqual({
+        persisted: true,
+        version: 5,
+      });
+      expect(await update(first.id, { name: "再改名" })).toEqual({
+        persisted: true,
+        version: 6,
+      });
+      expect(
+        mockUpdateCodexEntry.mock.calls.map((call) => call[3]?.baseVersion),
+      ).toEqual([4, 5]);
+    });
+
+    it("行と指定版がなければ更新しない", async () => {
+      expect(
+        await useCodexStore.getState().update(mockEntry.id, { name: "改名" }),
+      ).toEqual({ persisted: false });
+      expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+    });
+
     it("calls updateCodexEntry with the given data", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, name: "アリス改" };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -605,6 +633,7 @@ describe("codexStore", () => {
         {
           name: "アリス改",
         },
+        { baseVersion: mockEntry.version },
       );
     });
 
@@ -738,13 +767,16 @@ describe("codexStore", () => {
     it("keeps a filtered-out selected entry current after a structural edit", async () => {
       useCodexStore.setState({
         entries: [],
-        selectedEntry: mockEntry,
+        selectedEntry: { ...mockEntry, version: 8 },
       });
-      const updated = { ...mockEntry, type: "location" };
+      const updated = { ...mockEntry, type: "location", version: 9 };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
       await useCodexStore.getState().update("codex-1", { type: "location" });
 
+      expect(mockUpdateCodexEntry.mock.lastCall?.[3]).toEqual({
+        baseVersion: 8,
+      });
       expect(useCodexStore.getState().entries).toEqual([]);
       expect(useCodexStore.getState().selectedEntry).toEqual(updated);
     });
@@ -767,6 +799,7 @@ describe("codexStore", () => {
     it("基本設定の露出モードだけを変更しても作品全体の補完候補に反映する", async () => {
       useCodexStore.setState({
         completionTargets: [completionTarget(mockEntry)],
+        selectedEntry: mockEntry,
       });
       const updated = { ...mockEntry, contextMode: "hidden" };
       mockUpdateCodexEntry.mockResolvedValue(updated);
@@ -781,6 +814,7 @@ describe("codexStore", () => {
         {
           contextMode: "hidden",
         },
+        { baseVersion: mockEntry.version },
       );
       expect(useCodexStore.getState().completionTargets[0]).toHaveProperty(
         "contextMode",
@@ -789,6 +823,7 @@ describe("codexStore", () => {
     });
 
     it("supports updating content field", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, content: '{"type":"doc","content":[]}' };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -802,10 +837,12 @@ describe("codexStore", () => {
         {
           content: '{"type":"doc","content":[]}',
         },
+        { baseVersion: mockEntry.version },
       );
     });
 
     it("supports updating aliases field", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, aliases: '["エララ","the apprentice"]' };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -819,6 +856,7 @@ describe("codexStore", () => {
         {
           aliases: '["エララ","the apprentice"]',
         },
+        { baseVersion: mockEntry.version },
       );
     });
   });
@@ -1842,6 +1880,7 @@ describe("codexStore", () => {
       expect(mockDeleteCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
+        { baseVersion: mockEntry.version },
       );
     });
   });

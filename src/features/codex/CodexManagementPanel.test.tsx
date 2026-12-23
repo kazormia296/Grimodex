@@ -101,6 +101,7 @@ vi.mock("./typeApi", () => ({
 
 import {
   createCodexEntry,
+  deleteCodexEntry,
   listCodexEntries,
   listCodexMatchTargets,
   updateCodexEntry,
@@ -532,7 +533,12 @@ describe("CodexManagementPanel", () => {
       expect(screen.getByTestId("detail-tab-research")).toBeInTheDocument();
     });
 
-    it("deletes entry when delete button is clicked", async () => {
+    it("deletes entry when delete button is clicked", async ({
+      onTestFinished,
+    }) => {
+      const previous = getLoadedProjectId();
+      publishCurrentProjectId(mockEntries[0].projectId);
+      onTestFinished(() => publishCurrentProjectId(previous));
       const user = userEvent.setup();
       mockListCodexEntries.mockResolvedValue(mockEntries);
       render(<CodexManagementPanel />);
@@ -541,6 +547,9 @@ describe("CodexManagementPanel", () => {
         expect(screen.getByText("アリス")).toBeInTheDocument();
       });
       await user.click(screen.getByTestId("codex-entry-codex-1"));
+      vi.mocked(deleteCodexEntry).mockResolvedValueOnce(
+        mockEntries[0].__writeReceipt,
+      );
       await user.click(screen.getByTestId("codex-detail-delete"));
 
       // Confirmation dialog should appear

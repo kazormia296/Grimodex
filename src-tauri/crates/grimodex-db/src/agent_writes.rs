@@ -26049,6 +26049,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn codex_rename_undo_after_parent_or_chat_deletion() -> anyhow::Result<()> {
+        use NarrativeChangeOrigin::{Human, Undo};
+
+        for delete_parent in [true, false] {
+            let db = test_db();
+            let project = insert_project(&db);
+            codex_history_renderer_create(&db, &project, "parent", Human, None)?;
+            insert_legacy_codex_row(
+                &db,
+                &project,
+                "child",
+                "元の名前",
+                Some(r#"["別名"]"#),
+                Some(r#"["除外"]"#),
+            );
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, project_id) VALUES ('chat', ?1)",
+                    [&project],
+                )?;
+                conn.execute_batch(
+                    r#"INSERT INTO chat_messages (id, session_id, role, content)
+                       VALUES ('message', 'chat', 'assistant', '');
+                       UPDATE codex_entries SET parent_id = 'parent',
+                         source_chat_message_id = 'message', readings = '{"別名":["べつめい"]}'
+                       WHERE id = 'child';"#,
+                )?;
+                Ok(())
+            })?;
+            let rename = |version, name: &str, origin, receipt: Option<&Value>| {
+                let mut patch =
+                    alias_shape_update_payload(&project, "child", version, Some(name), None, None);
+                patch.surface = Some("manual".to_string());
+                renderer_codex_update_wire_impl(
+                    &db,
+                    RendererCodexUpdateWire {
+                        payload: patch,
+                        require_scan_staging: false,
+                    },
+                    codex_history_renderer_context(&db, origin, receipt),
+                )
+            };
+            let read = || db.with_conn(|conn| collect_codex_entry_snapshot(conn, "child"));
+            let mut expected = read()?;
+            let receipt = rename(1, "改名後", Human, None)?;
+            if delete_parent {
+                codex_history_renderer_delete(&db, &project, "parent", 1, Human, None)?;
+            } else {
+                crate::chat_typed_writes::delete_session(
+                    &db,
+                    crate::chat_typed_writes::DeleteSessionRequest {
+                        project_id: project.clone(),
+                        session_id: "chat".to_string(),
+                    },
+                )?;
+            }
+            let link = if delete_parent {
+                "parentId"
+            } else {
+                "sourceChatMessageId"
+            };
+            assert!(expected[link].is_string());
+            expected[link] = Value::Null;
+            expected["name"] = json!("改名後");
+            expected["version"] = json!(2);
+            assert_eq!(read()?, expected, "{link}");
+            rename(2, "元の名前", Undo, Some(&receipt))
+                .unwrap_or_else(|err| panic!("{link}: {err:#}"));
+            expected["name"] = json!("元の名前");
+            expected["version"] = json!(3);
+            assert_eq!(read()?, expected, "{link}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn codex_alias_shape_is_not_checked_on_history_replay() -> anyhow::Result<()> {
         use NarrativeChangeOrigin::{Human, Redo, Undo};
 

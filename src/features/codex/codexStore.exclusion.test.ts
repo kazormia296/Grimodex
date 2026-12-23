@@ -114,7 +114,7 @@ const absent = new Error("項目なし");
 let id: string;
 let db: Map<string, api.CodexEntry>;
 const key = (project: string, entryId: string) => `${project}/${entryId}`;
-const row = () => db.get(key("project", id))!;
+const row = (entryId = id) => db.get(key("project", entryId))!;
 const blocked = (phaseId: string | null = null, entryId = id) =>
   isInlineAiPhaseBodyBlocked({ kind: "codex", id: entryId, phaseId });
 
@@ -277,7 +277,7 @@ beforeEach(() => {
       await write();
       const current = opened.get(key(project, entryId));
       if (!current) {
-        if (opts?.baseVersion !== undefined) throw absent;
+        if (opts?.writeContext) throw absent;
         return undefined;
       }
       checkVersion(current, opts?.baseVersion);
@@ -420,8 +420,8 @@ it.each([
   hold.open();
   if (replay && (outcome === "失敗" || outcome === "行なし")) {
     await expect(done).rejects.toBe(outcome === "失敗" ? failure : absent);
-  } else if (replay || route === "削除")
-    await expect(done).resolves.toBeUndefined();
+  } else if (replay) await expect(done).resolves.toBeUndefined();
+  else if (route === "削除") await expect(done).resolves.toBe(false);
   else await expect(done).resolves.toMatchObject({ persisted: false });
   expect(stacks()).toEqual(
     replay && outcome === "対象なし" ? [+!undo, +undo] : [0, 0],
@@ -438,6 +438,7 @@ it("対象なしで終わった後は、一覧に無い項目として判定す�
   hold.open();
   await done;
   expect(store().completionTargets).toEqual([]);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
   expect([during, blocked()]).toEqual([true, true]);
 });
 
@@ -603,7 +604,10 @@ it.each(["記録", "取り消し"])(
     await hold.entered;
     await store().update(id, hidden);
     hold.open();
-    await done;
+    expect(await done).toBe(false);
+    expect(captureCodexDeletion).not.toHaveBeenCalled();
+    expect(row().contextMode).toBe("hidden");
+    expect(await store().remove(id)).toBe(true);
     if (route === "記録") {
       expect(
         vi.mocked(captureCodexDeletion).mock.calls[0][0].entry.contextMode,
@@ -630,6 +634,14 @@ function capturedTrashItem() {
   };
 }
 
+it("一覧より版が進んだ行は削除せず、控えを作らない", async () => {
+  put({ ...row(), ...hidden, version: 2 });
+  expect(await store().remove(id)).toBe(false);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+  expect(useTrashBinStore.getState().enqueuePending).not.toHaveBeenCalled();
+  expect(row()).toMatchObject({ ...hidden, version: 2 });
+});
+
 it.each(["取り消し", "ゴミ箱からの復元"])(
   "一覧が公開のままでも、削除した非表示の行を控えと%sに使う",
   async (route) => {
@@ -649,7 +661,7 @@ it.each(["取り消し", "ゴミ箱からの復元"])(
     const type = "lore";
     const content = '{"type":"doc","content":[{"type":"paragraph"}]}';
     const undoOnly = { tagsCache: '["夜"]', sourceChatMessageId: "message" };
-    put({ ...row(), ...fields, type, content, ...undoOnly, version: 2 });
+    put({ ...row(), ...fields, type, content, ...undoOnly, version: 1 });
     expect(store().entries[0]).toMatchObject({ ...visible, version: 1 });
     await store().remove(id);
     const item = capturedTrashItem();
@@ -798,7 +810,7 @@ it.each(["成功", "失敗"])(
     await hold.entered;
     expect(row().name).toBe("名称");
     if (result === "失敗") failReadback();
-    await store().update(id, hidden);
+    await store().update(id, hidden, { seen: row() });
     const { entries, selectedEntry, completionTargets } = store();
     expect(isEntryUnverified(id)).toBe(result === "失敗");
     list.mockRejectedValueOnce(failure);
@@ -821,7 +833,7 @@ it("改名の応答後、一覧の読込み開始から確認まで本文を送�
   const rename = store().update(id, { name: "名称" });
   await hold.entered;
   failReadback();
-  await store().update(id, hidden);
+  await store().update(id, hidden, { seen: row() });
   const reload = gate();
   const atStart: boolean[] = [];
   list.mockImplementationOnce(() => {
@@ -1152,7 +1164,7 @@ function saveDuringThreeReads() {
   const other = put({ ...row(), id: crypto.randomUUID() });
   for (let i = 1; i <= 3; i++) {
     list.mockImplementationOnce(() =>
-      store().update(other.id, { name: `名称${i}` }),
+      store().update(other.id, { name: `名称${i}` }, { seen: row(other.id) }),
     );
   }
 }
@@ -1220,7 +1232,7 @@ it.each(["undo", "redo", "updateText"] as const)(
         ? store().updateText(id, { content: "本文" })
         : history()[route]();
     await hold.entered;
-    await store().update(id, hidden);
+    await store().update(id, hidden, { seen: row() });
     const { entries, selectedEntry } = store();
     const reload = pause(list);
     hold.open();
@@ -1357,7 +1369,9 @@ it("検索と保存が交互に重なる通知の読込みも三回までとす�
   const other = put({ ...row(), id: crypto.randomUUID() });
   targets
     .mockImplementationOnce(() => store().search("最初"))
-    .mockImplementationOnce(() => store().update(other.id, { name: "名称" }))
+    .mockImplementationOnce(() =>
+      store().update(other.id, { name: "名称" }, { seen: other }),
+    )
     .mockImplementationOnce(() => store().search("次"));
   await pollExternalWritesForTest();
   expect(targets).toHaveBeenCalledTimes(3);
@@ -1676,10 +1690,13 @@ it("同じ印を 2 回外しても、同じ項目のほかの印は残る", () =
 it.each(["非表示", "削除"])(
   "一覧に無い項目の保存の間も印がある（%s）",
   async (route) => {
-    const start = await prepare(route);
+    const seen = row();
     useCodexStore.setState({ entries: [], selectedEntry: null });
     const hold = pause();
-    const done = start();
+    const done =
+      route === "削除"
+        ? store().remove(id, seen)
+        : store().update(id, hidden, { seen });
     const pending = isEntryExclusionPending(id);
     await hold.entered;
     const during = blocked();
@@ -1887,7 +1904,13 @@ it("通知の読込みが三回で反映できない間も、別の項目の保�
   const saved: unknown[] = [];
   for (let i = 1; i <= 3; i++) {
     list.mockImplementationOnce(async () => {
-      saved.push(await store().update(other.id, { name: `名称${i}` }));
+      saved.push(
+        await store().update(
+          other.id,
+          { name: `名称${i}` },
+          { seen: row(other.id) },
+        ),
+      );
     });
   }
   await pollExternalWritesForTest();

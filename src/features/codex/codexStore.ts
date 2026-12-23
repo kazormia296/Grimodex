@@ -73,6 +73,7 @@ import {
 } from "@/lib/saveOutcome";
 import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
   createCanonicalHistoryWriteLease,
@@ -249,6 +250,8 @@ interface CodexState {
     id: string,
     data: StructuralPatch,
     options?: {
+      /** 一覧が更新されても、操作の起点の行で照合し履歴を作る。 */
+      seen?: CodexEntry;
       baseVersion?: number;
       /**
        * baseVersion の版の行（保存の直前に読み直した行）。取り消しの値は、一覧の行ではなく
@@ -293,7 +296,7 @@ interface CodexState {
       ownSaveCapture?: TimelapseOwnSaveCapture;
     },
   ) => Promise<VersionedSaveOutcome>;
-  remove: (id: string) => Promise<void>;
+  remove: (id: string, seen?: CodexEntry) => Promise<boolean>;
   setFilterType: (type: CodexEntryType | null) => Promise<void>;
   requestSelectEntry: (id: string) => void;
   clearPendingEntry: () => void;
@@ -912,20 +915,27 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       : undefined;
     try {
       const snapshot = get();
+      const seen = options?.seen;
       const before =
+        seen ??
         snapshot.entries.find((e) => e.id === id) ??
         (snapshot.selectedEntry?.id === id
           ? snapshot.selectedEntry
           : undefined);
+      const baseVersion = options?.baseVersion ?? before?.version;
+      if (
+        baseVersion === undefined ||
+        (seen && (seen.id !== id || seen.projectId !== getCurrentProjectId()))
+      ) {
+        toast.error(i18next.t("codex.store.updateFailed"));
+        return SAVE_NOT_PERSISTED;
+      }
       let updated: CodexEntryWriteResult | undefined;
 
       try {
-        updated =
-          options?.baseVersion === undefined
-            ? await updateCodexEntry(getCurrentProjectId(), id, data)
-            : await updateCodexEntry(getCurrentProjectId(), id, data, {
-                baseVersion: options.baseVersion,
-              });
+        updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
+          baseVersion,
+        });
         if (!updated) {
           toast.error(i18next.t("codex.store.updateFailed"));
           debugLog.warn("CodexStore", `update target missing: ${id}`);
@@ -1361,7 +1371,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     return persistedVersion(writtenVersionOf(updated));
   },
 
-  remove: async (id) => {
+  remove: async (id, seen) => {
     const finish = beginEntryExclusion(id);
     try {
       const authority = captureMutationAuthority(
@@ -1379,12 +1389,21 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             : { entries, completionTargets };
         });
       };
-      const before = get().entries.find((e) => e.id === id);
+      const { entries, selectedEntry } = get();
+      const before = seen ?? entries.find((e) => e.id === id) ?? selectedEntry;
+      if (
+        !before ||
+        before.id !== id ||
+        (seen && seen.projectId !== authority.projectId)
+      ) {
+        toast.error(i18next.t("codex.store.deleteFailed"));
+        return false;
+      }
       stopHistoryLinking(getCurrentProjectId(), id);
       const stickies = createOwnerStickyMemory(getCurrentProjectId());
       // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
       let phases: CodexPhaseSnapshot | undefined;
-      if (before && !useGlobalHistoryStore.getState().isReplaying) {
+      if (!useGlobalHistoryStore.getState().isReplaying) {
         await stickies.capture(id, codexStickyKeys(id));
         phases = await readCodexPhasesForTrash(id);
       }
@@ -1393,25 +1412,27 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           "CodexStore",
           "削除の準備中に作品または作業場所が変わった",
         );
-        return;
+        return false;
       }
       let deletionReceipt: Awaited<ReturnType<typeof deleteCodexEntry>>;
       try {
-        deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id);
+        deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id, {
+          baseVersion: before.version,
+        });
         recordWrite(id);
         await get().loadEntries();
         removeDeletedTarget();
       } catch (e) {
-        toast.error(i18next.t("codex.store.deleteFailed"));
-        debugLog.error("CodexStore", "remove failed", errorDetail(e));
-        return;
+        if (isVersionConflictError(e)) {
+          codexEditConflictHandler(id);
+        } else {
+          toast.error(i18next.t("codex.store.deleteFailed"));
+          debugLog.error("CodexStore", "remove failed", errorDetail(e));
+        }
+        return false;
       }
 
-      if (
-        before &&
-        deletionReceipt &&
-        !useGlobalHistoryStore.getState().isReplaying
-      ) {
+      if (deletionReceipt && !useGlobalHistoryStore.getState().isReplaying) {
         const captured = deletionReceipt.deletedEntry ?? {
           ...before,
           contextMode: deletionReceipt.deletedContextMode ?? before.contextMode,
@@ -1486,6 +1507,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           },
         });
       }
+      return !!deletionReceipt;
     } finally {
       finish();
     }
