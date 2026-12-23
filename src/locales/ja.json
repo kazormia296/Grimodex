@@ -2053,7 +2053,7 @@
     "agentSuggestLabel": "Agent modeで送る？（探索が必要そうです）",
     "agentSuggestTitle": "クリックすると今回だけAgent modeでツールを使って送信します",
     "agentSuggestDismiss": "提案を閉じる",
-    "excludedSceneNoteNotice": "このノートは「AI から除外」のため、内容は AI に送りません。",
+    "excludedSceneNoteNotice": "このノートは「AI から除外」のため、内容は新しくは AI に送りません。それまでの会話に出た内容は、残って AI に渡ることがあります。",
     "agentRetryLabel": "Agent modeで再試行",
     "agentRetryTitle": "ツール使用ありで同じ質問をやり直します",
     "thinkingMode": "Thinking",
@@ -2331,7 +2331,7 @@
       "decisionTrimmed": "予算により除外",
       "decisionExcluded": "ポリシーにより対象外",
       "decisionMore": "他 {{count}} 件",
-      "policyHiddenHint": "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のものです。",
+      "policyHiddenHint": "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       "heading": "コンテキスト"
     },
     "conversationSummary": "会話要約",
@@ -2734,7 +2734,7 @@
       "manual": "手動のみ",
       "manualDesc": "Spotlight / Codex スコープで明示選択した時のみ注入",
       "hidden": "AI から除外",
-      "hiddenDesc": "AI コンテキストに一切注入しない"
+      "hiddenDesc": "この項目そのものは AI コンテキストに入れません。それまでの会話に出た内容は、残って AI に渡ることがあります。"
     },
     "readings": {
       "label": "読み（ふりがな）",
@@ -2822,7 +2822,7 @@
       "exposureWikiCount": "自動除外: {{count}}",
       "exposureAiChars": "(〜{{chars}} 文字)",
       "exposureTitle": "Phase の AI 露出",
-      "exposureDesc": "always は常時注入され、mentioned は現在シーン・現在ターンで検出された時、Spotlight / Codex スコープで明示選択した時、またはアクティブタブ表示時に注入されます。suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容はどの経路でも AI に渡りません。",
+      "exposureDesc": "always は常時注入され、mentioned は現在シーン・現在ターンで検出された時、Spotlight / Codex スコープで明示選択した時、またはアクティブタブ表示時に注入されます。suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容そのものは AI コンテキストに入れません。それまでの会話に出た内容は、残って AI に渡ることがあります。",
       "exposureCostWarning": "AI 露出 summary が {{chars}} 文字と重めです。長い公開要約を短くすると、通常ターンで AI に渡す文脈が軽くなります。",
       "summaryQuoted": "「{{value}}」",
       "noAnchorScene": "アンカーシーン未設定",
@@ -4765,7 +4765,7 @@
     "aiExposureMentioned": "言及時のみ注入 (mentioned)",
     "aiExposureSuppress": "手動選択時のみ注入 (suppress)",
     "aiExposureHidden": "この Phase の内容を AI に見せない (hidden)",
-    "aiExposureHint": "suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容（要約・本文・詳細の上書き）はどの経路でも AI に渡りません。項目そのものと、hidden でない Phase の内容は、設定どおり AI に渡ります。",
+    "aiExposureHint": "suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容（要約・本文・詳細の上書き）そのものは AI コンテキストに入れません。それまでの会話に出た内容は、残って AI に渡ることがあります。項目そのものと、hidden でない Phase の内容は、設定どおり AI に渡ります。",
     "saving": "保存中...",
     "updateFailed": "Phaseの更新に失敗しました",
     "deleteFailed": "Phaseの削除に失敗しました",
