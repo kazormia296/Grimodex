@@ -1,4 +1,5 @@
 import type { Editor } from "@tiptap/core";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import {
   addInlineAiBodySources,
   setInlineAiCodexSources,
@@ -14,6 +15,20 @@ import type { InlineAiContext } from "./inlineAiTypes";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
 import { buildCodexSummaries } from "@/features/codex/context/codexSummaryLines";
+import { useCodexStore } from "@/features/codex/codexStore";
+import {
+  codexMentionIds,
+  sceneTextWithCodexMentions,
+} from "@/features/codex/context/codexMentionText";
+
+/**
+ * 送る文の選択・カーソル周辺で leaf の文字を決める。ルビは元の語だけ（読みは送らない）。
+ * ほかの leaf は `other`（従来どおり）。位置の計算と照合には使わず、送る文だけに使う。
+ */
+function bodyLeafText(other: string) {
+  return (node: ProseMirrorNode) =>
+    node.type.name === "ruby" ? String(node.attrs.base ?? "") : other;
+}
 
 /** カーソル前後の抽出文字数（バイト換算ではなく PM 位置単位） */
 const CURSOR_BEFORE_CHARS = 500;
@@ -38,30 +53,17 @@ export interface BuildInlineAiContextInput {
 }
 
 /**
- * 設計書1056-1073 の 5 層サブセットに沿った context を構築する。
- * - projectTitle / sceneTitle: 作品・シーン情報
- * - sceneText: 現在のシーン全文
- * - codexSummaries: 自動検出された Codex エントリの `name: summary`
- * - selectedText: 選択範囲（あれば）
- * - cursorContext: 選択なし時のみ、カーソル前後テキストに `【カーソル】` を挿入
+ * 本文と要約を除いた文脈を、呼び出し時点のエディタの状態（選択・カーソル）から作る。
  */
-export function buildInlineAiContext(
-  input: BuildInlineAiContextInput,
-): InlineAiContext {
-  const {
-    editor,
-    projectTitle,
-    sceneTitle,
-    matchedCodexIds,
-    codexEntries,
-    arg,
-  } = input;
+function inlineAiContextBase(input: BuildInlineAiContextInput) {
+  const { editor, projectTitle, sceneTitle, arg } = input;
 
   const doc = editor.state.doc;
   const { from, to } = editor.state.selection;
-  const sceneText = editor.getText();
   const hasSelection = from !== to;
-  const selectedText = hasSelection ? doc.textBetween(from, to) : undefined;
+  const selectedText = hasSelection
+    ? doc.textBetween(from, to, undefined, bodyLeafText(""))
+    : undefined;
 
   let cursorContext: string | undefined;
   if (!hasSelection) {
@@ -69,24 +71,20 @@ export function buildInlineAiContext(
       Math.max(0, from - CURSOR_BEFORE_CHARS),
       from,
       "\n",
-      " ",
+      bodyLeafText(" "),
     );
     const after = doc.textBetween(
       to,
       Math.min(doc.content.size, to + CURSOR_AFTER_CHARS),
       "\n",
-      " ",
+      bodyLeafText(" "),
     );
     cursorContext = `${before}【カーソル】${after}`;
   }
 
-  const codexSummaries = buildCodexSummaries(matchedCodexIds, codexEntries);
-
   return {
     projectTitle,
     sceneTitle,
-    sceneText,
-    codexSummaries,
     selectedText,
     cursorContext,
     arg,
@@ -98,9 +96,31 @@ export function buildInlineAiContext(
 }
 
 /**
+ * 設計書1056-1073 の 5 層サブセットに沿った context を構築する。
+ * - projectTitle / sceneTitle: 作品・シーン情報
+ * - sceneText: 現在のシーン全文
+ * - codexSummaries: 自動検出された Codex エントリの `name: summary`
+ * - selectedText: 選択範囲（あれば）
+ * - cursorContext: 選択なし時のみ、カーソル前後テキストに `【カーソル】` を挿入
+ */
+export function buildInlineAiContext(
+  input: BuildInlineAiContextInput,
+): InlineAiContext {
+  return {
+    ...inlineAiContextBase(input),
+    sceneText: input.editor.getText(),
+    codexSummaries: buildCodexSummaries(
+      input.matchedCodexIds,
+      input.codexEntries,
+    ),
+  };
+}
+
+/**
  * AI へ送る context を作る。`buildInlineAiContext` との違いは、作者が hidden（AI に
  * 秘匿）と印した Codex を要約から除くこと。エディタ由来の項目（選択・カーソル・本文）は
  * await の前に同期で取り、DB を引く hidden 判定の間にカーソルが動いても変わらない。
+ * 本文の Codex の言及は、同じ判定の結果で、見せてよい項目の今の名前だけを出す。
  * 判定は chat の通常の文脈と同じ正本（`listCodexIdsHiddenFromAi`）で、現在の場面が
  * あればその場面の Phase で解決する。AI へ送る経路は必ずこちらを使う。
  */
@@ -114,21 +134,33 @@ export async function buildInlineAiContextForSend(
 ): Promise<InlineAiContext> {
   const { projectId, sceneId, documentKey, ...rest } = input;
   assertInlineAiPhaseBodyCanSend(documentKey);
-  const base = buildInlineAiContext({ ...rest, matchedCodexIds: [] });
+  // 本文と mention は await 前に sync で取得する。PM doc は immutable。判定中に edit されても snapshot は変わらない。
+  const doc = rest.editor.state.doc;
+  const mentionIds = codexMentionIds(doc);
+  // 言及の名前は全件の一覧から引く（絞り込みの結果の entries には無い項目も、見せてよければ名前を出す）。
+  const nameTargets = useCodexStore.getState().completionTargets;
+  const base: InlineAiContext = {
+    ...inlineAiContextBase(rest),
+    sceneText: "",
+    codexSummaries: "",
+  };
   addInlineAiBodySources(base, captureInlineAiBodySources(documentKey));
-  // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
-  const visible = await visibleCodexForAi(rest.matchedCodexIds, {
-    projectId,
-    sceneId,
-  });
+  // 検出済みの Codex と本文の言及を、1 回の判定にまとめて渡す。
+  const visible = await visibleCodexForAi(
+    [...new Set([...rest.matchedCodexIds, ...mentionIds])],
+    { projectId, sceneId },
+  );
   const treeId =
     documentKey?.kind === "tree" ? documentKey.id : !documentKey && sceneId;
   if (treeId) await assertInlineAiNoteCanSend(treeId);
   assertInlineAiPhaseBodyCanSend(documentKey);
   assertInlineAiBodySourcesCanSend(base);
+  // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
+  // 要約の対象は検出済みの Codex だけ。本文の言及だけの項目の要約は送らない。
+  const matched = new Set(rest.matchedCodexIds);
   const summaries = new Map<string, string>();
   base.codexSummaries = buildCodexSummaries(
-    visible.ids,
+    visible.ids.filter((id) => matched.has(id)),
     rest.codexEntries,
     visible.summaries,
     summaries,
@@ -136,9 +168,22 @@ export async function buildInlineAiContextForSend(
   const released = new Set(
     [...summaries.keys()].filter((id) => visible.summaries.has(id)),
   );
+  // 言及の名前は、見せてよい項目の今の名前だけ。名前を確かめられない項目は空文字にする。
+  const visibleIds = new Set(visible.ids);
+  const targetNames = new Map<string, string>(
+    nameTargets.map((target) => [target.id, target.name]),
+  );
+  const names = new Map<string, string>();
+  for (const id of mentionIds) {
+    const name = visibleIds.has(id) ? targetNames.get(id) : undefined;
+    if (name) names.set(id, name);
+  }
+  base.sceneText = sceneTextWithCodexMentions(doc, names);
   return setInlineAiCodexSources(base, {
     summaries,
     released,
+    // 送る文に名前を出した言及は、送信の直前に見せてよいままかを確かめる。
+    mentionIds: [...names.keys()],
     projectId,
     sceneId,
   });

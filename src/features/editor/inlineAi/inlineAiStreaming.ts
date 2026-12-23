@@ -122,13 +122,12 @@ export async function sendInlineAiStream(
   signal?.throwIfAborted();
   const inline = requireBinding || auditContext.pathId === "inline_ai_stream";
   let codexUnchanged: (() => boolean) | undefined;
-  if (inline) {
-    const codex = readInlineAiCodexSources(messages[0]);
-    if (!codex) throw new AiVisibilityUnconfirmedError();
-    if (codex.summaries.size) {
-      codexUnchanged = await confirmCodexSummaries(codex);
-      signal?.throwIfAborted();
-    }
+  const codex = readInlineAiCodexSources(messages[0]);
+  if (inline && !codex) throw new AiVisibilityUnconfirmedError();
+  // 要約、または名前を出した言及がある時だけ、送信の直前に確かめる。
+  if (codex && (codex.summaries.size || codex.mentionIds?.length)) {
+    codexUnchanged = await confirmCodexSummaries(codex);
+    signal?.throwIfAborted();
   }
   assertInlineAiPromptCanSend(messages, requireBinding);
   const route = resolveChatAuditRoute(args);

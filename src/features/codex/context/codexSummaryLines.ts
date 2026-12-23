@@ -6,6 +6,11 @@ export interface CodexSummarySources {
   summaries: ReadonlyMap<string, string>;
   /** `summaries` のうち、基本設定が非公開で Phase の解除から出た文の項目 ID。 */
   released?: ReadonlySet<string>;
+  /**
+   * 送信の文に名前を出した言及の Codex の項目 ID。名前だけを出した項目は、ここで確かめれば足りる
+   * （送る文は `summaries` のものだけ）。
+   */
+  mentionIds?: readonly string[];
   projectId?: string | null;
   sceneId?: string | null;
 }

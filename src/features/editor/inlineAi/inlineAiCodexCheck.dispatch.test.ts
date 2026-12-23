@@ -18,6 +18,7 @@ import * as audit from "@/features/ai-audit/api";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { createCodexMentionExtension } from "@/features/codex/CodexMentionExtension";
 import { useCodexStore } from "@/features/codex/codexStore";
 import {
   beginEntryExclusion,
@@ -38,6 +39,7 @@ import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { buildAbMessages } from "./abSubmit";
 import { generateInlineAi } from "./inlineAiApi";
+import { setInlineAiCodexSources } from "./inlineAiBodySources";
 import { buildInlineAiContextForSend } from "./inlineAiContext";
 import {
   bindInlineAiPrompt,
@@ -433,6 +435,127 @@ it.each(["読込失敗", "行なし", "不明な値", "作品切替", "読込中
     });
   },
 );
+
+// 本文に言及を置いた編集器に替える。言及の項目は検出の一覧に入れず、本文の言及だけで送る。
+function editorWithMention(...ids: string[]) {
+  editor.destroy();
+  editor = new Editor({
+    extensions: [StarterKit, createCodexMentionExtension(() => {})],
+    content: {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "岬で" },
+            // 保存時の名前は送らず、見せてよい項目の今の名前を出す。
+            ...ids.map((id) => ({
+              type: "mention",
+              attrs: { id, label: "保存時の名前", role: "mentioned" },
+            })),
+            { type: "text", text: "霧が出た。" },
+          ],
+        },
+      ],
+    },
+  });
+}
+
+function buildMentionOnly() {
+  return buildInlineAiContextForSend({
+    editor,
+    documentKey: key,
+    projectTitle: "作品",
+    sceneTitle: "岬",
+    matchedCodexIds: [],
+    codexEntries: [kagari, minato],
+    projectId: "project",
+    sceneId: key.id,
+  });
+}
+
+it("本文の言及は、見せてよい項目の今の名前で一度送る", async () => {
+  editorWithMention(kagari.id);
+  const context = await buildMentionOnly();
+  await generate(context);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain(`岬で@${kagari.name}霧が出た。`);
+  expect(sent[0]).not.toContain("保存時の名前");
+});
+
+it("本文の言及の名前を出した後に非公開へ変えたら、送らない", async () => {
+  editorWithMention(kagari.id);
+  const context = await buildMentionOnly();
+  exclude("基本設定");
+  const result = await generate(context).catch((error: Error) => error);
+  expectBlocked();
+  expect(result).toMatchObject({
+    message: failure().error,
+    aiVisibilityUnconfirmed: true,
+  });
+});
+
+it("最初から非公開の項目の言及は、名前を出さず送信を止めない", async () => {
+  rows[1] = { ...minato, contextMode: "hidden" };
+  updateStore();
+  editorWithMention(minato.id);
+  const context = await buildMentionOnly();
+  await generate(context);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain("岬で霧が出た。");
+  expect(sent[0]).not.toContain(minato.name);
+  expect(sent[0]).not.toContain(minato.summary);
+});
+
+// 非 inline の経路（ビート）も、送る直前の判定に従う。
+const beatPrompt = (mentionIds: string[]) => {
+  const prompt = [{ role: "user" as const, content: "岬" }];
+  setInlineAiCodexSources(prompt[0], {
+    summaries: new Map(),
+    mentionIds,
+    projectId: "project",
+    sceneId: key.id,
+  });
+  return prompt;
+};
+
+it("ビートの経路で、見せてよい言及は一度送る", async () => {
+  const result = await streamInlineAiText(beatPrompt([kagari.id]), {
+    auditPathId: "beat_alternative",
+  });
+  expect(result).toMatchObject({ ok: true });
+  expect(sent).toHaveLength(1);
+});
+
+it("ビートの経路の言及も、送る直前に見せてよくなくなれば送らない", async () => {
+  exclude("基本設定");
+  const result = await streamInlineAiText(beatPrompt([kagari.id]), {
+    auditPathId: "beat_alternative",
+  });
+  expect(sent).toHaveLength(0);
+  expect(result).toMatchObject(failure());
+});
+
+it("選択とカーソルの文には、言及の保存時の名前を出さない", async () => {
+  rows[1] = { ...minato, contextMode: "hidden" };
+  updateStore();
+  editorWithMention(kagari.id, minato.id);
+  editor.commands.setTextSelection({
+    from: 1,
+    to: editor.state.doc.content.size - 1,
+  });
+  const selected = await buildMentionOnly();
+  expect(selected.selectedText).toBeDefined();
+  expect(selected.selectedText).not.toContain("保存時の名前");
+  expect(selected.selectedText).not.toContain(minato.name);
+  // 言及の文字は選択の文に出ない（従来どおり。本文の文字だけ）。
+  expect(selected.selectedText).toBe("岬で霧が出た。");
+  editor.commands.setTextSelection(4);
+  const cursor = await buildMentionOnly();
+  expect(cursor.cursorContext).toBeDefined();
+  expect(cursor.cursorContext).not.toContain("保存時の名前");
+  expect(cursor.cursorContext).not.toContain(minato.name);
+});
 
 it.each(["項目の保存中", "Phase の保存中", "項目の未確認", "Phase の未確認"])(
   "項目と Phase の保存状態を照合する（%s）",

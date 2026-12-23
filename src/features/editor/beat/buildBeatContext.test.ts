@@ -99,13 +99,13 @@ describe("buildBeatContextForGeneration — codexSummaries", () => {
       ],
     });
     useWorkspaceStore.setState({ activeWorkspaceName: "テスト作品" });
-    useCodexStore.setState({
-      entries: [
-        makeEntry("char-akane", "朱音", "主人公。雨を嫌う。"),
-        makeEntry("char-rin", "凛", "朱音の幼馴染。"),
-        makeEntry("char-empty", "名無し", null),
-      ],
-    });
+    const entries = [
+      makeEntry("char-akane", "朱音", "主人公。雨を嫌う。"),
+      makeEntry("char-rin", "凛", "朱音の幼馴染。"),
+      makeEntry("char-empty", "名無し", null),
+    ];
+    // 名前は全件の一覧（completionTargets）から引く。実際の読込みと同じく両方に入れる。
+    useCodexStore.setState({ entries, completionTargets: entries });
     useCodexHighlightStore.setState({ matchedEntryIds: [] });
   });
 

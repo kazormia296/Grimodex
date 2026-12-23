@@ -67,24 +67,28 @@ export function codexSettingsStamp(ids?: readonly string[]): string | null {
 export async function confirmCodexSummaries({
   summaries,
   released,
+  mentionIds = [],
   projectId,
   sceneId,
 }: CodexSummarySources) {
-  const ids = [...summaries.keys()];
+  // 要約の項目と、名前を出した言及の項目をまとめて確かめる。
+  const ids = [...new Set([...summaries.keys(), ...mentionIds])];
   const before = codexSettingsStamp(ids);
   const now = await visibleCodexForAi(ids, { projectId, sceneId });
   const visible = new Set(now.ids);
   const unchanged = () => before !== null && codexSettingsStamp(ids) === before;
   // 文の出所（Phase で解除された文か、基本の要約か）が記録と同じ時だけ送る。
   // 出所の記録が無い時は、すべて解除された文として照合する。
-  const releasedIds = released ?? new Set(ids);
-  const allowed = ids.every(
-    (id) =>
-      visible.has(id) &&
-      (now.summaries.has(id)
-        ? (now.summaries.get(id) ?? "").trim() === summaries.get(id)
-        : !releasedIds.has(id)),
-  );
+  const releasedIds = released ?? new Set(summaries.keys());
+  const named = new Set(mentionIds);
+  const allowed = ids.every((id) => {
+    if (!visible.has(id)) return false;
+    // 名前だけを出す言及は、見せてよいことを確かめれば足りる（送る文の出所はない）。
+    if (!summaries.has(id) && named.has(id)) return true;
+    return now.summaries.has(id)
+      ? (now.summaries.get(id) ?? "").trim() === summaries.get(id)
+      : !releasedIds.has(id);
+  });
   if (!allowed || !unchanged()) throw new AiVisibilityUnconfirmedError();
   return unchanged;
 }
