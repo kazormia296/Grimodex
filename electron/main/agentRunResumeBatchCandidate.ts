@@ -159,7 +159,13 @@ export async function recheckResumeSend(
     for (const id of after.ids) seen.add(id);
     reader.check();
     if (canonicalJson(before) !== canonicalJson(after)) continue;
-    const result = judgeResumeSnapshot(targets, snapshot, treeTargets, reads);
+    const result = judgeResumeSnapshot(
+      targets,
+      snapshot,
+      treeTargets,
+      reads,
+      targets.entriesWithLaterOutput,
+    );
     if (result.kind === "blocked_hidden") return result.kind;
     // after.ids は重複のない seen の部分集合。全試行で見た行が残っていることを確かめる。
     if (seen.size !== after.ids.length) return "unverifiable";

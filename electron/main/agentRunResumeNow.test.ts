@@ -275,21 +275,26 @@ describe("readResumeCurrent", () => {
         rows: [{ id: "detail", version: 9 }],
       },
     ];
-    const f = fixture(
-      (sql) => statements.find((statement) => statement.sql === sql)?.rows,
+    const f = fixture((sql) =>
+      sql.includes("FROM trash_items")
+        ? []
+        : statements.find((statement) => statement.sql === sql)?.rows,
     );
     const result = await f.run(input);
     const calls = f.dbExecute.mock.calls.map(([sql, params]) => ({
       sql: sql.replace(/\s+/g, " "),
       params,
     }));
-    expect(calls.some(({ sql }) => sql.includes("trash_items"))).toBe(false);
-    expect(calls).toEqual(
-      statements.map(({ sql, params }) => ({ sql, params })),
-    );
+    const expected = statements.map(({ sql, params }) => ({ sql, params }));
+    expected.splice(1, 0, {
+      sql: expect.stringContaining("FROM trash_items"),
+      params: [projectId, "missing-entry"],
+    });
+    expect(calls).toEqual(expected);
     expect(f.onRead).toHaveBeenCalledTimes(calls.length);
     expect(result).toEqual({
       kind: "ok",
+      missingWithoutRecord: new Set(["missing-entry"]),
       now: now({
         trashedHiddenEntryIds: new Set(),
         entries: [{ ...base, content: "", summary: "" }],
@@ -415,6 +420,37 @@ describe("readResumeCurrent", () => {
       expect(
         judgeResume(exposure([item("foreign-entry")]), result.now),
       ).toEqual({ kind: "strip", toolCallIds: ["call-1"] });
+  });
+
+  it("U3 未発見の露出と根拠の両方から記録のない項目だけを返す", async () => {
+    const f = fixture((sql) =>
+      sql.includes("FROM trash_items")
+        ? ["exposed-record", "basis-record"].map((id) => ({
+            original_id: id,
+            context_mode: "always",
+            phases_unreadable: 0,
+            context_mode_override: null,
+          }))
+        : [],
+    );
+    const result = await f.run({
+      exposure: exposure([item("exposed"), item("exposed-record")]),
+      basis: ["basis", "basis-record"].map((sourceId) => ({
+        sourceKind: "codex_entry",
+        sourceId,
+      })),
+    });
+    expect(
+      f.dbExecute.mock.calls
+        .filter(([sql]) => sql.includes("trash_items"))
+        .map(([, params]) => params),
+    ).toEqual([
+      [projectId, "exposed", "exposed-record", "basis", "basis-record"],
+    ]);
+    expect(result).toMatchObject({
+      kind: "ok",
+      missingWithoutRecord: new Set(["exposed", "basis"]),
+    });
   });
 
   it("ゴミ箱の照合は未発見の露出 ID だけを 500 件ずつ束縛する", async () => {

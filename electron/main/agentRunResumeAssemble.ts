@@ -26,6 +26,7 @@ import {
   advanceByOwnWrites,
   collectBasisStrips,
   collectResumeReads,
+  hasResumeOutput,
   type ResumeRead,
 } from "./agentRunResumeContent.js";
 import type { readResumeCurrent } from "./agentRunResumeNow.js";
@@ -52,6 +53,7 @@ const stop = (reason: AssembleStopReason) => ({
 export type ResumeSendTargets = ResumeExposure & {
   updateTargetIds: readonly string[];
   reads: readonly ResumeRead[];
+  entriesWithLaterOutput: ReadonlySet<string>;
   stripped: ReadonlySet<string>;
   treeTargets?: Parameters<typeof readResumeCurrent>[1]["treeTargets"];
 };
@@ -67,6 +69,7 @@ export function judgeResumeSnapshot(
   snapshot: Awaited<ReturnType<typeof readResumeCurrent>>,
   treeTargets: ResumeSendTargets["treeTargets"],
   reads: readonly ResumeRead[],
+  entriesWithLaterOutput: ReadonlySet<string>,
 ): ResumeJudgement {
   if (snapshot.kind === "unverifiable") return snapshot;
   const { committed } = snapshot;
@@ -87,6 +90,9 @@ export function judgeResumeSnapshot(
     snapshot.treeNodes?.some(isNoteHiddenFromAi)
   )
     return { kind: "blocked_hidden" };
+  for (const id of snapshot.missingWithoutRecord ?? []) {
+    if (entriesWithLaterOutput.has(id)) return { kind: "unverifiable" };
+  }
   if (treeTargets && (!snapshot.treeNodes || snapshot.missingTreeTargets))
     return { kind: "unverifiable" };
   if (visibility.kind !== "continue" && visibility.kind !== "strip")
@@ -275,7 +281,31 @@ export async function assembleBatchResume(
       : await deps.readCurrent({ projectId, exposure, basis, treeTargets });
   if (snapshot.kind === "unverifiable") return stop("unverifiable");
 
-  const judgement = judgeResumeSnapshot(exposure, snapshot, treeTargets, reads);
+  const entriesWithLaterOutput = new Set<string>();
+  const callsWithLaterOutput = new Set<string>();
+  for (const read of reads) {
+    if (!read.hasLaterOutput) continue;
+    callsWithLaterOutput.add(read.toolUseId);
+    for (const { sourceKind, sourceId } of read.basis ?? []) {
+      if (sourceKind === "codex_entry") entriesWithLaterOutput.add(sourceId);
+    }
+  }
+  const hasOutput = conversation.some(hasResumeOutput);
+  for (const item of exposure.items) {
+    if (
+      item.source === "injection"
+        ? hasOutput
+        : callsWithLaterOutput.has(item.toolCallId)
+    )
+      entriesWithLaterOutput.add(item.entryId);
+  }
+  const judgement = judgeResumeSnapshot(
+    exposure,
+    snapshot,
+    treeTargets,
+    reads,
+    entriesWithLaterOutput,
+  );
   if (judgement.kind !== "continue" && judgement.kind !== "strip")
     return stop(judgement.kind);
   const strippedToolCallIds =
@@ -347,6 +377,7 @@ export async function assembleBatchResume(
           ...exposure,
           updateTargetIds,
           reads,
+          entriesWithLaterOutput,
           stripped: new Set(strippedToolCallIds),
           treeTargets: sendTree,
         }

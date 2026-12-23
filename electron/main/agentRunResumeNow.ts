@@ -257,6 +257,7 @@ export async function readResumeCurrent(
       kind: "ok";
       now: ResumeJudgeNow;
       current: ReadonlyMap<string, string | null>;
+      missingWithoutRecord?: ReadonlySet<string>;
       committed?: ReadonlyMap<string, ReadonlySet<number>>;
       treeNodes?: readonly TreeTarget[];
       missingTreeTargets?: boolean;
@@ -298,9 +299,11 @@ export async function readResumeCurrent(
     const entries: ResumeJudgeEntry[] = [];
     const verifiedExposureIds = new Set<string>();
     const seenEntries = new Set<string>();
-    for (const ids of chunks(
-      new Set([...exposedIds, ...(basisIds.get("codex_entry") ?? [])]),
-    )) {
+    const entryIds = new Set([
+      ...exposedIds,
+      ...(basisIds.get("codex_entry") ?? []),
+    ]);
+    for (const ids of chunks(entryIds)) {
       const rows = await readRows(
         `SELECT id, version, context_mode,
           CASE WHEN summary IS NULL THEN NULL ELSE '' END AS summary_present
@@ -329,12 +332,14 @@ export async function readResumeCurrent(
       }
     }
     const trashedHiddenEntryIds = new Set<string>();
-    const missingExposureIds = new Set(
-      [...exposedIds].filter((id) => !verifiedExposureIds.has(id)),
+    const missingWithoutRecord = new Set(
+      [...entryIds].filter((id) => !seenEntries.has(id)),
     );
-    for (const ids of chunks(missingExposureIds)) {
+    for (const ids of chunks(missingWithoutRecord)) {
       const rows = await readTrashRows(readRows, projectId, ids, false);
       for (const { originalId, mode, phasesUnreadable, phaseMode } of rows) {
+        missingWithoutRecord.delete(originalId);
+        if (!exposedIds.has(originalId)) continue;
         if (
           mode === null ||
           isCodexContextModeHiddenFromAi(mode) ||
@@ -546,6 +551,7 @@ export async function readResumeCurrent(
         resolutionMode,
       },
       current,
+      missingWithoutRecord,
       ...(committed && { committed }),
       ...(treeTargets && {
         treeNodes: [...targets.values()],
