@@ -156,7 +156,7 @@ function setup(packageType?: "deb" | "rpm") {
   });
   const finalize = createNarrativeMaintenanceQuitFinalizer({
     dispose: native,
-    complete: cleanup,
+    complete: { cleanup },
     maxAttempts: 1,
     exit,
     confirmFatalExit: () => guard.confirmBeforeFatalExit(),
