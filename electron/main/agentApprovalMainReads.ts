@@ -95,7 +95,7 @@ export function createMainAgentApprovalExchange(
     onPending(info) {
       if (isLive()) dependencies.onPending(info);
     },
-    prepareCapability(call, target) {
+    prepareCapability(call, target, humanApproval) {
       assertLive();
       if (!owns(call)) return null;
       const canonicalInputDigest = agentToolInputDigest(
@@ -107,6 +107,7 @@ export function createMainAgentApprovalExchange(
         ...call,
         canonicalInputDigest,
         approvedTarget: target,
+        ...(humanApproval ? { humanApproval } : {}),
         origin: "approval-exchange",
         stillApproved: () => !call.signal.aborted && isLive(),
         ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,

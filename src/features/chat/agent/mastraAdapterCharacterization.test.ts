@@ -23,6 +23,8 @@ import path from "node:path";
 
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { SESSION_PLAN_TOOL_NAMES } from "../../../../electron/shared/sessionPlanTools";
+
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/tauri", () => ({
   invoke: invokeMock,
@@ -493,8 +495,12 @@ describe("Mastra adapter の特性試験（現行の loop と bytes 一致）", 
       ),
     ) as { tools: { name: string }[] };
     const snapshot = snapshotAgentTools();
+    // 手順の道具は manifest にだけ入る。snapshot（legacy の 44 本）には入らない（受入れ 10）。
     expect(snapshot.map((tool) => tool.name).sort()).toEqual(
-      manifest.tools.map((tool) => tool.name).sort(),
+      manifest.tools
+        .map((tool) => tool.name)
+        .filter((name) => !SESSION_PLAN_TOOL_NAMES.includes(name))
+        .sort(),
     );
     expect(snapshot.length).toBe(44);
 

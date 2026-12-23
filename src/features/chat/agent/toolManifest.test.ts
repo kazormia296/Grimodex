@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { SESSION_PLAN_TOOL_NAMES } from "../../../../electron/shared/sessionPlanTools";
 import { AGENT_TOOL_MANIFEST, validateAgentToolManifest } from "./toolManifest";
 
 const golden = {
@@ -47,11 +48,12 @@ const golden = {
   stage: ["propose_scene_body"],
   destructive: ["delete_event", "remove_event_relation"],
   ui: ["run_app_command", "apply_layout_preset", "propose_setting_change"],
+  plan: ["update_session_plan"],
 } as const;
 
 describe("agent tool manifest safety metadata", () => {
-  it("keeps the 44 tool classifications and approval modes at the reviewed golden", () => {
-    expect(AGENT_TOOL_MANIFEST).toHaveLength(44);
+  it("keeps the 45 tool classifications and approval modes at the reviewed golden", () => {
+    expect(AGENT_TOOL_MANIFEST).toHaveLength(45);
     for (const [effect, names] of Object.entries(golden)) {
       expect(
         AGENT_TOOL_MANIFEST.filter((tool) => tool.effect === effect)
@@ -117,5 +119,52 @@ describe("agent tool manifest safety metadata", () => {
         entry({ effect: "ui", approvalMode: "none", name: "run_app_command" }),
       ]),
     ).not.toThrow();
+  });
+
+  it("gives the plan effect to update_session_plan alone, as a write with no approval", () => {
+    const plan = (values: Record<string, unknown>) =>
+      ({
+        name: "update_session_plan",
+        capability: "write",
+        effect: "plan",
+        approvalMode: "none",
+        requiredPolicy: "chat",
+        allowedChannels: ["agent"],
+        requiresUserConfirmation: false,
+        ...values,
+      }) as unknown as Parameters<typeof validateAgentToolManifest>[0][number];
+
+    expect(() => validateAgentToolManifest([plan({})])).not.toThrow();
+    for (const invalid of [
+      plan({ name: "get_session_plan" }),
+      plan({ name: "propose_scene_body" }),
+      plan({ name: "run_app_command" }),
+      plan({ capability: "read" }),
+      plan({ capability: "destructive" }),
+      plan({ approvalMode: "task-scope" }),
+      plan({ name: "update_session_plan", effect: "stage" }),
+    ]) {
+      expect(() => validateAgentToolManifest([invalid])).toThrow();
+    }
+  });
+
+  it("keeps the session plan tool names to exactly get_session_plan and update_session_plan", () => {
+    expect([...SESSION_PLAN_TOOL_NAMES].sort()).toEqual([
+      "get_session_plan",
+      "update_session_plan",
+    ]);
+    const planNames = AGENT_TOOL_MANIFEST.filter(
+      (tool) => tool.effect === "plan",
+    ).map(({ name }) => name);
+    expect(planNames).toEqual(["update_session_plan"]);
+    const updateEntry = AGENT_TOOL_MANIFEST.find(
+      (tool) => tool.name === "update_session_plan",
+    );
+    expect(updateEntry).toMatchObject({
+      capability: "write",
+      effect: "plan",
+      approvalMode: "none",
+      requiresUserConfirmation: false,
+    });
   });
 });

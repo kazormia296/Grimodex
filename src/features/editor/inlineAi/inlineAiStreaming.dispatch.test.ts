@@ -133,10 +133,13 @@ describe.each([
       const controller = new AbortController();
       const result = start(controller.signal);
       try {
-        await vi.waitFor(() =>
-          expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
-            STREAM_COMMAND,
-          ),
+        // vi.waitFor の既定の待ちは 1 秒。全件の実行では足りないことがあるので延ばす。
+        await vi.waitFor(
+          () =>
+            expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+              STREAM_COMMAND,
+            ),
+          { timeout: 5_000 },
         );
         controller.abort();
         await result;
