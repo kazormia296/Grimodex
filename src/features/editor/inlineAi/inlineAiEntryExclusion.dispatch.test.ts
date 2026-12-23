@@ -7,6 +7,7 @@ import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import * as api from "@/features/codex/api";
+import * as phaseApi from "@/features/codex/phaseApi";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { CodexVersionConflictError } from "@/features/codex/occ";
 import { isEntryExclusionPending } from "@/features/codex/entryExclusion";
@@ -16,6 +17,7 @@ import { invoke } from "@/lib/tauri";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { generateInlineAi } from "./inlineAiApi";
+import { setInlineAiCodexSources } from "./inlineAiBodySources";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
@@ -23,6 +25,7 @@ import {
 
 vi.mock("@/lib/tauri", { spy: true });
 vi.mock("@/features/codex/api", { spy: true });
+vi.mock("@/features/codex/phaseApi", { spy: true });
 vi.mock("@/features/codex/typeApi", () => ({ listCodexTypes: async () => [] }));
 vi.mock("@/features/codex/codexStickyKeys", () => ({
   codexStickyKeys: () => [],
@@ -78,8 +81,32 @@ function gate() {
   return { wait, open };
 }
 
+// 段階の読み直し（streaming の送出前の読み）は、保存の前の行を DB から受け取る。
+// 試験はその行を返す。項目の保存が進行中でも、段階の行は変わらない。
+function persistedPhase(): phaseApi.CodexEntryPhase {
+  return {
+    id: "P",
+    entryId: entry.id,
+    anchorNodeId: "P",
+    label: "P",
+    contextModeOverride: "always",
+    contentOverride: "本文",
+    summaryOverride: null,
+    version: 1,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  // 前の試験で消費されなかった once の値（監査・保存の順を決める）を次の試験へ残さない。
+  mark.mockReset();
+  vi.mocked(api.createCodexEntry).mockReset();
+  vi.mocked(api.updateCodexEntry).mockReset();
+  vi.mocked(api.deleteCodexEntry).mockReset();
+  vi.mocked(api.listCodexEntries).mockReset();
+  vi.mocked(api.listCodexMatchTargets).mockReset();
   listeners.clear();
   publishCurrentProjectId("project");
   seedWritableProject();
@@ -127,6 +154,9 @@ beforeEach(() => {
       (entry = { ...entry, ...patch, version: entry.version + 1 }),
   );
   vi.mocked(api.deleteCodexEntry).mockResolvedValue(entry.__writeReceipt);
+  vi.mocked(phaseApi.getPhase).mockImplementation(async (id) =>
+    id === "P" ? persistedPhase() : undefined,
+  );
   vi.stubGlobal("grimodex", {
     shell: "electron",
     listen(event: string, handler: (payload: unknown) => void) {
@@ -189,19 +219,24 @@ function start(path: string, view: string) {
         mode: "insert",
         needsSelection: false,
       },
-      {
-        projectTitle: "作品",
-        sceneTitle: "項目",
-        sceneText: "本文",
-        codexSummaries: "",
-      },
+      setInlineAiCodexSources(
+        {
+          projectTitle: "作品",
+          sceneTitle: "項目",
+          sceneText: "本文",
+          codexSummaries: "",
+        },
+        { summaries: new Map() },
+      ),
       vi.fn(),
       undefined,
       "ja",
       key,
     );
+  const message = { role: "user", content: "本文" };
+  setInlineAiCodexSources(message, { summaries: new Map() });
   return createInlineAbDispatcher("project")(
-    bindInlineAiPrompt([{ role: "user", content: "本文" }], key),
+    bindInlineAiPrompt([message], key),
     {},
     {
       operationId: "operation",

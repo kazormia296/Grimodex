@@ -38,6 +38,7 @@ export interface AgentWriteResult {
 /** tracked-write の経路差分。AI/MCP は既定（in-app-agent・policy gate あり）、
  * UI 手動編集は surface="manual" かつ knowledgeWrite policy 非対象。 */
 export interface TrackedWriteOpts {
+  turnGuard?: { shouldAbort(): boolean; assertCurrent(): void };
   /** undo_journal に記録する書き込み元の表面。省略時は in-app-agent（AI）。 */
   surface?: string;
   /** AI 書き込みポリシー(knowledgeWrite)の対象外にする（UI 手動編集など）。 */
@@ -166,6 +167,29 @@ function notifyEventDocumentWrite(
   );
 }
 
+const TURN_STOPPED = Symbol("turn-stopped");
+
+function dispatchGuard(turn: TrackedWriteOpts["turnGuard"]) {
+  if (!turn) return;
+  let stopped: { error: unknown } | undefined;
+  return {
+    allow() {
+      try {
+        if (!turn.shouldAbort()) return true;
+        turn.assertCurrent();
+      } catch (error) {
+        stopped = { error };
+      }
+      return false;
+    },
+    cancelledValue: TURN_STOPPED,
+    failure: () =>
+      stopped
+        ? stopped.error
+        : new Error("agent tool mutation authority changed"),
+  } as const;
+}
+
 /** Rust write を実行し、globalHistoryStore に undo/redo を積む共通処理。 */
 async function trackedEventWrite(
   command: string,
@@ -241,10 +265,11 @@ async function trackedEventWrite(
       { kind: "chronicle-event", id: eventId },
     ]);
   }
+  const guard = dispatchGuard(opts?.turnGuard);
   const outcome = await runAuthoritativeMutation(
     authority,
     async () => {
-      const result = await invoke<AgentWriteResult>(invokeCommand, {
+      const args = {
         payload: {
           projectId,
           sessionId: getRecorderSessionId(),
@@ -253,7 +278,13 @@ async function trackedEventWrite(
           ...(requestId ? { requestId } : {}),
           ...(authorityContext ?? {}),
         },
-      });
+      };
+      const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+        invokeCommand,
+        args,
+        ...(guard ? [guard] : []),
+      );
+      if (result === TURN_STOPPED) return { result, project: false } as const;
       // An idempotent create replay deliberately returns its original journal
       // even after the row was deleted. Verify the canonical entity before any
       // renderer notification, revision bump, index scheduling, or history push.
@@ -263,7 +294,7 @@ async function trackedEventWrite(
       ) {
         const version = await getEventVersion(projectId, result.entityId).catch(
           (error: unknown) => {
-            if (!aiTool) throw error;
+            if (!aiTool && authorityOrigin !== "human") throw error;
           },
         );
         if (version === null) {
@@ -277,11 +308,17 @@ async function trackedEventWrite(
     },
     { preexistingDraft: opts?.preexistingDraft },
   );
-  if (outcome.status === "stale" || !isCurrentMutationAuthority(authority)) {
-    if (aiTool && outcome.value) return outcome.value.result;
+  const value = outcome.value;
+  if (value?.result === TURN_STOPPED) throw guard!.failure();
+  if (
+    !value ||
+    outcome.status === "stale" ||
+    !isCurrentMutationAuthority(authority)
+  ) {
+    if (aiTool && value) return value.result;
     throw new Error("event write authority changed");
   }
-  const { result, project } = outcome.value;
+  const { result, project } = value;
   if (!project) return result;
   projectChronicleWrite(
     command,

@@ -144,7 +144,11 @@ pub(super) fn approved_fixture_in(db: Database) -> Result<(Database, String)> {
     Ok((db, revision_id))
 }
 
-pub(super) fn assert_revision_current(db: &Database, revision_id: &str, context: &str) -> Result<()> {
+pub(super) fn assert_revision_current(
+    db: &Database,
+    revision_id: &str,
+    context: &str,
+) -> Result<()> {
     let a2 = db.with_read_transaction(|conn| {
         read_nir1_entity_relation_revision(conn, PROJECT, revision_id)
     })?;
@@ -729,11 +733,31 @@ fn snapshot_body_restore_keeps_typed_revision_ineligible_when_the_token_returns(
         },
     )?;
 
-    assert_eq!(
-        body_token(&db, "a3-source")?,
-        token_at_approval,
-        "the restored row carries the token it had at approval"
+    let version_of = |token: &str| {
+        token
+            .strip_prefix('v')
+            .and_then(|rest| rest.split_once('@'))
+            .map(|(version, _)| version.parse::<i64>().expect("token version"))
+            .expect("body token")
+    };
+    assert!(
+        version_of(&body_token(&db, "a3-source")?) > version_of(&token_at_approval),
+        "the restored row advances past the version it had at approval"
     );
+    // Put the approval-time token back so the check below still covers a
+    // returning token.
+    let (version, updated_at) = token_at_approval
+        .strip_prefix('v')
+        .and_then(|rest| rest.split_once('@'))
+        .ok_or_else(|| anyhow::anyhow!("unexpected body token"))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE tree_nodes SET version = ?1, updated_at = ?2 WHERE id = 'a3-source'",
+            rusqlite::params![version.parse::<i64>()?, updated_at],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(body_token(&db, "a3-source")?, token_at_approval);
     for (before, after) in generations_before.iter().zip(generations(&db)?) {
         assert_eq!(
             after.version, 2,
