@@ -11090,9 +11090,8 @@ fn table_digests(
         let mut digest = Sha256::new();
         let columns = stmt
             .column_names()
-            .iter()
             .enumerate()
-            .filter_map(|(i, &name)| {
+            .filter_map(|(i, name)| {
                 (!(omit_author_column && table == "events" && name == "author_reveal_scene_id"))
                     .then_some(i)
             })
