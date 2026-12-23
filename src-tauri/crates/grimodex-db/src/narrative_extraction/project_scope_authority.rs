@@ -449,3 +449,5 @@ fn load_live_project_scope_read(
 
 #[cfg(test)]
 mod reading_order_tests;
+#[cfg(test)]
+pub(crate) mod registered_scope;

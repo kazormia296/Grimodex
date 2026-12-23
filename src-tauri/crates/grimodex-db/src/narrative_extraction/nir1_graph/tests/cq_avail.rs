@@ -15,6 +15,8 @@ use grimodex_core::narrative_scene_scope::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod registered_reads;
+
 /// Steps large enough that the cap never binds.
 const UNCAPPED_SQL_STEPS: u64 = 100_000_000;
 
@@ -1410,6 +1412,23 @@ fn project_reads_of(
         .collect::<BTreeSet<_>>()
         .len();
     Ok((revisions, counts))
+}
+
+#[test]
+fn a_registered_query_reads_no_project_authority() -> Result<()> {
+    use project_read_probe::Read;
+    let novel = novel_fixture(10, 5, ReviewMode::Scene)?;
+    let (revisions, reads) = project_reads_of(&novel.fixture, "m1", false)?;
+    assert!(revisions >= 8);
+    assert_eq!(
+        reads,
+        BTreeMap::from([
+            (Read::CurrentEpoch, 1),
+            (Read::QueryScene, 1),
+            (Read::QueryViewpoint, 1),
+        ])
+    );
+    Ok(())
 }
 
 // Each project-level read is made once however many Revisions the query
