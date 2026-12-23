@@ -50,7 +50,7 @@ export async function preserveInterruptedRun(input: {
   showMessages: (
     messages: ChatMessage[] | undefined,
     saved: ChatMessage[],
-    userOnlyId?: string,
+    userOnly?: { id: string; discarded: boolean },
   ) => void;
 }): Promise<boolean | "cut_not_allowed" | "cut_conflict" | undefined> {
   const {
@@ -243,21 +243,16 @@ export async function preserveInterruptedRun(input: {
     return result === (replay ? "finished" : "discarded");
   } finally {
     try {
-      // 破棄が確定したら、書き込みが止まっても同じ会話の表示は整理する。
-      if (userOnlyId && discarded) {
-        showMessages(storedMessages, saved, userOnlyId);
-      } else if (!userOnlyId && writeAttempted && canWrite()) {
+      // 応答を失った場合も、状態を読み直す前に画面だけの返答を特定する。
+      if (userOnlyId) {
+        showMessages(storedMessages, saved, { id: userOnlyId, discarded });
+      } else if (writeAttempted && canWrite()) {
         const messages =
           storedMessages ??
           (await listMessages(sessionId).catch(() => undefined));
         if (canWrite()) showMessages(messages, saved);
       }
       const status = await refresh();
-      // 破棄の応答だけが届かなかった場合は、回が消えたことを確認してから外す。
-      if (userOnlyId && !discarded) {
-        if (status === "none") showMessages(storedMessages, saved, userOnlyId);
-        else if (canWrite()) showMessages(storedMessages, saved);
-      }
       // セッション更新だけが失敗した場合も、保存を確認できた行は記録する。
       if (
         pending &&

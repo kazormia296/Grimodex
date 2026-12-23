@@ -1199,6 +1199,8 @@ describe("中断した回の保存", () => {
     ["場面移動中", true],
     ["応答だけ unavailable", false],
     ["応答だけ unavailable", true],
+    ["直後は回あり", false],
+    ["直後は照会失敗", false],
   ] as const)(
     "依頼文だけの破棄（%s）では直後の返答が保存済みなら残し、画面にしかなければ送信履歴からも除く（保存済み: %s）",
     async (mode, stored) => {
@@ -1211,11 +1213,19 @@ describe("中断した回の保存", () => {
         await import("@/lib/chatNavigationGuard");
       const { checkAgentRunEntry } =
         await import("@/application/chat/agentRunInterruptionEntry");
+      const { useAgentRunInterruptionStore } =
+        await import("@/application/chat/agentRunInterruptionStore");
       let navigation: ReturnType<typeof tryAcquireTreeNavigationLease> = null;
+      const delayed = mode === "直後は回あり" || mode === "直後は照会失敗";
       readStatus = () => ({ ...found, userMessageComplete: false });
       readPlan = () => requestContent;
       closeRun = () => {
         if (mode === "場面移動中") navigation = tryAcquireTreeNavigationLease();
+        if (delayed) {
+          readStatus = () =>
+            mode === "直後は回あり" ? found : { status: "unavailable" };
+          return { status: "unavailable" };
+        }
         readStatus = () => ({ status: "none" });
         return {
           status: mode === "応答だけ unavailable" ? "unavailable" : "discarded",
@@ -1249,6 +1259,17 @@ describe("中断した回の保存", () => {
       const band = await region();
       fireEvent.click(within(band).getByRole("button", { name: "破棄" }));
       fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+      if (delayed) {
+        await waitFor(() => {
+          expect(closeCalls()).toHaveLength(1);
+          expect(useAgentRunInterruptionStore.getState().saving).toBe(false);
+        });
+        expect(useChatStore.getState().messages).toContain(reply);
+        readStatus = () => ({ status: "none" });
+        await act(async () => {
+          await useAgentRunInterruptionStore.getState().refresh();
+        });
+      }
       await waitFor(() => expect(band).not.toBeInTheDocument());
       if (mode === "場面移動中") {
         expect(navigation).not.toBeNull();
@@ -1265,6 +1286,7 @@ describe("中断した回の保存", () => {
       expect(contentCalls()).toHaveLength(2);
       expect(closeCalls()).toHaveLength(1);
     },
+    15_000,
   );
 
   async function openReplay() {

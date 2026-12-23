@@ -58,7 +58,9 @@ export function checkSelectedRun(
   ) {
     return Promise.resolve(false);
   }
-  const cached = byConversation.get(selection.key);
+  const cached = store.getState().hasPendingDiscard(selection.key)
+    ? undefined
+    : byConversation.get(selection.key);
   const passKnownStatus = (status: typeof cached) => {
     const selected = store.getState().selection;
     return pass(

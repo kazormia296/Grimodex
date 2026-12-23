@@ -586,6 +586,85 @@ it("入口の保存後に DB の発言を優先し、画面にだけある発言
   expect(chat.getState().messages).toEqual([stored, unsaved]);
 });
 
+async function pendingDiscard() {
+  respond(run, "unavailable");
+  const { chat, start } = await setup();
+  const { useAgentRunInterruptionStore } =
+    await import("./agentRunInterruptionStore");
+  const user = { ...userMessage, sessionId: "chat-a", role: "user" } as const;
+  const reply = {
+    ...partialReply,
+    sessionId: "chat-a",
+    role: "assistant",
+  } as const;
+  chat.setState({ messages: [user, reply] });
+  mocks.listMessages.mockResolvedValue([user]);
+  const decision = start("discard");
+  fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+  await expect(decision).resolves.toBe(false);
+  expect(chat.getState().messages).toEqual([user, reply]);
+  return {
+    chat,
+    start,
+    user,
+    reply,
+    refresh: useAgentRunInterruptionStore.getState().refresh,
+  };
+}
+
+it("破棄直後に回が残っても送信前に照会し、消えていれば返答を外して通す", async () => {
+  const { chat, start, user } = await pendingDiscard();
+  mocks.invoke.mockClear().mockResolvedValue({ status: "none" });
+  await expect(start("send")).resolves.toBe(true);
+  expect(mocks.invoke.mock.calls).toEqual([[status, request]]);
+  expect(chat.getState().messages).toEqual([user]);
+  expect(start("send")).toBe(true);
+}, 15_000);
+
+it("照会に失敗しても送信は止めず、外す予定を次の照会まで残す", async () => {
+  const { chat, start, user, reply, refresh } = await pendingDiscard();
+  mocks.invoke.mockResolvedValue({ status: "unavailable" });
+  await expect(start("send")).resolves.toBe(true);
+  expect(chat.getState().messages).toEqual([user, reply]);
+  mocks.invoke.mockResolvedValue({ status: "none" });
+  await refresh();
+  expect(chat.getState().messages).toEqual([user]);
+}, 15_000);
+
+it("別の回が見えたら破棄対象の返答だけを一度外す", async () => {
+  const { chat, user, reply, refresh } = await pendingDiscard();
+  const other = { ...reply, id: "assistant-b" };
+  chat.setState({ messages: [user, reply, other] });
+  respond({ ...run, runId: "run-b" });
+  await refresh();
+  expect(chat.getState().messages).toEqual([user, other]);
+  mocks.invoke.mockResolvedValue({ status: "none" });
+  const messages = chat.getState().messages;
+  await refresh();
+  expect(chat.getState().messages).toBe(messages);
+}, 15_000);
+
+it("別の会話の照会では同じ ID の返答も外さない", async () => {
+  const { chat, user, reply, refresh } = await pendingDiscard();
+  const messages = [user, reply].map((row) => ({
+    ...row,
+    sessionId: "chat-b",
+  }));
+  mocks.invoke.mockResolvedValue({ status: "none" });
+  chat.setState({ activeSessionId: "chat-b", messages });
+  await refresh();
+  expect(chat.getState().messages).toEqual(messages);
+}, 15_000);
+
+it("後の照会までに保存された返答は外さない", async () => {
+  const { chat, user, reply, refresh } = await pendingDiscard();
+  const stored = { ...reply, content: "保存済みの文" };
+  mocks.listMessages.mockResolvedValue([user, stored]);
+  mocks.invoke.mockResolvedValue({ status: "none" });
+  await refresh();
+  expect(chat.getState().messages).toEqual([user, stored]);
+}, 15_000);
+
 it.each(entries)("%s は保存に失敗すると破棄も操作もしない", async (_, kind) => {
   mocks.addMessage.mockRejectedValue(new Error("保存失敗"));
   const { start, operation } = await setup();
