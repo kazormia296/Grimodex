@@ -869,11 +869,12 @@ async function endedWriteFixture(
   f.state.ledger = [ledgerEntry];
   const setApproval = (
     state: "none" | "approved" | "rejected" | "superseded" | "expired",
+    toolCallId = ledgerEntry.toolCallId,
   ) => {
     const resolved = state === "approved" || state === "rejected";
     const approval = {
       interactionId: "approval",
-      toolCallId: ledgerEntry.toolCallId,
+      toolCallId,
       kind: "approval",
       status: resolved ? "resolved" : state,
       resolution: resolved ? state : null,
@@ -891,30 +892,83 @@ async function endedWriteFixture(
       return "null";
     },
   );
-  return { ...f, ledgerEntry, setApproval };
+  async function saveError() {
+    const path = "../../src/features/chat/agent/agentLoopResume.ts";
+    const { formatAgentLoopToolResult } = await import(path);
+    const { checkpoint } = f.state;
+    const batch = buildAgentRunAdoptBatch(checkpoint, [ledgerEntry]);
+    const cut = formatAgentLoopToolResult(
+      {
+        toolCallId: ledgerEntry.toolCallId,
+        name,
+        content: null,
+        summary: "保存された要約",
+        error: "保存された本文",
+        tokensUsed: 0,
+      },
+      checkpoint.limits.tokenBudget,
+      (text: string) => text.length,
+    );
+    const saved = buildAgentRunCutCheckpoint(checkpoint, batch, cut);
+    if (!saved || typeof saved === "string") throw new Error("expected cut");
+    const counted = buildAgentRunCutCheckpoint(saved.checkpoint, batch, {
+      kind: "counters",
+      counters: { ...checkpoint.counters, totalCalls: 1 },
+    });
+    if (!counted || typeof counted === "string")
+      throw new Error("expected counters");
+    f.state.checkpoint = counted.checkpoint;
+    f.state.checkpointDigest = counted.digest;
+    const [result] = counted.checkpoint.conversation.at(-1)!.results;
+    expect(result).not.toHaveProperty("exposure");
+    expect(result).toMatchObject({
+      isError: true,
+      content: "Error: 保存された本文",
+    });
+    return result;
+  }
+  return { ...f, ledgerEntry, setApproval, saveError };
 }
 
-for (const name of [
-  "create_codex_entry",
-  "update_codex_entry",
-  "update_foreshadow",
-]) {
+for (const [name, saved] of [
+  ["create_codex_entry", "未着"],
+  ["update_codex_entry", "未着"],
+  ["update_foreshadow", "未着"],
+  ["create_codex_entry", "エラー"],
+  ["update_codex_entry", "エラー"],
+  ["create_codex_entry", "成功表示"],
+  ["update_codex_entry", "成功表示"],
+] as const) {
   it.each(["rejected", "superseded"] as const)(
-    `${name} の %s を採用した履歴を再開しても書き込まない`,
+    `${name} の %s を再開しても書き込まない（保存結果: ${saved}）`,
     async (outcome) => {
       const f = await endedWriteFixture(name, outcome);
+      if (saved !== "未着") {
+        const result = await f.saveError();
+        if (saved === "成功表示") {
+          Object.assign(result, {
+            content: en.alreadyExecuted,
+            summary: "保存された別の要約",
+            tokensUsed: 42,
+            isError: false,
+            exposure: [],
+          });
+          f.refreshDigest();
+        }
+      }
       const ledger = structuredClone(f.state.ledger);
       const updateLedger = vi.fn();
       Object.assign(f.backend, { agentRunUpdateToolCall: updateLedger });
       const executeTool = vi.fn();
       const key = outcome === "rejected" ? "rejected" : "notExecuted";
-      const result = fixedResult(f.ledgerEntry.toolCallId, key, ja[key]);
       const resumePath = "../../src/features/chat/agent/agentLoopResume.ts";
       const loopPath = "../../src/features/chat/agent/agentLoop.ts";
       const { rebuildAgentLoopResume } = await import(resumePath);
       const { runAgentLoop } = await import(loopPath);
       for (const [index, fixedTexts] of [ja, ja, en].entries()) {
         const operationId = `resume-${index}`;
+        const text = name === "update_foreshadow" ? ja[key] : fixedTexts[key];
+        const result = fixedResult(f.ledgerEntry.toolCallId, key, text);
         await expect(f.status()).resolves.toMatchObject({ resumable: true });
         const response = await f.resume({
           ...batchRequest,
@@ -939,7 +993,9 @@ for (const name of [
           status: "recorded",
         });
         expect(f.state.checkpoint.conversation.at(-1)!.results).toStrictEqual([
-          name === "update_foreshadow" ? result : { ...result, exposure: [] },
+          name === "update_foreshadow" || saved === "エラー"
+            ? result
+            : { ...result, exposure: [] },
         ]);
         const operation = { senderId: f.sender.id, projectId, operationId };
         await expect(
@@ -994,35 +1050,65 @@ for (const name of [
   );
 }
 
-it("renderer の却下と同文のエラーは空露出を保存せず再開しない", async () => {
-  const f = await endedWriteFixture("create_codex_entry", "rejected");
-  const { checkpoint } = f.state;
-  checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
-  const saved = buildAgentRunCutCheckpoint(
-    checkpoint,
-    buildAgentRunAdoptBatch(checkpoint, [f.ledgerEntry]),
-    {
-      kind: "tool_result",
-      ...fixedResult(f.ledgerEntry.toolCallId, "rejected", ja.rejected),
-      exposure: [],
-    },
-  );
-  if (!saved || typeof saved === "string") throw new Error("expected cut");
-  expect(saved.checkpoint.conversation.at(-1)!.results[0]).not.toHaveProperty(
-    "exposure",
-  );
-  f.state.checkpoint = saved.checkpoint;
-  f.state.checkpointDigest = saved.digest;
-  await expect(f.status()).resolves.toMatchObject({ resumable: false });
-  await expect(f.resume()).resolves.toEqual(notResumable);
-  await expect(f.readCandidate.mock.results[0].value).resolves.toMatchObject({
-    kind: "stop",
-    reason: "records_incomplete",
-  });
-  expect(f.claim).not.toHaveBeenCalled();
-});
+it.each([
+  ["台帳なし", "rejected", null],
+  ["承認なし", "none", {}],
+  ["別の呼び出し", "rejected", {}],
+  ["承認済み", "approved", {}],
+  [
+    "権限エラー",
+    "none",
+    { capabilityState: "not_issued", executionState: "pending" },
+  ],
+  [
+    "読み取りエラー",
+    "none",
+    { capabilityState: "not_issued", executionState: "pending" },
+  ],
+  [
+    "発行後",
+    "rejected",
+    { capabilityState: "issued", executionState: "pending" },
+  ],
+  [
+    "消費後",
+    "rejected",
+    { capabilityState: "consumed", executionState: "pending" },
+  ],
+  ["確定済み", "rejected", { executionState: "committed" }],
+  ["実行中", "rejected", { executionState: "executing" }],
+] as const)(
+  "露出のない保存結果から再開しない: %s",
+  async (condition, approval, patch) => {
+    const name =
+      condition === "読み取りエラー" ? "get_codex_entry" : "create_codex_entry";
+    const f = await endedWriteFixture(name, "rejected");
+    const saved = await f.saveError();
+    Object.assign(saved, fixedResult(saved.toolUseId, "rejected", ja.rejected));
+    f.refreshDigest();
+    f.setApproval(
+      approval,
+      condition === "別の呼び出し" ? "other" : saved.toolUseId,
+    );
+    f.state.ledger = patch ? [{ ...f.ledgerEntry, ...patch }] : [];
+    f.row.ledgerEntryCount = f.state.ledger.length;
+    await expect(f.status()).resolves.toMatchObject({ resumable: false });
+    await expect(f.resume()).resolves.toEqual(
+      condition === "実行中" ? { status: "unavailable" } : notResumable,
+    );
+    if (condition !== "台帳なし" && condition !== "実行中") {
+      await expect(
+        f.readCandidate.mock.results[0].value,
+      ).resolves.toMatchObject({
+        kind: "stop",
+        reason: "records_incomplete",
+      });
+    }
+    expect(f.claim).not.toHaveBeenCalled();
+  },
+);
 
-it.each(["none", "approved", "expired", "rejected"] as const)(
+it.each(["none", "approved", "expired"] as const)(
   "対象変更の固定文だけでは承認行が %s なら再開しない",
   async (outcome) => {
     const f = await endedWriteFixture("update_codex_entry", "superseded");

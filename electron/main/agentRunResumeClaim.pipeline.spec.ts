@@ -1933,6 +1933,138 @@ function reserveFixtureCodexWriter(f: RunFixture, update = false) {
   return { id, write };
 }
 
+it.each([false, true])(
+  "却下した Codex 作成を再中断しても台帳と作品を変えない（結果保存: %s）",
+  async (saved) => {
+    const live = await openRunFixture({ responseSource: "approval" });
+    const writer = vi.spyOn(live.native, "agentCodexCreate");
+    await sendFixtureResponse(live, [createTool]);
+    const begin = live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, createCall);
+    const interactionId = await readFixtureApproval(live, createCall);
+    await expect(
+      live.invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
+        projectId: live.scope.projectId,
+        interactionId,
+        decision: "rejected",
+      }),
+    ).resolves.toEqual({ ok: true, value: "accepted" });
+    await expect(raceDeadline(begin, 5_000)).resolves.toEqual({
+      ok: true,
+      value: { kind: "rejected" },
+    });
+    const checkpoint = () =>
+      JSON.parse(live.snapshot().run.checkpoint!) as AgentRunCheckpointV1;
+    const counters = { ...checkpoint().counters, totalCalls: 1 };
+    if (saved) {
+      const path = "../../src/features/chat/agent/agentLoopResume.ts";
+      const { formatAgentLoopToolResult } = await import(path);
+      const cut = formatAgentLoopToolResult(
+        {
+          name: createTool.name,
+          toolCallId: createTool.id,
+          content: null,
+          error: "保存された本文",
+          summary: "保存された要約",
+          tokensUsed: 0,
+        },
+        checkpoint().limits.tokenBudget,
+        (text: string) => text.length,
+      );
+      await expect(
+        live.recorder.recordCheckpointCut(live.turn, cut),
+      ).resolves.toBe("recorded");
+      await expect(
+        live.recorder.recordCheckpointCut(live.turn, {
+          kind: "counters",
+          counters,
+        }),
+      ).resolves.toBe("recorded");
+      expect(checkpoint().conversation[0].results[0]).not.toHaveProperty(
+        "exposure",
+      );
+    }
+    const f = await interruptFixture(live);
+    const ledger = f.before.run.tool_call_ledger;
+    expect(JSON.parse(ledger)).toMatchObject([
+      {
+        ...createCall,
+        name: createTool.name,
+        capabilityState: "awaiting_approval",
+        executionState: "failed",
+      },
+    ]);
+    const result = {
+      toolUseId: createTool.id,
+      content: `Error: ${fixedTexts.rejected}`,
+      summary: fixedTexts.rejected,
+      isError: true,
+      tokensUsed: 0,
+    };
+    for (const operationId of ["first", "second", "third"]) {
+      const { version } = f.snapshot().run;
+      await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject(
+        {
+          ok: true,
+          value: {
+            runId: f.runId,
+            version,
+            phase: "resumable",
+            resumable: true,
+          },
+        },
+      );
+      const request = {
+        ...f.resumeRequest(version),
+        operationId,
+        requestId: operationId,
+      };
+      await expect(f.invoke(resume, request)).resolves.toMatchObject({
+        ok: true,
+        value: {
+          status: "claimed",
+          version: version + 1,
+          bundle: { batch: { turns: [{ executionId, results: [result] }] } },
+        },
+      });
+      await expect(acknowledgeFixtureResume(f, request)).resolves.toEqual(
+        recorded,
+      );
+      expect(checkpoint().conversation[0].results).toStrictEqual([
+        saved ? result : { ...result, exposure: [] },
+      ]);
+      const { projectId, expectedWorkspacePath } = request;
+      for (const cut of [
+        {
+          kind: "injection",
+          items: [],
+          unrecorded: false,
+          generation: version + 1,
+        },
+        { kind: "counters", counters },
+      ]) {
+        await expect(
+          f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+            operationId,
+            projectId,
+            expectedWorkspacePath,
+            cut,
+          }),
+        ).resolves.toEqual(recorded);
+      }
+      await expect(
+        f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+      ).resolves.toEqual([]);
+      const after = f.snapshot();
+      expect(after.run).toMatchObject({
+        status: "interrupted",
+        tool_call_ledger: ledger,
+      });
+      expect(after.interactions).toStrictEqual(f.before.interactions);
+      expect(writer).not.toHaveBeenCalled();
+    }
+  },
+);
+
 it("Codex 作成カードを ACK で再提示し、その回答の許可で同じ呼び出しを一度だけ作成する", async () => {
   const live = await openRunFixture({ responseSource: "approval" });
   const writer = vi.spyOn(live.native, "agentCodexCreate");

@@ -619,6 +619,43 @@ it.each(["rejected", "superseded"] as const)(
   },
 );
 
+it.each(["rejected", "superseded"] as const)(
+  "応答途中の %s を固定文にしても、後続の Codex 読み取りには露出を要求する",
+  async (approval) => {
+    const { input, deps, interactionState } = fixture();
+    const [turn] = input.checkpoint.conversation;
+    turn.toolUseIds.push("read");
+    turn.results = [saved("call")];
+    input.ledger = [
+      { ...ledgerRow("call", "update_codex_entry"), executionState: "failed" },
+      ledgerRow("read", "get_codex_entry"),
+    ];
+    interactionState.mockImplementation((id) =>
+      id === "call" ? approval : "none",
+    );
+    const summary = input.fixedTexts[`fixed_${approval}`];
+    const result = await assembleBatchResume(deps, input);
+    if (result.kind !== "ok") throw new Error(result.reason);
+    expect(result.batch.turns[0].results).toStrictEqual([
+      {
+        toolUseId: "call",
+        content: `Error: ${summary}`,
+        summary,
+        isError: true,
+        tokensUsed: 0,
+      },
+    ]);
+    expect(deps.readInteractionStates).toHaveBeenCalledOnce();
+    expect(result.adoptedCreateIds).toEqual([]);
+    turn.results.push({ ...saved("read"), isError: true });
+    input.checkpoint.counters.totalCalls = 2;
+    await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+      kind: "stop",
+      reason: "records_incomplete",
+    });
+  },
+);
+
 const updateReceipt = {
   toolUseId: "call",
   content: JSON.stringify({ id: "target" }),

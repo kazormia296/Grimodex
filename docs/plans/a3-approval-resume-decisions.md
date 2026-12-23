@@ -517,6 +517,19 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 画面に見える制限（統合へ一覧で）：対象が変わった承認待ちの回は、1 回目の「続ける」で止まり、2 回目で固定の結果として続く（1 回余分に押す）。
 - 試験：却下・superseded で failed の回の往復（実 Native）、対象が変わった承認待ちの回の 2 回の「続ける」、突き合わせの総当たりの表。
 
+#### 作成・更新が許可の発行前に閉じたときの固定結果（DR-A3R-30 の受領とは別扱い）
+
+| 道具                 | 承認の記録             | main の判定        | 固定文        |
+| -------------------- | ---------------------- | ------------------ | ------------- |
+| `create_codex_entry` | `resolved`・`rejected` | `fixed_rejected`   | `rejected`    |
+| `create_codex_entry` | `superseded`           | `fixed_superseded` | `notExecuted` |
+| `update_codex_entry` | `resolved`・`rejected` | `fixed_rejected`   | `rejected`    |
+| `update_codex_entry` | `superseded`           | `fixed_superseded` | `notExecuted` |
+
+- 同じ回の呼び出しに承認行が一意に対応し、応答・呼び出しに対応する台帳の許可が `not_issued`／`awaiting_approval`、実行が `pending`／`failed` のときだけ、未実行と判断する。片方の欠落、矛盾、発行後や実行の成否が不明な行には適用しない。
+- 保存された結果に露出欄がなくてもよい。本文・要約・`isError`・結果のトークン数は根拠にも送信にも使わず、履歴でも途中の応答でも main が再開時の言語で固定文を作る。`Error: ` と固定文を本文、固定文を要約とし、`isError: true`、計数 0 とする。非空の露出、`basis`、`contentOmitted` は従来どおり拒む。
+- 台帳は更新せず、カードの再提示も書込みもしない。権限エラーや読み取り失敗で露出欄がない結果は通さない。成功受領の `consumed`・`committed` と出所の照合、ほかの道具の扱いは変えない。
+
 ### DR-A3R-28 `search_codex` の露出を記録して承認待ちの回を再開する（2026-12-10、5-3d の 5 本目、実装は pi）
 
 - 経緯：V7 の合成測定（`a3-v7-measurement-20261210.md`）では、典型の読みが手前にあると「続ける」が届く範囲が狭かった。12-10 の統合指示の順は ① `search_codex`、② Chronicle の読み 4 本、③ Codex の作成・更新、④ `run_research`。今回は ① のみ。
@@ -594,8 +607,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 
 #### 作成・更新の承認が却下・対象変更で閉じた場合
 
-- 上の `consumed`・`committed` の条件の例外。main が承認行と台帳を照合した結果が `fixed_rejected`／`fixed_superseded` で、許可が `not_issued`／`awaiting_approval`、実行が `pending`／`failed` の場合に限る。保存結果がなく、fold が固定結果を作った呼び出しだけ、採用時に `exposure: []` を記録する。印は batch や受領用の `adoptedCreateIds` に含めない。
-- 次の再開でも同じ照合を行う。要約が結末に対応する同梱の日英いずれかの文（却下は `rejected`、対象変更は `notExecuted`）、本文が `Error: ` とその要約、`isError: true`、計数 0、空露出、`basis`・`contentOmitted` なしのときだけ、履歴ではその結果を使い、未完了の応答では現在の言語で固定文を作り直す。道具の再実行も台帳の更新もしない。renderer のエラーや旧結果の露出は補わず、受領なしの `fixed_executed` も変えない。
+- DR-A3R-27 の表に限り、再開のたびに承認行と台帳から固定結果を作る。保存結果がなく、fold が固定結果を作った呼び出しだけ、採用時に `exposure: []` を記録する。既存の結果に露出欄は補わず、受領用の `adoptedCreateIds` に含めない。受領なしの `fixed_executed` も変えない。
 
 ### DR-A3R-31 Mastra が発行した画面委譲の 2 道具を、記録の旗が開いても台帳の入口で拒まない（2026-12-12、旗の前の必須、実装は pi）
 
