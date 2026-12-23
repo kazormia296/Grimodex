@@ -182,6 +182,7 @@ const {
   openPanelWindow,
   panelWindowControl,
   resumeWindowClose,
+  setWindowCloseCancelledListener,
 } = await import("./windows.js");
 
 const savedRendererUrl = process.env.ELECTRON_RENDERER_URL;
@@ -648,6 +649,46 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
     const reply = { ...sender.send.mock.calls[0][1], veto: false };
     return { win, event, reply };
   }
+
+  it.each([
+    "did-navigate",
+    "render-process-gone",
+    "will-prevent-unload",
+    "close の拒否",
+  ])("閉じる途中の %s を listener に伝える", (reason) => {
+    const cancelled = vi.fn();
+    setWindowCloseCancelledListener(cancelled);
+    const { win } = pendingPanel("panel-cancel");
+    expect(cancelled).not.toHaveBeenCalled();
+    if (reason === "close の拒否") {
+      win.on("close", (e) => (e as Electron.Event).preventDefault());
+      approve(win);
+    } else win.web(reason);
+    expect(win.isDestroyed()).toBe(false);
+    expect(cancelled).toHaveBeenCalledOnce();
+    win.destroy();
+    expect(cancelled).toHaveBeenCalledOnce();
+  });
+
+  it.each(["close", "discard", "force"])(
+    "%s で閉じた窓は取消しを通知しない",
+    async (action) => {
+      const cancelled = vi.fn();
+      setWindowCloseCancelledListener(cancelled);
+      const { win, event, reply } = pendingPanel("panel-issued");
+      if (action === "force") {
+        showMessageBox.mockResolvedValueOnce({ response: 1 });
+        win.emit("unresponsive");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } else {
+        ipcMain.emit(IPC.closeReply, event, reply);
+        ipcMain.emit(IPC.closeReply, event, { ...reply, phase: "continue" });
+        finish(win, reply.requestId, action === "discard");
+      }
+      expect(win.isDestroyed()).toBe(true);
+      expect(cancelled).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     "crashed",
