@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
@@ -42,6 +41,7 @@ import {
   registerIpcRouter,
 } from "./ipc.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import { createMainWindow } from "./windows.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
@@ -638,26 +638,21 @@ async function openFixture() {
     );
   }
 
-  function hideEntry(id: string) {
-    // Keep node:sqlite and the Native addon in separate processes.
-    execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        `const { DatabaseSync } = require("node:sqlite");
-         const db = new DatabaseSync(process.argv[1]);
-         db.exec("PRAGMA busy_timeout = 10000");
-         const { changes } = db.prepare("UPDATE codex_entries SET context_mode = 'hidden' WHERE project_id = ? AND id = ?")
-           .run(process.argv[2], process.argv[3]);
-         db.close();
-         if (changes !== 1) throw new Error("Expected one hidden entry");`,
-        path.join(workspacePath, "grimodex.db"),
-        projectId,
-        id,
-      ],
-      { stdio: "inherit", timeout: 15_000 },
+  async function hideEntry(id: string) {
+    // Keep SQLite and the Native addon in separate processes.
+    const db = await openSqliteInChildProcess(
+      path.join(workspacePath, "grimodex.db"),
     );
+    try {
+      const { changes } = await db
+        .prepare(
+          "UPDATE codex_entries SET context_mode = 'hidden' WHERE project_id = ? AND id = ?",
+        )
+        .run(projectId, id);
+      if (changes !== 1) throw new Error("Expected one hidden entry");
+    } finally {
+      await db.close();
+    }
   }
 
   async function expectNewConversationCommit() {
@@ -961,7 +956,7 @@ it("creates an event, updates it and sets its participants through approval gran
   await update.expectCommitted(updateGrant);
   await update.close("completed");
 
-  fixture.hideEntry(watch.id);
+  await fixture.hideEntry(watch.id);
   const replacement = { eventId, codexEntryIds: [guide.id] };
   const retained = { entry: { id: watch.id, label: watch.name }, role: null };
   const set = await fixture.startTurn({

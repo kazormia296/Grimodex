@@ -12,7 +12,6 @@ import {
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { afterAll, expect, it, vi } from "vitest";
@@ -24,6 +23,7 @@ import type {
 import type { AgentWireArgs } from "./mastra/agentWire.js";
 import { loadMastraForTest } from "./mastra/agentModel.testSupport.js";
 import type { SavedMastraStep } from "./mastra/durableMemoryHistory.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import {
   fixtureTreeMutation,
   lostReplyError,
@@ -105,10 +105,10 @@ async function runTurn(
   };
 }
 
-function inspectSnippetEffects(file: string, projectId: string) {
-  const db = new DatabaseSync(file, { readOnly: true });
+async function inspectSnippetEffects(file: string, projectId: string) {
+  const db = await openSqliteInChildProcess(file, { readOnly: true });
   try {
-    return db
+    return await db
       .prepare(
         `SELECT
         (SELECT COUNT(*) FROM snippets WHERE project_id = :projectId AND title = :title) AS snippets,
@@ -119,7 +119,7 @@ function inspectSnippetEffects(file: string, projectId: string) {
       )
       .get({ projectId, title: snippetTitle, requestId: snippetRequestId });
   } finally {
-    db.close();
+    await db.close();
   }
 }
 
@@ -131,10 +131,10 @@ function requestBytes(request: AgentWireArgs) {
   });
 }
 
-function inspectDatabase(file: string, runId: string) {
-  const db = new DatabaseSync(file, { readOnly: true });
+async function inspectDatabase(file: string, runId: string) {
+  const db = await openSqliteInChildProcess(file, { readOnly: true });
   try {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT p.project_id AS projectId, p.chat_session_id AS chatSessionId,
       p.run_id AS runId, p.sdk_message_id AS sdkMessageId, p.step_number AS stepNumber,
@@ -163,14 +163,14 @@ function inspectDatabase(file: string, runId: string) {
     }));
     return {
       steps,
-      run: db
+      run: await db
         .prepare(
           "SELECT status, resumable, not_resumable_reason AS reason, checkpoint_step AS lastCompletedStep FROM agent_runs WHERE run_id=?",
         )
         .get(runId),
     };
   } finally {
-    db.close();
+    await db.close();
   }
 }
 
@@ -208,7 +208,7 @@ async function inspectAutomaticBackup(
     const bytes = gunzipSync(await readFile(path.join(backups, archive)));
     const copyFile = path.join(fixture.dir, "copied.db");
     await writeFile(copyFile, bytes);
-    return { bytes, ...inspectDatabase(copyFile, runId) };
+    return { bytes, ...(await inspectDatabase(copyFile, runId)) };
   } finally {
     await reopened.shutdownWorkspaceLifecycle();
   }
@@ -278,7 +278,7 @@ it("reproduces the continuous tool-only request from durable batches after proce
     );
 
     const file = path.join(workspacePath, "grimodex.db");
-    const recovered = inspectDatabase(file, identity.runId);
+    const recovered = await inspectDatabase(file, identity.runId);
     expect(recovered.steps).toEqual(observed);
     // Rehydrate the fresh SDK solely from the observed database rows and fixed fixture configuration.
     const input = {
@@ -328,7 +328,7 @@ it("reproduces the continuous tool-only request from durable batches after proce
     ).rejects.toThrow("MASTRA_MEMORY_REENTRY_HIDDEN_SOURCE");
 
     expect(recovered.run).toMatchObject({ status: "running", resumable: 0 });
-    const terminal = inspectDatabase(
+    const terminal = await inspectDatabase(
       path.join(continuous.scope.workspacePath, "grimodex.db"),
       continuous.scope.runId,
     );
@@ -362,7 +362,9 @@ it("reproduces the continuous tool-only request from durable batches after proce
       resumable: 0,
       reason: "restored_from_copy",
     });
-    expect(inspectDatabase(file, identity.runId).steps).toEqual(observed);
+    expect((await inspectDatabase(file, identity.runId)).steps).toEqual(
+      observed,
+    );
     expect(await readLines(path.join(cut.dir, "effects.jsonl"))).toEqual(
       cut.effects,
     );
@@ -380,7 +382,7 @@ it("uses current Native scene revisions to remove changed and deleted results fr
     const cut = await runTurn(root, "interrupt", "scene-revision");
     const { workspacePath, ...scope } = cut.scope;
     const reference = cut.sends.at(-1)!.request;
-    const recovered = inspectDatabase(
+    const recovered = await inspectDatabase(
       path.join(workspacePath, "grimodex.db"),
       scope.runId,
     );
@@ -486,7 +488,7 @@ it.each([
           0, 1,
         ]);
         expect(
-          inspectSnippetEffects(
+          await inspectSnippetEffects(
             path.join(fixture.scope.workspacePath, "grimodex.db"),
             fixture.scope.projectId,
           ),
@@ -494,7 +496,7 @@ it.each([
       }
       const { workspacePath, projectId, runId } = cut.scope;
       const file = path.join(workspacePath, "grimodex.db");
-      const recovered = inspectDatabase(file, runId);
+      const recovered = await inspectDatabase(file, runId);
       expect(recovered.run).toMatchObject({ status: "running", resumable: 0 });
       expect(recovered.steps).toEqual(cut.sends[1].completed);
       const args = {
@@ -539,7 +541,9 @@ it.each([
       );
       expect(replay.executions).toBe(0);
       expect(replay.external).toEqual([]);
-      expect(inspectSnippetEffects(file, projectId)).toEqual(expectedEffects);
+      expect(await inspectSnippetEffects(file, projectId)).toEqual(
+        expectedEffects,
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -568,7 +572,7 @@ it.each([
       expect(cut.effects).toEqual(
         count ? [{ toolCallId: snippetCallId, id: snippetRequestId }] : [],
       );
-      expect(inspectDatabase(file, runId)).toEqual({
+      expect(await inspectDatabase(file, runId)).toEqual({
         run: {
           status: "running",
           resumable: 0,
@@ -577,7 +581,9 @@ it.each([
         },
         steps: [],
       });
-      expect(inspectSnippetEffects(file, projectId)).toEqual(expectedEffects);
+      expect(await inspectSnippetEffects(file, projectId)).toEqual(
+        expectedEffects,
+      );
 
       const reopened = new Backend(path.join(cut.dir, "app-data"));
       try {
@@ -617,8 +623,10 @@ it.each([
       } finally {
         await reopened.shutdownWorkspaceLifecycle();
       }
-      expect(inspectDatabase(file, runId).steps).toEqual([]);
-      expect(inspectSnippetEffects(file, projectId)).toEqual(expectedEffects);
+      expect((await inspectDatabase(file, runId)).steps).toEqual([]);
+      expect(await inspectSnippetEffects(file, projectId)).toEqual(
+        expectedEffects,
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
