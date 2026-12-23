@@ -38,9 +38,11 @@ pub async fn list_snippets(
 
     let conn = server.conn.lock().map_err(internal_err)?;
 
-    let raw = db::list_snippets(&conn, &server.project_id(), params.tag.as_deref(), limit)
+    let project_id = server.project_id();
+    let raw = db::list_snippets(&conn, &project_id, params.tag.as_deref(), limit)
         .map_err(internal_err)?;
-
+    let ids = reader_text::mention_ids(raw.iter().map(|s| s.content.as_str()));
+    let names = db::visible_mention_names(&conn, &project_id, &ids).map_err(internal_err)?;
     drop(conn);
 
     let results: Vec<SnippetResult> = raw
@@ -48,7 +50,7 @@ pub async fn list_snippets(
         .map(|s| SnippetResult {
             id: s.id,
             title: s.title,
-            content: reader_text::snippet_text(&s.content),
+            content: reader_text::snippet_text(&s.content, &names),
             tags_cache: s.tags_cache,
             scene_id: s.scene_id,
             usage_count: s.usage_count,
@@ -193,6 +195,87 @@ mod tests {
             "snippet-mcp-session".to_string(),
             policy,
         )
+    }
+
+    #[tokio::test]
+    async fn list_snippets_keeps_only_visible_mention_names() {
+        use crate::reader_text::tests::{seed_mention_targets, MENTION_DOC};
+
+        let server = make_writable_server();
+        {
+            let conn = server.conn.lock().unwrap();
+            seed_mention_targets(&conn);
+            for (id, raw) in [
+                ("mixed", MENTION_DOC),
+                (
+                    "hidden",
+                    r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"mention","attrs":{"id":"MARK_HIDDEN","label":"旧名"}}]}]}"#,
+                ),
+                (
+                    "phase",
+                    r#"{"type":"doc","content":[null,{"type":"paragraph","content":[{"type":"mention","attrs":{"id":"MARK_PHASE","label":"旧名"}}]}]}"#,
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO snippets (id, project_id, content) VALUES (?1, 'p1', ?2)",
+                    [id, raw],
+                )
+                .unwrap();
+            }
+        }
+        let result = list_snippets(
+            &server,
+            ListSnippetsParams {
+                tag: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rows = write_result_body(result);
+        let bodies = ["hidden", "phase", "mixed"].map(|id| {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == id)
+                .unwrap();
+            row["content"].as_str().unwrap()
+        });
+        assert_eq!(bodies, ["", "", "前@現在名後"]);
+    }
+
+    #[tokio::test]
+    async fn list_snippets_resolves_saved_html_mentions_without_using_span_text() {
+        let server = make_writable_server();
+        {
+            let conn = server.conn.lock().unwrap();
+            crate::reader_text::tests::seed_mention_targets(&conn);
+            let html = concat!(
+                r#"<p>前<span class="mention" data-entry-id="MARK_ID" data-role="mentioned">@旧名</span>"#,
+                r#"<span data-type="mention" data-id="MARK_ID" data-label="旧&gt;名">@旧名</span>"#,
+                r#"<span class="mention" data-entry-id="MARK_HIDDEN">@非公開</span>"#,
+                r#"<span class="mention" data-entry-id="MARK_PHASE">@時期</span>"#,
+                r#"<span class="mention" data-entry-id="MARK_FOREIGN">@別作品</span>"#,
+                r#"<span class="mention" data-entry-id="MARK_ID" data-kind="scene">@場面</span>"#,
+                r#"<span class="mention">@識別子なし</span>後</p>"#,
+            );
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, content) VALUES ('html', 'p1', ?1)",
+                [html],
+            )
+            .unwrap();
+        }
+        let result = list_snippets(
+            &server,
+            ListSnippetsParams {
+                tag: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(write_result_body(result)[0]["content"], "前@現在名@現在名後");
     }
 
     #[tokio::test]

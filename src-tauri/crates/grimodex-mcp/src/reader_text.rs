@@ -1,16 +1,67 @@
 use crate::convert::prosemirror_to_markdown;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+fn mention_id(attrs: &Value) -> Option<&str> {
+    if attrs.get("kind").is_some_and(|kind| kind != "codex") {
+        return None;
+    }
+    attrs["id"].as_str().filter(|id| !id.is_empty())
+}
+
+fn mention_text(id: &str, names: &HashMap<String, String>) -> String {
+    match names.get(id) {
+        Some(name) if !name.is_empty() => format!("@{name}"),
+        _ => String::new(),
+    }
+}
+
+// ノード名が Unicode エスケープで保存されている場合も見落とさない。
+fn may_contain_mention(raw: &str) -> bool {
+    raw.contains("mention") || raw.contains("\\u00")
+}
+
+pub(crate) fn mention_ids<'a>(docs: impl Iterator<Item = &'a str>) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for raw in docs {
+        if is_mention_html(raw) {
+            let _ = html_text(raw, |id| {
+                ids.insert(id.to_owned());
+                String::new()
+            });
+        }
+        if !raw.trim_start().starts_with('{') || !may_contain_mention(raw) {
+            continue;
+        }
+        let Ok(doc) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if doc["type"] != "doc" {
+            continue;
+        }
+        let mut pending = vec![&doc];
+        while let Some(node) = pending.pop() {
+            if node["type"] == "mention" {
+                if let Some(id) = mention_id(&node["attrs"]) {
+                    ids.insert(id.to_owned());
+                }
+            } else if let Some(children) = node["content"].as_array() {
+                pending.extend(children);
+            }
+        }
+    }
+    ids
+}
 
 // 共通変換が扱えないエディタの node だけを、読み取り用の doc 上で置き換える。
-fn normalize_reader_nodes(doc: &mut Value) {
+fn normalize_reader_nodes(doc: &mut Value, names: &HashMap<String, String>) {
     let mut pending = vec![doc];
     while let Some(node) = pending.pop() {
         match node["type"].as_str() {
             Some("mention") => {
-                let text = match node["attrs"]["label"].as_str() {
-                    Some(label) if !label.is_empty() => format!("@{label}"),
-                    _ => String::new(),
-                };
+                let text = mention_id(&node["attrs"])
+                    .map(|id| mention_text(id, names))
+                    .unwrap_or_default();
                 *node = serde_json::json!({ "type": "text", "text": text });
             }
             Some("sceneBeat") => node["type"] = "paragraph".into(),
@@ -22,32 +73,50 @@ fn normalize_reader_nodes(doc: &mut Value) {
     }
 }
 
-pub(crate) fn doc_text(raw: &str) -> String {
-    if !raw.trim_start().starts_with('{') {
+fn has_mention(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(has_mention),
+        Value::Object(fields) => value["type"] == "mention" || fields.values().any(has_mention),
+        _ => false,
+    }
+}
+
+pub(crate) fn doc_text(raw: &str, names: &HashMap<String, String>) -> String {
+    if !raw.trim_start().starts_with(['{', '[']) {
         return raw.to_owned();
     }
     match serde_json::from_str::<Value>(raw) {
         Ok(mut doc) if doc["type"] == "doc" => {
-            normalize_reader_nodes(&mut doc);
+            normalize_reader_nodes(&mut doc, names);
             prosemirror_to_markdown(&doc)
         }
+        // 形が壊れた文書や深さ制限を超えた文書でも、言及の属性は返さない。
+        Ok(other) if has_mention(&other) => String::new(),
+        Err(_) if may_contain_mention(raw) => String::new(),
         _ => raw.to_owned(),
     }
 }
 
-pub(crate) fn snippet_text(raw: &str) -> String {
+pub(crate) fn snippet_text(raw: &str, names: &HashMap<String, String>) -> String {
     if raw == "{}" || raw.trim().is_empty() {
         return String::new();
     }
     // storedBodyText.ts の STORED_HTML_START と同じく、保存値の先頭で判定する。
-    if raw
-        .strip_prefix('<')
-        .map(tag_name)
-        .is_some_and(|name| is_text_block(name) || matches!(name, "ul" | "ol" | "table" | "hr"))
+    let has_mentions = is_mention_html(raw);
+    if has_mentions
+        || raw.strip_prefix('<').map(tag_name).is_some_and(|name| {
+            is_text_block(name) || matches!(name, "ul" | "ol" | "table" | "hr")
+        })
     {
-        return html_text(raw).unwrap_or_else(|| raw.to_owned());
+        return html_text(raw, |id| mention_text(id, names)).unwrap_or_else(|| {
+            if has_mentions {
+                String::new()
+            } else {
+                raw.to_owned()
+            }
+        });
     }
-    doc_text(raw)
+    doc_text(raw, names)
 }
 
 // 名前の途中に次のタグが続いても、探す範囲は TS の tagNameAt と同じく有限にする。
@@ -140,8 +209,37 @@ fn read_reference(tail: &str) -> Option<(char, &str)> {
     Some((ch, &tail[end + 1..]))
 }
 
-// storedBodyText.ts の htmlText と同じ前方走査。閉じない構文では残りを捨てず生の値に戻す。
-fn html_text(mut html: &str) -> Option<String> {
+fn is_mention_html(raw: &str) -> bool {
+    raw.trim_start().starts_with('<') && raw.contains("<span") && may_have_mention_span(raw)
+}
+
+fn may_have_mention_span(raw: &str) -> bool {
+    raw.contains("mention") || raw.contains("data-entry-id")
+}
+
+// 保存時の引用符付き属性だけを読む。ラベル内の文字を別の属性として扱わない。
+fn span_attrs(tag: &str) -> Option<HashMap<&str, &str>> {
+    let mut rest = tag[4..].strip_suffix('>')?.trim();
+    let mut attrs = HashMap::new();
+    while !rest.is_empty() {
+        let (key, value) = rest.split_once('=')?;
+        let value = value.trim_start();
+        let quote = value.chars().next()?;
+        if !matches!(quote, '\'' | '"') {
+            return None;
+        }
+        let (value, tail) = value[1..].split_once(quote)?;
+        let key = key.trim_end();
+        if key.contains(char::is_whitespace) || attrs.insert(key, value).is_some() {
+            return None;
+        }
+        rest = tail.trim_start();
+    }
+    Some(attrs)
+}
+
+// storedBodyText.ts の htmlText と同じ前方走査。言及は保存された表示文字を読み飛ばす。
+fn html_text(mut html: &str, mut mention: impl FnMut(&str) -> String) -> Option<String> {
     let mut out = String::with_capacity(html.len());
     while let Some(i) = html.find(['<', '&']) {
         out.push_str(&html[..i]);
@@ -179,6 +277,29 @@ fn html_text(mut html: &str) -> Option<String> {
                     continue;
                 }
                 "hr" => true,
+                "span" if may_have_mention_span(tag) => {
+                    let attrs = span_attrs(tag)?;
+                    if attrs.get("data-type") == Some(&"mention")
+                        || attrs.contains_key("data-entry-id")
+                        || attrs
+                            .get("class")
+                            .is_some_and(|s| s.split_ascii_whitespace().any(|c| c == "mention"))
+                    {
+                        // 言及は文字だけを含む atom。閉じタグを特定できない時は文書を返さない。
+                        let (_, close) = html.split_once('<')?;
+                        html = close.strip_prefix("/span>")?;
+                        let entry = attrs.get("data-entry-id");
+                        if let Some(id) = attrs.get("data-id").or(entry) {
+                            if !id.is_empty()
+                                && entry.is_none_or(|other| other == id)
+                                && attrs.get("data-kind").is_none_or(|kind| *kind == "codex")
+                            {
+                                out.push_str(&mention(id));
+                            }
+                        }
+                    }
+                    false
+                }
                 "rt" | "rp" | "script" | "style" => {
                     html = skip_contents(html, &name)?;
                     false
@@ -200,7 +321,22 @@ fn html_text(mut html: &str) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
+    use super::{html_text, HashMap};
+
+    fn visible_names() -> HashMap<String, String> {
+        HashMap::from([
+            ("MARK_ID".into(), "現在名".into()),
+            ("MARK_ENTRY".into(), "現在名".into()),
+        ])
+    }
+
+    fn doc_text(raw: &str) -> String {
+        super::doc_text(raw, &visible_names())
+    }
+
+    fn snippet_text(raw: &str) -> String {
+        super::snippet_text(raw, &visible_names())
+    }
 
     // mcpSnippetHtmlFixture.test.ts の保存前の doc、serializeSnippet、preview の順。
     pub(crate) const MARKED_DOC: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"太字","marks":[{"type":"bold"},{"type":"authorship","attrs":{"source":"ai","model":"MARK_MODEL","chatMessageId":"MARK_CHAT","traceId":"MARK_TRACE","timestamp":"MARK_TS"}}]},{"type":"hardBreak"},{"type":"text","text":"斜体","marks":[{"type":"italic"}]}]},{"type":"paragraph","content":[{"type":"text","text":"参照","marks":[{"type":"link","attrs":{"href":"https://example.invalid/a"}}]}]}]}"#;
@@ -334,19 +470,71 @@ pub(crate) mod tests {
 
     pub(crate) const MENTION_DOC: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[
         {"type":"text","text":"前","marks":[{"type":"authorship","attrs":{"source":"ai","model":"MARK_MODEL","chatMessageId":"MARK_CHAT","traceId":"MARK_TRACE","timestamp":"MARK_TS"}}]},
-        {"type":"mention","attrs":{"id":"MARK_ID","label":"言及","role":"actor"}},
+        {"type":"mention","attrs":{"id":"MARK_ID","label":"旧名","role":"actor","summary":"概要","details":"詳細"}},
+        {"type":"mention","attrs":{"id":"MARK_ID","kind":"scene","label":"場面"}},
+        {"type":"mention","attrs":{"id":"MARK_HIDDEN","label":"非公開"}},
+        {"type":"mention","attrs":{"id":"MARK_PHASE","label":"時期"}},
+        {"type":"mention","attrs":{"id":"MARK_UNKNOWN","label":"不明な時期"}},
+        {"type":"mention","attrs":{"id":"MARK_FOREIGN","label":"別作品"}},
+        {"type":"mention","attrs":{"id":"MARK_DELETED","label":"削除済み"}},
+        {"type":"mention","attrs":{"id":"MARK_MISSING","label":"未登録"}},
+        {"type":"mention","attrs":{"label":"識別子なし"}},
         {"type":"mention","attrs":{"id":"MARK_NO_LABEL"}},
         {"type":"mention","attrs":{"id":"MARK_NULL","label":null}},
         {"type":"mention","attrs":{"id":"MARK_EMPTY","label":""}},
         {"type":"text","text":"後"}
     ]}]}"#;
 
+    pub(crate) fn seed_mention_targets(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "INSERT INTO codex_entries (id, project_id, name, context_mode) VALUES
+                ('MARK_ID', 'p1', '現在名', 'mentioned'),
+                ('MARK_HIDDEN', 'p1', '基本非公開', 'hidden'),
+                ('MARK_PHASE', 'p1', '時期非公開', 'always'),
+                ('MARK_UNKNOWN', 'p1', '判定不能', 'always'),
+                ('MARK_FOREIGN', 'p2', '他作品', 'always'),
+                ('MARK_DELETED', 'p1', '削除前', 'always');
+             DELETE FROM codex_entries WHERE id = 'MARK_DELETED';
+             INSERT INTO codex_entry_phases (id, entry_id, context_mode_override) VALUES
+                ('hidden', 'MARK_PHASE', 'hidden'),
+                ('unknown', 'MARK_UNKNOWN', 'unknown');",
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn phase_and_snippet_docs_keep_only_mention_labels_in_place() {
+    fn phase_and_snippet_docs_keep_only_visible_mention_names_in_place() {
         assert_eq!(
             [doc_text(MENTION_DOC), snippet_text(MENTION_DOC)],
-            ["前@言及後"; 2]
+            ["前@現在名後"; 2]
         );
+    }
+
+    #[test]
+    fn malformed_mentions_do_not_expose_attributes_or_raw_json() {
+        for raw in [
+            r#"{"type":"doc","content":[null,{"type":"paragraph","content":[{"type":"mention","text":"名前","attrs":{"id":"MARK_HIDDEN","label":"旧名"},"content":[{"type":"text","text":"詳細"}]}]}]}"#,
+            r#"{"type":"doc","content":{"type":"mention","attrs":{"id":"MARK_PHASE","label":"旧名"}}}"#,
+            r#"{"content":[{"type":"mention","attrs":{"id":"MARK_HIDDEN","label":"旧名"}}]}"#,
+            r#"[{"type":"mention","attrs":{"label":"旧名"}}]"#,
+            r#"{"type":"doc","content":[{"type":"mention","attrs":{"label":"旧名"}}"#,
+            r#"{"type":"doc","content":[{"type":"mention","attrs":{"label":"\ud800"}}]}"#,
+        ] {
+            assert_eq!([doc_text(raw), snippet_text(raw)], [""; 2]);
+        }
+    }
+
+    #[test]
+    fn malformed_html_mentions_never_return_stored_labels() {
+        for raw in [
+            r#"<p><span class="mention" data-entry-id="MARK_HIDDEN">@非公開</p>"#,
+            r#"<span class="mention" data-entry-id="MARK_HIDDEN">@非公開</span>"#,
+            r#"<p><span class="mention" data-entry-id="MARK_ID" data-id="other">@旧名</span></p>"#,
+            r#"<p><span data-type="mention" data-id="MARK_HIDDEN">@非公開</span></p><p"#,
+            r#"<p><span class="mention" data-entry-id="MARK_ID" data-label="旧名"#,
+        ] {
+            assert_eq!(snippet_text(raw), "");
+        }
     }
 
     #[test]
@@ -364,7 +552,7 @@ pub(crate) mod tests {
         ]}"#;
         assert_eq!(
             [doc_text(doc), snippet_text(doc)],
-            ["前段\n**指示**@言及\n{空|そら}へ\n後段"; 2]
+            ["前段\n**指示**@現在名\n{空|そら}へ\n後段"; 2]
         );
     }
 
@@ -378,24 +566,23 @@ pub(crate) mod tests {
         ]}"#;
         assert_eq!(
             [doc_text(doc), snippet_text(doc)],
-            ["## 見出し\n@人物の話"; 2]
+            ["## 見出し\n@現在名の話"; 2]
         );
     }
 
     #[test]
-    fn deeply_nested_docs_keep_mentions_or_fall_back_to_unreadable_input() {
-        let beat =
-            r#"{"type":"sceneBeat","content":[{"type":"mention","attrs":{"label":"言及"}}]}"#;
+    fn deeply_nested_docs_never_fall_back_to_raw_mentions() {
+        let beat = r#"{"type":"sceneBeat","content":[{"type":"mention","attrs":{"id":"MARK_ID","kind":"codex","label":"言及"}}]}"#;
         let nested = |depth| {
             let open = r#"{"type":"generatedProseBlock","content":["#.repeat(depth);
             let close = "]}".repeat(depth);
             format!(r#"{{"type":"doc","content":[{open}{beat}{close}]}}"#)
         };
         let too_deep = nested(4096);
-        assert_eq!(doc_text(&too_deep), too_deep);
-        assert_eq!(snippet_text(&too_deep), too_deep);
+        assert!(doc_text(&too_deep).is_empty());
+        assert!(snippet_text(&too_deep).is_empty());
         let doc = nested(56);
-        assert_eq!([doc_text(&doc), snippet_text(&doc)], ["@言及"; 2]);
+        assert_eq!([doc_text(&doc), snippet_text(&doc)], ["@現在名"; 2]);
     }
 
     #[test]
@@ -520,7 +707,7 @@ pub(crate) mod tests {
             "<p>abc<style>注</style",
             "<div class='scene-break'>* * *",
         ] {
-            assert_eq!(html_text(html), None, "{html}");
+            assert_eq!(html_text(html, |_| unreachable!()), None, "{html}");
             assert_eq!(snippet_text(html), html);
         }
     }

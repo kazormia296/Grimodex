@@ -1282,6 +1282,30 @@ pub(crate) const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always
           AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress', 'hidden')
     )";
 
+/// 言及は場面を特定できないため、非公開の時期がある項目も名前を返さない。
+pub(crate) fn visible_mention_names(
+    conn: &Connection,
+    project_id: &str,
+    ids: &HashSet<String>,
+) -> Result<std::collections::HashMap<String, String>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id, e.name FROM codex_entries e
+         WHERE e.project_id = ?1 AND e.id IN (SELECT value FROM json_each(?2))
+           AND {CODEX_VISIBLE_WITHOUT_SCENE}
+           AND NOT EXISTS (
+               SELECT 1 FROM codex_entry_phases p
+               WHERE p.entry_id = e.id AND p.context_mode_override = 'hidden'
+           )"
+    ))?;
+    let rows = stmt.query_map(params![project_id, serde_json::to_string(ids)?], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 // SQL 内の固定の別名を受け取る。Phase の別名 `p` と重複させない。
 fn codex_visible_without_scene_for(alias: &str) -> String {
     CODEX_VISIBLE_WITHOUT_SCENE.replace("e.", &format!("{alias}."))

@@ -50,14 +50,14 @@ pub async fn get_codex_entry(
 ) -> Result<CallToolResult, ErrorData> {
     let conn = server.conn.lock().map_err(internal_err)?;
 
+    let project_id = server.project_id();
     let entries: Vec<CodexEntryFull> = if let Some(id) = &params.entry_id {
-        vec![db::get_codex_entry_full(&conn, &server.project_id(), id).map_err(internal_err)?]
+        vec![db::get_codex_entry_full(&conn, &project_id, id).map_err(internal_err)?]
     } else if let Some(name) = &params.name {
-        let summaries =
-            db::find_codex_by_name(&conn, &server.project_id(), name).map_err(internal_err)?;
+        let summaries = db::find_codex_by_name(&conn, &project_id, name).map_err(internal_err)?;
         summaries
             .iter()
-            .filter_map(|s| db::get_codex_entry_full(&conn, &server.project_id(), &s.id).ok())
+            .filter_map(|s| db::get_codex_entry_full(&conn, &project_id, &s.id).ok())
             .collect()
     } else {
         return Err(ErrorData::invalid_params(
@@ -65,6 +65,17 @@ pub async fn get_codex_entry(
             None,
         ));
     };
+
+    let docs = entries.iter().flat_map(|entry| {
+        entry
+            .phases
+            .iter()
+            .filter_map(|phase| phase.content_override.as_deref())
+            .chain(entry.detail_values.iter().filter_map(|v| v.value.as_deref()))
+    });
+    let names = db::visible_mention_names(&conn, &project_id, &reader_text::mention_ids(docs))
+        .map_err(internal_err)?;
+    drop(conn);
 
     // Convert ProseMirror documents to Markdown after visibility filtering.
     let entries: Vec<serde_json::Value> = entries
@@ -79,11 +90,16 @@ pub async fn get_codex_entry(
                 }
             }
             for phase in &mut e.phases {
-                phase.content_override =
-                    phase.content_override.as_deref().map(reader_text::doc_text);
+                phase.content_override = phase
+                    .content_override
+                    .as_deref()
+                    .map(|raw| reader_text::doc_text(raw, &names));
             }
             for detail in &mut e.detail_values {
-                detail.value = detail.value.as_deref().map(reader_text::doc_text);
+                detail.value = detail
+                    .value
+                    .as_deref()
+                    .map(|raw| reader_text::doc_text(raw, &names));
             }
             serde_json::to_value(e).unwrap_or(serde_json::Value::Null)
         })
@@ -1207,21 +1223,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_codex_entry_reads_phase_mention_in_place() {
+    async fn get_codex_entry_resolves_phase_and_detail_mentions_by_id_and_name() {
+        use crate::reader_text::tests::{seed_mention_targets, MENTION_DOC};
+
         let server = make_writable_server();
         seed_phase_entry(&server);
+        {
+            let conn = server.conn.lock().unwrap();
+            seed_mention_targets(&conn);
+            conn.execute(
+                "UPDATE codex_entry_phases SET content_override = ?1 WHERE id = 'ph-ok'",
+                [MENTION_DOC],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context)
+                 VALUES ('d', 'p1', 'character', '備考', 1);
+                 INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+                 SELECT 'v', 'e-aria', 'd', content_override FROM codex_entry_phases WHERE id = 'ph-ok';",
+            )
+            .unwrap();
+        }
+        let assert_mentions = |json: String, expected: &str| {
+            let entries: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(entries[0]["phases"][0]["content_override"], expected);
+            assert_eq!(entries[0]["detail_values"][0]["value"], expected);
+        };
+        assert_mentions(
+            get_codex_json(&server, Some("e-aria"), None).await,
+            "前@現在名後",
+        );
         server
             .conn
             .lock()
             .unwrap()
-            .execute(
-                "UPDATE codex_entry_phases SET content_override = ?1 WHERE id = 'ph-ok'",
-                [crate::reader_text::tests::MENTION_DOC],
-            )
+            .execute("UPDATE codex_entries SET name = '新名' WHERE id = 'MARK_ID'", [])
             .unwrap();
-        let json = get_codex_json(&server, Some("e-aria"), None).await;
-        let entries: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(entries[0]["phases"][0]["content_override"], "前@言及後");
+        assert_mentions(get_codex_json(&server, None, Some("Ari")).await, "前@新名後");
     }
 
     #[tokio::test]
