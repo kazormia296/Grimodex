@@ -296,6 +296,7 @@ interface CodexState {
       ownSaveCapture?: TimelapseOwnSaveCapture;
     },
   ) => Promise<VersionedSaveOutcome>;
+  /** 削除済みを含め、対象の選択とタブを閉じてよい時に true を返す。 */
   remove: (id: string, seen?: CodexEntry) => Promise<boolean>;
   setFilterType: (type: CodexEntryType | null) => Promise<void>;
   requestSelectEntry: (id: string) => void;
@@ -1399,7 +1400,6 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         toast.error(i18next.t("codex.store.deleteFailed"));
         return false;
       }
-      stopHistoryLinking(getCurrentProjectId(), id);
       const stickies = createOwnerStickyMemory(getCurrentProjectId());
       // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
       let phases: CodexPhaseSnapshot | undefined;
@@ -1419,6 +1419,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id, {
           baseVersion: before.version,
         });
+        if (deletionReceipt) stopHistoryLinking(authority.projectId, id);
         recordWrite(id);
         await get().loadEntries();
         removeDeletedTarget();
@@ -1507,7 +1508,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           },
         });
       }
-      return !!deletionReceipt;
+      return isCurrentMutationAuthority(authority);
     } finally {
       finish();
     }

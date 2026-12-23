@@ -1,6 +1,7 @@
 import {
   useState,
   useEffect,
+  useLayoutEffect,
   useCallback,
   useRef,
   useMemo,
@@ -18,6 +19,8 @@ import {
 } from "@/components/ui/resizable";
 import { useCodexStore, type CodexSortOrder } from "./codexStore";
 import { getCodexEntry, listCodexMatchTargets } from "./api";
+import { isEntryUnverified } from "./entryExclusion";
+import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -50,6 +53,11 @@ import * as chatApi from "@/features/chat/chatApi";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { EditorPane } from "@/features/editor/EditorPane";
+import { createEditorInstanceId } from "@/features/editor/document/documentKey";
+import {
+  registerPersistedBindingHandler,
+  unregisterPersistedBindingHandler,
+} from "@/features/editor/editorSaveRegistry";
 import { useMatrixStore } from "@/features/matrix/matrixStore";
 import { useDropTarget } from "@/features/trash-bin/useDropTarget";
 import {
@@ -72,6 +80,50 @@ const FALLBACK_TYPE_COLORS: Record<string, string> = {
   item: "#C27D3C",
   lore: "#9B6BB5",
 };
+
+// 表示は開始時の行に固定し、照合と履歴に使う行だけをこの窓の保存通知で進める。
+function useEntryActionBase(opened: CodexEntry | null | undefined) {
+  const base = useRef(opened);
+  useLayoutEffect(() => {
+    base.current = opened;
+    if (!opened) return;
+    const key = { kind: "codex", id: opened.id, phaseId: null } as const;
+    const instance = createEditorInstanceId("codex-action");
+    const authority = captureMutationAuthority(
+      opened.projectId,
+      getCurrentProjectId,
+    );
+    registerPersistedBindingHandler(
+      key,
+      instance,
+      (binding, _content, _context, _from, compared) => {
+        const seen = base.current;
+        if (
+          !seen ||
+          binding.kind !== "codex" ||
+          binding.id !== seen.id ||
+          binding.phaseId !== null ||
+          compared !== seen.version ||
+          binding.loadedVersion !== compared + 1 ||
+          !isCurrentMutationAuthority(authority)
+        )
+          return;
+        const { entries, selectedEntry } = useCodexStore.getState();
+        const written =
+          selectedEntry?.id === seen.id
+            ? selectedEntry
+            : entries.find((row) => row.id === seen.id);
+        base.current =
+          written?.projectId === seen.projectId &&
+          written.version === binding.loadedVersion
+            ? written
+            : { ...seen, version: binding.loadedVersion };
+      },
+    );
+    return () => unregisterPersistedBindingHandler(key, instance);
+  }, [opened]);
+  return base;
+}
 
 // --- Virtualized Entry List (for non-category sorts) ---
 
@@ -100,7 +152,7 @@ function VirtualizedEntryList({
   isLoading: boolean;
   selectedEntryId: string | null;
   onSelect: (entry: CodexEntry) => void;
-  onDelete: (id: string) => void;
+  onDelete: (entry: CodexEntry) => void;
   onDuplicate: (id: string) => void;
   onFindInScenes: (id: string) => void;
   onChangeType: (entry: CodexEntry, newType: string) => void;
@@ -108,9 +160,9 @@ function VirtualizedEntryList({
   codexTypes: CodexType[];
   searchQuery?: string;
   renamingEntryId?: string | null;
-  onRenameCommit?: (id: string, name: string) => void;
+  onRenameCommit?: (id: string, name: string) => Promise<void>;
   onRenameCancel?: () => void;
-  onStartRename?: (id: string) => void;
+  onStartRename?: (entry: CodexEntry) => void;
   scrollToEntryId?: string | null;
   onScrollComplete?: () => void;
   customSets?: Array<{ id: string; name: string }>;
@@ -123,6 +175,7 @@ function VirtualizedEntryList({
     x: number;
     y: number;
   } | null>(null);
+  const menuBase = useEntryActionBase(contextMenu?.entry);
   const virtualizer = useVirtualizer({
     count: entries.length,
     getScrollElement: () => parentRef.current,
@@ -209,26 +262,15 @@ function VirtualizedEntryList({
           x={contextMenu.x}
           y={contextMenu.y}
           onClose={() => setContextMenu(null)}
-          onDelete={(id) => {
-            onDelete(id);
-            setContextMenu(null);
-          }}
-          onRename={(id) => {
-            onStartRename?.(id);
-            setContextMenu(null);
-          }}
-          onDuplicate={(id) => {
-            onDuplicate(id);
-            setContextMenu(null);
-          }}
-          onFindInScenes={(id) => {
-            onFindInScenes(id);
-            setContextMenu(null);
-          }}
-          onChangeType={(id, newType) => {
-            onChangeType(id, newType);
-            setContextMenu(null);
-          }}
+          onDelete={() => onDelete(menuBase.current ?? contextMenu.entry)}
+          onRename={() =>
+            onStartRename?.(menuBase.current ?? contextMenu.entry)
+          }
+          onDuplicate={onDuplicate}
+          onFindInScenes={onFindInScenes}
+          onChangeType={(entry, newType) =>
+            onChangeType(menuBase.current ?? entry, newType)
+          }
           onPinToChat={
             onPinToChat
               ? (id) => {
@@ -279,16 +321,16 @@ function CategoryGroupedList({
   isLoading: boolean;
   selectedEntryId: string | null;
   onSelect: (entry: CodexEntry) => void;
-  onDelete: (id: string) => void;
+  onDelete: (entry: CodexEntry) => void;
   onDuplicate: (id: string) => void;
   onFindInScenes: (id: string) => void;
   onChangeType: (entry: CodexEntry, newType: string) => void;
   onPinToChat?: (id: string) => void;
   codexTypes: CodexType[];
   renamingEntryId?: string | null;
-  onRenameCommit?: (id: string, name: string) => void;
+  onRenameCommit?: (id: string, name: string) => Promise<void>;
   onRenameCancel?: () => void;
-  onStartRename?: (id: string) => void;
+  onStartRename?: (entry: CodexEntry) => void;
   scrollToEntryId?: string | null;
   onScrollComplete?: () => void;
   customSets?: Array<{ id: string; name: string }>;
@@ -301,6 +343,7 @@ function CategoryGroupedList({
     x: number;
     y: number;
   } | null>(null);
+  const menuBase = useEntryActionBase(contextMenu?.entry);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
     {},
   );
@@ -447,26 +490,15 @@ function CategoryGroupedList({
           x={contextMenu.x}
           y={contextMenu.y}
           onClose={() => setContextMenu(null)}
-          onDelete={(id) => {
-            onDelete(id);
-            setContextMenu(null);
-          }}
-          onRename={(id) => {
-            onStartRename?.(id);
-            setContextMenu(null);
-          }}
-          onDuplicate={(id) => {
-            onDuplicate(id);
-            setContextMenu(null);
-          }}
-          onFindInScenes={(id) => {
-            onFindInScenes(id);
-            setContextMenu(null);
-          }}
-          onChangeType={(id, newType) => {
-            onChangeType(id, newType);
-            setContextMenu(null);
-          }}
+          onDelete={() => onDelete(menuBase.current ?? contextMenu.entry)}
+          onRename={() =>
+            onStartRename?.(menuBase.current ?? contextMenu.entry)
+          }
+          onDuplicate={onDuplicate}
+          onFindInScenes={onFindInScenes}
+          onChangeType={(entry, newType) =>
+            onChangeType(menuBase.current ?? entry, newType)
+          }
           onPinToChat={
             onPinToChat
               ? (id) => {
@@ -548,7 +580,26 @@ export function CodexManagementPanel({
   // 選択中エントリはストアに持たせる。プリセット切替で配置から外れたり
   // パネルを閉じたりして subtree が unmount されても選択を保持するため
   // （local state だと失われる）。
-  const selectedEntry = useCodexStore((s) => s.selectedEntry);
+  const selectedEntry = useCodexStore(
+    ({ selectedEntry: selected, entries }) => {
+      if (
+        !selected ||
+        isEntryUnverified(selected.id) ||
+        hasExternalEditConflictForId(selected.id)
+      ) {
+        return selected;
+      }
+      // 親の変更や取り消しで一覧だけを読み直した時も、詳細と削除確認の起点を揃える。
+      return (
+        entries.find(
+          (row) =>
+            row.id === selected.id &&
+            row.projectId === selected.projectId &&
+            row.version > selected.version,
+        ) ?? selected
+      );
+    },
+  );
   const setSelectedEntry = useCodexStore((s) => s.setSelectedEntry);
   // 別窓と同一 entry を編集中なら read-only にする advisory lock（先勝ち）。
   const canEditSelected = useCodexEditLock(selectedEntry?.id ?? null);
@@ -572,6 +623,8 @@ export function CodexManagementPanel({
   );
   const [, setRefCountLoading] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<CodexEntry | null>(null);
+  const deleteBase = useEntryActionBase(deleteTarget);
+  const renameBase = useEntryActionBase(renamingEntry);
   // S3: active chat session
   const activeSessionId = useChatStore((s) => s.activeSessionId);
 
@@ -689,7 +742,13 @@ export function CodexManagementPanel({
 
   const startRename = useCallback(
     (id: string) => {
-      setRenamingEntry(entries.find((entry) => entry.id === id) ?? null);
+      if (
+        containerRef.current?.querySelector(
+          `[data-testid="codex-entry-${CSS.escape(id)}"]`,
+        )
+      ) {
+        setRenamingEntry(entries.find((entry) => entry.id === id) ?? null);
+      }
     },
     [entries],
   );
@@ -888,10 +947,11 @@ export function CodexManagementPanel({
   );
 
   const confirmDelete = useCallback(async () => {
-    if (!deleteTarget) return;
-    const { id } = deleteTarget;
+    const seen = deleteBase.current;
+    if (!seen) return;
+    const { id } = seen;
     setDeleteTarget(null);
-    if (!(await remove(id, deleteTarget))) return;
+    if (!(await remove(id, seen))) return;
     setSelectedEntry(null);
     if (isStackMode) setShowDetail(false);
     // Close editor tab if open
@@ -899,7 +959,7 @@ export function CodexManagementPanel({
     if (tabState.tabs.some((t) => t.nodeId === id)) tabState.closeTab(id);
     if (tabState.secondaryTabs.some((t) => t.nodeId === id))
       tabState.closeSecondaryTab(id);
-  }, [deleteTarget, remove, isStackMode, setSelectedEntry]);
+  }, [deleteBase, remove, isStackMode, setSelectedEntry]);
 
   const handleDuplicate = useCallback(
     async (id: string) => {
@@ -955,11 +1015,21 @@ export function CodexManagementPanel({
 
   const handleRenameCommit = useCallback(
     async (id: string, name: string) => {
-      setRenamingEntry(null);
-      if (!renamingEntry || !name || name === renamingEntry.name.trim()) return;
-      await update(id, { name }, { seen: renamingEntry });
+      const seen = renameBase.current;
+      if (!renamingEntry || seen?.id !== id) return;
+      if (
+        name &&
+        name !== renamingEntry.name.trim() &&
+        name !== seen.name.trim()
+      ) {
+        const outcome = await update(id, { name }, { seen });
+        if (!outcome.persisted) return;
+      }
+      setRenamingEntry((current) =>
+        current === renamingEntry ? null : current,
+      );
     },
-    [renamingEntry, update],
+    [renamingEntry, renameBase, update],
   );
 
   // S3: pin to chat
@@ -1122,8 +1192,7 @@ export function CodexManagementPanel({
     isLoading: isLoading && !renamingEntry,
     selectedEntryId: selectedEntry?.id ?? null,
     onSelect: handleSelectEntry,
-    onDelete: (id: string) =>
-      setDeleteTarget(entries.find((entry) => entry.id === id) ?? null),
+    onDelete: setDeleteTarget,
     onDuplicate: handleDuplicate,
     onFindInScenes: handleFindInScenes,
     onChangeType: handleChangeType,
@@ -1132,7 +1201,7 @@ export function CodexManagementPanel({
     renamingEntryId: renamingEntry?.id,
     onRenameCommit: handleRenameCommit,
     onRenameCancel: () => setRenamingEntry(null),
-    onStartRename: startRename,
+    onStartRename: setRenamingEntry,
     scrollToEntryId,
     onScrollComplete: () => setScrollToEntryId(null),
     customSets: matrixCustomSets.length > 0 ? matrixCustomSets : undefined,

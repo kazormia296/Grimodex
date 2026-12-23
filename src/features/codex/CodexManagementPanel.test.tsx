@@ -6,6 +6,8 @@ import type React from "react";
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { useCodexStore } from "./codexStore";
 import type { CodexEntryWriteResult } from "./api";
+import * as phaseApi from "./phaseApi";
+import * as stickyApi from "@/features/editor/stickies/editorStickyApi";
 
 // Mock ResizeObserver for react-resizable-panels
 class ResizeObserverMock {
@@ -539,6 +541,8 @@ describe("CodexManagementPanel", () => {
       const previous = getLoadedProjectId();
       publishCurrentProjectId(mockEntries[0].projectId);
       onTestFinished(() => publishCurrentProjectId(previous));
+      vi.spyOn(phaseApi, "listPhasesByEntry").mockResolvedValue([]);
+      vi.spyOn(stickyApi, "listEditorStickies").mockResolvedValue([]);
       const user = userEvent.setup();
       mockListCodexEntries.mockResolvedValue(mockEntries);
       render(<CodexManagementPanel />);
@@ -557,6 +561,12 @@ describe("CodexManagementPanel", () => {
       await user.click(screen.getByRole("button", { name: "削除する" }));
 
       await waitFor(() => {
+        expect(deleteCodexEntry).toHaveBeenCalledWith(
+          mockEntries[0].projectId,
+          mockEntries[0].id,
+          { baseVersion: mockEntries[0].version },
+        );
+        expect(useCodexStore.getState().selectedEntry).toBeNull();
         expect(
           screen.getByTestId("codex-detail-placeholder"),
         ).toBeInTheDocument();

@@ -108,10 +108,21 @@ export function EntryCard({
   onContextMenu: (e: React.MouseEvent) => void;
   searchQuery?: string;
   isRenaming?: boolean;
-  onRenameCommit?: (id: string, name: string) => void;
+  onRenameCommit?: (id: string, name: string) => Promise<void>;
   onRenameCancel?: () => void;
 }) {
   const [renameValue, setRenameValue] = useState(entry.name);
+  const [committing, setCommitting] = useState(false);
+
+  const commitRename = async () => {
+    if (committing) return;
+    setCommitting(true);
+    try {
+      await onRenameCommit?.(entry.id, renameValue.trim() || entry.name);
+    } finally {
+      setCommitting(false);
+    }
+  };
 
   useEffect(() => {
     if (isRenaming) setRenameValue(entry.name);
@@ -125,18 +136,17 @@ export function EntryCard({
           autoFocus
           type="text"
           value={renameValue}
+          readOnly={committing}
           onChange={(e) => setRenameValue(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
-              onRenameCommit?.(entry.id, renameValue.trim() || entry.name);
+              void commitRename();
             } else if (e.key === "Escape") {
               onRenameCancel?.();
             }
           }}
-          onBlur={() =>
-            onRenameCommit?.(entry.id, renameValue.trim() || entry.name)
-          }
+          onBlur={() => void commitRename()}
           className="w-full rounded border border-input bg-background px-2 py-0.5 text-sm outline-none focus:ring-1 focus:ring-ring"
         />
       </div>
