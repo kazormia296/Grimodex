@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
@@ -7,6 +7,9 @@ import { copyWithAttribution } from "@/lib/clipboardAttribution";
 import { SnippetContextMenu } from "./SnippetContextMenu";
 import type { Snippet } from "./api";
 import { useEditorStore } from "@/features/editor/editorStore";
+import { centralSchema } from "@/features/editor/document/readStoredBody";
+import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
+import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 
 vi.mock("./snippetStore", () => ({
   useSnippetStore: (selector: (s: unknown) => unknown) =>
@@ -62,9 +65,43 @@ describe("SnippetContextMenu", () => {
     onDelete: vi.fn(),
   };
 
+  beforeAll(installSnippetBodyReader);
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(copyWithAttribution).mockResolvedValue(undefined);
+  });
+
+  it.each(["HTML", "doc"])("%s の本文だけをコピーする", async (form) => {
+    const schema = centralSchema();
+    const mark = schema.mark("authorship", {
+      source: "ai",
+      model: "MARK_MODEL",
+      chatMessageId: "MARK_CHAT",
+      traceId: "MARK_TRACE",
+      timestamp: "MARK_TS",
+    });
+    const text = (value: string) => schema.text(value, [mark]);
+    const doc = schema.node("doc", null, [
+      schema.node("paragraph", null, [
+        text("  一"),
+        schema.node("hardBreak"),
+        text("二"),
+      ]),
+      schema.node("paragraph", null, [text("三  ")]),
+    ]);
+    const content =
+      form === "HTML" ? serializeSnippet(doc) : JSON.stringify(doc);
+    render(
+      <SnippetContextMenu
+        snippet={fakeSnippet({ content, contentSource: "ai" })}
+        {...baseProps}
+      />,
+    );
+    await userEvent.click(screen.getByTestId("snippet-context-copy"));
+    expect(vi.mocked(copyWithAttribution).mock.calls[0][0]).toBe(
+      form === "HTML" ? "一\n二\n三" : "一 二 三",
+    );
   });
 
   it("コピー拒否時は失敗 toast を出し、成功表示を出さず閉じる", async () => {

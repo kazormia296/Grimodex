@@ -3,7 +3,15 @@
  * 断片の詳細欄（実物の部品と実物の TipTap）が、中央のエディタの記法を落とさないことと、
  * 読めない本文を上書きしないことを固定する。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   act,
   cleanup,
@@ -22,6 +30,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { copyWithAttribution } from "@/lib/clipboardAttribution";
+import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import {
   NOTATION_DOC,
   RUBY_NODE,
@@ -406,6 +415,8 @@ describe("断片の詳細欄の打鍵の自動変換（中央と同じ設定）"
 });
 
 describe("断片の読めない本文の守り", () => {
+  beforeAll(installSnippetBodyReader);
+
   const raw = JSON.stringify(UNREADABLE_DOC);
   const stored = "<p>元の内容</p>";
 
@@ -414,8 +425,8 @@ describe("断片の読めない本文の守り", () => {
     expect(screen.getByText(UNREADABLE_MESSAGE)).toBeInTheDocument();
   };
 
-  /** 履歴とコピーは保存済みの原文を使い、本文への挿入は止める。 */
-  async function expectOriginalOnly(original: string) {
+  /** 履歴は原文、コピーは原文から読んだ文字を使い、本文への挿入は止める。 */
+  async function expectOriginalOnly(original: string, text: string) {
     fireEvent.click(screen.getByTestId("snippet-detail-history"));
     expect(h.openHistory).toHaveBeenLastCalledWith(
       "snippet",
@@ -428,7 +439,7 @@ describe("断片の読めない本文の守り", () => {
       fireEvent.click(screen.getByTestId("snippet-copy-button"));
     });
     expect(h.insertFromSnippet).not.toHaveBeenCalled();
-    expect(copyWithAttribution).toHaveBeenLastCalledWith(original, "human");
+    expect(copyWithAttribution).toHaveBeenLastCalledWith(text, "human");
   }
 
   it("初期の本文が読めなければ、保存も写しも出さず、原文だけを使う", async () => {
@@ -440,7 +451,7 @@ describe("断片の読めない本文の守り", () => {
     expect(onSave).not.toHaveBeenCalled();
     expect(broadcasts).toEqual([]);
     expectReadOnly();
-    await expectOriginalOnly(raw);
+    await expectOriginalOnly(raw, "未来の版で書いた大事な本文");
   });
 
   it("打った直後に読めない写しが来ても、待ちの自動保存で本文を書かない", async () => {
@@ -455,7 +466,7 @@ describe("断片の読めない本文の守り", () => {
     expect(currentEditor().view.dom.closest("[hidden]")).not.toBeNull();
     // 落とした本文の下書きが、未保存の印として残らない。
     expect(useEditorSessionStore.getState().isDocumentDirty(KEY)).toBe(false);
-    await expectOriginalOnly(stored);
+    await expectOriginalOnly(stored, "元の内容");
   });
 
   it("読めない本文でも題名は保存でき、本文は書かない", async () => {

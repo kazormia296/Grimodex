@@ -1,5 +1,10 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { centralSchema } from "@/features/editor/document/readStoredBody";
+import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
+import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
+import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
+import { UNREADABLE_DOC } from "@/test-utils/detailNotationFixture";
 import { render, fireEvent, act, waitFor } from "@testing-library/react";
 import { SnippetDetailContent } from "./SnippetDetailContent";
 import type { Snippet } from "./api";
@@ -34,6 +39,7 @@ const onMock = vi.fn();
 const offMock = vi.fn();
 const destroyMock = vi.fn();
 const snippetEditorCaptureMocks = vi.hoisted(() => ({
+  editorReady: true,
   latestEditorConfig: {
     current: undefined as EditorConfigMock | undefined,
   },
@@ -55,7 +61,7 @@ const snippetStoreStateMock = vi.hoisted(() => ({
 const stableEditor = {
   getHTML: () => editorHtml,
   getJSON: () => editorJson,
-  getText: () => "",
+  getText: vi.fn(() => ""),
   // 写しと再読込は chain().setMeta().setContent().run() で当てる。
   chain: () => {
     const chain = {
@@ -79,7 +85,7 @@ const stableEditor = {
 vi.mock("@tiptap/react", () => ({
   useEditor: (config: EditorConfigMock) => {
     snippetEditorCaptureMocks.latestEditorConfig.current = config;
-    return stableEditor;
+    return snippetEditorCaptureMocks.editorReady ? stableEditor : null;
   },
   EditorContent: () => <div data-testid="tiptap-editor" />,
 }));
@@ -623,6 +629,8 @@ describe("SnippetDetailContent — autosave flush on unmount", () => {
 });
 
 describe("SnippetDetailContent — コピー時の source 伝搬", () => {
+  beforeAll(installSnippetBodyReader);
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(copyWithAttribution).mockResolvedValue(undefined);
@@ -645,6 +653,55 @@ describe("SnippetDetailContent — コピー時の source 伝搬", () => {
     const el = container.querySelector("div[spellcheck]");
     expect(el).not.toBeNull();
     expect(el!.getAttribute("spellcheck")).toBe("false");
+  });
+
+  it.each(["HTML", "doc"])(
+    "読めない写しを受けたら保存済みの %s の本文だけをコピーする",
+    async (form) => {
+      const schema = centralSchema();
+      const mark = schema.mark("authorship", {
+        source: "ai",
+        model: "MARK_MODEL",
+        chatMessageId: "MARK_CHAT",
+        traceId: "MARK_TRACE",
+        timestamp: "MARK_TS",
+      });
+      const doc = schema.node("doc", null, [
+        schema.node("paragraph", null, [schema.text("  保存済み  ", [mark])]),
+      ]);
+      const content =
+        form === "HTML" ? serializeSnippet(doc) : JSON.stringify(doc);
+      const { getByTestId } = renderDetail({ content, contentSource: "ai" });
+      await act(async () => {
+        snippetEditorCaptureMocks.liveApply.current?.(UNREADABLE_DOC);
+      });
+      expect(getByTestId("snippet-insert-at-cursor")).toBeDisabled();
+      fireEvent.click(getByTestId("snippet-copy-button"));
+      const text = vi.mocked(copyWithAttribution).mock.calls[0][0];
+      expect(text).toBe(readSnippetBody(content).trim());
+      expect(text).toBe("保存済み");
+    },
+  );
+
+  it("editor が無い時も保存済みの本文だけをコピーする", async () => {
+    snippetEditorCaptureMocks.editorReady = false;
+    try {
+      const { getByTestId } = renderDetail({});
+      await act(async () => {
+        fireEvent.click(getByTestId("snippet-copy-button"));
+      });
+      expect(copyWithAttribution).toHaveBeenCalledWith("元の内容", "human");
+    } finally {
+      snippetEditorCaptureMocks.editorReady = true;
+    }
+  });
+
+  it("読める時は編集中の文字を再解釈せずコピーする", () => {
+    const text = "  <p>編集中</p>\n\n続き  ";
+    stableEditor.getText.mockReturnValueOnce(text);
+    const { getByTestId } = renderDetail({});
+    fireEvent.click(getByTestId("snippet-copy-button"));
+    expect(copyWithAttribution).toHaveBeenCalledWith(text, "human");
   });
 
   it("AI snippet のコピーボタンは source='ai' で copyWithAttribution を呼ぶ", () => {

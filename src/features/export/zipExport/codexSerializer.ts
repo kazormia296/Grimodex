@@ -26,6 +26,15 @@ function parseTags(raw: string | null | undefined): unknown[] {
   }
 }
 
+function isNotesDoc(notes: string): boolean {
+  if (!notes.startsWith("{")) return false;
+  try {
+    return JSON.parse(notes).type === "doc";
+  } catch {
+    return false;
+  }
+}
+
 function buildFrontmatter(entry: CodexEntry): string {
   const lines = [
     "---",
@@ -55,6 +64,12 @@ export function serializeCodexEntries(
 ): CodexFileEntry[] {
   const usedByDir = new Map<string, Set<string>>();
   const files: CodexFileEntry[] = [];
+  const markdownOptions = {
+    rubyStyle: settings.rubyFormatForArchive,
+    emphasisDotsStyle: settings.emphasisDotsFormatForArchive,
+    // See sceneSerializer.ts for the cross-mode hardBreak rationale.
+    strictLineBreaks: true,
+  };
 
   for (const entry of entries) {
     const typeSlug = slugifyTitle(entry.type || "misc");
@@ -62,16 +77,12 @@ export function serializeCodexEntries(
     usedByDir.set(typeSlug, used);
     const nameSlug = resolveUniqueSlug(entry.name, used);
 
-    const body = renderPmDocToArchiveMarkdown(entry.content, {
-      rubyStyle: settings.rubyFormatForArchive,
-      emphasisDotsStyle: settings.emphasisDotsFormatForArchive,
-      // See sceneSerializer.ts for the cross-mode hardBreak rationale.
-      strictLineBreaks: true,
-    });
-
-    const notesSection = entry.notes?.trim()
-      ? `\n## Notes\n\n${entry.notes.trim()}\n`
-      : "";
+    const body = renderPmDocToArchiveMarkdown(entry.content, markdownOptions);
+    const rawNotes = entry.notes?.trim() ?? "";
+    const notes = isNotesDoc(rawNotes)
+      ? renderPmDocToArchiveMarkdown(rawNotes, markdownOptions).trim()
+      : rawNotes;
+    const notesSection = notes ? `\n## Notes\n\n${notes}\n` : "";
 
     files.push({
       path: `codex/${typeSlug}/${nameSlug}.md`,

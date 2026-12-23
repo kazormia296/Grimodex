@@ -39,6 +39,7 @@ import {
 } from "@/features/editor/detailEditorExtensions";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
 import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
+import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
 import {
   copyWithAttribution,
   handleCopyWithAttribution,
@@ -1060,8 +1061,11 @@ export function SnippetDetailContent({
 
   async function handleCopy() {
     try {
+      const content = currentContent((live) => live.getText());
       await copyWithAttribution(
-        currentContent((live) => live.getText()),
+        unreadableRef.current || !editor
+          ? readSnippetBody(content).trim()
+          : content,
         (snippet.contentSource as AuthorshipSource) ?? "human",
       );
       toast.success(t("snippets.copied"));

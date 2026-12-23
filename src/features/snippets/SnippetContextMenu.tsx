@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { copyWithAttribution } from "@/lib/clipboardAttribution";
+import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -92,7 +93,10 @@ export function SnippetContextMenu({
   async function handleCopy() {
     const source = (snippet.contentSource as AuthorshipSource) ?? "human";
     try {
-      await copyWithAttribution(snippet.content, source);
+      await copyWithAttribution(
+        readSnippetBody(snippet.content).trim(),
+        source,
+      );
       toast.success(t("snippets.copied"));
     } catch {
       toast.error(t("snippets.copyFailed"));

@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+// @vitest-environment happy-dom
+import { beforeAll, describe, it, expect } from "vitest";
+import { centralSchema } from "@/features/editor/document/readStoredBody";
+import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import { serializeCodexEntries } from "./codexSerializer";
 import { DEFAULT_ZIP_EXPORT_SETTINGS } from "./types";
 import type { CodexEntry } from "@/features/codex/api";
@@ -45,6 +48,48 @@ it("Markdown の front matter に概要の平文を JSON エスケープして�
   expect(file.content.split("\n")).toContain(
     `summary: ${JSON.stringify(plain)}`,
   );
+});
+
+describe("serializeCodexEntries の Notes", () => {
+  beforeAll(installSnippetBodyReader);
+
+  function notesSection(notes: string | null) {
+    const [file] = serializeCodexEntries(
+      [fakeEntry({ notes })],
+      DEFAULT_ZIP_EXPORT_SETTINGS,
+    );
+    return file.content.split("\n## Notes\n\n")[1];
+  }
+
+  it("出典付きの doc を装飾・改行・段落を保った Markdown にする", () => {
+    const schema = centralSchema();
+    const mark = schema.mark("authorship", {
+      source: "ai",
+      model: "MARK_MODEL",
+      chatMessageId: "MARK_CHAT",
+      traceId: "MARK_TRACE",
+      timestamp: "MARK_TS",
+    });
+    const doc = schema.node("doc", null, [
+      schema.node("paragraph", null, [
+        schema.text("調査", [mark, schema.mark("bold")]),
+        schema.node("hardBreak"),
+        schema.text("続き", [mark]),
+      ]),
+      schema.node("paragraph", null, [schema.text("二段落目", [mark])]),
+    ]);
+    expect(notesSection(JSON.stringify(doc))).toBe(
+      "**調査**  \n続き\n\n二段落目\n",
+    );
+  });
+
+  it("doc 以外は前後の空白だけを取り、空白だけの doc と未設定は節を出さない", () => {
+    expect(notesSection(" メモ ")).toBe("メモ\n");
+    expect(notesSection('{"type":"other"}')).toBe('{"type":"other"}\n');
+    expect(notesSection(" {壊れた値 ")).toBe("{壊れた値\n");
+    expect(notesSection(null)).toBeUndefined();
+    expect(notesSection(summaryDocFromPlain("   "))).toBeUndefined();
+  });
 });
 
 describe("serializeCodexEntries のフォルダ名", () => {
