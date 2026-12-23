@@ -105,7 +105,10 @@ import {
 } from "./useChatInputDraftPersistence";
 
 interface ChatSendOptions {
-  _onCliNoResponse?: (sessionId: string) => boolean;
+  _onCliNoResponse?: (
+    sessionId: string,
+    returnAs?: { text: string },
+  ) => boolean;
   overrideAgentMode?: boolean;
   /** @ で指定された scene ID 一覧（送信時に context へ一時 pin される） */
   mentionedSceneIds?: string[];
@@ -439,12 +442,19 @@ export function ChatInput({
       const draftCapture = draftDiscardRef.current?.captureForSend() ?? null;
       let failed = false;
       try {
+        const cancelled = useChatStore.getState().cancelRateLimitRetry();
         const accepted = await onSend(markdown, {
           ...options,
           commandInstruction,
-          _onCliNoResponse: (sessionId) => {
+          _onCliNoResponse: (sessionId, returnAs) => {
+            if (!draftCapture) return false;
+            if (returnAs)
+              return draftCapture.returnInput(sessionId, returnAs.text);
             failed = true;
-            return draftCapture?.onCliNoResponse(sessionId) ?? false;
+            return (
+              draftCapture.onCliNoResponse(sessionId) ||
+              (cancelled && draftCapture.returnInput(sessionId, markdown))
+            );
           },
         });
         if (!accepted || failed) return;
@@ -464,6 +474,7 @@ export function ChatInput({
         return;
       } finally {
         submissionPendingRef.current = false;
+        draftDiscardRef.current?.receive();
         setIsSubmitting(false);
       }
     },
