@@ -126,6 +126,21 @@
       "readable": true
     },
     {
+      "name": "R26",
+      "stored": "{\"type\":\"doc\",\"x\":1e400} trailing",
+      "readable": true
+    },
+    {
+      "name": "R27",
+      "stored": "{\"nested\":{\"type\":\"doc\",\"x\":1e400}}",
+      "readable": true
+    },
+    {
+      "name": "R28",
+      "stored": "{\"type\":\"doc\",\"x\":1e400,\"type\":\"other\"}",
+      "readable": true
+    },
+    {
       "name": "U1",
       "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"text\",\"text\":\"ab\"}]}",
       "readable": false
@@ -293,6 +308,56 @@
     {
       "name": "U34",
       "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ab\",\"marks\":[null]}]}]}",
+      "readable": false
+    },
+    {
+      "name": "U35",
+      "stored": "{\"content\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"type\":\"doc\"}",
+      "readable": false
+    },
+    {
+      "name": "U36",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"paragraph\",\"content\":[]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}",
+      "readable": false
+    },
+    {
+      "name": "U37",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ab\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"originalLength\":1e400}}]}]}]}",
+      "readable": false
+    },
+    {
+      "name": "U38",
+      "stored": "{\"type\":\"doc\",\"x\":-1e400}",
+      "readable": false
+    },
+    {
+      "name": "U39",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"heading\",\"content\":[{\"type\":\"text\",\"text\":\"\\ud800\"}]}]}",
+      "readable": false
+    },
+    {
+      "name": "U40",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"heading\",\"content\":[{\"type\":\"text\",\"text\":\"\\udc00\"}]}]}",
+      "readable": false
+    },
+    {
+      "name": "U41",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"text\":\"ab\"}]}",
+      "readable": false
+    },
+    {
+      "name": "U42",
+      "stored": "{\"type\":\"doc\",\"content\":[{}]}",
+      "readable": false
+    },
+    {
+      "name": "U43",
+      "stored": "{\"type\":\"doc\",\"content\":[{\"type\":1}]}",
+      "readable": false
+    },
+    {
+      "name": "U44",
+      "stored": "{\"type\":null,\"x\":1e400,\"t\\u0079pe\":\"d\\u006fc\"}",
       "readable": false
     }
   ]

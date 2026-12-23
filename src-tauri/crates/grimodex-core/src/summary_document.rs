@@ -1,3 +1,4 @@
+use serde::de::IgnoredAny;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -47,9 +48,37 @@ pub fn summary_plain_opt(value: Option<&str>) -> Option<String> {
 }
 
 pub fn is_readable_stored_summary(value: Option<&str>) -> bool {
-    value
-        .and_then(parse_summary_document)
-        .is_none_or(|doc| readable_summary_node(&doc, None))
+    let Some(raw) = value else { return true };
+    match serde_json::from_str::<Value>(raw) {
+        Ok(node) => node["type"] != "doc" || readable_summary_node(&node, None),
+        Err(_) => unrepresentable_root_type(raw).as_deref() != Some("doc"),
+    }
+}
+
+// Value の深さ・数値・文字列の制約で失敗しても、壊れた JSON と doc を区別する。
+fn unrepresentable_root_type(raw: &str) -> Option<String> {
+    let mut fields = raw.trim_start().strip_prefix('{')?;
+    serde_json::from_str::<IgnoredAny>(raw).ok()?;
+
+    // 子は再帰せずに読み飛ばす。重複した type は JSON.parse と同じく最後を採る。
+    let mut kind = None;
+    loop {
+        let (key, rest) = split_json_value(fields)?;
+        let (value, rest) = split_json_value(rest.trim_start().strip_prefix(':')?)?;
+        if serde_json::from_str::<String>(key).ok().as_deref() == Some("type") {
+            kind = serde_json::from_str::<String>(value).ok();
+        }
+        let Some(next) = rest.trim_start().strip_prefix(',') else {
+            return kind;
+        };
+        fields = next;
+    }
+}
+
+fn split_json_value(raw: &str) -> Option<(&str, &str)> {
+    let mut stream = serde_json::Deserializer::from_str(raw).into_iter::<IgnoredAny>();
+    stream.next()?.ok()?;
+    Some(raw.split_at(stream.byte_offset()))
 }
 
 fn readable_summary_node(node: &Value, parent: Option<&str>) -> bool {
@@ -481,6 +510,14 @@ mod tests {
             .map(|case| case.name)
             .collect();
         assert!(failures.is_empty(), "{}", failures.join(", "));
+    }
+
+    #[test]
+    fn summary_read_safety_skips_deep_values_without_recursion() {
+        let nested = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        let doc = format!(r#"{{"content": {nested}, "type": "doc"}}"#);
+        assert!(!is_readable_stored_summary(Some(&doc)));
+        assert!(is_readable_stored_summary(Some(&doc[..doc.len() - 1])));
     }
 
     #[test]

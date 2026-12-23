@@ -17,6 +17,13 @@ it.each(cases)(
   },
 );
 
+it("深い配列を持つ doc と末尾が欠けた JSON を区別する", () => {
+  const nested = "[".repeat(10_000) + "]".repeat(10_000);
+  const doc = `{"content": ${nested}, "type": "doc"}`;
+  assert(!isReadableStoredSummary(doc));
+  assert(isReadableStoredSummary(doc.slice(0, -1)));
+});
+
 it("未設定の概要は読める", () => {
   assert(isReadableStoredSummary(undefined));
 });
