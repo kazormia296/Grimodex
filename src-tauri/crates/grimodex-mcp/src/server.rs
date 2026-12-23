@@ -114,6 +114,10 @@ pub struct GrimodexServer {
 }
 
 impl GrimodexServer {
+    pub(crate) fn server_config() -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
     #[cfg(test)]
     pub fn new(
         conn: Connection,
@@ -692,7 +696,7 @@ impl rmcp::ServerHandler for GrimodexServer {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        Self::server_config()
     }
 }
 
