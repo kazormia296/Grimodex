@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Search, Plus } from "lucide-react";
+import { shallow } from "zustand/shallow";
 import type { SlotPanelProps } from "@/features/layout/layoutTypes";
 import { PanelHeader } from "@/features/layout/PanelHeader";
 import { useTranslation } from "react-i18next";
@@ -643,22 +644,38 @@ export function CodexManagementPanel({
     ensureEntriesLoaded();
   }, [ensureEntriesLoaded]);
 
+  const handleSelectEntry = useCallback(
+    (entry: CodexEntry, tab?: string) => {
+      if (tab !== undefined) setActiveDetailTab(tab);
+      if (isStackMode) setShowDetail(true);
+      const base = selectedActionBase(useCodexStore.getState());
+      if (
+        (!isStackMode || showDetail) &&
+        base?.id === entry.id &&
+        base.projectId === entry.projectId &&
+        base.version !== entry.version
+      ) {
+        // 同じ項目の詳細欄は名前に追従し、要約などは手元の値を保つ。
+        const name = containerRef.current?.querySelector<HTMLTextAreaElement>(
+          '[data-testid="codex-detail-name"]',
+        )?.value;
+        const { version, updatedAt } = entry;
+        if (!shallow({ ...base, name, version, updatedAt }, entry)) return;
+      }
+      setSelectedEntry(entry);
+    },
+    [isStackMode, showDetail, setSelectedEntry],
+  );
+
   // Handle external entry selection request (e.g. from CodexQuick panel click)
   useEffect(() => {
     if (!pendingEntryId) return;
     const entry = entries.find((e) => e.id === pendingEntryId);
     if (!entry) return; // wait for entries to load
-    setSelectedEntry(entry);
+    handleSelectEntry(entry);
     setScrollToEntryId(pendingEntryId);
-    if (isStackMode) setShowDetail(true);
     clearPendingEntry();
-  }, [
-    pendingEntryId,
-    entries,
-    isStackMode,
-    clearPendingEntry,
-    setSelectedEntry,
-  ]);
+  }, [pendingEntryId, entries, handleSelectEntry, clearPendingEntry]);
 
   useEffect(() => {
     ensureBuiltinTypes(getCurrentProjectId(), getCurrentProjectLanguage())
@@ -802,15 +819,6 @@ export function CodexManagementPanel({
     selectedTags,
     codexTypes,
   ]);
-
-  const handleSelectEntry = useCallback(
-    (entry: CodexEntry, tab?: string) => {
-      if (tab !== undefined) setActiveDetailTab(tab);
-      setSelectedEntry(entry);
-      if (isStackMode) setShowDetail(true);
-    },
-    [isStackMode, setSelectedEntry],
-  );
 
   // Ctrl+K / Ctrl+F / ↑↓ / F2 / Delete shortcuts
   useEffect(() => {
@@ -1069,12 +1077,8 @@ export function CodexManagementPanel({
   );
 
   const handleCommandSelect = useCallback(
-    (entry: CodexEntry) => {
-      setActiveDetailTab("details");
-      setSelectedEntry(entry);
-      if (isStackMode) setShowDetail(true);
-    },
-    [isStackMode, setSelectedEntry],
+    (entry: CodexEntry) => handleSelectEntry(entry, "details"),
+    [handleSelectEntry],
   );
 
   // Build type label map from loaded types (fallback to i18n)

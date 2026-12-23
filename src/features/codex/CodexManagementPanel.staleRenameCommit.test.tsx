@@ -12,6 +12,7 @@ import userEvent from "@testing-library/user-event";
 import i18next from "i18next";
 import { toast } from "sonner";
 import { CodexManagementPanel } from "./CodexManagementPanel";
+import { ReadingsBackfillSection } from "@/features/settings/categories/ReadingsBackfillSection";
 import { useCodexStore } from "./codexStore";
 import type { CodexEntry } from "./api";
 import { projectCodexWrite } from "@/features/agent-writes/codex";
@@ -68,6 +69,16 @@ vi.mock("./api", async (original) => ({
   ...(await original<typeof import("./api")>()),
   listCodexEntries: listEntriesMock,
   listCodexMatchTargets: vi.fn(async () => []),
+}));
+vi.mock("@/features/ai-policy/policyGuard", async (original) => ({
+  ...(await original<typeof import("@/features/ai-policy/policyGuard")>()),
+  blockIfPolicyOff: () => false,
+}));
+vi.mock("./codexYomi", () => ({
+  YOMI_MAX_ENTRIES: 20,
+  listYomiHiddenIds: async () => new Set(),
+  inferReadings: async () =>
+    new Map([[ENTRY_ID, [{ surface: "霧雨", yomi: "きりさめ" }]]]),
 }));
 vi.mock("./typeApi", async (original) => ({
   ...(await original<typeof import("./typeApi")>()),
@@ -174,7 +185,7 @@ beforeEach(() => {
     if (name) row.name = name;
     if (parentId !== undefined) row.parentId = parentId || null;
     if (typeSlug) row.type = typeSlug;
-    for (const field of ["summary", "content", "notes"] as const) {
+    for (const field of ["summary", "content", "notes", "readings"] as const) {
       if (args.payload[field] !== undefined) row[field] = args.payload[field];
     }
     if (command === "codex_delete") exists = false;
@@ -501,6 +512,67 @@ it.each(["キー", "右クリック"])(
     expect(captureCodexDeletion).not.toHaveBeenCalled();
   },
 );
+
+it.each([
+  ["選択時の版で削除を断る", true],
+  ["補完した版で削除する", false],
+] as const)("読みの一括補完後に%s", async (_, external) => {
+  row = entryRow("霧雨", 4);
+  await selectCurrent();
+  if (external) row = { ...row, summary: "外の要約", version: 5 };
+  render(<ReadingsBackfillSection />);
+  await userEvent.click(screen.getByTestId("readings-backfill-run"));
+  expect(writes()).toMatchObject([
+    {
+      baseVersion: external ? 5 : 4,
+      readings: expect.stringContaining("きりさめ"),
+    },
+  ]);
+  expect(useCodexStore.getState().selectedEntry?.readings).toBe(row.readings);
+  expect(screen.getByTestId("codex-detail-summary")).toHaveValue("主人公");
+  await userEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(
+    invokeMock.mock.calls.filter(([cmd]) => cmd === "codex_delete"),
+  ).toMatchObject([
+    ["codex_delete", { payload: { baseVersion: external ? 4 : 5 } }],
+  ]);
+  expect(exists).toBe(external);
+  expect(captureCodexDeletion).toHaveBeenCalledTimes(external ? 0 : 1);
+  if (external) {
+    expect(toast.error).toHaveBeenCalledWith(
+      i18next.t("codex.store.editConflict"),
+    );
+    expect(row.summary).toBe("外の要約");
+  }
+});
+
+it("同じ項目の選び直しでは表示中の要約の版で削除を照合する", async () => {
+  await selectCurrent();
+  row = { ...row, summary: "外の要約", version: 5 };
+  await act(() => useCodexStore.getState().loadEntries());
+  await userEvent.click(await card());
+  expect(screen.getByTestId("codex-detail-summary")).toHaveValue("主人公");
+  await userEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: 4 }),
+  });
+  expect(exists).toBe(true);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+});
+
+it("名前の入力中に同じ項目を開く要求では選択時の版を保つ", async () => {
+  await selectCurrent();
+  const name = screen.getByTestId("codex-detail-name");
+  fireEvent.change(name, { target: { value: TYPED_NAME } });
+  row = entryRow("外の名前", 5);
+  await act(() => useCodexStore.getState().loadEntries());
+  act(() => useCodexStore.getState().requestSelectEntry(ENTRY_ID));
+  expect(name).toHaveValue(TYPED_NAME);
+  expect(useCodexStore.getState().pendingEntryId).toBeNull();
+  expect(useCodexStore.getState().selectedActionBase?.version).toBe(4);
+});
 
 it("要約の保存が返した版で削除を照合する", async () => {
   await selectCurrent();

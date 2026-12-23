@@ -16,6 +16,7 @@ import {
 import { inferReadings } from "@/features/codex/codexYomi";
 import { listCodexTypes } from "@/features/codex/typeApi";
 import { attachWrittenVersion } from "@/features/codex/writtenVersion";
+import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
 import { toast } from "sonner";
 
 const { storeState } = vi.hoisted(() => ({
@@ -25,6 +26,7 @@ const { storeState } = vi.hoisted(() => ({
       vi.fn<(options?: { afterWrite?: () => boolean }) => Promise<void>>(),
     selectedEntry: null as { id: string; version: number } | null,
     setSelectedEntry: vi.fn(),
+    setState: vi.fn(),
   },
 }));
 
@@ -66,8 +68,12 @@ vi.mock("@/features/codex/typeApi", () => ({
   listCodexTypes: vi.fn(),
 }));
 
+vi.mock("@/features/codex/announceOwnWrite", () => ({
+  announceOwnWrite: vi.fn(),
+}));
+
 vi.mock("@/features/codex/codexStore", () => ({
-  useCodexStore: { getState: () => storeState },
+  useCodexStore: { getState: () => storeState, setState: storeState.setState },
 }));
 
 describe("ReadingsBackfillSection", () => {
@@ -189,6 +195,20 @@ describe("ReadingsBackfillSection", () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
+  it("保存の直前と連続する版だけを知らせる", async () => {
+    const saved = attachWrittenVersion({ id: "entry-1", version: 5 }, 5);
+    storeState.entries = [saved];
+    vi.mocked(updateCodexEntry).mockResolvedValue(saved as never);
+    render(<ReadingsBackfillSection />);
+    fireEvent.click(screen.getByTestId("readings-backfill-run"));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(vi.mocked(updateCodexEntry).mock.calls[0]?.[3]).toEqual({
+      baseVersion: 3,
+    });
+    expect(announceOwnWrite).not.toHaveBeenCalled();
+  });
+
   it("選択中の行が絞り込みの外にあっても、版が新しい選択中の行を残す", async () => {
     storeState.selectedEntry = { id: "entry-1", version: 5 };
     vi.mocked(updateCodexEntry).mockResolvedValue(
@@ -208,6 +228,7 @@ describe("ReadingsBackfillSection", () => {
     fireEvent.click(screen.getByTestId("readings-backfill-run"));
 
     await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(storeState.setState).not.toHaveBeenCalled();
     expect(storeState.setSelectedEntry).not.toHaveBeenCalledWith(
       expect.objectContaining({ version: 4 }),
     );
