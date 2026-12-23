@@ -483,7 +483,7 @@ export function ChatInput({
   );
 
   const handleStop = () => {
-    stopGeneration();
+    stopGeneration("author_stop", "author_button");
   };
 
   const editor = useEditor({
@@ -1301,7 +1301,7 @@ export function ChatInput({
                 variant="destructive"
                 size="icon"
                 onClick={() => {
-                  stopGeneration();
+                  stopGeneration("author_stop", "author_button");
                   editor?.commands.focus();
                 }}
                 aria-label={t("chat.stopAriaLabel")}

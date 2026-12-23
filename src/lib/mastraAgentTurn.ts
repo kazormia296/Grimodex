@@ -31,6 +31,7 @@ import {
   type MastraAgentTurnLoopResult,
   type MastraAgentTurnStartRequest,
 } from "@/../electron/shared/mastraAgentTurnWire";
+import { parseMastraAgentTurnReplyTextPayload } from "@/../electron/shared/mastraAgentTurnReplyText";
 import { isElectron } from "./shell";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import {
@@ -121,7 +122,8 @@ export async function listenMastraAgentTurnProgress(
     MASTRA_AGENT_TURN_PROGRESS_EVENT,
     (raw) => {
       if (!active || desynced) return;
-      const parsed = parseMastraAgentTurnProgressPayload(raw);
+      const wire = parseMastraAgentTurnProgressPayload(raw);
+      const parsed = wire.ok ? wire : parseMastraAgentTurnReplyTextPayload(raw);
       if (!parsed.ok || parsed.value.turnId !== turnId) return;
       if (parsed.value.sequence !== lastSequence + 1) {
         desynced = true;
