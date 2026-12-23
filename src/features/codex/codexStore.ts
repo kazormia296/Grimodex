@@ -357,12 +357,22 @@ async function applyEntries(
   recordRows(entries, full?.completionTargets);
   const id = pendingSelectionId();
   const selected = id && entries.find((row) => row.id === id);
-  if (selected) pendingSelectedRefreshes.delete(selected.id);
-  else if (id) markSelectionUnavailable(id);
+  if (id) {
+    const target = full?.completionTargets.find((row) => row.id === id);
+    if (!selected || (full && selected.contextMode !== target?.contextMode))
+      markSelectionUnavailable(id);
+    else pendingSelectedRefreshes.delete(id);
+  }
 
-  // 一覧外の選択行だけは、詳細の確認が済むまで送信も保存も許可しない。
   for (const target of full?.completionTargets ?? []) {
-    if (!isSelectionUnavailable(target.id)) clearEntryUnverified(target.id);
+    if (isSelectionUnavailable(target.id)) {
+      // 選択が移った後も、一覧と照合行の両方で確認できた項目だけ再開する。
+      if (target.id === id) continue;
+      const row = entries.find((entry) => entry.id === target.id);
+      if (!row || row.contextMode !== target.contextMode) continue;
+      pendingSelectedRefreshes.delete(target.id);
+    }
+    clearEntryUnverified(target.id);
   }
   useCodexStore.setState({
     entries,
@@ -370,7 +380,7 @@ async function applyEntries(
     isLoading: false,
     ...(selected ? { selectedEntry: selected } : {}),
   });
-  if (id && !selected) {
+  if (id && isSelectionUnavailable(id)) {
     await refreshPendingSelectedRow(
       projectId,
       generation,
@@ -390,10 +400,13 @@ async function refreshPendingSelectedRow(
 ): Promise<void> {
   const selectedId = pendingSelectionId();
   if (!selectedId) return;
+  // 三回尽きた時は、詳細を読み始めた後の世代交代だけを検出する。
+  const detailGeneration =
+    source === "exhausted" ? entriesLoadGeneration : generation;
   const stillPending = () =>
     generation >= lastResetGeneration &&
     afterWrite?.() !== false &&
-    (source === "exhausted" || generation === entriesLoadGeneration) &&
+    detailGeneration === entriesLoadGeneration &&
     pendingSelectionId() === selectedId;
   if (!stillPending()) return;
   const clearSelection = () => {
@@ -402,9 +415,23 @@ async function refreshPendingSelectedRow(
     }
   };
   const start = entryCount(selectedId);
+  const targetMode = useCodexStore
+    .getState()
+    .completionTargets.find(({ id }) => id === selectedId)?.contextMode;
+  const hiddenTarget = excludesEntry(targetMode);
   let row: CodexEntry | undefined;
   try {
     row = await getCodexEntry(projectId, selectedId);
+    if (
+      source === "full" &&
+      row &&
+      hiddenTarget &&
+      targetMode !== row.contextMode &&
+      stillPending() &&
+      entryCount(selectedId) === start
+    ) {
+      row = await getCodexEntry(projectId, selectedId);
+    }
   } catch (error) {
     if (!stillPending()) return;
     clearSelection();
@@ -421,18 +448,22 @@ async function refreshPendingSelectedRow(
     clearSelection();
     return;
   }
-  pendingSelectedRefreshes.delete(selectedId);
-  refreshFailureNotified = false;
-  if (
-    source === "full" &&
-    useCodexStore
-      .getState()
-      .completionTargets.some(({ id }) => id === selectedId)
+  // 照合より後に読んだ詳細で更新するが、非表示の照合行を公開にはしない。
+  let { completionTargets } = useCodexStore.getState();
+  if (source !== "full") {
+    pendingSelectedRefreshes.delete(selectedId);
+  } else if (
+    targetMode != null &&
+    (!hiddenTarget || targetMode === row.contextMode)
   ) {
+    if (targetMode !== row.contextMode)
+      completionTargets = upsertCompletionTarget(completionTargets, row);
+    pendingSelectedRefreshes.delete(selectedId);
     clearEntryUnverified(selectedId);
   }
+  refreshFailureNotified = false;
   recordRows([row]);
-  useCodexStore.setState({ selectedEntry: row });
+  useCodexStore.setState({ selectedEntry: row, completionTargets });
 }
 
 async function readCurrentEntries(

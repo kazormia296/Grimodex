@@ -354,3 +354,35 @@ it.each(["非表示", "削除"])(
   (route) => dispatch(route, "生成", "IPC 待ち", "本体", true),
 );
 it("公開への変更の間は一度だけ送る", () => dispatch("公開"));
+
+it("照合行を読んだ後に別の窓で非表示になった選択行は送らない", async () => {
+  useCodexStore.setState({
+    entries: [entry],
+    completionTargets: [entry],
+    selectedEntry: entry,
+  });
+  const saved = gate();
+  const response = gate();
+  vi.mocked(api.updateCodexEntry).mockImplementationOnce(async () => {
+    entry = { ...entry, name: "新名称", version: 2 };
+    saved.open();
+    await response.wait;
+    return entry;
+  });
+  const rename = store().update(entry.id, { name: "新名称" });
+  await saved.wait;
+  await store().loadEntries();
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([]);
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(async () => {
+    entry = { ...entry, ...hidden, version: 3 };
+    return entry;
+  });
+  response.open();
+  await rename;
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toEqual(entry);
+  const result = await start("生成", "本体").catch((error: unknown) => error);
+  expect(sent).not.toHaveBeenCalled();
+  expect(result).toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+  expect(store().completionTargets[0]).toMatchObject(hidden);
+});

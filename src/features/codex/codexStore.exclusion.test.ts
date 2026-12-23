@@ -929,6 +929,96 @@ it("未選択で照合した項目も、選択後に一覧外で詳細が読め�
   expect(blocked()).toBe(false);
 });
 
+it("一覧と照合行の公開設定が異なる選択行は一致するまで送らない", async () => {
+  const release = await prepareRenameRefresh();
+  const visibleTarget = row();
+  put({ ...row(), ...hidden, version: 3 });
+  vi.mocked(api.listCodexMatchTargets).mockResolvedValueOnce([visibleTarget]);
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toEqual(row());
+  expectBlocked("entryBodyHidden");
+});
+
+it("非表示の照合行は一覧外の詳細が公開でも維持し、次の一致で確認を終える", async () => {
+  const release = await prepareRenameRefresh();
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([]);
+  vi.mocked(api.listCodexMatchTargets).mockResolvedValueOnce([
+    { ...row(), ...hidden },
+  ]);
+  await release();
+  await store().ensureEntriesLoaded();
+  expectBlocked("entryBodyHidden");
+  expect(isEntryUnverified(id)).toBe(true);
+  expect(vi.mocked(api.getCodexEntry).mock.calls.length).toBeLessThanOrEqual(3);
+  await store().loadEntries();
+  expect(blocked()).toBe(false);
+});
+
+it("検索が三回尽きた後の詳細より後に始めた絞り込みの行を採用する", async () => {
+  const release = await prepareRenameRefresh();
+  list.mockRejectedValueOnce(failure);
+  await release();
+  await store().ensureEntriesLoaded();
+  const stale = row();
+  const started = gate();
+  const detail = gate();
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(async () => {
+    started.open();
+    await detail.wait;
+    return stale;
+  });
+  saveDuringThreeReads();
+  vi.mocked(searchCodexEntries).mockImplementation(async () => {
+    await list();
+    return [];
+  });
+  const search = store().search("別の項目");
+  await started.wait;
+  put({ ...row(), name: "最新", version: 3 });
+  const hold = pause(list);
+  const filter = store().setFilterType("character");
+  await hold.entered;
+  detail.open();
+  await search;
+  expect.soft(store().selectedEntry?.name).toBe("項目");
+  hold.open();
+  await filter;
+  expect(store().selectedEntry).toEqual(row());
+});
+
+it("詳細を読めなかった行は別の項目を選んだ後も一覧と照合行が揃えば送信と保存ができる", async () => {
+  const other = put({ ...row(), id: crypto.randomUUID(), name: "別の項目" });
+  const release = await prepareRenameRefresh();
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([other]);
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(blocked()).toBe(true);
+  store().setSelectedEntry(other);
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([other]);
+  await store().loadEntries();
+  expect(blocked()).toBe(true);
+  vi.mocked(api.listCodexMatchTargets).mockResolvedValueOnce([other]);
+  await store().loadEntries();
+  expect(isEntryUnverified(id)).toBe(true);
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([
+    other,
+    { ...row(), ...hidden },
+  ]);
+  await store().loadEntries();
+  expect(blocked()).toBe(true);
+  expect(await store().update(id, { name: "確認前" })).toEqual({
+    persisted: false,
+  });
+  await store().loadEntries();
+  expect(store().selectedEntry).toEqual(other);
+  expect.soft(blocked()).toBe(false);
+  expect(await store().update(id, { name: "確認後" })).toMatchObject({
+    persisted: true,
+  });
+});
+
 it("選択行と通知の読込みに続けて失敗しても、反映まで一度だけ知らせる", async () => {
   await processExternalEventsForTest([], "project");
   const release = await prepareRenameRefresh();
