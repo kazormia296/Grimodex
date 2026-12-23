@@ -141,7 +141,9 @@ it.each(["未登録", "false", "例外"])(
     await processExternalEventsForTest([events[0]], projectId);
 
     expect(handler).toHaveBeenCalledTimes(mode === "未登録" ? 0 : 1);
-    expect(useProseStagingStore.getState().pending).toEqual(first);
+    expect(useProseStagingStore.getState().queue[first.sceneId]).toEqual([
+      first,
+    ]);
   },
 );
 
