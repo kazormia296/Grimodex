@@ -5998,6 +5998,95 @@ test("product journey harness closes Electron when firstWindow fails", async (t)
   ]);
 });
 
+test("journey close timeout only includes framed close-veto lines from this launch", async (t) => {
+  const stderr = new EventEmitter();
+  const childProcess = childProcessStub({ stderr });
+  const veto = "[close-veto] event=reply-late phase=request elapsedMs=1843";
+  const { harness, app, page } = createActiveLaneHarness({
+    childProcess,
+    closeApp: (app, page, phase, options) =>
+      closeElectronAppWithDiagnostics(app, page, phase, {
+        ...options,
+        timeoutMs: 5,
+        processExitGraceMs: 5,
+      }),
+  });
+  t.after(() => harness.dispose({ success: true }));
+  app.close = async () => {
+    stderr.emit("data", "[close-veto] event=issued\n");
+    stderr.emit("end");
+    childProcess.exitCode = 0;
+    childProcess.emit("exit");
+  };
+  await harness.launch("write");
+  await harness.close(app, page, "write");
+  childProcess.exitCode = null;
+  await harness.launch("restart");
+  app.close = () => {
+    stderr.emit("data", "unrelated\n[close-ve");
+    stderr.emit("data", `to] event=dialog-open\n${veto}\nother\n`);
+    return new Promise(() => {});
+  };
+  try {
+    await assert.rejects(harness.close(app, page, "restart"), (error) => {
+      const prefix = "restart app close timed out: ";
+      assert.ok(error.message.startsWith(prefix));
+      assert.deepEqual(JSON.parse(error.message.slice(prefix.length)).closeVetoLines, [
+        "[close-veto] event=dialog-open",
+        veto,
+      ]);
+      return true;
+    });
+  } finally {
+    stderr.emit("end");
+    childProcess.exitCode = 0;
+    childProcess.emit("exit");
+  }
+});
+
+for (const skip of [true, false]) {
+  test(`journey pre-close screenshot records ${skip ? "skipped" : "timeout"} without blocking close`, async (t) => {
+    const key = "GRIMODEX_PRODUCT_JOURNEY_SKIP_PRE_CLOSE_SCREENSHOT";
+    const previous = process.env[key];
+    process.env[key] = skip ? "1" : "0";
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    const artifactRoot = await mkdtemp(path.join(os.tmpdir(), "pre-close-"));
+    const events = [];
+    const { harness, app, page } = createActiveLaneHarness({
+      artifactRoot,
+      childProcess: childProcessStub(),
+      closeApp: async () => events.push("close"),
+    });
+    t.after(async () => {
+      await harness.dispose({ success: true });
+      await rm(artifactRoot, { recursive: true, force: true });
+    });
+    page.screenshot = () => {
+      events.push("screenshot");
+      return new Promise(() => {});
+    };
+    await harness.launch("restart");
+    await harness.close(app, page, "restart");
+    assert.deepEqual(events, skip ? ["close"] : ["screenshot", "close"]);
+    await harness.captureFailureArtifact("restart");
+    const timeline = JSON.parse(
+      await readFile(
+        path.join(artifactRoot, "restart/runtime/diagnostics/authority-timeline.json"),
+        "utf8",
+      ),
+    );
+    const shots = timeline.filter((e) => e.event === "pre-close-screenshot");
+    assert.equal(shots.length, 1);
+    assert.equal(shots[0].phase, "restart");
+    assert.equal(shots[0].status, skip ? "skipped" : "timeout");
+    assert.equal(shots[0].completedWithinTimeout, false);
+    assert.ok(Number.isFinite(shots[0].elapsedMs));
+  });
+}
+
 test("product journey harness retains the renderer screenshot before close", async (t) => {
   const artifactRoot = await mkdtemp(
     path.join(os.tmpdir(), "grimodex-product-artifacts-"),
@@ -6075,6 +6164,11 @@ test("product journey harness retains the renderer screenshot before close", asy
       "utf8",
     ),
   );
+  const shots = timeline.filter((e) => e.event === "pre-close-screenshot");
+  assert.equal(shots.length, 1);
+  assert.equal(shots[0].status, "completed");
+  assert.equal(shots[0].completedWithinTimeout, true);
+  assert.ok(shots[0].elapsedMs >= 0);
   assert.ok(
     timeline.some(
       (event) =>

@@ -32,6 +32,7 @@ import { _electron } from "playwright";
 import {
   closeElectronAppWithDiagnostics,
   isElectronPostExitCloseError,
+  MAX_CLOSE_VETO_LINES,
 } from "./close-electron-app.mjs";
 import { C2ZC_RENDERER_DML_PHASE_ALLOWLIST } from "./c2zc-renderer-mcp-dml-denial-product-journey.mjs";
 import { createNativeBBusOwner, nativeBElectronEnvironment, startPrivateSessionBus } from "./product-journey-native-b.mjs";
@@ -3887,6 +3888,7 @@ export function createProductJourneyHarness({
   ) {
     return {
       ...extraOptions,
+      closeVetoLines: mainDiagnosticTrackers.get(app)?.closeVetoLines,
       skipProcessLookup: true,
       ...(childProcess ? { childProcess } : {}),
     };
@@ -3911,7 +3913,7 @@ export function createProductJourneyHarness({
     const childProcess = appChildProcesses.get(app);
     const closeOptions = capturedCloseOptions(app, childProcess);
     const closePhase = lastResources.phase ?? "cleanup";
-    await retainRendererScreenshot(page);
+    await retainRendererScreenshot(page, closePhase);
     const closeOperation = runHarnessOperation(
       "electron-close",
       () => closeApp(app, page, reason, closeOptions),
@@ -4443,6 +4445,7 @@ export function createProductJourneyHarness({
     if (!stream || typeof stream.on !== "function") return;
 
     const decoder = new StringDecoder("utf8");
+    const closeVetoLines = [];
     let bufferedText = "";
     let settled = false;
     let resolveDone;
@@ -4450,13 +4453,21 @@ export function createProductJourneyHarness({
       resolveDone = resolve;
     });
 
+    const recordLine = (message) => {
+      if (message.startsWith("[close-veto] ")) {
+        closeVetoLines.push(message.slice(0, 256).trimEnd());
+        if (closeVetoLines.length > MAX_CLOSE_VETO_LINES) closeVetoLines.shift();
+      }
+      recordMainProcessDiagnostic(phase, message, { launchId });
+    };
+
     const recordCompleteLines = () => {
       for (;;) {
         const newlineIndex = bufferedText.indexOf("\n");
         if (newlineIndex < 0) return;
         const message = bufferedText.slice(0, newlineIndex + 1);
         bufferedText = bufferedText.slice(newlineIndex + 1);
-        recordMainProcessDiagnostic(phase, message, { launchId });
+        recordLine(message);
       }
     };
 
@@ -4491,7 +4502,7 @@ export function createProductJourneyHarness({
       const decoderTail = decoder.end();
       if (decoderTail) bufferedText += decoderTail;
       if (bufferedText) {
-        recordMainProcessDiagnostic(phase, bufferedText, { launchId });
+        recordLine(bufferedText);
         bufferedText = "";
       }
       if (failureMessage) {
@@ -4520,6 +4531,7 @@ export function createProductJourneyHarness({
 
     const tracker = {
       phase,
+      closeVetoLines,
       done,
       get settled() {
         return settled;
@@ -5643,22 +5655,39 @@ export function createProductJourneyHarness({
     }
   }
 
-  async function retainRendererScreenshot(page) {
+  async function retainRendererScreenshot(page, closePhase) {
     try {
-      if (!artifactRoot || !page) return;
-      if (page.isClosed()) return;
-      if (!retainedRendererScreenshotPromise) {
-        retainedRendererScreenshotPromise = settleWithin(
-          Promise.resolve().then(() =>
-            page.screenshot({
-              path: retainedRendererPath,
-              fullPage: true,
-            }),
-          ),
-          PRODUCT_JOURNEY_SCREENSHOT_TIMEOUT_MS,
-        ).catch(() => undefined);
+      if (!artifactRoot || !page || page.isClosed()) return;
+      if (retainedRendererScreenshotPromise) {
+        await retainedRendererScreenshotPromise;
+        return;
       }
-      await retainedRendererScreenshotPromise;
+      const startedAt = globalThis.performance.now();
+      let status = "skipped";
+      if (
+        !closePhase ||
+        globalThis.process.env.GRIMODEX_PRODUCT_JOURNEY_SKIP_PRE_CLOSE_SCREENSHOT !== "1"
+      ) {
+        status = "timeout";
+        retainedRendererScreenshotPromise = settleWithin(
+          Promise.resolve().then(async () => {
+            await page.screenshot({ path: retainedRendererPath, fullPage: true });
+            status = "completed";
+          }),
+          PRODUCT_JOURNEY_SCREENSHOT_TIMEOUT_MS,
+        ).catch(() => {
+          status = "failed";
+        });
+        await retainedRendererScreenshotPromise;
+      }
+      if (closePhase) {
+        recordTimeline("pre-close-screenshot", {
+          phase: closePhase,
+          elapsedMs: Math.round(globalThis.performance.now() - startedAt),
+          status,
+          completedWithinTimeout: status === "completed",
+        });
+      }
     } catch {
       // Renderer screenshots are optional diagnostics. Their availability
       // must never prevent mandatory close, termination, or final evidence.
@@ -5691,7 +5720,7 @@ export function createProductJourneyHarness({
     recordTimeline("close-requested", { phase });
     const receiptState = receiptStates.get(app);
     await readLifecycleTrace(page).catch(() => undefined);
-    await retainRendererScreenshot(page);
+    await retainRendererScreenshot(page, phase);
     try {
       await runHarnessOperation(
         "electron-close",

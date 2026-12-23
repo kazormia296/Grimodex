@@ -187,8 +187,17 @@ test("close timeout diagnostics include only the sanitized page projection", asy
   globalThis.window = {
     dispatchEvent: () => false,
   };
+  const closeVetoLines = [];
+  const veto = "[close-veto] event=dialog-open requestId=1 phase=request";
   globalThis.performance = {
-    getEntriesByType: () => [],
+    timeOrigin: 1000,
+    now: () => 50,
+    getEntriesByType: () => [
+      { name: "grimodex.quiescence.complete", startTime: 29 },
+      { name: "unrelated", startTime: 30 },
+      { name: "grimodex.quiescence.start", startTime: 30 },
+      { name: "grimodex.quiescence.autosave", startTime: 31 },
+    ],
   };
 
   try {
@@ -196,23 +205,37 @@ test("close timeout diagnostics include only the sanitized page projection", asy
       closeElectronAppWithDiagnostics(
         {
           process: () => childProcess,
-          close: pendingPromise,
+          close: () => {
+            closeVetoLines.push(veto);
+            // Renderer and harness clocks have different origins.
+            globalThis.performance.timeOrigin = 1020;
+            return pendingPromise();
+          },
         },
         {
           isClosed: () => false,
-          evaluate: async (callback) => callback(),
+          evaluate: async (callback, arg) => callback(arg),
         },
         "restart",
         {
           timeoutMs: 5,
           processExitGraceMs: 5,
           pageDiagnosticsTimeoutMs: 50,
+          closeVetoLines,
         },
       ),
       (error) => {
         const prefix = "restart app close timed out: ";
         assert.match(error.message, new RegExp(`^${prefix}`));
         const payload = JSON.parse(error.message.slice(prefix.length));
+        assert.deepEqual(payload.closeVetoLines, [veto]);
+        assert.deepEqual(payload.quiescenceMarksBeforeClose, [
+          "grimodex.quiescence.complete",
+        ]);
+        assert.deepEqual(payload.quiescenceMarksAfterClose, [
+          "grimodex.quiescence.start",
+          "grimodex.quiescence.autosave",
+        ]);
         assert.deepEqual(payload.quiescenceDiagnostics, [
           diagnostic(),
           diagnostic({
@@ -262,6 +285,30 @@ test("close timeout diagnostics include only the sanitized page projection", asy
       globalThis.performance = previousPerformance;
     }
   }
+});
+
+test("throwing diagnostics preserve the original close timeout and cleanup", async () => {
+  const childProcess = new FakeElectronProcess();
+  const page = {
+    isClosed: () => false,
+    evaluate() {
+      throw new Error("diagnostic failure");
+    },
+  };
+  await assert.rejects(
+    closeElectronAppWithDiagnostics(
+      { process: () => childProcess, close: pendingPromise },
+      page,
+      "restart",
+      { timeoutMs: 5, processExitGraceMs: 5 },
+    ),
+    (error) => {
+      assert.match(error.message, /^restart app close timed out: .*"pid":1234/);
+      assert.doesNotMatch(error.message, /diagnostic failure/);
+      return true;
+    },
+  );
+  assert.equal(childProcess.listenerCount("exit"), 0);
 });
 
 for (const killed of [false, true]) {
