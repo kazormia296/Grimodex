@@ -48,6 +48,7 @@ interface CaptureCallbacks {
   failBeforeTransport: (error: unknown) => void;
   preserveFailedCaptureCancellation: (error: unknown) => void;
   onAccepted?: () => void;
+  onSaved?: () => void;
 }
 
 interface ChatTurnLifecycleDependencies {
@@ -386,6 +387,7 @@ export function createChatTurnLifecycle(
           throw new Error("IPC_CAPTURE_RESULT_BINDING_MISMATCH");
         }
         captureCommitted = receipt.status === "accepted";
+        if (captureCommitted) callbacks.onSaved?.();
       } catch (error) {
         try {
           await cancelCurrentCapture();
@@ -495,7 +497,10 @@ export function createChatTurnLifecycle(
     };
   };
 
-  const stopGeneration = (cause: ChatStopCause = "author_stop"): void => {
+  const stopGeneration = (
+    cause: ChatStopCause = "author_stop",
+    origin?: "author_button",
+  ): void => {
     stopGenerationVersion += 1;
     // A send may still be waiting for Ollama metadata before placeholders are
     // published. Invalidate that claim so Stop (or a new authority) can recover
@@ -515,6 +520,8 @@ export function createChatTurnLifecycle(
       getCurrentProjectId();
     if (stoppedControl) {
       if (!stoppedControl.abortController.signal.aborted) {
+        if (origin === "author_button")
+          stoppedControl.authorStopRequested = true;
         stoppedControl.stopCause ??= CHAT_STOP_CAUSES.includes(cause)
           ? cause
           : "author_stop";

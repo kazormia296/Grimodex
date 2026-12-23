@@ -14,10 +14,16 @@ export type SqliteRunResult = {
   lastInsertRowid: number | bigint;
 };
 
+/** 名前付きの引数（`:name` など）は、`DatabaseSync` と同じくオブジェクトで渡す。 */
+export type SqliteNamedParams = Record<string, SqliteValue>;
+
 export interface SqliteStatement {
   all(...params: SqliteValue[]): Promise<SqliteRow[]>;
+  all(named: SqliteNamedParams): Promise<SqliteRow[]>;
   get(...params: SqliteValue[]): Promise<SqliteRow | undefined>;
+  get(named: SqliteNamedParams): Promise<SqliteRow | undefined>;
   run(...params: SqliteValue[]): Promise<SqliteRunResult>;
+  run(named: SqliteNamedParams): Promise<SqliteRunResult>;
 }
 
 export interface SqliteChildDb {
@@ -85,10 +91,15 @@ process.on("message", (request) => {
       } else if (op === "all" || op === "get" || op === "run") {
         const statement = db.prepare(request.sql);
         statement.setReadBigInts(readBigInts);
+        // 位置の引数は配列、名前付きの引数はオブジェクトで届く。
+        const call = (method) =>
+          Array.isArray(request.params)
+            ? statement[method](...request.params)
+            : statement[method](request.params);
         let value;
-        if (op === "all") value = statement.all(...request.params);
-        else if (op === "get") value = statement.get(...request.params) ?? null;
-        else value = statement.run(...request.params);
+        if (op === "all") value = call("all");
+        else if (op === "get") value = call("get") ?? null;
+        else value = call("run");
         process.send({ id: id, ok: true, value: value });
       } else {
         throw new Error("unknown operation: " + op);
@@ -300,6 +311,24 @@ function labelOf(op: string, sql: string): string {
   return `${op} ${sql.replace(/\s+/g, " ").slice(0, LABEL_MAX)}`;
 }
 
+/** 子へ渡す束縛。位置の引数は配列、名前付きの引数はオブジェクト。 */
+type SqliteBinding = SqliteValue[] | SqliteNamedParams;
+
+function isNamedParams(value: unknown): value is SqliteNamedParams {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+/** 呼び出しの引数を束縛の形にする。名前付きの引数は 1 つのオブジェクトで来る。 */
+function bindingOf(args: unknown[]): SqliteBinding {
+  const [only] = args;
+  if (args.length === 1 && isNamedParams(only)) return only;
+  return args as SqliteValue[];
+}
+
 function handleOf(
   session: SqliteChildSession,
   timeoutMs: number,
@@ -307,7 +336,7 @@ function handleOf(
   const run = (
     op: "all" | "get" | "run" | "exec",
     sql: string,
-    params: SqliteValue[],
+    params: SqliteBinding,
   ) => session.request(op, { sql, params }, labelOf(op, sql), timeoutMs);
   return {
     get pid() {
@@ -315,14 +344,14 @@ function handleOf(
     },
     prepare(sql: string): SqliteStatement {
       return {
-        all: async (...params) =>
-          (await run("all", sql, params)) as SqliteRow[],
-        get: async (...params) =>
-          ((await run("get", sql, params)) ?? undefined) as
+        all: async (...args: unknown[]) =>
+          (await run("all", sql, bindingOf(args))) as SqliteRow[],
+        get: async (...args: unknown[]) =>
+          ((await run("get", sql, bindingOf(args))) ?? undefined) as
             | SqliteRow
             | undefined,
-        run: async (...params) =>
-          (await run("run", sql, params)) as SqliteRunResult,
+        run: async (...args: unknown[]) =>
+          (await run("run", sql, bindingOf(args))) as SqliteRunResult,
       };
     },
     async exec(sql: string): Promise<void> {

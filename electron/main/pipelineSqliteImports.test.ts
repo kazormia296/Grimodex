@@ -7,27 +7,11 @@ import { describe, expect, it } from "vitest";
 /**
  * electron/main の pipeline 試験（`vitest.electron-native.config.ts` が拾う `*.pipeline.spec.ts`）のうち、
  * `node:sqlite` を直接 import する試験の名前。試験の DB は `openSqliteInChildProcess`
- * （sqliteChildProcess.testSupport.ts）で開き、一覧はその移行が済むまでの名前だけを持つ。
+ * （sqliteChildProcess.testSupport.ts）で子 process に開くため、一覧は空である。
  * 一覧に無い試験が直接 import した場合も、一覧の名前が import しなくなった場合も赤になるので、
  * 一覧はその変更と同じ差分で直す。
  */
-const DIRECT_NODE_SQLITE_IMPORTS: readonly string[] = [
-  "agentApprovalLegacy.pipeline.spec.ts",
-  "agentRunRecorder.pipeline.spec.ts",
-  "agentRunResumeClaim.pipeline.spec.ts",
-  "agentRunResumeExpired.pipeline.spec.ts",
-  "agentRunResumeNow.pipeline.spec.ts",
-  "agentRunResumeSuperseded.pipeline.spec.ts",
-  "bodyDeclaration.pipeline.spec.ts",
-  "codexHistoryFeed.pipeline.spec.ts",
-  "d2aChatWriters.pipeline.spec.ts",
-  "d2aOwnDataRead.pipeline.spec.ts",
-  "mastraDurableSteps.pipeline.spec.ts",
-  "mastraMemory.pipeline.spec.ts",
-  "mastraPersistedVectorIdentity.pipeline.spec.ts",
-  "mastraReadParity.pipeline.spec.ts",
-  "mentionBackfill.pipeline.spec.ts",
-];
+const DIRECT_NODE_SQLITE_IMPORTS: readonly string[] = [];
 
 const MAIN_DIR = fileURLToPath(new URL(".", import.meta.url));
 const SPEC_SUFFIX = ".pipeline.spec.ts";

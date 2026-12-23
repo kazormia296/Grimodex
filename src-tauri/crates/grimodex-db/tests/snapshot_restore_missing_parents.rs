@@ -2218,6 +2218,38 @@ fn restoring_without_the_parent_equals_deleting_it_afterwards() {
             .collect()
     };
     for case in cases {
+        let restore_side = |db: &Database, side: &str| {
+            let expected_version = (case.label == "snippet message").then(|| {
+                let tail = scalar_i64(db, "SELECT MAX(sequence) FROM change_events");
+                assert_eq!(scalar_i64(db, "SELECT MAX(version) FROM snippets"), 0);
+                assert_eq!(
+                    count(db, "SELECT COUNT(*) FROM narrative_change_object_heads"),
+                    0
+                );
+                assert_eq!(count(db, "SELECT COUNT(*) FROM undo_journal"), 0);
+                exec(
+                    db,
+                    "UPDATE snippets SET updated_at = '2099-01-01T00:00:00Z' WHERE id = 'sn1'",
+                );
+                tail + 1
+            });
+            must(
+                try_restore(db, "r1", "S1", &case.scopes),
+                &format!("{}: restore {side} the parent", case.label),
+            );
+            if let Some(version) = expected_version {
+                assert_eq!(
+                    scalar_i64(db, "SELECT version FROM snippets WHERE id = 'sn1'"),
+                    version,
+                    "{side}"
+                );
+                assert_eq!(
+                    scalar_text(db, "SELECT updated_at FROM snippets WHERE id = 'sn1'").as_deref(),
+                    Some("2099-01-01T00:00:00.000000001Z"),
+                    "{side}"
+                );
+            }
+        };
         // A: the parent is gone before the restore.
         let a = new_db();
         seed_rich(&a);
@@ -2229,10 +2261,7 @@ fn restoring_without_the_parent_equals_deleting_it_afterwards() {
             change_after_snapshot(&a, *scope);
         }
         exec(&a, case.delete);
-        must(
-            try_restore(&a, "r1", "S1", &case.scopes),
-            &format!("{}: restore without the parent", case.label),
-        );
+        restore_side(&a, "without");
         assert_clean(&a, case.label);
         // B: the parent is there for the restore and goes afterwards.
         let b = new_db();
@@ -2244,10 +2273,7 @@ fn restoring_without_the_parent_equals_deleting_it_afterwards() {
         for scope in &case.scopes {
             change_after_snapshot(&b, *scope);
         }
-        must(
-            try_restore(&b, "r1", "S1", &case.scopes),
-            &format!("{}: restore with the parent", case.label),
-        );
+        restore_side(&b, "with");
         exec(&b, case.delete);
         assert_eq!(
             dump_tables(&a, case.tables),

@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
@@ -15,15 +14,18 @@ import {
   parseAgentApprovalChangedEvent,
 } from "../shared/agentApprovalChannel.js";
 import type { AgentApprovalGrant } from "../shared/agentApprovalWire.js";
+import { agentMarkdownToProseMirrorJson } from "../shared/agentMarkdownToProseMirror.js";
 import {
   AGENT_RUN_NOTIFY_COMMAND,
   type AgentRunNotifyRequest,
 } from "../shared/agentRunLifecycleWire.js";
 import {
   IPC,
+  bindCanonicalAuthorityContext,
   type Envelope,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import { generateNKeysBetween } from "../shared/readDomain/features/tree/fractionalIndex.js";
 import { createLegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import {
   createAgentApprovalRuns,
@@ -42,6 +44,7 @@ import {
   registerIpcRouter,
 } from "./ipc.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import { createMainWindow } from "./windows.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
@@ -114,6 +117,7 @@ type NativeBackend = NapiBackendLike &
       | "shutdownWorkspaceLifecycle"
       | "agentRunGetStatus"
       | "agentRunReadInteractions"
+      | "aiTreePlanApply"
     >
   >;
 
@@ -151,7 +155,14 @@ interface Tool {
     | "update_foreshadow"
     | "create_event"
     | "update_event"
-    | "set_event_participants";
+    | "set_event_participants"
+    | "create_snippet"
+    | "stamp_scene_event"
+    | "unstamp_scene_event"
+    | "add_event_relation"
+    | "remove_event_relation"
+    | "delete_event"
+    | "apply_ai_tree_plan";
   input: Record<string, unknown>;
   card: Record<string, unknown>;
   fields(grant?: AgentApprovalGrant): Record<string, unknown>;
@@ -179,6 +190,122 @@ const updateTool = (id: string): Tool => ({
   },
   fields: () => ({ foreshadowId: id, baseVersion: 0, notes: proposedTitle }),
 });
+
+type Ref = { id: string; label: string };
+
+const snippetTool = (title: string, content: string, scene: Ref): Tool => ({
+  name: "create_snippet",
+  input: { title, content, sceneId: scene.id },
+  card: {
+    layout: "fields",
+    toolName: "create_snippet",
+    target: null,
+    fields: [
+      { field: "title", before: null, after: { kind: "text", text: title } },
+      // The card ends each paragraph with a newline.
+      {
+        field: "content",
+        before: null,
+        after: { kind: "text", text: `${content}\n` },
+      },
+      {
+        field: "sceneId",
+        before: null,
+        after: { kind: "refs", refs: [scene] },
+      },
+    ],
+  },
+  fields: () => ({
+    title,
+    content: agentMarkdownToProseMirrorJson(content),
+    sceneId: scene.id,
+  }),
+});
+
+const sceneLinkTool = (
+  name: "stamp_scene_event" | "unstamp_scene_event",
+  scene: Ref,
+  event: Ref,
+  linkedBefore: boolean,
+): Tool => ({
+  name,
+  input: { sceneId: scene.id, eventId: event.id },
+  card: { layout: "scene_link", toolName: name, scene, event, linkedBefore },
+  fields: () => ({ sceneId: scene.id, eventId: event.id }),
+});
+
+const eventRelationTool = (
+  name: "add_event_relation" | "remove_event_relation",
+  cause: Ref,
+  effect: Ref,
+  relatedBefore: boolean,
+): Tool => ({
+  name,
+  input: { causeEventId: cause.id, effectEventId: effect.id },
+  card: {
+    layout: "event_relation",
+    toolName: name,
+    cause,
+    effect,
+    relatedBefore,
+  },
+  fields: () => ({ causeEventId: cause.id, effectEventId: effect.id }),
+});
+
+const deleteEventTool = (
+  event: Ref,
+  removals: {
+    entry: Ref;
+    scene: Ref;
+    relations: { cause: { id: string }; effect: { id: string } }[];
+  },
+  claimedVersion: number,
+): Tool => ({
+  name: "delete_event",
+  input: { eventId: event.id },
+  card: {
+    layout: "delete",
+    toolName: "delete_event",
+    target: event,
+    fields: expect.arrayContaining([
+      {
+        field: "title",
+        before: { kind: "text", text: event.label },
+        after: null,
+      },
+    ]),
+    removals: {
+      complete: true,
+      participants: [{ entry: removals.entry, role: null }],
+      scenes: [removals.scene],
+      relations: removals.relations,
+    },
+  },
+  // Main binds the write to the approved version, not the caller's version.
+  fields: () => ({ eventId: event.id, baseVersion: claimedVersion }),
+});
+
+const treePlanTool = (
+  plan: { kind: "scaffold" | "reorganize"; ops: Record<string, unknown>[] },
+  changes: Record<string, unknown>[],
+  prepared: {
+    creates?: Record<string, unknown>[];
+    updates?: Record<string, unknown>[];
+  },
+): Tool => ({
+  name: "apply_ai_tree_plan",
+  input: plan,
+  card: { layout: "tree", toolName: "apply_ai_tree_plan", changes },
+  fields: () => ({
+    ...plan,
+    redo: false,
+    updatedAt: new Date().toISOString(),
+    creates: [],
+    updates: [],
+    ...prepared,
+  }),
+});
+
 const waitMs = 5_000;
 const recorded = { ok: true, value: { status: "recorded" } };
 
@@ -444,6 +571,12 @@ async function openFixture() {
       return result.grant;
     }
 
+    const reserveAssistantMessage = () =>
+      backend.dbExecute(
+        "INSERT INTO chat_messages (id, session_id, role, content) VALUES (?, ?, 'assistant', '')",
+        [assistantMessageId, sessionId],
+        "run",
+      );
     const write = (grant?: AgentApprovalGrant) =>
       invoke(AGENT_TOOL_COMMANDS[tool.name].command, {
         payload: {
@@ -546,7 +679,10 @@ async function openFixture() {
         recorded,
       );
 
-    async function expectCommitted(grant: AgentApprovalGrant) {
+    async function expectConsumed(
+      grant: AgentApprovalGrant,
+      executionState: unknown,
+    ) {
       const records = await rows<{ tool_call_ledger: string }>(
         "SELECT tool_call_ledger FROM agent_runs WHERE project_id = ? AND origin_assistant_message_id = ?",
         [projectId, assistantMessageId],
@@ -560,16 +696,22 @@ async function openFixture() {
             name: tool.name,
             mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
             capabilityState: "consumed",
-            executionState: "committed",
+            executionState,
           },
         ],
       ]);
     }
+    const expectCommitted = (grant: AgentApprovalGrant) =>
+      expectConsumed(grant, "committed");
+    const expectNotCommitted = (grant: AgentApprovalGrant) =>
+      expectConsumed(grant, expect.not.stringMatching(/^committed$/));
     const getByCall = () =>
       invoke(AGENT_APPROVAL_GET_COMMAND, { projectId, ...call });
     return {
+      call,
       openApproval,
       approve,
+      reserveAssistantMessage,
       write,
       close,
       stopAsAuthor,
@@ -579,6 +721,7 @@ async function openFixture() {
       expectInterrupted,
       expectClosed,
       expectCommitted,
+      expectNotCommitted,
       getByCall,
     };
   }
@@ -606,6 +749,47 @@ async function openFixture() {
       "SELECT status, resolution FROM agent_run_interactions WHERE interaction_id = ?",
       [interactionId],
     );
+
+  async function firstScene() {
+    const [scene] = await rows<Ref>(
+      "SELECT id, title AS label FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' AND archived_at IS NULL ORDER BY id LIMIT 1",
+      [projectId],
+    );
+    if (!scene) throw new Error("sample workspace has no scene");
+    return scene;
+  }
+  async function firstEntry() {
+    const [entry] = await rows<Ref>(
+      "SELECT id, name AS label FROM codex_entries WHERE project_id = ? ORDER BY id LIMIT 1",
+      [projectId],
+    );
+    if (!entry) throw new Error("sample workspace has no entry");
+    return entry;
+  }
+
+  let otherWrites = 0;
+  // Another AI write reaches Native independently of this turn's approval.
+  const otherWrite = () => {
+    const id = `other-write-${++otherWrites}`;
+    return bindCanonicalAuthorityContext(
+      {
+        projectId,
+        requestId: `agent-tool:${id}`,
+        sessionId: "other-session",
+        executionId: `${id}-execution`,
+        mainOwnedProvenanceId: `${id}-provenance`,
+      },
+      "interactive-agent-command",
+    );
+  };
+  const createEvent = (ref: Ref, extra?: { participantCodexIds: string[] }) =>
+    backend.agentEventCreate({
+      ...otherWrite(),
+      eventId: ref.id,
+      title: ref.label,
+      startTime: 0,
+      ...extra,
+    });
 
   async function createUpdateTarget() {
     const turn = await startTurn(createForeshadow(originalTitle));
@@ -638,26 +822,21 @@ async function openFixture() {
     );
   }
 
-  function hideEntry(id: string) {
-    // Keep node:sqlite and the Native addon in separate processes.
-    execFileSync(
-      process.execPath,
-      [
-        "--no-warnings",
-        "-e",
-        `const { DatabaseSync } = require("node:sqlite");
-         const db = new DatabaseSync(process.argv[1]);
-         db.exec("PRAGMA busy_timeout = 10000");
-         const { changes } = db.prepare("UPDATE codex_entries SET context_mode = 'hidden' WHERE project_id = ? AND id = ?")
-           .run(process.argv[2], process.argv[3]);
-         db.close();
-         if (changes !== 1) throw new Error("Expected one hidden entry");`,
-        path.join(workspacePath, "grimodex.db"),
-        projectId,
-        id,
-      ],
-      { stdio: "inherit", timeout: 15_000 },
+  async function hideEntry(id: string) {
+    // Keep SQLite and the Native addon in separate processes.
+    const db = await openSqliteInChildProcess(
+      path.join(workspacePath, "grimodex.db"),
     );
+    try {
+      const { changes } = await db
+        .prepare(
+          "UPDATE codex_entries SET context_mode = 'hidden' WHERE project_id = ? AND id = ?",
+        )
+        .run(projectId, id);
+      if (changes !== 1) throw new Error("Expected one hidden entry");
+    } finally {
+      await db.close();
+    }
   }
 
   async function expectNewConversationCommit() {
@@ -673,6 +852,7 @@ async function openFixture() {
   return {
     backend,
     profile,
+    runs,
     recording,
     root,
     workspacePath,
@@ -682,6 +862,10 @@ async function openFixture() {
     replies,
     invoke,
     projectId,
+    firstScene,
+    firstEntry,
+    otherWrite,
+    createEvent,
     openConversation,
     createCharacter,
     hideEntry,
@@ -874,6 +1058,94 @@ it("closes lookups and answers for a finished or unknown interaction", async () 
   ).resolves.toEqual({ ok: true, value: "unknown" });
 });
 
+async function startDeletion(edited: boolean) {
+  const fixture = await openFixture();
+  const { backend, projectId, runs } = fixture;
+  const eventId = randomUUID();
+  const created = JSON.parse(
+    await backend.agentEventCreate({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: "create",
+          sessionId: "seed-session",
+          executionId: "seed-execution",
+          mainOwnedProvenanceId: "seed-provenance",
+        },
+        "interactive-agent-command",
+      ),
+      eventId,
+      title: originalTitle,
+      startTime: 0,
+    }),
+  );
+  if (edited) {
+    await backend.eventUpdate!({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: "edit",
+          eventUid: "edit-event",
+          sessionId: "author-session",
+          origin: "human",
+          surface: "manual",
+          originalTransactionId: null,
+          undoJournalId: null,
+        },
+        "human-direct",
+      ),
+      eventId,
+      baseVersion: created.version,
+      title: updatedTitle,
+    });
+  }
+  const hold = vi.spyOn(runs, "hold");
+  const write = vi.spyOn(backend, "agentEventDelete");
+  const turn = await fixture.startTurn({
+    name: "delete_event",
+    input: { eventId },
+    fields: () => ({ eventId }),
+    card: {
+      layout: "delete",
+      toolName: "delete_event",
+      target: { id: eventId },
+    },
+  });
+  return { fixture, turn, hold, write };
+}
+
+async function expectDeletionUnavailable(attempts: number) {
+  const { fixture, turn, hold, write } = await startDeletion(true);
+  expect(hold).not.toHaveBeenCalled();
+  for (let i = 0; i < attempts; i++) {
+    const reply = await fixture.invoke(AGENT_APPROVAL_BEGIN_COMMAND, turn.call);
+    expect(valueOf(reply)).toEqual({ kind: "refused", reason: "unavailable" });
+  }
+  expect(
+    fixture.changed.mock.calls.some(
+      ([, name]) => name === AGENT_APPROVAL_CHANGED_EVENT,
+    ),
+  ).toBe(false);
+  expect(write).not.toHaveBeenCalled();
+}
+
+it("人が編集した出来事に保留もカードの通知も作らない", async () => {
+  await expectDeletionUnavailable(1);
+});
+
+it("消せる出来事に保留を作り、承認の待ちを通知する", async () => {
+  const { turn, hold, write } = await startDeletion(false);
+  expect(hold).toHaveReturnedWith(true);
+  const approval = await turn.openApproval();
+  expect(valueOf(await approval.answer("rejected"))).toBe("accepted");
+  expect(await approval.result()).toEqual({ kind: "rejected" });
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("人が編集した出来事への削除は、製品の経路でも断られる", async () => {
+  await expectDeletionUnavailable(2);
+});
+
 it("creates an event, updates it and sets its participants through approval grants", async () => {
   const fixture = await openFixture();
   const { projectId, rows } = fixture;
@@ -961,7 +1233,7 @@ it("creates an event, updates it and sets its participants through approval gran
   await update.expectCommitted(updateGrant);
   await update.close("completed");
 
-  fixture.hideEntry(watch.id);
+  await fixture.hideEntry(watch.id);
   const replacement = { eventId, codexEntryIds: [guide.id] };
   const retained = { entry: { id: watch.id, label: watch.name }, role: null };
   const set = await fixture.startTurn({
@@ -1100,6 +1372,423 @@ it("settles a pending approval without a grant across a workspace switch and reo
   await expect(turn.write()).resolves.toMatchObject({ ok: false });
   await fixture.expectForeshadows();
   await fixture.expectNewConversationCommit();
+});
+
+it("creates a snippet from an approval grant and commits the tool ledger", async () => {
+  const fixture = await openFixture();
+  const scene = await fixture.firstScene();
+  const title = "渡し場の書き付け";
+  const content = "川の音が近い。";
+  const turn = await fixture.startTurn(snippetTool(title, content, scene));
+  const grant = await turn.approve();
+  if (!grant.expectedEntityId)
+    throw new Error("create grant has no snippet id");
+  await turn.reserveAssistantMessage();
+  expect(valueOf(await turn.write(grant))).toMatchObject({
+    entityId: grant.expectedEntityId,
+    version: 1,
+    changeEventUid: expect.any(String),
+  });
+  const snippets = await fixture.rows<{ content: string }>(
+    "SELECT title, scene_id, source_chat_message_id, content_source, content FROM snippets WHERE project_id = ? AND id = ?",
+    [fixture.projectId, grant.expectedEntityId],
+  );
+  expect(snippets).toMatchObject([
+    {
+      title,
+      scene_id: scene.id,
+      source_chat_message_id: grant.chatMessageId,
+      content_source: "ai",
+    },
+  ]);
+  expect(JSON.parse(snippets[0].content)).toMatchObject({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: content,
+            marks: [
+              {
+                type: "authorship",
+                attrs: {
+                  source: "ai",
+                  chatMessageId: grant.chatMessageId,
+                  traceId: grant.mainOwnedProvenanceId,
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  await turn.expectCommitted(grant);
+});
+
+it.each([
+  { toolName: "stamp_scene_event", linked: false },
+  { toolName: "unstamp_scene_event", linked: true },
+] as const)(
+  "writes $toolName only while the scene link matches the approved state",
+  async ({ toolName, linked }) => {
+    const fixture = await openFixture();
+    const { backend, otherWrite } = fixture;
+    const scene = await fixture.firstScene();
+    const event = { id: "ferry-departure", label: "渡し船の出発" };
+    await fixture.createEvent(event);
+    const pair = { sceneId: scene.id, eventId: event.id };
+    const link = () =>
+      backend.agentSceneEventLink({ ...otherWrite(), ...pair });
+    const unlink = () =>
+      backend.agentSceneEventUnlink({ ...otherWrite(), ...pair });
+    const links = () =>
+      fixture.rows<{ incarnation_token: string }>(
+        "SELECT incarnation_token FROM scene_events WHERE scene_id = ? AND event_id = ?",
+        [scene.id, event.id],
+      );
+    if (linked) await link();
+    const tool = sceneLinkTool(toolName, scene, event, linked);
+
+    const refused = await fixture.startTurn(tool);
+    const staleGrant = await refused.approve();
+    const before = await links();
+    if (linked) await unlink();
+    await link(); // Even the same pair now has a different link.
+    const changedLinks = await links();
+    expect(changedLinks).toHaveLength(1);
+    expect(changedLinks).not.toEqual(before);
+    expect(await refused.write(staleGrant)).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(
+        /version conflict.*scene link as expected: false/,
+      ),
+    });
+    expect(await links()).toEqual(changedLinks);
+    await refused.expectNotCommitted(staleGrant);
+    await refused.close("completed");
+
+    if (!linked) await unlink();
+    const accepted = await fixture.startTurn(tool);
+    const grant = await accepted.approve();
+    expect(valueOf(await accepted.write(grant))).toMatchObject({
+      entityId: event.id,
+      version: 1,
+      changeEventUid: expect.any(String),
+    });
+    expect(await links()).toHaveLength(linked ? 0 : 1);
+    await accepted.expectCommitted(grant);
+  },
+);
+
+it.each([
+  { toolName: "add_event_relation", related: false },
+  { toolName: "remove_event_relation", related: true },
+] as const)(
+  "writes $toolName only while the event relation matches the approved state",
+  async ({ toolName, related }) => {
+    const fixture = await openFixture();
+    const { backend, otherWrite, projectId } = fixture;
+    const cause = { id: "rising-water", label: "川の増水" };
+    const effect = { id: "ferry-departure", label: "渡し船の出発" };
+    await fixture.createEvent(cause);
+    await fixture.createEvent(effect);
+    const pair = { causeEventId: cause.id, effectEventId: effect.id };
+    const add = () =>
+      backend.agentEventRelationAdd({ ...otherWrite(), ...pair });
+    const remove = () =>
+      backend.agentEventRelationRemove({ ...otherWrite(), ...pair });
+    const relations = () =>
+      fixture.rows(
+        "SELECT cause_event_id FROM event_relations WHERE project_id = ? AND cause_event_id = ? AND effect_event_id = ?",
+        [projectId, cause.id, effect.id],
+      );
+    if (related) await add();
+    const tool = eventRelationTool(toolName, cause, effect, related);
+
+    const refused = await fixture.startTurn(tool);
+    const staleGrant = await refused.approve();
+    await (related ? remove() : add());
+    const changedRelations = await relations();
+    expect(changedRelations).toHaveLength(related ? 0 : 1);
+    expect(await refused.write(staleGrant)).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/event relation version conflict/),
+    });
+    expect(await relations()).toEqual(changedRelations);
+    await refused.expectNotCommitted(staleGrant);
+    await refused.close("completed");
+
+    await (related ? add() : remove());
+    const accepted = await fixture.startTurn(tool);
+    const grant = await accepted.approve();
+    expect(valueOf(await accepted.write(grant))).toMatchObject({
+      entityId: cause.id,
+      version: 1,
+      changeEventUid: expect.any(String),
+    });
+    expect(await relations()).toHaveLength(related ? 0 : 1);
+    await accepted.expectCommitted(grant);
+  },
+);
+
+it("deletes an event only while its version and children match the approved state", async () => {
+  const fixture = await openFixture();
+  const { backend, otherWrite, projectId, rows, startTurn } = fixture;
+  const scene = await fixture.firstScene();
+  const entry = await fixture.firstEntry();
+  const event = { id: "ferry-departure", label: "渡し船の出発" };
+  const signal = { id: "bell-signal", label: "鐘の合図" };
+  const flood = { id: "rising-water", label: "川の増水" };
+  await fixture.createEvent(event, { participantCodexIds: [entry.id] });
+  await fixture.createEvent(signal);
+  await fixture.createEvent(flood);
+  await backend.agentSceneEventLink({
+    ...otherWrite(),
+    eventId: event.id,
+    sceneId: scene.id,
+  });
+  await backend.agentEventRelationAdd({
+    ...otherWrite(),
+    causeEventId: event.id,
+    effectEventId: signal.id,
+  });
+  const target = () =>
+    rows("SELECT title, version FROM events WHERE project_id = ? AND id = ?", [
+      projectId,
+      event.id,
+    ]);
+  const outgoing = { cause: { id: event.id }, effect: signal };
+  const incoming = { cause: flood, effect: { id: event.id } };
+  const initial = { entry, scene, relations: [outgoing] };
+  const both = { entry, scene, relations: [outgoing, incoming] };
+  const addedPair = { causeEventId: flood.id, effectEventId: event.id };
+
+  const pending = await startTurn(deleteEventTool(event, initial, 1));
+  const approval = await pending.openApproval();
+  await backend.agentEventRelationAdd({ ...otherWrite(), ...addedPair });
+  await expect(approval.answer("approved")).resolves.toEqual({
+    ok: true,
+    value: "accepted",
+  });
+  expect(await approval.result()).toEqual({ kind: "superseded" });
+  expect(await fixture.interaction(approval.target.interactionId)).toEqual([
+    { status: "superseded", resolution: null },
+  ]);
+  expect(await target()).toEqual([{ title: event.label, version: 1 }]);
+  await expect(pending.write()).resolves.toMatchObject({ ok: false });
+  await pending.close("completed");
+
+  const staleVersion = await startTurn(deleteEventTool(event, both, 2));
+  const versionGrant = await staleVersion.approve();
+  const renamed = { id: event.id, label: "夕暮れの出発" };
+  await backend.agentEventUpdate({
+    ...otherWrite(),
+    eventId: event.id,
+    baseVersion: 1,
+    title: renamed.label,
+  });
+  expect(await staleVersion.write(versionGrant)).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/version conflict: expected 1, found 2/),
+  });
+  expect(await target()).toEqual([{ title: renamed.label, version: 2 }]);
+  await staleVersion.expectNotCommitted(versionGrant);
+  await staleVersion.close("completed");
+
+  const staleChildren = await startTurn(deleteEventTool(renamed, both, 2));
+  const childrenGrant = await staleChildren.approve();
+  await backend.agentEventRelationRemove({ ...otherWrite(), ...addedPair });
+  expect(await staleChildren.write(childrenGrant)).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/event version conflict: relations/),
+  });
+  expect(await target()).toEqual([{ title: renamed.label, version: 2 }]);
+  await staleChildren.expectNotCommitted(childrenGrant);
+  await staleChildren.close("completed");
+
+  const accepted = await startTurn(deleteEventTool(renamed, initial, 0));
+  const grant = await accepted.approve();
+  expect(valueOf(await accepted.write(grant))).toMatchObject({
+    entityId: event.id,
+    version: 0,
+    changeEventUid: expect.any(String),
+  });
+  await accepted.expectCommitted(grant);
+  expect(await target()).toEqual([]);
+  expect(
+    await rows(
+      "SELECT id FROM events WHERE project_id = ? AND id IN (?, ?) ORDER BY id",
+      [projectId, signal.id, flood.id],
+    ),
+  ).toEqual([{ id: signal.id }, { id: flood.id }]);
+  expect(
+    await rows("SELECT event_id FROM event_participants WHERE event_id = ?", [
+      event.id,
+    ]),
+  ).toEqual([]);
+  expect(
+    await rows("SELECT event_id FROM scene_events WHERE event_id = ?", [
+      event.id,
+    ]),
+  ).toEqual([]);
+  expect(
+    await rows(
+      "SELECT cause_event_id FROM event_relations WHERE project_id = ? AND (cause_event_id = ? OR effect_event_id = ?)",
+      [projectId, event.id, event.id],
+    ),
+  ).toEqual([]);
+  expect(await fixture.firstScene()).toEqual(scene);
+  expect(await fixture.firstEntry()).toEqual(entry);
+});
+
+it("applies a tree plan only while its nodes match the approved versions", async () => {
+  const fixture = await openFixture();
+  const { backend, projectId, rows, startTurn } = fixture;
+  const partId = randomUUID();
+  const sceneId = randomUUID();
+  const part = { tempId: "tmp:part", nodeType: "folder", title: "川辺の章" };
+  const opening = { tempId: "tmp:opening", nodeType: "scene", title: "朝の川" };
+  const interimTitle = "昼の川";
+  const finalTitle = "夕べの川";
+  async function nextRootOrder() {
+    const [last] = await rows<{ sort_order: string }>(
+      "SELECT sort_order FROM tree_nodes WHERE project_id = ? AND parent_id IS NULL ORDER BY sort_order DESC LIMIT 1",
+      [projectId],
+    );
+    return generateNKeysBetween(last?.sort_order ?? null, null, 1)[0];
+  }
+  const node = (id: string) =>
+    rows(
+      "SELECT parent_id, node_type, title, version FROM tree_nodes WHERE project_id = ? AND id = ?",
+      [projectId, id],
+    );
+  const position = { kind: "last" };
+  const scaffold = await startTurn(
+    treePlanTool(
+      {
+        kind: "scaffold",
+        ops: [
+          { op: "create", ...part, parentRef: null },
+          { op: "create", ...opening, parentRef: part.tempId },
+        ],
+      },
+      [
+        { op: "create", ...part, synopsis: null, parent: null, position },
+        {
+          op: "create",
+          ...opening,
+          synopsis: null,
+          parent: { id: part.tempId, label: part.title },
+          position,
+        },
+      ],
+      {
+        creates: [
+          {
+            ...part,
+            id: partId,
+            parentId: null,
+            sortOrder: await nextRootOrder(),
+            synopsis: null,
+          },
+          {
+            ...opening,
+            id: sceneId,
+            parentId: partId,
+            sortOrder: generateNKeysBetween(null, null, 1)[0],
+            synopsis: null,
+          },
+        ],
+      },
+    ),
+  );
+  const createGrant = await scaffold.approve();
+  const created = valueOf(await scaffold.write(createGrant));
+  expect(created).toHaveProperty("versions.length", 2);
+  expect(created).toMatchObject({
+    versions: expect.arrayContaining([
+      { id: partId, version: 1 },
+      { id: sceneId, version: 1 },
+    ]),
+  });
+  expect(await node(partId)).toEqual([
+    { parent_id: null, node_type: "folder", title: part.title, version: 1 },
+  ]);
+  expect(await node(sceneId)).toEqual([
+    { parent_id: partId, node_type: "scene", title: opening.title, version: 1 },
+  ]);
+  await scaffold.expectCommitted(createGrant);
+  await scaffold.close("completed");
+
+  const sortOrder = await nextRootOrder();
+  const reorganize = (titleBefore: string, baseVersion: number) => {
+    const scene = { id: sceneId, label: titleBefore };
+    return treePlanTool(
+      {
+        kind: "reorganize",
+        ops: [
+          { op: "move", nodeId: sceneId, newParentRef: null },
+          { op: "rename", nodeId: sceneId, title: finalTitle },
+        ],
+      },
+      [
+        {
+          op: "move",
+          node: scene,
+          fromParent: { id: partId, label: part.title },
+          toParent: null,
+          position,
+        },
+        { op: "rename", node: scene, titleBefore, titleAfter: finalTitle },
+      ],
+      {
+        updates: [
+          {
+            id: sceneId,
+            baseVersion,
+            placement: { parentId: null, sortOrder },
+            title: finalTitle,
+          },
+        ],
+      },
+    );
+  };
+  const refused = await startTurn(reorganize(opening.title, 2));
+  const staleGrant = await refused.approve();
+  await backend.aiTreePlanApply({
+    ...fixture.otherWrite(),
+    surface: "in-app-agent",
+    kind: "reorganize",
+    redo: false,
+    updatedAt: new Date().toISOString(),
+    creates: [],
+    updates: [
+      { id: sceneId, baseVersion: 1, placement: null, title: interimTitle },
+    ],
+    ops: [{ op: "rename", nodeId: sceneId, title: interimTitle }],
+  });
+  expect(await refused.write(staleGrant)).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/AI_TREE_PLAN_VERSION_MISMATCH/),
+  });
+  expect(await node(sceneId)).toEqual([
+    { parent_id: partId, node_type: "scene", title: interimTitle, version: 2 },
+  ]);
+  await refused.expectNotCommitted(staleGrant);
+  await refused.close("completed");
+
+  const accepted = await startTurn(reorganize(interimTitle, 0));
+  const grant = await accepted.approve();
+  expect(valueOf(await accepted.write(grant))).toMatchObject({
+    versions: [{ id: sceneId, version: 3 }],
+  });
+  expect(await node(sceneId)).toEqual([
+    { parent_id: null, node_type: "scene", title: finalTitle, version: 3 },
+  ]);
+  await accepted.expectCommitted(grant);
 });
 
 it("settles a pending approval without a grant when external sending is restricted", async () => {

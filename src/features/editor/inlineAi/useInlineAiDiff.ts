@@ -23,6 +23,7 @@ import {
   assertInlineAiNoteCanSend,
   assertInlineAiPhaseBodyCanSend,
   InlineAiPhaseBodyBlockedError,
+  isAiVisibilityUnconfirmed,
 } from "./inlineAiPhaseBody";
 import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -784,7 +785,14 @@ export function useInlineAiDiff(
         if (!isProjectionWritable(projection)) {
           rollback(sessionId);
         } else {
-          useInlineAiStore.getState().setError(msg);
+          useInlineAiStore
+            .getState()
+            .setError(
+              msg,
+              isAiVisibilityUnconfirmed(err)
+                ? "ai-visibility-unconfirmed"
+                : null,
+            );
         }
       }
     },
@@ -895,6 +903,13 @@ export function useInlineAiDiff(
       return;
     }
     const { generatedRange, generatedText, mode, model } = state;
+    const lastCall = lastCallRef.current;
+    const traceId =
+      lastCall?.ownerEditor === editor &&
+      lastCall.projectionKey === projectionKey &&
+      lastCall.sessionId === state.sessionId
+        ? lastCall.traceId
+        : null;
 
     // accept と同じく、先に idle に戻してから削除トランザクションを発行する。
     useInlineAiStore.getState().reset();
@@ -911,6 +926,20 @@ export function useInlineAiDiff(
           staleRange: generatedRange,
         });
       } else if (from < to) {
+        // 履歴から入れ直す文に印を含めるため、削除とは別に履歴の外で付ける。
+        const authorship = editor.schema.marks.authorship;
+        if (authorship) {
+          const mark = authorship.create({
+            source: "ai",
+            model: model ?? DEFAULT_MODEL,
+            traceId,
+          });
+          const tr = editor.state.tr
+            .addMark(from, to, mark)
+            .setMeta("addToHistory", false)
+            .setMeta("preventUpdate", true);
+          editor.view.dispatch(tr);
+        }
         editor
           .chain()
           .focus()

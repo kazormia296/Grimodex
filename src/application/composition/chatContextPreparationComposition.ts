@@ -1532,7 +1532,7 @@ function captureSceneContext(
     .getBeats(sceneId)
     .map((beat) => ({
       ...beat,
-      content: beat.content.map((node) => ({ ...node })),
+      content: (beat.content ?? []).map((node) => ({ ...node })),
     }));
   return {
     request: {

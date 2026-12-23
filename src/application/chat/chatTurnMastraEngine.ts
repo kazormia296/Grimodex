@@ -60,12 +60,14 @@ export async function loadMastraTurnEngineDependencies() {
     aiAuditExecutionRegistry,
     pendingSceneWrites,
     mastraTurnAuthorityWatcher,
+    mastraAgentAiPolicyDamaged,
   ] = await Promise.all([
     import("@/lib/mastraAgentTurn"),
     import("./mastraAgentTurnResponder"),
     import("@/features/ai-audit/executionRegistry"),
     import("@/features/tree/pendingSceneWrites"),
     import("./mastraTurnAuthorityWatcher"),
+    import("./mastraAgentAiPolicyDamaged"),
   ]);
   return {
     ...mastraAgentTurn,
@@ -73,6 +75,7 @@ export async function loadMastraTurnEngineDependencies() {
     ...aiAuditExecutionRegistry,
     ...pendingSceneWrites,
     ...mastraTurnAuthorityWatcher,
+    ...mastraAgentAiPolicyDamaged,
   };
 }
 
@@ -146,6 +149,7 @@ export interface MastraTurnExecutionContext {
   routeAuthorityKey: string | null;
   isCurrentTurn: () => boolean;
   isAborted: () => boolean;
+  isAuthorStopRequested?: () => boolean;
   onSendAccepted: () => void;
   onResponseText: (text: string) => void;
   updateContextUsage: (usage: MastraAgentTurnProgressUsage) => void;
@@ -156,6 +160,8 @@ export interface MastraTurnExecutionContext {
 
 export interface MastraTurnAttempt {
   preflight: Promise<boolean>;
+  /** この回の要約を送らないときだけ true。 */
+  skip: () => boolean;
   recoverAssistant: (
     current: ChatMessage | undefined,
     responseText: string | undefined,
@@ -373,6 +379,7 @@ export function createMastraTurnAttempt(
 
   return {
     preflight,
+    skip: () => dependencies.summaryDeferred(input.projectId),
 
     recoverAssistant(current, responseText, model, metadata) {
       if (
@@ -403,6 +410,16 @@ export function createMastraTurnAttempt(
       const route = context.route;
       if (!route)
         throw new Error("Mastra agent turn prerequisites unavailable");
+      let shownText = "";
+      const setAssistantContent = (content: string): void => {
+        context.set((state) => ({
+          messages: state.messages.map((message) =>
+            message.id === context.assistantMessage.id
+              ? { ...message, content }
+              : message,
+          ),
+        }));
+      };
       try {
         const updateContextUsage = (usage: MastraAgentTurnProgressUsage) => {
           if (!context.isCurrentTurn() || !context.bindingIsCurrent()) return;
@@ -439,6 +456,9 @@ export function createMastraTurnAttempt(
               if (event.cacheDowngradeReason === "budget") {
                 context.set({ cacheInvalidatedReason: "budget" });
               }
+            } else if (event.kind === "response-text") {
+              shownText += event.text;
+              if (context.bindingIsCurrent()) setAssistantContent(shownText);
             } else if (event.kind === "tool") {
               context.set({
                 agentProgress: {
@@ -580,10 +600,18 @@ export function createMastraTurnAttempt(
           return { kind: "cancelled" };
         }
         if (outcome.kind === "refused") {
-          admitted = false;
           dependencies.abandonPendingAiAuditExecution(input.turnId);
           auditReservation = false;
           if (outcome.reason === "gate-closed") gateClosedObserved = true;
+          // Reply text is already shown: the turn fails here, and `admitted` stays
+          // true, as for the other throws after dispatch. The legacy path would run
+          // the same request again.
+          if (shownText) {
+            throw new Error(
+              "Mastra agent turn refused after reply text was shown",
+            );
+          }
+          admitted = false;
           context.onLegacyFallback();
           release();
           return context.cancelBeforeTransport()
@@ -607,13 +635,7 @@ export function createMastraTurnAttempt(
         const result = toAgentLoopResult(outcome.response, outcome.loopResult);
         if (context.isCurrentTurn() && context.bindingIsCurrent()) {
           context.onResponseText(result.finalText);
-          context.set((state) => ({
-            messages: state.messages.map((message) =>
-              message.id === context.assistantMessage.id
-                ? { ...message, content: result.finalText }
-                : message,
-            ),
-          }));
+          setAssistantContent(result.finalText);
         }
         return {
           kind: "completed",
@@ -629,6 +651,22 @@ export function createMastraTurnAttempt(
           return context.cancelBeforeTransport()
             ? { kind: "cancelled" }
             : { kind: "fallback" };
+        }
+        // Only the author's Stop button keeps the shown text.
+        // Any other failure removes it before the failure is recorded.
+        if (
+          shownText &&
+          !(
+            context.isCurrentTurn() &&
+            context.bindingIsCurrent() &&
+            context.isAuthorStopRequested?.() === true
+          )
+        ) {
+          setAssistantContent(context.assistantMessage.content);
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("MASTRA_AI_POLICY_DAMAGED")) {
+          throw new Error("MASTRA_AI_POLICY_DAMAGED", { cause: error });
         }
         throw error;
       } finally {

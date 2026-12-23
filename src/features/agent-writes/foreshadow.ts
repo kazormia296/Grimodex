@@ -161,9 +161,34 @@ export async function projectMastraForeshadowWrite(
   await registerForeshadowHistory(tool, projectId, entityId, journalId);
 }
 
+const TURN_STOPPED = Symbol("turn-stopped");
+type TurnGuard = { shouldAbort(): boolean; assertCurrent(): void };
+
+function dispatchGuard(turn?: TurnGuard) {
+  if (!turn) return;
+  let stopped: { error: unknown } | undefined;
+  return {
+    allow() {
+      try {
+        if (!turn.shouldAbort()) return true;
+        turn.assertCurrent();
+      } catch (error) {
+        stopped = { error };
+      }
+      return false;
+    },
+    cancelledValue: TURN_STOPPED,
+    failure: () =>
+      stopped
+        ? stopped.error
+        : new Error("agent tool mutation authority changed"),
+  } as const;
+}
+
 export async function agentCreateForeshadow(
   input: AgentForeshadowCreateInput,
   authority?: AgentAuthorityWriteOptions,
+  turnGuard?: TurnGuard,
 ): Promise<ForeshadowCreateResult> {
   if (blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
@@ -193,7 +218,8 @@ export async function agentCreateForeshadow(
     },
   );
   const scope = captureMutationAuthority(projectId, getCurrentProjectId);
-  const result = await invoke<AgentWriteResult>("agent_foreshadow_create", {
+  const guard = dispatchGuard(turnGuard);
+  const args = {
     payload: {
       ...writeContext,
       requestId: input.requestId,
@@ -206,7 +232,13 @@ export async function agentCreateForeshadow(
       loadBearing: input.loadBearing ?? null,
       secret: input.secret ?? false,
     },
-  });
+  };
+  const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+    "agent_foreshadow_create",
+    args,
+    ...(guard ? [guard] : []),
+  );
+  if (result === TURN_STOPPED) throw guard!.failure();
 
   await useForeshadowStore.getState().load(projectId);
   const item = await registerForeshadowHistory(
@@ -229,6 +261,7 @@ export async function agentCreateForeshadow(
 export async function agentUpdateForeshadow(
   input: AgentForeshadowUpdateInput,
   authority?: AgentAuthorityWriteOptions,
+  turnGuard?: TurnGuard,
 ): Promise<ForeshadowUpdateResult> {
   if (blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
@@ -271,7 +304,8 @@ export async function agentUpdateForeshadow(
     },
   );
   const scope = captureMutationAuthority(projectId, getCurrentProjectId);
-  const result = await invoke<AgentWriteResult>("agent_foreshadow_update", {
+  const guard = dispatchGuard(turnGuard);
+  const args = {
     payload: {
       ...writeContext,
       requestId: input.requestId,
@@ -287,7 +321,13 @@ export async function agentUpdateForeshadow(
       abandoned: input.abandoned ?? null,
       secret: input.secret ?? null,
     },
-  });
+  };
+  const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+    "agent_foreshadow_update",
+    args,
+    ...(guard ? [guard] : []),
+  );
+  if (result === TURN_STOPPED) throw guard!.failure();
 
   await useForeshadowStore.getState().load(projectId);
   const item = await registerForeshadowHistory(

@@ -895,3 +895,323 @@ it("前倒しの保存が保留中に unmount しても、書込みは 1 回に�
   expect(row.text).toBe("甲");
   expect(write).toHaveBeenCalledTimes(1);
 });
+
+it("書くものがない面は「不要」を同期で返す", () => {
+  const { save, write } = mount();
+  const report = vi.fn();
+  expect(save.prepareSave(undefined, report)).toBe("done");
+  expect(report).toHaveBeenCalledExactlyOnceWith({ kind: "unneeded" });
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("未保存でない面は、呼び手の判定が通らなければ「不要」ではなく未発行を返す", () => {
+  const { save, write } = mount();
+  const report = vi.fn();
+  expect(save.prepareSave(() => false, report)).toBe("deferred");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "not-issued",
+  });
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("前倒しで現稿が確定したら版を付けて返す", async () => {
+  const { save, edit, write } = mount();
+  const report = vi.fn();
+  edit();
+  expect(await save.prepareSave(undefined, report)).toBe("done");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "settled",
+    version: 1,
+  });
+  expect(write).toHaveBeenCalledOnce();
+});
+
+it("決着の判定中に編集の世代が進めば、書込み済みでも確定にしない", async () => {
+  const { save, edit, gate, row, write } = mount();
+  const report = vi.fn();
+  const commit = gate.commitSave;
+  let armed = false;
+  vi.spyOn(gate, "commitSave").mockImplementationOnce((snapshot, binding) => {
+    const committed = commit(snapshot, binding);
+    armed = committed;
+    return committed;
+  });
+  edit();
+  const generation = gate.captureSave()?.editGeneration;
+  // 書込みの確定後、決着の判定（result）で最初に呼ばれる canSave から世代を進める。
+  const canSave = () => {
+    if (armed) {
+      armed = false;
+      queueMicrotask(() => gate.markEdited());
+    }
+    return true;
+  };
+  expect(await save.prepareSave(canSave, report)).toBe("done");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "changed",
+  });
+  expect(gate.captureSave()?.editGeneration).toBe(generation! + 1);
+  expect(row).toEqual({ version: 1, text: "甲" });
+  expect(write).toHaveBeenCalledOnce();
+});
+
+it("保存中に入力した試行は、追従の保存の後も結果を変えない", async () => {
+  const { save, edit, gate, hold, row, write } = mount();
+  const report = vi.fn();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave(undefined, report);
+  await advance();
+  gate.markEdited();
+  edit("乙");
+  first.release();
+  expect(await prepared).toBe("deferred");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "changed",
+  });
+  await advance(delay - 1);
+  expect(write).toHaveBeenCalledOnce();
+  await advance(1);
+  expect(row).toEqual({ version: 2, text: "乙" });
+  expect(pending()).toBe(false);
+  expect(report).toHaveBeenCalledOnce();
+});
+
+it("走っている保存に合流した試行を区別する", async () => {
+  const { save, edit, hold, write } = mount();
+  const report = vi.fn();
+  const first = hold();
+  edit();
+  await advance(delay);
+  const joined = save.prepareSave(undefined, report);
+  await advance();
+  expect(report).not.toHaveBeenCalled();
+  first.release();
+  expect(await joined).toBe("done");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "other-save",
+  });
+  expect(write).toHaveBeenCalledOnce();
+});
+
+it("直接の保存が確定した予約を外した試行を区別する", async () => {
+  const { save, edit, write } = mount();
+  const report = vi.fn();
+  edit();
+  await direct();
+  expect(save.prepareSave(undefined, report)).toBe("done");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "other-save",
+  });
+  expect(pending()).toBe(false);
+  expect(write).toHaveBeenCalledOnce();
+});
+
+it("世代が確定しなかった保存は、未保存の印がなくても確定にしない", async () => {
+  const { save, edit, gate, pane } = mount();
+  const report = vi.fn();
+  const commit = gate.commitSave;
+  vi.spyOn(gate, "commitSave").mockImplementationOnce((snapshot, binding) => {
+    commit(snapshot, binding);
+    pane.setDirtyRef.current(false);
+    return false;
+  });
+  edit();
+  expect(await save.prepareSave(undefined, report)).toBe("done");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "changed",
+  });
+});
+
+it("面の版が保存の版と違えば確定にしない", async () => {
+  const { save, edit, gate } = mount();
+  const report = vi.fn();
+  const commit = gate.commitSave;
+  vi.spyOn(gate, "commitSave").mockImplementationOnce((snapshot, binding) => {
+    commit(snapshot, binding);
+    gate.advancePeerSave({
+      ...binding,
+      loadedVersion: binding.loadedVersion + 1,
+    });
+    return true;
+  });
+  edit();
+  expect(await save.prepareSave(undefined, report)).toBe("done");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "changed",
+  });
+});
+
+it("後ろに直接の保存が並んだ試行は確定にしない", async () => {
+  const { save, edit, hold, write } = mount();
+  const report = vi.fn();
+  const first = hold();
+  const second = hold();
+  edit();
+  const prepared = save.prepareSave(undefined, report);
+  await advance();
+  const later = direct();
+  first.release();
+  try {
+    expect(await prepared).toBe("deferred");
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      kind: "unsettled",
+      reason: "changed",
+    });
+  } finally {
+    second.release();
+    await later;
+  }
+});
+
+it("列の先頭で判定が外れた試行は、書かずに返す", async () => {
+  const { save, edit, write } = mount();
+  const report = vi.fn();
+  edit();
+  const prepared = save.prepareSave(undefined, report);
+  await Promise.resolve();
+  expect(hasPendingCoordinatedDocumentMutation(key)).toBe(true);
+  conflict();
+  save.pause();
+  expect(await prepared).toBe("deferred");
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "not-issued",
+  });
+  expect(write).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+});
+
+it("入場を拒まれた試行の結果は、後の通常の保存で変わらない", async () => {
+  const { save, edit, write } = mount();
+  const report = vi.fn();
+  edit();
+  const prepared = save.prepareSave(undefined, report);
+  const lease = acquireExclusiveDocumentMutationLease(key);
+  expect(await prepared).toBe("deferred");
+  lease.release();
+  expect(write).not.toHaveBeenCalled();
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "not-issued",
+  });
+  await advance(delay);
+  expect(write).toHaveBeenCalledOnce();
+  expect(report).toHaveBeenCalledOnce();
+});
+
+it.each(["競合", "静止の lease", "保持の予約", "呼び手の判定", "未読込"])(
+  "開始時に拒まれた試行は同期で返す：%s",
+  (reason) => {
+    const { save, edit, gate, write } = mount();
+    const report = vi.fn();
+    edit();
+    if (reason === "競合") conflict();
+    if (reason === "保持の予約") save.schedule("keep");
+    if (reason === "未読込") gate.beginLoad();
+    const lease =
+      reason === "静止の lease" && acquireQuiescenceLease("data-delete");
+    const prepared = save.prepareSave(() => reason !== "呼び手の判定", report);
+    if (lease) lease.release();
+    expect(prepared).toBe("deferred");
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      kind: "unsettled",
+      reason: "not-issued",
+    });
+    expect(write).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["自分の保存", "以前の保存"])(
+  "失敗は失敗として返す：%s",
+  async (when) => {
+    const { save, edit, write } = mount();
+    const report = vi.fn();
+    write.mockRejectedValueOnce(new Error("disk"));
+    edit();
+    if (when === "以前の保存") await advance(delay);
+    expect(await save.prepareSave(undefined, report)).toBe("failed");
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      kind: "unsettled",
+      reason: "failed",
+    });
+    await advance(delay);
+    expect(write).toHaveBeenCalledOnce();
+  },
+);
+
+it("保存中に面が外れた試行は確定にしない", async () => {
+  const { save, edit, hold, close, write } = mount();
+  const report = vi.fn();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave(undefined, report);
+  await advance();
+  close();
+  first.release();
+  expect(await prepared).toBe("deferred");
+  await advance();
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    kind: "unsettled",
+    reason: "changed",
+  });
+  expect(write).toHaveBeenCalledOnce();
+});
+
+it.each(["clean", "未保存", "合流", "直接の保存の後"])(
+  "受取口の有無で返り値と書込みが変わらない：%s",
+  async (state) => {
+    async function run(withReport: boolean) {
+      const { save, edit, hold, write, row, close } = mount();
+      const first = state === "合流" ? hold() : undefined;
+      if (state !== "clean") edit();
+      if (first) await advance(delay);
+      if (state === "直接の保存の後") await direct();
+      const prepared = withReport
+        ? save.prepareSave(undefined, vi.fn())
+        : save.prepareSave();
+      first?.release();
+      const result = {
+        value: await prepared,
+        sync: typeof prepared === "string",
+        writes: write.mock.calls.map(([, doc]) => doc.textContent),
+        version: row.version,
+        pending: pending(),
+      };
+      close();
+      await advance();
+      write.mockRestore();
+      return result;
+    }
+    const normal = await run(false);
+    expect(await run(true)).toEqual(normal);
+  },
+);
+
+it("走っている保存があっても、開始時に拒まれた試行は合流に数えない", async () => {
+  const { save, edit, hold, write } = mount();
+  const report = vi.fn();
+  const first = hold();
+  edit();
+  await advance(delay);
+  try {
+    expect(save.prepareSave(() => false, report)).toBe("deferred");
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      kind: "unsettled",
+      reason: "not-issued",
+    });
+  } finally {
+    first.release();
+    await advance();
+  }
+  expect(report).toHaveBeenCalledOnce();
+  expect(write).toHaveBeenCalledOnce();
+});

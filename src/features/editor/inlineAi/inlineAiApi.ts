@@ -3,6 +3,7 @@ import type { DocumentKey } from "../document/documentKey";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
+  isAiVisibilityUnconfirmed,
 } from "./inlineAiPhaseBody";
 import { copyInlineAiSourcesToPrompt } from "./inlineAiBodySources";
 import { sendInlineAiStream } from "./inlineAiStreamLoader";
@@ -137,7 +138,8 @@ export async function generateInlineAi(
         onError: (message, cause) => {
           signal?.removeEventListener("abort", onAbort);
           rejectOnce(
-            cause instanceof InlineAiPhaseBodyBlockedError
+            cause instanceof InlineAiPhaseBodyBlockedError ||
+              isAiVisibilityUnconfirmed(cause)
               ? cause
               : new Error(message),
           );

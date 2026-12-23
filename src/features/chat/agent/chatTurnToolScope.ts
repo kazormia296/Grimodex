@@ -73,6 +73,8 @@ export interface ChatIrUsedIds {
  * `ChatReadOnlyToolRunContext`, which has no `ir`, so IR cannot reach it.
  */
 export interface ChatToolRunContext {
+  readonly shouldAbort?: () => boolean;
+  readonly assertCurrent?: () => void;
   /** Turn-start scene, present even when the IR feature is disabled. */
   readonly currentSceneId?: string | null;
   readonly resultTokenCap?: number;

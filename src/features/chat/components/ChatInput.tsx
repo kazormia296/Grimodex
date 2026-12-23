@@ -105,7 +105,10 @@ import {
 } from "./useChatInputDraftPersistence";
 
 interface ChatSendOptions {
-  _onCliNoResponse?: (sessionId: string) => boolean;
+  _onCliNoResponse?: (
+    sessionId: string,
+    returnAs?: { text: string },
+  ) => boolean;
   overrideAgentMode?: boolean;
   /** @ で指定された scene ID 一覧（送信時に context へ一時 pin される） */
   mentionedSceneIds?: string[];
@@ -222,6 +225,7 @@ export function ChatInput({
   const isStreaming = disabled ?? false;
 
   const stopGeneration = useChatStore((s) => s.stopGeneration);
+  const retryWaiting = useChatStore((s) => s.isRateLimitRetryPending);
   const buildPromptForCopy = useChatStore((s) => s.buildPromptForCopy);
   const appendAdoptedAbTurn = useChatStore((s) => s.appendAdoptedAbTurn);
   const registerInputDraftProvider = useChatStore(
@@ -439,12 +443,19 @@ export function ChatInput({
       const draftCapture = draftDiscardRef.current?.captureForSend() ?? null;
       let failed = false;
       try {
+        const cancelled = useChatStore.getState().cancelRateLimitRetry();
         const accepted = await onSend(markdown, {
           ...options,
           commandInstruction,
-          _onCliNoResponse: (sessionId) => {
+          _onCliNoResponse: (sessionId, returnAs) => {
+            if (!draftCapture) return false;
+            if (returnAs)
+              return draftCapture.returnInput(sessionId, returnAs.text);
             failed = true;
-            return draftCapture?.onCliNoResponse(sessionId) ?? false;
+            return (
+              draftCapture.onCliNoResponse(sessionId) ||
+              (cancelled && draftCapture.returnInput(sessionId, markdown))
+            );
           },
         });
         if (!accepted || failed) return;
@@ -464,6 +475,7 @@ export function ChatInput({
         return;
       } finally {
         submissionPendingRef.current = false;
+        draftDiscardRef.current?.receive();
         setIsSubmitting(false);
       }
     },
@@ -471,7 +483,7 @@ export function ChatInput({
   );
 
   const handleStop = () => {
-    stopGeneration();
+    stopGeneration("author_stop", "author_button");
   };
 
   const editor = useEditor({
@@ -1281,20 +1293,25 @@ export function ChatInput({
           </button>
 
           {/* 右端: Send / Stop 円形ボタン */}
-          <div className="ml-auto shrink-0">
-            {isStreaming ? (
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {(isStreaming || retryWaiting) && (
               <Button
                 type="button"
+                data-testid="chat-stop"
                 variant="destructive"
                 size="icon"
-                onClick={() => stopGeneration()}
+                onClick={() => {
+                  stopGeneration("author_stop", "author_button");
+                  editor?.commands.focus();
+                }}
                 aria-label={t("chat.stopAriaLabel")}
                 title={t("chat.stopTitle")}
                 className="size-8 rounded-full active:scale-95 transition-transform duration-75"
               >
                 <Square className="h-4 w-4" />
               </Button>
-            ) : (
+            )}
+            {!isStreaming && (
               <Button
                 type="button"
                 data-testid="chat-send"

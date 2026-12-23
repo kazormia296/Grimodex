@@ -182,6 +182,22 @@ afterEach(() => {
   for (const [module] of lazyModules) vi.doUnmock(module);
 });
 
+declare module "vitest" {
+  interface TaskMeta {
+    notify?: boolean;
+  }
+}
+
+const notifyOn = { meta: { notify: true }, timeout: 15_000 };
+const notifyOff = { meta: { notify: false }, timeout: 15_000 };
+
+// 混雑時は初回の変換だけで 15 秒を超える。監視モックと旗を設定してから、試験の計時と分けて読む。
+beforeEach(async ({ task }) => {
+  if (!("notify" in task.meta)) return;
+  mocks.enabled = task.meta.notify === true;
+  await import("./ChatPanel");
+}, 60_000);
+
 async function setup() {
   const { ChatPanel } = await import("./ChatPanel");
   const { useChatStore } = await import("./chatStore");
@@ -216,48 +232,51 @@ async function region() {
   return screen.findByRole("region", { name: title });
 }
 
-it("旗が閉じていると追加の IPC と遅延読込がなく、空会話の表示を保つ", async () => {
-  mocks.enabled = false;
-  const { ChatPanel, open, select, useChatStore } = await setup();
-  open(1);
-  await select("chat-a");
-  const { InterruptedRunEmptySlot, InterruptedRunSlot } =
-    await import("./components/InterruptedRunSlot");
-  const slot = render(
-    <>
-      <InterruptedRunEmptySlot>空の案内</InterruptedRunEmptySlot>
-      <InterruptedRunSlot />
-    </>,
-  );
-  await vi.dynamicImportSettled();
-  expect(mocks.invoke).not.toHaveBeenCalled();
-  slot.unmount();
-  render(<ChatPanel />);
-  await act(async () => {
-    await useChatStore.getState().sendMessage("");
-  });
-  await vi.dynamicImportSettled();
-  const { default: i18next } = await import("@/lib/i18n");
-  expect(screen.getByText(i18next.t("chat.noMessages"))).toBeInTheDocument();
-  expect(screen.getByRole("textbox")).toBeInTheDocument();
-  expect(screen.queryByRole("region", { name: title })).toBeNull();
-  expect(statusCalls()).toHaveLength(0);
-  expect(contentCalls()).toHaveLength(0);
-  // 帯の IPC は発生せず、チャットと入力欄の既存の DB 呼び出しだけが残る。
-  expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
-    "db_execute",
-    "db_execute",
-    "db_execute",
-    "db_execute",
-  ]);
-  expect(mocks.loadStore).not.toHaveBeenCalled();
-  expect(mocks.loadBar).not.toHaveBeenCalled();
-  expect(mocks.loadPreview).not.toHaveBeenCalled();
-  expect(mocks.loadTranslations).not.toHaveBeenCalled();
-  expect(mocks.loadPreservation).not.toHaveBeenCalled();
-  expect(mocks.loadResume).not.toHaveBeenCalled();
-  expect(mocks.resume).not.toHaveBeenCalled();
-}, 15_000);
+it(
+  "旗が閉じていると追加の IPC と遅延読込がなく、空会話の表示を保つ",
+  notifyOff,
+  async () => {
+    const { ChatPanel, open, select, useChatStore } = await setup();
+    open(1);
+    await select("chat-a");
+    const { InterruptedRunEmptySlot, InterruptedRunSlot } =
+      await import("./components/InterruptedRunSlot");
+    const slot = render(
+      <>
+        <InterruptedRunEmptySlot>空の案内</InterruptedRunEmptySlot>
+        <InterruptedRunSlot />
+      </>,
+    );
+    await vi.dynamicImportSettled();
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    slot.unmount();
+    render(<ChatPanel />);
+    await act(async () => {
+      await useChatStore.getState().sendMessage("");
+    });
+    await vi.dynamicImportSettled();
+    const { default: i18next } = await import("@/lib/i18n");
+    expect(screen.getByText(i18next.t("chat.noMessages"))).toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: title })).toBeNull();
+    expect(statusCalls()).toHaveLength(0);
+    expect(contentCalls()).toHaveLength(0);
+    // 帯の IPC は発生せず、チャットと入力欄の既存の DB 呼び出しだけが残る。
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+      "db_execute",
+      "db_execute",
+      "db_execute",
+      "db_execute",
+    ]);
+    expect(mocks.loadStore).not.toHaveBeenCalled();
+    expect(mocks.loadBar).not.toHaveBeenCalled();
+    expect(mocks.loadPreview).not.toHaveBeenCalled();
+    expect(mocks.loadTranslations).not.toHaveBeenCalled();
+    expect(mocks.loadPreservation).not.toHaveBeenCalled();
+    expect(mocks.loadResume).not.toHaveBeenCalled();
+    expect(mocks.resume).not.toHaveBeenCalled();
+  },
+);
 
 async function enableChatSending() {
   const { useProjectStore } = await import("@/features/project/projectStore");
@@ -276,93 +295,105 @@ async function enableChatSending() {
   });
 }
 
-it("デスクトップの送信を断ると原稿の保存も送信の受理もせず、下書きを残す", async () => {
-  mocks.invoke.mockImplementation(async (command) =>
-    command === statusCommand ? found : otherIpcResponse(command),
-  );
-  const { ChatPanel, open, select } = await setup();
-  const { AgentRunDiscardConfirmHost } =
-    await import("./components/AgentRunDiscardConfirmHost");
-  const { isChatNavigationBlocked } = await import("@/lib/chatNavigationGuard");
-  await enableChatSending();
-  open(1);
-  await select("chat-a");
-  render(
-    <>
-      <ChatPanel />
-      <AgentRunDiscardConfirmHost />
-    </>,
-  );
-  await region();
-  const input = screen.getByRole("textbox");
-  const { editor } = input as HTMLElement & { editor: Editor };
-  act(() => {
-    editor.commands.insertContent("送信前の下書き");
-    fireEvent.blur(input);
-  });
-  const { chatInputDraftKey, readChatInputDraft } =
-    await import("./chatInputDraftStorage");
-  const key = chatInputDraftKey({
-    workspacePath: "/workspace-a",
-    projectId: "project-a",
-    sessionId: "chat-a",
-    scopeSlot: "project:::",
-  });
-  const savedDraft = readChatInputDraft(key);
-  expect(savedDraft).toBeTruthy();
-  const submit = screen.getByTestId("chat-send");
-  expect(submit).toBeEnabled();
-  fireEvent.click(submit);
-  const cancel = await screen.findByTestId("agent-run-discard-cancel");
-  expect(isChatNavigationBlocked()).toBe(false);
-  expect(mocks.saveDocuments).not.toHaveBeenCalled();
-  await act(async () => fireEvent.click(cancel));
-  expect(editor.getText()).toBe("送信前の下書き");
-  expect(readChatInputDraft(key)).toEqual(savedDraft);
-  expect(mocks.saveDocuments).not.toHaveBeenCalled();
-  expect(contentCalls()).toHaveLength(1);
-}, 15_000);
+it(
+  "デスクトップの送信を断ると原稿の保存も送信の受理もせず、下書きを残す",
+  notifyOn,
+  async () => {
+    mocks.invoke.mockImplementation(async (command) =>
+      command === statusCommand ? found : otherIpcResponse(command),
+    );
+    const { ChatPanel, open, select } = await setup();
+    const { AgentRunDiscardConfirmHost } =
+      await import("./components/AgentRunDiscardConfirmHost");
+    const { isChatNavigationBlocked } =
+      await import("@/lib/chatNavigationGuard");
+    await enableChatSending();
+    open(1);
+    await select("chat-a");
+    render(
+      <>
+        <ChatPanel />
+        <AgentRunDiscardConfirmHost />
+      </>,
+    );
+    await region();
+    const input = screen.getByRole("textbox");
+    const { editor } = input as HTMLElement & { editor: Editor };
+    act(() => {
+      editor.commands.insertContent("送信前の下書き");
+      fireEvent.blur(input);
+    });
+    const { chatInputDraftKey, readChatInputDraft } =
+      await import("./chatInputDraftStorage");
+    const key = chatInputDraftKey({
+      workspacePath: "/workspace-a",
+      projectId: "project-a",
+      sessionId: "chat-a",
+      scopeSlot: "project:::",
+    });
+    const savedDraft = readChatInputDraft(key);
+    expect(savedDraft).toBeTruthy();
+    const submit = screen.getByTestId("chat-send");
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    const cancel = await screen.findByTestId("agent-run-discard-cancel");
+    expect(isChatNavigationBlocked()).toBe(false);
+    expect(mocks.saveDocuments).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(cancel));
+    expect(editor.getText()).toBe("送信前の下書き");
+    expect(readChatInputDraft(key)).toEqual(savedDraft);
+    expect(mocks.saveDocuments).not.toHaveBeenCalled();
+    expect(contentCalls()).toHaveLength(1);
+  },
+);
 
-it("モバイルの確認を断ると送信が受理されず、入力欄に下書きを残す", async () => {
-  mocks.invoke.mockImplementation(async (command) =>
-    command === statusCommand ? found : otherIpcResponse(command),
-  );
-  const { open, select, useChatStore } = await setup();
-  const { AgentRunDiscardConfirmHost } =
-    await import("./components/AgentRunDiscardConfirmHost");
-  const { ConnectedMobileWorkspaceSurface } =
-    await import("@/features/layout/adaptive/MobileWorkspaceSurfaces");
-  const { default: i18next } = await import("@/lib/i18n");
-  await enableChatSending();
-  open(1);
-  await select("chat-a");
-  const send = vi.spyOn(useChatStore.getState(), "sendMessage");
-  render(
-    <>
-      <ConnectedMobileWorkspaceSurface surface="ai" onOpenSettings={() => {}} />
-      <AgentRunDiscardConfirmHost />
-    </>,
-  );
-  const input = screen.getByRole("textbox", {
-    name: i18next.t("mobileWorkspace.surfaces.ai.message"),
-  });
-  const submit = screen.getByRole("button", {
-    name: i18next.t("mobileWorkspace.surfaces.ai.send"),
-  });
-  fireEvent.change(input, { target: { value: "送信前の下書き" } });
-  expect(submit).toBeEnabled();
-  fireEvent.click(submit);
-  const cancel = await screen.findByTestId("agent-run-discard-cancel");
-  expect(send).toHaveBeenCalledExactlyOnceWith("送信前の下書き", undefined, {
-    _onAccepted: expect.any(Function),
-    _onCliNoResponse: expect.any(Function),
-  });
-  expect(input).toHaveValue("送信前の下書き");
-  await act(async () => fireEvent.click(cancel));
-  expect(input).toHaveValue("送信前の下書き");
-  expect(contentCalls()).toHaveLength(1);
-  send.mockRestore();
-}, 15_000);
+it(
+  "モバイルの確認を断ると送信が受理されず、入力欄に下書きを残す",
+  notifyOn,
+  async () => {
+    mocks.invoke.mockImplementation(async (command) =>
+      command === statusCommand ? found : otherIpcResponse(command),
+    );
+    const { open, select, useChatStore } = await setup();
+    const { AgentRunDiscardConfirmHost } =
+      await import("./components/AgentRunDiscardConfirmHost");
+    const { ConnectedMobileWorkspaceSurface } =
+      await import("@/features/layout/adaptive/MobileWorkspaceSurfaces");
+    const { default: i18next } = await import("@/lib/i18n");
+    await enableChatSending();
+    open(1);
+    await select("chat-a");
+    const send = vi.spyOn(useChatStore.getState(), "sendMessage");
+    render(
+      <>
+        <ConnectedMobileWorkspaceSurface
+          surface="ai"
+          onOpenSettings={() => {}}
+        />
+        <AgentRunDiscardConfirmHost />
+      </>,
+    );
+    const input = screen.getByRole("textbox", {
+      name: i18next.t("mobileWorkspace.surfaces.ai.message"),
+    });
+    const submit = screen.getByRole("button", {
+      name: i18next.t("mobileWorkspace.surfaces.ai.send"),
+    });
+    fireEvent.change(input, { target: { value: "送信前の下書き" } });
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    const cancel = await screen.findByTestId("agent-run-discard-cancel");
+    expect(send).toHaveBeenCalledExactlyOnceWith("送信前の下書き", undefined, {
+      _onAccepted: expect.any(Function),
+      _onCliNoResponse: expect.any(Function),
+    });
+    expect(input).toHaveValue("送信前の下書き");
+    await act(async () => fireEvent.click(cancel));
+    expect(input).toHaveValue("送信前の下書き");
+    expect(contentCalls()).toHaveLength(1);
+    send.mockRestore();
+  },
+);
 
 it("帯の破棄を断ると帯が残り確認用の保存計画だけ読む", async () => {
   mocks.invoke.mockImplementation(async (command) =>
@@ -478,96 +509,100 @@ it.each([
   expect(within(band).getByRole("button", { name: "破棄" })).toBeEnabled();
 });
 
-it("二度押ししても同じ会話・回・版を一度だけ再開し、送信と破棄を止めて終了後に読み直す", async () => {
-  const finish = deferred<undefined>();
-  const reread = deferred<AgentRunInterruptedStatus>();
-  mocks.resume.mockImplementation(async ({ set }) => {
-    set({ isStreaming: true });
-    await finish.promise;
-    set({ isStreaming: false });
-  });
-  mocks.invoke.mockImplementation(async (command) =>
-    command === statusCommand
-      ? statusCalls().length === 1
-        ? found
-        : reread.promise
-      : otherIpcResponse(command),
-  );
-  const { ChatPanel, open, select, useChatStore } = await setup();
-  const { AgentRunDiscardConfirmHost } =
-    await import("./components/AgentRunDiscardConfirmHost");
-  await enableChatSending();
-  open(1);
-  await select("chat-a");
-  render(
-    <>
-      <ChatPanel />
-      <AgentRunDiscardConfirmHost />
-    </>,
-  );
-  const band = await region();
-  const resume = within(band).getByRole("button", { name: "続きから再開" });
-  const discard = within(band).getByRole("button", { name: "破棄" });
-  act(() => {
-    fireEvent.click(resume);
-    fireEvent.click(resume);
-    fireEvent.click(discard);
-  });
-  expect(band).toHaveAttribute("aria-busy", "true");
-  expect(resume).toBeDisabled();
-  expect(discard).toBeDisabled();
-  const onAccepted = vi.fn();
-  let sending: Promise<unknown> | undefined;
-  await act(async () => {
-    sending = useChatStore
-      .getState()
-      .sendMessage("通常の依頼", undefined, { _onAccepted: onAccepted });
-    await vi.dynamicImportSettled();
-  });
-  expect(screen.queryByRole("dialog")).toBeNull();
-  await sending;
-  expect(onAccepted).not.toHaveBeenCalled();
-  expect(mocks.saveDocuments).not.toHaveBeenCalled();
-  expect(mocks.loadPreservation).not.toHaveBeenCalled();
-  expect(mocks.loadResume).toHaveBeenCalledOnce();
-  expect(mocks.resume).toHaveBeenCalledExactlyOnceWith(
-    expect.anything(),
-    expect.objectContaining({
-      request: {
-        projectId: "project-a",
-        chatSessionId: "chat-a",
-        expectedWorkspacePath: "/workspace-a",
-      },
-    }),
-    expect.objectContaining({ runId: "run-a", version: 2 }),
-    expect.any(Function),
-    expect.any(Function),
-  );
-  expect(useChatStore.getState().isStreaming).toBe(true);
-  expect(band).toBeInTheDocument();
-  expect(band).toHaveTextContent("再開しています…");
-  expect(resume).toBeDisabled();
-  expect(discard).toBeDisabled();
-  expect(statusCalls()).toHaveLength(1);
+it(
+  "二度押ししても同じ会話・回・版を一度だけ再開し、送信と破棄を止めて終了後に読み直す",
+  notifyOn,
+  async () => {
+    const finish = deferred<undefined>();
+    const reread = deferred<AgentRunInterruptedStatus>();
+    mocks.resume.mockImplementation(async ({ set }) => {
+      set({ isStreaming: true });
+      await finish.promise;
+      set({ isStreaming: false });
+    });
+    mocks.invoke.mockImplementation(async (command) =>
+      command === statusCommand
+        ? statusCalls().length === 1
+          ? found
+          : reread.promise
+        : otherIpcResponse(command),
+    );
+    const { ChatPanel, open, select, useChatStore } = await setup();
+    const { AgentRunDiscardConfirmHost } =
+      await import("./components/AgentRunDiscardConfirmHost");
+    await enableChatSending();
+    open(1);
+    await select("chat-a");
+    render(
+      <>
+        <ChatPanel />
+        <AgentRunDiscardConfirmHost />
+      </>,
+    );
+    const band = await region();
+    const resume = within(band).getByRole("button", { name: "続きから再開" });
+    const discard = within(band).getByRole("button", { name: "破棄" });
+    act(() => {
+      fireEvent.click(resume);
+      fireEvent.click(resume);
+      fireEvent.click(discard);
+    });
+    expect(band).toHaveAttribute("aria-busy", "true");
+    expect(resume).toBeDisabled();
+    expect(discard).toBeDisabled();
+    const onAccepted = vi.fn();
+    let sending: Promise<unknown> | undefined;
+    await act(async () => {
+      sending = useChatStore
+        .getState()
+        .sendMessage("通常の依頼", undefined, { _onAccepted: onAccepted });
+      await vi.dynamicImportSettled();
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await sending;
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(mocks.saveDocuments).not.toHaveBeenCalled();
+    expect(mocks.loadPreservation).not.toHaveBeenCalled();
+    expect(mocks.loadResume).toHaveBeenCalledOnce();
+    expect(mocks.resume).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.objectContaining({
+        request: {
+          projectId: "project-a",
+          chatSessionId: "chat-a",
+          expectedWorkspacePath: "/workspace-a",
+        },
+      }),
+      expect.objectContaining({ runId: "run-a", version: 2 }),
+      expect.any(Function),
+      expect.any(Function),
+    );
+    expect(useChatStore.getState().isStreaming).toBe(true);
+    expect(band).toBeInTheDocument();
+    expect(band).toHaveTextContent("再開しています…");
+    expect(resume).toBeDisabled();
+    expect(discard).toBeDisabled();
+    expect(statusCalls()).toHaveLength(1);
 
-  await act(async () => finish.resolve(undefined));
-  expect(statusCalls()).toHaveLength(2);
-  expect(statusCalls()[1]).toEqual(statusCalls()[0]);
-  expect(band).toHaveAttribute("aria-busy", "true");
-  await act(async () =>
-    reread.resolve({
-      ...found,
-      version: 3,
-      phase: "interrupted_during_save",
-      resumable: false,
-      resumeKind: null,
-    }),
-  );
-  expect(band).toHaveAttribute("aria-busy", "false");
-  expect(band).toHaveTextContent("返答の保存中に止まりました。");
-  expect(resume).not.toBeInTheDocument();
-  expect(discard).toBeEnabled();
-}, 15_000);
+    await act(async () => finish.resolve(undefined));
+    expect(statusCalls()).toHaveLength(2);
+    expect(statusCalls()[1]).toEqual(statusCalls()[0]);
+    expect(band).toHaveAttribute("aria-busy", "true");
+    await act(async () =>
+      reread.resolve({
+        ...found,
+        version: 3,
+        phase: "interrupted_during_save",
+        resumable: false,
+        resumeKind: null,
+      }),
+    );
+    expect(band).toHaveAttribute("aria-busy", "false");
+    expect(band).toHaveTextContent("返答の保存中に止まりました。");
+    expect(resume).not.toBeInTheDocument();
+    expect(discard).toBeEnabled();
+  },
+);
 
 async function useActualResume() {
   const { resumeAgentRun } = await vi.importActual<

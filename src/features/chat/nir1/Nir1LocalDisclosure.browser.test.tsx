@@ -13,6 +13,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { page } from "vitest/browser";
@@ -102,20 +103,41 @@ describe("local generation disclosure geometry", () => {
           screen.getByTestId("nir1-local-restricted-summary-trigger"),
         );
         const summary = await screen.findByTestId("nir1-local-disclosure");
+        const trigger = screen.getByTestId(
+          "nir1-local-restricted-summary-trigger",
+        );
+        const before = summary.getBoundingClientRect();
         fireEvent.click(
           screen.getByText(i18n.t("nir1Local.disclosure.showAll") as string),
         );
-        await act(async () => {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        });
-        const rect = summary.getBoundingClientRect();
-        expect(rect.width).toBeGreaterThan(0);
-        expect(rect.left).toBeGreaterThanOrEqual(-EPSILON);
-        expect(rect.top).toBeGreaterThanOrEqual(-EPSILON);
-        expect(rect.right).toBeLessThanOrEqual(window.innerWidth + EPSILON);
-        expect(rect.bottom).toBeLessThanOrEqual(window.innerHeight + EPSILON);
-        expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
-          window.innerWidth,
+        await act(async () => {});
+        // 「全部見る」で伸びた吹き出しは、配置の計算が終わって画面の内へ置き直されるまで
+        // 画面の外に出たままのことがある。置き直した後の矩形が画面の内に収まり、吹き出しの
+        // 実行中のアニメーションが 0 件になるまで待ってから、同じ検査をする。
+        await waitFor(
+          () => {
+            const rect = summary.getBoundingClientRect();
+            expect(rect.width).toBeGreaterThan(0);
+            // 伸びる前の矩形や、伸びただけで置き直していない矩形では通さない。
+            expect(rect.height).toBeGreaterThan(before.height);
+            expect(rect.bottom).toBeLessThanOrEqual(
+              trigger.getBoundingClientRect().top + EPSILON,
+            );
+            expect(rect.left).toBeGreaterThanOrEqual(-EPSILON);
+            expect(rect.top).toBeGreaterThanOrEqual(-EPSILON);
+            expect(rect.right).toBeLessThanOrEqual(window.innerWidth + EPSILON);
+            expect(rect.bottom).toBeLessThanOrEqual(
+              window.innerHeight + EPSILON,
+            );
+            expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+              window.innerWidth,
+            );
+            const running = summary
+              .getAnimations({ subtree: true })
+              .filter((a) => a.playState === "running");
+            expect(running).toHaveLength(0);
+          },
+          { timeout: 2000 },
         );
         cleanup();
         anchor.remove();

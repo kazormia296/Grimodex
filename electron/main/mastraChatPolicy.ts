@@ -14,8 +14,8 @@ export function aiPolicyAllowsChat(raw: unknown): boolean {
 }
 
 /** Read Native's object-row result; an absent or malformed row is unreadable. */
-export function projectAiChatPolicyAllows(rawResult: unknown): boolean {
-  if (typeof rawResult !== "string") return false;
+function projectPolicyRow(rawResult: unknown) {
+  if (typeof rawResult !== "string") return null;
   try {
     const result: unknown = JSON.parse(rawResult);
     if (
@@ -23,12 +23,23 @@ export function projectAiChatPolicyAllows(rawResult: unknown): boolean {
       !Array.isArray(result.rows) ||
       result.rows.length !== 1
     ) {
-      return false;
+      return null;
     }
     const row: unknown = result.rows[0];
-    if (!isRecord(row) || !Object.hasOwn(row, "ai_policy")) return false;
-    return aiPolicyAllowsChat(row.ai_policy);
+    return isRecord(row) && Object.hasOwn(row, "ai_policy") ? row : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function projectAiChatPolicyAllows(rawResult: unknown): boolean {
+  const row = projectPolicyRow(rawResult);
+  return row !== null && aiPolicyAllowsChat(row.ai_policy);
+}
+
+export function projectAiChatPolicyDamaged(rawResult: unknown): boolean {
+  const row = projectPolicyRow(rawResult);
+  if (!row) return false;
+  const policy = classifyAiPolicy(row.ai_policy);
+  return policy.state === "invalid" && policy.toggles.chat;
 }

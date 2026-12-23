@@ -12,6 +12,7 @@ cliFailureKeys.set(
   "CLI_CODEX_FEATURES_UNVERIFIED",
   "chat.codexFeaturesUnverified",
 );
+cliFailureKeys.set("CLI_CODEX_STOP_UNCONFIRMED", "chat.codexStopUnconfirmed");
 
 for (const [language, chat] of Object.entries({
   ja: {
@@ -24,6 +25,8 @@ for (const [language, chat] of Object.entries({
       "Codex のログイン情報が見つからないため、送信できません。端末で codex login を実行してください。",
     codexFeaturesUnverified:
       "Codex の機能の一覧を確かめられないため、送信できません。Codex CLI の版を確かめて、もう一度お試しください。",
+    codexStopUnconfirmed:
+      "前の Codex の停止を確認できないため、送信できません。アプリを再起動してください。",
   },
   en: {
     opencodeUnsupported:
@@ -36,6 +39,8 @@ for (const [language, chat] of Object.entries({
       "Can't send: no Codex sign-in was found. Run codex login in a terminal.",
     codexFeaturesUnverified:
       "Can't send: the Codex feature list couldn't be confirmed. Check your Codex CLI version, then try again.",
+    codexStopUnconfirmed:
+      "The previous Codex process could not be confirmed to have stopped, so nothing was sent. Restart the app.",
   },
 })) {
   i18next.addResourceBundle(language, "translation", { chat }, true, false);

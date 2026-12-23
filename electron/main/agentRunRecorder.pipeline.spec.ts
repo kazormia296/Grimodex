@@ -39,6 +39,7 @@ import {
 } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import { createAgentEventDeleteGate } from "./agentApprovalEventDeleteGate.js";
 import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { Reader, RunView } from "./agentRunInterrupted.js";
@@ -72,6 +73,7 @@ import type {
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const ipc = vi.hoisted(() => ({
   getWindow: vi.fn(),
@@ -99,8 +101,9 @@ vi.mock("./windows.js", async (importOriginal) => ({
   getWindow: ipc.getWindow,
 }));
 
-type NativeBackendInstance = NapiBackendLike &
-  Parameters<typeof createAgentRunRecorder>[0]["backend"] &
+type NativeBackendInstance = NapiBackendLike & {
+  agentEventDeleteCheckMain(payload: unknown): Promise<string>;
+} & Parameters<typeof createAgentRunRecorder>[0]["backend"] &
   Required<
     Pick<
       NapiBackendLike,
@@ -720,19 +723,17 @@ describe("AgentRun recorder against the real Native addon", () => {
 
     // サンプルの欄は人が書いた扱いで AI の更新が拒まれるので、概要が空の項目を使う。
     // 項目の表は通常の SQL では書けず、Native が開く DB は同じ process で開かないので、
-    // 別 process の node:sqlite で入れる。
-    await promisify(execFile)(process.execPath, [
-      "--no-warnings",
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-       const db = new DatabaseSync(process.argv[1]);
-       db.exec("PRAGMA busy_timeout = 10000");
-       db.prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)").run(process.argv[2], process.argv[3]);
-       db.close();`,
+    // 別 process で開く helper で入れる。
+    const fixture = await openSqliteInChildProcess(
       path.join(workspacePath, "grimodex.db"),
-      "request-id-entry",
-      projectId,
-    ]);
+    );
+    try {
+      await fixture
+        .prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)")
+        .run("request-id-entry", projectId);
+    } finally {
+      await fixture.close();
+    }
     const {
       rows: [entry],
     } = JSON.parse(
@@ -1202,6 +1203,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     const identity = gate.issueCallerIdentity(senderId);
     const readTarget = createAgentApprovalTargetReader({
       readDb: createMainReadDb({ backend: native, identity }),
+      eventDeleteGate: createAgentEventDeleteGate({ backend: native }),
     });
     const toolName = "delete_event";
     const modelInput = { eventId };
@@ -1253,13 +1255,18 @@ describe("AgentRun recorder against the real Native addon", () => {
           request.modelInput,
         );
         if (!canonicalInputDigest) return null;
-        return prepareAgentAuthorityCapability({
+        const prepared = prepareAgentAuthorityCapability({
           ...request,
           canonicalInputDigest,
           approvedTarget,
           origin: "approval-exchange",
           ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
         });
+        if (!prepared) return null;
+        return {
+          ...prepared,
+          activate: (ttlMs: number) => prepared.activate(undefined, ttlMs),
+        };
       },
       onPending: notify,
       setTimer: () => () => {},
