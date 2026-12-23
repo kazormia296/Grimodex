@@ -107,6 +107,55 @@ async fn outputs(server: &GrimodexServer, stored: Option<&str>) -> [String; 6] {
     ]
 }
 
+fn mark_expected(value: &mut Value, nullable: bool) {
+    match value {
+        Value::Object(fields) => {
+            let mut marked = false;
+            for (key, child) in fields.iter_mut() {
+                if matches!(key.as_str(), "summary" | "summary_override" | "excerpt")
+                    && child == "MARKER"
+                {
+                    *child = if nullable {
+                        Value::Null
+                    } else {
+                        Value::from("")
+                    };
+                    marked = true;
+                } else {
+                    mark_expected(child, nullable);
+                }
+            }
+            if marked {
+                fields.insert("summary_unreadable".into(), true.into());
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| mark_expected(item, nullable)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn unreadable_summary_tool_outputs() {
+    let server = world();
+    let templates = outputs(&server, Some("MARKER")).await;
+    let doc = r#"{"type":"doc","extra":"EXTRA-7Q2-META","content":[{"type":"paragraph","content":[{"type":"text","text":"TEXT-7Q2-TAIL"}]}]}"#;
+    let mut failures = Vec::new();
+    for (i, text) in outputs(&server, Some(doc)).await.iter().enumerate() {
+        let mut expected: Value = serde_json::from_str(&templates[i]).unwrap();
+        mark_expected(&mut expected, i < 2);
+        if ["TEXT-", "-TAIL", "EXTRA-", "-META"]
+            .iter()
+            .any(|part| text.contains(part))
+            || serde_json::from_str::<Value>(text).unwrap() != expected
+        {
+            failures.push(i + 1);
+        }
+    }
+    assert!(failures.is_empty(), "summary outputs: {failures:?}");
+}
+
 #[tokio::test]
 async fn readable_summary_tool_bytes() {
     let server = world();

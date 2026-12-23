@@ -16,7 +16,10 @@ import {
 } from "../../mastraRead/ports.js";
 import { checkReadSql } from "../../mastraRead/sql.js";
 import { MAIN_READ_TABLE_SET } from "../../mastraRead/tables.js";
-import { readableSummaries } from "../../summaryTestCases.js";
+import {
+  readableSummaries,
+  unreadableSummary,
+} from "../../summaryTestCases.js";
 import { summaryDocFromPlain } from "../../summaryDocument.js";
 import { fuseCodexHybrid } from "../features/chat/agent/codexHybridSearch.js";
 import { CHRONICLE_READ_TOOL_NAMES } from "./chronicleReadExecutors.js";
@@ -350,6 +353,12 @@ function expectedRows(fields: { summary: string; summary_unreadable?: true }) {
   );
 }
 
+it("検索・一覧・タグ・関連の読めない概要は空欄と印にする", async () => {
+  expect(await summaryRows(unreadableSummary)).toEqual(
+    expectedRows({ summary: "", summary_unreadable: true }),
+  );
+});
+
 it.each(readableSummaries)(
   "検索・一覧・タグ・関連の概要の出力: $name",
   async ({ stored, plain }) => {
@@ -484,7 +493,7 @@ describe("search_codex", () => {
       const h = harness({
         entries: [
           { id: "sparse", name: "検索", summary: summaryDocFromPlain(sparse) },
-          { id: "dense", name: "別項目" },
+          { id: "dense", name: "別項目", summary: summaryDocFromPlain(dense) },
         ],
         fts: () => [
           { sourceType: "codex", id: "sparse", title: "", excerpt: "" },
@@ -644,7 +653,7 @@ describe("search_codex", () => {
     expect(checks[0]!.params).not.toContain("v17");
   });
 
-  it("a dense hit that is not in the database is hidden; a dense summary is returned as it is for an entry that was not released; a released entry has the phase's summary", async () => {
+  it("dense は DB にあれば保存値の概要を返し、公開された項目では段階の概要を返す", async () => {
     const h = harness({
       scene: "s3",
       fts: () => [{ sourceType: "codex", id: "pub", title: "", excerpt: "" }],
@@ -675,7 +684,7 @@ describe("search_codex", () => {
     const result = await searchCodex(h.ctx, { query: "dragon" });
     const rows = result.content as Array<{ id: string; summary: string }>;
     expect(rows.map((r) => r.id).sort()).toEqual(["dragon", "pub", "rel"]);
-    expect(rows.find((r) => r.id === "dragon")!.summary).toBe("dense summary");
+    expect(rows.find((r) => r.id === "dragon")!.summary).toBe("dragon");
     expect(rows.find((r) => r.id === "rel")!.summary).toBe("phase summary");
   });
 
@@ -983,6 +992,129 @@ describe("search_codex の露出", () => {
     },
   );
 
+  const mark = { summary: "", summary_unreadable: true };
+  const pub = { id: "pub", name: "Pub", type: "character" };
+  it.each([
+    ["TEXT-7Q2-TAIL", "現行", { summary: "現行" }],
+    ["旧文", unreadableSummary, mark],
+    ["旧文", "現行", { summary: "現行" }],
+  ] as const)(
+    "dense の保存値と版の照合 %#: %s",
+    async (old, summary, expected) => {
+      const h = harness({
+        entries: [{ ...pub, summary }],
+        dense: () => [{ ...densePub, summary: old }],
+      });
+      const result = await createCodexReadExecutors(h.ctx).search_codex(
+        { query: "test" },
+        true,
+        true,
+      );
+      expect(result.content).toStrictEqual([{ ...pub, ...expected }]);
+      expect(result.exposure).toBeUndefined();
+    },
+  );
+
+  it("dense の可視性の読みが失敗したら道具が失敗する", async () => {
+    const h = harness({ dense: () => [densePub] });
+    h.onSql.current = (sql) => {
+      if (sql.includes('"context_mode"')) throw new Error("visibility");
+    };
+    await expect(searchCodex(h.ctx, { query: "test" })).rejects.toThrow();
+  });
+
+  it.each([true, false])(
+    "公開の段階で概要と印を置き換える dense=%s",
+    async (dense) => {
+      const row = { id: "rel", name: "Released", type: "character" };
+      const h = harness({
+        scene: "s3",
+        entries: [
+          {
+            ...row,
+            summary: dense ? "基本" : unreadableSummary,
+            mode: "hidden",
+          },
+        ],
+        fts: () => (dense ? [] : [ftsHit("rel")]),
+        dense: () =>
+          dense
+            ? [
+                {
+                  ...densePub,
+                  entryId: "rel",
+                  entryName: "Released",
+                  summary: "旧文",
+                },
+              ]
+            : [],
+      });
+      if (dense)
+        h.sqlite
+          .prepare(
+            "update codex_entry_phases set summary_override=? where id='ph-rel'",
+          )
+          .run(unreadableSummary);
+      const result = await createCodexReadExecutors(h.ctx).search_codex(
+        { query: "test" },
+        true,
+        true,
+      );
+      expect(result.content).toStrictEqual([
+        { ...row, ...(dense ? mark : { summary: "phase summary" }) },
+      ]);
+    },
+  );
+
+  it.each([false, true])(
+    "sparse の読めない概要と版の照合 更新=%s",
+    async (update) => {
+      const summary = JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: "TEXT-7Q2-TAIL",
+                marks: [{ type: "bold" }],
+              },
+            ],
+          },
+        ],
+      });
+      const h = harness({
+        entries: [{ ...pub, summary }],
+        fts: () => [ftsHit("pub")],
+        dense: () => {
+          if (update)
+            h.sqlite.exec("update codex_entries set summary='現行', version=8");
+          return [];
+        },
+      });
+      h.sqlite.exec("update codex_entries set version=7");
+      const result = await createCodexReadExecutors(h.ctx).search_codex(
+        { query: "test" },
+        true,
+        true,
+      );
+      expect(result.exposure).toEqual(
+        update
+          ? undefined
+          : [
+              {
+                entryId: "pub",
+                entryVersion: 7,
+                appliedPhases: [],
+                released: false,
+              },
+            ],
+      );
+      expect(result.content).toStrictEqual([{ ...pub, ...mark }]);
+    },
+  );
+
   it("空の保存概要を文書に似た dense 平文の版根拠にしない", async () => {
     const summary = '{"type":"doc"}';
     const h = harness({
@@ -995,7 +1127,7 @@ describe("search_codex の露出", () => {
       true,
     );
     expect(result.content).toEqual([
-      { id: "pub", name: "Pub", type: "character", summary },
+      { id: "pub", name: "Pub", type: "character", summary: "" },
     ]);
     expect(result.exposure).toBeUndefined();
   });

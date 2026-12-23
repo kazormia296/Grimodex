@@ -47,6 +47,24 @@ pub fn summary_plain_opt(value: Option<&str>) -> Option<String> {
     value.map(summary_plain)
 }
 
+pub struct SummaryForAi {
+    pub text: Option<String>,
+    pub unreadable: bool,
+}
+
+pub fn summary_for_ai(value: Option<&str>) -> SummaryForAi {
+    // 単独サロゲートを含む文書も保存値の判定で除かれる。
+    let unreadable = !is_readable_stored_summary(value);
+    SummaryForAi {
+        text: if unreadable {
+            None
+        } else {
+            value.map(summary_plain)
+        },
+        unreadable,
+    }
+}
+
 pub fn is_readable_stored_summary(value: Option<&str>) -> bool {
     let Some(raw) = value else { return true };
     match serde_json::from_str::<Value>(raw) {
@@ -529,6 +547,21 @@ mod tests {
             let doc = format!(r#"{{"type":"doc","content":{value},"content":[]}}"#);
             assert_eq!(summary_plain(&doc), doc);
             assert!(!is_readable_stored_summary(Some(&doc)));
+        }
+    }
+
+    #[test]
+    fn summary_for_ai_preserves_only_readable_text() {
+        for case in ai_cases().into_iter().chain(read_safety_cases()) {
+            let stored = case.stored.as_deref();
+            let result = summary_for_ai(stored);
+            assert_eq!(result.unreadable, !case.readable, "{}", case.name);
+            let expected = if case.readable {
+                summary_plain_opt(stored)
+            } else {
+                None
+            };
+            assert_eq!(result.text, expected, "{}", case.name);
         }
     }
 

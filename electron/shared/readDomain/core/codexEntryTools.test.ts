@@ -7,7 +7,10 @@ import {
   type CoreCodexEntryContext,
   type CoreReadDbClient,
 } from "../../mastraRead/ports.js";
-import { readableSummaries } from "../../summaryTestCases.js";
+import {
+  readableSummaries,
+  unreadableSummary,
+} from "../../summaryTestCases.js";
 import { summaryDocFromPlain } from "../../summaryDocument.js";
 import { extractPlainText } from "../features/codex/prosemirrorTextExtractor.js";
 import {
@@ -152,6 +155,18 @@ function expectedEntry(fields: { summary: string; summary_unreadable?: true }) {
     children: [{ id: "e-child", name: "子", type: "character", ...fields }],
   });
 }
+
+it("単独サロゲートを含む文書は親と子に印を付ける", async () => {
+  expect(await parentAndChild(summaryDocFromPlain("\ud800"))).toBe(
+    expectedEntry({ summary: "", summary_unreadable: true }),
+  );
+});
+
+it("読めない親と子の概要には本文と別に印を付ける", async () => {
+  expect(await parentAndChild(unreadableSummary)).toBe(
+    expectedEntry({ summary: "", summary_unreadable: true }),
+  );
+});
 
 it.each(readableSummaries)(
   "親と子の概要の出力: $name",
