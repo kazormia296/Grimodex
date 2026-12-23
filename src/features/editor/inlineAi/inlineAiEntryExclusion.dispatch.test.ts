@@ -7,6 +7,7 @@ import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import * as api from "@/features/codex/api";
+import * as phaseApi from "@/features/codex/phaseApi";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { CodexVersionConflictError } from "@/features/codex/occ";
 import { isEntryExclusionPending } from "@/features/codex/entryExclusion";
@@ -23,6 +24,7 @@ import {
 
 vi.mock("@/lib/tauri", { spy: true });
 vi.mock("@/features/codex/api", { spy: true });
+vi.mock("@/features/codex/phaseApi", { spy: true });
 vi.mock("@/features/codex/typeApi", () => ({ listCodexTypes: async () => [] }));
 vi.mock("@/features/codex/codexStickyKeys", () => ({
   codexStickyKeys: () => [],
@@ -78,8 +80,32 @@ function gate() {
   return { wait, open };
 }
 
+// 段階の読み直し（streaming の送出前の読み）は、保存の前の行を DB から受け取る。
+// 試験はその行を返す。項目の保存が進行中でも、段階の行は変わらない。
+function persistedPhase(): phaseApi.CodexEntryPhase {
+  return {
+    id: "P",
+    entryId: entry.id,
+    anchorNodeId: "P",
+    label: "P",
+    contextModeOverride: "always",
+    contentOverride: "本文",
+    summaryOverride: null,
+    version: 1,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  // 前の試験で消費されなかった once の値（監査・保存の順を決める）を次の試験へ残さない。
+  mark.mockReset();
+  vi.mocked(api.createCodexEntry).mockReset();
+  vi.mocked(api.updateCodexEntry).mockReset();
+  vi.mocked(api.deleteCodexEntry).mockReset();
+  vi.mocked(api.listCodexEntries).mockReset();
+  vi.mocked(api.listCodexMatchTargets).mockReset();
   listeners.clear();
   publishCurrentProjectId("project");
   seedWritableProject();
@@ -127,6 +153,9 @@ beforeEach(() => {
       (entry = { ...entry, ...patch, version: entry.version + 1 }),
   );
   vi.mocked(api.deleteCodexEntry).mockResolvedValue(entry.__writeReceipt);
+  vi.mocked(phaseApi.getPhase).mockImplementation(async (id) =>
+    id === "P" ? persistedPhase() : undefined,
+  );
   vi.stubGlobal("grimodex", {
     shell: "electron",
     listen(event: string, handler: (payload: unknown) => void) {
@@ -286,13 +315,18 @@ async function dispatch(
   const result = start(path, view).catch((error: unknown) => error);
   let saving: Promise<unknown> | undefined;
   try {
-    await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce());
+    // 負荷の高い環境でも、既定の 1 秒では連鎖的な待ちが先に切れるので、待ちの上限を長くする。
+    await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce(), {
+      timeout: 10_000,
+    });
     if (ipc) {
       auditGate.open();
-      await vi.waitFor(() =>
-        expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
-          stream,
-        ),
+      await vi.waitFor(
+        () =>
+          expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+            stream,
+          ),
+        { timeout: 10_000 },
       );
     }
     expect(sent).not.toHaveBeenCalled();

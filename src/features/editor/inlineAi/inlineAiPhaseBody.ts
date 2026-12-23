@@ -7,6 +7,7 @@ import {
 import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { useCodexStore } from "@/features/codex/codexStore";
 import {
+  entryExclusionGeneration,
   isEntryExclusionPending,
   isEntryUnverified,
 } from "@/features/codex/entryExclusion";
@@ -24,6 +25,7 @@ import { getPhase, type CodexEntryPhase } from "@/features/codex/phaseApi";
 import {
   isPhaseExclusionPending,
   isPhaseUnverified,
+  phaseExclusionGeneration,
 } from "@/features/codex/phaseExclusion";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -131,7 +133,8 @@ export async function assertInlineAiPhaseReadable(
  * 項目の行は段階の有無にかかわらず先に見る（送信時の門と同じ順）。本文を継ぐ段階は、
  * 送出時と同じ関数で継ぎ元を集め、継ぎ元の保存済みの行を読み直す。
  * 保存の最中か読み直しを確認できていない項目・段階・継ぎ元は、押した時と読み直した後の
- * どちらで見ても入れない（入力欄の文は利用者の操作で AI に届くため）。
+ * どちらで見ても入れない。読み直しの間に始まった保存は、終わっていても入れない
+ * （入力欄の文は利用者の操作で AI に届くため）。
  */
 export async function assertInlineAiCodexBodyReadable(
   documentKey: DocumentKey | null | undefined,
@@ -140,41 +143,63 @@ export async function assertInlineAiCodexBodyReadable(
   // 継ぎ元は押した時点の表示で集める（送出時に bind する時と同じ関数）。
   const carrier: object = {};
   addInlineAiBodySources(carrier, captureInlineAiBodySources(documentKey));
-  const atPress = settlingState(documentKey.id, documentKey.phaseId, carrier);
+  const sourceIds = (readInlineAiBodySources(carrier) ?? []).map(
+    ({ phaseId }) => phaseId,
+  );
+  const pressed = settlingOf(documentKey.id, documentKey.phaseId, sourceIds);
   await assertInlineAiEntryReadable(documentKey.id);
   await assertInlineAiPhaseReadable(documentKey);
   await assertInlineAiBodySourcesReadable(carrier);
-  const afterRead = settlingState(documentKey.id, documentKey.phaseId, carrier);
-  if (atPress.entry || afterRead.entry) {
+  const read = settlingOf(documentKey.id, documentKey.phaseId, sourceIds);
+  if (unsettledSince(pressed.entry, read.entry)) {
     blockPhaseBody("inlineAi.entryVisibilityUnavailable");
   }
-  if (atPress.phase || afterRead.phase) {
+  if (unsettledSince(pressed.phase, read.phase)) {
     blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
   }
-  if (atPress.sources || afterRead.sources) {
+  if (unsettledSince(pressed.sources, read.sources)) {
     blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
   }
 }
 
-type SettlingState = { entry: boolean; phase: boolean; sources: boolean };
+type Settling = { busy: boolean; generation: number };
 
-/** 保存中か、保存後の読み直しを確認できていないか。送信の門と同じ述語を id で引く。 */
-function settlingState(
+/** 送信の門と同じ述語（保存中・未確認）と保存の回数を、項目・段階・継ぎ元ごとに並べる。 */
+function settlingOf(
   entryId: string,
   phaseId: string | null,
-  carrier: object,
-): SettlingState {
+  sourceIds: readonly string[],
+) {
   return {
-    entry: isEntryExclusionPending(entryId) || isEntryUnverified(entryId),
-    phase: phaseId !== null && isPhaseSettling(phaseId),
-    sources: (readInlineAiBodySources(carrier) ?? []).some(({ phaseId: id }) =>
-      isPhaseSettling(id),
-    ),
+    entry: [entrySettling(entryId)],
+    phase: phaseId === null ? [] : [phaseSettling(phaseId)],
+    sources: sourceIds.map((id) => phaseSettling(id)),
   };
 }
 
-function isPhaseSettling(phaseId: string): boolean {
-  return isPhaseExclusionPending(phaseId) || isPhaseUnverified(phaseId);
+function entrySettling(id: string): Settling {
+  return {
+    busy: isEntryExclusionPending(id) || isEntryUnverified(id),
+    generation: entryExclusionGeneration(id),
+  };
+}
+
+function phaseSettling(id: string): Settling {
+  return {
+    busy: isPhaseExclusionPending(id) || isPhaseUnverified(id),
+    generation: phaseExclusionGeneration(id),
+  };
+}
+
+/** 押した時か読み直した後のどちらかで保存中・未確認なら、またはその間に保存が始まっていれば true。 */
+function unsettledSince(
+  pressed: readonly Settling[],
+  read: readonly Settling[],
+): boolean {
+  return pressed.some(
+    (before, i) =>
+      before.busy || read[i].busy || before.generation !== read[i].generation,
+  );
 }
 
 async function assertInlineAiEntryReadable(entryId: string): Promise<void> {
