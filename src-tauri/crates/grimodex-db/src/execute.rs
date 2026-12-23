@@ -45,6 +45,8 @@ pub const RENDERER_TYPED_PAYLOAD_ERROR: &str = "RENDERER_SQL_TYPED_PAYLOAD";
 /// re-decide whether it carries IR text. Artifacts' `payload_json` and the
 /// typed review bundle are public surfaces by design and stay readable.
 const TYPED_PAYLOAD_PROTECTED_COLUMNS: &[(&str, &str)] = &[
+    ("narrative_codex_context_texts", "field_text"),
+    ("narrative_codex_context_texts", "field_digest"),
     ("narrative_proposals", "payload_json"),
     ("narrative_proposal_revisions", "payload_json"),
     (
@@ -562,6 +564,13 @@ fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
 
     if let Some(reason) = renderer_typed_payload_read_rejection(&ctx) {
         return Some(reason);
+    }
+
+    if matches!(ctx.action, AuthAction::Read { table_name, .. }
+        if table_name.eq_ignore_ascii_case("narrative_codex_context_texts")
+            || table_name.eq_ignore_ascii_case("narrative_codex_context_clear_marks"))
+    {
+        return Some("read from closed Codex context table".to_owned());
     }
 
     // 構造の健全性の照合値・判断は通常モードの汎用 SQL でも閉じる。
@@ -5994,8 +6003,10 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (47, 58));
+        assert_eq!((closed, read_open), (49, 58));
         for name in [
+            "narrative_codex_context_texts",
+            "narrative_codex_context_clear_marks",
             CODEX_STATE_CHANGES,
             CODEX_STATE_CAPTURES,
             "agent_run_interactions",
