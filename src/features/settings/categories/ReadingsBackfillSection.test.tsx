@@ -26,7 +26,7 @@ const { storeState } = vi.hoisted(() => ({
       vi.fn<(options?: { afterWrite?: () => boolean }) => Promise<void>>(),
     selectedEntry: null as { id: string; version: number } | null,
     setSelectedEntry: vi.fn(),
-    setState: vi.fn(),
+    updateShownSelectedEntry: vi.fn(),
   },
 }));
 
@@ -73,7 +73,7 @@ vi.mock("@/features/codex/announceOwnWrite", () => ({
 }));
 
 vi.mock("@/features/codex/codexStore", () => ({
-  useCodexStore: { getState: () => storeState, setState: storeState.setState },
+  useCodexStore: { getState: () => storeState },
 }));
 
 describe("ReadingsBackfillSection", () => {
@@ -228,7 +228,7 @@ describe("ReadingsBackfillSection", () => {
     fireEvent.click(screen.getByTestId("readings-backfill-run"));
 
     await waitFor(() => expect(toast.success).toHaveBeenCalled());
-    expect(storeState.setState).not.toHaveBeenCalled();
+    expect(storeState.updateShownSelectedEntry).not.toHaveBeenCalled();
     expect(storeState.setSelectedEntry).not.toHaveBeenCalledWith(
       expect.objectContaining({ version: 4 }),
     );

@@ -214,6 +214,8 @@ interface CodexState {
   /** 選択時の行を起点に、照合できた書込みの通知で進める。 */
   selectedActionBase: CodexEntry | null;
   setSelectedEntry: (entry: CodexEntry | null) => void;
+  /** 選択中の表示の行だけを差し替える。操作の起点は自分の保存通知で進む。 */
+  updateShownSelectedEntry: (entry: CodexEntry) => void;
   /**
    * Codex panel の wide mode 用 phase preview。entry id → phase id (`__base__` or実際の phase id)。
    * null（key 不在）は「auto-resolve に従う」を意味する。DetailsTab の PhaseIndicator から書き込み、
@@ -692,6 +694,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   pendingEntryId: null,
   selectedEntry: null,
   selectedActionBase: null,
+  updateShownSelectedEntry: (entry) => set({ selectedEntry: entry }),
   setSelectedEntry: (entry) => {
     const current = get().selectedEntry;
     if (

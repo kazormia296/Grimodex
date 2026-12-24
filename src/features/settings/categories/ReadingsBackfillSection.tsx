@@ -234,7 +234,7 @@ async function reloadPanelAfterWrite(
         if (candidate && candidate.version >= next.version) next = candidate;
       }
       // 表示の行だけを更新し、削除の起点は自分の保存通知で進める。
-      if (next !== sel) useCodexStore.setState({ selectedEntry: next });
+      if (next !== sel) s2.updateShownSelectedEntry(next);
     }
   } catch (err) {
     debugLog.error("ReadingsBackfill", "reload failed", errorDetail(err));
