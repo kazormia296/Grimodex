@@ -393,8 +393,11 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
     timer = setTimeout(async () => {
       try {
         if (await hooks.confirm(question.signal, "issued")) {
-          if (current === attempt && !question.signal.aborted)
+          if (current === attempt && !question.signal.aborted) {
+            // 答えを受けた確認窓は閉じている。閉じる途中の dispose で abort しない。
+            attempt.question = undefined;
             hooks.issue("force");
+          }
         }
       } catch {
         // 発行済みの閉鎖を中断した証拠ではない。
@@ -424,6 +427,8 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
         resumable ? "resumable" : "cancelable",
       );
       if (question.signal.aborted) return;
+      // 答えを受けた確認窓は閉じている。この後の cancel で abort しない。
+      attempt.question = undefined;
       note(
         { event: "dialog-answer", choice: close ? "close-anyway" : "wait" },
         attempt,
@@ -431,6 +436,7 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
       if (close) return issue(attempt, "force");
     } catch {
       if (question.signal.aborted) return;
+      attempt.question = undefined;
       note({ event: "dialog-answer", choice: "unavailable" }, attempt);
     }
     if (current === attempt) cancel();

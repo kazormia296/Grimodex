@@ -4,6 +4,7 @@ import type { CloseRequest } from "../shared/ipcContract.js";
 import {
   CLOSE_VETO_TIMEOUT_MS,
   createCloseVetoController,
+  type CloseVetoHooks,
 } from "./windowChrome.js";
 
 function setup() {
@@ -152,5 +153,86 @@ describe("閉じる試行を捨てたときの通知", () => {
     expect(requestClose).toHaveBeenLastCalledWith(
       expect.objectContaining({ phase: "request" }),
     );
+  });
+});
+
+describe("答えを受けた確認窓は abort しない", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setupDialog(answer: () => Promise<boolean>) {
+    const signals: AbortSignal[] = [];
+    const confirm = vi.fn<CloseVetoHooks["confirm"]>((signal) => {
+      signals.push(signal);
+      return answer();
+    });
+    const canIssue = vi.fn(() => true);
+    const requestClose = vi.fn<(request: CloseRequest) => void>();
+    const issue = vi.fn<CloseVetoHooks["issue"]>();
+    const controller = createCloseVetoController({
+      canIssue,
+      confirm,
+      requestClose,
+      issue,
+    });
+    controller.setHandlerRegistered(true);
+    const reply = () =>
+      controller.onReply({
+        ...requestClose.mock.calls.at(-1)![0],
+        veto: false,
+      });
+    return {
+      controller,
+      signals,
+      canIssue,
+      requestClose,
+      issue,
+      reply,
+    };
+  }
+
+  it.each(["閉じるのをやめる", "確認窓を出せない", "閉じる操作を発行できない"])(
+    "%s",
+    async (answer) => {
+      const { controller, signals, canIssue, issue } = setupDialog(async () => {
+        if (answer === "確認窓を出せない") throw new Error("unavailable");
+        if (answer !== "閉じる操作を発行できない") return false;
+        canIssue.mockReturnValue(false);
+        return true;
+      });
+      controller.onCloseEvent();
+      await vi.advanceTimersByTimeAsync(CLOSE_VETO_TIMEOUT_MS);
+
+      expect(controller.pending()).toBe(false);
+      expect(issue).not.toHaveBeenCalled();
+      expect(signals.map((signal) => signal.aborted)).toEqual([false]);
+    },
+  );
+
+  it("発行済みの閉じ直しで、保存を待たずに閉じる", async () => {
+    const { controller, signals, requestClose, issue, reply } = setupDialog(
+      async () => true,
+    );
+    issue.mockImplementation((action) => {
+      // 通過の close は受けるが閉じ終わらない。force は窓の破棄で dispose に至る。
+      if (action === "close") controller.onCloseEvent();
+      else controller.dispose();
+    });
+    controller.onCloseEvent();
+    reply();
+    reply();
+    const { requestId } = requestClose.mock.calls[0][0];
+    controller.control({ requestId, phase: "continue", discard: false });
+    reply();
+    controller.onCloseEvent();
+    await vi.advanceTimersByTimeAsync(CLOSE_VETO_TIMEOUT_MS);
+
+    expect(issue.mock.calls).toEqual([["close"], ["force"]]);
+    expect(controller.pending()).toBe(false);
+    expect(signals.map((signal) => signal.aborted)).toEqual([false]);
   });
 });
