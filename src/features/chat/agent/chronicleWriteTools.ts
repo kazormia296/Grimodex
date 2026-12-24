@@ -1,4 +1,6 @@
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
+import i18next from "@/lib/i18n";
 import { countTokens } from "../contextBuilder";
 import {
   agentCreateEvent,
@@ -314,12 +316,8 @@ export async function deleteEventTool(
     return ok("delete_event", { id: eventId }, `Deleted event ${eventId}`);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    return failFrom(
-      "delete_event",
-      message.includes("EVENT_AUTHOR_REVEAL_DELETE_DENIED")
-        ? "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen."
-        : e,
-    );
+    const refusal = deleteAuthorityRefusalText(message, i18next.language);
+    return failFrom("delete_event", refusal ?? e);
   } finally {
     invalidateChronicleToolCache();
   }

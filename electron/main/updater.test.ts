@@ -46,14 +46,20 @@ interface Harness {
   broadcast: ReturnType<typeof vi.fn>;
   warn: ReturnType<typeof vi.fn>;
   quitApplication: ReturnType<typeof vi.fn>;
+  releaseSingleInstanceLock: ReturnType<typeof vi.fn>;
   stopObservingBeforeQuit: ReturnType<typeof vi.fn>;
   triggerBeforeQuit(): void;
 }
 
 const managers: ElectronUpdaterManager[] = [];
 
-function createHarness(isPackaged = true): Harness {
+function createHarness(
+  isPackaged = true,
+  platform: NodeJS.Platform = "darwin",
+  linuxPackageType = () => "",
+): Harness {
   const updater = new FakeAutoUpdater();
+  const releaseSingleInstanceLock = vi.fn();
   const broadcast = vi.fn();
   const warn = vi.fn();
   const quitApplication = vi.fn();
@@ -62,6 +68,9 @@ function createHarness(isPackaged = true): Harness {
   const manager = createElectronUpdaterManager(broadcast, {
     updater: updater as unknown as AutoUpdaterLike,
     isPackaged,
+    platform,
+    linuxPackageType,
+    releaseSingleInstanceLock,
     warn,
     quitApplication,
     subscribeBeforeQuit: (listener) => {
@@ -76,6 +85,7 @@ function createHarness(isPackaged = true): Harness {
     broadcast,
     warn,
     quitApplication,
+    releaseSingleInstanceLock,
     stopObservingBeforeQuit,
     triggerBeforeQuit(): void {
       beforeQuitListener?.();
@@ -376,6 +386,153 @@ describe("ElectronUpdaterManager download/install", () => {
   });
 });
 
+describe("終了確認の後の更新", () => {
+  async function ready(
+    platform: NodeJS.Platform,
+    linuxPackageType?: () => string,
+  ) {
+    const h = createHarness(true, platform, linuxPackageType);
+    h.updater.checkForUpdates.mockResolvedValue(availableResult());
+    h.updater.downloadUpdate.mockResolvedValue(["update"]);
+    await h.manager.handlers.updater_check({});
+    await h.manager.handlers.updater_download({});
+    return h;
+  }
+
+  it.each(["win32", "linux"] as const)(
+    "%s: 依頼をまとめ、起動の次の turn で終了する",
+    async (platform) => {
+      const h = await ready(platform);
+      const quit = vi.fn();
+      const finish = () =>
+        h.manager.finishQuit({ liveWindowCount: () => 0, quit });
+      const autoAtLaunch: boolean[] = [];
+      h.updater.quitAndInstall.mockImplementation(() => {
+        autoAtLaunch.push(h.updater.autoInstallOnAppQuit);
+      });
+      const install = () => h.manager.handlers.updater_install({});
+      await Promise.all([install(), install()]);
+      expect(h.quitApplication).toHaveBeenCalledOnce();
+      expect(h.updater.quitAndInstall).not.toHaveBeenCalled();
+      expect(h.updater.autoInstallOnAppQuit).toBe(true);
+      finish();
+      expect(autoAtLaunch).toEqual([false]);
+      expect(quit).not.toHaveBeenCalled();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(quit).toHaveBeenCalledOnce();
+      finish();
+      expect(quit).toHaveBeenCalledTimes(2);
+      expect(h.updater.quitAndInstall).toHaveBeenCalledExactlyOnceWith(
+        false,
+        true,
+      );
+      if (platform === "win32")
+        expect(h.releaseSingleInstanceLock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["deb\n", false],
+    [" rpm ", false],
+    ["pacman", false],
+    ["other", true],
+    ["ENOENT", true],
+    ["EACCES", false],
+  ] as const)(
+    "Linux の package-type %s: 起動前の lock 解放は %s",
+    async (value, release) => {
+      const h = await ready("linux", () => {
+        if (value === "ENOENT" || value === "EACCES")
+          throw Object.assign(new Error(value), { code: value });
+        return value;
+      });
+      const autoAtRelease: boolean[] = [];
+      h.releaseSingleInstanceLock.mockImplementation(() => {
+        autoAtRelease.push(h.updater.autoInstallOnAppQuit);
+      });
+      await h.manager.handlers.updater_install({});
+      expect(h.releaseSingleInstanceLock).not.toHaveBeenCalled();
+      h.manager.finishQuit({ liveWindowCount: () => 0, quit: vi.fn() });
+      expect(h.updater.quitAndInstall).toHaveBeenCalledExactlyOnceWith(
+        false,
+        true,
+      );
+      expect(autoAtRelease).toEqual(release ? [false] : []);
+      if (release)
+        expect(h.releaseSingleInstanceLock).toHaveBeenCalledBefore(
+          h.updater.quitAndInstall,
+        );
+      else expect(h.releaseSingleInstanceLock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["予約なし", "取消し", "生きた窓あり", "終了要求の例外"])(
+    "%s: 予約を残さず通常の終了に渡す",
+    async (reason) => {
+      const h = await ready("win32");
+      if (reason === "終了要求の例外") {
+        h.quitApplication.mockImplementationOnce(() => {
+          throw new Error("quit failed");
+        });
+        await expect(h.manager.handlers.updater_install({})).rejects.toThrow(
+          "quit failed",
+        );
+      } else if (reason !== "予約なし")
+        await h.manager.handlers.updater_install({});
+      if (reason === "取消し") h.manager.cancelPendingInstall();
+      const quit = vi.fn();
+      h.manager.finishQuit({
+        liveWindowCount: () => (reason === "生きた窓あり" ? 1 : 0),
+        quit,
+      });
+      h.manager.finishQuit({ liveWindowCount: () => 0, quit });
+      expect(quit).toHaveBeenCalledTimes(2);
+      expect(h.updater.quitAndInstall).not.toHaveBeenCalled();
+      expect(h.updater.autoInstallOnAppQuit).toBe(true);
+    },
+  );
+
+  it("darwin は install で起動し、終了確認の後は quit だけを呼ぶ", async () => {
+    const h = await ready("darwin");
+    await h.manager.handlers.updater_install({});
+    expect(h.updater.quitAndInstall).toHaveBeenCalledOnce();
+    const quit = vi.fn();
+    const liveWindowCount = vi.fn();
+    h.manager.finishQuit({ liveWindowCount, quit });
+    expect(quit).toHaveBeenCalledOnce();
+    expect(liveWindowCount).not.toHaveBeenCalled();
+    expect(h.updater.quitAndInstall).toHaveBeenCalledOnce();
+    expect(h.updater.autoInstallOnAppQuit).toBe(true);
+  });
+
+  it.each(["例外", "遅延 error"])(
+    "起動の%s は記録して終了し、同じ終了で再試行しない",
+    async (reason) => {
+      const h = await ready("win32");
+      const failure = new Error(reason);
+      h.updater.quitAndInstall.mockImplementation(() => {
+        if (reason === "例外") throw failure;
+        setImmediate(() => h.updater.emit("error", failure));
+      });
+      await h.manager.handlers.updater_install({});
+      const quit = vi.fn();
+      h.manager.finishQuit({ liveWindowCount: () => 0, quit });
+      expect(quit).not.toHaveBeenCalled();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(h.warn).toHaveBeenCalledExactlyOnceWith(
+        expect.any(String),
+        failure,
+      );
+      expect(h.warn).toHaveBeenCalledBefore(quit);
+      expect(quit).toHaveBeenCalledOnce();
+      expect(h.updater.autoInstallOnAppQuit).toBe(false);
+      await h.manager.handlers.updater_install({});
+      h.manager.finishQuit({ liveWindowCount: () => 0, quit });
+      expect(h.updater.quitAndInstall).toHaveBeenCalledOnce();
+    },
+  );
+});
+
 describe("ElectronUpdaterManager lifecycle guards", () => {
   it("rejects updates for an external package-manager channel without constructing the singleton", async () => {
     const manager = createElectronUpdaterManager(vi.fn(), {
@@ -389,9 +546,15 @@ describe("ElectronUpdaterManager lifecycle guards", () => {
     });
     managers.push(manager);
 
-    await expect(
-      Promise.resolve().then(() => manager.handlers.updater_check({})),
-    ).rejects.toThrow("update with pacman or an AUR helper");
+    for (const command of [
+      "updater_check",
+      "updater_download",
+      "updater_install",
+    ] as const) {
+      await expect(
+        Promise.resolve().then(() => manager.handlers[command]({})),
+      ).rejects.toThrow("update with pacman or an AUR helper");
+    }
   });
 
   it("does not construct the real updater in an unpackaged app", async () => {
@@ -444,9 +607,15 @@ describe("ElectronUpdaterManager lifecycle guards", () => {
     expect(h.updater.listenerCount("error")).toBe(0);
     expect(h.updater.listenerCount("download-progress")).toBe(0);
     expect(h.stopObservingBeforeQuit).toHaveBeenCalledOnce();
-    expect(() => h.manager.handlers.updater_check({})).toThrow(
-      "Electron updater manager has been disposed",
-    );
+    for (const command of [
+      "updater_check",
+      "updater_download",
+      "updater_install",
+    ] as const) {
+      expect(() => h.manager.handlers[command]({})).toThrow(
+        "Electron updater manager has been disposed",
+      );
+    }
     check.resolve(availableResult());
   });
 

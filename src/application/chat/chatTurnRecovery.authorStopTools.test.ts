@@ -1,0 +1,142 @@
+import { describe, expect, it, vi } from "vitest";
+import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
+import { createAuthorStopToolRecords } from "./chatTurnRecovery";
+
+// 保護された書込み（PROTECTED_TOOLS、出典ではない）、出典の道具（SOURCE_CHAT_MESSAGE_TOOLS）、
+// 保護されない読み取り。
+const PROTECTED_WRITE = "update_event";
+const SOURCE_WRITE = "create_snippet";
+const READ_ONLY = "search_codex";
+
+function record(name: string): ToolCallRecord {
+  return { name, params: {}, resultSummary: "ok", tokensUsed: 0 };
+}
+
+function namesOf(
+  calls: readonly ToolCallRecord[] | undefined,
+): string[] | undefined {
+  return calls?.map(({ name }) => name);
+}
+
+describe("createAuthorStopToolRecords（作者停止の道具の記録）", () => {
+  it("作者停止でないときは、保存用の記録を返さない", () => {
+    const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+      aborted: false,
+    };
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed: () => true,
+    });
+    tools.noteCompletion(record(READ_ONLY));
+    expect(tools.getAuthorStoppedTools()).toBeUndefined();
+  });
+
+  it("保存の列を使わない条件（Mastra や batch 再開）では、作者停止でも返さない", () => {
+    const control = { aborted: true, stopCause: "author_stop" as const };
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => false,
+      keepsAfterStopAllowed: () => true,
+    });
+    tools.noteCompletion(record(READ_ONLY));
+    expect(tools.getAuthorStoppedTools()).toBeUndefined();
+  });
+
+  it("停止の前に完了した道具は、種類によらず完了した順に返す", () => {
+    const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+      aborted: false,
+    };
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed: () => true,
+    });
+    tools.noteCompletion(record(READ_ONLY));
+    tools.noteCompletion(record(SOURCE_WRITE));
+    tools.noteCompletion(record(PROTECTED_WRITE));
+    control.aborted = true;
+    control.stopCause = "author_stop";
+    expect(namesOf(tools.getAuthorStoppedTools())).toEqual([
+      READ_ONLY,
+      SOURCE_WRITE,
+      PROTECTED_WRITE,
+    ]);
+  });
+
+  it("停止の後に完了したもののうち、保存に足すのは出典の道具の成功だけ", () => {
+    const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+      aborted: false,
+    };
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed: () => true,
+    });
+    tools.noteCompletion(record(READ_ONLY));
+    control.aborted = true;
+    control.stopCause = "author_stop";
+    tools.noteCompletion(record(PROTECTED_WRITE), true);
+    tools.noteCompletion(record(SOURCE_WRITE), true);
+    expect(namesOf(tools.getAuthorStoppedTools())).toEqual([
+      READ_ONLY,
+      SOURCE_WRITE,
+    ]);
+  });
+
+  it("停止の後に届いた、afterStop のない完了は保存に入れない", () => {
+    const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+      aborted: false,
+    };
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed: () => true,
+    });
+    control.aborted = true;
+    control.stopCause = "author_stop";
+    tools.noteCompletion(record(READ_ONLY));
+    expect(namesOf(tools.getAuthorStoppedTools())).toEqual([]);
+  });
+
+  it("停止の後も残すのは、保護された道具で、停止と許可の両方が通るときだけ", () => {
+    const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+      aborted: true,
+    };
+    let allowed = true;
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed: () => allowed,
+    });
+    expect(tools.keepsAfterStop(PROTECTED_WRITE)).toBe(false);
+    control.stopCause = "author_stop";
+    expect(tools.keepsAfterStop(PROTECTED_WRITE)).toBe(true);
+    expect(tools.keepsAfterStop(READ_ONLY)).toBe(false);
+    allowed = false;
+    expect(tools.keepsAfterStop(PROTECTED_WRITE)).toBe(false);
+  });
+
+  it("保護されていない道具では、許可の判定を読まない", () => {
+    const control = { aborted: true, stopCause: "author_stop" as const };
+    const keepsAfterStopAllowed = vi.fn(() => true);
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed,
+    });
+    expect(tools.keepsAfterStop(READ_ONLY)).toBe(false);
+    expect(keepsAfterStopAllowed).not.toHaveBeenCalled();
+  });
+
+  it("完了の扱い: 停止の前は残し、停止の後は作者停止の中で完了した書込みだけ残す", () => {
+    const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+      aborted: false,
+    };
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed: () => true,
+    });
+    expect(tools.dropsToolCompletion(undefined)).toBe(false);
+    control.aborted = true;
+    expect(tools.dropsToolCompletion(undefined)).toBe(true);
+    control.stopCause = "author_stop";
+    expect(tools.dropsToolCompletion(undefined)).toBe(true);
+    expect(tools.dropsToolCompletion(false)).toBe(true);
+    expect(tools.dropsToolCompletion(true)).toBe(false);
+  });
+});

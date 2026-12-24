@@ -184,6 +184,30 @@ describe("runFullCheck", () => {
     expect(toast.warning).not.toHaveBeenCalled();
   });
 
+  it.each(["codex", "intra"])(
+    "整合性の %s に部分失敗の要約があれば警告し両方の指摘を数える",
+    async (side) => {
+      const summary = "1/3 シーンの解析に失敗しました";
+      runConsistency.mockResolvedValue({
+        codex: { ...okOutcome, count: 2, ...(side === "codex" && { summary }) },
+        intra: { ...okOutcome, count: 1, ...(side === "intra" && { summary }) },
+      });
+      await runFullCheck({ type: "project" }, enabled({ consistency: true }));
+      const state = useFullCheckStore.getState();
+      expect(state.failures).toEqual([{ step: "consistency", error: summary }]);
+      expect(state.steps.consistency).toEqual({
+        state: "error",
+        error: summary,
+      });
+      expect(state.findingsTotal).toBe(3);
+      expect(toast.warning).toHaveBeenCalledWith(
+        "全体チェック完了（1 観点失敗）",
+        expect.objectContaining({ description: "Codex整合性" }),
+      );
+      expect(toast.success).not.toHaveBeenCalled();
+    },
+  );
+
   it("consistency は 1 観点として数え、両 outcome の指摘を合算する", async () => {
     runConsistency.mockResolvedValue({
       codex: { ok: true, fromCache: false, count: 2 },
@@ -195,6 +219,9 @@ describe("runFullCheck", () => {
     expect(state.total).toBe(1);
     expect(state.done).toBe(1);
     expect(state.failures).toHaveLength(0);
+    expect(state.steps.consistency).toEqual({ state: "done", count: 5 });
+    expect(state.findingsTotal).toBe(5);
+    expect(toast.success).toHaveBeenCalledWith("全体チェック完了 — 指摘 5 件");
     // 完全成功 → success トースト（合算 5 件）。
     expect(toast.success).toHaveBeenCalledTimes(1);
   });
@@ -226,6 +253,7 @@ describe("runFullCheck", () => {
     expect(state.failures).toEqual([
       { step: "consistency", error: "intra run fail" },
     ]);
+    expect(state.steps.consistency.state).toBe("error");
     expect(toast.warning).toHaveBeenCalledTimes(1);
     expect(toast.success).not.toHaveBeenCalled();
   });

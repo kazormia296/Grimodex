@@ -1,8 +1,10 @@
 import { captureSnippetDeletion } from "@/features/trash-bin/captureHooks";
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import i18next from "i18next";
 import { useSnippetStore, setSnippetEditConflictHandler } from "./snippetStore";
 import { SnippetVersionConflictError } from "./occ";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 const { toastError, toastSuccess } = vi.hoisted(() => ({
   toastError: vi.fn(),
@@ -57,6 +59,17 @@ vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
 
 const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
   mock.mock.invocationCallOrder.at(-1)!;
+
+// 完了を後から制御する読み。解決は何度呼んでも安全。
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+const nextMacrotask = () => new Promise<void>((done) => setTimeout(done, 0));
 
 import * as snippetApi from "./api";
 import * as snippetSearch from "./search";
@@ -275,6 +288,84 @@ describe("snippetStore", () => {
   });
 
   describe("create", () => {
+    const data = { title: "新規", content: "内容" };
+    const committed: snippetApi.SnippetCommitStub = {
+      id: "snippet-10",
+      projectId: "default-project",
+      title: data.title,
+      readBack: "unavailable",
+      __writeReceipt: TEST_WRITE_RECEIPT,
+    };
+
+    it("確定後の読み直しが失敗しても、作成は成功として返り、取り消しの記録が積まれ、仮の行は一覧に入らない", async () => {
+      mockCreateSnippet.mockResolvedValueOnce(committed);
+      mockListSnippets.mockRejectedValue(new Error("load failed"));
+
+      await expect(useSnippetStore.getState().create(data)).resolves.toBe(
+        committed,
+      );
+      expect(useGlobalHistoryStore.getState().past).toMatchObject([
+        {
+          entityId: committed.id,
+          operationId: TEST_WRITE_RECEIPT.undoJournalId,
+        },
+      ]);
+      expect(useSnippetStore.getState().entries).toEqual([]);
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("snippets.store.loadFailed"),
+      );
+    });
+
+    it("確定後の読み直しが失敗しても、作成の失敗の知らせは出ず、一覧は 1 回だけ読み直される", async () => {
+      const row = fakeSnippet({ ...data, id: committed.id });
+      mockCreateSnippet.mockResolvedValueOnce(committed);
+      mockListSnippets.mockResolvedValue([row]);
+
+      await useSnippetStore.getState().create(data);
+      expect(mockListSnippets).toHaveBeenCalledExactlyOnceWith(
+        committed.projectId,
+      );
+      expect(useSnippetStore.getState().entries).toEqual([row]);
+      expect(toastError).not.toHaveBeenCalled();
+      expect(toastSuccess).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("snippets.store.saved"),
+      );
+    });
+
+    it("チャットからの保存（silent）も、確定後の読み直しの失敗は成功として返り、一覧は 1 回だけ読み直される", async () => {
+      mockCreateSnippet.mockResolvedValueOnce(committed);
+      mockListSnippets.mockResolvedValue([]);
+      const created = await useSnippetStore
+        .getState()
+        .create({ ...data, sourceChatMessageId: "msg-1" }, { silent: true });
+      expect(created.id).toBe(committed.id);
+      expect(mockListSnippets).toHaveBeenCalledTimes(1);
+      expect(toastSuccess).not.toHaveBeenCalled();
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("作成の書込みが失敗したら、作成は失敗として返り、一覧と取り消しの記録は変わらない", async () => {
+      const entries = [fakeSnippet()];
+      useSnippetStore.setState({ entries });
+      const error = new Error("write failed");
+      mockCreateSnippet.mockRejectedValueOnce(error);
+
+      await expect(useSnippetStore.getState().create(data)).rejects.toBe(error);
+      expect(useSnippetStore.getState().entries).toEqual(entries);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("snippets.store.createFailed"),
+      );
+    });
+
+    it("読み直しの失敗を失敗として返す指定は、保存の呼び出しへそのまま渡る", async () => {
+      mockCreateSnippet.mockResolvedValueOnce(fakeWriteSnippet(data));
+      await useSnippetStore.getState().create(data, { strictReadBack: true });
+      expect(mockCreateSnippet.mock.calls[0][1]).toEqual({
+        strictReadBack: true,
+      });
+    });
+
     it("creates a snippet and adds it to entries", async () => {
       const created = fakeWriteSnippet({ id: "snippet-10", title: "新規" });
       mockCreateSnippet.mockResolvedValue(created);
@@ -355,6 +446,81 @@ describe("snippetStore", () => {
       expect(useSnippetStore.getState().entries).toContainEqual(
         expect.objectContaining({ id: "snippet-99" }),
       );
+    });
+
+    it("確定後の一覧の読み直しは、書込みより前に始まって未了の読みに相乗りせず、作った行を含む一覧を読む", async () => {
+      const row = fakeSnippet({ ...data, id: committed.id });
+      const staleRead = deferred<snippetApi.Snippet[]>();
+      mockCreateSnippet.mockResolvedValueOnce(committed);
+      mockListSnippets
+        .mockReturnValueOnce(staleRead.promise)
+        .mockResolvedValueOnce([row]);
+
+      // 書込みより前に始まり、まだ終わっていない読み。
+      const beforeWrite = useSnippetStore.getState().loadEntries();
+      try {
+        const created = useSnippetStore.getState().create(data);
+        await nextMacrotask();
+        // 作成の読み直しが始まった後に、古い読みを返す。
+        staleRead.resolve([]);
+        await created;
+        await beforeWrite;
+      } finally {
+        staleRead.resolve([]);
+      }
+
+      expect(mockListSnippets).toHaveBeenCalledTimes(2);
+      expect(useSnippetStore.getState().entries).toEqual([row]);
+    });
+
+    it("確定後の一覧の読み直しの途中で作品が替わったら、前の作品の行は一覧に入らない", async () => {
+      const oldRow = fakeSnippet({ ...data, id: committed.id });
+      const read = deferred<snippetApi.Snippet[]>();
+      mockCreateSnippet.mockResolvedValueOnce(committed);
+      mockListSnippets.mockReturnValueOnce(read.promise);
+      publishCurrentProjectId(committed.projectId);
+      try {
+        const created = useSnippetStore.getState().create(data);
+        await nextMacrotask();
+        publishCurrentProjectId("other-project");
+        read.resolve([oldRow]);
+        await created;
+      } finally {
+        read.resolve([]);
+        publishCurrentProjectId(null);
+      }
+
+      expect(mockListSnippets).toHaveBeenCalledExactlyOnceWith(
+        committed.projectId,
+      );
+      expect(useSnippetStore.getState().entries).toEqual([]);
+    });
+
+    it("確定後の読み直しが失敗した作成も、取り消しとやり直しは確定した行の id と作品で実行される", async () => {
+      const row = fakeSnippet({ ...data, id: committed.id });
+      mockCreateSnippet.mockResolvedValueOnce(committed);
+      mockListSnippets.mockRejectedValueOnce(new Error("load failed"));
+      mockGetSnippet.mockResolvedValueOnce(row);
+
+      await useSnippetStore.getState().create(data);
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+
+      await command.undo();
+      expect(mockApplyUndoJournal).toHaveBeenLastCalledWith(
+        TEST_WRITE_RECEIPT.undoJournalId,
+        "undo",
+      );
+
+      await command.redo();
+      expect(mockApplyUndoJournal).toHaveBeenLastCalledWith(
+        TEST_WRITE_RECEIPT.undoJournalId,
+        "redo",
+      );
+      expect(mockGetSnippet).toHaveBeenCalledExactlyOnceWith(
+        committed.projectId,
+        committed.id,
+      );
+      expect(useSnippetStore.getState().entries).toEqual([row]);
     });
   });
 

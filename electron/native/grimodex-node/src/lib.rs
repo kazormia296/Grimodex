@@ -16020,6 +16020,27 @@ impl Backend {
         .await
     }
 
+    /// main 専用。NAPI_COMMANDS に載せない。
+    #[napi]
+    pub async fn agent_event_delete_check_main(&self, payload: serde_json::Value) -> Result<String> {
+        use grimodex_db::agent_writes::event_delete_check::agent_event_delete_check_impl;
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let project_id = payload.get("projectId").and_then(serde_json::Value::as_str);
+            let event_id = payload.get("eventId").and_then(serde_json::Value::as_str);
+            let verdict = match (project_id, event_id) {
+                (Some(project_id), Some(event_id)) => with_db_state(&state.ws, |db| {
+                    Ok(agent_event_delete_check_impl(db, project_id, event_id))
+                })
+                .unwrap_or("refused"),
+                _ => "refused",
+            };
+            Ok(verdict.to_string())
+        })
+        .await
+    }
+
     #[napi]
     pub async fn agent_propose_scene_body(&self, payload: serde_json::Value) -> Result<String> {
         agent_write_cmd(

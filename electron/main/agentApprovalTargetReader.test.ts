@@ -516,6 +516,140 @@ describe("event approval previews", () => {
     },
   );
 
+  const needsApproval = { ...plannedPreview, classification: "needs-approval" };
+  const enabled = { ...needsApproval, updateApprovalEnabled: true };
+
+  async function readUpdateFacts(preview: unknown) {
+    const { readDb } = makeDb();
+    const agentEventUpdatePreview = vi.fn(async () => JSON.stringify(preview));
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventUpdatePreview } },
+    });
+    const target = await read(
+      requestFor("p1", "update_event", eventUpdateInput),
+    );
+    expect(agentEventUpdatePreview).toHaveBeenCalledOnce();
+    return target!.cardFacts;
+  }
+
+  it("承認の要る更新の下見から旗の項目を除いてカードに渡す", async () => {
+    const facts = await readUpdateFacts(enabled);
+    expect(facts?.refLabels).toEqual(new Map());
+    expect(Object.hasOwn(facts!.eventPreview!, "updateApprovalEnabled")).toBe(
+      false,
+    );
+    expect(facts?.eventPreview).toEqual(needsApproval);
+  });
+
+  it("版が違う更新の下見は通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, eventVersion: 8 }),
+    ).toBeUndefined();
+  });
+
+  it("承認の要る参加者の下見は更新の旗が開いていても通さない", async () => {
+    const { readDb } = makeDb();
+    const agentEventParticipantsPreview = vi.fn(async () =>
+      JSON.stringify({
+        ...participantsPreview,
+        classification: "needs-approval",
+        updateApprovalEnabled: true,
+      }),
+    );
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventParticipantsPreview } },
+    });
+    const target = await read(
+      requestFor("p1", "set_event_participants", eventParticipantsInput),
+    );
+    expect(agentEventParticipantsPreview).toHaveBeenCalledOnce();
+    expect(target!.cardFacts).toBeUndefined();
+  });
+
+  it.each([
+    ["event_field_locked", { ...enabled, classification: "locked" }],
+    ["event_no_change", { ...enabled, status: "no-change" }],
+  ] as const)(
+    "更新の旗が開いていても断り %s だけを返す",
+    async (reason, preview) => {
+      expect(await readUpdateFacts(preview)).toStrictEqual({
+        refLabels: new Map(),
+        updateRefusal: reason,
+      });
+    },
+  );
+
+  it("分類が不明な更新の下見は通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, classification: "unexpected" }),
+    ).toBeUndefined();
+  });
+
+  it("旗の項目が無い承認の要る更新は通さない", async () => {
+    expect(await readUpdateFacts(needsApproval)).toBeUndefined();
+  });
+
+  it.each(["true", 1, null])(
+    "旗の項目が真偽値でない更新は通さない（%j）",
+    async (updateApprovalEnabled) => {
+      expect(
+        await readUpdateFacts({ ...enabled, updateApprovalEnabled }),
+      ).toBeUndefined();
+    },
+  );
+
+  it("旗の項目が false の承認の要る更新は通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, updateApprovalEnabled: false }),
+    ).toBeUndefined();
+  });
+
+  it("版を文字列で返す承認の要る更新の下見は通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, eventVersion: "7" }),
+    ).toBeUndefined();
+  });
+
+  it("status が denied の承認の要る更新の下見は、ほかの欄が正しくても通さない", async () => {
+    expect(
+      await readUpdateFacts({ ...enabled, status: "denied" }),
+    ).toBeUndefined();
+  });
+
+  it("allow の下見からも旗の項目を除いてカードに渡す", async () => {
+    const facts = await readUpdateFacts({
+      ...plannedPreview,
+      updateApprovalEnabled: true,
+    });
+    expect(Object.hasOwn(facts!.eventPreview!, "updateApprovalEnabled")).toBe(
+      false,
+    );
+    expect(facts?.eventPreview).toEqual(plannedPreview);
+  });
+
+  it("参加者の allow の下見からも旗の項目を除いてカードに渡す", async () => {
+    const { readDb } = makeDb();
+    const agentEventParticipantsPreview = vi.fn(async () =>
+      JSON.stringify({ ...participantsPreview, updateApprovalEnabled: true }),
+    );
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventParticipantsPreview } },
+    });
+    const target = await read(
+      requestFor("p1", "set_event_participants", eventParticipantsInput),
+    );
+    expect(agentEventParticipantsPreview).toHaveBeenCalledOnce();
+    const facts = target!.cardFacts;
+    expect(facts).toBeDefined();
+    expect(Object.hasOwn(facts!.eventPreview!, "updateApprovalEnabled")).toBe(
+      false,
+    );
+    expect(facts?.eventPreview).toEqual(participantsPreview);
+  });
+
   const locked = {
     ...plannedPreview,
     classification: "locked",
@@ -781,11 +915,50 @@ function insertNode(
     .run(id, projectId, title, version);
 }
 
+describe("削除の読みの検査", () => {
+  const request = requestFor("p1", "delete_event", { eventId: "event-1" });
+
+  it("gate 無しは null", async () => {
+    const { readDb } = makeDb();
+    expect(
+      await createAgentApprovalTargetReader({ readDb })(request),
+    ).toBeNull();
+  });
+
+  it.each(["refused", "例外"])("%s は null", async (mode) => {
+    const { readDb } = makeDb();
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventDeleteGate: async () => {
+        if (mode === "例外") throw new Error();
+        return "refused";
+      },
+    });
+    expect(await read(request)).toBeNull();
+  });
+
+  it("読める削除だけを検査し、deletable の時に対象を返す", async () => {
+    const { readDb } = makeDb();
+    const eventDeleteGate = vi.fn(async () => "deletable" as const);
+    const read = createAgentApprovalTargetReader({ readDb, eventDeleteGate });
+    await read(
+      requestFor("p1", "update_event", { eventId: "event-1", title: "Edit" }),
+    );
+    await read(requestFor("p1", "delete_event", { eventId: "missing" }));
+    expect(eventDeleteGate).not.toHaveBeenCalled();
+    expect((await read(request))?.expected?.kind).toBe("delete_event");
+    expect(eventDeleteGate.mock.calls).toEqual([
+      [{ projectId: "p1", eventId: "event-1" }],
+    ]);
+  });
+});
+
 describe("createAgentApprovalTargetReader", () => {
+  const eventDeleteGate = async () => "deletable" as const;
   it("reads every deletion child in one snapshot and stores only its canonical hash", async () => {
     const { sqlite, readDb, statements } = makeDb();
     const read = () =>
-      createAgentApprovalTargetReader({ readDb })(
+      createAgentApprovalTargetReader({ readDb, eventDeleteGate })(
         requestFor("p1", "delete_event", { eventId: "event-1" }),
       );
     sqlite.exec(`
@@ -873,7 +1046,10 @@ describe("createAgentApprovalTargetReader", () => {
       INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2'), ('p1', 'event-2', 'event-1');
     `);
     const request = requestFor("p1", "delete_event", { eventId: "event-1" });
-    const baseline = await createAgentApprovalTargetReader({ readDb })(request);
+    const baseline = await createAgentApprovalTargetReader({
+      readDb,
+      eventDeleteGate,
+    })(request);
     const query = vi.fn<CoreReadDbClient>(async (...args) => {
       if (args[0].startsWith("SELECT id, name FROM codex_entries")) {
         sqlite.exec(`
@@ -884,9 +1060,10 @@ describe("createAgentApprovalTargetReader", () => {
       }
       return readDb(...args);
     });
-    const result = await createAgentApprovalTargetReader({ readDb: query })(
-      request,
-    );
+    const result = await createAgentApprovalTargetReader({
+      readDb: query,
+      eventDeleteGate,
+    })(request);
     expect(result).toEqual({
       ...baseline,
       cardFacts: {
@@ -962,7 +1139,7 @@ describe("createAgentApprovalTargetReader", () => {
       };
     };
     await expect(
-      createAgentApprovalTargetReader({ readDb: invalid })(
+      createAgentApprovalTargetReader({ readDb: invalid, eventDeleteGate })(
         requestFor("p1", "delete_event", { eventId: "event-1" }),
       ),
     ).resolves.toBeNull();
@@ -972,7 +1149,7 @@ describe("createAgentApprovalTargetReader", () => {
     const { sqlite, readDb } = makeDb();
     sqlite.exec("UPDATE events SET start_minute = 1.5 WHERE id = 'event-1'");
     await expect(
-      createAgentApprovalTargetReader({ readDb })(
+      createAgentApprovalTargetReader({ readDb, eventDeleteGate })(
         requestFor("p1", "delete_event", { eventId: "event-1" }),
       ),
     ).resolves.toBeNull();
@@ -990,7 +1167,7 @@ describe("createAgentApprovalTargetReader", () => {
       const { sqlite, readDb } = makeDb();
       sqlite.exec(insert);
       await expect(
-        createAgentApprovalTargetReader({ readDb })(
+        createAgentApprovalTargetReader({ readDb, eventDeleteGate })(
           requestFor("p1", "delete_event", { eventId: "event-1" }),
         ),
       ).resolves.toBeNull();
@@ -1001,7 +1178,7 @@ describe("createAgentApprovalTargetReader", () => {
     const { sqlite, readDb } = makeDb();
     const request = requestFor("p1", "delete_event", { eventId: "event-1" });
     const read = (db: CoreReadDbClient) =>
-      createAgentApprovalTargetReader({ readDb: db })(request);
+      createAgentApprovalTargetReader({ readDb: db, eventDeleteGate })(request);
     const empty = await read(readDb);
     expect(empty?.expected).toEqual({
       kind: "delete_event",
@@ -1048,7 +1225,10 @@ describe("createAgentApprovalTargetReader", () => {
 
   it("reads every protected tool and emits only checked SQL", async () => {
     const db = makeDb();
-    const readTarget = createAgentApprovalTargetReader({ readDb: db.readDb });
+    const readTarget = createAgentApprovalTargetReader({
+      readDb: db.readDb,
+      eventDeleteGate,
+    });
     expect(AGENT_APPROVAL_PROTECTED_TOOLS.size).toBe(14);
     for (const toolName of AGENT_APPROVAL_PROTECTED_TOOLS) {
       await expect(
@@ -1673,7 +1853,10 @@ describe("createAgentApprovalTargetReader", () => {
       UPDATE events SET title = 'zz-stored-name';
       UPDATE tree_nodes SET title = 'zz-stored-name';
     `);
-    const readTarget = createAgentApprovalTargetReader({ readDb });
+    const readTarget = createAgentApprovalTargetReader({
+      readDb,
+      eventDeleteGate,
+    });
     for (const toolName of AGENT_APPROVAL_PROTECTED_TOOLS) {
       const result = await readTarget(
         requestFor("p1", toolName, inputFor(toolName)),
@@ -1719,6 +1902,7 @@ describe("createAgentApprovalTargetReader", () => {
     // 製品と同じく、参加者の予告の口を持つ読み手にする（参加者の hash が無いと開かない）。
     const readTarget = createAgentApprovalTargetReader({
       readDb,
+      eventDeleteGate,
       eventPreviews: {
         backend: {
           agentEventParticipantsPreview: vi

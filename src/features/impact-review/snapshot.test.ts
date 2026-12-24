@@ -1,12 +1,33 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
-import { saveBaseline } from "./baseline";
+import { getBaseline, saveBaseline } from "./baseline";
+import { runPostEffectMulti } from "@/features/post-effect/api";
+import { computeInputHash } from "@/features/post-effect/canonicalize";
+import { getCurrentProjectLanguage } from "@/features/project/projectStore";
+import { computeCodexDiff, type CodexSnapshot } from "./diff";
+import { deriveImpactPending } from "./impactPending";
+import { narrowCandidateScenes } from "./narrowing";
+import { runImpactReview } from "./runImpactReview";
 
 const { mockInvoke } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
 }));
 
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
+vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
+vi.mock("@/features/post-effect/api", () => ({ runPostEffectMulti: vi.fn() }));
+vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
+  IMPACT_REVIEW_PROMPT_VERSION: "impact_review_v1.1",
+}));
+vi.mock("@/features/project/projectStore", () => ({
+  getCurrentProjectLanguage: vi.fn(() => "ja"),
+}));
+vi.mock("@/features/chat/modelRouting", () => ({
+  resolveRoleSendOverride: () => ({ model: "m" }),
+}));
+vi.mock("@/prompts/index", () => ({
+  loadPostEffectPrompts: async () => ({ impactReviewSystem: "SYS" }),
+}));
 vi.mock("@/features/timelapse/recorder", () => ({
   recordChangeEvent: vi.fn(),
 }));
@@ -89,6 +110,244 @@ function proseMirrorDoc(text: string): string {
 
 beforeEach(() => {
   mockInvoke.mockReset();
+});
+
+describe("概要の保存値から影響度レビューの送信まで", () => {
+  const phase = (phaseId: string, summary: string) => ({
+    phaseId,
+    label: "同名",
+    summary,
+    contentPlain: null,
+    details: [],
+  });
+  const baseline: CodexSnapshot = {
+    name: "項目",
+    aliases: [],
+    summary: "旧",
+    contentPlain: "",
+    details: [],
+    phases: [phase("a", "前")],
+  };
+  const unreadable = (text: string) =>
+    JSON.stringify({ ...JSON.parse(summaryDocFromPlain(text)), extra: true });
+
+  function arrange(
+    summary: string | null,
+    phases: Record<string, string | null>,
+    previous = baseline,
+    content = "",
+  ) {
+    const entry = proxyRow({
+      kind: "entry",
+      projectId: "p",
+      entryType: "character",
+      entryName: "項目",
+      contextMode: "mentioned",
+      sourceLineage: "l",
+      sourceSeq: "1",
+      summary,
+      content: proseMirrorDoc(content),
+    });
+    const writes: unknown[][] = [];
+    mockInvoke.mockImplementation((_, { sql, params }) => {
+      if (sql.startsWith("update")) {
+        writes.push(params);
+        return { rows: [{ entryId: "e" }] };
+      }
+      if (sql.includes("impact_review_baselines")) {
+        return { rows: [{ json: JSON.stringify(previous), hash: "hash" }] };
+      }
+      if (sql.includes("tree_nodes")) {
+        return { rows: [{ id: "s", content: proseMirrorDoc("場面") }] };
+      }
+      const rows = Object.entries(phases).map(([phaseId, phaseSummary]) =>
+        proxyRow({ kind: "phase", phaseId, phaseLabel: "同名", phaseSummary }),
+      );
+      return { rows: [entry, ...rows] };
+    });
+    return writes;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s", score: 1, matchedBy: ["dense"] },
+    ]);
+    vi.mocked(runPostEffectMulti).mockImplementation(async (_, callbacks) => {
+      await callbacks.beforeStart?.();
+      return { runId: "r", cleanup: vi.fn() };
+    });
+  });
+
+  it.each([
+    ["ja", "（概要はあるが、読めない）"],
+    ["en", "(summary exists but cannot be read)"],
+  ] as const)(
+    "%s: 読めない項目と同名の段階を送信用の差分だけで区別する",
+    async (lang, mark) => {
+      vi.mocked(getCurrentProjectLanguage).mockReturnValueOnce(lang);
+      const writes = arrange(
+        unreadable("X-entry"),
+        { a: unreadable("X-phase"), b: unreadable(""), c: "後" },
+        {
+          ...baseline,
+          summary: "X-old",
+          phases: [
+            phase("a", "X-before"),
+            phase("b", "X-empty"),
+            phase("c", "前"),
+          ],
+        },
+        "本文",
+      );
+      const built = (await buildCodexSnapshot("e"))!;
+      const previous = await getBaseline("e");
+      expect(built.snapshot.phases?.map((p) => p.phaseId)).toEqual(["a", "c"]);
+      expect(deriveImpactPending({ baseline: previous, built })).toEqual({
+        state: "pending",
+        changeCount: 5,
+      });
+      const local = computeCodexDiff(previous, built.snapshot);
+      expect(local.map(({ old, new: next }) => [old, next])).toEqual([
+        ["X-old", "X-entry"],
+        ["", "本文"],
+        ["X-before", "X-phase"],
+        ["X-empty", ""],
+        ["前", "後"],
+      ]);
+      expect(await runImpactReview("e")).toMatchObject({
+        status: "started",
+        changeCount: 5,
+        changeSummary:
+          "要約を変更 / 本文を変更 / [同名] 要約を変更 / [同名] 要約を変更 / [同名] 要約を変更",
+      });
+      const [req, callbacks] = vi.mocked(runPostEffectMulti).mock.calls[0];
+      await callbacks.onDone?.({ run_id: "r", annotation_count: 0 });
+      expect(writes).toHaveLength(1);
+      expect(writes[0].slice(1, 3)).toEqual([
+        '{"aliases":[],"allPhaseIds":["a","b","c"],"contentPlain":"本文","details":[],"name":"項目","phases":[{"contentPlain":null,"details":[],"label":"同名","phaseId":"a","summary":"X-phase"},{"contentPlain":null,"details":[],"label":"同名","phaseId":"c","summary":"後"}],"restrictedPhaseIds":[],"summary":"X-entry","visibilityProvenanceVersion":1}',
+        "c88f60d0",
+      ]);
+      for (const [, , query] of vi.mocked(narrowCandidateScenes).mock.calls) {
+        expect(query).toBe(
+          "項目。X-old。X-entry。本文。X-before。X-phase。X-empty。前。後",
+        );
+      }
+      const payload = JSON.parse(req.scenes[0].codex_payload_json);
+      expect(payload.change_id).toBe("0b36861d");
+      expect(JSON.stringify(req)).not.toContain("X-");
+      expect(payload.changes).toEqual([
+        { ...local[0], old: mark, new: mark },
+        local[1],
+        { ...local[2], old: mark, new: mark },
+        { ...local[3], old: mark },
+        local[4],
+      ]);
+      expect(req.input_hash).toBe(
+        await computeInputHash({
+          model: "m",
+          promptVersion: "impact_review_v1.1",
+          effectType: "impact_review",
+          codex: payload,
+          scene: "場面",
+          scope: "impact:e:0b36861d",
+        }),
+      );
+    },
+  );
+
+  it.each([
+    [summaryDocFromPlain("新"), "新", "f8347aec"],
+    ["新", "新", "f8347aec"],
+    [null, "", "33c1fba0"],
+    ["", "", "33c1fba0"],
+  ] as const)("読める概要の送信文字列: %s", async (stored, text, id) => {
+    arrange(stored, { a: stored });
+    await runImpactReview("e");
+    const [req] = vi.mocked(runPostEffectMulti).mock.calls[0];
+    expect(req.scenes[0].codex_payload_json).toBe(
+      `{"change_id":"${id}","entry_id":"e","entry_name":"項目","entry_type":"character","change_summary":"要約を変更 / [同名] 要約を変更","changes":[{"field":"summary","name":null,"old":"旧","new":"${text}"},{"field":"phase_summary","name":null,"phase":"同名","old":"前","new":"${text}"}]}`,
+    );
+  });
+
+  it("概要の追加では空の旧値に印を付けない", async () => {
+    arrange(
+      unreadable("項目概要"),
+      { a: unreadable("段階概要") },
+      {
+        ...baseline,
+        summary: "",
+        phases: [],
+      },
+    );
+    await runImpactReview("e");
+    const [req] = vi.mocked(runPostEffectMulti).mock.calls[0];
+    expect(JSON.parse(req.scenes[0].codex_payload_json).changes).toEqual([
+      {
+        field: "summary",
+        name: null,
+        old: "",
+        new: "（概要はあるが、読めない）",
+      },
+      {
+        field: "phase_summary",
+        name: null,
+        phase: "同名",
+        old: "",
+        new: "（概要はあるが、読めない）",
+      },
+    ]);
+  });
+
+  it("書き直しと空への変更で旧値の送信上限を保つ", async () => {
+    const prefix = "古".repeat(4000);
+    const old = `${prefix}上限外`;
+    arrange(
+      "新",
+      { a: "" },
+      { ...baseline, summary: old, phases: [phase("a", old)] },
+    );
+    await runImpactReview("e");
+    const [req] = vi.mocked(runPostEffectMulti).mock.calls[0];
+    expect(JSON.parse(req.scenes[0].codex_payload_json).changes).toEqual([
+      { field: "summary", name: null, old: `${prefix}…`, new: "新" },
+      {
+        field: "phase_summary",
+        name: null,
+        phase: "同名",
+        old: `${prefix}…`,
+        new: "",
+      },
+    ]);
+  });
+
+  it("削除した段階の旧値は公開の記録があるものだけを送る", async () => {
+    arrange(
+      "旧",
+      {},
+      {
+        ...baseline,
+        phases: [
+          phase("a", "公開"),
+          phase("b", "未確認"),
+          phase("c", "非公開"),
+        ],
+        visibleDeletedPhaseIds: ["a", "c"],
+        restrictedPhaseIds: ["c"],
+      },
+    );
+    await runImpactReview("e");
+    const [req] = vi.mocked(runPostEffectMulti).mock.calls[0];
+    expect(JSON.parse(req.scenes[0].codex_payload_json).changes).toEqual([
+      {
+        field: "phase_summary",
+        name: null,
+        phase: "同名",
+        old: "公開",
+        new: "",
+      },
+    ]);
+  });
 });
 
 describe("buildCodexSnapshot", () => {
@@ -260,6 +519,8 @@ describe("buildCodexSnapshot", () => {
       },
       contextMode: "mentioned",
       hasRestrictedPhases: true,
+      summaryUnreadable: false,
+      unreadablePhaseSummaryIds: new Set(),
       snapshot: {
         name: "アリス",
         aliases: ["アリー"],

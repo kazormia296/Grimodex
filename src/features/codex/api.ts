@@ -1,3 +1,7 @@
+import type {
+  CodexDeleteResult,
+  DeletedCodexPhase,
+} from "@/../electron/shared/ipcContract";
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import {
@@ -739,7 +743,15 @@ export async function deleteCodexEntry(
   id: string,
   opts?: { writeContext?: CanonicalWriteContext; baseVersion?: number },
 ): Promise<
-  (CanonicalWriteReceipt & { deletedContextMode?: string }) | undefined
+  | (CanonicalWriteReceipt & {
+      deletedEntry?: CodexEntry;
+      deletedPhases?: DeletedCodexPhase[] | "unreadable";
+      deletedStickies?: CodexDeleteResult["deletedStickies"];
+      deletedStickiesUnreadable?: boolean;
+      deletedContextMode?: string;
+      deletedReadings?: string | null;
+    })
+  | undefined
 > {
   const deletionAuthority = tryAcquireChatAnchorDeletionLease();
   if (!deletionAuthority) throw new ChatAnchorDeletionBlockedError();
@@ -750,7 +762,7 @@ export async function deleteCodexEntry(
       const baseVersion = opts?.baseVersion ?? existing?.version;
       if (baseVersion === undefined) return undefined;
       const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
-      const result = await invoke<NativeCodexWriteResult>("codex_delete", {
+      const result = await invoke<CodexDeleteResult>("codex_delete", {
         payload: {
           ...writeContext,
           canonicalPayload: {
@@ -765,9 +777,28 @@ export async function deleteCodexEntry(
       });
       notifyCodexAnchorDeletedIfRegistered(id);
       scheduleImeExportRefresh(projectId);
+      const phases = result.deletedPhases;
       return {
+        deletedPhases:
+          Array.isArray(phases) &&
+          phases.every(
+            (phase) =>
+              phase?.entryId === id &&
+              typeof phase.id === "string" &&
+              (phase.contextModeOverride === null ||
+                typeof phase.contextModeOverride === "string") &&
+              Array.isArray(phase.detailOverrides),
+          )
+            ? phases
+            : ("unreadable" as const),
+        deletedStickies: result.deletedStickies,
+        deletedStickiesUnreadable: result.deletedStickiesUnreadable,
         ...(existing?.version === baseVersion
-          ? { deletedContextMode: existing.contextMode }
+          ? {
+              deletedEntry: existing,
+              deletedContextMode: existing.contextMode,
+              deletedReadings: existing.readings,
+            }
           : {}),
         changeEventUid: result.changeEventUid,
         maintenanceTransactionId: result.maintenanceTransactionId,

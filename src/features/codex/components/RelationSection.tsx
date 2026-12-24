@@ -11,6 +11,7 @@ import {
   setParentRelation,
 } from "../relationApi";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import { extractPlainText } from "../prosemirrorTextExtractor";
 import { findMentionedEntriesAsync } from "../rustMatcher";
 import { getChildrenFromArray } from "../childrenBudget";
@@ -177,51 +178,45 @@ export function RelationSection({ entry }: RelationSectionProps) {
     ) => {
       if (beforeParentId === afterParentId) return;
       if (useGlobalHistoryStore.getState().isReplaying) return;
+      const replay = async (
+        parentId: string | null,
+        expectedParentId: string | null,
+      ) => {
+        try {
+          await setParentRelation(childId, parentId, { expectedParentId });
+        } catch (error) {
+          if (isVersionConflictError(error)) await loadEntries();
+          throw error;
+        }
+        await loadEntries();
+      };
       useGlobalHistoryStore.getState().push({
         kind: "codex",
         label: t("codex.relation.historyParentChange"),
-        async undo() {
-          await setParentRelation(childId, beforeParentId);
-          await loadEntries();
-        },
-        async redo() {
-          await setParentRelation(childId, afterParentId);
-          await loadEntries();
-        },
+        undo: () => replay(beforeParentId, afterParentId),
+        redo: () => replay(afterParentId, beforeParentId),
       });
     },
     [loadEntries, t],
   );
 
-  const handleRemoveParent = useCallback(async () => {
-    const beforeParentId = entry.parentId ?? null;
-    try {
-      await setParentRelation(entry.id, null);
-    } catch (err) {
-      toast.error(t("codex.relation.removeParentFailed"), {
-        description: String(err),
-      });
-      return;
-    }
-    await loadEntries();
-    pushParentChange(entry.id, beforeParentId, null);
-  }, [entry.id, entry.parentId, loadEntries, pushParentChange, t]);
-
-  const handleAddChild = useCallback(
-    async (childEntry: CodexEntry) => {
-      const beforeParentId = childEntry.parentId ?? null;
+  const handleParentChange = useCallback(
+    async (childId: string, parentId: string | null) => {
+      let change;
       try {
-        await setParentRelation(childEntry.id, entry.id);
+        change = await setParentRelation(childId, parentId);
       } catch (err) {
-        toast.error(t("codex.relation.addChildFailed"), {
-          description: String(err),
-        });
+        const message =
+          parentId === null
+            ? t("codex.relation.removeParentFailed")
+            : t("codex.relation.addChildFailed");
+        toast.error(message, { description: String(err) });
         return;
       }
       await loadEntries();
-      pushParentChange(childEntry.id, beforeParentId, entry.id);
+      if (change) pushParentChange(childId, change.previousParentId, parentId);
     },
-    [entry.id, loadEntries, pushParentChange, t],
+    [loadEntries, pushParentChange, t],
   );
 
   const handleDismiss = useCallback(
@@ -259,24 +254,6 @@ export function RelationSection({ entry }: RelationSectionProps) {
     [entry.id, t],
   );
 
-  const handleAddSuggestion = useCallback(
-    async (suggestionId: string) => {
-      const suggestion = allEntries.find((e) => e.id === suggestionId);
-      const beforeParentId = suggestion?.parentId ?? null;
-      try {
-        await setParentRelation(suggestionId, entry.id);
-      } catch (err) {
-        toast.error(t("codex.relation.addChildFailed"), {
-          description: String(err),
-        });
-        return;
-      }
-      await loadEntries();
-      pushParentChange(suggestionId, beforeParentId, entry.id);
-    },
-    [entry.id, allEntries, loadEntries, pushParentChange, t],
-  );
-
   return (
     <div className="space-y-3 border-t border-border pt-3">
       <div>
@@ -297,7 +274,7 @@ export function RelationSection({ entry }: RelationSectionProps) {
             </span>
             <button
               type="button"
-              onClick={handleRemoveParent}
+              onClick={() => void handleParentChange(entry.id, null)}
               title={t("codex.relation.removeParent")}
               className="text-muted-foreground hover:text-destructive"
             >
@@ -334,7 +311,7 @@ export function RelationSection({ entry }: RelationSectionProps) {
         <AddChildInput
           allEntries={allEntries}
           excludedChildIds={excludedChildIds}
-          onAdd={handleAddChild}
+          onAdd={(child) => void handleParentChange(child.id, entry.id)}
         />
       </div>
 
@@ -356,7 +333,7 @@ export function RelationSection({ entry }: RelationSectionProps) {
                 <button
                   type="button"
                   title={t("codex.relation.addAsChild")}
-                  onClick={() => void handleAddSuggestion(s.id)}
+                  onClick={() => void handleParentChange(s.id, entry.id)}
                   className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground"
                 >
                   <Plus className="h-3 w-3" />

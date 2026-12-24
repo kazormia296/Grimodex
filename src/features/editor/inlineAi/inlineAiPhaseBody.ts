@@ -16,6 +16,7 @@ import {
   isCodexContextModeHiddenFromAi,
   isNoteHiddenFromAi,
 } from "@/features/codex/context/codexVisibilityPolicy";
+import type { AiVisibilityUnconfirmedError } from "@/features/codex/context/codexExclusionCheck";
 import {
   findEffectiveOverridePhase,
   resolveApplicablePhases,
@@ -105,11 +106,13 @@ export function assertInlineAiPhaseBodyCanSend(
   }
 }
 
-export async function assertInlineAiPhaseReadable(
+export async function assertInlineAiEntryAndPhaseReadable(
   documentKey: DocumentKey | null | undefined,
 ): Promise<void> {
-  if (documentKey?.kind !== "codex" || documentKey.phaseId === null) return;
+  if (documentKey?.kind !== "codex") return;
+  await assertInlineAiEntryReadable(documentKey.id);
   const { phaseId } = documentKey;
+  if (phaseId === null) return;
   let phase;
   try {
     phase = await getPhase(phaseId);
@@ -147,8 +150,7 @@ export async function assertInlineAiCodexBodyReadable(
     ({ phaseId }) => phaseId,
   );
   const pressed = settlingOf(documentKey.id, documentKey.phaseId, sourceIds);
-  await assertInlineAiEntryReadable(documentKey.id);
-  await assertInlineAiPhaseReadable(documentKey);
+  await assertInlineAiEntryAndPhaseReadable(documentKey);
   await assertInlineAiBodySourcesReadable(carrier);
   const read = settlingOf(documentKey.id, documentKey.phaseId, sourceIds);
   if (unsettledSince(pressed.entry, read.entry)) {
@@ -309,6 +311,20 @@ export class InlineAiPhaseBodyBlockedError extends Error {
   constructor(reason = "Inline AI Phase body cannot be sent") {
     super(reason);
   }
+}
+
+/**
+ * AI に見せてよいかを確かめられなかった停止か。codexExclusionCheck の型の印で見分ける。
+ * 型だけを import するので、このモジュールの実行時の依存は増えない。
+ */
+export function isAiVisibilityUnconfirmed(
+  error: unknown,
+): error is AiVisibilityUnconfirmedError {
+  return (
+    error instanceof Error &&
+    (error as Partial<AiVisibilityUnconfirmedError>).aiVisibilityUnconfirmed ===
+      true
+  );
 }
 
 export async function assertInlineAiNoteCanSend(id: string): Promise<void> {
