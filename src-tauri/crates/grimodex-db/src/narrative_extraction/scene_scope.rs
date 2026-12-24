@@ -507,7 +507,7 @@ pub fn read_chronicle_temporal_inputs(
     conn: &Connection,
     project_id: &str,
 ) -> Result<ChronicleTemporalInputsV1> {
-    use super::project_scope_authority::load_live_project_scope_authority_with_scene_bindings;
+    use super::project_scope_authority::load_chronicle_scene_bindings;
     use crate::chronicle_read::{LIVE_SCENE_FROM, LIVE_SCENE_SELECT};
 
     let mut scenes = conn
@@ -531,12 +531,7 @@ pub fn read_chronicle_temporal_inputs(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut bindings = load_live_project_scope_authority_with_scene_bindings(
-        conn,
-        project_id,
-        &format!("project:scope-authority:{project_id}"),
-    )?
-    .scene_bindings;
+    let mut bindings = load_chronicle_scene_bindings(conn, project_id)?;
     for scene in &mut scenes {
         scene.query_identity = bindings.remove(&scene.scene_id).map(|b| b.query_identity);
     }
@@ -2861,6 +2856,81 @@ mod tests {
         Ok(serde_json::to_value(read_chronicle_temporal_inputs(
             conn, project,
         )?)?)
+    }
+
+    fn seed_tied_scenes(conn: &Connection, in_folder: bool) -> Result<()> {
+        // s1 の後に s0 を追加し、挿入順と ID 順を区別する。
+        conn.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+             VALUES ('s0', 'p1', 'scene', 'First', 'a0')",
+            [],
+        )?;
+        if in_folder {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('f', 'p1', 'folder', 'Folder', 'a0');
+                 UPDATE tree_nodes SET parent_id = 'f' WHERE id IN ('s0', 's1');",
+            )?;
+        }
+        let registry = read_registry_in_tx(conn, "p1")?;
+        let mut binding =
+            persisted_legacy_binding("p1", "s0", scene_updated_at(conn, "p1", "s0")?, &registry)?;
+        binding.compatibility_marker = NarrativeScopeCompatibilityMarkerV1::Explicit;
+        binding.query_identity.timeline =
+            narrative_scene_scope::NarrativeScopeConstraintV1::Unresolved {
+                reason: "author-unset".to_owned(),
+            };
+        binding.source_token = narrative_scene_scope::source_token(&registry, &binding)?;
+        insert_binding_in_tx(conn, &binding)
+    }
+
+    fn check_temporal_ties(in_folder: bool) -> Result<()> {
+        migrated_db().with_conn(|conn| {
+            seed_tied_scenes(conn, in_folder)?;
+            let scenes = read_chronicle_temporal_inputs(conn, "p1")?.scenes;
+            assert_eq!(scenes.len(), 2);
+            assert_ne!(scenes[0].query_identity, scenes[1].query_identity);
+            for (scene, id) in scenes.iter().zip(["s0", "s1"]) {
+                assert_eq!(scene.scene_id, id);
+                let expected = read_narrative_scene_scope(conn, "p1", id)?.binding;
+                assert_eq!(scene.query_identity, Some(expected.query_identity));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn temporal_inputs_order_tied_scenes_by_id_at_root() -> Result<()> {
+        check_temporal_ties(false)
+    }
+
+    #[test]
+    fn temporal_inputs_order_tied_scenes_by_id_in_folder() -> Result<()> {
+        check_temporal_ties(true)
+    }
+
+    #[test]
+    fn project_scope_authority_rejects_tied_scenes() -> Result<()> {
+        use super::super::project_scope_authority::{
+            load_live_project_scope_authority, load_live_project_scope_authority_with_scene_bindings,
+        };
+        for (in_folder, owner) in [(false, "the project root"), (true, "parent 'f'")] {
+            migrated_db().with_conn(|conn| {
+                seed_tied_scenes(conn, in_folder)?;
+                let key = "project:scope-authority:p1";
+                let expected = format!(
+                    "NEX_PROJECT_SCOPE_AUTHORITY_TREE_INVALID: duplicate persisted sortOrder under {owner}"
+                );
+                for result in [
+                    load_live_project_scope_authority(conn, "p1", key).map(|_| ()),
+                    load_live_project_scope_authority_with_scene_bindings(conn, "p1", key).map(|_| ()),
+                ] {
+                    assert_eq!(result.expect_err("duplicate sortOrder").to_string(), expected);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
