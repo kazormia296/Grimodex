@@ -437,7 +437,13 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     });
   });
 
-  it.each(["not-json", "{}", "null"])(
+  it.each([
+    "not-json",
+    "{}",
+    "null",
+    '[{"content":[{"text":"\\ud83d"}]}]',
+    "[1e999]",
+  ])(
     "未配置ビート %s は控えに保持し、取り消しには残りの列を渡して記録する",
     async (unplacedBeatsDoc) => {
       const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});

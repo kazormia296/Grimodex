@@ -1,3 +1,4 @@
+import { refusedBySerdeJson } from "@/lib/serdeJson";
 import { create } from "zustand";
 import { shallow } from "zustand/shallow";
 import { toast } from "sonner";
@@ -1077,6 +1078,14 @@ async function persistChronicleDate(
   await write;
 }
 
+/** Native が読める配列だけを取り消しに渡す (読めない値は作成ごと断られる)。 */
+function isRestorableBeats(doc: unknown): boolean {
+  return (
+    unplacedBeatCount(doc) !== null &&
+    !refusedBySerdeJson(JSON.parse(doc as string), 1)
+  );
+}
+
 export const useTreeStore = create<TreeState>()((set, get) => ({
   nodes: [],
   scenes: [],
@@ -1674,7 +1683,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         const restoreState = snapshot && { ...snapshot.restoreState };
         if (
           restoreState?.unplacedBeatsDoc !== undefined &&
-          unplacedBeatCount(restoreState.unplacedBeatsDoc) === null
+          !isRestorableBeats(restoreState.unplacedBeatsDoc)
         ) {
           delete restoreState.unplacedBeatsDoc;
           debugLog.warn("tree", "undo unplaced beats not restorable", node.id);
