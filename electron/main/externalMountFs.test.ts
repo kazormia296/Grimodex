@@ -189,7 +189,22 @@ describe("resolveUnderRoot", () => {
   it("存在しないパスは解決失敗（write は既存ファイルのみ成立の契約）", async () => {
     const root = tempDir("resolve-missing");
     await expect(resolveUnderRoot(root, "nope.md")).rejects.toThrow(
-      /failed to resolve/,
+      /^ENOENT: failed to resolve external path$/,
+    );
+  });
+
+  it("登録先やリンクを確認できない時は不在と区別する", async () => {
+    const root = tempDir("resolve-unknown");
+    await expect(
+      resolveUnderRoot(path.join(root, "offline"), "a.md"),
+    ).rejects.toThrow(/^failed to resolve /);
+    try {
+      symlinkSync(path.join(root, "target"), path.join(root, "link.md"));
+    } catch {
+      return;
+    }
+    await expect(resolveUnderRoot(root, "link.md")).rejects.toThrow(
+      /^failed to resolve /,
     );
   });
 });
@@ -444,6 +459,19 @@ describe("scanRoot", () => {
     expect(intro?.contentHash).toBe(contentHash("# Intro\n"));
   });
 
+  it("読込上限を超えるファイルも個別に存在を確認できる", async () => {
+    const dir = tempDir("scan-limit");
+    const fd = openSync(path.join(dir, "large.md"), "w");
+    ftruncateSync(fd, MAX_TEXT_FILE_BYTES + 1);
+    closeSync(fd);
+    writeFileSync(path.join(dir, "small.md"), "ok");
+    const scan = await scanRoot(dir);
+    expect(scan.files.map((file) => file.relPath)).toEqual(["small.md"]);
+    const file = await resolveUnderRoot(dir, "large.md");
+    await expect(fileMtimeIso(file)).resolves.toEqual(expect.any(String));
+    await expect(readTextFile(file)).rejects.toThrow(/too large/);
+  });
+
   it("非 .md を除外", async () => {
     const dir = tempDir("scan-ext");
     writeFileSync(path.join(dir, "keep.md"), "a");
@@ -474,22 +502,17 @@ describe("scanRoot", () => {
     expect(result.dirs.length).toBe(0);
   });
 
-  it(
-    "深さ上限で reject（Rust scan_errors_when_depth_exceeded）",
-    async () => {
-      const dir = tempDir("scan-depth");
-      let nested = dir;
-      for (let i = 0; i <= MAX_SCAN_DEPTH; i += 1) {
-        nested = path.join(nested, `level-${i}`);
-        mkdirSync(nested);
-      }
-      writeFileSync(path.join(nested, "deep.md"), "deep");
-      await expect(scanRoot(dir)).rejects.toThrow(/scan depth exceeded/);
-    },
-    // Windows hosted runners occasionally need more than Vitest's 5s default
-    // for creating and walking the 65-directory boundary fixture.
-    15_000,
-  );
+  // Windows の CI では深いディレクトリの作成と走査に 5 秒以上かかることがある。
+  it("深さ上限で reject（Rust scan_errors_when_depth_exceeded）", async () => {
+    const dir = tempDir("scan-depth");
+    let nested = dir;
+    for (let i = 0; i <= MAX_SCAN_DEPTH; i += 1) {
+      nested = path.join(nested, `level-${i}`);
+      mkdirSync(nested);
+    }
+    writeFileSync(path.join(nested, "deep.md"), "deep");
+    await expect(scanRoot(dir)).rejects.toThrow(/scan depth exceeded/);
+  }, 15_000);
 });
 
 describe("rejectUnsafeMountPath (PIO-1)", () => {

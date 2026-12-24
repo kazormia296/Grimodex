@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import type { TreeNodeLite } from "@/features/tree/api";
 
 const {
@@ -184,7 +186,7 @@ import {
   hashForDiskContent,
   hashForNodeContent,
   initializeExternalMounts,
-  purgeExpiredArchives,
+  removeExternalMount,
   resolveReloadConflict,
   settleExternalMountMutationsForSourceUris,
   _resetMountAuthorityForTests,
@@ -965,9 +967,17 @@ describe("handleFileEvent snapshot barriers", () => {
         nodeType: "folder",
         sourceUri: buildMountFolderUri("root-1"),
       }),
+      node({
+        id: "chapter",
+        nodeType: "folder",
+        sourceUri: buildSourceUri("root-1", "chapter"),
+        parentId: "mount-folder",
+      }),
       node({ id: "scene-selected", sourceUri: selectedUri }),
       node({ id: "scene-old", sourceUri: oldUri }),
     ]);
+    mockGetExternalFileMtime.mockRejectedValueOnce(absentPath);
+    mockReadExternalFile.mockRejectedValueOnce(absentPath);
     mockLoadSceneContent.mockResolvedValueOnce(movedContent);
     mockLoadSceneContents.mockResolvedValue(
       new Map([["scene-old", movedContent]]),
@@ -1213,6 +1223,20 @@ describe("読み直した結び付けの場面で打った後の、外の変更"
   });
 });
 
+const absentPath = new Error("ENOENT: failed to resolve external path");
+
+function scanFiles(...paths: string[]) {
+  return {
+    dirs: [],
+    files: paths.map((relPath) => ({
+      relPath,
+      content: "Hello.\n",
+      mtime: "2026-05-24T12:00:00.000Z",
+      contentHash: "hash",
+    })),
+  };
+}
+
 describe("handleFileEvent removed deferral", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1234,6 +1258,19 @@ describe("handleFileEvent removed deferral", () => {
       JSON.stringify(markdownToPmJson("Hello.\n")),
     );
   });
+
+  function singleRemoval() {
+    mockListAllNodes.mockResolvedValue([
+      node({
+        id: "scene-1",
+        sourceUri: buildSourceUri("root-1", "chapter/01.md"),
+      }),
+      node({ id: "scene-2", sourceUri: buildSourceUri("root-1", "02.md") }),
+    ]);
+    mockScanMount.mockResolvedValueOnce(scanFiles("02.md"));
+    mockGetExternalFileMtime.mockRejectedValueOnce(absentPath);
+    mockReadExternalFile.mockRejectedValueOnce(absentPath);
+  }
 
   it("does not archive immediately on removed; cancels when changed follows", async () => {
     vi.useFakeTimers();
@@ -1325,6 +1362,7 @@ describe("handleFileEvent removed deferral", () => {
 
   it("serializes a re-add behind an archive task whose timer already fired", async () => {
     vi.useFakeTimers();
+    singleRemoval();
     let releaseArchive!: () => void;
     mockUpdateNode.mockImplementationOnce(async (_id, patch) => {
       if (patch.archivedAt) {
@@ -1364,16 +1402,17 @@ describe("handleFileEvent removed deferral", () => {
       kind: "added",
     });
     await Promise.resolve();
-    expect(mockScanMount).not.toHaveBeenCalled();
+    expect(mockScanMount).toHaveBeenCalledOnce();
 
     releaseArchive();
     await added;
-    expect(mockScanMount).toHaveBeenCalledOnce();
+    expect(mockScanMount).toHaveBeenCalledTimes(2);
     vi.useRealTimers();
   });
 
   it("archives after RENAME_WINDOW_MS elapses with no follow-up event", async () => {
     vi.useFakeTimers();
+    singleRemoval();
 
     await handleFileEvent({
       rootId: "root-1",
@@ -1736,7 +1775,9 @@ describe("initializeExternalMounts", () => {
   it("archives external folders that disappeared from the latest directory scan", async () => {
     const root = { id: "root-1", path: "/mnt", label: "M" };
     mockGetProjectSetting.mockResolvedValue(JSON.stringify([root]));
-    mockScanMount.mockResolvedValue({ dirs: [], files: [] });
+    mockRegisterMount.mockResolvedValue(scanFiles());
+    mockGetExternalFileMtime.mockRejectedValueOnce(absentPath);
+    mockReadExternalFile.mockRejectedValueOnce(absentPath);
     mockListAllNodes.mockResolvedValue([
       node({
         id: "mount-folder",
@@ -1783,16 +1824,11 @@ describe("initializeExternalMounts", () => {
     );
   });
 
-  it("purges only the targeted expired archive IDs", async () => {
-    mockListExpiredArchivedNodeIds.mockResolvedValue([
-      "expired-1",
-      "expired-2",
-    ]);
-
-    await expect(purgeExpiredArchives("p1")).resolves.toBe(2);
-
+  it("登録先がない時は保管分を維持する", async () => {
+    mockListExpiredArchivedNodeIds.mockResolvedValue(["expired-1"]);
+    await initializeExternalMounts();
     expect(mockListAllNodes).not.toHaveBeenCalled();
-    expect(mockDeleteNode.mock.calls).toEqual([["expired-1"], ["expired-2"]]);
+    expect(mockDeleteNode).not.toHaveBeenCalled();
   });
 
   it("restores tabs only after the scoped tree hydration succeeds", async () => {
@@ -2587,5 +2623,335 @@ describe("再走査の本文の取り込み", () => {
           buildSourceUri(rootId, "chapter/02.md"),
       ),
     ).toBe(true);
+  });
+});
+
+describe("外部フォルダの照合と解除", () => {
+  const root = { id: "r", path: "/mnt", label: "M" };
+  const folder = node({
+    id: "mount",
+    nodeType: "folder",
+    sourceUri: buildMountFolderUri(root.id),
+  });
+  const archivedAt = "2000-01-01T00:00:00.000Z";
+  const scene = (id: string) =>
+    node({
+      id,
+      parentId: folder.id,
+      sourceUri: buildSourceUri(root.id, `${id}.md`),
+    });
+  const expired = { ...scene("old"), archivedAt };
+  const body = JSON.stringify(markdownToPmJson("Hello.\n"));
+  const documentKey = { kind: "tree", id: "a", storage: "file" } as const;
+  const archives = () =>
+    mockUpdateNode.mock.calls
+      .filter(([, patch]) => patch.archivedAt)
+      .map(([id]) => id);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    _resetWriteBackTimers();
+    useEditorSessionStore.getState().resetForProject();
+    useExternalRootStore.setState({
+      roots: [],
+      mutedWrites: [],
+      conflicts: [],
+    });
+    mockGetProjectSetting.mockResolvedValue(JSON.stringify([root]));
+    mockListAllNodes.mockResolvedValue([
+      folder,
+      scene("a"),
+      scene("b"),
+      expired,
+    ]);
+    mockListExpiredArchivedNodeIds.mockResolvedValue([expired.id]);
+    mockRegisterMount.mockResolvedValue(scanFiles("a.md", "b.md"));
+    mockScanMount.mockResolvedValue(scanFiles("a.md", "b.md", "old.md"));
+    mockLoadSceneContents.mockResolvedValue(
+      new Map(["a", "b", "c", "d", "old"].map((id) => [id, body])),
+    );
+    mockLoadSceneContent.mockResolvedValue(body);
+    mockGetExternalFileMtime.mockRejectedValue(absentPath);
+    mockReadExternalFile.mockRejectedValue(absentPath);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    _resetWriteBackTimers();
+    discardAutoSavesForDocument(documentKey);
+  });
+
+  it("30 日超でも今回の走査にある場面を同じ ID で表示する", async () => {
+    mockRegisterMount.mockResolvedValue(scanFiles("a.md", "b.md", "old.md"));
+    await initializeExternalMounts();
+    expect(mockUpdateNode).toHaveBeenCalledWith(
+      "old",
+      expect.objectContaining({ archivedAt: null }),
+    );
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+  });
+
+  it("照合した登録先で不在を確認した期限対象だけを整理する", async () => {
+    const another = { ...root, id: "other", path: "/other" };
+    mockGetProjectSetting.mockResolvedValue(JSON.stringify([root, another]));
+    mockRegisterMount
+      .mockResolvedValueOnce(scanFiles("a.md", "b.md"))
+      .mockRejectedValueOnce(new Error("offline"));
+    mockListAllNodes.mockResolvedValue([
+      folder,
+      scene("a"),
+      scene("b"),
+      expired,
+      { ...scene("second"), archivedAt },
+      { ...scene("recent"), archivedAt: new Date().toISOString() },
+      {
+        ...scene("offline"),
+        sourceUri: buildSourceUri(another.id, "offline.md"),
+        archivedAt,
+      },
+    ]);
+    mockListExpiredArchivedNodeIds.mockResolvedValue([
+      "old",
+      "second",
+      "offline",
+    ]);
+    await initializeExternalMounts();
+    expect(mockDeleteNode.mock.calls.map(([id]) => id)).toEqual([
+      "old",
+      "second",
+    ]);
+    expect(
+      mockListExpiredArchivedNodeIds.mock.invocationCallOrder[0],
+    ).toBeGreaterThan(mockUpdateNode.mock.invocationCallOrder.at(-1)!);
+  });
+
+  it("照合の途中で処理が止まった登録先の保管分は維持する", async () => {
+    mockLoadSceneContents.mockRejectedValueOnce(new Error("busy"));
+    await initializeExternalMounts();
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { visible: [], previous: ["a"] },
+    { visible: ["a.md", "b.md"], previous: ["a", "b", "c", "d"] },
+    { visible: ["a.md", "b.md"], previous: ["a", "b", "c", "c"] },
+  ])(
+    "走査結果が少ない時は全件を維持する $visible",
+    async ({ visible, previous }) => {
+      mockListAllNodes.mockResolvedValue([
+        folder,
+        ...previous.map((name, index) => ({
+          ...scene(name),
+          id: `scene-${index}`,
+        })),
+        expired,
+        node({
+          id: "dir",
+          nodeType: "folder",
+          sourceUri: buildSourceUri(root.id, "dir"),
+        }),
+      ]);
+      mockRegisterMount.mockResolvedValue(scanFiles(...visible));
+      await initializeExternalMounts();
+      expect(archives()).toEqual([]);
+      expect(mockDeleteNode).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["mtime", "read", "unknown"])(
+    "個別確認が %s の場面を保ち、他の場面を同期する",
+    async (probe) => {
+      mockRegisterMount.mockResolvedValue(scanFiles("a.md"));
+      if (probe === "mtime")
+        mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
+      if (probe === "read") mockReadExternalFile.mockResolvedValue("");
+      if (probe === "unknown")
+        mockGetExternalFileMtime.mockRejectedValue(
+          new Error("failed to resolve ENOENT.md"),
+        );
+      await initializeExternalMounts();
+      expect(archives()).toEqual([]);
+      expect(mockDeleteNode).not.toHaveBeenCalled();
+      expect(mockUpdateNode).toHaveBeenCalledWith(
+        "a",
+        expect.objectContaining({ sourceMtime: expect.any(String) }),
+      );
+    },
+  );
+
+  it("不在が 1 件ならその場面を保管する", async () => {
+    mockRegisterMount.mockResolvedValue(scanFiles("a.md"));
+    await initializeExternalMounts();
+    expect(archives()).toEqual(["b"]);
+    expect(mockDeleteNode).toHaveBeenCalledWith("old");
+  });
+
+  it("子がある保管フォルダをまとめて整理しない", async () => {
+    const dir = node({
+      id: "dir",
+      nodeType: "folder",
+      sourceUri: buildSourceUri(root.id, "dir"),
+      archivedAt,
+    });
+    mockListAllNodes.mockResolvedValue([
+      folder,
+      scene("a"),
+      scene("b"),
+      dir,
+      {
+        ...expired,
+        parentId: dir.id,
+        sourceUri: buildSourceUri(root.id, "dir/old.md"),
+      },
+    ]);
+    mockListExpiredArchivedNodeIds.mockResolvedValue([dir.id]);
+    await initializeExternalMounts();
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { visible: [], removed: ["a"] },
+    { visible: ["a.md", "b.md"], removed: ["c", "d"] },
+    { visible: ["a.md", "b.md", "c.md"], removed: ["d"], unreadable: true },
+  ])(
+    "通知を待った後に再確認する $visible",
+    async ({ visible, removed, unreadable }) => {
+      vi.useFakeTimers();
+      useExternalRootStore.setState({ roots: [root] });
+      mockListAllNodes.mockResolvedValue([
+        folder,
+        scene("a"),
+        scene("b"),
+        scene("c"),
+        scene("d"),
+      ]);
+      mockScanMount
+        .mockResolvedValueOnce(scanFiles(...visible))
+        .mockResolvedValue(scanFiles("a.md", "b.md", "c.md"));
+      if (unreadable)
+        mockGetExternalFileMtime.mockRejectedValue(new Error("EACCES"));
+      for (const id of removed) {
+        await handleFileEvent({
+          kind: "removed",
+          rootId: root.id,
+          relPath: `${id}.md`,
+        });
+      }
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(archives()).toEqual([]);
+      expect(mockScanMount).toHaveBeenCalledOnce();
+    },
+  );
+
+  function expectStillMounted() {
+    expect(mockUnregisterMount).not.toHaveBeenCalled();
+    expect(mockSetProjectSetting).not.toHaveBeenCalled();
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+    expect(useExternalRootStore.getState().roots).toEqual([root]);
+    expect(toast.error).toHaveBeenCalledWith(
+      i18next.t("externalMount.toast.reconcileFailed", { label: root.label }),
+    );
+  }
+
+  it.each(["unreadable", "different"])(
+    "予約がなくても本文の一致を確認できない時は監視を維持する (%s)",
+    async (reason) => {
+      useExternalRootStore.setState({ roots: [root] });
+      const scan = scanFiles("b.md", "old.md");
+      if (reason === "different") {
+        scan.files.push({ ...scanFiles("a.md").files[0], content: "Other.\n" });
+      }
+      mockScanMount.mockResolvedValue(scan);
+      await removeExternalMount(root.id);
+      expectStillMounted();
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("書き出し中に加わった場面の保存も確認してから解除する", async () => {
+    useExternalRootStore.setState({ roots: [root] });
+    scheduleWriteBack("a", buildSourceUri(root.id, "a.md"), body);
+    mockWriteExternalFile.mockImplementationOnce(async () => {
+      mockListAllNodes.mockResolvedValue([
+        folder,
+        scene("a"),
+        scene("b"),
+        scene("c"),
+        expired,
+      ]);
+      scheduleWriteBack("c", buildSourceUri(root.id, "c.md"), body);
+    });
+    await removeExternalMount(root.id);
+    expectStillMounted();
+  });
+
+  it("Markdown に書けない時は監視と場面を維持する", async () => {
+    useExternalRootStore.setState({ roots: [root] });
+    scheduleWriteBack("a", buildSourceUri(root.id, "a.md"), body);
+    mockWriteExternalFile.mockRejectedValueOnce(new Error("busy"));
+    await removeExternalMount(root.id);
+    expectStillMounted();
+  });
+
+  it("未回答の競合があれば監視と場面を維持する", async () => {
+    useExternalRootStore.setState({ roots: [root] });
+    useExternalRootStore.getState().enqueueConflict({
+      sceneId: "a",
+      rootId: root.id,
+      relPath: "a.md",
+      incomingContent: "",
+      incomingMtime: "",
+    });
+    await removeExternalMount(root.id);
+    expectStillMounted();
+  });
+
+  it("自動保存が完了しない時は監視と場面を維持する", async () => {
+    useExternalRootStore.setState({ roots: [root] });
+    const hook = renderHook(() =>
+      useAutoSave(
+        async () => {
+          throw new Error("busy");
+        },
+        5000,
+        { documentKey: () => documentKey },
+      ),
+    );
+    act(() => {
+      hook.result.current.schedule();
+    });
+    await removeExternalMount(root.id);
+    expectStillMounted();
+  });
+
+  it("対象の自動保存を Markdown まで流してから監視を解除する", async () => {
+    mockListExpiredArchivedNodeIds.mockResolvedValue([]);
+    await initializeExternalMounts();
+    const hook = renderHook(() =>
+      useAutoSave(
+        async () => {
+          scheduleWriteBack("a", buildSourceUri(root.id, "a.md"), body);
+        },
+        5000,
+        { documentKey: () => documentKey },
+      ),
+    );
+    act(() => {
+      hook.result.current.schedule();
+    });
+    scheduleWriteBack("other", buildSourceUri("elsewhere", "other.md"), body);
+    await removeExternalMount(root.id);
+    expect(mockWriteExternalFile).toHaveBeenCalledExactlyOnceWith(
+      root.id,
+      "a.md",
+      pmJsonToMarkdown(body),
+    );
+    expect(mockWriteExternalFile.mock.invocationCallOrder[0]).toBeLessThan(
+      mockUnregisterMount.mock.invocationCallOrder[0]!,
+    );
+    expect(mockDeleteNode).toHaveBeenCalledWith("a");
+    expect(useExternalRootStore.getState().roots).toEqual([]);
+    expect(isExclusiveDocumentLeaseActive(documentKey)).toBe(false);
   });
 });
