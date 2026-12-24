@@ -10,10 +10,16 @@ import {
   type AgentAuthorshipSpanInput,
 } from "./authorshipSpans";
 import { markCodexContentAsAi } from "./codex";
-import { pushCommittedWriteHistory } from "./committedWriteHistory";
+import {
+  discardCommittedWriteHistory,
+  pushCommittedWriteHistory,
+} from "./committedWriteHistory";
 import { snippetStickyKeys } from "@/features/editor/stickies/ownerStickyMemory";
 import { getSnippet, type Snippet } from "@/features/snippets/api";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  useGlobalHistoryStore,
+  type HistoryCommand,
+} from "@/store/globalHistoryStore";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -61,8 +67,8 @@ export async function projectSnippetWrite(
   authority?: MutationAuthority,
 ): Promise<Snippet | undefined> {
   if (isCurrent && !isCurrent()) return;
-  const registerUndo = () => {
-    pushCommittedWriteHistory(
+  const registerUndo = (): HistoryCommand | undefined => {
+    return pushCommittedWriteHistory(
       projectId,
       {
         kind: "snippets",
@@ -78,7 +84,16 @@ export async function projectSnippetWrite(
     );
   };
   // The verified Native journal remains undoable even if this view cannot refresh.
-  if (isCurrent) registerUndo();
+  // AI 経路は、書込みの応答の直後（一覧の読みより前）に積む。作品が変わった後には積まない。
+  let recorded: HistoryCommand | undefined;
+  if (isCurrent) {
+    registerUndo();
+  } else if (!authority || isCurrentMutationAuthority(authority)) {
+    // 再生中（isReplaying）は積まない。master の判定を、積む時点で行う。
+    if (!useGlobalHistoryStore.getState().isReplaying) {
+      recorded = registerUndo();
+    }
+  }
   await useSnippetStore
     .getState()
     .loadEntries(
@@ -90,17 +105,25 @@ export async function projectSnippetWrite(
       .getState()
       .entries.find((item) => item.id === entityId);
   }
-  const replaying = useGlobalHistoryStore.getState().isReplaying;
-  if (authority && !isCurrentMutationAuthority(authority)) return;
+  if (authority && !isCurrentMutationAuthority(authority)) {
+    discardCommittedWriteHistory(recorded);
+    return;
+  }
   let entry: Snippet | undefined;
   try {
     entry = await getSnippet(projectId, entityId);
-    if (!entry) return;
+    if (!entry) {
+      // 行が無いと確かめた時は、読みの前に積んだ段だけを外す。
+      discardCommittedWriteHistory(recorded);
+      return;
+    }
   } catch {
-    // 読みの失敗時も確定した記録を使う。
+    // 読みの失敗時も確定した記録を残す。
   }
-  if (authority && !isCurrentMutationAuthority(authority)) return;
-  if (!replaying) registerUndo();
+  if (authority && !isCurrentMutationAuthority(authority)) {
+    discardCommittedWriteHistory(recorded);
+    return;
+  }
   return entry;
 }
 

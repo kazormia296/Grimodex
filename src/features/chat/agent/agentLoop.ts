@@ -54,7 +54,8 @@ export interface AgentLoopOptions {
     authorization?: AgentToolAuthorization,
   ) => Promise<ToolResult>;
   onProgress: (progress: AgentLoopProgress) => void;
-  onToolComplete?: (record: ToolCallRecord) => void;
+  onToolComplete?: (record: ToolCallRecord, afterStop?: boolean) => void;
+  keepsAfterStop?: (toolName: string) => boolean;
   onCheckpoint?: (cut: AgentLoopCut) => void;
   resume?: AgentLoopResume;
   onTextChunk: (text: string) => void;
@@ -354,26 +355,37 @@ export async function runAgentLoop(
         unbind();
       }
 
+      const recordTool = () => {
+        totalTokens += toolRes.tokensUsed;
+        const record: ToolCallRecord = {
+          name: toolRes.name,
+          params: tu.input,
+          resultSummary: toolRes.summary,
+          tokensUsed: toolRes.tokensUsed,
+          ...(toolRes.undoId ? { undoId: toolRes.undoId } : {}),
+          ...(toolRes.settingProposal && !toolRes.error
+            ? { settingProposal: toolRes.settingProposal }
+            : {}),
+        };
+        toolCallRecords.push(record);
+        return record;
+      };
+
       // ツール実行中に Stop / セッション切替が入った場合は、tool_result を
       // 積まずに即終了する（積むと次ターンの sendToLLM が再発火し暴走する）。
       if (options.shouldAbort?.()) {
+        if (
+          toolRes.error === undefined &&
+          options.keepsAfterStop?.(tu.name) === true
+        ) {
+          const record = recordTool();
+          onToolComplete?.(record, true);
+        }
         aborted = true;
         return result(textContent, currentThinkingBlocks);
       }
 
-      totalTokens += toolRes.tokensUsed;
-
-      const record: ToolCallRecord = {
-        name: toolRes.name,
-        params: tu.input,
-        resultSummary: toolRes.summary,
-        tokensUsed: toolRes.tokensUsed,
-        ...(toolRes.undoId ? { undoId: toolRes.undoId } : {}),
-        ...(toolRes.settingProposal && !toolRes.error
-          ? { settingProposal: toolRes.settingProposal }
-          : {}),
-      };
-      toolCallRecords.push(record);
+      const record = recordTool();
       onToolComplete?.(record);
 
       addToolResult(toolRes);

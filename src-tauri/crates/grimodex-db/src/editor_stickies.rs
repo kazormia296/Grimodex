@@ -287,7 +287,7 @@ fn validate_patch(patch: &Patch) -> Result<()> {
     Ok(())
 }
 
-fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
+pub(crate) fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         id: row.get("id")?,
         project_id: row.get("project_id")?,

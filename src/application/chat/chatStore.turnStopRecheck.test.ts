@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/features/chat/chatStore";
+import { visibleChatRows } from "@/features/chat/chatMessageRows";
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -422,6 +424,258 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
         } as never),
     ],
   ];
+
+  describe("実行中に停止してから結果が返る回", { timeout: 30000 }, () => {
+    async function stopDuringTool(
+      names: string[],
+      text: string,
+      cause: ChatStopCause = "author_stop",
+      change?: () => void,
+      errors: Partial<Record<number, string>> = {},
+    ) {
+      const tools = names.map((name, i) => ({
+        type: "tool_use",
+        name,
+        id: `call-${i}`,
+        input: {},
+      }));
+      m.send
+        .mockReset()
+        .mockResolvedValue({ blocks: [], stopReason: "end_turn" })
+        .mockImplementationOnce(
+          async (_messages, _tools, { chatMessageId, executionId }) => ({
+            blocks: [
+              ...(text ? [{ type: "text", content: text }] : []),
+              ...tools,
+            ],
+            stopReason: "tool_use",
+            agentAuthorityCapabilities: Object.fromEntries(
+              tools.map(({ id }) => [
+                id,
+                {
+                  capability: "cap",
+                  executionId,
+                  chatMessageId,
+                  mainOwnedProvenanceId: "source",
+                },
+              ]),
+            ),
+          }),
+        );
+      m.tool.mockReset().mockImplementation(async (name, toolCallId) => {
+        if (toolCallId === tools.at(-1)!.id) {
+          // 本文ありの回は描画フレームで本文が反映されてから停止する。
+          if (text) {
+            await vi.waitFor(
+              () => {
+                expect(useChatStore.getState().messages.at(-1)?.content).toBe(
+                  text,
+                );
+              },
+              { timeout: process.env.CI ? 5000 : 1000 },
+            );
+          }
+          useChatStore.getState().stopGeneration(cause);
+          change?.();
+        }
+        const error = errors[Number(toolCallId.slice("call-".length))];
+        return {
+          name,
+          toolCallId,
+          content: null,
+          summary: error ?? "成功",
+          tokensUsed: 5,
+          error,
+        };
+      });
+      await useChatStore.getState().sendMessage("依頼");
+      expect(m.tool.mock.calls.map(([name]) => name)).toEqual(names);
+      expect(m.send).toHaveBeenCalledOnce();
+      const { runAgentLoop } = await import("@/features/chat/agent/agentLoop");
+      const loop = await vi.mocked(runAgentLoop).mock.results.at(-1)!.value;
+      expect(loop.stoppedReason).toBe("aborted");
+      const saved = await Promise.all(
+        m.save.mock.results.map(({ value }) => value),
+      );
+      const user = saved.find((message) => message.role === "user");
+      const assistants = saved.filter(
+        (message) => message.role === "assistant",
+      );
+      const assistant = assistants.at(-1);
+      return {
+        loop,
+        user,
+        assistants,
+        assistant,
+        metadata: JSON.parse(assistant?.metadata ?? "{}"),
+      };
+    }
+
+    it.each([false, true])(
+      "本文ありの作者停止で成功を保存する（通知=%s）",
+      async (notify) => {
+        m.notify = notify;
+        const { assistant, metadata, loop } = await stopDuringTool(
+          ["update_event"],
+          "応答",
+        );
+        expect(assistant.content).toBe("応答");
+        expect(metadata).toMatchObject({
+          stopped: true,
+          tool_calls: [{ name: "update_event", resultSummary: "成功" }],
+        });
+        expect(metadata.tool_calls).toEqual(loop.toolCallRecords);
+      },
+    );
+
+    it.each([
+      [false, "create_codex_entry"],
+      [true, "create_codex_entry"],
+      [false, "create_snippet"],
+      [true, "create_snippet"],
+    ] as const)(
+      "本文なしの予約行を開き直せる（通知=%s、%s）",
+      async (notify, name) => {
+        m.notify = notify;
+        const { user, assistant, metadata } = await stopDuringTool([name], "");
+        expect(user.content).toBe("依頼");
+        expect(assistant.content).toBe("");
+        expect(metadata).toMatchObject({
+          stopped: true,
+          tool_calls: [{ name, resultSummary: "成功" }],
+        });
+        expect(visibleChatRows([user, assistant], false)).toEqual([
+          user,
+          assistant,
+        ]);
+      },
+    );
+
+    it("本文も予約もない構成変更では保存するのは依頼だけ", async () => {
+      const { user, assistants, loop } = await stopDuringTool(
+        ["apply_ai_tree_plan"],
+        "",
+      );
+      expect(user.content).toBe("依頼");
+      expect(assistants).toHaveLength(0);
+      expect(loop.toolCallRecords).toMatchObject([
+        { name: "apply_ai_tree_plan" },
+      ]);
+      expect(
+        JSON.parse(useChatStore.getState().messages.at(-1)!.metadata!)
+          .tool_calls,
+      ).toEqual(loop.toolCallRecords);
+    });
+
+    it.each([
+      ["run_app_command", "author_stop"],
+      ["update_event", "project_switch"],
+      ["update_event", "workspace_switch"],
+      ["update_event", "window_close"],
+    ] as const)("対象外の停止後は記録しない（%s、%s）", async (name, cause) => {
+      const { loop, metadata } = await stopDuringTool([name], "応答", cause);
+      expect(loop.toolCallRecords).toEqual([]);
+      expect(metadata.tool_calls).toEqual([]);
+    });
+
+    for (const [name, text] of [
+      ["update_event", "応答"],
+      ["create_codex_entry", ""],
+    ] as const) {
+      it.each(changes)(
+        `作者停止の後に%s: ${name} を記録しない`,
+        async (_label, change) => {
+          const { loop, assistants, metadata } = await stopDuringTool(
+            [name],
+            text,
+            "author_stop",
+            change,
+          );
+          expect(loop.toolCallRecords).toEqual([]);
+          if (assistants.length) expect(metadata.tool_calls ?? []).toEqual([]);
+        },
+      );
+    }
+
+    it.each([
+      [false, ""],
+      [true, ""],
+      [false, "応答"],
+      [true, "応答"],
+    ] as const)(
+      "混在する成功を予約行に保存する（通知=%s、本文=%s）",
+      async (notify, text) => {
+        m.notify = notify;
+        const names = ["create_codex_entry", "update_event"];
+        const { loop, metadata } = await stopDuringTool(names, text);
+        expect(loop.toolCallRecords).toMatchObject(
+          names.map((name) => ({ name })),
+        );
+        expect(
+          JSON.parse(useChatStore.getState().messages.at(-1)!.metadata!)
+            .tool_calls,
+        ).toEqual(loop.toolCallRecords);
+        expect(metadata.tool_calls).toEqual(
+          text ? loop.toolCallRecords : loop.toolCallRecords.slice(0, 1),
+        );
+      },
+    );
+
+    it.each([false, true])(
+      "本文なしの予約行は停止前の作成失敗を残し、停止後の出典の成功を足す（通知=%s）",
+      async (notify) => {
+        m.notify = notify;
+        const { metadata } = await stopDuringTool(
+          ["create_codex_entry", "create_snippet"],
+          "",
+          "author_stop",
+          undefined,
+          { 0: "失敗" },
+        );
+        expect(metadata.tool_calls).toMatchObject([
+          { name: "create_codex_entry", resultSummary: "失敗" },
+          { name: "create_snippet", resultSummary: "成功" },
+        ]);
+      },
+    );
+
+    // 停止の前に終わった道具（読み取り・失敗・成功）は、基点と同じく本文なしの予約行に残る。
+    // 停止の後に足すのは、出典の道具の成功だけ。
+    it.each([
+      ["create_snippet", false, [["create_snippet", "成功"]]],
+      ["create_snippet", true, []],
+      ["update_event", false, []],
+      ["list_events", false, []],
+    ] as const)(
+      "本文なしの作者停止は停止前の道具を残し、停止後は出典の成功だけを足す（最後=%s、失敗=%s）",
+      async (last, failing, added) => {
+        const { assistant, metadata, loop } = await stopDuringTool(
+          ["list_events", "create_codex_entry", "update_event", last],
+          "",
+          "author_stop",
+          undefined,
+          { 1: "失敗", ...(failing ? { 3: "失敗" } : {}) },
+        );
+        expect(assistant?.content).toBe("");
+        expect(metadata.tool_calls.slice(0, 3)).toEqual(
+          loop.toolCallRecords.slice(0, 3),
+        );
+        expect(
+          metadata.tool_calls.map(
+            (record: { name: string; resultSummary: string }) => [
+              record.name,
+              record.resultSummary,
+            ],
+          ),
+        ).toEqual([
+          ["list_events", "成功"],
+          ["create_codex_entry", "失敗"],
+          ["update_event", "成功"],
+          ...added,
+        ]);
+      },
+    );
+  });
 
   // 道具の書込みが送られる直前で権限を変え、送信されたかと通知の数を返す。
   async function sendWhileWriteWaits(change: () => void) {

@@ -40,9 +40,10 @@ import { usePhaseStore } from "./phaseStore";
 import { searchCodexEntries } from "./search";
 import { attachWrittenVersion } from "./writtenVersion";
 
-const { capture, phases } = vi.hoisted(() => ({
+const { capture, phases, rememberDeleted } = vi.hoisted(() => ({
   capture: vi.fn(),
   phases: vi.fn(),
+  rememberDeleted: vi.fn(),
 }));
 vi.mock("@/features/concurrency/externalWriteFeedRead", () => ({
   resetDeniedPolls: vi.fn(),
@@ -66,14 +67,12 @@ vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
   createOwnerStickyMemory: () => ({
     capture,
     restore: vi.fn(),
-    captured: () => [],
+    rememberDeleted,
+    captured: () => rememberDeleted.mock.calls.at(-1)?.[1] ?? [],
   }),
 }));
 vi.mock("./codexStickyKeys", () => ({
-  codexStickyKeys: (id: string) => [{ kind: "codex", id, phaseId: null }],
-}));
-vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => ({
-  readCodexPhasesForTrash: phases,
+  codexStickyKeys: phases,
 }));
 vi.mock("@/features/trash-bin/captureHooks", { spy: true });
 vi.mock("./search", () => ({ searchCodexEntries: vi.fn(async () => []) }));
@@ -178,7 +177,9 @@ beforeEach(() => {
   setHistoryDropHandler(dropped);
   setUndoConflictHandler(conflict);
   targets.mockReset();
-  capture.mockReset();
+  capture.mockReset().mockImplementation(async (_id, keys) => {
+    await keys;
+  });
   phases.mockReset().mockResolvedValue([]);
   id = crypto.randomUUID();
   db = new Map();
@@ -282,7 +283,12 @@ beforeEach(() => {
       }
       checkVersion(current, opts?.baseVersion);
       opened.delete(key(project, entryId));
-      return { ...receipt, deletedContextMode: current.contextMode };
+      return {
+        ...receipt,
+        deletedEntry: current,
+        deletedContextMode: current.contextMode,
+        deletedReadings: current.readings,
+      };
     },
   );
 });
@@ -613,21 +619,161 @@ it.each(["記録", "取り消し"])(
   },
 );
 
+function capturedTrashItem() {
+  const [data] = vi.mocked(useTrashBinStore.getState().enqueuePending).mock
+    .calls[0];
+  return {
+    ...data,
+    id: "trash",
+    charCount: 2,
+    isInteresting: true,
+    deletedAt: "2026-01-01",
+  };
+}
+
+it("別の窓で非表示にした段階と付箋の控えを削除時の値から作る", async () => {
+  const visiblePhase = usePhaseStore.getState().phasesByEntry[id][0];
+  const deletedPhase = {
+    ...visiblePhase,
+    contextModeOverride: "hidden",
+    version: 2,
+    detailOverrides: [{ definitionId: "fact", value: "detail" }],
+  };
+  const note = {
+    id: "note",
+    projectId: "project",
+    documentKey: { kind: "codex" as const, id, phaseId: "P" },
+    body: "memo",
+    paletteId: "paper",
+    colorSlot: 0,
+    inlineOffset: 0,
+    blockOffset: 0,
+    zIndex: 1,
+    version: 2,
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-02",
+  };
+  phases.mockResolvedValueOnce([
+    { kind: "codex", id, phaseId: visiblePhase.id },
+  ]);
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce({
+    ...receipt,
+    deletedEntry: row(),
+    deletedPhases: [deletedPhase],
+    deletedStickies: [note],
+    deletedStickiesUnreadable: true,
+  });
+  await store().remove(id);
+  expect(rememberDeleted).toHaveBeenCalledWith(id, [note], true);
+  expect(capturedTrashItem().payload).toMatchObject({
+    phases: [{ ...deletedPhase, stickies: [{ body: "memo" }] }],
+    stickiesUnreadable: true,
+  });
+});
+
+it("段階の控えを取得できない時は読み取り不可を記録する", async () => {
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce(receipt);
+  await store().remove(id);
+  expect(capturedTrashItem().payload).toHaveProperty("phasesUnreadable", true);
+  expect(capturedTrashItem().payload).not.toHaveProperty("phases");
+});
+
+it("削除の版が競合した時はゴミ箱と履歴をそのままにする", async () => {
+  vi.mocked(api.deleteCodexEntry).mockRejectedValueOnce(
+    new CodexVersionConflictError(id),
+  );
+  await store().remove(id);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+  expect(stacks()).toEqual([0, 0]);
+});
+
+it.each(["取り消し", "ゴミ箱からの復元"])(
+  "一覧が公開のままでも、削除した非表示の行を控えと%sに使う",
+  async (route) => {
+    const fields = {
+      ...hidden,
+      name: "霞",
+      aliases: '["霞姫"]',
+      excludedAliases: '["姫"]',
+      readings: '{"霞":["かすみ"],"霞姫":["かすみひめ"]}',
+      summary: "新しい概要",
+      icon: "Moon",
+      notes: "メモ",
+      childrenBudget: "none",
+      parentId: "parent",
+    };
+    const parent = { ...row(), id: fields.parentId };
+    const type = "lore";
+    const content = '{"type":"doc","content":[{"type":"paragraph"}]}';
+    const undoOnly = { tagsCache: '["夜"]', sourceChatMessageId: "message" };
+    put({ ...row(), ...fields, type, content, ...undoOnly, version: 2 });
+    expect(store().entries[0]).toMatchObject({ ...visible, version: 1 });
+    await store().remove(id);
+    const item = capturedTrashItem();
+    expect(item.payload).toMatchObject({
+      ...fields,
+      category: type,
+      body: content,
+    });
+    expect(item.previewText).toBe(fields.name);
+    expect(item.previewMeta).toMatchObject({ category: type });
+
+    if (route === "取り消し") {
+      await history().undo();
+      expect(row()).toMatchObject({ ...fields, type, content, ...undoOnly });
+      expect(blocked()).toBe(true);
+    } else {
+      vi.mocked(api.getCodexEntry).mockResolvedValueOnce(parent);
+      const restored = await restoreCodexEntry(item, { projectId: "project" });
+      expect(restored.ok).toBe(true);
+      if (!restored.ok) return;
+      expect(db.get(key("project", restored.newId))).toMatchObject({
+        ...fields,
+        type,
+        content,
+      });
+      await store().loadEntries();
+      expect(blocked(null, restored.newId)).toBe(true);
+    }
+  },
+);
+
+it("削除した行と読みがない時は一覧の読みと受け取った非表示設定を使う", async () => {
+  const readings = '{"項目":["こうもく"]}';
+  show({ ...row(), readings });
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce({
+    ...receipt,
+    deletedContextMode: "hidden",
+  });
+  await store().remove(id);
+  expect(capturedTrashItem().payload).toMatchObject({ ...hidden, readings });
+  await history().undo();
+  expect(row()).toMatchObject({ ...hidden, readings });
+});
+
+it.each([
+  '{"項目":["こうもく",42,"こうぼく"],"別名":["べつめい"]}',
+  "{ broken",
+  null,
+])("ゴミ箱に削除時の読みを記録し、復元時に書く（%s）", async (readings) => {
+  show({ ...row(), readings: '{"項目":["まえ"]}' });
+  put({ ...row(), readings });
+  await store().remove(id);
+  const item = capturedTrashItem();
+  expect(item.payload).toMatchObject({ readings });
+  const restored = await restoreCodexEntry(item, { projectId: "project" });
+  expect(restored.ok).toBe(true);
+  if (!restored.ok) return;
+  const created = db.get(key("project", restored.newId))!;
+  expect(created.readings ?? null).toBe(readings);
+});
+
 it("ゴミ箱から復元した非表示の項目も本文を送れない", async () => {
   await store().update(id, hidden);
   await store().remove(id);
-  const [data] = vi.mocked(useTrashBinStore.getState().enqueuePending).mock
-    .calls[0];
-  const restored = await restoreCodexEntry(
-    {
-      ...data,
-      id: "trash",
-      charCount: 2,
-      isInteresting: true,
-      deletedAt: "2026-01-01",
-    },
-    { projectId: "project" },
-  );
+  const restored = await restoreCodexEntry(capturedTrashItem(), {
+    projectId: "project",
+  });
   expect(restored.ok).toBe(true);
   if (!restored.ok) return;
   await store().loadEntries();

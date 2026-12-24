@@ -123,18 +123,27 @@ function parseJson(text: string | null): unknown {
   }
 }
 
+// 先頭の JSON の後ろに波括弧が続くなら、返事の中で本回答を一つに決められない。
+function hasBraceAfter(text: string, json: string) {
+  return text.slice(text.indexOf(json) + json.length).includes("{");
+}
+
 export function parsePlotReviewResponse(
   responseText: string,
   known: Known,
 ): PlotReviewParseResult {
-  const row =
-    parseJson(responseText) ?? parseJson(extractJsonObject(responseText));
+  const text = responseText.trim();
+  const json = extractJsonObject(text);
+  const row = parseJson(responseText) ?? parseJson(json);
   if (!isRow(row)) return { ok: false, reason: "invalid-json" };
   if (
     row.version !== "plot-review-response@1" ||
     !Array.isArray(row.candidates)
   )
     return { ok: false, reason: "invalid-shape" };
+  // 見本の空の JSON が先にあっても、後ろに別の JSON があれば候補なしとはしない。
+  if (!row.candidates.length && json && hasBraceAfter(text, json))
+    return { ok: false, reason: "invalid-json" };
   const candidates: PlotReviewCandidate[] = [];
   const dropped: { index: number; reason: PlotReviewDropReason }[] = [];
   for (const [index, raw] of row.candidates.entries()) {

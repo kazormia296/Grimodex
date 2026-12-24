@@ -124,7 +124,7 @@ function seedProject(
     version,
   );
   db.prepare(
-    "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, version) VALUES (?, ?, 'character', ?, ?)",
+    "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context, version) VALUES (?, ?, 'character', ?, 1, ?)",
   ).run(defId + suffix, projectId, privateText, version);
   db.prepare(
     "INSERT INTO codex_detail_values (id, entry_id, definition_id, value, version) VALUES (?, ?, ?, ?, ?)",
