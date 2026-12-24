@@ -39,10 +39,6 @@ import {
   cancelPendingTrash,
   captureCodexDeletion,
 } from "@/features/trash-bin/captureHooks";
-import {
-  readCodexPhasesForTrash,
-  type CodexPhaseSnapshot,
-} from "@/features/trash-bin/codexPhaseSnapshot";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
@@ -828,11 +824,22 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             const finish = beginEntryExclusion(captured.id);
             try {
               await stickies.capture(captured.id, codexStickyKeys(captured.id));
-              await deleteCodexEntry(captured.projectId, captured.id, {
-                writeContext: undoWrite.acquire(),
-                baseVersion: captured.version,
-              });
+              const deleted = await deleteCodexEntry(
+                captured.projectId,
+                captured.id,
+                {
+                  writeContext: undoWrite.acquire(),
+                  baseVersion: captured.version,
+                },
+              );
               recordWrite(captured.id);
+              if (deleted?.deletedStickies) {
+                stickies.rememberDeleted(
+                  captured.id,
+                  deleted.deletedStickies,
+                  deleted.deletedStickiesUnreadable,
+                );
+              }
               undoWrite.committed();
               if (!isCurrentMutationAuthority(authority)) return;
               set((state) => ({
@@ -1382,11 +1389,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const before = get().entries.find((e) => e.id === id);
       stopHistoryLinking(getCurrentProjectId(), id);
       const stickies = createOwnerStickyMemory(getCurrentProjectId());
-      // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
-      let phases: CodexPhaseSnapshot | undefined;
       if (before && !useGlobalHistoryStore.getState().isReplaying) {
         await stickies.capture(id, codexStickyKeys(id));
-        phases = await readCodexPhasesForTrash(id);
       }
       if (!isCurrentMutationAuthority(authority)) {
         debugLog.warn(
@@ -1425,6 +1429,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         let redoBaseVersion: number | undefined;
         const trashTempId = `trash-codex-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const matchedType = get().types.find((t) => t.slug === captured.type);
+        if (deletionReceipt.deletedStickies) {
+          stickies.rememberDeleted(
+            id,
+            deletionReceipt.deletedStickies,
+            deletionReceipt.deletedStickiesUnreadable,
+          );
+        }
         captureCodexDeletion({
           projectId: captured.projectId,
           entry: captured,
@@ -1432,7 +1443,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           iconName: matchedType?.icon ?? null,
           tempId: trashTempId,
           stickies: stickies.captured(id),
-          phases,
+          stickiesUnreadable: deletionReceipt.deletedStickiesUnreadable,
+          phases: deletionReceipt.deletedPhases ?? "unreadable",
         });
         useGlobalHistoryStore.getState().push({
           kind: "codex",
@@ -1472,11 +1484,22 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             const finish = beginEntryExclusion(captured.id);
             try {
               await stickies.capture(captured.id, codexStickyKeys(captured.id));
-              await deleteCodexEntry(captured.projectId, captured.id, {
-                baseVersion: redoBaseVersion,
-                writeContext: redoWrite.acquire(),
-              });
+              const deleted = await deleteCodexEntry(
+                captured.projectId,
+                captured.id,
+                {
+                  baseVersion: redoBaseVersion,
+                  writeContext: redoWrite.acquire(),
+                },
+              );
               recordWrite(captured.id);
+              if (deleted?.deletedStickies) {
+                stickies.rememberDeleted(
+                  captured.id,
+                  deleted.deletedStickies,
+                  deleted.deletedStickiesUnreadable,
+                );
+              }
               redoWrite.committed();
               await get().loadEntries();
               removeDeletedTarget();
