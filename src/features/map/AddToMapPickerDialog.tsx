@@ -1,5 +1,6 @@
 import { createPortal } from "react-dom";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
+import { exportPlainText } from "@/features/export/exportPlainText";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -49,6 +50,16 @@ export function AddToMapPickerDialog({
   const treeNodes = useTreeStore((s) => s.nodes);
   const codexEntries = useCodexStore((s) => s.entries);
   const snippetEntries = useSnippetStore((s) => s.entries);
+  const snippetPlainText = useMemo(
+    () =>
+      new Map(
+        snippetEntries.map((s) => [
+          s.id,
+          s.title ? "" : exportPlainText(s.content),
+        ]),
+      ),
+    [snippetEntries],
+  );
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -101,12 +112,15 @@ export function AddToMapPickerDialog({
     // snippet
     return snippetEntries
       .filter((s) => {
-        const text = s.title || s.content.slice(0, 80);
+        const text = s.title || snippetPlainText.get(s.id)?.slice(0, 80) || "";
         return lower === "" || text.toLowerCase().includes(lower);
       })
       .map((s) => ({
         id: s.id,
-        label: s.title || s.content.slice(0, 60) || t("map.picker.empty"),
+        label:
+          s.title ||
+          snippetPlainText.get(s.id)?.slice(0, 60) ||
+          t("map.picker.empty"),
       }));
   })();
 

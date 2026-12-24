@@ -151,6 +151,35 @@ describe("SnippetContextMenu", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("uses plain text as the foreshadow intent", async () => {
+    const content =
+      '<p><span data-authorship="ai" data-timestamp="2026-01-01T00:00:00.000Z">朝の雨が上がった。</span>傘を閉じる。</p>';
+    render(
+      <SnippetContextMenu snippet={fakeSnippet({ content })} {...baseProps} />,
+    );
+    await userEvent.click(
+      screen.getByTestId("snippet-context-register-foreshadow"),
+    );
+    expect(screen.getByTestId("foreshadow-intent-input")).toHaveValue(
+      "朝の雨が上がった。傘を閉じる。",
+    );
+  });
+
+  it("limits foreshadow intent to 200 plain-text characters", async () => {
+    render(
+      <SnippetContextMenu
+        snippet={fakeSnippet({ content: `<p>${"あ".repeat(250)}</p>` })}
+        {...baseProps}
+      />,
+    );
+    await userEvent.click(
+      screen.getByTestId("snippet-context-register-foreshadow"),
+    );
+    expect(screen.getByTestId("foreshadow-intent-input")).toHaveValue(
+      "あ".repeat(200),
+    );
+  });
+
   it("renders menu items", () => {
     render(<SnippetContextMenu snippet={fakeSnippet()} {...baseProps} />);
     expect(screen.getByTestId("snippet-context-insert")).toBeInTheDocument();

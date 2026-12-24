@@ -5067,6 +5067,89 @@ mod tests {
     }
 
     #[test]
+    fn codex_context_history_survives_scene_and_entry_restore() -> anyhow::Result<()> {
+        use crate::narrative_extraction::codex_context::{
+            clear_codex_context_for_entry, count_codex_context_items, tests::seed_record, Scope,
+        };
+
+        for entry in ["c1", "c2"] {
+            let db = fixture();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, name) VALUES ('c1', 'p1', 'Character')",
+                    [],
+                )?;
+                Ok(())
+            })?;
+            create_project_snapshot(&db, character_snapshot("context"))?;
+            db.with_conn(|conn| {
+                conn.execute("UPDATE tree_nodes SET title = 'Edited' WHERE id = 't1'", [])?;
+                conn.execute(
+                    "UPDATE codex_entries SET id = ?1, name = 'Edited' WHERE id = 'c1'",
+                    [entry],
+                )?;
+                Ok(())
+            })?;
+            clear_codex_context_for_entry(&db, "p1", entry)?;
+            seed_record(&db, "p1", "context-history", entry)?;
+            let history = || {
+                db.with_conn(|conn| {
+                    Ok((
+                        query_rows(
+                            conn,
+                            "SELECT * FROM narrative_codex_context_texts ORDER BY field_name",
+                            &[],
+                        )?,
+                        query_rows(
+                            conn,
+                            "SELECT * FROM narrative_codex_context_clear_marks",
+                            &[],
+                        )?,
+                    ))
+                })
+            };
+            let before = history()?;
+            assert!(
+                !before.0.is_empty() && before.0.iter().all(|row| row["field_text"].is_string())
+            );
+            assert_eq!(before.1.len(), 1);
+            for scope in [RestoreScope::Body, RestoreScope::Codex] {
+                apply_project_snapshot_restore(
+                    &db,
+                    canonical_restore_payload(&db, scope.as_str(), "context", vec![scope]),
+                )?;
+                assert_eq!(history()?, before);
+                assert_eq!(
+                    count_codex_context_items(&db, "p1", Scope::Entry(entry))?,
+                    (1, 0)
+                );
+            }
+            db.with_conn(|conn| {
+                assert_eq!(
+                    query_strings(conn, "SELECT title FROM tree_nodes WHERE id = 't1'", &[])?,
+                    ["One"]
+                );
+                assert_eq!(
+                    query_strings(
+                        conn,
+                        "SELECT id || ':' || name FROM codex_entries WHERE project_id = 'p1'",
+                        &[],
+                    )?,
+                    ["c1:Character"]
+                );
+                Ok(())
+            })?;
+            if entry != "c1" {
+                assert_eq!(
+                    count_codex_context_items(&db, "p1", Scope::Entry("c1"))?,
+                    (0, 0)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn codex_snapshot_restore_rejects_missing_or_type_changed_current_principal_atomically() {
         let missing_db = fixture();
         seed_referenced_character(&missing_db);

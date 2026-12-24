@@ -34,7 +34,8 @@ pub(crate) fn resolve_profile_paths(
 }
 
 /// Acquire a fresh shared lease before reading the current profile state.
-/// The caller holds the lease until the tool call returns.
+/// The caller holds it while opening the work and executing the tool,
+/// then hands it to the reply slot when one is present.
 pub(crate) fn admit(paths: Option<&ProfilePaths>) -> Result<ProfileLease, AdmissionDenied> {
     let paths = paths.ok_or(AdmissionDenied::PathUnavailable)?;
     let lease = try_acquire_shared(&paths.user_data).map_err(|error| match error {

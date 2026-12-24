@@ -25,6 +25,8 @@ pub mod chronicle_event_origin;
 mod chronicle_operations;
 pub(crate) use chronicle_operations::next_project_event_ordinal;
 mod codex_carryover;
+#[cfg_attr(not(test), allow(dead_code))] // 送信と抽出画面にはまだ接続しない内部経路。
+pub(crate) mod codex_context;
 pub use codex_carryover::{
     narrative_extraction_codex_carryover_source, CodexCarryoverSourcePayload,
     CodexCarryoverSourceResult,
@@ -38,6 +40,7 @@ mod consumer_identity;
 mod contribution_target_state;
 mod cursor_reservation;
 mod d4_identity;
+mod d4_save_check;
 pub mod declaration_storage;
 mod dependency_edges;
 mod detail_operations;

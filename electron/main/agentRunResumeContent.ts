@@ -1,3 +1,4 @@
+import type { ResumeAnchor } from "../shared/agentRunResumeAnchor.js";
 import type {
   ResumeExposure,
   ResumeExposureItem,
@@ -11,8 +12,9 @@ export function buildResumeExposure(
   checkpoint: AgentRunCheckpointV1,
   ledger: readonly AgentRunLedgerEntry[],
   closedCodexWriteIds?: ReadonlySet<string>,
+  anchor: ResumeAnchor = { anchorSceneId: checkpoint.turn.effectiveSceneId },
 ): ResumeExposure {
-  const { turn, injection, conversation } = checkpoint;
+  const { injection, conversation } = checkpoint;
   const items: ResumeExposureItem[] = (injection?.items ?? []).map((item) => ({
     ...item,
     source: "injection",
@@ -25,7 +27,7 @@ export function buildResumeExposure(
     }
   }
   return {
-    anchorSceneId: turn.effectiveSceneId,
+    ...anchor,
     complete: judgeBatchResumeRecords(checkpoint, ledger, closedCodexWriteIds)
       .ok,
     items,

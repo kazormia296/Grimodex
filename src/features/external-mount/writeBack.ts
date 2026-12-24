@@ -1,4 +1,4 @@
-import { updateNode } from "@/features/tree/api";
+import { getNode, updateNode } from "@/features/tree/api";
 import { parseSourceUri } from "./sourceUri";
 import { pmJsonToMarkdown } from "./markdownBridge";
 import * as mountApi from "./api";
@@ -94,7 +94,10 @@ async function flushWriteBack(
 ): Promise<void> {
   const parsed = parseSourceUri(sourceUri);
   if (!parsed) return;
+  // 保管中の場面は書かずに終える。本文は DB にあり、表示にする時の照合で扱う。
+  if ((await getNode(sceneId))?.archivedAt) return;
   // 競合に答える前は書かない。下書きは失敗の置き場に残り、終了もここで止まる。
+  // この確認から書込みまでは await を挟まない。
   if (hasReloadConflict(sceneId)) {
     throw new Error("External write-back is waiting for the reload conflict");
   }

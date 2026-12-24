@@ -159,6 +159,7 @@ export function useEditorPaneTipTap({
         attributes: {
           role: "textbox",
           "aria-multiline": "true",
+          "data-editor-pane-body": "",
         },
         handlePaste(view, event, slice) {
           const html = event.clipboardData?.getData("text/html");
