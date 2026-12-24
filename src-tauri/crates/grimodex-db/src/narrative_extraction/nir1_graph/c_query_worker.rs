@@ -3736,7 +3736,7 @@ mod tests {
             assert!(error.contains("NIR1_C_QUERY_REG_NOMEM:SEMANTIC_INDEX"));
             assert!(!error.contains("data=secret"));
         }
-        assert!(parse_sqlite_allocation_failure_receipt(&vec![
+        assert!(parse_sqlite_allocation_failure_receipt(&[
             b'0';
             SQLITE_FAILURE_RECEIPT_LINE_BYTES
                 + 1
