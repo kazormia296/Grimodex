@@ -1,4 +1,5 @@
 use futures::{StreamExt, TryStreamExt};
+use grimodex_core::atomic_file::write_with_temp_permission_fallback;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1521,7 +1522,7 @@ pub fn write_ai_settings(path: &Path, settings: &AiSettings) -> anyhow::Result<(
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(settings)?;
-    grimodex_core::atomic_file::write_atomic_with(path, json.as_bytes(), |from, to| {
+    write_with_temp_permission_fallback(path, json.as_bytes(), |from, to| {
         #[cfg(test)]
         if FAIL_SETTINGS_REPLACE.replace(false) {
             return Err(std::io::Error::other("replace"));
@@ -6657,6 +6658,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(self.0.parent().expect("parent"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_ai_settings_in_read_only_directory() -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let file = SettingsFile::existing("read_only_directory")?;
+        let parent = file.0.parent().expect("parent");
+        let meta = fs::metadata(parent)?;
+        if meta.uid() == 0 {
+            return Ok(());
+        }
+        let settings = AiSettings::default();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o500))?;
+        let result = write_ai_settings(&file.0, &settings);
+        fs::set_permissions(parent, meta.permissions())?;
+        result?;
+        assert_eq!(fs::read(&file.0)?, serde_json::to_vec_pretty(&settings)?);
+        file.assert_no_tmp()?;
+        Ok(())
     }
 
     #[test]
