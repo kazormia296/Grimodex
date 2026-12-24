@@ -126,6 +126,8 @@ const phaseState = {
   loadPhasesForEntry: vi.fn().mockResolvedValue(undefined),
 };
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: Object.assign(
     (sel: (s: typeof phaseState) => unknown) => sel(phaseState),
     { getState: () => phaseState },

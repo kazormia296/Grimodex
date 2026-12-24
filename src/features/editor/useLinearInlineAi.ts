@@ -8,7 +8,10 @@ import {
   type PrepareInlineAiSave,
 } from "@/features/editor/inlineAi/useInlineAiDiff";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
-import { buildInlineAiContextForSend } from "@/features/editor/inlineAi/inlineAiContext";
+import {
+  buildInlineAiContextForSend,
+  rebuildInlineAiContextForSend,
+} from "@/features/editor/inlineAi/inlineAiContext";
 import {
   captureEditorSendSnapshot,
   isEditorSendSnapshotCurrent,
@@ -134,28 +137,28 @@ export function useLinearInlineAi(params: {
       if (requestAttentionIfInlineAiBusy()) return;
       // context 準備中の仮指定。開始後は実際のセッションに従う。
       useLinearEditorStore.getState().setInlineAiOwner(sceneId);
+      const build = () => {
+        const node = useTreeStore
+          .getState()
+          .nodes.find((n) => n.id === sceneId);
+        return buildInlineAiContextForSend({
+          editor: inlineAiEditor,
+          projectTitle: useWorkspaceStore.getState().activeWorkspaceName ?? "",
+          sceneTitle: node?.title ?? "",
+          matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
+          codexEntries: useCodexStore.getState().entries,
+          arg,
+          projectId: useTreeStore.getState().projectId,
+          sceneId: node?.id ?? null,
+        });
+      };
       sendWhenFresh({
         onAbandon: requestInlineAiAttention,
         capture: () => ({
           ...captureEditorSendSnapshot(inlineAiEditor),
           key: projectionStateRef.current.key,
         }),
-        build: () => {
-          const node = useTreeStore
-            .getState()
-            .nodes.find((n) => n.id === sceneId);
-          return buildInlineAiContextForSend({
-            editor: inlineAiEditor,
-            projectTitle:
-              useWorkspaceStore.getState().activeWorkspaceName ?? "",
-            sceneTitle: node?.title ?? "",
-            matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
-            codexEntries: useCodexStore.getState().entries,
-            arg,
-            projectId: useTreeStore.getState().projectId,
-            sceneId: node?.id ?? null,
-          });
-        },
+        build,
         canRebuild: (snapshot) => {
           const state = projectionStateRef.current;
           return state.ready && state.writable && state.key === snapshot.key;
@@ -171,7 +174,15 @@ export function useLinearInlineAi(params: {
         },
         run: async (context) => {
           try {
-            await generate(command, context);
+            await generate(command, context, undefined, {
+              projectId: useTreeStore.getState().projectId,
+              build: (first) =>
+                rebuildInlineAiContextForSend(
+                  first,
+                  useCodexStore.getState().entries,
+                  projection.documentKeyRef?.current,
+                ),
+            });
           } finally {
             const linear = useLinearEditorStore.getState();
             if (
@@ -184,7 +195,7 @@ export function useLinearInlineAi(params: {
         },
       });
     },
-    [inlineAiEditor, sceneId, generate],
+    [inlineAiEditor, sceneId, generate, projection],
   );
 
   const closePalette = useCallback(() => setPaletteOpen(false), []);

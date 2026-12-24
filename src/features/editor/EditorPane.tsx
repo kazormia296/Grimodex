@@ -1297,7 +1297,7 @@ export function EditorPane({
     schedule,
   });
   const {
-    generate,
+    retryableRun,
     retry,
     showProvidedText,
     acceptWithStaging,
@@ -1387,10 +1387,10 @@ export function EditorPane({
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
           inputProjectionKeyRef.current === snapshot.projectionKey,
-        run: (context) => generate(cmd, context),
+        run: retryableRun(cmd),
       });
     },
-    [dbNativeEditor, nodeId, generate],
+    [dbNativeEditor, nodeId, retryableRun],
   );
 
   // Listen for slash-command events dispatched by SlashCommandExtension
@@ -1591,10 +1591,10 @@ export function EditorPane({
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
           inputProjectionKeyRef.current === snapshot.projectionKey,
-        run: (context) => generate(command, context),
+        run: retryableRun(command),
       });
     },
-    [editor, generate, nodeId],
+    [editor, retryableRun, nodeId],
   );
 
   const handlePaletteSubmitAb = useCallback(

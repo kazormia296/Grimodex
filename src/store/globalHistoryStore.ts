@@ -3,6 +3,7 @@ import i18next from "i18next";
 import { toast } from "sonner";
 import { isVersionConflictError } from "@/lib/versionConflict";
 import { CodexEntryWriteUnverifiedError } from "@/features/codex/entryExclusion";
+import { PhaseEntryWriteUnverifiedError } from "@/features/codex/phaseExclusion";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
@@ -86,6 +87,13 @@ const MAX_SEEN_OPERATION_IDS = 4096;
  * stack eviction and per-entity invalidation.
  */
 const seenOperationIds = new Set<string>();
+/** 外部の書込みで段を除いた回数。積んだ後に除いた段を、外す時に再び載せないために使う。 */
+let invalidationEpoch = 0;
+/** 積んだ時に空にした redo の段と、その時の除外の回数。段を外す時に future へ再び載せる。 */
+const futureClearedByPush = new WeakMap<
+  HistoryCommand,
+  { future: HistoryCommand[]; epoch: number }
+>();
 const pendingHistoryReplays = new Set<Promise<void>>();
 
 function commandOperationIds(command: HistoryCommand): string[] {
@@ -104,6 +112,18 @@ function rememberOperationIds(ids: readonly string[]): void {
     if (oldest === undefined) break;
     seenOperationIds.delete(oldest);
   }
+}
+
+/** 積んだことのある操作か、stacks の段の操作と重なるか。 */
+function isDuplicateOperation(
+  ids: readonly string[],
+  stacks: readonly HistoryCommand[],
+): boolean {
+  return ids.some(
+    (id) =>
+      seenOperationIds.has(id) ||
+      stacks.some((entry) => commandOperationIds(entry).includes(id)),
+  );
 }
 
 function removeCommandByIdentity(
@@ -188,6 +208,13 @@ export function setHistoryDropHandler(
   handler: ((cmd: HistoryCommand) => void) | null,
 ): void {
   historyDropHandler = handler;
+}
+
+function isUnverifiedCodexWrite(error: unknown): boolean {
+  return (
+    error instanceof CodexEntryWriteUnverifiedError ||
+    error instanceof PhaseEntryWriteUnverifiedError
+  );
 }
 
 /** 失敗で履歴を全部消した時の、error と段の名前。呼び手の知らせに使う。 */
@@ -299,13 +326,27 @@ interface HistoryState {
   canUndo: boolean;
   canRedo: boolean;
   isReplaying: boolean;
-  duringMove?: HistoryCollector & {
+  /**
+   * 移動の再生中だけ持つ、道具の段の保留の列。push は列に入れたら true（operationId の
+   * 重複は false）、discard は列の同じ段（identity）だけを外す。再生の後に受付順で積む。
+   */
+  duringMove?: {
+    push(entry: HistoryCommand): boolean;
+    discard(entry: HistoryCommand): void;
     invalidate(matches: (entry: HistoryCommand) => boolean): void;
   };
-  push: (cmd: HistoryCommand) => void;
+  /** 段へ積んだら true。再生中・operationId の重複で無視した時は false。 */
+  push: (cmd: HistoryCommand) => boolean;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
   clear: () => void;
+  /**
+   * 積んだ段を、同じ段（identity）だけ past から外す。ほかの段には触れない。段の
+   * operationId は忘れ、同じ操作の再試行で積み直せる。積んだ時に空にした redo は、
+   * 外す段が past の末尾で、その後に段の除外も段の追加も無かった時だけ future へ再び載せる。
+   * 移動の再生中に保留している段は列から外す。移動以外の再生中は何もしない。
+   */
+  discard: (cmd: HistoryCommand) => void;
   /** Drop history entries targeting an entity after external mutation. */
   invalidateForEntity: (kind: HistoryKind, entityId: string) => void;
   invalidateKind: (kind: HistoryKind) => void;
@@ -350,7 +391,16 @@ function startReplay(cmd: HistoryCommand) {
   const duringMove: HistoryState["duringMove"] = cmd.treeMove
     ? {
         push(entry) {
+          const { past, future } = useGlobalHistoryStore.getState();
+          const stacks = [...past, ...future, ...entries];
+          if (isDuplicateOperation(commandOperationIds(entry), stacks)) {
+            return false;
+          }
           entries.push(entry);
+          return true;
+        },
+        discard(entry) {
+          entries = entries.filter((held) => held !== entry);
         },
         invalidate(matches) {
           entries = entries.filter((entry) => !matches(entry));
@@ -405,23 +455,52 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     // a missing call-site guard cannot corrupt the timeline. Call sites
     // should still guard themselves to skip building closures on the no-op
     // path (defense in depth).
-    if (get().isReplaying) return;
+    if (get().isReplaying) return false;
     const operationIds = commandOperationIds(cmd);
-    if (
-      operationIds.some(
-        (id) =>
-          seenOperationIds.has(id) ||
-          [...get().past, ...get().future].some((entry) =>
-            commandOperationIds(entry).includes(id),
-          ),
-      )
-    ) {
-      return;
+    if (isDuplicateOperation(operationIds, [...get().past, ...get().future])) {
+      return false;
     }
     rememberOperationIds(operationIds);
+    const { future: clearedFuture } = get();
+    if (clearedFuture.length > 0) {
+      futureClearedByPush.set(cmd, {
+        future: clearedFuture,
+        epoch: invalidationEpoch,
+      });
+    }
     set((state) => {
       const past = [...state.past, cmd].slice(-MAX_HISTORY);
       return { past, future: [], canUndo: true, canRedo: false };
+    });
+    return true;
+  },
+
+  discard(cmd) {
+    const { isReplaying, duringMove } = get();
+    // 移動以外の再生中は、再生している段の行き先を保つため何もしない。移動の再生は
+    // 道具の段を扱わないので、その間は保留の列と past の段を外せる。
+    if (isReplaying && !duringMove) return;
+    duringMove?.discard(cmd);
+    const newPast = removeCommandByIdentity(get().past, cmd, true);
+    if (newPast === null) return;
+    for (const id of commandOperationIds(cmd)) seenOperationIds.delete(id);
+    // 積んだ時に空にした redo は、外す段が past の末尾で、その後に段の除外も段の追加も
+    // 無かった時だけ future へ再び載せる。後から段が積まれていれば時間の順が変わるので載せない。
+    const cleared = futureClearedByPush.get(cmd);
+    futureClearedByPush.delete(cmd);
+    const wasLast = get().past[get().past.length - 1] === cmd;
+    const future =
+      cleared &&
+      wasLast &&
+      cleared.epoch === invalidationEpoch &&
+      get().future.length === 0
+        ? cleared.future
+        : get().future;
+    set({
+      past: newPast,
+      future,
+      canUndo: newPast.length > 0,
+      canRedo: future.length > 0,
     });
   },
 
@@ -462,7 +541,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         // closure reachable so the user can retry with its retained requestId.
         keepEntry = true;
         throw err;
-      } else if (err instanceof CodexEntryWriteUnverifiedError) {
+      } else if (isUnverifiedCodexWrite(err)) {
         unverified = true;
       } else {
         get().clear();
@@ -562,7 +641,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         // request identity captured by this history command.
         keepEntry = true;
         throw err;
-      } else if (err instanceof CodexEntryWriteUnverifiedError) {
+      } else if (isUnverifiedCodexWrite(err)) {
         unverified = true;
       } else {
         get().clear();
@@ -637,6 +716,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
   },
 
   invalidateForEntity(kind, entityId) {
+    invalidationEpoch += 1;
     set((state) => {
       const matches = (c: HistoryCommand) =>
         (c.kind === kind && c.entityId === entityId) ||
@@ -657,6 +737,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
   },
 
   invalidateKind(kind) {
+    invalidationEpoch += 1;
     set((state) => {
       const matches = (command: HistoryCommand) =>
         command.kind === kind ||

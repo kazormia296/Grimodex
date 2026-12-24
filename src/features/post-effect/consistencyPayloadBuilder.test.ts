@@ -74,6 +74,8 @@ vi.mock(
 );
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: {
     getState: mockPhaseGetState,
   },
@@ -89,6 +91,11 @@ vi.mock("@/lib/prosemirror", () => ({
 
 vi.mock("@/features/codex/rustMatcher", () => ({
   findMentionedEntriesAsync: mockFindMentioned,
+}));
+
+vi.mock("./consistencyExposureRead", () => ({
+  readExposureInputs: async () => ({}),
+  listChangedEntryIds: () => ({ changedIds: new Set(), excludedCount: 0 }),
 }));
 
 vi.mock("./canonicalize", () => ({

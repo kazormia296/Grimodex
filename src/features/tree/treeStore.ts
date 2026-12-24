@@ -1,3 +1,4 @@
+import { readableJsonArray } from "@/lib/serdeJson";
 import { create } from "zustand";
 import { shallow } from "zustand/shallow";
 import { toast } from "sonner";
@@ -18,6 +19,7 @@ import {
   guardInlineAiPending,
   isInlineAiPending,
 } from "@/features/editor/inlineAi/pendingGuard";
+import { debugLog } from "@/lib/debugLog";
 import { markStart, markEnd } from "@/lib/perfLog";
 import {
   useGlobalHistoryStore,
@@ -1673,6 +1675,20 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             restoreSource = false;
           }
         }
+        const restoreState = snapshot && { ...snapshot.restoreState };
+        // Native が読めない値は作成ごと断られるので、読める形にして渡す。
+        for (const key of [
+          "unplacedBeatsDoc",
+          "unplacedBeatPreview",
+        ] as const) {
+          const raw = restoreState?.[key];
+          if (typeof raw !== "string") continue;
+          const readable = readableJsonArray(raw);
+          if (readable === raw) continue;
+          if (readable === null) delete restoreState![key];
+          else restoreState![key] = readable;
+          debugLog.warn("tree", `undo ${key} not restorable as is`, node.id);
+        }
         const created = await api.createNode(
           {
             id: node.id,
@@ -1697,7 +1713,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           },
           {
             writeContext: api.historyWriteContext("undo", forwardReceipt),
-            ...(snapshot ? { restoreState: snapshot.restoreState } : {}),
+            ...(restoreState ? { restoreState } : {}),
           },
         );
         // The re-created row has a new OCC token, and a POV or place whose

@@ -740,6 +740,45 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   };
 }
 
+export interface DeletedCodexPhase {
+  id: string;
+  entryId: string;
+  anchorNodeId: string | null;
+  label: string;
+  summaryOverride: string | null;
+  contentOverride: string | null;
+  contextModeOverride: string | null;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+  detailOverrides: { definitionId: string; value: string | null }[];
+}
+
+/** codex_delete の応答。控えは削除を実行した時だけ添える。 */
+export interface CodexDeleteResult {
+  entityId: string;
+  version: number;
+  changeEventUid: string;
+  maintenanceTransactionId: string;
+  undoJournalId: string;
+  deletedPhases?: DeletedCodexPhase[];
+  deletedStickiesUnreadable?: boolean;
+  deletedStickies?: {
+    id: string;
+    projectId: string;
+    documentKey: { kind: "codex"; id: string; phaseId: string | null };
+    body: string;
+    paletteId: string;
+    colorSlot: number;
+    inlineOffset: number;
+    blockOffset: number;
+    zIndex: number;
+    version: number;
+    createdAt: string;
+    updatedAt: string;
+  }[];
+}
+
 /** Identity correction fields on Codex Entity rows in the Native review bundle. */
 export interface CodexEntityIdentityReviewFlags {
   /** The canonical name from the proposal's first revision. */
@@ -942,6 +981,7 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
@@ -8619,6 +8659,83 @@ function requireChatAgentIrSelectRequest(args: CommandArgs) {
   };
 }
 
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isDeletedCodexPhase(value: unknown): value is DeletedCodexPhase {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<DeletedCodexPhase>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.entryId === "string" &&
+    isNullableString(row.anchorNodeId) &&
+    typeof row.label === "string" &&
+    isNullableString(row.summaryOverride) &&
+    isNullableString(row.contentOverride) &&
+    isNullableString(row.contextModeOverride) &&
+    typeof row.createdAt === "string" &&
+    typeof row.updatedAt === "string" &&
+    Number.isSafeInteger(row.version) &&
+    Array.isArray(row.detailOverrides) &&
+    row.detailOverrides.every(
+      (detail) =>
+        typeof detail?.definitionId === "string" &&
+        isNullableString(detail.value),
+    )
+  );
+}
+
+type DeletedCodexSticky = NonNullable<
+  CodexDeleteResult["deletedStickies"]
+>[number];
+
+function isDeletedCodexSticky(value: unknown): value is DeletedCodexSticky {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<DeletedCodexSticky>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.projectId === "string" &&
+    row.documentKey?.kind === "codex" &&
+    typeof row.documentKey.id === "string" &&
+    isNullableString(row.documentKey.phaseId) &&
+    typeof row.body === "string" &&
+    typeof row.paletteId === "string" &&
+    Number.isSafeInteger(row.colorSlot) &&
+    Number.isFinite(row.inlineOffset) &&
+    Number.isFinite(row.blockOffset) &&
+    Number.isSafeInteger(row.zIndex) &&
+    Number.isSafeInteger(row.version) &&
+    typeof row.createdAt === "string" &&
+    typeof row.updatedAt === "string"
+  );
+}
+
+function parseCodexDeleteResponse(json: string): unknown {
+  const value = parseWire(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as Record<string, unknown>;
+  const { deletedPhases, deletedStickies, deletedStickiesUnreadable } = receipt;
+  if (
+    !Array.isArray(deletedPhases) ||
+    !deletedPhases.every(isDeletedCodexPhase)
+  ) {
+    delete receipt.deletedPhases;
+  }
+  if (
+    !Array.isArray(deletedStickies) ||
+    !deletedStickies.every(isDeletedCodexSticky)
+  ) {
+    delete receipt.deletedStickies;
+  }
+  if (typeof deletedStickiesUnreadable !== "boolean")
+    delete receipt.deletedStickiesUnreadable;
+  return receipt;
+}
+
 function isRelatedRuleScene(value: unknown): value is RelatedRuleScene {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return false;
@@ -11034,6 +11151,83 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  author_declaration_summary: {
+    run: async (b, a) => {
+      const command = "author_declaration_summary";
+      const projectId = requireStateId(a, "projectId", command);
+      const read = requireNapiMethod(
+        b,
+        b.authorDeclarationSummary,
+        "authorDeclarationSummary",
+      );
+      try {
+        const value = requireRecord(
+          { result: parseWire(await read(projectId)) },
+          "result",
+          command,
+        );
+        const reasons = requireRecord(value, "notComparableByReason", command);
+        const counts = <K extends string>(
+          record: CommandArgs,
+          keys: K[],
+        ): record is CommandArgs & Record<K, number> =>
+          keys.every((key) => {
+            const n = record[key];
+            return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+          });
+        if (
+          Object.keys(value).length === 17 &&
+          Object.keys(reasons).length === 6 &&
+          counts(value, [
+            "notHandMade",
+            "undeterminable",
+            "notCounted",
+            "fieldsUndeterminable",
+            "matchedConfirmed",
+            "matchedNotConfirmed",
+            "textSame",
+            "titleOnlyDiffers",
+            "noteOnlyDiffers",
+            "titleAndNoteDiffer",
+            "textNotComparable",
+            "titleCompared",
+            "noteCompared",
+            "candidatePending",
+            "notComparable",
+            "declarationOnly",
+          ]) &&
+          counts(reasons, [
+            "sceneNotInScope",
+            "runNotCompleted",
+            "sceneNotInSnapshot",
+            "bodyVersionMismatch",
+            "unknown",
+            "noBoundScene",
+          ])
+        ) {
+          // 各値が安全な整数でも、合計はその範囲を超えうる。
+          const title = BigInt(value.titleOnlyDiffers);
+          const note = BigInt(value.noteOnlyDiffers);
+          const both = BigInt(value.titleAndNoteDiffer);
+          const comparable = BigInt(value.textSame) + title + note + both;
+          const total = comparable + BigInt(value.textNotComparable);
+          if (
+            total ===
+              BigInt(value.matchedConfirmed) +
+                BigInt(value.matchedNotConfirmed) &&
+            title + both <= value.titleCompared &&
+            note + both <= value.noteCompared &&
+            value.titleCompared <= comparable &&
+            value.noteCompared <= comparable
+          )
+            return value;
+        }
+      } catch {
+        // Native の例外と不正な応答は同じ固定の失敗にする。
+      }
+      throw new Error("AUTHOR_DECLARATION_SUMMARY_FAILED");
+    },
+  },
   event_set_participants: {
     run: async (b, a) =>
       parseWire(
@@ -13012,7 +13206,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   codex_delete: {
     run: async (b, a) =>
-      parseWire(
+      parseCodexDeleteResponse(
         await requireNapiMethod(
           b,
           b.codexDelete,

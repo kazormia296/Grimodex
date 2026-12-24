@@ -41,6 +41,7 @@ import { prosemirrorToText } from "@/lib/prosemirror";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
+import { visiblePendingBeatNames } from "@/features/editor/beat/visiblePendingBeatNames";
 import type {
   SceneForeshadowContext,
   OpenForeshadowForContext,
@@ -1261,9 +1262,19 @@ export async function collectSceneContext(
       }
     }
     try {
-      pendingBeatsSection = buildPendingBeatsSection({
+      const pendingSource = {
         sceneDocJson,
         unplacedBeats: deps.getUnplacedBeats(scene.id),
+        currentBeatId: null,
+        scenePovCharacterId: currentScene?.povCharacterId ?? null,
+      };
+      const mentionNames = await visiblePendingBeatNames(
+        pendingSource,
+        effectiveIndexEntries,
+        { projectId: request.projectId, sceneId: scene.id },
+      );
+      pendingBeatsSection = buildPendingBeatsSection({
+        ...pendingSource,
         resolveCharacterName: (id) => {
           const name = contextEligibleIds.has(id)
             ? (effectiveIndexById.get(id)?.name ?? null)
@@ -1273,8 +1284,7 @@ export async function collectSceneContext(
           }
           return name;
         },
-        currentBeatId: null,
-        scenePovCharacterId: currentScene?.povCharacterId ?? null,
+        resolveMentionName: (id) => mentionNames.get(id) ?? null,
       });
     } catch (cause) {
       pendingBeatsSection = undefined;

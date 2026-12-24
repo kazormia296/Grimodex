@@ -14,8 +14,19 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { registerSceneAuthorityCommitSink } from "@/application/tree/sceneAuthorityRegistry";
 import { setPlacementRefresh } from "@/application/tree/treePlacement";
 import * as topology from "@/application/tree/treeTopologyMutationRegistry";
-import { pushCommittedWriteHistory } from "@/features/agent-writes/committedWriteHistory";
-import { agentCreateSnippet } from "@/features/agent-writes/snippet";
+import { projectCodexWrite } from "@/features/agent-writes/codex";
+import {
+  discardCommittedWriteHistory,
+  pushCommittedWriteHistory,
+} from "@/features/agent-writes/committedWriteHistory";
+import { projectMastraForeshadowWrite } from "@/features/agent-writes/foreshadow";
+import {
+  agentCreateSnippet,
+  projectSnippetWrite,
+} from "@/features/agent-writes/snippet";
+import * as codexApi from "@/features/codex/api";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { useForeshadowStore } from "@/features/foreshadow/foreshadowStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import * as snippets from "@/features/snippets/api";
 import { moveScenesToChapter } from "@/features/grid/bulkSceneOps";
@@ -80,6 +91,65 @@ const receipt = { updatedAt: "saved" } as NonNullable<
   Awaited<ReturnType<typeof updateNode>>
 >;
 const chat = { isStreaming: false, agentMode: false, pending: false };
+
+/** 移動の取り消し・やり直しを、保存の途中で止める。返り値で最後まで進める。 */
+async function pauseMoveReplay(direction: "undo" | "redo") {
+  await tree().moveNode("a", "g", null);
+  if (direction === "redo") await history().undo();
+  const gate = deferred();
+  write.mockImplementationOnce(async () => {
+    await gate.promise;
+    return receipt;
+  });
+  const replay = history()[direction]();
+  expect(history().isReplaying).toBe(true);
+  return async () => {
+    gate.finish();
+    await replay;
+  };
+}
+
+/** 道具の書込みの確定後の投影を、種類ごとに実物の関数で流す。found は読み直しで行があるか。 */
+async function projectToolWrite(
+  kind: "snippets" | "codex" | "foreshadow",
+  id: string,
+  found: boolean,
+) {
+  const journalId = `journal-${id}`;
+  if (kind === "snippets") {
+    vi.spyOn(useSnippetStore.getState(), "loadEntries").mockResolvedValue(
+      undefined,
+    );
+    vi.spyOn(snippets, "getSnippet").mockResolvedValueOnce(
+      found ? ({ id } as never) : undefined,
+    );
+    await projectSnippetWrite("p", id, journalId);
+  } else if (kind === "codex") {
+    vi.spyOn(useCodexStore.getState(), "loadEntries").mockResolvedValue(
+      undefined,
+    );
+    vi.spyOn(codexApi, "getCodexEntry").mockResolvedValueOnce(
+      found ? ({ id } as never) : undefined,
+    );
+    await projectCodexWrite("create_codex_entry", "p", id, journalId, false);
+  } else {
+    vi.spyOn(useForeshadowStore.getState(), "load").mockResolvedValue(
+      undefined,
+    );
+    useForeshadowStore.setState({
+      items: found ? [{ id, projectId: "p" } as never] : [],
+    });
+    const projection = projectMastraForeshadowWrite(
+      "create_foreshadow",
+      "p",
+      id,
+      journalId,
+      () => true,
+    );
+    if (found) await projection;
+    else await expect(projection).rejects.toThrow("not found after reload");
+  }
+}
 
 beforeEach(() => {
   publishCurrentProjectId("p");
@@ -378,6 +448,123 @@ describe("木の配置と履歴", () => {
       expect(history().future).toEqual([]);
     },
   );
+
+  it.each(["undo", "redo"] as const)(
+    "移動の %s 中に保留して外した道具の段は、再生後も積まれない",
+    async (direction) => {
+      chat.isStreaming = chat.agentMode = true;
+      const finish = await pauseMoveReplay(direction);
+      try {
+        for (const kind of ["snippets", "codex", "foreshadow"] as const) {
+          await projectToolWrite(kind, kind, false);
+        }
+      } finally {
+        await finish();
+      }
+      // 道具の書込みが無い時と同じ形になる。
+      expect(history().past.map((c) => c.entityId)).toEqual(
+        direction === "undo" ? [] : ["a"],
+      );
+      expect(history().future.map((c) => c.entityId)).toEqual(
+        direction === "undo" ? ["a"] : [],
+      );
+    },
+  );
+
+  it.each(["undo", "redo"] as const)(
+    "移動の %s 中に保留した道具の段は、行があるものだけを受付順で積む",
+    async (direction) => {
+      chat.isStreaming = chat.agentMode = true;
+      const finish = await pauseMoveReplay(direction);
+      try {
+        await projectToolWrite("codex", "c", true);
+        await projectToolWrite("snippets", "lost", false);
+        await projectToolWrite("foreshadow", "v", true);
+      } finally {
+        await finish();
+      }
+      expect(history().past.map((c) => c.entityId)).toEqual(
+        direction === "undo" ? ["c", "v"] : ["a", "c", "v"],
+      );
+    },
+  );
+
+  it("移動の再生の前に積んだ段も、再生中の読み直しで行が無ければ外す", async () => {
+    chat.isStreaming = chat.agentMode = true;
+    const read = deferred();
+    vi.spyOn(useSnippetStore.getState(), "loadEntries").mockResolvedValue(
+      undefined,
+    );
+    vi.spyOn(snippets, "getSnippet").mockImplementationOnce(async () => {
+      await read.promise;
+      return undefined;
+    });
+    const projection = projectSnippetWrite("p", "lost", "journal-lost");
+    const finish = await pauseMoveReplay("undo");
+    try {
+      read.finish();
+      await projection;
+    } finally {
+      await finish();
+    }
+    expect(history().past).toEqual([]);
+    expect(history().future.map((c) => c.entityId)).toEqual(["a"]);
+  });
+
+  it.each(["undo", "redo"] as const)(
+    "移動の %s 中に保留した段は、積んだ後の読み直しで行が無ければ外す",
+    async (direction) => {
+      chat.isStreaming = chat.agentMode = true;
+      const read = deferred();
+      vi.spyOn(useSnippetStore.getState(), "loadEntries").mockResolvedValue(
+        undefined,
+      );
+      vi.spyOn(snippets, "getSnippet").mockImplementationOnce(async () => {
+        await read.promise;
+        return undefined;
+      });
+      const finish = await pauseMoveReplay(direction);
+      let projection: Promise<unknown>;
+      try {
+        projection = projectSnippetWrite("p", "lost", "journal-lost");
+      } finally {
+        await finish();
+      }
+      expect(history().past.map((c) => c.entityId)).toContain("lost");
+      read.finish();
+      await projection;
+      // 道具の書込みが無い時と同じ形になる。
+      expect(history().past.map((c) => c.entityId)).toEqual(
+        direction === "undo" ? [] : ["a"],
+      );
+      expect(history().future.map((c) => c.entityId)).toEqual(
+        direction === "undo" ? ["a"] : [],
+      );
+    },
+  );
+
+  it("保留の列でも同じ操作は一度だけ積み、外した後は積み直せる", async () => {
+    const finish = await pauseMoveReplay("undo");
+    const record = () =>
+      pushCommittedWriteHistory(
+        "p",
+        { kind: "codex", label: "項目", entityId: "c", operationId: "journal" },
+        vi.fn(),
+      );
+    let again: ReturnType<typeof record>;
+    try {
+      const first = record();
+      expect(first).toBeDefined();
+      expect(record()).toBeUndefined();
+      discardCommittedWriteHistory(first);
+      again = record();
+      expect(again).toBeDefined();
+    } finally {
+      await finish();
+    }
+    expect(history().past).toHaveLength(1);
+    expect(history().past[0]).toBe(again);
+  });
 
   it("写しの静止を短時間だけ待つ", async () => {
     vi.useFakeTimers();

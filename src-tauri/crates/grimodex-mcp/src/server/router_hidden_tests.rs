@@ -579,7 +579,7 @@ async fn router_chat_reads_exclude_hidden_sources_and_strip_internal_tool_calls(
     }
     let hp_history = response_json(&outcomes[visible_start + 4].1);
     assert_eq!(hp_history.as_array().unwrap().len(), 2);
-    assert_eq!(hp_history[0]["metadata"], "malformed metadata");
+    assert!(hp_history[0]["metadata"].is_null());
     assert_eq!(hp_history[1]["metadata"], r#"{"extractedCodex":["hp"]}"#);
 
     for (_, outcome) in &outcomes {

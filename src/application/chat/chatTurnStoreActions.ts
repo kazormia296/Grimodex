@@ -52,6 +52,7 @@ import {
   chatFailure,
   createAssistantReplacement,
   createAssistantRowReservation,
+  createAuthorStopToolRecords,
   createRetryableCompletedTurnPersistence,
   createTurnRecovery,
   type createSessionForCurrentRuntime,
@@ -577,9 +578,15 @@ export function createChatTurnStoreActions(
         commandInstruction,
         workspacePath: turnWorkspaceIdentity?.path,
       });
+      const authorStop = createAuthorStopToolRecords(sendControl, {
+        savesStoppedTools: () => !mastraTurnAdmitted,
+        keepsAfterStopAllowed: () =>
+          !isAiFeatureBlockedByPolicy("chat") && !isWriteRestrictedByLicense(),
+      });
       // Scope changes clear the live session list while the captured turn still
       // owns its persisted session and may need to finish its first title.
       const recovery = createTurnRecovery({
+        authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
         workspaceIdentity: turnWorkspaceIdentity,
@@ -940,7 +947,7 @@ export function createChatTurnStoreActions(
           const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
           let parentInputTokenDrift = createInputTokenDriftTotals();
           const agentTextBatcher = createAgentTextBatcher((text) => {
-            if (!isCurrentTurn() || sendControl.aborted) return;
+            if (!isCurrentTurn() || authorStop.dropsPendingText()) return;
             set((s) => {
               const msgs = [...s.messages];
               const index = msgs.findIndex(
@@ -1033,6 +1040,7 @@ export function createChatTurnStoreActions(
                 tokenBudget,
                 maxToolCalls,
                 shouldAbort: shouldAbortTurn,
+                keepsAfterStop: authorStop.keepsAfterStop,
                 callLimitMessage: agentControl.callLimitMessage,
                 tokenBudgetMessage: agentControl.tokenBudgetMessage,
                 userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
@@ -1095,24 +1103,16 @@ export function createChatTurnStoreActions(
                     set({ agentProgress: progress });
                   }
                 },
-                onToolComplete: (record) => {
+                onToolComplete: (record, succeededAfterStop) => {
                   toolContext.attachUsedIds(record);
-                  if (!isCurrentTurn() || sendControl.aborted) return;
+                  if (
+                    !isCurrentTurn() ||
+                    authorStop.dropsToolCompletion(succeededAfterStop)
+                  )
+                    return;
+                  authorStop.noteCompletion(record, succeededAfterStop);
                   accToolCalls.push(record);
-                  set((s) => {
-                    const msgs = [...s.messages];
-                    const index = msgs.findIndex(
-                      (message) => message.id === assistantMsg.id,
-                    );
-                    const assistant = index >= 0 ? msgs[index] : undefined;
-                    if (assistant?.role === "assistant") {
-                      msgs[index] = {
-                        ...assistant,
-                        metadata: JSON.stringify({ tool_calls: accToolCalls }),
-                      };
-                    }
-                    return { messages: msgs };
-                  });
+                  recovery.publishToolCalls(assistantMsg.id, accToolCalls);
                 },
                 onTextChunk: (text) => {
                   assistantRow.observeText(text);

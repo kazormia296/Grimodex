@@ -1236,13 +1236,13 @@ function classifyTrashRow(row: Readonly<Record<string, unknown>>): {
     return { include: true, malformed: false };
   }
   const pmFields =
-    row.subKind === "scene"
-      ? (["body", "beats"] as const)
-      : row.subKind === "codex-entry"
-        ? (["body", "notes"] as const)
-        : row.subKind === "snippet" || row.subKind === "map-sticky"
-          ? (["body"] as const)
-          : ([] as const);
+    row.subKind === "codex-entry"
+      ? (["body", "notes"] as const)
+      : row.subKind === "scene" ||
+          row.subKind === "snippet" ||
+          row.subKind === "map-sticky"
+        ? (["body"] as const)
+        : ([] as const);
   let malformed = false;
   for (const field of pmFields) {
     const inspection = inspectPmAiMark(payload[field]);
@@ -1255,13 +1255,14 @@ function classifyTrashRow(row: Readonly<Record<string, unknown>>): {
 /**
  * ゴミ箱の記録の payload のうち、復元のためだけに写した欄。監査の書き出しの中身を
  * 広げないため、行を選んだ後に payload から除く。
- * - `stickies`：Editor の付箋は監査の対象外（editor_stickies は書き出さない）。
+ * - `stickies`／`stickiesUnreadable`：Editor の付箋は監査の対象外（editor_stickies は書き出さない）。
  * - `phases`／`phasesUnreadable`：Codex のフェーズ（hidden の内容を含む）の写し。
  */
 const TRASH_RESTORE_ONLY_FIELDS = [
   "stickies",
   "phases",
   "phasesUnreadable",
+  "stickiesUnreadable",
   "readings",
 ] as const;
 
@@ -1271,8 +1272,11 @@ function withoutTrashRestoreOnlyFields(
   const parsed = parseJsonSafely(scopedRow.row.payload).parsed;
   if (!parsed || typeof parsed !== "object") return scopedRow;
   const present = TRASH_RESTORE_ONLY_FIELDS.filter((key) => key in parsed);
-  if (present.length === 0) return scopedRow;
+  // 場面の控えは、行の選択と同じく未配置ビートを空配列として書き出す。
+  const emptyBeats = scopedRow.row.subKind === "scene" && "beats" in parsed;
+  if (present.length === 0 && !emptyBeats) return scopedRow;
   const rest: Record<string, unknown> = { ...parsed };
+  if (emptyBeats) rest.beats = "[]";
   for (const key of present) delete rest[key];
   return {
     ...scopedRow,
