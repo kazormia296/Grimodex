@@ -1048,6 +1048,34 @@ describe("Mastra の道具だけの返答の保存", () => {
       );
     });
 
+    it("再送の待ちの間に停止したら、次の回の開始も送信も出ない", async () => {
+      notify
+        .mockResolvedValueOnce("unrecorded")
+        .mockResolvedValueOnce("unrecorded");
+      await send();
+      expect(notify).toHaveBeenCalledTimes(2);
+      let releaseRetry!: (status: "unrecorded") => void;
+      notify.mockReturnValueOnce(
+        new Promise<"unrecorded">((resolve) => {
+          releaseRetry = resolve;
+        }),
+      );
+      const create = vi.spyOn(runWiring, "createTurnAgentRun");
+      const sending = send();
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(3), {
+        timeout: 5_000,
+      });
+      stopButton();
+      releaseRetry("unrecorded");
+      await sending;
+      // 前の回の終端は送り続け、次の回は開始の前に止まる（回の記録も作らない）。
+      expect(
+        notify.mock.calls.slice(2).map(([request]) => request.event),
+      ).toEqual(["finalizing", "finalized"]);
+      expect(mastraMocks.start).toHaveBeenCalledTimes(1);
+      expect(create).not.toHaveBeenCalled();
+    });
+
     it("通知が無効なら採用も再送待ちもしない", async () => {
       mastraMocks.notifyEnabled = false;
       const adopt = vi.spyOn(runWiring, "adoptTurnAgentRun");

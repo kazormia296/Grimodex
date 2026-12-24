@@ -56,6 +56,8 @@ export type TurnNotifier = {
 type PendingTerminal = {
   expiresAt: number;
   claimed: boolean;
+  // 同じ回の終端を束ねる鍵。再送は回ごとに束ねる。
+  turn: object;
   retry(): Promise<void>;
 };
 
@@ -82,6 +84,21 @@ async function waitFor<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+// 回の中は作られた順に、回どうしは並列に再送する。通知は捨てず、待ちだけを区切る。
+function retryByTurn(terminals: PendingTerminal[]): Promise<void> {
+  const turns = new Map<object, PendingTerminal[]>();
+  for (const terminal of terminals) {
+    const turn = turns.get(terminal.turn);
+    if (turn) turn.push(terminal);
+    else turns.set(terminal.turn, [terminal]);
+  }
+  return Promise.all(
+    [...turns.values()].map(async (turn) => {
+      for (const terminal of turn) await terminal.retry();
+    }),
+  ).then(() => undefined);
 }
 
 export function createAgentRunNotifier({
@@ -145,7 +162,13 @@ export function createAgentRunNotifier({
           );
           // Claim queued terminals before awaiting a retry so their initial queue jobs cannot overtake it.
           for (const terminal of retained) terminal.claimed = true;
-          for (const terminal of retained) await terminal.retry();
+          // 次の開始は、再送が済むか上限に達した後に送る。上限は件数によらず開始の待ちの二倍。
+          if (retained.length > 0) {
+            await waitFor(
+              retryByTurn(retained).catch(() => undefined),
+              2 * waitMs.start,
+            );
+          }
         } else {
           await previous;
           if (previousForTurn !== previous) await previousForTurn;
@@ -170,7 +193,11 @@ export function createAgentRunNotifier({
       const session = sessions.get(chatSessionId);
       if (!session?.terminals.size) return;
       // 各再送の待ちは transmit で区切り、最後の通知より先に開始しない。
-      return queueSession(chatSessionId, session, "start", noop);
+      // 呼び手の待ちは、先行の待ち（開始の待ち一回分）と再送の上限（その二倍）の合計で止める。
+      return waitFor(
+        queueSession(chatSessionId, session, "start", noop),
+        3 * waitMs.start,
+      );
     },
     forTurn(turn: Turn | AdoptedTurn): TurnNotifier & {
       start(): Promise<void>;
@@ -192,6 +219,7 @@ export function createAgentRunNotifier({
       const { operationId, projectId, chatSessionId, assistantMessageId } =
         turn;
       const calls: Partial<Record<Event, Promise<void>>> = {};
+      const turnKey: object = {};
       const adopted = "expectedWorkspacePath" in turn;
       let scope: Scope | undefined = adopted
         ? {
@@ -248,6 +276,7 @@ export function createAgentRunNotifier({
         const pending: PendingTerminal = {
           expiresAt: Date.now() + TERMINAL_RETRY_TTL_MS,
           claimed: false,
+          turn: turnKey,
           retry: () => transmit(true),
         };
 

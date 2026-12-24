@@ -78,12 +78,16 @@ afterEach(() => vi.useRealTimers());
 describe("createAgentRunNotifier", () => {
   it("is inert with the production flag closed", async () => {
     expect(AGENT_RUN_NOTIFY_ENABLED).toBe(false);
-    const { turn, notify, workspacePath } = setup(AGENT_RUN_NOTIFY_ENABLED);
+    const { turn, notify, workspacePath, retryTerminals } = setup(
+      AGENT_RUN_NOTIFY_ENABLED,
+    );
 
     await expect(turn.start()).resolves.toBeUndefined();
     await expect(turn.finalizing("completed")).resolves.toBeUndefined();
     await expect(turn.finalized()).resolves.toBeUndefined();
     await expect(turn.closed("provider_error")).resolves.toBeUndefined();
+    // 戻り値が無い（Promise ではない）ので、呼び手は await を一段も増やさない。
+    expect(retryTerminals(identity.chatSessionId)).toBeUndefined();
     expect(turn.recorded()).toBe(false);
     expect(notify).not.toHaveBeenCalled();
     expect(workspacePath).not.toHaveBeenCalled();
@@ -365,6 +369,79 @@ describe("createAgentRunNotifier", () => {
     await vi.advanceTimersByTimeAsync(1);
     await retryTerminals(identity.chatSessionId);
     expect(events(notify)).toEqual(["closed", "closed"]);
+  });
+
+  it("同じ会話の別の回は並列に再送し、回の中の順は守る", async () => {
+    vi.useFakeTimers();
+    const { adopt, notify, retryTerminals } = setup();
+    const second = {
+      ...mastra,
+      operationId: "op-2",
+      assistantMessageId: "assistant-2",
+    };
+    notify.mockResolvedValue("unrecorded");
+    for (const turn of [adopt(mastra), adopt(second)]) {
+      await turn.finalizing("completed");
+      await turn.finalized();
+    }
+    const firstFinalizing = heldReply();
+    const secondFinalizing = heldReply();
+    notify
+      .mockReturnValueOnce(firstFinalizing.promise)
+      .mockReturnValueOnce(secondFinalizing.promise);
+    const replayed = () =>
+      notify.mock.calls
+        .slice(4)
+        .map(([request]) => [request.operationId, request.event]);
+    const retried = retryTerminals(identity.chatSessionId)!;
+
+    await vi.advanceTimersByTimeAsync(5);
+    expect(replayed()).toEqual([
+      ["op-1", "finalizing"],
+      ["op-2", "finalizing"],
+    ]);
+    secondFinalizing.resolve("unrecorded");
+    await vi.advanceTimersByTimeAsync(5);
+    // 先頭の回の終端は、その回の finalizing が返るまで送らない。
+    expect(replayed()).toEqual([
+      ["op-1", "finalizing"],
+      ["op-2", "finalizing"],
+      ["op-2", "finalized"],
+    ]);
+    firstFinalizing.resolve("unrecorded");
+    await vi.advanceTimersByTimeAsync(5);
+    await retried;
+    expect(replayed()).toEqual([
+      ["op-1", "finalizing"],
+      ["op-2", "finalizing"],
+      ["op-2", "finalized"],
+      ["op-1", "finalized"],
+    ]);
+  });
+
+  it("件数によらず再送の待ちは開始の待ちの三倍以内に止まる", async () => {
+    vi.useFakeTimers();
+    const { adopt, notify, retryTerminals } = setup();
+    notify.mockResolvedValue("unrecorded");
+    for (let index = 1; index <= 10; index += 1) {
+      const turn = adopt({
+        ...mastra,
+        operationId: `op-${index}`,
+        assistantMessageId: `assistant-${index}`,
+      });
+      await turn.finalizing("completed");
+      await turn.finalized();
+    }
+    notify.mockImplementation(() => new Promise<Status | "error">(() => {}));
+    const retried = vi.fn();
+    retryTerminals(identity.chatSessionId)!.then(retried);
+
+    // 十回分の再送が、回どうしで並列に一斉に出る（直列なら二通だけ）。
+    await vi.advanceTimersByTimeAsync(20);
+    expect(notify.mock.calls.slice(20)).toHaveLength(20);
+    // 呼び手の待ちは三単位（開始の待ち 20ms × 3 = 60ms）以内に終わる。
+    await vi.advanceTimersByTimeAsync(40);
+    expect(retried).toHaveBeenCalledOnce();
   });
 
   it("bounds the start and terminal waits even when IPC stays pending", async () => {
