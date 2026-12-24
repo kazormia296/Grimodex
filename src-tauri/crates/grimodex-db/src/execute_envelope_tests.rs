@@ -87,6 +87,89 @@ fn seeded_db() -> (Database, Seeded) {
     )
 }
 
+fn assert_context_read_denied(db: &Database, sql: &str, code: &str) {
+    for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+        let error = db
+            .execute_untrusted(origin, sql, &[], "all")
+            .expect_err(sql);
+        assert!(
+            error.to_string().contains(code),
+            "{origin:?} {sql}: {error}"
+        );
+    }
+    let error = db
+        .execute_renderer_profile_egress(sql, &[], "all")
+        .expect_err(sql);
+    assert!(
+        error.to_string().contains(RENDERER_PROFILE_EGRESS_ERROR),
+        "{sql}: {error}"
+    );
+}
+
+#[test]
+fn codex_context_digest_alone_is_typed_payload() {
+    let (db, _) = seeded_db();
+    assert_context_read_denied(
+        &db,
+        "SELECT field_digest FROM narrative_codex_context_texts",
+        RENDERER_TYPED_PAYLOAD_ERROR,
+    );
+}
+
+#[test]
+fn codex_context_tables_reject_generic_sql_without_changing_rows_or_clocks() -> anyhow::Result<()> {
+    let (db, _) = seeded_db();
+    let insert_text = "INSERT INTO narrative_codex_context_texts
+        (project_id, run_id, task_id, call_ordinal, item_ordinal, field_name, extraction_kind,
+         text_kind, codex_entry_id, field_text, field_digest, created_at)
+        VALUES ('project-1','run-1','task-1',0,0,'name','chronicle',
+                'codex-setting','entry','value','digest','now')";
+    let insert_mark = "INSERT INTO narrative_codex_context_clear_marks
+        (project_id, scope_kind, scope_id, clear_seq, cleared_at)
+        VALUES ('project-1','entry','other',1,'now')";
+    db.execute(insert_text, &[], "run")?;
+    db.execute(insert_mark, &[], "run")?;
+    let before = db.with_conn(crate::migrate::table_digests_for_test)?;
+    assert_context_read_denied(
+        &db,
+        "SELECT field_text FROM narrative_codex_context_texts",
+        RENDERER_TYPED_PAYLOAD_ERROR,
+    );
+    for sql in [
+        "SELECT * FROM narrative_codex_context_texts",
+        "SELECT count(*) FROM narrative_codex_context_texts",
+        "SELECT field_name FROM narrative_codex_context_texts",
+        "SELECT * FROM narrative_codex_context_clear_marks",
+        "SELECT count(*) FROM narrative_codex_context_clear_marks",
+        "SELECT clear_seq FROM narrative_codex_context_clear_marks",
+    ] {
+        assert_context_read_denied(&db, sql, RENDERER_SQL_SECURITY_ERROR);
+    }
+    for sql in [
+        insert_text,
+        insert_mark,
+        "UPDATE narrative_codex_context_texts SET field_text = NULL",
+        "DELETE FROM narrative_codex_context_texts",
+        "UPDATE narrative_codex_context_clear_marks SET clear_seq = 2",
+        "DELETE FROM narrative_codex_context_clear_marks",
+    ] {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let error = db
+                .execute_untrusted(origin, sql, &[], "run")
+                .expect_err(sql);
+            assert!(
+                error.to_string().contains(PROTECTED_WRITER_SQL_ERROR),
+                "{origin:?} {sql}: {error}"
+            );
+        }
+    }
+    assert_eq!(
+        db.with_conn(crate::migrate::table_digests_for_test)?,
+        before
+    );
+    Ok(())
+}
+
 fn assert_envelope_denied(error: &anyhow::Error, context: &str) {
     let message = error.to_string();
     assert!(
