@@ -607,6 +607,61 @@ describe("出典の印がある概要を打って、表示の文へ戻した下�
   });
 });
 
+it("打っていない欄の帯は、保持しても何も書かず、後の下書きは保存の前に上書きが外れれば帯を出す", async () => {
+  openWith(phase);
+  writeThrough();
+  phaseRead.row = { ...phase, summaryOverride: "外の概要", version: 4 };
+  act(() => {
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: { kind: "codex", id: entry.id, phaseId: phase.id },
+      sceneId: entry.id,
+      domain: "codex",
+      opType: "phase.update",
+      entityId: phase.id,
+    });
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
+  });
+  await waitFor(() => expect(conflicts()).toHaveLength(0));
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(updatePhase).not.toHaveBeenCalled();
+  expect(summaryField()).toHaveValue("外の概要");
+
+  // 打った下書きの保存の前に、外で上書きが外れる。
+  fireEvent.change(summaryField(), { target: { value: "春" } });
+  phaseRead.row = { ...phaseRead.row, summaryOverride: null, version: 5 };
+  await act(async () => {
+    await flushAllAutoSaves().catch(() => {});
+  });
+  expect(updatePhase).not.toHaveBeenCalled();
+  expect(conflicts().length).toBeGreaterThan(0);
+  expect(summaryField()).toHaveValue("春");
+  expect(phaseRead.row.summaryOverride).toBeNull();
+});
+
+it.each([
+  ["改行が CRLF の旧い平文", "一行目\r\n二行目"],
+  [
+    "整形した(空白と改行を含む)文書",
+    JSON.stringify(JSON.parse(markedSummary("  元の概要  ", "human")), null, 2),
+  ],
+  ["AI の出典の印の文書", markedSummary("元の概要", "ai")],
+])("打たずに焦点を移すだけなら書かない：%s", async (_name, stored) => {
+  openWith({ ...phase, summaryOverride: stored });
+  writeThrough();
+  await act(async () => {
+    summaryField().focus();
+    summaryField().blur();
+    await flushAllAutoSaves();
+  });
+  expect(updatePhase).not.toHaveBeenCalled();
+  expect(phaseRead.row?.summaryOverride).toBe(stored);
+  expect(storedSummary()).toBe(stored);
+});
+
 it("改行が CRLF の旧い平文へ、表示の文を打ち直した下書きは、保持で送る", async () => {
   openWith({ ...phase, summaryOverride: "一行目\r\n二行目" });
   writeThrough();
@@ -628,6 +683,32 @@ it("改行が CRLF の旧い平文へ、表示の文を打ち直した下書き�
   expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
     phase.id,
     { summaryOverride: "一行目\n二行目" },
+    expect.objectContaining({ baseVersion: 4 }),
+  );
+});
+
+it("土台の文書の文字列そのものを打った下書きは、表示の文と違うので保持で送る", async () => {
+  const stored = markedSummary("元の概要", "human");
+  openWith({ ...phase, summaryOverride: stored });
+  writeThrough();
+  fireEvent.change(summaryField(), { target: { value: stored } });
+  phaseRead.row = { ...phase, summaryOverride: "外の概要", version: 4 };
+  await act(async () => {
+    await flushAllAutoSaves().catch(() => {});
+  });
+  expect(updatePhase).not.toHaveBeenCalled();
+  expect(conflicts().length).toBeGreaterThan(0);
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
+  });
+  await waitFor(() => expect(conflicts()).toHaveLength(0));
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+    phase.id,
+    { summaryOverride: stored },
     expect.objectContaining({ baseVersion: 4 }),
   );
 });

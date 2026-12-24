@@ -398,6 +398,21 @@ describe("PhaseDialog：概要の変更と照合した行", () => {
     },
   );
 
+  it.each([
+    ["出典の印がある文書", markedSummary("summary", "human")],
+    ["前後に空白がある出典の印の文書", markedSummary("  summary  ", "ai")],
+  ])(
+    "概要のチェックを外して戻すだけなら書かない：%s",
+    async (_name, stored) => {
+      await restoreSummaryCheck(stored);
+      await submit();
+
+      expect(phaseWrites).toHaveLength(0);
+      expect(persistedPhase.summaryOverride).toBe(stored);
+      expect(dialogOpen()).toBe(false);
+    },
+  );
+
   it("継承からチェックを入れた空の概要は明示の空文字を一度送る", async () => {
     await openDialog(phase);
     fireEvent.click(screen.getAllByRole("checkbox")[0]!);
