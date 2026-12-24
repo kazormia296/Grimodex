@@ -205,7 +205,22 @@ export function relativeTimeLabel(iso: string, now: Date): string | null {
   }
 }
 
-/** 選択範囲で両方の実行が完了したか。同じ秒に始まった最新の行はすべて見る。 */
+/** 同じ秒に始まった最新の行はすべて完了しているときだけ完了とする。 */
+export function isLatestRunComplete(runs: readonly PostEffectRun[]): boolean {
+  let latest = -Infinity;
+  let completed = false;
+  for (const run of runs) {
+    const ms = instantEpochMilliseconds(run.startedAt);
+    if (ms === null) return false;
+    const second = Math.floor(ms / 1000);
+    if (second < latest) continue;
+    completed = (second > latest || completed) && run.status === "completed";
+    latest = second;
+  }
+  return completed;
+}
+
+/** 選択範囲で両方の実行が完了したか。 */
 export function isConsistencyComplete(
   runs: readonly PostEffectRun[],
   scope: KouetsuScope,
@@ -218,25 +233,16 @@ export function isConsistencyComplete(
       : scope.type === "folder"
         ? scope.anchorId
         : activeSceneId;
-  return CAT_EFFECTS.consistency.every((effect) => {
-    let latest = -Infinity;
-    let completed = false;
-    for (const run of runs) {
-      if (
-        run.effectType !== effect ||
-        run.scopeType !== scope.type ||
-        run.scopeTargetId !== targetId
-      )
-        continue;
-      const ms = instantEpochMilliseconds(run.startedAt);
-      if (ms === null) return false;
-      const second = Math.floor(ms / 1000);
-      if (second < latest) continue;
-      completed = (second > latest || completed) && run.status === "completed";
-      latest = second;
-    }
-    return completed;
-  });
+  return CAT_EFFECTS.consistency.every((effect) =>
+    isLatestRunComplete(
+      runs.filter(
+        (run) =>
+          run.effectType === effect &&
+          run.scopeType === scope.type &&
+          run.scopeTargetId === targetId,
+      ),
+    ),
+  );
 }
 
 /**
