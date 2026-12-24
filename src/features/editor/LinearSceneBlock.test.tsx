@@ -1097,6 +1097,8 @@ describe("LinearSceneBlock: スラッシュコマンド実行配線", () => {
     expect(inlineAiSpies.generate).toHaveBeenCalledWith(
       expect.objectContaining({ id: "continue" }),
       { sentinel: "ctx" },
+      undefined,
+      expect.objectContaining({ build: expect.any(Function) }),
     );
     expect(mockToastInfo).not.toHaveBeenCalled();
     expect(useLinearEditorStore.getState().inlineAiOwnerSceneId).toBe(
@@ -1129,6 +1131,8 @@ describe("LinearSceneBlock: スラッシュコマンド実行配線", () => {
     expect(inlineAiSpies.generate).toHaveBeenCalledWith(
       expect.objectContaining({ id: "describe" }),
       { sentinel: "ctx" },
+      undefined,
+      expect.objectContaining({ build: expect.any(Function) }),
     );
     // submit でパレットは閉じる
     expect(queryByTestId("inline-ai-palette")).toBeNull();

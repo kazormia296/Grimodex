@@ -30,6 +30,8 @@ vi.mock("./codexQuickPinApi", () => ({
 }));
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: {
     getState: () => ({
       recomputeSceneOrder: vi.fn(),

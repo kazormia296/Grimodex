@@ -322,7 +322,7 @@ export async function fetchSparseSceneIds(args: {
   const rows = await invoke<FtsSceneRow[]>("fts_search", {
     projectId: args.projectId,
     query: args.query,
-    scope: "scenes",
+    scope: "scenes_live",
     limit: args.limit ?? SEMANTIC_RECALL_SPARSE_LIMIT,
   });
   return rows.filter((r) => r.sourceType === "scene").map((r) => r.id);

@@ -14,6 +14,7 @@ vi.mock("./phaseApi", () => ({
   upsertDetailOverride: vi.fn(),
   deleteDetailOverride: vi.fn(),
   patchPhaseAggregate: vi.fn(),
+  filterOverridesWithDefinition: async (rows: unknown[]) => rows,
 }));
 
 import * as phaseApi from "./phaseApi";
@@ -840,6 +841,46 @@ describe("phaseStore", () => {
           })
         ],
       ).toBe(1);
+    });
+
+    it("再作成と独自項目が書いた版で削除前の更新まで取り消し、やり直せる", async () => {
+      usePhaseStore.setState({
+        phasesByEntry: { "entry-1": [mockPhase] },
+        detailOverrides: { "phase-1": [mockOverride] },
+      });
+      const updated = { ...mockPhase, label: "更新" };
+      mockUpdatePhase
+        .mockResolvedValueOnce({ ...updated, version: 1 })
+        .mockResolvedValueOnce({ ...mockPhase, version: 42 })
+        .mockResolvedValueOnce({ ...updated, version: 43 });
+      mockDeletePhase.mockResolvedValue(true);
+      mockCreatePhase.mockResolvedValueOnce(
+        attachWrittenVersion({ ...updated, version: 40 }, 40),
+      );
+      mockPatchPhaseAggregate.mockResolvedValueOnce({
+        phase: { ...updated, version: 41 },
+        overrides: [mockOverride],
+      });
+      const history = useGlobalHistoryStore.getState;
+      await usePhaseStore
+        .getState()
+        .updatePhase(mockPhase.id, { label: "更新" });
+      await usePhaseStore.getState().deletePhase(mockPhase.id);
+      await history().undo();
+      expect(mockPatchPhaseAggregate).toHaveBeenCalledWith({
+        phaseId: mockPhase.id,
+        baseVersion: 40,
+        detailOverrides: [{ definitionId: "def-1", value: mockOverride.value }],
+      });
+      await history().undo();
+      await history().redo();
+      await history().redo();
+      expect(mockUpdatePhase.mock.calls.map((c) => c[2].baseVersion)).toEqual([
+        0, 41, 42,
+      ]);
+      expect(mockDeletePhase).toHaveBeenLastCalledWith(mockPhase.id, {
+        expectedVersion: 43,
+      });
     });
 
     it("undo で削除前の createdAt と updatedAt を復元する", async () => {

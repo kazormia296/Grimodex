@@ -25,6 +25,8 @@ interface Remembered {
   keys: readonly DocumentKey[];
   /** 読めなかった時は null。古い一覧は使わない。 */
   stickies: EditorSticky[] | null;
+  /** 削除時に読めない付箋があった。復元の後に知らせる。 */
+  incomplete?: boolean;
 }
 
 /** 場面・note は、DB の本文と外部 file の本文で key が分かれる。両方を見る。 */
@@ -80,8 +82,18 @@ export function createOwnerStickyMemory(projectId: string) {
     }
   }
 
+  /** 削除時の付箋と、準備時に読み込んだ文書のキーを両方保持する。 */
+  function rememberDeleted(
+    ownerId: string,
+    stickies: EditorSticky[],
+    incomplete?: boolean,
+  ): void {
+    const keys = remembered.get(ownerId)?.keys ?? [];
+    remembered.set(ownerId, { keys, stickies, incomplete });
+  }
+
   /**
-   * 直前の `capture` で読めた付箋。ゴミ箱の記録に写すために使う。
+   * 削除のために控えた付箋。ゴミ箱の記録に写すために使う。
    * 読めなかった時と `capture` していない時は空。
    */
   function captured(ownerId: string): readonly EditorSticky[] {
@@ -95,7 +107,7 @@ export function createOwnerStickyMemory(projectId: string) {
   ): Promise<void> {
     const memory = remembered.get(ownerId);
     if (!memory || !isCurrentMutationAuthority(authority)) return;
-    let failed = memory.stickies === null;
+    let failed = memory.stickies === null || memory.incomplete === true;
 
     const targets = new Map<
       string,
@@ -130,6 +142,7 @@ export function createOwnerStickyMemory(projectId: string) {
                 projectId,
                 documentKey: key,
                 id: sticky.id,
+                previousVersion: sticky.version,
                 body: sticky.body,
                 paletteId: sticky.paletteId,
                 colorSlot: sticky.colorSlot,
@@ -168,5 +181,5 @@ export function createOwnerStickyMemory(projectId: string) {
     return false;
   }
 
-  return { capture, captured, restore, changedSinceCapture };
+  return { capture, rememberDeleted, captured, restore, changedSinceCapture };
 }

@@ -1,3 +1,4 @@
+mod adjacent;
 mod chains;
 mod mixed;
 mod times;
@@ -787,18 +788,20 @@ fn incomplete_renderer_undo_keeps_the_next_renderer_undo_available() {
 }
 
 #[test]
-fn renderer_replay_does_not_move_the_adjacent_agent_token() {
+fn renderer_undo_reattaches_the_adjacent_agent_row() {
     let (db, project) = setup(Some("元値"));
     let a = legacy_update(&db, patch(&project, 1, "A"));
     let b = ui_update(&db, &project, 2, Human, None, None).unwrap();
     ui_update(&db, &project, 3, Undo, Some(&b), None).unwrap();
     assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
-    // master と同じ境界で A は競合し、B の Redo は画面が覚えた版 4 で通る。
-    assert_conflict(&db, || replay(&db, &project, &a, "undo"));
-    assert_conflict(&db, || replay(&db, &project, &a, "redo"));
-    assert_conflict(&db, || ui_update(&db, &project, 3, Redo, Some(&b), None));
-    ui_update(&db, &project, 4, Redo, Some(&b), None).unwrap();
-    assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "画面の値");
+    // 画面の取り消しは直前の AI の行を版 4 へ付け替えるので、A の取り消しは通る。
+    replay(&db, &project, &a, "undo").unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "元値");
+    // 画面が覚えた版 4 の B の Redo は、A の取り消しの後の版と合わないので競合する。
+    assert_conflict(&db, || ui_update(&db, &project, 4, Redo, Some(&b), None));
+    // A の Redo は、A の取り消しの後の版から通る。
+    replay(&db, &project, &a, "redo").unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
     assert_eq!(rows(&db), json!([span(Some(NEW))]));
 }
 

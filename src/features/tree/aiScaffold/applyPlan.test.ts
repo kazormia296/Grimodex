@@ -231,6 +231,29 @@ describe("applyAiTreePlan — orchestration", () => {
     expect(h.pushed).toBeUndefined();
   });
 
+  it("forward が成功してから停止しても取り消しを一度だけ登録する", async () => {
+    setGroupNodes();
+    let stopped = false;
+    const forward = (invoke as Mock).getMockImplementation()!;
+    (invoke as Mock).mockImplementationOnce(async (...args) => {
+      const receipt = await forward(...args);
+      stopped = true;
+      return receipt;
+    });
+    const history = useGlobalHistoryStore.getState();
+    const push = vi.spyOn(history, "push");
+    try {
+      await applyAiTreePlan(groupPlan, {
+        ...ctx(),
+        turnGuard: { shouldAbort: () => stopped, assertCurrent: vi.fn() },
+      });
+      expect(stopped).toBe(true);
+      expect(push).toHaveBeenCalledOnce();
+    } finally {
+      push.mockRestore();
+    }
+  });
+
   it("applies forward, reloads, records, and pushes a single undo", async () => {
     setGroupNodes();
     const res = await applyAiTreePlan(groupPlan, ctx());

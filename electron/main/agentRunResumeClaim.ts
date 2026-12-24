@@ -285,6 +285,12 @@ export async function claimBatchResume({
       ledger,
       executionId,
     );
+    if (reread.sendTargets)
+      reader.port.setResumeSendTargets(
+        runId,
+        reread.sendTargets,
+        reader.binding,
+      );
     adopted = true;
     return response;
   } finally {

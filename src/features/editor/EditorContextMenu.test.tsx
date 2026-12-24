@@ -125,6 +125,13 @@ vi.mock("@/features/codex/phaseApi", async (importOriginal) => ({
 
 import { EditorContextMenu } from "./EditorContextMenu";
 
+// 既定では一覧の行を返す。個別の試験は上書きする。
+beforeEach(() => {
+  mockGetCodexEntry.mockImplementation(async (_projectId: string, id: string) =>
+    codexEntriesHolder.entries.find((entry) => entry.id === id),
+  );
+});
+
 function makeEditor(text: string): Editor {
   // Minimal stub: enough for the menu to render and the disable-detector
   // to early-out as "no marks / no block attrs". The detector calls
@@ -458,9 +465,10 @@ describe("EditorContextMenu - 除外エイリアスとして登録", () => {
         type: "character",
         aliases: "[]",
         excludedAliases: "[]",
+        version: 1,
       },
     ];
-    mockCodexUpdate.mockResolvedValue(undefined);
+    mockCodexUpdate.mockResolvedValue({ persisted: true, version: 2 });
 
     const editor = makeEditor("リン");
     const { getByTestId } = render(<Wrapper editor={editor} />);
@@ -474,9 +482,11 @@ describe("EditorContextMenu - 除外エイリアスとして登録", () => {
     fireEvent.click(btn);
 
     await waitFor(() => {
-      expect(mockCodexUpdate).toHaveBeenCalledWith("e-1", {
-        excludedAliases: JSON.stringify(["リン"]),
-      });
+      expect(mockCodexUpdate).toHaveBeenCalledWith(
+        "e-1",
+        { excludedAliases: JSON.stringify(["リン"]) },
+        { baseVersion: 1, baseRow: expect.objectContaining({ id: "e-1" }) },
+      );
       expect(mockToastSuccess).toHaveBeenCalled();
     });
   });

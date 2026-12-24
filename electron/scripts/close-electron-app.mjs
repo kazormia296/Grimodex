@@ -3,6 +3,7 @@ const PROCESS_EXIT_GRACE_MS = 1_000;
 const PAGE_DIAGNOSTICS_TIMEOUT_MS = 2_000;
 const QUIESCENCE_DIAGNOSTICS_GLOBAL_KEY = "__grimodexQuiescenceDiagnostics";
 export const MAX_QUIESCENCE_DIAGNOSTICS = 16;
+export const MAX_CLOSE_VETO_LINES = 20;
 
 const POST_EXIT_CLOSE_ERROR_METADATA = new WeakMap();
 const PLAYWRIGHT_POST_EXIT_DISPOSAL_MESSAGE =
@@ -225,9 +226,14 @@ function normalizePageDiagnostics(value, timeoutMs) {
   if (alerts !== undefined) {
     normalized.alerts = copyBoundedStringArray(alerts, 5);
   }
-  const quiescenceMarks = readOwnDataProperty(value, "quiescenceMarks");
-  if (quiescenceMarks !== undefined) {
-    normalized.quiescenceMarks = copyBoundedStringArray(quiescenceMarks, 40);
+  for (const key of [
+    "quiescenceMarksBeforeClose",
+    "quiescenceMarksAfterClose",
+    "quiescenceMarks",
+  ]) {
+    const marks = readOwnDataProperty(value, key);
+    if (marks !== undefined)
+      normalized[key] = copyBoundedStringArray(marks, 40);
   }
 
   const pageInspectionError = readOwnDataProperty(value, "pageInspectionError");
@@ -367,7 +373,7 @@ function timeoutOutcome(timeoutMs, kind) {
   };
 }
 
-async function collectPageDiagnostics(page, timeoutMs) {
+async function collectPageDiagnostics(page, timeoutMs, closeStartedAt) {
   if (!page) {
     return { pageUnavailable: true, quiescenceDiagnostics: [] };
   }
@@ -376,7 +382,7 @@ async function collectPageDiagnostics(page, timeoutMs) {
   }
 
   const inspection = page
-    .evaluate(() => {
+    .evaluate((closeTime) => {
       const MAX_RECORDS = 16;
       const GLOBAL_KEY = "__grimodexQuiescenceDiagnostics";
       const CLOSE_PHASES = new Set([
@@ -509,6 +515,22 @@ async function collectPageDiagnostics(page, timeoutMs) {
         return [];
       }
 
+      const marks = globalThis.performance
+        .getEntriesByType("mark")
+        .filter((entry) => entry.name.startsWith("grimodex.quiescence."));
+      const names = (entries) => entries.slice(-40).map((entry) => entry.name);
+      const boundary = closeTime - globalThis.performance.timeOrigin;
+      const markGroups = Number.isFinite(boundary)
+        ? {
+            quiescenceMarksBeforeClose: names(
+              marks.filter((entry) => entry.startTime < boundary),
+            ),
+            quiescenceMarksAfterClose: names(
+              marks.filter((entry) => entry.startTime >= boundary),
+            ),
+          }
+        : { quiescenceMarks: names(marks) };
+
       return {
         pageClosed: false,
         closeFailureDialog: Boolean(
@@ -529,14 +551,10 @@ async function collectPageDiagnostics(page, timeoutMs) {
           .map((element) => element.textContent?.trim() ?? "")
           .filter(Boolean)
           .slice(0, 5),
-        quiescenceMarks: globalThis.performance
-          .getEntriesByType("mark")
-          .map((entry) => entry.name)
-          .filter((name) => name.startsWith("grimodex.quiescence."))
-          .slice(-40),
+        ...markGroups,
         quiescenceDiagnostics: projectedDiagnostics,
       };
-    })
+    }, closeStartedAt)
     .catch((error) => ({
       pageClosed: page.isClosed(),
       pageInspectionError: safePageInspectionError(error),
@@ -565,6 +583,7 @@ export async function closeElectronAppWithDiagnostics(
     timeoutMs = APP_CLOSE_TIMEOUT_MS,
     processExitGraceMs = PROCESS_EXIT_GRACE_MS,
     pageDiagnosticsTimeoutMs = PAGE_DIAGNOSTICS_TIMEOUT_MS,
+    closeVetoLines = [],
     childProcess: capturedChildProcess = undefined,
     skipProcessLookup = false,
     throwOnPostExitCloseError = false,
@@ -574,6 +593,27 @@ export async function closeElectronAppWithDiagnostics(
   let processExit;
   let closeTimeout;
   let closeOutcome;
+  let closeStartedAt;
+  const inspectPage = () =>
+    collectPageDiagnostics(
+      page,
+      pageDiagnosticsTimeoutMs,
+      closeStartedAt,
+    ).catch(() => ({
+      pageInspectionError: "page inspection failed",
+      quiescenceDiagnostics: [],
+    }));
+  const timeoutError = (pageDiagnostics) =>
+    new Error(
+      `${phase} app close timed out: ${JSON.stringify({
+        closeVetoLines: copyBoundedStringArray(
+          closeVetoLines,
+          MAX_CLOSE_VETO_LINES,
+        ),
+        ...pageDiagnostics,
+        process: processSnapshot(childProcess),
+      })}`,
+    );
   try {
     childProcess = skipProcessLookup
       ? capturedChildProcess
@@ -588,7 +628,16 @@ export async function closeElectronAppWithDiagnostics(
     processExit = observeProcessExit(childProcess);
     closeTimeout = timeoutOutcome(timeoutMs, "close-timeout");
     closeOutcome = Promise.resolve()
-      .then(() => app.close())
+      .then(() => {
+        // Compare clock origins without waiting on a potentially busy renderer.
+        try {
+          closeStartedAt =
+            globalThis.performance.timeOrigin + globalThis.performance.now();
+        } catch {
+          // Leave marks unclassified rather than prevent close.
+        }
+        return app.close();
+      })
       .then(
         () => ({ kind: "playwright-closed" }),
         (error) => ({ kind: "playwright-close-error", error }),
@@ -618,16 +667,7 @@ export async function closeElectronAppWithDiagnostics(
         );
       }
       if (outcome.kind === "close-timeout") {
-        const pageDiagnostics = await collectPageDiagnostics(
-          page,
-          pageDiagnosticsTimeoutMs,
-        );
-        throw new Error(
-          `${phase} app close timed out: ${JSON.stringify({
-            ...pageDiagnostics,
-            process: processSnapshot(childProcess),
-          })}`,
-        );
+        throw timeoutError(await inspectPage());
       }
       if (processHasExited(childProcess)) return;
       const exitGrace = timeoutOutcome(
@@ -643,16 +683,7 @@ export async function closeElectronAppWithDiagnostics(
       } finally {
         exitGrace.dispose();
       }
-      const pageDiagnostics = await collectPageDiagnostics(
-        page,
-        pageDiagnosticsTimeoutMs,
-      );
-      throw new Error(
-        `${phase} app close timed out: ${JSON.stringify({
-          ...pageDiagnostics,
-          process: processSnapshot(childProcess),
-        })}`,
-      );
+      throw timeoutError(await inspectPage());
     }
     let outcome = await Promise.race([
       closeOutcome,
@@ -688,10 +719,7 @@ export async function closeElectronAppWithDiagnostics(
       );
     }
 
-    const pageDiagnostics = await collectPageDiagnostics(
-      page,
-      pageDiagnosticsTimeoutMs,
-    );
+    const pageDiagnostics = await inspectPage();
     if (processHasExited(childProcess)) return;
 
     // Window teardown and the child-process `exit` event are independent event
@@ -708,12 +736,7 @@ export async function closeElectronAppWithDiagnostics(
       exitGrace.dispose();
     }
 
-    throw new Error(
-      `${phase} app close timed out: ${JSON.stringify({
-        ...pageDiagnostics,
-        process: processSnapshot(childProcess),
-      })}`,
-    );
+    throw timeoutError(pageDiagnostics);
   } finally {
     closeTimeout?.dispose();
     processExit?.dispose();

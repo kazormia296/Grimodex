@@ -31,6 +31,8 @@ export interface ResumeExposure {
   /** 注入の記録や Codex の結果の根拠が欠けていれば偽。 */
   complete: boolean;
   items: readonly ResumeExposureItem[];
+  /** 書込みの引数を送る前に対象の可視を読み直す。 */
+  updateTargetIds?: readonly string[];
 }
 
 export interface ResumeJudgeEntry extends ResolvableCodexContextEntry {
@@ -127,12 +129,17 @@ export function judgeResume(
     for (const id of trashedHiddenEntryIds ?? []) {
       if (!isId(id)) return { kind: "unverifiable" };
     }
-    const items: readonly ResumeExposureItem[] = exposure.items;
+    const { items, updateTargetIds = [] } = exposure;
+    if (!Array.isArray(updateTargetIds) || !updateTargetIds.every(isId))
+      return { kind: "unverifiable" };
     for (const item of items) {
       if (!isValidExposureItem(item)) return { kind: "unverifiable" };
     }
     // 他の項目が「判定できない」でも、呼び手が markHidden できるように先に見る。
-    if (items.some(({ entryId }) => trashedHiddenEntryIds?.has(entryId))) {
+    if (
+      items.some(({ entryId }) => trashedHiddenEntryIds?.has(entryId)) ||
+      updateTargetIds.some((id) => trashedHiddenEntryIds?.has(id))
+    ) {
       return { kind: "blocked_hidden" };
     }
 
@@ -171,7 +178,7 @@ export function judgeResume(
       if (!entries.has(phase.entryId)) hasOrphanPhase = true;
     }
 
-    if (items.length === 0) {
+    if (items.length === 0 && updateTargetIds.length === 0) {
       return { kind: hasOrphanPhase ? "unverifiable" : "continue" };
     }
 
@@ -192,6 +199,14 @@ export function judgeResume(
       sceneTimeIndex,
       resolutionMode,
     });
+    for (const id of updateTargetIds) {
+      const entry = entries.get(id);
+      if (
+        visibility.hidden.has(id) ||
+        (entry && isCodexContextModeHiddenFromAi(entry.contextMode))
+      )
+        return { kind: "blocked_hidden" };
+    }
     const anchorUnresolvable =
       visibility.anchor.kind !== "scene" ||
       !sceneTimeIndex.readingOrder.has(visibility.anchor.sceneId);
@@ -243,7 +258,11 @@ export function judgeResume(
       }
     }
 
-    if (hasOrphanPhase) return { kind: "unverifiable" };
+    if (
+      hasOrphanPhase ||
+      updateTargetIds.some((id) => !visibility.texts.has(id))
+    )
+      return { kind: "unverifiable" };
     if (strip.size > 0) {
       return {
         kind: "strip",

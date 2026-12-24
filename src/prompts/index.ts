@@ -16,8 +16,10 @@ import {
   buildProposePastSetupsPromptJa,
   buildEvaluateSetupStrengthPromptJa,
   buildAuditChapterPromptJa,
+  buildForeshadowReviewExtractionPromptJa,
 } from "./ja/foreshadow";
 import { buildProposePlotThreadsPromptJa } from "./ja/plotThread";
+import { buildPlotReviewExtractionPromptJa } from "./ja/plotThread";
 import {
   buildSynopsisFromContentPromptJa,
   buildSessionTitlePromptJa,
@@ -58,9 +60,12 @@ const JA_CATALOG = {
     buildProposePastSetupsPrompt: buildProposePastSetupsPromptJa,
     buildEvaluateSetupStrengthPrompt: buildEvaluateSetupStrengthPromptJa,
     buildAuditChapterPrompt: buildAuditChapterPromptJa,
+    buildForeshadowReviewExtractionPrompt:
+      buildForeshadowReviewExtractionPromptJa,
   },
   plotThread: {
     buildProposePlotThreadsPrompt: buildProposePlotThreadsPromptJa,
+    buildPlotReviewExtractionPrompt: buildPlotReviewExtractionPromptJa,
   },
   chatApi: {
     buildSynopsisFromContentPrompt: buildSynopsisFromContentPromptJa,

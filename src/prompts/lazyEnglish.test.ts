@@ -52,8 +52,12 @@ describe("英語の指示文の遅延読込", () => {
         foreshadow.buildEvaluateSetupStrengthPromptEn,
       "foreshadow.buildAuditChapterPrompt":
         foreshadow.buildAuditChapterPromptEn,
+      "foreshadow.buildForeshadowReviewExtractionPrompt":
+        foreshadow.buildForeshadowReviewExtractionPromptEn,
       "plotThread.buildProposePlotThreadsPrompt":
         plotThread.buildProposePlotThreadsPromptEn,
+      "plotThread.buildPlotReviewExtractionPrompt":
+        plotThread.buildPlotReviewExtractionPromptEn,
       "chatApi.buildSynopsisFromContentPrompt":
         chatApi.buildSynopsisFromContentPromptEn,
       "chatApi.buildSessionTitlePrompt": chatApi.buildSessionTitlePromptEn,
