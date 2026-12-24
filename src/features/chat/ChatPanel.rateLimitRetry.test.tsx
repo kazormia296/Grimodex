@@ -591,6 +591,40 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       expectPlain(send.mock.calls[0]);
       expect(attachments.getState().notices).toEqual([]);
     });
+    const unbound = { ...path, target: { ...path.target, sessionId: null } };
+    function withoutSession() {
+      useChatStore.setState({ activeSessionId: null, sessions: [], messages: [] });
+      return vi.spyOn(chatApi, "createSession").mockResolvedValue(session);
+    }
+    it.each(["自動作成", "既存", "既存・選択なし"])(
+      "%s の会話に受付済みの道だけを再送する",
+      async (mode) => {
+        const send = stream();
+        limitOnce(send);
+        if (mode === "自動作成") withoutSession();
+        const relationPath = mode === "自動作成" ? unbound : path;
+        attachments.getState().offer(relationPath);
+        await original.sendMessage(A, undefined, { relationPath });
+        expect(state().activeSessionId).toBe(session.id);
+        expect(state().isRateLimitRetryPending).toBe(true);
+        expect(attachments.getState()).toMatchObject({
+          attachment: null,
+          acceptedId: path.id,
+        });
+        const next = mode === "既存・選択なし" ? null : other;
+        if (next) attachments.getState().offer(next);
+        await advance();
+        expect(send).toHaveBeenCalledTimes(2);
+        for (const call of send.mock.calls) {
+          expect(JSON.stringify(call[0])).toContain(path.shownText);
+          expect(JSON.stringify(call[0])).not.toContain(other.shownText);
+        }
+        expect(attachments.getState()).toMatchObject({
+          attachment: next,
+          notices: [],
+        });
+      },
+    );
     it("道を指定しない送信では選択と知らせに触れない", async () => {
       const send = stream();
       attachments.getState().offer(path);

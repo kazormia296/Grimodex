@@ -857,12 +857,23 @@ describe("最初の送信に採択された Codex の露出", () => {
     );
     it("未定の会話の道は受付済みの同じ送信の再送でだけ作成先に引き継ぐ", async () => {
       const state = attachments.getState();
-      state.begin(path.id);
-      state.bindCreatedSession(path.id, "created");
-      await prepare({ ...args, sessionId: "created" });
-      state.accept(path.id);
-      state.finish(path.id);
-      const retry = { ...args, pathSend, relationPath: { ...path, resend: true } };
+      const initial = {};
+      const send = chatContextPreparationComposition.beginRelationPathSend!(
+        path.id,
+        initial,
+      );
+      send.bindCreatedSession("created");
+      await prepare({ ...args, pathSend: initial, sessionId: "created" });
+      const retry = {
+        ...args,
+        pathSend: initial,
+        relationPath: { ...path, resend: true },
+      };
+      await expect(prepare({ ...retry, sessionId: "created" })).rejects.toThrow(
+        RelationPathSendError,
+      );
+      send.accept();
+      send.finish();
       await expect(prepare({ ...retry, sessionId: "other" })).rejects.toThrow(
         RelationPathSendError,
       );

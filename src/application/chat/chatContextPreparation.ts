@@ -17,6 +17,8 @@ export type ChatContextPrivacy = "private" | "public-web";
 
 export interface PathSendState {
   preparedId?: string;
+  createdSessionId?: string;
+  acceptedId?: string;
 }
 
 export interface ChatContextThreadFocus {

@@ -1807,12 +1807,11 @@ async function prepareWithRelationPath(
       openRevision: target.workspaceOpenRevision,
     });
   // 未定で始めた送信は、自分で作成した会話だけを初回と受付後の再送で使える。
-  const { createdSessionId, preparingId, acceptedId } =
-    useRelationPathAttachmentStore.getState();
+  const { createdSessionId, preparedId, acceptedId } = input.pathSend ?? {};
   const bound =
     target.sessionId === null &&
     createdSessionId &&
-    (resend ? acceptedId : preparingId) === id
+    (resend ? acceptedId : preparedId) === id
       ? { ...target, sessionId: createdSessionId }
       : target;
   if (
@@ -1885,9 +1884,14 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
     if (initial && useRelationPathAttachmentStore.getState().preparingId === id)
       initial.preparedId = id;
     return {
-      bindCreatedSession: (sessionId) =>
-        state.bindCreatedSession(id, sessionId),
-      accept: () => state.accept(id),
+      bindCreatedSession: (sessionId) => {
+        if (initial?.preparedId === id) initial.createdSessionId = sessionId;
+        state.bindCreatedSession(id, sessionId);
+      },
+      accept: () => {
+        if (initial?.preparedId === id) initial.acceptedId = id;
+        state.accept(id);
+      },
       finish: () => state.finish(id),
     };
   },
