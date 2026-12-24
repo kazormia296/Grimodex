@@ -16,10 +16,7 @@ import {
 } from "./committedWriteHistory";
 import { codexStickyKeys } from "@/features/codex/codexStickyKeys";
 import { getCodexEntry, type CodexEntry } from "@/features/codex/api";
-import {
-  useGlobalHistoryStore,
-  type HistoryCommand,
-} from "@/store/globalHistoryStore";
+import type { HistoryCommand } from "@/store/globalHistoryStore";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -304,10 +301,8 @@ export async function projectCodexWrite(
   if (isCurrent) {
     registerUndo();
   } else if (!authority || isCurrentMutationAuthority(authority)) {
-    // 再生中（isReplaying）は積まない。master の判定を、積む時点で行う。
-    if (!useGlobalHistoryStore.getState().isReplaying) {
-      recorded = registerUndo();
-    }
+    // 移動以外の再生中は積まれない。移動の再生中は保留の列に入る（積む時点で判定する）。
+    recorded = registerUndo();
   }
   await useCodexStore
     .getState()

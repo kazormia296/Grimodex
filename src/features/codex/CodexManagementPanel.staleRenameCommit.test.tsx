@@ -29,7 +29,6 @@ import {
 import { flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import { readCodexPhasesForTrash } from "@/features/trash-bin/codexPhaseSnapshot";
 import { useTabStore } from "@/features/editor/tabStore";
 import { claimCenterBody } from "@/features/editor/centerBodyClaims";
 import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
@@ -128,11 +127,12 @@ vi.mock("@/features/trash-bin/captureHooks", async (original) => ({
   ...(await original<typeof import("@/features/trash-bin/captureHooks")>()),
   captureCodexDeletion: vi.fn(),
 }));
-vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => ({
-  readCodexPhasesForTrash: vi.fn(async () => []),
-}));
+const captureStickies = vi.hoisted(() => vi.fn());
 vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
-  createOwnerStickyMemory: () => ({ capture: vi.fn(), captured: vi.fn() }),
+  createOwnerStickyMemory: () => ({
+    capture: captureStickies,
+    captured: vi.fn(),
+  }),
 }));
 
 function entryRow(name: string, version: number): CodexEntry {
@@ -942,9 +942,8 @@ it("削除の競合後も改名を続けて取り消せる", async () => {
     expect(row.name).toBe(name);
   }
   fireEvent.click(screen.getByTestId("codex-detail-delete"));
-  vi.mocked(readCodexPhasesForTrash).mockImplementationOnce(async () => {
+  captureStickies.mockImplementationOnce(async () => {
     await useGlobalHistoryStore.getState().undo();
-    return [];
   });
   await userEvent.click(confirm());
   expect(row.name).toBe("朝");

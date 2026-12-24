@@ -5,7 +5,43 @@ import {
 } from "@/features/narrative-extraction/source/digest";
 import { adaptSceneTemporalRows } from "./sceneTemporalAdapter";
 
+const queryIdentity = {
+  timeline: { kind: "exact", ref: "timeline:main" },
+  worldline: { kind: "exact", ref: "worldline:prime" },
+  narrativeLayer: { kind: "exact", ref: "layer:manuscript" },
+} as const;
+
 describe("adaptSceneTemporalRows", () => {
+  it("places scene nodes on the supplied timeline", async () => {
+    const timeline = { kind: "alternate", key: "route-a" } as const;
+    const result = await adaptSceneTemporalRows({
+      projectId: "project-1",
+      calendar: null,
+      timeline,
+      rows: [
+        {
+          projectId: "project-1",
+          sceneId: "scene-a",
+          queryIdentity: {
+            ...queryIdentity,
+            timeline: { kind: "exact", ref: "route-a" },
+          },
+          documentRef: "D000001",
+          version: 1,
+          updatedAt: "2026-08-10T01:02:03.000Z",
+          chronicleStartTime: null,
+          chronicleStartMinute: null,
+          chronicleStartGranularity: "none",
+          chronicleEndTime: null,
+          chronicleEndMinute: null,
+          chronicleEndGranularity: "none",
+          chroniclePrecision: "unknown",
+        },
+      ],
+    });
+    expect(result.nodes[0]?.timeline).toEqual(timeline);
+  });
+
   it("maps persisted Scene time to hard user-metadata constraints with freshness", async () => {
     const result = await adaptSceneTemporalRows({
       projectId: "project-1",
@@ -18,6 +54,7 @@ describe("adaptSceneTemporalRows", () => {
         {
           projectId: "project-1",
           sceneId: "scene-1",
+          queryIdentity,
           documentRef: "D000001",
           version: 7,
           updatedAt: "2026-08-10T01:02:03.000Z",
@@ -91,6 +128,7 @@ describe("adaptSceneTemporalRows", () => {
         {
           projectId: "project-1",
           sceneId: "scene-1",
+          queryIdentity,
           documentRef: "D000001",
           version: 0,
           updatedAt: "2026-08-10T01:02:03.000Z",
@@ -118,6 +156,7 @@ describe("adaptSceneTemporalRows", () => {
     const row = {
       projectId: "project-1",
       sceneId: "scene-1",
+      queryIdentity,
       documentRef: "D000001",
       version: 7,
       updatedAt: "2026-08-10T01:02:03.000Z",
@@ -219,6 +258,7 @@ describe("adaptSceneTemporalRows", () => {
         {
           projectId: "project-2",
           sceneId: "foreign",
+          queryIdentity,
           documentRef: "D000001",
           version: 1,
           updatedAt: "2026-08-10T01:02:03.000Z",
@@ -233,6 +273,7 @@ describe("adaptSceneTemporalRows", () => {
         {
           projectId: "project-1",
           sceneId: "malformed",
+          queryIdentity,
           documentRef: "D000002",
           version: -1,
           updatedAt: "",
@@ -259,6 +300,7 @@ describe("adaptSceneTemporalRows", () => {
     const mutableRow = {
       projectId: "project-1",
       sceneId: "scene-1",
+      queryIdentity,
       documentRef: "D000001",
       version: 2,
       updatedAt: "2026-08-10T01:02:03.000Z",

@@ -1,6 +1,6 @@
 import { db } from "@/db/client";
 import { treeNodes } from "@/db/schema";
-import { eq, and, isNull, isNotNull, inArray, lt } from "drizzle-orm";
+import { eq, and, isNull, inArray } from "drizzle-orm";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
 import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
@@ -285,28 +285,6 @@ export async function listAllNodes(projectId: string): Promise<TreeNodeLite[]> {
 }
 
 /**
- * Select only expired archived row IDs without transferring every live Tree
- * row to the renderer. `archivedAt` is always written as an ISO-8601 instant,
- * so lexical ordering is chronological and remains index-friendly.
- */
-export async function listExpiredArchivedNodeIds(
-  projectId: string,
-  archivedBefore: string,
-): Promise<string[]> {
-  const rows = await db
-    .select({ id: treeNodes.id })
-    .from(treeNodes)
-    .where(
-      and(
-        eq(treeNodes.projectId, projectId),
-        isNotNull(treeNodes.archivedAt),
-        lt(treeNodes.archivedAt, archivedBefore),
-      ),
-    );
-  return rows.map((row) => row.id);
-}
-
-/**
  * note ノードの本文だけを id → content の Map で返す。
  * listNodes が content を引かなくなった (H4) ため、tree ロード時はこれを
  * ペアで呼んで note にだけ本文をマージする (scene 本文は store に載せない
@@ -543,6 +521,8 @@ export async function loadTreeNodeRestoreSnapshot(
   const row = rows[0];
   if (!row) return null;
   const restoreState: TreeNodeRestoreState = {};
+  // ゴミ箱には読み値をそのまま渡し、取り消しの送信時に配列か確かめる。
+  restoreState.unplacedBeatsDoc = row.unplacedBeatsDoc;
   for (const key of [
     "intent",
     "storyTimeOrder",
@@ -552,7 +532,6 @@ export async function loadTreeNodeRestoreSnapshot(
     "contextMode",
     "aliases",
     "excludedAliases",
-    "unplacedBeatsDoc",
     "unplacedBeatPreview",
     "placedBeatPreview",
     "createdAt",

@@ -50,14 +50,8 @@ pub fn live_scenes(conn: &Connection, project_id: &str) -> Result<Vec<ChronicleS
     }))
 }
 
-pub(crate) fn map_live_scenes<T>(
-    conn: &Connection,
-    project_id: &str,
-    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>> {
-    // Rank siblings first so DFS keeps a folder's entire subtree together.
-    let mut stmt = conn.prepare(
-        "WITH RECURSIVE siblings AS (
+// Rank siblings first so DFS keeps a folder's entire subtree together.
+pub(crate) const LIVE_SCENE_SELECT: &str = "WITH RECURSIVE siblings AS (
             SELECT id, parent_id, node_type,
                    printf('%016x', row_number() OVER (
                        PARTITION BY parent_id ORDER BY sort_order, id
@@ -73,10 +67,17 @@ pub(crate) fn map_live_scenes<T>(
          SELECT n.id, n.chronicle_start_time, n.chronicle_end_time,
                 n.chronicle_start_minute, n.chronicle_end_minute,
                 n.chronicle_start_granularity, n.chronicle_end_granularity,
-                n.chronicle_precision, n.title
-           FROM live JOIN tree_nodes n ON n.id = live.id
-          WHERE live.node_type = 'scene' ORDER BY live.path",
-    )?;
+                n.chronicle_precision";
+
+pub(crate) const LIVE_SCENE_FROM: &str = "FROM live JOIN tree_nodes n ON n.id = live.id
+          WHERE live.node_type = 'scene' ORDER BY live.path";
+
+pub(crate) fn map_live_scenes<T>(
+    conn: &Connection,
+    project_id: &str,
+    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(&format!("{LIVE_SCENE_SELECT}, n.title {LIVE_SCENE_FROM}"))?;
     let scenes = stmt.query_map([project_id], read)?.collect::<rusqlite::Result<_>>()?;
     Ok(scenes)
 }

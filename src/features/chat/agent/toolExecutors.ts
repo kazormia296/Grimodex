@@ -1155,7 +1155,7 @@ async function proposeSceneBodyTool(
       executionId: authorization?.executionId,
       mainOwnedProvenanceId: authorization?.mainOwnedProvenanceId,
     });
-    useProseStagingStore.getState().enqueue({
+    useProseStagingStore.getState().enqueueArrival({
       stagingId: result.stagingId,
       sceneId: result.sceneId,
       text,

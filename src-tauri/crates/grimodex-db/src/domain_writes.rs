@@ -3864,12 +3864,40 @@ pub fn tree_node_create_wire_with_authority(
         let now = chrono::Utc::now().to_rfc3339();
         let content = payload.content.clone().unwrap_or_else(|| "{}".to_string());
         let char_count = grimodex_core::pm_text::pm_doc_text_len(&content);
+        let replay = matches!(
+            payload.origin,
+            NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
+        );
+        let version = if replay {
+            use crate::restore_version::RestoreTable;
+            let tree = RestoreTable::TreeNodes.recreate(
+                &tx,
+                &payload.project_id,
+                &payload.id,
+                Some(&payload.node_type),
+                0,
+            )?;
+            // 再作成で Feed に残るのは場面だけなので、範囲と同じ版を記録する。
+            if payload.node_type == "scene" {
+                tree.max(RestoreTable::SceneScopes.recreate(
+                    &tx,
+                    &payload.project_id,
+                    &payload.id,
+                    None,
+                    0,
+                )?)
+            } else {
+                tree
+            }
+        } else {
+            0
+        };
         Database::execute_with_conn(
             &tx,
             "INSERT INTO tree_nodes
               (id, project_id, parent_id, node_type, title, sort_order, synopsis, status,
-               source_uri, source_mtime, content, char_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+               source_uri, source_mtime, content, char_count, created_at, updated_at, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14)",
             &[
                 Value::String(payload.id.clone()),
                 Value::String(payload.project_id.clone()),
@@ -3890,6 +3918,7 @@ pub fn tree_node_create_wire_with_authority(
                 Value::String(content),
                 Value::from(char_count),
                 Value::String(now.clone()),
+                Value::from(version),
             ],
             "run",
         )?;
@@ -3899,13 +3928,23 @@ pub fn tree_node_create_wire_with_authority(
             restore_tree_node_state_in_tx(&tx, &payload.project_id, &payload.id, restore_state)?;
         }
         if payload.node_type == "scene" {
-            crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
-                &tx,
-                &payload.project_id,
-                &payload.id,
-                &now,
-                scene_scope_init,
-            )?;
+            if replay {
+                crate::narrative_extraction::recreate_scene_scope_binding_in_tx(
+                    &tx,
+                    &payload.project_id,
+                    &payload.id,
+                    &now,
+                    version,
+                )?;
+            } else {
+                crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                    &tx,
+                    &payload.project_id,
+                    &payload.id,
+                    &now,
+                    scene_scope_init,
+                )?;
+            }
         }
         let row = select_tree_node(&tx, &payload.project_id, &payload.id)?;
         let journal_id = payload
@@ -3913,10 +3952,7 @@ pub fn tree_node_create_wire_with_authority(
             .clone()
             .unwrap_or_else(|| payload.request_id.clone());
         let after_json = serde_json::to_string(&row)?;
-        if !matches!(
-            payload.origin,
-            NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
-        ) {
+        if !replay {
             crate::undo_journal::insert_undo_journal_in_tx(
                 &tx,
                 crate::undo_journal::UndoJournalInsert {
@@ -5014,7 +5050,7 @@ fn validate_ai_tree_redo_plan_in_tx(
     kind: &str,
     creates: &[AiTreePlanCreateInput],
     updates: &[AiTreePlanUpdateInput],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<Value>> {
     let expected_op_type = match kind {
         "scaffold" => "tree.aiScaffold",
         "reorganize" => "tree.aiReorganize",
@@ -5175,6 +5211,25 @@ fn validate_ai_tree_redo_plan_in_tx(
                 "AI tree plan redo update '{}' changes title without a title input",
                 update.id
             );
+        }
+    }
+    Ok(journal.updated_before)
+}
+
+fn ai_tree_placement_error(error: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{} {error}", ai_tree_plan_undo_guard::PLACEMENT_CONFLICT)
+}
+
+// 親子の並びは、一括で書いた後の最終配置で確かめる。
+fn ensure_ai_tree_ancestry(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    after: &BTreeMap<String, Value>,
+) -> anyhow::Result<()> {
+    for (id, snapshot) in after {
+        if let Some(parent_id) = snapshot.get("parentId").and_then(Value::as_str) {
+            ensure_tree_parent_does_not_cycle(conn, project_id, id, parent_id)
+                .map_err(ai_tree_placement_error)?;
         }
     }
     Ok(())
@@ -6099,6 +6154,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
             tx.commit()?;
             return Ok(response);
         }
+        let mut redo_placements = Vec::new();
         if let (Some(original_transaction_id), Some(undo_journal_id)) = (
             payload.original_transaction_id.as_deref(),
             payload.undo_journal_id.as_deref(),
@@ -6110,7 +6166,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 undo_journal_id,
             )?;
             if payload.redo {
-                validate_ai_tree_redo_plan_in_tx(
+                redo_placements = validate_ai_tree_redo_plan_in_tx(
                     &tx,
                     &payload.project_id,
                     undo_journal_id,
@@ -6182,6 +6238,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
             );
             before.insert(update.id.clone(), snapshot);
         }
+        ai_tree_plan_undo_guard::ensure_updated_placements(&before, &redo_placements)?;
         let mut before_live_scene_subtree_counts = BTreeMap::<String, i64>::new();
         for (id, snapshot) in &before {
             if snapshot.get("nodeType").and_then(Value::as_str) == Some("folder") {
@@ -6228,7 +6285,8 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                     .unwrap_or_default()
             );
             if let Some(parent_id) = create.parent_id.as_deref() {
-                ensure_tree_parent_in_project(&tx, &payload.project_id, parent_id)?;
+                ensure_tree_parent_in_project(&tx, &payload.project_id, parent_id)
+                    .map_err(ai_tree_placement_error)?;
             }
             tx.execute(
                 "INSERT INTO tree_nodes
@@ -6260,13 +6318,8 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
         for update in &payload.updates {
             if let Some(placement) = &update.placement {
                 if let Some(parent_id) = placement.parent_id.as_deref() {
-                    ensure_tree_parent_in_project(&tx, &payload.project_id, parent_id)?;
-                    ensure_tree_parent_does_not_cycle(
-                        &tx,
-                        &payload.project_id,
-                        &update.id,
-                        parent_id,
-                    )?;
+                    ensure_tree_parent_in_project(&tx, &payload.project_id, parent_id)
+                        .map_err(ai_tree_placement_error)?;
                 }
             }
             let changed = match (&update.placement, &update.title) {
@@ -6343,6 +6396,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 select_tree_node(&tx, &payload.project_id, id)?,
             );
         }
+        ensure_ai_tree_ancestry(&tx, &payload.project_id, &after)?;
         // A Scene this plan updates advances its Scope generation only when a
         // Scope field really changed (a title-only update does not).
         let mut refreshed_scene_ids = BTreeSet::<String>::new();
@@ -6613,12 +6667,13 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             &payload.original_transaction_id,
             &payload.undo_journal_id,
         )?;
-        let before_json: String = tx.query_row(
-            "SELECT before_json FROM undo_journal WHERE id = ?1 AND project_id = ?2",
+        let (before_json, after_json): (String, String) = tx.query_row(
+            "SELECT before_json, after_json FROM undo_journal WHERE id = ?1 AND project_id = ?2",
             params![payload.undo_journal_id, payload.project_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let journal: AiTreePlanJournal = serde_json::from_str(&before_json)?;
+        let applied: ai_tree_plan_undo_guard::AfterSnapshot = serde_json::from_str(&after_json)?;
         let restored_ids = journal
             .updated_before
             .iter()
@@ -6650,6 +6705,7 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             );
             before.insert((*id).to_string(), snapshot);
         }
+        ai_tree_plan_undo_guard::ensure_updated_placements(&before, &applied.updated)?;
         let created_ids_json = serde_json::to_string(&journal.created_ids)?;
         before.extend(ai_tree_plan_undo_guard::select_created_nodes(
             &tx,
@@ -6697,7 +6753,8 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
                 _ => anyhow::bail!("AI tree plan journal has an invalid parentId"),
             };
             if let Some(parent_id) = parent_id {
-                ensure_tree_parent_in_project(&tx, &payload.project_id, parent_id)?;
+                ensure_tree_parent_in_project(&tx, &payload.project_id, parent_id)
+                    .map_err(ai_tree_placement_error)?;
             }
             let sort_order = snapshot
                 .get("sortOrder")
@@ -6743,9 +6800,10 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             }
             after.insert(id.to_string(), restored_row);
         }
+        ensure_ai_tree_ancestry(&tx, &payload.project_id, &after)?;
         ai_tree_plan_undo_guard::ensure_no_added_content(
             &tx,
-            &payload,
+            &applied,
             &journal.created_ids,
             &created_ids_json,
             &expected_versions,

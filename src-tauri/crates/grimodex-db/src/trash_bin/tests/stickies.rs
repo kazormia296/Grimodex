@@ -101,6 +101,33 @@ fn restores_stickies_for_scene_codex_base_and_snippet() {
 }
 
 #[test]
+fn codex_delete_付箋の控えを復元する() -> anyhow::Result<()> {
+    let db = test_db();
+    for (item, extra, expected) in [
+        ("legacy", json!({}), vec![]),
+        ("future", json!({ "futureField": true }), vec![]),
+        (
+            "partial",
+            json!({ "stickiesUnreadable": true }),
+            vec!["stickies"],
+        ),
+    ] {
+        let mut payload = extra;
+        payload["name"] = json!(item);
+        payload["category"] = json!("lore");
+        payload["contextMode"] = json!("mentioned");
+        payload["stickies"] = json!([sticky_fields()]);
+        create(&db, structure_payload(item, "codex-entry", payload))?;
+        let restored = restore(&db, restore_request(item))?;
+        assert_eq!(restored.broken_links, expected, "{item}");
+        let notes = list_stickies(&db, &format!("codex:restored-codex-entry%3A{item}:base"));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "付箋の本文");
+    }
+    Ok(())
+}
+
+#[test]
 fn skips_bad_elements_and_records_one_broken_link_across_replay() {
     let db = test_db();
     let item_id = "trash-mixed";

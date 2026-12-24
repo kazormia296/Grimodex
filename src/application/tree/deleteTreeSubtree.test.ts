@@ -279,6 +279,44 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     };
   }
 
+  it("単独の場面の控えに未配置ビートの文字列をそのまま渡す", async () => {
+    const testPorts = ports([node("scene", null)]);
+    const beats = '[ {"content":null} ]';
+    testPorts.loadRestoreSnapshot = async () => ({
+      ...snapshot("本文"),
+      restoreState: { unplacedBeatsDoc: beats },
+    });
+    await deleteTreeSubtree("scene", testPorts);
+    expect(testPorts.captureTrash).toHaveBeenCalledWith(
+      expect.objectContaining({ beats }),
+    );
+  });
+
+  it("章の削除では読めた場面ごとの値と代替の本文を控えて復元する", async () => {
+    const testPorts = ports([
+      node("folder", null, "folder"),
+      node("a", "folder"),
+      node("b", "folder"),
+      node("c", "folder"),
+    ]);
+    testPorts.loadRestoreSnapshot = async (id) => {
+      if (id === "a") throw new Error("read");
+      return {
+        ...snapshot(id),
+        restoreState: { unplacedBeatsDoc: id === "b" ? "bad" : "[null]" },
+      };
+    };
+    await deleteTreeSubtree("folder", testPorts);
+    const captures = vi.mocked(testPorts.captureTrash).mock.calls;
+    expect(captures.map(([capture]) => capture)).toMatchObject([
+      { node: { id: "a" }, content: "content" },
+      { node: { id: "b" }, beats: "bad" },
+      { node: { id: "c" }, beats: "[null]" },
+    ]);
+    await testPorts.history[0]!.undo();
+    expect(testPorts.current).toHaveLength(4);
+  });
+
   it("reads every node's row before the delete and hands it to the restore", async () => {
     const testPorts = ports([
       node("folder", null, "folder"),
@@ -642,7 +680,7 @@ describe("deleteTreeSubtree: a folder with a subtree (DR-UND-2)", () => {
         content: `body-${generation}-${nodeId}`,
         sourceUri: null,
         sourceMtime: null,
-        restoreState: {},
+        restoreState: { unplacedBeatsDoc: `["${generation}-${nodeId}"]` },
       }));
       return {
         testPorts,
@@ -652,7 +690,7 @@ describe("deleteTreeSubtree: a folder with a subtree (DR-UND-2)", () => {
       };
     }
 
-    it("gives a scene that never reached the Trash back to it, with the body as of the Redo, when the second Undo stops", async () => {
+    it("再度の取り消しの途中でやり直し時点の本文と未配置ビートを積み直す", async () => {
       const { testPorts, nextGeneration } = rig();
       // The first Undo is in time: the captures are pending and get cancelled.
       vi.mocked(testPorts.cancelTrash).mockReturnValue(true);
@@ -678,7 +716,10 @@ describe("deleteTreeSubtree: a folder with a subtree (DR-UND-2)", () => {
         .mocked(testPorts.captureTrash)
         .mock.calls.map(([capture]) => capture);
       expect(given.map((capture) => capture.node.id)).toEqual(["scene-2"]);
-      expect(given[0]).toMatchObject({ content: "body-2-scene-2" });
+      expect(given[0]).toMatchObject({
+        content: "body-2-scene-2",
+        beats: '["2-scene-2"]',
+      });
     });
 
     it("gives nothing back for a scene the first Undo found already in the Trash", async () => {

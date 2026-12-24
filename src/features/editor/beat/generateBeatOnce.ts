@@ -20,6 +20,7 @@ import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
 } from "../inlineAi/inlineAiPhaseBody";
+import { setInlineAiCodexSources } from "../inlineAi/inlineAiBodySources";
 import { type UnplacedBeat, useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { buildBeatMessages } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
@@ -108,6 +109,8 @@ export async function generateBeatOnce(
       .get("aiPrompt.custom.beat", ""),
   });
 
+  // 指示の言及の名前を出した時は、送信の直前に見せてよいままかを確かめる材料を付ける。
+  if (ctx.codexSources) setInlineAiCodexSources(messages[0], ctx.codexSources);
   assertAiOperationAuthorityCurrent(
     auditAuthority,
     useTreeStore.getState().projectId,

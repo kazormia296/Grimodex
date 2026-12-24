@@ -1,4 +1,5 @@
 import { captureSceneDeletion } from "@/features/trash-bin/captureHooks";
+import { debugLog } from "@/lib/debugLog";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import {
@@ -58,7 +59,7 @@ vi.mock("@/features/attribution/api", () => ({
 }));
 
 vi.mock("@/features/settings/settingsStore", () => ({
-  useSettingsStore: { getState: () => ({}) },
+  useSettingsStore: { getState: () => ({ getBoolean: () => true }) },
 }));
 
 vi.mock("@/features/editor/tabStore", () => ({
@@ -77,6 +78,8 @@ vi.mock("./codexQuickPinApi", () => ({
 }));
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: {
     getState: () => ({ recomputeSceneOrder: mockRecomputeSceneOrder }),
   },
@@ -436,6 +439,54 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     });
   });
 
+  it.each([
+    [
+      '[{"id":"a","content":"x\\ud83d"},{"id":"b","content":"y"}]',
+      '[{"id":"a","content":"x�"},{"id":"b","content":"y"}]',
+    ],
+    ["[1e999,2]", "[null,2]"],
+  ])(
+    "未配置ビート %s は、読める形にして取り消しに全件渡す",
+    async (unplacedBeatsDoc, expected) => {
+      vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+      vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValueOnce({
+        ...snapshots["scene-a"]!,
+        restoreState: { intent: "goal", unplacedBeatsDoc },
+      });
+
+      await deleteAndUndo([sceneNode]);
+
+      expect(vi.mocked(api.createNode).mock.lastCall?.[1]).toMatchObject({
+        restoreState: { intent: "goal", unplacedBeatsDoc: expected },
+      });
+    },
+  );
+
+  it.each(["not-json", "{}", "null"])(
+    "未配置ビート %s は控えに保持し、取り消しには残りの列を渡して記録する",
+    async (unplacedBeatsDoc) => {
+      const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+      const restoreState = { intent: "goal", unplacedBeatsDoc };
+      vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValueOnce({
+        ...snapshots["scene-a"]!,
+        restoreState,
+      });
+      await deleteAndUndo([sceneNode]);
+      expect(captureSceneDeletion).toHaveBeenLastCalledWith(
+        expect.objectContaining({ beats: unplacedBeatsDoc }),
+      );
+      expect(restoreState.unplacedBeatsDoc).toBe(unplacedBeatsDoc);
+      const options = vi.mocked(api.createNode).mock.calls[0]![1];
+      expect(options?.restoreState).toEqual({ intent: "goal" });
+      expect(warn).toHaveBeenCalledWith(
+        "tree",
+        "undo unplacedBeatsDoc not restorable as is",
+        sceneNode.id,
+      );
+      warn.mockRestore();
+    },
+  );
+
   it("restores the external-file link only while no other node points at the file", async () => {
     // (1) delete, then undo with nothing in between: the link comes back.
     await deleteAndUndo([sceneNode]);
@@ -516,11 +567,31 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(sceneCall[0]).toMatchObject({ content: "scene-body" });
   });
 
+  it("削除前の名前の変更を再作成後にも取り消し、やり直せる", async () => {
+    useTreeStore.setState({ nodes: [sceneNode] });
+    vi.mocked(api.createNode).mockResolvedValueOnce({
+      ...sceneNode,
+      version: 37,
+    } as never);
+    const history = useGlobalHistoryStore.getState;
+    const tree = useTreeStore.getState;
+    await tree().updateNodeTitle(sceneNode.id, "改題");
+    await tree().deleteNode(sceneNode.id);
+    await history().undo();
+    await history().undo();
+    expect(tree().nodes[0]).toMatchObject({
+      title: sceneNode.title,
+      version: 37,
+    });
+    await history().redo();
+    expect(tree().nodes[0]).toMatchObject({ title: "改題", version: 37 });
+  });
+
   it("takes version, updatedAt and a nulled Codex reference from the re-created row", async () => {
     vi.mocked(api.createNode).mockImplementation((node) =>
       Promise.resolve({
         ...node,
-        version: 0,
+        version: 37,
         updatedAt: "2026-11-24T00:00:00Z",
         povCharacterId: null,
         locationId: "place-1",
@@ -530,7 +601,7 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(useTreeStore.getState().nodes).toContainEqual(
       expect.objectContaining({
         id: "scene-a",
-        version: 0,
+        version: 37,
         updatedAt: "2026-11-24T00:00:00Z",
         povCharacterId: null,
         locationId: "place-1",

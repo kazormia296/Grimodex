@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { useAutoSave } from "@/hooks/useAutoSave";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   runTreeTopologyMutation,
@@ -229,6 +230,29 @@ describe("applyAiTreePlan — orchestration", () => {
     ).rejects.toBeInstanceOf(AiTreePlanError);
     expect(invoke).not.toHaveBeenCalled();
     expect(h.pushed).toBeUndefined();
+  });
+
+  it("forward が成功してから停止しても取り消しを一度だけ登録する", async () => {
+    setGroupNodes();
+    let stopped = false;
+    const forward = (invoke as Mock).getMockImplementation()!;
+    (invoke as Mock).mockImplementationOnce(async (...args) => {
+      const receipt = await forward(...args);
+      stopped = true;
+      return receipt;
+    });
+    const history = useGlobalHistoryStore.getState();
+    const push = vi.spyOn(history, "push");
+    try {
+      await applyAiTreePlan(groupPlan, {
+        ...ctx(),
+        turnGuard: { shouldAbort: () => stopped, assertCurrent: vi.fn() },
+      });
+      expect(stopped).toBe(true);
+      expect(push).toHaveBeenCalledOnce();
+    } finally {
+      push.mockRestore();
+    }
   });
 
   it("applies forward, reloads, records, and pushes a single undo", async () => {
@@ -680,6 +704,55 @@ describe("applyAiTreePlan — orchestration", () => {
     const retryRedo = (invoke as Mock).mock.calls[1][1].payload;
     expect(retryRedo).toEqual(firstRedo);
   });
+
+  it("構成案の取り消し準備中に静止した場合は段を残す", async () => {
+    setGroupNodes();
+    await applyAiTreePlan(groupPlan, ctx());
+    let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
+    h.stickyCapture.mockImplementationOnce(async () => {
+      lease = acquireQuiescenceLease("narrative-snapshot");
+    });
+    const { past, undo } = useGlobalHistoryStore.getState();
+    try {
+      await undo();
+      expect(useGlobalHistoryStore.getState().past).toEqual(past);
+      expect(toast.error).toHaveBeenCalledOnce();
+    } finally {
+      lease?.release();
+    }
+  });
+
+  it.each(["undo", "redo"] as const)(
+    "構成案の %s で配置を照合し、断った段も残す",
+    async (direction) => {
+      setGroupNodes();
+      const history = useGlobalHistoryStore.getState;
+      history().push({
+        kind: "scenes",
+        label: "編集",
+        undo: vi.fn(),
+        redo: vi.fn(),
+      });
+      await applyAiTreePlan(groupPlan, ctx());
+      if (direction === "redo") await history().undo();
+      const { past, future } = history();
+      for (const message of ["changed placement", "version conflict"]) {
+        (invoke as Mock).mockRejectedValueOnce(
+          ipcFailure(`AI_TREE_PLAN_PLACEMENT_CONFLICT: ${message}`, "failed"),
+        );
+        await history()[direction]();
+        expect(history().past).toEqual(past);
+        expect(history().future).toEqual(future);
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("mobileWorkspace.scenes.actionFailed"),
+        );
+        vi.mocked(toast.error).mockClear();
+      }
+      await history()[direction]();
+      expect(history().past).toHaveLength(direction === "undo" ? 1 : 2);
+      expect(history().future).toHaveLength(direction === "undo" ? 1 : 0);
+    },
+  );
 
   it("notifies once and removes only the refused undo from global history", async () => {
     const history = useGlobalHistoryStore.getState();
