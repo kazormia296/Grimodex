@@ -1,0 +1,145 @@
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
+import { useCodexStore } from "../codexStore";
+import type { CodexEntry } from "../api";
+import { ensureConnectionsTranslations } from "./connectionsTranslations";
+
+ensureConnectionsTranslations();
+
+interface ConnectionsDialogProps {
+  entry: CodexEntry;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+export function ConnectionsDialog({
+  entry,
+  open,
+  onOpenChange,
+}: ConnectionsDialogProps) {
+  const { t } = useTranslation();
+  const entries = useCodexStore((s) => s.entries);
+  const types = useCodexStore((s) => s.types);
+  const [query, setQuery] = useState("");
+  const [other, setOther] = useState<CodexEntry | null>(null);
+  useEffect(() => {
+    if (!open) {
+      setOther(null);
+      setQuery("");
+    }
+  }, [open]);
+  const trimmed = query.trim();
+  const candidates = trimmed
+    ? entries
+        .filter(
+          (item) => item.projectId === entry.projectId && item.id !== entry.id,
+        )
+        .filter((item) => item.name.toLowerCase().includes(query.toLowerCase()))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 8)
+    : [];
+  const kindLabel = (type: string) => {
+    const builtin: Record<string, string> = {
+      character: "codex.connections.kindCharacter",
+      location: "codex.connections.kindLocation",
+      item: "codex.connections.kindItem",
+      lore: "codex.connections.kindLore",
+    };
+    const key = builtin[type];
+    return key
+      ? t(key)
+      : (types.find((item) => item.slug === type)?.label ?? type);
+  };
+  const sameQuery = query.toLowerCase() === entry.name.toLowerCase();
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="w-[calc(100%-2rem)] max-h-[calc(100%-2rem)] max-w-[452px] gap-3 overflow-y-auto p-4 text-sm max-[420px]:w-[calc(100%-1rem)] max-[420px]:px-3">
+        <DialogHeader className="gap-3">
+          <DialogTitle className="text-base">
+            {t("codex.connections.title")}
+          </DialogTitle>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md bg-muted px-3 py-2">
+            <span>
+              {t("codex.connections.thisEntry", { name: entry.name })}
+            </span>
+            {other && (
+              <>
+                <span>
+                  {t("codex.connections.otherEntry", { name: other.name })}
+                </span>
+                <button
+                  type="button"
+                  className="ml-auto rounded px-1 text-xs underline underline-offset-2 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  onClick={() => {
+                    setOther(null);
+                    setQuery("");
+                  }}
+                >
+                  {t("codex.connections.pickChange")}
+                </button>
+              </>
+            )}
+          </div>
+          {!other && (
+            <div className="space-y-2">
+              <label className="block space-y-1">
+                <span>{t("codex.connections.otherEntryLabel")}</span>
+                <input
+                  className="w-full rounded border border-input bg-background px-2 py-1.5"
+                  type="text"
+                  placeholder={t("codex.connections.searchPlaceholder")}
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+              </label>
+              {trimmed && candidates.length > 0 && (
+                <ul className="divide-y divide-border rounded border border-border bg-background">
+                  {candidates.map((candidate) => (
+                    <li key={candidate.id}>
+                      <button
+                        type="button"
+                        className="flex w-full items-center gap-2 px-2 py-2 text-left hover:bg-accent"
+                        onClick={() => setOther(candidate)}
+                      >
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-xs">
+                          {kindLabel(candidate.type)}
+                        </span>
+                        <span className="truncate">{candidate.name}</span>
+                        {isCodexContextModeHiddenFromAi(
+                          candidate.contextMode,
+                        ) && (
+                          <span className="rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground">
+                            {t("codex.connections.excludedTag")}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {trimmed && candidates.length === 0 && (
+                <p role="status">
+                  {sameQuery
+                    ? t("codex.connections.pickSame")
+                    : t("codex.connections.pickNone")}
+                </p>
+              )}
+            </div>
+          )}
+          <DialogDescription className="leading-5">
+            {t("chat.relationPath.timing")}
+          </DialogDescription>
+        </DialogHeader>
+      </DialogContent>
+    </Dialog>
+  );
+}
