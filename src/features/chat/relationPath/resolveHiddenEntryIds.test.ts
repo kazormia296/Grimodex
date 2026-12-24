@@ -1,6 +1,16 @@
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import {
+  beginPhaseExclusion,
+  clearPhaseUnverified,
+  markPhaseUnverified,
+} from "@/features/codex/phaseExclusion";
+import {
+  beginEntryExclusion,
+  markEntryUnverified,
+  clearEntryUnverified,
+} from "@/features/codex/entryExclusion";
 import * as index from "../context/sources/codexContextIndex";
 import {
   resolveHiddenEntryIds,
@@ -10,7 +20,11 @@ import {
 const db = vi.hoisted(() => ({
   entries: vi.fn(),
   phases: vi.fn(),
-  chat: { chatScope: "project", activeSceneId: "scene-1" },
+  chat: {
+    chatScope: "project",
+    activeSceneId: "scene-1",
+    threadFocusOverride: null as null | { threadId: string; title: string },
+  },
 }));
 vi.mock("@/features/codex/api", () => ({
   listCodexEntriesForContextByIds: db.entries,
@@ -22,11 +36,18 @@ vi.mock("@/features/chat/chatStore", () => ({
   useChatStore: { getState: () => db.chat },
 }));
 
+afterEach(() => {
+  vi.restoreAllMocks();
+  clearEntryUnverified("candidate");
+  clearPhaseUnverified("phase");
+});
+
 beforeEach(() => {
   db.entries.mockClear();
   db.phases.mockClear();
   db.chat.chatScope = "project";
   db.chat.activeSceneId = "3";
+  db.chat.threadFocusOverride = null;
   db.entries.mockImplementation(async (_projectId: string, ids: string[]) =>
     [
       { id: "shown", contextMode: "hidden" },
@@ -54,32 +75,35 @@ it("項目の設定で除外の id を返す", async () => {
   ).toEqual(new Set(["shown"]));
 });
 
-it("時期の設定で除外になる id を返す", async () => {
-  const resolve = vi.spyOn(index, "resolveCodexContextRows").mockReturnValue({
-    resolvedById: new Map([
-      ["candidate", { contextMode: "hidden", appliedPhaseIds: ["phase"] }],
-    ]),
-    phasesByEntry: new Map(),
-  } as ReturnType<typeof index.resolveCodexContextRows>);
+it("時期で除外が解除される項目は、解除の前の場面では除外", async () => {
+  db.entries.mockResolvedValue([{ id: "candidate", contextMode: "hidden" }]);
   db.phases.mockResolvedValue([
     {
       id: "phase",
       entryId: "candidate",
       anchorNodeId: "2",
-      contextModeOverride: "hidden",
+      contextModeOverride: "mentioned",
       summaryOverride: null,
       contentOverride: null,
     },
   ]);
+  db.chat.activeSceneId = "1";
   expect(await resolveHiddenEntryIds("project", ["candidate"])).toEqual(
     new Set(["candidate"]),
   );
-  expect(resolve).toHaveBeenCalledWith(
-    expect.any(Array),
-    expect.any(Array),
-    { kind: "scene", sceneId: "3" },
-    expect.objectContaining({ resolutionMode: "reading" }),
+  db.chat.activeSceneId = "2";
+  expect(await resolveHiddenEntryIds("project", ["candidate"])).toEqual(
+    new Set(),
   );
+});
+
+it("thread の指定がある時は codex でも最新の時期にしない", () => {
+  db.chat.chatScope = "codex";
+  db.chat.threadFocusOverride = { threadId: "thread-1", title: "thread" };
+  expect(resolveRelationPathTemporalInput().anchor).toEqual({
+    kind: "scene",
+    sceneId: "3",
+  });
 });
 
 it("codex の会話は最新の時期で解く", () => {
@@ -99,6 +123,90 @@ it("読めない時は例外を投げ、空の集合を返さない", async () =
   await expect(resolveHiddenEntryIds("project", ["shown"])).rejects.toBe(
     failure,
   );
+});
+
+it("保存中の除外がある時は例外を投げる（項目と時期の両方）", async () => {
+  const finishEntry = beginEntryExclusion("candidate");
+  db.entries.mockResolvedValue([{ id: "candidate", contextMode: "mentioned" }]);
+  await expect(
+    resolveHiddenEntryIds("project", ["candidate"]),
+  ).rejects.toThrow();
+  finishEntry();
+
+  db.phases.mockResolvedValue([{ id: "phase", entryId: "candidate" }]);
+  const finishPhase = beginPhaseExclusion("phase");
+  await expect(
+    resolveHiddenEntryIds("project", ["candidate"]),
+  ).rejects.toThrow();
+  finishPhase();
+});
+
+it("未確認の除外がある時は例外を投げる", async () => {
+  markEntryUnverified("candidate");
+  await expect(
+    resolveHiddenEntryIds("project", ["candidate"]),
+  ).rejects.toThrow();
+  db.phases.mockResolvedValue([{ id: "phase", entryId: "candidate" }]);
+  markPhaseUnverified("phase");
+  await expect(
+    resolveHiddenEntryIds("project", ["candidate"]),
+  ).rejects.toThrow();
+});
+
+it("読みの間に除外が変わったら例外を投げる", async () => {
+  db.entries.mockImplementationOnce(async () => {
+    const finish = beginEntryExclusion("candidate");
+    finish();
+    return [{ id: "candidate", contextMode: "mentioned" }];
+  });
+  await expect(
+    resolveHiddenEntryIds("project", ["candidate"]),
+  ).rejects.toThrow();
+});
+
+it("DB にない id は除外にする", async () => {
+  db.entries.mockResolvedValue([]);
+  expect(await resolveHiddenEntryIds("project", ["missing"])).toEqual(
+    new Set(["missing"]),
+  );
+});
+
+it("suppress は除外にしない", async () => {
+  db.entries.mockResolvedValue([{ id: "candidate", contextMode: "suppress" }]);
+  expect(await resolveHiddenEntryIds("project", ["candidate"])).toEqual(
+    new Set(),
+  );
+});
+
+it("時期の解き方が決まらない時は全部除外", async () => {
+  const resolve = vi.spyOn(index, "resolveCodexContextRows").mockReturnValue({
+    resolvedById: new Map(),
+    phasesByEntry: new Map(),
+  } as ReturnType<typeof index.resolveCodexContextRows>);
+  expect(await resolveHiddenEntryIds("project", ["candidate"])).toEqual(
+    new Set(["candidate"]),
+  );
+  expect(resolve).toHaveBeenCalled();
+});
+
+it("phases の読みが失敗したら例外", async () => {
+  const failure = new Error("phase read failed");
+  db.phases.mockRejectedValueOnce(failure);
+  await expect(resolveHiddenEntryIds("project", ["candidate"])).rejects.toBe(
+    failure,
+  );
+});
+
+it("作品の切り替えが読みの間に起きたら例外を投げる", async () => {
+  db.phases.mockImplementationOnce(async () => {
+    usePhaseStore.setState(({ projectEpoch }) => ({
+      projectEpoch: projectEpoch + 1,
+    }));
+    return [];
+  });
+  await expect(
+    resolveHiddenEntryIds("project", ["candidate"]),
+  ).rejects.toThrow();
 });
 
 it("渡した id の外は読まない", async () => {
