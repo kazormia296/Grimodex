@@ -34,6 +34,7 @@ import {
 } from "@/features/editor/detailEditorExtensions";
 import { readStoredBody } from "@/features/editor/document/readStoredBody";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
+import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
 import {
   createLoadedMiniEditorTimelapseAuthority,
@@ -71,6 +72,8 @@ interface CodexContentEditorProps {
   compact?: boolean;
   /** 別窓が同一 entry を編集中 → read-only（advisory lock）。 */
   readOnly?: boolean;
+  /** 継承の選択待ち。選択したら新しい履歴で作り直す。 */
+  copyLocked?: boolean;
   /** 中央がこの本文を持つ間は、保存・写し・ゴミ箱の挿入先の登録をしない。 */
   writeBlocked?: boolean;
   /**
@@ -131,6 +134,7 @@ export function CodexContentEditor({
   externalContent,
   compact = false,
   readOnly = false,
+  copyLocked = false,
   basic = false,
   writeBlocked = false,
   centerClaimEntryId,
@@ -209,7 +213,18 @@ export function CodexContentEditor({
 
   const editor = useEditor(
     {
-      extensions: basic ? basicExtensions() : getDetailEditorExtensions(),
+      ...(copyLocked ? { editable: false } : {}),
+      extensions: copyLocked
+        ? [
+            ...getDetailEditorExtensions(),
+            createEditorProjectionGuardExtension(
+              { current: false },
+              isApplyingExternalUpdate,
+            ),
+          ]
+        : basic
+          ? basicExtensions()
+          : getDetailEditorExtensions(),
       content: initialContent,
       onCreate: () => {
         loadedTimelapseAuthorityRef.current = timelapseAuthority;
@@ -267,7 +282,7 @@ export function CodexContentEditor({
       : null;
   useLicenseEditableSync(
     editor,
-    readOnly || unreadable,
+    readOnly || unreadable || copyLocked,
     loadedFenceDocumentKey,
     loadedFenceProjectId,
   );

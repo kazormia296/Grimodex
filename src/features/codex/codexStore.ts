@@ -236,6 +236,8 @@ interface CodexState {
           | "aliases"
           | "excludedAliases"
           | "readings"
+          | "contextMode"
+          | "childrenBudget"
           | "sourceChatMessageId"
         >
       >,
