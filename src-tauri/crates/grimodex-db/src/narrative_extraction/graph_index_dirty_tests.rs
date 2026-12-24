@@ -1531,8 +1531,9 @@ fn feed_writers_in(files: &[(String, String)]) -> (BTreeMap<String, usize>, BTre
 /// narrative one; the bodies now call the private `*_with_mode_*` helpers).
 /// `change_feed.rs` is the writer's own file, kept here as a fixed number so a
 /// new entry or call inside it is noticed.
-const FEED_APPEND_CALLERS: [(&str, usize); 25] = [
+const FEED_APPEND_CALLERS: [(&str, usize); 26] = [
     ("agent_writes.rs", 4),
+    ("authorship_feed.rs", 1),
     ("chat_source_unlink_feed.rs", 1),
     ("chronicle.rs", 2),
     ("chronicle_bulk.rs", 1),
