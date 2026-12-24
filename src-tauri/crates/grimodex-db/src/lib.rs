@@ -1035,6 +1035,9 @@ pub mod agent_writes;
 pub mod ai_audit;
 pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
+// 投影した値を書く前の、所有と元の値の照合（読むだけ）。呼び出しは未接続。
+#[cfg_attr(not(test), allow(dead_code))]
+mod authorship_fields;
 pub(crate) mod phase_cascade_feed;
 pub mod change_events;
 #[cfg(any(test, feature = "native-current-human-capture"))]
