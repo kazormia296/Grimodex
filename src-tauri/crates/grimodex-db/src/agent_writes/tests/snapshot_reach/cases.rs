@@ -1,5 +1,11 @@
 use super::*;
 
+/// 保存の後に名前を変えてから復元し、行が変わる復元にする。
+fn restore_after_rename(r: &Run, target: &Saved) {
+    r.edit(json!({"name":"C"}));
+    r.restore(target);
+}
+
 fn return_to_first(r: &Run, later: Value, empty_body: bool) {
     r.ai("first", T1, json!({"content":CODE}));
     let early = r.save("early");
@@ -55,7 +61,7 @@ fn return_to_unmarked_empty_body(r: &Run, undo_rename: bool) {
     r.edit(json!({"content":EMPTY}));
     let marked = r.save("marked");
     assert_eq!(marked.spans[0][5], "first:main");
-    r.restore(&marked);
+    restore_after_rename(r, &marked);
     r.delete_undo();
     let clean = r.save("clean");
     assert_eq!(clean.spans, json!([]));
@@ -205,7 +211,7 @@ fn missing_original_event_does_not_qualify_even_with_an_undo_transaction() {
     let db = test_db();
     let r = Run::new(&db);
     r.ai("first", T1, json!({"content":CODE}));
-    r.restore(&r.save("first"));
+    restore_after_rename(&r, &r.save("first"));
     let rename = r.edit(json!({"name":"B"}));
     r.ui(json!({"name":"A"}), Undo, Some(&rename));
     // 合成: 変更イベントとの対応が残っていない旧記録。
@@ -231,7 +237,7 @@ fn undo_without_recorded_time(saved_time: &str, post_restore_copy: bool) -> Valu
     }).unwrap();
     let target = r.save("target");
     assert_eq!(target.spans[0][6], saved_time);
-    r.restore(&target);
+    restore_after_rename(&r, &target);
     if post_restore_copy {
         let bridge = r.ai("bridge", T3, json!({"summary":"乙"}));
         r.replay(&bridge, "undo");

@@ -32,6 +32,7 @@ use crate::restore_version::{
     change_tail, next_restore_version, RestoreFloor, RestoreTable, JS_SAFE_INTEGER_MAX,
 };
 
+mod entity_settings;
 mod restore_links;
 mod restore_missing_parents;
 #[cfg(test)]
@@ -2521,6 +2522,13 @@ pub fn create_project_snapshot(
             )?;
         }
 
+        let entity_settings = entity_settings::capture(&transaction, &payload.project_id)?;
+        transaction.execute(
+            "INSERT INTO project_snapshot_aux (snapshot_id, scope, payload_json)
+             VALUES (?1, 'entity_settings', ?2)",
+            params![payload.snapshot_id, entity_settings.to_string()],
+        )?;
+
         for spec in AUX_SPECS {
             let rows = if table_exists(&transaction, spec.table)? {
                 let sql = format!("SELECT * FROM \"{}\" WHERE {}", spec.table, spec.predicate);
@@ -2697,7 +2705,18 @@ pub fn project_snapshot_restore_context(
             // 確認 146 の規則と、手書き filter の件数を同じ経路で集計する。
             let resolved =
                 restore_missing_parents::resolve_with_dropped(conn, &shape, plan, dropped)?;
-            restore_links::count_losses(conn, &shape, &resolved.plan, &resolved.dropped)?
+            let mut resolved_plan = resolved.plan;
+            let setting_notices = entity_settings::resolve(
+                conn,
+                &project_id,
+                &snapshot_id,
+                &requested_scopes,
+                &mut resolved_plan,
+            )?;
+            let mut notices =
+                restore_links::count_losses(conn, &shape, &resolved_plan, &resolved.dropped)?;
+            notices.extend(setting_notices);
+            notices
         } else {
             Vec::new()
         };
@@ -3296,13 +3315,20 @@ pub fn apply_project_snapshot_restore(
             &scopes,
         )?;
         let restore_missing_parents::Resolved {
-            plan: canonical_inserts,
+            plan: mut canonical_inserts,
             dropped: plan_dropped,
         } = restore_missing_parents::resolve_with_dropped(
             &transaction,
             &link_shape,
             canonical_inserts,
             plan_dropped,
+        )?;
+        let setting_notices = entity_settings::resolve(
+            &transaction,
+            &payload.project_id,
+            &payload.snapshot_id,
+            &scopes,
+            &mut canonical_inserts,
         )?;
         if scopes.contains(&RestoreScope::Codex) {
             let target_entry_types = canonical_inserts
@@ -3627,7 +3653,8 @@ pub fn apply_project_snapshot_restore(
         }
         let link_dropped = restore_links::restore(&transaction, &link_shape, &parked_links)?;
         restore_links::ensure_nothing_left_parked(&transaction, &link_shape, &parked_links)?;
-        let dropped = restore_links::merge_dropped(link_dropped.clone(), &plan_dropped);
+        let mut dropped = restore_links::merge_dropped(link_dropped.clone(), &plan_dropped);
+        dropped.extend(setting_notices);
 
         let feed_after = capture_snapshot_feed_state(
             &transaction,
@@ -3869,6 +3896,779 @@ mod tests {
 
     fn raw(value: Value) -> RawRow {
         value.as_object().expect("raw row").clone()
+    }
+
+    /// Gives the live rows of p1 the column values of `empty_snapshot`, so a
+    /// restore differs from them only by what a test changes.
+    fn align_with_empty_snapshot(db: &Database) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET status = NULL, created_at = '2026-07-30T00:00:00.000Z'
+                  WHERE project_id = 'p1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("align live rows");
+    }
+
+    fn edit_entity_settings(db: &Database, snapshot_id: &str, edit: impl FnOnce(&mut Value)) {
+        db.with_conn(|conn| {
+            let payload: String = conn.query_row(
+                "SELECT payload_json FROM project_snapshot_aux
+                  WHERE snapshot_id = ?1 AND scope = 'entity_settings'",
+                [snapshot_id],
+                |row| row.get(0),
+            )?;
+            let mut payload: Value = serde_json::from_str(&payload)?;
+            edit(&mut payload);
+            conn.execute(
+                "UPDATE project_snapshot_aux SET payload_json = ?1
+                  WHERE snapshot_id = ?2 AND scope = 'entity_settings'",
+                params![payload.to_string(), snapshot_id],
+            )?;
+            Ok(())
+        })
+        .expect("edit entity settings");
+    }
+
+    fn resolve_settings(
+        db: &Database,
+        snapshot_id: &str,
+        scope: RestoreScope,
+        rows: Vec<(SnapshotRestoreTable, Value)>,
+    ) -> (Vec<RawRow>, Vec<LossNotice>) {
+        let mut inserts = rows
+            .into_iter()
+            .map(|(table, row)| SnapshotInsertPlan {
+                table,
+                row: raw(row),
+                mode: SnapshotInsertMode::Insert,
+            })
+            .collect::<Vec<_>>();
+        let notices = db
+            .with_conn(|conn| {
+                entity_settings::resolve(
+                    conn,
+                    "p1",
+                    snapshot_id,
+                    &HashSet::from([scope]),
+                    &mut inserts,
+                )
+            })
+            .expect("resolve entity settings");
+        (
+            inserts.into_iter().map(|insert| insert.row).collect(),
+            notices,
+        )
+    }
+
+    #[test]
+    fn entity_settings_capture() {
+        let db = fixture();
+        seed_referenced_character(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET context_mode = 'hidden', aliases = '[\"Alias\"]',
+                        excluded_aliases = '[]', source_uri = 'file:///one.md', source_mtime = 12
+                  WHERE id = 't1'",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_sessions (id, project_id) VALUES ('settings-session', 'p1')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_messages (id, session_id, role, content)
+                 VALUES ('settings-message', 'settings-session', 'user', 'body')",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE codex_entries SET source_chat_message_id = 'settings-message' WHERE id = 'c1'",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, title, content, content_source, usage_count, tags_cache)
+                 VALUES ('sn1', 'p1', 'Snippet', '{}', 'ai', 3, '[\"tag\"]')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        create_project_snapshot(&db, empty_snapshot("s-entity-settings")).unwrap();
+        db.with_conn(|conn| {
+            let payload: String = conn.query_row(
+                "SELECT payload_json FROM project_snapshot_aux
+                  WHERE snapshot_id = 's-entity-settings' AND scope = 'entity_settings'",
+                [],
+                |row| row.get(0),
+            )?;
+            let (tree, codex, snippets) = entity_settings::parse(&payload).expect("valid settings");
+            assert_eq!(tree[0]["context_mode"], json!("hidden"));
+            assert_eq!(tree[0]["source_uri"], json!("file:///one.md"));
+            assert_eq!(codex.len(), 1);
+            assert_eq!(
+                codex[0]["source_chat_message_id"],
+                json!("settings-message")
+            );
+            assert_eq!(snippets.len(), 1);
+            assert_eq!(snippets[0]["content_source"], json!("ai"));
+            assert_eq!(snippets[0]["usage_count"], json!(3));
+            Ok(())
+        })
+        .unwrap();
+        let context = project_snapshot_restore_context(
+            &db,
+            "p1".into(),
+            "s-entity-settings".into(),
+            vec![RestoreScope::Body],
+        )
+        .unwrap();
+        assert!(context
+            .aux_rows
+            .iter()
+            .all(|row| row.scope != "entity_settings"));
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions (id, project_id) VALUES ('foreign-settings-session', 'p2')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_messages (id, session_id, role, content)
+                 VALUES ('foreign-settings-message', 'foreign-settings-session', 'user', 'body')",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE codex_entries SET source_chat_message_id = 'foreign-settings-message' WHERE id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        create_project_snapshot(&db, empty_snapshot("s-foreign-settings")).unwrap();
+        db.with_conn(|conn| {
+            let payload: String = conn.query_row(
+                "SELECT payload_json FROM project_snapshot_aux
+                  WHERE snapshot_id = 's-foreign-settings' AND scope = 'entity_settings'",
+                [],
+                |row| row.get(0),
+            )?;
+            let (_, codex, _) = entity_settings::parse(&payload).expect("valid settings");
+            assert_eq!(codex[0]["source_chat_message_id"], Value::Null);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn entity_settings_without_capture() -> anyhow::Result<()> {
+        let db = fixture();
+        let mut snapshot = empty_snapshot("s-no-entity-settings");
+        let mut note = snapshot.tree_rows[0].clone();
+        note.insert("node_id".to_owned(), json!("note1"));
+        note.insert("node_type".to_owned(), json!("note"));
+        note.insert("title".to_owned(), json!("Note"));
+        note.insert("sort_order".to_owned(), json!("b"));
+        snapshot.tree_rows.push(note);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('note1', 'p1', 'note', 'Note', 'b')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, snapshot)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM project_snapshot_aux
+                  WHERE snapshot_id = 's-no-entity-settings' AND scope = 'entity_settings'",
+                [],
+            )?;
+            conn.execute("DELETE FROM tree_nodes WHERE id = 'note1'", [])?;
+            Ok(())
+        })?;
+        let scopes = vec![RestoreScope::Body];
+        let preview = project_snapshot_restore_context(
+            &db,
+            "p1".into(),
+            "s-no-entity-settings".into(),
+            scopes.clone(),
+        )?;
+        let result = apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-no-entity-settings",
+                "s-no-entity-settings",
+                scopes,
+            ),
+        )?;
+        assert_eq!(result.dropped, preview.loss_notices);
+        assert!(result.dropped.contains(&LossNotice {
+            kind: "ai_setting_unverified".to_owned(),
+            count: 1,
+        }));
+        db.with_conn(|conn| {
+            let mode: String = conn.query_row(
+                "SELECT context_mode FROM tree_nodes WHERE id = 'note1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(mode, "hidden");
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_counts_match_preview_and_apply() -> anyhow::Result<()> {
+        // The restored tree holds one note and no scene, so the Feed carries
+        // only what differs between the live note and the restored one.
+        for (current, no_op) in [("mentioned", false), ("suppress", true)] {
+            let db = fixture();
+            let mut snapshot = empty_snapshot("s-tightened");
+            let note = &mut snapshot.tree_rows[0];
+            note.insert("node_id".to_owned(), json!("note1"));
+            note.insert("node_type".to_owned(), json!("note"));
+            db.with_conn(|conn| {
+                conn.execute("DELETE FROM tree_nodes WHERE id = 't1'", [])?;
+                conn.execute(
+                    "INSERT INTO tree_nodes
+                        (id, project_id, node_type, title, sort_order, context_mode)
+                     VALUES ('note1', 'p1', 'note', 'One', 'a', 'suppress')",
+                    [],
+                )?;
+                Ok(())
+            })?;
+            create_project_snapshot(&db, snapshot)?;
+            align_with_empty_snapshot(&db);
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET context_mode = ?1 WHERE id = 'note1'",
+                    [current],
+                )?;
+                Ok(())
+            })?;
+            let note_row = |db: &Database| {
+                db.with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT context_mode, version FROM tree_nodes WHERE id = 'note1'",
+                        [],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                    )?)
+                })
+            };
+            let (_, version) = note_row(&db)?;
+            let scopes = vec![RestoreScope::Body];
+            let preview = project_snapshot_restore_context(
+                &db,
+                "p1".into(),
+                "s-tightened".into(),
+                scopes.clone(),
+            )?;
+            let result = apply_project_snapshot_restore(
+                &db,
+                canonical_restore_payload(&db, "restore-tightened", "s-tightened", scopes),
+            )?;
+            assert_eq!(result.dropped, preview.loss_notices);
+            assert_eq!(
+                result.dropped.contains(&LossNotice {
+                    kind: "ai_setting_tightened".to_owned(),
+                    count: 1,
+                }),
+                !no_op
+            );
+            assert_eq!(result.no_op, no_op, "{current}");
+            assert_eq!(result.change_event_uid.is_none(), no_op);
+            let (mode, restored_version) = note_row(&db)?;
+            assert_eq!(mode, "suppress");
+            assert_eq!(restored_version == version, no_op);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_codex_settings_use_current_and_captured_values() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_referenced_character(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions (id, project_id) VALUES ('codex-settings-session', 'p1')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_messages (id, session_id, role, content)
+                 VALUES ('codex-settings-message', 'codex-settings-session', 'user', 'body')",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE codex_entries
+                    SET aliases = '[\"captured\"]', excluded_aliases = '[]',
+                        readings = 'captured-readings', tags_cache = 'captured-tags',
+                        context_mode = 'suppress', source_chat_message_id = 'codex-settings-message'
+                  WHERE id = 'c1'",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO codex_entry_phases (id, entry_id, context_mode_override)
+                 VALUES ('phase1', 'c1', 'suppress')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("s-codex-settings"))?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries
+                    SET aliases = '[\"current\"]', excluded_aliases = '[\"nope\"]',
+                        readings = 'current-readings', tags_cache = 'current-tags',
+                        context_mode = 'always', source_chat_message_id = NULL
+                  WHERE id = 'c1'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE codex_entry_phases SET context_mode_override = 'always' WHERE id = 'phase1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut inserts = vec![
+            SnapshotInsertPlan {
+                table: SnapshotRestoreTable::CodexEntries,
+                row: raw(json!({
+                    "id": "c1", "context_mode": "suppress", "aliases": "snapshot-aliases",
+                    "excluded_aliases": "snapshot-excluded", "readings": "snapshot-readings",
+                    "tags_cache": "snapshot-tags", "source_chat_message_id": "codex-settings-message"
+                })),
+                mode: SnapshotInsertMode::Insert,
+            },
+            SnapshotInsertPlan {
+                table: SnapshotRestoreTable::CodexEntryPhases,
+                row: raw(json!({
+                    "id": "phase1", "entry_id": "c1", "context_mode_override": "suppress"
+                })),
+                mode: SnapshotInsertMode::Insert,
+            },
+        ];
+        let notices = db.with_conn(|conn| {
+            entity_settings::resolve(
+                conn,
+                "p1",
+                "s-codex-settings",
+                &HashSet::from([RestoreScope::Codex]),
+                &mut inserts,
+            )
+        })?;
+        assert_eq!(inserts[0].row["aliases"], json!("snapshot-aliases"));
+        assert_eq!(
+            inserts[0].row["excluded_aliases"],
+            json!("snapshot-excluded")
+        );
+        assert_eq!(inserts[0].row["readings"], json!("captured-readings"));
+        assert_eq!(inserts[0].row["tags_cache"], json!("captured-tags"));
+        assert_eq!(inserts[0].row["source_chat_message_id"], Value::Null);
+        assert_eq!(inserts[0].row["context_mode"], json!("suppress"));
+        assert_eq!(inserts[1].row["context_mode_override"], json!("suppress"));
+        assert_eq!(
+            notices,
+            vec![LossNotice {
+                kind: "ai_setting_tightened".into(),
+                count: 1
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_follow_selected_scopes() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_referenced_character(&db);
+        create_project_snapshot(&db, empty_snapshot("s-selected-settings"))?;
+        let codex_row = |db: &Database| {
+            db.with_conn(|conn| {
+                query_rows(conn, "SELECT * FROM codex_entries WHERE id = 'c1'", &[])
+            })
+        };
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let before = codex_row(&db)?;
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-selected-settings",
+                "s-selected-settings",
+                vec![RestoreScope::Body],
+            ),
+        )?;
+        db.with_conn(|conn| {
+            let mode: String = conn.query_row(
+                "SELECT context_mode FROM codex_entries WHERE id = 'c1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(mode, "hidden");
+            Ok(())
+        })?;
+        assert_eq!(codex_row(&db)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_source_uri_conflict_prefers_current_active_scene() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes
+                    SET source_uri = 'file:///same.md', source_mtime = '1'
+                  WHERE id = 't1'",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO tree_nodes
+                    (id, project_id, node_type, title, sort_order, source_uri, source_mtime)
+                 VALUES ('t3', 'p1', 'scene', 'Two', 'b', 'file:///same.md', '1')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut snapshot = empty_snapshot("s-source-uri");
+        let mut second = snapshot.tree_rows[0].clone();
+        second.insert("node_id".to_owned(), json!("t3"));
+        second.insert("title".to_owned(), json!("Two"));
+        second.insert("sort_order".to_owned(), json!("b"));
+        snapshot.tree_rows.push(second);
+        create_project_snapshot(&db, snapshot)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET archived_at = '2026-12-24T00:00:00Z' WHERE id = 't1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-source-uri",
+                "s-source-uri",
+                vec![RestoreScope::Body],
+            ),
+        )?;
+        db.with_conn(|conn| {
+            let rows = query_rows(
+                conn,
+                "SELECT id, source_uri, source_mtime, content FROM tree_nodes
+                  WHERE project_id = 'p1' ORDER BY id",
+                &[],
+            )?;
+            assert_eq!(rows[0]["id"], json!("t1"));
+            assert_eq!(rows[0]["source_uri"], Value::Null);
+            assert_eq!(rows[0]["source_mtime"], Value::Null);
+            assert_eq!(rows[0]["content"], json!("{}"));
+            assert_eq!(rows[1]["id"], json!("t3"));
+            assert_eq!(rows[1]["source_uri"], json!("file:///same.md"));
+            Ok(())
+        })?;
+        let version: i64 = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT version FROM tree_nodes WHERE id = 't1'",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+        let body = r#"{"type":"doc","content":[{"type":"paragraph"}]}"#;
+        let payload = serde_json::from_value(json!({
+            "sceneId": "t1", "projectId": "p1", "requestId": "save-detached",
+            "sessionId": "test-session", "eventUid": "save-detached-event",
+            "origin": "human", "includeSidecars": false, "baseVersion": version,
+            "updatedAt": "2026-12-25T00:00:00.000Z", "contentJson": body,
+            "charCount": 0, "unplacedBeatsDoc": "[]", "authorshipSpans": [],
+            "foreshadowSetups": [], "foreshadowPayoffs": [], "foreshadowBaseVersions": {},
+            "annotationAnchors": [], "beatMentions": [], "beatPovOverrides": [],
+            "docContentSize": 2
+        }))?;
+        crate::scene_body::save_scene_body_bundle(&db, payload)?;
+        db.with_conn(|conn| {
+            let content: String = conn.query_row(
+                "SELECT content FROM tree_nodes WHERE id = 't1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(content, body);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_absent_rows_take_captured_values() -> anyhow::Result<()> {
+        for mode in ["always", "mentioned", "suppress", "hidden"] {
+            let db = fixture();
+            seed_referenced_character(&db);
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET context_mode = ?1, source_uri = 'file:///captured.md'
+                      WHERE id = 't1'",
+                    [mode],
+                )?;
+                Ok(())
+            })?;
+            create_project_snapshot(&db, empty_snapshot("s-absent"))?;
+            db.with_conn(|conn| {
+                conn.execute("DELETE FROM tree_nodes WHERE id = 't1'", [])?;
+                conn.execute("DELETE FROM codex_entries WHERE id = 'c1'", [])?;
+                Ok(())
+            })?;
+            let (rows, notices) = resolve_settings(
+                &db,
+                "s-absent",
+                RestoreScope::Body,
+                vec![(
+                    SnapshotRestoreTable::TreeNodes,
+                    json!({"id": "t1", "node_type": "scene"}),
+                )],
+            );
+            assert_eq!(rows[0]["context_mode"], json!(mode));
+            assert_eq!(rows[0]["source_uri"], json!("file:///captured.md"));
+            assert!(notices.is_empty(), "{mode}");
+            let (rows, notices) = resolve_settings(
+                &db,
+                "s-absent",
+                RestoreScope::Codex,
+                vec![(
+                    SnapshotRestoreTable::CodexEntries,
+                    json!({"id": "c1", "context_mode": mode}),
+                )],
+            );
+            assert_eq!(rows[0]["context_mode"], json!(mode));
+            assert!(notices.is_empty(), "{mode}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_live_source_uri_is_kept() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET source_uri = 'file:///captured.md', source_mtime = '1'
+                  WHERE id = 't1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("s-live-uri"))?;
+        for (uri, mtime) in [(Some("file:///current.md"), Some("2")), (None, None)] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET source_uri = ?1, source_mtime = ?2 WHERE id = 't1'",
+                    params![uri, mtime],
+                )?;
+                Ok(())
+            })?;
+            let (rows, _) = resolve_settings(
+                &db,
+                "s-live-uri",
+                RestoreScope::Body,
+                vec![(
+                    SnapshotRestoreTable::TreeNodes,
+                    json!({"id": "t1", "node_type": "scene"}),
+                )],
+            );
+            assert_eq!(rows[0]["source_uri"], json!(uri));
+            assert_eq!(rows[0]["source_mtime"], json!(mtime));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_phase_counts() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_referenced_character(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entry_phases (id, entry_id) VALUES ('phase1', 'c1')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("s-phase-counts"))?;
+        for (current, captured, merged, counted) in [
+            (None, Some("suppress"), Some("suppress"), 0),
+            (None, Some("hidden"), Some("hidden"), 1),
+            (Some("always"), Some("suppress"), Some("suppress"), 1),
+            (Some("suppress"), Some("always"), Some("suppress"), 0),
+            (Some("suppress"), None, Some("suppress"), 0),
+        ] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE codex_entry_phases SET context_mode_override = ?1 WHERE id = 'phase1'",
+                    params![current],
+                )?;
+                Ok(())
+            })?;
+            let (rows, notices) = resolve_settings(
+                &db,
+                "s-phase-counts",
+                RestoreScope::Codex,
+                vec![(
+                    SnapshotRestoreTable::CodexEntryPhases,
+                    json!({"id": "phase1", "entry_id": "c1", "context_mode_override": captured}),
+                )],
+            );
+            assert_eq!(rows[0]["context_mode_override"], json!(merged));
+            assert_eq!(notices.len(), counted, "{current:?} {captured:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_message_link_for_absent_entry() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_referenced_character(&db);
+        db.with_conn(|conn| {
+            for (session, message, project) in [("s1", "m1", "p1"), ("s2", "m2", "p2")] {
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, project_id) VALUES (?1, ?2)",
+                    [session, project],
+                )?;
+                conn.execute(
+                    "INSERT INTO chat_messages (id, session_id, role, content)
+                     VALUES (?1, ?2, 'user', 'body')",
+                    [message, session],
+                )?;
+            }
+            conn.execute(
+                "UPDATE codex_entries SET source_chat_message_id = 'm1' WHERE id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("s-message"))?;
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM codex_entries WHERE id = 'c1'", [])?;
+            Ok(())
+        })?;
+        for (captured, expected) in [("m1", Some("m1")), ("m2", None), ("missing", None)] {
+            edit_entity_settings(&db, "s-message", |payload| {
+                payload["codexEntries"][0]["source_chat_message_id"] = json!(captured);
+            });
+            let (rows, _) = resolve_settings(
+                &db,
+                "s-message",
+                RestoreScope::Codex,
+                vec![(
+                    SnapshotRestoreTable::CodexEntries,
+                    json!({"id": "c1", "context_mode": "mentioned", "source_chat_message_id": null}),
+                )],
+            );
+            assert_eq!(
+                rows[0]["source_chat_message_id"],
+                json!(expected),
+                "{captured}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_apply_with_values_outside_columns() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, title, content_source, usage_count)
+                 VALUES ('sn1', 'p1', 'Snippet', 'ai', 3)",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut snapshot = empty_snapshot("s-outside-columns");
+        snapshot.snippet_rows = vec![raw(json!({
+            "snapshot_id": "s-outside-columns", "snippet_id": "sn1", "title": "Snippet",
+            "scene_id": null, "source_chat_message_id": null, "body_version_id": null,
+            "created_at": "2026-07-30T00:00:00.000Z", "updated_at": "2026-07-30T00:00:00.000Z"
+        }))];
+        create_project_snapshot(&db, snapshot)?;
+        edit_entity_settings(&db, "s-outside-columns", |payload| {
+            payload["treeNodes"][0]["aliases"] = Value::Null;
+            payload["treeNodes"][0]["excluded_aliases"] = Value::Null;
+            payload["snippets"][0]["usage_count"] = Value::Null;
+            payload["snippets"][0]["content_source"] = json!("robot");
+        });
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET aliases = '[\"live\"]' WHERE id = 't1'",
+                [],
+            )?;
+            conn.execute("DELETE FROM snippets WHERE id = 'sn1'", [])?;
+            Ok(())
+        })?;
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-outside-columns",
+                "s-outside-columns",
+                vec![RestoreScope::Body, RestoreScope::Snippet],
+            ),
+        )?;
+        db.with_conn(|conn| {
+            let node: (String, String) = conn.query_row(
+                "SELECT aliases, excluded_aliases FROM tree_nodes WHERE id = 't1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(node, ("[\"live\"]".to_owned(), "[]".to_owned()));
+            let snippet: (Option<String>, i64) = conn.query_row(
+                "SELECT content_source, usage_count FROM snippets WHERE id = 'sn1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(snippet, (None, 0));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_node_type_mismatch_is_rejected() -> anyhow::Result<()> {
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("s-node-type")).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET node_type = 'folder' WHERE id = 't1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let error = apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-node-type",
+                "s-node-type",
+                vec![RestoreScope::Body],
+            ),
+        )
+        .expect_err("node type changes are refused");
+        assert!(error.to_string().contains("type differs"));
+        db.with_conn(|conn| {
+            let node_type: String = conn.query_row(
+                "SELECT node_type FROM tree_nodes WHERE id = 't1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(node_type, "folder");
+            Ok(())
+        })?;
+        Ok(())
     }
 
     #[test]
