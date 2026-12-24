@@ -21,6 +21,16 @@ pub(crate) fn change_tail(conn: &Connection, project: &str) -> anyhow::Result<i6
     )?)
 }
 
+/// 範囲の表が無い時は版を読まず、後の紐づけの作成に拒否を任せる。
+pub(crate) fn scene_binding_table_present(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                        WHERE type = 'table' AND name = 'narrative_scene_scope_bindings')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum RestoreTable {
     TreeNodes,
@@ -100,14 +110,19 @@ impl<'a> RestoreFloor<'a> {
             RestoreTable::Phases => "codex_entry_phases.version",
             _ => "version",
         };
-        let live_max: i64 = conn.query_row(
-            &format!(
-                "SELECT COALESCE(MAX({version}), 0) FROM {source}
-                  WHERE project_id = ?1 AND typeof({version}) = 'integer'"
-            ),
-            [project],
-            |row| row.get(0),
-        )?;
+        let live_max: i64 =
+            if matches!(table, RestoreTable::SceneScopes) && !scene_binding_table_present(conn)? {
+                0
+            } else {
+                conn.query_row(
+                    &format!(
+                        "SELECT COALESCE(MAX({version}), 0) FROM {source}
+                      WHERE project_id = ?1 AND typeof({version}) = 'integer'"
+                    ),
+                    [project],
+                    |row| row.get(0),
+                )?
+            };
         let undo_max = if let Some(kinds) = kinds {
             let (base, result): (i64, i64) = conn.query_row(
                 &format!(
@@ -141,7 +156,9 @@ impl<'a> RestoreFloor<'a> {
         captured: i64,
         changed: bool,
     ) -> anyhow::Result<i64> {
-        let head = self.table.head_version(self.conn, self.project, id, node_type)?;
+        let head = self
+            .table
+            .head_version(self.conn, self.project, id, node_type)?;
         if !changed {
             return Ok(current);
         }

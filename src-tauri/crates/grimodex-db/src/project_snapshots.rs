@@ -3065,13 +3065,16 @@ fn prepare_restore_versions<'a>(
     });
     if scenes.clone().next().is_some() {
         let floor = RestoreFloor::read(tx, project, RestoreTable::SceneScopes, tail)?;
-        let current = tx
-            .prepare(
+        let current = if crate::restore_version::scene_binding_table_present(tx)? {
+            tx.prepare(
                 "SELECT scene_id, version FROM narrative_scene_scope_bindings
                   WHERE project_id = ?1 AND typeof(version) = 'integer'",
             )?
             .query_map([project], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?
+        } else {
+            HashMap::new()
+        };
         for scene in scenes {
             let id = required_snapshot_row_id(&scene.row, "id", TreeNodes)?;
             // 削除された再作成直後の範囲の版は、場面の Feed に残っている。
