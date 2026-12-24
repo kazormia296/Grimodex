@@ -136,42 +136,25 @@ fn value_equal_to_next_is_already_applied() {
 fn different_or_null_value_is_changed() {
     let db = fixture();
     db.with_conn(|conn| {
+        let phase = ProjectedField::PhaseContent { phase_id: "ph1" };
         assert_eq!(
-            read_projected_field(
-                conn,
-                "p1",
-                &ProjectedField::CodexEntryContent { entry_id: "e1" },
-                "old",
-                "next"
-            )?,
+            read_projected_field(conn, "p1", &phase, "old", "next")?,
             FieldState::Changed
         );
         conn.execute(
-            "UPDATE codex_entries SET content = NULL WHERE id = 'e1'",
+            "UPDATE codex_entry_phases SET content_override = NULL WHERE id = 'ph1'",
             [],
         )?;
         assert_eq!(
-            read_projected_field(
-                conn,
-                "p1",
-                &ProjectedField::CodexEntryContent { entry_id: "e1" },
-                "old",
-                "next"
-            )?,
+            read_projected_field(conn, "p1", &phase, "old", "next")?,
             FieldState::Changed
         );
         conn.execute(
-            "UPDATE codex_entries SET content = x'626f6479' WHERE id = 'e1'",
+            "UPDATE codex_entry_phases SET content_override = x'626f6479' WHERE id = 'ph1'",
             [],
         )?;
         assert_eq!(
-            read_projected_field(
-                conn,
-                "p1",
-                &ProjectedField::CodexEntryContent { entry_id: "e1" },
-                "body",
-                "next"
-            )?,
+            read_projected_field(conn, "p1", &phase, "phase body", "next")?,
             FieldState::Changed
         );
         Ok(())
