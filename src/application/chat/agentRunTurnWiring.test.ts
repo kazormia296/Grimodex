@@ -83,6 +83,26 @@ describe("AgentRun のターン配線", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it("関係の道の文も項目の識別子も再開用の開始記録に含めない", async () => {
+    const notify = vi.fn<typeof notifyAgentRun>().mockResolvedValue("recorded");
+    const relationPath = {
+      entryIds: ["entry-a", "entry-b"],
+      shownText: "甲と乙は友人。",
+    };
+    const captured = { ...preflight, preparationSeed: { relationPath } };
+    const run = createTurnAgentRunFactory(notify)({
+      ...turn,
+      preflight: captured,
+    })!;
+    const options = { mentionedSceneIds: [], relationPath };
+    run.captureMentions(options);
+    await run.startFor(37000, 16)();
+    expect(notify).toHaveBeenCalledOnce();
+    expect(JSON.stringify(notify.mock.calls)).not.toMatch(
+      /甲と乙|entry-a|entry-b|relationPath/,
+    );
+  });
+
   it("捕捉した文脈とループ上限を、有効な開始要求として一度だけ送る", async () => {
     const notify = vi.fn<typeof notifyAgentRun>().mockResolvedValue("recorded");
     const forTurn = createTurnAgentRunFactory(notify);
