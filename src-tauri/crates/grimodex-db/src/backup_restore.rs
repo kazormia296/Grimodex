@@ -2355,8 +2355,18 @@ mod tests {
         let db = sourced_reply(&live, true)?;
         db.lock()?.execute_batch(
             "INSERT INTO mastra_message_parts(run_id,project_id,chat_session_id,step_number,sdk_message_id,parts_json)
-             VALUES ('mastra-active','p','mastra-active',99,'sdk-step','{\"arg\":\"copiedstepargument\"}');",
+             VALUES ('mastra-active','p','mastra-active',99,'sdk-step','{\"arg\":\"copiedstepargument\"}');
+             INSERT INTO agent_run_interactions(interaction_id,run_id,root_run_id,chat_session_id,kind,tool_call_id,tool_name,args_digest,request,status)
+             VALUES ('ask','mastra-active','mastra-active','mastra-active','user_question','call','ask','digest','question','pending');",
         )?;
+        let body = |conn: &rusqlite::Connection| {
+            conn.query_row(
+                "SELECT content FROM chat_messages WHERE id='active-reply'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+        };
+        let live_body = body(&*db.lock()?)?;
         let backup = dir.join("backup.db");
         db.backup_to(&backup)?;
         drop(db);
@@ -2401,7 +2411,28 @@ mod tests {
                 .lock()?
                 .prepare("SELECT 1 FROM chat_messages WHERE id='active-reply' AND content<>''")?
                 .exists([])?);
+            assert!(copy
+                .lock()?
+                .prepare("SELECT 1 FROM agent_runs r JOIN agent_run_interactions i USING(run_id)
+                            WHERE i.interaction_id='ask' AND i.status='cancelled' AND i.request=''
+                              AND json_extract(r.checkpoint,'$.writtenMessageIds')=json_array('active-reply')")?
+                .exists([])?);
+            // 出典の食い違いが直れば、次の open で空の行と控えが消える。
+            copy.lock()?.execute(
+                "UPDATE snippets SET source_chat_message_id=NULL WHERE id='note'",
+                [],
+            )?;
+            drop(copy);
+            let copy = Database::new(&file)?;
+            copy.recover_open_time_state_without_schema_ddl()?;
+            let conn = copy.lock()?;
+            assert_reply_links(&conn, false)?;
+            assert!(!conn
+                .prepare("SELECT 1 FROM agent_runs WHERE checkpoint IS NOT NULL")?
+                .exists([])?);
         }
+        assert_eq!(body(&rusqlite::Connection::open(&live)?)?, live_body);
+        assert!(!live_body.is_empty());
         assert!(rusqlite::Connection::open(&live)?
             .prepare("SELECT 1 FROM agent_runs WHERE run_id='mastra-active' AND status='running'")?
             .exists([])?);
