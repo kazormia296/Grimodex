@@ -86,7 +86,7 @@ beforeAll(async () => {
 async function arrange(phase = false) {
   const entryId = crypto.randomUUID();
   const id = crypto.randomUUID();
-  const name = `欄-${id}`;
+  const name = `欄-${crypto.randomUUID()}`;
   await db.insert(codexEntries).values({
     id: entryId,
     projectId,
@@ -119,7 +119,7 @@ async function arrange(phase = false) {
   expect((await runImpactReview(entryId)).status).toBe("no-candidates");
   const saved = (await getBaseline(entryId))!;
   expect(phase ? saved.phases?.[0].details : saved.details).toEqual([
-    { name, value, fieldType: "text" },
+    { definitionId: id, name, value, fieldType: "text" },
   ]);
   narrow
     .mockClear()
@@ -150,6 +150,24 @@ async function arrange(phase = false) {
 function payload() {
   expect(start).toHaveBeenCalledTimes(1);
   return JSON.parse(start.mock.calls[0][0].scenes[0].codex_payload_json);
+}
+
+/** 定義の番号を持たない形の基準。 */
+const withoutIds = (saved: CodexSnapshot): CodexSnapshot => ({
+  ...saved,
+  details: saved.details.map(({ definitionId: _, ...detail }) => detail),
+  phases: saved.phases?.map((phase) => ({
+    ...phase,
+    details: phase.details.map(({ definitionId: _, ...detail }) => detail),
+  })),
+});
+
+function expectNotSent(...texts: string[]) {
+  for (const text of texts) {
+    expect(JSON.stringify(start.mock.calls[0][0])).not.toContain(text);
+    for (const [, , query] of narrow.mock.calls)
+      expect(query).not.toContain(text);
+  }
 }
 
 /** 同じ欄名の欄を location に作り、項目の種類を location にする。 */
@@ -213,7 +231,7 @@ it("同じ欄名の欄が別の種類にある時は、項目の種類の値を�
   const definitionId = await changeKind(entryId, name);
   await upsertValue(entryId, definitionId, "new-value");
   expect((await buildCodexSnapshot(entryId))?.snapshot.details).toEqual([
-    { name, value: "new-value", fieldType: "text" },
+    { definitionId, name, value: "new-value", fieldType: "text" },
   ]);
 });
 
@@ -263,21 +281,27 @@ it("別の種類にも同じ欄名がある欄が空なら、差分にしない"
   expect(await getBaseline(entryId)).toEqual(saved);
 });
 
-it("基準と今の値が同じ欄は、別の種類に同じ欄名があっても差分にしない", async () => {
+it("番号の違う基準の欄は、値が同じでも使わない", async () => {
   const { entryId, name } = await arrange();
   const definitionId = await changeKind(entryId, name);
   await upsertValue(entryId, definitionId, value);
-  expect(await readImpactPending(entryId)).toEqual({ state: "none" });
-  expect((await runImpactReview(entryId)).status).toBe("no-change");
+  expect(await readImpactPending(entryId)).toEqual({
+    state: "pending",
+    changeCount: 1,
+  });
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    { field: "detail", name, old: "", new: value },
+  ]);
 });
 
 it("種類を変えて元の種類にした項目は、今の種類の欄だけを読む", async () => {
-  const { entryId, name } = await arrange();
+  const { entryId, id, name } = await arrange();
   const definitionId = await changeKind(entryId, name);
   await upsertValue(entryId, definitionId, "new-value");
   await setKind(entryId, "character");
   expect((await buildCodexSnapshot(entryId))?.snapshot.details).toEqual([
-    { name, value, fieldType: "text" },
+    { definitionId: id, name, value, fieldType: "text" },
   ]);
   expect(await readImpactPending(entryId)).toEqual({ state: "none" });
   expect((await runImpactReview(entryId)).status).toBe("no-change");
@@ -290,7 +314,14 @@ it("種類を変えている間の基準の値は、元の種類にした後に�
   await setKind(entryId, "character");
   await saveBaseline(projectId, entryId, {
     ...saved,
-    details: [{ name, value: "new-value", fieldType: "text" }],
+    details: [
+      {
+        definitionId: foreignDefinitionId,
+        name,
+        value: "new-value",
+        fieldType: "text",
+      },
+    ],
   });
   expect((await runImpactReview(entryId)).status).toBe("started");
   expect(payload().changes).toEqual([
@@ -311,9 +342,9 @@ it("同じ名前の欄が両方の種類にあり、今の種類の値だけを�
   });
   expect((await runImpactReview(entryId)).status).toBe("started");
   expect(payload().changes).toEqual([
-    { field: "detail", name, old: "", new: "next-value" },
+    { field: "detail", name, old: value, new: "next-value" },
   ]);
-  expect(JSON.stringify(start.mock.calls[0][0])).not.toContain("new-value");
+  expectNotSent("new-value");
 });
 
 it("今は無い時期の欄名が別の種類に無ければ値を比べる", async () => {
@@ -325,21 +356,24 @@ it("今は無い時期の欄名が別の種類に無ければ値を比べる", a
   ]);
 });
 
-it("含めない別種類の欄がある消えた時期では、旧値を比べない", async () => {
-  const { entryId, name, saved } = await arrange(true);
-  await createDefinition({
-    id: crypto.randomUUID(),
-    projectId,
-    typeSlug: "location",
-    name,
-    includeInContext: 0,
-  });
-  await removePhase(entryId, saved);
-  expect(await readImpactPending(entryId)).toEqual({ state: "none" });
-  expect((await runImpactReview(entryId)).status).toBe("no-change");
-  expect(narrow).not.toHaveBeenCalled();
-  expect(start).not.toHaveBeenCalled();
-});
+it.each([0, 1])(
+  "消えた時期の欄は、番号が合えば比べる（別種類の欄の含める=%i）",
+  async (includeInContext) => {
+    const { entryId, name, saved } = await arrange(true);
+    await createDefinition({
+      id: crypto.randomUUID(),
+      projectId,
+      typeSlug: "location",
+      name,
+      includeInContext,
+    });
+    await removePhase(entryId, saved);
+    expect((await runImpactReview(entryId)).status).toBe("started");
+    expect(payload().changes).toEqual([
+      { field: "phase_detail", name, phase: "後編", old: value, new: "" },
+    ]);
+  },
+);
 
 it("種類を変えていない項目の時期詳細は、旧値を通常どおり比べる", async () => {
   const { entryId, id, name } = await arrange(true);
@@ -363,8 +397,8 @@ it("種類を変えていない項目の時期詳細は、旧値を通常どお�
   ]);
 });
 
-it("実行中の別種類の欄の変更は基準を進め、現在の欄の変更は進めない", async () => {
-  const { entryId, name, setValue } = await arrange();
+it("実行中に関係ない欄を変えても送り直さない", async () => {
+  const { entryId, id, name, setValue } = await arrange();
   await setValue("after-start");
   start.mockImplementationOnce(async (_, callbacks) => {
     await callbacks?.beforeStart?.();
@@ -372,7 +406,7 @@ it("実行中の別種類の欄の変更は基準を進め、現在の欄の変�
       id: crypto.randomUUID(),
       projectId,
       typeSlug: "location",
-      name: "別種類の欄",
+      name,
       includeInContext: 1,
     });
     await callbacks?.onDone?.({ run_id: "run-1", annotation_count: 1 });
@@ -380,23 +414,46 @@ it("実行中の別種類の欄の変更は基準を進め、現在の欄の変�
   });
   expect((await runImpactReview(entryId)).status).toBe("started");
   expect((await getBaseline(entryId))?.details).toEqual([
-    { name, value: "after-start", fieldType: "text" },
-  ]);
-
-  await setValue("after-second-start");
-  start.mockImplementationOnce(async (_, callbacks) => {
-    await callbacks?.beforeStart?.();
-    await setValue("during-run");
-    await callbacks?.onDone?.({ run_id: "run-1", annotation_count: 1 });
-    return { runId: "run-1", cleanup: () => {} };
-  });
-  expect((await runImpactReview(entryId)).status).toBe("started");
-  expect((await getBaseline(entryId))?.details).toEqual([
-    { name, value: "after-start", fieldType: "text" },
+    { definitionId: id, name, value: "after-start", fieldType: "text" },
   ]);
 });
 
-it("今は無い時期の欄は、種類を変えていない項目でも別の種類の欄名を照合する", async () => {
+it.each(["値", "改名", "含めない"])(
+  "実行中に比べる対象が変わったら再実行する (%s)",
+  async (change) => {
+    const { entryId, saved, setValue } = await arrange();
+    const extraId = crypto.randomUUID();
+    await createDefinition({
+      id: extraId,
+      projectId,
+      typeSlug: "character",
+      name: `対象-${extraId}`,
+      includeInContext: 1,
+    });
+    await setValue("after-start");
+    start.mockImplementationOnce(async (_, callbacks) => {
+      await callbacks?.beforeStart?.();
+      if (change === "値") await setValue("during-run");
+      else {
+        const definition = (await getDefinition(extraId))!;
+        await updateDefinition(
+          extraId,
+          change === "改名"
+            ? { name: `変更-${extraId}` }
+            : { includeInContext: 0 },
+          { baseVersion: definition.version },
+        );
+      }
+      await callbacks?.onDone?.({ run_id: "run-1", annotation_count: 1 });
+      return { runId: "run-1", cleanup: () => {} };
+    });
+    expect((await runImpactReview(entryId)).status).toBe("started");
+    expect(await getBaseline(entryId)).toEqual(saved);
+    expect((await runImpactReview(entryId)).status).toBe("started");
+  },
+);
+
+it("今は無い時期の欄は、番号が一致すれば値を比べる", async () => {
   const { entryId, name, saved } = await arrange(true);
   await createDefinition({
     id: crypto.randomUUID(),
@@ -406,10 +463,14 @@ it("今は無い時期の欄は、種類を変えていない項目でも別の�
     includeInContext: 1,
   });
   await removePhase(entryId, saved);
-  expect(await readImpactPending(entryId)).toEqual({ state: "none" });
-  expect((await runImpactReview(entryId)).status).toBe("no-change");
-  expect(narrow).not.toHaveBeenCalled();
-  expect(start).not.toHaveBeenCalled();
+  expect(await readImpactPending(entryId)).toEqual({
+    state: "pending",
+    changeCount: 1,
+  });
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    { field: "phase_detail", name, phase: "後編", old: value, new: "" },
+  ]);
 });
 
 it.each(["base", "Phase", "削除", "改名"])(
@@ -442,21 +503,176 @@ it.each(["base", "Phase", "削除", "改名"])(
             {
               field: "detail" as const,
               name: "新名称",
-              old: "",
+              old: value,
               new: "new-value",
             },
           ]
         : []),
     ];
     expect.soft(diff.changes).toEqual(changes);
-    expect.soft(diff.change_summary).not.toContain(value);
+    if (kind !== "改名") expect.soft(diff.change_summary).not.toContain(value);
+    else expectNotSent(id);
     expect.soft(diff.change_id).toBe(computeChangeId(entryId, changes));
     for (const [, , query] of narrow.mock.calls) {
-      expect.soft(query).not.toContain(value);
+      if (kind !== "改名") expect.soft(query).not.toContain(value);
       expect(query).toContain("summary-after");
     }
   },
 );
+
+it.each([null, "new-value"] as const)(
+  "作り直した同名の欄は、前の値を使わない (%s)",
+  async (next) => {
+    const { entryId, name, update } = await arrange();
+    await update({ name: `${name}（旧）`, includeInContext: 0 });
+    const replacementId = crypto.randomUUID();
+    await createDefinition({
+      id: replacementId,
+      projectId,
+      typeSlug: "character",
+      name,
+      includeInContext: 1,
+    });
+    if (next !== null) await upsertValue(entryId, replacementId, next);
+    const result = await runImpactReview(entryId);
+    expect(result.status).toBe(next === null ? "no-change" : "started");
+    if (next !== null) {
+      expect(payload().changes).toEqual([
+        { field: "detail", name, old: "", new: next },
+      ]);
+      expectNotSent(value);
+    }
+  },
+);
+
+it("番号の無い基準の同じ値は差分にせず、番号を付けて保存する", async () => {
+  const { entryId, saved } = await arrange();
+  const legacy = withoutIds(saved);
+  await saveBaseline(projectId, entryId, legacy);
+  expect(await readImpactPending(entryId)).toEqual({ state: "none" });
+  expect(await getBaseline(entryId)).toEqual(legacy);
+  expect((await runImpactReview(entryId)).status).toBe("no-change");
+  expect(start).not.toHaveBeenCalled();
+  expect(await getBaseline(entryId)).toEqual(saved);
+});
+
+it("番号の無い基準の変更値を旧値にしない", async () => {
+  const { entryId, name, saved, setValue } = await arrange();
+  await saveBaseline(projectId, entryId, withoutIds(saved));
+  await setValue("next-value");
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    { field: "detail", name, old: "", new: "next-value" },
+  ]);
+  expectNotSent(value);
+});
+
+it.each([false, true])(
+  "番号の無い基準の除外後の旧値を送らない（時期=%s）",
+  async (phase) => {
+    const { entryId, saved, update } = await arrange(phase);
+    await saveBaseline(projectId, entryId, withoutIds(saved));
+    await update({ includeInContext: 0 });
+    await db
+      .update(codexEntries)
+      .set({ summary: "summary-after" })
+      .where(eq(codexEntries.id, entryId));
+    expect((await runImpactReview(entryId)).status).toBe("started");
+    expect(payload().changes).toEqual([
+      {
+        field: "summary",
+        name: null,
+        old: "summary-before",
+        new: "summary-after",
+      },
+    ]);
+    expectNotSent(value);
+  },
+);
+
+it("未確認の変更がある時は基準を保存し直さない", async () => {
+  const { entryId, saved, setValue } = await arrange();
+  const legacy = withoutIds(saved);
+  await saveBaseline(projectId, entryId, legacy);
+  await setValue("next-value");
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(await getBaseline(entryId)).toEqual(legacy);
+});
+
+it.each(["削除", "種類変更"])(
+  "番号の無い基準の欄は %s 後の旧値を送らない",
+  async (mode) => {
+    const { entryId, name, saved } = await arrange();
+    await saveBaseline(projectId, entryId, withoutIds(saved));
+    if (mode === "削除") await deleteDefinition(saved.details[0].definitionId!);
+    else await changeKind(entryId, name);
+    await db
+      .update(codexEntries)
+      .set({ summary: "summary-after" })
+      .where(eq(codexEntries.id, entryId));
+    expect((await runImpactReview(entryId)).status).toBe("started");
+    expect(payload().changes).toEqual([
+      {
+        field: "summary",
+        name: null,
+        old: "summary-before",
+        new: "summary-after",
+      },
+    ]);
+    expectNotSent(value);
+  },
+);
+
+it("AI に渡せない項目では基準を保存し直さない", async () => {
+  const { entryId, saved } = await arrange();
+  const legacy = withoutIds(saved);
+  await saveBaseline(projectId, entryId, legacy);
+  await db
+    .update(codexEntries)
+    .set({ contextMode: "hidden" })
+    .where(eq(codexEntries.id, entryId));
+  expect((await runImpactReview(entryId)).status).toBe("no-change");
+  expect(await getBaseline(entryId)).toEqual(legacy);
+});
+
+it("改名して含めない欄の旧値は送らない", async () => {
+  const { entryId, id, name, update } = await arrange();
+  const loc = await changeKind(entryId, name);
+  await upsertValue(entryId, loc, "new-value");
+  await update({ name: `${name}（旧）`, includeInContext: 0 });
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    { field: "detail", name, old: "", new: "new-value" },
+  ]);
+  expectNotSent(value, id, loc);
+});
+
+it("改名した時期の欄は今の欄名で比べる", async () => {
+  const { entryId, id, update } = await arrange(true);
+  const currentName = `名称-${crypto.randomUUID()}`;
+  await update({ name: currentName });
+  await setPhaseDetail(entryId, id, "phase-after");
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    {
+      field: "phase_detail",
+      name: currentName,
+      phase: "後編",
+      old: value,
+      new: "phase-after",
+    },
+  ]);
+  expectNotSent(id);
+});
+
+it("欄名だけを変えても差分にしない", async () => {
+  const { entryId, update } = await arrange();
+  await update({ name: `新名称-${crypto.randomUUID()}` });
+  expect(await readImpactPending(entryId)).toEqual({ state: "none" });
+  expect((await runImpactReview(entryId)).status).toBe("no-change");
+  expect(narrow).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+});
 
 it("含める欄だけで知らせと実行の要否を決める", async () => {
   const { entryId, update, saved } = await arrange();
@@ -519,10 +735,10 @@ it("含める欄の値を空にした差分を送る", async () => {
 });
 
 it("値を空にした欄は型が確かめられるときだけ比べる", async () => {
-  const { entryId, name, saved, setValue } = await arrange();
+  const { entryId, id, name, saved, setValue } = await arrange();
   await saveBaseline(projectId, entryId, {
     ...saved,
-    details: [{ name, value }],
+    details: [{ definitionId: id, name, value }],
   });
   await setValue(null);
   expect((await runImpactReview(entryId)).status).toBe("no-change");

@@ -74,12 +74,16 @@ const baseSnap: CodexSnapshot = {
   aliases: ["アリー"],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15", fieldType: "text" }],
+  details: [
+    { definitionId: "def-年齢", name: "年齢", value: "15", fieldType: "text" },
+  ],
 };
 /** baseSnap との差が detail「年齢」12 → 15 の 1 件だけになる baseline。 */
 const baselineAge12: CodexSnapshot = {
   ...baseSnap,
-  details: [{ name: "年齢", value: "12", fieldType: "text" }],
+  details: [
+    { definitionId: "def-年齢", name: "年齢", value: "12", fieldType: "text" },
+  ],
 };
 
 const sourceRevision = {
@@ -93,9 +97,7 @@ function built(
 ): CodexSnapshotResult {
   return {
     snapshot: baseSnap,
-    includedDetailNames: new Set(["年齢"]),
-    foreignDetailNames: new Set<string>(),
-    otherKindDetailNames: new Set<string>(),
+    includedDetails: new Map([["def-年齢", "年齢"]]),
     projectId: "p1",
     entryType: "character",
     entryName: "アリス",
@@ -720,17 +722,18 @@ describe("contextMode の欠落を公開として補わない（型を必須に�
 
 it("impact review omits private reference fields and untyped old values before search and dispatch", async () => {
   const reference = (name: string, value: string) => ({
+    definitionId: `def-${name}`,
     name,
     value,
     fieldType: "codex_reference",
   });
   vi.mocked(buildCodexSnapshot).mockResolvedValue(
     built({
-      includedDetailNames: new Set([
-        "Changed target",
-        "Public target",
-        "Phase target",
-        "Deleted legacy field",
+      includedDetails: new Map([
+        ["def-Changed target", "Changed target"],
+        ["def-Public target", "Public target"],
+        ["def-Phase target", "Phase target"],
+        ["def-Deleted legacy field", "Deleted legacy field"],
       ]),
       snapshot: {
         ...baseSnap,

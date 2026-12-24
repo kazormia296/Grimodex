@@ -2,6 +2,29 @@ import { canIncludeResolvedCodexContext } from "@/features/codex/context/codexVi
 import { sameDiffText } from "./diff";
 import type { CodexSnapshot } from "./diff";
 
+/** 基準の欄を定義の番号で照らし、欄名を今の欄名にする。番号の無い欄は今の値と同じ時だけ残す。 */
+function alignDetails(
+  details: CodexSnapshot["details"],
+  now: CodexSnapshot["details"],
+  includedDetails: ReadonlyMap<string, string>,
+): CodexSnapshot["details"] {
+  const values = new Map(now.map((d) => [d.name, d.value]));
+  return details.flatMap((d) => {
+    if (d.definitionId === undefined) {
+      return sameDiffText(d.value, values.get(d.name) ?? "") ? [d] : [];
+    }
+    const name = includedDetails.get(d.definitionId);
+    return name === undefined ? [] : [{ ...d, name }];
+  });
+}
+
+export function lacksDefinitionIds(baseline: CodexSnapshot | null): boolean {
+  return [
+    ...(baseline?.details ?? []),
+    ...(baseline?.phases ?? []).flatMap((phase) => phase.details),
+  ].some((detail) => detail.definitionId === undefined);
+}
+
 export type ImpactGateReason = "restricted-phase" | "context-mode";
 
 export function currentHasRestrictedPhases(
@@ -68,14 +91,13 @@ export function impactDiffSnapshots(
   baseline: CodexSnapshot | null,
   snapshot: CodexSnapshot,
   restrictedPhaseIds: ReadonlySet<string>,
-  includedDetailNames: ReadonlySet<string>,
-  foreignDetailNames: ReadonlySet<string>,
-  otherKindDetailNames: ReadonlySet<string>,
+  includedDetails: ReadonlyMap<string, string>,
 ) {
-  const included = ({ name }: { name: string }) =>
-    includedDetailNames?.has(name);
   const select = (source: CodexSnapshot): CodexSnapshot => {
-    const visible = redactRestrictedPhases(source, restrictedPhaseIds);
+    const visible = redactRestrictedPhases(source, restrictedPhaseIds)!;
+    const included = (detail: CodexSnapshot["details"][number]) =>
+      detail.definitionId !== undefined &&
+      includedDetails.has(detail.definitionId);
     return {
       ...visible,
       details: visible.details.filter(included),
@@ -85,41 +107,31 @@ export function impactDiffSnapshots(
       })),
     };
   };
-  const comparableBaseline = (source: CodexSnapshot): CodexSnapshot => {
-    const current = select(snapshot);
-    const selected = select(source);
-    const comparable = (
-      details: CodexSnapshot["details"],
-      now: CodexSnapshot["details"],
-      gone: boolean,
-    ) => {
-      const values = new Map(now.map((detail) => [detail.name, detail.value]));
-      return details.filter(
-        (detail) =>
-          !(
-            foreignDetailNames.has(detail.name) ||
-            (gone && otherKindDetailNames.has(detail.name))
-          ) || sameDiffText(detail.value, values.get(detail.name) ?? ""),
-      );
-    };
-    return {
-      ...selected,
-      details: comparable(selected.details, current.details, false),
-      phases: selected.phases?.map((phase) => ({
-        ...phase,
-        details: comparable(
-          phase.details,
-          current.phases?.find((item) => item.phaseId === phase.phaseId)
-            ?.details ?? [],
-          !current.allPhaseIds?.includes(phase.phaseId),
-        ),
-      })),
-    };
-  };
-  return {
-    safeBaseline: baseline ? comparableBaseline(baseline) : null,
-    safeSnapshot: select(snapshot),
-  };
+  const safeSnapshot = select(snapshot);
+  const safeBaseline = baseline
+    ? (() => {
+        const selected = redactRestrictedPhases(baseline, restrictedPhaseIds)!;
+        return {
+          ...selected,
+          details: alignDetails(
+            selected.details,
+            safeSnapshot.details,
+            includedDetails,
+          ),
+          phases: selected.phases?.map((phase) => ({
+            ...phase,
+            details: alignDetails(
+              phase.details,
+              safeSnapshot.phases?.find(
+                (item) => item.phaseId === phase.phaseId,
+              )?.details ?? [],
+              includedDetails,
+            ),
+          })),
+        };
+      })()
+    : null;
+  return { safeBaseline, safeSnapshot };
 }
 
 export function evaluateImpactGate(input: {

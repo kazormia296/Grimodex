@@ -29,6 +29,7 @@ export interface ImpactChange {
 }
 
 export interface CodexSnapshotDetail {
+  definitionId?: string;
   name: string;
   value: string;
   fieldType?: string;

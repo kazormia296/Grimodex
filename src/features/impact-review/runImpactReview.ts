@@ -52,6 +52,7 @@ import {
   effectiveRestrictedPhaseIds,
   evaluateImpactGate,
   impactDiffSnapshots,
+  lacksDefinitionIds,
 } from "./impactGate";
 
 /** Rust の process_impact_review_scene が読む per-scene 差分ペイロード（契約固定）。 */
@@ -120,15 +121,9 @@ function impactSourceFingerprint(source: CodexSnapshotResult): string {
     entryName: source.entryName,
     contextMode: source.contextMode,
     hasRestrictedPhases: source.hasRestrictedPhases,
-    includedDetailNames: [...(source.includedDetailNames ?? [])].sort(
-      compareText,
+    includedDetails: [...source.includedDetails].sort((a, b) =>
+      compareText(a[0], b[0]),
     ),
-    foreignDetailNames: [...(source.foreignDetailNames ?? [])].sort(
-      compareText,
-    ),
-    otherKindDetailNames: [...source.otherKindDetailNames]
-      .filter((name) => source.includedDetailNames.has(name))
-      .sort(compareText),
     summaryUnreadable: source.summaryUnreadable,
     unreadablePhaseSummaryIds: [...source.unreadablePhaseSummaryIds].sort(
       compareText,
@@ -458,9 +453,7 @@ export async function runImpactReview(
     baseline,
     snapshot,
     restrictedPhaseIds,
-    built.includedDetailNames,
-    built.foreignDetailNames,
-    built.otherKindDetailNames,
+    built.includedDetails,
   );
   const localChanges = computeCodexDiff(safeBaseline, safeSnapshot);
 
@@ -470,7 +463,8 @@ export async function runImpactReview(
     if (
       (restrictedPhaseIds.size > 0 ||
         (baseline?.restrictedPhaseIds?.length ?? 0) > 0 ||
-        (baseline?.visibleDeletedPhaseIds?.length ?? 0) > 0) &&
+        (baseline?.visibleDeletedPhaseIds?.length ?? 0) > 0 ||
+        lacksDefinitionIds(baseline)) &&
       evaluateImpactGate({
         contextMode,
         currentHasRestrictedPhases,

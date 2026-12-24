@@ -9,7 +9,7 @@ const base: CodexSnapshot = {
   aliases: ["アリー", "ありす"],
   summary: "15歳の少女。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15" }],
+  details: [{ definitionId: "def-年齢", name: "年齢", value: "15" }],
   phases: [],
   visibilityProvenanceVersion: 1,
   allPhaseIds: [],
@@ -23,9 +23,7 @@ function built(
 ) {
   return {
     snapshot,
-    includedDetailNames: new Set(["年齢"]),
-    foreignDetailNames: new Set<string>(),
-    otherKindDetailNames: new Set<string>(),
+    includedDetails: new Map([["def-年齢", "年齢"]]),
     contextMode: "mentioned",
     hasRestrictedPhases: false,
     ...extra,
@@ -80,7 +78,10 @@ describe("deriveImpactPending: 差分の件数", () => {
     expect(
       deriveImpactPending({
         baseline: base,
-        built: built({ ...base, details: [{ name: "年齢", value: "17" }] }),
+        built: built({
+          ...base,
+          details: [{ definitionId: "def-年齢", name: "年齢", value: "17" }],
+        }),
       }),
     ).toEqual({ state: "pending", changeCount: 1 });
     expect(
