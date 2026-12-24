@@ -314,6 +314,28 @@ describe("合成グラフ", () => {
     },
   );
 
+  it("6 段の道を、途中の輪があっても落とさない", () => {
+    const edges = "s>n1,n1>t,n1>n0,n0>n2,n2>n3,n3>n2,n3>n4,n4>t"
+      .split(",")
+      .map((edge) => edge.split(">"));
+    const result = findRelationPaths({
+      relations: edges.map(([from, to], i) =>
+        row(String(i), from, to, "directed"),
+      ),
+      allowedEntryIds: new Set(edges.flat()),
+      startId: "s",
+      endId: "t",
+      direction: "follow",
+      maxHops: 6,
+      maxPaths: 20,
+      maxExpansions: 10000,
+    });
+    expect(
+      result.kind === "searched" &&
+        result.paths.map((path) => path.entryIds.join(">")),
+    ).toStrictEqual(["s>n1>t", "s>n1>n0>n2>n3>n4>t"]);
+  });
+
   it("500 項目・2000 関係を探索する", () => {
     const entries = Array.from({ length: 500 }, (_, i) => String(i));
     const input: RelationPathSearchInput = {
