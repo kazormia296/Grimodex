@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AGENT_RUN_STOP_WORDS,
@@ -9,6 +10,12 @@ import {
   type AgentRunLifecycle,
 } from "./agentRunLifecycleRoute.js";
 import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
+import {
+  closeRegistered,
+  isMastraRunRegistered,
+  registerMastraRun,
+  watchReturnedMastraRun,
+} from "./mastraRunRegistry.js";
 
 const scope = {
   operationId: "operation",
@@ -791,6 +798,72 @@ describe("agent_run_notify route", () => {
       await expect(first).resolves.toEqual({ status: "recorded" });
       await expect(duplicate).resolves.toEqual({ status: "recorded" });
       expect(recorder[method]).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    [finalized, "finishFinalizing"],
+    [closed, "finishWithoutMessages"],
+  ] as const)(
+    "%j の記録が確定した時だけ監視と登録を外す",
+    async (request, method) => {
+      const { notify, recorder } = fixture();
+      const sender = new EventEmitter();
+      const gone = vi.fn();
+      registerMastraRun(key);
+      watchReturnedMastraRun(
+        { ...projectKey, chatSessionId: start.chatSessionId },
+        { sender, win: null },
+        gone,
+      );
+      await expect(notify(finalizing)).resolves.toEqual({ status: "recorded" });
+      recorder[method].mockResolvedValueOnce(undefined);
+      await expect(notify(request)).resolves.toEqual({ status: "unrecorded" });
+      expect(isMastraRunRegistered(key)).toBe(true);
+      expect(sender.listenerCount("destroyed")).toBe(1);
+      await expect(notify(request)).resolves.toEqual({ status: "recorded" });
+      expect(isMastraRunRegistered(key)).toBe(false);
+      expect(sender.eventNames()).toEqual([]);
+      sender.emit("destroyed");
+      expect(gone).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([true, false])(
+    "登録中の Mastra だけ応答 ID ごとに finalizing を照合する（登録: %s）",
+    async (registered) => {
+      const { notify, recorder } = fixture();
+      if (registered) registerMastraRun(key);
+      try {
+        const recorded = { status: "recorded" };
+        await expect(notify(finalizing)).resolves.toEqual(recorded);
+        await expect(notify(finalizing)).resolves.toEqual(recorded);
+        expect(recorder.beginFinalizing).toHaveBeenCalledOnce();
+
+        recorder.beginFinalizing.mockResolvedValueOnce(undefined);
+        const other = {
+          ...finalizing,
+          assistantMessageId: "another-assistant",
+        };
+        await expect(notify(other)).resolves.toEqual({
+          status: registered ? "unrecorded" : "recorded",
+        });
+        expect(recorder.beginFinalizing).toHaveBeenCalledTimes(
+          registered ? 2 : 1,
+        );
+        if (registered) {
+          expect(recorder.beginFinalizing).toHaveBeenLastCalledWith(
+            projectKey,
+            "user_stop",
+            other.assistantMessageId,
+          );
+        }
+      } finally {
+        if (registered)
+          await closeRegistered(key, () =>
+            recorder.finishFinalizing(projectKey),
+          );
+      }
     },
   );
 

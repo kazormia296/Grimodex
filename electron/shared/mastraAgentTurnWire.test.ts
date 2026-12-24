@@ -125,6 +125,7 @@ function start(overrides: Record<string, unknown> = {}) {
     projectId: "project-1",
     currentSceneId: "scene-1",
     chatMessageId: "message-1",
+    userMessageId: "user-1",
     messages: [
       { role: "system", content: "You write." },
       { role: "user", content: "Continue." },
@@ -310,6 +311,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
       "projectId",
       "currentSceneId",
       "chatMessageId",
+      "userMessageId",
       "messages",
       "route",
       "systemCacheSegments",
@@ -486,7 +488,14 @@ describe("parseMastraAgentTurnStartRequest", () => {
     expect(issueOf(start({ currentSceneId: false }))).toBe("current-scene-id");
   });
 
-  it("the start request has thirteen exact required keys", () => {
+  it("requires a bounded user message ID with the same form as the assistant ID", () => {
+    for (const userMessageId of BAD_SCOPE_IDS) {
+      expect(issueOf(start({ userMessageId }))).toBe("user-message-id");
+    }
+    expect(issueOf(start({ userMessageId: "user-1" }))).toBeNull();
+  });
+
+  it("the start request has fourteen exact required keys", () => {
     const wire = readFileSync(
       new URL("./mastraAgentTurnWire.ts", import.meta.url),
       "utf8",
@@ -494,7 +503,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     const keys = /const START_KEYS = \[([^\]]*)\]/u
       .exec(wire)?.[1]
       ?.match(/"([A-Za-z]+)"/gu);
-    expect(keys).toHaveLength(13);
+    expect(keys).toHaveLength(14);
     expect(Object.keys(start()).sort()).toEqual(
       keys?.map((key) => key.slice(1, -1)).sort(),
     );
