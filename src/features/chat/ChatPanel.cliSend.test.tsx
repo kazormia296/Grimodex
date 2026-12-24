@@ -250,11 +250,13 @@ it("OpenCode の送信が未対応の識別子で失敗した回は、文を出�
 it("OpenCode の送信が未対応の識別子で失敗した回は、入力欄と下書きを戻す", async () => {
   const { input, editor, draft } = await submitUnsupportedOpenCode();
   await expectSettled(() => {
-    expect(chatApi.addMessage).not.toHaveBeenCalled();
-    expect(state().messages).toEqual(history);
-    expect(state().streamingDraft).toBeNull();
+    expect(state().error).toBe(opencodeUnsupportedText);
     expect(editor.getJSON()).toEqual(draft.doc);
   });
+  // 否定の確かめは、失敗の処理が済んだ後（上の待ちの後）に置く。
+  expect(chatApi.addMessage).not.toHaveBeenCalled();
+  expect(state().messages).toEqual(history);
+  expect(state().streamingDraft).toBeNull();
   fireEvent.blur(input);
   expect(readChatInputDraft(key)).toEqual(draft);
 });
@@ -294,6 +296,7 @@ it("新しい会話の送信でセッションを作成した後の CLI の通�
   expect(editor.getJSON()).toEqual(draft.doc);
   fireEvent.blur(input);
   expect(readChatInputDraft(key)).toEqual(draft);
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
 });
 
 it.each([false, true])(
@@ -324,6 +327,7 @@ it.each([false, true])(
     expect(readChatInputDraft(key)).toEqual(draft);
     act(() => useChatStore.setState({ activeSessionId: "s1" }));
     expect(editor.getJSON()).toEqual(draft.doc);
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -338,6 +342,7 @@ it("CLI の通知の前に入力欄を閉じた回の状態", async () => {
   });
   expect(readChatInputDraft(key)).toEqual(draft);
   expect(state().messages).toEqual(history);
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
 });
 
 it.each(["追記", "別の稿", "削除", "全消去", "本文", "thinking", "停止"])(
@@ -369,6 +374,7 @@ it.each(["追記", "別の稿", "削除", "全消去", "本文", "thinking", "�
       cleanup();
       expect(readChatInputDraft(key)).toEqual(other);
     }
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -543,6 +549,7 @@ it.each(["同じ会話", "会話の変更", "追記"])(
     }
     expect(input).toHaveValue(event === "追記" ? "質問B" : " 質問A ");
     expect(state().messages).toHaveLength(event === "追記" ? 4 : 2);
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -567,6 +574,8 @@ it.each(["変更", "送信"])(
     await act(async () => {
       vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2].onError("ENOENT");
     });
+    // 2 回目の送信は「送信」の分岐の中だけ。ここまでで 1 回であることを確かめる。
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
     act(() => useChatStore.setState({ activeSessionId: "s1" }));
     expect(input).toHaveValue(" 質問A ");
     expect(readChatInputDraft(key)?.doc.content?.[0].content?.[0].text).toBe(
@@ -611,9 +620,11 @@ it("CLI の失敗の通知が受付より先に届き、保存値が欄の文と
     fireEvent.click(screen.getByTestId("chat-send"));
   });
   await expectSettled(() => {
-    expect(state().messages).toEqual(history);
+    expect(state().error).toBe("ENOENT");
     expect(editor.getText()).toBe("質問A");
   });
+  // 否定の確かめは、失敗の処理が済んだ後（上の待ちの後）に置く。
+  expect(state().messages).toEqual(history);
   await act(async () => {
     editor.commands.keyboardShortcut("Enter");
   });
@@ -697,4 +708,5 @@ it("CLI の失敗の後に会話が替わり、元の会話に下書きがあっ
   expect(state().messages).toEqual(history);
   expect(editor.getText()).toBe("質問C");
   expect(storedText()).toBe("質問B");
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
 });
