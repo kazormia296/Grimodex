@@ -1,5 +1,6 @@
 import { Extension } from "@tiptap/core";
 import { Plugin } from "@tiptap/pm/state";
+import { phaseCopyPlugin } from "./phaseBodyCopy";
 
 export interface EditorProjectionRef {
   current: boolean;
@@ -38,13 +39,20 @@ export function createEditorProjectionGuardExtension(
     addProseMirrorPlugins() {
       return [
         new Plugin({
-          filterTransaction: (transaction) =>
-            shouldAllowEditorProjectionTransaction(
+          filterTransaction(transaction, state) {
+            const allowed = shouldAllowEditorProjectionTransaction(
               transaction,
               projectionReady,
               programmaticUpdate,
               writeAuthority,
-            ),
+            );
+            // 選択範囲のない書式操作は本文でなく次の入力のマークを変える。
+            if (allowed && !transaction.storedMarksSet) return true;
+            const ask = phaseCopyPlugin.getState(state);
+            if (!ask) return allowed;
+            ask();
+            return false;
+          },
         }),
       ];
     },

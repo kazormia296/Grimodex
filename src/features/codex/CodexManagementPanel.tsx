@@ -23,7 +23,8 @@ import {
   watchEntryActionBase,
   type CodexSortOrder,
 } from "./codexStore";
-import { getCodexEntry, listCodexMatchTargets } from "./api";
+import { listCodexMatchTargets } from "./api";
+import { buildDuplicateCodexEntry } from "./buildDuplicateCodexEntry";
 import { isEntryUnverified } from "./entryExclusion";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
 import {
@@ -976,25 +977,18 @@ export function CodexManagementPanel({
 
   const handleDuplicate = useCallback(
     async (id: string) => {
+      const projectId = getCurrentProjectId();
       const authority = captureMutationAuthority(
-        getCurrentProjectId(),
+        projectId,
         getCurrentProjectId,
       );
-      const entry = await getCodexEntry(authority.projectId, id).catch(
-        () => undefined,
-      );
-      if (!isCurrentMutationAuthority(authority)) return;
-      if (!entry) {
-        toast.error(t("codex.store.loadFailed"));
-        return;
-      }
-      const newEntry = await create({
-        type: entry.type as CodexEntryType,
-        name: `${entry.name} (copy)`,
-        summary: entry.summary ?? undefined,
-        aliases: entry.aliases ?? undefined,
-        excludedAliases: entry.excludedAliases ?? undefined,
-      }).catch(() => undefined);
+      const data = await buildDuplicateCodexEntry(projectId, id).catch(() => {
+        if (isCurrentMutationAuthority(authority)) {
+          toast.error(t("codex.store.createFailed"));
+        }
+      });
+      if (!data || !isCurrentMutationAuthority(authority)) return;
+      const newEntry = await create(data).catch(() => undefined);
       if (!newEntry) return;
       setActiveDetailTab("details");
       setSelectedEntry(newEntry);
