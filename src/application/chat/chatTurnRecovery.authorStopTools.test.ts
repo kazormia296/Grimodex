@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
+import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
+import {
+  PROPOSAL_AND_UI_TOOLS,
+  PROTECTED_TOOLS,
+} from "@/features/chat/agent/toolWriteAuthorization";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { createAuthorStopToolRecords } from "./chatTurnRecovery";
 
@@ -62,7 +67,69 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     ]);
   });
 
-  it("停止の後に完了したもののうち、保存に足すのは出典の道具の成功だけ", () => {
+  const writes = [
+    "update_codex_entry",
+    "create_foreshadow",
+    "update_foreshadow",
+    "apply_ai_tree_plan",
+    "create_event",
+    "update_event",
+    "delete_event",
+    "stamp_scene_event",
+    "unstamp_scene_event",
+    "set_event_participants",
+    "add_event_relation",
+    "remove_event_relation",
+  ];
+  const sources = ["create_codex_entry", "create_snippet"];
+
+  it("承認対象は作品の書込みと出典の作成に分かれる", () => {
+    expect(new Set(SOURCE_CHAT_MESSAGE_TOOLS)).toEqual(new Set(sources));
+    expect(new Set(PROTECTED_TOOLS.keys())).toEqual(
+      new Set([...writes, ...sources]),
+    );
+  });
+
+  it.each([
+    ...writes,
+    ...sources,
+    READ_ONLY,
+    "propose_scene_body",
+    "run_app_command",
+    "apply_layout_preset",
+    "propose_setting_change",
+    "update_session_plan",
+  ])(
+    "%s の成功が本文なしの行を作る条件になるかを停止の前後で判定する",
+    (name) => {
+      for (const afterStop of [false, true]) {
+        const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+          aborted: false,
+        };
+        let enabled = true;
+        const tools = createAuthorStopToolRecords(control, {
+          savesStoppedTools: () => enabled,
+          keepsAfterStopAllowed: () => true,
+        });
+        const call = record(name);
+        if (!afterStop) tools.noteCompletion(call, false);
+        expect(tools.hasAuthorStoppedWrite()).toBe(false);
+        control.aborted = true;
+        control.stopCause = "author_stop";
+        if (afterStop) tools.noteCompletion(call, true);
+        expect(tools.hasAuthorStoppedWrite()).toBe(writes.includes(name));
+        expect(tools.getAuthorStoppedTools()).toEqual(
+          !afterStop || writes.includes(name) || sources.includes(name)
+            ? [call]
+            : [],
+        );
+        enabled = false;
+        expect(tools.hasAuthorStoppedWrite()).toBe(false);
+      }
+    },
+  );
+
+  it("停止の後は出典の作成と作品への書込みの成功を足す", () => {
     const control: { aborted: boolean; stopCause?: ChatStopCause } = {
       aborted: false,
     };
@@ -75,9 +142,12 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     control.stopCause = "author_stop";
     tools.noteCompletion(record(PROTECTED_WRITE), true);
     tools.noteCompletion(record(SOURCE_WRITE), true);
+    tools.noteCompletion(record("create_codex_entry"), true);
     expect(namesOf(tools.getAuthorStoppedTools())).toEqual([
       READ_ONLY,
+      PROTECTED_WRITE,
       SOURCE_WRITE,
+      "create_codex_entry",
     ]);
   });
 
@@ -138,5 +208,74 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     expect(tools.dropsToolCompletion(undefined)).toBe(true);
     expect(tools.dropsToolCompletion(false)).toBe(true);
     expect(tools.dropsToolCompletion(true)).toBe(false);
+  });
+
+  it("提案と画面の操作は、stage と ui の道具の 4 つだけ", () => {
+    expect(new Set(PROPOSAL_AND_UI_TOOLS)).toEqual(
+      new Set([
+        "propose_scene_body",
+        "run_app_command",
+        "apply_layout_preset",
+        "propose_setting_change",
+      ]),
+    );
+  });
+
+  it.each([
+    "propose_scene_body",
+    "run_app_command",
+    "apply_layout_preset",
+    "propose_setting_change",
+  ])(
+    "%s の成功は新しい行の列からだけ外し、失敗と通常の列は変えない",
+    (name) => {
+      const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+        aborted: false,
+      };
+      const tools = createAuthorStopToolRecords(control, {
+        savesStoppedTools: () => true,
+        keepsAfterStopAllowed: () => true,
+      });
+      const succeeded = record(name);
+      const failed = { ...record(name), resultSummary: "失敗" };
+      tools.noteCompletion(succeeded, false);
+      tools.noteCompletion(failed);
+      control.aborted = true;
+      control.stopCause = "author_stop";
+      expect(tools.hasAuthorStoppedWrite()).toBe(false);
+      expect(tools.getAuthorStoppedTools()).toEqual([succeeded, failed]);
+      expect(tools.getNewRowAuthorStoppedTools()).toEqual([failed]);
+    },
+  );
+
+  it("書込みと提案が同じ回にあれば、新しい行の列は書込みと読み取り・失敗を順のまま残す", () => {
+    const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+      aborted: false,
+    };
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed: () => true,
+    });
+    tools.noteCompletion(record(READ_ONLY), false);
+    tools.noteCompletion(record("propose_scene_body"), false);
+    tools.noteCompletion(record(PROTECTED_WRITE), false);
+    tools.noteCompletion({
+      ...record("run_app_command"),
+      resultSummary: "失敗",
+    });
+    control.aborted = true;
+    control.stopCause = "author_stop";
+    expect(tools.hasAuthorStoppedWrite()).toBe(true);
+    expect(namesOf(tools.getNewRowAuthorStoppedTools())).toEqual([
+      READ_ONLY,
+      PROTECTED_WRITE,
+      "run_app_command",
+    ]);
+    expect(namesOf(tools.getAuthorStoppedTools())).toEqual([
+      READ_ONLY,
+      "propose_scene_body",
+      PROTECTED_WRITE,
+      "run_app_command",
+    ]);
   });
 });
