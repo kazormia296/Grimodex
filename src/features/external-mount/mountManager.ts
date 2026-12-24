@@ -15,6 +15,7 @@ import {
   loadSceneContents,
   saveSceneContent,
   updateNode,
+  type TreeNodeLite,
 } from "@/features/tree/api";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
@@ -29,12 +30,21 @@ import {
   discardRegisteredDocumentDrafts,
   hasRetainedRecoveryDraftForDocument,
 } from "@/features/editor/editorSaveRegistry";
-import { runExclusiveDocumentMutation } from "@/features/editor/document/documentSaveCoordinator";
+import {
+  acquireExclusiveDocumentMutationLease,
+  awaitCoordinatedDocumentMutationsForDocuments,
+  hasPendingCoordinatedDocumentMutation,
+  runExclusiveDocumentMutation,
+} from "@/features/editor/document/documentSaveCoordinator";
 import {
   encodeDocumentKey,
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
-import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
+import {
+  awaitPendingSceneContentWrite,
+  awaitPendingSceneWriteStrict,
+} from "@/features/tree/pendingSceneWrites";
+import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
 import {
   canScheduleQuiescenceMutation,
   isQuiescenceLeaseActive,
@@ -43,6 +53,7 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 import {
   discardAutoSavesForDocument,
+  flushAutoSavesForEntity,
   hasPendingOrFailedAutoSaveForDocument,
 } from "@/hooks/useAutoSave";
 import * as mountApi from "./api";
@@ -61,6 +72,7 @@ import type { ExternalRoot, FileEvent, ScanResult, ScannedFile } from "./types";
 import { EXTERNAL_ROOTS_KEY } from "./types";
 import {
   cancelWriteBack,
+  flushWriteBacksForScenes,
   hasPendingWriteBack,
   scheduleWriteBack,
 } from "./writeBack";
@@ -79,6 +91,7 @@ import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutation
 
 const ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const RENAME_WINDOW_MS = 5000;
+const REMOVE_PREFLIGHT_MS = 10_000;
 
 interface RecentDelete {
   rootId: string;
@@ -953,36 +966,186 @@ export async function removeExternalMount(rootId: string): Promise<void> {
   );
 }
 
+function hasMountConflict(rootId: string, documents: DocumentKey[]): boolean {
+  return (
+    useExternalRootStore
+      .getState()
+      .conflicts.some((c) => c.rootId === rootId) ||
+    documents.some(({ id }) => hasExternalEditConflictForId(id))
+  );
+}
+
+async function prepareMountRemoval(
+  rootId: string,
+  { projectId, token, isCurrent }: CapturedMountAuthority,
+) {
+  const chainKey = rootFileEventChainKey(rootId, token);
+  const prefix = rootPrefix(rootId);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("Mount removal timed out")),
+      REMOVE_PREFLIGHT_MS,
+    );
+  });
+  // 待ち時間は全体で共有し、期限後に決着した保存から次の処理を始めない。
+  const wait = <T>(task: Promise<T>) => Promise.race([task, timeout]);
+  const waitForEvents = async () => {
+    let pending = fileEventRootChains.get(chainKey);
+    while (pending) {
+      await wait(pending);
+      assertMountAuthorityCurrent(isCurrent);
+      pending = fileEventRootChains.get(chainKey);
+    }
+    // 待ち列は次の通知を受け付けるため、処理結果は別に記録される。
+    for (const [key, failure] of failedFileEvents) {
+      if (key.startsWith(`${rootId}\u0000`) && failure.isAuthorityCurrent()) {
+        throw failure.error;
+      }
+    }
+  };
+  const readTargets = async () => {
+    await waitForEvents();
+    assertMountAuthorityCurrent(isCurrent);
+    const nodes = (await wait(listAllNodes(projectId))).filter((node) =>
+      node.sourceUri?.startsWith(prefix),
+    );
+    const documents: DocumentKey[] = nodes
+      .filter((node) => node.nodeType === "scene")
+      .map(({ id }) => ({ kind: "tree", id, storage: "file" }));
+    return { nodes, documents };
+  };
+  try {
+    if (inFlightInit) await wait(inFlightInit.promise);
+    const { documents } = await readTargets();
+    assertMountAuthorityCurrent(isCurrent);
+    const sceneIds = documents.map(({ id }) => id);
+    if (hasMountConflict(rootId, documents)) return null;
+    try {
+      await wait(awaitCoordinatedDocumentMutationsForDocuments(documents));
+      assertMountAuthorityCurrent(isCurrent);
+      if (hasMountConflict(rootId, documents)) return null;
+      await wait(
+        Promise.all(sceneIds.map((id) => flushAutoSavesForEntity("tree", id))),
+      );
+      assertMountAuthorityCurrent(isCurrent);
+      await wait(Promise.all(sceneIds.map(awaitPendingSceneWriteStrict)));
+      // 自動保存の間に届いた外部変更も、書き出し前に競合かどうか確かめる。
+      await waitForEvents();
+      assertMountAuthorityCurrent(isCurrent);
+      if (hasMountConflict(rootId, documents)) return null;
+      await wait(flushWriteBacksForScenes(sceneIds));
+    } catch {
+      assertMountAuthorityCurrent(isCurrent);
+      return null;
+    }
+    // 保存中に監視から加わった行と、書き出し後の同期時刻を含める。
+    return await readTargets();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function removeExternalMountWithAuthority(rootId: string): Promise<void> {
   const authority = captureMountAuthority(rootId);
-  if (!authority) return;
-  const { projectId, isCurrent } = authority;
+  if (!authority) throw new ExternalMountAuthoritySupersededError();
+  const { token, isCurrent } = authority;
+  const ready = await prepareMountRemoval(rootId, authority);
+  assertMountAuthorityCurrent(isCurrent);
+  if (
+    !ready ||
+    hasMountConflict(rootId, ready.documents) ||
+    ready.documents.some(
+      (key) =>
+        hasLocalSceneDraft(key.id) ||
+        hasPendingCoordinatedDocumentMutation(key),
+    )
+  ) {
+    toast.error(i18next.t("externalMount.toast.unsavedScenes"));
+    return;
+  }
+  if (fileEventRootChains.has(rootFileEventChainKey(rootId, token))) {
+    throw new Error("External mount is busy");
+  }
+  const leases = ready.documents.map(acquireExclusiveDocumentMutationLease);
+  try {
+    // 監視の停止中に届いた通知も、同じフォルダの解除が終わってから判定する。
+    const removal = detachMount(rootId, ready.nodes, authority);
+    extendRootFileEventChain(rootId, token, removal);
+    await removal;
+  } finally {
+    for (const lease of leases) lease.release();
+  }
+}
+
+async function detachMount(
+  rootId: string,
+  nodes: TreeNodeLite[],
+  { projectId, workspaceOpenRevision, isCurrent }: CapturedMountAuthority,
+): Promise<void> {
+  assertMountAuthorityCurrent(isCurrent);
   await mountApi.unregisterMount(rootId);
   assertMountAuthorityCurrent(isCurrent);
-  rootAuthorityTokens.delete(rootId);
-  const roots = (await loadRootsFromSettings(projectId)).filter(
-    (r) => r.id !== rootId,
-  );
-  assertMountAuthorityCurrent(isCurrent);
-  await saveRootsToSettings(roots, projectId);
-  assertMountAuthorityCurrent(isCurrent);
-  useExternalRootStore.getState().removeRoot(rootId);
-
-  const prefix = rootPrefix(rootId);
-  const nodes = await listAllNodes(projectId);
-  assertMountAuthorityCurrent(isCurrent);
-  const { deleteNode } = await import("@/features/tree/api");
-  for (const node of nodes) {
-    assertMountAuthorityCurrent(isCurrent);
-    if (node.sourceUri?.startsWith(prefix)) {
-      await deleteNode(node.id);
+  const detached: TreeNodeLite[] = [];
+  try {
+    for (const node of nodes) {
+      await updateNode(node.id, {
+        sourceUri: null,
+        sourceMtime: null,
+        archivedAt: null,
+      });
       assertMountAuthorityCurrent(isCurrent);
+      detached.push(node);
     }
+    const roots = await loadRootsFromSettings(projectId);
+    assertMountAuthorityCurrent(isCurrent);
+    await saveRootsToSettings(
+      roots.filter((r) => r.id !== rootId),
+      projectId,
+    );
+  } catch (error) {
+    // 型付きの書込みは一行ずつ。処理中のエラーでは、確定した行の紐付けを復元する。
+    assertMountAuthorityCurrent(isCurrent);
+    const root = useExternalRootStore
+      .getState()
+      .roots.find((r) => r.id === rootId);
+    try {
+      for (const node of detached.reverse()) {
+        assertMountAuthorityCurrent(isCurrent);
+        const { sourceUri, sourceMtime, archivedAt } = node;
+        await updateNode(node.id, { sourceUri, sourceMtime, archivedAt });
+      }
+      if (root && isCurrent()) {
+        await mountApi.registerMount(root.id, root.path, root.label);
+        if (!isCurrent()) await mountApi.unregisterMount(root.id);
+      }
+    } catch (restoreError) {
+      if (root && isCurrent()) {
+        const store = useExternalRootStore.getState();
+        if (!store.missingRoots.includes(root)) {
+          store.setMissingRoots([...store.missingRoots, root]);
+        }
+      }
+      throw new AggregateError([error, restoreError], "Mount recovery failed", {
+        cause: restoreError,
+      });
+    }
+    throw error;
   }
-  await useTreeStore
-    .getState()
-    .loadTree(projectId, authority.workspaceOpenRevision);
+  assertMountAuthorityCurrent(isCurrent);
+  useExternalRootStore.setState((state) => ({
+    roots: state.roots.filter((r) => r.id !== rootId),
+    missingRoots: state.missingRoots.filter((r) => r.id !== rootId),
+  }));
   clearFileEventFailuresForRoot(rootId);
+  try {
+    await useTreeStore
+      .getState()
+      .reloadTreeOrThrow(projectId, workspaceOpenRevision);
+    assertMountAuthorityCurrent(isCurrent);
+  } finally {
+    if (isCurrent()) rootAuthorityTokens.delete(rootId);
+  }
   toast.success(i18next.t("externalMount.toast.removed"));
 }
 
@@ -2315,14 +2478,17 @@ export async function resolveReloadConflict(
     settle();
     return;
   }
-  // アプリの内容を残す：保留を外し、DB の本文を 1 回ディスクへ書く。
-  settle();
+  // 書き出しの予約まで競合を保ち、その間のマウント解除を止める。
   await awaitPendingSceneContentWrite(conflict.sceneId);
+  if (!useExternalRootStore.getState().conflicts.includes(conflict)) return;
   const content = await loadSceneContent(conflict.sceneId);
-  if (content === "{}") return;
-  scheduleWriteBack(
-    conflict.sceneId,
-    buildSourceUri(conflict.rootId, conflict.relPath),
-    content,
-  );
+  if (!useExternalRootStore.getState().conflicts.includes(conflict)) return;
+  if (content !== "{}") {
+    scheduleWriteBack(
+      conflict.sceneId,
+      buildSourceUri(conflict.rootId, conflict.relPath),
+      content,
+    );
+  }
+  settle();
 }

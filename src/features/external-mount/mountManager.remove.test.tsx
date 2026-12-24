@@ -1,0 +1,449 @@
+// @vitest-environment happy-dom
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { db } from "@/db/client";
+import { editorStickies, treeNodes } from "@/db/schema";
+import * as treeApi from "@/features/tree/api";
+import * as settings from "@/features/settings/api";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { useAutoSave } from "@/hooks/useAutoSave";
+import i18next, { ensureLocale } from "@/lib/i18n";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import * as mountApi from "./api";
+import { MountListDialog } from "./components/MountListDialog";
+import { useExternalRootStore } from "./externalRootStore";
+import { markdownToPmJson } from "./markdownBridge";
+import {
+  _resetMountAuthorityForTests,
+  addExternalMount,
+  handleFileEvent,
+  initializeExternalMounts,
+  loadRootsFromSettings,
+  removeExternalMount,
+  resolveReloadConflict,
+  saveRootsToSettings,
+} from "./mountManager";
+import { buildMountFolderUri, buildSourceUri } from "./sourceUri";
+import {
+  _resetWriteBackTimers,
+  hasPendingWriteBack,
+  scheduleWriteBack,
+} from "./writeBack";
+
+vi.mock("./api", () => ({
+  registerMount: vi.fn(),
+  unregisterMount: vi.fn(),
+  writeExternalFile: vi.fn(),
+  readExternalFile: vi.fn(),
+  getExternalFileMtime: vi.fn(),
+  scanMount: vi.fn(),
+}));
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleSceneIndex: vi.fn(),
+}));
+
+const { getNode, listNodes, saveSceneContent } = treeApi;
+const projectId = "default-project";
+const root = { id: "root", path: "/mounted", label: "原稿" };
+const file = {
+  relPath: "01-first.md",
+  content: "本文\n",
+  mtime: "2026-05-24T12:00:00.000Z",
+  contentHash: "hash",
+};
+const uri = buildSourceUri(root.id, file.relPath);
+const pm = (text: string) => JSON.stringify(markdownToPmJson(text));
+const unsaved =
+  "ファイルに書き出せていないシーンがあるため、解除しませんでした。";
+let sceneId: string;
+
+beforeEach(async () => {
+  publishCurrentProjectId(projectId);
+  await db.delete(treeNodes);
+  await saveRootsToSettings([root]);
+  vi.mocked(mountApi.registerMount).mockResolvedValue({
+    files: [file],
+    dirs: [],
+  });
+  await initializeExternalMounts();
+  sceneId = (await listNodes(projectId)).find((n) => n.sourceUri === uri)!.id;
+  vi.clearAllMocks();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  _resetWriteBackTimers();
+  _resetMountAuthorityForTests();
+  setCurrentWorkspaceIdentity(null);
+  publishCurrentProjectId(null);
+});
+
+it("起動後に解除すると章・本文・ビート・付箋を保ち、保管した場面も一覧に並ぶ", async () => {
+  const folder = (await listNodes(projectId)).find(
+    (n) => n.sourceUri === buildMountFolderUri(root.id),
+  )!;
+  const beats = JSON.stringify([{ id: "b", text: "ビート" }]);
+  await saveSceneContent(sceneId, {
+    content: pm(file.content),
+    unplacedBeatsDoc: beats,
+  });
+  await db.insert(editorStickies).values({
+    id: "sticky",
+    projectId,
+    treeNodeId: sceneId,
+    documentKey: `tree:file:${sceneId}`,
+    body: pm("付箋"),
+  });
+  const otherUri = buildSourceUri("root-other", file.relPath);
+  await db.insert(treeNodes).values([
+    {
+      id: "archived",
+      projectId,
+      nodeType: "scene",
+      parentId: folder.id,
+      title: "保管",
+      sortOrder: "a1",
+      sourceUri: buildSourceUri(root.id, "02.md"),
+      archivedAt: file.mtime,
+      content: pm("保管した本文"),
+    },
+    {
+      id: "other",
+      projectId,
+      nodeType: "scene",
+      title: "別",
+      sortOrder: "a2",
+      sourceUri: otherUri,
+    },
+  ]);
+  await removeExternalMount(root.id);
+
+  expect(mountApi.unregisterMount).toHaveBeenCalledExactlyOnceWith(root.id);
+  expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
+  expect(await loadRootsFromSettings()).toEqual([]);
+  expect(useExternalRootStore.getState().roots).toEqual([]);
+  expect(await getNode(folder.id)).toMatchObject({
+    nodeType: "folder",
+    title: root.label,
+    sourceUri: null,
+  });
+  expect(await getNode(sceneId)).toMatchObject({
+    parentId: folder.id,
+    content: pm(file.content),
+    unplacedBeatsDoc: beats,
+    sourceUri: null,
+    sourceMtime: null,
+  });
+  expect(await db.select().from(editorStickies)).toMatchObject([
+    { id: "sticky", treeNodeId: sceneId, body: pm("付箋") },
+  ]);
+  expect(await getNode("archived")).toMatchObject({
+    archivedAt: null,
+    sourceUri: null,
+    content: pm("保管した本文"),
+  });
+  expect(useTreeStore.getState().nodes.map((n) => n.id)).toContain("archived");
+  expect((await getNode("other"))?.sourceUri).toBe(otherUri);
+  expect(toast.success).toHaveBeenCalledWith(
+    i18next.t("externalMount.toast.removed"),
+  );
+  await handleFileEvent({
+    rootId: root.id,
+    relPath: file.relPath,
+    kind: "changed",
+  });
+  expect(mountApi.readExternalFile).not.toHaveBeenCalled();
+});
+
+it("解除設定の保存ができない時は行の紐付けを保ち、再度解除できる", async () => {
+  const before = await listNodes(projectId);
+  vi.spyOn(settings, "setProjectSetting").mockRejectedValueOnce(
+    new Error("busy"),
+  );
+  await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  expect(await loadRootsFromSettings()).toEqual([root]);
+  expect(useExternalRootStore.getState().roots).toEqual([root]);
+  expect(mountApi.registerMount).toHaveBeenCalledExactlyOnceWith(
+    root.id,
+    root.path,
+    root.label,
+  );
+  expect(useExternalRootStore.getState().missingRoots).toEqual([]);
+  expect(toast.success).not.toHaveBeenCalled();
+  for (const { id, sourceUri, sourceMtime, archivedAt } of before) {
+    expect(await getNode(id)).toMatchObject({
+      sourceUri,
+      sourceMtime,
+      archivedAt,
+    });
+  }
+  await removeExternalMount(root.id);
+  expect(await loadRootsFromSettings()).toEqual([]);
+});
+
+it("同じフォルダをつなぎ直すと別の場面ができ、切り離した場面はそのまま", async () => {
+  await removeExternalMount(root.id);
+  const detached = await getNode(sceneId);
+  vi.mocked(mountApi.registerMount).mockResolvedValueOnce({
+    files: [{ ...file, content: "新しい本文\n" }],
+    dirs: [],
+  });
+  await addExternalMount(root.path, root.label);
+  const [next] = useExternalRootStore.getState().roots;
+  const scenes = (await listNodes(projectId)).filter(
+    (n) => n.nodeType === "scene",
+  );
+  expect(scenes).toHaveLength(2);
+  const linked = scenes.find(
+    (n) => n.sourceUri === buildSourceUri(next.id, file.relPath),
+  )!;
+  expect(linked.id).not.toBe(sceneId);
+  expect((await getNode(linked.id))?.content).toBe(pm("新しい本文\n"));
+  expect(detached?.sourceUri).toBeNull();
+  expect(await getNode(sceneId)).toEqual(detached);
+});
+
+function scheduleEditorSave(save: () => Promise<void>) {
+  const hook = renderHook(() =>
+    useAutoSave(save, 60_000, {
+      documentKey: () => ({ kind: "tree", id: sceneId, storage: "file" }),
+    }),
+  );
+  act(() => {
+    expect(hook.result.current.schedule()).toBe(true);
+  });
+  return hook.result.current;
+}
+
+it("対象の自動保存から生じた書き出しを監視中に終える", async () => {
+  vi.useFakeTimers();
+  scheduleWriteBack("outside", buildSourceUri("other", "a.md"), pm("別"));
+  scheduleEditorSave(async () => scheduleWriteBack(sceneId, uri, pm("編集中")));
+  await removeExternalMount(root.id);
+  expect(mountApi.writeExternalFile).toHaveBeenCalledExactlyOnceWith(
+    root.id,
+    file.relPath,
+    "編集中\n",
+  );
+  expect(mountApi.writeExternalFile).toHaveBeenCalledBefore(
+    vi.mocked(mountApi.unregisterMount),
+  );
+  expect(hasPendingWriteBack("outside")).toBe(true);
+  expect(hasPendingWriteBack(sceneId)).toBe(false);
+});
+
+it("保存の間に監視から加わった場面も一緒に切り離す", async () => {
+  const added = { ...file, relPath: "new.md" };
+  vi.mocked(mountApi.scanMount).mockResolvedValueOnce({
+    files: [file, added],
+    dirs: [],
+  });
+  scheduleEditorSave(() =>
+    handleFileEvent({ rootId: root.id, relPath: added.relPath, kind: "added" }),
+  );
+  await removeExternalMount(root.id);
+  const scenes = (await listNodes(projectId)).filter(
+    (n) => n.nodeType === "scene",
+  );
+  expect(scenes).toHaveLength(2);
+  expect(scenes.every((scene) => scene.sourceUri === null)).toBe(true);
+});
+
+async function expectStillMounted() {
+  expect(mountApi.unregisterMount).not.toHaveBeenCalled();
+  expect(await loadRootsFromSettings(projectId)).toEqual([root]);
+  expect(useExternalRootStore.getState().roots).toEqual([root]);
+  expect((await getNode(sceneId))?.sourceUri).toBe(uri);
+  expect(toast.success).not.toHaveBeenCalled();
+}
+
+it("書き出せない本文は登録と下書きを保って知らせる", async () => {
+  vi.mocked(mountApi.writeExternalFile).mockRejectedValueOnce(
+    new Error("read only"),
+  );
+  scheduleWriteBack(sceneId, uri, pm("編集中"));
+  await removeExternalMount(root.id);
+  await expectStillMounted();
+  expect(hasPendingWriteBack(sceneId)).toBe(true);
+  expect(toast.error).toHaveBeenCalledWith(unsaved);
+});
+
+it("自動保存ができない時も監視を続けて知らせる", async () => {
+  const editor = scheduleEditorSave(async () => {
+    throw new Error("busy");
+  });
+  try {
+    await removeExternalMount(root.id);
+    await expectStillMounted();
+    expect(toast.error).toHaveBeenCalledWith(unsaved);
+  } finally {
+    editor.cancel();
+  }
+});
+
+function enqueueConflict() {
+  useExternalRootStore.getState().enqueueConflict({
+    sceneId,
+    rootId: root.id,
+    relPath: file.relPath,
+    incomingContent: "外",
+    incomingMtime: file.mtime,
+  });
+}
+
+it("保存中に届いた外部変更を確かめてから書き出しを判断する", async () => {
+  vi.useFakeTimers();
+  let finish!: (text: string) => void;
+  vi.mocked(mountApi.readExternalFile).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  vi.mocked(mountApi.getExternalFileMtime).mockResolvedValueOnce(file.mtime);
+  scheduleEditorSave(async () => {
+    scheduleWriteBack(sceneId, uri, pm("編集中"));
+    void handleFileEvent({
+      rootId: root.id,
+      relPath: file.relPath,
+      kind: "changed",
+    });
+  });
+  const removing = removeExternalMount(root.id);
+  await vi.advanceTimersByTimeAsync(0);
+  finish("外");
+  await removing;
+  expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
+  await expectStillMounted();
+  expect(toast.error).toHaveBeenCalledWith(unsaved);
+});
+
+it("監視から届いた変更を読めない時は書き出しを急がず知らせる", async () => {
+  vi.useFakeTimers();
+  const busy = new Error("busy");
+  vi.mocked(mountApi.readExternalFile).mockRejectedValueOnce(busy);
+  const onError = vi.fn();
+  scheduleEditorSave(async () => {
+    scheduleWriteBack(sceneId, uri, pm("編集中"));
+    await handleFileEvent({
+      rootId: root.id,
+      relPath: file.relPath,
+      kind: "changed",
+    }).catch(onError);
+  });
+  await removeExternalMount(root.id);
+  expect(onError).toHaveBeenCalledWith(busy);
+  await expectStillMounted();
+  expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
+  expect(hasPendingWriteBack(sceneId)).toBe(true);
+  expect(toast.error).toHaveBeenCalledWith(unsaved);
+});
+
+it("競合で残すと決めた本文の読み込み中も監視を続ける", async () => {
+  enqueueConflict();
+  let finish!: (text: string) => void;
+  vi.spyOn(treeApi, "loadSceneContent").mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const resolving = resolveReloadConflict("keep-local");
+  await removeExternalMount(root.id);
+  finish(pm("編集中"));
+  await resolving;
+  await expectStillMounted();
+  expect(hasPendingWriteBack(sceneId)).toBe(true);
+  expect(toast.error).toHaveBeenCalledWith(unsaved);
+});
+
+it("競合に答えるまでは書き出さずに知らせる", async () => {
+  enqueueConflict();
+  await removeExternalMount(root.id);
+  await expectStillMounted();
+  expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
+  expect(useExternalRootStore.getState().conflicts).toHaveLength(1);
+  expect(toast.error).toHaveBeenCalledWith(unsaved);
+});
+
+it("待ち時間を過ぎた自動保存が完了しても監視を続ける", async () => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const save = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  scheduleEditorSave(save);
+  const removing = expect(
+    removeExternalMount(root.id),
+  ).resolves.toBeUndefined();
+  await vi.advanceTimersByTimeAsync(10_001);
+  await removing;
+  expect(save).toHaveBeenCalledOnce();
+  expect(toast.error).toHaveBeenCalled();
+  finish();
+  await vi.advanceTimersByTimeAsync(0);
+  await expectStillMounted();
+});
+
+it("自動保存中に作品が替われば監視を続ける", async () => {
+  scheduleEditorSave(async () => publishCurrentProjectId("next"));
+  await expect(removeExternalMount(root.id)).rejects.toThrow();
+  await expectStillMounted();
+});
+
+it("監視の応答時に作業場が替われば設定と行をそのままにする", async () => {
+  vi.mocked(mountApi.unregisterMount).mockImplementationOnce(async () => {
+    setCurrentWorkspaceIdentity({ path: "/other", openRevision: 2 });
+  });
+  await expect(removeExternalMount(root.id)).rejects.toThrow();
+  expect(await loadRootsFromSettings(projectId)).toEqual([root]);
+  expect((await getNode(sceneId))?.sourceUri).toBe(uri);
+  expect(toast.success).not.toHaveBeenCalled();
+});
+
+it("確認画面は残る場面を案内し、監視の解除ができない時も知らせる", async () => {
+  vi.mocked(mountApi.unregisterMount).mockRejectedValueOnce(new Error("busy"));
+  render(<MountListDialog open onClose={vi.fn()} />);
+  fireEvent.click(
+    screen.getByRole("button", { name: i18next.t("externalMount.remove") }),
+  );
+  expect(
+    screen.getByText(
+      `『${root.label}』のマウントを解除します。場面はフォルダから切り離した普通の場面として残ります。ディスク上の Markdown ファイルは変わりません。`,
+    ),
+  ).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: i18next.t("externalMount.removeConfirmAction"),
+    }),
+  );
+  await waitFor(() =>
+    expect(toast.error).toHaveBeenCalledWith(i18next.t("common.error")),
+  );
+  expect(toast.success).not.toHaveBeenCalled();
+});
+
+it("英語でも残る場面と書き出し待ちを案内する", async () => {
+  await ensureLocale("en");
+  const t = i18next.getFixedT("en");
+  expect(t("externalMount.removeConfirmBody", { label: "Draft" })).toBe(
+    'Disconnect "Draft". Its scenes stay in the app as ordinary scenes, detached from the folder. The Markdown files on disk are not changed.',
+  );
+  expect(t("externalMount.toast.unsavedScenes")).toBe(
+    "Some scenes could not be saved to their files, so the folder was not disconnected.",
+  );
+});

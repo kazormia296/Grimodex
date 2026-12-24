@@ -5337,8 +5337,8 @@
     "keepLocal": "編集中の内容を保持",
     "reload": "ファイルから再読み込み",
     "removeConfirmTitle": "マウントを解除しますか？",
-    "removeConfirmBody": "「{{label}}」のマウントを解除すると、関連するシーンと注釈データ（帰属・伏線など）が完全に削除されます。ディスク上の Markdown ファイル自体は削除されません。",
-    "removeConfirmAction": "解除して削除",
+    "removeConfirmBody": "『{{label}}』のマウントを解除します。場面はフォルダから切り離した普通の場面として残ります。ディスク上の Markdown ファイルは変わりません。",
+    "removeConfirmAction": "マウントを解除",
     "addTitle": "外部 MD ルートを追加",
     "path": "フォルダパス",
     "pathPlaceholder": "/path/to/novel",
@@ -5348,6 +5348,7 @@
     "toast": {
       "mounted": "「{{label}}」をマウントしました",
       "removed": "外部マウントを解除しました",
+      "unsavedScenes": "ファイルに書き出せていないシーンがあるため、解除しませんでした。",
       "fileDeletedExternally": "ファイルが外部で削除されました",
       "renamed": "「{{title}}」にリネームされました",
       "reconcileFailed": "「{{label}}」の同期に失敗しました",

@@ -5376,8 +5376,8 @@
     "keepLocal": "Keep my edits",
     "reload": "Reload from file",
     "removeConfirmTitle": "Remove mount?",
-    "removeConfirmBody": "Removing \"{{label}}\" will permanently delete linked scenes and annotation data (attribution, foreshadowing, etc.). Markdown files on disk are not deleted.",
-    "removeConfirmAction": "Remove and delete",
+    "removeConfirmBody": "Disconnect \"{{label}}\". Its scenes stay in the app as ordinary scenes, detached from the folder. The Markdown files on disk are not changed.",
+    "removeConfirmAction": "Disconnect",
     "addTitle": "Add External MD Root",
     "path": "Folder path",
     "pathPlaceholder": "/path/to/novel",
@@ -5387,6 +5387,7 @@
     "toast": {
       "mounted": "Mounted {{label}}",
       "removed": "External mount removed",
+      "unsavedScenes": "Some scenes could not be saved to their files, so the folder was not disconnected.",
       "fileDeletedExternally": "File was deleted externally",
       "renamed": "Renamed to {{title}}",
       "reconcileFailed": "Failed to sync \"{{label}}\"",
