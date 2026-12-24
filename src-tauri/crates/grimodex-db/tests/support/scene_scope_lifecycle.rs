@@ -255,6 +255,51 @@ fn snapshot_and_tree_replay_share_scope_continuity() {
 }
 
 #[test]
+fn restore_leaves_every_scene_scope_history_at_the_live_version() {
+    // "s" records no scope before the restore.
+    let db = project();
+    for (id, sort) in [
+        ("saved", "a1"),
+        ("edited", "a2"),
+        ("removed", "a3"),
+        ("replayed", "a4"),
+        ("moved", "a5"),
+    ] {
+        create(&db, id, Some("folder"), json!({"sortOrder": sort}));
+    }
+    for id in ["saved", "edited", "removed", "replayed"] {
+        scene_scope_edit(&db, id, &uid()).unwrap();
+    }
+    patch(&db, "moved", json!({"sortOrder":"a6"})).unwrap();
+    snapshot(&db, "snapshot");
+    scene_scope_edit(&db, "edited", &uid()).unwrap();
+    scene_delete(&db, "removed", &uid()).unwrap();
+    let receipt = scene_delete(&db, "replayed", &uid()).unwrap();
+    create(&db, "replayed", Some("folder"), undo(&receipt));
+
+    body(&db, "restore", "snapshot").unwrap();
+
+    let scenes = one_string(
+        &db,
+        "SELECT group_concat(id, ',') FROM
+           (SELECT id FROM tree_nodes WHERE project_id = ?1 AND node_type = 'scene' ORDER BY id)",
+        &[P],
+    )
+    .unwrap();
+    assert_eq!(scenes, "edited,moved,removed,replayed,s,saved");
+    let at_live_version = |id: &str| {
+        let live = live_state(&db, id);
+        assert!(live.is_some(), "{id}: the scope is readable");
+        assert_eq!(scope_head(&db, id), live, "{id}");
+    };
+    scenes.split(',').for_each(at_live_version);
+    for id in scenes.split(',') {
+        scene_scope_edit(&db, id, &uid()).unwrap();
+        at_live_version(id);
+    }
+}
+
+#[test]
 fn human_creation_can_reuse_the_scene_identity() {
     let db = project();
     scene_scope_edit(&db, "s", "first").unwrap();
