@@ -8094,6 +8094,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "ai_tree_dialog_apply",
       "ai_tree_plan_apply",
       "ai_tree_plan_undo",
+      "author_declaration_summary",
       "author_memory_note_get",
       "author_memory_note_set",
       "author_memory_observations_clear",
