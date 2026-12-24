@@ -133,7 +133,8 @@ fn cleanup(temp: &Path) {
 }
 
 fn diagnose(path: &Path, error: &io::Error) {
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "{:?}: {:?}",
         path.file_name().unwrap_or_default(),
         error.kind()
@@ -350,7 +351,7 @@ mod tests {
         let file = Fixture::new();
         fs::write(&file.0, b"original")?;
         if fs::metadata(&file.0)?.uid() == 0 {
-            eprintln!("root は 0400 にも書き込めるため省略");
+            let _ = writeln!(std::io::stderr(), "root は 0400 にも書き込めるため省略");
             return Ok(());
         }
         fs::set_permissions(&file.0, fs::Permissions::from_mode(0o400))?;
