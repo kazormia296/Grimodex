@@ -7,10 +7,12 @@
 // 実の addon が要るので `vitest.electron-native.config.ts` だけが流す。
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -94,6 +96,7 @@ interface Renderer {
   mount: {
     addExternalMount: (path: string, label?: string) => Promise<void>;
     removeExternalMount: (rootId: string) => Promise<void>;
+    initializeExternalMounts: () => Promise<void>;
   };
   writeBack: {
     flushWriteBacksForScenes: (sceneIds: readonly string[]) => Promise<void>;
@@ -102,7 +105,10 @@ interface Renderer {
   };
   store: {
     useExternalRootStore: {
-      getState: () => { roots: Array<{ id: string; label: string }> };
+      getState: () => {
+        roots: Array<{ id: string; label: string }>;
+        missingRoots: Array<{ id: string }>;
+      };
     };
   };
   tree: {
@@ -475,4 +481,35 @@ it("監視中に場面を別の章へ移して印の章を削除した後も解�
   });
   expect(await registration(m.rootId)).toEqual(UNREGISTERED);
   expect(readFileSync(m.file, "utf8")).toBe(written);
+});
+
+it("起動時に登録できないフォルダは、本文を DB に残して解除し、ファイルに触れない", async () => {
+  const m = await mountFolder("detach-missing-at-start");
+  const original = readFileSync(m.file, "utf8");
+  ok(await route("external_mount_unregister", { rootId: m.rootId }));
+  const elsewhere = `${m.folder}-elsewhere`;
+  renameSync(m.folder, elsewhere);
+  await renderer.mount.initializeExternalMounts();
+  expect(
+    renderer.store.useExternalRootStore
+      .getState()
+      .missingRoots.map((r) => r.id),
+  ).toContain(m.rootId);
+
+  const content = await editScene(m.sceneId, "フォルダがない間の本文");
+  expect(renderer.writeBack.hasPendingWriteBack(m.sceneId)).toBe(true);
+  vi.clearAllMocks();
+
+  await renderer.mount.removeExternalMount(m.rootId);
+
+  expect(mocks.toast.error).not.toHaveBeenCalled();
+  expect(renderer.writeBack.hasPendingWriteBack(m.sceneId)).toBe(false);
+  expect(await node(m.sceneId)).toMatchObject({
+    parent_id: m.folderId,
+    source_uri: null,
+    content,
+  });
+  expect(await registration(m.rootId)).toEqual(UNREGISTERED);
+  expect(readFileSync(path.join(elsewhere, "note.md"), "utf8")).toBe(original);
+  expect(existsSync(m.folder)).toBe(false);
 });

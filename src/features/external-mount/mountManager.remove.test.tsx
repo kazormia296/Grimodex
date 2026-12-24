@@ -28,7 +28,10 @@ import { registerDeleteConfirmGate } from "@/features/tree/deleteConfirmGate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
-import { useAutoSave } from "@/hooks/useAutoSave";
+import {
+  hasPendingOrFailedAutoSaveForDocument,
+  useAutoSave,
+} from "@/hooks/useAutoSave";
 import i18next, { ensureLocale } from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as mountApi from "./api";
@@ -260,36 +263,125 @@ it("起動時に見つからなかったフォルダも保存済みなら解除�
   );
 });
 
-it("見つからないフォルダの書き出し待ちは本文と登録を保って知らせる", async () => {
+it.each([
+  ["予約中", false],
+  ["失敗の後", true],
+])(
+  "見つからないフォルダの書き出し待ち（%s）は、本文を DB に残して解除し、ファイルへ書き出さない",
+  async (_label, attempted) => {
+    await startOffline();
+    vi.useFakeTimers();
+    const content = pm("編集した本文");
+    await saveSceneContent(sceneId, { content });
+    scheduleWriteBack(sceneId, uri, content);
+    if (attempted) {
+      vi.mocked(mountApi.writeExternalFile).mockRejectedValueOnce(
+        new Error("unknown external root"),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(mountApi.writeExternalFile).toHaveBeenCalledOnce();
+      vi.mocked(mountApi.writeExternalFile).mockClear();
+    }
+
+    await removeExternalMount(root.id);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
+    expect(hasPendingWriteBack(sceneId)).toBe(false);
+    expect(await loadRootsFromSettings()).toEqual([]);
+    expect(await getNode(sceneId)).toMatchObject({ sourceUri: null, content });
+    expect(toast.success).toHaveBeenCalledWith(
+      i18next.t("externalMount.toast.removed"),
+    );
+    const saved = await treeApi.loadSceneContent(sceneId);
+    const editor = new Editor({
+      extensions: getFileBackedEditorExtensions(),
+      content: JSON.parse(saved),
+    });
+    try {
+      editor.commands.selectAll();
+      const { from, to } = editor.state.selection;
+      expect(editor.state.doc.textBetween(from, to)).toBe("編集した本文");
+    } finally {
+      editor.destroy();
+    }
+    expect(
+      generateExport({
+        nodes: useTreeStore.getState().nodes,
+        checkedIds: new Set([sceneId]),
+        contentMap: await loadContentMap(),
+        settings: DEFAULT_EXPORT_SETTINGS,
+      }),
+    ).toContain("編集した本文");
+  },
+);
+
+it("見つからないフォルダは、未保存の編集を DB に保存してから解除する", async () => {
   await startOffline();
-  const content = pm("編集した本文");
-  await saveSceneContent(sceneId, { content });
-  scheduleWriteBack(sceneId, uri, content);
+  vi.useFakeTimers();
+  const content = pm("保存を待つ本文");
+  scheduleEditorSave(async () => {
+    await saveSceneContent(sceneId, { content });
+    scheduleWriteBack(sceneId, uri, content);
+  });
   await removeExternalMount(root.id);
-  await expectStillMounted();
-  expect(hasPendingWriteBack(sceneId)).toBe(true);
-  expect(toast.error).toHaveBeenCalledWith(unsaved);
-  const saved = await treeApi.loadSceneContent(sceneId);
-  expect(saved).toBe(content);
-  const editor = new Editor({
-    extensions: getFileBackedEditorExtensions(),
-    content: JSON.parse(saved),
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(await treeApi.loadSceneContent(sceneId)).toBe(content);
+  expect((await getNode(sceneId))?.sourceUri).toBeNull();
+  expect(await loadRootsFromSettings()).toEqual([]);
+  expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
+  expect(hasPendingWriteBack(sceneId)).toBe(false);
+});
+
+it("見つからないフォルダの未保存の編集を DB に保存できない時は、解除せず下書きを残す", async () => {
+  await startOffline();
+  const editor = scheduleEditorSave(async () => {
+    throw new Error("busy");
   });
   try {
-    editor.commands.selectAll();
-    const { from, to } = editor.state.selection;
-    expect(editor.state.doc.textBetween(from, to)).toBe("編集した本文");
+    await removeExternalMount(root.id);
+    await expectStillMounted();
+    expect(
+      hasPendingOrFailedAutoSaveForDocument({
+        kind: "tree",
+        id: sceneId,
+        storage: "file",
+      }),
+    ).toBe(true);
+    expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(unsaved);
   } finally {
-    editor.destroy();
+    editor.cancel();
   }
-  expect(
-    generateExport({
-      nodes: useTreeStore.getState().nodes,
-      checkedIds: new Set([sceneId]),
-      contentMap: await loadContentMap(),
-      settings: DEFAULT_EXPORT_SETTINGS,
-    }),
-  ).toContain("編集した本文");
+});
+
+it("見つからないフォルダの DB への保存が待ち時間を過ぎた時は解除しない", async () => {
+  await startOffline();
+  vi.useFakeTimers();
+  let finish!: () => void;
+  scheduleEditorSave(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const removing = removeExternalMount(root.id);
+  await vi.advanceTimersByTimeAsync(10_001);
+  await removing;
+  expect(toast.error).toHaveBeenCalledWith(unsaved);
+  finish();
+  await vi.advanceTimersByTimeAsync(0);
+  await expectStillMounted();
+});
+
+it("見つからないフォルダの解除の書込みを断られた時は、書き出し待ちを残す", async () => {
+  await startOffline();
+  vi.useFakeTimers();
+  scheduleWriteBack(sceneId, uri, pm("編集した本文"));
+  vi.spyOn(treeApi, "updateNode").mockRejectedValueOnce(new Error("busy"));
+  await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  expect(hasPendingWriteBack(sceneId)).toBe(true);
+  await expectStillMounted();
 });
 
 it("監視を再開した時の走査で新しい場面と本文を照合する", async () => {

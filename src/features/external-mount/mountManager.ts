@@ -1031,7 +1031,6 @@ async function prepareMountRemoval(
     assertMountAuthorityCurrent(isCurrent);
     const sceneIds = documents.map(({ id }) => id);
     if (hasMountConflict(rootId, documents)) return null;
-    if (missing && sceneIds.some(hasLocalSceneDraft)) return null;
     try {
       await wait(awaitCoordinatedDocumentMutationsForDocuments(documents));
       assertMountAuthorityCurrent(isCurrent);
@@ -1051,6 +1050,7 @@ async function prepareMountRemoval(
       await waitForEvents();
       assertMountAuthorityCurrent(isCurrent);
       if (hasMountConflict(rootId, documents)) return null;
+      // 登録できていないフォルダへは書き出さず、DB への保存までを待つ。
       if (!missing) await wait(flushWriteBacksForScenes(sceneIds));
     } catch {
       assertMountAuthorityCurrent(isCurrent);
@@ -1073,13 +1073,13 @@ async function removeExternalMountWithAuthority(rootId: string): Promise<void> {
   const { token, isCurrent } = authority;
   const ready = await prepareMountRemoval(rootId, authority, missing);
   assertMountAuthorityCurrent(isCurrent);
+  // 登録できていないフォルダは書き出せないので、DB への保存だけを条件にする。
+  const hasDraft = missing ? hasUnsavedSceneEdit : hasLocalSceneDraft;
   if (
     !ready ||
     hasMountConflict(rootId, ready.documents) ||
     ready.documents.some(
-      (key) =>
-        hasLocalSceneDraft(key.id) ||
-        hasPendingCoordinatedDocumentMutation(key),
+      (key) => hasDraft(key.id) || hasPendingCoordinatedDocumentMutation(key),
     )
   ) {
     toast.error(i18next.t("externalMount.toast.unsavedScenes"));
@@ -1187,6 +1187,14 @@ async function detachMount(
     missingRoots: state.missingRoots.filter((r) => r.id !== rootId),
   }));
   clearFileEventFailuresForRoot(rootId);
+  if (missing) {
+    // 解除が確定した後で、書き出し先のない予約を外す。
+    await Promise.all(
+      nodes
+        .filter((node) => node.nodeType === "scene")
+        .map((node) => cancelWriteBack(node.id)),
+    );
+  }
   try {
     const value = failure
       ? failure.value
@@ -1639,8 +1647,8 @@ async function upsertSceneFromFile(
   scheduleSceneIndex(node.id);
 }
 
-/** アプリに保存していない（または書き戻していない）入力がある。 */
-function hasLocalSceneDraft(nodeId: string): boolean {
+/** DB に保存し終えていない入力がある。 */
+function hasUnsavedSceneEdit(nodeId: string): boolean {
   const documentKey: DocumentKey = {
     kind: "tree",
     id: nodeId,
@@ -1649,9 +1657,13 @@ function hasLocalSceneDraft(nodeId: string): boolean {
   return (
     useEditorSessionStore.getState().isDocumentDirty(documentKey) ||
     hasPendingOrFailedAutoSaveForDocument(documentKey) ||
-    hasRetainedRecoveryDraftForDocument(documentKey) ||
-    hasPendingWriteBack(nodeId)
+    hasRetainedRecoveryDraftForDocument(documentKey)
   );
+}
+
+/** アプリに保存していない（または書き戻していない）入力がある。 */
+function hasLocalSceneDraft(nodeId: string): boolean {
+  return hasUnsavedSceneEdit(nodeId) || hasPendingWriteBack(nodeId);
 }
 
 /**
