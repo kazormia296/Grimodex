@@ -46,9 +46,10 @@ describe("DR-NAC-2 artifact kind の一覧と版", () => {
       hypotheses: "chronicle.event-hypotheses@1",
       stageSynthesisOutputs: "chronicle.stage-synthesis-outputs@1",
       matches: "chronicle.existing-event-matches@1",
+      codexContext: "codex.context-record@1",
       proposals: "chronicle.proposal-plan@1",
     });
-    expect(Object.keys(CHRONICLE_EXTRACT_ARTIFACT_KINDS)).toHaveLength(10);
+    expect(Object.keys(CHRONICLE_EXTRACT_ARTIFACT_KINDS)).toHaveLength(11);
   });
 
   it("kind は `<名前>@<整数>` で、重複しない", () => {
@@ -70,10 +71,10 @@ describe("DR-NAC-2 artifact kind の一覧と版", () => {
     for (const kind of Object.values(CHRONICLE_EXTRACT_ARTIFACT_KINDS)) {
       expect(rustKindSources, `Rust に ${kind} が無い`).toContain(`"${kind}"`);
     }
-    // resume 検証の TASK_ARTIFACTS は companion の stage-synthesis-outputs を含めない 9 組。
+    // resume 検証の TASK_ARTIFACTS は companion の stage-synthesis-outputs を含めない 10 組。
     const taskArtifacts =
       /const TASK_ARTIFACTS: \[\(&str, &str\); (\d+)\]/u.exec(repository);
-    expect(taskArtifacts?.[1]).toBe("9");
+    expect(taskArtifacts?.[1]).toBe("10");
   });
 
   it("Rust の IR（cold build）が読む evidence.resolved@1 の anchor field は TS の型に在る", () => {

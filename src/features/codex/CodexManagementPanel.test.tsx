@@ -3,9 +3,15 @@ import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type React from "react";
+import {
+  getCurrentWorkspaceIdentity,
+  setCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { useCodexStore } from "./codexStore";
 import type { CodexEntryWriteResult } from "./api";
+import * as phaseApi from "./phaseApi";
+import * as stickyApi from "@/features/editor/stickies/editorStickyApi";
 
 // Mock ResizeObserver for react-resizable-panels
 class ResizeObserverMock {
@@ -75,6 +81,7 @@ vi.mock("@/features/attribution/useAttribution", () => ({
 }));
 
 vi.mock("./api", () => ({
+  getCodexEntry: vi.fn(),
   listCodexEntries: vi.fn(() => Promise.resolve([])),
   listCodexMatchTargets: vi.fn(() => Promise.resolve([])),
   createCodexEntry: vi.fn(),
@@ -82,6 +89,15 @@ vi.mock("./api", () => ({
   deleteCodexEntry: vi.fn(),
   listCodexEntriesByMessageId: vi.fn(() => Promise.resolve([])),
 }));
+
+vi.mock("./phaseApi", async (original) => {
+  const actual = await original<typeof import("./phaseApi")>();
+  return {
+    ...actual,
+    listPhasesByEntry: vi.fn(async () => []),
+    waitEntryStageWrites: vi.fn(actual.waitEntryStageWrites),
+  };
+});
 
 vi.mock("sonner", () => ({
   toast: { error: vi.fn() },
@@ -101,11 +117,14 @@ vi.mock("./typeApi", () => ({
 
 import {
   createCodexEntry,
+  deleteCodexEntry,
+  getCodexEntry,
   listCodexEntries,
   listCodexMatchTargets,
   updateCodexEntry,
 } from "./api";
 import type { CodexMatchRow } from "./api";
+import { listPhasesByEntry, waitEntryStageWrites } from "./phaseApi";
 import { toast } from "sonner";
 import i18next from "i18next";
 import {
@@ -532,7 +551,14 @@ describe("CodexManagementPanel", () => {
       expect(screen.getByTestId("detail-tab-research")).toBeInTheDocument();
     });
 
-    it("deletes entry when delete button is clicked", async () => {
+    it("deletes entry when delete button is clicked", async ({
+      onTestFinished,
+    }) => {
+      const previous = getLoadedProjectId();
+      publishCurrentProjectId(mockEntries[0].projectId);
+      onTestFinished(() => publishCurrentProjectId(previous));
+      vi.spyOn(phaseApi, "listPhasesByEntry").mockResolvedValue([]);
+      vi.spyOn(stickyApi, "listEditorStickies").mockResolvedValue([]);
       const user = userEvent.setup();
       mockListCodexEntries.mockResolvedValue(mockEntries);
       render(<CodexManagementPanel />);
@@ -541,6 +567,9 @@ describe("CodexManagementPanel", () => {
         expect(screen.getByText("アリス")).toBeInTheDocument();
       });
       await user.click(screen.getByTestId("codex-entry-codex-1"));
+      vi.mocked(deleteCodexEntry).mockResolvedValueOnce(
+        mockEntries[0].__writeReceipt,
+      );
       await user.click(screen.getByTestId("codex-detail-delete"));
 
       // Confirmation dialog should appear
@@ -548,6 +577,12 @@ describe("CodexManagementPanel", () => {
       await user.click(screen.getByRole("button", { name: "削除する" }));
 
       await waitFor(() => {
+        expect(deleteCodexEntry).toHaveBeenCalledWith(
+          mockEntries[0].projectId,
+          mockEntries[0].id,
+          { baseVersion: mockEntries[0].version },
+        );
+        expect(useCodexStore.getState().selectedEntry).toBeNull();
         expect(
           screen.getByTestId("codex-detail-placeholder"),
         ).toBeInTheDocument();
@@ -1028,6 +1063,112 @@ describe("CodexManagementPanel", () => {
         mockCreateCodexEntry.mockResolvedValue(mockEntries[0]);
       }
     });
+  });
+
+  describe("右クリックからの複製", () => {
+    const source = {
+      ...mockEntries[0],
+      name: "アリス改",
+      contextMode: "hidden",
+      childrenBudget: "none",
+    };
+    let previousProjectId: string | null;
+
+    beforeEach(() => {
+      previousProjectId = getLoadedProjectId();
+      publishCurrentProjectId(source.projectId);
+      mockListCodexEntries.mockResolvedValue([mockEntries[0]]);
+      vi.mocked(getCodexEntry).mockResolvedValue(source);
+      mockCreateCodexEntry.mockResolvedValue({ ...source, id: "copy" });
+    });
+
+    afterEach(() => {
+      publishCurrentProjectId(previousProjectId);
+      vi.mocked(getCodexEntry).mockReset();
+      vi.mocked(listPhasesByEntry).mockReset();
+      mockCreateCodexEntry.mockReset();
+    });
+
+    async function duplicate() {
+      render(<CodexManagementPanel />);
+      fireEvent.contextMenu(await screen.findByTestId("codex-entry-codex-1"));
+      await userEvent.click(
+        await screen.findByTestId("entry-context-menu-duplicate"),
+      );
+    }
+
+    it.each(["hidden", "unknown"])(
+      "読み直した %s の項目の複製を hidden で作る",
+      async (contextMode) => {
+        vi.mocked(getCodexEntry).mockResolvedValueOnce({
+          ...source,
+          contextMode,
+        });
+        await duplicate();
+        expect(getCodexEntry).toHaveBeenCalledWith(source.projectId, source.id);
+        expect(listPhasesByEntry).toHaveBeenCalledWith(source.id);
+        expect(mockCreateCodexEntry).toHaveBeenCalledExactlyOnceWith({
+          id: expect.any(String),
+          projectId: source.projectId,
+          type: source.type,
+          name: "アリス改 (copy)",
+          summary: source.summary,
+          aliases: source.aliases,
+          excludedAliases: source.excludedAliases,
+          contextMode: "hidden",
+          childrenBudget: "none",
+        });
+      },
+    );
+
+    it("項目を読めない場合は作らない", async () => {
+      vi.mocked(getCodexEntry).mockRejectedValueOnce(new Error());
+      await duplicate();
+      expect(mockCreateCodexEntry).not.toHaveBeenCalled();
+    });
+
+    it("項目がない場合は作らない", async () => {
+      vi.mocked(getCodexEntry).mockResolvedValueOnce(undefined);
+      await duplicate();
+      expect(mockCreateCodexEntry).not.toHaveBeenCalled();
+    });
+
+    it("段階を読めない場合は作らない", async () => {
+      vi.mocked(listPhasesByEntry).mockRejectedValueOnce(new Error());
+      await duplicate();
+      expect(listPhasesByEntry).toHaveBeenCalledWith(source.id);
+      expect(mockCreateCodexEntry).not.toHaveBeenCalled();
+    });
+
+    it("最後の段階の保存が失敗した項目は作らず、作成失敗を知らせる", async () => {
+      vi.mocked(waitEntryStageWrites).mockResolvedValueOnce(false);
+      await duplicate();
+      await waitFor(() =>
+        expect(mockToastError).toHaveBeenCalledWith(
+          i18next.t("codex.store.createFailed"),
+        ),
+      );
+      expect(mockCreateCodexEntry).not.toHaveBeenCalled();
+    });
+
+    it.each(["作品", "作業場"])(
+      "段階の読込中に%sが変わった場合は作らない",
+      async (scope) => {
+        const workspace = getCurrentWorkspaceIdentity();
+        vi.mocked(listPhasesByEntry).mockImplementationOnce(async () => {
+          if (scope === "作品") publishCurrentProjectId("another-project");
+          else setCurrentWorkspaceIdentity({ path: "other", openRevision: 1 });
+          return [];
+        });
+        try {
+          await duplicate();
+          expect(listPhasesByEntry).toHaveBeenCalledWith(source.id);
+          expect(mockCreateCodexEntry).not.toHaveBeenCalled();
+        } finally {
+          setCurrentWorkspaceIdentity(workspace);
+        }
+      },
+    );
   });
 
   // --- Search bar ---
