@@ -1243,7 +1243,7 @@ describe("途中経過のチェックポイント", () => {
           resumedTurn,
           count({ totalCalls, userQuestionCalls }),
         ),
-      ).toBe("recorded");
+      ).toBe(accepted ? "recorded" : "unrecorded");
       if (accepted) {
         expect(resumed.backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
         expect(resumed.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
@@ -1259,6 +1259,33 @@ describe("途中経過のチェックポイント", () => {
       }
     },
   );
+
+  it("注入の書込み失敗は unrecorded を返し、再開不可にする", async () => {
+    const { recorder, backend } = fixture();
+    await recorder.start(checkpointTurn);
+    backend.agentRunWriteCheckpoint.mockRejectedValueOnce(new Error("failure"));
+    expect(await recorder.recordCheckpointCut(turn, injection)).toBe(
+      "unrecorded",
+    );
+    expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-1",
+      expectedStatus: "running",
+      reason: "checkpoint_write_failed",
+    });
+  });
+
+  it("注入・結果の再送と回答済みの質問は、書き直さず recorded を返す", async () => {
+    const { recorder, backend } = await startBatch();
+    for (const cut of [injection, question, answer]) {
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+    }
+    backend.agentRunWriteCheckpoint.mockClear();
+    for (const cut of [injection, answer, question]) {
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+    }
+    expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
 
   it("応答前から注入の和集合と欠けた印を保存し、再送で step を進めない", async () => {
     const { recorder, backend } = fixture();
@@ -1606,7 +1633,7 @@ describe("途中経過のチェックポイント", () => {
         expect(await recorder.recordCheckpointCut(turn, item)).toBe("recorded");
       }
       backend.agentRunWriteCheckpoint.mockClear();
-      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("unrecorded");
       expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
         runId: "run-1",
         expectedStatus: "running",
@@ -1653,7 +1680,7 @@ describe("途中経過のチェックポイント", () => {
       }
       backend.agentRunWriteCheckpoint.mockClear();
       expect(await recorder.recordCheckpointCut(turn, count(changes))).toBe(
-        "recorded",
+        "unrecorded",
       );
       expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
       expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
@@ -1680,7 +1707,7 @@ describe("途中経過のチェックポイント", () => {
       ).toBe("recorded");
       backend.agentRunWriteCheckpoint.mockClear();
       expect(await recorder.recordCheckpointCut(turn, count(changes))).toBe(
-        "recorded",
+        "unrecorded",
       );
       expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
       expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
@@ -1706,7 +1733,7 @@ describe("途中経過のチェックポイント", () => {
     backend.agentRunWriteCheckpoint.mockClear();
     expect(
       await recorder.recordCheckpointCut(turn, { ...search, toolUseId }),
-    ).toBe("recorded");
+    ).toBe("unrecorded");
     expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
     expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
       runId: "run-1",
@@ -1779,7 +1806,9 @@ describe("途中経過のチェックポイント", () => {
       const { recorder, backend, rows, warn } = await startBatch();
       rows.set("run-1", { ...rows.get("run-1")!, status: status ?? "running" });
       backend.agentRunWriteCheckpoint.mockRejectedValueOnce(new Error(code));
-      expect(await recorder.recordCheckpointCut(turn, answer)).toBe("recorded");
+      expect(await recorder.recordCheckpointCut(turn, answer)).toBe(
+        "unrecorded",
+      );
       expect(backend.agentRunGetStatus).toHaveBeenCalledTimes(Number(read));
       expect(backend.agentRunMarkNotResumable).toHaveBeenCalledTimes(
         Number(mark),

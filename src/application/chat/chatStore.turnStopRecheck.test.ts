@@ -52,6 +52,7 @@ vi.mock("@/lib/tauri", async (original) => {
       args: Record<string, unknown>,
       guard?: { allow(): boolean; cancelledValue: unknown },
     ) => {
+      if (cmd === "db_execute") return Promise.resolve({ rows: [] });
       if (
         cmd === "agent_event_update" ||
         cmd === "agent_foreshadow_create" ||

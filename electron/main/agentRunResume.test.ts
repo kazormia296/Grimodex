@@ -2321,13 +2321,15 @@ it.each(["interrupted", "running", "waiting_approval"] as const)(
         "db",
         "db",
         "db",
+        "db",
         "markHidden",
       ]);
       expect(f.row.version).toBe(request.expectedVersion);
     } else {
-      expect(f.order().slice(-8)).toEqual([
+      expect(f.order().slice(-9)).toEqual([
         "persistence",
         "checkpoint",
+        "db",
         "db",
         "db",
         "db",

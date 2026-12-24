@@ -21,7 +21,7 @@ export async function sendAgentRunCheckpoint(
   scope: Omit<AgentRunCheckpointRequest, "cut">,
   cut: AgentRunCut,
   counts?: CheckpointCounts,
-): Promise<void> {
+) {
   let wireCut: AgentRunCheckpointCut;
   if (cut.kind === "counters") {
     if (!counts) return;
@@ -49,5 +49,5 @@ export async function sendAgentRunCheckpoint(
       request = parseAgentRunCheckpointRequest({ ...scope, cut: body });
     }
   }
-  if (request) await checkpointAgentRun(request);
+  if (request) return checkpointAgentRun(request);
 }
