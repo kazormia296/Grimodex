@@ -90,14 +90,31 @@ describe("writeBack mute", () => {
     ).toBe(true);
   });
 
-  it("保管中の場面は file へ書かず、下書きを残す", async () => {
+  it("保管中の場面は file へ書かずに終え、待ちを残さない", async () => {
     mockGetNode.mockResolvedValueOnce({
       archivedAt: "2026-05-24T12:00:00.000Z",
     });
     scheduleWriteBack("scene-1", "external-root://root-1/chapter/01.md", "{}");
+    await flushWriteBacksForScenes(["scene-1"]);
+    expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    expect(hasPendingWriteBack("scene-1")).toBe(false);
+  });
+
+  it("場面を読む間に衝突が出た時は file へ書かない", async () => {
+    mockGetNode.mockImplementationOnce(async () => {
+      useExternalRootStore.getState().enqueueConflict({
+        sceneId: "scene-1",
+        rootId: "root-1",
+        relPath: "chapter/01.md",
+        incomingContent: "Hello.\n",
+        incomingMtime: "2026-05-24T12:00:00.000Z",
+      });
+      return undefined;
+    });
+    scheduleWriteBack("scene-1", "external-root://root-1/chapter/01.md", "{}");
     await expect(flushWriteBacksForScenes(["scene-1"])).rejects.toThrow();
     expect(mockWriteExternalFile).not.toHaveBeenCalled();
-    expect(hasPendingWriteBack("scene-1")).toBe(true);
+    useExternalRootStore.setState({ conflicts: [] });
   });
 
   it("strict flush runs a debounced write immediately and propagates failure", async () => {

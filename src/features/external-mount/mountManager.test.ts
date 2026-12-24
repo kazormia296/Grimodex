@@ -3250,7 +3250,7 @@ describe("外部フォルダの照合", () => {
 
         // 保管のままの場面は file へ書き戻さない。
         scheduleWriteBack("old", oldUri, rowBody);
-        await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+        await flushAllWriteBacksStrict();
         expect(mockWriteExternalFile).not.toHaveBeenCalled();
 
         // アプリの終了: メモリの状態を捨てて、起動の照合をもう一度流す。
@@ -3319,6 +3319,21 @@ describe("外部フォルダの照合", () => {
     const callsForOld = () =>
       mockUpdateNode.mock.calls.filter(([id]) => id === "old").length +
       mockSaveSceneContent.mock.calls.filter(([id]) => id === "old").length;
+
+    it("本文が同じでも未保存の入力がある時は保管のままにする", async () => {
+      useExternalRootStore.setState({ roots: [root] });
+      rowBody = body;
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty({ kind: "tree", id: "old", storage: "file" }, true);
+      await handleFileEvent({
+        kind: "added",
+        rootId: root.id,
+        relPath: "old.md",
+      });
+      expect(row.archivedAt).toBe(archivedAt);
+      expect(callsForOld()).toBe(0);
+    });
 
     it("本文が同じ時は版も本文の保存も作らない", async () => {
       rowBody = body;

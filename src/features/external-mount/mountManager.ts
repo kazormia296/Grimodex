@@ -1643,9 +1643,9 @@ async function unarchiveSceneForFile(
       persisted,
       true,
     );
-    // 競合が出た時は本文を保存していない。
-    if (hasReloadConflict(nodeId)) return false;
   }
+  // 本文が同じ時も含めて、待っている間に出た入力や競合があれば保管のままにする。
+  if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return false;
   await updateNode(nodeId, { archivedAt: null, sourceMtime: file.mtime });
   assertMountAuthorityCurrent(isCurrent);
   return true;
