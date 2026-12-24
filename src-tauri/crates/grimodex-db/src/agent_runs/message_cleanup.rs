@@ -328,7 +328,14 @@ pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<Vec<(String, Vec<String
         let strip = sessions.entry(run.session.clone()).or_insert(false);
         if row.get::<_, bool>(3)? {
             if let Some(ids) = written_message_ids(tx, &run.id) {
-                run.clean_listed(tx, ids, Cleanup::Copy)?;
+                if run.clean_listed(tx, ids, Cleanup::Copy)? == Outcome::Retry {
+                    // 本文を空にした行が残る回は、写しでは破棄した回にして記憶の履歴から外す。
+                    tx.execute(
+                        "UPDATE agent_runs SET status='discarded',terminal_reason='discarded_by_author'
+                          WHERE run_id=?1",
+                        [&run.id],
+                    )?;
+                }
             } else {
                 *strip = true;
             }

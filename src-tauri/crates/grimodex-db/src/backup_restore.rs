@@ -2330,12 +2330,61 @@ mod tests {
                 assert_reply_links(&conn, changed)?;
                 assert!(!conn
                     .prepare("SELECT 1 FROM mastra_message_parts WHERE parts_json LIKE '%snapshotthought%'
-                              UNION ALL SELECT 1 FROM agent_runs WHERE checkpoint IS NOT NULL")?
+                              UNION ALL SELECT 1 FROM agent_runs WHERE checkpoint LIKE '%snapshotthought%'
+                              UNION ALL SELECT 1 FROM agent_runs WHERE checkpoint IS NOT NULL
+                                AND (status <> 'discarded' OR json_extract(checkpoint,'$.writtenMessageIds') IS NULL)")?
                     .exists([])?);
             }
             assert_snapshot_body_bytes(&live, true);
             std::fs::remove_dir_all(dir)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sourced_reply_copy_of_unfinished_run_hides_emptied_reply() -> anyhow::Result<()> {
+        use crate::mastra_memory::message_read;
+        use serde_json::json;
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let live = dir.join("live.db");
+        let db = sourced_reply(&live, true)?;
+        let backup = dir.join("backup.db");
+        db.backup_to(&backup)?;
+        drop(db);
+        let migration = dir.join("migration.db");
+        capture_live_snapshot(&live)?.write_scrubbed(&migration)?;
+        let LiveSafetyArtifact::LogicalDb { path } =
+            create_persistent_live_safety_artifact(&dir, &live).expect("safety image")
+        else {
+            panic!("expected logical image");
+        };
+        for file in [backup, migration, path] {
+            let copy = Database::new(&file)?;
+            copy.rebuild_fts_if_stale()?;
+            copy.recover_open_time_state_without_schema_ddl()?;
+            copy.lock()?.execute_batch("INSERT OR IGNORE INTO mastra_resources(id, project_id, created_at, updated_at) VALUES ('resource','p','now','now');")?;
+            for input in [
+                json!({"operation":"turnHistory","projectId":"p","resourceId":"resource","threadId":"mastra-active","page":0,"perPage":10}),
+                json!({"operation":"list","threadId":"mastra-active"}),
+                json!({"operation":"byId","messageIds":["active-reply"]}),
+            ] {
+                let history = message_read(&copy, serde_json::from_value(input)?)?;
+                let messages = history["messages"].as_array().expect("messages");
+                assert!(
+                    messages
+                        .iter()
+                        .all(|message| message["id"] != "active-reply"),
+                    "{}: {history}",
+                    file.display()
+                );
+            }
+            assert_reply_links(&*copy.lock()?, true)?;
+            assert!(!copy
+                .lock()?
+                .prepare("SELECT 1 FROM chat_messages WHERE id='active-reply' AND content<>''")?
+                .exists([])?);
+        }
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 
