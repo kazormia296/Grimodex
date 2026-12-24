@@ -4,10 +4,65 @@ import { describe, expect, it, vi } from "vitest";
 import {
   discardDetachedDrafts,
   holdDetachedDraft,
+  settleDetachedDrafts,
   takeDetachedDraft,
   useDetachedDraft,
 } from "./detachedDrafts";
 import type { AutoSaveStatus } from "./useAutoSave";
+
+describe("預かった下書きの保存", () => {
+  const makeSource = (
+    key: string,
+    status: () => AutoSaveStatus,
+    flush: () => Promise<void>,
+  ) => {
+    const source = {
+      read: () => ({ value: "draft", base: "base" }),
+      status,
+      flush,
+      cancel: vi.fn(),
+    };
+    holdDetachedDraft(key, source);
+    return source;
+  };
+  it("保存の済んだ下書きは送り直さない", async () => {
+    const flush = vi.fn(async () => {});
+    makeSource("settle-clean", () => "clean", flush);
+    await expect(settleDetachedDrafts("settle-clean")).resolves.toBeUndefined();
+    expect(flush).not.toHaveBeenCalled();
+  });
+  it("預かった下書きは保存し直してから返る", async () => {
+    let status: AutoSaveStatus = "unsaved";
+    const flush = vi.fn(async () => {
+      status = "clean";
+    });
+    makeSource("settle-unsaved", () => status, flush);
+    await expect(
+      settleDetachedDrafts("settle-unsaved"),
+    ).resolves.toBeUndefined();
+    expect(flush).toHaveBeenCalledOnce();
+  });
+  it("保存し直しが失敗した時は reject する", async () => {
+    makeSource(
+      "settle-reject",
+      () => "unsaved",
+      async () => {
+        throw new Error("save failed");
+      },
+    );
+    await expect(settleDetachedDrafts("settle-reject")).rejects.toThrow(
+      "save failed",
+    );
+  });
+  it("保存し直しの後も残る時は reject する", async () => {
+    makeSource(
+      "settle-remains",
+      () => "unsaved",
+      async () => {},
+    );
+    await expect(settleDetachedDrafts("settle-remains")).rejects.toThrow();
+  });
+});
 
 describe("useDetachedDraft", () => {
   it("実行中の保存が書かずに成功で返っても（帯で止まった欄）、下書きを移す", async () => {

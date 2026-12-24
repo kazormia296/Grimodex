@@ -109,6 +109,10 @@ import {
 import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
+import {
+  registerEntryCopySource,
+  type UnsentCopyFields,
+} from "../entryCopySources";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
   openOwnSaveCapture,
@@ -588,6 +592,9 @@ export function CodexDetailContent({
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
   const hasUnsavedDraftRef = useRef<() => boolean>(() => false);
+  const settleCopySourceRef = useRef<() => Promise<UnsentCopyFields>>(
+    async () => ({}),
+  );
   const readChangedReadingDraft = useCallback(() => {
     const readingDraft = readingDraftRef.current;
     if (
@@ -1279,6 +1286,37 @@ export function CodexDetailContent({
     cancelContentSave();
     cancelNotesSave();
   };
+  settleCopySourceRef.current = async () => {
+    await flushSummarySave({ editorStaysOpen: true });
+    const status = summaryAutoSave.status();
+    if (
+      status === "unsaved" ||
+      (status === "saving" && !draftBase.same("summary", summaryRef.current))
+    ) {
+      throw new Error(`codex summary draft not saved: ${entry.id}`);
+    }
+    await writeTailRef.current;
+    const unsent: UnsentCopyFields = {};
+    const pending = pendingStructuralPatchRef.current;
+    for (const key of [
+      "type",
+      "name",
+      "aliases",
+      "excludedAliases",
+      "childrenBudget",
+    ] as const) {
+      if (pending[key] !== undefined) unsent[key] = pending[key] as never;
+    }
+    const typed = nameDraftRef.current?.value.trim();
+    if (typed && typed !== savedNameRef.current) unsent.name = typed;
+    return unsent;
+  };
+  useEffect(
+    () =>
+      registerEntryCopySource(entry.id, () => settleCopySourceRef.current()),
+    [entry.id],
+  );
+
   hasUnsavedDraftRef.current = () =>
     (
       [

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { registerEntryCopySource } from "@/features/codex/entryCopySources";
 import type { Editor } from "@tiptap/core";
 import type { TFunction } from "i18next";
 import { toast } from "sonner";
@@ -246,6 +247,17 @@ export function useEditorPaneTitle({
       }
     },
   );
+  const titleControllerRef = useRef(titleController);
+  titleControllerRef.current = titleController;
+  useEffect(() => {
+    if (contentType !== "codex") return;
+    return registerEntryCopySource(nodeId, async () =>
+      titleControllerRef.current.dirty
+        ? { name: titleControllerRef.current.latestValue.trim() }
+        : {},
+    );
+  }, [contentType, nodeId]);
+
   const titleEditingCurrentDocument =
     titleEditing &&
     titleEditingIdentityRef.current === titleDocumentIdentity &&

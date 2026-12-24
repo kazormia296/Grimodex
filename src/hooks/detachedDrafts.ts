@@ -46,6 +46,17 @@ function remove(key: string, source: DetachedSource<unknown>): void {
   );
 }
 
+/** 預かっている下書きを保存し直す。保存できずに残れば reject する。 */
+export async function settleDetachedDrafts(key: string): Promise<void> {
+  for (const source of [...(sources.get(key) ?? [])]) {
+    if (source.status() === "clean") continue;
+    await source.flush();
+    if (source.status() !== "clean") {
+      throw new Error(`Detached draft is not saved: ${key}`);
+    }
+  }
+}
+
 export function discardDetachedDrafts(key: string): void {
   const held = sources.get(key) ?? [];
   sources.delete(key);

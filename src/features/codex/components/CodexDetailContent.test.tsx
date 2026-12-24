@@ -24,6 +24,7 @@ import {
   buildDuplicateCodexEntry,
   DuplicateSourceUnsettledError,
 } from "../buildDuplicateCodexEntry";
+import { settleEntryCopySources } from "../entryCopySources";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { useCodexStore } from "../codexStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -1172,6 +1173,75 @@ describe("CodexDetailContent draft integrity", () => {
     await expect(
       buildDuplicateCodexEntry(INITIAL_ENTRY.projectId, INITIAL_ENTRY.id),
     ).resolves.toMatchObject({ type: INITIAL_ENTRY.type });
+  });
+});
+
+describe("CodexDetailContent の複製元", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    const entry = { ...INITIAL_ENTRY, id: `copy-detail-${Math.random()}` };
+    useCodexStore.setState({
+      entries: [entry],
+      selectedEntry: entry,
+      update: vi.fn(async () => ({ persisted: true, version: 2 })),
+      updateText: vi.fn(async () => ({ persisted: true, version: 2 })),
+    });
+    mockGetCodexEntry.mockResolvedValue(entry);
+  });
+  afterEach(() => discardAllAutoSaves());
+
+  it("打った直後の概要を保存してから準備を終える", async () => {
+    const entry = useCodexStore.getState().selectedEntry!;
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    fireEvent.change(screen.getByTestId("draft-summary"), {
+      target: { value: "新しい概要" },
+    });
+    await expect(settleEntryCopySources(entry.id)).resolves.toEqual([{}]);
+    expect(useCodexStore.getState().updateText).toHaveBeenCalledWith(
+      entry.id,
+      { summary: "新しい概要" },
+      expect.anything(),
+    );
+  });
+  it("概要の保存が通らない時は準備が失敗する", async () => {
+    const entry = useCodexStore.getState().selectedEntry!;
+    useCodexStore.setState({
+      updateText: vi.fn(async () => ({ persisted: false, version: 0 })),
+    });
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    fireEvent.change(screen.getByTestId("draft-summary"), {
+      target: { value: "新しい概要" },
+    });
+    await expect(settleEntryCopySources(entry.id)).rejects.toThrow();
+  });
+  it("通らなかった別名は画面の値を返す", async () => {
+    const entry = useCodexStore.getState().selectedEntry!;
+    useCodexStore.setState({
+      update: vi.fn(async () => ({ persisted: false, version: 0 })),
+    });
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    fireEvent.click(screen.getByTestId("change-aliases"));
+    await expect(settleEntryCopySources(entry.id)).resolves.toEqual([
+      { aliases: '["local-alias"]' },
+    ]);
+  });
+
+  it("確定前の名前も返す", async () => {
+    const entry = useCodexStore.getState().selectedEntry!;
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    fireEvent.change(screen.getByTestId("draft-name"), {
+      target: { value: "新しい名前" },
+    });
+    await expect(settleEntryCopySources(entry.id)).resolves.toEqual([
+      { name: "新しい名前" },
+    ]);
+  });
+  it("本文だけが未保存でも準備は通る", async () => {
+    const entry = useCodexStore.getState().selectedEntry!;
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    fireEvent.click(screen.getByTestId("change-content"));
+    await expect(settleEntryCopySources(entry.id)).resolves.toEqual([{}]);
+    expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
   });
 });
 

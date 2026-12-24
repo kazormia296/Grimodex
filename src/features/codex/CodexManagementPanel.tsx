@@ -25,6 +25,7 @@ import {
 } from "./codexStore";
 import { listCodexMatchTargets } from "./api";
 import { buildDuplicateCodexEntry } from "./buildDuplicateCodexEntry";
+import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { isEntryUnverified } from "./entryExclusion";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
 import {
@@ -1010,7 +1011,9 @@ export function CodexManagementPanel({
 
   const handleChangeType = useCallback(
     async (seen: CodexEntry, newType: string) => {
-      await update(seen.id, { type: newType as CodexEntryType }, { seen });
+      await trackPendingEditorWrite(
+        update(seen.id, { type: newType as CodexEntryType }, { seen }),
+      );
     },
     [update],
   );
@@ -1052,7 +1055,9 @@ export function CodexManagementPanel({
         name !== renameTarget.entry.name.trim() &&
         name !== seen.name.trim()
       ) {
-        const outcome = await update(seen.id, { name }, { seen });
+        const outcome = await trackPendingEditorWrite(
+          update(seen.id, { name }, { seen }),
+        );
         if (!outcome.persisted) {
           failedRename.current = {
             ...renameTarget,
