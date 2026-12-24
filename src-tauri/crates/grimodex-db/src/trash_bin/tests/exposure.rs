@@ -508,3 +508,147 @@ fn 新しい控えを読めない時は除外にする() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn 原本の段階が下がった時は除外の指定の控えの段階に頼らず項目を下げる() -> anyhow::Result<()> {
+    let db = deleted_entry("always", json!([phase("b", json!("hidden"))]))?;
+    original(&db, PROJECT, "always")?;
+    original_phases(&db, &[("b", Some("suppress"))])?;
+    let copy = restore_copy(&db)?;
+    assert_eq!(copy.mode, "suppress");
+    assert_eq!(copy.phases, [some("hidden")]);
+    Ok(())
+}
+
+#[test]
+fn 指定の無い段階には除外の指定の段階があっても原本の値を書く() -> anyhow::Result<()> {
+    let db = deleted_entry(
+        "always",
+        json!([phase("a", Value::Null), phase("b", json!("hidden"))]),
+    )?;
+    original(&db, PROJECT, "always")?;
+    original_phases(&db, &[("a", Some("suppress")), ("b", Some("hidden"))])?;
+    let copy = restore_copy(&db)?;
+    assert_eq!(copy.mode, "always");
+    assert_eq!(copy.phases, [some("suppress"), some("hidden")]);
+    Ok(())
+}
+
+/// 段階 2 つまでの全部の組み合わせで、写しは AI の畳み込みの結果が原本の今より広くならない。
+/// 1 段の結果は製品の畳み込みと同じ表を読む（aiPhaseModeFold.test.ts が固定する）。
+#[test]
+fn 段階二つの全部の組み合わせで写しは原本の今より広くならない() -> anyhow::Result<()> {
+    let table: Value = serde_json::from_str(include_str!(
+        "../../../../../../electron/shared/readDomain/features/codex/aiPhaseModeFold.json"
+    ))?;
+    let rank = |mode: &str| {
+        let order = table["strictness"].as_array().expect("順");
+        order.iter().position(|m| m == mode).expect("設定")
+    };
+    let step = |mode: String, phase: &str| -> String {
+        table["step"][&mode][phase].as_str().expect("段").to_owned()
+    };
+    const ENTRY: [&str; 4] = ["always", "mentioned", "suppress", "hidden"];
+    const PHASE: [&str; 5] = ["none", "always", "mentioned", "suppress", "hidden"];
+    const ORDERS: [&[usize]; 5] = [&[], &[0], &[1], &[0, 1], &[1, 0]];
+    let db = test_db();
+    original(&db, PROJECT, "always")?;
+    let mut wider = Vec::new();
+    db.with_conn(|conn| {
+        // 原本の段階の "absent" は、その段階が今は無いことを表す。
+        let now_phase = ["absent", "none", "always", "mentioned", "suppress", "hidden"];
+        for now_entry in ENTRY {
+            for now_a in now_phase {
+                for now_b in now_phase {
+                    conn.execute_batch("DELETE FROM codex_entry_phases WHERE entry_id='x'")?;
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode=?1 WHERE id='x'",
+                        [now_entry],
+                    )?;
+                    for (id, mode) in [("a", now_a), ("b", now_b)] {
+                        if mode != "absent" {
+                            conn.execute(
+                                "INSERT INTO codex_entry_phases(id,entry_id,context_mode_override)
+                                 VALUES(?1,'x',?2)",
+                                rusqlite::params![id, (mode != "none").then_some(mode)],
+                            )?;
+                        }
+                    }
+                    for entry in ENTRY {
+                        for a in PHASE {
+                            // 控えの段階の "absent" は、控えにその段階が無いことを表す。
+                            for b in now_phase {
+                                let value = |mode: &str| {
+                                    if mode == "none" {
+                                        Value::Null
+                                    } else {
+                                        json!(mode)
+                                    }
+                                };
+                                let has = [a, b].map(|mode| mode != "absent");
+                                let phases: Vec<Value> = [("a", a), ("b", b)]
+                                    .into_iter()
+                                    .filter(|(_, mode)| *mode != "absent")
+                                    .map(|(id, mode)| phase(id, value(mode)))
+                                    .collect();
+                                let payload = json!({"originalId":"x", "phases":phases});
+                                let copy = super::super::exposure::reconcile(
+                                    conn, PROJECT, "item", &payload, entry,
+                                )?;
+                                let written = copy.payload.as_ref().unwrap_or(&payload);
+                                let after = ["a", "b"].map(|id| {
+                                    written["phases"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .find(|phase| phase["id"] == id)
+                                        .and_then(|phase| phase["contextModeOverride"].as_str())
+                                        .unwrap_or("none")
+                                        .to_owned()
+                                });
+                                let before = [now_a, now_b];
+                                for order in ORDERS {
+                                    let now = order
+                                        .iter()
+                                        .filter(|&&i| before[i] != "absent")
+                                        .fold(now_entry.to_owned(), |m, &i| step(m, before[i]));
+                                    let restored = order
+                                        .iter()
+                                        .filter(|&&i| has[i])
+                                        .fold(copy.context_mode.to_owned(), |m, &i| {
+                                            step(m, &after[i])
+                                        });
+                                    if rank(&restored) < rank(&now) {
+                                        wider.push(format!(
+                                            "原本 {now_entry} {now_a} {now_b}／控え {entry} {a} {b}／順 {order:?}：{restored} < {now}"
+                                        ));
+                                    }
+                                }
+                                // 原本が除外の指定にした段階の文は、写しでも AI に渡らない。
+                                for (i, now) in before.iter().enumerate() {
+                                    if *now == "hidden"
+                                        && has[i]
+                                        && after[i] != "hidden"
+                                        && copy.context_mode != "hidden"
+                                    {
+                                        wider.push(format!(
+                                            "原本 {now_entry} {now_a} {now_b}／控え {entry} {a} {b}：段階 {i} の文"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    assert!(
+        wider.is_empty(),
+        "{} 件：{:#?}",
+        wider.len(),
+        &wider[..wider.len().min(10)]
+    );
+    Ok(())
+}

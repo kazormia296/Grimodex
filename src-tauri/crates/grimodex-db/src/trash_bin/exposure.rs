@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 
 use super::phases;
 
+/// AI 側の段階の畳み込みの表。製品の phaseResolver.ts との一致は aiPhaseModeFold.test.ts が固定する。
+const FOLD_TABLE: &str =
+    include_str!("../../../../../electron/shared/readDomain/features/codex/aiPhaseModeFold.json");
+
 pub(super) struct Exposure {
     pub context_mode: &'static str,
     /// 段階の設定を下げる時だけ、差し替えた控え。
@@ -194,9 +198,17 @@ fn current_settings(
     Ok(current)
 }
 
+/// 除外の指定の段階は AI 側の畳み込みで飛ばされ、直前の設定が続く。
+fn applied(mode: Option<&'static str>) -> Option<&'static str> {
+    mode.filter(|&mode| mode != "hidden")
+}
+
 /// 段階の順は後から変わるので、指定の無い段階はこの値まで引き継ぎうる。
 fn bound(mode: &'static str, phases: &[Phase]) -> &'static str {
-    phases.iter().filter_map(|p| p.mode).fold(mode, stricter)
+    phases
+        .iter()
+        .filter_map(|p| applied(p.mode))
+        .fold(mode, stricter)
 }
 
 /// 同じ段階：番号が同じか、番号で引けなければ同じ場面の起点。
@@ -225,10 +237,10 @@ fn reconciled_phase(
     let mut required = Vec::new();
     for now in current {
         let found = matching(&now.phases, phase);
-        let own = strictest(found.iter().filter_map(|p| p.mode));
+        let own = strictest(found.iter().filter_map(|p| applied(p.mode)));
         named.extend(own);
         required.push(match own {
-            Some(mode) if found.iter().all(|p| p.mode.is_some()) => mode,
+            Some(mode) if found.iter().all(|p| applied(p.mode).is_some()) => mode,
             _ => bound(now.mode, &now.phases),
         });
     }
@@ -242,31 +254,100 @@ fn reconciled_phase(
     }
 }
 
-/// 控えの段階で表せない原本の指定のうち、写しがそれより渡りやすくなりうるもの。
-fn unexpressed(
+type Pair = (Option<&'static str>, Option<&'static str>);
+
+/// 段階を掛ける位置。起点が無ければ番号で区別する。
+fn position(phase: &Phase) -> (bool, Option<&str>) {
+    match &phase.anchor {
+        Some(anchor) => (true, Some(anchor)),
+        None => (false, phase.id.as_deref()),
+    }
+}
+
+/// 原本と写しで一緒に掛かる段階の組。同じ位置に 1 つずつある時だけ組にし、
+/// ほかは片側だけが掛かりうるものとする。
+fn pairs(current: &[Phase], copy: &[Phase], after: &[Option<&'static str>]) -> Vec<Pair> {
+    let only = |phases: &[Phase], at| phases.iter().filter(|p| position(p) == at).count() == 1;
+    let mut used = vec![false; copy.len()];
+    let mut pairs = Vec::new();
+    for now in current {
+        let at = position(now);
+        let partner = (at.1.is_some() && only(current, at) && only(copy, at))
+            .then(|| copy.iter().position(|p| position(p) == at))
+            .flatten();
+        if let Some(index) = partner {
+            used[index] = true;
+        }
+        pairs.push((now.mode, partner.and_then(|index| after[index])));
+    }
+    pairs.extend(
+        used.iter()
+            .zip(after)
+            .filter(|(used, _)| !**used)
+            .map(|(_, &mode)| (None, mode)),
+    );
+    pairs
+}
+
+struct Fold(Value);
+
+impl Fold {
+    fn load() -> Option<Self> {
+        serde_json::from_str(FOLD_TABLE).ok().map(Self)
+    }
+
+    fn rank(&self, mode: &str) -> Option<usize> {
+        let order = self.0["strictness"].as_array()?;
+        order.iter().position(|known| known == mode)
+    }
+
+    fn step(&self, mode: &str, phase: Option<&str>) -> Option<&'static str> {
+        let next = self.0["step"][mode][phase.unwrap_or("none")].as_str()?;
+        Some(known(Some(next)))
+    }
+
+    /// 段階をどの順・どの組み合わせで掛けても写しが原本より渡りやすくならなければ
+    /// Some(None)、なりうれば Some(その時の原本の最も渡りにくい値)。表で引けなければ None。
+    fn wider(
+        &self,
+        original: &'static str,
+        copy: &'static str,
+        pairs: &[Pair],
+    ) -> Option<Option<&'static str>> {
+        let mut states = vec![(original, copy)];
+        let mut wider = None;
+        let mut at = 0;
+        while let Some(&(now, restored)) = states.get(at) {
+            at += 1;
+            if self.rank(restored)? < self.rank(now)? {
+                wider = Some(wider.map_or(now, |level| stricter(level, now)));
+            }
+            for &(left, right) in pairs {
+                let next = (self.step(now, left)?, self.step(restored, right)?);
+                if !states.contains(&next) {
+                    states.push(next);
+                }
+            }
+        }
+        Some(wider)
+    }
+}
+
+/// 写しが今の設定より渡りやすくなりうる時の、下げる先。確かめられない時は除外。
+fn required_level(
     current: &[Settings],
     recorded: &[Phase],
     after: &[Option<&'static str>],
     entry: &'static str,
 ) -> Option<&'static str> {
-    // 写しのどの位置でも、少なくともこの値より渡りやすくならない。
-    let floor = after.iter().flatten().fold(entry, |floor, &mode| {
-        if stricter(floor, mode) == floor {
-            mode
-        } else {
-            floor
-        }
+    let Some(fold) = Fold::load() else {
+        return Some("hidden");
+    };
+    let levels = current.iter().filter_map(|now| {
+        fold.wider(now.mode, entry, &pairs(&now.phases, recorded, after))
+            .unwrap_or(Some("hidden"))
     });
-    let missed = current.iter().flat_map(|now| &now.phases).filter_map(|c| {
-        let mode = c.mode?;
-        let covered = recorded.iter().zip(after).any(|(r, written)| {
-            let aligned =
-                (r.id.is_some() && r.id == c.id) || (r.anchor.is_some() && r.anchor == c.anchor);
-            aligned && written.is_some_and(|w| stricter(w, mode) == w)
-        });
-        (!covered && stricter(floor, mode) != floor).then_some(mode)
-    });
-    strictest(missed)
+    strictest(levels)
 }
 
 /// 原本の除外の指定が控えの段階で表せない時は true。
@@ -333,12 +414,17 @@ pub(super) fn reconcile(
         })
         .collect();
     let level = (!exclude)
-        .then(|| unexpressed(&current, &recorded, &after, entry))
+        .then(|| required_level(&current, &recorded, &after, entry))
         .flatten();
     if let Some(level) = level {
         entry = stricter(entry, level);
         for mode in after.iter_mut().flatten() {
             *mode = stricter(mode, level);
+        }
+        // 下げても確かめられなければ除外にする。
+        if required_level(&current, &recorded, &after, entry).is_some() {
+            entry = "hidden";
+            after.fill(Some("hidden"));
         }
     }
     // 手動のみ・除外に下がった写しには結ばない。
