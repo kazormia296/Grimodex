@@ -37,6 +37,7 @@ mod commit;
 mod consumer_identity;
 mod contribution_target_state;
 mod cursor_reservation;
+mod d4_identity;
 pub mod declaration_storage;
 mod dependency_edges;
 mod detail_operations;
