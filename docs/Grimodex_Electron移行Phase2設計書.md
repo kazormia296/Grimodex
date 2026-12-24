@@ -294,10 +294,10 @@ html[data-shell="electron"] [data-tauri-drag-region="false"] { -webkit-app-regio
 
 Tauri は renderer 内で `event.preventDefault()` する同期 veto。Electron の `close` は main 側イベントなので、**非同期問い合わせプロトコル**に写像する:
 
-1. main `win.on("close")`: `forceClose[label]` フラグが立っていなければ常に `e.preventDefault()` → `webContents.send("grim:close-requested")` → 1,500ms タイマ開始
-2. preload: 登録済みハンドラ（renderer の `guardInlineAiPending()` は同期関数）を実行し、`ipcRenderer.send("grim:close-reply", { veto })`
-3. main: `veto=false` またはタイマ満了（renderer ハング時の閉じ損ね防止）→ `forceClose=true` にして `win.close()` 再発行
-4. ハンドラ未登録の窓（起動直後など）は即 close
+1. main は `close` を同期的に止め、窓ごとに一つの `requestId` で `request` → `continue` を問い合わせる。固まりを検知済みでも、送れる窓には確認を出す前に `request` を送る。
+2. renderer は `continue` で保存を進める。保存中の `continue` の再照会には preload が応じる。保存後の `control(continue)` で main が `final` を送り、番号・段・破棄の選択が一致し、renderer の最終確認を通った返事だけで `close` を一度発行する（明示的な破棄なら `discard`）。veto は取消。
+3. 1,500ms は返事を待つ期限で、保存の期限ではない。無応答の確認中も同じ段の返事、または保存中の `control(continue)` が先に届けば確認を消して通常の手順を続ける。保存中に固まりを検知し、再照会中でなければ一度探る。中止した確認の結果は使わない。未登録・配送不能なら再開せず、保存して閉じる旨の案内はしない。破棄を選択済みの場合もこの案内はしない。
+4. 確認の操作が先なら「閉じるのをやめる」で取消、「保存を待たずに閉じる」で `force`。発行後の再操作で出る確認では、前者の代わりに「待つ」とし、発行は取り消さない。
 
 `src/lib/windowControls.ts` の `onWindowCloseRequested` は preload の `onCloseRequested(cb)` に接続し、`WindowCloseRequestedEvent.preventDefault()` 呼び出しを `veto=true` に翻訳する。**App.tsx / WindowControls.tsx は無改修**。beforeunload フォールバックも Electron で害なく併存する。
 

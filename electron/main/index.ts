@@ -99,7 +99,7 @@ import { createNarrativeFreshnessScheduler } from "./narrativeFreshness.js";
 import { bootstrapNarrativeMaintenance } from "./narrativeMaintenanceBootstrap.js";
 import {
   createNarrativeMaintenanceQuitFinalizer,
-  runIndependentShutdownCleanups,
+  waitForAllWindowsClosed,
 } from "./narrativeMaintenanceShutdown.js";
 import {
   createUnsavedEditsGuard,
@@ -126,6 +126,7 @@ import {
   defaultUserDataDirectoriesForApp,
 } from "./userData.js";
 import {
+  cancelInstallOnStay,
   createElectronUpdaterManager,
   resolveElectronUpdaterAvailability,
 } from "./updater.js";
@@ -135,6 +136,7 @@ import {
   getWindow,
   panelWindowControl,
   resetWindowTitles,
+  setWindowCloseCancelledListener,
   setWindowTitleLock,
 } from "./windows.js";
 import {
@@ -645,6 +647,7 @@ if (!gotSingleInstanceLock) {
     const updater = createElectronUpdaterManager(broadcastMainEvent, {
       availability: updaterAvailability,
     });
+    setWindowCloseCancelledListener(updater.cancelPendingInstall);
     const mozkeyInstaller = createMozkeyInstallerManager();
     const licenseValidation = createLicenseValidationScheduler(
       backend,
@@ -671,8 +674,52 @@ if (!gotSingleInstanceLock) {
     const mastraAgentLoader = createMastraAgentLoader({
       isOpen: () => mastraAgentTurnOpen,
     });
+    // DR-A3-23 / DR 5-4b-2: the recording of agent runs stays closed until the
+    // author approves enabling it together with the other flags of the release
+    // candidate. Closed, no recorder, egress participant or timer is created
+    // and the shutdown step below does nothing.
+    const AGENT_RUN_RECORDING_ENABLED = false;
+    // A3 の記録の旗と 3-4② がそろってから開ける。
+    const LEGACY_AGENT_APPROVAL_ENABLED = false;
+    // Gate A2's approval waits: one instance, shared by the recording and the
+    // approval wiring. The change sink is plugged in by the wiring; until then
+    // the waits are empty and nothing is reported.
+    const agentApprovalChangedSink: {
+      current?: (change: AgentApprovalRunsChange) => void;
+    } = {};
+    const agentApprovalRuns = createAgentApprovalRuns({
+      onChanged: (change) => agentApprovalChangedSink.current?.(change),
+    });
+    const agentApprovalWaits = createAgentApprovalWaits();
+    agentApprovalChangedSink.current = createAgentApprovalChangedHandler({
+      runs: agentApprovalRuns,
+      waits: agentApprovalWaits,
+      send: sendMainEventToWindow,
+    });
+    const agentApprovalWiring = createAgentApprovalIpcWiring({
+      runs: agentApprovalRuns,
+      waits: agentApprovalWaits,
+      legacyApprovalEnabled: LEGACY_AGENT_APPROVAL_ENABLED,
+    });
+    // The flag is decided here, not inside the factory: closed, the factory is
+    // never called. The modules stay in the bundle (the bundler does not fold
+    // the constant); DR 5-4b-2 records the main.cjs byte count.
+    const agentRunRecording: ProductAgentRunRecording =
+      AGENT_RUN_RECORDING_ENABLED
+        ? createProductAgentRunRecording({
+            backend,
+            profile: profileEgress,
+            approvalRuns: agentApprovalRuns,
+          })
+        : {
+            legacyRunRecording: { enabled: false },
+            shutdown: async () => undefined,
+          };
     const mastraTurnOwner = createMastraTurnOwner({
       open: mastraAgentTurnOpen,
+      ...("recordingState" in agentRunRecording && {
+        runRecording: agentRunRecording,
+      }),
       backend,
       tokenizer: createMainO200kTokenizer(() =>
         resolveMainTokenizerAssetPaths({
@@ -743,47 +790,6 @@ if (!gotSingleInstanceLock) {
         () => vivliostyle.disposeAll(),
       );
     }
-    // DR-A3-23 / DR 5-4b-2: the recording of agent runs stays closed until the
-    // author approves enabling it together with the other flags of the release
-    // candidate. Closed, no recorder, egress participant or timer is created
-    // and the shutdown step below does nothing.
-    const AGENT_RUN_RECORDING_ENABLED = false;
-    // A3 の記録の旗と 3-4② がそろってから開ける。
-    const LEGACY_AGENT_APPROVAL_ENABLED = false;
-    // Gate A2's approval waits: one instance, shared by the recording and the
-    // approval wiring. The change sink is plugged in by the wiring; until then
-    // the waits are empty and nothing is reported.
-    const agentApprovalChangedSink: {
-      current?: (change: AgentApprovalRunsChange) => void;
-    } = {};
-    const agentApprovalRuns = createAgentApprovalRuns({
-      onChanged: (change) => agentApprovalChangedSink.current?.(change),
-    });
-    const agentApprovalWaits = createAgentApprovalWaits();
-    agentApprovalChangedSink.current = createAgentApprovalChangedHandler({
-      runs: agentApprovalRuns,
-      waits: agentApprovalWaits,
-      send: sendMainEventToWindow,
-    });
-    const agentApprovalWiring = createAgentApprovalIpcWiring({
-      runs: agentApprovalRuns,
-      waits: agentApprovalWaits,
-      legacyApprovalEnabled: LEGACY_AGENT_APPROVAL_ENABLED,
-    });
-    // The flag is decided here, not inside the factory: closed, the factory is
-    // never called. The modules stay in the bundle (the bundler does not fold
-    // the constant); DR 5-4b-2 records the main.cjs byte count.
-    const agentRunRecording: ProductAgentRunRecording =
-      AGENT_RUN_RECORDING_ENABLED
-        ? createProductAgentRunRecording({
-            backend,
-            profile: profileEgress,
-            approvalRuns: agentApprovalRuns,
-          })
-        : {
-            legacyRunRecording: { enabled: false },
-            shutdown: async () => undefined,
-          };
     // 閉じている間は、記録の組み立てが返した値をそのまま router へ渡す。
     const { legacyRunRecording: recording, approvalRecorder } =
       agentRunRecording;
@@ -872,20 +878,29 @@ if (!gotSingleInstanceLock) {
     let rendererTeardown: Promise<void> = Promise.resolve();
     // PUB-G #36 (DR-PUBG-36-1): each window reports whether it still holds
     // unsaved edits; a fatal shutdown failure asks before it calls exit(1).
-    const unsavedEditsGuard = createUnsavedEditsGuard({
-      isOwnerAlive: (ownerId) => {
-        const target = webContents.fromId(ownerId);
-        return target !== undefined && !target.isDestroyed();
-      },
-      liveWindowCount: () =>
-        BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
-          .length,
-      confirm: () => showUnsavedFatalExitDialog(dialog),
-      notifyRetained: (ownerId, channel, payload) =>
-        sendMainEventToWindow(ownerId, channel, payload),
-    });
+    const unsavedEditsGuard = cancelInstallOnStay(
+      createUnsavedEditsGuard({
+        isOwnerAlive: (ownerId) => {
+          const target = webContents.fromId(ownerId);
+          return target !== undefined && !target.isDestroyed();
+        },
+        liveWindowCount: () =>
+          BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
+            .length,
+        confirm: () => showUnsavedFatalExitDialog(dialog),
+        notifyRetained: (ownerId, channel, payload) =>
+          sendMainEventToWindow(ownerId, channel, payload),
+      }),
+      updater,
+    );
     const quitFinalizer = createNarrativeMaintenanceQuitFinalizer({
       confirmFatalExit: () => unsavedEditsGuard.confirmBeforeFatalExit(),
+      waitForAllWindowsClosed: async (signal) => {
+        await Promise.all([
+          rendererTeardown,
+          waitForAllWindowsClosed(() => BrowserWindow.getAllWindows(), signal),
+        ]);
+      },
       dispose: async () => {
         // Native shutdown observes Open/Restore through the shared lifecycle
         // owner. Always issue that idempotent request even when the scheduler
@@ -978,23 +993,29 @@ if (!gotSingleInstanceLock) {
           error,
         );
       },
-      complete: () =>
-        runIndependentShutdownCleanups([
-          () => vivliostyle.disposeAll(),
-          () => updater.dispose(),
-          () => licenseValidation.dispose(),
-          // 待ちは短い上限つきで、reject しない（失敗は fatal exit の判断に混ぜない）。
-          () => modelCapability.dispose(),
-          () => narrativeFreshness.dispose(),
-          () => narrativeMaintenanceTriggers?.dispose(),
-          () => narrativeMaintenanceCiHeldFreshnessWriter?.dispose(),
-          () => cliAi.disposeAll(),
-          () => codexApp.dispose(),
-          () => externalMount.disposeAll(),
-          // The same call as dispose's (idempotent), for a quit that reaches here without it.
-          () => mastraTurnOwner.shutdown(),
-        ]),
-      quit: () => app.quit(),
+      complete: {
+        vivliostyle: () => vivliostyle.disposeAll(),
+        licenseValidation: () => licenseValidation.dispose(),
+        // 待ちは短い上限つきで、reject しない（失敗は fatal exit の判断に混ぜない）。
+        modelCapability: () => modelCapability.dispose(),
+        narrativeFreshness: () => narrativeFreshness.dispose(),
+        narrativeMaintenanceTriggers: () =>
+          narrativeMaintenanceTriggers?.dispose(),
+        heldFreshnessWriter: () =>
+          narrativeMaintenanceCiHeldFreshnessWriter?.dispose(),
+        cliAi: () => cliAi.disposeAll(),
+        codexApp: () => codexApp.dispose(),
+        externalMount: () => externalMount.disposeAll(),
+        // The same call as dispose's (idempotent), for a quit that reaches here without it.
+        mastraTurnOwner: () => mastraTurnOwner.shutdown(),
+      },
+      quit: () =>
+        updater.finishQuit({
+          liveWindowCount: () =>
+            BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
+              .length,
+          quit: () => app.quit(),
+        }),
       exit: (code) => {
         console.error(
           "[grimodex-electron] maintenance shutdown could not be proven after bounded retries; exiting fatally",

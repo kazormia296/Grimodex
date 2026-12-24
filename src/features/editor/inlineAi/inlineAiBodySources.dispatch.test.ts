@@ -34,6 +34,10 @@ import type { InlineAiContext } from "./inlineAiTypes";
 import { sendWhenFresh } from "./sendWhenFresh";
 
 vi.mock("@/lib/tauri", { spy: true });
+const getEntry = vi.hoisted(() =>
+  vi.fn(async () => ({ contextMode: "always" })),
+);
+vi.mock("@/features/codex/api", () => ({ getCodexEntry: getEntry }));
 vi.mock("@/features/tree/api", () => ({
   getNode: async (id: string) => ({
     nodeType: id === "note" ? "note" : "scene",
@@ -575,7 +579,7 @@ describe.each(["生成", "比較"])("%s", (path) => {
     ["年表の出来事", { kind: "chronicle-event", id: "event" }],
     ["項目の本体", { ...key, phaseId: null }],
   ] as const)(
-    "Phase でない文書は DB を読み直さずに送る（%s）",
+    "段階のない文書は項目のときだけ公開設定を読み直して送る（%s）",
     async (_, documentKey) => {
       await start(await build(documentKey), documentKey);
       expect(counts()).toMatchObject({
@@ -585,6 +589,9 @@ describe.each(["生成", "比較"])("%s", (path) => {
         listeners: 0,
       });
       expect(phaseApi.getPhase).not.toHaveBeenCalled();
+      expect(getEntry).toHaveBeenCalledTimes(
+        documentKey.kind === "codex" ? 1 : 0,
+      );
     },
   );
 });

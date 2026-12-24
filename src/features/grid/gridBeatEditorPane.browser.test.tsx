@@ -465,12 +465,13 @@ afterEach(async () => {
     proposalRead = undefined;
     write?.release();
     staging().clear();
-    ai().reset();
     discardAllAutoSaves();
     discardAllRegisteredEditorDrafts();
   });
   cleanup();
+  ai().reset();
   await act(async () => {});
+  useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
   // 前の試験の保留（場面ごとの入力状態）と回復の登録を残さない。残すと後の試験が保留のまま始まる。
   _resetGridBeatMutationQueueForTests();
   _resetQuiescenceParticipantsForTests();
@@ -1499,6 +1500,10 @@ it.each(["insert", "replace"] as const)(
   },
 );
 
+function queued(sceneId: string) {
+  return (staging().queue?.[sceneId] ?? []).map((p) => p.stagingId);
+}
+
 function expectUnshown(text = "Seed", saved = doc(text)) {
   expect(starts).not.toHaveBeenCalled();
   expect(ai().status).toBe("idle");
@@ -1512,7 +1517,7 @@ function expectUnshown(text = "Seed", saved = doc(text)) {
 }
 
 it.each(["insert", "replace"] as const)(
-  "中央の専用提案 %s: Grid 入力中は pending に残し、開き直すまで表示しない",
+  "中央の専用提案 %s: Grid 入力中は列に残し、開き直すまで表示しない",
   async (mode) => {
     const center = await open();
     const { input, change, cancel } = await add();
@@ -1520,7 +1525,8 @@ it.each(["insert", "replace"] as const)(
     await requestProposal(mode);
     expect(input.value).toBe("new");
     expect(isGridBeatPending(scene.id)).toBe(true);
-    expect(staging().pending?.stagingId).toBe("p");
+    expect(staging().pending).toBeNull();
+    expect(queued(scene.id)).toEqual(["p"]);
     expectUnshown();
     expect(toast.info).not.toHaveBeenCalledWith(
       i18next.t("inlineAi.gridBeatPending"),
@@ -1529,11 +1535,12 @@ it.each(["insert", "replace"] as const)(
     expect(isGridBeatPending(scene.id)).toBe(false);
     await act(async () => {
       body()!.commands.setTextSelection(2);
-      staging().enqueue({ ...staging().pending! });
+      staging().enqueue({ ...staging().queue[scene.id][0] });
       staging().requestResurface(scene.id);
     });
     expectUnshown();
-    expect(staging().pending?.stagingId).toBe("p");
+    expect(staging().pending).toBeNull();
+    expect(queued(scene.id)).toEqual(["p"]);
     expect(isAutoApplyUnapplied("p")).toBe(false);
     expect(streams).toHaveLength(0);
     center.unmount();
@@ -1606,7 +1613,8 @@ it.each(["入力中", "見送り後に取消"])(
     const read = await holdFinalRead();
     if (order === "見送り後に取消") {
       act(() => staging().enqueue(p));
-      expect(staging().pending).toBe(p);
+      expect(staging().pending).toBeNull();
+      expect(queued(scene.id)).toEqual(["p"]);
       grid.cancel();
     }
     const q = enqueueOtherAppend(other.id);
@@ -1638,6 +1646,7 @@ it("Grid なし: 自動反映の最終照合中に別場面の提案が入る場
     await until(() => ai().stagingId === "p");
     expect(body()?.getText()).toBe("Seed\n\n_");
     expect(staging().pending).toBeNull();
+    expect(queued(other.id)).toEqual(["q"]);
   } finally {
     setAutoApplyUnapplied("p", false);
   }
@@ -1651,7 +1660,8 @@ it("Grid 入力中: 外部提案の通知と、同じ場面の後から届いた
   const r = storeProposal("insert", "r", "2025-12-31T00:00:00.000Z");
   const p = storeProposal("append");
   act(() => staging().enqueue(p));
-  expect(staging().pending).toBe(p);
+  expect(staging().pending).toBeNull();
+  expect(queued(scene.id)).toEqual(["p"]);
   setupAutoAcceptProseConsumer();
   try {
     await act(() =>
@@ -1678,7 +1688,8 @@ it("Grid 入力中: 外部提案の通知と、同じ場面の後から届いた
       ),
     );
     expectUnshown();
-    expect(staging().pending?.stagingId).toBe("r");
+    expect(staging().pending).toBeNull();
+    expect(queued(scene.id)).toEqual(["p", "r"]);
     expect(isAutoApplyUnapplied("p")).toBe(false);
   } finally {
     stopExternalWriteFeed();

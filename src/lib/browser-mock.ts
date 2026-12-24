@@ -1170,6 +1170,7 @@ function browserNarrativeObjectIdentity(
   const fieldByKind: Record<string, string> = {
     project: "projectId",
     scene: "sceneId",
+    "scene-scope": "sceneId",
     "codex-entry": "entryId",
     "codex-relation": "relationId",
     "codex-phase": "phaseId",
@@ -2309,6 +2310,25 @@ export async function createBrowserMock(
   };
   const createBrowserEditorSticky = (args: Record<string, unknown>) => {
     const payload = (args.payload ?? {}) as Record<string, unknown>;
+    let version = 0;
+    if (Object.hasOwn(payload, "previousVersion")) {
+      const previous = payload.previousVersion;
+      if (
+        typeof previous !== "number" ||
+        !Number.isSafeInteger(previous) ||
+        previous < 0
+      ) {
+        throw new Error("Invalid editor sticky previousVersion");
+      }
+      let latest = previous;
+      for (const sticky of editorStickyRows.values()) {
+        latest = Math.max(latest, sticky.version);
+      }
+      if (latest >= Number.MAX_SAFE_INTEGER) {
+        throw new Error("Editor sticky version overflow");
+      }
+      version = latest + 1;
+    }
     const now = new Date().toISOString();
     const row: BrowserEditorStickyRow = {
       id: String(payload.id ?? crypto.randomUUID()),
@@ -2320,7 +2340,7 @@ export async function createBrowserMock(
       inlineOffset: Number(payload.inlineOffset ?? 0),
       blockOffset: Number(payload.blockOffset ?? 0),
       zIndex: Number(payload.zIndex ?? 0),
-      version: 0,
+      version,
       createdAt: now,
       updatedAt: now,
     };
@@ -8161,6 +8181,7 @@ export async function createBrowserMock(
       return handleBrowserCodexDetailMutation(p, operation, identity);
     }
     const now = new Date().toISOString();
+    let version = 1;
     if (operation === "relation.create") {
       db.run(
         `INSERT INTO codex_relations
@@ -8220,6 +8241,11 @@ export async function createBrowserMock(
             `phase anchor '${anchorNodeId}' is not a scene in project '${projectId}'`,
           );
         }
+        version = browserPhaseCreateVersion(
+          projectId,
+          String(p.phaseId),
+          p.version,
+        );
         db.run(
           `INSERT INTO codex_entry_phases
             (id, entry_id, anchor_node_id, label, summary_override,
@@ -8233,7 +8259,7 @@ export async function createBrowserMock(
             nativeNullable(p.summaryOverride) ?? null,
             nativeNullable(p.contentOverride) ?? null,
             nativeNullable(p.contextModeOverride) ?? null,
-            Number(p.version ?? 0),
+            version,
             String(p.createdAt ?? now),
             now,
           ],
@@ -8272,7 +8298,7 @@ export async function createBrowserMock(
       entityId: String(
         p.entryId ?? p.phaseId ?? p.definitionId ?? p.relationId,
       ),
-      version: 1,
+      version,
       changeEventUid: crypto.randomUUID(),
     };
   }
@@ -8734,7 +8760,11 @@ export async function createBrowserMock(
               `phase anchor '${anchorNodeId}' is not a scene in project '${identity.projectId}'`,
             );
           }
-          version = p.version == null ? 0 : Number(p.version);
+          version = browserPhaseCreateVersion(
+            identity.projectId,
+            entityId,
+            p.version,
+          );
           db.run(
             `INSERT INTO codex_entry_phases
               (id, entry_id, anchor_node_id, label, summary_override,
@@ -16733,6 +16763,74 @@ export async function createBrowserMock(
     ];
   }
 
+  function browserRestoreHead(projectId: string, key: Record<string, unknown>) {
+    const row = queryOne(
+      `SELECT COALESCE(h.after_version, e.before_version, 0) AS version
+         FROM narrative_change_object_heads h
+         LEFT JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
+        WHERE h.project_id = ? AND h.object_identity = ?`,
+      [projectId, browserNarrativeObjectIdentity(key)],
+    );
+    return row?.version ?? 0;
+  }
+
+  function browserRecreateVersion(
+    projectId: string,
+    table:
+      | "tree_nodes"
+      | "codex_entry_phases"
+      | "narrative_scene_scope_bindings",
+    key: Record<string, unknown>,
+    requested = 1,
+  ) {
+    const live = queryOne(
+      table === "codex_entry_phases"
+        ? `SELECT COALESCE(MAX(p.version), 0) AS v FROM codex_entry_phases p
+             JOIN codex_entries e ON e.id = p.entry_id
+            WHERE e.project_id = ? AND typeof(p.version) = 'integer'`
+        : `SELECT COALESCE(MAX(version), 0) AS v FROM ${table}
+            WHERE project_id = ? AND typeof(version) = 'integer'`,
+      [projectId],
+    );
+    const journal =
+      table === "tree_nodes" &&
+      queryOne(
+        `SELECT COALESCE(MAX(COALESCE(base_version, 0)), -1) + 1 AS base,
+                COALESCE(MAX(result_version), 0) AS result FROM undo_journal
+          WHERE project_id = ? AND entity_kind IN ('tree_node', 'tree_batch')`,
+        [projectId],
+      );
+    const version =
+      1 +
+      Math.max(
+        requested - 1,
+        Number(browserRestoreHead(projectId, key)),
+        readTimelapseTail(projectId).sequence,
+        Number(live?.v ?? 0),
+        journal ? Number(journal.base) : 0,
+        journal ? Number(journal.result) : 0,
+      );
+    if (!Number.isSafeInteger(version))
+      throw new Error("unsafe restore version");
+    return version;
+  }
+
+  function browserPhaseCreateVersion(
+    projectId: string,
+    phaseId: string,
+    value: unknown,
+  ) {
+    const requested = Number(value ?? 0);
+    return requested > 0
+      ? browserRecreateVersion(
+          projectId,
+          "codex_entry_phases",
+          { kind: "codex-phase", phaseId },
+          requested,
+        )
+      : requested;
+  }
+
   function browserPhaseRestoreVersions(
     projectId: string,
     inserts: BrowserSnapshotInsertPlan[],
@@ -16795,22 +16893,11 @@ export async function createBrowserMock(
           continue;
         }
       }
-      const head = queryOne(
-        `SELECT COALESCE(h.after_version, e.before_version, 0) AS version
-           FROM narrative_change_object_heads h
-           LEFT JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
-          WHERE h.project_id = ? AND h.object_identity = ?`,
-        [
-          projectId,
-          browserNarrativeObjectIdentity({ kind: "codex-phase", phaseId }),
-        ],
-      );
-      const baseline = Math.max(
-        current,
-        captured,
-        head ? checked(head.version) : 0,
-        tail,
-      );
+      const head = browserRestoreHead(projectId, {
+        kind: "codex-phase",
+        phaseId,
+      });
+      const baseline = Math.max(current, captured, checked(head), tail);
       versions.set(phaseId, checked(baseline + 1));
     }
     return { versions, tail };
@@ -26982,11 +27069,29 @@ export async function createBrowserMock(
             `tree node parent '${parentId}' is not a folder in project '${identity.projectId}'`,
           );
         }
+        const replay = identity.origin === "undo" || identity.origin === "redo";
+        let version = replay
+          ? browserRecreateVersion(
+              identity.projectId,
+              "tree_nodes",
+              browserTreeObjectKey({ nodeType }, id),
+            )
+          : 0;
+        if (replay && nodeType === "scene") {
+          version = Math.max(
+            version,
+            browserRecreateVersion(
+              identity.projectId,
+              "narrative_scene_scope_bindings",
+              { kind: "scene-scope", sceneId: id },
+            ),
+          );
+        }
         db.run(
           `INSERT INTO tree_nodes
             (id, project_id, parent_id, node_type, title, sort_order, synopsis,
-             status, source_uri, source_mtime, content, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             status, source_uri, source_mtime, content, created_at, updated_at, version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             id,
             identity.projectId,
@@ -27001,6 +27106,7 @@ export async function createBrowserMock(
             content ?? "{}",
             now,
             now,
+            version,
           ],
         );
         if (db.getRowsModified() !== 1) {
@@ -27008,7 +27114,13 @@ export async function createBrowserMock(
         }
         // 製品の作成と同じく、場面に scope の行（registry と binding）を入れる。Grid の書込みの読みが binding を要る。
         if (nodeType === "scene") {
-          seedSceneScopeBindings(db, identity.projectId, [id], now);
+          seedSceneScopeBindings(
+            db,
+            identity.projectId,
+            [id],
+            now,
+            replay ? version : 1,
+          );
         }
         if (restoreState) {
           restoreBrowserTreeNodeState(id, identity.projectId, restoreState);

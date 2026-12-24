@@ -41,6 +41,7 @@ vi.mock("@/features/project/projectStore", () => ({
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => "project",
   getLoadedProjectId: () => "project",
+  getProjectRevision: () => 0,
 }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: {
@@ -60,6 +61,7 @@ vi.mock("@/store/globalHistoryStore", () => ({
   acquireHistoryReplayHold: m.hold,
   useGlobalHistoryStore: {
     getState: () => ({ isReplaying: false, push: m.push }),
+    subscribe: () => () => undefined,
   },
 }));
 vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
@@ -89,6 +91,7 @@ vi.mock("@/features/snippets/snippetStore", () => ({
   useSnippetStore: { getState: () => ({ loadEntries: m.load }) },
 }));
 vi.mock("@/features/foreshadow/foreshadowStore", () => ({
+  foreshadowReplayVersions: () => undefined,
   useForeshadowStore: { getState: () => ({ load: m.load }) },
 }));
 vi.mock("@/features/chronicle/chronicleStore", () => ({

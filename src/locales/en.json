@@ -4428,7 +4428,8 @@
       "save": "The AI diff could not start because both panes could not be saved."
     },
     "proposalApplyFailed": "Could not apply the proposal. The scene text is unchanged.",
-    "proposalSaveNotConfirmed": "The suggestion wasn't shown because the text couldn't be confirmed as saved.",
+    "proposalSaveNotConfirmed": "This suggestion wasn't shown because the text couldn't be confirmed as saved. It may appear again when you reopen the scene.",
+    "proposalSavePaused": "The text still couldn't be confirmed as saved, so suggestions are paused in this scene. Reopen the scene to resume.",
     "proposalApplyUnknown": "Could not confirm whether the proposal was applied. Select Accept to check again.",
     "proposalApplyConflictRetry": "The scene text changed. It was reloaded and the proposal is shown again.",
     "proposalApplyConflictReplace": "The scene text changed, so the preview was closed. The proposal is still available.",
@@ -5557,7 +5558,7 @@
     "connected": "Connected"
   },
   "aiVisibility": {
-    "unconfirmed": "Grimodex could not confirm what can be shared with the AI, so nothing was sent. Start the generation again from the beginning. If this keeps happening, reopen the project."
+    "unconfirmed": "Grimodex could not confirm what can be shared with the AI, so nothing was sent. Try again. If this keeps happening, reopen the project."
   },
   "aiTree": {
     "scaffoldTitle": "Generate outline with AI",

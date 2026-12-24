@@ -354,6 +354,23 @@ fn stored_object_head(
 /// restore (its project marker, and the Scene Scope rebinding it performs).
 pub(crate) const SNAPSHOT_RESTORE_SOURCE_DOMAIN: &str = "project.snapshot.restore";
 
+pub(crate) fn has_restore_record(conn: &Connection, project: &str) -> anyhow::Result<bool> {
+    let restored = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM narrative_semantic_epochs WHERE project_id=?1 AND reason='restore')
+             OR EXISTS(SELECT 1 FROM narrative_change_transactions t
+                       JOIN narrative_change_events m ON m.project_id=t.project_id AND m.transaction_id=t.id
+                         AND m.canonical_sequence=t.source_change_event_sequence
+                      WHERE t.project_id=?1 AND t.origin='restore' AND t.source_domain='project.snapshot.restore'
+                        AND json_extract(m.object_key_json,'$.kind')='project'
+                        AND json_extract(m.structural_impact_json,'$.event')='project-restored')",
+        [project],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or_default();
+    Ok(restored)
+}
+
 /// The canonical sequence of the project's newest snapshot restore (origin
 /// `restore`, source domain `project.snapshot.restore`, carrying the
 /// `project-restored` marker), or `None` when the project has none.
@@ -424,7 +441,8 @@ fn latest_restore_sequence(
     while let Some(marker) = markers.next()? {
         // 出典の補完だけは、元のイベントから Codex が対象外と分かる復元を飛ばす。
         let payload: Option<String> = marker.get(1)?;
-        if payload.as_deref()
+        if payload
+            .as_deref()
             .and_then(|raw| serde_json::from_str::<RestorePayload>(raw).ok())
             .is_some_and(|p| !p.scopes.is_empty() && !p.scopes.contains(&RestoreScope::Codex))
         {
@@ -2229,7 +2247,10 @@ fn ensure_feed_object_project_scope(
                 params![project_id, rule_id],
                 |row| row.get(0),
             )?;
-            anyhow::ensure!(exists, "Narrative Change Feed rule does not exist in project");
+            anyhow::ensure!(
+                exists,
+                "Narrative Change Feed rule does not exist in project"
+            );
             None
         }
         "identity-correction-application" => {
@@ -4160,6 +4181,10 @@ pub fn event_from_undo_journal_row(
         structural_impact: Some(json!({ "changedPaths": ["/"] })),
     })
 }
+
+#[cfg(test)]
+#[path = "change_feed_restore_fixture_tests.rs"]
+pub(crate) mod restore_fixture_tests;
 
 #[cfg(test)]
 mod tests {

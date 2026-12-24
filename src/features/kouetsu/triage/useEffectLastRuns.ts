@@ -18,7 +18,10 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { listPostEffectRuns } from "@/features/post-effect/api";
-import type { PostEffectType } from "@/features/post-effect/types";
+import type {
+  PostEffectRun,
+  PostEffectType,
+} from "@/features/post-effect/types";
 import { useTreeStore } from "@/features/tree/treeStore";
 
 /**
@@ -45,6 +48,7 @@ export type EffectLastRunMap = Partial<Record<PostEffectType, string>>;
 
 export interface EffectLastRuns {
   lastRuns: EffectLastRunMap;
+  consistencyRuns: PostEffectRun[];
   refresh: () => void;
   loading: boolean;
 }
@@ -52,6 +56,7 @@ export interface EffectLastRuns {
 export function useEffectLastRuns(): EffectLastRuns {
   const projectId = useTreeStore((s) => s.projectId);
   const [lastRuns, setLastRuns] = useState<EffectLastRunMap>({});
+  const [consistencyRuns, setConsistencyRuns] = useState<PostEffectRun[]>([]);
   const [loading, setLoading] = useState(false);
   // refresh() でインクリメントして effect を再発火させる。
   const [nonce, setNonce] = useState(0);
@@ -71,19 +76,26 @@ export function useEffectLastRuns(): EffectLastRuns {
           const done = runs.find(
             (r) => r.status === "completed" && r.completedAt != null,
           );
-          return [effectType, done?.completedAt ?? undefined] as const;
+          return [effectType, done?.completedAt ?? undefined, runs] as const;
         } catch {
           // 失敗した effect は undefined のまま（他 effect の結果は活かす）。
-          return [effectType, undefined] as const;
+          return [effectType, undefined, []] as const;
         }
       }),
     ).then((entries) => {
       if (cancelled) return;
       const next: EffectLastRunMap = {};
-      for (const [effectType, completedAt] of entries) {
+      const consistency: PostEffectRun[] = [];
+      for (const [effectType, completedAt, runs] of entries) {
         if (completedAt !== undefined) next[effectType] = completedAt;
+        if (
+          effectType === "consistency" ||
+          effectType === "intra_scene_consistency"
+        )
+          consistency.push(...runs);
       }
       setLastRuns(next);
+      setConsistencyRuns(consistency);
       setLoading(false);
     });
     return () => {
@@ -93,5 +105,5 @@ export function useEffectLastRuns(): EffectLastRuns {
 
   const refresh = useCallback(() => setNonce((n) => n + 1), []);
 
-  return { lastRuns, refresh, loading };
+  return { lastRuns, consistencyRuns, refresh, loading };
 }

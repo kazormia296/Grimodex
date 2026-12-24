@@ -33,6 +33,7 @@ export interface CodexDenseHit {
 }
 
 export interface CodexHybridResult {
+  summaryUnreadable?: true;
   id: string;
   name: string;
   type: string;

@@ -12,6 +12,7 @@ import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedErro
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import {
+  foreshadowReplayVersions,
   reloadForeshadowsAfterCommit,
   useForeshadowStore,
 } from "@/features/foreshadow/foreshadowStore";
@@ -19,10 +20,13 @@ import {
   createCanonicalWriteContext,
   type CanonicalWriteAuthorityOptions,
 } from "@/features/native-writes/writeContext";
-import { pushCommittedWriteHistory } from "./committedWriteHistory";
+import {
+  discardCommittedWriteHistory,
+  pushCommittedWriteHistory,
+} from "./committedWriteHistory";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 import { getForeshadow } from "@/features/foreshadow/api";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import type { HistoryCommand } from "@/store/globalHistoryStore";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -103,35 +107,17 @@ type ForeshadowUpdateResult =
       Partial<Pick<ForeshadowRow, "title" | "payoffConfirmed" | "abandoned">> &
       Pick<AgentWriteResult, "version" | "changeEventUid">);
 
-async function registerForeshadowHistory(
+/**
+ * AI の書込みの段を、応答の直後に積む（読みより前）。読みの間に手で変えられても、AI の段は
+ * 手の段より前に載る。移動以外の再生中と同じ操作の重複では積まない（移動の再生中は保留する。積んだか保留した段があれば返す）。
+ */
+function recordForeshadowHistory(
   tool: ForeshadowWriteTool,
   projectId: string,
   entityId: string,
   journalId: string,
-  scope?: MutationAuthority,
-): Promise<ForeshadowRow | undefined> {
-  let item: ForeshadowRow | undefined;
-  if (scope) {
-    const replaying = useGlobalHistoryStore.getState().isReplaying;
-    if (!isCurrentMutationAuthority(scope)) return;
-    try {
-      const row = await getForeshadow(entityId);
-      if (row?.projectId !== projectId) return;
-      item = row;
-    } catch {
-      // 読みの失敗時も確定した記録を使う。
-    }
-    if (!isCurrentMutationAuthority(scope)) return;
-    if (replaying) return item;
-  } else {
-    item = useForeshadowStore
-      .getState()
-      .items.find((i) => i.id === entityId && i.projectId === projectId);
-    if (!item) {
-      throw new Error(`Foreshadow ${entityId} not found after reload`);
-    }
-  }
-  pushCommittedWriteHistory(
+): HistoryCommand | undefined {
+  return pushCommittedWriteHistory(
     projectId,
     {
       kind: "foreshadow",
@@ -144,7 +130,53 @@ async function registerForeshadowHistory(
       entityId,
     },
     (isCurrent) => reloadForeshadowsAfterCommit(projectId, isCurrent, false),
+    undefined,
+    // 作成の段も、やり直しが書いた版を覚えへつなぐ（取り消しは行を消すだけで版を書かない）。
+    foreshadowReplayVersions(projectId, entityId),
   );
+}
+
+/** 作成・更新の応答の直後に積む。権限が今も有効な時だけ積む。 */
+function recordAgentForeshadowHistory(
+  tool: ForeshadowWriteTool,
+  projectId: string,
+  entityId: string,
+  journalId: string,
+  scope: MutationAuthority,
+): HistoryCommand | undefined {
+  if (!isCurrentMutationAuthority(scope)) return undefined;
+  return recordForeshadowHistory(tool, projectId, entityId, journalId);
+}
+
+/**
+ * 読み直した行で、積んだ段を確かめる。行が無い・別の作品・権限が失われた時は、積んだ段だけを
+ * 外す。読みが失敗した時は確定した記録を残し、返り値は呼び出し側が入力と確定 ID だけで組む。
+ */
+async function confirmAgentForeshadowHistory(
+  recorded: HistoryCommand | undefined,
+  projectId: string,
+  entityId: string,
+  scope: MutationAuthority,
+): Promise<ForeshadowRow | undefined> {
+  if (!isCurrentMutationAuthority(scope)) {
+    discardCommittedWriteHistory(recorded);
+    return undefined;
+  }
+  let item: ForeshadowRow | undefined;
+  try {
+    const row = await getForeshadow(entityId);
+    if (row?.projectId !== projectId) {
+      discardCommittedWriteHistory(recorded);
+      return undefined;
+    }
+    item = row;
+  } catch {
+    // 読みの失敗時も確定した記録は残す。
+  }
+  if (!isCurrentMutationAuthority(scope)) {
+    discardCommittedWriteHistory(recorded);
+    return undefined;
+  }
   return item;
 }
 
@@ -156,9 +188,25 @@ export async function projectMastraForeshadowWrite(
   isCurrent: () => boolean,
 ): Promise<void> {
   if (!isCurrent()) return;
+  // 応答の直後に積む（読みより前）。読みの間に手で変えられても、AI の段は手の段より前に載る。
+  const recorded = recordForeshadowHistory(
+    tool,
+    projectId,
+    entityId,
+    journalId,
+  );
   await reloadForeshadowsAfterCommit(projectId, isCurrent);
-  if (!isCurrent()) return;
-  await registerForeshadowHistory(tool, projectId, entityId, journalId);
+  if (!isCurrent()) {
+    discardCommittedWriteHistory(recorded);
+    return;
+  }
+  const item = useForeshadowStore
+    .getState()
+    .items.find((i) => i.id === entityId && i.projectId === projectId);
+  if (!item) {
+    discardCommittedWriteHistory(recorded);
+    throw new Error(`Foreshadow ${entityId} not found after reload`);
+  }
 }
 
 const TURN_STOPPED = Symbol("turn-stopped");
@@ -240,12 +288,19 @@ export async function agentCreateForeshadow(
   );
   if (result === TURN_STOPPED) throw guard!.failure();
 
-  await useForeshadowStore.getState().load(projectId);
-  const item = await registerForeshadowHistory(
+  // 応答の直後に段を積み、読みの後に行を確かめる。読みの間の手の変更は AI の段の後に載る。
+  const recorded = recordAgentForeshadowHistory(
     "create_foreshadow",
     projectId,
     result.entityId,
     result.undoJournalId,
+    scope,
+  );
+  await useForeshadowStore.getState().load(projectId);
+  const item = await confirmAgentForeshadowHistory(
+    recorded,
+    projectId,
+    result.entityId,
     scope,
   );
   return (
@@ -329,12 +384,19 @@ export async function agentUpdateForeshadow(
   );
   if (result === TURN_STOPPED) throw guard!.failure();
 
-  await useForeshadowStore.getState().load(projectId);
-  const item = await registerForeshadowHistory(
+  // 応答の直後に段を積み、読みの後に行を確かめる。読みの間の手の変更は AI の段の後に載る。
+  const recorded = recordAgentForeshadowHistory(
     "update_foreshadow",
     projectId,
     result.entityId,
     result.undoJournalId,
+    scope,
+  );
+  await useForeshadowStore.getState().load(projectId);
+  const item = await confirmAgentForeshadowHistory(
+    recorded,
+    projectId,
+    result.entityId,
     scope,
   );
   // 読み直しが得られなければ、入力に含めた欄と書込みの応答だけで返す。
