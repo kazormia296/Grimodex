@@ -95,4 +95,20 @@ describe("useRequestedEditorFocus", () => {
     );
     expect(focus).toHaveBeenCalledOnce();
   });
+  it("読み込みの前後で失われず、一度受けた要求は二度使わない", async () => {
+    const focus = vi.fn();
+    const frame = () => new Promise(requestAnimationFrame);
+    const { rerender } = render(<Harness ready={false} focus={focus} />);
+    useEditorSessionStore.getState().requestEditorFocus(1);
+    rerender(<Harness ready focus={focus} />);
+    await frame();
+    expect(focus).toHaveBeenCalledOnce();
+
+    rerender(<Harness ready={false} focus={focus} />);
+    rerender(<Harness ready focus={focus} />);
+    await frame();
+    render(<Harness ready focus={focus} />);
+    await frame();
+    expect(focus).toHaveBeenCalledOnce();
+  });
 });
