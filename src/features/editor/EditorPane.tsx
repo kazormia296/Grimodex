@@ -144,6 +144,8 @@ import {
 } from "@/features/editor/document/saveErrors";
 import { useEditorPaneSave } from "./useEditorPaneSave";
 import { useEditorPaneTipTap } from "./useEditorPaneTipTap";
+import { useEditorPanePhaseCopy } from "./useEditorPanePhaseCopy";
+import { phaseStructureKey, pendingPhaseCopy } from "./phaseBodyCopy";
 import {
   useEditorPaneDocumentLoad,
   type EditorCursorState,
@@ -312,19 +314,7 @@ export function EditorPane({
   const codexPhases = usePhaseStore((s) =>
     isCodexMode ? (s.phasesByEntry[nodeId] ?? null) : null,
   );
-  // Content/summary edits do not require a full editor reload, but structural
-  // changes can change the active write target at the same scene. Keep the
-  // dependency narrow so create/delete/re-anchor reruns resolution without an
-  // autosave feedback loop on every phase body update.
-  const codexPhaseStructureKey =
-    codexPhases === null
-      ? "unloaded"
-      : codexPhases
-          .map(
-            (phase) =>
-              `${phase.id}\u0000${phase.anchorNodeId ?? ""}\u0000${phase.createdAt}`,
-          )
-          .join("\u0001");
+  const codexPhaseStructureKey = phaseStructureKey(codexPhases);
   const phaseResolutionSceneId = useTreeStore((s) =>
     isCodexMode ? s.activeSceneId : null,
   );
@@ -709,7 +699,16 @@ export function EditorPane({
     documentLeaseKey,
     loadedFenceProjectId,
   );
-  const editorWritable = inputProjectionReady && !editorReadOnly;
+  const phaseCopyNotice = useEditorPanePhaseCopy(
+    editor,
+    editorReadOnly || readOnly ? null : documentLeaseKey,
+    isDocumentCurrent,
+    editorInstanceIdRef.current,
+    documentSession,
+    schedule,
+  );
+  const copyLocked = pendingPhaseCopy(documentLeaseKey);
+  const editorWritable = inputProjectionReady && !editorReadOnly && !copyLocked;
   editorWritableRef.current = editorWritable;
   /** Editor handle safe for PM view access (plugins, dom listeners, dispatch). */
   const mountedEditor =
@@ -1785,6 +1784,7 @@ export function EditorPane({
           isLockedByPeerDiff={isLockedByPeerDiff}
           onReloadExternalEdit={handleReloadExternalEdit}
         />
+        {phaseCopyNotice}
         <EditorPaneViewport
           isPanelVisible={!phoneWorkspace && isPanelVisible}
           sceneMetaPanelWidth={sceneMetaPanelWidth}

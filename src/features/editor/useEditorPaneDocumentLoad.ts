@@ -31,6 +31,12 @@ import {
   targetFromTab,
 } from "@/features/editor/document/loadEditorDocument";
 import { recordLoadedPhaseBodySource } from "./inlineAi/inlineAiPhaseBody";
+import { pendingPhaseCopy, phaseBodyCopy } from "./phaseBodyCopy";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import {
+  findEffectiveOverridePhase,
+  resolveApplicablePhases,
+} from "@/features/codex/context/resolveApplicablePhases";
 import {
   applySceneSidecars,
   loadSceneSidecars,
@@ -109,7 +115,11 @@ export interface EditorCursorState {
 interface EditorPaneDocumentLoadOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "sceneBodyBaselineRef" | "setDirtyRef" | "setLoadedPhaseId"
+    | "mutationGate"
+    | "sceneBodyBaselineRef"
+    | "isDirtyRef"
+    | "setDirtyRef"
+    | "setLoadedPhaseId"
   >;
   editor: TiptapEditor | null;
   nodeId: string;
@@ -220,6 +230,51 @@ export function useEditorPaneDocumentLoad({
   const [failure, setFailure] = useState<DocumentLoadFailure | null>(null);
   // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
   const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
+  // 入力前は祖先の上書きの変化にも追従する。入力後の本文は下書きが持つ。
+  useEffect(() => {
+    if (!isCodexMode) return;
+    return usePhaseStore.subscribe((next, previous) => {
+      const key = loadedDocumentKeyRef.current;
+      if (key?.kind !== "codex" || !key.phaseId) return;
+      const rows = next.phasesByEntry[key.id];
+      const prior = previous.phasesByEntry[key.id];
+      if (rows === prior) return;
+      const from = prior?.find((p) => p.id === key.phaseId);
+      const to = rows?.find((p) => p.id === key.phaseId);
+      if (!from || !to) return;
+      if (to.contentOverride !== null) {
+        if (
+          pendingPhaseCopy(key) &&
+          to.contentOverride !== from.contentOverride
+        )
+          setSaveFinishedNonce((n) => n + 1);
+        return;
+      }
+      if (from.contentOverride === null) {
+        if (documentSession.isDirtyRef.current) return;
+        const source = (phases: typeof rows) =>
+          findEffectiveOverridePhase(
+            resolveApplicablePhases({
+              phases,
+              index: next.sceneTimeIndex,
+              mode: next.resolutionMode,
+              anchor: { kind: "phase", phaseId: to.id },
+            }),
+            "contentOverride",
+          );
+        const before = source(prior);
+        const after = source(rows);
+        if (
+          before?.id === after?.id &&
+          before?.contentOverride === after?.contentOverride &&
+          (before?.contextModeOverride === "hidden") ===
+            (after?.contextModeOverride === "hidden")
+        )
+          return;
+      }
+      setSaveFinishedNonce((n) => n + 1);
+    });
+  }, [isCodexMode, loadedDocumentKeyRef, documentSession.isDirtyRef]);
   const shownRef = useRef<{ editor: TiptapEditor; key: DocumentKey } | null>(
     null,
   );
@@ -621,7 +676,23 @@ export function useEditorPaneDocumentLoad({
           // suppresses dirty/autosave, making those keystrokes losable.
           if (isLoadStale()) return;
           const version = loadedBinding.loadedVersion;
+          if (!draft && loaded.needsPhaseCopyChoice) {
+            phaseBodyCopy.set(nextDocumentKey, {});
+          }
           if (draft) {
+            const pauseDraft = () =>
+              resolveRetiringEditorSave(
+                nextDocumentKey,
+                draft.instanceId,
+                true,
+              );
+            const requirePhaseCopyChoice = () => {
+              if (draft.base.phaseCopyChoice) return;
+              draft.base.phaseCopyChoice = "pending";
+              pauseDraft();
+            };
+            if (draft.base.phaseCopyChoice === "pending") pauseDraft();
+            else if (loaded.needsPhaseCopyChoice) requirePhaseCopyChoice();
             const { chooseDraft, restoreDraftBody } =
               await import("./retainedEditorDraft");
             if (isLoadStale()) return;
@@ -657,8 +728,31 @@ export function useEditorPaneDocumentLoad({
               // 押した後に基点が変わっていたら、黙って保存済みを開かず、選ぶ画面を出し直す。
               return retryLoad();
             }
+            // 回答待ちの間は表示中の文書の監視がない。読んだ本文の出所で公開設定を確かめ直す。
+            const sourceId = loaded.codexContentSourcePhaseId;
+            if (
+              loadedBinding.kind === "codex" &&
+              loadedBinding.phaseId &&
+              sourceId &&
+              sourceId !== loadedBinding.phaseId
+            ) {
+              const source = usePhaseStore
+                .getState()
+                .phasesByEntry[nodeId]?.find((phase) => phase.id === sourceId);
+              if (!source) return retryLoad();
+              if (source.contextModeOverride === "hidden") {
+                phaseBodyCopy.set(nextDocumentKey, {});
+                requirePhaseCopyChoice();
+              }
+            }
             if (restore) {
-              loadedBinding = mutationGate.runProgrammatic(() =>
+              const savedBody =
+                loadedBinding.kind === "codex" &&
+                loadedBinding.phaseId !== null &&
+                loaded.codexContentSourcePhaseId === loadedBinding.phaseId
+                  ? editor!.state.doc
+                  : undefined;
+              const restored = mutationGate.runProgrammatic(() =>
                 restoreDraftBody(
                   editor!,
                   loadedBinding,
@@ -667,12 +761,21 @@ export function useEditorPaneDocumentLoad({
                   beatLoad ? useUnplacedBeatsStore.getState() : null,
                 ),
               );
+              // 写すまでは退避元が下書きを持つ。表示だけを戻し、保存の対象にはしない。
+              if (draft.base.phaseCopyChoice === "pending") {
+                phaseBodyCopy.set(nextDocumentKey, {
+                  draft,
+                  restored,
+                  savedBody,
+                });
+              } else {
+                loadedBinding = restored;
+                if (draft.base.phaseCopyChoice === "chosen") {
+                  phaseBodyCopy.set(nextDocumentKey, "chosen");
+                }
+              }
             } else {
-              resolveRetiringEditorSave(
-                nextDocumentKey,
-                draft.instanceId,
-                true,
-              );
+              pauseDraft();
               useExternalWriteStore.getState().shiftConflict(nextDocumentKey);
             }
             setFailure(null);

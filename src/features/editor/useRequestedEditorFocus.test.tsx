@@ -47,6 +47,8 @@ describe("useRequestedEditorFocus", () => {
     render(<Harness ready focus={focus} />);
 
     useEditorSessionStore.getState().requestEditorFocus(1);
+    expect(useEditorSessionStore.getState().focusRequests[1]).toBe(false);
+    expect(focus).not.toHaveBeenCalled();
 
     await new Promise<void>((resolve) =>
       requestAnimationFrame(() => resolve()),
