@@ -137,6 +137,16 @@ export interface CaptureSceneOpts {
   stickies?: readonly EditorSticky[];
 }
 
+export function unplacedBeatCount(doc: unknown): number | null {
+  if (typeof doc !== "string") return null;
+  try {
+    const beats: unknown = JSON.parse(doc);
+    return Array.isArray(beats) ? beats.length : null;
+  } catch {
+    return null;
+  }
+}
+
 export function captureSceneDeletion(opts: CaptureSceneOpts): void {
   const { projectId, node, content, beats, folderHintName, tempId } = opts;
 
@@ -146,10 +156,8 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
 
   const bodyText = extractPlainText(content);
   const kept = stickyField(opts.stickies);
-  // 本文が空のシーンは保存しない (デフォルト名の Scene が量産削除されるノイズ防止)。
-  // タイトルはデフォルト名で常に埋まっているため判定に含めない。
-  // 付箋があれば、本文が空でも保存する (付箋ごと戻せるように)。
-  if (allBlank(bodyText) && !kept.stickies) return;
+  // タイトルには既定名が入るため、本文・付箋・未配置ビートで判定する。
+  if (allBlank(bodyText) && !kept.stickies && !unplacedBeatCount(beats)) return;
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
   const previewText = truncate(node.title || bodyPreview, PREVIEW_TEXT_MAX);
 
