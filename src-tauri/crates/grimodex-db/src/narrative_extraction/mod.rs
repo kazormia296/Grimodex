@@ -169,9 +169,11 @@ pub(crate) use scene_scope::{
     ensure_character_snapshot_restore_allowed_in_tx,
     invalidate_character_references_with_events_in_tx, scene_ids_with_pov_character_in_tx,
 };
+#[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+pub use scene_scope::temporal_read_race_for_test;
 pub use scene_scope::{
-    read_narrative_scene_scope, update_narrative_scene_scope,
-    update_narrative_scene_scope_registry, NarrativeSceneScopeReadV1,
+    read_chronicle_temporal_inputs, read_narrative_scene_scope, update_narrative_scene_scope,
+    update_narrative_scene_scope_registry, ChronicleTemporalInputsV1, NarrativeSceneScopeReadV1,
     NarrativeSceneScopeRegistryUpdatePayload, NarrativeSceneScopeUpdatePayload,
     NarrativeSceneScopeUpdateV1,
 };
