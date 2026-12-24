@@ -1877,13 +1877,13 @@ async function prepareWithRelationPath(
   }
   const state = useRelationPathAttachmentStore.getState();
   if (resend && (pending || unsettled())) {
-    if (token !== undefined) state.reject(token, "unavailable", true);
-    throw new RelationPathSendError();
+    const notified = token !== undefined && state.rejectPendingExclusion(token);
+    throw new RelationPathSendError(notified);
   }
   // 入れ替えでは今回の印を保つ。明示的な取り消しや読込中の除外は古い確認より優先する。
   if (
     resend &&
-    check.kind !== "unavailable" &&
+    (state.removedRetryToken === token || check.kind !== "unavailable") &&
     (check.kind !== "ok" ||
       state.preparationToken !== token ||
       generations?.some(

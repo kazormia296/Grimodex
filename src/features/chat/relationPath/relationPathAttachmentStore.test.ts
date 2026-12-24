@@ -62,6 +62,19 @@ it("再送で外した道は受付時にだけ知らせ、次の再試行に引�
   expect(state().notices).toEqual([]);
 });
 
+it("再確認中に外した道の確認不能・受付・終了は後の選択に触れない", () => {
+  const token = state().begin(first.id)!;
+  state().startRetryCheck(token);
+  state().remove(first.id);
+  state().reject(token, "unavailable", true);
+  expect(state().notices).toEqual([]);
+  state().offer(second);
+  state().record(token, "resendDropped");
+  state().accept(token);
+  state().finish(token);
+  expect(state()).toMatchObject({ attachment: second, notices: [] });
+});
+
 it("添えなかった記録は次の開始で空にし、受付では外さない", () => {
   const token = state().begin(first.id)!;
   state().record(token, "webSearch");

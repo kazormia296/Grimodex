@@ -446,6 +446,24 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
     expect(attachments.getState().acceptedId).toBeNull();
     return send;
   }
+  it("会話未定の道を外して送信を見送ると、受付せず入力欄に本文を一つだけ残す", async () => {
+    const send = setup(transport);
+    attach(unbound);
+    render(<ChatPanel />);
+    type(A);
+    await sendClick();
+    expect(attachments.getState()).toMatchObject({
+      attachment: null,
+      preparingId: null,
+      notices: [9, 11],
+    });
+    expect(accepted).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(editor().getText()).toBe(A);
+    expect(state().messages).toEqual(history);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(state().error).toBeNull();
+  });
   it("未定の会話で受付前の429になった道を作成先に再送する", async () => {
     const create = withoutSession();
     const send = await limitBeforeAcceptance(unbound);
@@ -539,19 +557,24 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       );
       expect(attachments.getState().notices).toEqual([]);
     });
-    it.each(["外す", "AI から除外", "入れ替え"])(
+    it.each(["外す", "外す（確認不能）", "AI から除外", "入れ替え"])(
       "再確認の待ちで%s：取り消しと除外を反映し、新しい道は次回に残す",
       async (operation) => {
         const send = await waitForRetry();
         const pending = gate();
         vi.mocked(paths.checkRelationPathForChat).mockReturnValueOnce(
-          pending.promise.then(() => ok),
+          pending.promise.then(() =>
+            operation === "外す（確認不能）"
+              ? { kind: "unavailable" as const }
+              : ok,
+          ),
         );
         await advance();
         const store = attachments.getState();
         expect(store.preparingId).toBe(path.id);
+        expect(store.checkingRetry).toBe(true);
         expect(send).toHaveBeenCalledTimes(before ? 0 : 1);
-        if (operation === "外す") store.remove(path.id);
+        if (operation.startsWith("外す")) store.remove(path.id);
         if (operation === "入れ替え") store.offer(other);
         // 項目を読んだ後、確認が戻る前に除外の保存が完了する。
         if (operation === "AI から除外")
@@ -563,6 +586,9 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
         expect(request).toContain(A);
         expect(request.includes(path.shownText)).toBe(operation === "入れ替え");
         expect(request).not.toContain(other.shownText);
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(state().error).toBeNull();
+        expect(restore).not.toHaveBeenCalled();
         expect(attachments.getState()).toMatchObject({
           attachment: operation === "入れ替え" ? other : null,
           preparingId: null,
@@ -617,6 +643,29 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
         notices: [10, 11],
       });
     });
+    it.each([false, true])(
+      "除外を保存中なら送らず、一般のエラーではなく10と11を知らせる（道を外す %s）",
+      async (remove) => {
+        const send = await waitForRetry();
+        vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+          async () => {
+            restores.push(beginEntryExclusion(path.entryIds[0]));
+            if (remove) attachments.getState().remove(path.id);
+            return ok;
+          },
+        );
+        await advance();
+        expect(send).toHaveBeenCalledTimes(before ? 0 : 1);
+        expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+        expect(attachments.getState()).toMatchObject({
+          attachment: before && !remove ? path : null,
+          preparingId: null,
+          notices: [10, 11],
+        });
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(state().error).toBeNull();
+      },
+    );
     it.each(["外す", "入れ替え", "そのまま"])(
       "待ちで%s：再送開始時に同じ道だけを使う",
       async (operation) => {

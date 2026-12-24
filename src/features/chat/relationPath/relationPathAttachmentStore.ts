@@ -34,6 +34,7 @@ interface State {
   preparingId: string | null;
   checkingRetry: boolean;
   preparationToken: number | null;
+  removedRetryToken: number | null;
   includedToken: number | null;
   createdSessionId: string | null;
   pendingTarget: Target | null;
@@ -53,6 +54,7 @@ interface State {
   record(token: number, outcome: Outcome): void;
   accept(token: number): void;
   reject(token: number, reason: Rejection, resend?: boolean): void;
+  rejectPendingExclusion(token: number): boolean;
   syncTarget(target: Target): void;
 }
 
@@ -70,6 +72,7 @@ const empty = {
   preparingId: null,
   checkingRetry: false,
   preparationToken: null,
+  removedRetryToken: null,
   includedToken: null,
   createdSessionId: null,
   pendingTarget: null,
@@ -91,7 +94,12 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     result?: Pick<State, "outcome" | "notices">,
   ) => {
     const { preparationToken, target, pendingTarget } = get();
-    if (preparationToken !== token) return;
+    if (preparationToken !== token) {
+      const { removedRetryToken, attachment } = get();
+      if (removedRetryToken !== token) return;
+      if (attachment) return set({ removedRetryToken: null });
+      if (!result) return set(empty);
+    }
     if (
       pendingTarget &&
       target &&
@@ -103,11 +111,14 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
         preparingId: null,
         checkingRetry: false,
         preparationToken: null,
+        removedRetryToken: null,
         includedToken: null,
         pendingTarget: null,
         ...result,
       });
   };
+  const rejectRetry = (token: number) =>
+    finish(token, { outcome: null, notices: [10, 11] });
   return {
     ...empty,
     offer: (attachment) =>
@@ -126,11 +137,17 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
         (state.attachment?.id ?? state.acceptedId) !== id
       )
         return;
-      set(
-        state.preparingId && state.preparingId !== id
-          ? { attachment: null, target: null, notices: [] }
-          : empty,
-      );
+      if (state.preparingId === id) {
+        // 道の受付権は捨て、再確認が戻るまで明示的に外した印だけを区別する。
+        set({
+          ...empty,
+          removedRetryToken: state.preparationToken,
+          target: state.target,
+          pendingTarget: state.pendingTarget,
+        });
+      } else if (state.preparingId)
+        set({ attachment: null, target: null, notices: [] });
+      else set(empty);
     },
     begin: (id, acceptedRetry) => {
       const { attachment, acceptedId } = get();
@@ -140,6 +157,7 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
         preparingId: id,
         checkingRetry: false,
         preparationToken: token,
+        removedRetryToken: null,
         includedToken: null,
         createdSessionId: null,
         outcome: null,
@@ -192,10 +210,18 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
           notices: noticesByOutcome.resendDropped,
         });
     },
+    rejectPendingExclusion: (token) => {
+      // 道を外しても、除外の保存中は本文の送信自体を見送る。
+      const { attachment, removedRetryToken } = get();
+      if (!matches(token) && (removedRetryToken !== token || attachment))
+        return false;
+      rejectRetry(token);
+      return true;
+    },
     reject: (token, reason, resend) => {
       if (!matches(token)) return;
       const { attachment } = get();
-      if (resend) finish(token, { outcome: null, notices: [10, 11] });
+      if (resend) rejectRetry(token);
       else if (typeof reason !== "string" && attachment) {
         const { shownText, shownDecisions } = reason;
         set({
