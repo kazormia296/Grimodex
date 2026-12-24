@@ -4,7 +4,11 @@ import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { compareInstantValues } from "@/lib/time";
 import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
-import { getProjectSetting, setProjectSetting } from "@/features/settings/api";
+import {
+  getProjectSetting,
+  recordProjectSettingChange,
+  setProjectSetting,
+} from "@/features/settings/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import {
   createNode,
@@ -1084,45 +1088,42 @@ async function detachMount(
   { projectId, workspaceOpenRevision, isCurrent }: CapturedMountAuthority,
 ): Promise<void> {
   assertMountAuthorityCurrent(isCurrent);
-  await mountApi.unregisterMount(rootId);
-  assertMountAuthorityCurrent(isCurrent);
-  const detached: TreeNodeLite[] = [];
+  const marker = nodes.find(
+    (node) =>
+      node.nodeType === "folder" &&
+      node.sourceUri === buildMountFolderUri(rootId),
+  );
+  if (!marker) throw new Error("Mount folder not found");
+  let failure: { error: unknown; value: string | null } | undefined;
   try {
-    for (const node of nodes) {
-      await updateNode(node.id, {
-        sourceUri: null,
-        sourceMtime: null,
-        archivedAt: null,
-      });
-      assertMountAuthorityCurrent(isCurrent);
-      detached.push(node);
-    }
-    const roots = await loadRootsFromSettings(projectId);
+    await mountApi.unregisterMount(rootId);
     assertMountAuthorityCurrent(isCurrent);
-    await saveRootsToSettings(
-      roots.filter((r) => r.id !== rootId),
-      projectId,
-    );
+    const result = await updateNode(marker.id, {
+      sourceUri: null,
+      sourceMtime: null,
+      archivedAt: null,
+    });
+    if (!result) throw new Error("Mount folder not found");
   } catch (error) {
-    // 型付きの書込みは一行ずつ。処理中のエラーでは、確定した行の紐付けを復元する。
     assertMountAuthorityCurrent(isCurrent);
-    const root = useExternalRootStore
-      .getState()
-      .roots.find((r) => r.id === rootId);
+    // 確定後に応答だけ受け取れない場合もある。再登録の判断には永続設定を使う。
     try {
-      for (const node of detached.reverse()) {
-        assertMountAuthorityCurrent(isCurrent);
-        const { sourceUri, sourceMtime, archivedAt } = node;
-        await updateNode(node.id, { sourceUri, sourceMtime, archivedAt });
-      }
-      if (root && isCurrent()) {
+      const raw = await getProjectSetting(projectId, EXTERNAL_ROOTS_KEY);
+      assertMountAuthorityCurrent(isCurrent);
+      const roots: ExternalRoot[] = JSON.parse(raw ?? "[]");
+      const root = roots.find((r) => r.id === rootId);
+      if (root) {
+        useExternalRootStore.getState().setRoots(roots);
         await mountApi.registerMount(root.id, root.path, root.label);
         if (!isCurrent()) await mountApi.unregisterMount(root.id);
+      } else {
+        failure = { error, value: raw };
       }
     } catch (restoreError) {
-      if (root && isCurrent()) {
+      if (isCurrent()) {
         const store = useExternalRootStore.getState();
-        if (!store.missingRoots.includes(root)) {
+        const root = store.roots.find((r) => r.id === rootId);
+        if (root && !store.missingRoots.some((r) => r.id === rootId)) {
           store.setMissingRoots([...store.missingRoots, root]);
         }
       }
@@ -1130,7 +1131,7 @@ async function detachMount(
         cause: restoreError,
       });
     }
-    throw error;
+    if (!failure) throw error;
   }
   assertMountAuthorityCurrent(isCurrent);
   useExternalRootStore.setState((state) => ({
@@ -1139,12 +1140,25 @@ async function detachMount(
   }));
   clearFileEventFailuresForRoot(rootId);
   try {
-    await useTreeStore
-      .getState()
-      .reloadTreeOrThrow(projectId, workspaceOpenRevision);
+    const value = failure
+      ? failure.value
+      : await getProjectSetting(projectId, EXTERNAL_ROOTS_KEY);
     assertMountAuthorityCurrent(isCurrent);
+    if (value !== null) {
+      recordProjectSettingChange(projectId, EXTERNAL_ROOTS_KEY, value);
+    }
+    if (failure) throw failure.error;
   } finally {
-    if (isCurrent()) rootAuthorityTokens.delete(rootId);
+    if (isCurrent()) {
+      try {
+        await useTreeStore
+          .getState()
+          .reloadTreeOrThrow(projectId, workspaceOpenRevision);
+        assertMountAuthorityCurrent(isCurrent);
+      } finally {
+        if (isCurrent()) rootAuthorityTokens.delete(rootId);
+      }
+    }
   }
   toast.success(i18next.t("externalMount.toast.removed"));
 }

@@ -129,8 +129,16 @@ it("起動後に解除すると章・本文・ビート・付箋を保ち、保�
       sourceUri: otherUri,
     },
   ]);
+  const patch = vi.spyOn(treeApi, "updateNode");
+  const saveSetting = vi.spyOn(settings, "setProjectSetting");
   await removeExternalMount(root.id);
 
+  expect(patch).toHaveBeenCalledExactlyOnceWith(folder.id, {
+    sourceUri: null,
+    sourceMtime: null,
+    archivedAt: null,
+  });
+  expect(saveSetting).not.toHaveBeenCalled();
   expect(mountApi.unregisterMount).toHaveBeenCalledExactlyOnceWith(root.id);
   expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
   expect(await loadRootsFromSettings()).toEqual([]);
@@ -168,12 +176,14 @@ it("起動後に解除すると章・本文・ビート・付箋を保ち、保�
   expect(mountApi.readExternalFile).not.toHaveBeenCalled();
 });
 
-it("解除設定の保存ができない時は行の紐付けを保ち、再度解除できる", async () => {
+it("解除の書込みを断られた時は設定から監視を再開し、再度解除できる", async () => {
   const before = await listNodes(projectId);
-  vi.spyOn(settings, "setProjectSetting").mockRejectedValueOnce(
-    new Error("busy"),
-  );
+  useExternalRootStore.setState({ roots: [{ ...root, path: "/old" }] });
+  const patch = vi
+    .spyOn(treeApi, "updateNode")
+    .mockRejectedValueOnce(new Error("busy"));
   await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  expect(patch).toHaveBeenCalledOnce();
   expect(await loadRootsFromSettings()).toEqual([root]);
   expect(useExternalRootStore.getState().roots).toEqual([root]);
   expect(mountApi.registerMount).toHaveBeenCalledExactlyOnceWith(
@@ -192,6 +202,81 @@ it("解除設定の保存ができない時は行の紐付けを保ち、再度�
   }
   await removeExternalMount(root.id);
   expect(await loadRootsFromSettings()).toEqual([]);
+});
+
+it("監視停止の応答を受け取れない時も設定から監視を再開する", async () => {
+  vi.mocked(mountApi.unregisterMount).mockRejectedValueOnce(
+    new Error("response"),
+  );
+  const patch = vi.spyOn(treeApi, "updateNode");
+  await expect(removeExternalMount(root.id)).rejects.toThrow("response");
+  expect(patch).not.toHaveBeenCalled();
+  expect(mountApi.registerMount).toHaveBeenCalledExactlyOnceWith(
+    root.id,
+    root.path,
+    root.label,
+  );
+  expect((await getNode(sceneId))?.sourceUri).toBe(uri);
+});
+
+it("再登録できない時は設定を保ち、利用できない登録として示す", async () => {
+  vi.spyOn(treeApi, "updateNode").mockRejectedValueOnce(new Error("busy"));
+  vi.mocked(mountApi.registerMount).mockRejectedValueOnce(new Error("offline"));
+  await expect(removeExternalMount(root.id)).rejects.toThrow(
+    "Mount recovery failed",
+  );
+  expect(await loadRootsFromSettings()).toEqual([root]);
+  expect(useExternalRootStore.getState().missingRoots).toEqual([root]);
+  expect((await getNode(sceneId))?.sourceUri).toBe(uri);
+});
+
+it("一覧の再読込の前に確定した設定を記録する", async () => {
+  const record = vi.spyOn(settings, "recordProjectSettingChange");
+  const reload = vi
+    .spyOn(useTreeStore.getState(), "reloadTreeOrThrow")
+    .mockRejectedValueOnce(new Error("reload"));
+  await expect(removeExternalMount(root.id)).rejects.toThrow("reload");
+  expect(record).toHaveBeenCalledExactlyOnceWith(
+    projectId,
+    "external.roots",
+    "[]",
+  );
+  expect(record).toHaveBeenCalledBefore(reload);
+  expect(mountApi.registerMount).not.toHaveBeenCalled();
+});
+
+it("取引が確定した後に応答を受け取れない時は監視を再開しない", async () => {
+  const record = vi.spyOn(settings, "recordProjectSettingChange");
+  const update = treeApi.updateNode;
+  vi.spyOn(treeApi, "updateNode").mockImplementationOnce(async (...args) => {
+    await update(...args);
+    throw new Error("response");
+  });
+  await expect(removeExternalMount(root.id)).rejects.toThrow("response");
+  expect(mountApi.registerMount).not.toHaveBeenCalled();
+  expect(record).toHaveBeenCalledExactlyOnceWith(
+    projectId,
+    "external.roots",
+    "[]",
+  );
+  expect(await loadRootsFromSettings()).toEqual([]);
+  expect(useExternalRootStore.getState().roots).toEqual([]);
+  expect((await getNode(sceneId))?.sourceUri).toBeNull();
+  expect(toast.success).not.toHaveBeenCalled();
+});
+
+it("印のないフォルダでは監視と場面をそのままにする", async () => {
+  const folder = (await listNodes(projectId)).find(
+    (n) => n.sourceUri === buildMountFolderUri(root.id),
+  )!;
+  const patch = vi.spyOn(treeApi, "updateNode");
+  const all = await treeApi.listAllNodes(projectId);
+  vi.spyOn(treeApi, "listAllNodes").mockResolvedValue(
+    all.filter((node) => node.id !== folder.id),
+  );
+  await expect(removeExternalMount(root.id)).rejects.toThrow();
+  expect(patch).not.toHaveBeenCalled();
+  await expectStillMounted();
 });
 
 it("同じフォルダをつなぎ直すと別の場面ができ、切り離した場面はそのまま", async () => {

@@ -73,6 +73,90 @@ describe("browser mock typed Tree writes", () => {
 
   afterEach(() => mock.close());
 
+  it("印への直接操作だけで同じ作品の同じ URI の行・設定・履歴をまとめて確定する", async () => {
+    const projectId = "default-project";
+    const root = "external-root://A%_/";
+    const now = "2026-12-24T01:00:00.000Z";
+    await mock.invoke("db_execute_batch", {
+      statements: [
+        {
+          sql: `INSERT INTO project_settings(project_id,key,value) VALUES (?, 'external.roots', ?)`,
+          params: [projectId, "[]"],
+          method: "run",
+        },
+        {
+          sql: `INSERT INTO tree_nodes(id,project_id,node_type,source_uri,source_mtime,archived_at,updated_at) VALUES
+            ('mark',?1,'folder',?2,'t',NULL,?5), ('old',?1,'scene',?3,'t','a',?5),
+            ('other',?1,'folder',?4,'t',NULL,?5)`,
+          params: [
+            projectId,
+            `${root}.mount`,
+            `${root}%_.md`,
+            "external-root://AB/.mount",
+            now,
+          ],
+          method: "run",
+        },
+      ],
+    });
+    const patch = { sourceUri: null, sourceMtime: null, archivedAt: null };
+    const request = {
+      projectId,
+      requestId: "detach",
+      origin: "human",
+      authorityRoute: "human-direct",
+      nodeId: "mark",
+      updatedAt: now,
+      bumpVersion: false,
+      patch,
+    };
+    const send = (extra = {}) =>
+      mock.invoke("tree_node_patch", { payload: { ...request, ...extra } });
+    await expect(send()).rejects.toThrow("Mount not registered");
+    expect(await rows(mock, "SELECT id FROM undo_journal")).toEqual([]);
+    expect(await rows(mock, "SELECT id FROM change_events")).toEqual([]);
+    await mock.invoke("db_execute", {
+      sql: "UPDATE project_settings SET value=? WHERE project_id=? AND key='external.roots'",
+      params: [JSON.stringify([{ id: "A%_" }, { id: "AB" }]), projectId],
+      method: "run",
+    });
+    for (const extra of [
+      { patch: { ...patch, title: "other" } },
+      { patch: { sourceUri: null } },
+      { nodeId: "old" },
+      { origin: "ai-apply", authorityRoute: "interactive-agent-command" },
+    ]) {
+      await expect(send(extra)).rejects.toThrow();
+    }
+    const response = await send();
+    expect(await send()).toEqual(response);
+    expect(
+      await rows(
+        mock,
+        "SELECT id FROM tree_nodes WHERE source_uri IS NULL AND source_mtime IS NULL AND archived_at IS NULL AND id IN ('mark','old') ORDER BY id",
+      ),
+    ).toEqual([{ id: "mark" }, { id: "old" }]);
+    expect(
+      await rows(mock, "SELECT updated_at FROM tree_nodes WHERE id='old'"),
+    ).toEqual([{ updated_at: "2026-12-24T01:00:00.000000001Z" }]);
+    expect(
+      await rows(mock, "SELECT source_uri FROM tree_nodes WHERE id='other'"),
+    ).toEqual([{ source_uri: "external-root://AB/.mount" }]);
+    expect(
+      await rows(
+        mock,
+        "SELECT value FROM project_settings WHERE key='external.roots'",
+      ),
+    ).toEqual([{ value: '[{"id":"AB"}]' }]);
+    expect(
+      await rows(
+        mock,
+        `SELECT c.entity_id FROM change_events c JOIN undo_journal j ON j.change_event_uid=c.event_uid
+      JOIN narrative_change_transactions t ON t.source_change_event_uid=c.event_uid WHERE c.op_type='tree.node.patch' ORDER BY c.entity_id`,
+      ),
+    ).toEqual([{ entity_id: "mark" }, { entity_id: "old" }]);
+  });
+
   it("persists create sortOrder and rejects stale patches before dirty/readback", async () => {
     const created = await mock.invoke<Record<string, unknown>>(
       "tree_node_create",

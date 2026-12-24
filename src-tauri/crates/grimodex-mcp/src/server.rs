@@ -1245,6 +1245,17 @@ mod tool_route_tests {
     }
 
     #[test]
+    fn mount_detach_is_not_an_mcp_tool_or_write_parameter() {
+        for tool in GrimodexServer::tool_router().list_all() {
+            assert_ne!(tool.name, "tree_node_patch");
+            let schema = serde_json::to_string(&tool.input_schema).unwrap();
+            for field in ["sourceUri", "source_uri", "external.roots"] {
+                assert!(!schema.contains(field), "{}: {field}", tool.name);
+            }
+        }
+    }
+
+    #[test]
     fn structure_health_decision_is_not_an_mcp_tool() {
         // The decision write (narrative_structure_health_decide) is reachable only through the
         // Electron human-direct route. No standalone tool may expose the structure-health path.

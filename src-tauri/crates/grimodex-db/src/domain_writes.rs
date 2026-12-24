@@ -4268,6 +4268,28 @@ pub fn tree_node_patch_with_authority(
     tree_node_patch_with_expected_fields(db, payload, renderer_context, None)
 }
 
+fn remove_mount_setting_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    root_id: &str,
+) -> anyhow::Result<()> {
+    let raw: String = conn.query_row(
+        "SELECT value FROM project_settings WHERE project_id = ?1 AND key = 'external.roots'",
+        [project_id],
+        |row| row.get(0),
+    )?;
+    let mut roots: Vec<Value> = serde_json::from_str(&raw)?;
+    let count = roots.len();
+    roots.retain(|root| root.get("id").and_then(Value::as_str) != Some(root_id));
+    anyhow::ensure!(roots.len() < count, "Mount not registered");
+    let changed = conn.execute(
+        "UPDATE project_settings SET value = ?2 WHERE project_id = ?1 AND key = 'external.roots'",
+        params![project_id, serde_json::to_string(&roots)?],
+    )?;
+    anyhow::ensure!(changed == 1, "Mount setting not updated");
+    Ok(())
+}
+
 /// Expected fields are a precondition for new requests, outside the replay fingerprint.
 pub fn tree_node_patch_with_expected_fields(
     db: &Database,
@@ -4315,6 +4337,20 @@ pub fn tree_node_patch_with_expected_fields(
         anyhow::ensure!(
             context.undo_journal_id == payload.undo_journal_id,
             "tree node patch undoJournalId does not match canonical authority context"
+        );
+    }
+    let detach = payload.patch.get("sourceUri") == Some(&Value::Null);
+    if detach {
+        anyhow::ensure!(
+            renderer_context
+                .as_ref()
+                .is_some_and(|context| context.authority_route == "human-direct")
+                && payload.patch.len() == 3
+                && payload.patch.get("sourceMtime") == Some(&Value::Null)
+                && payload.patch.get("archivedAt") == Some(&Value::Null)
+                && !payload.bump_version
+                && payload.base_version.is_none(),
+            "Invalid mount detach patch"
         );
     }
     let columns = TREE_NODE_PATCH_COLUMNS;
@@ -4421,33 +4457,10 @@ pub fn tree_node_patch_with_expected_fields(
     } else {
         "tree.node.patch"
     };
-    db.with_conn_mut(|conn| {
-        with_immediate_transaction(conn, |tx| {
-        if let Some(response) = load_idempotent_response(tx, &idempotency_request)? {
-            return Ok(response);
-        }
-        validate_tree_replay_lineage_in_tx(
-            tx,
-            &payload.project_id,
-            payload.origin,
-            payload.original_transaction_id.as_deref(),
-            payload.undo_journal_id.as_deref(),
-        )?;
-        validate_tree_replay_target_in_tx(
-            tx,
-            &payload.project_id,
-            payload.origin,
-            payload.undo_journal_id.as_deref(),
-            &payload.node_id,
-            "patch",
-        )?;
-        if let Some(expected) = expected_fields {
-            check_scene_beats_target(tx, &payload, expected)?;
-        }
-        let before = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
-        if let Some(expected_fields) = expected_fields {
-            crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
-        }
+    let apply = |tx: &mut rusqlite::Connection,
+                 payload: &TreeNodePatchPayload,
+                 before: Value|
+     -> anyhow::Result<Value> {
         // T guarantee: a Scene rewrite that does not advance `version` must leave
         // `updated_at` strictly later (as an instant) than the row's current
         // value, so the body Source token `v{version}@{updated_at}` never
@@ -4465,24 +4478,22 @@ pub fn tree_node_patch_with_expected_fields(
         };
         let mut params = params.clone();
         params[updated_at_param_index] = Value::String(effective_updated_at.clone());
+        params[id_param - 1] = Value::String(payload.node_id.clone());
         let timestamp = payload
             .change_event
             .as_ref()
             .map(|event| event.timestamp)
             .unwrap_or_else(|| event_timestamp(&effective_updated_at));
-        let before_live_scene_subtree_count = if before
-            .get("nodeType")
-            .and_then(Value::as_str)
-            == Some("folder")
-        {
-            Some(live_scene_subtree_count(
-                tx,
-                &payload.project_id,
-                &payload.node_id,
-            )?)
-        } else {
-            None
-        };
+        let before_live_scene_subtree_count =
+            if before.get("nodeType").and_then(Value::as_str) == Some("folder") {
+                Some(live_scene_subtree_count(
+                    tx,
+                    &payload.project_id,
+                    &payload.node_id,
+                )?)
+            } else {
+                None
+            };
         // A folder's parentId / sortOrder / archivedAt decide where every live
         // Scene below it sits in the project's Reading order, and the project
         // Scope authority no longer observes the tree's own version/updatedAt.
@@ -4493,13 +4504,12 @@ pub fn tree_node_patch_with_expected_fields(
                 .patch
                 .keys()
                 .any(|key| matches!(key.as_str(), "parentId" | "sortOrder" | "archivedAt"));
-        let before_live_scene_ids = if folder_scope_placement_patch
-            && before_live_scene_subtree_count.unwrap_or(0) > 0
-        {
-            live_scene_subtree_ids(tx, &payload.project_id, &payload.node_id)?
-        } else {
-            Vec::new()
-        };
+        let before_live_scene_ids =
+            if folder_scope_placement_patch && before_live_scene_subtree_count.unwrap_or(0) > 0 {
+                live_scene_subtree_ids(tx, &payload.project_id, &payload.node_id)?
+            } else {
+                Vec::new()
+            };
         if payload.change_event.is_some() {
             let already_exists = tx
                 .query_row(
@@ -4664,16 +4674,15 @@ pub fn tree_node_patch_with_expected_fields(
         } else {
             false
         };
-        let live_scene_subtree_impact = if row.get("nodeType").and_then(Value::as_str)
-            == Some("folder")
-        {
-            Some((
-                before_live_scene_subtree_count.unwrap_or(0),
-                live_scene_subtree_count(tx, &payload.project_id, &payload.node_id)?,
-            ))
-        } else {
-            None
-        };
+        let live_scene_subtree_impact =
+            if row.get("nodeType").and_then(Value::as_str) == Some("folder") {
+                Some((
+                    before_live_scene_subtree_count.unwrap_or(0),
+                    live_scene_subtree_count(tx, &payload.project_id, &payload.node_id)?,
+                ))
+            } else {
+                None
+            };
         // Advance the Scope generation of every Scene that was or is live below
         // a folder whose placement or archive state really changed.
         let mut folder_scene_scope_refresh_events = Vec::new();
@@ -4696,20 +4705,31 @@ pub fn tree_node_patch_with_expected_fields(
                     &effective_updated_at,
                 )?;
         }
-        let canonical_payload = payload
-            .canonical_payload
-            .clone()
-            .unwrap_or_else(|| {
+        let canonical_payload = if detach {
+            json!({
+                "fields": ["archivedAt", "sourceMtime", "sourceUri"],
+                "before": {
+                    "sourceUri": before["sourceUri"],
+                    "sourceMtime": before["sourceMtime"],
+                    "archivedAt": before["archivedAt"],
+                },
+                "after": payload.patch,
+            })
+        } else {
+            payload.canonical_payload.clone().unwrap_or_else(|| {
                 json!({
                     "fields": payload.patch.keys().cloned().collect::<Vec<_>>(),
                     "before": before.clone(),
                     "after": row.clone(),
                 })
             })
-            .to_string();
-        let canonical_payload = renderer_context.as_ref().map_or(canonical_payload.clone(), |context| {
-            canonical_payload_with_authority_context(&canonical_payload, context)
-        });
+        }
+        .to_string();
+        let canonical_payload = renderer_context
+            .as_ref()
+            .map_or(canonical_payload.clone(), |context| {
+                canonical_payload_with_authority_context(&canonical_payload, context)
+            });
         let journal_id = payload
             .undo_journal_id
             .clone()
@@ -4794,19 +4814,78 @@ pub fn tree_node_patch_with_expected_fields(
             )?;
         }
         let maintenance_transaction_id = append.narrative.transaction_id;
-        let response = tree_write_response(
+        Ok(tree_write_response(
             row,
             &payload.event_uid,
             &maintenance_transaction_id,
             &journal_id,
-        );
-        insert_idempotent_response(
-            tx,
-            &idempotency_request,
-            &payload.project_id,
-            &response,
-        )?;
-        Ok(response)
+        ))
+    };
+    db.with_conn_mut(|conn| {
+        with_immediate_transaction(conn, |tx| {
+            if let Some(response) = load_idempotent_response(tx, &idempotency_request)? {
+                return Ok(response);
+            }
+            validate_tree_replay_lineage_in_tx(
+                tx,
+                &payload.project_id,
+                payload.origin,
+                payload.original_transaction_id.as_deref(),
+                payload.undo_journal_id.as_deref(),
+            )?;
+            validate_tree_replay_target_in_tx(
+                tx,
+                &payload.project_id,
+                payload.origin,
+                payload.undo_journal_id.as_deref(),
+                &payload.node_id,
+                "patch",
+            )?;
+            if let Some(expected) = expected_fields {
+                check_scene_beats_target(tx, &payload, expected)?;
+            }
+            let before = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
+            if let Some(expected_fields) = expected_fields {
+                crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
+            }
+            let root_id = if detach {
+                let id = before["sourceUri"]
+                    .as_str()
+                    .and_then(|uri| uri.strip_prefix("external-root://"))
+                    .and_then(|path| path.strip_suffix("/.mount"))
+                    .filter(|id| {
+                        !id.is_empty() && !id.contains('/') && before["nodeType"] == "folder"
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("Mount folder not found"))?;
+                Some(id.to_owned())
+            } else {
+                None
+            };
+            let response = apply(tx, &payload, before)?;
+            if let Some(root_id) = root_id {
+                // 印は既に更新済み。残りも通常の履歴・通知・版の処理を通す。
+                let ids = tx
+                    .prepare(
+                        "SELECT id FROM tree_nodes WHERE project_id = ?1
+                         AND instr(source_uri, ?2) = 1 ORDER BY id",
+                    )?
+                    .query_map(
+                        params![payload.project_id, format!("external-root://{root_id}/")],
+                        |r| r.get::<_, String>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut member = payload.clone();
+                for id in ids {
+                    let before = select_tree_node(tx, &payload.project_id, &id)?;
+                    member.node_id = id;
+                    member.request_id = uuid::Uuid::new_v4().to_string();
+                    member.event_uid = uuid::Uuid::new_v4().to_string();
+                    apply(tx, &member, before)?;
+                }
+                remove_mount_setting_in_tx(tx, &payload.project_id, &root_id)?;
+            }
+            insert_idempotent_response(tx, &idempotency_request, &payload.project_id, &response)?;
+            Ok(response)
         })
     })
 }
@@ -6927,6 +7006,7 @@ mod tests {
     use super::*;
 
     mod ai_tree_plan_undo;
+    mod mount_detach;
     mod sticky_recreate;
     mod tree_create_undo;
     mod tree_delete_redo;

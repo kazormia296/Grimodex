@@ -220,6 +220,14 @@ interface RendererModules {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
   "@/features/tree/api": TreeApiShape;
+  "@/features/settings/api": {
+    setProjectSetting(
+      projectId: string,
+      key: string,
+      value: string,
+    ): Promise<void>;
+    getProjectSetting(projectId: string, key: string): Promise<string | null>;
+  };
   "@/features/tree/deleteConfirmGate": {
     registerDeleteConfirmGate: (
       gate: (request: {
@@ -616,6 +624,69 @@ const withoutToken = (r: Record<string, unknown>): Record<string, unknown> => {
   delete copy.updated_at;
   return copy;
 };
+
+it("印への直接操作だけで章と場面の紐付けと登録を一緒に外す", async () => {
+  const w = await workspace();
+  const api = await treeApi();
+  const settings = await renderer("@/features/settings/api");
+  const projectId = w.projectId;
+  const folder = crypto.randomUUID();
+  const scene = crypto.randomUUID();
+  const roots = JSON.stringify([{ id: "A" }, { id: "AB" }]);
+  await settings.setProjectSetting(projectId, "external.roots", roots);
+  await api.createNode({
+    id: folder,
+    projectId,
+    nodeType: "folder",
+    sortOrder: "a0",
+    title: "A",
+    sourceUri: "external-root://A/.mount",
+  });
+  await api.createNode({
+    id: scene,
+    projectId,
+    nodeType: "scene",
+    parentId: folder,
+    sortOrder: "a0",
+    title: "Scene",
+    sourceUri: "external-root://A/01.md",
+  });
+  const patch = { sourceUri: null, sourceMtime: null, archivedAt: null };
+  await expect(
+    api.updateNode(folder, { ...patch, title: "B" }),
+  ).rejects.toThrow();
+  const agent = await w.rig.route("tree_node_patch", {
+    payload: {
+      projectId,
+      nodeId: folder,
+      patch,
+      bumpVersion: false,
+      updatedAt: new Date().toISOString(),
+      requestId: crypto.randomUUID(),
+      sessionId: "t-session",
+      eventUid: crypto.randomUUID(),
+      origin: "ai-apply",
+      authorityRoute: "interactive-agent-command",
+      caller: "agent-tool",
+      controls: [],
+      originalTransactionId: null,
+      undoJournalId: null,
+    },
+  });
+  expect(agent.ok).toBe(false);
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    roots,
+  );
+  await api.updateNode(folder, patch);
+  expect((await row(w, folder)).source_uri).toBeNull();
+  expect(await row(w, scene)).toMatchObject({
+    parent_id: folder,
+    source_uri: null,
+  });
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    '[{"id":"AB"}]',
+  );
+});
 
 describe("tree text history against the current Native row", () => {
   async function setup(initial: string | null = "A", sourceUri?: string) {
