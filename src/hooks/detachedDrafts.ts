@@ -47,9 +47,13 @@ function remove(key: string, source: DetachedSource<unknown>): void {
 }
 
 /** 最後に預かった下書き。保存済みなら無し（それより古い下書きは見ない）。 */
-export function latestDetachedDraft<T>(key: string): DetachedSource<T> | undefined {
+export function latestDetachedDraft<T>(
+  key: string,
+): DetachedSource<T> | undefined {
   const held = sources.get(key)?.at(-1);
-  return held && held.status() !== "clean" ? (held as DetachedSource<T>) : undefined;
+  return held && held.status() !== "clean"
+    ? (held as DetachedSource<T>)
+    : undefined;
 }
 
 export function savingDetachedDrafts(key: string): DetachedSource<unknown>[] {

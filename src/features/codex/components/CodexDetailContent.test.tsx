@@ -24,7 +24,6 @@ import {
   buildDuplicateCodexEntry,
   DuplicateSourceUnsettledError,
 } from "../buildDuplicateCodexEntry";
-import { settleEntryCopySources } from "../entryCopySources";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { useCodexStore } from "../codexStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -33,6 +32,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import {
   awaitPendingEditorWrites,
   hasUnresolvedEditorChanges,
+  trackPendingEditorWrite,
 } from "@/lib/editorQuiescence";
 import {
   AlreadyNotifiedSaveError,
@@ -48,6 +48,7 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import {
+  announcePersistedBinding,
   registerPersistedBindingHandler,
   saveDocument,
   unregisterPersistedBindingHandler,
@@ -207,7 +208,18 @@ vi.mock("./CodexEditLockBanner", () => ({
   CodexEditLockBanner: () => null,
 }));
 
-vi.mock("./RelationsTab", () => ({ RelationsTab: () => null }));
+vi.mock("./RelationsTab", () => ({
+  RelationsTab: (props: {
+    onChildrenBudgetChange: (value: "none") => void;
+  }) => (
+    <button
+      data-testid="change-children-budget"
+      onClick={() => props.onChildrenBudgetChange("none")}
+    >
+      children budget
+    </button>
+  ),
+}));
 vi.mock("./TrackingTab", () => ({
   TrackingTab: (props: {
     contextMode: string;
@@ -217,8 +229,15 @@ vi.mock("./TrackingTab", () => ({
     onEstimateReadings: () => void;
     estimateBlockedHidden?: boolean;
     estimatingReadings?: boolean;
+    onExcludedAliasesChange: (value: string[]) => void;
   }) => (
     <>
+      <button
+        data-testid="change-excluded"
+        onClick={() => props.onExcludedAliasesChange(["x"])}
+      >
+        excluded
+      </button>
       <button
         data-context-mode={props.contextMode}
         data-testid="estimate-readings"
@@ -1177,70 +1196,301 @@ describe("CodexDetailContent draft integrity", () => {
 });
 
 describe("CodexDetailContent の複製元", () => {
+  /** DB の行。保存の mock は、通った値をここに書く。 */
+  let row: CodexEntry;
+  const keyOf = () => ({ kind: "codex", id: row.id, phaseId: null }) as const;
+  const build = () => buildDuplicateCodexEntry(row.projectId, row.id);
+  const later = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  const type = (testId: string, value: string) =>
+    fireEvent.change(screen.getByTestId(testId), { target: { value } });
+  const failUpdate = () => {
+    const update = vi.fn(async () => ({ persisted: false, version: 0 }));
+    useCodexStore.setState({ update });
+    return update;
+  };
+  const show = (initialTab?: "tracking" | "relations") =>
+    render(
+      <CodexDetailContent
+        entry={row}
+        onDelete={vi.fn()}
+        initialTab={initialTab}
+      />,
+    );
+
   beforeEach(() => {
     vi.clearAllMocks();
-    const entry = { ...INITIAL_ENTRY, id: `copy-detail-${Math.random()}` };
+    useEditorSessionStore.getState().resetForProject();
+    useExternalWriteStore.getState().clear();
+    row = { ...INITIAL_ENTRY, id: `copy-detail-${Math.random()}` };
     useCodexStore.setState({
-      entries: [entry],
-      selectedEntry: entry,
+      entries: [row],
+      selectedEntry: row,
       update: vi.fn(async () => ({ persisted: true, version: 2 })),
-      updateText: vi.fn(async () => ({ persisted: true, version: 2 })),
+      updateText: vi.fn(
+        async (_id: string, data: { summary?: string | null }) => {
+          if (data.summary !== undefined)
+            row = { ...row, summary: data.summary };
+          return { persisted: true, version: 2 };
+        },
+      ),
     });
-    mockGetCodexEntry.mockResolvedValue(entry);
+    mockGetCodexEntry.mockImplementation(async () => row);
   });
-  afterEach(() => discardAllAutoSaves());
-
-  it("打った直後の概要を保存してから準備を終える", async () => {
-    const entry = useCodexStore.getState().selectedEntry!;
-    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
-    fireEvent.change(screen.getByTestId("draft-summary"), {
-      target: { value: "新しい概要" },
+  afterEach(() => {
+    discardAllAutoSaves();
+    useCodexStore.setState({
+      update: originalUpdate,
+      updateText: originalUpdateText,
     });
-    await expect(settleEntryCopySources(entry.id)).resolves.toEqual([{}]);
+    useExternalWriteStore.getState().clear();
+  });
+
+  it("打った直後の概要を保存してから写しの値を作る", async () => {
+    show();
+    type("draft-summary", "新しい概要");
+    await expect(build()).resolves.toMatchObject({ summary: "新しい概要" });
     expect(useCodexStore.getState().updateText).toHaveBeenCalledWith(
-      entry.id,
+      row.id,
       { summary: "新しい概要" },
       expect.anything(),
     );
   });
   it("概要の保存が通らない時は準備が失敗する", async () => {
-    const entry = useCodexStore.getState().selectedEntry!;
     useCodexStore.setState({
       updateText: vi.fn(async () => ({ persisted: false, version: 0 })),
     });
-    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
-    fireEvent.change(screen.getByTestId("draft-summary"), {
-      target: { value: "新しい概要" },
-    });
-    await expect(settleEntryCopySources(entry.id)).rejects.toThrow();
+    show();
+    type("draft-summary", "新しい概要");
+    await expect(build()).rejects.toBeInstanceOf(DuplicateSourceUnsettledError);
   });
-  it("通らなかった別名は画面の値を返す", async () => {
-    const entry = useCodexStore.getState().selectedEntry!;
-    useCodexStore.setState({
-      update: vi.fn(async () => ({ persisted: false, version: 0 })),
-    });
-    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+  it("通らなかった別名がある時は準備が失敗する", async () => {
+    failUpdate();
+    show();
     fireEvent.click(screen.getByTestId("change-aliases"));
-    await expect(settleEntryCopySources(entry.id)).resolves.toEqual([
-      { aliases: '["local-alias"]' },
-    ]);
+    await expect(build()).rejects.toBeInstanceOf(DuplicateSourceUnsettledError);
   });
-
-  it("確定前の名前も返す", async () => {
-    const entry = useCodexStore.getState().selectedEntry!;
-    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
-    fireEvent.change(screen.getByTestId("draft-name"), {
-      target: { value: "新しい名前" },
-    });
-    await expect(settleEntryCopySources(entry.id)).resolves.toEqual([
-      { name: "新しい名前" },
-    ]);
+  it("確定前の名前がある時は準備が失敗する", async () => {
+    show();
+    type("draft-name", "新しい名前");
+    await expect(build()).rejects.toBeInstanceOf(DuplicateSourceUnsettledError);
   });
   it("本文だけが未保存でも準備は通る", async () => {
-    const entry = useCodexStore.getState().selectedEntry!;
-    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    show();
     fireEvent.click(screen.getByTestId("change-content"));
-    await expect(settleEntryCopySources(entry.id)).resolves.toEqual([{}]);
+    await expect(build()).resolves.toMatchObject({ type: row.type });
+    expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
+  });
+
+  it("概要を送る間に打った続きは、写しを止めない", async () => {
+    let finish!: () => void;
+    const updateText = vi.fn(
+      (_id: string, data: { summary?: string | null }) =>
+        new Promise<{ persisted: boolean; version: number }>((resolve) => {
+          finish = () => {
+            row = { ...row, summary: data.summary ?? row.summary };
+            resolve({ persisted: true, version: 2 });
+          };
+        }),
+    );
+    useCodexStore.setState({ updateText });
+    show();
+    type("draft-summary", "一");
+    const copy = build();
+    await waitFor(() => expect(updateText).toHaveBeenCalledTimes(1));
+    type("draft-summary", "一二");
+    await act(async () => finish());
+    await expect(copy).resolves.toMatchObject({ summary: "一" });
+    expect(screen.getByTestId("draft-summary")).toHaveValue("一二");
+  });
+
+  it("押した後に打ち始めた名前は、写しを止めない", async () => {
+    show();
+    const copy = build();
+    type("draft-name", "打ち始めた名前");
+    await expect(copy).resolves.toMatchObject({ name: "Initial (copy)" });
+  });
+
+  it.each([
+    {
+      field: "種類",
+      tab: undefined,
+      edit: () => fireEvent.click(screen.getByTestId("change-type")),
+    },
+    {
+      field: "確定した名前",
+      tab: undefined,
+      edit: () => {
+        type("draft-name", "別の名前");
+        fireEvent.click(screen.getByTestId("commit-name"));
+      },
+    },
+    {
+      field: "除外する別名",
+      tab: "tracking" as const,
+      edit: () => fireEvent.click(screen.getByTestId("change-excluded")),
+    },
+    {
+      field: "子の量",
+      tab: "relations" as const,
+      edit: () => fireEvent.click(screen.getByTestId("change-children-budget")),
+    },
+  ])("保存できなかった$fieldがある時は断る", async ({ tab, edit }) => {
+    const update = failUpdate();
+    show(tab);
+    edit();
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    await expect(build()).rejects.toMatchObject({ reason: "updateFailed" });
+  });
+
+  it("名前を保存済みの値にして確定すると、保存の印を外して写せる", async () => {
+    const update = failUpdate();
+    show();
+    type("draft-name", "別の名前");
+    fireEvent.click(screen.getByTestId("commit-name"));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    await later();
+    expect(useEditorSessionStore.getState().isDocumentDirty(keyOf())).toBe(
+      true,
+    );
+
+    type("draft-name", "Initial");
+    fireEvent.click(screen.getByTestId("commit-name"));
+    await expect(build()).resolves.toMatchObject({ name: "Initial (copy)" });
+    expect(useEditorSessionStore.getState().isDocumentDirty(keyOf())).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    {
+      field: "種類",
+      tab: undefined,
+      edit: () => fireEvent.click(screen.getByTestId("change-type")),
+      stored: { type: "location" },
+    },
+    {
+      field: "名前",
+      tab: undefined,
+      edit: () => {
+        type("draft-name", "別の名前");
+        fireEvent.click(screen.getByTestId("commit-name"));
+      },
+      stored: { name: "別の名前" },
+    },
+    {
+      field: "別名",
+      tab: undefined,
+      edit: () => fireEvent.click(screen.getByTestId("change-aliases")),
+      stored: { aliases: '["local-alias"]' },
+    },
+    {
+      field: "除外する別名",
+      tab: "tracking" as const,
+      edit: () => fireEvent.click(screen.getByTestId("change-excluded")),
+      stored: { excludedAliases: '["x"]' },
+    },
+    {
+      field: "子の量",
+      tab: "relations" as const,
+      edit: () => fireEvent.click(screen.getByTestId("change-children-budget")),
+      stored: { childrenBudget: "none" },
+    },
+  ])(
+    "保存先が画面の$fieldと同じになった時は、保存の印を外す",
+    async ({ tab, edit, stored }) => {
+      const update = failUpdate();
+      const view = show(tab);
+      edit();
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      await later();
+      const dirty = () =>
+        useEditorSessionStore.getState().isDocumentDirty(keyOf());
+      expect(dirty()).toBe(true);
+
+      row = { ...row, ...stored };
+      act(() => {
+        useCodexStore.setState({ entries: [row], selectedEntry: row });
+      });
+      view.rerender(
+        <CodexDetailContent entry={row} onDelete={vi.fn()} initialTab={tab} />,
+      );
+      expect(dirty()).toBe(false);
+      await expect(build()).resolves.toMatchObject({ type: row.type });
+    },
+  );
+
+  it("保存先と同じ値の保存が通らなくても、保存の印は残らない", async () => {
+    row = { ...row, type: "location" };
+    useCodexStore.setState({ entries: [row], selectedEntry: row });
+    const update = failUpdate();
+    show();
+    fireEvent.click(screen.getByTestId("change-type"));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    await later();
+    expect(useEditorSessionStore.getState().isDocumentDirty(keyOf())).toBe(
+      false,
+    );
+  });
+
+  it("一覧などの書込みを待ってから概要を送る", async () => {
+    show();
+    type("draft-summary", "新しい概要");
+    let finish!: () => void;
+    void trackPendingEditorWrite(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const copy = build();
+    await later();
+    const { updateText } = useCodexStore.getState();
+    expect(updateText).not.toHaveBeenCalled();
+    act(() => {
+      announcePersistedBinding(
+        keyOf(),
+        createEditorInstanceId("copy-list-write"),
+        { kind: "codex", id: row.id, phaseId: null, loadedVersion: 2 },
+        undefined,
+        undefined,
+        undefined,
+        1,
+      );
+    });
+    finish();
+    await expect(copy).resolves.toMatchObject({ summary: "新しい概要" });
+    expect(updateText).toHaveBeenCalledWith(
+      row.id,
+      { summary: "新しい概要" },
+      expect.objectContaining({ baseVersion: 2 }),
+    );
+  });
+
+  it("外れた欄の概要が保存できない時は断る", async () => {
+    const updateText = vi.fn(async () => ({ persisted: false, version: 0 }));
+    useCodexStore.setState({ updateText });
+    const view = show();
+    type("draft-summary", "新しい概要");
+    await act(async () => view.unmount());
+    await expect(build()).rejects.toBeInstanceOf(DuplicateSourceUnsettledError);
+  });
+
+  it("衝突の帯がある概要は、送らずに断る", async () => {
+    show();
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: keyOf(),
+        sceneId: row.id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: row.id,
+      });
+    });
+    type("draft-summary", "手元の概要");
+    row = { ...row, summary: "別の概要" };
+    await expect(build()).rejects.toMatchObject({ reason: "editConflict" });
     expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
   });
 });

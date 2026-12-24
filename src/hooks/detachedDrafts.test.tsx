@@ -26,7 +26,11 @@ describe("預かった下書きの選択", () => {
     return source;
   };
   it("保存済みの下書きは見つからない", () => {
-    makeSource("settle-clean", () => "clean", vi.fn(async () => {}));
+    makeSource(
+      "settle-clean",
+      () => "clean",
+      vi.fn(async () => {}),
+    );
     expect(latestDetachedDraft("settle-clean")).toBeUndefined();
   });
   it("最後に預かった下書きを選ぶ", () => {
@@ -35,13 +39,25 @@ describe("預かった下書きの選択", () => {
       status = "clean";
     });
     makeSource("settle-unsaved", () => status, flush);
-    makeSource("settle-unsaved", () => "unsaved", vi.fn(async () => {}));
+    makeSource(
+      "settle-unsaved",
+      () => "unsaved",
+      vi.fn(async () => {}),
+    );
     expect(latestDetachedDraft("settle-unsaved")?.read().value).toBe("draft");
     expect(flush).not.toHaveBeenCalled();
   });
   it("新しい下書きが保存済みなら古い下書きは選ばない", () => {
-    makeSource("settle-reject", () => "unsaved", vi.fn(async () => {}));
-    makeSource("settle-reject", () => "clean", vi.fn(async () => {}));
+    makeSource(
+      "settle-reject",
+      () => "unsaved",
+      vi.fn(async () => {}),
+    );
+    makeSource(
+      "settle-reject",
+      () => "clean",
+      vi.fn(async () => {}),
+    );
     expect(latestDetachedDraft("settle-reject")).toBeUndefined();
   });
 });

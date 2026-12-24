@@ -24,7 +24,10 @@ import {
   type CodexSortOrder,
 } from "./codexStore";
 import { listCodexMatchTargets } from "./api";
-import { buildDuplicateCodexEntry } from "./buildDuplicateCodexEntry";
+import {
+  buildDuplicateCodexEntry,
+  DuplicateSourceUnsettledError,
+} from "./buildDuplicateCodexEntry";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { isEntryUnverified } from "./entryExclusion";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
@@ -69,6 +72,7 @@ import {
 } from "@/features/project/projectStore";
 
 let newEntryQueue: Promise<unknown> = Promise.resolve();
+/** 複製の保存待ちの間の項目。同じ項目の複製は重ねない。 */
 const duplicatingIds = new Set<string>();
 
 function runNewEntryInOrder<T>(task: () => Promise<T>): Promise<T> {
@@ -982,32 +986,46 @@ export function CodexManagementPanel({
       if (duplicatingIds.has(id)) return;
       duplicatingIds.add(id);
       try {
-      const projectId = getCurrentProjectId();
-      const authority = captureMutationAuthority(
-        projectId,
-        getCurrentProjectId,
-      );
-      const data = await buildDuplicateCodexEntry(projectId, id).catch((error: unknown) => {
-        if (isCurrentMutationAuthority(authority)) {
-          const reason = error instanceof Error && "reason" in error ? error.reason : undefined;
-          if (reason === "editConflict" || reason === "updateFailed") {
-            toast.error(t("codex.store.createFailed"), { description: t(reason === "editConflict" ? "codex.store.editConflict" : "codex.store.updateFailed") });
-          } else toast.error(t("codex.store.createFailed"));
+        const projectId = getCurrentProjectId();
+        const authority = captureMutationAuthority(
+          projectId,
+          getCurrentProjectId,
+        );
+        const data = await buildDuplicateCodexEntry(projectId, id).catch(
+          (error: unknown) => {
+            if (isCurrentMutationAuthority(authority)) {
+              const reason =
+                error instanceof DuplicateSourceUnsettledError
+                  ? error.reason
+                  : undefined;
+              if (!reason) toast.error(t("codex.store.createFailed"));
+              else
+                toast.error(t("codex.store.createFailed"), {
+                  description:
+                    reason === "editConflict"
+                      ? t("codex.store.editConflict")
+                      : t("codex.store.updateFailed"),
+                });
+            }
+          },
+        );
+        if (!data || !isCurrentMutationAuthority(authority)) return;
+        const newEntry = await create(data).catch(() => undefined);
+        if (!newEntry) return;
+        // 詳細欄に入力中なら選択を移さず、写しは一覧に出す。
+        const active = document.activeElement;
+        const typing =
+          active instanceof HTMLElement &&
+          active.closest('[data-testid="codex-detail-panel"]') !== null &&
+          active.matches('input, textarea, [contenteditable="true"]');
+        if (!typing) {
+          setActiveDetailTab("details");
+          setSelectedEntry(newEntry);
+          if (isStackMode) setShowDetail(true);
+        } else if (selectedTags.size > 0) {
+          setSelectedTags(new Set());
         }
-      });
-      if (!data || !isCurrentMutationAuthority(authority)) return;
-      const newEntry = await create(data).catch(() => undefined);
-      if (!newEntry) return;
-      const active = document.activeElement;
-      const typing = active instanceof HTMLElement && active.closest('[data-testid="codex-detail-panel"]') !== null && active.matches('input, textarea, [contenteditable="true"]');
-      if (!typing) {
-        setActiveDetailTab("details");
-        setSelectedEntry(newEntry);
-        if (isStackMode) setShowDetail(true);
-      } else if (selectedTags.size > 0) {
-        setSelectedTags(new Set());
-      }
-      setScrollToEntryId(newEntry.id);
+        setScrollToEntryId(newEntry.id);
       } finally {
         duplicatingIds.delete(id);
       }

@@ -27,7 +27,7 @@ import {
   type CodexSqliteFixture,
 } from "@/test-utils/__fixtures__/codexSqliteFixture";
 import { useEditorPaneTitle } from "./useEditorPaneTitle";
-import { settleEntryCopySources } from "@/features/codex/entryCopySources";
+import { captureEntryCopy } from "@/features/codex/entryCopySources";
 
 const PROJECT = "project-phase-title-write";
 const ENTRY = "entry-1";
@@ -136,7 +136,7 @@ describe("段階表示の題名の保存", () => {
     }
   });
 
-  it("題名の保存が通らない間は打った名前を返す", async () => {
+  it("題名の保存が通らない間は、打った名前が保存前の行と違う", async () => {
     await useCodexStore.getState().loadEntries();
     const view = renderPhaseTitle("A");
     const previousUpdate = useCodexStore.getState().update;
@@ -148,11 +148,17 @@ describe("段階表示の題名の保存", () => {
     await act(async () => {
       await view.result.current.handleTitleSave().catch(() => undefined);
     });
-    await expect(settleEntryCopySources(ENTRY)).resolves.toEqual([
-      { name: "新しい名前" },
-    ]);
+    const row = useCodexStore
+      .getState()
+      .entries.find((entry) => entry.id === ENTRY)!;
+    const differs = async () => {
+      const copy = captureEntryCopy(ENTRY);
+      await copy.flush(async () => undefined);
+      return copy.differs(row);
+    };
+    await expect(differs()).resolves.toBe(true);
     act(() => view.result.current.handleTitleCancel());
-    await expect(settleEntryCopySources(ENTRY)).resolves.toEqual([{}]);
+    await expect(differs()).resolves.toBe(false);
     useCodexStore.setState({ update: previousUpdate });
   });
 

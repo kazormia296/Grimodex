@@ -107,9 +107,17 @@ import {
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
 import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
-import { summaryDisplay, summaryLF } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDisplay,
+  summaryLF,
+} from "@/../electron/shared/summaryDocument";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
-import { registerEntryCopySource, withoutMatchedKeys, type EntryCopySource } from "../entryCopySources";
+import {
+  registerEntryCopySource,
+  withoutMatchedKeys,
+  type EntryCopySource,
+  type UnsentCopyFields,
+} from "../entryCopySources";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
   openOwnSaveCapture,
@@ -590,7 +598,10 @@ export function CodexDetailContent({
   const cancelTextSavesRef = useRef<() => void>(() => {});
   const hasUnsavedDraftRef = useRef<() => boolean>(() => false);
   const copySourceRef = useRef<Required<EntryCopySource>>({
-    read: () => ({}), flush: async () => {}, summaryEdited: () => false, restoredDraft: () => false,
+    read: () => ({}),
+    flush: async () => {},
+    summaryEdited: () => false,
+    restoredDraft: () => false,
   });
   const readChangedReadingDraft = useCallback(() => {
     const readingDraft = readingDraftRef.current;
@@ -794,21 +805,30 @@ export function CodexDetailContent({
 
   const shownReadingsRef = useRef(readings);
   shownReadingsRef.current = readings;
+  // DB の行と同じになった欄は、保存待ちと未保存の印から外す。
   const dropMatchedPending = useCallback(() => {
     if (queuedWritesRef.current > 0) return;
     const state = useCodexStore.getState();
-    const row = state.selectedEntry?.id === entry.id
-      ? state.selectedEntry
-      : state.entries.find((item) => item.id === entry.id);
+    const row =
+      state.selectedEntry?.id === entry.id
+        ? state.selectedEntry
+        : state.entries.find((item) => item.id === entry.id);
     if (!row) return;
     const next = withoutMatchedKeys(pendingStructuralPatchRef.current, row, {
       name: shownNameRef.current,
-      readingsMatch: serializeReadings(shownReadingsRef.current) === serializeReadings(parseReadings(row.readings)),
+      readingsMatch:
+        serializeReadings(shownReadingsRef.current) ===
+        serializeReadings(parseReadings(row.readings)),
     });
     if (next === pendingStructuralPatchRef.current) return;
     pendingStructuralPatchRef.current = next;
-    if (Object.keys(next).every((key) => key === "tagsCache") && !hasUnsavedDraftRef.current()) {
-      useEditorSessionStore.getState().setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+    if (
+      Object.keys(next).every((key) => key === "tagsCache") &&
+      !hasUnsavedDraftRef.current()
+    ) {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
     }
   }, [documentKey, entry.id]);
 
@@ -866,10 +886,28 @@ export function CodexDetailContent({
       void write.then(dropMatchedPending, dropMatchedPending);
       return trackPendingEditorWrite(write);
     },
-    [draftBase, dropMatchedPending, enqueueVersionedWrite, entry.id, markDirty, update],
+    [
+      draftBase,
+      dropMatchedPending,
+      enqueueVersionedWrite,
+      entry.id,
+      markDirty,
+      update,
+    ],
   );
 
-  useEffect(() => dropMatchedPending(), [dropMatchedPending, entry.name, entry.type, entry.aliases, entry.excludedAliases, entry.childrenBudget, entry.readings]);
+  useEffect(
+    () => dropMatchedPending(),
+    [
+      dropMatchedPending,
+      entry.name,
+      entry.type,
+      entry.aliases,
+      entry.excludedAliases,
+      entry.childrenBudget,
+      entry.readings,
+    ],
+  );
 
   // A store refresh for the same id is commonly caused by one field finishing
   // its save. Replacing every draft from that refreshed row would discard
@@ -1309,27 +1347,40 @@ export function CodexDetailContent({
   copySourceRef.current = {
     read: () => {
       const pending = pendingStructuralPatchRef.current;
-      const unsent: EntryCopySource extends { read(): infer T } ? T : never = {};
-      for (const key of ["type", "name", "aliases", "excludedAliases", "childrenBudget"] as const) {
-        if (pending[key] !== undefined) (unsent as Record<string, unknown>)[key] = pending[key];
+      const unsent: Record<string, unknown> = {};
+      for (const key of [
+        "type",
+        "name",
+        "aliases",
+        "excludedAliases",
+        "childrenBudget",
+      ] as const) {
+        if (pending[key] !== undefined) unsent[key] = pending[key];
       }
       const typed = nameDraftRef.current?.value.trim();
-      if (typed && typed !== savedNameRef.current) (unsent as Record<string, unknown>).name = typed;
-      if (summaryAutoSave.status() !== "clean" && !draftBase.same("summary", summaryRef.current)) {
-        (unsent as Record<string, unknown>).summary = summaryLF(summaryRef.current);
+      if (typed && typed !== savedNameRef.current) unsent.name = typed;
+      if (
+        summaryAutoSave.status() !== "clean" &&
+        !draftBase.same("summary", summaryRef.current)
+      ) {
+        unsent.summary = summaryLF(summaryRef.current);
       }
-      return unsent;
+      return unsent as UnsentCopyFields;
     },
     flush: () => flushSummarySave({ editorStaysOpen: true }),
     summaryEdited: () => draftBase.edited.has("summary"),
     restoredDraft: () => draftBase.restored.has("summary"),
   };
-  useEffect(() => registerEntryCopySource(entry.id, {
-    read: () => copySourceRef.current.read(),
-    flush: () => copySourceRef.current.flush(),
-    summaryEdited: () => copySourceRef.current.summaryEdited(),
-    restoredDraft: () => copySourceRef.current.restoredDraft(),
-  }), [entry.id]);
+  useEffect(
+    () =>
+      registerEntryCopySource(entry.id, {
+        read: () => copySourceRef.current.read(),
+        flush: () => copySourceRef.current.flush(),
+        summaryEdited: () => copySourceRef.current.summaryEdited(),
+        restoredDraft: () => copySourceRef.current.restoredDraft(),
+      }),
+    [entry.id],
+  );
 
   hasUnsavedDraftRef.current = () =>
     (
