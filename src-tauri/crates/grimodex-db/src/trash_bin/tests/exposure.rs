@@ -2,8 +2,6 @@
 
 use super::*;
 
-const COPY: &str = "restored-codex-entry:item";
-
 fn count(db: &Database, sql: &str) -> anyhow::Result<i64> {
     db.with_conn(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))
 }
@@ -45,16 +43,40 @@ fn original(db: &Database, project: &str, mode: &str) -> anyhow::Result<()> {
     })
 }
 
-fn newer_record(db: &Database, mode: &str) -> anyhow::Result<()> {
+fn later_record(
+    db: &Database,
+    item: &str,
+    original: &str,
+    mode: &str,
+    phases: Value,
+    deleted_at: &str,
+) -> anyhow::Result<()> {
     let mut payload = structure_payload(
-        "newer",
+        item,
         "codex-entry",
-        json!({"originalId":"x","name":"項目","category":"lore","contextMode":mode,
-               "body":"{}","phases":[]}),
+        json!({"originalId":original,"name":"項目","category":"lore","contextMode":mode,
+               "body":"{}","phases":phases}),
     );
-    payload.deleted_at = Some("2026-08-14T00:00:00Z".to_string());
+    payload.deleted_at = Some(deleted_at.to_string());
     create(db, payload)?;
     Ok(())
+}
+
+fn newer_record(db: &Database, mode: &str) -> anyhow::Result<()> {
+    later_record(db, "newer", "x", mode, json!([]), "2026-08-14T00:00:00Z")
+}
+
+/// 今の原本に段階を置く。
+fn original_phases(db: &Database, phases: &[(&str, Option<&str>)]) -> anyhow::Result<()> {
+    db.with_conn(|c| {
+        for (id, mode) in phases {
+            c.execute(
+                "INSERT INTO codex_entry_phases(id,entry_id,context_mode_override) VALUES(?1,'x',?2)",
+                rusqlite::params![id, mode],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn phase(id: &str, mode: Value) -> Value {
@@ -70,18 +92,23 @@ struct Copy {
 }
 
 fn restore_copy(db: &Database) -> anyhow::Result<Copy> {
-    let result = restore(db, restore_request("item"))?;
+    restore_item(db, "item")
+}
+
+fn restore_item(db: &Database, item: &str) -> anyhow::Result<Copy> {
+    let result = restore(db, restore_request(item))?;
+    let id = result.new_id;
     let (mode, phases) = db.with_conn(|c| {
         let mode = c.query_row(
             "SELECT context_mode FROM codex_entries WHERE id=?1",
-            [COPY],
+            [&id],
             |r| r.get(0),
         )?;
         let mut statement = c.prepare(
             "SELECT context_mode_override FROM codex_entry_phases WHERE entry_id=?1 ORDER BY id",
         )?;
         let phases = statement
-            .query_map([COPY], |r| r.get(0))?
+            .query_map([&id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok((mode, phases))
     })?;
@@ -90,11 +117,11 @@ fn restore_copy(db: &Database) -> anyhow::Result<Copy> {
         phases,
         pinned: count(
             db,
-            "SELECT count(*) FROM chat_session_pinned_codex WHERE codex_entry_id='restored-codex-entry:item'",
+            &format!("SELECT count(*) FROM chat_session_pinned_codex WHERE codex_entry_id='{id}'"),
         )?,
         anchored: count(
             db,
-            "SELECT count(*) FROM chat_sessions WHERE codex_anchor_id='restored-codex-entry:item'",
+            &format!("SELECT count(*) FROM chat_sessions WHERE codex_anchor_id='{id}'"),
         )?,
         notices: result.broken_links,
     })
@@ -242,5 +269,195 @@ fn 起点の無い別の段階の除外は控えにある扱いにしない() ->
     assert_eq!(copy.mode, "hidden");
     assert_eq!(copy.phases, [some("hidden"), some("hidden")]);
     assert_eq!(copy.notices, ["entryHidden"]);
+    Ok(())
+}
+
+#[test]
+fn 新しい控えを先に戻しても古い控えの写しは広くならない() -> anyhow::Result<()> {
+    for newer in ["hidden", "suppress"] {
+        let db = deleted_entry("always", json!([]))?;
+        newer_record(&db, newer)?;
+        assert_eq!(restore_item(&db, "newer")?.mode, newer);
+        let copy = restore_copy(&db)?;
+        assert_eq!(copy.mode, newer);
+        // 会話の固定と起点は、手動のみに下がった写しに結ばない。
+        if newer == "suppress" {
+            assert_eq!((copy.pinned, copy.anchored), (0, 0));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn 古い控えを先に戻してから新しい控えを戻しても広くならない() -> anyhow::Result<()> {
+    let db = deleted_entry("always", json!([]))?;
+    newer_record(&db, "suppress")?;
+    let old = restore_copy(&db)?;
+    assert_eq!(
+        (old.mode.as_str(), old.pinned, old.anchored),
+        ("suppress", 0, 0)
+    );
+    assert_eq!(restore_item(&db, "newer")?.mode, "suppress");
+
+    // 先に戻した写しを後から絞った場合も、その設定を今の値にする。
+    let db = deleted_entry("always", json!([]))?;
+    newer_record(&db, "always")?;
+    restore_copy(&db)?;
+    run(
+        &db,
+        "UPDATE codex_entries SET context_mode='suppress' WHERE id='restored-codex-entry:item'",
+    )?;
+    assert_eq!(restore_item(&db, "newer")?.mode, "suppress");
+    Ok(())
+}
+
+#[test]
+fn 戻した写しを手動のみに変えた後は古い控えもその設定に合わせる() -> anyhow::Result<()> {
+    let db = deleted_entry("always", json!([]))?;
+    newer_record(&db, "always")?;
+    restore_item(&db, "newer")?;
+    run(
+        &db,
+        "UPDATE codex_entries SET context_mode='suppress' WHERE id='restored-codex-entry:newer'",
+    )?;
+    let copy = restore_copy(&db)?;
+    assert_eq!(
+        (copy.mode.as_str(), copy.pinned, copy.anchored),
+        ("suppress", 0, 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn 写しを削除した控えと写しの写しの設定にも合わせる() -> anyhow::Result<()> {
+    for restored_again in [false, true] {
+        let db = deleted_entry("always", json!([]))?;
+        newer_record(&db, "always")?;
+        restore_item(&db, "newer")?;
+        run(
+            &db,
+            "DELETE FROM codex_entries WHERE id='restored-codex-entry:newer'",
+        )?;
+        later_record(
+            &db,
+            "third",
+            "restored-codex-entry:newer",
+            "suppress",
+            json!([]),
+            "2026-08-15T00:00:00Z",
+        )?;
+        if restored_again {
+            assert_eq!(restore_item(&db, "third")?.mode, "suppress");
+        }
+        assert_eq!(restore_copy(&db)?.mode, "suppress");
+    }
+    Ok(())
+}
+
+#[test]
+fn 原本だけにある段階の指定は写し全体を下げて固定しない() -> anyhow::Result<()> {
+    for only in ["suppress", "mentioned"] {
+        let db = deleted_entry("always", json!([phase("a", json!("always"))]))?;
+        original(&db, PROJECT, "always")?;
+        original_phases(&db, &[("a", Some("always")), ("new", Some(only))])?;
+        let copy = restore_copy(&db)?;
+        assert_eq!(copy.mode, only);
+        assert_eq!(copy.phases, [some(only)]);
+        assert_eq!((copy.pinned, copy.anchored), (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn 原本の段階が前の指定を引き継ぐ時は控えの段階もその値まで下げる() -> anyhow::Result<()> {
+    let db = deleted_entry(
+        "always",
+        json!([phase("a", json!("always")), phase("b", json!("always"))]),
+    )?;
+    original(&db, PROJECT, "always")?;
+    original_phases(&db, &[("a", Some("suppress")), ("b", None)])?;
+    let copy = restore_copy(&db)?;
+    assert_eq!(copy.phases, [some("suppress"), some("suppress")]);
+    assert_eq!((copy.pinned, copy.anchored), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn 指定の無い段階には写しの項目より緩い値を書かない() -> anyhow::Result<()> {
+    let db = deleted_entry(
+        "always",
+        json!([phase("a", json!("suppress")), phase("b", Value::Null)]),
+    )?;
+    original(&db, PROJECT, "mentioned")?;
+    original_phases(&db, &[("a", Some("suppress")), ("b", Some("always"))])?;
+    let copy = restore_copy(&db)?;
+    assert_eq!(copy.mode, "mentioned");
+    assert_eq!(copy.phases, [some("suppress"), None]);
+    Ok(())
+}
+
+#[test]
+fn 指定の無い段階に写せない原本の指定は写し全体を下げる() -> anyhow::Result<()> {
+    let db = deleted_entry(
+        "suppress",
+        json!([phase("a", json!("always")), phase("b", Value::Null)]),
+    )?;
+    original(&db, PROJECT, "suppress")?;
+    original_phases(&db, &[("a", Some("always")), ("b", Some("suppress"))])?;
+    let copy = restore_copy(&db)?;
+    assert_eq!(copy.mode, "suppress");
+    assert_eq!(copy.phases, [some("suppress"), None]);
+    assert_eq!((copy.pinned, copy.anchored), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn 原本が変わっていなければ引き継ぎの形を保って紐づけも戻す() -> anyhow::Result<()> {
+    let db = deleted_entry(
+        "always",
+        json!([
+            phase("a", json!("suppress")),
+            phase("b", Value::Null),
+            phase("c", json!("always"))
+        ]),
+    )?;
+    original(&db, PROJECT, "always")?;
+    original_phases(
+        &db,
+        &[("a", Some("suppress")), ("b", None), ("c", Some("always"))],
+    )?;
+    let copy = restore_copy(&db)?;
+    assert_eq!(copy.mode, "always");
+    assert_eq!(copy.phases, [some("suppress"), None, some("always")]);
+    assert_eq!((copy.pinned, copy.anchored), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn 原本が消えていて新しい控えが引き継ぐ形でも広くならない() -> anyhow::Result<()> {
+    let db = deleted_entry(
+        "always",
+        json!([phase("a", json!("always")), phase("b", json!("always"))]),
+    )?;
+    later_record(
+        &db,
+        "newer",
+        "x",
+        "always",
+        json!([phase("a", json!("suppress")), phase("b", Value::Null)]),
+        "2026-08-14T00:00:00Z",
+    )?;
+    let copy = restore_copy(&db)?;
+    assert_eq!(copy.phases, [some("suppress"), some("suppress")]);
+    assert_eq!((copy.pinned, copy.anchored), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn 原本の設定が読めない時は除外にする() -> anyhow::Result<()> {
+    let db = deleted_entry("always", json!([]))?;
+    original(&db, PROJECT, "always")?;
+    run(&db, "PRAGMA ignore_check_constraints=1; UPDATE codex_entries SET context_mode=X'00' WHERE id='x'; PRAGMA ignore_check_constraints=0;")?;
+    assert_eq!(restore_copy(&db)?.mode, "hidden");
     Ok(())
 }
