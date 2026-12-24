@@ -41,6 +41,10 @@ const SEARCH_SCENES_LIMIT = 10;
 /** Native FTS は最大50件。LIKE も同じ範囲を調べ、文字化の後に10件まで返す。 */
 const SNIPPET_CANDIDATE_LIMIT = 50;
 const SEARCH_SNIPPETS_LIMIT = 10;
+const SNIPPET_SEARCH_LIMIT_NOTE =
+  "Only the top candidates are checked, so a snippet may exist even if it is not listed.";
+const snippetSearchSummary = (count: number) =>
+  `${count} snippets found${count < SEARCH_SNIPPETS_LIMIT ? `. ${SNIPPET_SEARCH_LIMIT_NOTE}` : ""}`;
 
 export async function searchScenes(
   ctx: CoreReadContext,
@@ -162,7 +166,7 @@ export async function searchSnippets(
     return {
       name: "search_snippets",
       content: [],
-      summary: "0 snippets found",
+      summary: snippetSearchSummary(0),
       tokensUsed: 0,
     };
 
@@ -265,7 +269,7 @@ export async function searchSnippets(
   return {
     name: "search_snippets",
     content,
-    summary: `${content.length} snippets found`,
+    summary: snippetSearchSummary(content.length),
     tokensUsed: ctx.countTokens(json),
   };
 }

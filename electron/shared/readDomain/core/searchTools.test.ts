@@ -274,6 +274,48 @@ describe("search_scenes", () => {
 });
 
 describe("search_snippets", () => {
+  it.each([0, 1, 9, 10])(
+    "adds the bounded-search note for %i results",
+    async (count) => {
+      const ids = Array.from({ length: count }, (_, index) => `s${index}`);
+      const { executors } = makeCtx({
+        fts: async () => ids.map((id) => ({ sourceType: "snippet", id })),
+        answers: {
+          snippets: ids.map((id) => [id, "老魔術師", null, doc("老魔術師")]),
+        },
+      });
+      const result = await executors.search_snippets({ query: "老魔術師" });
+      const note =
+        "Only the top candidates are checked, so a snippet may exist even if it is not listed.";
+      expect(result.summary).toBe(
+        `${count} snippets found${count < 10 ? `. ${note}` : ""}`,
+      );
+    },
+  );
+
+  it("uses the same note below ten results regardless of candidate cap", async () => {
+    const returned = async (candidateCount: number) => {
+      const ids = Array.from(
+        { length: candidateCount },
+        (_, index) => `s${index}`,
+      );
+      const { executors } = makeCtx({
+        fts: async () => ids.map((id) => ({ sourceType: "snippet", id })),
+        answers: {
+          snippets: ids
+            .slice(0, 2)
+            .map((id) => [id, "老魔術師", null, doc("老魔術師")]),
+        },
+      });
+      return executors.search_snippets({ query: "老魔術師" });
+    };
+    const belowCap = await returned(2);
+    const atCap = await returned(50);
+    expect(belowCap.content).toHaveLength(2);
+    expect(atCap.content).toHaveLength(2);
+    expect(belowCap.summary).toBe(atCap.summary);
+  });
+
   it.each(["旧名札", "旧名"])(
     "候補の先頭に言及だけの行があっても、検索順の先頭10件と件数は同じ: %s",
     async (query) => {
@@ -391,7 +433,9 @@ describe("search_snippets", () => {
         { id: "tag", tags: ["旧名札"], preview: "" },
         { id: "plain", preview: "本文" },
       ]);
-      expect(result.summary).toBe("4 snippets found");
+      expect(result.summary).toBe(
+        "4 snippets found. Only the top candidates are checked, so a snippet may exist even if it is not listed.",
+      );
       expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
     },
   );
@@ -403,7 +447,9 @@ describe("search_snippets", () => {
     });
     const result = await executors.search_snippets({ query: "runs" });
     expect(result.content).toMatchObject([{ id: "s1" }]);
-    expect(result.summary).toBe("1 snippets found");
+    expect(result.summary).toBe(
+      "1 snippets found. Only the top candidates are checked, so a snippet may exist even if it is not listed.",
+    );
   });
 
   it("切れた言及の属性も除き、FTS の _ は文字として照合する", async () => {
@@ -417,7 +463,9 @@ describe("search_snippets", () => {
     });
     const result = await executors.search_snippets({ query: "k_y" });
     expect(result.content).toEqual([]);
-    expect(result.summary).toBe("0 snippets found");
+    expect(result.summary).toBe(
+      "0 snippets found. Only the top candidates are checked, so a snippet may exist even if it is not listed.",
+    );
   });
 
   it.each(["旧名札 key", "旧名 k_y"])(
@@ -439,7 +487,9 @@ describe("search_snippets", () => {
       });
       const result = await executors.search_snippets({ query });
       expect(result.content).toMatchObject([{ id: "s2" }]);
-      expect(result.summary).toBe("1 snippets found");
+      expect(result.summary).toBe(
+        "1 snippets found. Only the top candidates are checked, so a snippet may exist even if it is not listed.",
+      );
     },
   );
 
@@ -524,7 +574,9 @@ describe("search_snippets", () => {
       { id: "s2", title: "Two", tags: [], preview: "老魔術師y" },
       { id: "s1", title: "One", tags: ["a"], preview: "老魔術師x" },
     ]);
-    expect(result.summary).toBe("2 snippets found");
+    expect(result.summary).toBe(
+      "2 snippets found. Only the top candidates are checked, so a snippet may exist even if it is not listed.",
+    );
   });
 
   it("a short token goes to LIKE-OR over title, content and tags (50 candidates, no fts)", async () => {
