@@ -14,7 +14,7 @@
  */
 
 // SharedLoader の本体は shared module（MP-4b PR-7a。Main の turn 単位の cache も使う）。ここは re-export。
-import { SharedLoader } from "@/../electron/shared/readDomain/core/sharedLoader";
+import { SharedLoader } from "../../../../electron/shared/readDomain/core/sharedLoader";
 export { SharedLoader };
 
 const resetHooks: Array<() => void> = [];
