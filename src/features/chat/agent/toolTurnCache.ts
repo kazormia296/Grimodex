@@ -59,11 +59,13 @@ export interface AgentToolLoop {
 interface SeenEvent {
   version: number;
   fullVersion?: number;
+  /** この応答の一覧の行で渡す版。 */
+  listedVersion?: number;
 }
 
 export function createAgentToolLoop(): AgentToolLoop {
   const seen = new Map<string, SeenEvent>();
-  const pending = new Map<string, SeenEvent & { listedVersion?: number }>();
+  const pending = new Map<string, SeenEvent>();
   const cutDetails = new Set<string>();
   const observed: {
     id: string;
@@ -117,11 +119,25 @@ export function createAgentToolLoop(): AgentToolLoop {
       pending.clear();
     },
     noteWritten(id, version, base) {
-      const held = pending.get(id)?.fullVersion ?? seen.get(id)?.fullVersion;
-      // 書込み前の版の全部の欄を渡していた時だけ、その版も進める。
-      const fullVersion = base === undefined || held === base ? version : held;
-      seen.set(id, { version, fullVersion });
-      pending.delete(id);
+      if (base === undefined) {
+        seen.set(id, { version, fullVersion: version });
+        return;
+      }
+      const delivered = seen.get(id);
+      const waiting = pending.get(id);
+      // 読みのない出来事は、一覧の欄の版だけを持つ。
+      if (!delivered && !waiting) {
+        seen.set(id, { version });
+        return;
+      }
+      // 前の応答までの版と、この応答で渡す版を分けたまま、基準版と同じ欄だけを進める。
+      // この応答の読みは、commit まで書込みの根拠にしない。
+      for (const held of [delivered, waiting]) {
+        if (!held) continue;
+        if (held.version === base) held.version = version;
+        if (held.fullVersion === base) held.fullVersion = version;
+        if (held.listedVersion === base) held.listedVersion = version;
+      }
     },
     forget(id) {
       seen.delete(id);

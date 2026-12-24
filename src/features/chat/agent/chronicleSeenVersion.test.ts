@@ -1,5 +1,10 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createChatTurnToolContext,
+  createGuardedExecuteTool,
+  withUiOperationLimit,
+} from "@/application/chat/chatAgentToolHandlers";
 import { getProjectCalendar, listEvents } from "@/features/chronicle/api";
 import { runAgentLoop } from "./agentLoop";
 import type { AgentMessagePayload } from "./agentTypes";
@@ -173,6 +178,9 @@ async function run(
     onWait?: () => void | Promise<void>;
     readOnly?: boolean;
     tokenBudget?: number;
+    /** 指定すると、道具の実行をこの関数に通す。 */
+    through?: typeof executeTool;
+    chatMessageId?: string;
   } = {},
 ) {
   let turn = 0;
@@ -211,7 +219,7 @@ async function run(
               {
                 capability: `grant-${id}`,
                 executionId: `exec-${id}`,
-                chatMessageId: `message-${id}`,
+                chatMessageId: options.chatMessageId ?? `message-${id}`,
                 mainOwnedProvenanceId: `source-${id}`,
               },
             ]),
@@ -231,7 +239,7 @@ async function run(
       }
       return options.readOnly
         ? executeReadOnlyTool(name, id, params)
-        : executeTool(name, id, params, authorization);
+        : (options.through ?? executeTool)(name, id, params, authorization);
     },
   });
   expect(result.stoppedReason).toBe("completed");
@@ -254,7 +262,7 @@ function expectAuthor(reply: string, id = "e1") {
   expect.soft(reply).toBe(readFirst(id));
 }
 const cannotReadInFull = (id = "e1") =>
-  `Error: Event '${id}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. Ask the author to edit it in the app. Its title, kind and start date can still be changed (if that fails, read list_events again).`;
+  `Error: Event '${id}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. Ask the author to edit it in the app. Its title, kind and start date can still be changed (if that fails, read list_events again, filtered by this event's kind).`;
 /** 詳細の参加者の欄の終わりが、ちょうど収まるトークン予算からの差で決める。 */
 async function detailBudget(offset: number) {
   const [whole] = await run([[detail]]);
@@ -851,4 +859,125 @@ describe("詳細を全部は渡せない出来事", () => {
       expect(row("e1")?.version).toBe(2);
     },
   );
+});
+
+describe("同じ応答の書込みは、この応答より前に渡した版だけを根拠にする", () => {
+  it.each([
+    ["読みが初めての出来事", [], undefined, [1, 2]],
+    ["一覧の後", [[list]], undefined, [1, 2]],
+    [
+      "詳細の後に作者が note を直し、一覧の後",
+      [[detail], [list]],
+      () => replace("e1", { note: "作者のメモ" }),
+      [2, 1, 3],
+    ],
+  ] as const)(
+    "%s：同じ応答の詳細と題名の更新の後は、詳細が渡った次の応答から書く",
+    async (_, before, afterFirst, versions) => {
+      for (const write of detailWrites()) {
+        rows = [event("e1", 1), event("e2", 2)];
+        writes.mockClear();
+        const replies = await run(
+          [...before, [detail, update(), write], [write]],
+          { afterFirst },
+        );
+        expect.soft(replies.at(-2), write.name).toBe(readFirst());
+        expect.soft(replies.at(-1), write.name).not.toMatch(/^Error:/);
+        expect
+          .soft(bases(), write.name)
+          .toEqual(versions.map((version) => ["e1", version]));
+      }
+    },
+  );
+
+  it.each(detailWrites())(
+    "前の応答で渡した版が基準版なら、同じ応答の更新の後の $name も通る",
+    async (write) => {
+      expectSuccess(await run([[detail], [update(), write]]));
+      expect(bases()).toEqual([
+        ["e1", 1],
+        ["e1", 2],
+      ]);
+    },
+  );
+
+  it("同じ応答の一覧と題名の更新の後は、一覧の欄の版も更新の版になる", async () => {
+    expectSuccess(await run([[list], [list, update()], [update()]]));
+    expect(bases()).toEqual([
+      ["e1", 1],
+      ["e1", 2],
+    ]);
+  });
+
+  it("読みのない題名の更新の版を、次の応答の照合に使う", async () => {
+    const replies = await run([[update()], [update()]], {
+      afterFirst: () => edit(),
+    });
+    expect(replies[1]).toBe(readFirst());
+    expect(bases()).toEqual([
+      ["e1", 1],
+      ["e1", 2],
+    ]);
+  });
+});
+
+it("製品の実行の経路でも、一覧で渡した版を照合する", async () => {
+  const turn = createChatTurnToolContext({
+    executeTool,
+    executeReadOnlyTool,
+    enabled: true,
+    projectId: "p1",
+    workspacePath: null,
+    sceneOrigin: { activeSceneId: "s1", effectiveSceneId: "s1" },
+    tokenBudget: 10000,
+    assertTurnAuthority: () => {},
+  });
+  const through = withUiOperationLimit(
+    createGuardedExecuteTool({
+      executeTool: turn.executeTool,
+      assertTurnAuthority: () => {},
+      handleAskUserTool: () => null,
+      runResearchSubagent: () => null,
+      beforeExecute: async () => null,
+      fullyInjectedIds: new Set(),
+      chatMessageId: "reply",
+    }),
+  );
+  const replies = await run([[list], [update()]], {
+    afterFirst: () => edit(),
+    through,
+    chatMessageId: "reply",
+  });
+  expectAuthor(replies[1]);
+});
+
+it("削除した出来事は表から外し、同じ id の行には詳細の読みを求める", async () => {
+  const saved = event("e1", 1);
+  const replies = await run([[detail], [remove()], [ask, noteUpdate()]], {
+    onWait: () => {
+      rows = [...rows, saved];
+    },
+  });
+  expect(replies[3]).toBe(readFirst());
+  expect(bases()).toEqual([["e1", 1]]);
+});
+
+it("切れる詳細の出来事は、kind で絞った一覧の後に題名を更新できる", async () => {
+  rows = [
+    ...Array.from({ length: 40 }, (_, i) => event(`x${i}`, i + 1)),
+    { ...event("e1", 99), kind: "death", note: "長".repeat(9000) },
+  ];
+  const [all] = await run([[list]], { tokenBudget: 16000 });
+  expect(all).not.toContain('"id":"e1"');
+  const replies = await run(
+    [
+      [detail],
+      [update()],
+      [call("list_events", { kind: "death" })],
+      [update()],
+    ],
+    { tokenBudget: 16000, afterFirst: () => replace("e1", { title: "作者" }) },
+  );
+  expect(replies[1]).toBe(cannotReadInFull());
+  expect(replies[3]).toBe('{"id":"e1"}');
 });
