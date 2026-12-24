@@ -1031,9 +1031,21 @@ export function EditorPane({
         .getState()
         .consumeEditorFocusRequest(groupIndex === 0 ? 1 : 0);
     };
+    // ProseMirror が改行・元に戻す・貼り付けを処理すると beforeinput が来ない。
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Enter" ||
+        ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z")
+      )
+        cancelOtherFocus();
+    };
+    body.addEventListener("keydown", onKeyDown);
+    body.addEventListener("paste", cancelOtherFocus);
     body.addEventListener("beforeinput", cancelOtherFocus);
     body.addEventListener("compositionstart", cancelOtherFocus);
     return () => {
+      body.removeEventListener("keydown", onKeyDown);
+      body.removeEventListener("paste", cancelOtherFocus);
       body.removeEventListener("beforeinput", cancelOtherFocus);
       body.removeEventListener("compositionstart", cancelOtherFocus);
     };

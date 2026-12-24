@@ -202,7 +202,10 @@ vi.mock(
 import { EditorPane } from "./EditorPane";
 import { loadEditorDocument } from "./document/loadEditorDocument";
 import { ChatInput } from "../chat/components/ChatInput";
+import { CenterContent } from "../layout/CenterContent";
 import { EditorArea } from "../layout/EditorArea";
+import { buildDefaultLayoutState } from "../layout/layoutStateUtils";
+import { useLayoutStore } from "../layout/layoutStore";
 import { ScenesPanel } from "../tree/ScenesPanel";
 import { useTabStore } from "./tabStore";
 import { useEditorStore } from "./editorStore";
@@ -473,7 +476,17 @@ function holdNextLoad() {
   return { started, release };
 }
 
-async function selectBInTree(split: boolean) {
+function CssHiddenEditor() {
+  const open = useLayoutStore((s) => s.layout.center.editorOpen);
+  return (
+    <div className={open ? undefined : "hidden"}>
+      <EditorArea />
+    </div>
+  );
+}
+
+async function selectBInTree(split: boolean, close?: "外す" | "CSS 非表示") {
+  useLayoutStore.setState({ layout: buildDefaultLayoutState() });
   const other = { ...SCENE, id: "scene-other", title: "B", sortOrder: "a1" };
   const scenes = [SCENE, other];
   useTreeStore.setState({ nodes: scenes, scenes });
@@ -482,10 +495,12 @@ async function selectBInTree(split: boolean) {
   if (split) tabs.openInSecondaryGroup(other.id);
   else tabs.openPinned(other.id);
   tabs.openPinned(SCENE_ID);
+  const Area =
+    close === "外す" ? CenterContent : close ? CssHiddenEditor : EditorArea;
   const { container } = render(
     <>
       <ScenesPanel />
-      <EditorArea />
+      <Area />
     </>,
   );
   await waitFor(() => {
@@ -494,6 +509,12 @@ async function selectBInTree(split: boolean) {
       expect(useEditorStore.getState().rightEditor?.getText()).toBe("other");
     }
   });
+  if (close) {
+    const body = useEditorStore.getState().rightEditor!.view.dom;
+    act(() => useLayoutStore.getState().togglePanel("editor"));
+    expect(body.isConnected).toBe(close === "CSS 非表示");
+    expect(body).not.toBeVisible();
+  }
   act(() => useTreeStore.getState().selectNode(other.id, false));
   const tree = container.querySelector<HTMLElement>(
     '[data-droptarget-id="scenes-panel"] div[tabindex="0"]',
@@ -538,10 +559,44 @@ describe("場面を開いた時の焦点の受け渡し", () => {
     },
   );
 
-  it.each(["焦点だけ", "打鍵", "変換開始"])(
+  it("右の本文に焦点がある時はパネルの要求で左に戻さない", async () => {
+    await selectBInTree(true);
+    const right = useEditorStore.getState().rightEditor!;
+    right.view.focus();
+    useLayoutStore.getState().requestEditorFocus();
+    await nextFrame();
+    expect(document.activeElement).toBe(right.view.dom);
+  });
+
+  it.each([
+    ["外す", "Ctrl+Enter"],
+    ["外す", "Enter"],
+    ["CSS 非表示", "Ctrl+Enter"],
+    ["CSS 非表示", "Enter"],
+  ] as const)(
+    "エディタを閉じる（%s）→ ツリーで B を %s → 右に打てる",
+    async (close, action) => {
+      await selectBInTree(true, close);
+      await userEvent.keyboard(
+        action === "Enter" ? "{Enter}" : "{Control>}{Enter}{/Control}",
+      );
+      await waitFor(() => {
+        expect(useEditorStore.getState().editor?.getText()).toBe("start");
+        expect(useEditorStore.getState().rightEditor?.getText()).toBe("other");
+      });
+      await nextFrame();
+      await nextFrame();
+      await userEvent.keyboard("X");
+      expect(useEditorStore.getState().rightEditor!.getText()).toContain("X");
+      expect(useEditorStore.getState().editor!.getText()).toBe("start");
+    },
+  );
+
+  it.each(["焦点だけ", "打鍵", "変換開始", "Enter", "貼り付け", "元に戻す"])(
     "ツリーで Ctrl+Enter を押し、右を読み込む間に左で%s",
     async (action) => {
       const { left } = await selectBInTree(false);
+      if (action === "元に戻す") left.commands.insertContent("X");
       const { started, release } = holdNextLoad();
       try {
         await userEvent.keyboard("{Control>}{Enter}{/Control}");
@@ -550,6 +605,26 @@ describe("場面を開いた時の焦点の受け渡し", () => {
         expect(document.activeElement).toBe(left.view.dom);
         expect(useEditorSessionStore.getState().focusRequests[1]).toBe(true);
         if (action === "打鍵") await userEvent.keyboard("X");
+        if (action === "Enter") {
+          await userEvent.keyboard("{Enter}");
+          expect(left.state.doc.childCount).toBe(2);
+        }
+        if (action === "貼り付け") {
+          const clipboardData = new DataTransfer();
+          clipboardData.setData("text/plain", "P");
+          left.view.dom.dispatchEvent(
+            new ClipboardEvent("paste", {
+              clipboardData,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          expect(left.getText()).toContain("P");
+        }
+        if (action === "元に戻す") {
+          await userEvent.keyboard("{Control>}z{/Control}");
+          expect(left.getText()).toBe("start");
+        }
         if (action === "変換開始") {
           left.view.dom.dispatchEvent(
             new CompositionEvent("compositionstart", { bubbles: true }),
