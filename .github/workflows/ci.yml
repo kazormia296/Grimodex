@@ -547,7 +547,7 @@ jobs:
 
       - name: 型チェック
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm exec tsc --noEmit
 
       - name: Lint
@@ -561,7 +561,7 @@ jobs:
 
       - name: Web Editor-only production artifact
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm build:web-editor
 
   frontend-unit:
@@ -1125,7 +1125,7 @@ jobs:
       - name: Electron production build
         if: ${{ !inputs.source_focused }}
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm electron:build
 
       # Mastra 移行 MP-3a：製品の bundle（main／preload に @mastra が無い、mastra-agent.cjs は ee の stub を通る）。
@@ -1304,7 +1304,7 @@ jobs:
       - name: Build native module and production Electron app
         if: steps.product-journey-impact.outputs.should_run == 'true'
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           pnpm napi:build
           pnpm electron:build
@@ -1769,7 +1769,7 @@ jobs:
 
       - name: Build Electron JavaScript
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm electron:build
 
       # This job validates electron-builder's two makensis passes, not the
