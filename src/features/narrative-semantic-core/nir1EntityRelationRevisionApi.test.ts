@@ -85,7 +85,14 @@ describe("NIR-1 typed Entity/Relation Revision renderer API", () => {
       limit: 50,
     };
     const page = {
-      rows: [],
+      rows: [
+        {
+          relationId: "relation-1",
+          initialScene: null,
+          initialSceneReason: "nameAmbiguous",
+          staleReason: "sceneMoved",
+        },
+      ],
       nextCursor: null,
       excludedRelationCount: 1,
       skippedNameRecordCount: 2,

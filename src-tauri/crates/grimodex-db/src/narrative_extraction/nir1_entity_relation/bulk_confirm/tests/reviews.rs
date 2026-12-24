@@ -38,6 +38,34 @@ fn project_reads_are_shared_across_revisions_and_off_page_impacts() -> Result<()
 }
 
 #[test]
+fn unreadable_approval_keeps_dependency_members_for_excluded_relation_counts() -> Result<()> {
+    let db = fixture()?;
+    sql(
+        &db,
+        "INSERT INTO codex_entries(id,project_id,type,name,context_mode) VALUES ('hidden-entry','default-project','character','Hidden','always');
+         INSERT INTO codex_relations(id,project_id,from_codex_id,to_codex_id,created_at)
+         VALUES ('hidden-edge','default-project','nir1-alice','hidden-entry','9999');",
+    )?;
+    let approved = approve(&db, "nir1", &["nir1-edge", "hidden-edge"])?;
+    sql(&db, "UPDATE codex_entries SET context_mode='hidden' WHERE id='hidden-entry'")?;
+    let revision_id = approved["revisionId"].as_str().unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE narrative_proposal_revisions SET payload_json='{}' WHERE id=?1",
+            [revision_id],
+        )?;
+        Ok(())
+    })?;
+    let page = list(&db, None, 50)?;
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["excludedByRevision"], json!([{
+        "revisionId": approved["revisionId"],
+        "excludedRelationCount": 1,
+    }]));
+    Ok(())
+}
+
+#[test]
 fn only_available_approvals_can_have_an_earlier_start() -> Result<()> {
     let db = fixture()?;
     approve(&db, "a3-source", &["nir1-edge"])?;
@@ -162,6 +190,10 @@ fn source_edits_and_restore_keep_the_approved_id_but_require_review() -> Result<
         assert_eq!(item["approvedRevisionIds"], json!([approved["revisionId"]]));
         assert_eq!(item["currentScenes"], json!([]));
         assert_eq!(item["status"], "needsReview");
+        assert_eq!(
+            item["staleReason"],
+            if edit { "contentChanged" } else { "unverifiable" }
+        );
         assert_eq!(initial(&db)?, "nir1");
     }
     Ok(())

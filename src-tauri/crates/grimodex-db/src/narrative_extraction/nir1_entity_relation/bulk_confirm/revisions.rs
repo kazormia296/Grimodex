@@ -6,6 +6,7 @@ pub(super) struct Revision {
     pub members: BTreeSet<String>,
     pub scenes: Vec<String>,
     pub available: bool,
+    pub content_changed_relations: HashSet<String>,
 }
 
 fn load(
@@ -32,6 +33,9 @@ fn load(
                 && p.bundle.revision_id == id =>
         {
             let mut revision = Revision::from_bundle(&p.bundle);
+            if approved {
+                revision.content_changed_relations = source_changed_relations(conn, project, &p.bundle)?;
+            }
             revision.available = approved
                 && matches!(
                     read_typed_revision_core_with_scope_authority(
@@ -48,7 +52,21 @@ fn load(
             Ok(revision)
         }
         StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => Err(error),
-        _ => Ok(Revision::default()),
+        _ => {
+            let mut revision = Revision::default();
+            let mut query = conn.prepare_cached(
+                "SELECT source_object_identity FROM narrative_dependency_edges
+                  WHERE project_id=?1 AND consumer_key=?2 AND consumer_kind='proposal-revision'
+                    AND source_object_identity LIKE 'codex-relation:%'",
+            )?;
+            let rows = query.query_map(params![project, id], |row| row.get::<_, String>(0))?;
+            for source in rows {
+                if let Some(relation) = source?.strip_prefix("codex-relation:") {
+                    revision.members.insert(relation.to_owned());
+                }
+            }
+            Ok(revision)
+        },
     }
 }
 
@@ -67,8 +85,93 @@ impl Revision {
                 .collect(),
             scenes,
             available: false,
+            content_changed_relations: HashSet::new(),
         }
     }
+}
+
+pub(super) fn scene_exists(conn: &Connection, project: &str, scene: &str) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "WITH RECURSIVE path(id,parent_id,archived_at) AS (
+             SELECT id,parent_id,archived_at FROM tree_nodes
+              WHERE project_id=?1 AND id=?2 AND node_type='scene'
+             UNION ALL
+             SELECT parent.id,parent.parent_id,parent.archived_at FROM tree_nodes parent
+              JOIN path child ON parent.project_id=?1 AND parent.id=child.parent_id
+         )
+         SELECT EXISTS(SELECT 1 FROM path WHERE archived_at IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM path WHERE archived_at IS NOT NULL)",
+        params![project, scene],
+        |row| row.get(0),
+    )?)
+}
+
+fn source_changed_relations(
+    conn: &Connection,
+    project: &str,
+    bundle: &EntityRelationBundle,
+) -> anyhow::Result<HashSet<String>> {
+    let expected_entities: HashMap<_, _> = bundle
+        .entities
+        .iter()
+        .map(|entity| (entity.entity_id.as_str(), entity.source_token.as_str()))
+        .collect();
+    let entity_ids: BTreeSet<_> = expected_entities.keys().copied().collect();
+    let mut current_entities = HashMap::new();
+    let mut query = conn.prepare_cached(
+        "SELECT id, updated_at FROM codex_entries
+          WHERE project_id=?1 AND id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rows = query.query_map(params![project, serde_json::to_string(&entity_ids)?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, updated_at) = row?;
+        current_entities.insert(id, updated_at);
+    }
+
+    let relation_ids: BTreeSet<_> = bundle
+        .relations
+        .iter()
+        .map(|relation| relation.edge_id.as_str())
+        .collect();
+    let mut current_relations = HashMap::new();
+    let mut query = conn.prepare_cached(
+        "SELECT id, version, updated_at FROM codex_relations
+          WHERE project_id=?1 AND id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rows = query.query_map(params![project, serde_json::to_string(&relation_ids)?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
+    })?;
+    for row in rows {
+        let (id, version, updated_at) = row?;
+        current_relations.insert(id, (version, updated_at));
+    }
+
+    let changed_entities: HashSet<_> = expected_entities
+        .iter()
+        .filter_map(|(id, token)| {
+            let changed = current_entities
+                .get(*id)
+                .is_none_or(|current| *token != format!("codex:{id}@{current}"));
+            changed.then_some(*id)
+        })
+        .collect();
+    Ok(bundle
+        .relations
+        .iter()
+        .filter(|relation| {
+            changed_entities.contains(relation.from_entity_id.as_str())
+                || changed_entities.contains(relation.to_entity_id.as_str())
+                || current_relations
+                    .get(&relation.edge_id)
+                    .is_none_or(|(version, updated_at)| {
+                        relation.source_token
+                            != format!("v{version}@{updated_at}:relation:{}", relation.edge_id)
+                    })
+        })
+        .map(|relation| relation.edge_id.clone())
+        .collect())
 }
 
 #[derive(Default)]
@@ -153,6 +256,11 @@ impl Review {
         cache: &'a HashMap<String, Revision>,
     ) -> Result<&'a str, InitialSceneReason> {
         use InitialSceneReason::Unverifiable;
+        if first.is_unresolved_ambiguous(&relation.from.id)
+            || first.is_unresolved_ambiguous(&relation.to.id)
+        {
+            return Err(InitialSceneReason::NameAmbiguous);
+        }
         if self.approved.iter().any(|id| cache[id].scenes.is_empty()) {
             return Err(Unverifiable);
         }

@@ -16,6 +16,12 @@
 
 ## GBC-03 技術判断：一覧の投影
 
+### 一覧の状態符号（Rust/Native/renderer 共通）
+
+- 値が使えない場合は `initialScene: null`。初出理由 `initialSceneReason` は `endpointAbsent`（該当なし）、`bodyLimit`（照合上限）、`missingNameRecord`（別名データ不正）、`nameAmbiguous`（名前・別名の重複）、`unverifiable`（履歴等から判別不能）。
+- `initialSceneReason` がない場合は `null`。確認し直しの `staleReason` は `contentChanged`（内容の変化）、`sceneDeleted`（場面の削除）、`sceneMoved`（場面の移動）、`unverifiable`（判別不能）。
+- 一覧では本文・名前・対象外 ID を返さず、符号のみを返す。
+
 - 基本のコンテキストで対象外を除いてから作品別に最大 50 行。承認中の版、現時点で使える版、人が承認した履歴を分け、既存の版の読みで有効性を判定する。
 - 併存と早い場面は使える版の場面だけで判定する。異なる場面が複数あれば再確認、一つなら失効した承認が残っていても確認済みとする。
 - 影響の照合には表示可能な関係の ID と使える版の集合を返す。対象外は取り消し候補の版別に件数だけを返す。複数版の合算では重複しうる。

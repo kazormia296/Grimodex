@@ -20,24 +20,40 @@ fn dictionary(conn: &Connection, project: &str) -> anyhow::Result<Dictionary> {
     let mut ambiguous = HashSet::new();
     let mut skipped = HashSet::new();
     while let Some(row) = rows.next()? {
-        let aliases = |column: usize| -> rusqlite::Result<Option<Vec<String>>> {
+        let parse_aliases = |column: usize| -> rusqlite::Result<Option<Vec<String>>> {
             Ok(match row.get_ref(column)? {
                 ValueRef::Null => Some(Vec::new()),
+                ValueRef::Text(raw)
+                    if std::str::from_utf8(raw)
+                        .ok()
+                        .is_some_and(|raw| raw.trim_matches(whitespace).is_empty()) =>
+                {
+                    Some(Vec::new())
+                }
                 ValueRef::Text(raw) => serde_json::from_slice(raw).ok(),
                 _ => None,
             })
         };
         let id: String = row.get(0)?;
-        let (Some(aliases), Some(excluded_aliases)) = (aliases(3)?, aliases(4)?) else {
-            skipped.insert(id);
-            continue;
-        };
+        let aliases = parse_aliases(3)?;
+        let excluded_aliases = parse_aliases(4)?;
+        if aliases.is_none() || excluded_aliases.is_none() {
+            skipped.insert(id.clone());
+        }
         let entry = MatchEntry {
             id,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            aliases,
-            excluded_aliases,
+            aliases: aliases
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| !s.trim_matches(whitespace).is_empty())
+                .collect(),
+            excluded_aliases: excluded_aliases
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| !s.trim_matches(whitespace).is_empty())
+                .collect(),
         };
         for name in std::iter::once(&entry.name)
             .chain(&entry.aliases)
@@ -101,6 +117,7 @@ fn collect<'a>(node: &'a Value, words: &mut Vec<&'a str>, links: &mut HashSet<&'
 pub(crate) struct Appearances {
     found: HashMap<String, String>,
     limited: HashSet<String>,
+    pub(super) ambiguous: HashSet<String>,
     pub(super) skipped_names: HashSet<String>,
 }
 
@@ -108,6 +125,8 @@ impl Appearances {
     pub(super) fn get(&self, id: &str) -> Result<&str, InitialSceneReason> {
         if let Some(scene) = self.found.get(id) {
             Ok(scene)
+        } else if self.ambiguous.contains(id) {
+            Err(InitialSceneReason::NameAmbiguous)
         } else if self.limited.contains(id) {
             Err(InitialSceneReason::BodyLimit)
         } else if self.skipped_names.contains(id) {
@@ -115,6 +134,10 @@ impl Appearances {
         } else {
             Err(InitialSceneReason::EndpointAbsent)
         }
+    }
+
+    pub(super) fn is_unresolved_ambiguous(&self, id: &str) -> bool {
+        self.ambiguous.contains(id) && !self.found.contains_key(id)
     }
 }
 
@@ -208,6 +231,7 @@ pub(crate) fn first_appearances(
     Ok(Appearances {
         found,
         limited: uncertain,
+        ambiguous: names.ambiguous,
         skipped_names: names.skipped,
     })
 }

@@ -166,6 +166,10 @@ fn a_scene_or_chapter_move_and_its_inverse_both_require_review() -> Result<()> {
             retired(&db, &revision)?;
             if field == "archivedAt" {
                 assert_eq!(initial(&db)?, Value::Null);
+                assert_eq!(row(&db)?["initialScene"], Value::Null);
+                assert_eq!(row(&db)?["staleReason"], "sceneDeleted");
+            } else {
+                assert_eq!(row(&db)?["initialScene"]["sceneId"], "a3-source");
             }
             change(&db, node, field, before, "back")?;
             retired(&db, &revision)?;
@@ -180,6 +184,7 @@ fn deleting_one_start_does_not_change_the_remaining_disclosure() -> Result<()> {
     let early = approve(&db, "a3-source", &["nir1-edge"])?;
     let late = approve(&db, "nir1", &["nir1-edge"])?;
     assert_eq!(row(&db)?["status"], "needsReview");
+    assert_eq!(row(&db)?["staleReason"], "sceneMoved");
     assert_eq!(row(&db)?["earlierApprovedSceneId"], "a3-source");
     assert_eq!(
         row(&db)?["currentScenes"],

@@ -22,6 +22,16 @@ enum InitialSceneReason {
     EndpointAbsent,
     BodyLimit,
     MissingNameRecord,
+    NameAmbiguous,
+    Unverifiable,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum StaleReason {
+    ContentChanged,
+    SceneDeleted,
+    SceneMoved,
     Unverifiable,
 }
 
@@ -35,6 +45,7 @@ struct Row<'a> {
     earlier_approved_scene_id: Option<&'a str>,
     initial_scene: Option<Scene<'a>>,
     initial_scene_reason: Option<InitialSceneReason>,
+    stale_reason: Option<StaleReason>,
     approved_revision_ids: &'a [String],
 }
 
@@ -102,6 +113,32 @@ pub fn read_nir1_entity_relation_bulk_review_list(
             "confirmed"
         };
         let initial = review.initial_scene(relation, &first, &ranks, &cache);
+        let stale_reason = if status != "needsReview" {
+            None
+        } else if review.approved.iter().any(|id| cache[id].scenes.is_empty()) {
+            Some(StaleReason::Unverifiable)
+        } else if let Some(scene) = review
+            .approved
+            .iter()
+            .flat_map(|id| &cache[id].scenes)
+            .find(|id| !ranks.contains_key(id.as_str()))
+        {
+            Some(if revisions::scene_exists(conn, project, scene)? {
+                StaleReason::SceneMoved
+            } else {
+                StaleReason::SceneDeleted
+            })
+        } else if review
+            .approved
+            .iter()
+            .any(|id| cache[id].content_changed_relations.contains(&relation.relation_id))
+        {
+            Some(StaleReason::ContentChanged)
+        } else if earlier.is_some() {
+            Some(StaleReason::SceneMoved)
+        } else {
+            Some(StaleReason::Unverifiable)
+        };
         rows.push(Row {
             relation,
             status,
@@ -109,6 +146,7 @@ pub fn read_nir1_entity_relation_bulk_review_list(
             earlier_approved_scene_id: earlier,
             initial_scene: initial.ok().map(scene),
             initial_scene_reason: initial.err(),
+            stale_reason,
             approved_revision_ids: &review.approved,
         });
     }

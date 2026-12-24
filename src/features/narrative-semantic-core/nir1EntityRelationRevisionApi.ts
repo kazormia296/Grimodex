@@ -107,6 +107,19 @@ export interface Nir1BulkReviewScene {
   readonly scopeUnset: boolean;
 }
 
+export type Nir1InitialSceneReason =
+  | "endpointAbsent"
+  | "bodyLimit"
+  | "missingNameRecord"
+  | "nameAmbiguous"
+  | "unverifiable";
+
+export type Nir1BulkReviewStaleReason =
+  | "contentChanged"
+  | "sceneDeleted"
+  | "sceneMoved"
+  | "unverifiable";
+
 export interface Nir1EntityRelationBulkReviewRow {
   readonly relationId: string;
   readonly version: number;
@@ -121,12 +134,8 @@ export interface Nir1EntityRelationBulkReviewRow {
   readonly currentScenes: readonly Nir1BulkReviewScene[];
   readonly earlierApprovedSceneId: string | null;
   readonly initialScene: Nir1BulkReviewScene | null;
-  readonly initialSceneReason:
-    | "endpointAbsent"
-    | "bodyLimit"
-    | "missingNameRecord"
-    | "unverifiable"
-    | null;
+  readonly initialSceneReason: Nir1InitialSceneReason | null;
+  readonly staleReason: Nir1BulkReviewStaleReason | null;
   readonly approvedRevisionIds: readonly string[];
 }
 
