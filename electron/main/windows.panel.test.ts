@@ -19,7 +19,11 @@ import { IPC } from "../shared/ipcContract.js";
 const userDataDir = mkdtempSync(path.join(os.tmpdir(), "grim-windows-panel-"));
 
 const ipcMain = new EventEmitter();
-const showMessageBox = vi.fn(async () => ({ response: 0 }));
+const showMessageBox = vi.fn(
+  async (_win: FakeBrowserWindow, _options: Electron.MessageBoxOptions) => ({
+    response: 0,
+  }),
+);
 const clearIme = vi.fn(async () => "{}");
 vi.mock("./backend.js", () => ({
   getBackend: () => ({ imeExportSetActiveProject: clearIme }),
@@ -650,6 +654,126 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
     return { win, event, reply };
   }
 
+  function expectDialog(kind: "resumable" | "cancelable" | "issued") {
+    const message =
+      "アプリが応答していないため、まだ閉じていません。保存を待たずに閉じた場合、未保存の変更を失うおそれがあります。";
+    const detail =
+      "Grimodex is not responding, so the window is still open. Closing without waiting for the save may lose unsaved changes.";
+    expect(showMessageBox.mock.calls.at(-1)![1]).toMatchObject({
+      message:
+        kind === "resumable"
+          ? message +
+            "\nこの画面を開いたままにすると、応答が戻り次第、保存して閉じます。"
+          : message,
+      detail:
+        kind === "resumable"
+          ? detail +
+            "\nLeave this open and it will save and close once the app responds."
+          : detail,
+      buttons: [
+        kind === "issued" ? "待つ / Wait" : "閉じるのをやめる / Don't close",
+        "保存を待たずに閉じる / Close without saving first",
+      ],
+      defaultId: 0,
+      cancelId: 0,
+    });
+  }
+
+  function holdUntilAbort() {
+    showMessageBox.mockClear().mockImplementationOnce(
+      (_win, { signal }) =>
+        new Promise((resolve) => {
+          signal!.addEventListener("abort", () => resolve({ response: 0 }));
+        }),
+    );
+  }
+
+  it("切替の10秒を過ぎても、遅い返事から保存して通常の close で閉じる", async () => {
+    vi.useFakeTimers();
+    const label = "panel-switch-late";
+    openPanelWindow(label, {});
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    const sender = win.webContents;
+    const event = { sender, senderFrame: sender.mainFrame };
+    try {
+      ipcMain.emit(IPC.closeHandlerChanged, event, 1);
+      holdUntilAbort();
+      const result = panelWindowControl.close(label, 10000);
+      await vi.advanceTimersByTimeAsync(10000);
+      await expect(result).resolves.toBe(false);
+      const { requestId } = sender.send.mock.calls[0][1];
+      for (const phase of ["request", "continue"]) {
+        ipcMain.emit(IPC.closeReply, event, { requestId, phase, veto: false });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(win.destroyed).toBe(false);
+      finish(win, requestId);
+      expect(win.destroyed).toBe(true);
+      expect(win.destroy).not.toHaveBeenCalled();
+      expect(hasPanelWindow(label)).toBe(false);
+    } finally {
+      if (!win.destroyed) win.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it("保存失敗で control が来なくても、探りの返事で確認を消し失敗画面を塞がない", async () => {
+    openPanelWindow("panel-save-dialog", {});
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    const handler = vi.fn(() => false);
+    await connectPreload(win, handler);
+    vi.useFakeTimers();
+    try {
+      win.close();
+      const sender = win.webContents;
+      const { requestId } = sender.send.mock.calls[0][1];
+      sender.send.mockImplementationOnce(() => {});
+      holdUntilAbort();
+      win.emit("unresponsive");
+      win.emit("unresponsive");
+      expect(showMessageBox).toHaveBeenCalledOnce();
+      expectDialog("resumable");
+      expect(sender.send).toHaveBeenCalledTimes(3);
+      expect(sender.send).toHaveBeenLastCalledWith(IPC.closeRequested, {
+        requestId,
+        phase: "continue",
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      ipcRenderer.emit(IPC.closeRequested, {}, sender.send.mock.calls[2][1]);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(showMessageBox.mock.calls[0][1].signal!.aborted).toBe(true);
+      expect(showMessageBox).toHaveBeenCalledOnce();
+      expect(handler).toHaveBeenCalledTimes(2);
+      expect(win.destroyed).toBe(false);
+      // 失敗画面で再試行し、保存が済んだ場合。
+      finish(win, requestId);
+      expect(win.destroyed).toBe(true);
+      expect(win.destroy).not.toHaveBeenCalled();
+    } finally {
+      if (!win.destroyed) win.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it("発行後の確認では保存の案内を出さず、待つを選べる", async () => {
+    vi.useFakeTimers();
+    const { win } = pendingPanel("panel-issued-dialog");
+    try {
+      win.close.mockImplementationOnce(() =>
+        win.emit("close", { preventDefault: vi.fn() }),
+      );
+      approve(win);
+      win.emit("unresponsive");
+      win.close();
+      await vi.advanceTimersByTimeAsync(1500);
+      expectDialog("issued");
+      expect(win.destroyed).toBe(false);
+    } finally {
+      win.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     "did-navigate",
     "render-process-gone",
@@ -737,6 +861,7 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
         expect(showMessageBox).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(8501);
         expect(showMessageBox).toHaveBeenCalledOnce();
+        expectDialog("cancelable");
         expect(win.destroyed).toBe(false);
         showMessageBox.mockResolvedValueOnce({ response: 1 });
         win.close();
@@ -798,12 +923,9 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
         win.close();
         await vi.advanceTimersByTimeAsync(1500);
         expect(showMessageBox).toHaveBeenCalledOnce();
-        const [, options] = showMessageBox.mock.calls[0] as unknown as [
-          unknown,
-          { signal: AbortSignal },
-        ];
+        const [, options] = showMessageBox.mock.calls[0];
         win.web(event);
-        expect(options.signal.aborted).toBe(true);
+        expect(options.signal!.aborted).toBe(true);
         answer({ response: 1 });
         await Promise.resolve();
         expect(win.destroyed).toBe(false);
