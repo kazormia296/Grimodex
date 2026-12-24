@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 thread_local! {
+    static FAIL_CREATE: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
     static FAIL_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -57,7 +58,13 @@ fn write_inner(
         OpenOptions::new().write(true).open(path)?;
     }
 
-    let (temp, mut file) = create_temp(path, existing.is_some())?;
+    let (temp, mut file) = match create_temp(path, existing.is_some()) {
+        Ok(pair) => pair,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return fs::write(path, bytes);
+        }
+        Err(error) => return Err(error),
+    };
     let result = (|| {
         #[cfg(unix)]
         if let Some(meta) = &existing {
@@ -117,6 +124,10 @@ fn create_temp(path: &Path, existing: bool) -> io::Result<(PathBuf, File)> {
     }
     #[cfg(not(unix))]
     let _ = existing;
+    #[cfg(test)]
+    if let Some(kind) = FAIL_CREATE.take() {
+        return Err(kind.into());
+    }
     let file = options.open(&temp)?;
     Ok((temp, file))
 }
@@ -195,6 +206,58 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(self.0.parent().expect("parent"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_file_in_read_only_directory_is_updated() -> io::Result<()> {
+        let file = Fixture::new();
+        fs::write(&file.0, b"original")?;
+        let parent = file.0.parent().expect("parent");
+        let meta = fs::metadata(parent)?;
+        if meta.uid() == 0 {
+            let _ = writeln!(std::io::stderr(), "root は 0500 にも作成できるため省略");
+            return Ok(());
+        }
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o500))?;
+        let result = write_atomic(&file.0, b"new");
+        fs::set_permissions(parent, meta.permissions())?;
+        result?;
+        assert_eq!(fs::read(&file.0)?, b"new");
+        file.assert_no_tmp();
+        Ok(())
+    }
+
+    #[test]
+    fn non_permission_create_errors_preserve_original_bytes() -> io::Result<()> {
+        let file = Fixture::new();
+        fs::write(&file.0, b"original")?;
+        for kind in [
+            io::ErrorKind::StorageFull,
+            io::ErrorKind::QuotaExceeded,
+            io::ErrorKind::ReadOnlyFilesystem,
+        ] {
+            FAIL_CREATE.set(Some(kind));
+            let error = write_atomic(&file.0, b"new").expect_err("create");
+            assert_eq!(error.kind(), kind);
+            assert_eq!(fs::read(&file.0)?, b"original");
+        }
+        file.assert_no_tmp();
+        Ok(())
+    }
+
+    #[test]
+    fn permission_denied_on_replace_preserves_original_bytes() -> io::Result<()> {
+        let file = Fixture::new();
+        fs::write(&file.0, b"original")?;
+        let error = write_atomic_with(&file.0, b"new", |_, _| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .expect_err("replace");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&file.0)?, b"original");
+        file.assert_no_tmp();
+        Ok(())
     }
 
     #[test]
