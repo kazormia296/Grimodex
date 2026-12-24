@@ -1,3 +1,4 @@
+import { resolveResumeAnchor } from "../shared/agentRunResumeAnchor.js";
 import { parseAgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_LEDGER_MAX_BYTES,
@@ -6,6 +7,7 @@ import {
 import {
   AGENT_RUN_FIXED_TEXT_KEYS,
   FIXED_TEXT_MAX_BYTES,
+  isAgentRunReadRecord,
   isAgentRunResumeBatch,
   type AgentRunFixedTexts,
   type AgentRunResumeRequests,
@@ -248,6 +250,31 @@ async function readCandidate(
       return stop("records_incomplete");
     return unavailable();
   }
+  let anchor = resolveResumeAnchor(w0.turn);
+  if (!anchor) {
+    const result = await reader.read(() =>
+      backend.dbExecute(
+        "SELECT node_id, codex_anchor_id, snippet_anchor_id FROM chat_sessions WHERE id = ? AND project_id = ?",
+        [request.chatSessionId, request.projectId],
+        "all",
+        JSON.stringify(reader.context.callerIdentity),
+      ),
+    );
+    if (
+      !isAgentRunReadRecord(result) ||
+      !Array.isArray(result.rows) ||
+      result.rows.length !== 1
+    )
+      return unavailable();
+    const row: unknown = result.rows[0];
+    if (!isAgentRunReadRecord(row)) return unavailable();
+    anchor = resolveResumeAnchor(w0.turn, {
+      nodeId: row.node_id,
+      codexAnchorId: row.codex_anchor_id,
+      snippetAnchorId: row.snippet_anchor_id,
+    });
+    if (!anchor) return unavailable();
+  }
   let interactionStateOf:
     | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
     | undefined;
@@ -276,6 +303,7 @@ async function readCandidate(
     {
       projectId: request.projectId,
       checkpoint: verifiedCheckpoint,
+      anchor,
       adoptedCreateIds: new Set(calls),
       ledger,
       fixedTexts: toBatchFixedTexts(texts),
