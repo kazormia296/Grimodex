@@ -53,11 +53,13 @@ pub(crate) struct ByKindV2 {
 pub(crate) struct SceneRowV2 {
     scene_id: String,
     scene_title: String,
-    human: u64,
-    ai: u64,
-    unknown: u64,
-    unmarked: u64,
-    total: u64,
+    /// 本文が読めない場面は true で、文字数は null（0 にしない）。
+    uncounted: bool,
+    human: Option<u64>,
+    ai: Option<u64>,
+    unknown: Option<u64>,
+    unmarked: Option<u64>,
+    total: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,6 +147,18 @@ pub(crate) fn attribution_report_v2(
         let (id, title, kind, content) = row?;
         let Some(counts) = body_counts(content) else {
             uncounted_rows += 1;
+            if scene_id.is_none() {
+                by_scene.push(SceneRowV2 {
+                    scene_id: id,
+                    scene_title: title,
+                    uncounted: true,
+                    human: None,
+                    ai: None,
+                    unknown: None,
+                    unmarked: None,
+                    total: None,
+                });
+            }
             continue;
         };
         if scene_id.is_none() {
@@ -158,11 +172,12 @@ pub(crate) fn attribution_report_v2(
                 by_scene.push(SceneRowV2 {
                     scene_id: id,
                     scene_title: title,
-                    human: counts.human,
-                    ai: counts.ai,
-                    unknown: counts.unknown,
-                    unmarked: counts.unmarked,
-                    total: counts.total(),
+                    uncounted: false,
+                    human: Some(counts.human),
+                    ai: Some(counts.ai),
+                    unknown: Some(counts.unknown),
+                    unmarked: Some(counts.unmarked),
+                    total: Some(counts.total()),
                 });
             }
         }

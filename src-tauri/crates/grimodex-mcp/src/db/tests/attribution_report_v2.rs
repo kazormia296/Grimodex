@@ -64,7 +64,7 @@ fn attribution_v2_counts_each_kind() {
     );
     assert_eq!(
         r["byScene"],
-        json!([{"sceneId":"n1","sceneTitle":"Note","human":3,"ai":0,"unknown":0,"unmarked":0,"total":3},{"sceneId":"s1","sceneTitle":"Scene","human":0,"ai":2,"unknown":0,"unmarked":0,"total":2}])
+        json!([{"sceneId":"n1","sceneTitle":"Note","uncounted":false,"human":3,"ai":0,"unknown":0,"unmarked":0,"total":3},{"sceneId":"s1","sceneTitle":"Scene","uncounted":false,"human":0,"ai":2,"unknown":0,"unmarked":0,"total":2}])
     );
     assert_eq!(
         r["byModel"],
@@ -391,7 +391,11 @@ fn attribution_v2_counts_unreadable_values_apart_from_totals() {
     assert_eq!(r["byModel"], json!([{"model":"m1","chars":1}]));
     assert_eq!(
         r["byScene"],
-        json!([{"sceneId":"ok","sceneTitle":"ok","human":0,"ai":1,"unknown":0,"unmarked":0,"total":1}])
+        json!([
+            {"sceneId":"broken","sceneTitle":"broken","uncounted":true,"human":null,"ai":null,"unknown":null,"unmarked":null,"total":null},
+            {"sceneId":"deep","sceneTitle":"deep","uncounted":true,"human":null,"ai":null,"unknown":null,"unmarked":null,"total":null},
+            {"sceneId":"ok","sceneTitle":"ok","uncounted":false,"human":0,"ai":1,"unknown":0,"unmarked":0,"total":1}
+        ])
     );
     let broken = report(&conn, "p1", Some("broken"));
     assert_eq!(broken["uncountedRows"], 1);
