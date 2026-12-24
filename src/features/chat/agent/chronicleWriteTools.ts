@@ -100,7 +100,7 @@ const readDetailFirst = (
   fail(
     name,
     loop.wasDetailCut(eventId)
-      ? `Event '${eventId}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. Ask the author to edit it in the app. Its title, kind and start date can still be changed (if that fails, read list_events again, filtered by this event's kind).`
+      ? `Event '${eventId}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. The author can change participants or delete it in the app; a model with a larger context window can read it in full. Its title, kind and start date can still be changed (if that fails, read list_events again, filtered by this event's kind).`
       : `Read event '${eventId}' with get_event_detail before changing its note or participants, or deleting it.`,
   );
 /** ループの中では、版が合わない失敗も詳細の読みへ案内する。 */

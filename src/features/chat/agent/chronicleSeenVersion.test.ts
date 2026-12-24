@@ -262,7 +262,7 @@ function expectAuthor(reply: string, id = "e1") {
   expect.soft(reply).toBe(readFirst(id));
 }
 const cannotReadInFull = (id = "e1") =>
-  `Error: Event '${id}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. Ask the author to edit it in the app. Its title, kind and start date can still be changed (if that fails, read list_events again, filtered by this event's kind).`;
+  `Error: Event '${id}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. The author can change participants or delete it in the app; a model with a larger context window can read it in full. Its title, kind and start date can still be changed (if that fails, read list_events again, filtered by this event's kind).`;
 /** 詳細の参加者の欄の終わりが、ちょうど収まるトークン予算からの差で決める。 */
 async function detailBudget(offset: number) {
   const [whole] = await run([[detail]]);
