@@ -1,7 +1,7 @@
 import { d2aFailureText, d2aMessageText } from "@/lib/d2aFailureText";
 import { isElectron } from "@/lib/shell";
 import { AlertTriangle, Check, X } from "lucide-react";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useReducer } from "react";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
 import { toast } from "sonner";
@@ -11,14 +11,17 @@ import {
   whenAiSettingsSaveSettled,
 } from "@/features/chat/store";
 import { useChatStore } from "@/features/chat/chatStore";
-import { captureAiSettingsBaseline } from "@/features/chat/aiSettingsWriteback";
+import {
+  captureAiSettingsBaseline,
+  showAiSettingsConflict,
+} from "@/features/chat/aiSettingsWriteback";
 import { normalizeDomainList } from "@/features/chat/webSearchConfig";
 import { ModelPicker } from "@/features/chat/ModelPicker";
 import { getProviderLabel } from "@/features/chat/providerLabels";
 import { applyModelWhitelistToModels } from "@/features/chat/chatModelCatalog";
 import { FusionSettingsSection } from "./FusionSettingsSection";
 import { useAiSettingsDraft } from "./useAiSettingsDraft";
-import { retypeEndpoint } from "./aiSettingsDraft";
+import { retypeEndpoint, sameConnection } from "./aiSettingsDraft";
 import {
   AI_PROVIDERS,
   DEFAULT_OPENAI_COMPATIBLE_SETTINGS,
@@ -268,13 +271,14 @@ export function AiCategory() {
   const {
     localSettings,
     setLocalSettings,
-    saveSettings,
+    saveSettings: saveDraft,
     editText,
     textBase,
     resetDraft,
     conflict,
     unsaved,
   } = useAiSettingsDraft(settings, persist);
+  const [endpointKeyReset, resetEndpointKeys] = useReducer((n) => n + 1, 0);
   const [showKey, setShowKey] = useState(false);
   const [whitelistFilter, setWhitelistFilter] = useState("");
   // Web 検索ドメインの textarea バッファ（null = settingsStore から再同期）。
@@ -305,6 +309,17 @@ export function AiCategory() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasApiKey, settings?.provider, handleLoadModels]);
+
+  async function saveSettings(next: AiSettings, keepText = false) {
+    const saved = await saveDraft(next, keepText);
+    if (localSettings?.provider === "openai-compatible") {
+      // 独立した欄の保存では、成功時にも別の窓の接続設定を読み直すことがある。
+      const current = useAiSettingsStore.getState().settings;
+      if (!saved || !current || !sameConnection(next, current))
+        resetEndpointKeys();
+    }
+    return saved;
+  }
 
   async function handleProviderChange(provider: AiProvider) {
     const leavingCodexAppServer =
@@ -399,17 +414,25 @@ export function AiCategory() {
     if (!updated) return false;
     if (editing) editText(updated);
     else setLocalSettings(updated);
-    return saveSettings(updated, editing);
+    return saveDraft(updated, editing);
+  }
+
+  function keyProviderMatches() {
+    const current = useAiSettingsStore.getState().settings;
+    if (current && current.provider === localSettings?.provider) return true;
+    showAiSettingsConflict();
+    return false;
   }
 
   async function handleSaveKey() {
-    if (!apiKeyInput.trim()) return;
+    if (!apiKeyInput.trim() || !keyProviderMatches()) return;
     if (!(await saveApiKey(apiKeyInput.trim()))) return;
     setApiKeyInput("");
     handleLoadModels();
   }
 
   async function handleDeleteKey() {
+    if (!keyProviderMatches()) return;
     await deleteApiKey();
     setApiKeyInput("");
   }
@@ -479,6 +502,7 @@ export function AiCategory() {
   function handleOllamaContextLengthChange(rawValue: string) {
     const current = textBase;
     if (current?.provider !== "ollama" || !current.model) return;
+    if (current.model !== localSettings?.model) return;
     const model = current.model;
     const settingKeys = ollamaContextLengthSettingKeys(
       current.ollamaEndpoint,
@@ -581,20 +605,22 @@ export function AiCategory() {
       {unsaved && (
         <div className="sticky top-0 z-10 bg-background text-sm text-destructive">
           <span>{t("editor.status.unsaved")}</span>{" "}
-          <button type="button" className="underline" onClick={saveTextDraft}>
-            {t("common.retry")}
-          </button>
-          {conflict && (
+          {conflict ? (
             <button
               type="button"
-              className="ml-2 underline"
+              className="underline"
               onClick={() => {
                 if (settings?.provider !== localSettings.provider)
                   setApiKeyInput("");
+                resetEndpointKeys();
                 resetDraft();
               }}
             >
               {t("common.reset")}
+            </button>
+          ) : (
+            <button type="button" className="underline" onClick={saveTextDraft}>
+              {t("common.retry")}
             </button>
           )}
         </div>
@@ -643,6 +669,10 @@ export function AiCategory() {
           <div className="mb-2">
             <OpenaiCompatibleEndpointsManager
               endpoints={getOpenaiCompatibleEndpoints(localSettings)}
+              savedEndpoints={
+                settings ? getOpenaiCompatibleEndpoints(settings) : []
+              }
+              keyInputReset={endpointKeyReset}
               activeId={localSettings.activeOpenaiCompatibleEndpointId ?? null}
               onChange={handleEndpointsChange}
               whenSettingsSaved={whenAiSettingsSaveSettled}

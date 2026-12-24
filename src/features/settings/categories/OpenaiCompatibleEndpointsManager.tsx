@@ -26,6 +26,9 @@ const PROVIDER = "openai-compatible" as const;
 
 interface ManagerProps {
   endpoints: OpenaiCompatibleEndpoint[];
+  /** 入力中の URL と区別してキーを照会するための保存済み一覧。 */
+  savedEndpoints?: OpenaiCompatibleEndpoint[];
+  keyInputReset?: number;
   activeId: string | null;
   /** list / activeId が変わったら呼ぶ（呼び出し側が persist する）。 */
   onChange: (
@@ -65,16 +68,23 @@ const Nir1LocalDisclosure = /* @__PURE__ */ lazy(() =>
 
 export function OpenaiCompatibleEndpointsManager({
   endpoints,
+  savedEndpoints = endpoints,
+  keyInputReset,
   activeId,
-  onChange,
+  onChange: saveEndpoints,
   whenSettingsSaved,
   reloadSettings,
 }: ManagerProps) {
   const { t } = useTranslation();
   const { browserDirectAi } = useRuntimeCapabilities();
-  // endpoint.id -> キー有無 / キー入力欄 / テスト状態（ローカル UI 状態）。
-  const [keyPresent, setKeyPresent] = useState<Record<string, boolean>>({});
+  // endpoint.id -> キー設定済みの origin / キー入力欄 / テスト状態。
+  const [keyOrigin, setKeyOrigin] = useState<
+    Record<string, string | undefined>
+  >({});
   const [keyInput, setKeyInput] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (keyInputReset) setKeyInput({});
+  }, [keyInputReset]);
   const [testState, setTestState] = useState<Record<string, EndpointTestState>>(
     {},
   );
@@ -100,10 +110,10 @@ export function OpenaiCompatibleEndpointsManager({
   // だけ IPC で問い合わせる。main はキーを接続先ごとに持つので、接続先を変えると
   // 同じ id でも有無が変わる。endpoints は label 入力などの per-keystroke で参照が
   // 変わるため、id と接続先の組を安定キー化して effect の再発火を抑える。
-  // 保存/削除の成功時はローカルで直接 keyPresent を更新する。
+  // 保存/削除の成功時はローカルで直接 keyOrigin を更新する。
   const fetchedOriginsRef = useRef<Map<string, string>>(new Map());
   const originsKey = JSON.stringify(
-    endpoints.map((e) => [e.id, endpointOrigin(e.baseUrl)]),
+    savedEndpoints.map((e) => [e.id, endpointOrigin(e.baseUrl)]),
   );
   const whenSettingsSavedRef = useRef(whenSettingsSaved);
   whenSettingsSavedRef.current = whenSettingsSaved;
@@ -130,9 +140,14 @@ export function OpenaiCompatibleEndpointsManager({
         ([id, origin]) => fetchedOriginsRef.current.get(id) === origin,
       );
       if (current.length === 0) return;
-      setKeyPresent((s) => ({
+      setKeyOrigin((s) => ({
         ...s,
-        ...Object.fromEntries(current.map(([id, , present]) => [id, present])),
+        ...Object.fromEntries(
+          current.map(([id, origin, present]) => [
+            id,
+            present ? origin : undefined,
+          ]),
+        ),
       }));
     })();
   }, [originsKey]);
@@ -141,10 +156,14 @@ export function OpenaiCompatibleEndpointsManager({
     setKeyInput((s) => ({ ...s, [id]: "" }));
   };
 
-  const patch = async (id: string, p: Partial<OpenaiCompatibleEndpoint>) => {
-    const saved = await onChange(updateEndpoint(endpoints, id, p), activeId);
-    if (!saved && p.baseUrl !== undefined) clearKeyInput(id);
+  const onChange: ManagerProps["onChange"] = async (list, nextActive) => {
+    const saved = await saveEndpoints(list, nextActive);
+    if (!saved) setKeyInput({});
+    return saved;
   };
+
+  const patch = (id: string, p: Partial<OpenaiCompatibleEndpoint>) =>
+    onChange(updateEndpoint(endpoints, id, p), activeId);
 
   const handleAdd = (): void => {
     const created = makeNewEndpoint();
@@ -166,9 +185,9 @@ export function OpenaiCompatibleEndpointsManager({
         toast.error(errMessage(e)),
       );
       // 消えた endpoint のローカル状態を掃除（次に同 id が来ることはないが、
-      // keyPresent を現存 endpoint のみに保つ）。
+      // keyOrigin を現存 endpoint のみに保つ）。
       fetchedOriginsRef.current.delete(id);
-      setKeyPresent((s) => {
+      setKeyOrigin((s) => {
         if (!(id in s)) return s;
         const { [id]: _omit, ...rest } = s;
         return rest;
@@ -193,10 +212,10 @@ export function OpenaiCompatibleEndpointsManager({
       await saveApiKey(PROVIDER, key, id, endpoint.baseUrl);
       clearKeyInput(id);
       // 保存成功＝キー有りが確定しているので、全件 hasApiKey を撃ち直さない。
-      setKeyPresent((s) => ({ ...s, [id]: true }));
+      setKeyOrigin((s) => ({ ...s, [id]: endpointOrigin(endpoint.baseUrl) }));
     } catch (e) {
       if (handleAiKeyDestinationChanged(e)) {
-        clearKeyInput(id);
+        setKeyInput({});
         await reloadSettings?.().catch(() => undefined);
       } else {
         toast.error(t("common.saveFailed"));
@@ -208,7 +227,7 @@ export function OpenaiCompatibleEndpointsManager({
     setError(id, null);
     try {
       await deleteApiKey(PROVIDER, id);
-      setKeyPresent((s) => ({ ...s, [id]: false }));
+      setKeyOrigin((s) => ({ ...s, [id]: undefined }));
     } catch (e) {
       setError(id, errMessage(e));
     }
@@ -277,7 +296,8 @@ export function OpenaiCompatibleEndpointsManager({
       ) : (
         endpoints.map((endpoint) => {
           const isActive = (activeId ?? endpoints[0]?.id) === endpoint.id;
-          const present = keyPresent[endpoint.id] ?? false;
+          const present =
+            keyOrigin[endpoint.id] === endpointOrigin(endpoint.baseUrl);
           const test = testState[endpoint.id];
           return (
             <div

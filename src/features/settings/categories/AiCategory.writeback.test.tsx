@@ -38,6 +38,7 @@ vi.mock("@/features/chat/api", () => ({
   getAiSettings: vi.fn(),
   hasApiKey: vi.fn(),
   saveApiKey: vi.fn(),
+  deleteApiKey: vi.fn(),
   saveAiSettings: vi.fn(),
 }));
 vi.mock("@/features/chat/cliApi", () => ({
@@ -434,11 +435,78 @@ it.each([false, true])(
     );
     expect(input).toHaveValue("/typed/codex");
     expect(screen.getByText("editor.status.unsaved")).toBeVisible();
-    await retryDraft();
-    expect(api.saveAiSettings).not.toHaveBeenCalled();
+    expect(screen.queryByText("common.retry")).toBeNull();
+    expect(screen.getByText("common.reset")).toBeVisible();
     expect(persisted).toEqual(foreign);
   },
 );
+
+async function conflictAfterSamplingEdit() {
+  persisted = {
+    ...initial,
+    provider: "ai-novelist",
+    aiNovelist: { sampling: { badwords: "first" } },
+  };
+  await renderCategory();
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.change(screen.getByDisplayValue("first"), {
+      target: { value: "second" },
+    }),
+  );
+  const other = { ...persisted, provider: "openai" as const };
+  expect((await saveInMain(other, persisted)).ok).toBe(true);
+  await retryDraft();
+  expect(useAiSettingsStore.getState().settings).toEqual(other);
+  expect(screen.getByDisplayValue("second")).toBeVisible();
+  vi.mocked(toast.error).mockClear();
+}
+
+it("提供元が競合中のキー保存は入力を残して知らせる", async () => {
+  await conflictAfterSamplingEdit();
+  const input = screen.getByPlaceholderText("sk-...");
+  fireEvent.change(input, { target: { value: "synthetic-input" } });
+  await act(async () =>
+    fireEvent.click(screen.getByText("settings.ai.saveKey")),
+  );
+  expect(api.saveApiKey).not.toHaveBeenCalled();
+  expect(input).toHaveValue("synthetic-input");
+  expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+    i18next.t("settings.ai.connectionSettingsConflict"),
+    expect.objectContaining({ id: "ai-connection-settings-conflict" }),
+  );
+});
+
+it("提供元が競合中のキー削除は断って知らせる", async () => {
+  vi.mocked(api.hasApiKey).mockResolvedValue(true);
+  await conflictAfterSamplingEdit();
+  await act(async () =>
+    fireEvent.click(screen.getByText("settings.ai.deleteKey")),
+  );
+  expect(api.deleteApiKey).not.toHaveBeenCalled();
+  expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+    i18next.t("settings.ai.connectionSettingsConflict"),
+    expect.objectContaining({ id: "ai-connection-settings-conflict" }),
+  );
+});
+
+it("Ollama のコンテキスト長の打ち直しは同じモデルに限る", async () => {
+  persisted = { ...initial, provider: "ollama", model: "first" };
+  await renderCategory();
+  const input = screen.getByLabelText("settings.ai.ollamaEffectiveContext");
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  fireEvent.change(input, { target: { value: "4096" } });
+  await act(async () => fireEvent.blur(input));
+  const other = { ...persisted, model: "second" };
+  expect((await saveInMain(other, persisted)).ok).toBe(true);
+  await retryDraft();
+  expect(screen.getByText("common.reset")).toBeVisible();
+  fireEvent.change(input, { target: { value: "8192" } });
+  await act(async () => fireEvent.blur(input));
+  expect(api.saveAiSettings).toHaveBeenCalledOnce();
+  expect(persisted).toEqual(other);
+  expect(input).toHaveValue(4096);
+});
 
 it("再試行の読込中に始まった保存も確定してから接続を比べる", async () => {
   const input = await failPathSave();
@@ -501,7 +569,7 @@ it("提供元が変わったら未保存の入力をリセットして今の設�
   });
 });
 
-it("URL を打ち直した時は現在の接続先一覧と既定の選択を使う", async () => {
+async function renderEndpoints() {
   const first = { id: "a", label: "A", baseUrl: "http://localhost:1234/v1" };
   const second = { id: "b", label: "B", baseUrl: "http://localhost:2345/v1" };
   persisted = {
@@ -512,6 +580,102 @@ it("URL を打ち直した時は現在の接続先一覧と既定の選択を使
     activeOpenaiCompatibleEndpointId: first.id,
   };
   await renderCategory();
+  return { first, second };
+}
+
+async function changeSecondUrl() {
+  const [first, second] = persisted.openaiCompatibleEndpoints!;
+  const other = {
+    ...persisted,
+    openaiCompatibleEndpoints: [
+      first,
+      { ...second, baseUrl: "http://localhost:3456/v1" },
+    ],
+  };
+  expect((await saveInMain(other, persisted)).ok).toBe(true);
+}
+
+function typeEndpointKeys() {
+  for (const input of screen.getAllByPlaceholderText("sk-...")) {
+    fireEvent.change(input, { target: { value: "synthetic-input" } });
+  }
+}
+
+it.each(["保存失敗", "別の窓の接続先を再読込"])(
+  "接続先以外の設定でもキー入力を消す（%s）",
+  async (result) => {
+    await renderEndpoints();
+    typeEndpointKeys();
+    if (result === "保存失敗")
+      vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+    else await changeSecondUrl();
+    await act(async () =>
+      fireEvent.change(
+        screen.getByDisplayValue("settings.ai.toolProtocolAuto"),
+        { target: { value: "native" } },
+      ),
+    );
+    if (result === "保存失敗") expect(toast.error).toHaveBeenCalledOnce();
+    else
+      expect(
+        screen.getByDisplayValue("http://localhost:3456/v1"),
+      ).toBeVisible();
+    for (const input of screen.getAllByPlaceholderText("sk-...")) {
+      expect(input).toHaveValue("");
+    }
+  },
+);
+
+it("接続先の再試行失敗とリセットで全接続先のキー入力を消す", async () => {
+  const { first } = await renderEndpoints();
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.change(screen.getByDisplayValue(first.label), {
+      target: { value: "edited" },
+    }),
+  );
+  await changeSecondUrl();
+  for (const action of ["common.retry", "common.reset"]) {
+    typeEndpointKeys();
+    await act(async () => fireEvent.click(screen.getByText(action)));
+    expect(screen.getAllByPlaceholderText("sk-...")).toHaveLength(2);
+    for (const input of screen.getAllByPlaceholderText("sk-...")) {
+      expect.soft(input, action).toHaveValue("");
+    }
+  }
+  expect(screen.getByDisplayValue("http://localhost:3456/v1")).toBeVisible();
+});
+
+it("URL の再試行成功後に保存先のキー有無を照会する", async () => {
+  const baseUrl = "http://localhost:1234/v1";
+  const nextUrl = "http://localhost:4321/v1";
+  persisted = {
+    ...initial,
+    provider: "openai-compatible",
+    openaiCompatible: { baseUrl },
+  };
+  const checked: string[] = [];
+  vi.mocked(api.hasApiKey).mockImplementation(async () => {
+    checked.push(persisted.openaiCompatible.baseUrl);
+    return persisted.openaiCompatible.baseUrl === baseUrl;
+  });
+  await renderCategory();
+  await screen.findByText("settings.ai.keySet");
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.change(screen.getByDisplayValue(baseUrl), {
+      target: { value: nextUrl },
+    }),
+  );
+  await retryDraft();
+  expect(persisted.openaiCompatible.baseUrl).toBe(nextUrl);
+  expect(checked.at(-1)).toBe(nextUrl);
+  expect(screen.getByPlaceholderText("sk-...")).toBeVisible();
+  expect(screen.queryByText("settings.ai.keySet")).toBeNull();
+});
+
+it("URL を打ち直した時は現在の接続先一覧と既定の選択を使う", async () => {
+  const { first, second } = await renderEndpoints();
   const input = screen.getByDisplayValue(first.baseUrl);
   vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
   await act(async () =>

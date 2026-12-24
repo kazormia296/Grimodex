@@ -237,26 +237,29 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
     }
   });
 
-  it("接続先の変更を保存できなければその欄のキーを消す", async () => {
-    hasApiKey.mockResolvedValue(false);
-    render(
-      <OpenaiCompatibleEndpointsManager
-        endpoints={[EP, EP2]}
-        activeId={EP.id}
-        onChange={async () => false}
-      />,
-    );
-    const [input, other] = await screen.findAllByPlaceholderText("sk-...");
-    fireEvent.change(input, { target: { value: "fake-draft" } });
-    fireEvent.change(other, { target: { value: "other-draft" } });
-    await act(async () =>
-      fireEvent.change(screen.getByDisplayValue(EP.baseUrl), {
-        target: { value: "http://localhost:4321/v1" },
-      }),
-    );
-    expect(input).toHaveValue("");
-    expect(other).toHaveValue("other-draft");
-  });
+  it.each([EP.baseUrl, EP2.label])(
+    "接続先の欄 %s の保存失敗で全接続先のキー入力を消す",
+    async (field) => {
+      hasApiKey.mockResolvedValue(false);
+      render(
+        <OpenaiCompatibleEndpointsManager
+          endpoints={[EP, EP2]}
+          activeId={EP.id}
+          onChange={async () => false}
+        />,
+      );
+      const [input, other] = await screen.findAllByPlaceholderText("sk-...");
+      fireEvent.change(input, { target: { value: "fake-draft" } });
+      fireEvent.change(other, { target: { value: "other-draft" } });
+      await act(async () =>
+        fireEvent.change(screen.getByDisplayValue(field), {
+          target: { value: "http://localhost:4321/v1" },
+        }),
+      );
+      expect(input).toHaveValue("");
+      expect(other).toHaveValue("");
+    },
+  );
 
   it.each([false, true])(
     "キーの接続先が変わった時は入力を消して読み直す（読込失敗: %s）",
