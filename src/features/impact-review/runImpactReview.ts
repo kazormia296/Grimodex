@@ -111,7 +111,7 @@ function sortDetails(
   );
 }
 
-/** Order-insensitive fingerprint of every source value used by this run. */
+/** Order-insensitive fingerprint of source values and rules that affect this run. */
 function impactSourceFingerprint(source: CodexSnapshotResult): string {
   const snapshot = source.snapshot;
   return stableStringify({
@@ -126,9 +126,9 @@ function impactSourceFingerprint(source: CodexSnapshotResult): string {
     foreignDetailNames: [...(source.foreignDetailNames ?? [])].sort(
       compareText,
     ),
-    otherKindDetailNames: [...(source.otherKindDetailNames ?? [])].sort(
-      compareText,
-    ),
+    otherKindDetailNames: [...source.otherKindDetailNames]
+      .filter((name) => source.includedDetailNames.has(name))
+      .sort(compareText),
     summaryUnreadable: source.summaryUnreadable,
     unreadablePhaseSummaryIds: [...source.unreadablePhaseSummaryIds].sort(
       compareText,

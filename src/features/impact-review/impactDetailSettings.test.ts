@@ -4,6 +4,7 @@ import initSqlJs from "sql.js/dist/sql-asm.js";
 import { beforeAll, expect, it, vi } from "vitest";
 import { db } from "@/db/client";
 import {
+  codexDetailValues,
   codexEntries,
   codexEntryPhases,
   projects,
@@ -113,7 +114,7 @@ async function arrange(phase = false) {
       .getState()
       .upsertDetailOverride(row.id, id, value, { throwOnConflict: true });
   }
-  const base = phase ? null : await upsertValue(entryId, id, value);
+  if (!phase) await upsertValue(entryId, id, value);
   narrow.mockResolvedValue([]);
   expect((await runImpactReview(entryId)).status).toBe("no-candidates");
   const saved = (await getBaseline(entryId))!;
@@ -133,8 +134,16 @@ async function arrange(phase = false) {
     const definition = (await getDefinition(id))!;
     await updateDefinition(id, data, { baseVersion: definition.version });
   };
-  const setValue = (next: string | null) =>
-    upsertValue(entryId, id, next, { baseVersion: base!.version });
+  const setValue = async (next: string | null) => {
+    const [current] = await db
+      .select()
+      .from(codexDetailValues)
+      .where(eq(codexDetailValues.entryId, entryId));
+    const currentValue = current?.definitionId === id ? current : undefined;
+    return upsertValue(entryId, id, next, {
+      baseVersion: currentValue!.version,
+    });
+  };
   return { entryId, id, name, saved, update, setValue };
 }
 
@@ -316,14 +325,75 @@ it("今は無い時期の欄名が別の種類に無ければ値を比べる", a
   ]);
 });
 
-it("今は無い時期の欄は、別の種類に同じ欄名の欄があれば比べない", async () => {
+it("含めない別種類の欄がある消えた時期では、旧値を比べない", async () => {
   const { entryId, name, saved } = await arrange(true);
-  await changeKind(entryId, name);
+  await createDefinition({
+    id: crypto.randomUUID(),
+    projectId,
+    typeSlug: "location",
+    name,
+    includeInContext: 0,
+  });
   await removePhase(entryId, saved);
   expect(await readImpactPending(entryId)).toEqual({ state: "none" });
   expect((await runImpactReview(entryId)).status).toBe("no-change");
   expect(narrow).not.toHaveBeenCalled();
   expect(start).not.toHaveBeenCalled();
+});
+
+it("種類を変えていない項目の時期詳細は、旧値を通常どおり比べる", async () => {
+  const { entryId, id, name } = await arrange(true);
+  await createDefinition({
+    id: crypto.randomUUID(),
+    projectId,
+    typeSlug: "location",
+    name,
+    includeInContext: 1,
+  });
+  await setPhaseDetail(entryId, id, "phase-after");
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    {
+      field: "phase_detail",
+      name,
+      phase: "後編",
+      old: value,
+      new: "phase-after",
+    },
+  ]);
+});
+
+it("実行中の別種類の欄の変更は基準を進め、現在の欄の変更は進めない", async () => {
+  const { entryId, name, setValue } = await arrange();
+  await setValue("after-start");
+  start.mockImplementationOnce(async (_, callbacks) => {
+    await callbacks?.beforeStart?.();
+    await createDefinition({
+      id: crypto.randomUUID(),
+      projectId,
+      typeSlug: "location",
+      name: "別種類の欄",
+      includeInContext: 1,
+    });
+    await callbacks?.onDone?.({ run_id: "run-1", annotation_count: 1 });
+    return { runId: "run-1", cleanup: () => {} };
+  });
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect((await getBaseline(entryId))?.details).toEqual([
+    { name, value: "after-start", fieldType: "text" },
+  ]);
+
+  await setValue("after-second-start");
+  start.mockImplementationOnce(async (_, callbacks) => {
+    await callbacks?.beforeStart?.();
+    await setValue("during-run");
+    await callbacks?.onDone?.({ run_id: "run-1", annotation_count: 1 });
+    return { runId: "run-1", cleanup: () => {} };
+  });
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect((await getBaseline(entryId))?.details).toEqual([
+    { name, value: "after-start", fieldType: "text" },
+  ]);
 });
 
 it("今は無い時期の欄は、種類を変えていない項目でも別の種類の欄名を照合する", async () => {
