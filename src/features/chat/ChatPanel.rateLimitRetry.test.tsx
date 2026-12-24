@@ -384,19 +384,84 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       notices: [12],
     });
   });
-  it("未定から自動作成した会話では初回と同じ送信の再送に道を添える", async () => {
-    const send = setup(transport);
-    vi.spyOn(chatApi, "createSession").mockResolvedValue(session);
+  const unbound = { ...path, target: { ...path.target, sessionId: null } };
+  function withoutSession() {
     useChatStore.setState({
       activeSessionId: null,
       sessions: [],
       messages: [],
     });
-    const relationPath = {
-      ...path,
-      target: { ...path.target, sessionId: null },
-    };
-    attach(relationPath);
+    return vi.spyOn(chatApi, "createSession").mockResolvedValue(session);
+  }
+  async function limitBeforeAcceptance(
+    relationPath: ChatRelationPathAttachment,
+  ) {
+    const send = setup(transport).mockResolvedValue(() => {});
+    attachments.getState().offer(relationPath);
+    useChatStore.setState({
+      refreshContextLayers: vi
+        .fn(state().refreshContextLayers)
+        .mockRejectedValueOnce(new Error("429")),
+    });
+    vi.useFakeTimers();
+    await original.sendMessage(A, undefined, { relationPath });
+    expect(state().isRateLimitRetryPending).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    expect(attachments.getState().acceptedId).toBeNull();
+    return send;
+  }
+  it.each([
+    ["changed", [7]],
+    ["missing", [9, 11]],
+    ["hidden", [8, 11]],
+  ] as const)(
+    "受付前の429で再確認が %s なら送らず知らせる",
+    async (kind, notices) => {
+      const send = await limitBeforeAcceptance(path);
+      const changed = { ...path, shownText: "甲と乙は兄弟。" };
+      vi.mocked(paths.checkRelationPathForChat).mockResolvedValueOnce({
+        ...ok,
+        ...changed,
+        kind,
+      });
+      await advance();
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      expect(attachments.getState()).toMatchObject({
+        attachment: kind === "changed" ? changed : null,
+        notices,
+        preparingId: null,
+        acceptedId: null,
+      });
+    },
+  );
+  it("未定の会話で受付前の429になった道を作成先に再送する", async () => {
+    const create = withoutSession();
+    const send = await limitBeforeAcceptance(unbound);
+    expect(state().activeSessionId).toBe(session.id);
+    expect(attachments.getState().attachment).toEqual(path);
+    await advance();
+    expect(create).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.stringify(send.mock.calls[0])).toContain(path.shownText);
+    expect(attachments.getState()).toMatchObject({
+      attachment: null,
+      acceptedId: path.id,
+    });
+  });
+  it("未定の会話で受付前の429を待つ間に別の会話へ移れば再送しない", async () => {
+    withoutSession();
+    const send = await limitBeforeAcceptance(unbound);
+    await move("s2");
+    await advance();
+    expect(state().isRateLimitRetryPending).toBe(false);
+    expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("未定から自動作成した会話では初回と同じ送信の再送に道を添える", async () => {
+    const send = setup(transport);
+    withoutSession();
+    attach(unbound);
     await submit(send);
     expect(state().activeSessionId).toBe(session.id);
     expect(attachments.getState().attachment).toBeNull();
@@ -615,15 +680,6 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       expectPlain(send.mock.calls[0]);
       expect(attachments.getState().notices).toEqual([]);
     });
-    const unbound = { ...path, target: { ...path.target, sessionId: null } };
-    function withoutSession() {
-      useChatStore.setState({
-        activeSessionId: null,
-        sessions: [],
-        messages: [],
-      });
-      return vi.spyOn(chatApi, "createSession").mockResolvedValue(session);
-    }
     function expectOriginalPath(call: unknown[]) {
       const request = JSON.stringify(call[0]);
       expect(request).toContain(path.shownText);
@@ -668,6 +724,51 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       expectPlain(send.mock.calls[0]);
       expect(attachments.getState()).toBe(before);
     });
+    it("道なしの会話作成中に選んだ未定の道は次の送信で作成先に添える", async () => {
+      const send = stream();
+      const pending = gate();
+      const create = withoutSession().mockReturnValueOnce(
+        pending.promise.then(() => session),
+      );
+      const sending = original.sendMessage(A);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+      attachments.getState().offer(unbound);
+      pending.release();
+      await sending;
+      expect(send).toHaveBeenCalledOnce();
+      expectPlain(send.mock.calls[0]);
+      expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+      expect(attachments.getState().attachment).toEqual(path);
+      await original.sendMessage(B, undefined, {
+        relationPath: attachments.getState().attachment!,
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+      expectOriginalPath(send.mock.calls[1]);
+      expect(attachments.getState().attachment).toBeNull();
+    });
+    it.each(["作成前", "別の会話", "停止後"])(
+      "道なしの会話作成で%sの道は結び付けない",
+      async (mode) => {
+        stream();
+        const pending = gate();
+        const create = withoutSession().mockReturnValueOnce(
+          pending.promise.then(() => session),
+        );
+        const selected =
+          mode === "別の会話"
+            ? { ...path, target: { ...path.target, sessionId: "s2" } }
+            : unbound;
+        if (mode === "作成前") attachments.getState().offer(selected);
+        const sending = original.sendMessage(A);
+        await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+        if (mode === "停止後") state().stopGeneration();
+        if (mode !== "作成前") attachments.getState().offer(selected);
+        const before = attachments.getState();
+        pending.release();
+        await sending;
+        expect(attachments.getState()).toBe(before);
+      },
+    );
     it.each(["s1", null])(
       "会話の作成中に選んだ道は未定の時だけ作成先に結び付け、次に送れる（会話 %s）",
       async (sessionId) => {

@@ -1806,7 +1806,7 @@ async function prepareWithRelationPath(
       path: target.workspacePath,
       openRevision: target.workspaceOpenRevision,
     });
-  // 未定で始めた送信は、自分で作成した会話だけを初回と受付後の再送で使える。
+  // 未定で始めた送信は、自分で作成した会話だけを使える。
   const { createdSessionId, preparedId, acceptedId, token } =
     input.pathSend ?? {};
   const bound =
@@ -1880,6 +1880,14 @@ async function prepareWithRelationPath(
 }
 
 export const chatContextPreparationComposition: ChatContextPreparationPort = {
+  capturePendingRelationPathBinding() {
+    const previousId = useRelationPathAttachmentStore.getState().attachment?.id;
+    return (sessionId, source) => {
+      const state = useRelationPathAttachmentStore.getState();
+      if (state.attachment?.id !== previousId)
+        state.bindCreatedSession(null, sessionId, source);
+    };
+  },
   beginRelationPathSend(id, attempt) {
     const state = useRelationPathAttachmentStore.getState();
     const token = state.begin(id, attempt.acceptedId === id);

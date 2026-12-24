@@ -116,7 +116,10 @@ import type {
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
-import { beginRelationPathSend } from "./chatContextPreparation";
+import {
+  beginRelationPathSend,
+  capturePendingRelationPathBinding,
+} from "./chatContextPreparation";
 import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
@@ -569,6 +572,9 @@ export function createChatTurnStoreActions(
         const { nodeId, codexAnchorId, snippetAnchorId } =
           resolveScopeSessionKey(chatScope, effectiveSceneId, scopeAnchorId);
         try {
+          const bindCreatedSession = options?.relationPath
+            ? pathSend?.bindCreatedSession
+            : capturePendingRelationPathBinding();
           const session = await createSessionForCurrentRuntime(
             turnProjectId,
             "New session",
@@ -584,7 +590,7 @@ export function createChatTurnStoreActions(
           turnSessionId = session.id;
           sendControl.sessionId = session.id;
           if (turnWorkspaceIdentity)
-            pathSend?.bindCreatedSession(session.id, {
+            bindCreatedSession?.(session.id, {
               workspacePath: turnWorkspaceIdentity.path,
               workspaceOpenRevision: turnWorkspaceIdentity.openRevision,
               projectId: turnProjectId,

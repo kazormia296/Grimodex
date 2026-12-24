@@ -523,7 +523,10 @@ export function createChatTurnPreflight(
             pathSend: options._pathSend,
             relationPath: {
               ...options.relationPath,
-              resend: (options._rateLimitRetry ?? 0) >= 1,
+              // 受付前の429は、道の照合も会話の結び付けも初回と同じ。
+              resend:
+                (options._rateLimitRetry ?? 0) >= 1 &&
+                options._pathSend?.acceptedId === options.relationPath.id,
             },
           }),
           ...(turnWorkspaceIdentity

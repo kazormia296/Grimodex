@@ -42,7 +42,11 @@ interface State {
   offer(attachment: Attachment): void;
   remove(id: string): void;
   begin(id: string, acceptedRetry?: boolean): number | undefined;
-  bindCreatedSession(token: number, sessionId: string, source: Target): void;
+  bindCreatedSession(
+    token: number | null,
+    sessionId: string,
+    source: Target,
+  ): void;
   finish(token: number): void;
   record(token: number, outcome: Outcome): void;
   accept(token: number): void;

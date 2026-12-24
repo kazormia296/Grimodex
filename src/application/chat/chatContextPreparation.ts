@@ -119,16 +119,19 @@ export interface PreparedChatContext {
   authority: ChatContextPreparationAuthority;
 }
 
+type BindCreatedSession = (
+  sessionId: string,
+  source: ChatRelationPathAttachment["target"],
+) => void;
+
 export interface ChatContextPreparationPort {
+  capturePendingRelationPathBinding?(): BindCreatedSession;
   beginRelationPathSend?(
     id: string,
     attempt: PathSendState,
   ):
     | {
-        bindCreatedSession(
-          sessionId: string,
-          source: ChatRelationPathAttachment["target"],
-        ): void;
+        bindCreatedSession: BindCreatedSession;
         accept(): void;
         finish(): void;
       }
@@ -167,6 +170,10 @@ function chatContextPreparation(): ChatContextPreparationPort {
     throw new Error("Chat context preparation dependencies are not registered");
   }
   return registeredChatContextPreparation;
+}
+
+export function capturePendingRelationPathBinding() {
+  return registeredChatContextPreparation?.capturePendingRelationPathBinding?.();
 }
 
 export function beginRelationPathSend(id: string, attempt: PathSendState) {
