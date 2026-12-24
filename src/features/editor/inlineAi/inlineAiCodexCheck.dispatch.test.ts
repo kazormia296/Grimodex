@@ -49,7 +49,14 @@ import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { buildAbMessages } from "./abSubmit";
 import { generateInlineAi } from "./inlineAiApi";
-import { buildInlineAiContextForSend } from "./inlineAiContext";
+import {
+  addInlineAiBodySources,
+  readInlineAiBodySources,
+} from "./inlineAiBodySources";
+import {
+  buildInlineAiContextForSend,
+  rebuildInlineAiContextForSend,
+} from "./inlineAiContext";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
@@ -179,13 +186,16 @@ function exclude(mode: string) {
   if (mode !== "DB") updateStore();
 }
 
-function build(codexEntries = [kagari, minato]) {
+function build(
+  codexEntries = [kagari, minato],
+  matchedCodexIds = codexEntries.map(({ id }) => id),
+) {
   return buildInlineAiContextForSend({
     editor,
     documentKey: key,
     projectTitle: "作品",
     sceneTitle: "岬",
-    matchedCodexIds: codexEntries.map(({ id }) => id),
+    matchedCodexIds,
     codexEntries,
     projectId: "project",
     sceneId: key.id,
@@ -298,6 +308,134 @@ afterEach(() => {
   usePhaseStore.setState(usePhaseStore.getInitialState());
   useCodexStore.setState({ completionTargets: [] });
   vi.unstubAllGlobals();
+});
+
+async function startWithRebuild(excludeBeforeSend = true) {
+  const projection = {
+    keyRef: { current: "scene" },
+    readyRef: { current: true },
+    documentKeyRef: { current: key },
+  };
+  const { result } = renderHook(() =>
+    useInlineAiDiff(editor, null, projection),
+  );
+  const context = await build(rows);
+  const rebuild = {
+    projectId: "project",
+    build: vi.fn((first: InlineAiContext) =>
+      rebuildInlineAiContextForSend(first, rows, key),
+    ),
+  };
+  if (excludeBeforeSend) exclude("基本設定");
+  await act(() =>
+    result.current.generate(command, context, undefined, rebuild),
+  );
+  const retry = async () => {
+    vi.useFakeTimers();
+    await act(async () => {
+      await result.current.retry();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    vi.useRealTimers();
+    await vi.waitUntil(() => {
+      const { status } = useInlineAiStore.getState();
+      return status === "diffShown" || status === "error";
+    });
+  };
+  return { context, rebuild, retry };
+}
+
+it("組み直しを重ねても、最初の検出項目と本文の出所を引き継ぐ", async () => {
+  const ids = [kagari.id];
+  const first = await build(rows, ids);
+  phases = [phase];
+  updateStore();
+  addInlineAiBodySources(first, [{ entryId: kagari.id, phaseId: phase.id }]);
+  ids[0] = minato.id;
+  const next = await rebuildInlineAiContextForSend(first, [minato], key);
+  expect(next).toEqual({ ...first, codexSummaries: "" });
+  const last = await rebuildInlineAiContextForSend(next, rows, key);
+  expect(last.codexSummaries).toContain(kagari.summary);
+  expect(last).toEqual(first);
+  expect(readInlineAiBodySources(last)).toEqual(readInlineAiBodySources(first));
+  await expect(
+    rebuildInlineAiContextForSend({ ...first }, rows, key),
+  ).rejects.toThrow();
+});
+
+it("組み直しでは、今は無い項目と AI に見せない項目を外す", async () => {
+  const removed = { id: "cape", name: "岬", summary: "岬の展望台" };
+  rows.push({ ...removed, contextMode: "mentioned" });
+  updateStore();
+  const { context, rebuild, retry } = await startWithRebuild();
+  expect(context.codexSummaries).toContain(removed.summary);
+  expect(context.codexSummaries).toContain(kagari.summary);
+  rows.pop();
+  rows[1] = { ...rows[1], summary: "港で船を待つ案内役" };
+  updateStore();
+  await retry();
+  expect(rebuild.build).toHaveBeenCalledTimes(1);
+  expect(rebuild.build).toHaveBeenCalledWith(context);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain(rows[1].summary);
+  expect(sent[0]).not.toContain(minato.summary);
+  expect(sent[0]).not.toContain(removed.summary);
+  expect(sent[0]).not.toContain(kagari.summary);
+});
+
+it("照合で止まった生成の再試行は、設定を変えた後の文脈で送る", async () => {
+  const { rebuild, retry } = await startWithRebuild();
+  await retry();
+  expect(rebuild.build).toHaveBeenCalledTimes(1);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).not.toContain(kagari.summary);
+  expect(sent[0]).toContain(minato.summary);
+  expect(useInlineAiStore.getState().status).toBe("diffShown");
+});
+
+it("組み直した文脈も送信時の照合を通り、止まれば同じ種類で止まり ↺ が再び出る", async () => {
+  const { rebuild, retry } = await startWithRebuild();
+  const firstSession = useInlineAiStore.getState().sessionId;
+  rebuild.build.mockImplementationOnce(async (first) => {
+    const context = await rebuildInlineAiContextForSend(first, rows, key);
+    rows[1] = { ...minato, contextMode: "hidden" };
+    updateStore();
+    return context;
+  });
+  await retry();
+  expect(rebuild.build).toHaveBeenCalledTimes(1);
+  expectBlocked();
+  expect(useInlineAiStore.getState().sessionId).not.toBe(firstSession);
+  expect(useInlineAiStore.getState().errorKind).toBe(
+    "ai-visibility-unconfirmed",
+  );
+  render(
+    createElement(InlineAIToolbar, {
+      editor,
+      isOwner: true,
+      anchorRef: { current: document.body },
+      onAccept: vi.fn(),
+      onReject: vi.fn(),
+      onRetry: retry,
+    }),
+  );
+  expect(screen.getByRole("button", { name: /↺/ })).toBeTruthy();
+});
+
+it("照合で止まっていない再試行の後に照合で止まっても、次の再試行は組み直す", async () => {
+  const { rebuild, retry } = await startWithRebuild(false);
+  exclude("基本設定");
+  await retry();
+  const firstRetry = useInlineAiStore.getState();
+  const firstBuilds = rebuild.build.mock.calls.length;
+  await retry();
+  expect(rebuild.build).toHaveBeenCalledTimes(1);
+  expect(firstBuilds).toBe(0);
+  expect(firstRetry.errorKind).toBe("ai-visibility-unconfirmed");
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toContain(kagari.summary);
+  expect(sent[1]).not.toContain(kagari.summary);
+  expect(sent[1]).toContain(minato.summary);
 });
 
 it.each(["基本設定", "Phase", "DB", "編集", "除外の解除"])(
