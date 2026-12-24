@@ -1184,8 +1184,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         }
         const typeChanged =
           patch.type !== undefined && patch.type !== seen.type;
-        // 携帯の下書きは平文で出典を持たないので、本文で比べる。文書の形の概要は、
-        // 本文が同じで出典の印だけが違う場合も変更に数える。
+        // 保持では下書きを保存先の本文（平文）と比べる。携帯の下書きは出典の印を
+        // 持たないので、印の違いだけでは書かない。文書の形の値は本文と一致しないので書く。
         const summaryChanged =
           patch.summary !== undefined &&
           patch.summary !==
