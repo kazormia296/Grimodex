@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   findRelationPaths,
+  type RelationPath,
+  type RelationPathHop,
   type RelationPathRow,
   type RelationPathSearchInput,
+  type RelationPathSearchResult,
 } from "./codexRelationPaths.js";
 
 function row(
@@ -328,4 +331,245 @@ describe("合成グラフ", () => {
     console.log(`500/2000: ${performance.now() - start} ms`);
     expect(result.kind).toBe("searched");
   }, 30000);
+});
+
+// 候補を毎回走査する版を比較用に固定し、制限なしの展開数も記録する。
+function compareIds(a: string, b: string) {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+function buildGraph({
+  relations,
+  allowedEntryIds,
+  direction,
+}: RelationPathSearchInput) {
+  type Relation = RelationPathHop["relations"][number];
+  const groups = new Map<string, Map<string, Relation[]>>();
+  const incoming = new Map<string, string[]>();
+
+  function add(
+    fromId: string,
+    toId: string,
+    relationId: string,
+    reversed: boolean,
+  ) {
+    const neighbors = groups.get(fromId) ?? new Map<string, Relation[]>();
+    groups.set(fromId, neighbors);
+    const parallel = neighbors.get(toId) ?? [];
+    if (!parallel.length) {
+      neighbors.set(toId, parallel);
+      const sources = incoming.get(toId) ?? [];
+      sources.push(fromId);
+      incoming.set(toId, sources);
+    }
+    parallel.push({ relationId, reversed });
+  }
+
+  const seen = new Set<string>();
+  for (const {
+    id,
+    fromCodexId: from,
+    toCodexId: to,
+    directionality,
+  } of relations) {
+    if (!allowedEntryIds.has(from) || !allowedEntryIds.has(to)) continue;
+    if (from === to || seen.has(id)) continue;
+    seen.add(id);
+    add(from, to, id, false);
+    if (direction === "ignore" || directionality === "symmetric")
+      add(to, from, id, true);
+  }
+
+  const outgoing = new Map<string, RelationPathHop[]>();
+  for (const [fromId, neighbors] of groups) {
+    const hops: RelationPathHop[] = [];
+    for (const [toId, parallel] of neighbors) {
+      parallel.sort((a, b) => compareIds(a.relationId, b.relationId));
+      hops.push({ fromId, toId, relations: parallel });
+    }
+    outgoing.set(
+      fromId,
+      hops.sort((a, b) => compareIds(a.toId, b.toId)),
+    );
+  }
+  return { outgoing, incoming };
+}
+
+function distancesToEnd(incoming: Map<string, string[]>, endId: string) {
+  const distances = new Map([[endId, 0]]);
+  const queue = [endId];
+  for (const id of queue) {
+    const distance = distances.get(id)! + 1;
+    for (const source of incoming.get(id) ?? []) {
+      if (distances.has(source)) continue;
+      distances.set(source, distance);
+      queue.push(source);
+    }
+  }
+  return distances;
+}
+
+function referenceFindRelationPaths(
+  input: RelationPathSearchInput,
+  meter = { expansions: 0 },
+): RelationPathSearchResult {
+  const { startId, endId, allowedEntryIds, maxHops, maxPaths, maxExpansions } =
+    input;
+  for (const limit of [maxHops, maxPaths, maxExpansions]) {
+    if (!Number.isInteger(limit) || limit < 1)
+      throw new RangeError("Expected a positive integer");
+  }
+  if (!allowedEntryIds.has(startId) || !allowedEntryIds.has(endId)) {
+    return { kind: "endpoint_unavailable" };
+  }
+
+  const paths: RelationPath[] = [];
+  const result = {
+    kind: "searched" as const,
+    paths,
+    pathLimitReached: false,
+    expansionLimitReached: false,
+  };
+  if (startId === endId) return result;
+
+  const { outgoing, incoming } = buildGraph(input);
+  const distances = distancesToEnd(incoming, endId);
+  if (!distances.has(startId)) return result;
+
+  let expansions = 0;
+  for (let length = 1; length <= maxHops; length++) {
+    let mayBeLonger = false;
+    // 各段の次の候補だけを保持し、訪問集合の挿入順を現在の項目列として使う。
+    const visited = new Set([startId]);
+    const hops: RelationPathHop[] = [];
+    const stack = [outgoing.get(startId)!.values()];
+    while (stack.length) {
+      const next = stack[stack.length - 1].next();
+      if (next.done) {
+        stack.pop();
+        const last = hops.pop();
+        if (last) visited.delete(last.toId);
+        continue;
+      }
+
+      const hop = next.value;
+      const { toId } = hop;
+      const remaining = length - hops.length - 1;
+      if (toId === endId) {
+        if (remaining !== 0) continue;
+      } else {
+        if (visited.has(toId)) continue;
+        const distance = distances.get(toId);
+        if (distance === undefined) continue;
+        if (distance > remaining) {
+          mayBeLonger = true;
+          continue;
+        }
+      }
+
+      if (expansions === maxExpansions)
+        return { ...result, expansionLimitReached: true };
+      expansions++;
+      meter.expansions = expansions;
+      if (toId === endId) {
+        if (paths.length === maxPaths)
+          return { ...result, pathLimitReached: true };
+        paths.push({ entryIds: [...visited, endId], hops: [...hops, hop] });
+      } else {
+        visited.add(toId);
+        hops.push(hop);
+        stack.push(outgoing.get(toId)!.values());
+      }
+    }
+    if (!mayBeLonger) break;
+  }
+  return result;
+}
+
+it("候補を毎回走査した場合と道の順序と上限判定が一致する", () => {
+  const counts = {
+    directed: 0,
+    symmetric: 0,
+    parallel: 0,
+    cycle: 0,
+    excluded: 0,
+    direct: 0,
+    follow: 0,
+    ignore: 0,
+    unavailable: 0,
+    comparisons: 0,
+    swept: 0,
+    fullBoundaryGrid: 0,
+  };
+  function compare(input: RelationPathSearchInput) {
+    const expected = referenceFindRelationPaths(input);
+    expect(findRelationPaths(input)).toStrictEqual(expected);
+    if (expected.kind === "endpoint_unavailable") counts.unavailable++;
+    counts.comparisons++;
+  }
+
+  for (const sample of samples) {
+    const edges = sample.relations.filter((r) => r.fromCodexId !== r.toCodexId);
+    const allowed = edges.filter(
+      ({ fromCodexId, toCodexId }) =>
+        sample.allowedEntryIds.has(fromCodexId) &&
+        sample.allowedEntryIds.has(toCodexId),
+    );
+    if (allowed.length < edges.length) counts.excluded++;
+    if (allowed.some((r) => r.directionality === "directed")) counts.directed++;
+    if (allowed.some((r) => r.directionality === "symmetric"))
+      counts.symmetric++;
+    compare({ ...sample, endId: "x" });
+
+    for (const direction of ["follow", "ignore"] as const) {
+      counts[direction]++;
+      const input = { ...sample, direction };
+      const meter = { expansions: 0 };
+      const full = referenceFindRelationPaths(input, meter);
+      if (
+        full.kind !== "searched" ||
+        full.pathLimitReached ||
+        full.expansionLimitReached
+      )
+        throw new Error("比較用の探索が完了しなかった");
+      if (full.paths.some((p) => p.hops.length === 1)) counts.direct++;
+      if (
+        full.paths.some((p) => p.hops.some((hop) => hop.relations.length > 1))
+      )
+        counts.parallel++;
+      const { outgoing } = buildGraph(input);
+      const connects = (from: string, to: string) =>
+        outgoing.get(from)?.some((hop) => hop.toId === to);
+      if (connects("s", "a") && connects("a", "b") && connects("b", "s"))
+        counts.cycle++;
+
+      const { expansions } = meter;
+      const paths = full.paths.length;
+      for (
+        let maxExpansions = 1;
+        maxExpansions <= expansions;
+        maxExpansions++
+      ) {
+        compare({ ...input, maxExpansions });
+        counts.swept++;
+      }
+      let combinations = 0;
+      for (const maxExpansions of [
+        expansions - 1,
+        expansions,
+        expansions + 1,
+      ]) {
+        if (maxExpansions < 1) continue;
+        for (const maxPaths of [paths - 1, paths, paths + 1]) {
+          if (maxPaths < 1) continue;
+          compare({ ...input, maxExpansions, maxPaths });
+          combinations++;
+        }
+      }
+      if (combinations === 9) counts.fullBoundaryGrid++;
+    }
+  }
+  console.log(counts);
+  for (const [key, count] of Object.entries(counts))
+    expect(count, key).toBeGreaterThan(0);
 });
