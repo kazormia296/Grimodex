@@ -18,6 +18,7 @@ import {
   guardInlineAiPending,
   isInlineAiPending,
 } from "@/features/editor/inlineAi/pendingGuard";
+import { debugLog } from "@/lib/debugLog";
 import { markStart, markEnd } from "@/lib/perfLog";
 import {
   useGlobalHistoryStore,
@@ -26,6 +27,7 @@ import {
 import {
   cancelPendingTrash,
   captureSceneDeletion,
+  unplacedBeatCount,
 } from "@/features/trash-bin/captureHooks";
 import {
   listPinnedCodexIds,
@@ -1669,6 +1671,14 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             restoreSource = false;
           }
         }
+        const restoreState = snapshot && { ...snapshot.restoreState };
+        if (
+          restoreState?.unplacedBeatsDoc !== undefined &&
+          unplacedBeatCount(restoreState.unplacedBeatsDoc) === null
+        ) {
+          delete restoreState.unplacedBeatsDoc;
+          debugLog.warn("tree", "undo unplaced beats not restorable", node.id);
+        }
         const created = await api.createNode(
           {
             id: node.id,
@@ -1693,7 +1703,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           },
           {
             writeContext: api.historyWriteContext("undo", forwardReceipt),
-            ...(snapshot ? { restoreState: snapshot.restoreState } : {}),
+            ...(restoreState ? { restoreState } : {}),
           },
         );
         // The re-created row has a new OCC token, and a POV or place whose

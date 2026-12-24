@@ -1,4 +1,5 @@
 import { captureSceneDeletion } from "@/features/trash-bin/captureHooks";
+import { debugLog } from "@/lib/debugLog";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import {
@@ -58,7 +59,7 @@ vi.mock("@/features/attribution/api", () => ({
 }));
 
 vi.mock("@/features/settings/settingsStore", () => ({
-  useSettingsStore: { getState: () => ({}) },
+  useSettingsStore: { getState: () => ({ getBoolean: () => true }) },
 }));
 
 vi.mock("@/features/editor/tabStore", () => ({
@@ -435,6 +436,31 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
       restoreState: snapshots["note-a"]!.restoreState,
     });
   });
+
+  it.each(["not-json", "{}", "null"])(
+    "未配置ビート %s は控えに保持し、取り消しには残りの列を渡して記録する",
+    async (unplacedBeatsDoc) => {
+      const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+      const restoreState = { intent: "goal", unplacedBeatsDoc };
+      vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValueOnce({
+        ...snapshots["scene-a"]!,
+        restoreState,
+      });
+      await deleteAndUndo([sceneNode]);
+      expect(captureSceneDeletion).toHaveBeenLastCalledWith(
+        expect.objectContaining({ beats: unplacedBeatsDoc }),
+      );
+      expect(restoreState.unplacedBeatsDoc).toBe(unplacedBeatsDoc);
+      const options = vi.mocked(api.createNode).mock.calls[0]![1];
+      expect(options?.restoreState).toEqual({ intent: "goal" });
+      expect(warn).toHaveBeenCalledWith(
+        "tree",
+        "undo unplaced beats not restorable",
+        sceneNode.id,
+      );
+      warn.mockRestore();
+    },
+  );
 
   it("restores the external-file link only while no other node points at the file", async () => {
     // (1) delete, then undo with nothing in between: the link comes back.
