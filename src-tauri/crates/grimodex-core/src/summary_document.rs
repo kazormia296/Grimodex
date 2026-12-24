@@ -190,6 +190,7 @@ pub struct AiMarkAttrs<'a> {
 
 pub enum SummaryOrigin<'a> {
     Unmarked,
+    Text,
     Ai(AiMarkAttrs<'a>),
 }
 
@@ -217,7 +218,7 @@ pub fn normalize_summary_for_storage(
         return current.to_owned();
     }
     match origin {
-        SummaryOrigin::Unmarked => summary_doc_from_plain(value),
+        SummaryOrigin::Unmarked | SummaryOrigin::Text => summary_doc_from_plain(value),
         SummaryOrigin::Ai(attrs) => {
             let model = attrs.model.filter(|model| {
                 !model
@@ -234,6 +235,21 @@ pub fn normalize_summary_for_storage(
             doc_from_plain(value, Some(&mark))
         }
     }
+}
+
+pub fn normalize_stored_summary(value: &str, current: Option<&str>) -> Option<String> {
+    if value.is_empty() {
+        return Some(String::new());
+    }
+    if !is_summary_document(value) {
+        return Some(normalize_summary_for_storage(
+            value,
+            &SummaryOrigin::Unmarked,
+            current,
+        ));
+    }
+    let normalized = normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, None);
+    (normalized == value).then(|| value.to_owned())
 }
 
 fn authorship_mark(attrs: &Value) -> Value {
@@ -709,6 +725,58 @@ mod tests {
                     case.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn normalize_text_origin_treats_document_json_as_plaintext() {
+        for value in [
+            r#"{"type":"doc"}"#,
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"短文"}]}]}"#,
+        ] {
+            let stored = normalize_summary_for_storage(value, &SummaryOrigin::Text, None);
+            assert_eq!(summary_plain(&stored), value);
+        }
+    }
+
+    #[test]
+    fn normalize_text_origin_preserves_matching_current_value() {
+        let current_values = [
+            "短文",
+            r#" { "type":"doc", "content":[{"type":"paragraph","content":[{"type":"text","text":"短文"}]}] } "#,
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"短文","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]}]}"#,
+        ];
+        for current in current_values {
+            assert_eq!(
+                normalize_summary_for_storage("短文", &SummaryOrigin::Text, Some(current)),
+                current
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_text_origin_keeps_empty_value() {
+        assert_eq!(
+            normalize_summary_for_storage("", &SummaryOrigin::Text, None),
+            ""
+        );
+    }
+
+    #[test]
+    fn normalize_stored_summary_accepts_only_canonical_documents() {
+        const CANONICAL: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"春","marks":[{"type":"authorship","attrs":{"source":"human","timestamp":null,"model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]},{"type":"hardBreak"},{"type":"text","text":"風"}]},{"type":"paragraph"}]}"#;
+        assert_eq!(normalize_stored_summary("", None), Some(String::new()));
+        assert_eq!(
+            normalize_stored_summary("短文", None),
+            Some(summary_doc_from_plain("短文"))
+        );
+        assert_eq!(normalize_stored_summary(CANONICAL, None), Some(CANONICAL.to_owned()));
+        for value in [
+            r#"{"type":"doc"}"#,
+            r#"{"type":"doc","content":[{"type":"paragraph"}]}"#,
+            r#" { "type":"doc", "content":[{"type":"paragraph","content":[{"type":"text","text":"春"}]}] } "#,
+        ] {
+            assert_eq!(normalize_stored_summary(value, None), None, "{value}");
         }
     }
 
