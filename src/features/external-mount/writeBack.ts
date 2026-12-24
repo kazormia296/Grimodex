@@ -1,4 +1,4 @@
-import { updateNode } from "@/features/tree/api";
+import { getNode, updateNode } from "@/features/tree/api";
 import { parseSourceUri } from "./sourceUri";
 import { pmJsonToMarkdown } from "./markdownBridge";
 import * as mountApi from "./api";
@@ -97,6 +97,10 @@ async function flushWriteBack(
   // 競合に答える前は書かない。下書きは失敗の置き場に残り、終了もここで止まる。
   if (hasReloadConflict(sceneId)) {
     throw new Error("External write-back is waiting for the reload conflict");
+  }
+  // 保管中の場面は書かない。照合で表示中になるまで、file の内容を残す。
+  if ((await getNode(sceneId))?.archivedAt) {
+    throw new Error("External write-back is waiting for the archived scene");
   }
 
   const markdown = pmJsonToMarkdown(pmJson);

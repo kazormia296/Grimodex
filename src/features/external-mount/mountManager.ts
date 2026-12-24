@@ -1273,17 +1273,22 @@ async function reconcileRoot(
       mountFolder.id,
       folderIds,
     );
-    let replaceBody = false;
+    let knownContent = existingFileContents.get(existing?.id ?? "");
     if (existing?.archivedAt) {
-      const outcome = await unarchiveSceneForFile(
+      const unarchived = await unarchiveSceneForFile(
         existing.id,
+        uri,
         file,
         projectId,
         isCurrent,
-        existingFileContents.get(existing.id),
+        knownContent,
       );
-      if (outcome === "kept") continue;
-      replaceBody = outcome === "replaced";
+      if (!unarchived) {
+        recordKeptArchive(root.id, file.relPath, isCurrent);
+        continue;
+      }
+      // 本文を保存し直した後なので、下の取り込みは読み直す。
+      knownContent = undefined;
     }
     if (existing) {
       if (existing.parentId !== parentId) {
@@ -1300,8 +1305,7 @@ async function reconcileRoot(
         file,
         projectId,
         isCurrent,
-        existingFileContents.get(existing.id),
-        replaceBody,
+        knownContent,
       );
     } else {
       await upsertSceneFromFile(
@@ -1453,26 +1457,20 @@ async function upsertSceneFromFile(
   const uri = buildSourceUri(root.id, file.relPath);
   const existing = await findNodeByUri(uri, projectId, isCurrent);
   if (existing) {
-    let replaceBody = false;
     if (existing.archivedAt) {
-      const outcome = await unarchiveSceneForFile(
+      const unarchived = await unarchiveSceneForFile(
         existing.id,
+        uri,
         file,
         projectId,
         isCurrent,
       );
-      if (outcome === "kept") return;
-      replaceBody = outcome === "replaced";
+      if (!unarchived) {
+        recordKeptArchive(root.id, file.relPath, isCurrent);
+        return;
+      }
     }
-    await syncFileCache(
-      existing.id,
-      uri,
-      file,
-      projectId,
-      isCurrent,
-      undefined,
-      replaceBody,
-    );
+    await syncFileCache(existing.id, uri, file, projectId, isCurrent);
     return;
   }
 
@@ -1613,32 +1611,57 @@ async function keepArchivedBody(
 }
 
 /**
- * 保管中の場面を、同じパスの file に合わせて表示中にする。本文が違う時は、先に
- * 保管していた本文を版の履歴に残す。"kept" は場面を何も変えていない。
+ * 保管中の場面を、同じパスの file に合わせて表示中にする。本文が違う時は、前の本文を
+ * 版の履歴に残し、file の本文の保存が済んでから保管を外す。途中で失敗した場面は
+ * 保管のままで、次の照合でもう一度扱う。false は保管を外していない。
  */
 async function unarchiveSceneForFile(
   nodeId: string,
+  uri: string,
   file: ScannedFile,
   projectId: string,
   isCurrent: MountAuthorityGuard,
   knownPersistedContent?: string,
-): Promise<"same" | "replaced" | "kept"> {
+): Promise<boolean> {
   assertMountAuthorityCurrent(isCurrent);
   const persisted = knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
-  const differs = !isSameBody(persisted, file.content);
-  if (differs) {
-    if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return "kept";
+  if (!isSameBody(persisted, file.content)) {
+    if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return false;
     if (persisted !== "{}") {
       const incoming = JSON.stringify(markdownToPmJson(file.content));
       if (!(await keepArchivedBody(nodeId, persisted, incoming, projectId)))
-        return "kept";
+        return false;
       assertMountAuthorityCurrent(isCurrent);
     }
+    await syncFileCache(
+      nodeId,
+      uri,
+      file,
+      projectId,
+      isCurrent,
+      persisted,
+      true,
+    );
+    // 競合が出た時は本文を保存していない。
+    if (hasReloadConflict(nodeId)) return false;
   }
   await updateNode(nodeId, { archivedAt: null, sourceMtime: file.mtime });
   assertMountAuthorityCurrent(isCurrent);
-  return differs ? "replaced" : "same";
+  return true;
+}
+
+/** 表示にできなかった保管中の場面を、そのパスの失敗として残す。 */
+function recordKeptArchive(
+  rootId: string,
+  relPath: string,
+  isCurrent: MountAuthorityGuard,
+): void {
+  recordFileEventFailure(
+    new Set([externalPathKey(rootId, relPath)]),
+    new Error("Archived scene was not updated from its file"),
+    isCurrent,
+  );
 }
 
 async function syncFileCache(
@@ -2396,7 +2419,8 @@ async function handleFileRenamed(
   const nodes = await listAllNodes(projectId);
   assertMountAuthorityCurrent(isCurrent);
   const node = pickBySourceUri(nodes, oldUri);
-  if (!node) {
+  // 保管中の行は付け替えず、新しいパスを照合で扱う。
+  if (!node || node.archivedAt) {
     return await handleFileAdded(
       root,
       newRelPath,

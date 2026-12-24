@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockWriteExternalFile, mockSaveSceneContent, mockUpdateNode } =
-  vi.hoisted(() => ({
-    mockWriteExternalFile: vi.fn().mockResolvedValue(undefined),
-    mockSaveSceneContent: vi
-      .fn()
-      .mockResolvedValue({ placedBeatPreview: null }),
-    mockUpdateNode: vi.fn().mockResolvedValue(undefined),
-  }));
+const {
+  mockWriteExternalFile,
+  mockSaveSceneContent,
+  mockUpdateNode,
+  mockGetNode,
+} = vi.hoisted(() => ({
+  mockGetNode: vi.fn().mockResolvedValue(undefined),
+  mockWriteExternalFile: vi.fn().mockResolvedValue(undefined),
+  mockSaveSceneContent: vi.fn().mockResolvedValue({ placedBeatPreview: null }),
+  mockUpdateNode: vi.fn().mockResolvedValue(undefined),
+}));
 
 vi.mock("./api", () => ({
   writeExternalFile: mockWriteExternalFile,
@@ -16,6 +19,7 @@ vi.mock("./api", () => ({
 vi.mock("@/features/tree/api", () => ({
   saveSceneContent: mockSaveSceneContent,
   updateNode: mockUpdateNode,
+  getNode: mockGetNode,
 }));
 
 vi.mock("@/features/semantic-search/scheduler", () => ({
@@ -84,6 +88,16 @@ describe("writeBack mute", () => {
     expect(
       useExternalRootStore.getState().isMuted("root-1", "chapter/01.md"),
     ).toBe(true);
+  });
+
+  it("保管中の場面は file へ書かず、下書きを残す", async () => {
+    mockGetNode.mockResolvedValueOnce({
+      archivedAt: "2026-05-24T12:00:00.000Z",
+    });
+    scheduleWriteBack("scene-1", "external-root://root-1/chapter/01.md", "{}");
+    await expect(flushWriteBacksForScenes(["scene-1"])).rejects.toThrow();
+    expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    expect(hasPendingWriteBack("scene-1")).toBe(true);
   });
 
   it("strict flush runs a debounced write immediately and propagates failure", async () => {
