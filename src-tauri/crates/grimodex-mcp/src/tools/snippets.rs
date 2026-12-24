@@ -86,6 +86,17 @@ fn tag_end(raw: &str) -> Option<usize> {
     let mut quote = None;
     for (i, b) in raw.bytes().enumerate() {
         match quote {
+            Some(_)
+                if b == b'<'
+                    && raw[i..]
+                        .get(..5)
+                        .is_some_and(|head| head.eq_ignore_ascii_case("<span"))
+                    && raw.as_bytes().get(i + 5).is_some_and(|next| {
+                        next.is_ascii_whitespace() || *next == b'/' || *next == b'>'
+                    }) =>
+            {
+                return None;
+            }
             Some(q) if b == q => quote = None,
             None if b == b'"' || b == b'\'' => quote = Some(b),
             None if b == b'>' => return Some(i),
@@ -245,8 +256,11 @@ fn snippet_html_text(mut raw: &str) -> String {
 
 pub(crate) fn snippet_text(raw: String) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-        prosemirror_to_markdown(&v)
-    } else if is_stored_html(&raw) {
+        if v.get("type").and_then(serde_json::Value::as_str) == Some("doc") {
+            return prosemirror_to_markdown(&v);
+        }
+    }
+    if is_stored_html(&raw) {
         snippet_html_text(&raw)
     } else {
         raw
@@ -419,6 +433,20 @@ mod tests {
     }
 
     #[test]
+    fn snippet_text_only_decodes_document_json() {
+        for raw in ["12345", "\"旧名札\""] {
+            assert_eq!(snippet_text(raw.to_string()), raw);
+        }
+        assert_eq!(
+            snippet_text(
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"}]}]}"#
+                    .to_string()
+            ),
+            "本文"
+        );
+    }
+
+    #[test]
     fn snippet_html_keeps_comparisons_and_hides_following_mentions() {
         for text in [
             "HP<MAX の時に鍵が光る。第三章で回収",
@@ -437,6 +465,10 @@ mod tests {
         ] {
             assert_eq!(snippet_html_text(&format!("<p>前{tail}")), "前");
         }
+        let malformed = r#"<p>x<y="a <span data-type="mention" data-id="secret">@旧名</SPAN></p>"#;
+        let text = snippet_html_text(malformed);
+        assert_eq!(text, "x<y=\"a \n");
+        assert!(!text.contains("旧名") && !text.contains("secret"));
     }
 
     #[tokio::test]

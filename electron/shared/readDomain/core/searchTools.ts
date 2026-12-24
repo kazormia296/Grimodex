@@ -247,11 +247,15 @@ export async function searchSnippets(
   const content = [];
   for (const { id, title, tagsCache, content: body } of rows) {
     const tags = parseTagsCacheNames(tagsCache);
+    const hasMention = /<span\b[^>]*\bdata-type\s*=\s*["']mention["']/i.test(
+      body,
+    );
     const preview = snippetBodyExcerpt(
       body,
       tokens,
       mentionText,
-      (text) => matches(title) || tags.some(matches) || matches(text),
+      (text) =>
+        !hasMention || matches(title) || tags.some(matches) || matches(text),
     );
     if (preview === null) continue;
     content.push({ id, title, tags, preview });

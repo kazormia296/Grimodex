@@ -44,6 +44,12 @@ export function replaceMentionSpansInHtml(
     // 手書きの a<b が、後続の言及の > まで取り込まないようにする。
     const end = findTagEnd(html, i + 1, true);
     if (end < 0) {
+      // A stray open quote must not swallow the next mention span.
+      const nextMention = html.slice(i + 1).search(/<span[\s/>]/i);
+      if (nextMention >= 0) {
+        i += nextMention;
+        continue;
+      }
       const tail = html.slice(i);
       if (
         "<span".startsWith(tail) ||
@@ -83,7 +89,7 @@ export function replaceMentionSpansInHtml(
           }
         }
       }
-    } else if (/^<\/span\s*>/.test(tag)) {
+    } else if (/^<\/span\s*>/i.test(tag)) {
       if (mention) {
         if (--mention.depth === 0) {
           if (mention.codex) {

@@ -73,6 +73,14 @@ it.each([
   expect(replaceMentionSpansInHtml(`前${tail}`, name)).toBe("前");
 });
 
+it("引用が次のタグを飲み込まず、閉じるタグの大小文字も扱う", () => {
+  const raw = 'x<y="a <span data-type="mention" data-id="x">@旧名</SPAN>';
+  expect(replaceMentionSpansInHtml(raw, name)).toBe('x<y="a @今の名');
+  for (const text of ["HP<MAX", "A</B", "<3", "a<b>c"]) {
+    expect(replaceMentionSpansInHtml(text, name)).toBe(text);
+  }
+});
+
 it("意味づけの属性だけを指定時に外し、印のない文は保つ", () => {
   for (const raw of ['<span class="c">本文', "@手書き 1 < 2", link]) {
     expect(replaceMentionSpansInHtml(raw, name)).toBe(raw);

@@ -754,7 +754,13 @@ fn register_snippet_search(conn: &Connection) -> rusqlite::Result<()> {
         Ok(crate::tools::snippets::snippet_text(ctx.get(0)?))
     })?;
     conn.create_scalar_function("grimodex_snippet_fts_hit", 2, flags, |ctx| {
-        let text = ctx.get::<String>(0)?.to_lowercase();
+        let text = match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => text.to_lowercase(),
+                Err(_) => return Ok(false),
+            },
+            _ => ctx.get::<String>(0)?.to_lowercase(),
+        };
         let query = ctx.get::<String>(1)?;
         let hit = fts_tokens(&query).any(|token| text.contains(&token.to_lowercase()));
         Ok(hit)
@@ -5131,6 +5137,30 @@ pub(crate) mod tests {
         for query in ["HP<MAX", "A</B", "<3"] {
             assert_eq!(ids(query, 1), ["plain"], "{query}");
         }
+    }
+
+    #[test]
+    fn search_snippets_ignores_unreadable_tag_values_per_row() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute(
+            "INSERT INTO snippets (id, project_id, title, content, tags_cache) VALUES
+             ('bad', 'p1', '題', '本文', '[{\"name\":\"\\ud800\"},{\"name\":\"旧名札\"}]'),
+             ('good', 'p1', '題', '本文', '[{\"name\":\"旧名札\"}]')",
+            [],
+        ).unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram');
+             INSERT INTO snippets_fts(rowid, title, content, tags_cache)
+             SELECT rowid, title, content, tags_cache FROM snippets;",
+        ).unwrap();
+        let mut ids = search_fts(&conn, "p1", "旧名札", "snippets", 10)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["bad", "good"]);
     }
 
     #[test]

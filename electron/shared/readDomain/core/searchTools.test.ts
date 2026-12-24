@@ -350,10 +350,9 @@ describe("search_snippets", () => {
         '<p><span data-codex-entry-label="旧名札">旧名札</span></p>',
       ];
       const { executors } = makeCtx({
-        fts: async () =>
-          bodies.map((_, i) => ({ sourceType: "snippet", id: String(i) })),
+        fts: async () => [{ sourceType: "snippet", id: "5" }],
         answers: {
-          snippets: bodies.map((body, i) => [String(i), "題", null, body]),
+          snippets: [["5", "題", null, bodies[5]!]],
         },
       });
       const result = await executors.search_snippets({ query });
@@ -390,11 +389,22 @@ describe("search_snippets", () => {
         { id: "body", preview: expect.stringContaining("旧名札") },
         { id: "title", preview: "" },
         { id: "tag", tags: ["旧名札"], preview: "" },
+        { id: "plain", preview: "本文" },
       ]);
-      expect(result.summary).toBe("3 snippets found");
+      expect(result.summary).toBe("4 snippets found");
       expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
     },
   );
+
+  it("言及印のない候補は後段の部分一致で全文検索結果から落とさない", async () => {
+    const { executors } = makeCtx({
+      fts: async () => [{ sourceType: "snippet", id: "s1" }],
+      answers: { snippets: [["s1", "題", null, "The runners were running."]] },
+    });
+    const result = await executors.search_snippets({ query: "runs" });
+    expect(result.content).toMatchObject([{ id: "s1" }]);
+    expect(result.summary).toBe("1 snippets found");
+  });
 
   it("切れた言及の属性も除き、FTS の _ は文字として照合する", async () => {
     const { executors } = makeCtx({

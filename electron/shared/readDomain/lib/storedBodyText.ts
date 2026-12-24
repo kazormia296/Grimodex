@@ -128,6 +128,13 @@ export function findTagEnd(
   for (let j = from; j < html.length; j += 1) {
     const c = html.charCodeAt(j);
     if (quote !== 0) {
+      if (
+        stopAtNextTag &&
+        c === LT &&
+        /^<\/?span(?:[\s/>])/i.test(html.slice(j))
+      ) {
+        return -1;
+      }
       if (c === quote) quote = 0;
       continue;
     }
