@@ -13,9 +13,9 @@ const source = readFileSync(
 describe("UI 操作の上限の配線（chatTurnStoreActions）", () => {
   it("runAgentLoop へ渡す executeTool を、ターンの中で withUiOperationLimit に包む", () => {
     expect(source).toMatch(
-      /const executeWithUiLimit =\s*withUiOperationLimit\(guardedExecuteTool\);\s*agentLoopResult = await runAgentLoop\(/u,
+      /const runWithUiLimit =\s*withUiOperationLimit\(guardedExecuteTool\);\s*agentLoopResult = await runAgentLoop\(/u,
     );
-    expect(source).toMatch(/executeTool: executeWithUiLimit,/u);
+    expect(source).toMatch(/executeTool: runWithUiLimit,/u);
     // ターンの外で試行数を共有しないよう、ループの直前で 1 回だけ包む。
     expect(source.match(/withUiOperationLimit\(/gu)).toHaveLength(1);
     // 上限なしの guardedExecuteTool を直接渡す経路が残っていない。
