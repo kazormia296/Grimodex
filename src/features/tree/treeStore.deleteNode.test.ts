@@ -13,6 +13,11 @@ import {
 } from "./deleteConfirmGate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
+  clearHistoryForRestore,
+  resetFeedReadState,
+  type ChangeEventRow,
+} from "@/features/concurrency/externalWriteFeedRead";
+import {
   __resetChatNavigationGuardForTests,
   setChatNavigationBlocker,
   tryAcquireChatTurnAdmissionLease,
@@ -633,6 +638,35 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     await command.undo();
     expect(vi.mocked(api.createNode).mock.calls[0]![0]).toMatchObject({
       content: '{"type":"doc","edited":"again"}',
+    });
+  });
+
+  it("削除のやり直しの途中で作品の復元の通知を受けても、削除は redo として送る", async () => {
+    useTreeStore.setState({ nodes: [noteNode] });
+    const history = useGlobalHistoryStore.getState;
+    await useTreeStore.getState().deleteNode(noteNode.id);
+    await history().undo();
+    vi.mocked(api.deleteNode).mockClear();
+    // 削除を送る前の、最後の待ちの間に通知が届く。
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockImplementationOnce(
+      async () => {
+        clearHistoryForRestore([
+          { sequence: 5, opType: "project.snapshot.restore" } as ChangeEventRow,
+        ]);
+        return null;
+      },
+    );
+
+    await history().redo();
+    resetFeedReadState();
+
+    expect(vi.mocked(api.deleteNode).mock.calls[0]![2]).toMatchObject({
+      writeContext: { origin: "redo" },
+    });
+    expect(history()).toMatchObject({
+      isReplaying: false,
+      past: [],
+      future: [],
     });
   });
 

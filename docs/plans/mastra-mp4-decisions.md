@@ -1193,6 +1193,10 @@ DR-MP4-36（#1027）の 4 (b)(f) が「別 lane」として持ち越した残件
 8. **未確認と、grep の範囲での解消。** (1) `post_effect_annotations` の `change_summary`・`entry_name`（公開中の値）を後から別の AI 経路が読むか：grep の範囲では読み手が無い（`chat/agent/`・`grimodex-mcp`・`readDomain` に無い。残るのは Kouetsu の表示・`ai-audit`・project snapshot の復元）。動的な組み立ては見ていないので、確実とは言わない。(2) 検索の dense クエリ（`semanticSearch`）が外部の embedding provider へ出るか：`semantic-search/api.ts` はローカルの native への invoke で、外部 provider の呼び出しは見つからない（Rust 側の embedding の実装は読んでいない）。新しい送信先ではない。(3) Rust の `process_impact_review_scene` の呼び手は 2 箇所（単発 `lib.rs:4398`、multi `:5396`）。単発は IPC が拒否する（`ipcContract.ts` の impact_review の拒否）ので通るのは multi だけで、どちらも payload は TS が組んだ `codex_payload_json` をそのまま使う。(4) **設計判断（確認済みではない）**：公開中に baseline へ入った旧値は、hidden → 編集 → 解除の後に old として送られる。作者が一度公開と印した値なので DR-MP4-41 の向き（今 hidden のものを渡さない）と衝突しないと判断した。baseline を進めるのは非制限のときだけなので、hidden 中の本文は old にならない。
 9. **gate・検証（実行した範囲と、していない範囲）。** gate の追従は無い：新しい source module を足さず、`impact-map` に `src/features/impact-review/` の rule は無く（unmatched は全 suite の default）、新しい試験 file の登録は要らない（`impact-map.test.mjs`・`ci-change-scope.test.mjs` 104 件 pass）。AI 指示・prompt・policy・eval の変更なし。**`verify:quality`・Quick・全体の vitest は回していない**（親が回す）。
 
+#### DR-MP4-44 追補：影響確認の再送（統合の決定 2026-12-24。利用者の確認ではない）
+
+通常欄・Phase 欄は、開始時と各場面の送信直前に、定義 ID・項目の種類・欄名を開始時と照合し、両時点で「含める」の場合だけ送る。同じ欄名の開始時の「含める」定義は、種類を問わず、すべて今も同じ定義のまま「含める」であることも確かめる。対象外を含む部分失敗・中止・実行中は、指摘が 0 件でも影響タイルに「影響なし」を出さない。
+
 ### DR-MP4-45 standalone MCP の Codex の詳細（get_codex_entry）は、hidden の Phase の分を phases に返さない（lane D。技術判断＋ユーザー決定 2026-11-23〔案 b〕・2026-11-23〔Q-D1・Q-D2〕）
 
 > **注記（2026-12-03、Phase hidden の直し）**：同じ項目に hidden の Phase があるため override が NULL の Phase 行も落とす扱いは、DR-PHC-10・設計書 §7（共通 fixture で固定。起案者の読み）で置き換わる。NULL override の行は返し、hidden または不明な override の Phase 行を返さない点は変わらない。

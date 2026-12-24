@@ -345,6 +345,8 @@ describe("resolveApplicablePhases", () => {
       }),
     ).toEqual({
       targetPhase: active,
+      summarySource: earlier,
+      contentSource: earlier,
       summary: "inherited summary",
       content: "inherited content",
     });

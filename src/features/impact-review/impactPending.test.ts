@@ -23,6 +23,7 @@ function built(
 ) {
   return {
     snapshot,
+    includedDetailNames: new Set(["年齢"]),
     contextMode: "mentioned",
     hasRestrictedPhases: false,
     ...extra,

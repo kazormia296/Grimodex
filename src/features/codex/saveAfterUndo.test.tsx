@@ -1402,6 +1402,8 @@ it.each(["central", "summary"] as const)(
       "content",
       entry.content!.replace(beforeBody, "external body"),
     );
+    // 本文の編集中に一覧だけが先に新しい版を受け取る。
+    await act(async () => useCodexStore.getState().loadEntries());
     await applyOutsideWrite("name", 2);
     await edit(surface);
     await act(async () => {

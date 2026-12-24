@@ -1,5 +1,6 @@
 import { useCallback } from "react";
 import type { RefObject } from "react";
+import { useTabStore } from "@/features/editor/tabStore";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
@@ -22,17 +23,6 @@ interface KeyboardArgs {
   initiateDelete: (ids: string[]) => void;
   treeRef: RefObject<HTMLDivElement | null>;
   filterRef: RefObject<HTMLInputElement | null>;
-}
-
-/**
- * エディタへ DOM フォーカスを移す。ツリー(tabIndex=0 コンテナ)から focus が
- * 外れるので、矢印 / Space のプレビュー遷移では呼ばない — 呼ぶと 1 手ごとに
- * フォーカスがエディタへ奪われ、連続ナビゲーションが止まる（"フォーカス
- * バイパス" が無効化される）。明示的に「開いて編集」する Enter / Ctrl+Enter
- * でのみフォーカスを移す。
- */
-function focusEditorPanel() {
-  useLayoutStore.getState().requestEditorFocus();
 }
 
 /** Keyboard navigation for the Scenes tree (arrows, Enter/Space, F2, Del,
@@ -106,40 +96,27 @@ export function useScenesKeyboard({
             defaultEditorNavigationPorts,
           );
         }
-      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        const cur = nodeMap[activeSceneId];
-        if (cur && (cur.nodeType === "scene" || cur.nodeType === "note")) {
-          openEditorDocument(
-            {
-              target: { kind: "scene", documentId: cur.id },
-              group: 1,
-              mode: "pinned",
-              revealEditor: true,
-              focusEditor: true,
-              syncSceneContext: true,
-            },
-            defaultEditorNavigationPorts,
-          );
-          focusEditorPanel();
-        }
       } else if (e.key === "Enter") {
         e.preventDefault();
+        const secondary = e.ctrlKey || e.metaKey;
         const cur = nodeMap[activeSceneId];
         if (cur && (cur.nodeType === "scene" || cur.nodeType === "note")) {
-          setActiveScene(cur.id);
+          if (!secondary) setActiveScene(cur.id);
+          const linear = useTabStore.getState().isLinearMode;
           openEditorDocument(
             {
               target: { kind: "scene", documentId: cur.id },
+              group: secondary ? 1 : 0,
               mode: "pinned",
               revealEditor: true,
-              focusEditor: true,
+              focusEditor: !linear,
               syncSceneContext: true,
             },
             defaultEditorNavigationPorts,
           );
-          focusEditorPanel();
-        } else if (cur) {
+          // パネルへの要求は先頭（左）に移すので、グループのない連続表示だけに使う。
+          if (linear) useLayoutStore.getState().requestEditorFocus();
+        } else if (cur && !secondary) {
           toggleExpand(cur.id);
         }
       } else if (e.key === "ArrowRight") {

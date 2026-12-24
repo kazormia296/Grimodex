@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { db } from "@/db/client";
 import {
   projects,
@@ -17,6 +17,16 @@ import { PROJECT_ID } from "./constants";
 import { createBrowserMock } from "@/lib/browser-mock";
 import { installBrowserMock } from "@/lib/tauri";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { waitEntryStageWrites } from "@/features/codex/phaseApi";
+
+// 実装はそのまま動かし、呼ばれた項目だけを記録する。
+vi.mock("@/features/codex/phaseApi", async (original) => {
+  const actual = await original<typeof import("@/features/codex/phaseApi")>();
+  return {
+    ...actual,
+    waitEntryStageWrites: vi.fn(actual.waitEntryStageWrites),
+  };
+});
 
 const SOURCE = PROJECT_ID;
 const TARGET = "seed-target-project";
@@ -145,6 +155,31 @@ describe("seedCodexTypesFromProject", () => {
     expect(importTransactions.every(({ origin }) => origin === "import")).toBe(
       true,
     );
+  });
+
+  it("waits for each copied source entry's stage writes before reading its stages", async () => {
+    await db.insert(codexEntries).values([
+      {
+        id: "wait-entry-a",
+        projectId: SOURCE,
+        type: "character",
+        name: "Wait A",
+        content: "{}",
+      },
+      {
+        id: "wait-entry-b",
+        projectId: SOURCE,
+        type: "character",
+        name: "Wait B",
+        content: "{}",
+      },
+    ]);
+    vi.mocked(waitEntryStageWrites).mockClear();
+
+    await seedCodexTypesFromProject(SOURCE, TARGET, ["character"]);
+
+    expect(waitEntryStageWrites).toHaveBeenCalledWith("wait-entry-a");
+    expect(waitEntryStageWrites).toHaveBeenCalledWith("wait-entry-b");
   });
 
   it("copies custom codex types that do not exist on the target project", async () => {

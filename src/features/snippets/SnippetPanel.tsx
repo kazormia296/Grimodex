@@ -361,7 +361,7 @@ export function SnippetPanel() {
         sourceChatMessageId?: string | null;
       },
     ) => {
-      e.dataTransfer.setData("text/plain", snippet.content);
+      e.dataTransfer.setData("text/plain", exportPlainText(snippet.content));
       e.dataTransfer.setData(
         "application/x-grimodex-snippet",
         JSON.stringify({

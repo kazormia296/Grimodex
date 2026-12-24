@@ -837,6 +837,160 @@ describe("externalWriteFeed fan-out", () => {
       useGlobalHistoryStore.getState().past.map((command) => command.entityId),
     ).toEqual(["effect-event"]);
   });
+
+  const restoreNotice = (sequence: number) =>
+    ev({
+      sequence,
+      domain: "revision",
+      opType: "project.snapshot.restore",
+      entityType: "project_snapshot",
+      entityId: "snapshot",
+    });
+
+  const pushStep = (kind: "codex" | "tags") =>
+    useGlobalHistoryStore.getState().push({
+      kind,
+      label: kind,
+      undo: async () => {},
+      redo: async () => {},
+    });
+
+  it("作品の復元の通知で、元に戻す段とやり直す段を両方消す", async () => {
+    pushStep("codex");
+    pushStep("tags");
+    await useGlobalHistoryStore.getState().undo();
+    expect(useGlobalHistoryStore.getState()).toMatchObject({
+      canUndo: true,
+      canRedo: true,
+    });
+
+    await processExternalEventsForTest([restoreNotice(5)], "p1");
+
+    expect(useGlobalHistoryStore.getState()).toMatchObject({
+      past: [],
+      future: [],
+      canUndo: false,
+      canRedo: false,
+    });
+  });
+
+  it("復元でない通知では、履歴を消さない", async () => {
+    pushStep("tags");
+
+    await processExternalEventsForTest(
+      [
+        ev({ domain: "revision", opType: "revision.create" }),
+        ev({ sequence: 2, domain: "codex", opType: "entry.update" }),
+      ],
+      "p1",
+    );
+
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+  });
+
+  it("同じ復元の通知を読み直しても、後から積んだ段は残る", async () => {
+    await processExternalEventsForTest([restoreNotice(5)], "p1");
+    pushStep("codex");
+
+    await processExternalEventsForTest([restoreNotice(5)], "p1");
+
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+  });
+
+  it("次の復元の通知では、もう一度消す", async () => {
+    await processExternalEventsForTest([restoreNotice(5)], "p1");
+    pushStep("codex");
+
+    await processExternalEventsForTest([restoreNotice(9)], "p1");
+
+    expect(useGlobalHistoryStore.getState().past).toEqual([]);
+  });
+
+  it("同じ回の読み直しが失敗しても、復元の通知の分は消えている", async () => {
+    pushStep("codex");
+    h.loadCodex.mockRejectedValueOnce(new Error("not reloaded"));
+
+    await expect(
+      processExternalEventsForTest(
+        [restoreNotice(5), ev({ sequence: 6, domain: "codex" })],
+        "p1",
+      ),
+    ).rejects.toThrow("not reloaded");
+
+    expect(useGlobalHistoryStore.getState().past).toEqual([]);
+  });
+
+  it("feed を開き直すと、前に消した復元の通知を覚えていない", async () => {
+    await processExternalEventsForTest([restoreNotice(5)], "p1");
+    stopExternalWriteFeed();
+    pushStep("codex");
+
+    await processExternalEventsForTest([restoreNotice(5)], "p1");
+
+    expect(useGlobalHistoryStore.getState().past).toEqual([]);
+  });
+
+  it.each(["undo", "redo"] as const)(
+    "段の再生を待つ間の復元の通知は、再生中の印を変えず、終わった後も段を残さない（%s）",
+    async (direction) => {
+      const history = useGlobalHistoryStore.getState;
+      const gate = deferred<void>();
+      history().push({
+        kind: "codex",
+        label: "codex",
+        undo: () => (direction === "undo" ? gate.promise : Promise.resolve()),
+        redo: () => gate.promise,
+      });
+      if (direction === "redo") await history().undo();
+      const replay = history()[direction]();
+      expect(history().isReplaying).toBe(true);
+
+      const notice = processExternalEventsForTest([restoreNotice(5)], "p1");
+      expect(history()).toMatchObject({
+        isReplaying: true,
+        past: [],
+        future: [],
+      });
+      gate.resolve();
+      await Promise.all([replay, notice]);
+
+      expect(history()).toMatchObject({
+        isReplaying: false,
+        past: [],
+        future: [],
+        canUndo: false,
+        canRedo: false,
+      });
+    },
+  );
+
+  it("移動の再生中に保留した段は、復元の通知の後には積まない", async () => {
+    const history = useGlobalHistoryStore.getState;
+    const gate = deferred<void>();
+    history().push({
+      kind: "scenes",
+      label: "move",
+      treeMove: true,
+      undo: () => gate.promise,
+      redo: async () => {},
+    });
+    const replay = history().undo();
+    await vi.waitFor(() => expect(history().duringMove).toBeDefined());
+    expect(
+      history().duringMove?.push({
+        kind: "codex",
+        label: "held",
+        undo: async () => {},
+        redo: async () => {},
+      }),
+    ).toBe(true);
+
+    const notice = processExternalEventsForTest([restoreNotice(5)], "p1");
+    gate.resolve();
+    await Promise.all([replay, notice]);
+
+    expect(history()).toMatchObject({ past: [], future: [] });
+  });
 });
 
 // A stalled db_execute (e.g. the change_events poll firing while the native save

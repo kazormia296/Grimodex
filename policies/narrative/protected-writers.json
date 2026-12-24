@@ -481,6 +481,20 @@
     "enforcement": "active"
   },
   {
+    "aggregate": "narrative-codex-context-text",
+    "table": "narrative_codex_context_texts",
+    "protection": "table",
+    "writer": "narrative.codex-context-text",
+    "enforcement": "active"
+  },
+  {
+    "aggregate": "narrative-codex-context-clear-mark",
+    "table": "narrative_codex_context_clear_marks",
+    "protection": "table",
+    "writer": "narrative.codex-context-clear-mark",
+    "enforcement": "active"
+  },
+  {
     "aggregate": "narrative-extraction-artifact",
     "table": "narrative_extraction_artifacts",
     "protection": "table",

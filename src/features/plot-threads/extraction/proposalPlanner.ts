@@ -204,3 +204,30 @@ export function planPlotThreadProposals(
 
   return planned;
 }
+
+/** 既存の判定を仮説ごとに使い、候補が返らなかった分もレビュー用に残す。 */
+export function planPlotThreadProposalsWithExclusions(
+  input: PlanPlotThreadProposalsInput,
+) {
+  const planned: PlannedPlotThreadProposal[] = [];
+  const notEligible: {
+    hypothesisId: string;
+    reason: "not-meeting-new-thread-minimum";
+  }[] = [];
+
+  for (const hypothesis of input.hypotheses) {
+    const [proposal] = planPlotThreadProposals({
+      ...input,
+      hypotheses: [hypothesis],
+    });
+    if (proposal) {
+      planned.push(proposal);
+    } else {
+      notEligible.push({
+        hypothesisId: hypothesis.threadId,
+        reason: "not-meeting-new-thread-minimum",
+      });
+    }
+  }
+  return { planned, notEligible };
+}

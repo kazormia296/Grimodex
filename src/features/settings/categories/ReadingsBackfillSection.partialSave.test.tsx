@@ -7,7 +7,7 @@
 //   → :4499（patch_codex_entry）。版の照合は :2673-2677、version + 1 は :2724、
 //   SQL の `AND version = ?` は :2797。送られた欄だけを SET する（:2724 の前後）。
 // - 外の書込みの feed は実物（poll 周期 POLL_MS = 750）。同じ session の行は除く
-//   （src/features/concurrency/externalWriteFeedRead.ts:38-41）。
+//   （src/features/concurrency/externalWriteFeedRead.ts の fetchExternalRows）。
 // - 推定（AI）は inferReadings だけ差し替える。reject の型は実物の YomiNoValidResultError
 //   （src/features/codex/codexYomi.ts:183 の経路と同じ）。
 // 詳細欄の画面は描かない。詳細欄の保存は store.update(id, patch, { baseVersion }) を
@@ -193,7 +193,7 @@ function codexUpdate(payload: Record<string, unknown>) {
     breakEntryReadAfterWrite = false;
     brokenReadArmed = true;
   }
-  // 同じ session の行。外の書込みの feed はこの行を運ばない（externalWriteFeedRead.ts:38-41）。
+  // 同じ session の行。外の書込みの feed はこの行を運ばない（externalWriteFeedRead.ts の fetchExternalRows）。
   db.prepare(
     "INSERT INTO change_events(sequence, event_uid, project_id, session_id, domain, op_type, entity_type, entity_id, payload) VALUES (?, ?, ?, ?, 'codex', 'entry.update', 'codex_entry', ?, ?)",
   ).run(

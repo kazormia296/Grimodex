@@ -1,7 +1,14 @@
 import { d2aFailureText, d2aMessageText } from "@/lib/d2aFailureText";
 import { isElectron } from "@/lib/shell";
 import { AlertTriangle, Check, X } from "lucide-react";
-import { useState, useEffect, useCallback } from "react";
+import {
+  useState,
+  useEffect,
+  useCallback,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+} from "react";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
 import { toast } from "sonner";
@@ -11,12 +18,17 @@ import {
   whenAiSettingsSaveSettled,
 } from "@/features/chat/store";
 import { useChatStore } from "@/features/chat/chatStore";
-import { captureAiSettingsBaseline } from "@/features/chat/aiSettingsWriteback";
+import {
+  captureAiSettingsBaseline,
+  showAiSettingsConflict,
+} from "@/features/chat/aiSettingsWriteback";
 import { normalizeDomainList } from "@/features/chat/webSearchConfig";
 import { ModelPicker } from "@/features/chat/ModelPicker";
 import { getProviderLabel } from "@/features/chat/providerLabels";
 import { applyModelWhitelistToModels } from "@/features/chat/chatModelCatalog";
 import { FusionSettingsSection } from "./FusionSettingsSection";
+import { useAiSettingsDraft } from "./useAiSettingsDraft";
+import { retypeEndpoint } from "./aiSettingsDraft";
 import {
   AI_PROVIDERS,
   DEFAULT_OPENAI_COMPATIBLE_SETTINGS,
@@ -248,7 +260,7 @@ export function AiCategory() {
     models,
     isLoadingModels,
     loadSettings,
-    saveSettings,
+    saveSettings: persist,
     setModelInfoAutoUpdate,
     saveApiKey,
     deleteApiKey,
@@ -262,8 +274,40 @@ export function AiCategory() {
   // モデル一覧を読み込む（チャットの cross-provider ピッカーと同じカタログを再利用）。
   const roleCatalog = useChatModelCatalog(true);
 
-  const [apiKeyInput, setApiKeyInput] = useState("");
-  const [localSettings, setLocalSettings] = useState(settings);
+  const [apiKeyInput, setApiKeyInput] = useState<{
+    provider: AiProvider;
+    value: string;
+  } | null>(null);
+  const {
+    localSettings,
+    setLocalSettings,
+    saveSettings: saveDraft,
+    editText,
+    textBase,
+    resetDraft,
+    conflict,
+    unsaved,
+  } = useAiSettingsDraft(settings, persist);
+  const [resettingDraft, setResettingDraft] = useState(false);
+  const sectionStart = useRef<HTMLDivElement>(null);
+  const resetTrigger = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    if (resettingDraft || !resetTrigger.current) return;
+    const button = resetTrigger.current;
+    resetTrigger.current = null;
+    if (document.activeElement !== document.body) return;
+    (button.isConnected ? button : sectionStart.current)?.focus();
+  }, [resettingDraft]);
+  const [keyCheck, checkKeyInputs] = useReducer((n) => n + 1, 0);
+  const [keyReset, resetEndpointKeys] = useReducer((n) => n + 1, 0);
+  useEffect(() => {
+    setApiKeyInput((input) =>
+      input?.provider === localSettings?.provider &&
+      input?.provider === settings?.provider
+        ? input
+        : null,
+    );
+  }, [localSettings?.provider, settings?.provider, keyCheck]);
   const [showKey, setShowKey] = useState(false);
   const [whitelistFilter, setWhitelistFilter] = useState("");
   // Web 検索ドメインの textarea バッファ（null = settingsStore から再同期）。
@@ -274,12 +318,6 @@ export function AiCategory() {
   useEffect(() => {
     loadSettings();
   }, [loadSettings]);
-
-  useEffect(() => {
-    if (settings) {
-      setLocalSettings(settings);
-    }
-  }, [settings]);
 
   const handleLoadModels = useCallback(
     (force = false) => {
@@ -300,6 +338,24 @@ export function AiCategory() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasApiKey, settings?.provider, handleLoadModels]);
+
+  async function saveSettings(next: AiSettings, keepText = false) {
+    const saved = await saveDraft(next, keepText);
+    if (!saved) checkKeyInputs();
+    return saved;
+  }
+
+  async function handleResetDraft(event: React.MouseEvent<HTMLButtonElement>) {
+    resetTrigger.current = event.currentTarget;
+    setResettingDraft(true);
+    try {
+      if (!(await resetDraft())) return;
+      setApiKeyInput(null);
+      resetEndpointKeys();
+    } finally {
+      setResettingDraft(false);
+    }
+  }
 
   async function handleProviderChange(provider: AiProvider) {
     const leavingCodexAppServer =
@@ -381,22 +437,44 @@ export function AiCategory() {
     list: OpenaiCompatibleEndpoint[],
     activeId: string | null,
   ) {
-    if (!localSettings) return false;
-    const updated = applyEndpointsToSettings(localSettings, list, activeId);
-    setLocalSettings(updated);
-    return saveSettings(updated);
+    if (!localSettings || !textBase) return false;
+    const editing =
+      list.length === getOpenaiCompatibleEndpoints(localSettings).length;
+    const updated =
+      conflict && editing
+        ? retypeEndpoint(localSettings, list, textBase)
+        : applyEndpointsToSettings(localSettings, list, activeId);
+    if (!updated) return false;
+    if (editing) editText(updated);
+    else setLocalSettings(updated);
+    return saveSettings(updated, editing);
+  }
+
+  function keyProviderMatches() {
+    const current = useAiSettingsStore.getState().settings;
+    if (
+      current &&
+      current.provider === localSettings?.provider &&
+      (!apiKeyInput || apiKeyInput.provider === current.provider)
+    )
+      return true;
+    setApiKeyInput(null);
+    showAiSettingsConflict();
+    return false;
   }
 
   async function handleSaveKey() {
-    if (!apiKeyInput.trim()) return;
-    await saveApiKey(apiKeyInput.trim());
-    setApiKeyInput("");
+    if (!apiKeyInput || !keyProviderMatches()) return;
+    const key = apiKeyInput.value.trim();
+    if (!key || !(await saveApiKey(key))) return;
+    setApiKeyInput((input) => (input === apiKeyInput ? null : input));
     handleLoadModels();
   }
 
   async function handleDeleteKey() {
+    if (!keyProviderMatches()) return;
     await deleteApiKey();
-    setApiKeyInput("");
+    setApiKeyInput((input) => (input === apiKeyInput ? null : input));
   }
 
   async function handleModelChange(model: string) {
@@ -452,17 +530,19 @@ export function AiCategory() {
     await saveSettings(updated);
   }
 
-  async function handleEndpointChange(endpoint: string) {
-    setLocalSettings((s) => (s ? { ...s, ollamaEndpoint: endpoint } : s));
+  function handleEndpointChange(endpoint: string) {
+    if (textBase?.provider === "ollama")
+      editText({ ...textBase, ollamaEndpoint: endpoint });
   }
 
-  async function handleSaveEndpoint() {
-    if (localSettings) await saveSettings(localSettings);
+  async function saveTextDraft() {
+    if (localSettings) await saveSettings(localSettings, true);
   }
 
   function handleOllamaContextLengthChange(rawValue: string) {
-    const current = localSettings;
-    if (!current?.model) return;
+    const current = textBase;
+    if (current?.provider !== "ollama" || !current.model) return;
+    if (current.model !== localSettings?.model) return;
     const model = current.model;
     const settingKeys = ollamaContextLengthSettingKeys(
       current.ollamaEndpoint,
@@ -495,7 +575,7 @@ export function AiCategory() {
           ? Math.min(parsed, modelMaximum)
           : parsed;
     }
-    setLocalSettings({ ...current, ollamaContextLengths: next });
+    editText({ ...current, ollamaContextLengths: next });
   }
 
   async function handleSaveOllamaContextLength() {
@@ -529,10 +609,10 @@ export function AiCategory() {
         ollamaContextLengths: nextContextLengths,
       };
       setLocalSettings(normalized);
-      await saveSettings(normalized);
+      await saveSettings(normalized, true);
       return;
     }
-    await saveSettings(localSettings);
+    await saveSettings(localSettings, true);
   }
 
   // Context budget
@@ -560,8 +640,44 @@ export function AiCategory() {
   }
 
   return (
-    <div className="p-6">
-      <SettingScopeHeader title={t("settings.scopeGlobal")} />
+    <div className="p-6" inert={resettingDraft}>
+      <div ref={sectionStart} tabIndex={-1}>
+        <SettingScopeHeader title={t("settings.scopeGlobal")} />
+      </div>
+      {unsaved && (
+        <div className="sticky top-0 z-10 bg-background text-sm text-destructive">
+          {conflict ? (
+            <div role="status" className="space-y-1 py-2">
+              <h3 className="font-semibold">
+                {t("settings.ai.saveConflict.title")}
+              </h3>
+              <p>{t("settings.ai.saveConflict.body")}</p>
+              <button
+                type="button"
+                className="underline"
+                disabled={resettingDraft}
+                onClick={handleResetDraft}
+              >
+                {t("settings.ai.saveConflict.action")}
+              </button>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.ai.saveConflict.hint")}
+              </p>
+            </div>
+          ) : (
+            <>
+              <span>{t("editor.status.unsaved")}</span>{" "}
+              <button
+                type="button"
+                className="underline"
+                onClick={saveTextDraft}
+              >
+                {t("common.retry")}
+              </button>
+            </>
+          )}
+        </div>
+      )}
       {/* Provider */}
       <SettingSection title={t("settings.ai.provider")}>
         <div className="flex flex-wrap gap-2 mb-3">
@@ -591,7 +707,7 @@ export function AiCategory() {
               type="text"
               value={localSettings.ollamaEndpoint}
               onChange={(e) => handleEndpointChange(e.target.value)}
-              onBlur={handleSaveEndpoint}
+              onBlur={saveTextDraft}
               className="w-48 rounded-md border border-input bg-background px-2 py-1 text-sm focus:outline-none"
               placeholder="http://localhost:11434"
             />
@@ -606,6 +722,13 @@ export function AiCategory() {
           <div className="mb-2">
             <OpenaiCompatibleEndpointsManager
               endpoints={getOpenaiCompatibleEndpoints(localSettings)}
+              savedEndpoints={
+                settings?.provider === "openai-compatible"
+                  ? getOpenaiCompatibleEndpoints(settings)
+                  : []
+              }
+              keyCheck={keyCheck}
+              keyReset={keyReset}
               activeId={localSettings.activeOpenaiCompatibleEndpointId ?? null}
               onChange={handleEndpointsChange}
               whenSettingsSaved={whenAiSettingsSaveSettled}
@@ -721,8 +844,8 @@ export function AiCategory() {
                       key,
                       localSettings.aiNovelist?.sampling?.[key],
                       (next) => {
-                        const current =
-                          localSettings.aiNovelist?.sampling ?? {};
+                        if (textBase?.provider !== "ai-novelist") return;
+                        const current = textBase.aiNovelist?.sampling ?? {};
                         const merged = { ...current };
                         if (next === undefined) {
                           delete merged[key];
@@ -730,14 +853,14 @@ export function AiCategory() {
                           merged[key] = next;
                         }
                         const updated = {
-                          ...localSettings,
+                          ...textBase,
                           aiNovelist: {
-                            ...localSettings.aiNovelist,
+                            ...textBase.aiNovelist,
                             sampling: merged,
                           },
                         };
-                        setLocalSettings(updated);
-                        void saveSettings(updated);
+                        editText(updated);
+                        void saveSettings(updated, true);
                       },
                       () => {
                         /* onBlur は no-op: onChange で同期保存済み */
@@ -793,21 +916,10 @@ export function AiCategory() {
               model: "",
             };
             const updateCliLocal = (patch: Partial<typeof cli>): void => {
-              setLocalSettings((s) => {
-                if (!s) return s;
-                const current = s.cli ?? {
-                  kind: "claude" as CliKind,
-                  binaryPath: "",
-                  model: "",
-                };
-                return { ...s, cli: { ...current, ...patch } };
-              });
-            };
-            const persistCliSettings = (): void => {
-              setLocalSettings((s) => {
-                if (s) void saveSettings(s);
-                return s;
-              });
+              if (textBase?.provider !== "cli") return;
+              const current = textBase.cli ?? { kind: "claude" as const };
+              if (current.kind !== cli.kind) return;
+              editText({ ...textBase, cli: { ...current, ...patch } });
             };
             const updateCli = async (
               patch: Partial<typeof cli>,
@@ -919,7 +1031,7 @@ export function AiCategory() {
                       onChange={(e) =>
                         updateCliLocal({ binaryPath: e.target.value })
                       }
-                      onBlur={persistCliSettings}
+                      onBlur={saveTextDraft}
                       className="w-72 rounded-md border border-input bg-background px-2 py-1 text-sm font-mono focus:outline-none"
                       placeholder={t("settings.ai.binaryPathPlaceholder", {
                         kind: cli.kind,
@@ -1080,8 +1192,17 @@ export function AiCategory() {
                   <div className="relative">
                     <input
                       type={showKey ? "text" : "password"}
-                      value={apiKeyInput}
-                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      value={
+                        apiKeyInput?.provider === localSettings.provider
+                          ? apiKeyInput.value
+                          : ""
+                      }
+                      onChange={(e) =>
+                        setApiKeyInput({
+                          provider: localSettings.provider,
+                          value: e.target.value,
+                        })
+                      }
                       onKeyDown={(e) => e.key === "Enter" && handleSaveKey()}
                       className="w-40 rounded-md border border-input bg-background px-2 py-1 pr-8 text-sm focus:outline-none"
                       placeholder="sk-..."
@@ -1515,6 +1636,7 @@ export function AiCategory() {
                     s ? { ...s, modelInfoAutoUpdate: checked } : s,
                   );
                 } catch (error) {
+                  checkKeyInputs();
                   toast.error(
                     t("settings.ai.modelInfoAutoUpdateSaveFailed", {
                       message: String(error),
