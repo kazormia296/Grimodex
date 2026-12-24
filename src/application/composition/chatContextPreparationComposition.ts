@@ -1946,8 +1946,9 @@ async function prepareWithRelationPath(
       result = insertRelationPathBlock(prepared, block, tokens, check.lang);
     } catch {
       debugLog.warn("relation-path", "insert");
-      if (token !== undefined) state.reject(token, "unavailable", resend);
-      throw new RelationPathSendError();
+      const notified =
+        token !== undefined && state.reject(token, "unavailable", resend);
+      throw new RelationPathSendError(notified);
     }
     if (token !== undefined) state.record(token, "included");
     return result;

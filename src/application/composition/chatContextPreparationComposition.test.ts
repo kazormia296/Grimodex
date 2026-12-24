@@ -5,6 +5,7 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
 import { useRelationPathAttachmentStore as attachments } from "@/features/chat/relationPath/relationPathAttachmentStore";
 import { RelationPathSendError } from "@/features/chat/relationPath/relationPathSendError";
+import * as inserter from "@/features/chat/relationPath/insertRelationPathBlock";
 import { relationPathBlock } from "@/features/chat/relationPath/insertRelationPathBlock";
 import { beginEntryExclusion } from "@/features/codex/entryExclusion";
 import {
@@ -1135,6 +1136,23 @@ describe("最初の送信に採択された Codex の露出", () => {
       });
       await expect(prepare(args)).rejects.toThrow(RelationPathSendError);
       expect(attachments.getState().notices).toEqual([]);
+    });
+    it("差し込みの失敗でも、確認中に道を入れ替えた時は見送りの知らせだけで済ませる", async () => {
+      const next = { ...path, id: "next" };
+      check().mockImplementationOnce(async () => {
+        attachments.getState().offer(next);
+        return { ...path, kind: "ok", lang: "ja" };
+      });
+      vi.spyOn(inserter, "insertRelationPathBlock").mockImplementationOnce(
+        () => {
+          throw new RelationPathSendError();
+        },
+      );
+      await expect(prepare(args)).rejects.toMatchObject({ notified: true });
+      expect(attachments.getState()).toMatchObject({
+        attachment: next,
+        notices: [11],
+      });
     });
     it.each(["hidden", "missing", "unavailable", "changed"] as const)(
       "%s で止めて知らせと添付を更新する",
