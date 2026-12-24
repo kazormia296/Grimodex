@@ -109,6 +109,9 @@ interface Renderer {
     loadSceneFull: (
       id: string,
     ) => Promise<{ unplacedBeatsDoc: string; version: number }>;
+    createNode: (data: Record<string, unknown>) => Promise<unknown>;
+    updateNode: (id: string, data: Record<string, unknown>) => Promise<unknown>;
+    deleteNode: (id: string, projectId: string) => Promise<unknown>;
   };
   body: {
     persistSceneBody: (
@@ -399,4 +402,77 @@ it("ファイルへ書き出せない間は解除せず、登録・場面・本�
   expect(readFileSync(m.file, "utf8")).toContain("書き出し前の本文");
   expect(await node(m.sceneId)).toMatchObject({ source_uri: null, content });
   expect(await registration(m.rootId)).toEqual(UNREGISTERED);
+});
+
+it("監視中に場面を別の章へ移して印の章を削除した後も解除でき、移した先の順を保つ", async () => {
+  const m = await mountFolder("detach-moved-scene");
+  const content = await editScene(m.sceneId, "移す前の本文");
+  await renderer.writeBack.flushWriteBacksForScenes([m.sceneId]);
+  const written = readFileSync(m.file, "utf8");
+
+  const [dest, before, after] = Array.from({ length: 3 }, () =>
+    crypto.randomUUID(),
+  );
+  await renderer.tree.createNode({
+    id: dest,
+    projectId,
+    nodeType: "folder",
+    title: "移した先",
+    sortOrder: "a5",
+  });
+  for (const [id, sortOrder] of [
+    [before, "a1"],
+    [after, "a3"],
+  ]) {
+    await renderer.tree.createNode({
+      id,
+      projectId,
+      nodeType: "scene",
+      parentId: dest,
+      title: sortOrder,
+      sortOrder,
+    });
+  }
+  await renderer.tree.updateNode(m.sceneId, {
+    parentId: dest,
+    sortOrder: "a2",
+  });
+  await renderer.tree.deleteNode(m.folderId, projectId);
+  const ids = async () =>
+    ok<{ rows: Array<{ id: string }> }>(
+      await route("db_execute", {
+        sql: "SELECT id FROM tree_nodes WHERE project_id = ? ORDER BY id",
+        params: [projectId],
+        method: "all",
+      }),
+    ).rows.map((row) => row.id);
+  const idsBefore = await ids();
+  expect(idsBefore).not.toContain(m.folderId);
+
+  await renderer.mount.removeExternalMount(m.rootId);
+
+  expect(mocks.toast.error).not.toHaveBeenCalled();
+  expect(mocks.toast.success).toHaveBeenCalledWith(
+    renderer.i18n.default.t("externalMount.toast.removed"),
+  );
+  // 解除の間だけ使った章は残らない。
+  expect(await ids()).toEqual(idsBefore);
+  const { rows } = ok<{ rows: Array<{ id: string }> }>(
+    await route("db_execute", {
+      sql: "SELECT id FROM tree_nodes WHERE parent_id = ? ORDER BY sort_order",
+      params: [dest],
+      method: "all",
+    }),
+  );
+  expect(rows.map((row) => row.id)).toEqual([before, m.sceneId, after]);
+  expect(await node(m.sceneId)).toMatchObject({
+    node_type: "scene",
+    parent_id: dest,
+    source_uri: null,
+    source_mtime: null,
+    archived_at: null,
+    content,
+  });
+  expect(await registration(m.rootId)).toEqual(UNREGISTERED);
+  expect(readFileSync(m.file, "utf8")).toBe(written);
 });

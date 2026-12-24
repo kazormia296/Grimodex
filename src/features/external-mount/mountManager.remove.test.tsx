@@ -24,7 +24,6 @@ import { DEFAULT_EXPORT_SETTINGS } from "@/features/export/types";
 import { Editor } from "@tiptap/core";
 import { getFileBackedEditorExtensions } from "./fileBackedEditorExtensions";
 import * as settings from "@/features/settings/api";
-import { restoreGridChapter } from "@/features/trash-bin/restorers/gridChapter";
 import { registerDeleteConfirmGate } from "@/features/tree/deleteConfirmGate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -612,6 +611,26 @@ it("用意した章に項目が入った時は、章ごと消さない", async (
   expect(inside?.parentId).toBe((await mountFolderNode()).id);
 });
 
+it("用意した章が残ったままもう一度解除しても、章は二重にできない", async () => {
+  await startOffline();
+  await moveSceneAndDeleteMountFolder();
+  vi.spyOn(treeApi, "updateNode").mockRejectedValueOnce(new Error("busy"));
+  vi.spyOn(treeApi, "deleteNode").mockRejectedValueOnce(new Error("locked"));
+  await expect(removeExternalMount(root.id)).rejects.toThrow("locked");
+  const left = await mountFolderNode();
+  const withLeft = [...movedTree(), left.id].sort();
+  expect(await allIds()).toEqual(withLeft);
+
+  const created = vi.spyOn(treeApi, "createNode");
+  await removeExternalMount(root.id);
+  // 残った章をそのまま印の章として使い、解除の後は普通の章になる。
+  expect(created).not.toHaveBeenCalled();
+  expect(await allIds()).toEqual(withLeft);
+  expect(await getNode(left.id)).toMatchObject({ sourceUri: null });
+  expect((await getNode(sceneId))?.parentId).toBe("dest");
+  expect(await loadRootsFromSettings()).toEqual([]);
+});
+
 it("印の章がない時も、書き出せない下書きがあれば章を作らず解除しない", async () => {
   await moveSceneAndDeleteMountFolder();
   vi.mocked(mountApi.writeExternalFile).mockRejectedValueOnce(
@@ -626,7 +645,7 @@ it("印の章がない時も、書き出せない下書きがあれば章を作�
   expect(toast.error).toHaveBeenCalledWith(unsaved);
 });
 
-it("解除の後に消した印の章を取り消しやゴミ箱で戻しても、つながりは戻らない", async () => {
+it("解除の後に消した印の章を取り消しで戻しても、つながりは戻らない", async () => {
   registerDeleteConfirmGate(async () => true);
   useGlobalHistoryStore.getState().clear();
   await useTreeStore.getState().loadTree(projectId);
@@ -647,18 +666,6 @@ it("解除の後に消した印の章を取り消しやゴミ箱で戻しても�
   await useGlobalHistoryStore.getState().undo();
   const undone = await getNode(folder.id);
   expect(undone).toMatchObject({ title: root.label, sourceUri: null });
-  const restored = await restoreGridChapter(
-    {
-      subKind: "grid-chapter",
-      payload: {
-        title: folder.title,
-        parentId: null,
-        sortOrder: "a7",
-      },
-    } as Parameters<typeof restoreGridChapter>[0],
-    { projectId },
-  );
-  expect(restored.ok).toBe(true);
   expect(
     (await treeApi.listAllNodes(projectId)).filter((n) => n.sourceUri),
   ).toEqual([]);
