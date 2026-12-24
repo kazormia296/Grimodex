@@ -1,4 +1,4 @@
-import { refusedBySerdeJson } from "@/lib/serdeJson";
+import { readableJsonArray } from "@/lib/serdeJson";
 import { create } from "zustand";
 import { shallow } from "zustand/shallow";
 import { toast } from "sonner";
@@ -28,7 +28,6 @@ import {
 import {
   cancelPendingTrash,
   captureSceneDeletion,
-  unplacedBeatCount,
 } from "@/features/trash-bin/captureHooks";
 import {
   listPinnedCodexIds,
@@ -1078,14 +1077,6 @@ async function persistChronicleDate(
   await write;
 }
 
-/** Native が読める配列だけを取り消しに渡す (読めない値は作成ごと断られる)。 */
-function isRestorableBeats(doc: unknown): boolean {
-  return (
-    unplacedBeatCount(doc) !== null &&
-    !refusedBySerdeJson(JSON.parse(doc as string), 1)
-  );
-}
-
 export const useTreeStore = create<TreeState>()((set, get) => ({
   nodes: [],
   scenes: [],
@@ -1681,12 +1672,18 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           }
         }
         const restoreState = snapshot && { ...snapshot.restoreState };
-        if (
-          restoreState?.unplacedBeatsDoc !== undefined &&
-          !isRestorableBeats(restoreState.unplacedBeatsDoc)
-        ) {
-          delete restoreState.unplacedBeatsDoc;
-          debugLog.warn("tree", "undo unplaced beats not restorable", node.id);
+        // Native が読めない値は作成ごと断られるので、読める形にして渡す。
+        for (const key of [
+          "unplacedBeatsDoc",
+          "unplacedBeatPreview",
+        ] as const) {
+          const raw = restoreState?.[key];
+          if (typeof raw !== "string") continue;
+          const readable = readableJsonArray(raw);
+          if (readable === raw) continue;
+          if (readable === null) delete restoreState![key];
+          else restoreState![key] = readable;
+          debugLog.warn("tree", `undo ${key} not restorable as is`, node.id);
         }
         const created = await api.createNode(
           {

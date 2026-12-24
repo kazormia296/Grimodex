@@ -438,12 +438,29 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
   });
 
   it.each([
-    "not-json",
-    "{}",
-    "null",
-    '[{"content":[{"text":"\\ud83d"}]}]',
-    "[1e999]",
+    [
+      '[{"id":"a","content":"x\\ud83d"},{"id":"b","content":"y"}]',
+      '[{"id":"a","content":"x�"},{"id":"b","content":"y"}]',
+    ],
+    ["[1e999,2]", "[null,2]"],
   ])(
+    "未配置ビート %s は、読める形にして取り消しに全件渡す",
+    async (unplacedBeatsDoc, expected) => {
+      vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+      vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValueOnce({
+        ...snapshots["scene-a"]!,
+        restoreState: { intent: "goal", unplacedBeatsDoc },
+      });
+
+      await deleteAndUndo([sceneNode]);
+
+      expect(vi.mocked(api.createNode).mock.lastCall?.[1]).toMatchObject({
+        restoreState: { intent: "goal", unplacedBeatsDoc: expected },
+      });
+    },
+  );
+
+  it.each(["not-json", "{}", "null"])(
     "未配置ビート %s は控えに保持し、取り消しには残りの列を渡して記録する",
     async (unplacedBeatsDoc) => {
       const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
@@ -461,7 +478,7 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
       expect(options?.restoreState).toEqual({ intent: "goal" });
       expect(warn).toHaveBeenCalledWith(
         "tree",
-        "undo unplaced beats not restorable",
+        "undo unplacedBeatsDoc not restorable as is",
         sceneNode.id,
       );
       warn.mockRestore();

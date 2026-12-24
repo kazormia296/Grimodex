@@ -36,3 +36,35 @@ export function refusedBySerdeJson(value: unknown, depth: number): boolean {
       hasLoneSurrogate(key) || refusedBySerdeJson(entry, depth + 1),
   );
 }
+
+function wellFormed(text: string): string {
+  return text.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    "\uFFFD",
+  );
+}
+
+/**
+ * A JSON array text serde_json reads: unchanged when it already does,
+ * otherwise with lone surrogates replaced (a number out of range becomes
+ * null). Null when the text is not an array or cannot be made readable.
+ */
+export function readableJsonArray(raw: string): string | null {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!Array.isArray(value)) return null;
+    if (!refusedBySerdeJson(value, 1)) return raw;
+    const repaired = JSON.stringify(value, (_key, entry: unknown) => {
+      if (typeof entry === "string") return wellFormed(entry);
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+        return entry;
+      }
+      return Object.fromEntries(
+        Object.entries(entry).map(([key, item]) => [wellFormed(key), item]),
+      );
+    });
+    return refusedBySerdeJson(JSON.parse(repaired), 1) ? null : repaired;
+  } catch {
+    return null;
+  }
+}
