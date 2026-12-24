@@ -475,6 +475,14 @@ pub fn seed_sample_workspace(
     language: &str,
     ai_policy: &str,
 ) -> AppResult<SeedResult> {
+    seed_workspace_from_bundle(gs_path, select_seed(language), ai_policy)
+}
+
+fn seed_workspace_from_bundle(
+    gs_path: &GlobalSettingsPath,
+    bundle: SeedBundle,
+    ai_policy: &str,
+) -> AppResult<SeedResult> {
     let _gs_guard = gs_path
         .write_lock
         .lock()
@@ -493,7 +501,6 @@ pub fn seed_sample_workspace(
     let db = Database::new(&ws_path.join("grimodex.db"))?;
     db.migrate()?;
 
-    let bundle = select_seed(language);
     let seed: SeedData = serde_json::from_str(bundle.json).map_err(anyhow::Error::from)?;
     let project_id = seed.project.id.clone();
     let now_dt = chrono::Utc::now().to_rfc3339();
