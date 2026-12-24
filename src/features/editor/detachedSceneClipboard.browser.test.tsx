@@ -2,6 +2,7 @@ import { Editor, type JSONContent } from "@tiptap/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { getFileBackedEditorExtensions } from "@/features/external-mount/fileBackedEditorExtensions";
 import { markdownToPmJson } from "@/features/external-mount/markdownBridge";
+import { createUnplacedBeatExtensions } from "./beat/createUnplacedBeatExtensions";
 import { getEditorExtensions } from "./extensions";
 
 const doc = markdownToPmJson(
@@ -196,4 +197,26 @@ it("画像と項目のない本文の貼り付けは今の結果のまま", () =
   });
   expect(results[0]).toEqual(results[1]);
   expect(JSON.stringify(results[0])).toContain("次の段落");
+});
+
+it("ビートの欄でも画像を表示し、切り取りと貼り付けで残る", () => {
+  const image = { type: "image", attrs: { src: "page.png" } };
+  const source = mount(
+    createUnplacedBeatExtensions(() => {}),
+    {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "前" }, image],
+        },
+      ],
+    },
+  );
+  expect(summary(source)).toEqual(["image:page.png:null"]);
+  const data = new DataTransfer();
+  source.commands.selectAll();
+  clipboard(source, "cut", data);
+  clipboard(source, "paste", data);
+  expect(summary(source)).toEqual(["image:page.png:null"]);
 });
