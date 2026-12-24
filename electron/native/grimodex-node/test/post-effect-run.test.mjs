@@ -10,10 +10,7 @@
 
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import {
-  closeMockServer as closeServer,
-  startMockServer,
-} from "./mock-http.mjs";
+import { closeMockServer as closeServer, startMockServer } from "./mock-http.mjs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -262,10 +259,7 @@ test("restricted Native post-effect families reject a forged caller before local
     await assert.rejects(
       backend.startPostEffectRun(
         scopedArgs(
-          {
-            ...singleArgs("restricted-post-effect"),
-            callerIdentity: forgedIdentity,
-          },
+          { ...singleArgs("restricted-post-effect"), callerIdentity: forgedIdentity },
           workspace,
         ),
         settings,
@@ -278,10 +272,7 @@ test("restricted Native post-effect families reject a forged caller before local
       backend.startPostEffectRunMulti(
         scopedArgs(
           {
-            ...multiArgs([
-              "restricted-post-effect-1",
-              "restricted-post-effect-2",
-            ]),
+            ...multiArgs(["restricted-post-effect-1", "restricted-post-effect-2"]),
             callerIdentity: forgedIdentity,
           },
           workspace,
@@ -292,11 +283,7 @@ test("restricted Native post-effect families reject a forged caller before local
       ),
       /D2A_EGRESS_DENIED:/,
     );
-    assert.equal(
-      requestCount,
-      0,
-      "Native gate must precede the local HTTP transport",
-    );
+    assert.equal(requestCount, 0, "Native gate must precede the local HTTP transport");
   } finally {
     await closeServer(server);
   }
