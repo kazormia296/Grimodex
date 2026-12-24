@@ -3877,7 +3877,7 @@ pub fn tree_node_create_wire_with_authority(
                 Some(&payload.node_type),
                 0,
             )?;
-            // 再作成で Feed に残るのは場面だけなので、範囲と同じ版を記録する。
+            // 場面の行と範囲の行は同じ版で作り直すので、両方の下限の大きい方を使う。
             if payload.node_type == "scene" {
                 tree.max(RestoreTable::SceneScopes.recreate(
                     &tx,
