@@ -392,6 +392,7 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
     attempt.question = question;
     timer = setTimeout(async () => {
       try {
+        note({ event: "dialog-open" });
         if (await hooks.confirm(question.signal, "issued")) {
           if (current === attempt && !question.signal.aborted) {
             // 答えを受けた確認窓は閉じている。閉じる途中の dispose で abort しない。

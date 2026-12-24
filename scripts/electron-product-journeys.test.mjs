@@ -6738,6 +6738,14 @@ test("GTK dialog handler line is allowed only up to the dialogs opened in the sa
       lines: [opened, gtk, opened, otherBuild],
       unallowed: [],
     },
+    {
+      name: "dialog opened after the close was issued",
+      lines: [
+        "[close-veto] event=dialog-open requestId=1 elapsedMs=1500\n",
+        gtk,
+      ],
+      unallowed: [],
+    },
     { name: "no opened dialog", lines: [gtk], unallowed: [gtk] },
     {
       name: "dialog opened in another phase",

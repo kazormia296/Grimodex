@@ -173,11 +173,13 @@ describe("答えを受けた確認窓は abort しない", () => {
     const canIssue = vi.fn(() => true);
     const requestClose = vi.fn<(request: CloseRequest) => void>();
     const issue = vi.fn<CloseVetoHooks["issue"]>();
+    const mark = vi.fn<NonNullable<CloseVetoHooks["mark"]>>();
     const controller = createCloseVetoController({
       canIssue,
       confirm,
       requestClose,
       issue,
+      mark,
     });
     controller.setHandlerRegistered(true);
     const reply = () =>
@@ -191,6 +193,7 @@ describe("答えを受けた確認窓は abort しない", () => {
       canIssue,
       requestClose,
       issue,
+      mark,
       reply,
     };
   }
@@ -214,9 +217,8 @@ describe("答えを受けた確認窓は abort しない", () => {
   );
 
   it("発行済みの閉じ直しで、保存を待たずに閉じる", async () => {
-    const { controller, signals, requestClose, issue, reply } = setupDialog(
-      async () => true,
-    );
+    const { controller, signals, requestClose, issue, mark, reply } =
+      setupDialog(async () => true);
     issue.mockImplementation((action) => {
       // 通過の close は受けるが閉じ終わらない。force は窓の破棄で dispose に至る。
       if (action === "close") controller.onCloseEvent();
@@ -232,6 +234,10 @@ describe("答えを受けた確認窓は abort しない", () => {
     await vi.advanceTimersByTimeAsync(CLOSE_VETO_TIMEOUT_MS);
 
     expect(issue.mock.calls).toEqual([["close"], ["force"]]);
+    // 発行済みの確認窓も、開いた印を 1 つ出す。
+    expect(
+      mark.mock.calls.filter(([{ event }]) => event === "dialog-open"),
+    ).toHaveLength(1);
     expect(controller.pending()).toBe(false);
     expect(signals.map((signal) => signal.aborted)).toEqual([false]);
   });
