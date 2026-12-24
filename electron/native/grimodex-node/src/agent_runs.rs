@@ -211,7 +211,13 @@ impl TryFrom<Value> for StartWithCheckpointPayload {
         let initial_checkpoint = payload
             .as_object_mut()
             .and_then(|object| object.remove("initialCheckpoint"));
-        let run = serde_json::from_value(payload)?;
+        let run = if initial_checkpoint.is_some() && payload["mastraMemoryTurn"] == true {
+            serde_json::from_value(payload)
+                .ok()
+                .context("AGENT_RUN_CHECKPOINT_INVALID")?
+        } else {
+            serde_json::from_value(payload)?
+        };
         let initial_checkpoint = initial_checkpoint
             .map(|value| {
                 match value {
@@ -752,12 +758,57 @@ impl RunStatusWire {
 #[serde(deny_unknown_fields)]
 struct EmptyPayload {}
 
+// serde の型エラーには入力本文が含まれ得る。段操作では値を返さない。
+fn step_payload<T: DeserializeOwned + Serialize>(payload: Value) -> anyhow::Result<T> {
+    let input = T::deserialize(&payload)
+        .ok()
+        .context("MASTRA_STEP_PAYLOAD_INVALID")?;
+    anyhow::ensure!(
+        serde_json::to_value(&input)? == payload,
+        "MASTRA_STEP_PAYLOAD_INVALID"
+    );
+    Ok(input)
+}
+
 #[napi]
 impl Backend {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_step_open(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input| {
+            db_runs::open_mastra_step(db, &owner.id, step_payload(input)?)
+        })
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_step_fill(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input| {
+            db_runs::fill_mastra_step(db, &owner.id, step_payload(input)?)
+        })
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_step_close(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input| {
+            db_runs::close_mastra_step(db, &owner.id, step_payload(input)?)
+        })
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_step_open_read(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input| {
+            db_runs::read_open_mastra_step(db, &owner.id, step_payload(input)?)
+        })
+    }
+
     /// Persist one Mastra step under the pinned workspace and its AgentRun owner.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_step_persist(&self, env: Env, payload: Value) -> Result<JsObject> {
-        self.agent_run_operation(env, payload, |db, owner, step| {
+        self.agent_run_operation(env, payload, |db, owner, input: Value| {
+            // 既存の owner 拒否と sourceBasis: null の扱いは変えない。
+            anyhow::ensure!(input.get("owner").is_none(), "unknown field `owner`");
+            let step = serde_json::from_value(input)
+                .ok()
+                .context("MASTRA_STEP_PAYLOAD_INVALID")?;
             db_runs::persist_mastra_step(db, &owner.id, step)
         })
     }
@@ -765,8 +816,8 @@ impl Backend {
     /// Read one Mastra step under the pinned workspace and its AgentRun owner.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_step_read(&self, env: Env, payload: Value) -> Result<JsObject> {
-        self.agent_run_operation(env, payload, |db, owner, step| {
-            db_runs::read_mastra_step(db, &owner.id, step)
+        self.agent_run_operation(env, payload, |db, owner, input| {
+            db_runs::read_mastra_step(db, &owner.id, step_payload(input)?)
         })
     }
 

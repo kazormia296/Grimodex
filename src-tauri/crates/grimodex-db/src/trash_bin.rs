@@ -383,6 +383,38 @@ fn restore_sticky_list_in_tx(
     Ok(broken)
 }
 
+// 通常保存の buildUnplacedBeatPreview と同じく、先頭 8 件を各 60 UTF-16 単位で表示する。
+fn unplaced_beat_preview(beats: &str) -> Option<String> {
+    let rows: Vec<Value> = serde_json::from_str(beats).ok()?;
+    let lines: Vec<String> = rows
+        .iter()
+        .filter_map(|beat| {
+            let text: String = beat
+                .get("content")?
+                .as_array()?
+                .iter()
+                .filter_map(|node| node.get("text")?.as_str())
+                .collect();
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let normalized = text
+                .split(['\n', '\r', '\t'])
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let prefix: Vec<_> = normalized.encode_utf16().take(60).collect();
+            Some(String::from_utf16_lossy(&prefix))
+        })
+        .take(8)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&lines).ok()
+}
+
 fn restore_scene_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -459,9 +491,9 @@ fn restore_scene_in_tx(
         "INSERT INTO tree_nodes (
              id, project_id, parent_id, node_type, title, synopsis, sort_order,
              story_time_order, story_time_label, pov_character_id, location_id,
-             status, content, unplaced_beats_doc, char_count, version
+             status, content, unplaced_beats_doc, unplaced_beat_preview, char_count, version
          ) VALUES (?1, ?2, ?3, 'scene', ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                   ?11, ?12, ?13, ?14, 0)",
+                   ?11, ?12, ?13, ?14, ?15, 0)",
         params![
             new_id,
             project_id,
@@ -476,6 +508,7 @@ fn restore_scene_in_tx(
             status,
             content,
             beats,
+            unplaced_beat_preview(beats),
             char_count,
         ],
     )?;

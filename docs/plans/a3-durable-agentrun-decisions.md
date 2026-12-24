@@ -401,7 +401,7 @@
   - 中断と終端は、すべての終わり方で一度だけ記録する。
   - quit の 5 秒の上限の内側に収める。
 - 段ごとの message の正本は MP-9（`mastra_message_parts`）が持つ。
-  - Mastra の経路の checkpoint は、MP-9 の message への参照（`turn_id`、最後の段）と、未解決の 1 件だけにする。
+  - **2026-12-24 追記。** 旗 M の回では「MP-9 の message への参照（`turn_id`、最後の段）と、未解決の 1 件だけ」という制限を改める。checkpoint には開始時の起点、各段で更新する `counts`（`tokensUsed`・`limitNoticeSend`）、記憶が新規作成した会話行の ID（`writtenMessageIds`）も持たせる。保存する項目と寿命は [DR-MP9-9 の改訂・追記](mastra-mp9-decisions.md#dr-mp9-9) を参照。
   - source の印は、MP-9 の parts が持つ（Mastra の担当）。
 - MP-9 と再入の実証が済むまでは、Mastra の Run は `resumable` を偽で記録する。
 - W12 と DR-MP5-11 の改訂は、Mastra の担当の PR で行う。
@@ -836,10 +836,11 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 記録された回（start が `recorded`）の切替・窓を閉じる停止（`project_switch`・`workspace_switch`・`window_close`）は、user 行も assistant 行も保存せず、`closed(語)` で閉じる（main が `interrupted` に写す）。途中までの保存と、続ける／破棄は PR 5 で、本 DR では行わない。`closed` が reject しても保存へは戻らない。「保存しない」を記録された回に限ることは暫定で、画面に見える制限として利用者に伺う。
   - 失敗：予約した assistant 行があれば失敗の印で確定し、その後に、行の有無によらず `closed(語)`（語は `timeout`〔IPC の timeout〕・`context_window_exceeded`・`provider_error`）。保存そのものの失敗（`ChatTurnPersistenceError`）では `closed` を出さない。`settleAbandoned`（放棄）は 5-1h(b) の出口の表に従い、書込み可否を問わず通知する。
   - hook の失敗は保存・失敗の処理に影響せず、保存を再試行しない。待ちは notifier の上限つきで、保存の Promise の一部として drain が待つ。start の await 中の Stop は transport 開始後の Stop として扱う（`transportStarted` は start の前に立つ）。送信前の Stop（行を保存しない）と違い停止として保存する読みで、旗が開くまで届かない。
-  - 合格条件：finalizing が最初の保存より前、finalized が最後の保存より後、両通知が reject しても保存される、再試行が成功した時だけ finalized、記録された切替・終了は保存 0 件で closed、開始結果が不明な切替・終了は従来どおり保存してそれぞれの語で closed、手動の Stop は保存、失敗は closed の語、旗が閉じていれば通知 0。
+  - 合格条件（旧い経路）：finalizing が最初の保存より前、finalized が最後の保存より後、両通知が reject しても保存される、再試行が成功した時だけ finalized、記録された切替・終了は保存 0 件で closed、開始結果が不明な切替・終了は従来どおり保存してそれぞれの語で closed、手動の Stop は保存、失敗は closed の語、旗が閉じていれば通知 0。
+  - Mastra の回（技術判断（統合、2026-12-24））：finalizing・finalized とも、返事とユーザーの行の保存が両方成功した後に送る。保存に失敗した回を完了と書かないため。切替などで止まった回は、今の作りでは返事の行を停止の印つきで保存し、停止の原因の語で closed にする（上の旧い経路の「保存しない」とは異なる。旗を開ける前に扱いを確かめる）。
   - 未決の確認事項：予約行を持つ回の、記録された切替の停止後の会話上の見え方は、PR 5 の続ける／破棄と合わせて旗を開ける前に確かめる。
-- **(f) Run を作る対象**：agent 経路（`useAgentPath`）で Web 検索でない（`publicWebSearchPath` でない）private の turn のうち、会話の ID と workspace の識別を持つものだけ。通常の会話・CLI・Codex App Server・Web 検索は、hook が何もせず従来どおり。Mastra 経路の turn は start を出さず、start を出していない turn の終端は何も送らない（Mastra から legacy へ fallback した turn は、legacy の最初の送信の直前に start を出す。Mastra の開始が同じ (sender, `operationId`) を既に recorder に登録していれば、DR-A3-27 (a) により legacy の `start` は `unrecorded` になり、その turn は (c) の規則で記録なしの従来どおりに進む。現時点で main に Mastra の `start` の呼び手は無く、この組合せは起きない）。start は legacy の最初の送信の直前（権限の確認と `agent-running` への遷移の後）に 1 回だけ、`send_agent_message` に載せる provider・model・endpoint と同じ値（解決した route の値があればそれ、無ければ上書きの値）で出す。start の戻りの後に静止や中断で送れなくなっていれば、最初の送信を出さない（行の扱いは (e)）。対象を増やすのは保存範囲の拡大なので、別に伺う。
-  - 合格条件：Web 検索・非 agent・会話の ID なし・workspace なしで通知 0、start が最初の送信より前、start の欄が送信の値と一致、Mastra 経路で通知 0。
+- **(f) Run を作る対象**：agent 経路（`useAgentPath`）で Web 検索でない（`publicWebSearchPath` でない）private の turn のうち、会話の ID と workspace の識別を持つものだけ。通常の会話・CLI・Codex App Server・Web 検索は、hook が何もせず従来どおり。Mastra 経路の対象の回も、main が最初の送信の直前に start を出す（書換えの記録は 14 種だけ。旗は閉じている）。start を出していない turn の終端は何も送らない（Mastra から legacy へ fallback した turn は、legacy の最初の送信の直前に start を出す。Mastra の開始が同じ (sender, `operationId`) を既に recorder に登録していれば、DR-A3-27 (a) により legacy の `start` は `unrecorded` になり、その turn は (c) の規則で記録なしの従来どおりに進む。起案の時点では main に Mastra の `start` の呼び手は無かった。今は main が Mastra の回を最初の送信の前に登録する）。start は legacy の最初の送信の直前（権限の確認と `agent-running` への遷移の後）に 1 回だけ、`send_agent_message` に載せる provider・model・endpoint と同じ値（解決した route の値があればそれ、無ければ上書きの値）で出す。start の戻りの後に静止や中断で送れなくなっていれば、最初の送信を出さない（行の扱いは (e)）。対象を増やすのは保存範囲の拡大なので、別に伺う。
+  - 合格条件：Web 検索・非 agent・会話の ID なし・workspace なしで通知 0、start が最初の送信より前、start の欄が送信の値と一致、記録を持つ Mastra の回は、旧い経路と同じ口で終端を知らせる。
 - **(g) cts の上限**：現在 2466 行。上限（`policies/architecture/large-module-debt.json`）の 2467 行と runtime import 34 を増やさない。notifier の生成・hook・語の導出は別 module（`agentRunTurnWiring.ts`・`agentRunTerminalWord.ts`・`agentRunNotifier.ts`）に置き、cts の追加分は、既存の重複（payload の確定と usage の反映）を `chatTurnPayload.ts` へ移して相殺する。上限は緩めない（緩和は利用者に伺う）。
   - 合格条件：`validate:architecture` が上限を変えずに通る。`test:quality` の通過と起動時 graph の前後の比較は 4c の renderer 側の受入れ条件。
 - **範囲外**：確認文と帯の文言は本 DR で変えない（記録された回で保存されない旨を伝える文面は、旗を開ける前に画面の形で利用者に伺う）。main の受け口と語の表は DR-A3-28、recorder の照合と回収の入口は DR-A3-27、checkpoint と続ける／破棄は PR 5。

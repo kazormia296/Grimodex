@@ -49,6 +49,7 @@ pub mod codex_state_storage;
 pub mod contract_string;
 pub mod license;
 pub mod narrative_change_review;
+pub mod narrative_d4;
 pub mod narrative_dependency;
 pub mod narrative_identity_diff;
 pub mod narrative_ir;

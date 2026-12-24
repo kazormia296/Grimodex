@@ -48,6 +48,15 @@ const base = {
 const chronicleKeys = (restoreState: object): string[] =>
   Object.keys(restoreState).filter((key) => key.startsWith("chronicle"));
 
+it.each([42, "not-json", "{}", '[{"content":null}]'])(
+  "未配置ビートの読み値 %s を削除時の控えに保持する",
+  async (unplacedBeatsDoc) => {
+    state.row = { ...base, unplacedBeatsDoc };
+    const snapshot = await loadTreeNodeRestoreSnapshot("node-1");
+    expect(snapshot?.restoreState.unplacedBeatsDoc).toBe(unplacedBeatsDoc);
+  },
+);
+
 describe("loadTreeNodeRestoreSnapshot date range shape", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
