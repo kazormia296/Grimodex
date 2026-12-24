@@ -2,6 +2,7 @@ import type { UnplacedBeat } from "./unplacedBeatsStore";
 import {
   extractBeatTextFromJson,
   listPlacedBeatsFromJson,
+  mentionToText,
 } from "./listPlacedBeats";
 
 const MAX_INSTRUCTIONS_LENGTH = 200;
@@ -14,6 +15,11 @@ export interface BuildPendingBeatsInput {
   /** Resolves a Codex character id to its display name. Returns null if unknown. */
   resolveCharacterName: (codexId: string) => string | null;
   /**
+   * Codex の言及の文字に出す、今の名前。null・未指定の項目は言及の文字を空にする
+   * （保存された label は出さない）。
+   */
+  resolveMentionName?: (codexId: string) => string | null;
+  /**
    * The beat currently being generated. beats after this one (in doc order)
    * plus all unplaced beats are included.
    * null → include ALL placed beats + all unplaced (for Chat context).
@@ -23,13 +29,54 @@ export interface BuildPendingBeatsInput {
   scenePovCharacterId?: string | null;
 }
 
+/** 名前の解決（POV・言及）を除いた、予定ビートの入力。 */
+export type PendingBeatsSource = Omit<
+  BuildPendingBeatsInput,
+  "resolveCharacterName" | "resolveMentionName"
+>;
+
 function truncate(text: string): string {
   if (text.length <= MAX_INSTRUCTIONS_LENGTH) return text;
   return text.slice(0, MAX_INSTRUCTIONS_LENGTH) + "…";
 }
 
-function extractUnplacedText(content: UnplacedBeat["content"]): string {
-  return extractBeatTextFromJson(content ?? []);
+/**
+ * 言及の文字。Codex の言及は `resolveMentionName` の今の名前だけを使う（kind を持たない言及は
+ * codex とみなす。CodexMentionExtension の既定と同じ）。Codex 以外（場面の言及など）は label のまま。
+ */
+function pendingMentionText(
+  resolveMentionName: BuildPendingBeatsInput["resolveMentionName"],
+): (attrs: Record<string, unknown> | undefined) => string {
+  return (attrs) => {
+    if ((attrs?.kind ?? "codex") !== "codex") return mentionToText(attrs);
+    const id = attrs?.id;
+    const name =
+      id == null || !resolveMentionName ? null : resolveMentionName(String(id));
+    return name ? `@${name}` : "";
+  };
+}
+
+/** 予定ビート（配置済みの後ろ・未配置）に出てくる Codex の言及の id。本文は作らない。 */
+export function pendingBeatCodexMentionIds(
+  source: PendingBeatsSource,
+): string[] {
+  const ids = new Set<string>();
+  buildPendingBeatsSection({
+    ...source,
+    resolveCharacterName: () => null,
+    resolveMentionName: (id) => {
+      ids.add(id);
+      return null;
+    },
+  });
+  return [...ids];
+}
+
+function extractUnplacedText(
+  content: UnplacedBeat["content"],
+  mentionText: (attrs: Record<string, unknown> | undefined) => string,
+): string {
+  return extractBeatTextFromJson(content ?? [], mentionText);
 }
 
 /**
@@ -46,11 +93,13 @@ export function buildPendingBeatsSection(
     sceneDocJson,
     unplacedBeats,
     resolveCharacterName,
+    resolveMentionName,
     currentBeatId,
     scenePovCharacterId,
   } = input;
 
-  const allPlaced = listPlacedBeatsFromJson(sceneDocJson);
+  const mentionText = pendingMentionText(resolveMentionName);
+  const allPlaced = listPlacedBeatsFromJson(sceneDocJson, mentionText);
 
   let pendingPlaced = allPlaced;
   if (currentBeatId !== null) {
@@ -83,7 +132,9 @@ export function buildPendingBeatsSection(
       if (name) parts.push(`POV: ${name}`);
     }
     const label = `[${parts.join(" / ")}]`;
-    const text = truncate(extractUnplacedText(beat.content).trim());
+    const text = truncate(
+      extractUnplacedText(beat.content, mentionText).trim(),
+    );
     lines.push(`- ${label} ${text}（順不同）`);
   }
 

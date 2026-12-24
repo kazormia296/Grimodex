@@ -245,9 +245,10 @@ export interface CaptureCodexOpts {
   /** Codex 種別のアイコン名 (Lucide) — meta 表示に使う */
   iconName: string | null;
   tempId: string;
-  /** 削除の直前に読んだ付箋 */
+  /** 削除の応答にある付箋 */
   stickies?: readonly EditorSticky[];
-  /** 削除の直前に読んだフェーズ。読めなかった時は "unreadable"。 */
+  stickiesUnreadable?: boolean;
+  /** 削除の応答から作った段階の控え */
   phases?: CodexPhaseSnapshot;
 }
 
@@ -266,6 +267,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
     allBlank(summary, bodyText) &&
     (!readings || readings === "{}") &&
     !kept.stickies &&
+    !opts.stickiesUnreadable &&
     !hasPhaseData
   ) {
     return;
@@ -294,6 +296,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
     links: [],
     imageRefs: [],
     ...kept,
+    ...(opts.stickiesUnreadable ? { stickiesUnreadable: true } : {}),
     ...phaseData,
   };
 
