@@ -31,6 +31,7 @@ import type { SqliteSourceRevisionGuard } from "@/features/post-effect/types";
 
 export interface CodexSnapshotResult {
   snapshot: CodexSnapshot;
+  includedDetailNames: ReadonlySet<string>;
   summaryUnreadable: boolean;
   unreadablePhaseSummaryIds: ReadonlySet<string>;
   projectId: string;
@@ -46,6 +47,18 @@ export interface CodexSnapshotResult {
 type SnapshotRowKind = "entry" | "detail" | "phase" | "phase-detail";
 const nullText = sql<string | null>`NULL`;
 const missingFieldType = nullText.as("detail_field_type");
+
+function parseIncludedDetailNames(json: string | null): Set<string> {
+  try {
+    const names: unknown = JSON.parse(json ?? "[]");
+    return Array.isArray(names) &&
+      names.every((name) => typeof name === "string")
+      ? new Set(names)
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
 
 function rowKind(kind: SnapshotRowKind) {
   return sql<SnapshotRowKind>`${kind}`;
@@ -89,6 +102,12 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: missingFieldType,
+      // 値の有無とは独立に、項目の作品と種類で欄名を決める。
+      includedDetailNames: sql<string | null>`(
+        SELECT json_group_array(d.name) FROM ${codexDetailDefinitions} d
+        WHERE d.project_id = codex_entries.project_id
+          AND d.type_slug = codex_entries.type AND d.include_in_context = 1
+      )`.as("included_detail_names"),
     })
     .from(codexEntries)
     .where(eq(codexEntries.id, entryId));
@@ -117,6 +136,7 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
+      includedDetailNames: nullText,
     })
     .from(codexDetailValues)
     .innerJoin(
@@ -154,6 +174,7 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: missingFieldType,
+      includedDetailNames: nullText,
     })
     .from(codexEntryPhases)
     .where(eq(codexEntryPhases.entryId, entryId));
@@ -182,6 +203,7 @@ export async function buildCodexSnapshot(
       phaseDetailName: sql<string | null>`${codexDetailDefinitions.name}`,
       phaseDetailValue: sql<string | null>`${codexPhaseDetailOverrides.value}`,
       fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
+      includedDetailNames: nullText,
     })
     .from(codexPhaseDetailOverrides)
     .innerJoin(
@@ -327,6 +349,7 @@ export async function buildCodexSnapshot(
 
   return {
     snapshot,
+    includedDetailNames: parseIncludedDetailNames(entry.includedDetailNames),
     summaryUnreadable: summaryForAi(entry.summary).unreadable,
     unreadablePhaseSummaryIds,
     projectId: entry.projectId,

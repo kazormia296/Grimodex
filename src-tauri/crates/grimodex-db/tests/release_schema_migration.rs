@@ -186,7 +186,7 @@ fn previous_public_codex_index_survives_v56() -> anyhow::Result<()> {
     };
     assert_eq!(
         (from_schema, to_schema),
-        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 56)
+        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 57)
     );
     opened.database.with_conn(|conn| {
         for table in ["codex_state_changes", "codex_state_captures"] {
@@ -281,7 +281,7 @@ fn previous_release_phase_accepts_its_snapshot_version_after_migration() -> anyh
 #[test]
 fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 56,
+        SCHEMA_VERSION, 57,
         "Gate C1 migration target was SCHEMA 22; later schemas through 56 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
     );
     assert_eq!(

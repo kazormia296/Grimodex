@@ -39,12 +39,5 @@ export function evaluateForeshadowInvariant(
   ) {
     return { kind: "blocked", reason: "same-scene-setup-payoff" };
   }
-  if (
-    input.setupReadingOrder != null &&
-    input.payoffReadingOrder != null &&
-    input.payoffReadingOrder < input.setupReadingOrder
-  ) {
-    return { kind: "blocked", reason: "reading-order-setup-before-payoff" };
-  }
   return { kind: "valid" };
 }
