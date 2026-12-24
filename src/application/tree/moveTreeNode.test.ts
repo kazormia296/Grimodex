@@ -59,7 +59,11 @@ describe("moveTreeNode", () => {
       ...node(id, sortOrder),
       parentId: "from",
     });
-    const moved = inParent("moved", old);
+    // 使えない鍵は、移動の前にファイルと結び付いていた項目だけ採番し直す。
+    const moved: TreeNodeData = {
+      ...inParent("moved", old),
+      ...(old === "a0" ? {} : { sourceUri: "external-root://r/02.md" }),
+    };
     const before =
       old === "a0" ? inParent("first", "Zz") : inParent("first", "01.md");
     const after =
@@ -75,7 +79,7 @@ describe("moveTreeNode", () => {
             ? { ...n, sortOrder: "a0" }
             : n.id === "last"
               ? { ...n, sortOrder: "a1" }
-              : n,
+              : { ...n, sourceUri: null },
         ),
     );
     await ports.history[0]!.undo();
@@ -89,6 +93,19 @@ describe("moveTreeNode", () => {
     expect(ports.persist).toHaveBeenLastCalledWith("moved", {
       parentId: "from",
       sortOrder: key,
+    });
+  });
+
+  it("外部フォルダと関係のない項目は、使えない形の鍵もそのまま書き戻す", async () => {
+    const ports = harness([
+      { ...node("first", "a0"), parentId: "from" },
+      { ...node("moved", "z0"), parentId: "from" },
+    ]);
+    await moveTreeNode("moved", null, undefined, ports);
+    await ports.history[0]!.undo();
+    expect(ports.persist).toHaveBeenLastCalledWith("moved", {
+      parentId: "from",
+      sortOrder: "z0",
     });
   });
 

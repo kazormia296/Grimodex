@@ -295,8 +295,6 @@ async function deleteTreeSubtreeWithAuthority(
   // The nodes an Undo puts back into the store. A Redo refreshes them, so an
   // edit made between the Undo and the Redo is not lost by the next Undo.
   let undoNodes: TreeNodeData[] = deletedNodes;
-  // 途中で止まった Undo の再試行では、同じ並び値を使う。
-  let sortOrders = new Map<string, string>();
   // Scenes whose delayed Trash capture an Undo cancelled in time.
   const outOfTrash = new Set<string>();
   // Put the restored nodes into the store. A complete Undo shows the active
@@ -348,13 +346,18 @@ async function deleteTreeSubtreeWithAuthority(
           if (ports.cancelTrash(tempId) === true) outOfTrash.add(nodeId);
         }
         try {
-          if (restoredIds.size === 0) {
-            sortOrders = planRestoreSortOrders(
-              orderBefore,
-              undoNodes,
-              ports.getNodes(),
-            );
-          }
+          // 再試行でも、まだ戻していない項目を今の兄弟に合わせて計画する。
+          const sortOrders = planRestoreSortOrders(
+            orderBefore,
+            undoNodes
+              .filter((node) => !restoredIds.has(node.id))
+              .map((node) => ({
+                ...node,
+                sourceUri:
+                  restoreSnapshots[node.id]?.sourceUri ?? node.sourceUri,
+              })),
+            ports.getNodes(),
+          );
           for (const node of parentsFirst(undoNodes)) {
             if (restoredIds.has(node.id)) continue;
             const content =

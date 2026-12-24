@@ -4,6 +4,7 @@ interface Ordered {
   id: string;
   parentId: string | null;
   sortOrder: string;
+  sourceUri?: string | null;
 }
 
 function isOrderKey(key: string): boolean {
@@ -17,8 +18,9 @@ function isOrderKey(key: string): boolean {
 }
 
 /**
- * 書き戻す並び値を決める。使える鍵で、今の兄弟と重ならないものはそのまま使う。
- * 残りは、書き戻す前の兄弟の並び（`before`）で直前にあった項目の後ろに採番する。
+ * 書き戻す並び値を決める。今の兄弟と重なる鍵と、ファイルと結び付いていた項目の
+ * 使えない形の鍵は、書き戻す前の兄弟の並び（`before`）で直前にあった項目の後ろに
+ * 採番し直す。ほかの項目は元の鍵のままにする（結果の Map に無い項目も同じ）。
  */
 export function planRestoreSortOrders(
   before: readonly Ordered[],
@@ -30,8 +32,10 @@ export function planRestoreSortOrders(
     const original = before
       .filter((node) => node.parentId === parentId)
       .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder));
-    const pending = new Set(
-      restoring.filter((node) => node.parentId === parentId).map((n) => n.id),
+    const pending = new Map(
+      restoring
+        .filter((node) => node.parentId === parentId)
+        .map((node) => [node.id, node.sourceUri]),
     );
     const keys = new Map(
       current
@@ -44,17 +48,22 @@ export function planRestoreSortOrders(
         .map((node) => [node.id, node.sortOrder]),
     );
     const used = new Set(keys.values());
+    const rekey = new Set<string>();
     for (const node of original) {
       if (!pending.has(node.id)) continue;
-      if (!isOrderKey(node.sortOrder) || used.has(node.sortOrder)) continue;
-      keys.set(node.id, node.sortOrder);
-      used.add(node.sortOrder);
-      plan.set(node.id, node.sortOrder);
+      if (!isOrderKey(node.sortOrder)) {
+        if (pending.get(node.id) != null) rekey.add(node.id);
+      } else if (used.has(node.sortOrder)) {
+        rekey.add(node.id);
+      } else {
+        keys.set(node.id, node.sortOrder);
+        used.add(node.sortOrder);
+      }
     }
     let left: string | null = null;
     for (const node of original) {
       let key = keys.get(node.id);
-      if (key === undefined && pending.has(node.id)) {
+      if (key === undefined && rekey.has(node.id)) {
         const right = [...used]
           .filter((other) => left === null || cmpKeys(other, left) > 0)
           .sort(cmpKeys)[0];

@@ -618,6 +618,59 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(new Set(keys).size).toBe(keys.length);
   });
 
+  it("外部フォルダと関係のない削除の取り消しは、使えない形の鍵もそのまま戻す", async () => {
+    const plain = { ...baseNode, nodeType: "scene" as const, sourceUri: null };
+    useTreeStore.setState({
+      nodes: [
+        { ...plain, id: "first", sortOrder: "a0" },
+        { ...plain, id: "legacy", sortOrder: "z0" },
+      ],
+    });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    await useTreeStore.getState().deleteNode("legacy");
+    vi.mocked(api.createNode).mockClear();
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    expect(vi.mocked(api.createNode).mock.calls.at(-1)![0].sortOrder).toBe(
+      "z0",
+    );
+  });
+
+  it("取り消しの再試行は、残りの項目を今の兄弟に合わせて採番する", async () => {
+    const plain = { ...baseNode, nodeType: "scene" as const, sourceUri: null };
+    const folder = { ...baseNode, id: "folder", sourceUri: null };
+    const child = { ...plain, parentId: folder.id };
+    useTreeStore.setState({
+      nodes: [
+        folder,
+        { ...child, id: "first", sortOrder: "a0" },
+        { ...child, id: "second", sortOrder: "a1" },
+      ],
+    });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    await useTreeStore.getState().deleteNode(folder.id);
+    const create = vi.mocked(api.createNode).getMockImplementation()!;
+    let failOnce = true;
+    vi.mocked(api.createNode).mockImplementation((input, ...rest) => {
+      if (input.id === "second" && failOnce) {
+        failOnce = false;
+        return Promise.reject(new Error("busy"));
+      }
+      return create(input, ...rest);
+    });
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    await expect(command.undo()).rejects.toThrow("busy");
+    useTreeStore.setState((state) => ({
+      nodes: [...state.nodes, { ...child, id: "later", sortOrder: "a1" }],
+    }));
+    await command.undo();
+    const children = useTreeStore
+      .getState()
+      .nodes.filter((n) => n.parentId === folder.id)
+      .sort((l, r) => cmpKeys(l.sortOrder, r.sortOrder));
+    expect(children.map((n) => n.id)).toEqual(["first", "second", "later"]);
+    expect(new Set(children.map((n) => n.sortOrder)).size).toBe(3);
+  });
+
   it("同じファイルを別の場面が使っていても通常の並び値で復元する", async () => {
     const sibling = { ...sceneNode, id: "other", sortOrder: "az.md" };
     useTreeStore.setState({ nodes: [sceneNode, sibling] });
