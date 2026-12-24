@@ -40,6 +40,7 @@ vi.mock("@/features/chat/api", () => ({
   saveApiKey: vi.fn(),
   deleteApiKey: vi.fn(),
   saveAiSettings: vi.fn(),
+  setModelInfoAutoUpdate: vi.fn(),
 }));
 vi.mock("@/features/chat/cliApi", () => ({
   detectCliBinary: vi.fn(),
@@ -316,6 +317,65 @@ it("プロバイダの保存をやり直すまでは元の選択を表示する"
   expect(toast.error).toHaveBeenCalledOnce();
 });
 
+it("画面の提供元と保存済みの提供元が違う間は、キーを保存・削除しない", async () => {
+  persisted = {
+    ...initial,
+    provider: "openai",
+    aiNovelist: { sampling: { badwords: "first" } },
+  };
+  await renderCategory();
+  let fail!: () => void;
+  vi.mocked(api.saveAiSettings)
+    .mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = () => reject(new Error());
+        }),
+    )
+    .mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "AI のべりすと" })),
+  );
+  // 切替の保存中に編集を続け、切替先の画面を未保存のまま残す。
+  fireEvent.change(screen.getByDisplayValue("first"), {
+    target: { value: "second" },
+  });
+  await act(async () => fail());
+  expect(screen.getByText("editor.status.unsaved")).toBeVisible();
+  expect(screen.getByDisplayValue("second")).toBeVisible();
+  expect(useAiSettingsStore.getState().settings?.provider).toBe("openai");
+  const input = screen.getByPlaceholderText("sk-...");
+  fireEvent.change(input, { target: { value: "synthetic-input" } });
+  await act(async () =>
+    fireEvent.click(screen.getByText("settings.ai.saveKey")),
+  );
+  expect(api.saveApiKey).not.toHaveBeenCalled();
+  expect.soft(input).toHaveValue("");
+  act(() => useAiSettingsStore.setState({ hasApiKey: true }));
+  await act(async () =>
+    fireEvent.click(screen.getByText("settings.ai.deleteKey")),
+  );
+  expect(api.deleteApiKey).not.toHaveBeenCalled();
+});
+
+it("提供元の切替に成功しても前のキー入力を引き継がない", async () => {
+  persisted = { ...initial, provider: "openai" };
+  await renderCategory();
+  fireEvent.change(screen.getByPlaceholderText("sk-..."), {
+    target: { value: "synthetic-input" },
+  });
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "OpenRouter" })),
+  );
+  useSettingsStore.getState().discardPending();
+  expect(persisted.provider).toBe("openrouter");
+  await act(async () =>
+    fireEvent.click(screen.getByText("settings.ai.saveKey")),
+  );
+  expect(api.saveApiKey).not.toHaveBeenCalled();
+  expect(screen.getByPlaceholderText("sk-...")).toHaveValue("");
+});
+
 it("接続先の変更が競合したら読み直した接続先にはキーを引き継がない", async () => {
   persisted = { ...initial, provider: "openai" };
   await renderCategory();
@@ -390,6 +450,12 @@ it.each([false, true])(
     expect(toast.error).toHaveBeenCalledOnce();
     expect(input).toHaveValue(reloadFails ? "/typed/codex" : "/old/codex");
     expect(!!screen.queryByText("editor.status.unsaved")).toBe(reloadFails);
+    if (reloadFails) {
+      expect(screen.queryByText("common.retry")).toBeNull();
+      fireEvent.click(screen.getByText("common.reset"));
+      expect(input).toHaveValue("/old/codex");
+      expect(screen.queryByText("editor.status.unsaved")).toBeNull();
+    }
     expect(persisted).toEqual(foreign);
   },
 );
@@ -462,7 +528,7 @@ async function conflictAfterSamplingEdit() {
   vi.mocked(toast.error).mockClear();
 }
 
-it("提供元が競合中のキー保存は入力を残して知らせる", async () => {
+it("提供元が競合中のキー保存は入力を消して知らせる", async () => {
   await conflictAfterSamplingEdit();
   const input = screen.getByPlaceholderText("sk-...");
   fireEvent.change(input, { target: { value: "synthetic-input" } });
@@ -470,7 +536,7 @@ it("提供元が競合中のキー保存は入力を残して知らせる", asyn
     fireEvent.click(screen.getByText("settings.ai.saveKey")),
   );
   expect(api.saveApiKey).not.toHaveBeenCalled();
-  expect(input).toHaveValue("synthetic-input");
+  expect(input).toHaveValue("");
   expect(toast.error).toHaveBeenCalledExactlyOnceWith(
     i18next.t("settings.ai.connectionSettingsConflict"),
     expect.objectContaining({ id: "ai-connection-settings-conflict" }),
@@ -602,7 +668,7 @@ function typeEndpointKeys() {
 }
 
 it.each(["保存失敗", "別の窓の接続先を再読込"])(
-  "接続先以外の設定でもキー入力を消す（%s）",
+  "接続先以外の設定では一致するキー入力を残す（%s）",
   async (result) => {
     await renderEndpoints();
     typeEndpointKeys();
@@ -620,13 +686,13 @@ it.each(["保存失敗", "別の窓の接続先を再読込"])(
       expect(
         screen.getByDisplayValue("http://localhost:3456/v1"),
       ).toBeVisible();
-    for (const input of screen.getAllByPlaceholderText("sk-...")) {
-      expect(input).toHaveValue("");
-    }
+    const [first, second] = screen.getAllByPlaceholderText("sk-...");
+    expect(first).toHaveValue("synthetic-input");
+    expect(second).toHaveValue(result === "保存失敗" ? "synthetic-input" : "");
   },
 );
 
-it("接続先の再試行失敗とリセットで全接続先のキー入力を消す", async () => {
+it("接続先の再試行失敗とリセットでは URL が変わった欄だけ消す", async () => {
   const { first } = await renderEndpoints();
   vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
   await act(async () =>
@@ -639,11 +705,90 @@ it("接続先の再試行失敗とリセットで全接続先のキー入力を�
     typeEndpointKeys();
     await act(async () => fireEvent.click(screen.getByText(action)));
     expect(screen.getAllByPlaceholderText("sk-...")).toHaveLength(2);
-    for (const input of screen.getAllByPlaceholderText("sk-...")) {
-      expect.soft(input, action).toHaveValue("");
-    }
+    const [a, b] = screen.getAllByPlaceholderText("sk-...");
+    expect.soft(a, action).toHaveValue("synthetic-input");
+    expect.soft(b, action).toHaveValue("");
   }
   expect(screen.getByDisplayValue("http://localhost:3456/v1")).toBeVisible();
+});
+
+it("保存に失敗した URL 用のキーを次に保存した URL に渡さない", async () => {
+  const baseUrl = "http://localhost:1234/v1";
+  persisted = {
+    ...initial,
+    provider: "openai-compatible",
+    openaiCompatible: { baseUrl },
+  };
+  vi.mocked(api.hasApiKey).mockImplementation(
+    async () => persisted.openaiCompatible.baseUrl === baseUrl,
+  );
+  await renderCategory();
+  await screen.findByText("settings.ai.keySet");
+  const url = screen.getByDisplayValue(baseUrl);
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.change(url, { target: { value: "http://localhost:4321/v1" } }),
+  );
+  expect(screen.getByText("common.retry")).toBeVisible();
+  typeEndpointKeys();
+  const next = "http://localhost:4321/v2";
+  await act(async () => fireEvent.change(url, { target: { value: next } }));
+  expect(persisted.openaiCompatible.baseUrl).toBe(next);
+  await act(async () =>
+    fireEvent.click(screen.getByText("settings.ai.saveKey")),
+  );
+  expect(api.saveApiKey).not.toHaveBeenCalled();
+  expect(screen.getByPlaceholderText("sk-...")).toHaveValue("");
+});
+
+it("モデル情報の自動更新の保存失敗では未確定の URL 用のキーだけ消す", async () => {
+  vi.stubGlobal("grimodex", { shell: "electron" });
+  try {
+    const { first } = await renderEndpoints();
+    vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+    await act(async () =>
+      fireEvent.change(screen.getByDisplayValue(first.baseUrl), {
+        target: { value: "http://localhost:4321/v1" },
+      }),
+    );
+    typeEndpointKeys();
+    vi.mocked(api.setModelInfoAutoUpdate).mockRejectedValueOnce(new Error());
+    await act(async () =>
+      fireEvent.click(
+        screen.getByRole("switch", {
+          name: "settings.ai.modelInfoAutoUpdate",
+        }),
+      ),
+    );
+    expect(api.setModelInfoAutoUpdate).toHaveBeenCalledOnce();
+    const [a, b] = screen.getAllByPlaceholderText("sk-...");
+    expect(a).toHaveValue("");
+    expect(b).toHaveValue("synthetic-input");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("URL の再試行後の照会中にパスが変わったら前の結果を使わない", async () => {
+  const { first } = await renderEndpoints();
+  const url = screen.getByDisplayValue(first.baseUrl);
+  const next = "http://localhost:4321/v1";
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () => fireEvent.change(url, { target: { value: next } }));
+  let finish!: () => void;
+  vi.mocked(api.hasApiKey).mockImplementation(async () => {
+    if (persisted.openaiCompatible.baseUrl !== next) return false;
+    return new Promise<boolean>((resolve) => {
+      finish = () => resolve(true);
+    });
+  });
+  await retryDraft();
+  expect(persisted.openaiCompatible.baseUrl).toBe(next);
+  await act(async () =>
+    fireEvent.change(url, { target: { value: `${next}/extra` } }),
+  );
+  await act(async () => finish());
+  expect(screen.queryByText("settings.ai.keySet")).toBeNull();
 });
 
 it("URL の再試行成功後に保存先のキー有無を照会する", async () => {

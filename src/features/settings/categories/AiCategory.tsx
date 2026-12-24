@@ -21,7 +21,7 @@ import { getProviderLabel } from "@/features/chat/providerLabels";
 import { applyModelWhitelistToModels } from "@/features/chat/chatModelCatalog";
 import { FusionSettingsSection } from "./FusionSettingsSection";
 import { useAiSettingsDraft } from "./useAiSettingsDraft";
-import { retypeEndpoint, sameConnection } from "./aiSettingsDraft";
+import { retypeEndpoint } from "./aiSettingsDraft";
 import {
   AI_PROVIDERS,
   DEFAULT_OPENAI_COMPATIBLE_SETTINGS,
@@ -267,7 +267,10 @@ export function AiCategory() {
   // モデル一覧を読み込む（チャットの cross-provider ピッカーと同じカタログを再利用）。
   const roleCatalog = useChatModelCatalog(true);
 
-  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [apiKeyInput, setApiKeyInput] = useState<{
+    provider: AiProvider;
+    value: string;
+  } | null>(null);
   const {
     localSettings,
     setLocalSettings,
@@ -278,7 +281,15 @@ export function AiCategory() {
     conflict,
     unsaved,
   } = useAiSettingsDraft(settings, persist);
-  const [endpointKeyReset, resetEndpointKeys] = useReducer((n) => n + 1, 0);
+  const [keyCheck, checkKeyInputs] = useReducer((n) => n + 1, 0);
+  useEffect(() => {
+    setApiKeyInput((input) =>
+      input?.provider === localSettings?.provider &&
+      input?.provider === settings?.provider
+        ? input
+        : null,
+    );
+  }, [localSettings?.provider, settings?.provider, keyCheck]);
   const [showKey, setShowKey] = useState(false);
   const [whitelistFilter, setWhitelistFilter] = useState("");
   // Web 検索ドメインの textarea バッファ（null = settingsStore から再同期）。
@@ -312,12 +323,7 @@ export function AiCategory() {
 
   async function saveSettings(next: AiSettings, keepText = false) {
     const saved = await saveDraft(next, keepText);
-    if (localSettings?.provider === "openai-compatible") {
-      // 独立した欄の保存では、成功時にも別の窓の接続設定を読み直すことがある。
-      const current = useAiSettingsStore.getState().settings;
-      if (!saved || !current || !sameConnection(next, current))
-        resetEndpointKeys();
-    }
+    if (!saved) checkKeyInputs();
     return saved;
   }
 
@@ -380,10 +386,7 @@ export function AiCategory() {
       modelApiVariant: restored?.model ? restored.variant : baseVariant,
     };
     setLocalSettings(updated);
-    if (!(await saveSettings(updated))) {
-      setApiKeyInput("");
-      return;
-    }
+    if (!(await saveSettings(updated))) return;
     settingsStore.set(MODEL_BY_PROVIDER_KEY, JSON.stringify(modelMap));
 
     // 「チャットと同じプロバイダ」モードの機能別モデルは旧プロバイダの名前空間に
@@ -414,27 +417,34 @@ export function AiCategory() {
     if (!updated) return false;
     if (editing) editText(updated);
     else setLocalSettings(updated);
-    return saveDraft(updated, editing);
+    return saveSettings(updated, editing);
   }
 
   function keyProviderMatches() {
     const current = useAiSettingsStore.getState().settings;
-    if (current && current.provider === localSettings?.provider) return true;
+    if (
+      current &&
+      current.provider === localSettings?.provider &&
+      (!apiKeyInput || apiKeyInput.provider === current.provider)
+    )
+      return true;
+    setApiKeyInput(null);
     showAiSettingsConflict();
     return false;
   }
 
   async function handleSaveKey() {
-    if (!apiKeyInput.trim() || !keyProviderMatches()) return;
-    if (!(await saveApiKey(apiKeyInput.trim()))) return;
-    setApiKeyInput("");
+    if (!apiKeyInput || !keyProviderMatches()) return;
+    const key = apiKeyInput.value.trim();
+    if (!key || !(await saveApiKey(key))) return;
+    setApiKeyInput((input) => (input === apiKeyInput ? null : input));
     handleLoadModels();
   }
 
   async function handleDeleteKey() {
     if (!keyProviderMatches()) return;
     await deleteApiKey();
-    setApiKeyInput("");
+    setApiKeyInput((input) => (input === apiKeyInput ? null : input));
   }
 
   async function handleModelChange(model: string) {
@@ -610,9 +620,7 @@ export function AiCategory() {
               type="button"
               className="underline"
               onClick={() => {
-                if (settings?.provider !== localSettings.provider)
-                  setApiKeyInput("");
-                resetEndpointKeys();
+                checkKeyInputs();
                 resetDraft();
               }}
             >
@@ -670,9 +678,11 @@ export function AiCategory() {
             <OpenaiCompatibleEndpointsManager
               endpoints={getOpenaiCompatibleEndpoints(localSettings)}
               savedEndpoints={
-                settings ? getOpenaiCompatibleEndpoints(settings) : []
+                settings?.provider === "openai-compatible"
+                  ? getOpenaiCompatibleEndpoints(settings)
+                  : []
               }
-              keyInputReset={endpointKeyReset}
+              keyCheck={keyCheck}
               activeId={localSettings.activeOpenaiCompatibleEndpointId ?? null}
               onChange={handleEndpointsChange}
               whenSettingsSaved={whenAiSettingsSaveSettled}
@@ -1136,8 +1146,17 @@ export function AiCategory() {
                   <div className="relative">
                     <input
                       type={showKey ? "text" : "password"}
-                      value={apiKeyInput}
-                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      value={
+                        apiKeyInput?.provider === localSettings.provider
+                          ? apiKeyInput.value
+                          : ""
+                      }
+                      onChange={(e) =>
+                        setApiKeyInput({
+                          provider: localSettings.provider,
+                          value: e.target.value,
+                        })
+                      }
                       onKeyDown={(e) => e.key === "Enter" && handleSaveKey()}
                       className="w-40 rounded-md border border-input bg-background px-2 py-1 pr-8 text-sm focus:outline-none"
                       placeholder="sk-..."
@@ -1571,6 +1590,7 @@ export function AiCategory() {
                     s ? { ...s, modelInfoAutoUpdate: checked } : s,
                   );
                 } catch (error) {
+                  checkKeyInputs();
                   toast.error(
                     t("settings.ai.modelInfoAutoUpdateSaveFailed", {
                       message: String(error),

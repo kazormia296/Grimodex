@@ -238,7 +238,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
   });
 
   it.each([EP.baseUrl, EP2.label])(
-    "接続先の欄 %s の保存失敗で全接続先のキー入力を消す",
+    "接続先の欄 %s の保存失敗では URL を変更した欄のキー入力だけ消す",
     async (field) => {
       hasApiKey.mockResolvedValue(false);
       render(
@@ -256,8 +256,8 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
           target: { value: "http://localhost:4321/v1" },
         }),
       );
-      expect(input).toHaveValue("");
-      expect(other).toHaveValue("");
+      expect(input).toHaveValue(field === EP.baseUrl ? "" : "fake-draft");
+      expect(other).toHaveValue("other-draft");
     },
   );
 
@@ -272,18 +272,20 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       if (reloadFails) reloadSettings.mockRejectedValueOnce(new Error());
       render(
         <OpenaiCompatibleEndpointsManager
-          endpoints={[EP]}
+          endpoints={[EP, EP2]}
           activeId={EP.id}
           onChange={async () => true}
           reloadSettings={reloadSettings}
         />,
       );
-      const input = await screen.findByPlaceholderText("sk-...");
+      const [input, other] = await screen.findAllByPlaceholderText("sk-...");
       fireEvent.change(input, { target: { value: "fake-draft" } });
-      const button = screen.getByText("settings.ai.saveKey");
+      fireEvent.change(other, { target: { value: "other-draft" } });
+      const [button] = screen.getAllByText("settings.ai.saveKey");
       await act(async () => fireEvent.click(button));
       expect(reloadSettings).toHaveBeenCalledOnce();
       expect(input).toHaveValue("");
+      expect(other).toHaveValue("other-draft");
       await act(async () => fireEvent.click(button));
       expect(saveApiKey).toHaveBeenCalledOnce();
     },
@@ -363,6 +365,57 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
     settle();
     await screen.findByText("settings.ai.keySet");
     expect(saveApiKey).toHaveBeenCalledTimes(1);
+  });
+
+  it("設定の保存待ちの間に同じ ID の URL が変わったらキーを保存しない", async () => {
+    hasApiKey.mockResolvedValue(false);
+    let settle!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    const props = {
+      activeId: EP.id,
+      onChange: async () => true,
+      whenSettingsSaved: () => pending,
+    };
+    const { rerender } = render(
+      <OpenaiCompatibleEndpointsManager {...props} endpoints={[EP]} />,
+    );
+    const input = screen.getByPlaceholderText("sk-...");
+    fireEvent.change(input, { target: { value: "fake-draft" } });
+    fireEvent.click(screen.getByText("settings.ai.saveKey"));
+    rerender(
+      <OpenaiCompatibleEndpointsManager
+        {...props}
+        endpoints={[{ ...EP, baseUrl: `${EP.baseUrl}/extra` }]}
+      />,
+    );
+    await act(async () => settle());
+    expect(saveApiKey).not.toHaveBeenCalled();
+    expect(input).toHaveValue("");
+  });
+
+  it("保存済みと表示中の URL が違う間はキーを削除しない", async () => {
+    hasApiKey.mockResolvedValue(true);
+    const props = {
+      savedEndpoints: [EP],
+      activeId: EP.id,
+      onChange: async () => true,
+    };
+    const { rerender } = render(
+      <OpenaiCompatibleEndpointsManager {...props} endpoints={[EP]} />,
+    );
+    await screen.findByText("settings.ai.deleteKey");
+    rerender(
+      <OpenaiCompatibleEndpointsManager
+        {...props}
+        endpoints={[{ ...EP, baseUrl: `${EP.baseUrl}/extra` }]}
+      />,
+    );
+    await act(async () =>
+      fireEvent.click(screen.getByText("settings.ai.deleteKey")),
+    );
+    expect(deleteApiKey).not.toHaveBeenCalled();
   });
 
   it("URL が接続先として読めない間は、キーを保存せずに理由を出す", async () => {

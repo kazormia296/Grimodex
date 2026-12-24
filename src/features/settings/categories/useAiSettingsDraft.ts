@@ -85,7 +85,7 @@ export function useAiSettingsDraft(
         keepText &&
         (retry || useAiSettingsStore.getState().settings === current)
       ) {
-        setTextSave(retry ? "conflict" : "failed");
+        setTextSave("conflict");
       } else {
         baseline.current = null;
         setTextSave(null);
