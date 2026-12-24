@@ -305,6 +305,8 @@ export function createAgentRunNotifier({
       let ending = false;
       let stopped = false;
       let turnTail: Promise<void> | undefined;
+      // この回の開始の送信の完了。再送は、同じ回の開始が送られた後に送る。
+      let startTask: Promise<unknown> | undefined;
 
       function getSession() {
         const session: Session = sessions.get(chatSessionId) ?? {
@@ -352,6 +354,8 @@ export function createAgentRunNotifier({
 
         async function transmit(replay: boolean) {
           await calls.start;
+          // 再送は、同じ回の開始の処理が終わってから送る。呼び手の待ちとは別に、処理そのものを待つ。
+          if (replay) await startTask;
           if (replay ? !session.terminals.has(pending) : pending.claimed)
             return;
           if (
@@ -429,21 +433,22 @@ export function createAgentRunNotifier({
             ...(model == null ? {} : { model }),
             ...(endpointId == null ? {} : { endpointId }),
           };
-          return (calls.start = waitFor(
-            queue(getSession(), "start", async () => {
-              const parsed = parseAgentRunNotifyRequest(request);
-              if (!parsed.ok) {
-                stopped = true;
-                return;
-              }
-              const status = await waitFor(send(parsed.value), waitMs.start);
-              if (status !== undefined && status !== "recorded") stopped = true;
-              return status;
-            }),
-            waitMs.start,
-          ).then((status) => {
-            startResult = status;
-          }));
+          const started = queue(getSession(), "start", async () => {
+            const parsed = parseAgentRunNotifyRequest(request);
+            if (!parsed.ok) {
+              stopped = true;
+              return;
+            }
+            const status = await waitFor(send(parsed.value), waitMs.start);
+            if (status !== undefined && status !== "recorded") stopped = true;
+            return status;
+          });
+          startTask = started;
+          return (calls.start = waitFor(started, waitMs.start).then(
+            (status) => {
+              startResult = status;
+            },
+          ));
         },
         recorded: () => startResult === "recorded",
         checkpoint(cut, counts) {
