@@ -2,6 +2,8 @@ import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import {
   addInlineAiBodySources,
+  inheritInlineAiBodySources,
+  readInlineAiCodexSources,
   setInlineAiCodexSources,
 } from "./inlineAiBodySources";
 import {
@@ -95,6 +97,13 @@ function inlineAiContextBase(input: BuildInlineAiContextInput) {
   };
 }
 
+type InlineAiSendScope = {
+  projectId?: string | null;
+  documentKey?: DocumentKey | null;
+  /** 現在の場面。Codex・Snippet の編集中など場面でないときは null。 */
+  sceneId?: string | null;
+};
+
 /**
  * 設計書1056-1073 の 5 層サブセットに沿った context を構築する。
  * - projectTitle / sceneTitle: 作品・シーン情報
@@ -127,12 +136,7 @@ export function buildInlineAiContext(
  * あればその場面の Phase で解決する。AI へ送る経路は必ずこちらを使う。
  */
 export async function buildInlineAiContextForSend(
-  input: BuildInlineAiContextInput & {
-    projectId?: string | null;
-    documentKey?: DocumentKey | null;
-    /** 現在の場面。Codex・Snippet の編集中など場面でないときは null。 */
-    sceneId?: string | null;
-  },
+  input: BuildInlineAiContextInput & InlineAiSendScope,
 ): Promise<InlineAiContext> {
   const { projectId, sceneId, documentKey, ...rest } = input;
   assertInlineAiPhaseBodyCanSend(documentKey);
@@ -147,9 +151,58 @@ export async function buildInlineAiContextForSend(
     codexSummaries: "",
   };
   addInlineAiBodySources(base, captureInlineAiBodySources(documentKey));
+  return withCodexSummaries(
+    base,
+    rest.codexEntries,
+    { projectId, sceneId, documentKey },
+    [...rest.matchedCodexIds],
+    { ids: mentionIds, render: { doc, nameTargets } },
+  );
+}
+
+/** 再試行では最初の検出項目について、公開の判定と要約だけを読み直す。送る文の言及は最初のものを使い、その項目の公開の判定も読み直す。 */
+export async function rebuildInlineAiContextForSend(
+  first: InlineAiContext,
+  codexEntries: CodexEntryLike[],
+  documentKey: DocumentKey | null | undefined,
+): Promise<InlineAiContext> {
+  const sources = readInlineAiCodexSources(first);
+  if (!sources?.matchedCodexIds)
+    throw new Error("Missing inline AI Codex sources");
+  const { projectId, sceneId, matchedCodexIds, mentionIds = [] } = sources;
+  const present = new Set(codexEntries.map(({ id }) => id));
+  return withCodexSummaries(
+    first,
+    codexEntries,
+    { projectId, sceneId, documentKey },
+    matchedCodexIds,
+    { ids: mentionIds },
+    matchedCodexIds.filter((id) => present.has(id)),
+  );
+}
+
+/** 送る文に名前を出す言及。最初の送信は本文から作り、再試行は最初の送信の一覧を引き継ぐ。 */
+type MentionForSend = {
+  ids: readonly string[];
+  /** 最初の送信だけ: 言及を名前に置き換える文書と、名前を引く全件の一覧。 */
+  render?: {
+    doc: ProseMirrorNode;
+    nameTargets: ReadonlyArray<{ id: string; name: string }>;
+  };
+};
+
+async function withCodexSummaries(
+  base: InlineAiContext,
+  codexEntries: CodexEntryLike[],
+  { projectId, sceneId, documentKey }: InlineAiSendScope,
+  matchedCodexIds: readonly string[],
+  mention: MentionForSend,
+  ids = matchedCodexIds,
+): Promise<InlineAiContext> {
   // 検出済みの Codex と本文の言及を、1 回の判定にまとめて渡す。
+  // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
   const visible = await visibleCodexForAi(
-    [...new Set([...rest.matchedCodexIds, ...mentionIds])],
+    [...new Set([...ids, ...mention.ids])],
     { projectId, sceneId },
   );
   const treeId =
@@ -157,14 +210,13 @@ export async function buildInlineAiContextForSend(
   if (treeId) await assertInlineAiNoteCanSend(treeId);
   assertInlineAiPhaseBodyCanSend(documentKey);
   assertInlineAiBodySourcesCanSend(base);
-  // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
   // 要約の対象は検出済みの Codex だけ。本文の言及だけの項目の要約は送らない。
-  const matched = new Set(rest.matchedCodexIds);
+  const matched = new Set(matchedCodexIds);
   const summaries = new Map<string, string>();
   const lang = useSettingsStore.getState().projectLanguage;
-  base.codexSummaries = buildCodexSummaries(
+  const codexSummaries = buildCodexSummaries(
     visible.ids.filter((id) => matched.has(id)),
-    rest.codexEntries,
+    codexEntries,
     visible.summaries,
     { unreadable: visible.unreadable, lang, included: summaries },
   );
@@ -172,21 +224,30 @@ export async function buildInlineAiContextForSend(
     [...summaries.keys()].filter((id) => visible.summaries.has(id)),
   );
   // 言及の名前は、見せてよい項目の今の名前だけ。名前を確かめられない項目は空文字にする。
-  const visibleIds = new Set(visible.ids);
-  const targetNames = new Map<string, string>(
-    nameTargets.map((target) => [target.id, target.name]),
-  );
-  const names = new Map<string, string>();
-  for (const id of mentionIds) {
-    const name = visibleIds.has(id) ? targetNames.get(id) : undefined;
-    if (name) names.set(id, name);
+  // 再試行では最初の本文（名前を含む）をそのまま使い、言及の一覧を引き継いで公開の判定を読み直す。
+  let sceneText = base.sceneText;
+  let mentionIds = [...mention.ids];
+  if (mention.render) {
+    const visibleIds = new Set(visible.ids);
+    const targetNames = new Map<string, string>(
+      mention.render.nameTargets.map((target) => [target.id, target.name]),
+    );
+    const names = new Map<string, string>();
+    for (const id of mention.ids) {
+      const name = visibleIds.has(id) ? targetNames.get(id) : undefined;
+      if (name) names.set(id, name);
+    }
+    sceneText = sceneTextWithCodexMentions(mention.render.doc, names);
+    mentionIds = [...names.keys()];
   }
-  base.sceneText = sceneTextWithCodexMentions(doc, names);
-  return setInlineAiCodexSources(base, {
+  const context: InlineAiContext = { ...base, codexSummaries, sceneText };
+  inheritInlineAiBodySources(base, context);
+  return setInlineAiCodexSources(context, {
+    matchedCodexIds,
     summaries,
     released,
-    // 送る文に名前を出した言及は、送信の直前に見せてよいままかを確かめる。
-    mentionIds: [...names.keys()],
+    // 送る文に名前を出した言及。送信の直前に、今も見せてよいままかを確かめる。
+    mentionIds,
     lang,
     projectId,
     sceneId,

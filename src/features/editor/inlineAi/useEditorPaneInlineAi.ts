@@ -4,12 +4,16 @@ import {
   useProseStagingStore,
   type PendingProseProposal,
 } from "@/features/agent-writes/proseStagingStore";
+import { useCodexStore } from "@/features/codex/codexStore";
 import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
 import { isElectron } from "@/lib/shell";
 import { encodeDocumentKey, type DocumentKey } from "../document/documentKey";
 import { useTabStore, type GroupIndex } from "../tabStore";
+import { useTreeStore } from "@/features/tree/treeStore";
 import type { StagedProsePorts } from "./applyStagedProse";
 import { isSceneDisplayedInBothGroups } from "./editorDocumentRegistry";
+import { rebuildInlineAiContextForSend } from "./inlineAiContext";
+import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
 import { useAgentProseStaging } from "./useAgentProseStaging";
 import {
   useInlineAiDiff,
@@ -177,6 +181,20 @@ export function useEditorPaneInlineAi({
       Object.assign(prepareSinglePaneStart, { acquireSplit }),
   );
   const { generate, retry, showProvidedText } = inlineAiDiff;
+  // 再試行で文脈を組み直せる形にして、生成を始める関数を返す。
+  const retryableRun = useCallback(
+    (command: InlineAiCommand) => (context: InlineAiContext) =>
+      generate(command, context, undefined, {
+        projectId: useTreeStore.getState().projectId,
+        build: (first) =>
+          rebuildInlineAiContextForSend(
+            first,
+            useCodexStore.getState().entries,
+            inlineAiProjection.documentKeyRef?.current,
+          ),
+      }),
+    [generate, inlineAiProjection],
+  );
   // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを
   // 所有するペイン (activeEditor === このペインの editor) でだけ Toolbar を出す。
   const inlineAiOwnerEditor = useInlineAiStore((s) => s.activeEditor);
@@ -272,6 +290,7 @@ export function useEditorPaneInlineAi({
   ]);
   return {
     generate,
+    retryableRun,
     retry,
     showProvidedText,
     isInlineAiOwner,

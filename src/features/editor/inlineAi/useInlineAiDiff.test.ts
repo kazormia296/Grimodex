@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { Editor } from "@tiptap/core";
 import { undoDepth } from "@tiptap/pm/history";
 import type { Transaction } from "@tiptap/pm/state";
@@ -15,6 +17,11 @@ import {
 import { getInlineAiCommands } from "./inlineAiCommands";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { createAttributionPlugin } from "@/features/attribution/AttributionPlugin";
+import { createAiEditedPlugin } from "@/features/attribution/AiEditedPlugin";
+import { SceneBeatNode } from "../SceneBeatNode";
+import { GeneratedProseBlockNode } from "../GeneratedProseBlockNode";
+import { getStagedProsePreview } from "./stagedProsePreview";
 
 // generateInlineAi をスタブ化して「挿入は手動で模擬する」テスト構造にする。
 // useInlineAiDiff は chunk を受けたら editor に挿入するが、テスト側では
@@ -40,6 +47,10 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { DocumentKey } from "../document/documentKey";
 import { generateInlineAi } from "./inlineAiApi";
+import {
+  addInlineAiBodySources,
+  readInlineAiBodySources,
+} from "./inlineAiBodySources";
 import { useInlineAiDiff } from "./useInlineAiDiff";
 import { RubyNode, getDocText } from "@/features/editor/RubyNode";
 import { useInlineAiStore } from "./inlineAiStore";
@@ -491,6 +502,594 @@ describe("useInlineAiDiff", () => {
       }
     },
   );
+
+  describe("生成ブロック", () => {
+    function setup(modified = false) {
+      const editor = new Editor({
+        extensions: [
+          StarterKit,
+          SceneBeatNode,
+          GeneratedProseBlockNode,
+          AuthorshipMark,
+        ],
+        content:
+          '<div data-type="scene-beat" data-beat-id="b1">場面</div>' +
+          `<div data-type="generated-prose-block" data-beat-id="b1" data-modified="${modified}"><p>本文</p></div><p>次</p>`,
+      });
+      createdEditors.push(editor);
+      const { result } = renderInlineAiDiffHook(editor);
+      const block = () => editor.state.doc.child(1);
+      const from = editor.state.doc.child(0).nodeSize + 2;
+      editor.commands.setTextSelection(from);
+      expect(block().attrs.modified).toBe(modified);
+      return { editor, block, from, ...result.current };
+    }
+
+    async function generateBlock(kind = "挿入") {
+      const hook = setup(kind === "編集済み");
+      const { editor, from, block } = hook;
+      if (kind === "帰属の処理あり") {
+        editor.registerPlugin(createAttributionPlugin());
+        editor.registerPlugin(createAiEditedPlugin());
+      }
+      const replace = kind === "置換";
+      if (replace) editor.commands.setTextSelection({ from, to: from + 1 });
+      vi.mocked(generateInlineAi).mockImplementationOnce(
+        async (_, __, onChunk) => {
+          onChunk("生成文");
+          if (kind === "途中停止") hook.rejectOrAbort();
+          return {
+            text: "生成文",
+            model: "test",
+            stopReason: "end_turn",
+            promptText: "",
+          };
+        },
+      );
+      await hook.generate(
+        getInlineAiCommands().find(
+          (cmd) => cmd.id === (replace ? "tone" : "continue"),
+        )!,
+        {
+          projectTitle: "",
+          sceneTitle: "",
+          sceneText: "本文",
+          selectedText: replace ? "本" : undefined,
+          codexSummaries: "",
+        },
+      );
+      expect(useInlineAiStore.getState().status).toBe("diffShown");
+      expect(block().textContent).toBe(replace ? "本生成文文" : "生成文本文");
+      expect(block().attrs.modified).toBe(kind === "編集済み");
+      return hook;
+    }
+
+    describe.each(["挿入", "置換", "帰属の処理あり"])("%s", (kind) => {
+      it("却下の後、生成ブロックの印は変わらない", async () => {
+        const { reject, block } = await generateBlock(kind);
+        reject();
+        expect(block().textContent).toBe("本文");
+        expect(block().attrs.modified).toBe(false);
+      });
+    });
+
+    it("差分の取り下げの後、生成ブロックの印は変わらない", async () => {
+      const { rollback, block } = await generateBlock();
+      rollback();
+      expect(block().textContent).toBe("本文");
+      expect(block().attrs.modified).toBe(false);
+    });
+
+    it.each([
+      ["提供文の下書きの取り下げの後、生成ブロックの印は変わらない", false],
+      ["下書きの表示中に本文が替わった取り下げでも、印は変わらない", true],
+    ] as const)("%s", (_, changed) => {
+      const { editor, block, showProvidedText, rollback } = setup();
+      expect(
+        showProvidedText("候補", {
+          mode: "insert",
+          captureStagedBase: () => true,
+        }),
+      ).toBe(true);
+      const staged = getStagedProsePreview(
+        editor,
+        useInlineAiStore.getState().sessionId,
+      )!;
+      expect(staged.inverse.length).toBeGreaterThan(0);
+      if (changed) {
+        const to = editor.state.doc.content.size - 1;
+        editor.view.dispatch(
+          editor.state.tr
+            .insertText("後", to - 1, to)
+            .setMeta("foreshadowVersionRefresh", true),
+        );
+      }
+      expect(editor.state.doc.eq(staged.doc)).toBe(!changed);
+      expect(block().textContent).toBe("候補本文");
+      expect(block().attrs.modified).toBe(false);
+      rollback();
+      expect(editor.state.doc.lastChild?.textContent).toBe(
+        changed ? "後" : "次",
+      );
+      expect(block().textContent).toBe("本文");
+      expect(block().attrs.modified).toBe(false);
+    });
+
+    it.each([
+      ["採用すると印が付く", "挿入"],
+      ["途中で止めて採用すると印が付く", "途中停止"],
+    ])("%s", async (_, kind) => {
+      const { accept, block } = await generateBlock(kind);
+      accept();
+      expect(block().textContent).toBe("生成文本文");
+      expect(block().attrs.modified).toBe(true);
+    });
+
+    it("履歴の操作で生成文が入ると印が付く", async () => {
+      const { editor, reject, block } = await generateBlock();
+      reject();
+      expect(editor.commands.undo()).toBe(true);
+      expect(block().textContent).toBe("生成文本文");
+      expect(block().attrs.modified).toBe(true);
+    });
+
+    it("付いていた印は却下の後も付いている", async () => {
+      const { reject, block } = await generateBlock("編集済み");
+      reject();
+      expect(block().textContent).toBe("本文");
+      expect(block().attrs.modified).toBe(true);
+    });
+  });
+
+  describe("再試行", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.mocked(generateInlineAi).mockReset();
+      vi.restoreAllMocks();
+    });
+
+    async function start(
+      outcome: "照合" | "提供元" | "成功" = "照合",
+      caret = false,
+      stop = false,
+      selectedText = caret ? undefined : "本",
+    ) {
+      const editor = makeEditor("<p>本文</p>");
+      editor.commands.setTextSelection(caret ? 1 : { from: 1, to: 2 });
+      const projection = {
+        keyRef: { current: "scene-1" },
+        readyRef: { current: true },
+      };
+      const { result, unmount } = renderHook(() =>
+        useInlineAiDiff(editor, null, projection),
+      );
+      hookUnmounts.push(unmount);
+      const command = getInlineAiCommands().find(
+        (cmd) => cmd.id === (caret ? "continue" : "tone"),
+      )!;
+      const context = {
+        projectTitle: "",
+        sceneTitle: "",
+        sceneText: "本文",
+        selectedText,
+        codexSummaries: "",
+        arg: "丁寧に",
+      };
+      let resume!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const build = vi.fn(async () => {
+        const { from, to } = editor.state.selection;
+        const selectedText =
+          from === to ? undefined : editor.state.doc.textBetween(from, to);
+        await pending;
+        return { ...context, selectedText };
+      });
+      const send = vi
+        .mocked(generateInlineAi)
+        .mockImplementation(async (_command, _context, onChunk) => {
+          onChunk("生成文");
+          return {
+            text: "生成文",
+            model: "test",
+            stopReason: "end_turn",
+            promptText: "",
+          };
+        });
+      if (outcome !== "成功") {
+        send.mockRejectedValueOnce(
+          Object.assign(new Error(outcome), {
+            aiVisibilityUnconfirmed: outcome === "照合",
+          }),
+        );
+      }
+      const generation = result.current.generate(command, context, undefined, {
+        projectId: useTreeStore.getState().projectId,
+        build,
+      });
+      if (stop) {
+        await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+        result.current.rejectOrAbort();
+      }
+      await generation;
+      send.mockClear();
+      vi.useFakeTimers();
+      const finish = async (...retries: Promise<void>[]) => {
+        resume();
+        await Promise.all(retries);
+        await vi.advanceTimersByTimeAsync(50);
+      };
+      return {
+        editor,
+        projection,
+        command,
+        context,
+        build,
+        send,
+        resume,
+        finish,
+        ...result.current,
+      };
+    }
+
+    it.each([
+      ["挿入", true, 4],
+      ["置換", false, 5],
+    ] as const)(
+      "%s の生成完了後は生成文の末尾にカーソルがある",
+      async (_, caret, end) => {
+        const { editor } = await start("成功", caret);
+        expect(getText(editor)).toBe(caret ? "生成文本文" : "本生成文文");
+        expect(editor.state.selection).toMatchObject({ from: end, to: end });
+      },
+    );
+
+    it("置換の再試行は、控えた範囲を置換する", async () => {
+      const { editor, retry, finish, accept } = await start("成功");
+      await finish(retry());
+      expect.soft(useInlineAiStore.getState()).toMatchObject({
+        mode: "replace",
+        originalRange: { from: 1, to: 2 },
+        generatedRange: { from: 2, to: 5 },
+      });
+      accept();
+      expect(getText(editor)).toBe("生成文文");
+    });
+
+    it("AI に渡す選択の文字が範囲の文と違っても、再試行は控えた範囲を置換する", async () => {
+      const { editor, retry, finish, accept, send } = await start(
+        "成功",
+        false,
+        false,
+        "本（ほん）",
+      );
+      await finish(retry());
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0][1].selectedText).toBe("本（ほん）");
+      expect(useInlineAiStore.getState()).toMatchObject({
+        mode: "replace",
+        originalRange: { from: 1, to: 2 },
+      });
+      accept();
+      expect(getText(editor)).toBe("生成文文");
+    });
+
+    it("控えた範囲の文が AI に渡した文字へ替わった時も、再試行は送らない", async () => {
+      const { editor, retry, finish, send } = await start(
+        "成功",
+        false,
+        false,
+        "別",
+      );
+      const notice = vi.spyOn(toast, "error");
+      editor.view.dispatch(
+        editor.state.tr.insertText("別", 1, 2).setMeta("addToHistory", false),
+      );
+      await finish(retry());
+      expect(send).not.toHaveBeenCalled();
+      expect(notice).toHaveBeenCalledWith(
+        i18next.t("inlineAi.splitStartFailed.changed"),
+      );
+    });
+
+    it("提供文の差分の ↺ は、前の生成の指示を送らない", async () => {
+      const { editor, accept, showProvidedText, retry, finish, send } =
+        await start("成功", true);
+      accept();
+      editor.commands.setTextSelection(1);
+      expect(showProvidedText("候補", { mode: "insert" })).toBe(true);
+      const { sessionId } = useInlineAiStore.getState();
+      await finish(retry());
+      expect(send).not.toHaveBeenCalled();
+      expect(useInlineAiStore.getState()).toMatchObject({
+        status: "diffShown",
+        sessionId,
+      });
+    });
+
+    it("開始を待つ間に提供文を開いて閉じた時は送らない", async () => {
+      const { showProvidedText, reject, retry, finish, send } = await start(
+        "成功",
+        true,
+      );
+      const notice = vi.spyOn(toast, "error");
+      await retry();
+      expect(showProvidedText("候補", { mode: "insert" })).toBe(true);
+      reject();
+      await finish();
+      expect(send).not.toHaveBeenCalled();
+      expect(notice).toHaveBeenCalledWith(
+        i18next.t("inlineAi.splitStartFailed.busy"),
+      );
+    });
+
+    it("続けて ↺ を押すと、新しい session の生成から再試行できる", async () => {
+      const { retry, finish, send } = await start("成功", true);
+      await finish(retry());
+      const { sessionId } = useInlineAiStore.getState();
+      await finish(retry());
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(useInlineAiStore.getState().sessionId).not.toBe(sessionId);
+      expect(useInlineAiStore.getState().status).toBe("diffShown");
+    });
+
+    it("置換の再試行は、別の文を選んでいても控えた範囲を置換する", async () => {
+      const { editor, retry, finish, accept } = await start("成功");
+      editor.commands.setTextSelection({ from: 5, to: 6 });
+      await finish(retry());
+      expect(useInlineAiStore.getState().originalRange).toEqual({
+        from: 1,
+        to: 2,
+      });
+      accept();
+      expect(getText(editor)).toBe("生成文文");
+    });
+
+    it.each([
+      ["控えた範囲の文が替わった時は送らず、知らせを出す", false],
+      ["開始を待つ間に控えた範囲の文が替わった時は送らない", true],
+    ] as const)("%s", async (_, waiting) => {
+      const { editor, retry, finish, send } = await start("成功");
+      const notice = vi.spyOn(toast, "error");
+      if (waiting) await retry();
+      editor.view.dispatch(
+        editor.state.tr.insertText("別", 1, 2).setMeta("addToHistory", false),
+      );
+      if (!waiting) await retry();
+      await finish();
+      expect(send).not.toHaveBeenCalled();
+      expect(notice).toHaveBeenCalledWith(
+        i18next.t("inlineAi.splitStartFailed.changed"),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+    });
+
+    it("提供元の失敗の後にカーソルだけにして再試行し、照合で止まった次の再試行は送らず知らせを出す", async () => {
+      const { editor, retry, finish, send, build } = await start("提供元");
+      editor.commands.setTextSelection(2);
+      send.mockRejectedValueOnce(
+        Object.assign(new Error("照合"), { aiVisibilityUnconfirmed: true }),
+      );
+      await finish(retry());
+      expect(useInlineAiStore.getState()).toMatchObject({
+        mode: "replace",
+        originalRange: { from: 1, to: 2 },
+        errorKind: "ai-visibility-unconfirmed",
+      });
+      expect(send.mock.calls[0][1].selectedText).toBe("本");
+      const notice = vi.spyOn(toast, "error");
+      await finish(retry());
+      expect(build).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledOnce();
+      expect(notice).toHaveBeenCalledWith(
+        i18next.t("inlineAi.splitStartFailed.changed"),
+      );
+      expect(useInlineAiStore.getState().status).toBe("error");
+    });
+
+    it("選択を移した後の挿入の再試行は送らず、知らせを出す", async () => {
+      const { editor, retry, finish, send } = await start("成功", true);
+      const { sessionId, status } = useInlineAiStore.getState();
+      const notice = vi.spyOn(toast, "error");
+      editor.commands.setTextSelection(5);
+      await finish(retry());
+      expect(send).not.toHaveBeenCalled();
+      expect(useInlineAiStore.getState()).toMatchObject({ status, sessionId });
+      expect(getText(editor)).toBe("生成文本文");
+      expect(notice).toHaveBeenCalledWith(
+        i18next.t("inlineAi.splitStartFailed.changed"),
+      );
+    });
+
+    it("挿入の開始を待つ間に選択が移った時は送らず、知らせを出す", async () => {
+      const { editor, retry, finish, send } = await start("成功", true);
+      const notice = vi.spyOn(toast, "error");
+      await retry();
+      editor.commands.setTextSelection(2);
+      await finish();
+      expect(send).not.toHaveBeenCalled();
+      expect(notice).toHaveBeenCalledWith(
+        i18next.t("inlineAi.splitStartFailed.changed"),
+      );
+    });
+
+    describe.each(["完了", "提供元", "途中停止"])("%s", (outcome) => {
+      it("選択がそのままの挿入の再試行は送る", async () => {
+        vi.mocked(generateInlineAi).mockImplementationOnce(
+          async (_, __, onChunk, signal) => {
+            onChunk("生成文");
+            if (outcome === "提供元") throw new Error("提供元");
+            if (outcome === "途中停止") {
+              await new Promise<void>((resolve) =>
+                signal!.addEventListener("abort", () => resolve()),
+              );
+            }
+            return {
+              text: "生成文",
+              model: "test",
+              stopReason: "end_turn",
+              promptText: "",
+            };
+          },
+        );
+        const { editor, retry, finish, send } = await start(
+          "成功",
+          true,
+          outcome === "途中停止",
+        );
+        expect(getText(editor)).toBe("生成文本文");
+        expect(useInlineAiStore.getState().status).toBe(
+          outcome === "提供元" ? "error" : "diffShown",
+        );
+        await finish(retry());
+        expect(send).toHaveBeenCalledOnce();
+        expect(useInlineAiStore.getState().insertPos).toBe(1);
+      });
+    });
+
+    describe.each(["却下", "場面の移動"])("%s", (action) => {
+      it("組み直しの間に却下・場面の移動があれば、先の生成を挿し込まず、送らない", async () => {
+        const { editor, projection, build, retry, reject, send, finish } =
+          await start();
+        const pending = retry();
+        if (action === "却下") reject();
+        else projection.keyRef.current = "scene-2";
+        await finish(pending);
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(send).not.toHaveBeenCalled();
+        expect(getText(editor)).toBe("本文");
+      });
+    });
+
+    it("組み直しの間に連打されても、送信は 1 回だけ", async () => {
+      const { command, context, build, retry, send, finish } = await start();
+      const source = { entryId: "entry", phaseId: "phase" };
+      addInlineAiBodySources(context, [source]);
+      await finish(retry(), retry());
+      expect(build).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledTimes(1);
+      const [sentCommand, sentContext] = send.mock.calls[0];
+      expect(sentCommand).toBe(command);
+      expect(sentContext).toBe(await build.mock.results[0].value);
+      expect(readInlineAiBodySources(sentContext)).toContainEqual(source);
+    });
+
+    it("止まった時に選択があった生成は、選択が無くなっていたら組み直しても送らない", async () => {
+      const { editor, build, retry, send, finish } = await start();
+      editor.commands.setTextSelection(1);
+      await finish(retry());
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(useInlineAiStore.getState().status).toBe("error");
+    });
+
+    describe.each(["範囲選択", "caret"])("%s", (selection) => {
+      it("選択を移した後の組み直しは送らず、知らせを出す", async () => {
+        const caret = selection === "caret";
+        const { editor, build, retry, send, finish } = await start(
+          "照合",
+          caret,
+        );
+        const { sessionId } = useInlineAiStore.getState();
+        const notice = vi.spyOn(toast, "error");
+        editor.commands.setTextSelection(caret ? 2 : { from: 2, to: 3 });
+        await finish(retry());
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(send).not.toHaveBeenCalled();
+        expect(useInlineAiStore.getState()).toMatchObject({
+          status: "error",
+          sessionId,
+        });
+        expect(notice).toHaveBeenCalledWith(
+          i18next.t("inlineAi.splitStartFailed.changed"),
+        );
+      });
+    });
+
+    it("組み直しに失敗した時は注意喚起を出す", async () => {
+      const { build, retry, send, finish } = await start();
+      const { attentionNonce, sessionId } = useInlineAiStore.getState();
+      build.mockRejectedValueOnce(new Error("照合"));
+      await finish(retry());
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(useInlineAiStore.getState()).toMatchObject({
+        status: "error",
+        sessionId,
+        attentionNonce: attentionNonce + 1,
+      });
+    });
+
+    describe.each([
+      ["照合", "作品", "changed"],
+      ["照合", "本文", "changed"],
+      ["成功", "投影", "changed"],
+      ["提供元", "別の生成", "busy"],
+    ] as const)("%s・%s", (outcome, change, reason) => {
+      it("却下の後に始められない時は、知らせを出す", async () => {
+        const { editor, projection, retry, send, build, resume, finish } =
+          await start(outcome);
+        const notice = vi.spyOn(toast, "error");
+        resume();
+        await retry();
+        expect(build).toHaveBeenCalledTimes(outcome === "照合" ? 1 : 0);
+        expect(useInlineAiStore.getState().status).toBe("idle");
+        if (change === "投影") projection.keyRef.current = "scene-2";
+        else if (change === "作品")
+          useTreeStore.setState({ projectId: "project-2" });
+        else if (change === "本文") editor.commands.insertContent("追記");
+        else useInlineAiStore.getState().setError("別の生成");
+        await finish();
+        expect(send).not.toHaveBeenCalled();
+        expect(notice).toHaveBeenCalledWith(
+          i18next.t(`inlineAi.splitStartFailed.${reason}`),
+        );
+      });
+    });
+
+    it("プロジェクトが変わったら、組み直さずに送らない", async () => {
+      const { build, retry, send, finish } = await start();
+      useTreeStore.setState({ projectId: "project-2" });
+      await finish(retry());
+      expect(build).toHaveBeenCalledTimes(0);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    describe.each(["本文", "選択"])("%s", (change) => {
+      it("組み直しの間に本文・選択が変わったら送らない", async () => {
+        const { editor, build, retry, send, finish } = await start();
+        const pending = retry();
+        if (change === "本文") {
+          editor.view.dispatch(
+            editor.state.tr
+              .insertText("追記", 3)
+              .setMeta("addToHistory", false),
+          );
+        } else editor.commands.setTextSelection({ from: 2, to: 3 });
+        await finish(pending);
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(send).not.toHaveBeenCalled();
+        expect(useInlineAiStore.getState().status).toBe("error");
+      });
+    });
+
+    it("提供元の失敗の後の再試行は、控えた文脈のまま送る", async () => {
+      const { context, build, retry, send, finish } = await start("提供元");
+      await finish(retry());
+      expect(build).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][1]).toBe(context);
+    });
+
+    it("照合で止まっていない再試行は、組み直さず控えた文脈で送る", async () => {
+      const { context, build, retry, send, finish } = await start("成功");
+      await finish(retry());
+      expect(build).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][1]).toBe(context);
+    });
+  });
 
   it("公開 Phase を hidden に変えた後は再試行で保持済み本文を送らない", async () => {
     const editor = makeEditor("<p>Phase body</p>");
