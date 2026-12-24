@@ -607,6 +607,31 @@ describe("出典の印がある概要を打って、表示の文へ戻した下�
   });
 });
 
+it("改行が CRLF の旧い平文へ、表示の文を打ち直した下書きは、保持で送る", async () => {
+  openWith({ ...phase, summaryOverride: "一行目\r\n二行目" });
+  writeThrough();
+  fireEvent.change(summaryField(), { target: { value: "一行目\n二行目" } });
+  phaseRead.row = { ...phase, summaryOverride: "外の概要", version: 4 };
+  await act(async () => {
+    await flushAllAutoSaves().catch(() => {});
+  });
+  expect(updatePhase).not.toHaveBeenCalled();
+  expect(conflicts().length).toBeGreaterThan(0);
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
+  });
+  await waitFor(() => expect(conflicts()).toHaveLength(0));
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+    phase.id,
+    { summaryOverride: "一行目\n二行目" },
+    expect.objectContaining({ baseVersion: 4 }),
+  );
+});
+
 it.each(replies)(
   "保存の返事で%s時の後に空にした下書きは、保持で空を送る",
   async (_name, reply) => {
