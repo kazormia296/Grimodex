@@ -119,7 +119,10 @@ export interface PreparedChatContext {
 }
 
 export interface ChatContextPreparationPort {
-  beginRelationPathSend?(id: string, initial?: PathSendState): {
+  beginRelationPathSend?(
+    id: string,
+    initial?: PathSendState,
+  ): {
     bindCreatedSession(sessionId: string): void;
     accept(): void;
     finish(): void;

@@ -512,14 +512,18 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
         const again = { ...path, id: "again" };
         let waitForSend;
         if (operation === "取り消し") {
-          vi.spyOn(sessionAuthority, "hasPendingSessionMutations")
-            .mockReturnValueOnce(true);
+          vi.spyOn(
+            sessionAuthority,
+            "hasPendingSessionMutations",
+          ).mockReturnValueOnce(true);
           waitForSend = vi
             .spyOn(sessionAuthority, "getSessionMutationTail")
             .mockReturnValueOnce(pending.promise);
         } else if (operation === "入れ替え") {
-          vi.spyOn(runtime, "hasPendingCompletedTurnPersistence")
-            .mockReturnValueOnce(true);
+          vi.spyOn(
+            runtime,
+            "hasPendingCompletedTurnPersistence",
+          ).mockReturnValueOnce(true);
           waitForSend = vi
             .spyOn(runtime, "retryPendingCompletedTurns")
             .mockReturnValueOnce(pending.promise);
@@ -544,7 +548,9 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
               pending.promise.then(() => [{ id: model, name: model }]),
             );
         }
-        const sending = original.sendMessage(A, undefined, { relationPath: path });
+        const sending = original.sendMessage(A, undefined, {
+          relationPath: path,
+        });
         expect(waitForSend).toHaveBeenCalledOnce();
         expect(attachments.getState().preparingId).toBeNull();
         if (operation === "取り消し") store.remove(path.id);
@@ -593,8 +599,17 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
     });
     const unbound = { ...path, target: { ...path.target, sessionId: null } };
     function withoutSession() {
-      useChatStore.setState({ activeSessionId: null, sessions: [], messages: [] });
+      useChatStore.setState({
+        activeSessionId: null,
+        sessions: [],
+        messages: [],
+      });
       return vi.spyOn(chatApi, "createSession").mockResolvedValue(session);
+    }
+    function expectOriginalPath(call: unknown[]) {
+      const request = JSON.stringify(call[0]);
+      expect(request).toContain(path.shownText);
+      expect(request).not.toContain(other.shownText);
     }
     it.each(["自動作成", "既存", "既存・選択なし"])(
       "%s の会話に受付済みの道だけを再送する",
@@ -615,16 +630,138 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
         if (next) attachments.getState().offer(next);
         await advance();
         expect(send).toHaveBeenCalledTimes(2);
-        for (const call of send.mock.calls) {
-          expect(JSON.stringify(call[0])).toContain(path.shownText);
-          expect(JSON.stringify(call[0])).not.toContain(other.shownText);
-        }
+        send.mock.calls.forEach(expectOriginalPath);
         expect(attachments.getState()).toMatchObject({
           attachment: next,
           notices: [],
         });
       },
     );
+    it("準備前に入れ替えた道には自動作成した会話を割り当てない", async () => {
+      const send = stream();
+      withoutSession();
+      const next = { ...other, target: unbound.target };
+      attachments.getState().offer(unbound);
+      attachments.getState().offer(next);
+      const before = attachments.getState();
+      await original.sendMessage(A, undefined, { relationPath: unbound });
+      expect(state().activeSessionId).toBe(session.id);
+      expect(send).toHaveBeenCalledOnce();
+      expectPlain(send.mock.calls[0]);
+      expect(attachments.getState()).toBe(before);
+    });
+    it.each(["s1", null])(
+      "会話の作成中に選んだ道は作成先に結び付けずに残す（会話 %s）",
+      async (sessionId) => {
+        const send = stream();
+        const pending = gate();
+        const create = withoutSession().mockReturnValueOnce(
+          pending.promise.then(() => session),
+        );
+        const next = { ...other, target: { ...other.target, sessionId } };
+        const store = attachments.getState();
+        store.offer(unbound);
+        const sending = original.sendMessage(A, undefined, {
+          relationPath: unbound,
+        });
+        await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+        expect(attachments.getState().preparingId).toBe(path.id);
+        store.offer(next);
+        pending.release();
+        await sending;
+        expect(state().activeSessionId).toBe(session.id);
+        expect(send).toHaveBeenCalledOnce();
+        expectOriginalPath(send.mock.calls[0]);
+        expect(attachments.getState()).toMatchObject({
+          attachment: next,
+          target: next.target,
+          createdSessionId: null,
+          preparingId: null,
+          outcome: null,
+          notices: [6],
+        });
+        store.begin(next.id);
+        expect(attachments.getState().preparingId).toBe(next.id);
+      },
+    );
+    function pauseCheck() {
+      const started = gate();
+      const pending = gate();
+      vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+        async () => {
+          started.release();
+          await pending.promise;
+          return ok;
+        },
+      );
+      return { started: started.promise, release: pending.release };
+    }
+    it.each(["移動後", "移動前"])(
+      "確認中の%sに選んだ道は終了時に移動先と照合する",
+      async (order) => {
+        const send = stream();
+        const check = pauseCheck();
+        const store = attachments.getState();
+        const target = { ...path.target, sessionId: "s2" };
+        const after = order === "移動後";
+        const next = after ? { ...other, target } : other;
+        store.offer(path);
+        const sending = original.sendMessage(A, undefined, {
+          relationPath: path,
+        });
+        await check.started;
+        if (after) store.syncTarget(target);
+        store.offer(next);
+        if (!after) store.syncTarget(target);
+        const preparing = attachments.getState();
+        check.release();
+        await sending;
+        expect(preparing).toMatchObject({
+          preparingId: path.id,
+          pendingTarget: target,
+          attachment: next,
+        });
+        expect(send).toHaveBeenCalledOnce();
+        expect(attachments.getState()).toMatchObject({
+          preparingId: null,
+          pendingTarget: null,
+          attachment: after ? next : null,
+          notices: after ? [6] : [],
+        });
+      },
+    );
+    it("確認中に選んだ道を残し、受付済みの道を作成先に再送する", async () => {
+      const send = stream();
+      limitOnce(send);
+      withoutSession();
+      const check = pauseCheck();
+      const store = attachments.getState();
+      store.offer(unbound);
+      const sending = original.sendMessage(A, undefined, {
+        relationPath: unbound,
+      });
+      await check.started;
+      store.offer(other);
+      const preparing = attachments.getState();
+      check.release();
+      await sending;
+      expect(preparing.preparingId).toBe(path.id);
+      expect(attachments.getState()).toMatchObject({
+        attachment: other,
+        preparingId: null,
+        acceptedId: null,
+        notices: [6],
+        outcome: null,
+      });
+      await advance();
+      expect(send).toHaveBeenCalledTimes(2);
+      send.mock.calls.forEach(expectOriginalPath);
+      expect(attachments.getState()).toMatchObject({
+        attachment: other,
+        notices: [6],
+        outcome: null,
+      });
+    });
     it("道を指定しない送信では選択と知らせに触れない", async () => {
       const send = stream();
       attachments.getState().offer(path);

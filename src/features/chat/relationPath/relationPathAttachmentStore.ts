@@ -64,9 +64,11 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     ...empty,
     offer: (attachment) =>
       set({
-        ...empty,
         attachment,
         target: attachment.target,
+        createdSessionId: null,
+        acceptedId: null,
+        outcome: null,
         notices: get().attachment ? [6] : [],
       }),
     remove: (id) => {
@@ -84,7 +86,12 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     },
     bindCreatedSession: (id, sessionId) => {
       const { preparingId, attachment } = get();
-      if (preparingId !== id || attachment?.target.sessionId !== null) return;
+      if (
+        preparingId !== id ||
+        attachment?.id !== id ||
+        attachment.target.sessionId !== null
+      )
+        return;
       const target = { ...attachment.target, sessionId };
       set({
         createdSessionId: sessionId,
