@@ -21,6 +21,7 @@ import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
+import { cmpKeys } from "./fractionalIndex";
 
 const { mockRecomputeSceneOrder } = vi.hoisted(() => ({
   mockRecomputeSceneOrder: vi.fn(),
@@ -524,7 +525,97 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
         .nodes.filter((n) => n.parentId === folder.id)
         .map((n) => n.sortOrder)
         .sort(),
-    ).toEqual(["a0", "a1", "a2"]);
+    ).toEqual(["Zz", "a0", "a1"]);
+    const keyOf = (id: string) =>
+      useTreeStore.getState().nodes.find((n) => n.id === id)!.sortOrder;
+    expect([keyOf(first.id), keyOf(local.id), keyOf(second.id)]).toEqual([
+      "Zz",
+      "a0",
+      "a1",
+    ]);
+  });
+
+  it("解除後の取り消しは章の中を元の鍵の順に並べる", async () => {
+    const chapter = { ...baseNode, id: "chapter" };
+    const child = (
+      id: string,
+      nodeType: "folder" | "scene",
+      sortOrder: string,
+      parentId = chapter.id,
+    ) => ({
+      ...baseNode,
+      id,
+      nodeType,
+      sortOrder,
+      parentId,
+      sourceUri: `external-root://r/${id}`,
+    });
+    const local = {
+      ...child("local", "scene", "a0V"),
+      sourceUri: null,
+    };
+    // 取得順は名前の順と違う。
+    const nodes = [
+      chapter,
+      child("sub2", "folder", "a1"),
+      child("c", "scene", "c.md"),
+      child("y", "scene", "y.md", "sub1"),
+      child("a", "scene", "a.md"),
+      child("sub1", "folder", "a0"),
+      local,
+      child("x", "scene", "x.md", "sub1"),
+      child("b", "scene", "b.md"),
+    ];
+    useTreeStore.setState({ nodes });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    await useTreeStore.getState().deleteNode(chapter.id);
+    useExternalRootStore.getState().setRoots([]);
+    vi.mocked(api.createNode).mockClear();
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    const created = new Map(
+      vi
+        .mocked(api.createNode)
+        .mock.calls.map(([input]) => [input.id, input.sortOrder!]),
+    );
+    const order = (parentId: string) =>
+      useTreeStore
+        .getState()
+        .nodes.filter((n) => n.parentId === parentId)
+        .sort((l, r) => cmpKeys(l.sortOrder, r.sortOrder))
+        .map((n) => {
+          expect(n.sortOrder).toBe(created.get(n.id));
+          expect(n.sortOrder).toMatch(/^[A-Za-z0-9]+$/);
+          return n.id;
+        });
+    expect(order(chapter.id)).toEqual(["a", "sub1", "local", "sub2", "b", "c"]);
+    expect(order("sub1")).toEqual(["x", "y"]);
+    expect([created.get("sub1"), created.get("sub2")]).toEqual(["a0", "a1"]);
+    expect(created.get("local")).toBe("a0V");
+  });
+
+  it("取り消しで今の兄弟と同じ鍵は元の位置の鍵に付け直す", async () => {
+    const folder = { ...sceneNode, id: "folder", nodeType: "folder" as const };
+    const plain = { ...baseNode, nodeType: "scene" as const, sourceUri: null };
+    const first = { ...plain, id: "first", sortOrder: "a0" };
+    const second = { ...plain, id: "second", sortOrder: "a1" };
+    useTreeStore.setState({
+      nodes: [{ ...folder, sortOrder: "a2", sourceUri: null }, first, second],
+    });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    await useTreeStore.getState().deleteNode(second.id);
+    useTreeStore.setState((state) => ({
+      nodes: [...state.nodes, { ...plain, id: "later", sortOrder: "a1" }],
+    }));
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    expect(
+      useTreeStore
+        .getState()
+        .nodes.filter((n) => n.parentId === null)
+        .sort((l, r) => cmpKeys(l.sortOrder, r.sortOrder))
+        .map((n) => n.id),
+    ).toEqual(["first", "second", "later", "folder"]);
+    const keys = useTreeStore.getState().nodes.map((n) => n.sortOrder);
+    expect(new Set(keys).size).toBe(keys.length);
   });
 
   it("同じファイルを別の場面が使っていても通常の並び値で復元する", async () => {

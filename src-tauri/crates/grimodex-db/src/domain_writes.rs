@@ -4272,12 +4272,18 @@ fn detached_mount_order(
     conn: &rusqlite::Connection,
     project_id: &str,
     root_id: &str,
+    marker_id: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let mut statement = conn.prepare(
-        "SELECT parent_id, id, sort_order, instr(coalesce(source_uri,''), ?2) = 1
+        "SELECT parent_id, id, sort_order,
+                id <> ?3 AND instr(coalesce(source_uri,''), ?2) = 1
          FROM tree_nodes WHERE project_id = ?1 ORDER BY rowid",
     )?;
-    let mut rows = statement.query(params![project_id, format!("external-root://{root_id}/")])?;
+    let mut rows = statement.query(params![
+        project_id,
+        format!("external-root://{root_id}/"),
+        marker_id
+    ])?;
     let mut groups = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let parent: Option<String> = row.get(0)?;
@@ -4291,6 +4297,14 @@ fn detached_mount_order(
     }
     let mut order = Vec::new();
     for mut siblings in groups.into_values() {
+        // 印の章は、同じ親の別の項目と同じ鍵の時だけ採番し直す。
+        if let Some(marker) = siblings.iter().position(|row| row.0 == marker_id) {
+            let key = &siblings[marker].1;
+            let shared = siblings
+                .iter()
+                .any(|row| row.0 != marker_id && !row.2 && &row.1 == key);
+            siblings[marker].2 = shared;
+        }
         if !siblings.iter().any(|row| row.2) {
             continue;
         }
@@ -4921,11 +4935,24 @@ pub fn tree_node_patch_with_expected_fields(
             } else {
                 None
             };
-            let response = apply(tx, &payload, before)?;
+            let order = match root_id.as_deref() {
+                Some(root_id) => {
+                    detached_mount_order(tx, &payload.project_id, root_id, &payload.node_id)?
+                }
+                None => Vec::new(),
+            };
+            // 印の新しい鍵は、印の 1 回の書込みに含める。
+            let (marker_key, members): (Vec<_>, Vec<_>) =
+                order.into_iter().partition(|(id, _)| *id == payload.node_id);
+            let mut first = payload.clone();
+            if let Some((_, key)) = marker_key.into_iter().next() {
+                first.patch.insert("sortOrder".into(), Value::String(key));
+            }
+            let response = apply(tx, &first, before)?;
             if let Some(root_id) = root_id {
-                // 印は既に更新済み。残りも通常の履歴・通知・版の処理を通す。
+                // 残りも通常の履歴・通知・版の処理を通す。
                 let mut member = payload.clone();
-                for (id, key) in detached_mount_order(tx, &payload.project_id, &root_id)? {
+                for (id, key) in members {
                     let before = select_tree_node(tx, &payload.project_id, &id)?;
                     member.patch.insert("sortOrder".into(), Value::String(key));
                     member.node_id = id;

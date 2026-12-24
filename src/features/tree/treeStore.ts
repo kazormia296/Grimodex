@@ -943,7 +943,7 @@ function isValidOrderKey(key: string): boolean {
  * は不正キーで例外を投げるので、無効な兄弟は事前に除外する。
  */
 function nextSortOrder(
-  siblings: Pick<TreeNodeData, "id" | "sortOrder">[],
+  siblings: TreeNodeData[],
   afterId: string | null | undefined,
 ): string {
   const sorted = siblings
@@ -1651,12 +1651,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
-      restorePersisted: async (
-        node,
-        content,
-        snapshot,
-        restoringSiblings = [],
-      ) => {
+      restorePersisted: async (node, content, snapshot, plannedSortOrder) => {
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
         // node for a file that has none, and two Scenes on one file are refused
@@ -1677,18 +1672,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         }
         const detached =
           !restoreSource && (snapshot?.sourceUri ?? node.sourceUri) != null;
-        let sortOrder = node.sortOrder;
-        if (detached && node.nodeType === "scene") {
-          const siblings = get().nodes.filter(
-            (n) => n.parentId === node.parentId,
-          );
-          sortOrder = nextSortOrder(
-            [...siblings, ...restoringSiblings].filter((n) =>
-              /^[A-Za-z0-9]+$/.test(n.sortOrder),
-            ),
-            null,
-          );
-        }
+        // ファイルと結び直す項目は、ファイル名の並び値のまま戻す。
+        const sortOrder = restoreSource
+          ? node.sortOrder
+          : (plannedSortOrder ?? node.sortOrder);
         const created = await api.createNode(
           {
             id: node.id,
@@ -1728,10 +1715,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           fields.sourceUri = snapshot.sourceUri;
           fields.sourceMtime = snapshot.sourceMtime ?? null;
         } else if (detached) {
-          fields.sortOrder = sortOrder;
           fields.sourceUri = null;
           fields.sourceMtime = null;
         }
+        if (sortOrder !== node.sortOrder) fields.sortOrder = sortOrder;
         if (typeof created?.version === "number") {
           fields.version = created.version;
         }

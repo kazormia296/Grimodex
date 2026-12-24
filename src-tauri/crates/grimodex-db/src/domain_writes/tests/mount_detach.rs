@@ -145,6 +145,43 @@ fn mount_detach_assigns_distinct_keys_in_display_order_per_parent() {
 }
 
 #[test]
+fn mount_detach_gives_the_marker_a_key_of_its_own_in_one_write() {
+    let db = mounted("A");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "UPDATE tree_nodes SET sort_order='a1' WHERE id='root';
+             INSERT INTO tree_nodes(id, project_id, node_type, sort_order) VALUES
+             ('beside', 'p1', 'folder', 'a1'), ('next', 'p1', 'folder', 'a2');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let result = apply(&db, detach()).unwrap();
+    db.with_conn(|conn| {
+        let key = |id| -> anyhow::Result<String> {
+            Ok(select_tree_node(conn, "p1", id)?["sortOrder"]
+                .as_str()
+                .unwrap()
+                .to_owned())
+        };
+        let marker = key("root")?;
+        assert_eq!(key("beside")?, "a1");
+        assert_eq!(key("next")?, "a2");
+        assert_ne!(marker, "a1");
+        assert_ne!(marker, "a2");
+        assert_eq!(result["sortOrder"], marker);
+        let writes: i64 = conn.query_row(
+            "SELECT count(*) FROM undo_journal WHERE entity_id='root'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(writes, 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn mount_detach_restores_a_revision_with_tasks_and_image_and_indexes_text() {
     use crate::revision_restore::{restore_scene_revision, RestoreSceneRevisionPayload};
     let db = mounted("A");

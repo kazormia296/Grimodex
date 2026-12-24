@@ -27212,9 +27212,10 @@ export async function createBrowserMock(
     markerId: string,
   ) {
     const rows = queryAll(
-      `SELECT id, parent_id, sort_order, id<>? AND instr(source_uri,?)=1 AS member
+      `SELECT id, parent_id, sort_order, id=? AS marker,
+              id<>? AND instr(source_uri,?)=1 AS member
          FROM tree_nodes WHERE project_id=? ORDER BY rowid`,
-      [markerId, `external-root://${rootId}/`, projectId],
+      [markerId, markerId, `external-root://${rootId}/`, projectId],
     );
     const groups = new Map<SqlValue, typeof rows>();
     for (const row of rows) {
@@ -27224,6 +27225,16 @@ export async function createBrowserMock(
     }
     const order: [string, string][] = [];
     for (const siblings of groups.values()) {
+      // 印の章は、同じ親の別の項目と同じ鍵の時だけ採番し直す。
+      const marker = siblings.find((row) => row.marker);
+      if (
+        marker &&
+        siblings.some(
+          (row) =>
+            !row.marker && !row.member && row.sort_order === marker.sort_order,
+        )
+      )
+        marker.member = 1;
       if (!siblings.some((row) => row.member)) continue;
       siblings.sort((a, b) =>
         cmpKeys(String(a.sort_order), String(b.sort_order)),
@@ -27470,10 +27481,17 @@ export async function createBrowserMock(
       };
       // ハッシュ計算中は取引を開かず、確定時に対象の集合と各行を再照合する。
       const order = memberOrder();
-      const marker = await prepare(nodeId, before, identity);
+      const marker = await prepare(
+        nodeId,
+        before,
+        identity,
+        undefined,
+        order.find(([id]) => id === nodeId)?.[1],
+      );
       const members = [];
       let tail = marker.preparedEvent;
       for (const [id, sortOrder] of order) {
+        if (id === nodeId) continue;
         const row = browserTreeNodeRow(id, identity.projectId);
         if (!row) throw new Error("Mount member not found");
         const member = await prepare(

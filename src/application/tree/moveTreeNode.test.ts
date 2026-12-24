@@ -51,6 +51,62 @@ function harness(nodes: TreeNodeData[]): MoveTreeNodePorts & {
 }
 
 describe("moveTreeNode", () => {
+  it.each([
+    ["移動先の兄弟と同じ鍵", "a0"],
+    ["使えない鍵", "02.md"],
+  ])("取り消しで%sは書き戻さず、元の順に並べる", async (_label, old) => {
+    const inParent = (id: string, sortOrder: string): TreeNodeData => ({
+      ...node(id, sortOrder),
+      parentId: "from",
+    });
+    const moved = inParent("moved", old);
+    const before =
+      old === "a0" ? inParent("first", "Zz") : inParent("first", "01.md");
+    const after =
+      old === "a0" ? inParent("last", "a1") : inParent("last", "03.md");
+    const ports = harness([before, moved, after]);
+    await moveTreeNode("moved", null, undefined, ports);
+    // 移動した後に、元の兄弟の鍵が付け直される。
+    ports.applyNodes(
+      ports
+        .getNodes()
+        .map((n) =>
+          n.id === "first"
+            ? { ...n, sortOrder: "a0" }
+            : n.id === "last"
+              ? { ...n, sortOrder: "a1" }
+              : n,
+        ),
+    );
+    await ports.history[0]!.undo();
+    const siblings = ports
+      .getNodes()
+      .filter((n) => n.parentId === "from")
+      .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder));
+    expect(siblings.map((n) => n.id)).toEqual(["first", "moved", "last"]);
+    const key = siblings[1]!.sortOrder;
+    expect(key).not.toBe(old);
+    expect(ports.persist).toHaveBeenLastCalledWith("moved", {
+      parentId: "from",
+      sortOrder: key,
+    });
+  });
+
+  it("監視中のファイルの場面は取り消しで元の鍵を書き戻す", async () => {
+    const linked: TreeNodeData = {
+      ...node("moved", "b.md"),
+      parentId: "from",
+      sourceUri: "external-root://r/b.md",
+    };
+    const ports = harness([linked]);
+    await moveTreeNode("moved", null, undefined, ports);
+    await ports.history[0]!.undo();
+    expect(ports.persist).toHaveBeenLastCalledWith("moved", {
+      parentId: "from",
+      sortOrder: "b.md",
+    });
+  });
+
   it("applies an optimistic move and preserves undo/redo ordering", async () => {
     const ports = harness([node("a", "a0"), node("b", "a1")]);
 

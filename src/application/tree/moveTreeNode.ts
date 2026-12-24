@@ -1,5 +1,6 @@
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { cmpKeys, generateKeyBetween } from "@/features/tree/fractionalIndex";
+import { planRestoreSortOrders } from "./restoreSortOrders";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
 
 export interface MoveTreeNodePorts {
@@ -123,11 +124,22 @@ async function moveTreeNodeWithAuthority(
         const navigationAuthority = ports.tryAcquireNavigationAuthority();
         if (!navigationAuthority) return;
         try {
+          const current = ports.getNodes();
+          const restoredSortOrder =
+            current.find((n) => n.id === id)?.sourceUri != null &&
+            !/^[A-Za-z0-9]+$/.test(oldSortOrder)
+              ? // ファイルと結び付いた項目は、ファイル名の並び値のまま戻す。
+                oldSortOrder
+              : (planRestoreSortOrders(
+                  nodes,
+                  [node],
+                  current.filter((n) => n.id !== id),
+                ).get(id) ?? oldSortOrder);
           const persisted = await ports.persist(id, {
             parentId: oldParentId,
-            sortOrder: oldSortOrder,
+            sortOrder: restoredSortOrder,
           });
-          apply(oldParentId, oldSortOrder, persisted?.updatedAt);
+          apply(oldParentId, restoredSortOrder, persisted?.updatedAt);
         } finally {
           navigationAuthority.release();
         }

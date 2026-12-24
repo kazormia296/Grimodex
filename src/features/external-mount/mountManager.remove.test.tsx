@@ -394,7 +394,62 @@ it("取引が確定した後に応答を受け取れない時は監視を再開�
   expect(toast.success).not.toHaveBeenCalled();
 });
 
-it("印のないフォルダでは監視と場面をそのままにする", async () => {
+it("章も場面も残っていない時は監視を止めて登録だけを外す", async () => {
+  await db.delete(treeNodes);
+  const patch = vi.spyOn(treeApi, "updateNode");
+  const saveSetting = vi.spyOn(settings, "setProjectSetting");
+  // 変更の記録は設定の書込みが行うので、重ねて記録しない。
+  const record = vi.spyOn(settings, "recordProjectSettingChange");
+  await removeExternalMount(root.id);
+  expect(mountApi.unregisterMount).toHaveBeenCalledExactlyOnceWith(root.id);
+  expect(patch).not.toHaveBeenCalled();
+  expect(await loadRootsFromSettings()).toEqual([]);
+  expect(useExternalRootStore.getState().roots).toEqual([]);
+  expect(saveSetting).toHaveBeenCalledExactlyOnceWith(
+    projectId,
+    "external.roots",
+    "[]",
+  );
+  expect(record).not.toHaveBeenCalled();
+  expect(toast.success).toHaveBeenCalledWith(
+    i18next.t("externalMount.toast.removed"),
+  );
+});
+
+it("行がない時の登録の削除に失敗したら監視を再開する", async () => {
+  await db.delete(treeNodes);
+  vi.spyOn(settings, "setProjectSetting").mockRejectedValueOnce(
+    new Error("busy"),
+  );
+  await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  expect(mountApi.registerMount).toHaveBeenCalledExactlyOnceWith(
+    root.id,
+    root.path,
+    root.label,
+  );
+  expect(await loadRootsFromSettings()).toEqual([root]);
+  expect(toast.success).not.toHaveBeenCalled();
+});
+
+it("章の鍵が同じ親の別の項目と同じ時は別の鍵にする", async () => {
+  const marker = (await listNodes(projectId)).find(
+    (n) => n.sourceUri === buildMountFolderUri(root.id),
+  )!;
+  await db.insert(treeNodes).values({
+    id: "beside",
+    projectId,
+    nodeType: "folder",
+    title: "隣",
+    sortOrder: marker.sortOrder,
+  });
+  await removeExternalMount(root.id);
+  const beside = (await getNode("beside"))!;
+  const detached = (await getNode(marker.id))!;
+  expect(beside.sortOrder).toBe(marker.sortOrder);
+  expect(detached.sortOrder).not.toBe(marker.sortOrder);
+});
+
+it("印がなく場面の行が残る時は監視と場面をそのままにする", async () => {
   const folder = (await listNodes(projectId)).find(
     (n) => n.sourceUri === buildMountFolderUri(root.id),
   )!;

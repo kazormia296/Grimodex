@@ -1111,17 +1111,31 @@ async function detachMount(
       node.nodeType === "folder" &&
       node.sourceUri === buildMountFolderUri(rootId),
   );
-  if (!marker) throw new Error("Mount folder not found");
+  // 対象の行が 1 件もなければ、監視の停止と登録の削除だけを行う。
+  if (!marker && nodes.length > 0) throw new Error("Mount folder not found");
+  let recorded = false;
   let failure: { error: unknown; value: string | null } | undefined;
   try {
     if (!missing) await mountApi.unregisterMount(rootId);
     assertMountAuthorityCurrent(isCurrent);
-    const result = await updateNode(marker.id, {
-      sourceUri: null,
-      sourceMtime: null,
-      archivedAt: null,
-    });
-    if (!result) throw new Error("Mount folder not found");
+    if (marker) {
+      const result = await updateNode(marker.id, {
+        sourceUri: null,
+        sourceMtime: null,
+        archivedAt: null,
+      });
+      if (!result) throw new Error("Mount folder not found");
+    } else {
+      const raw = await getProjectSetting(projectId, EXTERNAL_ROOTS_KEY);
+      assertMountAuthorityCurrent(isCurrent);
+      const roots: ExternalRoot[] = JSON.parse(raw ?? "[]");
+      await saveRootsToSettings(
+        roots.filter((r) => r.id !== rootId),
+        projectId,
+      );
+      // 設定の書込みが変更の記録も行う。
+      recorded = true;
+    }
   } catch (error) {
     assertMountAuthorityCurrent(isCurrent);
     // 確定後に応答だけ受け取れない場合もある。再登録の判断には永続設定を使う。
@@ -1182,7 +1196,7 @@ async function detachMount(
       ? failure.value
       : await getProjectSetting(projectId, EXTERNAL_ROOTS_KEY);
     assertMountAuthorityCurrent(isCurrent);
-    if (value !== null) {
+    if (value !== null && !recorded) {
       recordProjectSettingChange(projectId, EXTERNAL_ROOTS_KEY, value);
     }
     if (failure) throw failure.error;
