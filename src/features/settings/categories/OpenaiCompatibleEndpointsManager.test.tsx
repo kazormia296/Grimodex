@@ -12,6 +12,7 @@ import {
 import { OpenaiCompatibleEndpointsManager } from "./OpenaiCompatibleEndpointsManager";
 import type { OpenaiCompatibleEndpoint } from "@/features/chat/types";
 import { rootCause } from "@/lib/debugLog";
+import { RuntimeCapabilitiesProvider } from "@/runtime/runtimeCapabilitiesContext";
 
 // i18n は key をそのまま返すモック（メッセージ文言ではなく挙動を検証する）。
 vi.mock("react-i18next", () => ({
@@ -367,33 +368,42 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
     expect(saveApiKey).toHaveBeenCalledTimes(1);
   });
 
-  it("設定の保存待ちの間に同じ ID の URL が変わったらキーを保存しない", async () => {
-    hasApiKey.mockResolvedValue(false);
-    let settle!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      settle = resolve;
-    });
-    const props = {
-      activeId: EP.id,
-      onChange: async () => true,
-      whenSettingsSaved: () => pending,
-    };
-    const { rerender } = render(
-      <OpenaiCompatibleEndpointsManager {...props} endpoints={[EP]} />,
-    );
-    const input = screen.getByPlaceholderText("sk-...");
-    fireEvent.change(input, { target: { value: "fake-draft" } });
-    fireEvent.click(screen.getByText("settings.ai.saveKey"));
-    rerender(
-      <OpenaiCompatibleEndpointsManager
-        {...props}
-        endpoints={[{ ...EP, baseUrl: `${EP.baseUrl}/extra` }]}
-      />,
-    );
-    await act(async () => settle());
-    expect(saveApiKey).not.toHaveBeenCalled();
-    expect(input).toHaveValue("");
-  });
+  it.each([
+    ["electron", `${EP.baseUrl}/extra`, true],
+    ["electron", EP2.baseUrl, false],
+    ["electron", "http://", false],
+    ["web", `${EP.baseUrl}/extra`, false],
+  ] as const)(
+    "設定の保存待ちに URL が変わった時のキー保存（%s、%s）",
+    async (target, next, saves) => {
+      hasApiKey.mockResolvedValue(false);
+      saveApiKey.mockResolvedValue(undefined);
+      let settle!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      const manager = (baseUrl: string) => (
+        <RuntimeCapabilitiesProvider target={target}>
+          <OpenaiCompatibleEndpointsManager
+            endpoints={[{ ...EP, baseUrl }]}
+            savedEndpoints={[EP]}
+            activeId={EP.id}
+            onChange={async () => true}
+            whenSettingsSaved={() => pending}
+          />
+        </RuntimeCapabilitiesProvider>
+      );
+      const { rerender } = render(manager(EP.baseUrl));
+      const input = screen.getByPlaceholderText("sk-...");
+      fireEvent.change(input, { target: { value: "fake-draft" } });
+      fireEvent.click(screen.getByText("settings.ai.saveKey"));
+      rerender(manager(next));
+      expect(input).toHaveValue(saves ? "fake-draft" : "");
+      await act(async () => settle());
+      expect(saveApiKey).toHaveBeenCalledTimes(saves ? 1 : 0);
+      if (saves) expect(screen.getByText("settings.ai.keySet")).toBeVisible();
+    },
+  );
 
   it("保存済みと表示中の URL が違う間はキーを削除しない", async () => {
     hasApiKey.mockResolvedValue(true);
@@ -418,16 +428,22 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
     expect(deleteApiKey).not.toHaveBeenCalled();
   });
 
-  it("URL が接続先として読めない間は、キーを保存せずに理由を出す", async () => {
+  it("読めない URL 同士で入力を持ち越さず、キーを保存せずに理由を出す", async () => {
     hasApiKey.mockResolvedValue(false);
-    render(
-      <OpenaiCompatibleEndpointsManager
-        endpoints={[{ ...EP, baseUrl: "" }]}
-        activeId="default"
-        onChange={async () => true}
-      />,
+    const manager = (baseUrl: string) => (
+      <RuntimeCapabilitiesProvider target="electron">
+        <OpenaiCompatibleEndpointsManager
+          endpoints={[{ ...EP, baseUrl }]}
+          activeId="default"
+          onChange={async () => true}
+        />
+      </RuntimeCapabilitiesProvider>
     );
-    const input = await screen.findByPlaceholderText("sk-...");
+    const { rerender } = render(manager("http://"));
+    const input = screen.getByPlaceholderText("sk-...");
+    fireEvent.change(input, { target: { value: "sk-test" } });
+    rerender(manager(""));
+    expect(input).toHaveValue("");
     fireEvent.change(input, { target: { value: "sk-test" } });
     fireEvent.click(screen.getByText("settings.ai.saveKey"));
     expect(

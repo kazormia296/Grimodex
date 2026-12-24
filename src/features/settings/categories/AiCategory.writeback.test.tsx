@@ -769,27 +769,61 @@ it("モデル情報の自動更新の保存失敗では未確定の URL 用の�
   }
 });
 
-it("URL の再試行後の照会中にパスが変わったら前の結果を使わない", async () => {
-  const { first } = await renderEndpoints();
-  const url = screen.getByDisplayValue(first.baseUrl);
-  const next = "http://localhost:4321/v1";
-  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
-  await act(async () => fireEvent.change(url, { target: { value: next } }));
-  let finish!: () => void;
-  vi.mocked(api.hasApiKey).mockImplementation(async () => {
-    if (persisted.openaiCompatible.baseUrl !== next) return false;
-    return new Promise<boolean>((resolve) => {
-      finish = () => resolve(true);
+it.each(["http://localhost:1234/v1/", "http://LOCALHOST:1234/v1"])(
+  "同じ origin の URL に直してもキー入力と設定済み表示を保つ（%s）",
+  async (baseUrl) => {
+    const { first } = await renderEndpoints();
+    const url = screen.getByDisplayValue(first.baseUrl);
+    const [input] = screen.getAllByPlaceholderText("sk-...");
+    fireEvent.change(input, { target: { value: "synthetic-input" } });
+    await act(async () =>
+      fireEvent.change(url, { target: { value: baseUrl } }),
+    );
+    expect(input).toHaveValue("synthetic-input");
+    await act(async () =>
+      fireEvent.click(screen.getAllByText("settings.ai.saveKey")[0]),
+    );
+    expect(api.saveApiKey).toHaveBeenCalledExactlyOnceWith(
+      "openai-compatible",
+      "synthetic-input",
+      first.id,
+      first.baseUrl,
+    );
+    expect(screen.getByText("settings.ai.keySet")).toBeVisible();
+    await act(async () =>
+      fireEvent.change(url, { target: { value: first.baseUrl } }),
+    );
+    expect(screen.getByText("settings.ai.keySet")).toBeVisible();
+  },
+);
+
+it.each([
+  ["http://localhost:4321/v1/extra", true],
+  ["http://localhost:4322/v1", false],
+] as const)(
+  "再試行後の照会中に URL が変わっても同じ origin の結果だけ表示する（%s）",
+  async (value, sameOrigin) => {
+    const { first } = await renderEndpoints();
+    const url = screen.getByDisplayValue(first.baseUrl);
+    const next = "http://localhost:4321/v1";
+    vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+    await act(async () => fireEvent.change(url, { target: { value: next } }));
+    let finish!: () => void;
+    vi.mocked(api.hasApiKey).mockImplementation(async () => {
+      if (persisted.openaiCompatible.baseUrl !== next) return false;
+      return new Promise<boolean>((resolve) => {
+        finish = () => resolve(true);
+      });
     });
-  });
-  await retryDraft();
-  expect(persisted.openaiCompatible.baseUrl).toBe(next);
-  await act(async () =>
-    fireEvent.change(url, { target: { value: `${next}/extra` } }),
-  );
-  await act(async () => finish());
-  expect(screen.queryByText("settings.ai.keySet")).toBeNull();
-});
+    await retryDraft();
+    expect(persisted.openaiCompatible.baseUrl).toBe(next);
+    await act(async () => fireEvent.change(url, { target: { value } }));
+    await act(async () => finish());
+    if (sameOrigin)
+      expect(screen.getByText("settings.ai.keySet")).toBeVisible();
+    else expect(screen.queryByText("settings.ai.keySet")).toBeNull();
+  },
+);
 
 it("URL の再試行成功後に保存先のキー有無を照会する", async () => {
   const baseUrl = "http://localhost:1234/v1";
