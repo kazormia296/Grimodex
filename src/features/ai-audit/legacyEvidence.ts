@@ -1236,13 +1236,13 @@ function classifyTrashRow(row: Readonly<Record<string, unknown>>): {
     return { include: true, malformed: false };
   }
   const pmFields =
-    row.subKind === "scene"
-      ? (["body", "beats"] as const)
-      : row.subKind === "codex-entry"
-        ? (["body", "notes"] as const)
-        : row.subKind === "snippet" || row.subKind === "map-sticky"
-          ? (["body"] as const)
-          : ([] as const);
+    row.subKind === "codex-entry"
+      ? (["body", "notes"] as const)
+      : row.subKind === "scene" ||
+          row.subKind === "snippet" ||
+          row.subKind === "map-sticky"
+        ? (["body"] as const)
+        : ([] as const);
   let malformed = false;
   for (const field of pmFields) {
     const inspection = inspectPmAiMark(payload[field]);
@@ -1272,8 +1272,11 @@ function withoutTrashRestoreOnlyFields(
   const parsed = parseJsonSafely(scopedRow.row.payload).parsed;
   if (!parsed || typeof parsed !== "object") return scopedRow;
   const present = TRASH_RESTORE_ONLY_FIELDS.filter((key) => key in parsed);
-  if (present.length === 0) return scopedRow;
+  // 場面の控えは、行の選択と同じく未配置ビートを空配列として書き出す。
+  const emptyBeats = scopedRow.row.subKind === "scene" && "beats" in parsed;
+  if (present.length === 0 && !emptyBeats) return scopedRow;
   const rest: Record<string, unknown> = { ...parsed };
+  if (emptyBeats) rest.beats = "[]";
   for (const key of present) delete rest[key];
   return {
     ...scopedRow,

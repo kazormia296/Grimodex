@@ -94,7 +94,7 @@ afterEach(() => {
     .splice(0)
     .reverse()
     .forEach((dispose) => dispose());
-  useProseStagingStore.getState().clear();
+  useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
   useEditorSessionStore.getState().resetForProject();
   useTabStore.setState(useTabStore.getInitialState());
   vi.restoreAllMocks();

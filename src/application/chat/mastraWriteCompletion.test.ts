@@ -58,6 +58,7 @@ const request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> = {
   projectId: "p",
   chatSessionId: "session",
   chatMessageId: "m",
+  userMessageId: "user",
   currentSceneId: null,
   messages: [],
   route: {

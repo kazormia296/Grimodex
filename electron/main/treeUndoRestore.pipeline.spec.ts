@@ -235,7 +235,8 @@ interface RendererModules {
         (id: string, text: string) => Promise<void>
       > & {
         reloadTreeOrThrow(projectId: string): Promise<void>;
-        deleteNode(id: string, projectId: string): Promise<void>;
+        deleteNode(id: string): Promise<boolean>;
+        deleteNodes(ids: string[]): Promise<boolean>;
         moveNode(
           id: string,
           newParentId: string | null,
@@ -504,6 +505,14 @@ interface TreeApiShape {
     sceneId: string,
     patch: TemporalScenePatchShape,
     options?: Record<string, unknown>,
+  ): Promise<unknown>;
+  saveSceneBeatsOnly(
+    sceneId: string,
+    payload: {
+      projectId: string;
+      baseVersion: number;
+      unplacedBeatsDoc: string;
+    },
   ): Promise<unknown>;
   getNode(id: string): Promise<{ version: number } | undefined>;
   deleteNode(
@@ -918,13 +927,13 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(withoutToken(after)).toEqual(withoutToken(deleted.before));
     expect(created).toMatchObject({
       id: "undo-scene-1",
-      version: 0,
+      version: after.version,
       povCharacterId: w.codexId,
       locationId: w.codexId,
     });
     expect(typeof created.updatedAt).toBe("string");
     // version and updated_at are not rolled back.
-    expect(after.version).toBe(0);
+    expect(after.version).toBeGreaterThan(Number(deleted.before.version));
     expect(after.updated_at).toBe(created.updatedAt);
   });
 
@@ -1184,7 +1193,7 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     await tree.reloadTreeOrThrow(w.projectId);
     history().clear();
 
-    await tree.deleteNode("undo-ch6-a", w.projectId);
+    await tree.deleteNode("undo-ch6-a");
     await tree.moveNode("undo-ch6-c", folder, null);
     await history().undo();
     await history().undo();
@@ -1263,7 +1272,7 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(initial.version).toBe(0);
     history().clear();
 
-    await tree.deleteNode(id, w.projectId);
+    await tree.deleteNode(id);
     await history().undo();
     const first = current();
     expect(first.version).toBeGreaterThan(initial.version);
@@ -1357,7 +1366,7 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
 // calls are made in the order the stores make them: read the stickies before the
 // delete, delete, capture to the Trash, restore from the Trash, then list the
 // stickies by the key the Editor of the restored item uses.
-describe("Trash restore brings back the owner's stickies (real Main + Native)", () => {
+describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
   interface StickyShape {
     body: string;
     paletteId: string;
@@ -1438,6 +1447,112 @@ describe("Trash restore brings back the owner's stickies (real Main + Native)", 
     };
     return { w, add, ...loaded };
   }
+
+  const beats = '[ {"id":"b","content":[{"text":" 前\\n"},{"text":"後 "}]} ]';
+
+  async function sceneWithBeats(
+    w: Workspace,
+    id: string,
+    unplacedBeatsDoc: string,
+    parentId?: string,
+  ) {
+    const api = await treeApi();
+    await api.createNode({
+      id,
+      projectId: w.projectId,
+      parentId,
+      nodeType: "scene",
+      title: id,
+      content: parentId ? doc("本文") : "{}",
+      sortOrder: "d1",
+    });
+    await api.saveSceneBeatsOnly(id, {
+      projectId: w.projectId,
+      baseVersion: (await api.getNode(id))!.version,
+      unplacedBeatsDoc,
+    });
+    expect((await row(w, id)).unplaced_beats_doc).toBe(unplacedBeatsDoc);
+  }
+
+  async function deleteInTree(w: Workspace, id: string, chapter = false) {
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const tree = useTreeStore.getState();
+    await tree.reloadTreeOrThrow(w.projectId);
+    useGlobalHistoryStore.getState().clear();
+    const deleted = chapter
+      ? await tree.deleteNodes([id])
+      : await tree.deleteNode(id);
+    expect(deleted).toBe(true);
+    expect(await row(w, id)).toEqual({});
+    return useGlobalHistoryStore.getState();
+  }
+
+  it("場面の削除直後の取り消しで未配置ビートを復元する", async () => {
+    const { w } = await prepare();
+    const id = "undo-beats";
+    await sceneWithBeats(w, id, beats);
+    const history = await deleteInTree(w, id);
+    await history.undo();
+    expect((await row(w, id)).unplaced_beats_doc).toBe(beats);
+  });
+
+  it("本文が空の場面をゴミ箱から未配置ビートとプレビュー付きで復元する", async () => {
+    const { w } = await prepare();
+    const id = "trash-beats";
+    await sceneWithBeats(w, id, beats);
+    await deleteInTree(w, id);
+    const { newId } = await restoreFromTrash(w.projectId, id);
+    expect(await row(w, newId)).toMatchObject({
+      unplaced_beats_doc: beats,
+      unplaced_beat_preview: '["前 後"]',
+    });
+  });
+
+  it("章の削除で場面ごとの未配置ビートを控え、取り消しには配列を使う", async () => {
+    const { w } = await prepare();
+    const folder = "trash-beats-folder";
+    const api = await treeApi();
+    await api.createNode({
+      id: folder,
+      projectId: w.projectId,
+      nodeType: "folder",
+      title: "章",
+      sortOrder: "d2",
+    });
+    const many = JSON.stringify([
+      null,
+      { content: null },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        content: [null, { text: `${i}\t\n${"あ".repeat(64)}` }],
+      })),
+    ]);
+    const scenes = [
+      ["beats-text", "not-json", "[]"],
+      ["beats-object", "{}", "[]"],
+      ["beats-null", '[null,{"content":null}]', '[null,{"content":null}]'],
+      ["beats-valid", many, many],
+    ] as const;
+    const previews = new Map<string, unknown>();
+    for (const [id, raw] of scenes) {
+      await sceneWithBeats(w, id, raw, folder);
+      previews.set(id, (await row(w, id)).unplaced_beat_preview);
+    }
+    const history = await deleteInTree(w, folder, true);
+    for (const [id, raw] of scenes) {
+      const { newId } = await restoreFromTrash(w.projectId, id);
+      expect(await row(w, newId)).toMatchObject({
+        unplaced_beats_doc: raw,
+        unplaced_beat_preview: previews.get(id),
+      });
+    }
+    await history.undo();
+    for (const [id, , expected] of scenes) {
+      expect((await row(w, id)).unplaced_beats_doc).toBe(expected);
+    }
+  });
 
   it("a Scene: database and file stickies come back on the restored Scene", async () => {
     const { w, add, memory, hooks } = await prepare();

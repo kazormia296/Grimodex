@@ -52,6 +52,7 @@ const request = {
   projectId: "project",
   currentSceneId: null,
   chatMessageId: "message",
+  userMessageId: "user",
   route: {
     provider: "anthropic",
     model: "claude-x",
@@ -122,7 +123,10 @@ async function bindingFor(name: (typeof M4_READ_TOOL_NAMES)[number]) {
     resultTokenCap: 2000,
   });
   expect(dbExecute).toHaveBeenCalledTimes(2);
-  return { binding: bindings[0]!, dbExecute, reject };
+  // 各道具本体の失敗を調べる試験では、その手前の木と作品モードの再読を通す。
+  const refresh = vi.fn(async () => answer());
+  dbExecute.mockImplementationOnce(refresh).mockImplementationOnce(refresh);
+  return { binding: bindings[0]!, dbExecute, reject, refresh };
 }
 
 async function check(
@@ -178,6 +182,18 @@ it.each(M4_READ_TOOL_NAMES)(
   },
 );
 
+it("作品モードの再読に失敗したら開始時の写しで検索せず、読みの失敗を返す", async () => {
+  const { binding, dbExecute, reject, refresh } =
+    await bindingFor("search_scenes");
+  refresh
+    .mockResolvedValueOnce(answer())
+    .mockRejectedValueOnce(new Error(text));
+  await check(binding, failed, "Error");
+  expect(refresh).toHaveBeenCalledTimes(2);
+  expect(dbExecute.mock.calls.at(-1)?.[0]).toContain("phase_resolution_mode");
+  expect(reject).not.toHaveBeenCalled();
+});
+
 it("get_scene の DB の時間切れを Drizzle 経由で分類する", async () => {
   vi.useFakeTimers();
   const { binding, dbExecute } = await bindingFor("get_scene");
@@ -186,7 +202,7 @@ it("get_scene の DB の時間切れを Drizzle 経由で分類する", async ()
     check(binding, timeout, "Error"),
     vi.advanceTimersByTimeAsync(MAIN_READ_CALLER_TIMEOUT_MS.db_execute),
   ]);
-  expect(dbExecute).toHaveBeenCalledTimes(3);
+  expect(dbExecute).toHaveBeenCalledTimes(5);
 });
 
 it.each([
@@ -203,7 +219,7 @@ it.each([
   const { binding, dbExecute } = await bindingFor("get_scene");
   dbExecute.mockResolvedValueOnce(raw);
   await check(binding, invalid, "Error");
-  expect(dbExecute).toHaveBeenCalledTimes(3);
+  expect(dbExecute).toHaveBeenCalledTimes(5);
 });
 
 function throwing(error: unknown) {

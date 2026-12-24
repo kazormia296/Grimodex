@@ -1,4 +1,5 @@
 import type { EventPrecision } from "@/db/schema";
+import type { TemporalTimelineRef } from "@/features/narrative-extraction/temporal/timeline";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
 import type {
   AbsoluteWindowConstraint,
@@ -43,6 +44,8 @@ export interface EventTemporalDomainRow {
   readonly projectId: string;
   readonly eventId: string;
   readonly narrativeEventId: NarrativeEventId;
+  readonly linkedSceneIds: readonly string[];
+  readonly dateOrigin: "authored" | "provisional";
   /** Chronicle display order only. Deliberately excluded from adapter output. */
   readonly ordinal: string;
   readonly version: number;
@@ -66,6 +69,7 @@ export interface AdaptEventTemporalRowsInput {
   readonly projectId: string;
   readonly calendar: AdapterCalendarIdentity | null;
   readonly rows: readonly EventTemporalDomainRow[];
+  readonly timeline?: TemporalTimelineRef;
   readonly projection?: EventTemporalProjectionContext;
 }
 
@@ -240,7 +244,7 @@ export async function adaptEventTemporalRows(
     nodes.push(
       await makeNode({
         id: nodeId,
-        timeline: { kind: "primary" },
+        timeline: snapshot.timeline ?? { kind: "primary" },
         subject: { kind: "event", eventId: row.narrativeEventId },
         shape: hasEnd ? "interval" : hasStart ? "point" : "unknown",
         discoursePositions: [],
