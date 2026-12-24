@@ -53,6 +53,7 @@ export interface LoadedEditorDocument {
   content: EditorDocumentContent;
   /** Codex の表示本文の出所。項目のベース本文なら null。 */
   codexContentSourcePhaseId?: string | null;
+  needsPhaseCopyChoice?: boolean;
   title?: string;
   unplacedBeatsDoc?: string;
   sceneBodyBaseline?: SceneBodyBaseline;

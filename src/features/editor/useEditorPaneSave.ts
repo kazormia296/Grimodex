@@ -118,6 +118,7 @@ import type {
   StagedProseApply,
 } from "./inlineAi/applyStagedProse";
 import { notifyDiscardedSave } from "./notifyDiscardedSave";
+import { pendingPhaseCopy, phaseBodyCopy } from "./phaseBodyCopy";
 
 export interface DeferredPeerPersist {
   binding: LoadedEditorBinding;
@@ -269,8 +270,10 @@ export function useEditorPaneSave({
         debugLog.warn("EditorPane", "saveFn skipped: document is not loaded");
         return { persisted: false, committed: false };
       }
-      const confirm = direct?.();
       const loaded = loadedDocumentKeyRef.current;
+      if (pendingPhaseCopy(loaded))
+        return { persisted: false, committed: false };
+      const confirm = direct?.();
       const heldKey = documentKeyFromBinding(snapshot.binding);
       const codexBody = heldKey.kind === "codex" && heldKey.phaseId === null;
       const snippetOrEvent =
@@ -1054,6 +1057,9 @@ export function useEditorPaneSave({
           binding && {
             scope: recoveryScope,
             version: binding.loadedVersion,
+            ...(phaseBodyCopy.get(activeLoadedDocumentKey) === "chosen" && {
+              phaseCopyChoice: "chosen",
+            }),
             beats:
               activeLoadedDocumentKey.kind === "tree"
                 ? retainedBeatsOf(
@@ -1150,6 +1156,7 @@ export function useEditorPaneSave({
   const handleKeepExternalEdit = useCallback(async () => {
     const detailKeep = keepDraftOnlyRef.current;
     keepDraftOnlyRef.current = null;
+    if (pendingPhaseCopy(loadedDocumentKeyRef.current)) return;
     const snapshot = mutationGate.captureSave();
     if (!snapshot) {
       throw new Error("The editor document is not loaded");
@@ -1266,6 +1273,7 @@ export function useEditorPaneSave({
     editorInstanceIdRef,
     editorRef,
     isDirtyRef,
+    loadedDocumentKeyRef,
     mutationGate,
     schedule,
     setIsDirtyRef,

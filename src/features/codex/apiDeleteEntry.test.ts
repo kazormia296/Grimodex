@@ -132,9 +132,8 @@ it("削除の戻り値は、削除した行の設定を持つ", async () => {
     const missing = await deleteCodexEntry("project", "entry", {
       baseVersion: 3,
     });
-    expect(missing).not.toHaveProperty("deletedEntry");
-    expect(missing).not.toHaveProperty("deletedContextMode");
-    expect(missing).not.toHaveProperty("deletedReadings");
+    expect(missing).toBeUndefined();
+    expect(invoke).toHaveBeenCalledTimes(2);
   } finally {
     publishCurrentProjectId(null);
   }

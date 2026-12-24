@@ -51,7 +51,7 @@ import {
   currentHasRestrictedPhases as resolveCurrentHasRestrictedPhases,
   effectiveRestrictedPhaseIds,
   evaluateImpactGate,
-  redactRestrictedPhases,
+  impactDiffSnapshots,
 } from "./impactGate";
 
 /** Rust の process_impact_review_scene が読む per-scene 差分ペイロード（契約固定）。 */
@@ -120,6 +120,9 @@ function impactSourceFingerprint(source: CodexSnapshotResult): string {
     entryName: source.entryName,
     contextMode: source.contextMode,
     hasRestrictedPhases: source.hasRestrictedPhases,
+    includedDetailNames: [...(source.includedDetailNames ?? [])].sort(
+      compareText,
+    ),
     summaryUnreadable: source.summaryUnreadable,
     unreadablePhaseSummaryIds: [...source.unreadablePhaseSummaryIds].sort(
       compareText,
@@ -445,11 +448,12 @@ export async function runImpactReview(
 
   const restrictedPhaseIds = effectiveRestrictedPhaseIds(baseline, snapshot);
 
-  const safeBaseline = redactRestrictedPhases(baseline, restrictedPhaseIds);
-  const safeSnapshot = redactRestrictedPhases(
+  const { safeBaseline, safeSnapshot } = impactDiffSnapshots(
+    baseline,
     snapshot,
     restrictedPhaseIds,
-  ) as CodexSnapshot;
+    built.includedDetailNames,
+  );
   const localChanges = computeCodexDiff(safeBaseline, safeSnapshot);
 
   if (localChanges.length === 0) {

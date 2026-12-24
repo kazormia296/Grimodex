@@ -170,6 +170,8 @@ const RUST_ONLY_BROWSER_TABLES = new Set([
   "session_work_task_links",
   "narrative_structure_health_findings",
   "narrative_structure_health_changes",
+  "narrative_codex_context_clear_marks",
+  "narrative_codex_context_texts",
   "codex_state_changes",
   "codex_state_captures",
   "fts_meta",

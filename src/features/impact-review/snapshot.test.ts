@@ -58,6 +58,7 @@ interface SnapshotProxyRow {
   phaseDetailName: string | null;
   phaseDetailValue: string | null;
   fieldType: string | null;
+  includedDetailNames: string | null;
 }
 
 const proxyColumns: Array<keyof SnapshotProxyRow> = [
@@ -83,6 +84,7 @@ const proxyColumns: Array<keyof SnapshotProxyRow> = [
   "phaseDetailName",
   "phaseDetailValue",
   "fieldType",
+  "includedDetailNames",
 ];
 
 function proxyRow(
@@ -400,6 +402,30 @@ describe("buildCodexSnapshot", () => {
     ]);
   });
 
+  it.each([null, "{", "{}", '["年齢",null]'])(
+    "欄名の一覧が %j なら空集合として扱う",
+    async (includedDetailNames) => {
+      mockInvoke.mockResolvedValueOnce({
+        rows: [
+          proxyRow({
+            kind: "entry",
+            projectId: "project-1",
+            entryType: "character",
+            entryName: "アリス",
+            content: "{}",
+            contextMode: "mentioned",
+            sourceLineage: "lineage",
+            sourceSeq: "1",
+            includedDetailNames,
+          }),
+        ],
+      });
+      expect(
+        (await buildCodexSnapshot("entry-1"))?.includedDetailNames,
+      ).toEqual(new Set());
+    },
+  );
+
   it("runs the atomic snapshot query against the browser mock connection", async () => {
     const browser = await createBrowserMock({
       allowProtectedWriterTestFixtures: true,
@@ -452,6 +478,7 @@ describe("buildCodexSnapshot", () => {
           contextMode: "mentioned",
           sourceLineage: "5c469be051e34f31a95e0bf457806c56",
           sourceSeq: "42",
+          includedDetailNames: '["年齢","役職"]',
         }),
         proxyRow({
           kind: "detail",
@@ -519,6 +546,7 @@ describe("buildCodexSnapshot", () => {
       },
       contextMode: "mentioned",
       hasRestrictedPhases: true,
+      includedDetailNames: new Set(["年齢", "役職"]),
       summaryUnreadable: false,
       unreadablePhaseSummaryIds: new Set(),
       snapshot: {

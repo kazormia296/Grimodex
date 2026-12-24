@@ -908,19 +908,110 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v54 は構造の健全性の現在状態と変更履歴を追加する。
 /// v55 は Codex の自前 FTS と dirty 表を追加する。
 /// v56 は Codex の状態履歴と専用の写しを追加する。
+/// v57 は Codex 文脈の文と消去の印を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    // 既存の write clock 検査は新しい実表の trigger も対象にする。
     Ok(has_v56_checkpoint_invariants_without_author_column(conn)?
-        && has_author_reveal_scene_column(conn)?)
+        && has_author_reveal_scene_column(conn)?
+        && has_codex_context_storage(conn)?)
+}
+
+pub const CODEX_CONTEXT_TABLES: [&str; 2] = [
+    "narrative_codex_context_texts",
+    "narrative_codex_context_clear_marks",
+];
+pub const NARRATIVE_CODEX_CONTEXT_V57_DDL: &str = include_str!("narrative_codex_context_v57.sql");
+
+fn has_codex_context_storage(conn: &Connection) -> anyhow::Result<bool> {
+    let [texts, marks] = CODEX_CONTEXT_TABLES;
+    for (table, names, keys) in [
+        (
+            texts,
+            &[
+                "project_id",
+                "run_id",
+                "task_id",
+                "call_ordinal",
+                "item_ordinal",
+                "field_name",
+                "extraction_kind",
+                "text_kind",
+                "codex_entry_id",
+                "field_text",
+                "field_digest",
+                "cleared_at",
+                "created_at",
+            ][..],
+            6,
+        ),
+        (
+            marks,
+            &[
+                "project_id",
+                "scope_kind",
+                "scope_id",
+                "clear_seq",
+                "cleared_at",
+            ][..],
+            3,
+        ),
+    ] {
+        let columns = table_columns(conn, table)?;
+        if columns.len() != names.len() || !table_exists(conn, table)? {
+            return Ok(false);
+        }
+        for (i, (col, &name)) in columns.iter().zip(names).enumerate() {
+            let ty = match name {
+                "call_ordinal" | "item_ordinal" | "clear_seq" => "INTEGER",
+                _ => "TEXT",
+            };
+            let nullable =
+                table == texts && matches!(name, "field_text" | "field_digest" | "cleared_at");
+            let pk = if i < keys { (i + 1) as i32 } else { 0 };
+            if col.name != name
+                || col.declared_type != ty
+                || col.not_null == nullable
+                || col.primary_key != pk
+                || col.default.is_some()
+            {
+                return Ok(false);
+            }
+        }
+        if foreign_key_rows(conn, table)?.len() != if table == texts { 3 } else { 1 }
+            || !foreign_key_matches(conn, table, "project_id", "projects", "id")?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(
+        foreign_key_matches(conn, texts, "run_id", "narrative_extraction_runs", "id")?
+            && foreign_key_matches(conn, texts, "task_id", "narrative_extraction_tasks", "id")?
+            && has_plain_query_indexes(
+                conn,
+                &[
+                    (
+                        texts,
+                        "idx_narrative_codex_context_texts_entry",
+                        &["project_id", "codex_entry_id"],
+                    ),
+                    (
+                        texts,
+                        "idx_narrative_codex_context_texts_run",
+                        &["project_id", "run_id"],
+                    ),
+                ],
+            )?,
+    )
 }
 
 /// 版 56 の差分移行用。後から加わった作者の開示場面の列の有無だけは問わない。
-/// 版 56 に固定している。SCHEMA_VERSION を上げる時は、この述語と migrate.rs の差分移行の腕を見直す。
 pub fn has_v56_checkpoint_invariants_without_author_column(
     conn: &Connection,
 ) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 56
-        && crate::codex_state_storage::has_v56_codex_state_storage(conn)?
-        && has_v55_schema_checkpoint_invariants(conn)?)
+    Ok(
+        crate::codex_state_storage::has_v56_codex_state_storage(conn)?
+            && has_v55_schema_checkpoint_invariants(conn)?,
+    )
 }
 
 /// 作者の開示の場面の列（events.author_reveal_scene_id）。版 56 の DB にも後から足す列なので、
@@ -3839,6 +3930,28 @@ pub(crate) fn compact_sql(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_storage_requires_the_exact_keys_and_column_shapes() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        assert!(!has_codex_context_storage(&conn)?);
+        conn.execute_batch(NARRATIVE_CODEX_CONTEXT_V57_DDL)?;
+        assert!(has_codex_context_storage(&conn)?);
+        for (original, changed) in [
+            ("field_digest TEXT", "field_digest INTEGER"),
+            ("field_text TEXT", "field_text TEXT NOT NULL"),
+            ("scope_kind, scope_id", "scope_id, scope_kind"),
+            (
+                "task_id TEXT NOT NULL REFERENCES narrative_extraction_tasks(id) ON DELETE CASCADE",
+                "task_id TEXT NOT NULL",
+            ),
+        ] {
+            let db = Connection::open_in_memory()?;
+            db.execute_batch(&NARRATIVE_CODEX_CONTEXT_V57_DDL.replace(original, changed))?;
+            assert!(!has_codex_context_storage(&db)?, "{changed}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn scene_ref_checkpoint_accepts_the_one_line_trigger_and_keeps_case() {

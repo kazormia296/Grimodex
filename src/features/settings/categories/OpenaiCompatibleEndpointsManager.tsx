@@ -1,5 +1,12 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
-import { Suspense, lazy, useState, useEffect, useRef } from "react";
+import {
+  Suspense,
+  lazy,
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Check, Plus, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
@@ -10,7 +17,10 @@ import {
   testAiConnection,
   listAiModels,
 } from "@/features/chat/api";
-import { handleAiKeyDestinationChanged } from "@/features/chat/aiSettingsWriteback";
+import {
+  handleAiKeyDestinationChanged,
+  showAiSettingsConflict,
+} from "@/features/chat/aiSettingsWriteback";
 import type { OpenaiCompatibleEndpoint } from "@/features/chat/types";
 import {
   makeNewEndpoint,
@@ -23,16 +33,21 @@ import { useRuntimeCapabilities } from "@/runtime/runtimeCapabilitiesContext";
 import { NIR1_LOCAL_GENERATION_UI_ENABLED } from "@/features/chat/nir1/nir1LocalGenerationAvailability";
 
 const PROVIDER = "openai-compatible" as const;
+const webKeyDestination = (baseUrl: string) => baseUrl;
 
 interface ManagerProps {
   endpoints: OpenaiCompatibleEndpoint[];
+  /** 入力中の URL と区別してキーを照会するための保存済み一覧。 */
+  savedEndpoints?: OpenaiCompatibleEndpoint[];
+  keyCheck?: number;
+  keyReset?: number;
   activeId: string | null;
   /** list / activeId が変わったら呼ぶ（呼び出し側が persist する）。 */
   onChange: (
     list: OpenaiCompatibleEndpoint[],
     activeId: string | null,
   ) => Promise<boolean>;
-  reloadSettings?: () => Promise<void>;
+  reloadSettings?: () => Promise<unknown>;
   /**
    * onChange で頼んだ保存が main に届くまで待つ。main は API キーを保存済みの
    * URL の接続先に結び付けるので、キーの保存・照会の前に待つ。
@@ -65,6 +80,9 @@ const Nir1LocalDisclosure = /* @__PURE__ */ lazy(() =>
 
 export function OpenaiCompatibleEndpointsManager({
   endpoints,
+  savedEndpoints = endpoints,
+  keyCheck,
+  keyReset,
   activeId,
   onChange,
   whenSettingsSaved,
@@ -72,9 +90,56 @@ export function OpenaiCompatibleEndpointsManager({
 }: ManagerProps) {
   const { t } = useTranslation();
   const { browserDirectAi } = useRuntimeCapabilities();
-  // endpoint.id -> キー有無 / キー入力欄 / テスト状態（ローカル UI 状態）。
-  const [keyPresent, setKeyPresent] = useState<Record<string, boolean>>({});
-  const [keyInput, setKeyInput] = useState<Record<string, string>>({});
+  // endpoint.id -> キー設定済みの origin / キー入力欄 / テスト状態。
+  const [keyOrigin, setKeyOrigin] = useState<
+    Record<string, string | undefined>
+  >({});
+  const [keyInput, setKeyInput] = useState<
+    Record<string, { baseUrl: string; value: string } | undefined>
+  >({});
+  // Electron のキー入力・照会は main と同じ origin 単位。削除と Web は URL 一致を保つ。
+  const keyDestination = browserDirectAi ? webKeyDestination : endpointOrigin;
+  const savedUrls = new Map(savedEndpoints.map((e) => [e.id, e.baseUrl]));
+  const urls = new Map<string, string>();
+  const destinations = new Map<string, string>();
+  for (const { id, baseUrl } of endpoints) {
+    const saved = savedUrls.get(id);
+    if (saved === undefined) continue;
+    if (saved === baseUrl) urls.set(id, baseUrl);
+    const destination = keyDestination(baseUrl);
+    if (
+      (browserDirectAi || destination) &&
+      destination === keyDestination(saved)
+    )
+      destinations.set(id, destination);
+  }
+  const destinationsKey = JSON.stringify([...destinations]);
+  const latest = useRef({ urls, destinations, keyInput, whenSettingsSaved });
+  useLayoutEffect(() => {
+    latest.current = { urls, destinations, keyInput, whenSettingsSaved };
+    return () => {
+      latest.current = {
+        urls: new Map(),
+        destinations: new Map(),
+        keyInput: {},
+        whenSettingsSaved,
+      };
+    };
+  });
+  useEffect(() => {
+    setKeyInput({});
+  }, [keyReset]);
+  useEffect(() => {
+    const current = latest.current.destinations;
+    setKeyInput((inputs) =>
+      Object.fromEntries(
+        Object.entries(inputs).filter(
+          ([id, input]) =>
+            input && current.get(id) === keyDestination(input.baseUrl),
+        ),
+      ),
+    );
+  }, [destinationsKey, keyCheck, keyDestination]);
   const [testState, setTestState] = useState<Record<string, EndpointTestState>>(
     {},
   );
@@ -100,45 +165,51 @@ export function OpenaiCompatibleEndpointsManager({
   // だけ IPC で問い合わせる。main はキーを接続先ごとに持つので、接続先を変えると
   // 同じ id でも有無が変わる。endpoints は label 入力などの per-keystroke で参照が
   // 変わるため、id と接続先の組を安定キー化して effect の再発火を抑える。
-  // 保存/削除の成功時はローカルで直接 keyPresent を更新する。
+  // 保存/削除の成功時はローカルで直接 keyOrigin を更新する。
   const fetchedOriginsRef = useRef<Map<string, string>>(new Map());
-  const originsKey = JSON.stringify(
-    endpoints.map((e) => [e.id, endpointOrigin(e.baseUrl)]),
-  );
-  const whenSettingsSavedRef = useRef(whenSettingsSaved);
-  whenSettingsSavedRef.current = whenSettingsSaved;
 
   useEffect(() => {
     const fetched = fetchedOriginsRef.current;
-    const targets = (JSON.parse(originsKey) as [string, string][]).filter(
-      ([id, origin]) => fetched.get(id) !== origin,
+    const targets = [...latest.current.destinations].filter(
+      ([id, url]) => fetched.get(id) !== endpointOrigin(url),
     );
     if (targets.length === 0) return;
-    for (const [id, origin] of targets) fetched.set(id, origin);
+    let cancelled = false;
     void (async () => {
       // 接続先の変更が main に保存されてから問い合わせる（保存前だと前の接続先の
       // 有無が返る）。
-      await whenSettingsSavedRef.current?.();
-      const entries = await Promise.all(
-        targets.map(
-          async ([id, origin]) =>
-            [id, origin, await hasApiKey(PROVIDER, id)] as const,
-        ),
+      await latest.current.whenSettingsSaved?.();
+      if (cancelled) return;
+      await Promise.all(
+        targets.map(async ([id, url]) => {
+          const present = await hasApiKey(PROVIDER, id);
+          if (cancelled || latest.current.destinations.get(id) !== url) return;
+          const origin = endpointOrigin(url);
+          fetched.set(id, origin);
+          setKeyOrigin((s) => ({ ...s, [id]: present ? origin : undefined }));
+        }),
       );
-      // 問い合わせの間に接続先がまた変わった id の答えは捨てる。
-      const current = entries.filter(
-        ([id, origin]) => fetchedOriginsRef.current.get(id) === origin,
-      );
-      if (current.length === 0) return;
-      setKeyPresent((s) => ({
-        ...s,
-        ...Object.fromEntries(current.map(([id, , present]) => [id, present])),
-      }));
     })();
-  }, [originsKey]);
+    return () => {
+      cancelled = true;
+    };
+  }, [destinationsKey]);
 
-  const patch = (id: string, p: Partial<OpenaiCompatibleEndpoint>): void => {
-    onChange(updateEndpoint(endpoints, id, p), activeId);
+  const clearKeyInput = (id: string) => {
+    setKeyInput((s) =>
+      s[id] === keyInput[id] ? { ...s, [id]: undefined } : s,
+    );
+  };
+
+  const patch = (id: string, p: Partial<OpenaiCompatibleEndpoint>) => {
+    if (
+      p.baseUrl !== undefined &&
+      keyInput[id] &&
+      (!destinations.has(id) ||
+        keyDestination(p.baseUrl) !== keyDestination(keyInput[id].baseUrl))
+    )
+      clearKeyInput(id);
+    return onChange(updateEndpoint(endpoints, id, p), activeId);
   };
 
   const handleAdd = (): void => {
@@ -161,9 +232,9 @@ export function OpenaiCompatibleEndpointsManager({
         toast.error(errMessage(e)),
       );
       // 消えた endpoint のローカル状態を掃除（次に同 id が来ることはないが、
-      // keyPresent を現存 endpoint のみに保つ）。
+      // keyOrigin を現存 endpoint のみに保つ）。
       fetchedOriginsRef.current.delete(id);
-      setKeyPresent((s) => {
+      setKeyOrigin((s) => {
         if (!(id in s)) return s;
         const { [id]: _omit, ...rest } = s;
         return rest;
@@ -173,37 +244,65 @@ export function OpenaiCompatibleEndpointsManager({
     }
   };
 
+  const keyDestinationMatches = (
+    id: string,
+    baseUrl: string,
+    action: "save" | "delete",
+  ) => {
+    if (latest.current.keyInput[id] !== keyInput[id]) return false;
+    if (
+      action === "save"
+        ? latest.current.destinations.get(id) === keyDestination(baseUrl)
+        : latest.current.urls.get(id) === baseUrl &&
+          (!keyInput[id] || keyInput[id].baseUrl === baseUrl)
+    )
+      return true;
+    clearKeyInput(id);
+    showAiSettingsConflict();
+    return false;
+  };
+
   const handleSaveKey = async (id: string): Promise<void> => {
-    const key = (keyInput[id] ?? "").trim();
-    if (!key) return;
+    const input = keyInput[id];
+    const key = input?.value.trim();
+    if (!input || !key) return;
     setError(id, null);
-    const endpoint = endpoints.find((e) => e.id === id);
-    if (!endpoint || !endpointOrigin(endpoint.baseUrl)) {
+    const origin = endpointOrigin(input.baseUrl);
+    if (!origin) {
+      clearKeyInput(id);
       // キーは URL の接続先に結び付けて保存するので、URL が先に要る。
       setError(id, t("settings.ai.apiKeyNeedsEndpointUrl"));
       return;
     }
     try {
       await whenSettingsSaved?.();
-      await saveApiKey(PROVIDER, key, id, endpoint.baseUrl);
-      setKeyInput((s) => ({ ...s, [id]: "" }));
+      if (!keyDestinationMatches(id, input.baseUrl, "save")) return;
+      await saveApiKey(PROVIDER, key, id, input.baseUrl);
+      clearKeyInput(id);
       // 保存成功＝キー有りが確定しているので、全件 hasApiKey を撃ち直さない。
-      setKeyPresent((s) => ({ ...s, [id]: true }));
+      if (latest.current.destinations.get(id) === keyDestination(input.baseUrl))
+        setKeyOrigin((s) => ({ ...s, [id]: origin }));
     } catch (e) {
       if (handleAiKeyDestinationChanged(e)) {
-        await reloadSettings?.();
+        clearKeyInput(id);
+        await reloadSettings?.().catch(() => undefined);
       } else {
-        // 入力値は消さずに残し（再試行可能）、失敗理由を明示する。
-        setError(id, errMessage(e));
+        toast.error(t("common.saveFailed"));
       }
     }
   };
 
-  const handleDeleteKey = async (id: string): Promise<void> => {
+  const handleDeleteKey = async ({
+    id,
+    baseUrl,
+  }: OpenaiCompatibleEndpoint): Promise<void> => {
     setError(id, null);
     try {
+      await whenSettingsSaved?.();
+      if (!keyDestinationMatches(id, baseUrl, "delete")) return;
       await deleteApiKey(PROVIDER, id);
-      setKeyPresent((s) => ({ ...s, [id]: false }));
+      if (latest.current.urls.get(id) === baseUrl)
+        setKeyOrigin((s) => ({ ...s, [id]: undefined }));
     } catch (e) {
       setError(id, errMessage(e));
     }
@@ -272,8 +371,11 @@ export function OpenaiCompatibleEndpointsManager({
       ) : (
         endpoints.map((endpoint) => {
           const isActive = (activeId ?? endpoints[0]?.id) === endpoint.id;
-          const present = keyPresent[endpoint.id] ?? false;
+          const origin = endpointOrigin(endpoint.baseUrl);
+          const present = keyOrigin[endpoint.id] === origin;
+          const destination = keyDestination(endpoint.baseUrl);
           const test = testState[endpoint.id];
+          const input = keyInput[endpoint.id];
           return (
             <div
               key={endpoint.id}
@@ -445,7 +547,7 @@ export function OpenaiCompatibleEndpointsManager({
                       </span>
                       <button
                         type="button"
-                        onClick={() => void handleDeleteKey(endpoint.id)}
+                        onClick={() => void handleDeleteKey(endpoint)}
                         className="rounded-md border border-destructive px-2 py-1 text-xs text-destructive hover:bg-destructive/10"
                       >
                         {t("settings.ai.deleteKey")}
@@ -455,13 +557,25 @@ export function OpenaiCompatibleEndpointsManager({
                     <div className="flex gap-2">
                       <input
                         type="password"
-                        value={keyInput[endpoint.id] ?? ""}
-                        onChange={(e) =>
+                        value={
+                          input && keyDestination(input.baseUrl) === destination
+                            ? input.value
+                            : ""
+                        }
+                        onChange={(e) => {
+                          if (!browserDirectAi && !origin) {
+                            setError(
+                              endpoint.id,
+                              t("settings.ai.apiKeyNeedsEndpointUrl"),
+                            );
+                            return;
+                          }
+                          const value = e.target.value;
                           setKeyInput((s) => ({
                             ...s,
-                            [endpoint.id]: e.target.value,
-                          }))
-                        }
+                            [endpoint.id]: { baseUrl: endpoint.baseUrl, value },
+                          }));
+                        }}
                         onKeyDown={(e) =>
                           e.key === "Enter" && void handleSaveKey(endpoint.id)
                         }

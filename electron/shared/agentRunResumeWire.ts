@@ -13,6 +13,7 @@ import {
   type AgentRunStartW0,
 } from "./agentRunLifecycleWire.js";
 import {
+  AGENT_RUN_CHECKPOINT_MAX_BYTES,
   AGENT_RUN_LEDGER_MAX_ENTRIES,
   AGENT_RUN_START_LIMIT_CEILINGS,
   AGENT_RUN_USER_MESSAGE_MAX_BYTES,
@@ -136,9 +137,7 @@ export type InterruptedUserMessage = InterruptedMessageRef & {
   content: string;
   mentionedSceneIds: string[];
 };
-export type AgentRunInterruptedContent = {
-  status: "found";
-} & (
+type InterruptedRequestContent = (
   | { scope: Extract<InterruptedSaveScope, "none">; userMessage: null }
   | {
       scope: Extract<InterruptedSaveScope, "user_only">;
@@ -157,6 +156,16 @@ export type AgentRunInterruptedContent = {
         stoppedAssistant: InterruptedMessageRef;
       }
   );
+
+export type AgentRunInterruptedContent = { status: "found" } & (
+  | InterruptedRequestContent
+  | {
+      next: "discard";
+      scope: "user_and_assistant";
+      userMessage: InterruptedUserMessage;
+      assistantMessage: InterruptedMessageRef & { content: string };
+    }
+);
 
 type InterruptedReadFailure = {
   status: AgentRunResumeShellResponse["status"] | "conflict" | "unavailable";
@@ -344,6 +353,13 @@ function isStatusResult(value: Record<string, unknown>): boolean {
   );
 }
 
+export function isPartialReplyText(value: unknown): value is string {
+  return (
+    isBoundedText(value, AGENT_RUN_CHECKPOINT_MAX_BYTES) &&
+    value.trim().length > 0
+  );
+}
+
 function isContentResult(value: Record<string, unknown>): boolean {
   const keys = ["status", "scope", "next", "userMessage", "assistantMessage"];
   if (value.next === "finish_replay") {
@@ -356,16 +372,22 @@ function isContentResult(value: Record<string, unknown>): boolean {
       return false;
   } else if (value.next !== "discard") return false;
 
+  const { assistantMessage, scope } = value;
+  const both = scope === "user_and_assistant";
   return (
     exactKeys(value, keys) &&
-    (value.assistantMessage === null ||
-      (value.next === "discard" &&
-        isAgentRunReadRecord(value.assistantMessage) &&
-        exactKeys(value.assistantMessage, ["id", "createdAt"]) &&
-        projectInterruptedMessageRef(value.assistantMessage) !== undefined)) &&
-    (value.scope === "none"
+    (assistantMessage === null
+      ? !both
+      : value.next === "discard" &&
+        isAgentRunReadRecord(assistantMessage) &&
+        projectInterruptedMessageRef(assistantMessage) !== undefined &&
+        (both
+          ? exactKeys(assistantMessage, ["id", "createdAt", "content"]) &&
+            isPartialReplyText(assistantMessage.content)
+          : exactKeys(assistantMessage, ["id", "createdAt"]))) &&
+    (scope === "none"
       ? value.userMessage === null
-      : value.scope === "user_only" &&
+      : (scope === "user_only" || both) &&
         isAgentRunReadRecord(value.userMessage) &&
         exactKeys(value.userMessage, [
           "id",

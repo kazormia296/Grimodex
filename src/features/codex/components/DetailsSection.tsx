@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { detailValueToPlainText } from "../detailCleanup";
 import { usePhaseStore } from "../phaseStore";
+import type { CodexEntryPhase } from "../phaseApi";
 import type {
   CodexDetailDefinition,
   DetailValueWithDefinition,
@@ -24,6 +25,7 @@ import { DetailDefinitionVersionConflictError } from "../detailOcc";
 import { PhaseVersionConflictError } from "../phaseOcc";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { PinEntryDialog } from "./PinEntryDialog";
+import { PhaseCopyNotice } from "./PhaseCopyNotice";
 import { ManageFieldsDialog } from "./ManageFieldsDialog";
 import { usePhaseOverrideSave } from "./usePhaseOverrideSave";
 import { FormFieldSkeletonList } from "@/components/ui/skeleton-patterns";
@@ -170,6 +172,11 @@ function ReferenceField(props: ReferenceFieldProps) {
   );
 }
 
+interface ResolvedDetailValue {
+  value: string | null;
+  source: Pick<CodexEntryPhase, "id" | "contextModeOverride">;
+}
+
 interface DetailFieldRowProps {
   entryId: string;
   definition: CodexDetailDefinition;
@@ -186,7 +193,7 @@ interface DetailFieldRowProps {
   /** activePhase におけるこのフィールドの上書き値（undefined = 上書きなし） */
   overrideValue?: string | null;
   /** 以前の applicable Phase から継承した解決値（undefined = Base を継承） */
-  inheritedValue?: string | null;
+  inheritedValue?: ResolvedDetailValue;
   onUpsertOverride: (definitionId: string, value: string | null) => void;
   onDeleteOverride: (definitionId: string) => void;
 }
@@ -283,11 +290,24 @@ function DetailFieldRow({
   const showOverride =
     activePhase && (hasOverride || draftPhaseId === activePhase.id);
   const hasInheritedValue = inheritedValue !== undefined;
+  const [choosing, setChoosing] = useState(false);
+  const source = inheritedValue?.source;
+  const needsChoice =
+    source?.contextModeOverride === "hidden" && source.id !== activePhase?.id;
+  useLayoutEffect(() => {
+    setChoosing(false);
+  }, [
+    activePhase?.id,
+    source?.id,
+    inheritedValue?.value,
+    needsChoice,
+    showOverride,
+  ]);
   const inheritedPlain = hasInheritedValue
-    ? detailValueToPlainText(inheritedValue)
+    ? detailValueToPlainText(inheritedValue.value)
     : "";
   const overrideSeed = hasInheritedValue
-    ? inheritedValue === null
+    ? inheritedValue.value === null
       ? null
       : inheritedPlain
     : basePlain;
@@ -301,7 +321,10 @@ function DetailFieldRow({
             <button
               type="button"
               data-testid={`detail-field-override-add-${definition.id}`}
-              onClick={() => onUpsertOverride(definition.id, overrideSeed)}
+              onClick={() => {
+                if (needsChoice) setChoosing(true);
+                else onUpsertOverride(definition.id, overrideSeed);
+              }}
               className="rounded p-0.5 text-xs text-muted-foreground hover:bg-accent"
               title={t("codex.detail.overrideForPhase", {
                 label: activePhase.label,
@@ -309,6 +332,19 @@ function DetailFieldRow({
             >
               <Layers className="h-3 w-3" />
             </button>
+          )}
+          {choosing && needsChoice && !showOverride && (
+            <PhaseCopyNotice
+              onChoose={(choice) => {
+                setChoosing(false);
+                if (choice !== "cancel") {
+                  onUpsertOverride(
+                    definition.id,
+                    choice === "copy" ? overrideSeed : "",
+                  );
+                }
+              }}
+            />
           )}
           {!previewMode && activePhase && hasOverride && (
             <button
@@ -440,7 +476,7 @@ interface DetailsSectionProps {
   /** フェーズプレビュー中の解決済み detail 値（null = プレビューでない） */
   previewDetailValues?: ReadonlyMap<string, string | null> | null;
   /** アクティブ時点の Phase-owned 解決値（Base 値は含めない） */
-  activeResolvedDetailValues?: ReadonlyMap<string, string | null> | null;
+  activeResolvedDetailValues?: ReadonlyMap<string, ResolvedDetailValue> | null;
 }
 
 export function DetailsSection(props: DetailsSectionProps) {

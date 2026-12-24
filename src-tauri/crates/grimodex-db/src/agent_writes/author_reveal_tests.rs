@@ -749,6 +749,8 @@ src-tauri/crates/grimodex-db/src/migrate.rs:@ TEXT REFERENCES tree_nodes(id) ON 
 src-tauri/crates/grimodex-db/src/migrate.rs:"@",
 src-tauri/crates/grimodex-db/src/migrate.rs:"@",
 src-tauri/crates/grimodex-db/src/migrate.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")?;
+src-tauri/crates/grimodex-db/src/migrate.rs:(!(omit_author_column && table == "events" && name == "@"))
+src-tauri/crates/grimodex-db/src/migrate/tests/codex_context.rs:.prepare("SELECT 1 FROM events WHERE id='evt' AND @ IS NULL")?
 src-tauri/crates/grimodex-db/src/project_snapshots.rs:"INSERT INTO events (id, project_id, title, @)
 src-tauri/crates/grimodex-db/src/project_snapshots.rs:"SELECT @ FROM events WHERE id = 'e1'",
 src-tauri/crates/grimodex-db/src/project_snapshots/restore_links.rs:"@",
