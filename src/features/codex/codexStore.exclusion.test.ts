@@ -40,9 +40,10 @@ import { usePhaseStore } from "./phaseStore";
 import { searchCodexEntries } from "./search";
 import { attachWrittenVersion } from "./writtenVersion";
 
-const { capture, phases } = vi.hoisted(() => ({
+const { capture, phases, rememberDeleted } = vi.hoisted(() => ({
   capture: vi.fn(),
   phases: vi.fn(),
+  rememberDeleted: vi.fn(),
 }));
 vi.mock("@/features/concurrency/externalWriteFeedRead", () => ({
   resetDeniedPolls: vi.fn(),
@@ -66,14 +67,12 @@ vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
   createOwnerStickyMemory: () => ({
     capture,
     restore: vi.fn(),
-    captured: () => [],
+    rememberDeleted,
+    captured: () => rememberDeleted.mock.calls.at(-1)?.[1] ?? [],
   }),
 }));
 vi.mock("./codexStickyKeys", () => ({
-  codexStickyKeys: (id: string) => [{ kind: "codex", id, phaseId: null }],
-}));
-vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => ({
-  readCodexPhasesForTrash: phases,
+  codexStickyKeys: phases,
 }));
 vi.mock("@/features/trash-bin/captureHooks", { spy: true });
 vi.mock("./search", () => ({ searchCodexEntries: vi.fn(async () => []) }));
@@ -178,7 +177,9 @@ beforeEach(() => {
   setHistoryDropHandler(dropped);
   setUndoConflictHandler(conflict);
   targets.mockReset();
-  capture.mockReset();
+  capture.mockReset().mockImplementation(async (_id, keys) => {
+    await keys;
+  });
   phases.mockReset().mockResolvedValue([]);
   id = crypto.randomUUID();
   db = new Map();
@@ -629,6 +630,62 @@ function capturedTrashItem() {
     deletedAt: "2026-01-01",
   };
 }
+
+it("別の窓で非表示にした段階と付箋の控えを削除時の値から作る", async () => {
+  const visiblePhase = usePhaseStore.getState().phasesByEntry[id][0];
+  const deletedPhase = {
+    ...visiblePhase,
+    contextModeOverride: "hidden",
+    version: 2,
+    detailOverrides: [{ definitionId: "fact", value: "detail" }],
+  };
+  const note = {
+    id: "note",
+    projectId: "project",
+    documentKey: { kind: "codex" as const, id, phaseId: "P" },
+    body: "memo",
+    paletteId: "paper",
+    colorSlot: 0,
+    inlineOffset: 0,
+    blockOffset: 0,
+    zIndex: 1,
+    version: 2,
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-02",
+  };
+  phases.mockResolvedValueOnce([
+    { kind: "codex", id, phaseId: visiblePhase.id },
+  ]);
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce({
+    ...receipt,
+    deletedEntry: row(),
+    deletedPhases: [deletedPhase],
+    deletedStickies: [note],
+    deletedStickiesUnreadable: true,
+  });
+  await store().remove(id);
+  expect(rememberDeleted).toHaveBeenCalledWith(id, [note], true);
+  expect(capturedTrashItem().payload).toMatchObject({
+    phases: [{ ...deletedPhase, stickies: [{ body: "memo" }] }],
+    stickiesUnreadable: true,
+  });
+});
+
+it("段階の控えを取得できない時は読み取り不可を記録する", async () => {
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce(receipt);
+  await store().remove(id);
+  expect(capturedTrashItem().payload).toHaveProperty("phasesUnreadable", true);
+  expect(capturedTrashItem().payload).not.toHaveProperty("phases");
+});
+
+it("削除の版が競合した時はゴミ箱と履歴をそのままにする", async () => {
+  vi.mocked(api.deleteCodexEntry).mockRejectedValueOnce(
+    new CodexVersionConflictError(id),
+  );
+  await store().remove(id);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+  expect(stacks()).toEqual([0, 0]);
+});
 
 it.each(["取り消し", "ゴミ箱からの復元"])(
   "一覧が公開のままでも、削除した非表示の行を控えと%sに使う",

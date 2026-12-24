@@ -1,6 +1,11 @@
 // @vitest-environment happy-dom
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
+import { renderHook } from "@testing-library/react";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { useInlineAiDiff } from "@/features/editor/inlineAi/useInlineAiDiff";
+import { useLinearEditorStore } from "@/features/editor/linearEditorStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useEditorStore } from "@/features/editor/editorStore";
@@ -22,7 +27,12 @@ const SCENE = { kind: "tree", storage: "database", id: "scene" } as const;
 const PHASE = { kind: "codex", id: "entry", phaseId: "hidden-phase" } as const;
 const invoke = vi.fn(async (command: string, _args?: unknown) => ({
   ok: true,
-  value: command === "start_post_effect_run" ? { run_id: "run" } : {},
+  value:
+    command === "start_post_effect_run"
+      ? { run_id: "run" }
+      : command === "list_annotations_for_scene"
+        ? { annotations: [] }
+        : {},
 }));
 let editor: Editor;
 let loadedKey: DocumentKey;
@@ -35,9 +45,97 @@ function showDocument(key: DocumentKey) {
   store.setEditor(editor);
 }
 
+const handlers = new Map<string, (payload: unknown) => void>();
+const added = "場面の追記".repeat(40) + "。";
+const preview = "生成した候補";
+const end = 3 + added.length;
+const advance = () => vi.advanceTimersByTimeAsync(2_500);
+
+function insert(text = added, pos = 3) {
+  editor.commands.insertContentAt(pos, text);
+}
+
 async function addText(text: string) {
-  editor.commands.insertContentAt(3, text.repeat(40) + "。");
-  await vi.advanceTimersByTimeAsync(2_500);
+  insert(text.repeat(40) + "。");
+  await advance();
+}
+
+function showPreview(target = editor) {
+  const ai = useInlineAiStore.getState();
+  const from = target === editor ? end : 1;
+  expect(
+    ai.startGeneration({
+      commandId: "continue",
+      mode: "insert",
+      originalRange: null,
+      originalText: "",
+      insertPos: from,
+      activeEditor: target,
+      abortController: new AbortController(),
+    }),
+  ).toBe(true);
+  ai.appendChunk(preview);
+  target.view.dispatch(
+    target.state.tr
+      .insertText(preview, from)
+      .setMeta("programmaticInsert", true),
+  );
+  ai.setGeneratedRange({ from, to: from + preview.length });
+  ai.finishGeneration("test");
+  expect(target.getText()).toContain(preview);
+}
+
+function withdraw(preventUpdate = true) {
+  useInlineAiStore.getState().reset();
+  editor.view.dispatch(
+    editor.state.tr
+      .delete(end, end + preview.length)
+      .setMeta("preventUpdate", preventUpdate),
+  );
+}
+
+function threshold(value: number) {
+  useSettingsStore.setState(({ cache }) => ({
+    cache: { ...cache, "ai.liveReaderThreshold": String(value) },
+  }));
+}
+
+function holdSettings() {
+  let release!: () => void;
+  invoke.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = () => resolve({ ok: true, value: {} });
+      }),
+  );
+  return () => release();
+}
+
+function settingsCalls() {
+  return invoke.mock.calls.filter(([cmd]) => cmd === "get_ai_settings");
+}
+
+async function expectWaiting() {
+  await advance();
+  expect(readerStarts()).toHaveLength(0);
+}
+
+async function expectOneRun(recent = added, accepted = false) {
+  await advance();
+  expect(readerStarts()).toHaveLength(1);
+  const { args } = readerStarts()[0][1] as { args: { scene_text: string } };
+  expect(args.scene_text).toContain(
+    `[RECENTLY_ADDED]\n${recent}\n[/RECENTLY_ADDED]`,
+  );
+  expect(args.scene_text.includes(preview)).toBe(accepted);
+  handlers.get("post_effect:done")!({
+    run_id: "run",
+    annotation_count: 0,
+    from_cache: true,
+  });
+  await advance();
+  expect(handlers.has("post_effect:done")).toBe(false);
+  expect(readerStarts()).toHaveLength(1);
 }
 
 function readerStarts() {
@@ -52,7 +150,10 @@ describe("live reader document target", () => {
     vi.stubGlobal("grimodex", {
       shell: "electron",
       invoke,
-      listen: () => () => {},
+      listen: (event: string, handler: (payload: unknown) => void) => {
+        handlers.set(event, handler);
+        return () => handlers.delete(event);
+      },
     });
     publishCurrentProjectId("test-project");
     seedWritableProject();
@@ -68,6 +169,12 @@ describe("live reader document target", () => {
 
   afterEach(() => {
     stopLiveReaderComments();
+    handlers.clear();
+    useInlineAiStore.getState().reset();
+    useSettingsStore.setState({
+      cache: useSettingsStore.getInitialState().cache,
+    });
+    useLinearEditorStore.setState(useLinearEditorStore.getInitialState());
     useEditorStore.getState().setEditor(null);
     editor.destroy();
     useAnnotationStore.setState({ liveReaderEnabled: false });
@@ -108,6 +215,184 @@ describe("live reader document target", () => {
     ]);
   });
 
+  describe("差分の決着", () => {
+    beforeEach(() => {
+      showDocument(SCENE);
+      startLiveReaderComments();
+      insert();
+    });
+
+    it("差分表示の間は、読者コメントを始めない", async () => {
+      showPreview();
+      await expectWaiting();
+    });
+
+    it("設定の読み込みを待つ間に差分表示になった時も、始めない", async () => {
+      const release = holdSettings();
+      await expectWaiting();
+      expect(settingsCalls()).toHaveLength(1);
+      showPreview();
+      release();
+      await expectWaiting();
+      withdraw();
+      await expectOneRun();
+    });
+
+    describe.each(["差分なし", "差分あり"])("%s", (kind) => {
+      it("設定の読み込みが重なっても、始まるのは 1 回", async () => {
+        const first = holdSettings();
+        const second = holdSettings();
+        await expectWaiting();
+        threshold(100);
+        await expectWaiting();
+        expect(settingsCalls()).toHaveLength(2);
+        if (kind === "差分あり") {
+          showPreview();
+          await expectWaiting();
+          withdraw();
+        }
+        first();
+        second();
+        await expectOneRun();
+      });
+    });
+
+    it("追記した文を置換して採用した時は、置き換え前の文を送らない", async () => {
+      const hook = renderHook(() => useInlineAiDiff(editor));
+      try {
+        expect(
+          hook.result.current.showProvidedText(preview, {
+            mode: "replace",
+            originalRange: { from: 3, to: end },
+          }),
+        ).toBe(true);
+        hook.result.current.accept();
+        expect(editor.getText()).toBe(`冒頭${preview}。`);
+        await advance();
+        for (const [, request] of readerStarts()) {
+          expect(request).toMatchObject({
+            args: { scene_text: expect.not.stringContaining(added) },
+          });
+        }
+        expect(readerStarts()).toHaveLength(0);
+      } finally {
+        hook.unmount();
+      }
+    });
+
+    it("差分の採用の後に、待っていた回が 1 回だけ始まる", async () => {
+      showPreview();
+      await expectWaiting();
+      for (const value of [90, 100]) {
+        threshold(value);
+        await expectWaiting();
+      }
+      useInlineAiStore.getState().reset();
+      await expectOneRun(added, true);
+    });
+
+    it("却下の後も、待っていた回が 1 回だけ始まる", async () => {
+      showPreview();
+      await expectWaiting();
+      withdraw(false);
+      await expectOneRun();
+    });
+
+    it("差分の取り下げの後は、本文にある文を送る", async () => {
+      showPreview();
+      await expectWaiting();
+      withdraw();
+      await expectOneRun();
+    });
+
+    it("取り下げと同じ処理の中の追記は、次の回の追記に数える", async () => {
+      showPreview();
+      await expectWaiting();
+      withdraw();
+      insert("続き。", end);
+      await expectOneRun(added + "続き。");
+    });
+
+    it("同じ処理の中で削除した追記は送らない", async () => {
+      showPreview();
+      await expectWaiting();
+      withdraw();
+      insert("続き。", end);
+      editor.commands.deleteRange({ from: end, to: end + 3 });
+      await expectOneRun();
+    });
+
+    it("採用せずに場面を切り替えた時は、始めない", async () => {
+      showPreview();
+      await expectWaiting();
+      withdraw();
+      useTreeStore.setState({ activeSceneId: "other" });
+      await expectWaiting();
+    });
+
+    it.each(["画面", "機能"])(
+      "採用せずに閉じた時は、始めない（%s）",
+      async (target) => {
+        showPreview();
+        await expectWaiting();
+        withdraw();
+        if (target === "画面") useEditorStore.getState().setEditor(null);
+        else useAnnotationStore.setState({ liveReaderEnabled: false });
+        await expectWaiting();
+      },
+    );
+
+    it("別の画面の差分表示の間も、読者コメントは始まる", async () => {
+      const other = new Editor({ extensions: [StarterKit] });
+      try {
+        showPreview(other);
+        await expectOneRun();
+      } finally {
+        other.destroy();
+      }
+    });
+  });
+
+  describe("リニアで切替先が未登録の時", () => {
+    beforeEach(() => {
+      loadedKey = SCENE;
+      editor.commands.setContent("<p>冒頭。</p>");
+      useLinearEditorStore.getState().registerEditor(SCENE.id, editor);
+      useLinearEditorStore.setState({
+        focusedEditor: editor,
+        focusedSceneId: SCENE.id,
+      });
+      startLiveReaderComments();
+      insert();
+    });
+
+    it("採用せずに場面を切り替えた時は、始めない", async () => {
+      showPreview();
+      await expectWaiting();
+      useTreeStore.setState({ activeSceneId: "other" });
+      withdraw();
+      await expectWaiting();
+    });
+
+    it("元の場面に移り直しても、離れた回は始めない", async () => {
+      const release = holdSettings();
+      showPreview();
+      await expectWaiting();
+      expect(settingsCalls()).toHaveLength(1);
+      withdraw();
+      await vi.advanceTimersByTimeAsync(0);
+      useTreeStore.setState({ activeSceneId: "other" });
+      useTreeStore.setState({ activeSceneId: SCENE.id });
+      const next = "次の追記".repeat(40) + "。";
+      insert(next, end);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(readerStarts()).toHaveLength(0);
+      await expectOneRun(next);
+      expect(settingsCalls()).toHaveLength(2);
+    });
+  });
+
   it("detaches and reattaches as the same editor switches scene, Codex, scene", async () => {
     showDocument(SCENE);
     startLiveReaderComments();
@@ -124,13 +409,7 @@ describe("live reader document target", () => {
   });
 
   it("stops a pending scene read when the editor is rebound to a Phase", async () => {
-    let resolveSettings!: () => void;
-    invoke.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveSettings = () => resolve({ ok: true, value: {} });
-        }),
-    );
+    const resolveSettings = holdSettings();
     showDocument(SCENE);
     startLiveReaderComments();
     await addText("場面の追記");

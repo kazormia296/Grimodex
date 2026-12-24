@@ -75,6 +75,21 @@ describe("buildThreadSignalIndex", () => {
     ).toEqual(["d3"]);
   });
 
+  it("keeps whitespace-only cluster keys as one group in the existing index", () => {
+    const index = buildThreadSignalIndex(
+      [
+        development({ developmentId: "d1" }),
+        development({ developmentId: "d2" }),
+      ],
+      { resolveClusterKey: () => " " },
+    );
+    expect(index.entries).toHaveLength(2);
+    expect(index.byClusterKey.get(" ")?.map((e) => e.developmentId)).toEqual([
+      "d1",
+      "d2",
+    ]);
+  });
+
   it("keeps major/primary developments even when centrality is primary", () => {
     const index = buildThreadSignalIndex(
       [

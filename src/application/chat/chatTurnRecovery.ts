@@ -1,6 +1,9 @@
 import { advanceActiveLifecycleTransition } from "@/application/lifecycle/lifecycleTrace";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
+import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
+import { PROTECTED_TOOLS } from "@/features/chat/agent/toolWriteAuthorization";
 import type { chatFailure } from "./chatStoreSupport";
 import { reserveChatMessageAdds } from "@/features/timelapse/captureChat";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
@@ -75,6 +78,44 @@ async function persistStoppedAgentTurn(
   }
 }
 
+// 作者停止の後に保存する道具の列。停止の判定は control.stopCause のまま、呼ぶ時点で読む。
+// 保存する列は、停止の前に完了した道具（読み取り・失敗・成功を含む。基点の保存と同じ）と、
+// 停止の後に完了した出典の道具の成功だけ。停止の後の書込みは画面の記録にだけ残す。
+export function createAuthorStopToolRecords(
+  control: Pick<TurnControl, "aborted" | "stopCause">,
+  input: {
+    // 保存の列を使ってよいか（Mastra の経路と batch 再開では使わない）。
+    savesStoppedTools: () => boolean;
+    keepsAfterStopAllowed: () => boolean;
+  },
+) {
+  const beforeStop: ToolCallRecord[] = [];
+  const afterStopSources: ToolCallRecord[] = [];
+  const isAuthorStop = (): boolean => control.stopCause === "author_stop";
+  return {
+    getAuthorStoppedTools: (): readonly ToolCallRecord[] | undefined =>
+      isAuthorStop() && input.savesStoppedTools()
+        ? [...beforeStop, ...afterStopSources]
+        : undefined,
+    keepsAfterStop: (name: string): boolean =>
+      PROTECTED_TOOLS.has(name) &&
+      isAuthorStop() &&
+      input.keepsAfterStopAllowed(),
+    // 完了した呼び出しを保存の列へ控える。画面へ入れるかは呼び手の判定に従う。
+    noteCompletion: (record: ToolCallRecord, afterStop?: boolean): void => {
+      if (afterStop === true) {
+        if (isAuthorStop() && SOURCE_CHAT_MESSAGE_TOOLS.has(record.name))
+          afterStopSources.push(record);
+        return;
+      }
+      if (!control.aborted) beforeStop.push(record);
+    },
+    // 停止の後に完了した呼び出しは、停止の後も残す書込み（afterStop）だけ画面へ入れる。
+    dropsToolCompletion: (afterStop?: boolean): boolean =>
+      control.aborted && !(afterStop === true && isAuthorStop()),
+  };
+}
+
 export function createTurnRecovery(input: {
   runtime: ChatTurnRuntime;
   turnId: string;
@@ -106,6 +147,7 @@ export function createTurnRecovery(input: {
   options?: { mentionedSceneIds?: string[] };
   assistantMessage: ChatMessage;
   getObservedResponseText: () => string;
+  getAuthorStoppedTools?: () => readonly ToolCallRecord[] | undefined;
   model: string | null | undefined;
   routeModel: string | undefined;
   isAiFeatureBlockedByPolicy: (feature: "chat") => boolean;
@@ -166,6 +208,10 @@ export function createTurnRecovery(input: {
     titleLanguage: string;
   }) => void;
   persistCompletedTurn: (input: CompletedTurn) => Promise<void>;
+  publishToolCalls: (
+    assistantMessageId: string,
+    toolCalls: ToolCallRecord[],
+  ) => void;
   persistApprovalTimedOutReply: (input: {
     assistantRow: AssistantRowReservation;
     canPersist: () => boolean;
@@ -442,6 +488,19 @@ export function createTurnRecovery(input: {
     return true;
   };
 
+  // 本文のない作者停止（batch 再開と Mastra を除く）は、画面の記録に道具があるときだけ、
+  // 保存用の道具の列に差し替える。停止の前の道具は基点と同じく残り、停止の後は出典の成功だけが加わる。
+  // 画面の記録が空か欠けるなら基点のまま。画面の記録は絞らず、再試行にも同じ保存用 metadata を渡す。
+  function metadataForPersistence(metadata: string, content?: string): string {
+    if (content) return metadata;
+    const calls = input.getAuthorStoppedTools?.();
+    if (!calls) return metadata;
+    const parsed = parseMetadataRecord(metadata);
+    if (!Array.isArray(parsed.tool_calls) || !parsed.tool_calls.length)
+      return metadata;
+    return JSON.stringify({ ...parsed, tool_calls: calls });
+  }
+
   const finalizeStoppedAgentTurnAfterTransport = async (args: {
     canFinalize: () => boolean;
     get: ChatStoreActionPorts["get"];
@@ -515,6 +574,10 @@ export function createTurnRecovery(input: {
     const latestAssistant = args
       .get()
       .messages.find((message) => message.id === args.assistantMessageId);
+    const persistedMetadata = metadataForPersistence(
+      stoppedMetadata,
+      latestAssistant?.content,
+    );
     const hasReplacement =
       Boolean(latestAssistant?.content) || args.assistantRow.reserved;
     const recoverableStoppedAssistant =
@@ -525,7 +588,7 @@ export function createTurnRecovery(input: {
             ...latestAssistant,
             sessionId,
             model: args.getModel() || null,
-            metadata: stoppedMetadata,
+            metadata: persistedMetadata,
           }
         : undefined;
     args.turnCoordinator.transition(args.sendControl, "persisting");
@@ -565,7 +628,7 @@ export function createTurnRecovery(input: {
                 latestAssistant?.content ?? "",
                 {
                   model: args.getModel() || undefined,
-                  metadata: stoppedMetadata,
+                  metadata: persistedMetadata,
                 },
               );
               // 満了の理由だけを残すときは元の返答を保つ。
@@ -633,6 +696,10 @@ export function createTurnRecovery(input: {
       }
     },
     persistAgentTurn(turn) {
+      const metadata = metadataForPersistence(
+        turn.metadata,
+        turn.lastMessage?.content,
+      );
       // Mastra の道具の記録だけで残す行は、再生成前の返答を置き換えない。
       const replacesAssistant =
         turn.lastMessage?.content ||
@@ -683,7 +750,7 @@ export function createTurnRecovery(input: {
                     model: turn.agentModel,
                     tokensIn: turn.agentTokensIn ?? undefined,
                     tokensOut: turn.agentTokensOut ?? undefined,
-                    metadata: turn.metadata,
+                    metadata,
                   },
                 );
                 if (replacesAssistant) await turn.commitAssistantReplacement();
@@ -702,7 +769,7 @@ export function createTurnRecovery(input: {
               model: turn.agentModel ?? null,
               tokensIn: turn.agentTokensIn ?? null,
               tokensOut: turn.agentTokensOut ?? null,
-              metadata: turn.metadata,
+              metadata,
             }
           : undefined;
       return persistCompletedTurn({
@@ -802,6 +869,27 @@ export function createTurnRecovery(input: {
           log("ChatStore", "agent title generation", detail);
         });
       void runtime.trackTurn(titleGeneration);
+    },
+
+    // 完了した道具の記録を、画面の assistant 行の metadata へ写す。
+    publishToolCalls(
+      assistantMessageId: string,
+      toolCalls: ToolCallRecord[],
+    ): void {
+      input.set((s) => {
+        const msgs = [...s.messages];
+        const index = msgs.findIndex(
+          (message) => message.id === assistantMessageId,
+        );
+        const assistant = index >= 0 ? msgs[index] : undefined;
+        if (assistant?.role === "assistant") {
+          msgs[index] = {
+            ...assistant,
+            metadata: JSON.stringify({ tool_calls: toolCalls }),
+          };
+        }
+        return { messages: msgs };
+      });
     },
 
     persistCompletedTurn,

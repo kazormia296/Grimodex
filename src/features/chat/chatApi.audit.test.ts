@@ -389,6 +389,35 @@ describe("chat and Agent audit contracts", () => {
     expect(failMock).not.toHaveBeenCalled();
   });
 
+  it("道を添えた回も監査の開始に失敗したら送信しない", async () => {
+    beginMock.mockRejectedValueOnce(new Error("audit unavailable"));
+    await expect(
+      sendChatMessageStream(
+        [
+          {
+            role: "system",
+            content: "<codex_entries>甲と乙は友人。</codex_entries>",
+          },
+          { role: "user", content: "質問" },
+        ],
+        undefined,
+        {
+          onTextDelta: vi.fn(),
+          onThinkingDelta: vi.fn(),
+          onDone: vi.fn(),
+          onError: vi.fn(),
+        },
+        {
+          projectId: "project-1",
+          pathId: "chat_stream_non_agent",
+          operationId: "turn-stream",
+        },
+      ),
+    ).rejects.toThrow();
+    expect(beginMock).toHaveBeenCalledOnce();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("AI audit path: chat_stream_non_agent", async () => {
     let releaseComplete: (() => void) | undefined;
     completeMock.mockImplementationOnce(() => {

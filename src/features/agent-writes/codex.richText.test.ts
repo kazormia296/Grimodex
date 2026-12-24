@@ -17,29 +17,46 @@ const {
   history,
   mockApplyUndoJournal,
   mockCanResolve,
-} = vi.hoisted(() => ({
-  history: {
+} = vi.hoisted(() => {
+  // 履歴の store の代わり。実物と同じく、再生中は積まず、同じ操作は二度積まず、
+  // 指定の段は参照で外す。残った段を records で見る。
+  const records: HistoryCommand[] = [];
+  const history = {
     isReplaying: true,
-    push: vi.fn<(command: HistoryCommand) => void>(),
-  },
-  mockApplyUndoJournal: vi.fn(),
-  mockCanResolve: vi.fn(async () => true),
-  mockInvoke: vi.fn(),
-  mockLoadEntries: vi.fn(),
-  mockGetCodexEntryVersion: vi.fn(),
-  readEntry: vi.fn(),
-  mockNotifySameRendererDocumentWrite: vi.fn(),
-  mockScheduleCodexIndex: vi.fn(),
-  mockScheduleImeExportRefresh: vi.fn(),
-  mockEntries: [
-    {
-      id: "entry-1",
-      name: "Before",
-      type: "character",
-      version: 4,
-    },
-  ],
-}));
+    records,
+    push: vi.fn((command: HistoryCommand): boolean => {
+      if (history.isReplaying) return false;
+      if (records.some((r) => r.operationId === command.operationId))
+        return false;
+      records.push(command);
+      return true;
+    }),
+    discard: vi.fn((command: HistoryCommand): void => {
+      const index = records.lastIndexOf(command);
+      if (index >= 0) records.splice(index, 1);
+    }),
+  };
+  return {
+    history,
+    mockApplyUndoJournal: vi.fn(),
+    mockCanResolve: vi.fn(async () => true),
+    mockInvoke: vi.fn(),
+    mockLoadEntries: vi.fn(),
+    mockGetCodexEntryVersion: vi.fn(),
+    readEntry: vi.fn(),
+    mockNotifySameRendererDocumentWrite: vi.fn(),
+    mockScheduleCodexIndex: vi.fn(),
+    mockScheduleImeExportRefresh: vi.fn(),
+    mockEntries: [
+      {
+        id: "entry-1",
+        name: "Before",
+        type: "character",
+        version: 4,
+      },
+    ],
+  };
+});
 
 vi.mock("i18next", () => ({ default: { t: (key: string) => key } }));
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
@@ -63,6 +80,8 @@ vi.mock("@/features/codex/codexStore", () => ({
 vi.mock("@/store/globalHistoryStore", () => ({
   useGlobalHistoryStore: {
     getState: () => history,
+    // 版の覚えは履歴が空になった時の掃除を購読する（この試験では発火させない）。
+    subscribe: () => () => undefined,
   },
 }));
 vi.mock("@/features/attribution/aiAuthorship", () => ({
@@ -226,6 +245,8 @@ describe("agentUpdateCodexEntry document notification", () => {
     beforeEach(() => {
       history.isReplaying = false;
       history.push.mockClear();
+      history.discard.mockClear();
+      history.records.splice(0);
       readEntry.mockReset().mockResolvedValue(row);
       mockInvoke.mockResolvedValue({
         entityId: "created",
@@ -264,7 +285,10 @@ describe("agentUpdateCodexEntry document notification", () => {
       async (missing) => {
         readEntry.mockResolvedValueOnce(missing);
         await expect(create()).resolves.toStrictEqual(ack);
-        expect(history.push).not.toHaveBeenCalled();
+        // 書込みの応答の直後に積み、行が無いと分かったら、その段だけを外す。
+        expect(history.push).toHaveBeenCalledTimes(1);
+        expect(history.discard).toHaveBeenCalledTimes(1);
+        expect(history.records).toEqual([]);
       },
     );
 
@@ -337,7 +361,12 @@ describe("agentUpdateCodexEntry document notification", () => {
         );
         expect(mockLoadEntries).toHaveBeenCalledOnce();
         expect(readEntry).toHaveBeenCalledTimes(when === "invoke" ? 0 : 1);
-        expect(history.push).not.toHaveBeenCalled();
+        // invoke の後に作品が変わった時は積まない。読みの後なら積んでから外すので、残る段は無い。
+        expect(history.push).toHaveBeenCalledTimes(when === "invoke" ? 0 : 1);
+        expect(history.discard).toHaveBeenCalledTimes(
+          when === "invoke" ? 0 : 1,
+        );
+        expect(history.records).toEqual([]);
       },
     );
   });
@@ -380,6 +409,7 @@ describe("Native Codex write projection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     history.isReplaying = false;
+    history.records.splice(0);
     setCurrentWorkspaceIdentity({ path: "/fixture", openRevision: 3 });
   });
 

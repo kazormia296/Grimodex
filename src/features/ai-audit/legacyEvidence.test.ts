@@ -853,6 +853,39 @@ describe("legacy AI evidence collection", () => {
     );
   });
 
+  it("場面の控えは未配置ビートを空配列とみなして選択し書き出す", async () => {
+    const aiText = {
+      type: "text",
+      text: "AI",
+      marks: [{ type: "authorship", attrs: { source: "ai" } }],
+    };
+    const aiBody = JSON.stringify({ type: "doc", content: [aiText] });
+    const exportTrash = async (beats: string) => {
+      const collection = await loadLegacyEvidence("project-1", {
+        querySource: querySource({
+          trash_items: ["{}", aiBody].map((body, index) => ({
+            scopeProjectId: "project-1",
+            row: {
+              id: `scene-${index}`,
+              kind: "structure-item",
+              subKind: "scene",
+              payload: JSON.stringify({ body, beats }),
+            },
+          })),
+        }),
+        assertWorkspaceUnchanged: () => undefined,
+      });
+      return collection.artifacts.find((a) => a.sourceTable === "trash_items")!;
+    };
+    const baseline = await exportTrash("[]");
+    expect(artifactRows(baseline.jsonl).map((r) => r.payload)).toEqual([
+      JSON.stringify({ body: aiBody, beats: "[]" }),
+    ]);
+    const aiBeats = JSON.stringify([{ content: [aiText] }]);
+    expect(await exportTrash(aiBeats)).toEqual(baseline);
+    expect(await exportTrash("not-json")).toEqual(baseline);
+  });
+
   it("leaves the Editor stickies kept with a trashed item out of the export", async () => {
     const aiPm = JSON.stringify({
       type: "doc",
@@ -929,7 +962,10 @@ describe("legacy AI evidence collection", () => {
               id: "codex-unreadable",
               kind: "structure-item",
               subKind: "codex-entry",
-              payload: payloadFor({ phasesUnreadable: true }),
+              payload: payloadFor({
+                phasesUnreadable: true,
+                stickiesUnreadable: true,
+              }),
             },
           },
         ],
@@ -1119,6 +1155,25 @@ describe("legacy AI evidence collection", () => {
         "independent-change-events-hash-chain-not-the-forward-ai-audit-chain",
       ]),
     });
+  });
+
+  it("校閲の完了行の入力鍵が null ならそのまま出力する", async () => {
+    const row = {
+      id: "run",
+      projectId: "p",
+      status: "completed",
+      inputHash: null,
+    };
+    const { artifacts } = await loadLegacyEvidence("p", {
+      querySource: querySource({
+        post_effect_runs: [{ scopeProjectId: "p", row }],
+      }),
+      assertWorkspaceUnchanged: () => undefined,
+    });
+    const runs = artifacts.find(
+      ({ sourceTable }) => sourceTable === "post_effect_runs",
+    );
+    expect(artifactRows(runs!.jsonl)).toMatchObject([row]);
   });
 
   it("fails closed if a query returns a row scoped to another project", async () => {
