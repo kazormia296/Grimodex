@@ -11,6 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import * as planner from "./context/prepareTurn";
+import * as sessionAuthority from "@/application/chat/chatSessionAuthority";
+import * as aiSettings from "./store";
+import { ollamaContextLengthSettingKey } from "./types";
 import { CodexContextReadError } from "./context/codexContextReadError";
 import * as paths from "./relationPath/checkRelationPathForChat";
 import type { ChatRelationPathAttachment } from "./relationPath/relationPathAttachment";
@@ -273,6 +276,7 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       sessionId: "s1",
     },
   };
+  const other = { ...path, id: "other", shownText: "丙と丁は仲間。" };
   const ok = { ...path, kind: "ok", lang: "ja" } as const;
   const original = useChatStore.getInitialState();
   const accepted = vi.fn();
@@ -480,6 +484,129 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
     },
   );
   if (transport === "http") {
+    const stream = () =>
+      setup().mockImplementation(async (_, __, callbacks) => {
+        callbacks.onDone({ stopReason: "stopped" });
+        return () => {};
+      });
+    function limitOnce(send: ReturnType<typeof vi.fn>) {
+      send.mockImplementationOnce(async (_, __, callbacks) => {
+        callbacks.onError("429");
+        return () => {};
+      });
+      vi.useFakeTimers();
+    }
+    function expectPlain(call: unknown[], text = A) {
+      const request = JSON.stringify(call[0]);
+      expect(request).toContain(text);
+      expect(request).not.toContain(path.shownText);
+      expect(request).not.toContain(other.shownText);
+    }
+    it.each(["取り消し", "入れ替え", "同じ内容を再選択"])(
+      "準備前の待ちで%s：本文だけを送る",
+      async (operation) => {
+        const send = stream();
+        const store = attachments.getState();
+        store.offer(path);
+        const pending = gate();
+        const again = { ...path, id: "again" };
+        let waitForSend;
+        if (operation === "取り消し") {
+          vi.spyOn(sessionAuthority, "hasPendingSessionMutations")
+            .mockReturnValueOnce(true);
+          waitForSend = vi
+            .spyOn(sessionAuthority, "getSessionMutationTail")
+            .mockReturnValueOnce(pending.promise);
+        } else if (operation === "入れ替え") {
+          vi.spyOn(runtime, "hasPendingCompletedTurnPersistence")
+            .mockReturnValueOnce(true);
+          waitForSend = vi
+            .spyOn(runtime, "retryPendingCompletedTurns")
+            .mockReturnValueOnce(pending.promise);
+        } else {
+          const model = "qwen2.5:latest";
+          useAiSettingsStore.setState({
+            settings: {
+              ...DEFAULT_AI_SETTINGS,
+              provider: "ollama",
+              model,
+              ollamaContextLengths: {
+                [ollamaContextLengthSettingKey(
+                  DEFAULT_AI_SETTINGS.ollamaEndpoint,
+                  model,
+                )]: 8192,
+              },
+            },
+          });
+          waitForSend = vi
+            .spyOn(aiSettings, "refreshDynamicCapsForProvider")
+            .mockReturnValueOnce(
+              pending.promise.then(() => [{ id: model, name: model }]),
+            );
+        }
+        const sending = original.sendMessage(A, undefined, { relationPath: path });
+        expect(waitForSend).toHaveBeenCalledOnce();
+        expect(attachments.getState().preparingId).toBeNull();
+        if (operation === "取り消し") store.remove(path.id);
+        else store.offer(other);
+        if (operation === "同じ内容を再選択") store.offer(again);
+        pending.release();
+        await sending;
+        expect(send, state().error ?? undefined).toHaveBeenCalledOnce();
+        expectPlain(send.mock.calls[0]);
+        expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+        expect(attachments.getState()).toMatchObject({
+          attachment:
+            operation === "取り消し"
+              ? null
+              : operation === "入れ替え"
+                ? other
+                : again,
+          notices: operation === "取り消し" ? [] : [6],
+          outcome: null,
+        });
+      },
+    );
+    it("受付済みの道を指定した新しい送信には本文だけを載せる", async () => {
+      const send = stream();
+      const options = { relationPath: path };
+      attachments.getState().offer(path);
+      await original.sendMessage(A, undefined, options);
+      expect(attachments.getState().acceptedId).toBe(path.id);
+      await original.sendMessage(B, undefined, options);
+      expect(send).toHaveBeenCalledTimes(2);
+      expectPlain(send.mock.calls[1], B);
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+    });
+    it("初回の準備前に外した道を再送に載せない", async () => {
+      const send = stream();
+      const store = attachments.getState();
+      store.offer(path);
+      store.remove(path.id);
+      limitOnce(send);
+      await original.sendMessage(A, undefined, { relationPath: path });
+      await advance();
+      expect(send).toHaveBeenCalledTimes(2);
+      expectPlain(send.mock.calls[1]);
+      expectPlain(send.mock.calls[0]);
+      expect(attachments.getState().notices).toEqual([]);
+    });
+    it("道を指定しない送信では選択と知らせに触れない", async () => {
+      const send = stream();
+      attachments.getState().offer(path);
+      attachments.getState().offer(other);
+      const before = attachments.getState();
+      await original.sendMessage(A);
+      expect(send).toHaveBeenCalledOnce();
+      expectPlain(send.mock.calls[0]);
+      expect(send.mock.calls[0][0]).toEqual([
+        { role: "system", content: "system" },
+        ...history.map(({ role, content }) => ({ role, content })),
+        { role: "user", content: A },
+      ]);
+      expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+      expect(attachments.getState()).toBe(before);
+    });
     it("Codex では今の場面で通っても最新の Phase が不明なら道を送らない", async () => {
       const send = setup().mockReset();
       readPath();

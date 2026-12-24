@@ -11,6 +11,7 @@ import { useChatStore } from "@/features/chat/chatStore";
 import * as chatApi from "@/features/chat/chatApi";
 import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
 import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
+import { useRelationPathAttachmentStore as attachments } from "@/features/chat/relationPath/relationPathAttachmentStore";
 import * as planner from "@/features/chat/context/prepareTurn";
 import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
@@ -617,11 +618,13 @@ describe("Mastra の道具だけの返答の保存", () => {
         refreshContextLayers:
           useChatStore.getInitialState().refreshContextLayers,
       });
-      const send = () =>
-        useChatStore.getState().sendMessage("test", undefined, {
+      const send = () => {
+        attachments.getState().offer(relationPath);
+        return useChatStore.getState().sendMessage("test", undefined, {
           relationPath,
           _onAccepted: accepted,
         });
+      };
       try {
         await send();
         expect(verify).toHaveBeenCalledOnce();
@@ -651,6 +654,7 @@ describe("Mastra の道具だけの返答の保存", () => {
           JSON.stringify(vi.mocked(chatApi.addMessage).mock.calls),
         ).not.toMatch(/甲と乙|entry-a/);
       } finally {
+        attachments.setState(attachments.getInitialState(), true);
         useChatStore.setState({ chatScope: prev });
       }
     },

@@ -672,6 +672,7 @@ describe("最初の送信に採択された Codex の露出", () => {
       shownDecisions: [],
     };
     const args = { workspaceIdentity, relationPath: path };
+    const pathSend = { preparedId: path.id };
     const check = () => vi.mocked(paths.checkRelationPathForChat);
     beforeEach(() => {
       setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
@@ -681,6 +682,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         lang: "ja",
       });
       attachments.getState().offer(path);
+      attachments.getState().begin(path.id);
     });
     afterEach(() => {
       attachments.setState(attachments.getInitialState(), true);
@@ -711,6 +713,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         const scope = { chatScope, activeSceneId, scopeAnchorId };
         const relationPath = { ...path, target: { ...target, ...scope } };
         attachments.getState().offer(relationPath);
+        attachments.getState().begin(relationPath.id);
         let release!: () => void;
         const gate = new Promise<void>((resolve) => {
           release = resolve;
@@ -751,6 +754,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         const scope = { chatScope, activeSceneId, scopeAnchorId: null };
         const relationPath = { ...path, target: { ...target, ...scope } };
         attachments.getState().offer(relationPath);
+        attachments.getState().begin(relationPath.id);
         usePhaseStore.setState({ projectResolutionModeMissing: true });
         let release!: () => void;
         const gate = new Promise<void>((resolve) => {
@@ -798,6 +802,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           shownText: "犬と猫は仲間。",
         };
         attachments.getState().offer(relationPath);
+        attachments.getState().begin(relationPath.id);
         for (const deliveryMode of ["plain", "cache"] as const) {
           m.enabled = deliveryMode === "cache";
           check().mockResolvedValue({
@@ -843,6 +848,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           prepare({
             workspaceIdentity,
             sessionId: "other",
+            pathSend,
             relationPath: { ...path, resend },
           }),
         ).rejects.toThrow(RelationPathSendError);
@@ -856,14 +862,16 @@ describe("最初の送信に採択された Codex の露出", () => {
       await prepare({ ...args, sessionId: "created" });
       state.accept(path.id);
       state.finish(path.id);
-      const retry = { ...args, relationPath: { ...path, resend: true } };
-      await expect(prepare({ ...args, sessionId: "created" })).rejects.toThrow(
-        RelationPathSendError,
-      );
+      const retry = { ...args, pathSend, relationPath: { ...path, resend: true } };
       await expect(prepare({ ...retry, sessionId: "other" })).rejects.toThrow(
         RelationPathSendError,
       );
       await prepare({ ...retry, sessionId: "created" });
+      state.offer(path);
+      state.begin(path.id);
+      await expect(prepare({ ...args, sessionId: "created" })).rejects.toThrow(
+        RelationPathSendError,
+      );
       expect(check()).toHaveBeenCalledTimes(2);
     });
     it("再送で道を載せない時は、確認の後の時点で文脈を作り直し、確認の間に AI から外れた項目を含めない", async () => {
@@ -878,6 +886,7 @@ describe("最初の送信に採択された Codex の露出", () => {
       const result = await prepare({
         workspaceIdentity,
         relationPath,
+        pathSend,
         effectiveSceneId: scene.id,
       });
       const text = [
@@ -1007,25 +1016,40 @@ describe("最初の送信に採択された Codex の露出", () => {
         ),
       ).toThrow(ContextWindowExceededError);
     });
+    function prepareExcluded(transport: "public-web" | "app-server" | "auto") {
+      const web = transport === "public-web";
+      return prepare({
+        ...args,
+        privacy: web ? "public-web" : "private",
+        route: web
+          ? null
+          : resolveChatTurnRoute({
+              surface: "chat",
+              activeSettings: {
+                ...DEFAULT_AI_SETTINGS,
+                provider: "cli",
+                cli: { kind: "codex", codexTransport: transport },
+              },
+              taskEffort: "medium",
+            }),
+      });
+    }
+    it.each(["public-web", "app-server"] as const)(
+      "準備していない道には %s の知らせを出さない",
+      async (transport) => {
+        attachments.getState().finish(path.id);
+        await prepareExcluded(transport);
+        expect(attachments.getState()).toMatchObject({
+          notices: [],
+          outcome: null,
+        });
+      },
+    );
     it.each(["public-web", "app-server", "auto"] as const)(
       "%s には添えず受付でも残す",
       async (transport) => {
         const web = transport === "public-web";
-        const result = await prepare({
-          ...args,
-          privacy: web ? "public-web" : "private",
-          route: web
-            ? null
-            : resolveChatTurnRoute({
-                surface: "chat",
-                activeSettings: {
-                  ...DEFAULT_AI_SETTINGS,
-                  provider: "cli",
-                  cli: { kind: "codex", codexTransport: transport },
-                },
-                taskEffort: "medium",
-              }),
-        });
+        const result = await prepareExcluded(transport);
         expect(JSON.stringify(result)).not.toContain(path.shownText);
         expect(check()).not.toHaveBeenCalled();
         attachments.getState().accept(path.id);

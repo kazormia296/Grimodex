@@ -1879,9 +1879,11 @@ async function prepareWithRelationPath(
 }
 
 export const chatContextPreparationComposition: ChatContextPreparationPort = {
-  beginRelationPathSend(id) {
+  beginRelationPathSend(id, initial) {
     const state = useRelationPathAttachmentStore.getState();
     state.begin(id);
+    if (initial && useRelationPathAttachmentStore.getState().preparingId === id)
+      initial.preparedId = id;
     return {
       bindCreatedSession: (sessionId) =>
         state.bindCreatedSession(id, sessionId),
@@ -1893,12 +1895,17 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
   prepare(input, snapshot) {
     const captured = resolveCapturedSnapshot(input, snapshot);
     if (input.purpose === "send" && input.relationPath) {
+      const { id, resend } = input.relationPath;
+      const preparedId = resend
+        ? input.pathSend?.preparedId
+        : useRelationPathAttachmentStore.getState().preparingId;
+      if (preparedId !== id) return prepareCaptured(input, captured);
       const web = captured.kind === "public-web";
       if (!web && input.route?.transport !== "codex-app-server")
         return prepareWithRelationPath(input, captured);
       useRelationPathAttachmentStore
         .getState()
-        .record(input.relationPath.id, web ? "webSearch" : "codexTransport");
+        .record(id, web ? "webSearch" : "codexTransport");
     }
     return prepareCaptured(input, captured);
   },

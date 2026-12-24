@@ -181,6 +181,8 @@ function withRelationPathPreparation(
   return (content, instruction, options) => {
     const path = options?.relationPath;
     if (!path) return send(content, instruction, options);
+    // 初回だけ記録を作り、準備の前に作る seed と再送の札で共有する。
+    const initial = (options._rateLimitRetry ?? 0) >= 1 ? undefined : {};
     let preparation: ReturnType<typeof beginRelationPathSend>;
     const finish = () => {
       preparation?.finish();
@@ -191,13 +193,14 @@ function withRelationPathPreparation(
       instruction,
       {
         ...options,
+        _pathSend: initial ?? options._pathSend,
         _onAccepted: () => {
           preparation?.accept();
           finish();
           options._onAccepted?.();
         },
       },
-      () => (preparation = beginRelationPathSend(path.id)),
+      () => (preparation = beginRelationPathSend(path.id, initial)),
     ).finally(finish);
   };
 }

@@ -15,6 +15,10 @@ import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRout
 
 export type ChatContextPrivacy = "private" | "public-web";
 
+export interface PathSendState {
+  preparedId?: string;
+}
+
 export interface ChatContextThreadFocus {
   threadId: string;
   title: string;
@@ -27,6 +31,7 @@ export interface ChatContextThreadFocus {
 export interface ChatContextPreparationInput {
   requestId: string;
   relationPath?: ChatRelationPathAttachment;
+  pathSend?: PathSendState;
   purpose: ContextPlanningPurpose;
   privacy: ChatContextPrivacy;
   projectId: string;
@@ -112,7 +117,7 @@ export interface PreparedChatContext {
 }
 
 export interface ChatContextPreparationPort {
-  beginRelationPathSend?(id: string): {
+  beginRelationPathSend?(id: string, initial?: PathSendState): {
     bindCreatedSession(sessionId: string): void;
     accept(): void;
     finish(): void;
@@ -153,8 +158,8 @@ function chatContextPreparation(): ChatContextPreparationPort {
   return registeredChatContextPreparation;
 }
 
-export function beginRelationPathSend(id: string) {
-  return chatContextPreparation().beginRelationPathSend?.(id);
+export function beginRelationPathSend(id: string, initial?: PathSendState) {
+  return chatContextPreparation().beginRelationPathSend?.(id, initial);
 }
 
 function immutableSnapshot<T>(value: T): T {
