@@ -30,6 +30,200 @@ struct SnippetResult {
     updated_at: String,
 }
 
+fn is_stored_html(raw: &str) -> bool {
+    let Some((name, _)) = raw.split_once([' ', '\t', '\r', '\n', '\x0c', '/', '>']) else {
+        return false;
+    };
+    matches!(
+        name,
+        "<p" | "<h1"
+            | "<h2"
+            | "<h3"
+            | "<h4"
+            | "<h5"
+            | "<h6"
+            | "<blockquote"
+            | "<ul"
+            | "<ol"
+            | "<pre"
+            | "<table"
+            | "<div"
+            | "<hr"
+    )
+}
+
+// storedBodyText.ts の htmlText と同じ区切り。実体参照は一度だけ読む。
+fn reference(after_amp: &str) -> Option<(char, &str)> {
+    let length = after_amp.bytes().take(13).position(|b| b == b';')?;
+    let value = match &after_amp[..length] {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        numeric => {
+            let digits = numeric.strip_prefix('#')?;
+            let (digits, radix) = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (digits, 10),
+            };
+            if digits.len() > 10 || digits.starts_with('+') {
+                return None;
+            }
+            let code = u64::from_str_radix(digits, radix).ok()?;
+            u32::try_from(code)
+                .ok()
+                .and_then(char::from_u32)
+                .filter(|&c| c != '\0')
+                .unwrap_or(char::REPLACEMENT_CHARACTER)
+        }
+    };
+    Some((value, &after_amp[length + 1..]))
+}
+
+fn tag_end(raw: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, b) in raw.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_mention(tag: &str) -> bool {
+    let mut parts = tag.split('"');
+    while let (Some(attrs), Some(value)) = (parts.next(), parts.next()) {
+        if value == "mention"
+            && attrs
+                .trim_end()
+                .strip_suffix('=')
+                .and_then(|s| s.split_ascii_whitespace().next_back())
+                == Some("data-type")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn snippet_html_text(mut raw: &str) -> String {
+    let mut text = String::new();
+    let mut mention_depth = 0usize;
+    let mut skip_until = None;
+    while !raw.is_empty() {
+        let visible = mention_depth == 0 && skip_until.is_none();
+        if let Some(after_amp) = raw.strip_prefix('&') {
+            if visible {
+                if let Some((ch, rest)) = reference(after_amp) {
+                    text.push(ch);
+                    raw = rest;
+                    continue;
+                }
+                text.push('&');
+            }
+            raw = after_amp;
+            continue;
+        }
+        if !raw.starts_with('<') {
+            let n = raw.find(['<', '&']).unwrap_or(raw.len());
+            if visible {
+                text.push_str(&raw[..n]);
+            }
+            raw = &raw[n..];
+            continue;
+        }
+        if raw.starts_with("<!--") {
+            let Some((_, rest)) = raw[2..].split_once("-->") else {
+                break;
+            };
+            raw = rest;
+            continue;
+        }
+        raw = &raw[1..];
+        let closing = raw.starts_with('/');
+        if !closing
+            && !raw.starts_with(['!', '?'])
+            && !raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        {
+            if visible {
+                text.push('<');
+            }
+            continue;
+        }
+        let Some(end) = tag_end(raw) else { break };
+        let tag = &raw[..end];
+        raw = &raw[end + 1..];
+        let name = tag
+            .trim_start_matches('/')
+            .split([' ', '\t', '\r', '\n', '\x0c', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let name = name.as_str();
+        let block_end = closing
+            && matches!(
+                name,
+                "p" | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "li"
+                    | "blockquote"
+                    | "div"
+                    | "pre"
+                    | "tr"
+                    | "td"
+                    | "th"
+            );
+        if let Some(until) = skip_until {
+            if !closing {
+                continue;
+            }
+            if until == "ruby" {
+                if !matches!(name, "rt" | "rp" | "ruby") && !block_end {
+                    continue;
+                }
+            } else if name != until {
+                continue;
+            }
+            skip_until = None;
+        }
+        if mention_depth > 0 {
+            if name == "span" {
+                if closing {
+                    mention_depth -= 1;
+                } else {
+                    mention_depth += 1;
+                }
+            }
+            continue;
+        }
+        let scene_break = !closing && name == "div" && tag.contains("scene-break");
+        if !closing {
+            match name {
+                "span" if is_mention(tag) => mention_depth = 1,
+                "rt" | "rp" => skip_until = Some("ruby"),
+                "script" => skip_until = Some("script"),
+                "style" => skip_until = Some("style"),
+                "div" if scene_break => skip_until = Some("div"),
+                "br" => text.push('\n'),
+                _ => {}
+            }
+        }
+        if (block_end || scene_break || (!closing && name == "hr")) && !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
 pub async fn list_snippets(
     server: &GrimodexServer,
     params: ListSnippetsParams,
@@ -48,6 +242,8 @@ pub async fn list_snippets(
         .map(|s| {
             let content = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s.content) {
                 prosemirror_to_markdown(&v)
+            } else if is_stored_html(&s.content) {
+                snippet_html_text(&s.content)
             } else {
                 s.content
             };
@@ -200,6 +396,120 @@ mod tests {
             "snippet-mcp-session".to_string(),
             policy,
         )
+    }
+
+    #[tokio::test]
+    async fn list_snippets_reads_html_like_preview_text() {
+        let server = make_writable_server();
+        let cases = [
+            ("<h2>見出し</h2><p>本文</p>", "見出し\n本文\n"),
+            ("<ul><li><p>一</p></li><li><p>二</p></li></ul>", "一\n二\n"),
+            ("<p>a<br><br>b</p>", "a\n\nb\n"),
+            ("<p>a</p><hr><p>b</p>", "a\nb\n"),
+            ("<p><ruby>a<rt>b</p><p>c</p>", "a\nc\n"),
+            (
+                r#"<p>a</p><div class="scene-break">* * *</div><p>b</p>"#,
+                "a\nb\n",
+            ),
+            ("<p>a<!-- x > y -->b</p>", "ab\n"),
+            (
+                "<p>A &amp; B &lt;tag&gt; &quot;q&quot; &#39;s&#39; &apos;t&apos;</p>",
+                "A & B <tag> \"q\" 's' 't'\n",
+            ),
+            ("<p>&nbsp;x&#160;y&#xA0;z</p>", "\u{a0}x\u{a0}y\u{a0}z\n"),
+            ("<p>&#12354;&#x3042;&#X3042;&#128512;</p>", "あああ😀\n"),
+            ("<p>&amp;lt; &amp;amp; &amp;#65;</p>", "&lt; &amp; &#65;\n"),
+            (
+                "<p>&#0;&#x110000;&#xD800;&#99999999999;</p>",
+                "���&#99999999999;\n",
+            ),
+            (
+                "<p>&copy; &unknown; &amp &; &#; &#x; &#xZZ; & &</p>",
+                "&copy; &unknown; &amp &; &#; &#x; &#xZZ; & &\n",
+            ),
+            ("<p>前<span data-label=\"旧>名", "前"),
+            ("<p>前<span data-type=\"mention\">@旧名", "前"),
+            ("<prefix>平文", "<prefix>平文"),
+            (" <p>平文</p>", " <p>平文</p>"),
+        ];
+        for (id, (body, _)) in cases.iter().enumerate() {
+            server.conn.lock().unwrap().execute(
+                "INSERT INTO snippets (id, project_id, title, content) VALUES (?1, 'p1', '題', ?2)",
+                [id.to_string().as_str(), body],
+            ).unwrap();
+        }
+        let result = list_snippets(
+            &server,
+            ListSnippetsParams {
+                tag: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rows = write_result_body(result);
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), cases.len());
+        for row in rows {
+            let id = row["id"].as_str().unwrap().parse::<usize>().unwrap();
+            assert_eq!(row["content"], cases[id].1, "{}", cases[id].0);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_snippets_reads_html_without_mentions_and_keeps_saved_content() {
+        let server = make_writable_server();
+        let html = concat!(
+            r#"<p>@手書き<span data-label="旧>名" data-type="mention" data-id="v"><span>内</span>@旧名</span>"#,
+            r#"<span data-kind="scene" data-type="mention" data-id="s">@場面</span>"#,
+            r#"<span data-codex-semantic-link="" data-codex-entry-label="秘名">散文</span>"#,
+            r#"<span data-entry-id="h" data-role="mentioned">@人物</span></p>"#,
+            r#"<p>前<span data-type="mention" data-id="h">@秘名</sp"#,
+        );
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"},{"type":"mention","attrs":{"id":"v","label":"旧名"}}]}]}"#;
+        let plain = "@手書き <span data-type=\"mention\">文字</span>";
+        for (id, body) in [("html", html), ("doc", doc), ("plain", plain)] {
+            server.conn.lock().unwrap().execute(
+                "INSERT INTO snippets (id, project_id, title, content) VALUES (?1, 'p1', '題', ?2)",
+                [id, body],
+            ).unwrap();
+        }
+        let result = list_snippets(
+            &server,
+            ListSnippetsParams {
+                tag: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rows = write_result_body(result);
+        let content = |id: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(content("plain"), plain);
+        assert_eq!(
+            content("doc"),
+            prosemirror_to_markdown(&serde_json::from_str(doc).unwrap())
+        );
+        assert_eq!(content("html"), "@手書き散文@人物\n前");
+        let saved: String = server
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT content FROM snippets WHERE id = 'html'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, html);
     }
 
     #[tokio::test]
