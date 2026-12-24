@@ -1099,23 +1099,24 @@ function externalFileParentId(
     : (folderIds.get(parentRel) ?? mountFolderId);
 }
 
-function canArchiveFromScan(
+function scanAllowsCleanup(
   rootId: string,
   nodes: Awaited<ReturnType<typeof listAllNodes>>,
   paths: ReadonlySet<string>,
+  scope: "active" | "all",
 ): boolean {
-  let active = 0;
+  let total = 0;
   let unseen = 0;
   for (const node of nodes) {
     if (node.nodeType !== "scene" || !node.sourceUri) continue;
     const source = parseSourceUri(node.sourceUri);
     if (source?.rootId !== rootId || source.relPath === ".mount") continue;
     if (paths.size === 0) return false;
-    if (node.archivedAt) continue;
-    active++;
+    if (scope === "active" && node.archivedAt) continue;
+    total++;
     if (!paths.has(source.relPath)) unseen++;
   }
-  return unseen < 2 || unseen * 2 < active;
+  return unseen < 2 || unseen * 2 < total;
 }
 
 async function confirmedAbsent(
@@ -1140,6 +1141,58 @@ async function confirmedAbsent(
     return false;
   } catch (error) {
     return absent(error);
+  }
+}
+
+// 完全一致を先に確保し、表記をそろえて一対一になるパスだけを本文比較より先に結ぶ。
+async function reconcilePathSpellings(
+  rootId: string,
+  nodes: Awaited<ReturnType<typeof listAllNodes>>,
+  nodeType: "scene" | "folder",
+  paths: ReadonlySet<string>,
+  isCurrent: MountAuthorityGuard,
+): Promise<void> {
+  const prefix = rootPrefix(rootId);
+  const keyOf = (path: string) => path.normalize("NFC").toLowerCase();
+  const exact = new Set([".mount"]);
+  const candidates = new Map<string, number | null>();
+  for (const [index, node] of nodes.entries()) {
+    if (node.nodeType !== nodeType || !node.sourceUri?.startsWith(prefix))
+      continue;
+    const path = node.sourceUri.slice(prefix.length);
+    if (path === ".mount") continue;
+    if (paths.has(path)) {
+      exact.add(path);
+      continue;
+    }
+    const key = keyOf(path);
+    candidates.set(key, candidates.has(key) ? null : index);
+  }
+  if (!candidates.size) return;
+  const matches = new Map<number, string | null>();
+  for (const path of paths) {
+    if (exact.has(path)) continue;
+    const index = candidates.get(keyOf(path));
+    if (index == null) continue;
+    matches.set(index, matches.has(index) ? null : path);
+  }
+  for (const [index, path] of matches) {
+    if (!path) continue;
+    const node = nodes[index];
+    const name = basename(path);
+    const patch = {
+      sourceUri: buildSourceUri(rootId, path),
+      ...(nodeType === "scene"
+        ? {
+            title: titleFromFilename(name),
+            sortOrder: sortOrderForFilename(path),
+          }
+        : { title: name }),
+    };
+    assertMountAuthorityCurrent(isCurrent);
+    await updateNode(node.id, patch);
+    assertMountAuthorityCurrent(isCurrent);
+    nodes[index] = { ...node, ...patch };
   }
 }
 
@@ -1172,7 +1225,25 @@ async function reconcileRoot(
   }
 
   const diskPaths = new Set(scan.files.map((file) => file.relPath));
-  const canArchive = canArchiveFromScan(root.id, allNodes, diskPaths);
+  const diskFolderPaths = new Set(scan.dirs.map((dir) => dir.relPath));
+  const canArchive = scanAllowsCleanup(root.id, allNodes, diskPaths, "active");
+  const canPurge =
+    canArchive && scanAllowsCleanup(root.id, allNodes, diskPaths, "all");
+  await reconcilePathSpellings(
+    root.id,
+    allNodes,
+    "folder",
+    diskFolderPaths,
+    isCurrent,
+  );
+  await reconcilePathSpellings(
+    root.id,
+    allNodes,
+    "scene",
+    diskPaths,
+    isCurrent,
+  );
+  assertMountAuthorityCurrent(isCurrent);
   const dbByUri = await buildDbByUriMap(
     allNodes,
     prefix,
@@ -1191,7 +1262,6 @@ async function reconcileRoot(
     isCurrent,
   );
   assertMountAuthorityCurrent(isCurrent);
-  const diskFolderPaths = new Set(scan.dirs.map((dir) => dir.relPath));
   for (const folder of allNodes) {
     if (
       !canArchive ||
@@ -1241,9 +1311,7 @@ async function reconcileRoot(
   for (const [uri, node] of dbOnly) {
     assertMountAuthorityCurrent(isCurrent);
     const parsed = parseSourceUri(uri);
-    if (!parsed || !(await confirmedAbsent(root.id, parsed.relPath, isCurrent)))
-      continue;
-    assertMountAuthorityCurrent(isCurrent);
+    if (!parsed) continue;
     const content = dbOnlyContents.get(node.id);
     const nodeHash =
       content !== undefined ? await hashForNode({ content }) : null;
@@ -1273,6 +1341,7 @@ async function reconcileRoot(
       dbByUri.set(newUri, { ...node, sourceUri: newUri });
     } else if (
       canArchive &&
+      (await confirmedAbsent(root.id, parsed.relPath, isCurrent)) &&
       !hasLocalSceneDraft(node.id) &&
       !hasReloadConflict(node.id)
     ) {
@@ -1338,7 +1407,7 @@ async function reconcileRoot(
     assertMountAuthorityCurrent(isCurrent);
   }
   clearFileEventFailuresForRoot(root.id, failureRevisionAtStart);
-  if (!canArchive) return null;
+  if (!canPurge) return null;
   for (const path of diskFolderPaths) diskPaths.add(path);
   return diskPaths;
 }
@@ -2315,7 +2384,7 @@ async function handleFileRemoved(
         const scan = await mountApi.scanMount(root.id);
         assertMountAuthorityCurrent(isCurrent);
         const paths = new Set(scan.files.map((file) => file.relPath));
-        if (!canArchiveFromScan(root.id, nodes, paths)) {
+        if (!scanAllowsCleanup(root.id, nodes, paths, "active")) {
           batch.held = true;
           return false;
         }
@@ -2464,7 +2533,7 @@ async function findNodeByUri(
 }
 
 /** @internal Exported for unit tests. */
-export { applyExternalContent };
+export { applyExternalContent, confirmedAbsent };
 
 export async function resolveReloadConflict(
   choice: "keep-local" | "reload",

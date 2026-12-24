@@ -976,8 +976,6 @@ describe("handleFileEvent snapshot barriers", () => {
       node({ id: "scene-selected", sourceUri: selectedUri }),
       node({ id: "scene-old", sourceUri: oldUri }),
     ]);
-    mockGetExternalFileMtime.mockRejectedValueOnce(absentPath);
-    mockReadExternalFile.mockRejectedValueOnce(absentPath);
     mockLoadSceneContent.mockResolvedValueOnce(movedContent);
     mockLoadSceneContents.mockResolvedValue(
       new Map([["scene-old", movedContent]]),
@@ -2665,6 +2663,7 @@ describe("外部フォルダの照合と解除", () => {
       expired,
     ]);
     mockListExpiredArchivedNodeIds.mockResolvedValue([expired.id]);
+    mockCreateNode.mockImplementation(async (params) => node(params));
     mockRegisterMount.mockResolvedValue(scanFiles("a.md", "b.md"));
     mockScanMount.mockResolvedValue(scanFiles("a.md", "b.md", "old.md"));
     mockLoadSceneContents.mockResolvedValue(
@@ -2691,18 +2690,31 @@ describe("外部フォルダの照合と解除", () => {
     expect(mockDeleteNode).not.toHaveBeenCalled();
   });
 
-  it("照合した登録先で不在を確認した期限対象だけを整理する", async () => {
-    const another = { ...root, id: "other", path: "/other" };
-    mockGetProjectSetting.mockResolvedValue(JSON.stringify([root, another]));
-    mockRegisterMount
-      .mockResolvedValueOnce(scanFiles("a.md", "b.md"))
-      .mockRejectedValueOnce(new Error("offline"));
+  it("保管分を含めて半数が見えない登録先では期限対象も維持する", async () => {
     mockListAllNodes.mockResolvedValue([
       folder,
       scene("a"),
       scene("b"),
       expired,
       { ...scene("second"), archivedAt },
+    ]);
+    mockListExpiredArchivedNodeIds.mockResolvedValue(["old", "second"]);
+    await initializeExternalMounts();
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+  });
+
+  it("照合した登録先で不在を確認した期限対象だけを整理する", async () => {
+    const another = { ...root, id: "other", path: "/other" };
+    mockGetProjectSetting.mockResolvedValue(JSON.stringify([root, another]));
+    mockRegisterMount
+      .mockResolvedValueOnce(scanFiles("a.md", "b.md", "c.md"))
+      .mockRejectedValueOnce(new Error("offline"));
+    mockListAllNodes.mockResolvedValue([
+      folder,
+      scene("a"),
+      scene("b"),
+      scene("c"),
+      expired,
       { ...scene("recent"), archivedAt: new Date().toISOString() },
       {
         ...scene("offline"),
@@ -2710,16 +2722,9 @@ describe("外部フォルダの照合と解除", () => {
         archivedAt,
       },
     ]);
-    mockListExpiredArchivedNodeIds.mockResolvedValue([
-      "old",
-      "second",
-      "offline",
-    ]);
+    mockListExpiredArchivedNodeIds.mockResolvedValue(["old", "offline"]);
     await initializeExternalMounts();
-    expect(mockDeleteNode.mock.calls.map(([id]) => id)).toEqual([
-      "old",
-      "second",
-    ]);
+    expect(mockDeleteNode).toHaveBeenCalledExactlyOnceWith("old");
     expect(
       mockListExpiredArchivedNodeIds.mock.invocationCallOrder[0],
     ).toBeGreaterThan(mockUpdateNode.mock.invocationCallOrder.at(-1)!);
@@ -2762,7 +2767,15 @@ describe("外部フォルダの照合と解除", () => {
   it.each(["mtime", "read", "unknown"])(
     "個別確認が %s の場面を保ち、他の場面を同期する",
     async (probe) => {
-      mockRegisterMount.mockResolvedValue(scanFiles("a.md"));
+      mockListAllNodes.mockResolvedValue([
+        folder,
+        scene("a"),
+        scene("b"),
+        scene("c"),
+        scene("d"),
+        expired,
+      ]);
+      mockRegisterMount.mockResolvedValue(scanFiles("a.md", "c.md", "d.md"));
       if (probe === "mtime")
         mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
       if (probe === "read") mockReadExternalFile.mockResolvedValue("");
@@ -2772,6 +2785,7 @@ describe("外部フォルダの照合と解除", () => {
         );
       await initializeExternalMounts();
       expect(archives()).toEqual([]);
+      expect(mockGetExternalFileMtime).toHaveBeenCalledWith(root.id, "old.md");
       expect(mockDeleteNode).not.toHaveBeenCalled();
       expect(mockUpdateNode).toHaveBeenCalledWith(
         "a",
@@ -2780,11 +2794,108 @@ describe("外部フォルダの照合と解除", () => {
     },
   );
 
-  it("不在が 1 件ならその場面を保管する", async () => {
+  it("通常の場面で不在が 1 件ならその場面だけ保管し、全体で半数以上なら整理しない", async () => {
     mockRegisterMount.mockResolvedValue(scanFiles("a.md"));
     await initializeExternalMounts();
     expect(archives()).toEqual(["b"]);
-    expect(mockDeleteNode).toHaveBeenCalledWith("old");
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a.md", "A.md"],
+    ["ガ.md", "カ\u3099.md"],
+  ])(
+    "旧名 %s でも開ける時に %s を同じ場面として扱う",
+    async (before, after) => {
+      mockListAllNodes.mockResolvedValue([
+        folder,
+        { ...scene("a"), sourceUri: buildSourceUri(root.id, before) },
+      ]);
+      mockRegisterMount.mockResolvedValue(scanFiles(after));
+      mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
+      mockReadExternalFile.mockResolvedValue("Hello.\n");
+      await initializeExternalMounts();
+      expect(mockUpdateNode).toHaveBeenCalledWith(
+        "a",
+        expect.objectContaining({ sourceUri: buildSourceUri(root.id, after) }),
+      );
+      expect(mockGetExternalFileMtime).not.toHaveBeenCalled();
+      expect(mockCreateNode).not.toHaveBeenCalled();
+      expect(archives()).toEqual([]);
+    },
+  );
+
+  it("保管中の場面もパスの表記で照合して同じ ID で表示する", async () => {
+    mockRegisterMount.mockResolvedValue(scanFiles("a.md", "b.md", "OLD.md"));
+    mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
+    await initializeExternalMounts();
+    expect(mockUpdateNode).toHaveBeenCalledWith(
+      "old",
+      expect.objectContaining({ sourceUri: buildSourceUri(root.id, "OLD.md") }),
+    );
+    expect(mockUpdateNode).toHaveBeenCalledWith(
+      "old",
+      expect.objectContaining({ archivedAt: null }),
+    );
+    expect(mockCreateNode).not.toHaveBeenCalled();
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+  });
+
+  it("大文字小文字を区別した別ファイルの完全一致を優先する", async () => {
+    mockListAllNodes.mockResolvedValue([folder, scene("a")]);
+    mockRegisterMount.mockResolvedValue(scanFiles("A.md", "a.md"));
+    await initializeExternalMounts();
+    expect(mockUpdateNode).not.toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ sourceUri: expect.any(String) }),
+    );
+    expect(mockCreateNode).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceUri: buildSourceUri(root.id, "A.md") }),
+      expect.anything(),
+    );
+  });
+
+  it("フォルダ名の表記に合わせ、同じ本文の場面もパスで対応させる", async () => {
+    const dir = node({
+      id: "dir",
+      nodeType: "folder",
+      parentId: folder.id,
+      sourceUri: buildSourceUri(root.id, "Part"),
+    });
+    mockListAllNodes.mockResolvedValue([
+      folder,
+      dir,
+      ...["a", "b"].map((id) => ({
+        ...scene(id),
+        parentId: dir.id,
+        sourceUri: buildSourceUri(root.id, `Part/${id}.md`),
+      })),
+    ]);
+    mockRegisterMount.mockResolvedValue({
+      ...scanFiles("part/b.md", "part/a.md"),
+      dirs: [{ relPath: "part", name: "part" }],
+    });
+    mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
+    mockReadExternalFile.mockResolvedValue("Hello.\n");
+    await initializeExternalMounts();
+    expect(mockUpdateNode).toHaveBeenCalledWith(
+      dir.id,
+      expect.objectContaining({
+        sourceUri: buildSourceUri(root.id, "part"),
+        title: "part",
+      }),
+    );
+    for (const id of ["a", "b"]) {
+      expect(mockUpdateNode).toHaveBeenCalledWith(
+        id,
+        expect.objectContaining({
+          sourceUri: buildSourceUri(root.id, `part/${id}.md`),
+        }),
+      );
+    }
+    expect(mockGetExternalFileMtime).not.toHaveBeenCalled();
+    expect(mockCreateNode).not.toHaveBeenCalled();
+    expect(archives()).toEqual([]);
   });
 
   it("子がある保管フォルダをまとめて整理しない", async () => {
