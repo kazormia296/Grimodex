@@ -147,6 +147,11 @@ import { listNodeLabels } from "@/features/labels/labelApi";
 import { getAgentControlPrompts } from "@/prompts/index";
 import { checkRelationPathForChat } from "@/features/chat/relationPath/checkRelationPathForChat";
 import {
+  entryExclusionGeneration,
+  isEntryExclusionPending,
+  isEntryUnverified,
+} from "@/features/codex/entryExclusion";
+import {
   insertRelationPathBlock,
   relationPathBlock,
 } from "@/features/chat/relationPath/insertRelationPathBlock";
@@ -1812,10 +1817,8 @@ async function prepareWithRelationPath(
     target.sessionId === null && createdSessionId && preparedId === id
       ? { ...target, sessionId: createdSessionId }
       : target;
-  if (
-    !workspaceIdentity ||
-    !current() ||
-    !sameRelationPathTarget(bound, {
+  const destination = workspaceIdentity &&
+    current() && {
       workspacePath: workspaceIdentity.workspaceKey,
       workspaceOpenRevision: workspaceIdentity.workspaceOpenRevision,
       projectId,
@@ -1823,11 +1826,35 @@ async function prepareWithRelationPath(
       chatScope,
       scopeAnchorId,
       sessionId,
-    })
-  ) {
+    };
+  const selection = useRelationPathAttachmentStore.getState();
+  if (!destination || !sameRelationPathTarget(bound, destination)) {
+    // 会話だけが未定のまま残った道は、既存の会話へ引き継がずに外す。
+    if (
+      destination &&
+      sessionId &&
+      bound.sessionId === null &&
+      sameRelationPathTarget(bound, { ...destination, sessionId: null }) &&
+      token !== undefined &&
+      selection.preparationToken === token &&
+      selection.attachment?.id === id &&
+      sameRelationPathTarget(selection.attachment.target, bound)
+    ) {
+      selection.reject(token, "missing");
+      throw new RelationPathSendError(true);
+    }
     debugLog.warn("relation-path", "target");
     throw new RelationPathSendError();
   }
+  const unsettled = () =>
+    path.entryIds.some(
+      (entryId) =>
+        isEntryExclusionPending(entryId) || isEntryUnverified(entryId),
+    );
+  const pending = resend && unsettled();
+  const generations = resend
+    ? path.entryIds.map(entryExclusionGeneration)
+    : undefined;
   const check = await checkRelationPathForChat({
     projectId,
     anchor:
@@ -1849,6 +1876,30 @@ async function prepareWithRelationPath(
     throw new RelationPathSendError();
   }
   const state = useRelationPathAttachmentStore.getState();
+  if (resend && (pending || unsettled())) {
+    if (token !== undefined) state.reject(token, "unavailable", true);
+    throw new RelationPathSendError();
+  }
+  // 入れ替えでは今回の印を保つ。明示的な取り消しや読込中の除外は古い確認より優先する。
+  if (
+    resend &&
+    check.kind !== "unavailable" &&
+    (check.kind !== "ok" ||
+      state.preparationToken !== token ||
+      generations?.some(
+        (generation, i) =>
+          generation !== entryExclusionGeneration(path.entryIds[i]),
+      ))
+  ) {
+    // 確認より前に作った文脈にも、後から除外された項目が含まれ得る。
+    const rebuilt = await prepareCaptured(input, captured);
+    if (!current()) {
+      debugLog.warn("relation-path", "workspace");
+      throw new RelationPathSendError();
+    }
+    if (token !== undefined) state.record(token, "resendDropped");
+    return rebuilt;
+  }
   if (check.kind === "ok") {
     let result;
     try {
@@ -1860,16 +1911,6 @@ async function prepareWithRelationPath(
     }
     if (token !== undefined) state.record(token, "included");
     return result;
-  }
-  if (resend && check.kind !== "unavailable") {
-    // 道は載せないので、確認より前に作った文脈は使わない。確認の間に AI から外れた項目を含めないよう、確認の後の時点で作り直す。
-    const rebuilt = await prepareCaptured(input, captured);
-    if (!current()) {
-      debugLog.warn("relation-path", "workspace");
-      throw new RelationPathSendError();
-    }
-    if (token !== undefined) state.record(token, "resendDropped");
-    return rebuilt;
   }
   if (token !== undefined)
     state.reject(token, check.kind === "changed" ? check : check.kind, resend);
@@ -1889,6 +1930,8 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
     const state = useRelationPathAttachmentStore.getState();
     const token = state.begin(id, attempt.acceptedId === id);
     if (token === undefined) return;
+    // 再試行だけが前回の準備の ID を持つ。作品の確認を待つ間も取り消せる。
+    if (attempt.preparedId === id) state.startRetryCheck(token);
     attempt.token = token;
     attempt.preparedId = id;
     return {

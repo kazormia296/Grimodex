@@ -6,6 +6,7 @@ import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
 import { useRelationPathAttachmentStore as attachments } from "@/features/chat/relationPath/relationPathAttachmentStore";
 import { RelationPathSendError } from "@/features/chat/relationPath/relationPathSendError";
 import { relationPathBlock } from "@/features/chat/relationPath/insertRelationPathBlock";
+import { beginEntryExclusion } from "@/features/codex/entryExclusion";
 import { resolveChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/store";
 import {
@@ -862,6 +863,25 @@ describe("最初の送信に採択された Codex の露出", () => {
         expect(check()).not.toHaveBeenCalled();
       },
     );
+    it("会話だけが未定でも、別の範囲や後から選んだ道には拒否を反映しない", async () => {
+      await expect(
+        prepare({ ...args, sessionId: "other", activeSceneId: earlier.id }),
+      ).rejects.toThrow(RelationPathSendError);
+      expect(attachments.getState()).toMatchObject({
+        attachment: path,
+        notices: [],
+      });
+      const next = { ...path, id: "next" };
+      attachments.getState().offer(next);
+      await expect(prepare({ ...args, sessionId: "other" })).rejects.toThrow(
+        RelationPathSendError,
+      );
+      expect(attachments.getState()).toMatchObject({
+        attachment: next,
+        notices: [6],
+      });
+      expect(check()).not.toHaveBeenCalled();
+    });
     it("同じ道で次の準備が始まると、古い照合と遅れた受付は次の印を使えない", async () => {
       const beginSend =
         chatContextPreparationComposition.beginRelationPathSend!;
@@ -917,6 +937,21 @@ describe("最初の送信に採択された Codex の露出", () => {
         expect(check()).toHaveBeenCalledTimes(2);
       },
     );
+    it("再確認が戻っても項目の除外を保存中なら送らない", async () => {
+      let finish: (() => void) | undefined;
+      check().mockImplementationOnce(async () => {
+        finish = beginEntryExclusion(path.entryIds[0]);
+        return { ...path, kind: "ok", lang: "ja" };
+      });
+      try {
+        await expect(
+          prepare({ ...args, relationPath: { ...path, resend: true } }),
+        ).rejects.toThrow(RelationPathSendError);
+        expect(attachments.getState().notices).toEqual([10, 11]);
+      } finally {
+        finish?.();
+      }
+    });
     it("再送で道を載せない時は、確認の後の時点で文脈を作り直し、確認の間に AI から外れた項目を含めない", async () => {
       const row = codex("late", "晩の航海士", { contextMode: "always" });
       m.entries.mockResolvedValue([row]);

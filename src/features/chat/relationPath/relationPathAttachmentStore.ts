@@ -32,6 +32,7 @@ interface State {
   attachment: Attachment | null;
   target: Target | null;
   preparingId: string | null;
+  checkingRetry: boolean;
   preparationToken: number | null;
   includedToken: number | null;
   createdSessionId: string | null;
@@ -42,6 +43,7 @@ interface State {
   offer(attachment: Attachment): void;
   remove(id: string): void;
   begin(id: string, acceptedRetry?: boolean): number | undefined;
+  startRetryCheck(token: number): void;
   bindCreatedSession(
     token: number | null,
     sessionId: string,
@@ -57,14 +59,16 @@ interface State {
 export function selectNextRelationPathAttachment({
   attachment,
   preparingId,
-}: Pick<State, "attachment" | "preparingId">) {
-  return attachment?.id === preparingId ? null : attachment;
+  checkingRetry,
+}: Pick<State, "attachment" | "preparingId" | "checkingRetry">) {
+  return attachment?.id === preparingId && !checkingRetry ? null : attachment;
 }
 
 const empty = {
   attachment: null,
   target: null,
   preparingId: null,
+  checkingRetry: false,
   preparationToken: null,
   includedToken: null,
   createdSessionId: null,
@@ -97,6 +101,7 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     else
       set({
         preparingId: null,
+        checkingRetry: false,
         preparationToken: null,
         includedToken: null,
         pendingTarget: null,
@@ -117,12 +122,12 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     remove: (id) => {
       const state = get();
       if (
-        state.preparingId === id ||
+        (state.preparingId === id && !state.checkingRetry) ||
         (state.attachment?.id ?? state.acceptedId) !== id
       )
         return;
       set(
-        state.preparingId
+        state.preparingId && state.preparingId !== id
           ? { attachment: null, target: null, notices: [] }
           : empty,
       );
@@ -133,6 +138,7 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
       const token = ++sequence;
       set({
         preparingId: id,
+        checkingRetry: false,
         preparationToken: token,
         includedToken: null,
         createdSessionId: null,
@@ -140,6 +146,9 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
         notices: [],
       });
       return token;
+    },
+    startRetryCheck: (token) => {
+      if (matches(token)) set({ checkingRetry: true });
     },
     bindCreatedSession: (token, sessionId, source) => {
       const { preparationToken, preparingId, attachment } = get();
@@ -162,10 +171,11 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
       if (get().preparationToken !== token) return;
       // 次の道が選ばれていても、今回実際に添えたかは受付時に必要。
       const includedToken = outcome === "included" ? token : null;
-      if (!matches(token)) set({ includedToken });
+      if (!matches(token)) set({ includedToken, checkingRetry: false });
       else
         set({
           includedToken,
+          checkingRetry: false,
           outcome,
           notices: outcome === "resendDropped" ? [] : noticesByOutcome[outcome],
         });

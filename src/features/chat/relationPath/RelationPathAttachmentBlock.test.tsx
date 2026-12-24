@@ -94,6 +94,23 @@ it.each(["ja", "en"] as const)(
   },
 );
 
+it("受付前の再確認中はボタンで道を外せる", () => {
+  const state = store.getState();
+  state.offer(attachment);
+  const token = state.begin(attachment.id)!;
+  state.startRetryCheck(token);
+  render(
+    <RelationPathAttachmentBlock
+      attachment={attachment}
+      notices={[]}
+      remove={state.remove}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button"));
+  expect(store.getState().attachment).toBeNull();
+  expect(store.getState().preparationToken).toBeNull();
+});
+
 it("添付が無い時も知らせを指定順に一行ずつ示す", () => {
   const notices = [9, 11, 8, 10, 7, 12, 13, 14, 6] as const;
   const { container } = render(

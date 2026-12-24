@@ -121,6 +121,7 @@ import type {
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
+import { CodexContextReadError } from "@/features/chat/context/codexContextReadError";
 import {
   beginRelationPathSend,
   capturePendingRelationPathBinding,
@@ -1384,6 +1385,7 @@ export function createChatTurnStoreActions(
             currentAgentModel,
             agentRun,
           );
+          if (e instanceof CodexContextReadError && e.notified) return;
           if (kind === "context") toast.error(msg);
           else if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
@@ -2317,6 +2319,7 @@ export function createChatTurnStoreActions(
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
+        if (e instanceof CodexContextReadError && e.notified) return;
         if (kind === "context") toast.error(msg);
         else if (kind === "auth") {
           toast.error(i18next.t("chat.invalidApiKey"), {

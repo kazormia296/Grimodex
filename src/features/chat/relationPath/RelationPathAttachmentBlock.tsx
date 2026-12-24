@@ -17,8 +17,13 @@ export function RelationPathAttachmentBlock({
   remove,
 }: Props) {
   const { t } = useTranslation();
-  const attachment = useRelationPathAttachmentStore(({ preparingId }) =>
-    selectNextRelationPathAttachment({ attachment: selected, preparingId }),
+  const attachment = useRelationPathAttachmentStore(
+    ({ preparingId, checkingRetry }) =>
+      selectNextRelationPathAttachment({
+        attachment: selected,
+        preparingId,
+        checkingRetry,
+      }),
   );
   if (!attachment && !notices.length) return null;
   return (
