@@ -10905,7 +10905,7 @@ impl Backend {
         env: Env,
         payload: serde_json::Value,
     ) -> Result<napi::JsObject> {
-        run_memory_payload(env, &self.state, payload, memory::message_write)
+        self.write_memory_messages(env, payload)
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.

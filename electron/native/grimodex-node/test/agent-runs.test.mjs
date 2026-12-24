@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   existsSync,
@@ -820,6 +820,144 @@ const incrementalRun = {
     digest: "input-digest",
   },
 };
+const memoryKey = { runId, turnId: memoryRun.turnId };
+const assistant = (id) => ({
+  id,
+  threadId: chatSessionId,
+  role: "assistant",
+  createdAt: "2026-11-29T00:00:00Z",
+  content: { format: 2, parts: [{ type: "reasoning", reasoning: "later" }] },
+});
+
+for (const discard of [false, true]) {
+  for (const next of [false, true]) {
+    test(`N-API: 記憶の保存と更新の対象（${discard ? "破棄" : "停止"}、${next ? "次の回" : "直後"}）`, async (t) => {
+      const root = tempRoot();
+      const backend = await openWorkspace(t, root);
+      await backend.agentRunStart(memoryRun);
+      const saved = assistant("late-save");
+      const updated = assistant("late-update");
+      const write = async (payload) => JSON.parse(await backend.memoryMessageWrite(payload));
+      const save = { operation: "save", ...memoryKey, messages: [saved] };
+      const update = {
+        operation: "update",
+        messages: [{ id: updated.id, content: updated.content }],
+      };
+      const initial = await write({ operation: "save", messages: [saved, updated] });
+      assert.deepEqual(initial.messages.map((m) => m.id), [saved.id, updated.id]);
+      assert.equal("refusedNewMessages" in initial, false);
+      if (discard) {
+        await backend.agentRunInterrupt({
+          runId, version: 0, expectedStatus: "running", reason: "renderer_lost",
+        });
+        await backend.agentRunDiscard({ runId, version: 1 });
+      } else {
+        await backend.agentRunFinishWithoutMessages({ runId, expectedVersion: 0, target: "user_stop" });
+      }
+      const nextKey = { runId: "next-run", turnId: "next-turn" };
+      const peer = { runId: "peer", turnId: "peer-turn" };
+      if (next) {
+        await backend.agentRunStart({ ...memoryRun, ...nextKey });
+        await backend.dbExecute(
+          "INSERT INTO chat_sessions(id,project_id,title) VALUES ('peer',?,'Other')",
+          [projectId], "run",
+        );
+        await backend.agentRunStart({ ...memoryRun, ...peer, chatSessionId: "peer", originUserMessageId: "peer-user" });
+      }
+      const result = await write(save);
+      const patched = await write(update);
+      if (discard) {
+        assert.deepEqual(result, { messages: [], refusedNewMessages: 1 });
+        assert.deepEqual(patched, []);
+        assert.deepEqual(readStoredJson(root, "late-%", `WITH pattern(p) AS (VALUES (?)) SELECT json_array(
+          (SELECT count(*) FROM chat_messages WHERE id LIKE (SELECT p FROM pattern)),
+          (SELECT count(*) FROM mastra_message_parts WHERE message_id LIKE (SELECT p FROM pattern))
+        ) AS value`), [0, 0]);
+      } else {
+        assert.equal("refusedNewMessages" in result, false);
+        assert.deepEqual(result.messages[0].content, saved.content);
+        assert.deepEqual(patched[0].content, updated.content);
+      }
+      assert.deepEqual(await write({ ...save, messages: [assistant("new")] }), {
+        messages: [], refusedNewMessages: 1,
+      });
+      if (next) {
+        const other = await write({ ...save, ...peer, messages: [{ ...assistant("other"), threadId: "peer" }] });
+        assert.equal(other.messages[0].id, "other");
+        await backend.agentRunFinishWithoutMessages({ runId: peer.runId, expectedVersion: 0, target: "completed" });
+        await backend.agentRunStart({ ...memoryRun, runId: "peer-next", turnId: "peer-next", chatSessionId: "peer", originUserMessageId: "peer-next-user" });
+        const current = await write({ ...save, ...nextKey, messages: [assistant("current")] });
+        assert.equal(current.messages[0].id, "current");
+        assert.deepEqual(readStoredJson(root, nextKey.runId,
+          "SELECT checkpoint AS value FROM agent_runs WHERE run_id=?",
+        ).writtenMessageIds, ["current"]);
+        await backend.agentRunFinishWithoutMessages({
+          runId: nextKey.runId, expectedVersion: 0, target: "completed",
+        });
+        await backend.agentRunStart({ ...memoryRun, runId: "third", turnId: "third-turn" });
+      }
+    });
+  }
+}
+
+test("N-API: 記憶の保存の鍵は対で受け、所有者は Native が決める", async (t) => {
+  const root = tempRoot();
+  const backend = await openWorkspace(t, root);
+  const save = { operation: "save", messages: [assistant("ordinary")] };
+  for (const key of [
+    { runId }, { turnId: memoryKey.turnId }, { runId: null }, { turnId: null },
+    { ...memoryKey, owner: "caller" },
+  ]) {
+    await assert.rejects(backend.memoryMessageWrite({ ...save, ...key }));
+  }
+  const saved = JSON.parse(await backend.memoryMessageWrite(save));
+  assert.equal(saved.messages[0].id, "ordinary");
+  assert.equal("refusedNewMessages" in saved, false);
+  const locks = join(root, "workspace", ".grimodex", "agent-run-owners");
+  assert.equal(existsSync(locks) && readdirSync(locks).length > 0, false);
+  await backend.agentRunStart(memoryRun);
+  const owners = readdirSync(locks);
+  const content = { format: 2, parts: [{ type: "text", text: "private-body" }] };
+  const requests = [
+    save,
+    { operation: "save", messages: [{ ...assistant("known"), previouslyStored: true }] },
+    {
+      operation: "save", ...memoryKey, messages: [
+        { ...assistant("ordinary"), content },
+        { ...assistant("injected"), role: "user", isInjected: true },
+        { ...assistant("unsupported"), role: "tool" },
+        { ...assistant("marker"), content: { format: 2, parts: [
+          { type: "data-om-observation-start", data: { recordId: "missing" } },
+        ] } },
+        assistant("first"), assistant("second"),
+      ],
+    },
+  ];
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { createRequire } from "node:module";
+    const { Backend } = createRequire(${JSON.stringify(import.meta.url)})("../grimodex-node.node");
+    const backend = new Backend(${JSON.stringify(join(root, "observer"))});
+    await backend.openWorkspace(${JSON.stringify(join(root, "workspace"))});
+    for (const request of ${JSON.stringify(requests)}) {
+      console.log(await backend.memoryMessageWrite(request));
+    }
+    await backend.shutdownWorkspaceLifecycle();
+  `], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(readdirSync(locks), owners);
+  const [ordinary, known, mixed] = child.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  assert.deepEqual(ordinary, saved);
+  assert.deepEqual(known, { messages: [], refusedNewMessages: 1 });
+  assert.equal(mixed.refusedNewMessages, 2);
+  assert.deepEqual(mixed.messages.map((m) => m.id), ["ordinary"]);
+  const read = JSON.parse(await backend.memoryMessageRead({ operation: "byId", messageIds: ["ordinary"] }));
+  assert.deepEqual(read.messages[0].content, content);
+  assert.deepEqual(child.stderr.trim().split(/\r?\n/), [
+    "Mastra memory: refused new messages: 1",
+    "Mastra memory: refused new messages: 2",
+  ]);
+});
+
 const opening = {
   ...stepKey,
   sdkMessageId: memoryStep.sdkMessageId,

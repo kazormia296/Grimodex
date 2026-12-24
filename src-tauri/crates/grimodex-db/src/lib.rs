@@ -352,12 +352,12 @@ impl SnapshotCopy {
     /// The named file written here contains only live, scrubbed rows, even if
     /// writing is interrupted. VACUUM INTO also omits source freelist pages.
     fn write_scrubbed(mut self, destination: &Path) -> anyhow::Result<()> {
-        self.scrub()?;
+        self.scrub(true)?;
         self.vacuum_into(destination)
     }
 
-    fn scrub(&mut self) -> anyhow::Result<()> {
-        agent_runs::scrub_snapshot_copy_on_connection(&mut self.0).map_err(|error| {
+    fn scrub(&mut self, clean_messages: bool) -> anyhow::Result<()> {
+        agent_runs::scrub_copy(&mut self.0, clean_messages).map_err(|error| {
             let message = format!("AGENT_RUN_SNAPSHOT_SCRUB_FAILED: {error:#}");
             error.context(message)
         })?;
@@ -860,9 +860,23 @@ impl Database {
             if sqlite_tmp.exists() {
                 std::fs::remove_file(&sqlite_tmp)?;
             }
-            // 行の削除トリガーは slim 化で空にする前の FTS を使う。
-            snapshot.scrub()?;
-            slim_backup_copy(&snapshot.0)?;
+            // 行を削除する可能性がある写しでは、削除トリガーに元の FTS が必要。
+            let scrub_first = snapshot
+                .0
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mastra_message_parts)
+                      OR EXISTS(SELECT 1 FROM agent_runs WHERE mastra_memory_turn=1 AND checkpoint IS NOT NULL)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(true);
+            if !scrub_first {
+                slim_backup_copy(&snapshot.0)?;
+            }
+            snapshot.scrub(scrub_first)?;
+            if scrub_first {
+                slim_backup_copy(&snapshot.0)?;
+            }
             snapshot.vacuum_into(&sqlite_tmp)?;
             if dest.extension().and_then(|e| e.to_str()) == Some("gz") {
                 let gz_tmp = with_suffix(dest, ".tmp");

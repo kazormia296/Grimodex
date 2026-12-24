@@ -241,6 +241,271 @@ async function syntheticSummaryEngine(
   return { om, model };
 }
 
+describe("記憶が受け取った行の ID", () => {
+  async function setup() {
+    const { backend, projectId } = await openSampleWorkspace();
+    const writer = new NativeMemoryStorage(backend, projectId);
+    const threadId = "history";
+    const resourceId = "resource";
+    const createdAt = new Date("2026-01-01T00:00:00Z");
+    await writer.saveResource({
+      resource: { id: resourceId, createdAt, updatedAt: createdAt },
+    });
+    for (const id of [threadId, "peer"])
+      await writer.saveThread({
+        thread: { id, resourceId, title: id, createdAt, updatedAt: createdAt },
+      });
+    const message = (id: string, index = 0) => ({
+      id,
+      threadId,
+      resourceId,
+      createdAt: new Date(createdAt.getTime() + index * 1000),
+      role: "assistant" as const,
+      content: {
+        format: 2 as const,
+        parts: [{ type: "text" as const, text: id }],
+      },
+    });
+    const write = vi.fn((input: unknown) => backend.memoryMessageWrite(input));
+    const read = vi.fn((input: unknown) => backend.memoryMessageRead(input));
+    const raw = new Proxy(backend, {
+      get(target, key) {
+        if (key === "memoryMessageWrite") return write;
+        if (key === "memoryMessageRead") return read;
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return {
+      backend,
+      projectId,
+      writer,
+      threadId,
+      resourceId,
+      message,
+      write,
+      read,
+      raw,
+    };
+  }
+
+  it.each(["記録なし", "別の窓", "次の回"])(
+    "%s で既読・保存済みの行を入れ直さず、新しい行だけを追加する",
+    async (scenario) => {
+      const {
+        backend,
+        projectId,
+        writer,
+        threadId,
+        resourceId,
+        message,
+        write,
+        read,
+        raw,
+      } = await setup();
+      const start = async (runId: string) => {
+        const key = { runId, turnId: `turn-${runId}` };
+        await backend.agentRunStart!({
+          ...key,
+          projectId,
+          chatSessionId: threadId,
+          route: "mastra",
+          mastraMemoryTurn: true,
+          originUserMessageId: `user-${runId}`,
+          originAssistantMessageId: `assistant-${runId}`,
+          modelProviderId: "anthropic",
+          modelId: "fixture",
+          endpointHash: "fixture",
+        });
+        return key;
+      };
+      if (scenario !== "記録なし") await start("first");
+      const ids = ["list", "include", "byId", "update", "turnHistory"];
+      await writer.saveMessages({
+        messages: [
+          ...ids.map(message),
+          { ...message("foreign"), threadId: "peer" },
+        ],
+      });
+      await new MemoryRuntimeOwner(raw).withTurn(
+        () => undefined,
+        async (scoped) => {
+          let key: Awaited<ReturnType<typeof start>> | undefined;
+          const storage = new NativeMemoryStorage(
+            scoped,
+            projectId,
+            undefined,
+            { threadId, onUnavailable: vi.fn() },
+            undefined,
+            () => key,
+          );
+          const scope = { threadId, resourceId };
+          const listed = await storage.listMessages({ ...scope, perPage: 1 });
+          const included = await storage.listMessages({
+            ...scope,
+            perPage: 0,
+            include: [{ id: "include" }, { id: "foreign", threadId: "peer" }],
+          });
+          const selected = await storage.listMessagesById({
+            messageIds: ["byId"],
+          });
+          const updated = await storage.updateMessages({
+            messages: [message("update")],
+          });
+          const history = await storage.listMessages({
+            ...scope,
+            includeTotal: false,
+            perPage: 1,
+            orderBy: { field: "createdAt", direction: "DESC" },
+          });
+          const saved = await storage.saveMessages({
+            messages: [message("save")],
+          });
+          const known = [
+            ...listed.messages,
+            ...included.messages,
+            ...selected.messages,
+            ...updated,
+            ...history.messages,
+            ...saved.messages,
+          ];
+          expect(known.map((m) => m.id)).toEqual([...ids, "save"]);
+          expect(
+            read.mock.calls.map(
+              ([input]) => (input as { operation: string }).operation,
+            ),
+          ).toEqual(["list", "list", "byId", "turnHistory"]);
+          await expect(
+            storage.saveMessages({ messages: [message("foreign")] }),
+          ).rejects.toThrow("scope-mismatch");
+          const remove = async () => {
+            if (scenario === "記録なし") {
+              await storage.deleteMessages(known.map((m) => m.id));
+            } else {
+              await backend.agentRunInterrupt!({
+                runId: "first",
+                expectedStatus: "running",
+                version: 0,
+                reason: "renderer_lost",
+              });
+              await backend.agentRunDiscard!({ runId: "first", version: 1 });
+            }
+            expect((await writer.listMessages(scope)).messages).toEqual([]);
+          };
+          if (scenario === "次の回") {
+            await remove();
+            key = await start("next");
+          }
+          const release = deferred<void>();
+          write.mockImplementationOnce(async (input) => {
+            await release.promise;
+            return backend.memoryMessageWrite(input);
+          });
+          const pending = storage.saveMessages({
+            messages: [...known, message("fresh")],
+          });
+          const [payload] = write.mock.calls.at(-1)! as [
+            {
+              messages: { id: string; previouslyStored?: boolean }[];
+            },
+          ];
+          expect(
+            payload.messages.map(({ id, previouslyStored }) => [
+              id,
+              previouslyStored,
+            ]),
+          ).toEqual([
+            ...known.map(({ id }) => [id, true]),
+            ["fresh", undefined],
+          ]);
+          if (!key) await remove();
+          release.resolve();
+          const result = await pending;
+          expect(result.messages.map((m) => m.id)).toEqual(["fresh"]);
+          if (scenario === "記録なし") {
+            expect(
+              (await storage.saveMessages({ messages: known })).messages,
+            ).toEqual([]);
+          }
+          expect(
+            (await writer.listMessages(scope)).messages.map((m) => m.id),
+          ).toEqual(["fresh"]);
+          if (key) expect(payload).toMatchObject(key);
+          else expect(payload).not.toHaveProperty("runId");
+        },
+      );
+    },
+  );
+
+  it.each(["byId", "list"])(
+    "観察の印を書き込むときに同じ実体で行を読み直す（%s）",
+    async (operation) => {
+      const {
+        raw,
+        projectId,
+        writer,
+        threadId,
+        resourceId,
+        message,
+        read,
+        write,
+        backend,
+      } = await setup();
+      const target = message("observed");
+      if (operation === "list") {
+        // SDK の日付範囲を Native の文字列表現で渡し、再読込に成功する場合を検査する。
+        read.mockImplementation((input) =>
+          backend.memoryMessageRead(JSON.parse(JSON.stringify(input))),
+        );
+      }
+      const { messages } = await writer.saveMessages({
+        messages: [target, { ...message("prompt", 1), role: "user" }],
+      });
+      const storage = new NativeMemoryStorage(raw, projectId);
+      const { om } = await syntheticSummaryEngine(
+        raw,
+        storage,
+        async () => "* 🟡 A note.",
+      );
+      await om.observe({
+        force: true,
+        threadId,
+        resourceId,
+        messages: operation === "list" ? messages.slice(1) : messages,
+      });
+      if (operation === "list") {
+        expect(read).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation,
+            threadId,
+            perPage: 20,
+            orderBy: { field: "createdAt", direction: "desc" },
+          }),
+        );
+        const index = read.mock.calls.findIndex(
+          ([input]) => (input as { operation: string }).operation === "list",
+        );
+        const listed = JSON.parse(await read.mock.results[index].value);
+        expect(listed.messages).toContainEqual(
+          expect.objectContaining({ id: target.id }),
+        );
+        await storage.saveMessages({ messages: [target] });
+      } else {
+        expect(read).toHaveBeenCalledWith({
+          operation,
+          messageIds: [target.id],
+        });
+      }
+      expect(write).toHaveBeenCalledWith({
+        operation: "save",
+        messages: [
+          expect.objectContaining({ id: "observed", previouslyStored: true }),
+        ],
+      });
+    },
+  );
+});
+
 describe("Mastra memory adapters against the real Native addon", () => {
   it("returns the requested neighbours and history page within their thread", async () => {
     const { backend, projectId } = await openSampleWorkspace();

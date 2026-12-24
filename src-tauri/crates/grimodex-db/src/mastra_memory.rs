@@ -726,11 +726,25 @@ pub struct DateRange {
     pub end_exclusive: Option<bool>,
 }
 
+fn save_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 pub enum MessageWriteCommand {
-    Save { messages: Vec<MemoryMessageInput> },
-    Update { messages: Vec<MemoryMessagePatch> },
+    Save {
+        messages: Vec<MemoryMessageInput>,
+        #[serde(default, rename = "runId", deserialize_with = "save_key")]
+        run_id: Option<String>,
+        #[serde(default, rename = "turnId", deserialize_with = "save_key")]
+        turn_id: Option<String>,
+    },
+    Update {
+        messages: Vec<MemoryMessagePatch>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1447,7 +1461,13 @@ fn with_seed_digest(mut message: Option<Value>, digest: Option<String>) -> Optio
     message
 }
 
-fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Option<Value>> {
+fn write_message(
+    conn: &Connection,
+    message: MemoryMessageInput,
+    run: Option<(&str, &str)>,
+    owner: Option<&str>,
+    refused: &mut usize,
+) -> Result<Option<Value>> {
     require_id(&message.id)?;
     require_public_session(&message.thread_id)?;
     if !matches!(message.role.as_str(), "user" | "assistant" | "system")
@@ -1519,6 +1539,23 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
             )?
         {
             return Ok(None);
+        }
+        if existing.is_none() {
+            let allowed = match run {
+                Some((run_id, turn_id)) => crate::agent_runs::allows_new_message(
+                    conn,
+                    run_id,
+                    turn_id,
+                    owner,
+                    &project_id,
+                    &message.thread_id,
+                )?,
+                None => true,
+            };
+            if message.previously_stored || !allowed {
+                *refused += 1;
+                return Ok(None);
+            }
         }
         let written = conn.execute(
             "INSERT INTO chat_messages (id, session_id, role, content, metadata, created_at)
@@ -1935,15 +1972,37 @@ pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value>
 }
 
 pub fn message_write(db: &Database, request: MessageWriteCommand) -> Result<Value> {
+    message_write_with_owner(db, request, None)
+}
+
+pub fn message_write_with_owner(
+    db: &Database,
+    request: MessageWriteCommand,
+    owner: Option<&str>,
+) -> Result<Value> {
     with_immediate_transaction(db, |conn| match request {
-        MessageWriteCommand::Save { messages } => {
+        MessageWriteCommand::Save {
+            messages,
+            run_id,
+            turn_id,
+        } => {
+            let run = match (run_id.as_deref(), turn_id.as_deref()) {
+                (Some(run), Some(turn)) => Some((run, turn)),
+                (None, None) => None,
+                _ => return refuse(MemoryRefusal::InvalidRequest),
+            };
             let mut saved = Vec::new();
+            let mut refused = 0;
             for message in messages {
-                if let Some(message) = write_message(conn, message)? {
+                if let Some(message) = write_message(conn, message, run, owner, &mut refused)? {
                     saved.push(message);
                 }
             }
-            Ok(json!({ "messages": saved }))
+            let mut result = json!({ "messages": saved });
+            if refused > 0 {
+                result["refusedNewMessages"] = json!(refused);
+            }
+            Ok(result)
         }
         MessageWriteCommand::Update { messages } => {
             let mut updated = Vec::new();
@@ -3287,6 +3346,8 @@ mod tests {
         let result = message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![signal.clone(), injected],
             },
         )
@@ -3296,6 +3357,8 @@ mod tests {
         message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![signal],
             },
         )
@@ -3303,6 +3366,8 @@ mod tests {
         message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![input("m1", "s1", "user", "changed")],
             },
         )
@@ -3320,6 +3385,8 @@ mod tests {
         let error = message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![input("m1", "s2", "user", "collision")],
             },
         )
@@ -3336,6 +3403,8 @@ mod tests {
         message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![input("captured", "s1", "user", "original")],
             },
         )
@@ -3351,6 +3420,8 @@ mod tests {
         message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![input("captured", "s1", "user", "replacement")],
             },
         )
@@ -3434,6 +3505,8 @@ mod tests {
         message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![
                     input("z", "s1", "assistant", "z"),
                     input("a", "s1", "assistant", "a"),
@@ -3475,6 +3548,8 @@ mod tests {
         let collision = message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![input("private", "s1", "user", "overwrite")],
             },
         )
@@ -3486,6 +3561,8 @@ mod tests {
         let error = message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![input("private", "nir1-local-private", "user", "no")],
             },
         )
@@ -3560,6 +3637,8 @@ mod tests {
         message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![
                     input("m1", "s1", "user", "one"),
                     input("m2", "s2", "user", "two"),

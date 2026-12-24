@@ -15,6 +15,8 @@ fn reply(db: &Database, session: &str, id: &str) {
     message_write(
         db,
         MessageWriteCommand::Save {
+            run_id: None,
+            turn_id: None,
             messages: vec![MemoryMessageInput {
                 id: id.into(),
                 thread_id: session.into(),

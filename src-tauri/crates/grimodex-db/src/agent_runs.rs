@@ -21,7 +21,7 @@ mod mastra_steps;
 mod message_cleanup;
 pub use commit_evidence::{read_tool_commit_evidence, ToolCommitEvidence};
 #[cfg(any(test, feature = "native-current-human-capture"))]
-pub(crate) use mastra_steps::record_written_message;
+pub(crate) use mastra_steps::{allows_new_message, record_written_message};
 pub use mastra_steps::{
     close_mastra_step, fill_mastra_step, open_mastra_step, persist_mastra_step, read_mastra_step,
     read_open_mastra_step, MastraStepCall, MastraStepFill, MastraStepOpen, MastraStepRead,
@@ -2512,6 +2512,10 @@ pub fn scrub_snapshot_copy(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result<bool> {
+    scrub_copy(conn, true)
+}
+
+pub(crate) fn scrub_copy(conn: &mut Connection, clean_messages: bool) -> Result<bool> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs')",
         [],
@@ -2520,11 +2524,19 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
     if !exists {
         return Ok(false);
     }
+    // 匿名の写しでも、出典の解除だけを巻き戻せるようにする。
+    let disposable = clean_messages
+        && conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))? == "off";
+    if disposable {
+        conn.pragma_update(None, "journal_mode", "MEMORY")?;
+    }
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let before = tx.total_changes();
-    message_cleanup::scrub_copy(&tx)?;
+    if clean_messages {
+        message_cleanup::scrub_copy(&tx)?;
+    }
     let messages_changed = tx.total_changes() != before;
     let runs = tx.execute(
         "UPDATE agent_runs SET checkpoint=NULL,checkpoint_step=0,checkpoint_digest=NULL,
@@ -2566,5 +2578,8 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
         0
     };
     tx.commit()?;
+    if disposable {
+        conn.pragma_update(None, "journal_mode", "OFF")?;
+    }
     Ok(messages_changed || runs != 0 || interactions != 0 || steps != 0)
 }

@@ -5005,6 +5005,8 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
     message_write(
         &db,
         MessageWriteCommand::Save {
+            run_id: None,
+            turn_id: None,
             messages: vec![MemoryMessageInput {
                 id: "active-reply".into(),
                 thread_id: "mastra-active".into(),
@@ -5043,6 +5045,8 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
     message_write(
         &db,
         MessageWriteCommand::Save {
+            run_id: None,
+            turn_id: None,
             messages: vec![MemoryMessageInput {
                 id: "mastra-message".into(),
                 thread_id: "s".into(),

@@ -2171,6 +2171,232 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "大きい合成作品でバックアップの所要時間を測る"]
+    fn measure_large_workspace_backup() -> anyhow::Result<()> {
+        for memory in [false, true] {
+            let dir = crate::agent_runs_schema_tests::temp_workspace();
+            let live = dir.join("live.db");
+            let db = if memory {
+                seed_snapshot_contents(&live)
+            } else {
+                let db = Database::new(&live)?;
+                db.migrate()?;
+                db.lock()?.execute_batch(
+                    "INSERT INTO projects(id) VALUES ('p');
+                     INSERT INTO chat_sessions(id,project_id) VALUES ('s','p');",
+                )?;
+                db
+            };
+            let bytes: i64 = db.with_conn(|conn| {
+                conn.execute_batch(
+                    "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<16384)
+                     INSERT INTO chat_messages(id,session_id,role,content)
+                     SELECT 'sample-'||n,'s','assistant',printf('sample %0250d',n) FROM seq;
+                     INSERT INTO chat_message_chunks(message_id,session_id,project_id,role,text,
+                         embedding,embedding_dim,model_id,content_hash,chunker_version,created_at,updated_at)
+                     SELECT id,session_id,'p',role,content,zeroblob(4096),1024,'test',id,'1',0,0
+                     FROM chat_messages WHERE id LIKE 'sample-%';",
+                )?;
+                Ok(conn.query_row(
+                    "SELECT page_size*page_count FROM pragma_page_size,pragma_page_count",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })?;
+            let dest = dir.join("backup.db");
+            for trial in 1..=3 {
+                let start = Instant::now();
+                db.backup_to(&dest)?;
+                let elapsed = start.elapsed();
+                eprintln!("memory={memory} bytes={bytes} trial={trial} elapsed={elapsed:?}");
+                std::fs::remove_file(&dest)?;
+            }
+            drop(db);
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_order_slims_before_clearing_ordinary_checkpoints() -> anyhow::Result<()> {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let db = seed_snapshot_contents(&dir.join("live.db"));
+        db.lock()?.execute_batch(
+            "DELETE FROM mastra_message_parts;
+             DELETE FROM agent_runs WHERE mastra_memory_turn=1;
+             CREATE TRIGGER check_slim BEFORE UPDATE OF checkpoint ON agent_runs
+             WHEN OLD.run_id='r' AND NOT EXISTS (
+                 SELECT 1 FROM app_settings WHERE key='fts.slim_backup' AND value='1')
+             BEGIN SELECT RAISE(ABORT, 'expected slim image'); END;",
+        )?;
+        let path = dir.join("ordinary.db");
+        db.backup_to(&path)?;
+        let copy = rusqlite::Connection::open(&path)?;
+        assert!(copy
+            .prepare("SELECT 1 FROM agent_runs WHERE run_id='r' AND checkpoint IS NULL AND tool_call_ledger='[]'")?
+            .exists([])?);
+        assert!(copy
+            .prepare("SELECT 1 FROM chat_messages WHERE id='mastra-message'")?
+            .exists([])?);
+        drop(copy);
+        db.lock()?.execute_batch(
+            "DROP TRIGGER check_slim;
+             DROP TABLE mastra_message_parts;",
+        )?;
+        let old = dir.join("old.db");
+        db.backup_to(&old)?;
+        assert_snapshot_body_bytes(&old, false);
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn sourced_reply(path: &Path, changed: bool) -> anyhow::Result<Database> {
+        let db = seed_snapshot_contents(path);
+        let mut conn = db.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO codex_entries(id,project_id,name,source_chat_message_id)
+               VALUES ('entry','p','Entry','active-reply');
+             INSERT INTO snippets(id,project_id,title,source_chat_message_id)
+               VALUES ('note','p','Note','active-reply');",
+        )?;
+        if changed {
+            tx.execute_batch(
+                "INSERT INTO chat_messages(id,session_id,role,content) VALUES ('prior','s','assistant','old');
+                 UPDATE snippets SET source_chat_message_id='prior' WHERE id='note';",
+            )?;
+            crate::chat_observations::delete_session_messages(&tx, "s", &["prior"])?;
+            tx.execute_batch(
+                "UPDATE snippets SET source_chat_message_id='active-reply' WHERE id='note';",
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        Ok(db)
+    }
+
+    fn assert_reply_links(conn: &rusqlite::Connection, linked: bool) -> anyhow::Result<()> {
+        for table in ["snippets", "codex_entries"] {
+            let source: Option<String> = conn.query_row(
+                &format!("SELECT source_chat_message_id FROM {table}"),
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(source.as_deref(), linked.then_some("active-reply"));
+        }
+        assert_eq!(
+            conn.prepare("SELECT 1 FROM chat_messages WHERE id='active-reply'")?
+                .exists([])?,
+            linked
+        );
+        assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn sourced_reply_copies_clear_reasoning_and_checkpoints() -> anyhow::Result<()> {
+        for changed in [false, true] {
+            let dir = crate::agent_runs_schema_tests::temp_workspace();
+            let live = dir.join("live.db");
+            let db = sourced_reply(&live, changed)?;
+            crate::mastra_memory::message_write(
+                &db,
+                serde_json::from_value(serde_json::json!({
+                    "operation":"save", "messages":[{
+                        "id":"active-user", "threadId":"mastra-active", "role":"user",
+                        "createdAt":"2026-11-01T00:00:00Z",
+                        "content":{"format":2,"reasoning":"snapshotthought"}
+                    }]
+                }))?,
+            )?;
+            assert!(db.lock()?.prepare("SELECT 1 FROM mastra_message_parts WHERE message_id='active-user' AND parts_json LIKE '%snapshotthought%'")?.exists([])?);
+            let backup = dir.join("backup.db");
+            db.backup_to(&backup)?;
+            drop(db);
+            let migration = dir.join("migration.db");
+            capture_live_snapshot(&live)?.write_scrubbed(&migration)?;
+            let LiveSafetyArtifact::LogicalDb { path } =
+                create_persistent_live_safety_artifact(&dir, &live).expect("safety image")
+            else {
+                panic!("expected logical image");
+            };
+            for file in [backup, migration, path] {
+                if !changed {
+                    assert_scrubbed_snapshot(&file);
+                }
+                let conn = rusqlite::Connection::open(&file)?;
+                assert_reply_links(&conn, changed)?;
+                assert!(!conn
+                    .prepare("SELECT 1 FROM mastra_message_parts WHERE parts_json LIKE '%snapshotthought%'
+                              UNION ALL SELECT 1 FROM agent_runs WHERE checkpoint IS NOT NULL")?
+                    .exists([])?);
+            }
+            assert_snapshot_body_bytes(&live, true);
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sourced_reply_terminal_reports_pending_unlink() -> anyhow::Result<()> {
+        use crate::agent_runs::{self, ActiveStatus, InterruptReason, TerminalOutcome};
+        let run = "mastra-active";
+        for changed in [false, true] {
+            for status in ["cancelled", "completed", "discarded"] {
+                let dir = crate::agent_runs_schema_tests::temp_workspace();
+                let db = sourced_reply(&dir.join("live.db"), changed)?;
+                let state = match status {
+                    "discarded" => {
+                        agent_runs::interrupt_run(
+                            &db,
+                            run,
+                            "owner",
+                            ActiveStatus::Running,
+                            0,
+                            InterruptReason::AppShutdown,
+                        )?;
+                        agent_runs::discard_run(&db, run, "owner", 1)?
+                    }
+                    "completed" => {
+                        agent_runs::begin_finalizing(
+                            &db,
+                            run,
+                            "owner",
+                            ActiveStatus::Running,
+                            0,
+                            TerminalOutcome::Completed,
+                            "active-reply",
+                        )?;
+                        agent_runs::finish_finalizing(&db, run, "owner", 1)?
+                    }
+                    _ => agent_runs::finish_run_without_messages(
+                        &db,
+                        run,
+                        "owner",
+                        0,
+                        TerminalOutcome::UserStop,
+                    )?,
+                };
+                assert_eq!(state.status, status);
+                assert_eq!(
+                    state.message_cleanup_incomplete,
+                    changed && status == "discarded"
+                );
+                let conn = db.lock()?;
+                assert_reply_links(&conn, changed || status != "discarded")?;
+                assert!(!conn
+                    .prepare("SELECT 1 FROM mastra_message_parts WHERE parts_json LIKE '%snapshotthought%'")?
+                    .exists([])?);
+                drop(conn);
+                drop(db);
+                std::fs::remove_dir_all(dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn snapshot_scrub_leaves_no_named_bodies_after_process_exit() {
         const WORKSPACE: &str = "GRIMODEX_TEST_SNAPSHOT_SCRUB_CRASH_WORKSPACE";
         if let Some(dir) = std::env::var_os(WORKSPACE) {
@@ -2352,6 +2578,8 @@ mod tests {
             message_write(
                 &copy,
                 MessageWriteCommand::Save {
+                    run_id: None,
+                    turn_id: None,
                     messages: vec![MemoryMessageInput {
                         id: "next".into(),
                         thread_id: "mastra-active".into(),

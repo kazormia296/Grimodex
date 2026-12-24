@@ -13,6 +13,7 @@ use grimodex_db::agent_runs::{
     RunRoute, RunStart, RunState, RunStatus, TerminalOutcome, ToolCallUpdate, ToolCommitEvidence,
     UnfinishedRun,
 };
+use grimodex_db::mastra_memory::{message_write_with_owner, MessageWriteCommand};
 use grimodex_db::Database;
 use napi::{Env, JsObject, Result};
 use napi_derive::napi;
@@ -86,6 +87,31 @@ impl WorkspaceOwner {
 }
 
 impl Backend {
+    pub(super) fn write_memory_messages(&self, env: Env, payload: Value) -> Result<JsObject> {
+        let state = Arc::clone(&self.state);
+        env.spawn_future(pending_memory_work(
+            &self.state,
+            move || from_wire("payload", payload),
+            move |workspace, request| {
+                let owner = match &request {
+                    MessageWriteCommand::Save { run_id: Some(_), .. } => {
+                        WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?
+                    }
+                    _ => None,
+                };
+                let result = message_write_with_owner(
+                    workspace.db(),
+                    request,
+                    owner.as_ref().map(|owner| owner.id.as_str()),
+                )?;
+                if let Some(count) = result.get("refusedNewMessages").and_then(Value::as_u64) {
+                    eprintln!("Mastra memory: refused new messages: {count}");
+                }
+                Ok(result)
+            },
+        ))
+    }
+
     fn agent_run_operation<P, T>(
         &self,
         env: Env,

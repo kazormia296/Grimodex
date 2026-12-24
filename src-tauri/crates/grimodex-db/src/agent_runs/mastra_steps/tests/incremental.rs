@@ -1,4 +1,5 @@
 mod cleanup;
+mod message_admission;
 mod steps;
 
 use super::*;
@@ -131,6 +132,8 @@ fn save(db: &Database, id: &str, role: &str) -> Result<Value> {
     message_write(
         db,
         MessageWriteCommand::Save {
+            run_id: None,
+            turn_id: None,
             messages: vec![MemoryMessageInput {
                 id: id.into(),
                 thread_id: "s".into(),

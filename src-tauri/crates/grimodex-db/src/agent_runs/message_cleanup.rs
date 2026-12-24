@@ -6,6 +6,31 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
+// 出典の通知をつなげない場合は、関連付けと観察記憶も含めて削除だけを戻す。
+fn try_delete(tx: &Transaction<'_>, session: &str, ids: &[String]) -> Result<bool> {
+    tx.execute_batch("SAVEPOINT message_unlink")?;
+    let deleted = match delete_session_messages(tx, session, ids) {
+        Ok(_) => true,
+        Err(error)
+            if error
+                .to_string()
+                .starts_with("NARRATIVE_CHANGE_FEED_DISCONTINUITY:") =>
+        {
+            tx.execute_batch("ROLLBACK TO message_unlink")?;
+            false
+        }
+        Err(error) => return Err(error),
+    };
+    tx.execute_batch("RELEASE message_unlink")?;
+    Ok(deleted)
+}
+
+enum Cleanup {
+    Finish,
+    Discard,
+    Copy,
+}
+
 struct MemoryRun {
     id: String,
     session: String,
@@ -21,7 +46,8 @@ impl MemoryRun {
         })
     }
 
-    fn clean_listed(&self, tx: &Transaction<'_>, ids: Vec<String>, discard: bool) -> Result<bool> {
+    fn clean_listed(&self, tx: &Transaction<'_>, ids: Vec<String>, mode: Cleanup) -> Result<bool> {
+        let discard = !matches!(mode, Cleanup::Finish);
         let mut other_session = false;
         let mut present = Vec::new();
         let mut owner = tx.prepare("SELECT session_id FROM chat_messages WHERE id=?1")?;
@@ -41,16 +67,15 @@ impl MemoryRun {
                 other_session = true;
             }
         }
-        if discard {
-            if !present.is_empty() {
-                delete_session_messages(tx, &self.session, &present)?;
-            }
+        if discard && (present.is_empty() || try_delete(tx, &self.session, &present)?) {
             return Ok(other_session);
         }
         for id in present {
-            clean_parts(tx, &id, true)?;
+            if !clean_parts(tx, &id, true)? && matches!(mode, Cleanup::Copy) {
+                tx.execute("DELETE FROM mastra_message_parts WHERE message_id=?1", [id])?;
+            }
         }
-        Ok(false)
+        Ok(discard)
     }
 
     fn protected_ids(&self, tx: &Transaction<'_>) -> Result<Option<HashSet<String>>> {
@@ -86,7 +111,12 @@ pub(super) fn finish(tx: &Transaction<'_>, run_id: &str, discard: bool) -> Resul
         .optional()?;
     let Some(run) = run else { return Ok(false) };
     if let Some(ids) = written_message_ids(tx, run_id) {
-        return run.clean_listed(tx, ids, discard);
+        let mode = if discard {
+            Cleanup::Discard
+        } else {
+            Cleanup::Finish
+        };
+        return run.clean_listed(tx, ids, mode);
     }
     let Some(protected) = run.protected_ids(tx)? else {
         return Ok(true);
@@ -194,8 +224,11 @@ fn clean_session(
             unreadable.push(id);
         }
     }
-    if !unreadable.is_empty() {
-        delete_session_messages(tx, session, &unreadable)?;
+    if !unreadable.is_empty() && !try_delete(tx, session, &unreadable)? {
+        // 写しで出典の行を残す場合も、読み分けられない parts は残さない。
+        for id in unreadable {
+            tx.execute("DELETE FROM mastra_message_parts WHERE message_id=?1", [id])?;
+        }
     }
     Ok(())
 }
@@ -221,7 +254,7 @@ pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<()> {
         let strip = sessions.entry(run.session.clone()).or_insert(false);
         if row.get::<_, bool>(3)? {
             if let Some(ids) = written_message_ids(tx, &run.id) {
-                run.clean_listed(tx, ids, true)?;
+                run.clean_listed(tx, ids, Cleanup::Copy)?;
             } else {
                 *strip = true;
             }

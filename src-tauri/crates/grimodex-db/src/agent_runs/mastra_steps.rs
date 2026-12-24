@@ -207,7 +207,27 @@ pub(super) fn prepare_origin<'a>(
     Ok(move |tx: &Transaction<'_>| cp.save(tx, id, true))
 }
 
-// message_write の即時取引内。記憶の書込みは owner を持たず、会話の実行中の回だけを対象にする。
+// 新規行の照合と書込み、控えの更新は同じ即時取引内で行う。
+#[cfg(any(test, feature = "native-current-human-capture"))]
+pub(crate) fn allows_new_message(
+    conn: &Connection,
+    run_id: &str,
+    turn_id: &str,
+    owner: Option<&str>,
+    project: &str,
+    session: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs
+          WHERE run_id=?1 AND turn_id=?2 AND execution_owner=?3
+            AND project_id=?4 AND chat_session_id=?5
+            AND route='mastra' AND mastra_memory_turn=1
+            AND status='running')",
+        params![run_id, turn_id, owner, project, session],
+        |row| row.get(0),
+    )?)
+}
+
 #[cfg(any(test, feature = "native-current-human-capture"))]
 pub(crate) fn record_written_message(
     conn: &Connection,
