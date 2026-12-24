@@ -104,14 +104,18 @@ export function settlePhaseDraft(
   phaseId: string,
   draft: PhaseDraft,
   snapshot: PhaseDraft,
+  nextBase: string | null | undefined,
 ): void {
   if (drafts.get(phaseId) !== draft) return;
   if (draft.value === snapshot.value && draft.edits === snapshot.edits) {
     drafts.delete(phaseId);
   } else {
-    draft.retyped = draft.value === snapshot.value;
-    draft.base = snapshot.value;
-    delete draft.keptBase;
+    draft.retyped =
+      nextBase === undefined ? true : draft.value === snapshot.value;
+    if (nextBase !== undefined) {
+      draft.base = nextBase;
+      delete draft.keptBase;
+    }
   }
 }
 

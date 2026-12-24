@@ -24,7 +24,10 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
-import { writtenVersionOf } from "@/features/codex/writtenVersion";
+import {
+  returnedWrittenVersionOf,
+  writtenVersionOf,
+} from "@/features/codex/writtenVersion";
 import { getPhase, type CodexEntryPhase } from "../phaseApi";
 import { PhaseCopyHint, PhaseCopyNotice } from "./PhaseCopyNotice";
 import { usePhaseCopyGate } from "./usePhaseCopyGate";
@@ -478,13 +481,22 @@ export function DetailsTab({
           }
           // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
           const written = writtenVersionOf(updated);
+          const nextBase =
+            field === "summary" &&
+            (returnedWrittenVersionOf(updated) === undefined ||
+              returnedWrittenVersionOf(updated) !== updated.version)
+              ? undefined
+              : field === "summary"
+                ? updated.summaryOverride
+                : snapshot.value;
           if (
+            nextBase !== undefined &&
             drafts.get(phaseId) === draft &&
             shownPhaseIdRef.current === phaseId
           ) {
-            phaseBasesRef.current[field] = snapshot.value;
+            phaseBasesRef.current[field] = nextBase;
           }
-          settlePhaseDraft(drafts, phaseId, draft, snapshot);
+          settlePhaseDraft(drafts, phaseId, draft, snapshot, nextBase);
           const documentKey: DocumentKey = {
             kind: "codex",
             id: updated.entryId,
@@ -1114,6 +1126,7 @@ export function DetailsTab({
       draft = {
         value,
         base: phaseBasesRef.current[field],
+        ...(value === phaseBasesRef.current[field] ? { retyped: true } : {}),
         copyChoice: choice ?? "notRequired",
       };
       drafts.set(phaseId, draft);
