@@ -591,12 +591,26 @@ function deferSettingsRead(snapshot: AiSettings) {
   return finish;
 }
 
+it("競合の読み直しボタンを続けて押しても一度だけ読み直す", async () => {
+  await conflictAfterPathEdit();
+  vi.mocked(api.getAiSettings).mockClear();
+  const finish = deferSettingsRead(foreign);
+  const button = screen.getByRole("button", { name: conflictAction });
+  await discardDraft();
+  await discardDraft();
+  expect(api.getAiSettings).toHaveBeenCalledOnce();
+  expect(button).toBeDisabled();
+  await act(async () => finish());
+  expect(screen.queryByText(conflictAction)).toBeNull();
+});
+
 it.each([false, true])(
   "競合の読み直しが別の読み込みに追い越されたら入力と案内を残す（後続の失敗: %s）",
   async (fails) => {
     const input = await conflictAfterPathEdit();
     const finish = deferSettingsRead(foreign);
     await discardDraft();
+    expect(input.closest("[inert]")).not.toBeNull();
     await act(async () => {
       if (fails)
         vi.mocked(api.getAiSettings).mockRejectedValueOnce(new Error());
@@ -606,6 +620,7 @@ it.each([false, true])(
       finish();
     });
     expect(input).toHaveValue("/typed/codex");
+    expect(input.closest("[inert]")).toBeNull();
     expectConflictNotice();
   },
 );
@@ -672,9 +687,14 @@ it("同じ提供元でも競合の読み直しに成功した時だけキー入�
   vi.mocked(api.getAiSettings).mockRejectedValueOnce(new Error());
   await discardDraft();
   expect(input).toHaveValue("synthetic-input");
+  expect(input.closest("[inert]")).toBeNull();
   expectConflictNotice();
+  const finish = deferSettingsRead(persisted);
   await discardDraft();
+  expect(input.closest("[inert]")).not.toBeNull();
+  await act(async () => finish());
   expect(screen.getByPlaceholderText("sk-...")).toHaveValue("");
+  expect(input.closest("[inert]")).toBeNull();
   expect(api.deleteApiKey).not.toHaveBeenCalled();
 });
 
@@ -877,7 +897,16 @@ it("競合の読み直しに成功した時だけ URL と全接続先のキー�
   expectConflictNotice();
   expect(screen.getByDisplayValue(draftUrl)).toBeVisible();
   expect(screen.getAllByDisplayValue("synthetic-input")).toHaveLength(2);
+  const fields = [
+    screen.getByDisplayValue(draftUrl),
+    ...screen.getAllByPlaceholderText("sk-..."),
+    screen.getByRole("button", { name: "OpenAI" }),
+  ];
+  const finish = deferSettingsRead(other);
   await discardDraft();
+  for (const field of fields) expect(field.closest("[inert]")).not.toBeNull();
+  await act(async () => finish());
+  for (const field of fields) expect(field.closest("[inert]")).toBeNull();
   expect(screen.getByDisplayValue(first.baseUrl)).toBeVisible();
   expect(screen.queryByDisplayValue(draftUrl)).toBeNull();
   const inputs = screen.getAllByPlaceholderText("sk-...");
