@@ -59,6 +59,8 @@ interface SnapshotProxyRow {
   phaseDetailValue: string | null;
   fieldType: string | null;
   includedDetailNames: string | null;
+  foreignDetailNames: string | null;
+  otherKindDetailNames: string | null;
 }
 
 const proxyColumns: Array<keyof SnapshotProxyRow> = [
@@ -85,6 +87,8 @@ const proxyColumns: Array<keyof SnapshotProxyRow> = [
   "phaseDetailValue",
   "fieldType",
   "includedDetailNames",
+  "foreignDetailNames",
+  "otherKindDetailNames",
 ];
 
 function proxyRow(
@@ -479,6 +483,8 @@ describe("buildCodexSnapshot", () => {
           sourceLineage: "5c469be051e34f31a95e0bf457806c56",
           sourceSeq: "42",
           includedDetailNames: '["年齢","役職"]',
+          foreignDetailNames: null,
+          otherKindDetailNames: null,
         }),
         proxyRow({
           kind: "detail",
@@ -547,6 +553,8 @@ describe("buildCodexSnapshot", () => {
       contextMode: "mentioned",
       hasRestrictedPhases: true,
       includedDetailNames: new Set(["年齢", "役職"]),
+      foreignDetailNames: new Set(),
+      otherKindDetailNames: new Set(),
       summaryUnreadable: false,
       unreadablePhaseSummaryIds: new Set(),
       snapshot: {

@@ -123,6 +123,12 @@ function impactSourceFingerprint(source: CodexSnapshotResult): string {
     includedDetailNames: [...(source.includedDetailNames ?? [])].sort(
       compareText,
     ),
+    foreignDetailNames: [...(source.foreignDetailNames ?? [])].sort(
+      compareText,
+    ),
+    otherKindDetailNames: [...(source.otherKindDetailNames ?? [])].sort(
+      compareText,
+    ),
     summaryUnreadable: source.summaryUnreadable,
     unreadablePhaseSummaryIds: [...source.unreadablePhaseSummaryIds].sort(
       compareText,
@@ -453,6 +459,8 @@ export async function runImpactReview(
     snapshot,
     restrictedPhaseIds,
     built.includedDetailNames,
+    built.foreignDetailNames,
+    built.otherKindDetailNames,
   );
   const localChanges = computeCodexDiff(safeBaseline, safeSnapshot);
 

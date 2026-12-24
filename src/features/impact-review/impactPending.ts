@@ -56,7 +56,12 @@ export function deriveImpactPending(input: {
   baseline: CodexSnapshot | null;
   built: Pick<
     CodexSnapshotResult,
-    "snapshot" | "contextMode" | "hasRestrictedPhases" | "includedDetailNames"
+    | "snapshot"
+    | "contextMode"
+    | "hasRestrictedPhases"
+    | "includedDetailNames"
+    | "foreignDetailNames"
+    | "otherKindDetailNames"
   >;
 }): ImpactPending {
   const { baseline, built } = input;
@@ -82,6 +87,8 @@ export function deriveImpactPending(input: {
     snapshot,
     effective,
     built.includedDetailNames,
+    built.foreignDetailNames,
+    built.otherKindDetailNames,
   );
   const changes = computeCodexDiff(safeBaseline, safeSnapshot);
   return changes.length === 0

@@ -1,4 +1,5 @@
 import { canIncludeResolvedCodexContext } from "@/features/codex/context/codexVisibilityPolicy";
+import { sameDiffText } from "./diff";
 import type { CodexSnapshot } from "./diff";
 
 export type ImpactGateReason = "restricted-phase" | "context-mode";
@@ -68,6 +69,8 @@ export function impactDiffSnapshots(
   snapshot: CodexSnapshot,
   restrictedPhaseIds: ReadonlySet<string>,
   includedDetailNames: ReadonlySet<string>,
+  foreignDetailNames: ReadonlySet<string>,
+  otherKindDetailNames: ReadonlySet<string>,
 ) {
   const included = ({ name }: { name: string }) =>
     includedDetailNames?.has(name);
@@ -82,8 +85,39 @@ export function impactDiffSnapshots(
       })),
     };
   };
+  const comparableBaseline = (source: CodexSnapshot): CodexSnapshot => {
+    const current = select(snapshot);
+    const selected = select(source);
+    const comparable = (
+      details: CodexSnapshot["details"],
+      now: CodexSnapshot["details"],
+      gone: boolean,
+    ) => {
+      const values = new Map(now.map((detail) => [detail.name, detail.value]));
+      return details.filter(
+        (detail) =>
+          !(
+            foreignDetailNames.has(detail.name) ||
+            (gone && otherKindDetailNames.has(detail.name))
+          ) || sameDiffText(detail.value, values.get(detail.name) ?? ""),
+      );
+    };
+    return {
+      ...selected,
+      details: comparable(selected.details, current.details, false),
+      phases: selected.phases?.map((phase) => ({
+        ...phase,
+        details: comparable(
+          phase.details,
+          current.phases?.find((item) => item.phaseId === phase.phaseId)
+            ?.details ?? [],
+          !current.allPhaseIds?.includes(phase.phaseId),
+        ),
+      })),
+    };
+  };
   return {
-    safeBaseline: baseline && select(baseline),
+    safeBaseline: baseline ? comparableBaseline(baseline) : null,
     safeSnapshot: select(snapshot),
   };
 }

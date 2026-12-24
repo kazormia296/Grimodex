@@ -24,6 +24,8 @@ function built(
   return {
     snapshot,
     includedDetailNames: new Set(["年齢"]),
+    foreignDetailNames: new Set<string>(),
+    otherKindDetailNames: new Set<string>(),
     contextMode: "mentioned",
     hasRestrictedPhases: false,
     ...extra,

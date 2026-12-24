@@ -239,6 +239,8 @@ function arrange(c: Case) {
   const built = {
     snapshot: c.snapshot,
     includedDetailNames: new Set(["年齢"]),
+    foreignDetailNames: new Set<string>(),
+    otherKindDetailNames: new Set<string>(),
     projectId: "p1",
     entryType: "character",
     entryName: "アリス",

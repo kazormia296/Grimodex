@@ -32,6 +32,8 @@ import type { SqliteSourceRevisionGuard } from "@/features/post-effect/types";
 export interface CodexSnapshotResult {
   snapshot: CodexSnapshot;
   includedDetailNames: ReadonlySet<string>;
+  foreignDetailNames: ReadonlySet<string>;
+  otherKindDetailNames: ReadonlySet<string>;
   summaryUnreadable: boolean;
   unreadablePhaseSummaryIds: ReadonlySet<string>;
   projectId: string;
@@ -108,6 +110,25 @@ export async function buildCodexSnapshot(
         WHERE d.project_id = codex_entries.project_id
           AND d.type_slug = codex_entries.type AND d.include_in_context = 1
       )`.as("included_detail_names"),
+      // 値の行がある定義のうち、項目の作品か種類が違う物の欄名。
+      foreignDetailNames: sql<string | null>`(
+        SELECT json_group_array(d.name) FROM ${codexDetailDefinitions} d
+        WHERE (d.project_id <> codex_entries.project_id OR d.type_slug <> codex_entries.type)
+          AND (
+            d.id IN (SELECT v.definition_id FROM ${codexDetailValues} v WHERE v.entry_id = codex_entries.id)
+            OR d.id IN (
+              SELECT o.definition_id FROM ${codexPhaseDetailOverrides} o
+              INNER JOIN ${codexEntryPhases} p ON p.id = o.phase_id
+              WHERE p.entry_id = codex_entries.id
+            )
+          )
+      )`.as("foreign_detail_names"),
+      // 同じ作品の別の種類にある欄名（値の有無を問わない）。今は無い時期の欄の比較にだけ使う。
+      otherKindDetailNames: sql<string | null>`(
+        SELECT json_group_array(d.name) FROM ${codexDetailDefinitions} d
+        WHERE d.project_id = codex_entries.project_id
+          AND d.type_slug <> codex_entries.type
+      )`.as("other_kind_detail_names"),
     })
     .from(codexEntries)
     .where(eq(codexEntries.id, entryId));
@@ -137,12 +158,17 @@ export async function buildCodexSnapshot(
       phaseDetailValue: nullText,
       fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
       includedDetailNames: nullText,
+      foreignDetailNames: nullText,
+      otherKindDetailNames: nullText,
     })
     .from(codexDetailValues)
+    .innerJoin(codexEntries, eq(codexDetailValues.entryId, codexEntries.id))
     .innerJoin(
       codexDetailDefinitions,
       and(
         eq(codexDetailValues.definitionId, codexDetailDefinitions.id),
+        eq(codexDetailDefinitions.projectId, codexEntries.projectId),
+        eq(codexDetailDefinitions.typeSlug, codexEntries.type),
         eq(codexDetailDefinitions.includeInContext, 1),
       ),
     )
@@ -175,6 +201,8 @@ export async function buildCodexSnapshot(
       phaseDetailValue: nullText,
       fieldType: missingFieldType,
       includedDetailNames: nullText,
+      foreignDetailNames: nullText,
+      otherKindDetailNames: nullText,
     })
     .from(codexEntryPhases)
     .where(eq(codexEntryPhases.entryId, entryId));
@@ -204,16 +232,21 @@ export async function buildCodexSnapshot(
       phaseDetailValue: sql<string | null>`${codexPhaseDetailOverrides.value}`,
       fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
       includedDetailNames: nullText,
+      foreignDetailNames: nullText,
+      otherKindDetailNames: nullText,
     })
     .from(codexPhaseDetailOverrides)
     .innerJoin(
       codexEntryPhases,
       eq(codexPhaseDetailOverrides.phaseId, codexEntryPhases.id),
     )
+    .innerJoin(codexEntries, eq(codexEntryPhases.entryId, codexEntries.id))
     .innerJoin(
       codexDetailDefinitions,
       and(
         eq(codexPhaseDetailOverrides.definitionId, codexDetailDefinitions.id),
+        eq(codexDetailDefinitions.projectId, codexEntries.projectId),
+        eq(codexDetailDefinitions.typeSlug, codexEntries.type),
         eq(codexDetailDefinitions.includeInContext, 1),
       ),
     )
@@ -350,6 +383,8 @@ export async function buildCodexSnapshot(
   return {
     snapshot,
     includedDetailNames: parseIncludedDetailNames(entry.includedDetailNames),
+    foreignDetailNames: parseIncludedDetailNames(entry.foreignDetailNames),
+    otherKindDetailNames: parseIncludedDetailNames(entry.otherKindDetailNames),
     summaryUnreadable: summaryForAi(entry.summary).unreadable,
     unreadablePhaseSummaryIds,
     projectId: entry.projectId,
