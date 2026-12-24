@@ -507,7 +507,12 @@ export async function resumeAgentRun(
     });
     if (batch) assistantRow.observeText(observedText);
     const batcher = createAgentTextBatcher((text) => {
-      if (shouldAbortTurn()) return;
+      if (
+        authorStop.dropsPendingText() ||
+        !coordinator.isCurrent(control) ||
+        !canContinue()
+      )
+        return;
       set((current) => ({
         messages: current.messages.map((message) =>
           message.id === reply.id
@@ -743,13 +748,13 @@ export async function resumeAgentRun(
           onProgress: (agentProgress) => {
             if (!shouldAbortTurn()) set({ agentProgress });
           },
-          onToolComplete: (record, afterStop) => {
+          onToolComplete: (record, succeededAfterStop) => {
             toolContext.attachUsedIds(record);
-            authorStop.noteCompletion(record, afterStop);
+            authorStop.noteCompletion(record, succeededAfterStop);
             if (
               !resumedToolCalls ||
               (shouldAbortTurn() &&
-                !(afterStop === true && canSaveAuthorStop()))
+                !(succeededAfterStop === true && canSaveAuthorStop()))
             )
               return;
             resumedToolCalls.push(record);
@@ -796,7 +801,7 @@ export async function resumeAgentRun(
 
     const createRecovery = () =>
       createTurnRecovery({
-        getAuthorStoppedTools: authorStop.getAuthorStoppedTools,
+        authorStop,
         runtime: turnRuntime,
         turnId: operationId,
         workspaceIdentity: selection.workspace,
@@ -861,8 +866,15 @@ export async function resumeAgentRun(
       return;
     }
     const citations = sanitizeCitations(result?.citations ?? []);
+    const writeOnly = !observedText && authorStop.hasAuthorStoppedWrite();
+    // 予約も本文も無い新しい行は、成功した提案と画面の操作を外した列にする（保存と画面で同じ列）。
+    const writeOnlyCalls = assistantRow.reserved
+      ? authorStop.getAuthorStoppedTools()
+      : authorStop.getNewRowAuthorStoppedTools();
     const metadata = JSON.stringify({
-      tool_calls: resumedToolCalls ?? result?.toolCallRecords ?? [],
+      tool_calls: writeOnly
+        ? writeOnlyCalls
+        : (resumedToolCalls ?? result?.toolCallRecords ?? []),
       ...(word === "author_stop" ? { stopped: true } : {}),
       ...(result?.outputTruncated ? { output_truncated: true } : {}),
       ...(result?.finalThinkingBlocks.length
@@ -884,7 +896,8 @@ export async function resumeAgentRun(
       observedText ||
         assistantRow.reserved ||
         result?.outputTruncated ||
-        hasResumedToolCalls
+        hasResumedToolCalls ||
+        writeOnly
         ? [userMessage, lastMessage]
         : [userMessage],
     );

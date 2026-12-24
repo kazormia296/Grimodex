@@ -54,7 +54,11 @@ export interface AgentLoopOptions {
     authorization?: AgentToolAuthorization,
   ) => Promise<ToolResult>;
   onProgress: (progress: AgentLoopProgress) => void;
-  onToolComplete?: (record: ToolCallRecord, afterStop?: boolean) => void;
+  /** keepsAfterStop を使う回では、成功時だけ停止の前（false）か後（true）かを渡す。 */
+  onToolComplete?: (
+    record: ToolCallRecord,
+    succeededAfterStop?: boolean,
+  ) => void;
   keepsAfterStop?: (toolName: string) => boolean;
   onCheckpoint?: (cut: AgentLoopCut) => void;
   resume?: AgentLoopResume;
@@ -158,7 +162,6 @@ export async function runAgentLoop(
     sendToLLM,
     executeTool,
     onProgress,
-    onToolComplete,
     onCheckpoint,
     onTextChunk,
     resume,
@@ -205,6 +208,15 @@ export async function runAgentLoop(
     if (resp.outputTokens != null) {
       tokensOut = (tokensOut ?? 0) + resp.outputTokens;
     }
+  };
+  const onToolComplete = (
+    record: ToolCallRecord,
+    succeeded: boolean,
+    afterStop = false,
+  ) => {
+    if (succeeded && options.keepsAfterStop)
+      options.onToolComplete?.(record, afterStop);
+    else options.onToolComplete?.(record);
   };
   const checkpoint = (cut: AgentLoopCut) => {
     try {
@@ -327,7 +339,7 @@ export async function runAgentLoop(
           tokensUsed: 0,
         };
         toolCallRecords.push(record);
-        onToolComplete?.(record);
+        onToolComplete(record, false);
         addToolResult(rejected);
         continue;
       }
@@ -379,14 +391,14 @@ export async function runAgentLoop(
           options.keepsAfterStop?.(tu.name) === true
         ) {
           const record = recordTool();
-          onToolComplete?.(record, true);
+          onToolComplete(record, true, true);
         }
         aborted = true;
         return result(textContent, currentThinkingBlocks);
       }
 
       const record = recordTool();
-      onToolComplete?.(record);
+      onToolComplete(record, toolRes.error === undefined);
 
       addToolResult(toolRes);
     }

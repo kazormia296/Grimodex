@@ -586,7 +586,7 @@ export function createChatTurnStoreActions(
       // Scope changes clear the live session list while the captured turn still
       // owns its persisted session and may need to finish its first title.
       const recovery = createTurnRecovery({
-        getAuthorStoppedTools: authorStop.getAuthorStoppedTools,
+        authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
         workspaceIdentity: turnWorkspaceIdentity,
@@ -947,7 +947,7 @@ export function createChatTurnStoreActions(
           const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
           let parentInputTokenDrift = createInputTokenDriftTotals();
           const agentTextBatcher = createAgentTextBatcher((text) => {
-            if (!isCurrentTurn() || sendControl.aborted) return;
+            if (!isCurrentTurn() || authorStop.dropsPendingText()) return;
             set((s) => {
               const msgs = [...s.messages];
               const index = msgs.findIndex(
@@ -1103,14 +1103,14 @@ export function createChatTurnStoreActions(
                     set({ agentProgress: progress });
                   }
                 },
-                onToolComplete: (record, afterStop) => {
+                onToolComplete: (record, succeededAfterStop) => {
                   toolContext.attachUsedIds(record);
                   if (
                     !isCurrentTurn() ||
-                    authorStop.dropsToolCompletion(afterStop)
+                    authorStop.dropsToolCompletion(succeededAfterStop)
                   )
                     return;
-                  authorStop.noteCompletion(record, afterStop);
+                  authorStop.noteCompletion(record, succeededAfterStop);
                   accToolCalls.push(record);
                   recovery.publishToolCalls(assistantMsg.id, accToolCalls);
                 },
