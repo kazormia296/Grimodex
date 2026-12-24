@@ -10,10 +10,15 @@
 
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { closeMockServer as closeServer, startMockServer } from "./mock-http.mjs";
+import {
+  closeMockServer as closeServer,
+  startMockServer,
+} from "./mock-http.mjs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import process from "node:process";
+import { clearTimeout, setTimeout } from "node:timers";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { placeRestrictedProfile } from "./profile-activation-helper.mjs";
@@ -257,7 +262,10 @@ test("restricted Native post-effect families reject a forged caller before local
     await assert.rejects(
       backend.startPostEffectRun(
         scopedArgs(
-          { ...singleArgs("restricted-post-effect"), callerIdentity: forgedIdentity },
+          {
+            ...singleArgs("restricted-post-effect"),
+            callerIdentity: forgedIdentity,
+          },
           workspace,
         ),
         settings,
@@ -270,7 +278,10 @@ test("restricted Native post-effect families reject a forged caller before local
       backend.startPostEffectRunMulti(
         scopedArgs(
           {
-            ...multiArgs(["restricted-post-effect-1", "restricted-post-effect-2"]),
+            ...multiArgs([
+              "restricted-post-effect-1",
+              "restricted-post-effect-2",
+            ]),
             callerIdentity: forgedIdentity,
           },
           workspace,
@@ -281,7 +292,11 @@ test("restricted Native post-effect families reject a forged caller before local
       ),
       /D2A_EGRESS_DENIED:/,
     );
-    assert.equal(requestCount, 0, "Native gate must precede the local HTTP transport");
+    assert.equal(
+      requestCount,
+      0,
+      "Native gate must precede the local HTTP transport",
+    );
   } finally {
     await closeServer(server);
   }
@@ -331,6 +346,29 @@ test("Impact source guard は cache より先に同一connection revisionを原�
     const { backend, events, workspace } = makeBackend();
     await backend.openWorkspace(workspace);
     await insertScene(backend, "impact-guard-scene");
+    await backend.codexCreate({
+      requestId: "impact-guard-entry",
+      sessionId: "impact-guard-session",
+      eventUid: "impact-guard-event",
+      origin: "human",
+      authorityRoute: "human-direct",
+      caller: "manual-wrapper",
+      controls: [
+        "runtime-policy",
+        "actor-context",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+      ],
+      projectId: "default-project",
+      entryId: "entry-1",
+      typeSlug: "character",
+      name: "アリス",
+      surface: "manual",
+      authorshipSpans: [],
+      canonicalPayload: { type: "character", name: "アリス", parentId: null },
+    });
 
     const seedGuard = await readSourceGuard(backend);
     const seeded = JSON.parse(
