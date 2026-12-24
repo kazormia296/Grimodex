@@ -1492,6 +1492,61 @@ describe("T-a runtime tool adapter", () => {
     ]);
   });
 
+  it("同じ会話の記憶は前の質問を含み、指示文に添えた関係の道は含まない", async () => {
+    const history = new Map<string, { id: string }>();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryResourceRead: async () => '{"id":"resource"}',
+      memoryThreadRead: async () =>
+        '{"id":"thread","resourceId":"resource","title":"test"}',
+      memoryMessageWrite: async ({
+        messages,
+      }: {
+        messages: { id: string }[];
+      }) => {
+        for (const row of messages) history.set(row.id, row);
+        return JSON.stringify(messages);
+      },
+      memoryMessageRead: async () =>
+        JSON.stringify({
+          messages: [...history.values()],
+          page: 0,
+          perPage: 10,
+          hasMore: false,
+          total: history.size,
+        }),
+    } as unknown as NativeMemoryBackend);
+    const sent: AgentWireArgs[] = [];
+    const run = (instructions: string, content: string) =>
+      memoryOwner.withTurn(
+        () => {},
+        (backend) =>
+          createMastraAgentRuntime().runTurn(
+            toolTurnInput(
+              async (args) => {
+                sent.push(structuredClone(args));
+                return response("end_turn");
+              },
+              {
+                instructions,
+                messages: [{ role: "user", content }],
+                memory: {
+                  backend,
+                  projectId: "project",
+                  chatSessionId: "thread",
+                },
+              },
+            ),
+          ),
+      );
+    const path = "ソラとヒナは友人。";
+    await run(`system\n<codex_entries>${path}</codex_entries>`, "最初の質問");
+    await run("system", "次の質問");
+    expect(sent).toHaveLength(2);
+    expect(JSON.stringify(sent[0])).toContain(path);
+    expect(JSON.stringify(sent[1].messages)).toContain("最初の質問");
+    expect(JSON.stringify(sent[1])).not.toContain(path);
+  });
+
   it("U2c: memory turns keep provider IDs in storage, sends and audit", async () => {
     const memoryMessageWrite = vi.fn(
       async ({ messages }: { messages: unknown[] }) => JSON.stringify(messages),

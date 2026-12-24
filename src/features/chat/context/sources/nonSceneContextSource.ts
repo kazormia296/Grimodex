@@ -540,6 +540,20 @@ async function buildResolvedCodexScopeBlocks(input: {
 }
 
 /**
+ * 場面以外の文脈の時点。Codex の範囲は最新、今の場面があればその場面、無ければ基点。
+ * 通常の文脈と、送る前の関係の道の確認は、この式で同じ時点を決める。
+ */
+export function nonSceneTemporalAnchor(input: {
+  scope: NonSceneTurnContextRequest["scope"];
+  activeSceneId: string;
+}): TemporalAnchor {
+  if (input.scope.kind === "codex") return { kind: "latest" };
+  return input.activeSceneId.trim()
+    ? { kind: "scene", sceneId: input.activeSceneId }
+    : { kind: "base" };
+}
+
+/**
  * Collect non-scene sources using only an immutable turn request and explicit
  * adapters. Rendering and Zustand mutation are deliberately left to the
  * planner/composition root.
@@ -614,12 +628,10 @@ export async function collectNonSceneContext(
     }
   }
 
-  const temporalAnchor: TemporalAnchor =
-    request.scope.kind === "codex"
-      ? { kind: "latest" }
-      : request.activeSceneId.trim()
-        ? { kind: "scene", sceneId: request.activeSceneId }
-        : { kind: "base" };
+  const temporalAnchor = nonSceneTemporalAnchor({
+    scope: request.scope,
+    activeSceneId: request.activeSceneId,
+  });
   const indexEntries = toCodexContextIndexEntries(allMetadata);
   const resolvedIndexContexts = await resolveEntriesForContext(
     indexEntries,
