@@ -114,6 +114,10 @@ pub struct GrimodexServer {
 }
 
 impl GrimodexServer {
+    pub(crate) fn server_config() -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
     #[cfg(test)]
     pub fn new(
         conn: Connection,
@@ -692,7 +696,7 @@ impl rmcp::ServerHandler for GrimodexServer {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        Self::server_config()
     }
 }
 
@@ -1253,6 +1257,21 @@ mod tool_route_tests {
             names.iter().all(|name| !name.contains("structure_health")),
             "no standalone MCP tool may expose the structure-health decision path"
         );
+    }
+
+    #[test]
+    fn temporal_inputs_are_not_mcp_tools() {
+        let tools = GrimodexServer::tool_router().list_all();
+        for name in PROFILE_TOOL_LEDGER
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(tools.iter().map(|tool| tool.name.as_ref()))
+        {
+            assert!(
+                !name.contains("chronicle_temporal") && !name.contains("temporal_inputs"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

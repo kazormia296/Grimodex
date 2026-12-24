@@ -48,6 +48,7 @@ export interface TurnControl {
   transportStarted: boolean;
   aborted: boolean;
   stopCause?: ChatStopCause;
+  authorStopRequested?: boolean;
   stopReason?: "approval_timeout";
   /** Hold admission until captured authority is kept/cancelled or prior authority retired. */
   preTransportAdmissionPending: boolean;

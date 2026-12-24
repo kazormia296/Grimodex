@@ -355,6 +355,8 @@ describe("境界（注入だけ・未配線）", () => {
       ],
       "mastraAgentLoader.ts": ["./mastra/agentRuntime.js"],
       "mastraTurnReadBindings.ts": ["./mastra/agentRuntime.js"],
+      // 回の登録は、曖昧な結果の理由の型だけを読む（下で型だけであることを固定する）。
+      "mastraRunRegistry.ts": ["./mastra/agentAuditSink.js"],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {
@@ -366,7 +368,10 @@ describe("境界（注入だけ・未配線）", () => {
         /^import\s+(type\s+)?[^;]*?from\s+"([^"]*\/mastra\/[^"]+)";/gms,
       )) {
         const isType = match[1] !== undefined;
-        if (/agentRuntime|agentWire/.test(match[2]!)) {
+        if (
+          /agentRuntime|agentWire/.test(match[2]!) ||
+          path.basename(file) === "mastraRunRegistry.ts"
+        ) {
           expect(isType, `${file}: ${match[2]}`).toBe(true);
         }
         expect(match[2], file).not.toMatch(/agentLanguageModel/);
@@ -1254,6 +1259,24 @@ describe("capability を tool の execute の文脈へ届ける", () => {
     chatMessageId: "asst-1",
     mainOwnedProvenanceId: "prov-1",
   };
+
+  it("呼出し ID __proto__ で許可を 1 回だけ引ける", async () => {
+    const h = harness([
+      toolStep("__proto__", {
+        agentAuthorityCapabilities: { ["__proto__"]: grant },
+      }),
+    ]);
+    const { content } = await h.model.doGenerate({
+      prompt: [],
+      providerOptions: providerOptions(),
+    });
+    expect(content[0]).toMatchObject({
+      type: "tool-call",
+      toolCallId: "__proto__",
+    });
+    expect(h.capabilities.get("__proto__")).toEqual(grant);
+    expect(h.capabilities.get("__proto__")).toBeUndefined();
+  });
 
   it("execute は context.agent.toolCallId で turn 内の map を引ける。capability は Mastra の結果・message に残らない", async () => {
     const h = harness([

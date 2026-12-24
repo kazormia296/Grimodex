@@ -1,6 +1,6 @@
 {
   "version": "full-workload-allocation/1",
-  "registryDigest": "sha256:6923280d0adcc901cdbe6d41b8b570def690c93a4b25efe1b0dd6d32de7a8669",
+  "registryDigest": "sha256:c59286b4823990b2344fc6e1fa57ac9ac44e4ed77a61b7bb4c313f5f7ff80a1d",
   "maxParallelTasks": 1,
   "sources": [
     {
@@ -9,7 +9,7 @@
     },
     {
       "path": "scripts/local-ci-registry.json",
-      "sha256": "cf6bd02e5b8f827b154c3559349bd08aecb70a44bee9f6d48b73bec322919cad"
+      "sha256": "558f228e5ace2eb0197ab1bfa28d53be633e964755ff5533c33c1d15029fa254"
     },
     {
       "path": "scripts/local-ci-full-admission.mjs",
@@ -101,7 +101,7 @@
     },
     {
       "path": "electron/scripts/product-journey-harness.mjs",
-      "sha256": "bbd71d9e23a0ee90bb804b3833dd365278de39b84a344c80c92e60de9a1324cd"
+      "sha256": "c0e0da632611f5e2491c2b53439f8a122952779bdc090a4749eaef6b573301b2"
     },
     {
       "path": "electron/scripts/product-journey-catalog.mjs",

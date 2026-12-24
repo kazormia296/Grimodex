@@ -145,7 +145,7 @@ export const createResumeFixture: CreateResumeFixture = (
       const ack: ResumeAck = { deadlineAt: performance.now() + 5000 };
       const port: Pick<
         Reader["port"],
-        "claim" | "adoptResume" | "interruptClaim"
+        "claim" | "adoptResume" | "setResumeSendTargets" | "interruptClaim"
       > = {
         claim: async () => {
           view.status = pending ? "waiting_approval" : "running";
@@ -157,9 +157,19 @@ export const createResumeFixture: CreateResumeFixture = (
           adoptedCalls = saved.adoptedCreateIds ?? [];
           ack.approval = input.approval;
         },
+        setResumeSendTargets(runId, targets, binding) {
+          if (
+            !adopted ||
+            runId !== scope.runId ||
+            binding !== "workspace" ||
+            !targets.updateTargetIds.length
+          )
+            throw new Error("再開の送信対象が一致しません");
+        },
         interruptClaim: async () => {},
       };
       const reader = {
+        binding: "workspace",
         check: () => {},
         context: { callerIdentity: { senderId: 1 } },
         port,
@@ -207,10 +217,26 @@ export const createResumeFixture: CreateResumeFixture = (
         getLicenseState: async () =>
           JSON.stringify({ licensingEnabled: false, status: "licensed" }),
         getAiSettings: async () => JSON.stringify(settings),
-        dbExecute: async (sql: string) => {
-          if (!sql.includes("SELECT ai_policy"))
-            throw new Error("項目の再読取");
-          return '{"rows":[{"ai_policy":null}]}';
+        dbExecute: async (sql: string, params: unknown[]) => {
+          if (sql.includes("SELECT ai_policy"))
+            return '{"rows":[{"ai_policy":null}]}';
+          if (sql.includes("FROM codex_entries"))
+            return JSON.stringify({
+              rows: params.slice(1).map((id) => ({
+                id,
+                version: 1,
+                context_mode: "mentioned",
+                summary_present: null,
+              })),
+            });
+          if (
+            sql.includes("FROM codex_entry_phases") ||
+            sql.includes("FROM tree_nodes")
+          )
+            return '{"rows":[]}';
+          if (sql.includes("phase_resolution_mode"))
+            return '{"rows":[{"phase_resolution_mode":"reading"}]}';
+          throw new Error("想定外の読み取り");
         },
       };
       if ((await readBatchResumeStatus(reader, scope, view, backend)) !== true)

@@ -1,6 +1,8 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX } from "../shared/mastraAgentTurnWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
+import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
+import { createProfileEgressGate } from "./profileEgress.js";
 import {
   fixture,
   projectId,
@@ -43,6 +45,162 @@ const help = {
   name: "get_app_help",
   input: { id: "topic:layout.presets" },
 } as const;
+
+async function workspaceGate(h: ReturnType<typeof fixture>) {
+  const gate = await createProfileEgressGate({
+    ...h.backend,
+    initializeProfileEgress: async () =>
+      JSON.stringify({
+        profileId: "profile",
+        callerEpoch: 1,
+        restricted: false,
+        handlesInvalidated: false,
+        inFlightStopped: true,
+        sqlPolicy: nativeSqlPolicyV3(),
+      }),
+    registerProfileEgressCaller: vi.fn(),
+    invalidateProfileEgressCallers: vi.fn(),
+  });
+  // Open の結果が先に届き、同じ workspace の通知だけを待っている状態。
+  gate.observeWorkspaceOpenResult?.(
+    {
+      status: "ready",
+      lifecycle: {
+        schemaVersion: 1,
+        revision: 1,
+        status: "ready",
+        activation: "ready",
+        bindingToken: "first",
+      },
+    },
+    "/first",
+  );
+  h.context.callerIdentity = gate.issueCallerIdentity(h.context.sender.id);
+  expect(h.context.callerIdentity.workspaceId).toBe("/first");
+  h.profile.isIssuedCallerIdentity = gate.isIssuedCallerIdentity.bind(gate);
+  return gate;
+}
+
+function holdPolicyRead(h: ReturnType<typeof fixture>, timeout = false) {
+  const pending = deferred<string>();
+  const entered = deferred<void>();
+  const dbExecute = vi
+    .fn(h.backend.dbExecute)
+    .mockReturnValueOnce(pending.promise);
+  h.bindWriteCapability.mockImplementationOnce((...args) => {
+    if (timeout) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    h.backend.dbExecute = dbExecute;
+    entered.resolve();
+    return consumeAndBindAgentAuthorityCapability(...args);
+  });
+  return { pending, entered, dbExecute };
+}
+
+it("書込みの方針を待つ間に同じ workspace の通知が届いても書込みを完了する", async () => {
+  const h = fixture([writes[0]!]);
+  const gate = await workspaceGate(h);
+  const { pending, entered, dbExecute } = holdPolicyRead(h);
+  const started = h.start();
+  try {
+    await Promise.race([entered.promise, started]);
+    expect(dbExecute).toHaveBeenCalledExactlyOnceWith(
+      "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
+      [projectId],
+      "get",
+      JSON.stringify(h.context.callerIdentity),
+    );
+    gate.observeBackendEvent?.("workspace:opened", { path: "/first" });
+    pending.resolve(h.policyRow(true));
+    await expect(started).resolves.toMatchObject({ status: "completed" });
+    expect(h.writer).toHaveBeenCalledOnce();
+  } finally {
+    pending.resolve("{}");
+  }
+});
+
+it.each([
+  "送信元",
+  "窓",
+  "workspace",
+  "profile",
+  "caller identity",
+  "上限超過",
+  "方針の拒否",
+])(
+  "書込みの方針を待つ間の変化（%s）で書き込まず、許可は再利用できない",
+  async (changed) => {
+    const h = fixture([writes[0]!]);
+    const gate = changed === "workspace" ? await workspaceGate(h) : null;
+    const { pending, entered, dbExecute } = holdPolicyRead(
+      h,
+      changed === "上限超過",
+    );
+    const started = h.start();
+    try {
+      await Promise.race([entered.promise, started]);
+      const args = h.bindWriteCapability.mock.calls[0]!;
+      expect(args[1].agentAuthorityCapability).toBeTruthy();
+      expect(dbExecute).toHaveBeenCalledExactlyOnceWith(
+        "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
+        [projectId],
+        "get",
+        JSON.stringify(h.context.callerIdentity),
+      );
+      if (changed === "送信元") h.context.sender.isDestroyed = () => true;
+      if (changed === "窓") h.context.win.isDestroyed = () => true;
+      gate?.observeBackendEvent?.("workspace:opened", { path: "/second" });
+      if (changed === "profile") h.profile.activating = true;
+      if (changed === "caller identity")
+        h.profile.isIssuedCallerIdentity = () => false;
+      if (changed === "上限超過") {
+        const binding = h.bindWriteCapability.mock.results[0]!.value;
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(await Promise.race([binding, "pending"])).toBe("pending");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await Promise.race([binding, "pending"])).toBeNull();
+        vi.useRealTimers();
+      } else {
+        pending.resolve(h.policyRow(changed !== "方針の拒否"));
+      }
+      const denied = changed === "上限超過" || changed === "方針の拒否";
+      if (denied || changed === "窓") {
+        if (changed === "方針の拒否")
+          await expect(
+            h.bindWriteCapability.mock.results[0]!.value,
+          ).resolves.toBeNull();
+        await expect(started).resolves.toMatchObject({
+          status: "completed",
+          loopResult: {
+            toolCallRecords: [
+              {
+                resultSummary: denied
+                  ? "MASTRA_AGENT_WRITE_CAPABILITY_INVALID"
+                  : "MASTRA_AGENT_TURN_ABORTED: sender-gone",
+              },
+            ],
+          },
+        });
+      } else if (gate) {
+        await expect(started).rejects.toThrow(
+          /MASTRA_AGENT_TURN_ABORTED: workspace-switch/,
+        );
+        expect(gate.issueCallerIdentity(h.context.sender.id).workspaceId).toBe(
+          "/second",
+        );
+      } else {
+        await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_ABORTED/);
+      }
+      pending.resolve(h.policyRow(true));
+      await expect(
+        consumeAndBindAgentAuthorityCapability(...args),
+      ).resolves.toBeNull();
+      expect(h.writer).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      pending.resolve("{}");
+    }
+  },
+);
 
 async function stopDuringWrite(
   h: ReturnType<typeof fixture>,
@@ -232,6 +390,8 @@ it.each(["before", "after", "none"])(
         updates: [],
       },
       h.context.sender.id,
+      h.backend,
+      h.context.callerIdentity,
     );
     expect(bound).not.toBeNull();
     const undoId = "undo-tree";

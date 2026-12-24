@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { loadInlineAiTransport } from "../inlineAi/inlineAiStreamLoader";
+import { loadSingleShotTransport } from "@/features/chat/lazyTransportApi";
 
 type ListenHandler = (payload: unknown) => void;
 const listeners = new Map<string, ListenHandler>();
@@ -120,17 +122,10 @@ function emit(event: string, payload: unknown) {
   });
 }
 
+let streamDispatched: Promise<void>;
 async function waitForStreamListeners() {
-  // The lazy transport import may require a macrotask while the full suite is
-  // evaluating other modules. Wait for the backend dispatch boundary: in
-  // production the provider cannot emit its first event before this invoke.
-  await vi.waitFor(() =>
-    expect(
-      invokeMock.mock.calls.some(
-        ([command]) => command === "send_inline_ai_stream",
-      ),
-    ).toBe(true),
-  );
+  // 送信が始まるまではバックエンドからイベントは届かない。
+  await streamDispatched;
   expect(listeners.has("inline-ai:stream-chunk")).toBe(true);
   expect(listeners.has("inline-ai:stream-done")).toBe(true);
   expect(listeners.has("inline-ai:stream-error")).toBe(true);
@@ -144,10 +139,19 @@ const validJson = JSON.stringify({
 });
 
 describe("generateBeatsFromSynopsis", () => {
+  // 初回送信で順に読む二つのモジュールの変換が混雑時に長引くため、試験とは別に待つ。
+  beforeAll(async () => {
+    await Promise.all([loadInlineAiTransport(), loadSingleShotTransport()]);
+  }, 30_000);
+
   beforeEach(() => {
     listeners.clear();
     invokeMock.mockReset();
-    invokeMock.mockResolvedValue(undefined);
+    streamDispatched = new Promise<void>((resolve) => {
+      invokeMock.mockImplementation(async (command) => {
+        if (command === "send_inline_ai_stream") resolve();
+      });
+    });
     addBeatMock.mockReset();
     seedWritableProject();
   });

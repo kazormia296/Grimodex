@@ -9,6 +9,10 @@ import {
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
 import type { AgentApprovalEventPreviewBackend } from "./agentApprovalEventPreview.js";
 import {
+  createAgentEventDeleteGate,
+  type AgentApprovalEventDeleteCheckBackend,
+} from "./agentApprovalEventDeleteGate.js";
+import {
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
   type AgentAuthorityCapabilityGrant,
@@ -28,7 +32,8 @@ type ToolCall = Pick<
 
 interface ApprovalReadOwner {
   readonly backend: Pick<NapiBackendLike, "dbExecute"> &
-    AgentApprovalEventPreviewBackend;
+    AgentApprovalEventPreviewBackend &
+    AgentApprovalEventDeleteCheckBackend;
   readonly profile: Pick<
     ProductProfileEgressGate,
     "isIssuedCallerIdentity" | "restricted" | "activating" | "unavailable"
@@ -72,6 +77,7 @@ export function createMainAgentApprovalExchange(
   const read = createAgentApprovalTargetReader({
     readDb: createMainReadDb({ backend, identity, ...hooks }),
     eventPreviews: { backend, hooks },
+    eventDeleteGate: createAgentEventDeleteGate({ backend, hooks }),
   });
   const owns = (call: Pick<ToolCall, "projectId" | "senderId">) =>
     call.projectId === projectId && call.senderId === identity.senderId;
@@ -95,7 +101,7 @@ export function createMainAgentApprovalExchange(
     onPending(info) {
       if (isLive()) dependencies.onPending(info);
     },
-    prepareCapability(call, target) {
+    prepareCapability(call, target, humanApproval) {
       assertLive();
       if (!owns(call)) return null;
       const canonicalInputDigest = agentToolInputDigest(
@@ -107,6 +113,7 @@ export function createMainAgentApprovalExchange(
         ...call,
         canonicalInputDigest,
         approvedTarget: target,
+        ...(humanApproval ? { humanApproval } : {}),
         origin: "approval-exchange",
         stillApproved: () => !call.signal.aborted && isLive(),
         ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
@@ -115,9 +122,9 @@ export function createMainAgentApprovalExchange(
       return {
         grant: prepared.grant,
         revoke: () => prepared.revoke(),
-        activate() {
+        activate(ttlMs: number) {
           assertLive();
-          prepared.activate();
+          prepared.activate(undefined, ttlMs);
         },
       };
     },

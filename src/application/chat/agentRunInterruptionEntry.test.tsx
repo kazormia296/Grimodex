@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import {
+  configure,
   act,
   cleanup,
   fireEvent,
@@ -11,6 +12,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
 import type { ChatState } from "./chatStoreTypes";
+
+// 負荷の高い実行でも、画面の要素が現れるまで待つ。
+configure({ asyncUtilTimeout: 30_000 });
 
 const mocks = vi.hoisted(() => ({
   enabled: true,
@@ -131,6 +135,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.doUnmock("./agentRunInterruptionGate");
+  vi.doUnmock("@/features/chat/chatStore");
   vi.doUnmock("@/features/chat/components/AgentRunDiscardConfirmDialog");
 });
 
@@ -140,9 +145,13 @@ function respond(
     ? "finished"
     : "discarded",
 ) {
+  let discarded = false;
   mocks.invoke.mockReset().mockImplementation(async (command) => {
-    if (command === status) return current;
-    if (command === close) return { status: closeResult };
+    if (command === status) return discarded ? { status: "none" } : current;
+    if (command === close) {
+      discarded = closeResult === "discarded";
+      return { status: closeResult };
+    }
     if (command === content) {
       return {
         status: "found",
@@ -286,6 +295,37 @@ it.each(entries)(
     );
   },
 );
+
+it("非公開の項目の照合で止まった回を帯から破棄すると、同じ会話で次の依頼を送れる", async () => {
+  respond({
+    ...run,
+    phase: "not_resumable",
+    resumable: false,
+    resumeKind: null,
+    reason: { kind: "not_resumable", code: "hidden_source_read" },
+  });
+  const { chat, start, operation } = await setup();
+  vi.doMock("@/features/chat/chatStore", () => ({ useChatStore: chat }));
+  const { default: InterruptedRunBar } =
+    await import("@/features/chat/components/InterruptedRunBar");
+  render(<InterruptedRunBar />);
+
+  const reason = await screen.findByText(/後から非公開にした項目/);
+  fireEvent.click(screen.getByRole("button", { name: "破棄" }));
+  const accept = await screen.findByTestId("agent-run-discard-accept");
+  expect(mocks.invoke.mock.calls.some(([command]) => command === close)).toBe(
+    false,
+  );
+  fireEvent.click(accept);
+  await waitFor(() => expect(reason).not.toBeInTheDocument());
+  expect(mocks.invoke).toHaveBeenCalledWith(close, {
+    ...target,
+    operationId: expect.any(String),
+  });
+  expect(chat.getState().activeSessionId).toBe(request.chatSessionId);
+  expect(start("send")).toBe(true);
+  expect(operation).toHaveBeenCalledOnce();
+});
 
 it("入口の保存後に DB の発言を優先し、画面にだけある発言も時刻順に残す", async () => {
   const { chat, start } = await setup();

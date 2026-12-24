@@ -41,6 +41,7 @@ import {
   useProjectStore,
 } from "@/features/project/projectStore";
 import i18next from "@/lib/i18n";
+import { notifyTreePlacementFailure } from "@/application/tree/treePlacement";
 import { isChatSceneTransitionBlocked } from "@/lib/chatNavigationGuard";
 import { useCompactNavigationStore } from "./compactNavigationStore";
 import { PhoneChatSurface } from "./mobile/PhoneChatSurface";
@@ -91,9 +92,7 @@ function openDocument(documentId: string, beforeOpen?: () => void): boolean {
 }
 
 function runPhoneSceneMutation(operation: Promise<unknown>): void {
-  void operation.catch(() => {
-    toast.error(i18next.t("mobileWorkspace.scenes.actionFailed"));
-  });
+  void operation.catch(notifyTreePlacementFailure);
 }
 
 function sessionMatchesScopeKey(
@@ -610,7 +609,7 @@ function ConnectedAiSurface({
       hideComposer={chatGate.presentation === "hidden"}
       onOpenSettings={onOpenSettings}
       onSend={(text, _onAccepted, _onCliNoResponse) =>
-        void sendMessage(text, undefined, { _onAccepted, _onCliNoResponse })
+        sendMessage(text, undefined, { _onAccepted, _onCliNoResponse })
       }
     />
   );

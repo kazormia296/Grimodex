@@ -10,10 +10,23 @@ import {
   syntheticAiSpans,
   type AgentAuthorshipSpanInput,
 } from "./authorshipSpans";
-import { pushCommittedWriteHistory } from "./committedWriteHistory";
+import {
+  discardCommittedWriteHistory,
+  pushCommittedWriteHistory,
+} from "./committedWriteHistory";
 import { codexStickyKeys } from "@/features/codex/codexStickyKeys";
-import type { CodexEntry } from "@/features/codex/api";
+import { getCodexEntry, type CodexEntry } from "@/features/codex/api";
+import type { HistoryCommand } from "@/store/globalHistoryStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+  type MutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { getCodexEntryVersion } from "@/features/codex/version";
+import {
+  aiCreateReplayVersions,
+  aiUpdateReplayVersions,
+} from "@/features/codex/historyVersionLink";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
@@ -44,6 +57,7 @@ export interface AgentCodexCreateInput {
 }
 
 export interface TrackedWriteOpts {
+  turnGuard?: { shouldAbort(): boolean; assertCurrent(): void };
   /** undo_journal/change-event に記録する書き込み面。 */
   surface?: string;
   /** AI policy gate を UI の手動編集経路では省略する。 */
@@ -57,6 +71,12 @@ export interface TrackedWriteOpts {
   toolCallId?: string;
   executionId?: string;
   mainOwnedProvenanceId?: string;
+  /**
+   * 書込みの後の読み直しで AI へ返してよいかを決める場面。呼び手が固定した
+   * turn の場面を渡す。省略（undefined）時は、読み直した行の値を返さない。
+   * null は場面なしとして判定する。
+   */
+  sceneId?: string | null;
 }
 
 export interface AgentCodexUpdateInput {
@@ -89,6 +109,10 @@ interface AgentWriteResult {
 }
 
 export type CodexWriteCommit = Pick<AgentWriteResult, "entityId" | "version">;
+type CodexWriteResult =
+  | CodexEntry
+  | (Pick<CodexEntry, "id" | "name" | "type"> &
+      Pick<AgentWriteResult, "version" | "changeEventUid">);
 
 function agentCodexWriteContext(
   surface: string | undefined,
@@ -194,6 +218,27 @@ function applyAiMarkToDoc(
   }
 }
 
+/**
+ * 書込みの後に読み直した行を AI へ返してよいかを決める共通の判定（書込み前の
+ * 道具の判定と同じ関数）。場面が undefined の時は判定せず、行を返さない。
+ * null は場面なしとして判定へ渡す。失敗は返さない扱い。読み込みは動的にして、
+ * 起動時の読込に載せない。
+ */
+async function canReturnReadBackEntry(
+  projectId: string,
+  sceneId: string | null | undefined,
+  entityId: string,
+): Promise<boolean> {
+  if (sceneId === undefined) return false;
+  try {
+    const { canResolveCodexEntry } =
+      await import("@/features/chat/agent/codexEntryReadContext");
+    return await canResolveCodexEntry(projectId, sceneId, entityId);
+  } catch {
+    return false;
+  }
+}
+
 /** Project a completed Native write into the renderer without issuing the write again. */
 export async function projectCodexWrite(
   tool: "create_codex_entry" | "update_codex_entry",
@@ -202,11 +247,32 @@ export async function projectCodexWrite(
   journalId: string,
   refreshIme: boolean,
   isCurrent?: () => boolean,
+  authority?: MutationAuthority,
+  sceneId?: string | null,
+  /** 更新の書込みが返した版。AI の更新の段の版を、リンクへ対応づけるのに使う。 */
+  writtenVersion?: number,
 ): Promise<CodexEntry | undefined> {
   if (isCurrent && !isCurrent()) return;
   const updated = tool === "update_codex_entry";
-  const registerUndo = () => {
-    pushCommittedWriteHistory(
+  // 書く前の版は、読み直す前の一覧から取る。書いた版が一つ先の時だけ対応づける。
+  const replacedVersion = useCodexStore
+    .getState()
+    .entries.find((item) => item.id === entityId)?.version;
+  // 作成の段は、作成が書いた版を覚えて、やり直しが書いた版を覚えへつなぐ（取り消しは版を書かない）。
+  const replayVersions = !updated
+    ? writtenVersion !== undefined
+      ? aiCreateReplayVersions(projectId, entityId, writtenVersion)
+      : undefined
+    : writtenVersion !== undefined &&
+        replacedVersion !== undefined &&
+        writtenVersion === replacedVersion + 1
+      ? aiUpdateReplayVersions(projectId, entityId, {
+          before: replacedVersion,
+          after: writtenVersion,
+        })
+      : undefined;
+  const registerUndo = (): HistoryCommand | undefined => {
+    return pushCommittedWriteHistory(
       projectId,
       {
         kind: "codex",
@@ -225,10 +291,19 @@ export async function projectCodexWrite(
         if (isProjectCurrent()) scheduleImeExportRefresh(projectId);
       },
       updated ? undefined : () => codexStickyKeys(entityId),
+      replayVersions,
     );
   };
   // The verified Native journal remains undoable even if this view cannot refresh.
-  if (isCurrent) registerUndo();
+  // AI 経路は、書込みの応答の直後（一覧の読みより前）に積む。読みの間に手で変えられても、
+  // AI の記録は手の記録より前の段に載る。作品が変わった後には積まない。
+  let recorded: HistoryCommand | undefined;
+  if (isCurrent) {
+    registerUndo();
+  } else if (!authority || isCurrentMutationAuthority(authority)) {
+    // 移動以外の再生中は積まれない。移動の再生中は保留の列に入る（積む時点で判定する）。
+    recorded = registerUndo();
+  }
   await useCodexStore
     .getState()
     .loadEntries(
@@ -245,24 +320,106 @@ export async function projectCodexWrite(
   scheduleCodexIndex(entityId);
   if (refreshIme) scheduleImeExportRefresh(projectId);
 
-  const entry = useCodexStore
-    .getState()
-    .entries.find((item) => item.id === entityId);
-  if (!isCurrent && entry) registerUndo();
-  return entry;
+  if (isCurrent) {
+    return useCodexStore
+      .getState()
+      .entries.find((item) => item.id === entityId);
+  }
+  if (authority && !isCurrentMutationAuthority(authority)) {
+    discardCommittedWriteHistory(recorded);
+    return;
+  }
+  let entry: CodexEntry | undefined;
+  try {
+    entry = await getCodexEntry(projectId, entityId);
+    if (!entry) {
+      // 行が無いと確かめた時は、読みの前に積んだ段だけを外す。他の段には触れない。
+      discardCommittedWriteHistory(recorded);
+      return;
+    }
+  } catch {
+    // 読めなくても、確定した記録は残す。返すのは入力と確定 ID だけ。
+  }
+  if (authority && !isCurrentMutationAuthority(authority)) {
+    discardCommittedWriteHistory(recorded);
+    return;
+  }
+  if (!entry) return;
+  // 行の値を返すかは、共通の判定の結果で決める。
+  const returnable = await canReturnReadBackEntry(projectId, sceneId, entityId);
+  if (authority && !isCurrentMutationAuthority(authority)) return;
+  return returnable ? entry : undefined;
+}
+
+const TURN_STOPPED = Symbol("turn-stopped");
+
+function dispatchGuard(turn: TrackedWriteOpts["turnGuard"]) {
+  if (!turn) return;
+  let stopped: { error: unknown } | undefined;
+  return {
+    allow() {
+      try {
+        if (!turn.shouldAbort()) return true;
+        turn.assertCurrent();
+      } catch (error) {
+        stopped = { error };
+      }
+      return false;
+    },
+    cancelledValue: TURN_STOPPED,
+    failure: () =>
+      stopped
+        ? stopped.error
+        : new Error("agent tool mutation authority changed"),
+  } as const;
+}
+
+type WriteOutcome = CodexWriteResult | CodexWriteCommit | typeof TURN_STOPPED;
+
+async function runCodexWrite(
+  projectId: string,
+  bodyEntryId: string | undefined,
+  write: () => Promise<WriteOutcome>,
+  guard: ReturnType<typeof dispatchGuard>,
+) {
+  const options = guard
+    ? { didCommit: (value: WriteOutcome) => value !== TURN_STOPPED }
+    : undefined;
+  const outcome =
+    bodyEntryId !== undefined
+      ? await runOrdinaryTimelapseBodyReplacement(
+          {
+            projectId,
+            documentIdentity: {
+              projectId,
+              domain: "codex",
+              entityType: "codex_entry",
+              entityId: bodyEntryId,
+            },
+          },
+          { commit: write, project: async (entry) => entry, ...options },
+        )
+      : await runOrdinaryTimelapseMutation(
+          projectId,
+          write,
+          ...(options ? [options] : []),
+        );
+  // 静止処理の待つ書込みは正常に終え、停止の例外は道具だけに返す。
+  if (outcome === TURN_STOPPED) throw guard!.failure();
+  return outcome;
 }
 
 export function agentCreateCodexEntry(
   input: AgentCodexCreateInput,
   chatMessageId?: string | null,
   writeOpts?: TrackedWriteOpts,
-): Promise<CodexEntry>;
+): Promise<CodexWriteResult>;
 export function agentCreateCodexEntry(
   input: AgentCodexCreateInput,
   chatMessageId: string | null | undefined,
   writeOpts: TrackedWriteOpts | undefined,
   returnCommit: boolean,
-): Promise<CodexEntry | CodexWriteCommit>;
+): Promise<CodexWriteResult | CodexWriteCommit>;
 export async function agentCreateCodexEntry(
   input: AgentCodexCreateInput,
   chatMessageId?: string | null,
@@ -305,8 +462,10 @@ export async function agentCreateCodexEntry(
     writeOpts,
   );
 
-  const write = async () => {
-    const result = await invoke<AgentWriteResult>("agent_codex_create", {
+  const guard = dispatchGuard(writeOpts?.turnGuard);
+  const write = async (): Promise<WriteOutcome> => {
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+    const args = {
       payload: {
         ...writeContext,
         canonicalPayload: {
@@ -332,7 +491,13 @@ export async function agentCreateCodexEntry(
         traceId: input.traceId ?? null,
         authorshipSpans,
       },
-    });
+    };
+    const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+      "agent_codex_create",
+      args,
+      ...(guard ? [guard] : []),
+    );
+    if (result === TURN_STOPPED) return result;
 
     const entry = await projectCodexWrite(
       "create_codex_entry",
@@ -340,32 +505,30 @@ export async function agentCreateCodexEntry(
       result.entityId,
       result.undoJournalId,
       true,
+      undefined,
+      authority,
+      writeOpts?.sceneId,
+      result.version,
     );
     if (returnCommit) {
       return { entityId: result.entityId, version: result.version };
     }
-    if (!entry) {
-      throw new Error(
-        `Created codex entry ${result.entityId} not found after reload`,
-      );
-    }
-    return entry;
-  };
-  if (input.content !== undefined) {
-    return runOrdinaryTimelapseBodyReplacement(
-      {
-        projectId,
-        documentIdentity: {
-          projectId,
-          domain: "codex",
-          entityType: "codex_entry",
-          entityId: entryId,
-        },
-      },
-      { commit: write, project: async (entry) => entry },
+    return (
+      entry ?? {
+        id: result.entityId,
+        name: input.name,
+        type: input.type,
+        version: result.version,
+        changeEventUid: result.changeEventUid,
+      }
     );
-  }
-  return runOrdinaryTimelapseMutation(projectId, write);
+  };
+  return runCodexWrite(
+    projectId,
+    input.content !== undefined ? entryId : undefined,
+    write,
+    guard,
+  );
 }
 
 type CodexUpdateOptions = {
@@ -378,13 +541,13 @@ export function agentUpdateCodexEntry(
   input: AgentCodexUpdateInput,
   chatMessageId?: string | null,
   options?: CodexUpdateOptions,
-): Promise<CodexEntry>;
+): Promise<CodexWriteResult>;
 export function agentUpdateCodexEntry(
   input: AgentCodexUpdateInput,
   chatMessageId: string | null | undefined,
   options: CodexUpdateOptions | undefined,
   returnCommit: boolean,
-): Promise<CodexEntry | CodexWriteCommit>;
+): Promise<CodexWriteResult | CodexWriteCommit>;
 export async function agentUpdateCodexEntry(
   input: AgentCodexUpdateInput,
   chatMessageId?: string | null,
@@ -431,14 +594,16 @@ export async function agentUpdateCodexEntry(
     options?.writeOpts,
   );
 
-  const write = async () => {
+  const guard = dispatchGuard(options?.writeOpts?.turnGuard);
+  const write = async (): Promise<WriteOutcome> => {
     const before = useCodexStore
       .getState()
       .entries.find((e) => e.id === input.entryId);
     if (!before) {
       throw new Error(`Codex entry ${input.entryId} not found`);
     }
-    const result = await invoke<AgentWriteResult>("agent_codex_update", {
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+    const args = {
       payload: {
         ...writeContext,
         canonicalPayload: {
@@ -503,37 +668,41 @@ export async function agentUpdateCodexEntry(
           ? spanLanes(authorshipSpans)
           : null,
       },
-    });
+    };
+    const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+      "agent_codex_update",
+      args,
+      ...(guard ? [guard] : []),
+    );
+    if (result === TURN_STOPPED) return result;
     const entry = await projectCodexWrite(
       "update_codex_entry",
       projectId,
       result.entityId,
       result.undoJournalId,
       input.name !== undefined || input.aliases !== undefined,
+      undefined,
+      authority,
+      options?.writeOpts?.sceneId,
+      result.version,
     );
     if (returnCommit) {
       return { entityId: result.entityId, version: result.version };
     }
-    if (!entry) {
-      throw new Error(
-        `Updated codex entry ${result.entityId} not found after reload`,
-      );
-    }
-    return entry;
-  };
-  if (input.content !== undefined) {
-    return runOrdinaryTimelapseBodyReplacement(
-      {
-        projectId,
-        documentIdentity: {
-          projectId,
-          domain: "codex",
-          entityType: "codex_entry",
-          entityId: input.entryId,
-        },
-      },
-      { commit: write, project: async (entry) => entry },
+    return (
+      entry ?? {
+        id: result.entityId,
+        name: input.name ?? "",
+        type: input.type ?? "",
+        version: result.version,
+        changeEventUid: result.changeEventUid,
+      }
     );
-  }
-  return runOrdinaryTimelapseMutation(projectId, write);
+  };
+  return runCodexWrite(
+    projectId,
+    input.content !== undefined ? input.entryId : undefined,
+    write,
+    guard,
+  );
 }

@@ -47,6 +47,7 @@ import {
   undoJournal,
 } from "@/db/schema";
 import { sanitizeAiAuditDiagnostic } from "./api";
+import { exportedChatMetadata, REASONING_LIMITATION } from "./exportReasoning";
 import { compareUnicodeCodePoints } from "./reportCoverage";
 import type { AiAuditRedactionRecord } from "./types";
 
@@ -1172,6 +1173,7 @@ function ownerRowIsAiAttributed(
       return (
         inspectPmAiMark(row.content).hasAiMark ||
         inspectPmAiMark(row.notes).hasAiMark ||
+        inspectPmAiMark(row.summary).hasAiMark ||
         hasAssistantSourceLink(row, context)
       );
     case "codex_detail_values":
@@ -1234,13 +1236,13 @@ function classifyTrashRow(row: Readonly<Record<string, unknown>>): {
     return { include: true, malformed: false };
   }
   const pmFields =
-    row.subKind === "scene"
-      ? (["body", "beats"] as const)
-      : row.subKind === "codex-entry"
-        ? (["body", "notes"] as const)
-        : row.subKind === "snippet" || row.subKind === "map-sticky"
-          ? (["body"] as const)
-          : ([] as const);
+    row.subKind === "codex-entry"
+      ? (["body", "notes"] as const)
+      : row.subKind === "scene" ||
+          row.subKind === "snippet" ||
+          row.subKind === "map-sticky"
+        ? (["body"] as const)
+        : ([] as const);
   let malformed = false;
   for (const field of pmFields) {
     const inspection = inspectPmAiMark(payload[field]);
@@ -1253,13 +1255,15 @@ function classifyTrashRow(row: Readonly<Record<string, unknown>>): {
 /**
  * ゴミ箱の記録の payload のうち、復元のためだけに写した欄。監査の書き出しの中身を
  * 広げないため、行を選んだ後に payload から除く。
- * - `stickies`：Editor の付箋は監査の対象外（editor_stickies は書き出さない）。
+ * - `stickies`／`stickiesUnreadable`：Editor の付箋は監査の対象外（editor_stickies は書き出さない）。
  * - `phases`／`phasesUnreadable`：Codex のフェーズ（hidden の内容を含む）の写し。
  */
 const TRASH_RESTORE_ONLY_FIELDS = [
   "stickies",
   "phases",
   "phasesUnreadable",
+  "stickiesUnreadable",
+  "readings",
 ] as const;
 
 function withoutTrashRestoreOnlyFields(
@@ -1268,8 +1272,11 @@ function withoutTrashRestoreOnlyFields(
   const parsed = parseJsonSafely(scopedRow.row.payload).parsed;
   if (!parsed || typeof parsed !== "object") return scopedRow;
   const present = TRASH_RESTORE_ONLY_FIELDS.filter((key) => key in parsed);
-  if (present.length === 0) return scopedRow;
+  // 場面の控えは、行の選択と同じく未配置ビートを空配列として書き出す。
+  const emptyBeats = scopedRow.row.subKind === "scene" && "beats" in parsed;
+  if (present.length === 0 && !emptyBeats) return scopedRow;
   const rest: Record<string, unknown> = { ...parsed };
+  if (emptyBeats) rest.beats = "[]";
   for (const key of present) delete rest[key];
   return {
     ...scopedRow,
@@ -1499,17 +1506,23 @@ async function buildArtifact(
 ): Promise<LegacyEvidenceArtifact> {
   assertRowsAreProjectScoped(descriptor.sourceTable, projectId, rows);
 
+  let omittedReasoning = false;
   const lines = await Promise.all(
-    rows.map(async ({ row }) =>
-      JSON.stringify(
-        canonicalize(
-          await sanitizeLegacyDiagnosticFields(
-            descriptor.sourceTable,
-            projectLegacyEvidenceRow(descriptor.sourceTable, row),
-          ),
-        ),
-      ),
-    ),
+    rows.map(async ({ row }) => {
+      let projected = projectLegacyEvidenceRow(descriptor.sourceTable, row);
+      if (descriptor.sourceTable === "chat_messages") {
+        const metadata = exportedChatMetadata(row.metadata);
+        if (metadata !== row.metadata) {
+          projected = { ...row, metadata };
+          omittedReasoning = true;
+        }
+      }
+      const sanitized = await sanitizeLegacyDiagnosticFields(
+        descriptor.sourceTable,
+        projected,
+      );
+      return JSON.stringify(canonicalize(sanitized));
+    }),
   );
   lines.sort(compareUnicodeCodePoints);
 
@@ -1517,9 +1530,11 @@ async function buildArtifact(
     file: `legacy-evidence/${descriptor.sourceTable}.jsonl`,
     sourceTable: descriptor.sourceTable,
     schema: `grimodex/ai-use-legacy-evidence/${descriptor.sourceTable}/v1`,
-    captureClass: descriptor.captureClass,
+    captureClass: omittedReasoning ? "partial" : descriptor.captureClass,
     rowCount: lines.length,
-    limitations: descriptor.limitations,
+    limitations: omittedReasoning
+      ? [...descriptor.limitations, REASONING_LIMITATION]
+      : descriptor.limitations,
     ...(diagnostics === undefined ? {} : { diagnostics }),
     jsonl: lines.length === 0 ? "" : `${lines.join("\n")}\n`,
   };

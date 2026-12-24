@@ -420,6 +420,163 @@ fn append_accepts_semantic_tokenizer_metadata_without_accepting_token_credential
 }
 
 #[test]
+fn reasoning_ciphertext_is_omitted_only_from_continuation_fields() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let signature = r#"{"id":"item","ec":"test-secret-1","extra":42}"#;
+    let prose = r#"{"id":"example","ec":"visible"}"#;
+    let limitation = "openai-reasoning-ciphertext-omitted";
+    let omitted = "[OMITTED:openai-reasoning-ciphertext]";
+    let mut request = event("request", "request.prepared", 2);
+    request.payload["request"] = json!({"messages": [
+        {"role":"user", "content":prose},
+        {"role":"assistant", "thinkingBlocks":[{"thinking":prose, "signature":signature}]}
+    ]});
+    let mut receipt = event("receipt", "request.prepared", 4);
+    receipt.payload["effectiveRequestReceipt"] = json!(true);
+    receipt.payload["limitations"] = json!(["previous"]);
+    receipt.payload["request"] = json!({"body":{"input":[
+        {"type":"reasoning", "id":"a", "encrypted_content":"test-secret-2"},
+        {"type":"function_call", "arguments":prose, "encrypted_content":"visible"},
+        {"type":"reasoning", "id":"b", "encrypted_content":"test-secret-3"}
+    ]}});
+    let mut response = event("response", "response.completed", 5);
+    response.payload["response"] = json!({"blocks":[
+        {"type":"text", "content":prose, "signature":prose},
+        {"type":"thinking", "content":"summary", "signature":signature},
+        {"type":"tool_use", "input":{"signature":prose, "value":prose}},
+        {"type":"thinking", "signature":r#"{"id":"other","ec":"test-secret-4"}"#}
+    ]});
+    let batch = [
+        event("start", "execution.started", 1),
+        request,
+        event("dispatch", "request.dispatched", 3),
+        receipt,
+        response,
+    ];
+    db.append_ai_audit_events("project-1", &batch)?;
+    assert_eq!(
+        db.append_ai_audit_events("project-1", &batch)?
+            .inserted_count,
+        0
+    );
+    let rows = db
+        .read_ai_audit_snapshot("project-1", None, None, None)?
+        .events;
+    for i in [1, 3, 4] {
+        let payload = &rows[i].payload;
+        assert!(!payload.to_string().contains("test-secret-"));
+        assert_eq!(payload["captureState"], "partial");
+        assert!(payload.get("redactions").is_none());
+        let expected = if i == 3 {
+            json!(["previous", limitation])
+        } else {
+            json!([limitation])
+        };
+        assert_eq!(payload["limitations"], expected);
+    }
+    let messages = &rows[1].payload["request"]["messages"];
+    assert_eq!(messages[0]["content"], prose);
+    let thinking = &messages[1]["thinkingBlocks"][0];
+    assert_eq!(thinking["thinking"], prose);
+    let parse = |block: &serde_json::Value| -> serde_json::Value {
+        serde_json::from_str(block["signature"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(
+        parse(thinking),
+        json!({"id":"item", "ec":omitted, "extra":42})
+    );
+    let input = &rows[3].payload["request"]["body"]["input"];
+    assert_eq!(
+        input[0],
+        json!({"type":"reasoning", "id":"a", "encrypted_content":omitted})
+    );
+    assert_eq!(input[1], batch[3].payload["request"]["body"]["input"][1]);
+    assert_eq!(input[2]["encrypted_content"], omitted);
+    let blocks = &rows[4].payload["response"]["blocks"];
+    for i in [0, 2] {
+        assert_eq!(blocks[i], batch[4].payload["response"]["blocks"][i]);
+    }
+    assert_eq!(blocks[1]["content"], "summary");
+    assert_eq!(parse(&blocks[1]), parse(thinking));
+    assert_eq!(parse(&blocks[3]), json!({"id":"other", "ec":omitted}));
+    assert!(db.verify_ai_audit_chain("project-1", None)?.ok);
+    let mut retry = batch[4].clone();
+    retry.payload = rows[4].payload.clone();
+    assert_eq!(
+        db.append_ai_audit_events("project-1", std::slice::from_ref(&retry))?
+            .inserted_count,
+        0
+    );
+    retry.payload["response"]["blocks"][0]["content"] = json!("different");
+    assert!(db.append_ai_audit_events("project-1", &[retry]).is_err());
+    Ok(())
+}
+
+#[test]
+fn reasoning_signatures_require_string_id_and_ec() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let mut request = event("request", "request.prepared", 2);
+    let blocks = json!([
+        {"signature":"opaque"}, {"signature":"{}"},
+        {"signature":r#"{"ec":"visible"}"#}, {"signature":r#"{"id":"abc"}"#},
+        {"signature":r#"{"id":1,"ec":"visible"}"#}, {"signature":r#"{"id":"abc","ec":2}"#},
+        {"signature":{"id":"abc","ec":"visible"}}
+    ]);
+    request.payload["request"] =
+        json!({"messages":[{"role":"assistant", "thinkingBlocks":blocks}]});
+    db.append_ai_audit_events(
+        "project-1",
+        &[event("start", "execution.started", 1), request],
+    )?;
+    let rows = db
+        .read_ai_audit_snapshot("project-1", None, None, None)?
+        .events;
+    assert_eq!(
+        rows[1].payload["request"]["messages"][0]["thinkingBlocks"],
+        blocks
+    );
+    assert_eq!(rows[1].payload["captureState"], "complete");
+    assert!(rows[1].payload.get("limitations").is_none());
+    Ok(())
+}
+
+#[test]
+fn reasoning_receipts_preserve_capture_state_and_unique_limitations() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let mut receipt = event("receipt", "request.prepared", 2);
+    let limitations = json!(["previous", "openai-reasoning-ciphertext-omitted"]);
+    receipt.payload["captureState"] = json!("truncated");
+    receipt.payload["limitations"] = limitations.clone();
+    let body = json!({"input":[{"type":"reasoning", "id":"x", "encrypted_content":"opaque"}]});
+    receipt.payload["request"] = json!({"body":body.to_string()});
+    let mut messages = event("messages", "request.prepared", 3);
+    messages.payload["request"] = json!({"body":{"messages":[{"role":"assistant", "content":[
+        {"type":"thinking", "signature":r#"{"id":"abc","ec":"opaque"}"#},
+        {"type":"thinking", "signature":"anthropic"}
+    ]}]}});
+    db.append_ai_audit_events(
+        "project-1",
+        &[event("start", "execution.started", 1), receipt, messages],
+    )?;
+    let rows = db
+        .read_ai_audit_snapshot("project-1", None, None, None)?
+        .events;
+    let payload = &rows[1].payload;
+    let body: serde_json::Value =
+        serde_json::from_str(payload["request"]["body"].as_str().unwrap())?;
+    assert_eq!(
+        body["input"][0]["encrypted_content"],
+        "[OMITTED:openai-reasoning-ciphertext]"
+    );
+    assert_eq!(payload["captureState"], "truncated");
+    assert_eq!(payload["limitations"], limitations);
+    let content = &rows[2].payload["request"]["body"]["messages"][0]["content"];
+    assert!(!content[0].to_string().contains("opaque"));
+    assert_eq!(content[1]["signature"], "anthropic");
+    Ok(())
+}
+
+#[test]
 fn append_is_idempotent_and_snapshot_verification_detects_payload_tampering() {
     let db = migrated_db();
     let batch = [
@@ -794,6 +951,77 @@ fn native_dispatch_precondition_rejects_unbegun_mastra_memory_routes() {
             "{path_id}: {error:#}"
         );
     }
+}
+
+fn memory_embedding_db(input_sha256: &str) -> Database {
+    let db = migrated_db();
+    let mut events = [
+        event("memory-start", "execution.started", 1),
+        event("memory-prepared", "request.prepared", 2),
+        event("memory-dispatched", "request.dispatched", 3),
+    ];
+    for entry in &mut events {
+        entry.path_id = "memory_embedding".into();
+    }
+    events[1].payload = json!({
+        "captureState": "complete",
+        "credentialsExcluded": true,
+        "request": { "inputSha256": input_sha256 },
+    });
+    db.append_ai_audit_events("project-1", &events).unwrap();
+    db
+}
+
+#[test]
+fn memory_embedding_digest_matches_golden_a() {
+    let db =
+        memory_embedding_db("54e5dfba4b952d3baa61dd51bd9479c536bd94b64fb160a54ab494bfa5321045");
+    let texts = ["本文".to_string(), "日本語の文。改行なし".into()];
+    let claim = |texts: &[String]| {
+        db.claim_memory_embedding_ai_audit_dispatch(
+            "project-1",
+            "execution-1",
+            "operation-1",
+            None,
+            "ja",
+            texts,
+        )
+    };
+    assert!(claim(&["別の本文".into(), texts[1].clone()])
+        .unwrap_err()
+        .to_string()
+        .contains("request digest does not match"));
+    assert_eq!(claim(&texts).unwrap().inserted_count, 1);
+    assert!(claim(&texts)
+        .unwrap_err()
+        .to_string()
+        .contains("already has a memory embedding dispatch claim"));
+
+    let mut failed = event("memory-failed", "execution.failed", 4);
+    failed.path_id = "memory_embedding".into();
+    db.append_ai_audit_events("project-1", &[failed]).unwrap();
+    assert!(claim(&texts)
+        .unwrap_err()
+        .to_string()
+        .contains("execution already has a terminal event"));
+}
+
+#[test]
+fn memory_embedding_digest_matches_golden_b() {
+    let db =
+        memory_embedding_db("78a58443ba222959bc0d823a9ce7a17051f8d13c863e39d62537b32c0ae95b47");
+    let texts = ["line1\nline2\t\"q\"\\".into(), "\u{1}\u{1f}".into()];
+    let result = db
+        .claim_memory_embedding_ai_audit_dispatch(
+            "project-1",
+            "execution-1",
+            "operation-1",
+            None,
+            "en",
+            &texts,
+        )
+        .unwrap();
+    assert_eq!(result.inserted_count, 1);
 }
 
 #[test]

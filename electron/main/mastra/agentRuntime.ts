@@ -55,6 +55,10 @@ import {
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
+import {
+  SESSION_PLAN_READ_TOOL_NAME,
+  SESSION_PLAN_UPDATE_TOOL_NAME,
+} from "../../shared/sessionPlanTools.js";
 
 export type { MastraAgentToolBinding } from "./agentToolAdapter.js";
 export type { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
@@ -89,6 +93,10 @@ export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
   "get_ui_state",
   "get_app_help_index",
   "get_app_help",
+  // 手順の読み（main 専用。manifest と legacy の定義には入らない。DR-RB-4）。
+  SESSION_PLAN_READ_TOOL_NAME,
+  // 手順の書込み（D45）。owner の振り分けは、門と一緒に入る。
+  SESSION_PLAN_UPDATE_TOOL_NAME,
   ...MASTRA_AGENT_WRITE_TOOL_NAMES,
 ] as string[]);
 
@@ -157,6 +165,7 @@ export interface MastraAgentTurnInput {
   readonly assertSendAllowed?: AgentSendGuard;
   /** audit.complete 後、Mastra に応答を返す前に同期的に観測する。 */
   readonly observeResponse?: AgentObserveResponse;
+  readonly toolNames?: readonly string[];
   /** The turn-start tool definitions restored to the wire by name. */
   readonly toolDefinitions?: readonly AgentWireToolDefinition[];
   /** T-b supplies the selected closure set; absent keeps the current no-tool turn. */
@@ -459,7 +468,9 @@ function createRuntime(
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
-      assertAgentToolsAllowed(bindingNames);
+      const toolNames = input.toolNames ?? MASTRA_AGENT_TOOL_ALLOWLIST;
+      assertAgentToolsAllowed(toolNames);
+      assertAgentToolsAllowed(bindingNames, toolNames);
       const definitionsByName = new Map(
         (input.toolDefinitions ?? []).map((tool) => [tool.name, tool]),
       );
@@ -477,7 +488,7 @@ function createRuntime(
       const toolDefinitions =
         bindings.length === 0
           ? []
-          : MASTRA_AGENT_TOOL_ALLOWLIST.map(
+          : toolNames.map(
               (name) =>
                 definitionsByName.get(name) ?? {
                   name,
@@ -517,7 +528,8 @@ function createRuntime(
       const tools =
         bindings.length > 0
           ? createMastraAgentTools({
-              names: MASTRA_AGENT_TOOL_ALLOWLIST,
+              logReadFailure: (line) => options.log?.("warn", line),
+              names: toolNames,
               bindings,
               providerIdsBySdkId,
               tokenBudget: input.tokenBudget!,

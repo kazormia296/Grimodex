@@ -30,6 +30,13 @@ import {
 import { assignNodePlacements } from "./placement";
 import type { AiTreePlan, ApplyContext, ApplyResult } from "./types";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
+import {
+  capturePlacementScope,
+  pendingPlacementRefresh,
+  runTreePlacement,
+  setPlacementRefresh,
+  TreePlacementRefused,
+} from "@/application/tree/treePlacement";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 import {
@@ -153,14 +160,21 @@ async function applyAndRecord(
   initialCommand: InitialCommand,
 ): Promise<ApplyResult> {
   // 先行する再生も木の変更枠を使う。枠の外で待ち、履歴登録まで次の再生を止める。
-  const release = await acquireHistoryReplayHold();
-  try {
-    return await runTreeTopologyMutation(() =>
-      applyAiTreePlanWithAuthority(plan, ctx, initialCommand),
-    );
-  } finally {
-    release();
-  }
+  const current = capturePlacementScope();
+  return runTreePlacement("plan", async () => {
+    const release = await acquireHistoryReplayHold();
+    try {
+      if (!current()) throw new TreePlacementRefused();
+      return await runTreeTopologyMutation(async () => {
+        const refresh = pendingPlacementRefresh();
+        if (refresh) await refresh();
+        if (!current()) throw new TreePlacementRefused();
+        return applyAiTreePlanWithAuthority(plan, ctx, initialCommand);
+      });
+    } finally {
+      release();
+    }
+  });
 }
 
 function validateCurrentTree(
@@ -188,9 +202,32 @@ function validateCurrentTree(
   return { nodes, v };
 }
 
+const TURN_STOPPED = Symbol("turn-stopped");
+
+function dispatchGuard(turn: ApplyContext["turnGuard"]) {
+  if (!turn) return;
+  let stopped: { error: unknown } | undefined;
+  return {
+    allow() {
+      try {
+        if (!turn.shouldAbort()) return true;
+        turn.assertCurrent();
+      } catch (error) {
+        stopped = { error };
+      }
+      return false;
+    },
+    cancelledValue: TURN_STOPPED,
+    failure: () =>
+      stopped
+        ? stopped.error
+        : new Error("agent tool mutation authority changed"),
+  } as const;
+}
+
 async function applyAiTreePlanWithAuthority(
   plan: AiTreePlan,
-  ctx: ApplyContext,
+  { turnGuard, ...ctx }: ApplyContext,
   initialCommand: InitialCommand,
 ): Promise<ApplyResult> {
   const { nodes, v } = validateCurrentTree(plan, ctx, initialCommand);
@@ -286,7 +323,12 @@ async function applyAiTreePlanWithAuthority(
   const resyncTree = async () => {
     try {
       await useTreeStore.getState().reloadTreeOrThrow(ctx.projectId);
+      setPlacementRefresh();
     } catch (e) {
+      const { projectId } = ctx;
+      setPlacementRefresh(() =>
+        useTreeStore.getState().reloadTreeOrThrow(projectId),
+      );
       console.error(
         "[aiTree] reload after apply failed; change is committed and undoable",
         e,
@@ -339,8 +381,8 @@ async function applyAiTreePlanWithAuthority(
   const undoRequests =
     createPendingCreateRequestRegistry<Record<string, unknown>>();
 
-  const runForwardBatch = async () => {
-    return runOrdinaryTimelapseMutation(ctx.projectId, async () => {
+  const runForwardBatch = async (guard?: ReturnType<typeof dispatchGuard>) => {
+    const write = async (): Promise<typeof TURN_STOPPED | void> => {
       const redo = originalMaintenanceTransactionId !== null;
       const updates = updateTemplates.map((update) => {
         const baseVersion = currentVersions.get(update.id);
@@ -451,7 +493,12 @@ async function applyAiTreePlanWithAuthority(
         const rawReceipt = await invoke(
           redo ? "ai_tree_plan_apply" : initialCommand,
           { payload },
+          ...(guard ? [guard] : []),
         );
+        if (guard && rawReceipt === TURN_STOPPED) {
+          pendingInitialTreePlanAttempts.release(initialRequest);
+          return TURN_STOPPED;
+        }
         nativeResponseReceived = true;
         const receipt = readNativeTreePlanReceipt(rawReceipt);
         if (!redo) {
@@ -472,10 +519,21 @@ async function applyAiTreePlanWithAuthority(
             pendingInitialTreePlanAttempts.release(initialRequest);
           }
         }
+        if (
+          redo &&
+          rootCause(error).includes("AI_TREE_PLAN_PLACEMENT_CONFLICT:")
+        ) {
+          throw new TreePlacementRefused();
+        }
         throw error;
       }
       await resyncTree();
-    });
+    };
+    return guard
+      ? runOrdinaryTimelapseMutation(ctx.projectId, write, {
+          didCommit: (value) => value !== TURN_STOPPED,
+        })
+      : runOrdinaryTimelapseMutation(ctx.projectId, write);
   };
 
   const runUndoBatch = async () => {
@@ -541,6 +599,9 @@ async function applyAiTreePlanWithAuthority(
           undoRequests.release(undoRequest);
         }
         const message = rootCause(error);
+        if (message.includes("AI_TREE_PLAN_PLACEMENT_CONFLICT:")) {
+          throw new TreePlacementRefused();
+        }
         if (message.includes(UNDO_CONTENT_ADDED)) {
           throw refuseUndoForAddedContent(message);
         }
@@ -556,7 +617,9 @@ async function applyAiTreePlanWithAuthority(
   };
 
   // ── forward 適用 ─────────────────────────────────────────────────
-  await runForwardBatch();
+  const guard = dispatchGuard(turnGuard);
+  const outcome = await runForwardBatch(guard);
+  if (outcome === TURN_STOPPED) throw guard!.failure();
 
   if (!useGlobalHistoryStore.getState().isReplaying) {
     // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。

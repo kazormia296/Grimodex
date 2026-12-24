@@ -42,6 +42,13 @@ export function getEditorDocumentKey(
   return editor ? (editorDocuments.get(editor)?.() ?? null) : null;
 }
 
+/** 同じ本文を映す画面（分割の相手を含む）。自分の画面を先頭にする。 */
+export function sameDocumentEditors(editor: Editor): Editor[] {
+  const key = getEditorDocumentKey(editor);
+  const peers = key ? getSplitSceneEditors(key) : [];
+  return [editor, ...peers.filter((peer) => peer !== editor)];
+}
+
 type SceneTabs = Pick<
   ReturnType<typeof useTabStore.getState>,
   | "activeTabId"

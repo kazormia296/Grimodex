@@ -9,7 +9,10 @@ import {
 } from "@/application/lifecycle/latestValueDraftController";
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { uiUpdateEvent } from "@/features/agent-writes/event";
+import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
+import { getCodexEntry } from "@/features/codex/api";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
 import {
@@ -114,32 +117,64 @@ export function useEditorPaneTitle({
         ) {
           throw new Error("Codex title save target is no longer loaded");
         }
+        if (snapshot.binding.phaseId !== null) {
+          // 段階表示の題名も項目の名前。読み直した版で書く。画面の題名と読み直した名前が
+          // 違えば、外で改名された後なので書かず、既存の編集競合の表示を出す。
+          const fresh = await getCodexEntry(
+            getCurrentProjectId(),
+            nodeId,
+          ).catch((error: unknown) => {
+            debugLog.warn(
+              "EditorPane",
+              "title re-read failed",
+              errorDetail(error),
+            );
+            return undefined;
+          });
+          if (!fresh) {
+            toast.error(t("codex.store.updateFailed"));
+            throw new Error(
+              `Codex title target could not be re-read: ${nodeId}`,
+            );
+          }
+          if (fresh.name !== editorTitle) {
+            toast.error(t("codex.store.editConflict"));
+            throw new Error(`Codex title base is stale: ${nodeId}`);
+          }
+          const outcome = await updateCodexEntryStore(
+            nodeId,
+            { name: trimmed },
+            { baseVersion: fresh.version, baseRow: fresh },
+          );
+          if (!outcome.persisted) {
+            throw new Error(`Codex title was not persisted: ${nodeId}`);
+          }
+          // baseVersion を渡すと store は構造の書込みの知らせを出さないので、ここで出す。
+          announceOwnWrite("codex", nodeId, outcome.version);
+          return;
+        }
         const outcome = await updateCodexEntryStore(
           nodeId,
           { name: trimmed },
-          snapshot.binding.phaseId === null
-            ? { baseVersion: snapshot.binding.loadedVersion }
-            : undefined,
+          { baseVersion: snapshot.binding.loadedVersion },
         );
         if (!outcome.persisted) {
           throw new Error(`Codex title was not persisted: ${nodeId}`);
         }
-        if (snapshot.binding.phaseId === null) {
-          const binding = {
-            ...snapshot.binding,
-            loadedVersion: outcome.version,
-          } as const;
-          mutationGate.commitSave(snapshot, binding);
-          announcePersistedBinding(
-            documentKeyFromBinding(binding),
-            editorInstanceIdRef.current,
-            binding,
-            undefined,
-            undefined,
-            snapshot.binding.loadedVersion,
-            snapshot.binding.loadedVersion,
-          );
-        }
+        const binding = {
+          ...snapshot.binding,
+          loadedVersion: outcome.version,
+        } as const;
+        mutationGate.commitSave(snapshot, binding);
+        announcePersistedBinding(
+          documentKeyFromBinding(binding),
+          editorInstanceIdRef.current,
+          binding,
+          undefined,
+          undefined,
+          snapshot.binding.loadedVersion,
+          snapshot.binding.loadedVersion,
+        );
       } else if (contentType === "snippet") {
         if (
           snapshot?.binding.kind !== "snippet" ||

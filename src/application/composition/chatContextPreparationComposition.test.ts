@@ -1,4 +1,17 @@
 import { readFileSync } from "node:fs";
+import { afterEach } from "vitest";
+import * as planner from "@/features/chat/context/prepareTurn";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
+import { useRelationPathAttachmentStore as attachments } from "@/features/chat/relationPath/relationPathAttachmentStore";
+import { RelationPathSendError } from "@/features/chat/relationPath/relationPathSendError";
+import { relationPathBlock } from "@/features/chat/relationPath/insertRelationPathBlock";
+import { resolveChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import { DEFAULT_AI_SETTINGS } from "@/features/chat/store";
+import {
+  ContextWindowExceededError,
+  finalizeTurnPayload,
+} from "@/../electron/shared/turnPayloadFinalizer";
 import { parseAgentRunCheckpointRequest } from "@/../electron/shared/agentRunCheckpointWire";
 import {
   afterAll,
@@ -12,6 +25,7 @@ import {
 import type { EventRow } from "@/features/chronicle/api";
 import { debugLog } from "@/lib/debugLog";
 import {
+  countTokens,
   ensureTokenizer,
   getTokenEstimatorFamily,
 } from "@/features/chat/contextBuilder";
@@ -639,6 +653,356 @@ describe("最初の送信に採択された Codex の露出", () => {
     usePlotThreadStore.setState({ threads: [], links: [] });
   });
 
+  describe("関係の道の最終確認", () => {
+    const workspaceIdentity = { workspaceKey: "/ws", workspaceOpenRevision: 1 };
+    const target = {
+      workspacePath: "/ws",
+      workspaceOpenRevision: 1,
+      projectId: "project-1",
+      chatScope: "scene" as const,
+      activeSceneId: scene.id,
+      scopeAnchorId: null,
+      sessionId: null,
+    };
+    const path = {
+      id: "one",
+      target,
+      entryIds: ["a", "b"],
+      shownText: "甲と乙は友人。",
+      shownDecisions: [],
+    };
+    const args = { workspaceIdentity, relationPath: path };
+    const check = () => vi.mocked(paths.checkRelationPathForChat);
+    beforeEach(() => {
+      setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
+      vi.spyOn(paths, "checkRelationPathForChat").mockResolvedValue({
+        ...path,
+        kind: "ok",
+        lang: "ja",
+      });
+      attachments.getState().offer(path);
+    });
+    afterEach(() => {
+      attachments.setState(attachments.getInitialState(), true);
+      setCurrentWorkspaceIdentity(null);
+      vi.restoreAllMocks();
+    });
+    const focus = { threadId: "thread-1", title: "相談" };
+    const anchors = {
+      scene: { kind: "scene", sceneId: scene.id },
+      earlier: { kind: "scene", sceneId: earlier.id },
+      latest: { kind: "latest" },
+      base: { kind: "base" },
+    } as const;
+    it.each([
+      ["scene", earlier.id, null, null, anchors.scene],
+      ["codex", scene.id, "a", null, anchors.latest],
+      ["codex", scene.id, "a", focus, anchors.scene],
+      ["codex", "", "a", focus, anchors.base],
+      ["folder", scene.id, folder.id, null, anchors.scene],
+      ["project", earlier.id, null, null, anchors.earlier],
+      ["snippet", scene.id, "snippet", null, anchors.scene],
+      ["folder", "", folder.id, null, anchors.base],
+      ["project", "  ", null, null, anchors.base],
+      ["snippet", "", "snippet", null, anchors.base],
+    ] as const)(
+      "%s（現在 %j・相談 %j）は組み立て完了後に同じ時点と添付で一度だけ確認する",
+      async (chatScope, activeSceneId, scopeAnchorId, threadFocus, anchor) => {
+        const scope = { chatScope, activeSceneId, scopeAnchorId };
+        const relationPath = { ...path, target: { ...target, ...scope } };
+        attachments.getState().offer(relationPath);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const plan = vi
+          .spyOn(planner, "prepareTurn")
+          .mockImplementationOnce(async () => {
+            await gate;
+            return { prompt: "system", totalTokens: 0, layers: [] } as never;
+          });
+        const pending = prepare({
+          ...scope,
+          threadFocus,
+          workspaceIdentity,
+          relationPath,
+          effectiveSceneId: chatScope === "scene" ? scene.id : null,
+        });
+        await vi.waitFor(() => expect(plan).toHaveBeenCalledOnce());
+        expect(check()).not.toHaveBeenCalled();
+        release();
+        await pending;
+        expect(check()).toHaveBeenCalledExactlyOnceWith({
+          projectId: target.projectId,
+          anchor,
+          temporalResolution: {
+            sceneTimeIndex: buildSceneTimeIndex([folder, earlier, scene]),
+            resolutionMode: "reading",
+          },
+          entryIds: relationPath.entryIds,
+          shown: relationPath,
+        });
+      },
+    );
+    it.each(["scene", "project"] as const)(
+      "%s の確認に渡す時期（解決方式と場面の索引）は組み立ての時点の値で、準備中に store が変わっても読み直さない",
+      async (chatScope) => {
+        const activeSceneId = chatScope === "scene" ? scene.id : earlier.id;
+        const scope = { chatScope, activeSceneId, scopeAnchorId: null };
+        const relationPath = { ...path, target: { ...target, ...scope } };
+        attachments.getState().offer(relationPath);
+        usePhaseStore.setState({ projectResolutionModeMissing: true });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const plan = vi
+          .spyOn(planner, "prepareTurn")
+          .mockImplementationOnce(async () => {
+            await gate;
+            return { prompt: "system", totalTokens: 0, layers: [] } as never;
+          });
+        const pending = prepare({
+          ...scope,
+          workspaceIdentity,
+          relationPath,
+          effectiveSceneId: chatScope === "scene" ? scene.id : null,
+        });
+        await vi.waitFor(() => expect(plan).toHaveBeenCalledOnce());
+        usePhaseStore.setState({
+          projectResolutionModeMissing: false,
+          sceneTimeIndex: buildSceneTimeIndex([folder, scene]),
+        });
+        release();
+        await pending;
+        expect(check()).toHaveBeenCalledExactlyOnceWith({
+          projectId: target.projectId,
+          anchor: { kind: "scene", sceneId: activeSceneId },
+          temporalResolution: {
+            sceneTimeIndex: buildSceneTimeIndex([folder, earlier, scene]),
+            resolutionMode: null,
+          },
+          entryIds: relationPath.entryIds,
+          shown: relationPath,
+        });
+      },
+    );
+    it.each(["scene", "project"] as const)(
+      "%s で最後の一本の枠を先に確保し、両方の文に一度ずつ添える",
+      async (chatScope) => {
+        const plan = vi.spyOn(planner, "prepareTurn");
+        const relationPath = {
+          ...path,
+          id: "two",
+          target: { ...target, chatScope },
+          shownText: "犬と猫は仲間。",
+        };
+        attachments.getState().offer(relationPath);
+        for (const deliveryMode of ["plain", "cache"] as const) {
+          m.enabled = deliveryMode === "cache";
+          check().mockResolvedValue({
+            ...relationPath,
+            kind: "ok",
+            lang: "ja",
+          });
+          const result = await prepare({
+            workspaceIdentity,
+            relationPath,
+            chatScope,
+            effectiveSceneId: chatScope === "scene" ? scene.id : null,
+            budget: Object.freeze({
+              contextWindow: 16384,
+              inputOverheadTokens: 13,
+              deliveryMode,
+            }),
+          });
+          expect(plan.mock.lastCall![0].budget.inputOverheadTokens).toBe(
+            13 + countTokens(relationPathBlock(relationPath.shownText)),
+          );
+          for (const text of [result.prompt, result.volatileTail]) {
+            expect(text).not.toContain(path.shownText);
+            expect(text?.split(relationPath.shownText)).toHaveLength(2);
+          }
+          expect(result.injectionExposure?.unrecorded).toBe(
+            m.enabled ? true : undefined,
+          );
+          expect(result.cacheSegments?.join("") ?? "").not.toContain(
+            relationPath.shownText,
+          );
+        }
+      },
+    );
+    it("再送で道を載せない時は、確認の後の時点で文脈を作り直し、確認の間に AI から外れた項目を含めない", async () => {
+      const row = codex("late", "晩の航海士", { contextMode: "always" });
+      m.entries.mockResolvedValue([row]);
+      const relationPath = { ...path, resend: true };
+      attachments.getState().offer(relationPath);
+      check().mockImplementationOnce(async () => {
+        m.entries.mockResolvedValue([{ ...row, contextMode: "hidden" }]);
+        return { ...relationPath, kind: "changed", lang: "ja" };
+      });
+      const result = await prepare({
+        workspaceIdentity,
+        relationPath,
+        effectiveSceneId: scene.id,
+      });
+      const text = [
+        result.prompt,
+        ...(result.cacheSegments ?? []),
+        result.volatileTail,
+      ].join("\n");
+      expect(check()).toHaveBeenCalledOnce();
+      expect(text).not.toContain(row.name);
+      expect(attachments.getState().outcome).toBe("resendDropped");
+    });
+    it.each([
+      "projectId",
+      "workspacePath",
+      "workspaceOpenRevision",
+      "sessionId",
+      "activeSceneId",
+      "chatScope",
+    ])("%s が違う時は読まず、状態を変えない", async (key) => {
+      const relationPath = { ...path, target: { ...target, [key]: "else" } };
+      await expect(prepare({ ...args, relationPath })).rejects.toThrow(
+        RelationPathSendError,
+      );
+      expect(check()).not.toHaveBeenCalled();
+      expect(attachments.getState().notices).toEqual([]);
+    });
+    it("範囲の起点だけが違う時も確認せず断る", async () => {
+      const scope = { chatScope: "folder" as const, scopeAnchorId: folder.id };
+      const relationPath = {
+        ...path,
+        target: { ...target, ...scope, scopeAnchorId: "else" },
+      };
+      await expect(
+        prepare({
+          ...scope,
+          workspaceIdentity,
+          effectiveSceneId: null,
+          relationPath,
+        }),
+      ).rejects.toThrow(RelationPathSendError);
+      expect(check()).not.toHaveBeenCalled();
+      expect(attachments.getState().notices).toEqual([]);
+    });
+    it("作業場が未確定の時と読んでいる間に切り替わった時は断る", async () => {
+      await expect(prepare({ relationPath: path })).rejects.toThrow(
+        RelationPathSendError,
+      );
+      expect(check()).not.toHaveBeenCalled();
+      check().mockImplementationOnce(async () => {
+        setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 2 });
+        return { kind: "missing" };
+      });
+      await expect(prepare(args)).rejects.toThrow(RelationPathSendError);
+      expect(attachments.getState().notices).toEqual([]);
+    });
+    it.each(["hidden", "missing", "unavailable", "changed"] as const)(
+      "%s で止めて知らせと添付を更新する",
+      async (kind) => {
+        const next = {
+          shownText: "新しい文",
+          shownDecisions: [{ entryId: "a", decision: "suppress" as const }],
+        };
+        check().mockResolvedValueOnce({ ...next, kind, lang: "ja" });
+        await expect(prepare(args)).rejects.toThrow(RelationPathSendError);
+        expect(attachments.getState().notices).toEqual(
+          {
+            hidden: [8, 11],
+            missing: [9, 11],
+            unavailable: [10, 11],
+            changed: [7],
+          }[kind],
+        );
+        expect(attachments.getState().attachment).toEqual(
+          kind === "changed"
+            ? { ...path, ...next }
+            : kind === "unavailable"
+              ? path
+              : null,
+        );
+      },
+    );
+    it.each(["copy", "preview", "live"] as const)(
+      "%s は添付を使わず同じ文面を返す",
+      async (purpose) => {
+        expect(await prepare({ ...args, purpose })).toEqual(
+          await prepare({ purpose, workspaceIdentity }),
+        );
+        expect(check()).not.toHaveBeenCalled();
+      },
+    );
+    it("狭い枠は他の資料から減らし、それでも入らない時は送信前に断る", async () => {
+      const optional = codex("optional", "候補", {
+        summary: "余".repeat(250),
+        contextMode: "always",
+      });
+      m.entries.mockResolvedValue([optional]);
+      const budget = {
+        deliveryMode: "plain" as const,
+        contextWindow: 16384,
+        responseReservationTokens: 100,
+      };
+      const full = await prepare({ budget });
+      expect(full.prompt).toContain(optional.name);
+      const constrained = await prepare({
+        ...args,
+        budget: { ...budget, contextWindow: full.totalTokens + 100 },
+      });
+      expect(constrained.prompt).not.toContain(optional.name);
+      expect(constrained.prompt).toContain(path.shownText);
+      const route = resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openai",
+          model: "gpt-4o",
+        },
+        taskEffort: "medium",
+      });
+      expect(() =>
+        finalizeTurnPayload(
+          {
+            route: { ...route, contextWindow: 100, wireOutputTokens: 50 },
+            system: { fallback: constrained.prompt },
+            messages: [],
+          },
+          countTokens,
+        ),
+      ).toThrow(ContextWindowExceededError);
+    });
+    it.each(["public-web", "app-server", "auto"] as const)(
+      "%s には添えず受付でも残す",
+      async (transport) => {
+        const web = transport === "public-web";
+        const result = await prepare({
+          ...args,
+          privacy: web ? "public-web" : "private",
+          route: web
+            ? null
+            : resolveChatTurnRoute({
+                surface: "chat",
+                activeSettings: {
+                  ...DEFAULT_AI_SETTINGS,
+                  provider: "cli",
+                  cli: { kind: "codex", codexTransport: transport },
+                },
+                taskEffort: "medium",
+              }),
+        });
+        expect(JSON.stringify(result)).not.toContain(path.shownText);
+        expect(check()).not.toHaveBeenCalled();
+        attachments.getState().accept(path.id);
+        expect(attachments.getState()).toMatchObject({
+          attachment: path,
+          notices: [web ? 12 : 13],
+        });
+      },
+    );
+  });
+
   it.each(["scene", "project"] as const)(
     "%s の照合に listCodexContextSnapshot を使う",
     async (chatScope) => {
@@ -1112,6 +1476,42 @@ describe("最初の送信に採択された Codex の露出", () => {
       );
     },
   );
+
+  it("置き場に content が null の行があっても、文脈の準備は落ちず、文のある行の文を送る", async () => {
+    // 文の無い Beat を本文から外すと、置き場の行は content が null で入る（正当な形）。
+    const empty = {
+      id: "beat-empty",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: null,
+    } as unknown as UnplacedBeat;
+    const filled: UnplacedBeat = {
+      id: "beat-filled",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: [{ type: "text", text: "出港する" }],
+    };
+    const rows = [empty, filled];
+    useUnplacedBeatsStore.setState({ sceneBeats: { [scene.id]: rows } });
+    m.scenesFull.mockResolvedValue(
+      new Map([
+        [scene.id, { content: "", unplacedBeatsDoc: JSON.stringify(rows) }],
+      ]),
+    );
+    try {
+      const result = await prepare();
+      const text = [
+        result.prompt,
+        ...(result.cacheSegments ?? []),
+        result.volatileTail ?? "",
+      ].join("\n");
+      expect(text).toContain("出港する");
+    } finally {
+      useUnplacedBeatsStore.setState({ sceneBeats: {} });
+    }
+  });
 
   const mapArgs = { includeMapBoard: true, mapBoardId: "board" };
   function setFrames(titles: string[]) {

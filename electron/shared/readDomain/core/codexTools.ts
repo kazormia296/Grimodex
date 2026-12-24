@@ -24,6 +24,7 @@ import {
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
 import {
   codexToolRow,
+  toolSummary,
   dropHiddenCodexRows,
   resolveCodexAiVisibility,
   type CodexExposureContext,
@@ -179,6 +180,7 @@ export async function searchCodex(
     name: string;
     type: string;
     summary: string | null;
+    summaryUnreadable?: true;
   }>;
   if (allTrigramFriendly) {
     // Native's fts answers hidden entries too, and the tool drops them after the cut (below). A hit that is
@@ -236,6 +238,7 @@ export async function searchCodex(
     name: r.name,
     type: r.type,
     summary: r.summary ?? "",
+    ...(r.summaryUnreadable && { summaryUnreadable: true as const }),
   }));
 
   // The dense arm: a semantic read fused with the sparse rows by rank (RRF). A caller that wants a missing
@@ -289,8 +292,14 @@ export async function searchCodex(
     await dropHiddenCodexRows(ctx, candidates, {
       projectId,
       sceneId: ctx.getTreeState().activeSceneId,
+      denseIds: new Set(dense.map((hit) => hit.entryId)),
     })
-  ).map((row) => ({ ...row, summary: row.summary ?? "" }));
+  ).map((row) => ({
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    ...toolSummary(row),
+  }));
   const json = JSON.stringify(content);
   return {
     name: "search_codex",
@@ -329,7 +338,7 @@ export async function listCodexByType(
   ).map((r) => ({
     id: r.id,
     name: r.name,
-    summary: r.summary ?? "",
+    ...toolSummary(r),
     tags: parseTagsCacheNames(r.tagsCache),
   }));
   const json = JSON.stringify(content);
@@ -383,7 +392,7 @@ export async function searchCodexByTags(
     id: row.id,
     name: row.name,
     type: row.type,
-    summary: row.summary ?? "",
+    ...toolSummary(row),
   }));
   const json = JSON.stringify(content);
   return {
@@ -487,7 +496,7 @@ export async function findRelatedEntries(
     id: row.id,
     name: row.name,
     type: row.type,
-    summary: row.summary ?? "",
+    ...toolSummary(row),
   }));
   const json = JSON.stringify(content);
   return {

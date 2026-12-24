@@ -26,6 +26,7 @@ import type {
   AgentRunState,
 } from "./agentRunRecorderPort.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import { createAgentEventDeleteGate } from "./agentApprovalEventDeleteGate.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 
 const mocks = vi.hoisted(() => ({
@@ -58,6 +59,7 @@ vi.mock("./windows.js", () => ({
 }));
 
 interface NativeBackendInstance extends NapiBackendLike {
+  agentEventDeleteCheckMain(payload: unknown): Promise<string>;
   aiTreePlanApply(payload: unknown): Promise<string>;
   shutdownWorkspaceLifecycle(): Promise<string>;
 }
@@ -231,6 +233,7 @@ describe("agent approval target reader through the real Native addon", () => {
     const readTarget = createAgentApprovalTargetReader({
       readDb,
       eventPreviews: { backend },
+      eventDeleteGate: createAgentEventDeleteGate({ backend }),
     });
     const read = (toolName: string, modelInput: Record<string, unknown>) =>
       readTarget({ projectId, toolName, modelInput });
@@ -440,6 +443,82 @@ describe("agent approval target reader through the real Native addon", () => {
     ).toEqual(await participantRows());
   });
 
+  it("人が作った出来事の題を変える下見は、更新の旗が閉じている間はカードに渡さない", async () => {
+    const { backend, projectId, readDb } = await startWorkspace();
+    const eventId = `human-event-${projectId}`;
+    await backend.agentEventCreate({
+      ...agentWriteContext(projectId, "human-event-create", "human"),
+      surface: "manual",
+      eventId,
+      title: "人の題",
+      startTime: 0,
+    });
+    const title = "AI の題";
+    const preview = JSON.parse(
+      await backend.agentEventUpdatePreview!({
+        projectId,
+        eventId,
+        payload: { title },
+      }),
+    );
+    expect(preview).toMatchObject({
+      status: "preview",
+      classification: "needs-approval",
+      approvalFields: [{ eventId, path: "/title" }],
+    });
+    expect(Object.hasOwn(preview, "updateApprovalEnabled")).toBe(false);
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend },
+    });
+    const target = await read({
+      projectId,
+      toolName: "update_event",
+      modelInput: { eventId, title },
+    });
+    expect(target!.cardFacts).toBeUndefined();
+  });
+
+  it("main が送った更新の下見の要求（版を含む）を実 Native に渡すと、承認の要る下見になる", async () => {
+    const { backend, projectId, readDb } = await startWorkspace();
+    const eventId = `recorded-event-${projectId}`;
+    await backend.agentEventCreate({
+      ...agentWriteContext(projectId, "recorded-event-create", "human"),
+      surface: "manual",
+      eventId,
+      title: "人の題",
+      startTime: 0,
+    });
+    const returned: string[] = [];
+    const agentEventUpdatePreview = vi.fn(async (request: unknown) => {
+      const raw = await backend.agentEventUpdatePreview!(request);
+      returned.push(raw);
+      return raw;
+    });
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventUpdatePreview } },
+    });
+    const title = "AI の題";
+    const target = await read({
+      projectId,
+      toolName: "update_event",
+      modelInput: { eventId, title },
+    });
+    const version = target!.baseVersions![0]!.version;
+    expect(agentEventUpdatePreview).toHaveBeenCalledOnce();
+    expect(agentEventUpdatePreview.mock.calls[0]).toEqual([
+      { projectId, eventId, payload: { title, baseVersion: version } },
+    ]);
+    expect(returned).toHaveLength(1);
+    expect(JSON.parse(returned[0]!)).toMatchObject({
+      status: "preview",
+      classification: "needs-approval",
+      approvalFields: [{ eventId, path: "/title" }],
+    });
+    expect(target!.cardFacts).toBeUndefined();
+  });
+
   it("matches Native rows and writers, then reaches pending in the real exchange", async () => {
     const ws = await startWorkspace();
     const { backend, projectId, readDb } = ws;
@@ -449,6 +528,7 @@ describe("agent approval target reader through the real Native addon", () => {
     const readTarget = createAgentApprovalTargetReader({
       readDb,
       eventPreviews: { backend },
+      eventDeleteGate: createAgentEventDeleteGate({ backend }),
     });
     let requestNumber = 0;
     const requestId = (name: string) =>

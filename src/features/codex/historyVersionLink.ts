@@ -2,8 +2,8 @@
  * 項目の取り消し・やり直しの書込みは版を進めるので、前の段が覚えた版と食い違う。
  * 項目ごとに直前の再生の 1 件だけ、「どの版の中身を、どの版として書いたか」を持つ。
  * 段は後入れ先出しで再生されるので、1 件で足りる。外の書込みはここに入らないので、
- * 今までどおり競合する。つなぐのは更新の段だけで、作成と削除の段はつながない
- * （版を進めない子の保存があり、つなぐと、その内容ごと項目が消える順が増える）。
+ * 今までどおり競合する。つなぐのは更新の段と、AI の作成のやり直しの段だけで、削除の段は
+ * つながない（版を進めない子の保存があり、つなぐと、子の内容を含む項目の削除の順が増える）。
  */
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
@@ -95,6 +95,73 @@ export function historyStepVersions(
     },
     redone: (row: { version: number }) => {
       undoVersion = record(after, row);
+    },
+  };
+}
+
+/**
+ * AI の更新の段の版。`before` は書く前の版、`after` は書いた版（どちらも書込みの応答の版）。
+ * 取り消しは `after` の状態から `before` の状態へ、やり直しは `before` から `after` へ進める。
+ * 状態の論理の版は書いた時の覚えで読み替える。基点は覚えが同じ状態を指す時だけ覚えの実の版で、
+ * 合わない時は段の版をそのまま使う。再生が書いた版は、覚えの版と一つ違う時だけ、この項目の
+ * 一件のリンクへ進める（呼び出し側が判定する）。
+ */
+export function aiUpdateReplayVersions(
+  projectId: string,
+  entryId: string,
+  step: { before: number; after: number },
+) {
+  const key = keyOf(projectId, entryId);
+  dropLinksWhenHistoryEmpties();
+  const logicalOf = (actual: number) => {
+    const link = links.get(key);
+    return link && link.actual === actual ? link.logical : actual;
+  };
+  const beforeLogical = logicalOf(step.before);
+  const afterLogical = logicalOf(step.after);
+  return {
+    before(direction: "undo" | "redo"): number | undefined {
+      if (removed.has(key)) return undefined;
+      const from = direction === "undo" ? afterLogical : beforeLogical;
+      const actual = direction === "undo" ? step.after : step.before;
+      const link = links.get(key);
+      return link && link.logical === from ? link.actual : actual;
+    },
+    settle(direction: "undo" | "redo", written: number): void {
+      if (removed.has(key)) return;
+      links.set(key, {
+        logical: direction === "undo" ? beforeLogical : afterLogical,
+        actual: written,
+      });
+    },
+  };
+}
+
+/**
+ * AI の作成の段の版。作成の取り消しは行を消すだけで版を書かず、やり直しは行を入れ直して
+ * 新しい版を書く。`created` は作成が書いた版。やり直しの基点は、覚えが作成の状態を指す時だけ
+ * 覚えの実の版で、合わない時は作成の版をそのまま使う。やり直しが書いた版は、覚えの版と一つ
+ * 違う時だけ、この項目の一件のリンクへ進める（呼び出し側が判定する）。
+ */
+export function aiCreateReplayVersions(
+  projectId: string,
+  entryId: string,
+  created: number,
+) {
+  const key = keyOf(projectId, entryId);
+  dropLinksWhenHistoryEmpties();
+  const link0 = links.get(key);
+  const createdLogical =
+    link0 && link0.actual === created ? link0.logical : created;
+  return {
+    before(direction: "undo" | "redo"): number | undefined {
+      if (direction === "undo" || removed.has(key)) return undefined;
+      const link = links.get(key);
+      return link && link.logical === createdLogical ? link.actual : created;
+    },
+    settle(direction: "undo" | "redo", written: number): void {
+      if (direction === "undo" || removed.has(key)) return;
+      links.set(key, { logical: createdLogical, actual: written });
     },
   };
 }

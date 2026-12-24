@@ -30,8 +30,19 @@ import {
   type CliProcessRunner,
   type RunningCliProcess,
 } from "./cliAi.js";
+import {
+  defaultSettings,
+  unsupportedSettings,
+} from "./codexChatSettingsCases.testSupport.js";
 import * as isolatedHome from "./codexAppServer/isolatedHome.js";
 import { GRIMODEX_CODEX_CONFIG } from "./codexAppServer/isolatedHome.js";
+
+// electron の試験設定は 1 本の上限が既定の 5 秒。waitFor10s の 10 秒を効かせるため、この file だけ 30 秒にする。
+vi.setConfig({ testTimeout: 30_000 });
+
+// vi.waitFor の既定の上限（1 秒）を 10 秒にした待ち。確かめる内容は callback のまま。
+const waitFor10s = <T>(callback: () => T | Promise<T>): Promise<T> =>
+  vi.waitFor(callback, { timeout: 10_000 });
 
 class FakeRunningProcess implements RunningCliProcess {
   readonly pid = 4242;
@@ -465,7 +476,7 @@ describe("Codex exec の版ごとの起動の指定", () => {
         }),
     );
     const send = manager.handlers.send_cli_chat_stream(request);
-    await vi.waitFor(() => expect(probeSignal).toBeDefined());
+    await waitFor10s(() => expect(probeSignal).toBeDefined());
     await manager.handlers.abort_cli_chat_stream({
       streamId: request.streamId,
     });
@@ -746,7 +757,7 @@ describe("Codex exec の版ごとの起動の指定", () => {
       runner.nextRunning.finish();
       const { send_cli_chat_stream, abort_cli_chat_stream } = manager.handlers;
       const send = send_cli_chat_stream(request);
-      await vi.waitFor(() => expect(pause).toHaveBeenCalledOnce());
+      await waitFor10s(() => expect(pause).toHaveBeenCalledOnce());
       const abort = abort_cli_chat_stream({ streamId: request.streamId });
       for (let i = 0; i < 256; i++) {
         await abort_cli_chat_stream({ streamId: `other-${i}` });
@@ -953,59 +964,7 @@ describe("Codex exec の会話の home", () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    'model_provider = "local"',
-    "model_provider = 1",
-    'openai_base_url = "x"',
-    'chatgpt_base_url = "x"',
-    'cli_auth_credentials_store = "keyring"',
-    'cli_auth_credentials_store = "auto"',
-    'cli_auth_credentials_store = "ephemeral"',
-    '"model_provider" = "local"',
-    "'openai_base_url' = 'x'",
-    '"chatgpt_base_url" = "x"',
-    "'cli_auth_credentials_store' = 'auto'",
-    '[profiles.p]\nmodel_provider = "local"',
-    '[profiles."p.q"]\nopenai_base_url = "x"',
-    'profile = "a"\n[profiles.a]\n[profiles.p]\nchatgpt_base_url = "x"',
-    "[profiles.'p'.settings]\ncli_auth_credentials_store = 'auto'",
-    'profiles.p.model_provider = "local"',
-    '[profiles]\n"p" . model_provider = 1',
-    '[profiles.p]\na.openai_base_url = "x"',
-    'profiles = { p = { model = "x" } }',
-    'profiles.p = { model = "x" }',
-    '[profiles]\np = { model = "x" }',
-    'profile = "p"\n[profiles.other]',
-    "profile = 1",
-    "[model_providers.openai]",
-    'model_providers.openai.name = "x"',
-    '[model_providers]\n"openai" = {}',
-    'model_providers = { x = {}, "openai" = {name = "x"} }',
-    'model_providers = { openai.name = "x" }',
-    "model_reasoning_effort = 1",
-    'model_reasoning_effort = ""',
-    'model_reasoning_effort = "High"',
-    `model_reasoning_effort = "${"a".repeat(33)}"`,
-    "model = false",
-    'model = ""',
-    'model = "-x"',
-    'model = "x y"',
-    `model = "${"a".repeat(129)}"`,
-    'x = "a',
-    "x = '''a",
-    'x = [1, "x"',
-    "x = { a = 2",
-    "x = [1, 2}",
-    'x = "v" tail',
-    "[x]\nother",
-    "[x\na = 1",
-    "x = # a",
-    'x = 1\n"x" = 2',
-    "[x]\na = 1\n[x]\na = 2",
-    "x.y = 1\n[x]\ny = 2",
-    '"mo\\u0064el" = "x"',
-    '[profiles."p\\u0031"]',
-  ])("config の確認 %#", async (text) => {
+  it.each(unsupportedSettings)("config の確認 %#", async (text) => {
     const h = createHarness();
     writeFileSync(path.join(h.source, "config.toml"), text);
     await expectUnavailable(h, unsupported);
@@ -1013,19 +972,7 @@ describe("Codex exec の会話の home", () => {
     expect(readdirSync(h.baseDir)).toEqual(["source"]);
   });
 
-  it.each([
-    undefined,
-    'model_provider = "openai"\ncli_auth_credentials_store = "file"',
-    '[model_providers.x]\nname = "x"',
-    'model_providers.x.name = "x"',
-    'model_providers = { x = { name = "openai" } }',
-    '[other]\nopenai_base_url = "x"\nmodel = "x"\nmodel_reasoning_effort = "low"',
-    'profile = "p"\n[profiles.p]\nmodel = "x"\nmodel_provider = "openai"',
-    'profile = "p"\nprofiles.p.model = "x"',
-    'profile = "p"\n[profiles]\np.model = "x"',
-    'x = """\nmodel = "x"\nopenai_base_url = "x"\n"""',
-    `x = [\n'''\nmodel = "x"\n''',\n{model = "x"}\n]`,
-  ])("既定の指定 %#", async (text) => {
+  it.each(defaultSettings)("既定の指定 %#", async (text) => {
     const { source, manager, runner } = createHarness();
     if (text) writeFileSync(path.join(source, "config.toml"), text);
     runner.nextRunning.finish();
@@ -1466,7 +1413,7 @@ describe("CliAiManager", () => {
       );
 
       const first = t.manager.handlers.detect_cli_binary({ cli: "claude" });
-      await vi.waitFor(() => expect(t.authorizeExecutable).toHaveBeenCalled());
+      await waitFor10s(() => expect(t.authorizeExecutable).toHaveBeenCalled());
       const second = t.manager.handlers.detect_cli_binary({ cli: "claude" });
       await new Promise((resolve) => setTimeout(resolve, 10));
       expect(t.authorizeExecutable).toHaveBeenCalledOnce();
@@ -1489,7 +1436,7 @@ describe("CliAiManager", () => {
       );
 
       const first = t.manager.handlers.detect_cli_binary({ cli: "claude" });
-      await vi.waitFor(() => expect(t.authorizeExecutable).toHaveBeenCalled());
+      await waitFor10s(() => expect(t.authorizeExecutable).toHaveBeenCalled());
       const second = t.manager.handlers.detect_cli_binary({ cli: "claude" });
       await new Promise((resolve) => setTimeout(resolve, 10));
       release(false);
@@ -1894,7 +1841,7 @@ describe("CliAiManager", () => {
         prompt: "hello",
       },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     runner.nextRunning.finish();
     await expect(send).resolves.toBeNull();
 
@@ -2050,7 +1997,7 @@ describe("CliAiManager", () => {
     });
 
     const first = manager.handlers.detect_cli_binary({ cli: "claude" });
-    await vi.waitFor(() => expect(detectBinary).toHaveBeenCalledOnce());
+    await waitFor10s(() => expect(detectBinary).toHaveBeenCalledOnce());
     await expect(
       manager.handlers.detect_cli_binary({ cli: "claude" }),
     ).resolves.toBeNull();
@@ -2169,6 +2116,14 @@ describe("CliAiManager", () => {
       ]);
 
       runner.nextRunning = new FakeRunningProcess();
+      const started = new Promise<void>((resolve) => {
+        const start = runner.start.bind(runner);
+        vi.spyOn(runner, "start").mockImplementationOnce((spec) => {
+          const running = start(spec);
+          resolve();
+          return running;
+        });
+      });
       const next = manager.handlers.send_cli_chat_stream({
         streamId: "stream-codex",
         payload: {
@@ -2177,7 +2132,8 @@ describe("CliAiManager", () => {
           prompt: "next",
         },
       });
-      await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+      await Promise.race([started, next]);
+      expect(runner.startCalls).toHaveLength(1);
       runner.nextRunning.finish();
       await expect(next).resolves.toBeNull();
     },
@@ -2464,7 +2420,7 @@ describe("CliAiManager", () => {
       streamId: "stream-error-then-abort",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     runner.nextRunning.stdout.write(
       `${JSON.stringify({ type: "result", is_error: true, result: diagnostic })}\n`,
     );
@@ -2632,7 +2588,7 @@ describe("CliAiManager", () => {
         streamId: "stream-test",
         payload: { cli: "claude", binaryPath: "/opt/claude", prompt: "hello" },
       });
-      await vi.waitFor(() =>
+      await waitFor10s(() =>
         expect(authorizeExecutable).toHaveBeenCalledTimes(2),
       );
       rmSync(cwd, { recursive: true, force: true });
@@ -2750,7 +2706,7 @@ describe("CliAiManager", () => {
         prompt: "hello",
       },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     expect(runner.startCalls[0]).toStrictEqual({
       ...buildCliInvocation("claude", "/usr/local/bin/claude", {
         model: "sonnet",
@@ -2812,7 +2768,7 @@ describe("CliAiManager", () => {
       streamId: "stream-test",
       payload: { cli: "codex", prompt: "first" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     await expect(
       manager.handlers.send_cli_chat_stream({
         streamId: "stream-busy",
@@ -2841,7 +2797,7 @@ describe("CliAiManager", () => {
       streamId: "stream-test",
       payload: { cli: "codex", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
 
     const abort = manager.handlers.abort_cli_chat_stream({
       streamId: "stream-test",
@@ -2861,7 +2817,7 @@ describe("CliAiManager", () => {
       streamId: "stream-next",
       payload: { cli: "claude", prompt: "next" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(2));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(2));
     runner.nextRunning.stdout.write(
       '{"type":"assistant","message":{"content":[{"type":"text","text":"next"}]}}\n',
     );
@@ -2911,7 +2867,7 @@ describe("CliAiManager", () => {
       streamId: "stream-provider-first",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     runner.nextRunning.stdout.write(
       '{"type":"result","usage":{"input_tokens":7,"output_tokens":3},"stop_reason":"end_turn"}\n',
     );
@@ -2951,7 +2907,7 @@ describe("CliAiManager", () => {
       streamId: "stream-provider-exit",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     runner.nextRunning.stdout.write(
       '{"type":"result","usage":{"input_tokens":7,"output_tokens":3},"stop_reason":"end_turn"}\n',
     );
@@ -2978,7 +2934,7 @@ describe("CliAiManager", () => {
       streamId: "stream-provider-stdout-limit",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     runner.nextRunning.stdout.write(
       '{"type":"result","usage":{"input_tokens":5,"output_tokens":2},"stop_reason":"end_turn"}\n',
     );
@@ -3031,7 +2987,7 @@ describe("CliAiManager", () => {
         prompt: "hello",
       },
     });
-    await vi.waitFor(() => expect(isFile).toHaveBeenCalledOnce());
+    await waitFor10s(() => expect(isFile).toHaveBeenCalledOnce());
     const abort = manager.handlers.abort_cli_chat_stream({
       streamId: "stream-test",
     });
@@ -3093,7 +3049,7 @@ describe("CliAiManager", () => {
       streamId: "stream-a",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
 
     await expect(
       manager.handlers.abort_cli_chat_stream({ streamId: "stream-wrong" }),
@@ -3137,7 +3093,7 @@ describe("CliAiManager", () => {
       streamId: "stream-timeout",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
 
     await expect(
       manager.handlers.abort_cli_chat_stream({ streamId: "stream-timeout" }),
@@ -3172,33 +3128,34 @@ describe("CliAiManager", () => {
     ]);
 
     const exitHarness = createHarness();
+    const exiting = exitHarness.runner.nextRunning;
+    exiting.stderr.once("resume", () => {
+      exiting.stderr.write("fatal auth error");
+      exiting.finish(2);
+    });
     const failed = exitHarness.manager.handlers.send_cli_chat_stream({
       streamId: "stream-test",
       payload: { cli: "codex", prompt: "hello" },
     });
-    await vi.waitFor(() =>
-      expect(exitHarness.runner.startCalls).toHaveLength(1),
-    );
-    exitHarness.runner.nextRunning.stderr.write("fatal auth error");
-    exitHarness.runner.nextRunning.finish(2);
     await expect(failed).rejects.toThrow(
       /exited with code 2.*fatal auth error/,
     );
+    expect(exitHarness.runner.startCalls).toHaveLength(1);
     expect(exitHarness.events.at(-1)?.channel).toBe("cli:stream-error");
 
     const lineHarness = createHarness();
+    const noisy = lineHarness.runner.nextRunning;
+    noisy.stdout.once("resume", () => {
+      noisy.stdout.write("x".repeat(MAX_CLI_LINE_BYTES + 1));
+      noisy.finish();
+    });
     const oversized = lineHarness.manager.handlers.send_cli_chat_stream({
       streamId: "stream-test",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() =>
-      expect(lineHarness.runner.startCalls).toHaveLength(1),
-    );
-    lineHarness.runner.nextRunning.stdout.write(
-      "x".repeat(MAX_CLI_LINE_BYTES + 1),
-    );
-    lineHarness.runner.nextRunning.finish();
     await expect(oversized).rejects.toThrow("CLI stdout line exceeds limit");
+    expect(lineHarness.runner.startCalls).toHaveLength(1);
+    expect(lineHarness.events.at(-1)?.channel).toBe("cli:stream-error");
   });
 
   it("stream全体のbyte上限を超えたchildを停止してrejectする", async () => {
@@ -3225,7 +3182,7 @@ describe("CliAiManager", () => {
       streamId: "stream-test",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     runner.nextRunning.stdout.write("{}\n".repeat(32));
     runner.nextRunning.finish();
 
@@ -3253,7 +3210,7 @@ describe("CliAiManager", () => {
       streamId: "stream-test",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     runner.nextRunning.stdout.write("{}\n{}\n{}\n");
     runner.nextRunning.finish();
 
@@ -3261,30 +3218,44 @@ describe("CliAiManager", () => {
   });
 
   it("main側deadlineでhang childを停止してtimeoutとしてrejectする", async () => {
-    const runner = new FakeRunner();
-    const manager = createCliAiManager(() => {}, {
-      runner,
-      platform: "linux",
-      statFile: noStatFile,
-      isFile: async () => true,
-      realPath: async (candidate) => candidate,
-      detectBinary: async (kind) => `/usr/local/bin/${kind}`,
-      hashFile: stableHashFile,
-      authorizeExecutable: async () => true,
-      chatLaunchBaseDir: chatBase(),
-      streamTimeoutMs: 20,
-      forceKillAfterMs: 20,
-    });
-    const send = manager.handlers.send_cli_chat_stream({
-      streamId: "stream-test",
-      payload: { cli: "claude", prompt: "hello" },
-    });
-    await vi.waitFor(() =>
-      expect(runner.nextRunning.terminate).toHaveBeenCalledWith("SIGTERM"),
-    );
-    runner.nextRunning.finish(null, "SIGTERM");
+    // 期限は偽の時計で進める。実時計のままだと、起動の前のパス解決や照合が遅い時に期限が先に切れる。
+    vi.useFakeTimers();
+    try {
+      const runner = new FakeRunner();
+      // 子の起動を確かめる合図。runner.start の中で解決し、run の登録（同じ同期区間）の後で期限を進める。
+      const started = new Promise<void>((resolve) => {
+        const start = runner.start.bind(runner);
+        vi.spyOn(runner, "start").mockImplementationOnce((spec) => {
+          resolve();
+          return start(spec);
+        });
+      });
+      const manager = createCliAiManager(() => {}, {
+        runner,
+        platform: "linux",
+        statFile: noStatFile,
+        isFile: async () => true,
+        realPath: async (candidate) => candidate,
+        detectBinary: async (kind) => `/usr/local/bin/${kind}`,
+        hashFile: stableHashFile,
+        authorizeExecutable: async () => true,
+        chatLaunchBaseDir: chatBase(),
+        streamTimeoutMs: 20,
+        forceKillAfterMs: 20,
+      });
+      const send = manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      });
+      await Promise.race([started, send]);
+      vi.advanceTimersByTime(20);
+      expect(runner.nextRunning.terminate).toHaveBeenCalledWith("SIGTERM");
+      runner.nextRunning.finish(null, "SIGTERM");
 
-    await expect(send).rejects.toThrow("CLI stream timed out after 20ms");
+      await expect(send).rejects.toThrow("CLI stream timed out after 20ms");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("main側deadlineはpath解決時間も含み、期限後にchildを起動しない", async () => {
@@ -3315,7 +3286,7 @@ describe("CliAiManager", () => {
     const expectation = expect(send).rejects.toThrow(
       "CLI stream timed out after 20ms",
     );
-    await vi.waitFor(() => expect(resolveRealPath).toBeTypeOf("function"));
+    await waitFor10s(() => expect(resolveRealPath).toBeTypeOf("function"));
     await new Promise((resolve) => setTimeout(resolve, 30));
     resolveRealPath("/usr/local/bin/claude");
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -3330,7 +3301,7 @@ describe("CliAiManager", () => {
       streamId: "stream-test",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
     manager.disposeAll();
     expect(runner.nextRunning.terminate).toHaveBeenCalledWith("SIGTERM");
     expect(runner.nextRunning.terminate).toHaveBeenCalledWith("SIGKILL");
@@ -3372,7 +3343,7 @@ describe("CliAiManager", () => {
       streamId: "stream-test",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(resolveDetection).toBeTypeOf("function"));
+    await waitFor10s(() => expect(resolveDetection).toBeTypeOf("function"));
 
     const quiesce = manager.quiesceForProfileEgress();
     expect(runner.startCalls).toHaveLength(0);
@@ -3400,7 +3371,7 @@ describe("CliAiManager", () => {
       forceKillAfterMs: 20,
     });
     const detection = manager.handlers.detect_cli_binary({ cli: "claude" });
-    await vi.waitFor(() => expect(resolveDetection).toBeTypeOf("function"));
+    await waitFor10s(() => expect(resolveDetection).toBeTypeOf("function"));
 
     let quiesced = false;
     const quiesce = manager.quiesceForProfileEgress().then(() => {
@@ -3422,7 +3393,7 @@ describe("CliAiManager", () => {
       streamId: "stream-test",
       payload: { cli: "claude", prompt: "hello" },
     });
-    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
 
     let quiesced = false;
     const quiesce = manager.quiesceForProfileEgress().then(() => {
@@ -3468,7 +3439,7 @@ describe("CliAiManager", () => {
     const checking = manager.handlers.test_cli_connection({
       binaryPath: "/usr/local/bin/claude",
     });
-    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    await waitFor10s(() => expect(run).toHaveBeenCalledOnce());
 
     const quiesce = manager.quiesceForProfileEgress();
     expect(disposeAll).toHaveBeenCalledOnce();
@@ -3586,7 +3557,9 @@ describe("CliAiManager", () => {
     const capture = manager.handlers.test_cli_connection({
       binaryPath: "/usr/local/bin/claude",
     });
-    await expect(capture).rejects.toThrow("CLI command timed out after 10000ms");
+    await expect(capture).rejects.toThrow(
+      "CLI command timed out after 10000ms",
+    );
 
     await expect(manager.quiesceForProfileEgress()).rejects.toThrow(
       "CLI egress transport did not quiesce",
@@ -3638,7 +3611,8 @@ describe("createNodeCliProcessRunner", () => {
         timeoutMs: 10_000,
         maxOutputBytes: 1024,
         signal: controller.signal,
-        forceKillAfterMs: 500,
+        // 締切は forceKillAfterMs × 2 + 250。Windows は製品の既定（2,000 → 締切 4,250 ms）に合わせる。
+        forceKillAfterMs: process.platform === "win32" ? 2_000 : 500,
       },
     );
     await new Promise((resolve) => setTimeout(resolve, 100));

@@ -479,6 +479,9 @@ test("local CI registry accounts for every hosted Full CI job", async () => {
   // `frontend` stays the one hosted job mapped to the frontend stage; the
   // static checks and the three Vitest shards run as these two split jobs.
   const frontendSplitJobs = ["frontend-static", "frontend-unit"];
+  // `browser` keeps the required check name and the local stage; its files run
+  // as the `browser-shard` matrix.
+  const browserSplitJobs = ["browser-shard"];
   // `changes` is the pull-request-only change-scope job. It is not a Full CI
   // stage, so it is deliberately absent from registry.hostedJobs.
   const ordinaryJobs = Object.keys(workflow.jobs).filter(
@@ -488,10 +491,11 @@ test("local CI registry accounts for every hosted Full CI job", async () => {
       id !== "changes" &&
       !productJourneySplitJobs.includes(id) &&
       !rustSplitJobs.includes(id) &&
-      !frontendSplitJobs.includes(id),
+      !frontendSplitJobs.includes(id) &&
+      !browserSplitJobs.includes(id),
   );
-  assert.equal(ordinaryJobs.length, 15);
-  for (const id of [...productJourneySplitJobs, ...rustSplitJobs, ...frontendSplitJobs]) {
+  assert.equal(ordinaryJobs.length, 16);
+  for (const id of [...productJourneySplitJobs, ...rustSplitJobs, ...frontendSplitJobs, ...browserSplitJobs]) {
     assert.ok(Object.hasOwn(workflow.jobs, id), id);
   }
   assert.deepEqual(Object.keys(registry.hostedJobs).sort(), ordinaryJobs.sort());
@@ -779,7 +783,7 @@ test("quick and full profiles resolve deterministic command plans", async () => 
   );
   assert.deepEqual(
     full.releaseOnlyJobs.map((job) => job.id),
-    ["electron-windows-installer-contract"],
+    ["electron-windows-installer-contract", "electron-macos-codex"],
   );
   assert.deepEqual(quick.coverage, {
     completeness: "complete",

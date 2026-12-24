@@ -298,11 +298,41 @@ type Classification = {
   recoveryBlocked?: true;
 };
 
-type CanResumeBatch = (
-  reader: Reader,
-  request: Scope,
-  row: RunView,
-) => Promise<boolean | "injection_awaiting">;
+type ResumeChecks = {
+  canResumeBatch(
+    reader: Reader,
+    scope: Scope,
+    row: RunView,
+  ): Promise<boolean | "injection_awaiting">;
+  hasResponseAudit(
+    reader: Reader,
+    scope: Scope,
+    row: RunView,
+  ): Promise<boolean>;
+};
+
+export function timedRunReader(
+  checkCurrent: () => void,
+  deadlineAt = performance.now() + READ_DEADLINE_MS,
+) {
+  const check = () => {
+    checkCurrent();
+    if (performance.now() >= deadlineAt) return unavailable();
+  };
+  const read = async (start: () => Promise<string>): Promise<unknown> => {
+    check();
+    try {
+      const raw = await raceDeadline(start(), deadlineAt - performance.now());
+      check();
+      if (raw === TIMED_OUT || typeof raw !== "string") return unavailable();
+      return JSON.parse(raw) as unknown;
+    } catch (error) {
+      check();
+      throw error;
+    }
+  };
+  return { check, read };
+}
 
 export function readyRead<T extends MastraAgentTurnInvokeContext>(
   command:
@@ -351,22 +381,7 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
       port.assertCloseAdmission();
     else if (!port.isCurrent()) throw new ReadFailure("refused");
   };
-  const check = () => {
-    checkCurrent();
-    if (performance.now() >= deadlineAt) return unavailable();
-  };
-  const read = async (start: () => Promise<string>): Promise<unknown> => {
-    check();
-    try {
-      const raw = await raceDeadline(start(), deadlineAt - performance.now());
-      check();
-      if (raw === TIMED_OUT || typeof raw !== "string") return unavailable();
-      return JSON.parse(raw) as unknown;
-    } catch (error) {
-      check();
-      throw error;
-    }
-  };
+  const { check, read } = timedRunReader(checkCurrent, deadlineAt);
   const native = (method: Parameters<RunScope["read"]>[0], payload: unknown) =>
     read(() => port.read(method, payload));
   const readView = async (runId: string) => {
@@ -447,6 +462,12 @@ export async function readPersistence(
     assistantPartial: result.assistantPartial ?? false,
     historyCutAllowed: result.historyCutAllowed === true,
   };
+}
+
+export function hasSavedAssistantMessage(
+  saved: Awaited<ReturnType<typeof readPersistence>>,
+) {
+  return saved.assistantMessageComplete || saved.assistantPartial;
 }
 
 // 本文があるかもしれないのに起点を確かめられない行。範囲を決めず、何も破棄させない。
@@ -536,7 +557,7 @@ async function classify(
   reader: Reader,
   request: Scope,
   row: RunView,
-  canResumeBatch?: CanResumeBatch,
+  checks?: ResumeChecks,
 ): Promise<Classification | undefined> {
   if (terminal(row.status) || row.route !== "legacy") return;
   if (row.status !== "interrupted") {
@@ -651,16 +672,18 @@ async function classify(
       { kind: "blocked", code: row.resumeBlockDetail },
       user,
     );
-  // 部分保存の行は応答前の再開に使わない（claim の `beforeResponse` と同じ判定にそろえる。
-  // 台帳のある回の再開は `batch_resume` が別に扱う）。
-  if (checkpoint.beforeResponse && !assistantPartial)
-    return {
-      ...discard("resumable", interrupted, user),
-      resumeKind: "before_response",
-    };
-  if (row.ledgerEntryCount > 0 && canResumeBatch) {
-    try {
-      const candidate = await canResumeBatch(reader, request, row);
+  try {
+    if (
+      checkpoint.beforeResponse &&
+      !hasSavedAssistantMessage(evidence) &&
+      (!checks || !(await checks.hasResponseAudit(reader, request, row)))
+    )
+      return {
+        ...discard("resumable", interrupted, user),
+        resumeKind: "before_response",
+      };
+    if (row.ledgerEntryCount > 0 && checks) {
+      const candidate = await checks.canResumeBatch(reader, request, row);
       if (candidate === "injection_awaiting")
         return discard("not_resumable", fixed(candidate), user);
       if (candidate)
@@ -668,14 +691,14 @@ async function classify(
           ...discard("resumable", interrupted, user),
           resumeKind: "batch_resume",
         };
-    } catch (error) {
-      const { status } = failureValue(error, true);
-      if (status === "refused") throw error;
-      if (status === "conflict")
-        throw error instanceof ReadFailure ? error : new ReadFailure(status);
-      // unavailable は読めない候補と期限切れの両方に使われる。
-      reader.check();
     }
+  } catch (error) {
+    const { status } = failureValue(error, true);
+    if (status === "refused") throw error;
+    if (status === "conflict")
+      throw error instanceof ReadFailure ? error : new ReadFailure(status);
+    // unavailable は読めない候補と期限切れの両方に使われる。
+    reader.check();
   }
   return discard("not_resumable", interrupted, user);
 }
@@ -706,9 +729,9 @@ async function projectStatus(
   reader: Reader,
   request: Scope,
   row: RunView,
-  canResumeBatch?: CanResumeBatch,
+  checks?: ResumeChecks,
 ): Promise<Status> {
-  const state = await classify(reader, request, row, canResumeBatch);
+  const state = await classify(reader, request, row, checks);
   if (!state) {
     reader.check();
     return { status: "none" };
@@ -761,7 +784,7 @@ export async function readInterruptedStatus(
   lifecycle: AgentRunLifecycle,
   getContext: Context,
   gate: CallerGate | undefined,
-  canResumeBatch?: CanResumeBatch,
+  checks?: ResumeChecks,
 ): Promise<Status> {
   try {
     const reader = readyRead(
@@ -779,7 +802,7 @@ export async function readInterruptedStatus(
       reader.check();
       if (!run) return { status: "none" };
       const { view, activityAt } = run;
-      before = await projectStatus(reader, request, view, canResumeBatch);
+      before = await projectStatus(reader, request, view, checks);
       reader.check();
       // SQLite の datetime('now') は UTC。本当の下限は Native が書込み時に判定する。
       const stale =
@@ -818,7 +841,7 @@ export async function readInterruptedStatus(
     try {
       const refreshed = await discoverRun(reader, request);
       const after = refreshed
-        ? await projectStatus(reader, request, refreshed.view, canResumeBatch)
+        ? await projectStatus(reader, request, refreshed.view, checks)
         : ({ status: "none" } as const);
       reader.check();
       return after;

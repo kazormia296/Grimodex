@@ -28,6 +28,10 @@ use crate::narrative_extraction::{
     RemovedVia,
 };
 
+use crate::restore_version::{
+    change_tail, next_restore_version, RestoreFloor, RestoreTable, JS_SAFE_INTEGER_MAX,
+};
+
 mod restore_links;
 mod restore_missing_parents;
 #[cfg(test)]
@@ -1983,8 +1987,6 @@ pub(crate) fn build_canonical_restore_plan(
     Ok(CanonicalRestorePlan { inserts, dropped })
 }
 
-const JS_SAFE_INTEGER_MAX: f64 = 9_007_199_254_740_991.0;
-
 /// Keep JSON values equivalent across SQLite -> N-API -> JavaScript roundtrips.
 ///
 /// SQLite REAL `0.0` can arrive at the Native boundary as a JavaScript integer
@@ -2797,6 +2799,369 @@ fn next_calendar_restore_version(
         .ok_or_else(|| anyhow::anyhow!("project_calendar version overflow during restore"))
 }
 
+fn next_codex_phase_restore_versions<'a>(
+    tx: &Transaction<'_>,
+    project: &str,
+    inserts: &'a [SnapshotInsertPlan],
+    tail: i64,
+) -> anyhow::Result<BTreeMap<&'a str, i64>> {
+    use SnapshotRestoreTable::{CodexEntryPhases, CodexPhaseDetailOverrides};
+    let mut versions = BTreeMap::new();
+    let phases = inserts.iter().filter(|i| i.table == CodexEntryPhases);
+    if phases.clone().next().is_none() {
+        return Ok(versions);
+    }
+    anyhow::ensure!(tail >= 0, "negative change sequence during phase restore");
+
+    // All phase columns except version have TEXT affinity, including both timestamps.
+    let text = |row: &RawRow, column: &str| -> anyhow::Result<String> {
+        match sql_value(row.get(column).unwrap_or(&Value::Null), column)? {
+            SqlValue::Null => Ok(String::new()),
+            SqlValue::Text(value) => Ok(value),
+            number => Ok(tx.query_row("SELECT CAST(?1 AS TEXT)", [number], |row| row.get(0))?),
+        }
+    };
+    let mut incoming = HashMap::<_, HashSet<_>>::new();
+    for insert in inserts
+        .iter()
+        .filter(|i| i.table == CodexPhaseDetailOverrides)
+    {
+        let phase = required_snapshot_row_id(&insert.row, "phase_id", insert.table)?;
+        incoming.entry(phase).or_default().insert((
+            text(&insert.row, "definition_id")?,
+            text(&insert.row, "value")?,
+        ));
+    }
+    let mut columns = table_columns(tx, CodexEntryPhases.as_str())?;
+    columns.remove("version");
+    let mut phase = tx.prepare(
+        "SELECT p.* FROM codex_entry_phases p JOIN codex_entries e ON e.id = p.entry_id
+          WHERE p.id = ?1 AND e.project_id = ?2",
+    )?;
+    let mut details = tx.prepare(
+        "SELECT definition_id, COALESCE(value, '') FROM codex_phase_detail_overrides WHERE phase_id = ?1",
+    )?;
+    for insert in phases {
+        let id = required_snapshot_row_id(&insert.row, "id", insert.table)?;
+        let captured = restore_row_version(&insert.row)?;
+        let mut rows = phase.query([id, project])?;
+        let live = rows.next()?;
+        let current = live
+            .map(|row| row.get::<_, i64>("version"))
+            .transpose()?
+            .unwrap_or(0);
+        anyhow::ensure!(current >= 0, "negative live phase version during restore");
+        let baseline = current.max(captured).max(tail);
+        anyhow::ensure!(
+            baseline <= JS_SAFE_INTEGER_MAX as i64,
+            "restore version exceeds the safe integer range"
+        );
+        if let Some(row) = live {
+            let mut same = true;
+            for column in &columns {
+                let value: Option<String> = row.get(column.as_str())?;
+                if value.unwrap_or_default() != text(&insert.row, column)? {
+                    same = false;
+                    break;
+                }
+            }
+            let overrides = details
+                .query_map([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            if same && overrides == incoming.remove(id).unwrap_or_default() {
+                versions.insert(id, current);
+                continue;
+            }
+        }
+        let head = RestoreTable::Phases.head_version(tx, project, id, None)?;
+        anyhow::ensure!(head >= 0, "negative recorded phase version during restore");
+        let version = next_restore_version(baseline.max(head))?;
+        versions.insert(id, version);
+    }
+    Ok(versions)
+}
+
+const RESTORE_METADATA: [&str; 2] = ["version", "updated_at"];
+
+fn same_restore_content(table: SnapshotRestoreTable, live: &RawRow, insert: &RawRow) -> bool {
+    // Compare the stored columns, including the defaults of columns not in the snapshot.
+    live.iter().all(|(name, value)| {
+        RESTORE_METADATA.contains(&name.as_str())
+            || match insert.get(name) {
+                Some(next) => next == value,
+                None if table == SnapshotRestoreTable::TreeNodes
+                    && matches!(name.as_str(), "aliases" | "excluded_aliases") =>
+                {
+                    value == "[]"
+                }
+                None => value.is_null(),
+            }
+    })
+}
+
+/// The attribution rows of each scene, entry or snippet. Null columns are left
+/// out so that a column absent from a snapshot row equals a stored NULL, and so
+/// is the surrogate id, which every save assigns again.
+type RestoreSpans = HashMap<String, Vec<String>>;
+
+fn restore_spans<'a>(
+    rows: impl Iterator<Item = &'a RawRow>,
+    detail_owners: &HashMap<String, String>,
+) -> anyhow::Result<RestoreSpans> {
+    let mut spans = RestoreSpans::new();
+    for row in rows {
+        let text = |column: &str| row.get(column).and_then(Value::as_str);
+        let Some(owner) = text("node_id")
+            .or_else(|| text("codex_entry_id"))
+            .or_else(|| text("snippet_id"))
+            .or_else(|| text("detail_value_id").and_then(|id| detail_owners.get(id).map(String::as_str)))
+        else {
+            continue;
+        };
+        let stored = row
+            .iter()
+            .filter(|(name, value)| *name != "id" && !value.is_null())
+            .collect::<BTreeMap<_, _>>();
+        spans
+            .entry(owner.to_owned())
+            .or_default()
+            .push(serde_json::to_string(&stored)?);
+    }
+    spans.values_mut().for_each(|rows| rows.sort_unstable());
+    Ok(spans)
+}
+
+/// Attribution is part of a row's content: the live and the incoming spans.
+fn live_and_incoming_spans(
+    tx: &Transaction<'_>,
+    project: &str,
+    inserts: &[SnapshotInsertPlan],
+) -> anyhow::Result<(RestoreSpans, RestoreSpans)> {
+    let mut detail_owners = HashMap::new();
+    let project_param = [SqlValue::Text(project.to_owned())];
+    for row in query_rows(
+        tx,
+        "SELECT id, entry_id FROM codex_detail_values
+          WHERE entry_id IN (SELECT id FROM codex_entries WHERE project_id = ?1)",
+        &project_param,
+    )? {
+        if let (Some(id), Some(entry)) = (
+            row.get("id").and_then(Value::as_str),
+            row.get("entry_id").and_then(Value::as_str),
+        ) {
+            detail_owners.insert(id.to_owned(), entry.to_owned());
+        }
+    }
+    let live = query_rows(
+        tx,
+        "SELECT * FROM authorship_spans
+          WHERE node_id IN (SELECT id FROM tree_nodes WHERE project_id = ?1)
+             OR codex_entry_id IN (SELECT id FROM codex_entries WHERE project_id = ?1)
+             OR snippet_id IN (SELECT id FROM snippets WHERE project_id = ?1)
+             OR detail_value_id IN (SELECT id FROM codex_detail_values WHERE entry_id IN
+                    (SELECT id FROM codex_entries WHERE project_id = ?1))",
+        &project_param,
+    )?;
+    let live = restore_spans(live.iter(), &detail_owners)?;
+    for insert in inserts {
+        if insert.table == SnapshotRestoreTable::CodexDetailValues {
+            if let (Some(id), Some(entry)) = (
+                insert.row.get("id").and_then(Value::as_str),
+                insert.row.get("entry_id").and_then(Value::as_str),
+            ) {
+                detail_owners.insert(id.to_owned(), entry.to_owned());
+            }
+        }
+    }
+    let incoming = restore_spans(
+        inserts
+            .iter()
+            .filter(|i| i.table == SnapshotRestoreTable::AuthorshipSpans)
+            .map(|i| &i.row),
+        &detail_owners,
+    )?;
+    Ok((live, incoming))
+}
+
+fn restore_row_version(row: &RawRow) -> anyhow::Result<i64> {
+    match row.get("version") {
+        None => Ok(0),
+        Some(value) => value
+            .as_i64()
+            .filter(|v| *v >= 0)
+            .ok_or_else(|| anyhow::anyhow!("restore version must be a non-negative integer")),
+    }
+}
+
+struct DetachedRow {
+    table: SnapshotRestoreTable,
+    id: String,
+    current: i64,
+    version: i64,
+    updated_at: String,
+}
+
+#[derive(Default)]
+struct RestoreVersions<'a> {
+    phases: BTreeMap<&'a str, i64>,
+    scene_scopes: HashMap<&'a str, i64>,
+    inserts: HashMap<(SnapshotRestoreTable, &'a str), (i64, String)>,
+    detached: Vec<DetachedRow>,
+}
+
+fn detached_restore_rows(
+    tx: &Transaction<'_>,
+    shape: &restore_links::RestoreShape<'_>,
+    inserts: &[SnapshotInsertPlan],
+    table: SnapshotRestoreTable,
+) -> anyhow::Result<HashMap<String, RawRow>> {
+    let mut rows = HashMap::new();
+    for link in shape
+        .active_columns()
+        .filter(|link| link.table == table.as_str())
+    {
+        let parent = link.parent.table();
+        let surviving = inserts
+            .iter()
+            .filter(|i| i.table.as_str() == parent)
+            .filter_map(|i| i.row.get("id")?.as_str())
+            .collect::<HashSet<_>>();
+        // Use the same project-owned parent ids as park, then exclude links it will reattach.
+        let sql = format!(
+            "SELECT * FROM {} WHERE project_id = ?1
+                            AND {} IN (SELECT id FROM {parent} WHERE project_id = ?1)",
+            table.as_str(),
+            link.column
+        );
+        for row in query_rows(tx, &sql, &[SqlValue::Text(shape.project_id.to_owned())])? {
+            let target = required_snapshot_row_id(&row, link.column, table)?;
+            if !surviving.contains(target) {
+                let id = required_snapshot_row_id(&row, "id", table)?;
+                rows.insert(id.to_owned(), row);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn prepare_restore_versions<'a>(
+    tx: &Transaction<'_>,
+    shape: &restore_links::RestoreShape<'_>,
+    inserts: &'a [SnapshotInsertPlan],
+) -> anyhow::Result<RestoreVersions<'a>> {
+    use SnapshotRestoreTable::{CodexEntries, Snippets, TreeNodes};
+    let project = shape.project_id;
+    let tail = change_tail(tx, project)?;
+    let mut versions = RestoreVersions {
+        phases: next_codex_phase_restore_versions(tx, project, inserts, tail)?,
+        ..RestoreVersions::default()
+    };
+    let (live_spans, incoming_spans) = live_and_incoming_spans(tx, project, inserts)?;
+    // 場面の削除が範囲にも連鎖するので、新しい incarnation の版は先に決める。
+    let scenes = inserts.iter().filter(|i| {
+        i.table == TreeNodes && i.row.get("node_type").and_then(Value::as_str) == Some("scene")
+    });
+    if scenes.clone().next().is_some() {
+        let floor = RestoreFloor::read(tx, project, RestoreTable::SceneScopes, tail)?;
+        let current = if crate::restore_version::scene_binding_table_present(tx)? {
+            tx.prepare(
+                "SELECT scene_id, version FROM narrative_scene_scope_bindings
+                  WHERE project_id = ?1 AND typeof(version) = 'integer'",
+            )?
+            .query_map([project], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?
+        } else {
+            HashMap::new()
+        };
+        for scene in scenes {
+            let id = required_snapshot_row_id(&scene.row, "id", TreeNodes)?;
+            // 削除された再作成直後の範囲の版は、場面の Feed に残っている。
+            let previous = match current.get(id) {
+                Some(&version) => version,
+                None => RestoreTable::TreeNodes.head_version(tx, project, id, Some("scene"))?,
+            };
+            let version = floor.version(id, None, previous, 0, true)?;
+            next_restore_version(version)?; // refresh でさらに一つ進む。
+            versions.scene_scopes.insert(id, version);
+        }
+    }
+    for (table, target) in [
+        (TreeNodes, RestoreTable::TreeNodes),
+        (CodexEntries, RestoreTable::CodexEntries),
+        (Snippets, RestoreTable::Snippets),
+    ] {
+        let replacing = shape.scopes.contains(&table.owner());
+        let targets = inserts.iter().filter(|i| i.table == table);
+        let live = if replacing {
+            if targets.clone().next().is_none() {
+                continue;
+            }
+            let sql = format!("SELECT * FROM {} WHERE project_id = ?1", table.as_str());
+            let mut live = HashMap::new();
+            for row in query_rows(tx, &sql, &[SqlValue::Text(project.to_owned())])? {
+                live.insert(required_snapshot_row_id(&row, "id", table)?.to_owned(), row);
+            }
+            live
+        } else {
+            let rows = detached_restore_rows(tx, shape, inserts, table)?;
+            if rows.is_empty() {
+                continue;
+            }
+            rows
+        };
+        let floor = RestoreFloor::read(tx, project, target, tail)?;
+        let stamp = |id: &str,
+                     row: &RawRow,
+                     current: Option<&RawRow>,
+                     changed: bool|
+         -> anyhow::Result<(i64, String)> {
+            let version = floor.version(
+                id,
+                row.get("node_type").and_then(Value::as_str),
+                current.map(restore_row_version).transpose()?.unwrap_or(0),
+                if replacing { restore_row_version(row)? } else { 0 },
+                changed,
+            )?;
+            let base = current
+                .unwrap_or(row)
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("restore row has no updated_at"))?;
+            let time = if changed {
+                crate::domain_writes::strictly_later_updated_at(None, base)?
+            } else {
+                base.to_owned()
+            };
+            Ok((version, time))
+        };
+        if replacing {
+            for insert in targets {
+                let id = required_snapshot_row_id(&insert.row, "id", table)?;
+                let current = live.get(id);
+                let changed = current.is_none_or(|r| !same_restore_content(table, r, &insert.row))
+                    || live_spans.get(id) != incoming_spans.get(id);
+                versions
+                    .inserts
+                    .insert((table, id), stamp(id, &insert.row, current, changed)?);
+            }
+        } else {
+            for (id, row) in live {
+                let (version, updated_at) = stamp(&id, &row, Some(&row), true)?;
+                versions.detached.push(DetachedRow {
+                    table,
+                    id,
+                    current: restore_row_version(&row)?,
+                    version,
+                    updated_at,
+                });
+            }
+        }
+    }
+    Ok(versions)
+}
+
 fn delete_for_project(
     transaction: &Transaction<'_>,
     table: &str,
@@ -3001,10 +3366,19 @@ pub fn apply_project_snapshot_restore(
             None
         };
 
+        let mut versions = prepare_restore_versions(&transaction, &link_shape, &canonical_inserts)?;
+
         // Set aside, in place, every link of a scope this restore does not
         // replace to a row it deletes (DR-SRX-2). They come back, or fall away
         // as the foreign key would, once the snapshot's rows are in.
         let parked_links = restore_links::park(&transaction, &link_shape, &canonical_inserts)?;
+        for row in versions.detached {
+            let updated = transaction.prepare_cached(&format!(
+                "UPDATE {} SET version = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4 AND version = ?5",
+                row.table.as_str(),
+            ))?.execute(params![row.version,row.updated_at,row.id,payload.project_id,row.current])?;
+            anyhow::ensure!(updated == 1, "restore reference target changed");
+        }
 
         let mut event_ids_before = None;
         if scopes.contains(&RestoreScope::Body) {
@@ -3121,6 +3495,19 @@ pub fn apply_project_snapshot_restore(
         let mut scene_scope_refresh_events = Vec::new();
         for insert in &canonical_inserts {
             let mut row = insert.row.clone();
+            if let Some((version, updated_at)) = insert.row.get("id").and_then(Value::as_str)
+                .and_then(|id| versions.inserts.remove(&(insert.table, id)))
+            {
+                row.insert("version".to_string(), Value::from(version));
+                row.insert("updated_at".to_string(), Value::from(updated_at));
+            }
+            if insert.table == SnapshotRestoreTable::CodexEntryPhases {
+                let id = required_snapshot_row_id(&row, "id", insert.table)?;
+                let version = versions.phases.get(id).ok_or_else(|| {
+                    anyhow::anyhow!("codex_entry_phases restore version was not prepared")
+                })?;
+                row.insert("version".to_string(), Value::from(*version));
+            }
             if insert.table == SnapshotRestoreTable::ProjectCalendar {
                 let version = calendar_restore_version.ok_or_else(|| {
                     anyhow::anyhow!("project_calendar restore version was not prepared")
@@ -3188,16 +3575,16 @@ pub fn apply_project_snapshot_restore(
                         .get("updated_at")
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow::anyhow!("restored scene row has no updated_at"))?;
-                    crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                    let version = versions.scene_scopes.get(scene_id).ok_or_else(|| {
+                        anyhow::anyhow!("scene scope restore version was not prepared")
+                    })?;
+                    crate::narrative_extraction::recreate_scene_scope_binding_in_tx(
                         &transaction,
                         &payload.project_id,
                         scene_id,
                         updated_at,
-                        crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                        *version,
                     )?;
-                    // A snapshot may replace an existing scene row. Preserve its
-                    // Native incarnation, but bind the restored source timestamp
-                    // so the prior eligibility token cannot survive the restore.
                     scene_scope_refresh_events.push(
                         crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
                             &transaction,
@@ -3482,6 +3869,34 @@ mod tests {
 
     fn raw(value: Value) -> RawRow {
         value.as_object().expect("raw row").clone()
+    }
+
+    #[test]
+    fn restore_compares_every_column_except_version_and_update_time() {
+        assert_eq!(RESTORE_METADATA, ["version", "updated_at"]);
+        let db = fixture();
+        db.with_conn(|conn| {
+            for table in [
+                SnapshotRestoreTable::TreeNodes,
+                SnapshotRestoreTable::CodexEntries,
+                SnapshotRestoreTable::Snippets,
+            ] {
+                for name in table_columns(conn, table.as_str())? {
+                    let mut live = RawRow::new();
+                    live.insert(name.clone(), json!("different"));
+                    assert_eq!(
+                        same_restore_content(table, &live, &RawRow::new()),
+                        RESTORE_METADATA.contains(&name.as_str()),
+                        "{table:?}.{name}"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        for invalid in [json!(-1), json!(0.5), json!(null), json!("0")] {
+            assert!(restore_row_version(&raw(json!({"version":invalid}))).is_err());
+        }
     }
 
     #[test]
@@ -4175,15 +4590,12 @@ mod tests {
     /// incarnation, the default (unapproved) A1, generation 1 and then 2 for the
     /// restore's own refresh. Nothing of the binding before the restore
     /// survives, so an earlier A1 approval or generation cannot match again.
-    /// The restored row can carry the very body Source token
-    /// (`v{version}@{updated_at}`) it had when it was captured; that is outside
-    /// the monotonic guarantee, which holds inside one restore epoch.
+    /// The edited Scene gets a new body Source token on restore.
     #[test]
     fn snapshot_body_restore_rebuilds_bindings() {
         let db = fixture();
         seed_referenced_character(&db);
-        // The captured row is the live row as of the snapshot (version 0, the
-        // snapshot's timestamp), so a restore puts that exact token back.
+        // Align the live Scene with the captured timestamp.
         db.with_conn(|conn| {
             conn.execute(
                 "UPDATE tree_nodes SET updated_at = '2026-07-30T00:00:00.000Z' WHERE id = 't1'",
@@ -4199,16 +4611,17 @@ mod tests {
         create_project_snapshot(&db, empty_snapshot("s-bindings")).expect("create snapshot");
 
         // The live Scene moves on: a body-version bump and a title edit.
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE tree_nodes SET title = 'Edited', version = version + 1,
+        let (live_version, live_time): (i64, String) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "UPDATE tree_nodes SET title = 'Edited', version = version + 1,
                         updated_at = '2026-08-01T00:00:00.000Z'
-                  WHERE id = 't1'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("edit the live Scene");
+                  WHERE id = 't1' RETURNING version, updated_at",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .expect("edit the live Scene");
         assert_ne!(tree_body_token(&db, "t1"), token_at_capture);
 
         let restore = canonical_restore_payload(
@@ -4227,10 +4640,16 @@ mod tests {
             "no character holder survives: {}",
             after.4
         );
-        assert_eq!(after.2, 2, "generation 1 plus the restore's own refresh");
+        assert!(after.2 > before.2, "the new binding advances its generation");
         assert_ne!(after.3, before.3, "a new v1 source token");
-        // The restored row's body Source token is the one it had at capture.
-        assert_eq!(tree_body_token(&db, "t1"), token_at_capture);
+        let token = tree_body_token(&db, "t1");
+        assert_ne!(token, token_at_capture);
+        let (version, time) = token.split_once('@').unwrap();
+        assert_eq!(version, format!("v{}", live_version + 1));
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(time).unwrap()
+                > chrono::DateTime::parse_from_rfc3339(&live_time).unwrap()
+        );
         db.with_conn(|conn| {
             let epochs: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM narrative_semantic_epochs WHERE reason = 'restore'",

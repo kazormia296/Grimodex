@@ -4,7 +4,7 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { writeHistorySink } from "./writeHistorySink";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
 import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { scheduleEventIndex } from "@/features/semantic-search/scheduler";
@@ -38,6 +38,7 @@ export interface AgentWriteResult {
 /** tracked-write の経路差分。AI/MCP は既定（in-app-agent・policy gate あり）、
  * UI 手動編集は surface="manual" かつ knowledgeWrite policy 非対象。 */
 export interface TrackedWriteOpts {
+  turnGuard?: { shouldAbort(): boolean; assertCurrent(): void };
   /** undo_journal に記録する書き込み元の表面。省略時は in-app-agent（AI）。 */
   surface?: string;
   /** AI 書き込みポリシー(knowledgeWrite)の対象外にする（UI 手動編集など）。 */
@@ -166,6 +167,29 @@ function notifyEventDocumentWrite(
   );
 }
 
+const TURN_STOPPED = Symbol("turn-stopped");
+
+function dispatchGuard(turn: TrackedWriteOpts["turnGuard"]) {
+  if (!turn) return;
+  let stopped: { error: unknown } | undefined;
+  return {
+    allow() {
+      try {
+        if (!turn.shouldAbort()) return true;
+        turn.assertCurrent();
+      } catch (error) {
+        stopped = { error };
+      }
+      return false;
+    },
+    cancelledValue: TURN_STOPPED,
+    failure: () =>
+      stopped
+        ? stopped.error
+        : new Error("agent tool mutation authority changed"),
+  } as const;
+}
+
 /** Rust write を実行し、globalHistoryStore に undo/redo を積む共通処理。 */
 async function trackedEventWrite(
   command: string,
@@ -203,6 +227,8 @@ async function trackedEventWrite(
     throw new Error(`${command}: requestId is required`);
   }
   const authorityOrigin = eventWriteAuthorityOrigin(opts?.surface);
+  const aiTool =
+    opts?.commandFamily !== "renderer" && authorityOrigin === "ai-apply";
   const authorityContext = requestId
     ? authorityOrigin === "ai-apply"
       ? createCanonicalWriteContext("ai-apply", undefined, requestId, {
@@ -230,19 +256,17 @@ async function trackedEventWrite(
         })
       : createCanonicalWriteContext(authorityOrigin, undefined, requestId)
     : null;
-  if (
-    commandKind === "agent_event_delete" &&
-    !useGlobalHistoryStore.getState().isReplaying
-  ) {
+  if (commandKind === "agent_event_delete" && writeHistorySink()) {
     const eventId = payload.eventId as string;
     await ownerStickies?.capture(eventId, [
       { kind: "chronicle-event", id: eventId },
     ]);
   }
+  const guard = dispatchGuard(opts?.turnGuard);
   const outcome = await runAuthoritativeMutation(
     authority,
     async () => {
-      const result = await invoke<AgentWriteResult>(invokeCommand, {
+      const args = {
         payload: {
           projectId,
           sessionId: getRecorderSessionId(),
@@ -251,7 +275,13 @@ async function trackedEventWrite(
           ...(requestId ? { requestId } : {}),
           ...(authorityContext ?? {}),
         },
-      });
+      };
+      const result = await invoke<AgentWriteResult | typeof TURN_STOPPED>(
+        invokeCommand,
+        args,
+        ...(guard ? [guard] : []),
+      );
+      if (result === TURN_STOPPED) return { result, project: false } as const;
       // An idempotent create replay deliberately returns its original journal
       // even after the row was deleted. Verify the canonical entity before any
       // renderer notification, revision bump, index scheduling, or history push.
@@ -259,21 +289,34 @@ async function trackedEventWrite(
         commandKind === "agent_event_create" &&
         isCurrentMutationAuthority(authority)
       ) {
-        const version = await getEventVersion(projectId, result.entityId);
+        const version = await getEventVersion(projectId, result.entityId).catch(
+          (error: unknown) => {
+            if (!aiTool && authorityOrigin !== "human") throw error;
+          },
+        );
         if (version === null) {
+          if (aiTool) return { result, project: false };
           throw new Error(
             `Created event '${result.entityId}' not found after replay`,
           );
         }
       }
-      return result;
+      return { result, project: true };
     },
     { preexistingDraft: opts?.preexistingDraft },
   );
-  if (outcome.status === "stale" || !isCurrentMutationAuthority(authority)) {
+  const value = outcome.value;
+  if (value?.result === TURN_STOPPED) throw guard!.failure();
+  if (
+    !value ||
+    outcome.status === "stale" ||
+    !isCurrentMutationAuthority(authority)
+  ) {
+    if (aiTool && value) return value.result;
     throw new Error("event write authority changed");
   }
-  const result = outcome.value;
+  const { result, project } = value;
+  if (!project) return result;
   projectChronicleWrite(
     command,
     result,
@@ -316,9 +359,10 @@ export function projectChronicleWrite(
   ) {
     scheduleEventIndex(result.entityId);
   }
-  if (!useGlobalHistoryStore.getState().isReplaying) {
+  const history = writeHistorySink();
+  if (history) {
     const journalId = result.undoJournalId;
-    useGlobalHistoryStore.getState().push({
+    history.push({
       kind: "chronicle",
       label: i18next.t(historyLabelKey),
       operationId: journalId,
@@ -386,6 +430,7 @@ export interface AgentEventCreateInput {
 export async function agentCreateEvent(
   input: AgentEventCreateInput,
   opts?: TrackedWriteOpts,
+  onCreatedVersion?: (version: number) => void,
 ): Promise<{ id: string; title: string }> {
   // AI/agent 経路では detail（リッチテキスト = PM JSON）に AI 帰属マークを
   // 焼き込む。codex/snippet 経路と同じ markCodexContentAsAi を再利用し、
@@ -433,6 +478,7 @@ export async function agentCreateEvent(
     "chronicle.agentHistoryCreate",
     opts,
   );
+  onCreatedVersion?.(result.version);
   return { id: result.entityId, title: input.title ?? "" };
 }
 

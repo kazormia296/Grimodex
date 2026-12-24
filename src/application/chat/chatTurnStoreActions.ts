@@ -41,6 +41,7 @@ import {
   resolveResearchTransportOverride,
 } from "./chatAgentToolHandlers";
 import {
+  stopTurnForAuthorityChange,
   isCapturedProjectCurrent,
   type isCapturedWorkspaceCurrent,
 } from "./chatSessionAuthority";
@@ -51,6 +52,7 @@ import {
   chatFailure,
   createAssistantReplacement,
   createAssistantRowReservation,
+  createAuthorStopToolRecords,
   createRetryableCompletedTurnPersistence,
   createTurnRecovery,
   type createSessionForCurrentRuntime,
@@ -61,7 +63,12 @@ import {
   sendableHistory,
   turnErrorText,
 } from "./chatStoreSupport";
-import { createTurnAgentRun } from "./agentRunTurnWiring";
+import {
+  AGENT_RUN_NOTIFY_ENABLED,
+  createTurnAgentRun,
+  mastraStopWord,
+  retryTurnTerminals,
+} from "./agentRunTurnWiring";
 import {
   allocateLayerBudgets,
   ensureTokenizer,
@@ -122,6 +129,7 @@ import type {
   ChatTurnPreflightInput,
 } from "./chatTurnPreflight";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
+import type { createChatRateLimitRetry } from "./chatRateLimitRetry";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import type { cliApi, codexAppApi } from "@/features/chat/lazyRuntimeApi";
@@ -135,6 +143,7 @@ export interface ChatTurnStoreActionCompositionPorts extends ChatTurnStorePorts 
 }
 
 interface ChatTurnStoreActionDependencies {
+  retry: ReturnType<typeof createChatRateLimitRetry>;
   chatApi: typeof chatApi;
   cliApi: typeof cliApi;
   codexAppApi: typeof codexAppApi;
@@ -210,6 +219,7 @@ export function createChatTurnStoreActions(
   return {
     sendMessage: async (content, commandInstruction, options) => {
       if (!content.trim() || englishPrompts.guard()) return;
+      if (options?._retryTurn && !options._retryTurn.current()) return;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
       const turnCoordinator = turnRuntime.coordinator;
       const pendingCaptureWork = turnLifecycle.beforeSend(sendStopGeneration);
@@ -242,8 +252,8 @@ export function createChatTurnStoreActions(
         scopeAnchorId,
         threadFocusOverride,
         capturedRagEnabled,
-        capturedMessages,
-        initialMessages,
+        capturedMessages: visiblePrevMessages,
+        initialMessages: prevMessages,
         replacementAssistantMessageId,
         agentModeForThisSend,
         turnAgentToolsSnapshot,
@@ -253,7 +263,9 @@ export function createChatTurnStoreActions(
         useAgentPath,
         publicWebSearchPath,
         turnRouteAuthorityKey,
-        webSearchConfigAtTurnStart,
+        // Web検索設定（ai.webSearch.* のドメイン制御と content cap）は public RAG
+        // にだけ渡す。private Agent では常に null。
+        webSearchConfigAtTurnStart: webSearchConfig,
         contextInputOverheadTokens,
         turnProjectId,
         preparationSeed,
@@ -358,12 +370,12 @@ export function createChatTurnStoreActions(
             isAiFeatureBlockedByPolicy("chat") ||
             isWriteRestrictedByLicense();
       const assertTurnAuthority = (): void => {
+        if (!transportStarted && options?._retryTurn?.current() === false)
+          sendControl.aborted = true;
         if (shouldAbortTurn()) {
-          // Emit the specific user-facing reason once at the transport boundary.
           blockIfPolicyOff("chat");
           blockIfUnlicensed();
-          sendControl.aborted = true;
-          throw new Error("chat turn authority changed");
+          throw stopTurnForAuthorityChange(sendControl);
         }
       };
       const removeOwnedTurnMessages = (): void => {
@@ -424,8 +436,6 @@ export function createChatTurnStoreActions(
       };
       const preserveFailedCaptureCancellation = (error: unknown): void =>
         captureTurn.preserveFailedCancellation(error, removeOwnedTurnMessages);
-      const prevMessages = initialMessages;
-      const visiblePrevMessages = capturedMessages;
       // Guard concurrent sends before tokenizer initialization yields control.
       set({
         messages: [...visiblePrevMessages, userMsg, assistantMsg],
@@ -489,6 +499,7 @@ export function createChatTurnStoreActions(
             failBeforeTransport,
             preserveFailedCaptureCancellation,
             onAccepted: options?._onAccepted,
+            onSaved: options?._retryTurn?.saved,
           },
         );
         if (!mayContinue) return;
@@ -548,6 +559,11 @@ export function createChatTurnStoreActions(
         }
       }
       if (cancelBeforeTransport()) return;
+      if (useAgentPath && AGENT_RUN_NOTIFY_ENABLED && sessionIdForPersist) {
+        const retry = retryTurnTerminals(sessionIdForPersist);
+        if (retry) await retry;
+        if (cancelBeforeTransport()) return;
+      }
       const mastraTurnAttempt = useAgentPath
         ? await turnRuntime.tryMastraTurn({
             turnId: sendTurnId,
@@ -572,9 +588,15 @@ export function createChatTurnStoreActions(
         commandInstruction,
         workspacePath: turnWorkspaceIdentity?.path,
       });
+      const authorStop = createAuthorStopToolRecords(sendControl, {
+        savesStoppedTools: () => !mastraTurnAdmitted,
+        keepsAfterStopAllowed: () =>
+          !isAiFeatureBlockedByPolicy("chat") && !isWriteRestrictedByLicense(),
+      });
       // Scope changes clear the live session list while the captured turn still
       // owns its persisted session and may need to finish its first title.
       const recovery = createTurnRecovery({
+        authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
         workspaceIdentity: turnWorkspaceIdentity,
@@ -609,22 +631,12 @@ export function createChatTurnStoreActions(
         debugLog,
         errorDetail,
       });
-      const persistCompletedTurn = recovery.persistCompletedTurn;
-      const preserveFailedAnchoredTurn = recovery.preserveFailedAnchoredTurn;
-      const hasManualSessionTitleInStore =
-        recovery.hasManualSessionTitleInStore;
-      const hasManualSessionTitle = recovery.hasManualSessionTitle;
+      const { persistCompletedTurn, preserveFailedAnchoredTurn } = recovery;
+      const { hasManualSessionTitleInStore, hasManualSessionTitle } = recovery;
       const titleEligibleAtTurnStart =
         get().sessions.find((session) => session.id === sessionIdForPersist)
           ?.titleManual === 0;
-      // -----------------------------------------------------------------------
-      // Agent mode path — tool-use loop
-      //
-      // 通常モードと同じ application preparation port 経由で
-      // L1〜L4（自動検出 Codex の summary + Spotlight された Codex/Snippet の content）
-      // を注入する。Agent はその上で必要に応じて search_codex / get_codex_entry を
-      // 叩いて未注入エントリの探索や詳細深掘りを行う、という階層的アクセス前提。
-      // -----------------------------------------------------------------------
+      // 通常モードと同じ L1〜L4 を注入し、Agent は未注入の項目を必要に応じて検索する。
       if (useAgentPath) {
         let systemPromptForAgent = "";
         let sentSystemPromptForAgent = "";
@@ -731,7 +743,7 @@ export function createChatTurnStoreActions(
               turnProjectId,
               sendTurnId,
               prevMessages,
-              budgets.l5,
+              mastraTurnAttempt?.skip() ? Number.POSITIVE_INFINITY : budgets.l5,
               projectCtxLang,
               set,
               () => !shouldAbortTurn(),
@@ -744,7 +756,6 @@ export function createChatTurnStoreActions(
               message.id !== assistantMsg.id &&
               !message.isSummarized,
           );
-
           const mentions = agentRun?.captureMentions(options) ?? options;
           const prepared = await get().refreshContextLayers({
             purpose: "send",
@@ -779,7 +790,6 @@ export function createChatTurnStoreActions(
             history: summarizedAgentHistory,
             content,
           });
-
           // Token budget + thinking params
           const aiSettings = useAiSettingsStore.getState().settings;
           // チャットパネルで一時選択したモデル(あれば)。role 未設定時に既定より優先する。
@@ -871,6 +881,8 @@ export function createChatTurnStoreActions(
             workspacePath: turnWorkspaceIdentity?.path ?? null,
             sceneOrigin: { activeSceneId, effectiveSceneId },
             tokenBudget,
+            shouldAbortTurn,
+            toolAssertCurrent: "stop-only",
             assertTurnAuthority,
           });
           const runResearchSubagent = createChatResearchSubagentHandler({
@@ -933,12 +945,9 @@ export function createChatTurnStoreActions(
           });
           // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
           const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
-          // Web検索設定（ai.webSearch.* のドメイン制御と content cap）は public RAG
-          // にだけ渡す。private Agent では常に null。
-          const webSearchConfig = webSearchConfigAtTurnStart;
           let parentInputTokenDrift = createInputTokenDriftTotals();
           const agentTextBatcher = createAgentTextBatcher((text) => {
-            if (!isCurrentTurn() || sendControl.aborted) return;
+            if (!isCurrentTurn() || authorStop.dropsPendingText()) return;
             set((s) => {
               const msgs = [...s.messages];
               const index = msgs.findIndex(
@@ -964,6 +973,7 @@ export function createChatTurnStoreActions(
                   projectId: turnProjectId,
                   currentSceneId: effectiveSceneId,
                   chatMessageId: assistantMsg.id,
+                  userMessageId: userMsg.id,
                   assistantMessage: assistantMsg,
                   messages: agentMsgs,
                   route: turnRoute,
@@ -993,6 +1003,8 @@ export function createChatTurnStoreActions(
                   },
                   isCurrentTurn,
                   isAborted: () => sendControl.aborted,
+                  isAuthorStopRequested: () =>
+                    sendControl.authorStopRequested === true,
                   onSendAccepted: () => {
                     transportStarted = true;
                     sendControl.transportStarted = true;
@@ -1021,14 +1033,14 @@ export function createChatTurnStoreActions(
               outputTruncatedForContinuation =
                 mastraResult.outputTruncatedForContinuation;
             } else {
-              const executeWithUiLimit =
-                withUiOperationLimit(guardedExecuteTool);
+              const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
                 tools: agentTools,
                 tokenBudget,
                 maxToolCalls,
                 shouldAbort: shouldAbortTurn,
+                keepsAfterStop: authorStop.keepsAfterStop,
                 callLimitMessage: agentControl.callLimitMessage,
                 tokenBudgetMessage: agentControl.tokenBudgetMessage,
                 userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
@@ -1080,10 +1092,10 @@ export function createChatTurnStoreActions(
                     parentInputTokenDrift = totals;
                   },
                 }),
-                executeTool: executeWithUiLimit,
+                executeTool: runWithUiLimit,
                 onCheckpoint: agentRun?.checkpointFor(
                   runResearchSubagent,
-                  executeWithUiLimit,
+                  runWithUiLimit,
                   toolContext,
                 ),
                 onProgress: (progress) => {
@@ -1091,24 +1103,16 @@ export function createChatTurnStoreActions(
                     set({ agentProgress: progress });
                   }
                 },
-                onToolComplete: (record) => {
+                onToolComplete: (record, succeededAfterStop) => {
                   toolContext.attachUsedIds(record);
-                  if (!isCurrentTurn() || sendControl.aborted) return;
+                  if (
+                    !isCurrentTurn() ||
+                    authorStop.dropsToolCompletion(succeededAfterStop)
+                  )
+                    return;
+                  authorStop.noteCompletion(record, succeededAfterStop);
                   accToolCalls.push(record);
-                  set((s) => {
-                    const msgs = [...s.messages];
-                    const index = msgs.findIndex(
-                      (message) => message.id === assistantMsg.id,
-                    );
-                    const assistant = index >= 0 ? msgs[index] : undefined;
-                    if (assistant?.role === "assistant") {
-                      msgs[index] = {
-                        ...assistant,
-                        metadata: JSON.stringify({ tool_calls: accToolCalls }),
-                      };
-                    }
-                    return { messages: msgs };
-                  });
+                  recovery.publishToolCalls(assistantMsg.id, accToolCalls);
                 },
                 onTextChunk: (text) => {
                   assistantRow.observeText(text);
@@ -1179,8 +1183,7 @@ export function createChatTurnStoreActions(
             );
           }
 
-          // tool_calls / thinking / 引用 / コストをまとめた最終 metadata。
-          // in-memory メッセージ (UI 即時表示) と DB 永続化で共有する。
+          // 最終 metadata は即時表示と DB 保存で共有する。
           const finalAgentMetadata = JSON.stringify({
             tool_calls: toolCallRecords,
             // 条件の変化で loop が途中で止まった回は、停止した回と同じ印で残す。
@@ -1207,7 +1210,6 @@ export function createChatTurnStoreActions(
             return { messages: msgs };
           });
 
-          // Persist
           turnCoordinator.transition(sendControl, "persisting");
           const userMetadata =
             options?.mentionedSceneIds && options.mentionedSceneIds.length > 0
@@ -1218,8 +1220,7 @@ export function createChatTurnStoreActions(
           const lastMsg = get().messages.find(
             (message) => message.id === assistantMsg.id,
           );
-          // 実際に使用したモデル（xprov / agent ロール / chat 一時 override）を
-          // 完了payloadへ固定し、retryでも同じID・同じ値を使用する。
+          // 実際のモデルを完了時に固定し、再試行も同じ ID と値を使う。
           const agentModel = currentModel || undefined;
           const assistantForPersistence =
             mastraTurnAdmitted &&
@@ -1233,9 +1234,11 @@ export function createChatTurnStoreActions(
                   finalAgentMetadata,
                 ) ?? lastMsg)
               : lastMsg;
-          // 表示先から消えた返信は保存用に復元する。
-          // 使用量と題名の確定には、従来どおり表示中の行を使う。
+          // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
+            mastraWord: mastraTurnAdmitted
+              ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
+              : undefined,
             terminalWord: agentRun?.terminalWordForLoop(
               agentLoopResult,
               sendControl,
@@ -1373,6 +1376,14 @@ export function createChatTurnStoreActions(
         sendControl,
         options,
       );
+      let retry: ReturnType<typeof ports.retry.reserve> | undefined;
+      const reserveRetry = () =>
+        (retry ??= ports.retry.reserve(
+          sendControl,
+          content,
+          commandInstruction,
+          options,
+        ));
       try {
         const projectCtx = await fetchRequiredProjectContext(turnProjectId);
         if (cancelBeforeTransport()) return;
@@ -2032,6 +2043,8 @@ export function createChatTurnStoreActions(
                 resolve();
                 return;
               }
+              if (chatFailure(new Error(message)).kind === "rate_limit")
+                reserveRetry();
               // エラー時も partial content を保持するため同期 flush。
               flushDelta();
               finalizeStreamingDraft();
@@ -2196,6 +2209,10 @@ export function createChatTurnStoreActions(
         });
       } catch (caught) {
         let e = caught;
+        if (isCurrentTurn() && chatFailure(e).kind === "rate_limit") {
+          turnRuntime.setStoppedStreamFinalizer(null);
+          reserveRetry();
+        }
         let captureCleanupFailed = false;
         try {
           await captureTurn.cancel();
@@ -2206,7 +2223,8 @@ export function createChatTurnStoreActions(
             "cancel current chat capture",
             errorDetail(cleanupError),
           );
-          if (!(e instanceof ChatTurnPersistenceError)) e = cleanupError;
+          if (!retry && !(e instanceof ChatTurnPersistenceError))
+            e = cleanupError;
         }
         if (
           e instanceof ChatTurnPersistenceError &&
@@ -2217,21 +2235,25 @@ export function createChatTurnStoreActions(
           throw e;
         }
         if (!captureCleanupFailed && (await preserveFailedAnchoredTurn(e))) {
+          retry?.release();
           return;
         }
+        retry?.notPreserved();
         if (
           shouldAbortTurn() &&
           !(e instanceof ChatTurnPersistenceError) &&
           !captureCleanupFailed
         ) {
-          // 中断の経路では、戻しの結果にかかわらず、この回の行を一覧から外す。
-          // 戻しが断られた時は、入力欄と保存先を書き換えない。
-          cliInput.restore();
+          if (retry) retry.cancel();
+          else if (options?._retryTurn) options._retryTurn.aborted();
+          else cliInput.restore();
           cancelBeforeTransport();
           return;
         }
         // CLI の固定文は通常の失敗として入力を戻し、再送は予約しない。
         const { msg, fixed, kind } = chatFailure(e);
+        if (kind === "rate_limit") reserveRetry();
+        else retry?.cancel();
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
@@ -2253,35 +2275,12 @@ export function createChatTurnStoreActions(
           });
         } else if (kind === "rate_limit") {
           toast.warning(i18next.t("chat.rateLimited"));
-          const attempt = (options?._rateLimitRetry ?? 0) + 1;
-          const terminal =
-            attempt > MAX_RATE_LIMIT_RETRIES || captureCleanupFailed;
-          // 上限で終わる時だけ、入力欄への戻しを 1 回試す（再送の予約は次の回へ渡す）。
-          if (terminal) cliInput.restore();
-          // 失敗した placeholder（user + 空 assistant）を除去し、再送時の重複
-          // バブル（同じ user メッセージが 2 通 + 宙に浮いた空 assistant）を防ぐ。
+          const ticket = reserveRetry();
           turnLifecycle.dropTurnRows(userMsg.id, assistantMsg.id);
-          // 永続 429 での無限リトライ（10 秒ごとに API を叩き続け、messages が
-          // 2 通/回で無限増殖）を防ぐため上限を設ける。新規送信は
-          // _rateLimitRetry=undefined から始まるのでカウンタは自然にリセットされる。
-          if (terminal) {
+          if (ticket.attempt > MAX_RATE_LIMIT_RETRIES || captureCleanupFailed) {
+            ticket.cancel();
             set({ error: msg });
-            return;
-          }
-          // 送信先セッションを pin。待機中にユーザーがセッション/シーンを切り替えて
-          // いたら再送を中止する（別会話への誤送信防止）。
-          const retrySessionId = get().activeSessionId;
-          setTimeout(() => {
-            if (get().activeSessionId !== retrySessionId) {
-              cliInput.restore();
-              return;
-            }
-            void get().sendMessage(content, commandInstruction, {
-              ...options,
-              _onCliNoResponse: cliInput.pending,
-              _rateLimitRetry: attempt,
-            });
-          }, 10_000);
+          } else ticket.schedule(msg);
           return;
         } else if (kind === "network") {
           toast.error(i18next.t("chat.networkError"));

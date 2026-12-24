@@ -211,6 +211,7 @@ afterEach(async () => {
     discardAllRegisteredEditorDrafts();
   });
   cleanup();
+  useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
   await frame();
   useEditorSessionStore.getState().resetForProject();
   useTabStore.setState(useTabStore.getInitialState());

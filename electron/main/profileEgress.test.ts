@@ -554,6 +554,21 @@ describe("D2a profile egress gate", () => {
     };
     const result = { status: "ready", lifecycle: ready };
 
+    it("invalidates Native registrations on a workspace switch before issuing a caller identity", async () => {
+      const invalidateProfileEgressCallers = vi.fn();
+      const gate = await createProfileEgressGate({
+        ...backend(),
+        invalidateProfileEgressCallers,
+      });
+      gate.observeWorkspaceOpenResult?.(result, "/first");
+      expect(gate.readTrustedWorkspaceBinding?.()?.workspaceId).toBe("/first");
+      invalidateProfileEgressCallers.mockClear();
+
+      gate.observeBackendEvent?.("workspace:opened", { path: "/second" });
+      expect(invalidateProfileEgressCallers).toHaveBeenCalledOnce();
+      expect(gate.issueCallerIdentity(11).workspaceId).toBe("/second");
+    });
+
     it.each(["result-first", "opened-first", "events-first"])(
       "keeps new target readers alive for %s delivery",
       async (order) => {
@@ -1494,6 +1509,25 @@ describe("D2a profile egress gate", () => {
       expect(() => restricted.assertInvoke(command, {})).not.toThrow();
       expect(() => unrestricted.assertInvoke(command, {})).not.toThrow();
     }
+  });
+
+  it("年表の入力は内部の読みとしてだけ受け付ける", async () => {
+    const command = "chronicle_temporal_inputs_read";
+    expect(Object.hasOwn(NAPI_COMMANDS, command)).toBe(true);
+    for (const [name, entries] of Object.entries(d2aRouteLedgersForTest())) {
+      expect(
+        [...entries].filter((entry) => entry === command),
+        name,
+      ).toHaveLength(name === "internal" ? 1 : 0);
+    }
+    const restricted = await createProfileEgressGate(backend());
+    const callerIdentity = restricted.issueCallerIdentity(11);
+    expect(() =>
+      restricted.assertInvoke(command, { callerIdentity }),
+    ).not.toThrow();
+    expect(() => restricted.assertInvoke(command, {})).not.toThrow();
+    const unrestricted = await createProfileEgressGate(null);
+    expect(() => unrestricted.assertInvoke(command, {})).not.toThrow();
   });
 
   it("keeps native-only saves and stop controls available", async () => {

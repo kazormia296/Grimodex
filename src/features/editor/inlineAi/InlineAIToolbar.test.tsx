@@ -204,11 +204,27 @@ describe("InlineAIToolbar profile activation terminal (DA-2 D-10 (a))", () => {
 
   it("keeps the fixed failure text for any other error", () => {
     ensureProfileEgressAiStopTranslations();
-    useInlineAiStore.setState({ status: "error", error: "provider failed" });
+    useInlineAiStore.setState({
+      status: "error",
+      error: "provider failed",
+      errorKind: null,
+    });
     render(<Harness isOwner />);
     expect(screen.getByRole("status").textContent).toContain(
       i18next.t("inlineAi.generateFailed"),
     );
+  });
+
+  it("shows the AI-visibility text for the send-time check stop", () => {
+    useInlineAiStore.setState({
+      status: "error",
+      error: i18next.t("aiVisibility.unconfirmed"),
+      errorKind: "ai-visibility-unconfirmed",
+    });
+    render(<Harness isOwner />);
+    const text = screen.getByRole("status").textContent ?? "";
+    expect(text).toContain(i18next.t("aiVisibility.unconfirmed"));
+    expect(text).not.toContain(i18next.t("inlineAi.generateFailed"));
   });
 });
 

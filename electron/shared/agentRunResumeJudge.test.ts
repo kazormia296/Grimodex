@@ -107,7 +107,53 @@ interface Case {
 }
 
 describe("再開の判定", () => {
+  const laterHidden = phase({
+    anchorNodeId: "after",
+    contextModeOverride: "hidden",
+  });
+  it.each(["注入", "更新対象", "版が違う読み"])(
+    "%s：latest の照合を指定した時だけ後の非公開で止める",
+    (kind) => {
+      const before =
+        kind === "更新対象"
+          ? { ...exposure([]), updateTargetIds: [base.id] }
+          : exposure([
+              kind === "注入"
+                ? { ...injection, appliedPhases: [] }
+                : { ...tool, entryVersion: 0 },
+            ]);
+      const current = now({ phases: [laterHidden] });
+      expect(judgeResume(before, current)).toEqual(
+        kind === "版が違う読み" ? skipped : allowed,
+      );
+      expect(judgeResume({ ...before, checkLatest: true }, current)).toEqual(
+        blocked,
+      );
+    },
+  );
+  it("latest で再公開した項目と版が同じ道具の読みはそのまま送る", () => {
+    const before = { ...exposure(), checkLatest: true };
+    expect(judgeResume(before, now())).toEqual(allowed);
+    expect(
+      judgeResume(
+        before,
+        now({
+          phases: [
+            phase({ anchorNodeId: "start", contextModeOverride: "hidden" }),
+            phase({ id: "public", anchorNodeId: "after" }),
+          ],
+        }),
+      ),
+    ).toEqual(allowed);
+    expect(judgeResume(before, now({ entries: [] }))).toEqual(skipped);
+  });
   it.each<Case>([
+    {
+      name: "公開の段階で解除した読みと同じ項目でも、基本設定が非公開なら引数は送らない",
+      before: { ...exposure([releasedInjection]), updateTargetIds: [base.id] },
+      current: now(publicSummaryOverHiddenBase),
+      expected: blocked,
+    },
     {
       name: "変化がない",
       before: exposure(),

@@ -7,6 +7,26 @@ import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWr
 
 const pendingReplayRequestIds = new Map<string, string>();
 
+/**
+ * 再生の応答が返した、同じ取引で書いた行の版。対象の取り消し・やり直しの ID が一致し、
+ * 版が整数の時だけ返す。書かなかった時や古い応答には版が無いので undefined。
+ */
+function writtenVersionOf(
+  journalId: string,
+  response: unknown,
+): number | undefined {
+  if (typeof response !== "object" || response === null) return undefined;
+  const { undoJournalId, resultVersion } = response as {
+    undoJournalId?: unknown;
+    resultVersion?: unknown;
+  };
+  if (undoJournalId !== journalId) return undefined;
+  return typeof resultVersion === "number" &&
+    Number.isSafeInteger(resultVersion)
+    ? resultVersion
+    : undefined;
+}
+
 function replayRequestKey(
   projectId: string,
   journalId: string,
@@ -19,9 +39,12 @@ export async function applyUndoJournal(
   journalId: string,
   direction: "undo" | "redo",
   explicitRequestId?: string,
-): Promise<void> {
+): Promise<number | undefined> {
   const projectId = getCurrentProjectId();
-  return runOrdinaryTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement<
+    number | undefined,
+    number | undefined
+  >(
     { projectId },
     {
       commit: async () => {
@@ -34,7 +57,7 @@ export async function applyUndoJournal(
         pendingReplayRequestIds.set(key, requestId);
         let releaseRequestId = false;
         try {
-          await invoke("agent_apply_undo_journal", {
+          const response = await invoke<unknown>("agent_apply_undo_journal", {
             payload: {
               requestId,
               projectId,
@@ -48,6 +71,7 @@ export async function applyUndoJournal(
             },
           });
           releaseRequestId = true;
+          return writtenVersionOf(journalId, response);
         } catch (error) {
           releaseRequestId = hasIpcErrorCode(
             error,
@@ -63,7 +87,7 @@ export async function applyUndoJournal(
           }
         }
       },
-      project: async () => undefined,
+      project: async (written) => written,
     },
   );
 }

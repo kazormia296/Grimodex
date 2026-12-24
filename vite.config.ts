@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { visualizer } from "rollup-plugin-visualizer";
 import path from "path";
+import { createStartupJsPreload } from "./src/lib/startupJsPreload";
 
 // @ts-expect-error process is a nodejs global
 const analyze = process.env.ANALYZE === "1";
@@ -51,6 +52,10 @@ function stripWoffFromFontsource() {
   };
 }
 
+// 起動時 JS の先読み一覧から、entry の静的 import の閉包（起動時に読込み済みの JS）を外す。
+// 閉包は build の結果から作る（entry が複数なら全 entry の共通部分。src/lib/startupJsPreload.ts）。
+const startupJsPreload = createStartupJsPreload();
+
 // https://vite.dev/config/
 export default defineConfig(async ({ command, mode }) => {
   const webEditorOnly = mode === "web-editor";
@@ -60,10 +65,10 @@ export default defineConfig(async ({ command, mode }) => {
   // Web Editor は利用者の browser で動き、凍結中の Tauri shell は同じ dist/ を WebView で
   // 読むので polyfill のまま（Tauri の CLI は beforeBuildCommand に TAURI_ENV_PLATFORM を
   // 立てる）。条件は src/lib/nativeTemporalShim.test.ts で固定する。
-  const aliasNativeTemporal =
-    command === "build" &&
-    !webEditorOnly &&
-    !process.env.TAURI_ENV_PLATFORM;
+  // markdown-it の実体参照も Chromium で照合した desktop build だけ DOM で読む。
+  // Electron の版を上げる時は src/lib/htmlEntitiesDom.browser.test.ts の照合を流し直す。
+  const aliasDesktopBuiltins =
+    command === "build" && !webEditorOnly && !process.env.TAURI_ENV_PLATFORM;
   const webEditorUnavailableDialogs = path.resolve(
     __dirname,
     "./src/features/hosted-editor/WebEditorUnavailableDialogs.tsx",
@@ -81,6 +86,7 @@ export default defineConfig(async ({ command, mode }) => {
     cacheDir: path.resolve(__dirname, "node_modules/.vite", rendererTarget),
     plugins: [
       stripWoffFromFontsource(),
+      startupJsPreload.graphPlugin,
       react(),
       tailwindcss(),
       ...(analyze
@@ -97,13 +103,20 @@ export default defineConfig(async ({ command, mode }) => {
     ],
     resolve: {
       alias: [
-        ...(aliasNativeTemporal
+        ...(aliasDesktopBuiltins
           ? [
               {
                 find: /^temporal-polyfill$/,
                 replacement: path.resolve(
                   __dirname,
                   "./src/lib/nativeTemporalShim.ts",
+                ),
+              },
+              {
+                find: /^entities$/,
+                replacement: path.resolve(
+                  __dirname,
+                  "./src/lib/htmlEntitiesDom.ts",
                 ),
               },
             ]
@@ -137,6 +150,10 @@ export default defineConfig(async ({ command, mode }) => {
 
     // JS の chunk と entry の hash を 7 文字にして、起動 JS の byte を減らす（CSS と画像は既定のまま）。
     build: {
+      modulePreload: {
+        // 動的 import の先読み一覧から、起動時の閉包を外す。index.html の modulepreload と CSS は外さない。
+        resolveDependencies: startupJsPreload.resolveDependencies,
+      },
       rolldownOptions: {
         output: {
           chunkFileNames: "assets/[name]-[hash:7].js",

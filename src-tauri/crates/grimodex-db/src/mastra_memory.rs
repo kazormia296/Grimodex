@@ -1520,7 +1520,7 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
         {
             return Ok(None);
         }
-        conn.execute(
+        let written = conn.execute(
             "INSERT INTO chat_messages (id, session_id, role, content, metadata, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
@@ -1537,6 +1537,14 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
                 created_at
             ],
         )?;
+        if existing.is_none() && written == 1 {
+            crate::agent_runs::record_written_message(
+                conn,
+                &project_id,
+                &message.thread_id,
+                &message.id,
+            )?;
+        }
     }
     conn.execute(
         "INSERT INTO mastra_message_parts (message_id, parts_json) VALUES (?1, ?2)

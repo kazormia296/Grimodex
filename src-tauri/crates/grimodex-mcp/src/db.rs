@@ -7,7 +7,7 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
-use grimodex_core::summary_document::{is_summary_document, summary_plain, summary_plain_opt};
+use grimodex_core::summary_document::{is_summary_document, summary_for_ai};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -64,6 +64,8 @@ pub struct CodexEntrySummary {
     pub name: String,
     pub aliases: Option<String>,
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_unreadable: bool,
     pub tags_cache: Option<String>,
     pub context_mode: String,
     pub created_at: String,
@@ -89,6 +91,8 @@ pub struct CodexPhase {
     pub id: String,
     pub label: String,
     pub summary_override: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_unreadable: bool,
     pub content_override: Option<String>,
     pub context_mode_override: Option<String>,
     pub anchor_node_id: Option<String>,
@@ -440,6 +444,14 @@ pub fn list_codex_entries(
 }
 
 fn map_codex_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexEntrySummary> {
+    codex_summary_with_version(row, row.get(11)?)
+}
+
+fn codex_summary_with_version(
+    row: &rusqlite::Row<'_>,
+    version: i64,
+) -> rusqlite::Result<CodexEntrySummary> {
+    let summary = summary_for_ai(row.get::<_, Option<String>>(6)?.as_deref());
     Ok(CodexEntrySummary {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -447,12 +459,13 @@ fn map_codex_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexEntrySumm
         type_slug: row.get(3)?,
         name: row.get(4)?,
         aliases: row.get(5)?,
-        summary: summary_plain_opt(row.get::<_, Option<String>>(6)?.as_deref()),
+        summary: summary.text,
+        summary_unreadable: summary.unreadable,
         tags_cache: row.get(7)?,
         context_mode: row.get(8)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
-        version: row.get(11)?,
+        version,
     })
 }
 
@@ -500,20 +513,7 @@ pub fn get_codex_entry_full(
             params![entry_id, project_id],
             |row| {
                 Ok((
-                    CodexEntrySummary {
-                        id: row.get(0)?,
-                        project_id: row.get(1)?,
-                        parent_id: row.get(2)?,
-                        type_slug: row.get(3)?,
-                        name: row.get(4)?,
-                        aliases: row.get(5)?,
-                        summary: summary_plain_opt(row.get::<_, Option<String>>(6)?.as_deref()),
-                        tags_cache: row.get(7)?,
-                        context_mode: row.get(8)?,
-                        created_at: row.get(9)?,
-                        updated_at: row.get(10)?,
-                        version: row.get(16)?,
-                    },
+                    codex_summary_with_version(row, row.get(16)?)?,
                     row.get::<_, String>(11)?,         // content
                     row.get::<_, Option<String>>(12)?, // notes
                     row.get::<_, Option<String>>(13)?, // icon
@@ -568,10 +568,12 @@ pub fn get_codex_entry_full(
     )?;
     let phases: Vec<CodexPhase> = stmt
         .query_map(params![entry_id], |row| {
+            let summary = summary_for_ai(row.get::<_, Option<String>>(2)?.as_deref());
             Ok(CodexPhase {
                 id: row.get(0)?,
                 label: row.get(1)?,
-                summary_override: summary_plain_opt(row.get::<_, Option<String>>(2)?.as_deref()),
+                summary_override: summary.text,
+                summary_unreadable: summary.unreadable,
                 content_override: row.get(3)?,
                 context_mode_override: row.get(4)?,
                 anchor_node_id: row.get(5)?,
@@ -649,6 +651,8 @@ pub struct SearchResult {
     pub id: String,
     pub title: String,
     pub excerpt: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_unreadable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -772,6 +776,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -792,6 +797,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -814,11 +820,13 @@ pub fn search_fts(
         let codex_use_like =
             use_like || grimodex_db::codex_fts::codex_fts_pending(conn).unwrap_or(true);
         let map_codex_hit = |row: &rusqlite::Row<'_>| {
+            let summary = summary_for_ai(Some(&row.get::<_, String>(2)?));
             Ok(SearchResult {
                 source_type: "codex".to_string(),
                 id: row.get(0)?,
                 title: row.get(1)?,
-                excerpt: summary_plain(&row.get::<_, String>(2)?),
+                excerpt: summary.text.unwrap_or_default(),
+                summary_unreadable: summary.unreadable,
             })
         };
         if codex_use_like {
@@ -865,6 +873,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -884,6 +893,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -912,6 +922,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -934,6 +945,7 @@ pub fn search_fts(
                     id: row.get(0)?,
                     title: row.get(1)?,
                     excerpt: row.get(2)?,
+                    summary_unreadable: false,
                 })
             })?;
             for r in rows {
@@ -1030,12 +1042,14 @@ pub fn get_chat_messages(
            WHERE cs.project_id = ?1 AND m.session_id = ?2 AND {session_visibility}
              AND {message_visibility} AND (
              m.role = 'user'
-             OR json_extract(m.metadata, '$.insertedToEditor') = 1
-             OR json_extract(m.metadata, '$.insertedToEditor') = 'true'
-             OR (json_type(json_extract(m.metadata, '$.extractedCodex')) = 'array'
-                 AND json_array_length(json_extract(m.metadata, '$.extractedCodex')) > 0)
-             OR (json_type(json_extract(m.metadata, '$.extractedSnippets')) = 'array'
-                 AND json_array_length(json_extract(m.metadata, '$.extractedSnippets')) > 0)
+             OR CASE WHEN json_valid(m.metadata) THEN (
+               json_extract(m.metadata, '$.insertedToEditor') = 1
+               OR json_extract(m.metadata, '$.insertedToEditor') = 'true'
+               OR (json_type(m.metadata, '$.extractedCodex') = 'array'
+                   AND json_array_length(m.metadata, '$.extractedCodex') > 0)
+               OR (json_type(m.metadata, '$.extractedSnippets') = 'array'
+                   AND json_array_length(m.metadata, '$.extractedSnippets') > 0)
+             ) ELSE 0 END
            )
            ORDER BY m.created_at DESC, m.id DESC LIMIT ?3
          ) ORDER BY created_at, id")
@@ -1058,7 +1072,7 @@ pub fn get_chat_messages(
             role: row.get(2)?,
             content: row.get(3)?,
             model: row.get(4)?,
-            metadata: row.get(5)?,
+            metadata: row.get_ref(5)?.as_str().ok().map(str::to_owned),
             is_starred: row.get::<_, i64>(6)? != 0,
             created_at: row.get(7)?,
         })
@@ -1074,13 +1088,11 @@ fn drop_internal_tool_calls(mut messages: Vec<ChatMessage>) -> Result<Vec<ChatMe
         let Some(raw) = message.metadata.as_deref() else {
             continue;
         };
-        let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(raw) else {
+        let Ok(serde_json::Value::Object(mut metadata)) = serde_json::from_str(raw) else {
+            message.metadata = None;
             continue;
         };
-        let removed = metadata
-            .as_object_mut()
-            .is_some_and(|object| object.remove("tool_calls").is_some());
-        if removed {
+        if metadata.remove("tool_calls").is_some() {
             message.metadata = Some(
                 serde_json::to_string(&metadata)
                     .context("serialize chat metadata without tool_calls")?,
@@ -1474,6 +1486,12 @@ pub struct CodexTagSearchResult {
     #[serde(rename = "type")]
     pub entry_type: String,
     pub summary: String,
+    #[serde(
+        rename = "summary_unreadable",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub summary_unreadable: bool,
 }
 
 /// Mirrors `toolExecutors.ts` `searchCodexByTags`.
@@ -1504,11 +1522,13 @@ pub fn search_codex_by_tags(
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
+        let summary = summary_for_ai(row.get::<_, Option<String>>(3)?.as_deref());
         Ok(CodexTagSearchResult {
             id: row.get(0)?,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            summary: summary_plain(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
+            summary: summary.text.unwrap_or_default(),
+            summary_unreadable: summary.unreadable,
         })
     })?;
 
@@ -1524,6 +1544,12 @@ pub struct RelatedCodexEntry {
     #[serde(rename = "type")]
     pub entry_type: String,
     pub summary: String,
+    #[serde(
+        rename = "summary_unreadable",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub summary_unreadable: bool,
 }
 
 fn parse_codex_aliases_json(raw: Option<String>) -> Vec<String> {
@@ -1628,11 +1654,13 @@ pub fn find_related_entries(
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
+        let summary = summary_for_ai(row.get::<_, Option<String>>(3)?.as_deref());
         Ok(RelatedCodexEntry {
             id: row.get(0)?,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            summary: summary_plain(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
+            summary: summary.text.unwrap_or_default(),
+            summary_unreadable: summary.unreadable,
         })
     })?;
 
@@ -4822,6 +4850,144 @@ pub(crate) mod tests {
         // another project's chat history.
         let cross = get_chat_messages(&conn, "p2", "cs1", false, 100).unwrap();
         assert!(cross.is_empty());
+    }
+
+    fn chat_metadata_db() -> Connection {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, title) VALUES ('cs1', 'p1', 'Session')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn assert_chat_without_metadata(messages: &[ChatMessage], ids: &[&str]) {
+        let actual: Vec<_> = messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(actual, ids);
+        assert!(messages.iter().all(|m| m.metadata.is_none()));
+        assert!(!serde_json::to_string(messages)
+            .unwrap()
+            .contains("tool_calls"));
+    }
+
+    #[test]
+    fn chat_metadata_none_when_json_text_is_not_readable() {
+        let conn = chat_metadata_db();
+        conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES
+             ('m1', 'cs1', 'assistant', 'A', ?1),
+             ('m2', 'cs1', 'assistant', 'B', ?2),
+             ('m3', 'cs1', 'assistant', 'C', ?3)",
+            params![
+                r#"{"tool_calls":[{"name":"x"}"#,
+                r#"{"a":"\ud800"}"#,
+                r#"{"insertedToEditor":true,"a":"\ud800"}"#,
+            ],
+        )
+        .unwrap();
+        let all = get_chat_messages(&conn, "p1", "cs1", false, 100).unwrap();
+        let anchors = get_chat_messages(&conn, "p1", "cs1", true, 100).unwrap();
+        assert_chat_without_metadata(&all, &["m1", "m2", "m3"]);
+        assert_chat_without_metadata(&anchors, &["m3"]);
+    }
+
+    #[test]
+    fn chat_metadata_none_when_json_value_is_not_object() {
+        let conn = chat_metadata_db();
+        conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES
+             ('m1', 'cs1', 'assistant', 'A', ?1),
+             ('m2', 'cs1', 'assistant', 'B', ?2),
+             ('m3', 'cs1', 'assistant', 'C', ?3)",
+            params![r#"[{"tool_calls":[1]}]"#, r#""tool_calls""#, "5"],
+        )
+        .unwrap();
+        let all = get_chat_messages(&conn, "p1", "cs1", false, 100).unwrap();
+        assert_chat_without_metadata(&all, &["m1", "m2", "m3"]);
+    }
+
+    #[test]
+    fn chat_metadata_none_for_null_empty_text_and_blob() {
+        let conn = chat_metadata_db();
+        conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES
+             ('m1', 'cs1', 'assistant', 'A', NULL),
+             ('m2', 'cs1', 'assistant', 'B', ''),
+             ('m3', 'cs1', 'assistant', 'C', CAST('{}' AS BLOB))",
+            [],
+        )
+        .unwrap();
+        let all = get_chat_messages(&conn, "p1", "cs1", false, 100).unwrap();
+        assert_chat_without_metadata(&all, &["m1", "m2", "m3"]);
+        let anchors = get_chat_messages(&conn, "p1", "cs1", true, 100).unwrap();
+        assert!(anchors.is_empty());
+    }
+
+    #[test]
+    fn chat_metadata_object_returns_all_fields_except_tool_calls() {
+        let conn = chat_metadata_db();
+        let spaced = r#"{ "insertedToEditor" : true }"#;
+        conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES
+             ('m1', 'cs1', 'assistant', 'A', ?1),
+             ('m2', 'cs1', 'assistant', 'B', ?2)",
+            params![
+                r#"{"insertedToEditor":true,"tool_calls":[{"name":"x"}]}"#,
+                spaced
+            ],
+        )
+        .unwrap();
+        for anchors_only in [false, true] {
+            let rows = get_chat_messages(&conn, "p1", "cs1", anchors_only, 100).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0].metadata.as_deref(),
+                Some(r#"{"insertedToEditor":true}"#)
+            );
+            assert_eq!(rows[1].metadata.as_deref(), Some(spaced));
+        }
+    }
+
+    #[test]
+    fn chat_metadata_marks_of_other_types_do_not_fail_the_anchor_read() {
+        let conn = chat_metadata_db();
+        conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES
+             ('m1', 'cs1', 'assistant', 'A', ?1),
+             ('m2', 'cs1', 'assistant', 'B', ?2),
+             ('m3', 'cs1', 'assistant', 'C', ?3)",
+            params![
+                r#"{"extractedCodex":"x"}"#,
+                r#"{"extractedSnippets":"[1]"}"#,
+                r#"{"extractedCodex":["a"]}"#
+            ],
+        )
+        .unwrap();
+        let all = get_chat_messages(&conn, "p1", "cs1", false, 100).unwrap();
+        assert_eq!(all.len(), 3);
+        let anchors = get_chat_messages(&conn, "p1", "cs1", true, 100).unwrap();
+        let ids: Vec<_> = anchors.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m3"]);
+    }
+
+    #[test]
+    fn chat_metadata_none_when_text_is_not_readable_as_utf8() {
+        let conn = chat_metadata_db();
+        let bytes = b"{\"a\":\"\xed\xa0\x80\"}".to_vec();
+        assert!(std::str::from_utf8(&bytes).is_err());
+        conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES
+             ('m1', 'cs1', 'assistant', 'A', CAST(?1 AS TEXT)),
+             ('m2', 'cs1', 'user', 'B', CAST(?1 AS TEXT))",
+            params![bytes],
+        )
+        .unwrap();
+        let all = get_chat_messages(&conn, "p1", "cs1", false, 100).unwrap();
+        assert_chat_without_metadata(&all, &["m1", "m2"]);
+        let anchors = get_chat_messages(&conn, "p1", "cs1", true, 100).unwrap();
+        assert_chat_without_metadata(&anchors, &["m2"]);
     }
 
     #[test]
