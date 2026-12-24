@@ -2301,12 +2301,14 @@ async function prepareCodexResume(
   });
   if (sceneId) {
     // 引数は親だけ。結果に含まれた子の読みを照合する。
+    const child = {
+      sql: "INSERT INTO codex_entries (id, project_id, parent_id, context_mode, version) VALUES (?, ?, ?, ?, 1)",
+      params: [entryId, projectId, parent, released ? "hidden" : "always"],
+    };
     await fixtureSql(
       live.file,
-      {
-        sql: "INSERT INTO codex_entries (id, project_id, parent_id, context_mode, version) VALUES (?, ?, ?, ?, 1)",
-        params: [entryId, projectId, parent, released ? "hidden" : "always"],
-      },
+      // 注入する項目は openRunFixture で作成済み。
+      ...(exposeEntry ? [] : [child]),
       {
         sql: "UPDATE projects SET phase_resolution_mode = 'reading' WHERE id = ?",
         params: [projectId],
@@ -2526,20 +2528,39 @@ async function prepareCodexResume(
   return { f, tools, research, second };
 }
 
+async function claimCodexSend(f: Fixture, request: Request) {
+  const claimed = await f.invoke(resume, request);
+  expect(claimed).toMatchObject({ value: { status: "claimed" } });
+  await expect(acknowledgeFixtureResume(f, request)).resolves.toEqual(recorded);
+  const { projectId, operationId, expectedWorkspacePath } = request;
+  const checkpoint = JSON.parse(
+    (await f.snapshot()).run.checkpoint!,
+  ) as AgentRunCheckpointV1;
+  const cut = (cut: unknown) =>
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      projectId,
+      operationId,
+      expectedWorkspacePath,
+      cut,
+    });
+  await expect(
+    cut({
+      kind: "injection",
+      items: [],
+      unrecorded: false,
+      generation: request.expectedVersion + 1,
+    }),
+  ).resolves.toEqual(recorded);
+  return { claimed, checkpoint, cut };
+}
+
 async function codexSendFixture(
   ...args: Parameters<typeof prepareCodexResume>
 ) {
   const [next, read, { otherRead, deletion } = {}] = args;
   const { f, tools, research, second } = await prepareCodexResume(...args);
-  const claimed = await f.invoke(resume, f.request);
-  expect(claimed).toMatchObject({ value: { status: "claimed" } });
-  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
-    recorded,
-  );
-  const { projectId, operationId, expectedWorkspacePath } = f.request;
-  const checkpoint = JSON.parse(
-    (await f.snapshot()).run.checkpoint!,
-  ) as AgentRunCheckpointV1;
+  const { claimed, checkpoint, cut } = await claimCodexSend(f, f.request);
+  const { projectId, expectedWorkspacePath } = f.request;
   const messages: unknown[] = [
     { role: "assistant", content: "", toolUses: tools },
   ];
@@ -2576,21 +2597,6 @@ async function codexSendFixture(
       });
     }
   }
-  const cut = (cut: unknown) =>
-    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
-      projectId,
-      operationId,
-      expectedWorkspacePath,
-      cut,
-    });
-  await expect(
-    cut({
-      kind: "injection",
-      items: [],
-      unrecorded: false,
-      generation: f.request.expectedVersion + 1,
-    }),
-  ).resolves.toEqual(recorded);
   if (!read && next === "送信")
     await expect(
       cut({
@@ -2606,7 +2612,7 @@ async function codexSendFixture(
   const send = vi
     .spyOn(f.native, "sendAgentMessage")
     .mockResolvedValue(JSON.stringify({ blocks: [] }));
-  const invokeSend = (id = "next") =>
+  const invokeSend = (id = "next", operationId = f.request.operationId) =>
     f.invoke("send_agent_message", {
       ...selection,
       messages:
@@ -3195,6 +3201,49 @@ it("注入の送信前照合：claim 後の公開記録のある削除は送ら�
     not_resumable_reason: null,
   });
 });
+
+it.each(["欄の除外", "欄の削除", "公開記録つきの項目の削除"] as const)(
+  "注入の送信前照合：%sで中断した回を再び claim して送れる",
+  async (change) => {
+    const deleteItem = change === "公開記録つきの項目の削除";
+    const { f, send, invokeSend, messages } = await codexSendFixture(
+      "送信",
+      "場面",
+      { exposeEntry: true, definition: deleteItem ? undefined : "対象" },
+    );
+    if (deleteItem) await deleteEntry(f, "always", true);
+    else await changeDefinition(f, change === "欄の除外" ? "除外" : "削除");
+    await expect(invokeSend()).resolves.toMatchObject({ ok: false });
+    expect(send).not.toHaveBeenCalled();
+    const { run } = await f.snapshot();
+    expect(run).toMatchObject({
+      status: "interrupted",
+      resumable: 1,
+      not_resumable_reason: null,
+    });
+
+    const request = {
+      ...f.resumeRequest(run.version),
+      operationId: "second-resume",
+      requestId: "second-request",
+    };
+    const { claimed } = await claimCodexSend(f, request);
+    expect(claimed).toMatchObject({
+      ok: true,
+      value: {
+        status: "claimed",
+        runId: f.runId,
+        version: run.version + 1,
+        bundle: { batch: { turns: [{ executionId, results: [readResult] }] } },
+      },
+    });
+    await expect(
+      invokeSend("retry", request.operationId),
+    ).resolves.toMatchObject({ ok: true });
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toHaveProperty("messages", messages);
+  },
+);
 
 it("注入の項目を Native が付けた削除時刻の公開記録で再開して送れる", async () => {
   const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
