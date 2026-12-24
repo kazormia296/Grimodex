@@ -342,6 +342,20 @@ mod schema_compatibility_tests {
     }
 
     #[test]
+    fn incomplete_context_storage_requires_read_only_access() -> anyhow::Result<()> {
+        let database = Database::new(std::path::Path::new(":memory:"))?;
+        database.migrate()?;
+        database.with_conn(|conn| {
+            for table in grimodex_core::workspace_schema::CODEX_CONTEXT_TABLES {
+                conn.execute_batch(&format!("SAVEPOINT probe; DROP TABLE {table}"))?;
+                assert!(!schema_allows_writes(conn, grimodex_core::SCHEMA_VERSION)?);
+                conn.execute_batch("ROLLBACK TO probe; RELEASE probe")?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn current_marker_missing_runtime_policy_forces_mcp_readonly_mode() {
         let database =
             Database::new(std::path::Path::new(":memory:")).expect("open compatibility fixture");

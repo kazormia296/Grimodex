@@ -238,6 +238,7 @@ beforeEach(() => {
 function arrange(c: Case) {
   const built = {
     snapshot: c.snapshot,
+    includedDetailNames: new Set(["年齢"]),
     projectId: "p1",
     entryType: "character",
     entryName: "アリス",

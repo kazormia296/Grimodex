@@ -2,10 +2,12 @@ import {
   useState,
   useEffect,
   useLayoutEffect,
+  useImperativeHandle,
   useRef,
   useCallback,
   useMemo,
 } from "react";
+import { shallow } from "zustand/shallow";
 import i18next from "i18next";
 import { toast } from "sonner";
 import {
@@ -187,6 +189,7 @@ function getTabs() {
 
 interface CodexDetailContentProps {
   entry: CodexEntry;
+  matchesDetail?: React.Ref<(row: CodexEntry) => boolean>;
   onDelete: (id: string) => void;
   onBack?: () => void;
   initialTab?: string;
@@ -203,6 +206,7 @@ interface CodexDetailContentProps {
 
 export function CodexDetailContent({
   entry,
+  matchesDetail,
   onDelete,
   onBack,
   initialTab = "details",
@@ -1656,6 +1660,31 @@ export function CodexDetailContent({
     childrenBudget,
     icon,
   };
+
+  // 選び直す時点の欄の値を、一覧の行と同じ表示形式で照合する。
+  useImperativeHandle(
+    matchesDetail,
+    () => (row: CodexEntry) =>
+      !bodyWriteBlocked &&
+      !isReloading &&
+      !hasExternalConflict &&
+      !readChangedReadingDraft() &&
+      shallow(
+        {
+          ...draftEntry,
+          summary: summaryRef.current,
+          content: contentRef.current,
+          notes: notesRef.current,
+        },
+        {
+          ...row,
+          summary: summaryDisplay(row.summary),
+          content: row.content === "{}" ? "" : row.content,
+          notes: row.notes === "{}" ? "" : (row.notes ?? ""),
+          readings: row.readings ?? "{}",
+        },
+      ),
+  );
 
   const leadingAction = onBack ? (
     <button

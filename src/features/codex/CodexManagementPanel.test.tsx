@@ -10,6 +10,8 @@ import {
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { useCodexStore } from "./codexStore";
 import type { CodexEntryWriteResult } from "./api";
+import * as phaseApi from "./phaseApi";
+import * as stickyApi from "@/features/editor/stickies/editorStickyApi";
 
 // Mock ResizeObserver for react-resizable-panels
 class ResizeObserverMock {
@@ -115,6 +117,7 @@ vi.mock("./typeApi", () => ({
 
 import {
   createCodexEntry,
+  deleteCodexEntry,
   getCodexEntry,
   listCodexEntries,
   listCodexMatchTargets,
@@ -548,7 +551,14 @@ describe("CodexManagementPanel", () => {
       expect(screen.getByTestId("detail-tab-research")).toBeInTheDocument();
     });
 
-    it("deletes entry when delete button is clicked", async () => {
+    it("deletes entry when delete button is clicked", async ({
+      onTestFinished,
+    }) => {
+      const previous = getLoadedProjectId();
+      publishCurrentProjectId(mockEntries[0].projectId);
+      onTestFinished(() => publishCurrentProjectId(previous));
+      vi.spyOn(phaseApi, "listPhasesByEntry").mockResolvedValue([]);
+      vi.spyOn(stickyApi, "listEditorStickies").mockResolvedValue([]);
       const user = userEvent.setup();
       mockListCodexEntries.mockResolvedValue(mockEntries);
       render(<CodexManagementPanel />);
@@ -557,6 +567,9 @@ describe("CodexManagementPanel", () => {
         expect(screen.getByText("アリス")).toBeInTheDocument();
       });
       await user.click(screen.getByTestId("codex-entry-codex-1"));
+      vi.mocked(deleteCodexEntry).mockResolvedValueOnce(
+        mockEntries[0].__writeReceipt,
+      );
       await user.click(screen.getByTestId("codex-detail-delete"));
 
       // Confirmation dialog should appear
@@ -564,6 +577,12 @@ describe("CodexManagementPanel", () => {
       await user.click(screen.getByRole("button", { name: "削除する" }));
 
       await waitFor(() => {
+        expect(deleteCodexEntry).toHaveBeenCalledWith(
+          mockEntries[0].projectId,
+          mockEntries[0].id,
+          { baseVersion: mockEntries[0].version },
+        );
+        expect(useCodexStore.getState().selectedEntry).toBeNull();
         expect(
           screen.getByTestId("codex-detail-placeholder"),
         ).toBeInTheDocument();
