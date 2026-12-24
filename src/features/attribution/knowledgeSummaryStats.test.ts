@@ -1,12 +1,18 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { SQLInputValue } from "node:sqlite";
-import { describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadKnowledgeSummaryAdjust } from "./knowledgeSummaryRead";
 import {
   computeKnowledgeSummaryAdjust,
   mergeKnowledgeSummaryStats,
   type KnowledgeSummaryInput,
 } from "./knowledgeSummaryStats";
-import type { KnowledgeAttributionStats } from "./projectStats";
+import {
+  loadKnowledgeAttributionStats,
+  type KnowledgeAttributionStats,
+} from "./projectStats";
 
 const execute = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/tauri", () => ({ invoke: execute }));
@@ -220,5 +226,128 @@ describe("knowledge summary attribution", () => {
       0,
     );
     expect(total).toBe(16);
+  });
+});
+
+interface SharedCase {
+  id: string;
+  entries: { id: string; contextMode: string; summary: string }[];
+  phases: {
+    id: string;
+    entryId: string;
+    contextModeOverride: string | null;
+    summaryOverride: string;
+  }[];
+  spans: {
+    entryId: string;
+    phaseId: string | null;
+    source: string;
+    model: string | null;
+    fromPos: number;
+    toPos: number;
+  }[];
+  /** ai は画面と MCP が数える分、screenHiddenAi は画面だけが数える非表示の分。 */
+  expected: { ai: number; screenHiddenAi?: number };
+}
+
+// MCP の集計の試験（grimodex-mcp）と共有する、保存された状態と期待値の表。
+const sharedCases = (
+  JSON.parse(
+    readFileSync(
+      path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../../../src-tauri/crates/grimodex-mcp/tests/fixtures/summary-attribution-cases.json",
+      ),
+      "utf8",
+    ),
+  ) as { cases: SharedCase[] }
+).cases;
+
+/** 表の 1 件を SQLite に入れ、画面の読みをそのまま向ける。 */
+function openSharedCase({ entries, phases, spans }: SharedCase) {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const sqlite = new DatabaseSync(":memory:");
+  onTestFinished(() => {
+    execute.mockReset();
+    sqlite.close();
+  });
+  sqlite.exec(`
+    CREATE TABLE codex_entries (id, project_id, context_mode, summary);
+    CREATE TABLE codex_entry_phases (id, entry_id, context_mode_override, summary_override);
+    CREATE TABLE authorship_spans (codex_entry_id, snippet_id, from_pos, to_pos, source, model, phase_id);
+    CREATE TABLE snippets (id, project_id);
+  `);
+  const entry = sqlite.prepare(
+    "INSERT INTO codex_entries VALUES (?, 'p1', ?, ?)",
+  );
+  for (const { id, contextMode, summary } of entries) {
+    entry.run(id, contextMode, summary);
+  }
+  const phase = sqlite.prepare(
+    "INSERT INTO codex_entry_phases VALUES (?, ?, ?, ?)",
+  );
+  for (const row of phases) {
+    phase.run(
+      row.id,
+      row.entryId,
+      row.contextModeOverride,
+      row.summaryOverride,
+    );
+  }
+  const span = sqlite.prepare(
+    "INSERT INTO authorship_spans VALUES (?, NULL, ?, ?, ?, ?, ?)",
+  );
+  for (const row of spans) {
+    span.run(
+      row.entryId,
+      row.fromPos,
+      row.toPos,
+      row.source,
+      row.model,
+      row.phaseId,
+    );
+  }
+  execute.mockImplementation(
+    async (
+      command,
+      { sql, params }: { sql: string; params: SQLInputValue[] },
+    ) => {
+      expect(command).toBe("db_execute");
+      return { rows: sqlite.prepare(sql).all(...params) };
+    },
+  );
+}
+
+describe("summary attribution cases shared with MCP", () => {
+  it.each(sharedCases)("$id", async (value) => {
+    openSharedCase(value);
+
+    const result = mergeKnowledgeSummaryStats(
+      await loadKnowledgeAttributionStats("p1"),
+      await loadKnowledgeSummaryAdjust("p1"),
+    );
+
+    const ai = Object.values(result).reduce((sum, row) => sum + row.ai, 0);
+    const { expected } = value;
+    expect(ai).toBe(expected.ai + (expected.screenHiddenAi ?? 0));
+  });
+
+  it("keeps the compared forms in the table", () => {
+    expect(sharedCases.map(({ id }) => id)).toEqual(
+      expect.arrayContaining([
+        "marks-without-summary-row",
+        "summary-sentinel-row-with-marks",
+        "model-named-row-with-marks",
+      ]),
+    );
+    // screenHiddenAi は、非表示の項目か段階がある場合だけに置く。
+    for (const { entries, phases, expected } of sharedCases) {
+      const hidden =
+        entries.some(({ contextMode }) => contextMode === "hidden") ||
+        phases.some(
+          ({ contextModeOverride }) => contextModeOverride === "hidden",
+        );
+      if (!hidden) expect(expected.screenHiddenAi).toBeUndefined();
+    }
   });
 });

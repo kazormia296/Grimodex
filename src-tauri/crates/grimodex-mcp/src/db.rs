@@ -3595,6 +3595,7 @@ pub(crate) mod tests {
     use rusqlite::Connection;
 
     mod phase_detail_hidden;
+    mod summary_attribution_fixture;
     mod summary_documents;
 
     fn marked_summary() -> String {

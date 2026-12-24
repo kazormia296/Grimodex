@@ -1055,9 +1055,10 @@ describe("AgentRun recorder against the real Native addon", () => {
     });
   });
 
-  // MCP の binary を GRIMODEX_MCP_PATH で渡さない環境では飛ばす。
+  // MCP の binary を GRIMODEX_MCP_PATH で渡さない環境では飛ばす（CI は渡さない）。
+  // MCP の数え方は、CI では grimodex-mcp の共有の表の試験で確かめる。
   it.skipIf(!process.env.GRIMODEX_MCP_PATH)(
-    "画面の AI が作った項目の概要は、MCP の全体集計で 1 回だけ数える",
+    "画面の AI が作った項目の概要は、MCP の全体集計で 1 回だけ数える（GRIMODEX_MCP_PATH が無いと飛ばす）",
     async () => {
       const fixture = await openFixture({ projectId: "summary-attribution" });
       await createCodexEntryThroughMain(fixture, {
