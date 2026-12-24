@@ -251,11 +251,13 @@ export function useEditorPaneTitle({
   titleControllerRef.current = titleController;
   useEffect(() => {
     if (contentType !== "codex") return;
-    return registerEntryCopySource(nodeId, async () =>
-      titleControllerRef.current.dirty
-        ? { name: titleControllerRef.current.latestValue.trim() }
-        : {},
-    );
+    return registerEntryCopySource(nodeId, {
+      read: () => {
+        const controller = titleControllerRef.current;
+        const name = controller.latestValue.trim();
+        return controller.dirty && name ? { name } : {};
+      },
+    });
   }, [contentType, nodeId]);
 
   const titleEditingCurrentDocument =

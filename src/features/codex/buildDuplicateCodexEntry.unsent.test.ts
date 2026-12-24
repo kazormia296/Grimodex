@@ -62,50 +62,41 @@ beforeEach(() => {
 afterEach(() => {
   for (const remove of removers.splice(0)) remove();
 });
-const register = (settle: () => Promise<{ name?: string }>) =>
-  removers.push(registerEntryCopySource(entryId, settle));
+const register = (read: () => { name?: string }, flush?: () => Promise<void>) =>
+  removers.push(registerEntryCopySource(entryId, { read, flush }));
 
 describe("項目の複製", () => {
   it("写す欄の保存が済むまで元の項目を読まない", async () => {
-    let release!: (value: { name: string }) => void;
-    register(
-      () =>
-        new Promise((resolve) => {
-          release = resolve;
-        }),
-    );
+    let release!: () => void;
+    register(() => ({}), () => new Promise((resolve) => { release = resolve; }));
     const copy = buildDuplicateCodexEntry("project", entryId);
     await Promise.resolve();
     expect(getCodexEntry).not.toHaveBeenCalled();
-    release({ name: "元の名前" });
+    release();
     await expect(copy).resolves.toMatchObject({ name: "元の名前 (copy)" });
   });
   it("写す欄の保存が失敗した時は写しを作らない", async () => {
-    register(async () => {
-      throw new Error("保存失敗");
-    });
+    register(() => ({ name: "新しい名前" }), async () => { throw new Error("保存失敗"); });
     await expect(buildDuplicateCodexEntry("project", entryId)).rejects.toThrow(
       "保存失敗",
     );
     expect(getCodexEntry).not.toHaveBeenCalled();
   });
   it("画面の値が読んだ行と違う時は写しを作らない", async () => {
-    register(async () => ({ name: "新しい名前" }));
-    register(async () => ({ name: "元の名前" }));
+    register(() => ({ name: "新しい名前" }));
+    register(() => ({ name: "元の名前" }));
     await expect(
       buildDuplicateCodexEntry("project", entryId),
     ).rejects.toBeInstanceOf(DuplicateSourceUnsettledError);
   });
   it("画面の値が読んだ行と同じなら写す", async () => {
-    register(async () => ({ name: "元の名前" }));
+    register(() => ({ name: "元の名前" }));
     await expect(
       buildDuplicateCodexEntry("project", entryId),
     ).resolves.toMatchObject({ name: "元の名前 (copy)" });
   });
   it("外れた登録は待たない", async () => {
-    const remove = registerEntryCopySource(entryId, async () => {
-      throw new Error("保存失敗");
-    });
+    const remove = registerEntryCopySource(entryId, { read: () => { throw new Error("保存失敗"); } });
     remove();
     await expect(
       buildDuplicateCodexEntry("project", entryId),

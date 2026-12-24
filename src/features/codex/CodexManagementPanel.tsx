@@ -69,6 +69,7 @@ import {
 } from "@/features/project/projectStore";
 
 let newEntryQueue: Promise<unknown> = Promise.resolve();
+const duplicatingIds = new Set<string>();
 
 function runNewEntryInOrder<T>(task: () => Promise<T>): Promise<T> {
   const run = newEntryQueue.then(task, task);
@@ -978,25 +979,40 @@ export function CodexManagementPanel({
 
   const handleDuplicate = useCallback(
     async (id: string) => {
+      if (duplicatingIds.has(id)) return;
+      duplicatingIds.add(id);
+      try {
       const projectId = getCurrentProjectId();
       const authority = captureMutationAuthority(
         projectId,
         getCurrentProjectId,
       );
-      const data = await buildDuplicateCodexEntry(projectId, id).catch(() => {
+      const data = await buildDuplicateCodexEntry(projectId, id).catch((error: unknown) => {
         if (isCurrentMutationAuthority(authority)) {
-          toast.error(t("codex.store.createFailed"));
+          const reason = error instanceof Error && "reason" in error ? error.reason : undefined;
+          if (reason === "editConflict" || reason === "updateFailed") {
+            toast.error(t("codex.store.createFailed"), { description: t(reason === "editConflict" ? "codex.store.editConflict" : "codex.store.updateFailed") });
+          } else toast.error(t("codex.store.createFailed"));
         }
       });
       if (!data || !isCurrentMutationAuthority(authority)) return;
       const newEntry = await create(data).catch(() => undefined);
       if (!newEntry) return;
-      setActiveDetailTab("details");
-      setSelectedEntry(newEntry);
+      const active = document.activeElement;
+      const typing = active instanceof HTMLElement && active.closest('[data-testid="codex-detail-panel"]') !== null && active.matches('input, textarea, [contenteditable="true"]');
+      if (!typing) {
+        setActiveDetailTab("details");
+        setSelectedEntry(newEntry);
+        if (isStackMode) setShowDetail(true);
+      } else if (selectedTags.size > 0) {
+        setSelectedTags(new Set());
+      }
       setScrollToEntryId(newEntry.id);
-      if (isStackMode) setShowDetail(true);
+      } finally {
+        duplicatingIds.delete(id);
+      }
     },
-    [create, isStackMode, setSelectedEntry, t],
+    [create, isStackMode, selectedTags, setSelectedEntry, t],
   );
 
   const handleFindInScenes = useCallback(
