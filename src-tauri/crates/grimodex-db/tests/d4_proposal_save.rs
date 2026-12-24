@@ -800,6 +800,33 @@ fn assert_stale(db: &Database, revision: &Value, expected: &str) {
 }
 
 #[test]
+fn chronicle_lists_freshness_changes_project_maintenance_counts() {
+    let db = database(PLOT);
+    let before = db
+        .with_conn(|conn| {
+            Ok((
+                nx::count_stale_proposals(conn, "p", NOW)?,
+                nx::maintenance_health_summary(conn, "p", NOW)?.proposals_stale,
+            ))
+        })
+        .unwrap();
+    assert_eq!(before, (0, 0));
+
+    let _saved = save(&db, set(PLOT)).unwrap();
+    sql(&db, CHANGE_B);
+    consume_scene_changes(&db);
+    let after = db
+        .with_conn(|conn| {
+            Ok((
+                nx::count_stale_proposals(conn, "p", NOW)?,
+                nx::maintenance_health_summary(conn, "p", NOW)?.proposals_stale,
+            ))
+        })
+        .unwrap();
+    assert_eq!(after, (1, 1));
+}
+
+#[test]
 fn save_after_change_was_consumed_is_immediately_stale() {
     let db = database(PLOT);
     let input = set(PLOT);
