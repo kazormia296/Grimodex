@@ -64,6 +64,10 @@ vi.mock("@/features/ime/workspaceScope", () => ({
 vi.mock("@/features/chat/useChatModelCatalog", () => ({
   useChatModelCatalog: () => ({ sections: [], loading: false }),
 }));
+// 設定の保存の試験なので、同じ画面のプロンプトライブラリは読まない。
+vi.mock("@/features/prompt-library/PromptLibrarySection", () => ({
+  PromptLibrarySection: () => null,
+}));
 vi.mock("../hooks/useProjectSettings", () => ({
   useProjectSettings: () => ({ project: null }),
 }));
