@@ -38,6 +38,7 @@ mod consumer_identity;
 mod contribution_target_state;
 mod cursor_reservation;
 mod d4_identity;
+mod d4_save_check;
 pub mod declaration_storage;
 mod dependency_edges;
 mod detail_operations;
