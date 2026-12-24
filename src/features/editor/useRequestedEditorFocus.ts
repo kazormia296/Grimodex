@@ -10,7 +10,7 @@ interface RequestedEditorFocusOptions {
 
 function hasFocusedOtherInput(): boolean {
   const active = document.activeElement;
-  // 分割を開くと左の本文に先に焦点が入る。チャットも TipTap なので本文だけを除く。
+  // 中央の本文間では移動できる。チャットや広い Codex も TipTap なので区別する。
   return (
     active instanceof HTMLInputElement ||
     active instanceof HTMLTextAreaElement ||
@@ -37,18 +37,18 @@ export function useRequestedEditorFocus({
     let focusFrame: number | null = null;
 
     const fulfill = (): void => {
-      if (
-        disposed ||
-        !useEditorSessionStore.getState().consumeEditorFocusRequest(groupIndex)
-      ) {
+      const session = useEditorSessionStore.getState();
+      if (disposed || !session.focusRequests[groupIndex]) return;
+      if (focusFrame !== null) cancelAnimationFrame(focusFrame);
+      if (hasFocusedOtherInput()) {
+        session.consumeEditorFocusRequest(groupIndex);
         return;
       }
-      if (focusFrame !== null) cancelAnimationFrame(focusFrame);
-      // 別の欄での入力を優先し、要求は残さない。描画までの移動も確認する。
-      if (hasFocusedOtherInput()) return;
+      // 他方の本文で入力が始まれば、描画直前まで要求を取り消せるようにする。
       focusFrame = requestAnimationFrame(() => {
         focusFrame = null;
-        if (!disposed && !hasFocusedOtherInput()) focus();
+        if (disposed || !session.consumeEditorFocusRequest(groupIndex)) return;
+        if (!hasFocusedOtherInput()) focus();
       });
     };
 

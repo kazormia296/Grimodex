@@ -16,7 +16,7 @@
  * IPC（window.grimodex.invoke の fake。T-10 では timelapse の採番器と snapshot の anchor も
  * 同じ fake が持つ）。
  *
- * 範囲：Ctrl+Enter の試験は ScenesPanel と EditorArea を通し、それ以外は EditorPane 単体。
+ * 範囲：ツリーの試験は ScenesPanel と EditorArea を通し、それ以外は EditorPane 単体。
  * T-10 以外では timelapse の recorder は既定の状態（未 bind）。
  *
  * 入力は vitest/browser の userEvent.keyboard（CDP の実キー入力）。focus を失えば文字は
@@ -473,47 +473,110 @@ function holdNextLoad() {
   return { started, release };
 }
 
-describe("場面を開いた時の焦点の受け渡し", () => {
-  it("ツリーで Ctrl+Enter を押し、左の本文が先に焦点を受けても、読み込み後は右の場面に打てる", async () => {
-    const other = { ...SCENE, id: "scene-other", title: "B", sortOrder: "a1" };
-    const scenes = [SCENE, other];
-    useTreeStore.setState({ nodes: scenes, scenes });
-    // B を既存タブにして、ツリーの選択だけでは左の A をプレビューで置き換えない。
-    useTabStore.getState().openPinned(other.id);
-    useTabStore.getState().openPinned(SCENE_ID);
-    const { container } = render(
-      <>
-        <ScenesPanel />
-        <EditorArea />
-      </>,
-    );
-    await waitFor(() =>
-      expect(useEditorStore.getState().editor?.getText()).toBe("start"),
-    );
-    const left = useEditorStore.getState().editor!;
-    act(() => useTreeStore.getState().selectNode(other.id, false));
-    const tree = container.querySelector<HTMLElement>(
-      '[data-droptarget-id="scenes-panel"] div[tabindex="0"]',
-    )!;
-    tree.focus();
-    const { started, release } = holdNextLoad();
-    try {
-      await userEvent.keyboard("{Control>}{Enter}{/Control}");
-      await waitFor(() => expect(started).toHaveBeenCalled());
-      await waitFor(() => expect(document.activeElement).toBe(left.view.dom));
-      expect(useEditorSessionStore.getState().focusRequests[1]).toBe(true);
-    } finally {
-      release();
+async function selectBInTree(split: boolean) {
+  const other = { ...SCENE, id: "scene-other", title: "B", sortOrder: "a1" };
+  const scenes = [SCENE, other];
+  useTreeStore.setState({ nodes: scenes, scenes });
+  // B を既存タブにして、ツリーの選択だけでは左の A をプレビューで置き換えない。
+  const tabs = useTabStore.getState();
+  if (split) tabs.openInSecondaryGroup(other.id);
+  else tabs.openPinned(other.id);
+  tabs.openPinned(SCENE_ID);
+  const { container } = render(
+    <>
+      <ScenesPanel />
+      <EditorArea />
+    </>,
+  );
+  await waitFor(() => {
+    expect(useEditorStore.getState().editor?.getText()).toBe("start");
+    if (split) {
+      expect(useEditorStore.getState().rightEditor?.getText()).toBe("other");
     }
-    await waitFor(() =>
-      expect(useEditorStore.getState().rightEditor?.getText()).toBe("other"),
-    );
-    const right = useEditorStore.getState().rightEditor!;
-    await waitFor(() => expect(document.activeElement).toBe(right.view.dom));
-    await userEvent.keyboard("X");
-    expect(right.getText()).toContain("X");
-    expect(left.getText()).toBe("start");
   });
+  act(() => useTreeStore.getState().selectNode(other.id, false));
+  const tree = container.querySelector<HTMLElement>(
+    '[data-droptarget-id="scenes-panel"] div[tabindex="0"]',
+  )!;
+  tree.focus();
+  expect(useTabStore.getState().activeGroupIndex).toBe(0);
+  return { left: useEditorStore.getState().editor!, tree };
+}
+
+describe("場面を開いた時の焦点の受け渡し", () => {
+  it.each(["Ctrl+Enter", "Enter", "クリック", "右が前面の要求"])(
+    "右に表示済みの B をツリーで選択：%s の打鍵先",
+    async (action) => {
+      const { left, tree } = await selectBInTree(true);
+      const right = useEditorStore.getState().rightEditor!;
+      const focusedLeft = vi.fn();
+      left.view.dom.addEventListener("focus", focusedLeft);
+      if (action === "クリック") {
+        await userEvent.click(
+          tree.querySelector<HTMLElement>('[data-node-row="scene-other"]')!,
+        );
+      } else if (action === "右が前面の要求") {
+        act(() => useTabStore.getState().setActiveGroup(1));
+        useTabStore.getState().requestEditorFocus(1);
+      } else {
+        await userEvent.keyboard(
+          action === "Enter" ? "{Enter}" : "{Control>}{Enter}{/Control}",
+        );
+      }
+      await nextFrame();
+      await nextFrame();
+      await userEvent.keyboard("X");
+      if (action === "クリック") {
+        // プレビューのクリックは基点どおりパネルの先頭を取る。
+        expect(left.getText()).toContain("X");
+        expect(right.getText()).toBe("other");
+      } else {
+        expect(focusedLeft).not.toHaveBeenCalled();
+        expect(right.getText()).toContain("X");
+        expect(left.getText()).toBe("start");
+      }
+    },
+  );
+
+  it.each(["焦点だけ", "打鍵", "変換開始"])(
+    "ツリーで Ctrl+Enter を押し、右を読み込む間に左で%s",
+    async (action) => {
+      const { left } = await selectBInTree(false);
+      const { started, release } = holdNextLoad();
+      try {
+        await userEvent.keyboard("{Control>}{Enter}{/Control}");
+        await waitFor(() => expect(started).toHaveBeenCalled());
+        left.view.focus();
+        expect(document.activeElement).toBe(left.view.dom);
+        expect(useEditorSessionStore.getState().focusRequests[1]).toBe(true);
+        if (action === "打鍵") await userEvent.keyboard("X");
+        if (action === "変換開始") {
+          left.view.dom.dispatchEvent(
+            new CompositionEvent("compositionstart", { bubbles: true }),
+          );
+          left.view.dom.dispatchEvent(
+            new CompositionEvent("compositionend", { bubbles: true }),
+          );
+        }
+      } finally {
+        release();
+      }
+      await waitFor(() =>
+        expect(useEditorStore.getState().rightEditor?.getText()).toBe("other"),
+      );
+      const right = useEditorStore.getState().rightEditor!;
+      await nextFrame();
+      await nextFrame();
+      await userEvent.keyboard("Y");
+      if (action === "焦点だけ") {
+        expect(right.getText()).toContain("Y");
+        expect(left.getText()).toBe("start");
+      } else {
+        expect(left.getText()).toContain(action === "打鍵" ? "XY" : "Y");
+        expect(right.getText()).toBe("other");
+      }
+    },
+  );
 
   it("読み込み中にチャットで打ち始めたら、完了後の文字もチャットに入る", async () => {
     const chat = render(<ChatInput onSend={async () => true} />);

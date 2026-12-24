@@ -74,6 +74,16 @@ describe("useRequestedEditorFocus", () => {
     expect(useEditorSessionStore.getState().focusRequests[1]).toBe(false);
   });
 
+  it("描画前に他方の本文で取り消した要求では移動しない", async () => {
+    const focus = vi.fn();
+    render(<Harness ready focus={focus} />);
+    const session = useEditorSessionStore.getState();
+    session.requestEditorFocus(1);
+    session.consumeEditorFocusRequest(1);
+    await new Promise(requestAnimationFrame);
+    expect(focus).not.toHaveBeenCalled();
+  });
+
   it("reacts to a request made after the pane is ready", async () => {
     const focus = vi.fn();
     render(<Harness ready focus={focus} />);

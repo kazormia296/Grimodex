@@ -1022,6 +1022,23 @@ export function EditorPane({
     },
   });
 
+  useEffect(() => {
+    if (inputProjectionAuthority !== "workspace" || !writableMountedEditor)
+      return;
+    const body = writableMountedEditor.view.dom;
+    const cancelOtherFocus = () => {
+      useTabStore
+        .getState()
+        .consumeEditorFocusRequest(groupIndex === 0 ? 1 : 0);
+    };
+    body.addEventListener("beforeinput", cancelOtherFocus);
+    body.addEventListener("compositionstart", cancelOtherFocus);
+    return () => {
+      body.removeEventListener("beforeinput", cancelOtherFocus);
+      body.removeEventListener("compositionstart", cancelOtherFocus);
+    };
+  }, [groupIndex, inputProjectionAuthority, writableMountedEditor]);
+
   const focusLoadedEditor = useCallback(() => {
     const ed = editorRef.current;
     if (!isEditorViewReady(ed)) return;

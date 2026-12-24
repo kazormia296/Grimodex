@@ -13,7 +13,7 @@
  * DB 読み、文書の読み込み）だけが fake。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
@@ -117,6 +117,7 @@ vi.mock(
 );
 
 import { EditorPane } from "./EditorPane";
+import { useRequestedEditorFocus } from "./useRequestedEditorFocus";
 import { codexEntries, snippets } from "@/db/schema";
 import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
@@ -322,6 +323,21 @@ afterEach(async () => {
   delete (window as unknown as { grimodex?: unknown }).grimodex;
   publishCurrentProjectId(null);
   setCurrentWorkspaceIdentity(null);
+});
+
+it("広い Codex の本文にある焦点を中央の本文への要求で奪わない", async () => {
+  h.kind = "codex";
+  const { pm } = await mountPane("codex", null);
+  const focus = vi.fn();
+  renderHook(() =>
+    useRequestedEditorFocus({ groupIndex: 1, ready: true, focus }),
+  );
+  pm.focus();
+  useEditorSessionStore.getState().requestEditorFocus(1);
+  await nextFrame();
+  expect(useEditorSessionStore.getState().focusRequests[1]).toBe(false);
+  expect(focus).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(pm);
 });
 
 it.each(["読み込み前", "読み込み後"])(
