@@ -421,8 +421,8 @@ fn insert_seed_rows(
     // details/phases, Grid/Matrix links, Timeline, Chronicle, Map, lint history,
     // versions, Editor stickies, and Trash all live here. The SQL runs only
     // after every referenced base entity exists.
-    normalize_seed_phase_summaries(conn, project_id)?;
     conn.execute_batch(extra_seed_src)?;
+    normalize_seed_phase_summaries(conn, project_id)?;
     crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
         conn,
         project_id,
