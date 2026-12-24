@@ -264,6 +264,10 @@ describe("Main-only native commands", () => {
   it("Mastra memory N-API は renderer IPC、preload、MCP に公開しない", () => {
     const repo = path.resolve(MAIN_DIR, "../..");
     const commands = [
+      "memoryStepOpen",
+      "memoryStepFill",
+      "memoryStepClose",
+      "memoryStepOpenRead",
       "memoryStepPersist",
       "memoryStepRead",
       "memoryThreadRead",
