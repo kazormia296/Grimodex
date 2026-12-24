@@ -157,6 +157,7 @@ export function captureRouteIsEligible(
     commandInstruction === undefined &&
     options?.overrideAgentMode === undefined &&
     !options?._replaceAssistantMessageId &&
+    !options?.relationPath &&
     !options?.mentionedSceneIds?.length &&
     !options?.mentionedCodexIds?.length,
   );

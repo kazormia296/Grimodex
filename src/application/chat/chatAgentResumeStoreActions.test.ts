@@ -10,6 +10,7 @@ import type { AgentRunCheckpointRequest } from "@/../electron/shared/agentRunChe
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import { AGENT_APPROVAL_BEGIN_COMMAND } from "@/../electron/shared/agentApprovalChannel";
 import { MAX_UI_OPERATIONS_PER_TURN } from "@/features/chat/agent/uiOperationTools";
+import { visibleChatRows } from "@/features/chat/chatMessageRows";
 import {
   agentResumeBatch,
   savedResumeToolCalls,
@@ -25,6 +26,10 @@ const mocks = vi.hoisted(() => ({
   load: vi.fn(),
   invoke: vi.fn(),
   send: vi.fn(),
+  visible: vi.fn(),
+  readIds: vi.fn(),
+  toast: vi.fn(),
+  cut: vi.fn(),
   list: vi.fn(),
   add: vi.fn(),
   mark: vi.fn(),
@@ -35,6 +40,13 @@ const mocks = vi.hoisted(() => ({
   recall: vi.fn(),
   beforeLoad: vi.fn(),
   reserveTimelapse: vi.fn(() => ({ commit: vi.fn(), discard: vi.fn() })),
+}));
+vi.mock("sonner", () => ({ toast: { error: mocks.toast } }));
+vi.mock("@/features/codex/context/codexHiddenFromAi", async (original) => ({
+  ...(await original<
+    typeof import("@/features/codex/context/codexHiddenFromAi")
+  >()),
+  visibleCodexForAi: mocks.visible,
 }));
 vi.mock("@/features/timelapse/captureChat", async (original) => ({
   ...(await original<typeof import("@/features/timelapse/captureChat")>()),
@@ -171,6 +183,7 @@ const reply = {
   stopReason: "end_turn",
 };
 const preparedContext = {
+  injectionExposure: { items: [], unrecorded: false },
   prompt: "文脈",
   contextPlan: { digest: "digest" },
   totalTokens: 20,
@@ -180,10 +193,12 @@ const preparedContext = {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((done, fail) => {
     resolve = done;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 let db: ChatMessage[];
@@ -228,13 +243,18 @@ beforeEach(() => {
     if (request.event === "finalized") checkpoint = undefined;
     return { status: "recorded" };
   };
+  mocks.cut.mockReset().mockResolvedValue({ status: "recorded" });
+  mocks.visible.mockReset().mockImplementation(async (ids) => visible(ids));
+  mocks.readIds.mockReset().mockImplementation(() => []);
   mocks.invoke.mockImplementation(async (command, request) => {
+    if (command === "db_execute")
+      return { rows: mocks.readIds(request.sql).map((id: string) => ({ id })) };
     if (command === "agent_run_interrupted_status")
       return interrupted ? interruptedStatus : { status: "none" };
     if (command === "agent_run_resume") return claim();
     if (command === AGENT_APPROVAL_BEGIN_COMMAND) return { kind: "rejected" };
     if (command === "agent_run_notify") return notify(request);
-    if (command === "agent_run_checkpoint") return { status: "recorded" };
+    if (command === "agent_run_checkpoint") return mocks.cut(request.cut);
     if (command === "chat_message_metadata_record")
       return mocks.mark(request.payload);
     if (
@@ -358,6 +378,7 @@ async function setup() {
     isAuthorityCurrent: () => true,
   });
   const runtime = createChatTurnRuntime();
+  const question = createChatUserQuestionRuntime();
   const chat = createStore<import("./chatStoreTypes").ChatState>(
     () =>
       ({
@@ -379,10 +400,15 @@ async function setup() {
     set: chat.setState,
     subscribe: chat.subscribe,
     turnRuntime: runtime,
-    userQuestionRuntime: createChatUserQuestionRuntime(),
+    userQuestionRuntime: question,
     prepareChatTurn,
   });
-  if (!mocks.enabled) return { actions, chat, runtime, prepareChatTurn };
+  if (!mocks.enabled)
+    return { actions, chat, runtime, prepareChatTurn, question };
+  const { useCodexStore } = await import("@/features/codex/codexStore");
+  useCodexStore.setState({
+    completionTargets: [target, { ...target, id: "other" }],
+  });
   const { useAgentRunInterruptionStore } =
     await import("./agentRunInterruptionStore");
   await vi.waitFor(
@@ -401,6 +427,7 @@ async function setup() {
     chat,
     runtime,
     prepareChatTurn,
+    question,
     resume: () =>
       useAgentRunInterruptionStore
         .getState()
@@ -461,6 +488,23 @@ it("英語の指示文が未読込なら、claim の前に止め、書込みの 
 
 it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して保存する", async () => {
   const { resume, chat } = await setup();
+  const { useRelationPathAttachmentStore } =
+    await import("@/features/chat/relationPath/relationPathAttachmentStore");
+  useRelationPathAttachmentStore.getState().offer({
+    id: "chosen",
+    entryIds: ["entry-a", "entry-b"],
+    shownText: "甲と乙は友人。",
+    shownDecisions: [],
+    target: {
+      workspacePath: "/workspace",
+      workspaceOpenRevision: 1,
+      projectId: "project",
+      chatScope: "scene",
+      activeSceneId: "scene",
+      scopeAnchorId: null,
+      sessionId: "session",
+    },
+  });
   const ack = deferred<{ status: string }>();
   const base = notify;
   notify = (request) =>
@@ -472,6 +516,8 @@ it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して
   ack.resolve({ status: "recorded" });
   await task;
   const input = mocks.prepare.mock.calls[0]?.[0];
+  expect(input).not.toHaveProperty("relationPath");
+  expect(JSON.stringify(input)).not.toMatch(/甲と乙|entry-a|entry-b/);
   expect(input).toMatchObject({
     activeSceneId: "origin",
     effectiveSceneId: "origin",
@@ -926,18 +972,22 @@ it("出典付き tool が続けて呼ばれても元の assistant の予約は�
   );
 });
 
-it("一括でない再開の本文なし作者停止は、停止前の道具を残し、停止後は出典の成功だけを足す", async () => {
-  const { resume, actions } = await setup();
-  db = db.filter(({ id }) => id !== assistant.id);
-  const names = ["list_events", "create_codex_entry", "create_snippet"];
-  const ids = ["read", "fail", "last"];
+function resumeTools(
+  names: string[],
+  text = "",
+  inputs: Record<string, Record<string, unknown>> = {},
+) {
+  const ids = names.map((_, i) => `call-${i}`);
   mocks.send.mockResolvedValueOnce({
-    blocks: names.map((name, i) => ({
-      type: "tool_use",
-      id: ids[i],
-      name,
-      input: {},
-    })),
+    blocks: [
+      ...(text ? [{ type: "text", content: text }] : []),
+      ...names.map((name, i) => ({
+        type: "tool_use",
+        id: ids[i],
+        name,
+        input: inputs[name] ?? {},
+      })),
+    ],
     stopReason: "tool_use",
     agentAuthorityCapabilities: Object.fromEntries(
       ids.map((id) => [
@@ -952,10 +1002,93 @@ it("一括でない再開の本文なし作者停止は、停止前の道具を�
       ]),
     ),
   });
+}
+
+it.each(["create_snippet", "update_event"])(
+  "一括でない再開の本文なし作者停止は停止前の道具と停止後の %s の成功を残す",
+  async (last) => {
+    const { resume, actions } = await setup();
+    db = db.filter(({ id }) => id !== assistant.id);
+    const names = ["list_events", "create_codex_entry", last];
+    resumeTools(names);
+    mocks.tool.mockImplementation(async (name, toolCallId) => {
+      if (name === last) actions.stopGeneration();
+      const error = name === "create_codex_entry" ? "失敗" : undefined;
+      return {
+        name,
+        toolCallId,
+        content: null,
+        summary: error ?? "成功",
+        tokensUsed: 0,
+        error,
+      };
+    });
+    await resume!();
+    expect(mocks.tool.mock.calls.map(([name]) => name)).toEqual(names);
+    expect(storedReply().content).toBe("");
+    expect(
+      JSON.parse(storedReply().metadata!).tool_calls.map(
+        (record: { name: string; resultSummary: string }) => [
+          record.name,
+          record.resultSummary,
+        ],
+      ),
+    ).toEqual([
+      ["list_events", "成功"],
+      ["create_codex_entry", "失敗"],
+      [last, "成功"],
+    ]);
+  },
+);
+
+// 提案（stage）と画面の操作（ui）の成功は、本文も予約も無い新しい行には入れない。
+const RESUME_PROPOSAL_MARK = "提案の本文の目印";
+const savedToolResults = (metadata: string | null | undefined) =>
+  JSON.parse(metadata!).tool_calls.map(
+    (record: { name: string; resultSummary: string }) => [
+      record.name,
+      record.resultSummary,
+    ],
+  );
+
+it.each(["propose_scene_body", "run_app_command"])(
+  "予約なしの再開は停止前の提案・画面の操作の成功だけでは行を作らない（%s）",
+  async (name) => {
+    db = db.filter(({ id }) => id !== assistant.id);
+    const { resume, actions, chat } = await setup();
+    chat.setState({ messages: db });
+    resumeTools([name]);
+    mocks.send.mockImplementationOnce(async () => {
+      actions.stopGeneration();
+      throw new Error("送信を中断");
+    });
+    await resume!();
+    expect(mocks.send).toHaveBeenCalledTimes(2);
+    expect(mocks.add.mock.calls.map(([, role]) => role)).toEqual(["user"]);
+    expect(storedReply()).toBeUndefined();
+    expect(chat.getState().messages.some(({ id }) => id === assistant.id)).toBe(
+      false,
+    );
+  },
+);
+
+it("一括でない再開の本文なし作者停止で、提案と書込みが同じ回にあれば、保存と画面は書込みの分だけ", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions, chat } = await setup();
+  chat.setState({ messages: db });
+  const names = [
+    "list_events",
+    "update_event",
+    "propose_scene_body",
+    "run_app_command",
+    "update_event",
+  ];
+  resumeTools(names, "", {
+    propose_scene_body: { text: RESUME_PROPOSAL_MARK },
+  });
   mocks.tool.mockImplementation(async (name, toolCallId) => {
-    // 最後の道具の実行中に停止する。その道具の成功は、停止の後に完了した出典の成功になる。
-    if (toolCallId === "last") actions.stopGeneration();
-    const error = toolCallId === "fail" ? "失敗" : undefined;
+    if (toolCallId === "call-4") actions.stopGeneration();
+    const error = toolCallId === "call-1" ? "失敗" : undefined;
     return {
       name,
       toolCallId,
@@ -968,18 +1101,250 @@ it("一括でない再開の本文なし作者停止は、停止前の道具を�
   await resume!();
   expect(mocks.tool.mock.calls.map(([name]) => name)).toEqual(names);
   expect(storedReply().content).toBe("");
-  expect(
-    JSON.parse(storedReply().metadata!).tool_calls.map(
-      (record: { name: string; resultSummary: string }) => [
-        record.name,
-        record.resultSummary,
-      ],
-    ),
-  ).toEqual([
+  const saved = storedReply().metadata;
+  expect(saved).not.toContain(RESUME_PROPOSAL_MARK);
+  expect(savedToolResults(saved)).toEqual([
     ["list_events", "成功"],
-    ["create_codex_entry", "失敗"],
-    ["create_snippet", "成功"],
+    ["update_event", "失敗"],
+    ["update_event", "成功"],
   ]);
+  const visible = chat
+    .getState()
+    .messages.find(({ id }) => id === assistant.id);
+  expect(JSON.parse(visible!.metadata!)).toEqual(JSON.parse(saved!));
+});
+
+it("一括でない再開で本文がある作者停止では、提案の成功も今のとおり残す", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions } = await setup();
+  resumeTools(["propose_scene_body", "update_event"], "応答", {
+    propose_scene_body: { text: RESUME_PROPOSAL_MARK },
+  });
+  mocks.tool.mockImplementation(async (name, toolCallId) => {
+    if (name === "update_event") actions.stopGeneration();
+    return {
+      name,
+      toolCallId,
+      content: null,
+      summary: "成功",
+      tokensUsed: 0,
+    };
+  });
+  await resume!();
+  expect(storedReply().content).toBe("応答");
+  expect(savedToolResults(storedReply().metadata)).toEqual([
+    ["propose_scene_body", "成功"],
+    ["update_event", "成功"],
+  ]);
+});
+
+it("一括でない再開の出典の予約がある回は、書込みがあっても提案の成功を今のとおり残す", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions, chat } = await setup();
+  chat.setState({ messages: db });
+  resumeTools(["propose_scene_body", "create_snippet", "update_event"]);
+  mocks.tool.mockImplementation(async (name, toolCallId) => {
+    if (name === "update_event") actions.stopGeneration();
+    return {
+      name,
+      toolCallId,
+      content: null,
+      summary: "成功",
+      tokensUsed: 0,
+    };
+  });
+  await resume!();
+  const saved = storedReply().metadata;
+  expect(savedToolResults(saved)).toEqual([
+    ["propose_scene_body", "成功"],
+    ["create_snippet", "成功"],
+    ["update_event", "成功"],
+  ]);
+  const visible = chat
+    .getState()
+    .messages.find(({ id }) => id === assistant.id);
+  expect(JSON.parse(visible!.metadata!)).toEqual(JSON.parse(saved!));
+});
+
+it("一括でない再開の本文なし作者停止で、提案だけの回は行を作らず画面の道具の記録も出さない", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions, chat } = await setup();
+  chat.setState({ messages: db });
+  resumeTools(["propose_scene_body", "run_app_command"]);
+  mocks.tool.mockImplementation(async (name, toolCallId) => {
+    if (name === "run_app_command") actions.stopGeneration();
+    return {
+      name,
+      toolCallId,
+      content: null,
+      summary: "成功",
+      tokensUsed: 0,
+    };
+  });
+  await resume!();
+  expect(mocks.add.mock.calls.map(([, role]) => role)).toEqual(["user"]);
+  // 保存しない回は、画面にも応答の行を一覧に出さない。
+  expect(
+    visibleChatRows(chat.getState().messages, false).filter(
+      ({ role }) => role === "assistant",
+    ),
+  ).toEqual([]);
+  const shown = chat
+    .getState()
+    .messages.flatMap(({ metadata }) =>
+      metadata ? (JSON.parse(metadata).tool_calls ?? []) : [],
+    ) as Array<{ name: string }>;
+  expect(shown.map(({ name }) => name)).not.toContain("propose_scene_body");
+});
+
+it.each([false, true])(
+  "予約なしの再開は書込みの成功と全件の記録を一行に残す（次の送信で中断=%s）",
+  async (reject) => {
+    db = db.filter(({ id }) => id !== assistant.id);
+    const { resume, actions, chat } = await setup();
+    chat.setState({ messages: db });
+    const names = ["list_events", "update_event", "apply_ai_tree_plan"];
+    resumeTools(names);
+    mocks.tool.mockImplementation(async (name, toolCallId) => {
+      if (!reject && name === names.at(-1)) actions.stopGeneration();
+      const error = name === "update_event" ? "失敗" : undefined;
+      return {
+        name,
+        toolCallId,
+        content: null,
+        summary: error ?? "成功",
+        tokensUsed: 7,
+        error,
+      };
+    });
+    if (reject)
+      mocks.send.mockImplementationOnce(async () => {
+        actions.stopGeneration();
+        throw new Error("送信を中断");
+      });
+    await resume!();
+    expect(mocks.add.mock.calls.map(([, role]) => role)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect(storedReply()).toMatchObject({ ...assistant, content: "" });
+    const expected = {
+      stopped: true,
+      tool_calls: names.map((name, i) => ({
+        name,
+        params: {},
+        resultSummary: i === 1 ? "失敗" : "成功",
+        tokensUsed: 7,
+      })),
+    };
+    expect(JSON.parse(storedReply().metadata!)).toEqual(expected);
+    const visible = chat
+      .getState()
+      .messages.find(({ id }) => id === assistant.id);
+    expect(JSON.parse(visible!.metadata!)).toEqual(expected);
+    expect(mocks.reserveTimelapse).toHaveBeenCalledExactlyOnceWith([
+      expect.objectContaining({ messageId: user.id }),
+    ]);
+    expect(mocks.usage).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["update_event", "list_events", "undeclared"])(
+  "予約なしの再開は停止前の失敗・読み取り・拒否だけでは行を作らない（%s）",
+  async (name) => {
+    db = db.filter(({ id }) => id !== assistant.id);
+    const { resume, actions, chat } = await setup();
+    chat.setState({ messages: db });
+    resumeTools([name]);
+    if (name === "update_event")
+      mocks.tool.mockResolvedValueOnce({
+        name,
+        toolCallId: "call-0",
+        error: "",
+        summary: "失敗",
+        content: null,
+        tokensUsed: 0,
+      });
+    mocks.send.mockImplementationOnce(async () => {
+      actions.stopGeneration();
+      throw new Error("送信を中断");
+    });
+    await resume!();
+    expect(mocks.send).toHaveBeenCalledTimes(2);
+    expect(mocks.add.mock.calls.map(([, role]) => role)).toEqual(["user"]);
+    expect(storedReply()).toBeUndefined();
+    expect(chat.getState().messages.some(({ id }) => id === assistant.id)).toBe(
+      false,
+    );
+  },
+);
+
+it.each(["描画前", "描画後", "窓の終了", "失敗", "作者停止後に切替"])(
+  "再開の途中の本文を停止時の画面と保存で確かめる（%s）",
+  async (when) => {
+    db = db.filter(({ id }) => id !== assistant.id);
+    const { resume, actions, chat, runtime } = await setup();
+    chat.setState({ messages: db });
+    let frame: (() => void) | undefined;
+    vi.stubGlobal("requestAnimationFrame", (callback: () => void) => {
+      frame = callback;
+      return 1;
+    });
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const screen = () =>
+      chat.getState().messages.find(({ id }) => id === assistant.id)?.content;
+    resumeTools(["update_event"], "途中");
+    const tool = mocks.tool.getMockImplementation()!;
+    let atStop: string | undefined;
+    mocks.tool.mockImplementationOnce(async (...args) => {
+      if (when === "描画後") frame!();
+      if (when === "窓の終了") actions.stopGeneration("window_close");
+      else if (when === "失敗") runtime.coordinator.abort();
+      else actions.stopGeneration("author_stop", "author_button");
+      atStop = screen();
+      if (when === "作者停止後に切替")
+        chat.setState({ activeSceneId: "next", messages: [] });
+      return tool(...args);
+    });
+    await resume!();
+    frame?.();
+    const byAuthor = when === "描画前" || when === "描画後";
+    expect(atStop).toBe(byAuthor || when === "作者停止後に切替" ? "途中" : "");
+    if (byAuthor) {
+      expect(screen()).toBe("途中");
+      expect(storedReply().content).toBe("途中");
+    } else {
+      expect(screen()).toBeUndefined();
+      expect(mocks.add).not.toHaveBeenCalled();
+      expect(events()).toEqual(["resume_ack", "closed"]);
+    }
+  },
+);
+
+it("再開の起点より古い本文なしの書込み行は文脈と送信を変えない", async () => {
+  const history = originalRows();
+  const requests = [];
+  for (const include of [false, true]) {
+    db = history.map((message) => ({ ...message }));
+    if (include)
+      db.splice(1, 0, {
+        ...row("write", "assistant", time("01")),
+        metadata: JSON.stringify({
+          stopped: true,
+          tool_calls: [{ name: "update_event" }],
+        }),
+      });
+    vi.resetModules();
+    interrupted = true;
+    const { resume } = await setup();
+    await resume!();
+    requests.push([
+      mocks.prepare.mock.calls.at(-1)![0].messages,
+      mocks.send.mock.calls.at(-1)![0],
+    ]);
+  }
+  expect(mocks.send).toHaveBeenCalledTimes(2);
+  expect(requests[1]).toEqual(requests[0]);
 });
 
 it("一括でない再開で二回目の送信が作者 Stop で reject しても、停止前の道具は足さず tool_calls は []", async () => {
@@ -1166,8 +1531,10 @@ it.each([
   [true, "応答", "update_event", true],
   [true, "", "update_event", true],
   [false, "応答", "update_event", true],
-  [false, "", "update_event", false],
+  [false, "", "update_event", true],
   [false, "", "create_codex_entry", true],
+  [false, "", "search_codex", false],
+  [false, "", "run_app_command", false],
   [false, "応答", "run_app_command", true],
 ] as const)(
   "再開後の新しい応答で作者停止（batch=%s、本文=%s、%s）",
@@ -1218,7 +1585,9 @@ it.each([
     const loop = await vi.mocked(runAgentLoop).mock.results.at(-1)!.value;
     expect(loop.stoppedReason).toBe("aborted");
     const expected =
-      name === "run_app_command" ? [] : [{ name, resultSummary: "成功" }];
+      name === "update_event" || name === "create_codex_entry"
+        ? [{ name, resultSummary: "成功" }]
+        : [];
     expect(loop.toolCallRecords).toMatchObject(expected);
     if (save) {
       expect(storedReply().content).toBe(text);
@@ -1534,6 +1903,7 @@ it("保存済みの結果を再実行せず、本文・tool summary・使用量�
         ir: { calls: 3, chars: 40 },
       }),
     }),
+    emptyCut,
   ]);
   expect(mocks.tool).toHaveBeenCalledExactlyOnceWith(
     "list_chapters",
@@ -1948,6 +2318,764 @@ it.each(["参照なし", "解除成功", "解除失敗", "書き込み不可"])(
     );
   },
 );
+
+const target = {
+  id: "codex",
+  name: "人物",
+  type: "character",
+  aliases: "[]",
+  excludedAliases: null,
+  contextMode: "mentioned",
+};
+const item = {
+  entryId: target.id,
+  entryVersion: 1,
+  appliedPhases: [],
+  released: false,
+};
+const emptyCut = {
+  kind: "injection",
+  ...preparedContext.injectionExposure,
+  generation: claimed.version,
+};
+const injections = () =>
+  checkpointRequests()
+    .map(({ cut }) => cut)
+    .filter((cut) => cut.kind === "injection");
+const visible = (ids: string[], summary?: string) => ({
+  ids,
+  summaries: new Map(summary === undefined ? [] : [[target.id, summary]]),
+  suppressed: new Set(),
+});
+function context(text: string, injected = true) {
+  return {
+    ...preparedContext,
+    prompt: text,
+    cacheSegments: text ? [`固定:${text}`] : undefined,
+    volatileTail: text ? `末尾:${text}` : undefined,
+    fullyInjectedIds: injected ? [target.id] : [],
+    injectionExposure: { items: injected ? [item] : [], unrecorded: false },
+    contextPlan: { digest: `digest:${text}` },
+  };
+}
+async function changeMode(id = target.id) {
+  const { useCodexStore } = await import("@/features/codex/codexStore");
+  useCodexStore.setState((state) => ({
+    completionTargets: state.completionTargets.map((row) =>
+      row.id === id ? { ...row, contextMode: "hidden" } : row,
+    ),
+  }));
+}
+async function expectStopped(sent = 0) {
+  const { default: i18next } = await import("@/lib/i18n");
+  expect(mocks.send).toHaveBeenCalledTimes(sent);
+  expect(events()).toEqual(["resume_ack", "closed"]);
+  expect(notificationRequests().at(-1)).toMatchObject({ word: "abandoned" });
+  expect(mocks.toast).toHaveBeenCalledExactlyOnceWith(
+    i18next.t("aiVisibility.unconfirmed"),
+  );
+  expect(
+    mocks.add.mock.calls.filter(
+      ([, role, content, options]) =>
+        role === "assistant" && (content || options.metadata),
+    ),
+  ).toEqual([]);
+}
+const toolReply = (name = "list_chapters", input = {}) => ({
+  blocks: [
+    { type: "text", content: "途中" },
+    { type: "tool_use", id: "read", name, input },
+  ],
+  stopReason: "tool_use",
+});
+function duringTool(change: () => void | Promise<void>) {
+  mocks.send.mockResolvedValueOnce(toolReply());
+  const tool = mocks.tool.getMockImplementation()!;
+  mocks.tool.mockImplementationOnce(async (...args) => {
+    await change();
+    return tool(...args);
+  });
+}
+
+it.each([
+  "画面",
+  "DB",
+  "段階",
+  "記録外",
+  "保存中",
+  "定義除外",
+  "定義読込失敗",
+  "行読込失敗",
+])("初回の注入前に停止：%s", async (reason) => {
+  const { resume } = await setup();
+  let definitions = ["field"];
+  mocks.readIds.mockImplementation((sql: string) => {
+    if (sql.includes("codex_entries")) {
+      if (reason === "行読込失敗") throw new Error("行未確認");
+      return [target.id];
+    }
+    if (reason === "定義読込失敗") throw new Error("定義未確認");
+    return definitions;
+  });
+  const { beginEntryExclusion } =
+    await import("@/features/codex/entryExclusion");
+  const end = reason === "保存中" ? beginEntryExclusion("other") : undefined;
+  if (reason === "DB" || reason === "行読込失敗")
+    mocks.visible.mockResolvedValue(visible([]));
+  mocks.prepare.mockImplementation(async () => {
+    if (reason === "画面" || reason === "記録外") await changeMode();
+    if (reason === "段階") {
+      const { usePhaseStore } = await import("@/features/codex/phaseStore");
+      usePhaseStore.setState({ resolutionMode: "story" });
+    }
+    if (reason === "定義除外") definitions = [];
+    if (reason === "記録外" || reason === "保存中")
+      return {
+        ...preparedContext,
+        injectionExposure: { items: [], unrecorded: true },
+      };
+    return context("人物");
+  });
+  try {
+    await resume!();
+  } finally {
+    end?.();
+  }
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+  if (reason === "DB" || reason === "行読込失敗")
+    expect(mocks.prepare).toHaveBeenCalledOnce();
+});
+
+it.each([
+  "before_response",
+  "batch_resume",
+  "解除の要約",
+  "定義削除",
+  "組み立て中に追加",
+  "claim 時からある定義",
+])("次の親送信を止める：%s", async (reason) => {
+  if (reason === "batch_resume" || reason === "claim 時からある定義")
+    claimBatch(agentResumeBatch({ phase: "awaiting_response" }));
+  const { resume } = await setup();
+  let definitions = reason === "組み立て中に追加" ? [] : ["field"];
+  mocks.readIds.mockImplementation(() => definitions);
+  let summary = "解除文";
+  mocks.visible.mockImplementation(async (ids) => visible(ids, summary));
+  mocks.prepare.mockImplementation(async () => {
+    definitions = ["field"];
+    return context("人物");
+  });
+  duringTool(async () => {
+    if (reason === "解除の要約") summary = "変更";
+    else if (reason.endsWith("response") || reason === "batch_resume")
+      await changeMode();
+    else definitions = [];
+  });
+  await resume!();
+  expect(mocks.tool).toHaveBeenCalledOnce();
+  await expectStopped(1);
+  expect(injections()).toEqual([{ ...emptyCut, items: [item] }]);
+});
+
+it.each([false, true])(
+  "削除済みは一度だけ組み直す：古い画面 %s",
+  async (stale) => {
+    const { resume } = await setup();
+    let attempts = 0;
+    mocks.visible.mockResolvedValue(visible([]));
+    mocks.prepare.mockImplementation(async () =>
+      ++attempts <= (stale ? 2 : 1)
+        ? context("削除済み")
+        : context("新しい文", false),
+    );
+    await resume!();
+    expect(mocks.prepare).toHaveBeenCalledTimes(2);
+    expect(injections()).toEqual([emptyCut]);
+    if (stale) await expectStopped();
+    else {
+      expect(mocks.send).toHaveBeenCalledOnce();
+      expect(mocks.send.mock.calls[0]![0][0]).toEqual({
+        role: "system",
+        content: "新しい文",
+      });
+    }
+  },
+);
+
+it.each([true, false])(
+  "組み立て中に公開状態が変われば一度だけ取り直す：直前の公開 %s",
+  async (before) => {
+    const { resume } = await setup();
+    let shown = before;
+    mocks.visible.mockImplementation(async (ids) => visible(shown ? ids : []));
+    mocks.readIds.mockImplementation((sql: string) =>
+      sql.includes("codex_entries") ? [target.id] : [],
+    );
+    mocks.prepare.mockImplementation(async () => {
+      const first = mocks.prepare.mock.calls.length === 1;
+      shown = !before;
+      return context(first ? "途中" : "確定", first || shown);
+    });
+    await resume!();
+    expect(mocks.prepare).toHaveBeenCalledTimes(2);
+    expect(injections()).toEqual([{ ...emptyCut, items: shown ? [item] : [] }]);
+    expectDelivery(0, "確定");
+  },
+);
+
+it.each([false, true])(
+  "組み立て前後の要約が違えば一度だけ組み直す：再変化 %s",
+  async (unstable) => {
+    const { resume } = await setup();
+    let summary = "最初";
+    mocks.visible.mockImplementation(async (ids) =>
+      visible(ids, ` ${summary} `),
+    );
+    mocks.prepare.mockImplementation(async () => {
+      const value = context(summary);
+      if (summary === "最初" || unstable) summary += "変更";
+      return value;
+    });
+    await resume!();
+    expect(mocks.prepare).toHaveBeenCalledTimes(2);
+    expect(mocks.visible.mock.calls[0]).toEqual([
+      [target.id, "other"],
+      { projectId: "project", sceneId: "origin" },
+    ]);
+    if (unstable) {
+      await expectStopped();
+      expect(injections()).toEqual([emptyCut]);
+      mocks.prepare.mockResolvedValue(context(summary));
+      const { useAgentRunInterruptionStore } =
+        await import("./agentRunInterruptionStore");
+      const current = useAgentRunInterruptionStore.getState();
+      expect(current.byConversation.get(current.selection!.key)).toEqual(
+        status,
+      );
+      await current.resume(current.selection!, status);
+    }
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.send.mock.calls[0]![0][0].content).toBe(summary);
+  },
+);
+
+it("要約差による再試行の準備に失敗したら空の cut で中断する", async () => {
+  claimBatch(agentResumeBatch({ phase: "awaiting_response" }));
+  const { resume } = await setup();
+  mocks.visible.mockResolvedValueOnce(visible([target.id], "変更前"));
+  mocks.prepare
+    .mockResolvedValueOnce(context("人物"))
+    .mockRejectedValueOnce(new Error("再試行の読取り失敗"));
+  await resume!();
+  expect(mocks.prepare).toHaveBeenCalledTimes(2);
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+});
+
+it("Codex scope の latest で入っても照合は場面なしなら base", async () => {
+  const { resume, chat } = await setup();
+  chat.setState({ chatScope: "codex", scopeAnchorId: target.id });
+  claim = () => ({
+    ...claimed,
+    bundle: {
+      ...claimed.bundle,
+      turn: { ...claimed.bundle.turn, effectiveSceneId: null },
+    },
+  });
+  mocks.prepare.mockResolvedValue(context("latest"));
+  mocks.visible.mockResolvedValue(visible([]));
+  mocks.readIds.mockReturnValue([target.id]);
+  await resume!();
+  expect(mocks.visible).toHaveBeenCalledWith([target.id], {
+    projectId: "project",
+    sceneId: null,
+  });
+  await expectStopped();
+});
+
+it.each(["遅延", "拒否", "例外"])(
+  "空の cut の%sでも closed より先に一度だけ通知する",
+  async (mode) => {
+    const { resume } = await setup();
+    const wait = deferred<{ status: string }>();
+    mocks.prepare.mockImplementation(async () => {
+      await changeMode();
+      return context("人物");
+    });
+    mocks.cut.mockImplementationOnce(() => wait.promise);
+    const task = resume!();
+    await vi.waitFor(() => expect(mocks.cut).toHaveBeenCalledOnce());
+    expect(events()).toEqual(["resume_ack"]);
+    if (mode === "例外") wait.reject(new Error("IPC"));
+    else wait.resolve({ status: mode === "拒否" ? "unrecorded" : "recorded" });
+    await task;
+    await expectStopped();
+    expect(injections()).toEqual([emptyCut]);
+  },
+);
+
+it("本 cut 後、IPC 直前の印の変更では空の cut を足さない", async () => {
+  const { resume } = await setup();
+  mocks.prepare.mockResolvedValue(context("人物"));
+  mocks.send.mockImplementationOnce(async (...args) => {
+    await changeMode();
+    if (args[17]?.() === false) throw new Error("send-authority-lost");
+    return reply;
+  });
+  await resume!();
+  await expectStopped(1);
+  expect(injections()).toEqual([{ ...emptyCut, items: [item] }]);
+});
+
+it.each(["injection", "tool_result", "counters", "変更なし"])(
+  "保留なし：%s が未記録でも後続の cut と送信を続ける",
+  async (kind) => {
+    const { resume } = await setup();
+    mocks.prepare.mockResolvedValue(context("人物"));
+    mocks.cut.mockImplementation(async (cut) => ({
+      status: cut.kind === kind ? "unrecorded" : "recorded",
+    }));
+    duringTool(async () => {
+      const { useCodexStore } = await import("@/features/codex/codexStore");
+      useCodexStore.setState({
+        completionTargets: [
+          target,
+          { ...target, id: "other", name: "改名" },
+          { ...target, id: "追加" },
+        ],
+      });
+    });
+    await resume!();
+    expect(mocks.prepare).toHaveBeenCalledOnce();
+    expect(mocks.send).toHaveBeenCalledTimes(2);
+    expect(checkpointRequests().map(({ cut }) => cut.kind)).toEqual([
+      "injection",
+      "tool_result",
+      "counters",
+    ]);
+    expect(events()).toEqual(["resume_ack", "finalizing", "finalized"]);
+    expect(notificationRequests()[1]).toMatchObject({ word: "completed" });
+    expect(mocks.toast).not.toHaveBeenCalled();
+  },
+);
+
+const ask = {
+  id: "ask",
+  name: "ask_user",
+  input: { questions: [{ question: "質問" }] },
+};
+const research = {
+  id: "research",
+  name: "run_research",
+  input: { task: "調査" },
+};
+const update = {
+  id: "update",
+  name: "update_codex_entry",
+  input: { id: target.id, name: "変更後" },
+};
+function pending(...tools: AgentRunResumeBatch["turns"][number]["toolUses"]) {
+  const batch = agentResumeBatch();
+  batch.turns[0]!.toolUses.push(...tools);
+  claimBatch(batch);
+}
+async function waitForAnswer(approval = false, child = false) {
+  pending(approval ? update : ask, ...(child ? [research] : []));
+  const decision = deferred<{ kind: string }>();
+  mocks.approvalEnabled = approval;
+  const invoke = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command, request) =>
+    command === AGENT_APPROVAL_BEGIN_COMMAND
+      ? decision.promise
+      : invoke(command, request),
+  );
+  const { resume, chat, question } = await setup();
+  const task = resume!();
+  await vi.waitFor(() => {
+    expect(
+      approval
+        ? mocks.invoke.mock.calls.some(
+            ([cmd]) => cmd === AGENT_APPROVAL_BEGIN_COMMAND,
+          )
+        : !!chat.getState().pendingUserQuestion,
+    ).toBe(true);
+    expect(injections()).toHaveLength(1);
+  });
+  expect(mocks.prepare).toHaveBeenCalledOnce();
+  expect(mocks.send).not.toHaveBeenCalled();
+  return {
+    chat,
+    answer: () => {
+      if (approval) decision.resolve({ kind: "rejected" });
+      else
+        question.resolve({
+          toolCallId: ask.id,
+          name: ask.name,
+          content: { answers: ["答え"] },
+          summary: "回答",
+          tokensUsed: 1,
+        });
+      return task;
+    },
+  };
+}
+function expectDelivery(index: number, value: string, cache = true) {
+  const [msgs, , audit, , segments, , , tail] = mocks.send.mock.calls[index]!;
+  expect(msgs.filter((m: ChatMessage) => m.role === "system")).toEqual(
+    value ? [{ role: "system", content: value }] : [],
+  );
+  expect(segments).toEqual(cache && value ? [`固定:${value}`] : undefined);
+  expect(tail).toBe(cache && value ? `末尾:${value}` : undefined);
+  expect(audit.operationId).toBe(notificationRequests()[0]!.operationId);
+}
+
+it("再開の注入：保留中に非公開にした項目はどちらの通知にも載せない", async () => {
+  mocks.prepare.mockResolvedValueOnce(context("人物"));
+  const { answer } = await waitForAnswer();
+  await changeMode();
+  mocks.prepare.mockResolvedValueOnce(context("組み直し", false));
+  await answer();
+  expectDelivery(0, "組み直し");
+  expect(injections()).toEqual([emptyCut, emptyCut]);
+});
+
+it("再開の注入：組み直しが失敗したら空の通知だけで送信しない", async () => {
+  mocks.prepare.mockResolvedValueOnce(context("人物"));
+  const { answer } = await waitForAnswer();
+  mocks.prepare.mockRejectedValueOnce(new Error("準備失敗"));
+  await answer();
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+});
+
+it("再開の注入：保留前の未記録を組み直しに引き継がない", async () => {
+  mocks.prepare.mockResolvedValueOnce({
+    ...preparedContext,
+    injectionExposure: { items: [], unrecorded: true },
+  });
+  const { answer } = await waitForAnswer();
+  await answer();
+  expect(mocks.send).toHaveBeenCalledOnce();
+  expect(injections()).toEqual([emptyCut, emptyCut]);
+});
+
+it.each(["batch なし", "awaiting_response"])(
+  "再開の注入：保留なしなら最初の項目を記録する（%s）",
+  async (phase) => {
+    if (phase === "awaiting_response") claimBatch(agentResumeBatch({ phase }));
+    mocks.prepare.mockResolvedValue(context("人物"));
+    const { resume } = await setup();
+    await resume!();
+    expectDelivery(0, "人物");
+    expect(injections()).toEqual([{ ...emptyCut, items: [item] }]);
+  },
+);
+
+it("再開の注入：保留前に露出がなければ組み直しだけを通知する", async () => {
+  pending({ id: "read", name: "list_chapters", input: {} });
+  mocks.prepare
+    .mockResolvedValueOnce({ ...preparedContext, injectionExposure: undefined })
+    .mockResolvedValueOnce(context("人物"));
+  const { resume } = await setup();
+  await resume!();
+  expectDelivery(0, "人物");
+  expect(injections()).toEqual([{ ...emptyCut, items: [item] }]);
+});
+
+it("再開の注入：項目が同じでも組み直しの保存を確認してから親に送る", async () => {
+  mocks.prepare.mockResolvedValue(context("人物"));
+  const { answer } = await waitForAnswer();
+  const wait = deferred<{ status: string }>();
+  mocks.cut.mockImplementation(async (cut) =>
+    cut.kind === "injection" ? wait.promise : { status: "recorded" },
+  );
+  const task = answer();
+  await vi.waitFor(() => expect(injections()).toHaveLength(2));
+  expect(mocks.send).not.toHaveBeenCalled();
+  wait.resolve({ status: "recorded" });
+  await task;
+  expect(injections()[1]).toEqual({ ...emptyCut, items: [item] });
+  expectDelivery(0, "人物");
+});
+
+const changes = [
+  "Codex",
+  "メモ",
+  "付箋変更",
+  "付箋削除",
+  "付箋ピン解除",
+  "場面変更",
+  "場面削除",
+  "定義除外",
+  "DBだけ非公開",
+  "変更なし",
+];
+it.each(
+  changes.flatMap((change) =>
+    [false, true].map((approval) => ({ change, approval })),
+  ),
+)(
+  "保留後の組み直し：$change（承認=$approval）",
+  async ({ change, approval }) => {
+    const source = {
+      codex: true,
+      noteMode: "always",
+      sticky: "旧付箋",
+      pinned: true,
+      scene: "旧場面",
+      include: true,
+    };
+    const text = () =>
+      [
+        source.codex && "人物",
+        source.noteMode !== "hidden" && "メモ",
+        source.pinned && source.sticky,
+        source.scene,
+        source.include && "欄",
+      ]
+        .filter(Boolean)
+        .join("/");
+    mocks.prepare.mockImplementation(async () => context(text(), source.codex));
+    mocks.visible.mockImplementation(async (ids) =>
+      visible(source.codex ? ids : []),
+    );
+    mocks.readIds.mockImplementation((sql: string) =>
+      sql.includes("codex_entries")
+        ? [target.id]
+        : source.include
+          ? ["field"]
+          : [],
+    );
+    const { chat, answer } = await waitForAnswer(approval);
+    const input = {
+      inputPinnedEntryIds: ["pin"],
+      excludedAutoEntryIds: ["exclude"],
+      sessionStableCodexIds: ["stable"],
+      sessionStableContextInitialized: true,
+      includeBodies: true,
+      includeMapBoard: true,
+      mapBoardId: "map",
+    };
+    chat.setState(input);
+    switch (change) {
+      case "Codex":
+        await changeMode();
+        source.codex = false;
+        break;
+      case "DBだけ非公開":
+        source.codex = false;
+        break;
+      case "メモ":
+        source.noteMode = "hidden";
+        break;
+      case "付箋変更":
+        source.sticky = "新付箋";
+        break;
+      case "付箋削除":
+        source.sticky = "";
+        break;
+      case "付箋ピン解除":
+        source.pinned = false;
+        break;
+      case "場面変更":
+        source.scene = "新場面";
+        break;
+      case "場面削除":
+        source.scene = "";
+        break;
+      case "定義除外":
+        source.include = false;
+        break;
+    }
+    await answer();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expectDelivery(0, text());
+    expect(mocks.prepare).toHaveBeenCalledTimes(2);
+    expect(mocks.prepare.mock.calls[1]![0]).toMatchObject(input);
+    expect(injections()).toEqual([
+      emptyCut,
+      { ...emptyCut, items: source.codex ? [item] : [] },
+    ]);
+    expect(mocks.usage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: expect.objectContaining({
+          inputTokenDrift: expect.objectContaining({
+            contextPlanDigest: `digest:${text()}`,
+          }),
+        }),
+      }),
+    );
+  },
+);
+
+it("保留ありでも最初の注入の未記録は待ちを妨げず、組み直しの注入だけ確認する", async () => {
+  mocks.cut.mockResolvedValueOnce({ status: "unrecorded" });
+  const { answer } = await waitForAnswer();
+  await answer();
+  expect(injections()).toEqual([emptyCut, emptyCut]);
+  expect(mocks.send).toHaveBeenCalledOnce();
+  expect(events()).toEqual(["resume_ack", "finalizing", "finalized"]);
+  expect(notificationRequests()[1]).toMatchObject({ word: "completed" });
+  expect(mocks.toast).not.toHaveBeenCalled();
+});
+
+it.each(["plain", "cache", "空から追加", "空へ削除"])(
+  "組み直した system を次の親送信にも使う：%s",
+  async (delivery) => {
+    let value = delivery === "空から追加" ? "" : "以前";
+    const cache = delivery !== "plain";
+    mocks.prepare.mockImplementation(async () => ({
+      ...context(value, value === "以前"),
+      ...(!cache && { cacheSegments: undefined, volatileTail: undefined }),
+    }));
+    const { answer } = await waitForAnswer();
+    value = delivery === "空へ削除" ? "" : "最新";
+    mocks.send.mockResolvedValueOnce(
+      toolReply("get_codex_entry", { id: target.id }),
+    );
+    await answer();
+    expect(mocks.tool).toHaveBeenCalledOnce();
+    expect(mocks.send).toHaveBeenCalledTimes(2);
+    expectDelivery(0, value, cache);
+    expectDelivery(1, value, cache);
+    expect(mocks.prepare).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("組み直した後の二度目の待ちで非公開なら次の親は送らない", async () => {
+  mocks.prepare.mockResolvedValue(context("人物"));
+  const { answer } = await waitForAnswer();
+  duringTool(changeMode);
+  await answer();
+  await expectStopped(1);
+  expect(injections()).toHaveLength(2);
+});
+
+it("調査の照合で止まった後は同じ batch の次の道具も実行しない", async () => {
+  const { resume } = await setup();
+  mocks.prepare.mockResolvedValue(context("人物"));
+  mocks.send.mockImplementationOnce(async () => {
+    await changeMode();
+    return {
+      stopReason: "tool_use",
+      blocks: [
+        { type: "tool_use", ...research },
+        { type: "tool_use", id: "next", name: "list_chapters", input: {} },
+      ],
+    };
+  });
+  await resume!();
+  await expectStopped(1);
+  expect(mocks.tool).not.toHaveBeenCalled();
+});
+
+it.each(["非公開", "子だけ読み失敗"])(
+  "待ちの後の調査で停止を保持：%s",
+  async (reason) => {
+    mocks.prepare.mockResolvedValue(context("人物"));
+    const { answer } = await waitForAnswer(false, true);
+    if (reason === "非公開") await changeMode();
+    else mocks.visible.mockResolvedValueOnce(visible([]));
+    await answer();
+    await expectStopped();
+    expect(mocks.prepare).toHaveBeenCalledOnce();
+    expect(checkpointRequests().map(({ cut }) => cut)).toContainEqual(
+      expect.objectContaining({
+        kind: "tool_result",
+        toolUseId: research.id,
+        isError: true,
+      }),
+    );
+  },
+);
+
+it.each([
+  "組み立て例外",
+  "露出なし",
+  "unrecorded",
+  "IPC例外",
+  "時間切れ",
+  "照合不一致",
+  "遅延",
+])("組み直しの保存確認：%s", async (mode) => {
+  mocks.prepare.mockResolvedValue(context("最初"));
+  const { answer } = await waitForAnswer();
+  mocks.prepare.mockImplementation(async () => {
+    if (mode === "組み立て例外") throw new Error("準備失敗");
+    if (mode === "照合不一致") await changeMode();
+    if (mode === "露出なし")
+      return { ...preparedContext, injectionExposure: undefined };
+    return context("二つ目");
+  });
+  const wait = deferred<{ status: string }>();
+  mocks.cut.mockImplementation(async (cut) => {
+    if (cut.kind !== "injection") return { status: "recorded" };
+    if (mode === "IPC例外") throw new Error("IPC");
+    if (mode === "時間切れ" || mode === "遅延") return wait.promise;
+    return { status: mode === "unrecorded" ? mode : "recorded" };
+  });
+  const task = answer();
+  if (mode === "遅延") {
+    await vi.waitFor(() => expect(injections()).toHaveLength(2));
+    expect(mocks.send).not.toHaveBeenCalled();
+    wait.resolve({ status: "recorded" });
+    await task;
+    expectDelivery(0, "二つ目");
+    return;
+  }
+  await task;
+  await expectStopped();
+  const [first, ...rebuilt] = injections();
+  expect(first).toEqual(emptyCut);
+  expect(rebuilt.every((cut) => cut.items.length === 1)).toBe(true);
+});
+
+it("承認した更新と定義の改名・追加・除外済みの定義変更では送信を続ける", async () => {
+  mocks.approvalEnabled = true;
+  const { resume } = await setup();
+  const invoke = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (cmd, request) =>
+    cmd === AGENT_APPROVAL_BEGIN_COMMAND
+      ? {
+          kind: "approved",
+          interactionId: "approval",
+          grant: {
+            executionId: request.executionId,
+            chatMessageId: assistant.id,
+            capability: "cap",
+            mainOwnedProvenanceId: "origin",
+          },
+        }
+      : invoke(cmd, request),
+  );
+  mocks.prepare.mockResolvedValue(context("人物"));
+  const definitions = [
+    { id: "field", name: "欄", include: true },
+    { id: "other", name: "除外", include: false },
+  ];
+  mocks.readIds.mockImplementation(() =>
+    definitions.filter((d) => d.include).map((d) => d.id),
+  );
+  mocks.send.mockResolvedValueOnce(toolReply(update.name, update.input));
+  const tool = mocks.tool.getMockImplementation()!;
+  mocks.tool.mockImplementationOnce(async (...args) => {
+    const { useCodexStore } = await import("@/features/codex/codexStore");
+    useCodexStore.setState((state) => ({
+      completionTargets: state.completionTargets.map((row) => ({
+        ...row,
+        name: "変更後",
+      })),
+    }));
+    definitions.forEach((d) => (d.name += "変更"));
+    definitions.push({ id: "added", name: "追加", include: true });
+    return tool(...args);
+  });
+  await resume!();
+  expect(mocks.tool).toHaveBeenCalledOnce();
+  expect(mocks.send).toHaveBeenCalledTimes(2);
+  expect(events()).toEqual(["resume_ack", "finalizing", "finalized"]);
+});
 
 // ツール実行部は起動時に読まないので、再開の module を最初に読む時間（試験の待ちの 1 秒を
 // 超えうる）を、試験の前に済ませる。

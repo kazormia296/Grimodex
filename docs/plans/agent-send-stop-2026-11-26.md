@@ -72,7 +72,36 @@
 - 要約（`send_chat_message`）、Context Creator、抽出などの他の AI の処理は中断せず、今までどおり終わるのを待つ。
 - バックアップの復元、データの削除、監査の書き出し、新しい project の作成と削除、取り込みの完了の切替など、他の操作は今までどおり待つ（取り込み中は確認を出さない）。
 - 中断しても provider の側の生成と課金が止まる保証は無い（stream の停止と同じ）。
-- 実行済みの道具の結果は残る。
+- 実行済みの道具の結果は残る。作者の停止では、本文の無い回でも、作品への書込みの完了は会話の行に残る（下の節）。
 - renderer の IPC の同時実行は 4 本なので、他の長い mutation が 4 本走っている間は、中断の命令もどれかの終了を待つ。
 - 窓の終了の購読に失敗した異常な状態では、今までどおり `beforeunload` だけになり、生成中の応答は確認しない。
 - 出力も道具の実行も無いまま中断した agent は、利用者の発言だけが残る（応答の行は作らない。確認の文の「途中までの応答」は空）。
+
+## 精査の記録（2026-12-24）
+
+2026-12-24 の利用者の決定に従い、本文の無い作者停止で保存する範囲を、作品へ書き込む update_codex_entry、create_foreshadow、update_foreshadow、apply_ai_tree_plan、create_event、update_event、delete_event、stamp_scene_event、unstamp_scene_event、set_event_participants、add_event_relation、remove_event_relation の成功に広げる。保存先は既存の会話の応答行だけで、新しい列・表・送信先・IPC は無い。会話の画面で閲覧できる。次の AI への送信と要約には本文の無い行を含めない。MCP の `read_chat_history` は既定では本文の無い応答を返し、`tool_calls` を除く。`anchors_only` では返さない。
+
+停止前の完了は読み取り・失敗も含めて順に保ち、作者停止後は承認対象の成功だけを加える。出典の作成と予約は従来どおりで、それだけでは新規行の条件にしない。保存と再生成の置換は別に判定する。描画待ちの本文は作者ボタンの停止で同じ回の画面に反映し、保存にも入る。
+
+| 入口 | 保存する関数 | 入る条件 | 再試行と再入 | 中断の持ち主 | 停止の証拠 | 再起動後 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 送信の作者停止 | `chatTurnStoreActions` の `createAuthorStopToolRecords` で控え、通常は `persistAgentTurn`、記録中と中断例外は `finalizeStoppedAgentTurnAfterTransport` | 送信開始後の現在の回で `author_stop`、本文が無くても対象の成功あり | `createRetryableCompletedTurnPersistence` が同じ行の未完了分だけを再試行し、道具は再実行しない | 送信の `turnCoordinator` | `stopGeneration` の cause と `authorStopRequested`、保存完了と `release` | 会話の行のみ |
+| 送信の窓終了・切替・失敗 | 既存の停止保存、`settleAbandoned`、`finalizeAfterFailure` | 従来の権限と予約・本文の条件。停止後の完了を加えない | 従来の保存単位のまま。停止後の送信なし | 送信の `turnCoordinator` | cause・ボタンの印の有無、保存または終了処理と `release` | 既存の行のみ |
+| バッチでない再開の作者停止 | `chatAgentResumeStoreActions` の `createAuthorStopToolRecords`、`putRows` と `persistAgentTurn` | `canSaveAuthorStop()` と `isFinalizingWord`。対象の成功があれば予約・本文なしでも保存 | 再開の claim は一度。同じ行の未完了分だけを再試行 | 再開の `coordinator` | cause と `authorStopRequested`、保存完了と `release` | 会話の行のみ |
+| バッチ再開・行を保存しない終了理由 | バッチは `persistAgentTurn`、保存しないときは `closed` | `isFinalizingWord` と従来のバッチの記録。作者停止用の列は使わない | 既存の claim と保存再試行のみ | 再開の `coordinator` | cause・ボタンの印の有無、確定または `closed` と `release` | 従来のまま |
+| 承認の時間切れ・エラー・上限 | `persistApprovalTimedOutReply`、`finalizeAfterFailure`、既存の停止・完了保存 | 従来の終了理由と保存条件 | 既存の行単位の再試行のみ | 各回の制御と承認待ちの処理 | `stopReason` または終了理由、保存・終了処理と `release` | 従来のまま |
+| Mastra の回 | 既存の `persistAgentTurn` と停止保存 | `savesStoppedTools` は偽。既存の条件のみ | 既存の試行と保存再試行のみ | 送信の `turnCoordinator` と Mastra の試行 | cause と `authorStopRequested`、試行と回の `release` | 従来のまま |
+
+停止後は既存の `shouldAbort` で新しい送信・実行を止め、開始済みの完了だけを扱う。中断要求だけを終了とはしない。既存の静止処理が登録済みの保存の完了を待ち、失敗時は同じ回の保存を保持する。新しい待ち・タイマー・プロセス・ハンドルは作らず、再起動に引き継ぐ制御状態も増やさない。
+
+## 停止の行（2026-12-24 に決定）
+
+- 作者の停止で返事の文が 1 文字も無い回でも、作品への書込みが成功していれば、その完了を会話の行に残す。対象は作品への書込みの道具 12 種（update_codex_entry、create_foreshadow、update_foreshadow、apply_ai_tree_plan、create_event、update_event、delete_event、stamp_scene_event、unstamp_scene_event、set_event_participants、add_event_relation、remove_event_relation）。出典の 2 種（create_codex_entry、create_snippet）は今のまま残す。
+- 残す中身は返事の文がある時と同じ：道具の種類、AI が渡した内容の全文、結果の短い説明、使った量。同じ回で停止の前に完了した読み取りと失敗の記録も一緒に残す。本文も予約も無く、成功した書込みも無い回では、行を増やさない。本文も予約も無い新しい行では、成功した提案（propose_scene_body）と画面の操作（run_app_command、apply_layout_preset、propose_setting_change）の記録は保存にも画面にも残さず、失敗の記録と計画の更新（update_session_plan）の記録は今のとおり残す（本文のある行と予約のある行は、提案と画面の操作の記録も今のとおり残す）。この決まりは作者の停止の経路に限る。Mastra の経路とバッチ再開は保存の列を使わず、満了で行を残す経路は、行を残すかどうかの判定を変えていない。
+- 再生成で前の返事がある時も、前の返事は消さない。
+- 残すのは作者の停止だけ。窓の終了・作品や workspace の切替など、作者のボタン以外で止まった回では、描画の前の本文も、停止の後に完了した道具も、画面にも保存にも入れない（今のまま）。ただし、生成中に場面スコープを切り替えた停止は、引数なしの停止として作者の停止の扱いになるので、出典の予約がある回では、停止の後に成功した作品への書込みが、切替の前の会話の予約の行に入る経路がある（本文と切替の後の画面には及ばない）。
+- 会話の画面では、行に道具の記録（種類、内容、結果の短い説明、使った量）が出る。
+- 次の送信と要約で AI へ送る物は増えない。本文の無い行は、送信の履歴と要約の候補から外す。
+- 会話の履歴を読む外部の道具（MCP の read_chat_history）では、anchors_only を使わない既定の読み方で、この行は本文の無い応答として返る。道具の記録（tool_calls）は外部の出力から除く（今と同じ）。anchors_only の読み方では返らない（今と同じ）。
+- 会話を消したときの扱いは、今の会話の行と同じ。AI の利用の記録（監査）の扱いは今と同じで、会話を消しても残ることがある。
+- Mastra の回、承認の時間切れ・エラー・上限の停止は、今のまま。

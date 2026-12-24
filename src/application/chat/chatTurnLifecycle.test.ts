@@ -89,6 +89,16 @@ function eligibilityInput(baseUrl: string) {
 }
 
 describe("captureRouteIsEligible", () => {
+  it("関係の道を添えた送信は捕捉しない", () => {
+    const input = eligibilityInput("http://127.0.0.1:1234/v1");
+    expect(
+      lifecycle().captureRouteIsEligible({
+        ...input,
+        options: { relationPath: {} as never },
+      }),
+    ).toBe(false);
+  });
+
   it("accepts only 127.0.0.1 and [::1] IP literal endpoints", () => {
     const { captureRouteIsEligible } = lifecycle();
     for (const baseUrl of [
