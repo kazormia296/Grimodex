@@ -6,6 +6,27 @@ import { timeAxisKey } from "./timeAxisKey";
 const main = scopeDefaultAxes(MAIN_LINE_REFS);
 const axes = ["timeline", "worldline", "narrativeLayer"] as const;
 
+it.each([
+  [
+    "the main timeline",
+    { kind: "exact", ref: "timeline:main" },
+    { kind: "primary" },
+  ],
+  [
+    "an alternate timeline",
+    { kind: "exact", ref: "a:b/c" },
+    {
+      kind: "alternate",
+      key: "a%3Ab%2Fc:worldline%3Aprime:layer%3Amanuscript",
+    },
+  ],
+  ["an unspecified timeline", { kind: "any" }, null],
+  ["a control character", { kind: "exact", ref: "a\tb" }, null],
+  ["a lone surrogate", { kind: "exact", ref: "\ud800" }, null],
+] as const)("returns the expected axis for %s", (_, timeline, expected) => {
+  expect(timeAxisKey({ ...main, timeline })).toEqual(expected);
+});
+
 it("recognizes the three main line refs", () => {
   expect(timeAxisKey(main)).toEqual({ kind: "primary" });
 });

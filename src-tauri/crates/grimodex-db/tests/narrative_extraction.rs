@@ -1927,6 +1927,117 @@ fn approval_uses_the_first_evidence_scenes_anchor_before_the_provisional_day() {
 }
 
 #[test]
+fn apply_commit_records_event_fields_and_dependencies() -> anyhow::Result<()> {
+    let db = migrated_db();
+    db.with_conn(|conn| {
+        let markers: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM schema_data_migrations
+             WHERE migration_id = 'narrative-c2-canonical-freshness-v1'",
+            [],
+            |row| row.get(0),
+        )?;
+        if markers == 0 {
+            conn.execute(
+                "INSERT INTO schema_data_migrations (migration_id, contract_version, applied_at)
+                 VALUES ('narrative-c2-canonical-freshness-v1', 1, '2026-12-23T00:00:00.000Z')",
+                [],
+            )?;
+        }
+        let epochs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM narrative_semantic_epochs WHERE project_id = 'project-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        if epochs == 0 {
+            conn.execute(
+                "INSERT INTO narrative_semantic_epochs (id, project_id, epoch_number, reason, created_at)
+                 VALUES ('epoch-event-fields', 'project-1', 0, 'initial', '2026-12-23T00:00:00.000Z')",
+                [],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, type, name, version, created_at, updated_at)
+             VALUES ('person-1', 'project-1', 'character', 'Person', 0, 't', 't'),
+                    ('place-1', 'project-1', 'location', 'Port', 0, 't', 't'),
+                    ('place-2', 'project-1', 'location', 'Park', 0, 't', 't')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    insert_scene(&db, "scene-1", 0);
+    let events = [("event-a", "place-1"), ("event-b", "place-2")];
+    let payloads = events.map(|(id, place)| {
+        let mut event = event_create_payload(id, id, "scene-1", 0);
+        event["primaryCodexId"] = json!("person-1");
+        event["locationCodexId"] = json!(place);
+        event["startTime"] = json!(15);
+        event["endTime"] = json!(16);
+        event["startGranularity"] = json!("day");
+        event["endGranularity"] = json!("day");
+        event["precision"] = json!("exact");
+        event
+    });
+    let pairs = seed_approved_proposals(&db, "run-fields", "set-fields", &payloads);
+    let edge_count = |kind: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_dependency_edges
+                 WHERE consumer_kind = ?1 AND project_id = 'project-1'",
+                [kind],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+    };
+    // test_envelope は各 revision に一つの sourceBasis を持つ。
+    assert_eq!(edge_count("proposal-revision")?, payloads.len() as i64);
+
+    let ops = pairs
+        .into_iter()
+        .zip(payloads)
+        .map(|((p, r), op)| (p, r, op))
+        .collect();
+    let prepare = build_prepare(
+        "req-fields",
+        "digest-fields",
+        "set-fields",
+        "run-fields",
+        ops,
+    );
+    // sourceBasis と readSet は同じスナップショットを指すので、適用ごとに一辺。
+    let expected_edges = prepare.applications.len() as i64;
+    assert_eq!(prepare_and_apply(&db, prepare)["status"], "applied");
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, primary_codex_id, location_codex_id, start_time, end_time,
+                    start_granularity, end_granularity, precision
+             FROM events WHERE project_id = 'project-1' ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        for (id, place) in events {
+            let row = rows.next()?.expect("applied event");
+            assert_eq!(row.get::<_, String>("id")?, id);
+            assert_eq!(
+                row.get::<_, Option<String>>("primary_codex_id")?.as_deref(),
+                Some("person-1")
+            );
+            assert_eq!(
+                row.get::<_, Option<String>>("location_codex_id")?.as_deref(),
+                Some(place)
+            );
+            assert_eq!(row.get::<_, Option<i64>>("start_time")?, Some(15));
+            assert_eq!(row.get::<_, Option<i64>>("end_time")?, Some(16));
+            assert_eq!(row.get::<_, String>("start_granularity")?, "day");
+            assert_eq!(row.get::<_, String>("end_granularity")?, "day");
+            assert_eq!(row.get::<_, String>("precision")?, "exact");
+        }
+        assert!(rows.next()?.is_none());
+        Ok(())
+    })?;
+    assert_eq!(edge_count("application")?, expected_edges);
+    Ok(())
+}
+
+#[test]
 fn apply_commit_creates_three_events_atomically() {
     let db = migrated_db();
     insert_scene(&db, "scene-1", 3);

@@ -827,3 +827,93 @@ describe("監査の行の操作 ID", () => {
     expect(new Set(seen).size).toBe(2);
   });
 });
+
+describe("調べ役の監査", () => {
+  const pathId = "agent_research_subagent";
+
+  it("親の実行 ID は監査の相関だけに載せ、Agent の命令で送る", async () => {
+    const { sink, calls } = makeSink(undefined, { pathId });
+    const handle = await sink.begin(request(), { parentExecutionId: "parent" });
+    await sink.dispatched(handle);
+    await sink.complete(handle, COMPLETION);
+    expect(handle.auditContext.parentExecutionId).toBe("parent");
+    for (const event of calls.flatMap((call) => call.events)) {
+      expect(event).toMatchObject({
+        pathId,
+        operationId: "op-1",
+        parentExecutionId: "parent",
+      });
+    }
+    expect(JSON.stringify(calls[0].events[1].payload)).not.toContain(
+      "parentExecutionId",
+    );
+    expect(calls[1].events[0].payload.command).toBe("send_agent_message");
+    expect(
+      (await sink.begin(request())).auditContext.parentExecutionId,
+    ).toBeNull();
+  });
+
+  it.each([
+    [
+      "stopped",
+      "research sub-agent stopped by the user (before or during the send)",
+    ],
+    [
+      "user-stop",
+      "main agent turn stopped by the user before the send to Native: user-stop",
+    ],
+  ] as const)("取消しの理由を区別する: %s", async (reason, text) => {
+    const { sink, calls } = makeSink(
+      undefined,
+      reason === "stopped" ? { pathId } : {},
+    );
+    await sink.cancel(await begun(sink), { reason });
+    expect(calls.at(-1)?.events).toMatchObject([
+      { eventType: "execution.cancelled", payload: { reason: text } },
+    ]);
+  });
+
+  it("開始行の相関で新しい sink から結果不明の実行を閉じられる", async () => {
+    const { sink, calls, backend } = makeSink(undefined, { pathId });
+    await sink.dispatched(
+      await sink.begin(request(), { parentExecutionId: "parent" }),
+    );
+    const { expectedWorkspacePath, projectId, events } = calls[0];
+    const { operationId, executionId, parentExecutionId, timestamp } =
+      events[0];
+    const reopened = createMainAgentAuditSink({
+      backend,
+      expectedWorkspacePath,
+      projectId,
+      operationId,
+      pathId,
+      appVersion: "9.9.9",
+    });
+    await reopened.ambiguous(
+      {
+        operationId,
+        executionId,
+        startedAt: timestamp,
+        auditContext: {
+          expectedWorkspacePath,
+          projectId,
+          operationId,
+          executionId,
+          parentExecutionId,
+          pathId,
+        },
+      },
+      { cause: "unknown" },
+    );
+    expect(calls.slice(2).flatMap((call) => call.events)).toMatchObject([
+      {
+        operationId,
+        executionId,
+        parentExecutionId: "parent",
+        pathId,
+        eventType: "execution.failed",
+        payload: { remoteOutcome: "unknown" },
+      },
+    ]);
+  });
+});

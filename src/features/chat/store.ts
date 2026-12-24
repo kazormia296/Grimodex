@@ -2,6 +2,7 @@ import { create } from "zustand";
 import * as api from "./api";
 import {
   handleAiKeyDestinationChanged,
+  notifyAiSaveFailure,
   queueAiSettingsWriteback,
 } from "./aiSettingsWriteback";
 import { isD2aEgressDenied } from "@/lib/tauri";
@@ -41,6 +42,8 @@ import {
   reloadRegistryModelCaps,
   startRegistryModelCapsLoad,
 } from "./agent/registryModelCaps";
+
+export { notifyAiSaveFailure };
 
 export interface AiSettingsState {
   settings: AiSettings | null;
@@ -94,14 +97,14 @@ export interface AiSettingsState {
    */
   chatEndpointIdOverride: string | null;
 
-  loadSettings: () => Promise<void>;
+  loadSettings: () => Promise<void | "superseded">;
   saveSettings: (settings: AiSettings) => Promise<boolean>;
   /**
    * 「モデル情報の自動更新」の明示の切替。完全な設定の save では変わらず、この経路だけが変える。
    * 保存に成功したら、store の settings の項目も合わせる。
    */
   setModelInfoAutoUpdate: (enabled: boolean) => Promise<void>;
-  saveApiKey: (key: string) => Promise<void>;
+  saveApiKey: (key: string) => Promise<boolean>;
   deleteApiKey: () => Promise<void>;
   testConnection: () => Promise<void>;
   loadModels: (options?: { force?: boolean }) => Promise<void>;
@@ -132,6 +135,10 @@ let modelLoadRequestGeneration = 0;
 let settingsLoadGeneration = 0;
 let settingsWriteGeneration = 0;
 let settingsSaveTail: Promise<void> = Promise.resolve();
+
+export function getAiSettingsWriteGeneration(): number {
+  return settingsWriteGeneration;
+}
 
 /**
  * 進行中の AI 設定の保存が全部終わるまで待つ。main は API キーを「保存済みの
@@ -826,7 +833,7 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
       requestGeneration !== settingsLoadGeneration ||
       observedWriteGeneration !== settingsWriteGeneration
     ) {
-      return;
+      return "superseded" as const;
     }
     activateOllamaObservationEndpoint(
       normalizeOllamaEndpoint(settings.ollamaEndpoint),
@@ -991,7 +998,7 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
 
   saveApiKey: async (key: string) => {
     const { settings } = get();
-    if (!settings) return;
+    if (!settings) return notifyAiSaveFailure();
     const endpoint =
       settings.provider === "openai-compatible"
         ? resolveActiveOpenaiCompatibleEndpoint(settings)
@@ -1004,11 +1011,14 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
         endpoint?.baseUrl,
       );
     } catch (error) {
-      if (!handleAiKeyDestinationChanged(error)) throw error;
-      await get().loadSettings();
-      return;
+      if (!handleAiKeyDestinationChanged(error)) return notifyAiSaveFailure();
+      await get()
+        .loadSettings()
+        .catch(() => undefined);
+      return false;
     }
     set({ hasApiKey: true });
+    return true;
   },
 
   deleteApiKey: async () => {

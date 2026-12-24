@@ -55,7 +55,11 @@ beforeEach(() => {
   useKouetsuStore.setState({ scope: { type: "project" } });
 });
 
-function show(consistencyRuns: PostEffectRun[], open: UnifiedIssue[] = []) {
+function show(
+  consistencyRuns: PostEffectRun[],
+  open: UnifiedIssue[] = [],
+  impactRuns: PostEffectRun[] = [],
+) {
   const now = new Date().toISOString();
   render(
     <DashboardStage
@@ -64,8 +68,10 @@ function show(consistencyRuns: PostEffectRun[], open: UnifiedIssue[] = []) {
         consistency: now,
         intra_scene_consistency: now,
         typo_detection: now,
+        impact_review: now,
       }}
       consistencyRuns={consistencyRuns}
+      impactRuns={impactRuns}
     />,
   );
 }
@@ -95,6 +101,53 @@ function expectOk() {
     "再実行",
   );
 }
+
+describe("影響タイル", () => {
+  const done = { ...codex, effectType: "impact_review" };
+  const skipped = {
+    ...failed,
+    effectType: "impact_review",
+    errorMessage: "1/2",
+  };
+
+  it.each(["failed", "cancelled", "running"])(
+    "完了後の最新の実行が %s なら影響なしを示さない",
+    (status) => {
+      show([], [], [{ ...skipped, status }, done]);
+      expect(tile("影響レビュー").getByText("未実行")).toBeInTheDocument();
+      expect(tile("影響レビュー").queryByText("影響なし")).toBeNull();
+    },
+  );
+
+  it("最新の同じ秒に部分失敗が混じれば未実行を示す", () => {
+    show([], [], [done, { ...skipped, startedAt: done.startedAt }]);
+    expect(tile("影響レビュー").getByText("未実行")).toBeInTheDocument();
+  });
+
+  it("部分失敗の後に完了すれば影響なしを示す", () => {
+    show([], [], [{ ...done, startedAt: "2026-07-06 10:03:00" }, skipped]);
+    expect(tile("影響レビュー").getByText("影響なし")).toBeInTheDocument();
+  });
+
+  it("履歴が完了でも実行中は影響なしを示さない", () => {
+    show([], [], [done]);
+    act(() =>
+      usePostEffectRunStore.getState().begin({
+        runId: "impact-2",
+        projectId: "p1",
+        effectType: "impact_review",
+        scopeType: "project",
+        scopeTargetId: null,
+      }),
+    );
+    expect(tile("影響レビュー").getByText("未実行")).toBeInTheDocument();
+  });
+
+  it("対象外の場面があっても保存済みの指摘を数える", () => {
+    show([], [{ cat: "impact", sev: "high" } as UnifiedIssue], [skipped, done]);
+    expect(tile("影響レビュー").getByText("1")).toBeInTheDocument();
+  });
+});
 
 describe("整合性タイル", () => {
   it("完了後の実行が失敗したときは未実行を示す", () => {

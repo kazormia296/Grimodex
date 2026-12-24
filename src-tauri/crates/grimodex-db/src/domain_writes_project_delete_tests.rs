@@ -82,6 +82,32 @@ fn seed_delete_rows(db: &Database, target: &str) -> Result<()> {
                 semantic_epoch_id)
                SELECT id || '-run', id, 'test', '{}', '{}', 'digest', 'completed', 'now', id || '-epoch'
                  FROM projects WHERE id IN ('remove', 'keep');
+             INSERT INTO narrative_extraction_tasks
+               (id, run_id, task_kind, status, input_json, created_at)
+               SELECT project_id || '-task', id, 'chronicle.resolve-participants@1', 'completed', '{}', 'now'
+                 FROM narrative_extraction_runs;
+             INSERT INTO narrative_extraction_attempts
+               (id, task_id, attempt_number, status, started_at)
+               SELECT id || '-attempt', id, 1, 'completed', 'now' FROM narrative_extraction_tasks;
+             INSERT INTO narrative_extraction_artifacts
+               (id, run_id, task_id, attempt_id, artifact_kind, payload_json, created_at)
+               SELECT id || '-record', run_id, id, id || '-attempt', 'codex.context-record@1',
+                      json_object('taskId', id, 'calls', json_array()), 'now'
+                 FROM narrative_extraction_tasks;
+             INSERT INTO narrative_codex_context_texts
+               (project_id, run_id, task_id, call_ordinal, item_ordinal, field_name, extraction_kind,
+                text_kind, codex_entry_id, field_text, field_digest, created_at)
+               SELECT project_id, id, project_id || '-task', 0, 0, 'name', 'chronicle',
+                      'codex-setting', 'entry', project_id, 'digest', 'now'
+                 FROM narrative_extraction_runs;
+             INSERT INTO narrative_codex_context_clear_marks
+               (project_id, scope_kind, scope_id, clear_seq, cleared_at)
+               SELECT project_id, 'entry', 'other', 1, 'now' FROM narrative_extraction_runs;
+             CREATE TRIGGER require_context_cleanup BEFORE DELETE ON narrative_extraction_tasks
+               WHEN EXISTS (SELECT 1 FROM narrative_codex_context_texts WHERE task_id = OLD.id)
+                 OR EXISTS (SELECT 1 FROM narrative_codex_context_clear_marks WHERE project_id =
+                    (SELECT project_id FROM narrative_extraction_runs WHERE id = OLD.run_id))
+               BEGIN SELECT RAISE(ABORT, 'context must be cleared before task deletion'); END;
              INSERT INTO narrative_change_cursors
                (project_id, consumer_id, acknowledged_through_sequence, updated_at,
                 semantic_epoch_id, reserved_through_sequence, active_run_id)
@@ -160,6 +186,11 @@ fn fixture_rows(db: &Database, prefix: &str) -> Result<Vec<Vec<serde_json::Map<S
         ("projects", "id"),
         ("narrative_semantic_epochs", "project_id"),
         ("narrative_extraction_runs", "id"),
+        ("narrative_extraction_tasks", "id"),
+        ("narrative_extraction_attempts", "id"),
+        ("narrative_extraction_artifacts", "id"),
+        ("narrative_codex_context_texts", "project_id"),
+        ("narrative_codex_context_clear_marks", "project_id"),
         ("narrative_change_cursors", "project_id"),
         ("narrative_proposal_sets", "id"),
         ("narrative_proposals", "id"),

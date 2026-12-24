@@ -1,6 +1,7 @@
 import { Extension, type RawCommands } from "@tiptap/core";
 import { Plugin, PluginKey, type Transaction } from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
+import { phaseCopyPlugin } from "./phaseBodyCopy";
 
 export interface FindReplaceStorage {
   query: string;
@@ -274,6 +275,11 @@ export const FindReplaceExtension = Extension.create<
         ({ editor, dispatch, tr }) => {
           const storage = editor.storage.findReplace as FindReplaceStorage;
           if (storage.matches.length === 0) return false;
+          const ask = phaseCopyPlugin.getState(editor.state);
+          if (ask) {
+            if (dispatch) ask();
+            return false;
+          }
           const match = storage.matches[storage.currentIndex];
           if (dispatch) {
             if (replacement) {
@@ -313,6 +319,11 @@ export const FindReplaceExtension = Extension.create<
         ({ editor, dispatch, tr }) => {
           const storage = editor.storage.findReplace as FindReplaceStorage;
           if (storage.matches.length === 0) return false;
+          const ask = phaseCopyPlugin.getState(editor.state);
+          if (ask) {
+            if (dispatch) ask();
+            return false;
+          }
           // Replace from end to start so positions don't shift
           const sorted = [...storage.matches].sort((a, b) => b.from - a.from);
           for (const match of sorted) {

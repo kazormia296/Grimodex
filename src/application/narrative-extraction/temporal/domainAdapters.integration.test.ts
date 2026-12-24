@@ -28,6 +28,8 @@ describe("Temporal Domain adapters", () => {
       projectId: "project-1",
       eventId,
       narrativeEventId: eventId,
+      linkedSceneIds: ["scene-1"],
+      dateOrigin: "authored" as const,
       ordinal: String(index),
       version: 1,
       updatedAt: "2026-08-10T01:02:03.000Z",

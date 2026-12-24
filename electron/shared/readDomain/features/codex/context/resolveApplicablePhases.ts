@@ -56,6 +56,8 @@ export function findEffectiveOverridePhase(
 export interface PhaseEditState {
   /** Phase that owns a new edit, even when the displayed value is inherited. */
   targetPhase: CodexEntryPhase | null;
+  summarySource: CodexEntryPhase | null;
+  contentSource: CodexEntryPhase | null;
   summary: string | null;
   content: string;
 }
@@ -65,14 +67,20 @@ export function resolvePhaseEditState(
   resolution: ApplicablePhaseResolution,
   base: { summary: string | null; content: string },
 ): PhaseEditState {
+  const summarySource = findEffectiveOverridePhase(
+    resolution,
+    "summaryOverride",
+  );
+  const contentSource = findEffectiveOverridePhase(
+    resolution,
+    "contentOverride",
+  );
   return {
     targetPhase: resolution.applicablePhases.at(-1) ?? null,
-    summary:
-      findEffectiveOverridePhase(resolution, "summaryOverride")
-        ?.summaryOverride ?? base.summary,
-    content:
-      findEffectiveOverridePhase(resolution, "contentOverride")
-        ?.contentOverride ?? base.content,
+    summarySource,
+    contentSource,
+    summary: summarySource?.summaryOverride ?? base.summary,
+    content: contentSource?.contentOverride ?? base.content,
   };
 }
 

@@ -404,6 +404,9 @@ it("Native は削除した露出項目のゴミ箱の可視性を再開判定に
       },
     });
     if (result.kind === "ok") {
+      // この fixture は削除の記録（entry.delete）を書かないので、ゴミ箱の行が
+      // あっても記録の無い項目のまま残る。
+      expect(result.missingWithoutRecord).toEqual(new Set([id]));
       expect(judgeResume(saved, result.now)).toEqual(
         kind === "strip" ? { kind, toolCallIds: [suffix] } : { kind },
       );

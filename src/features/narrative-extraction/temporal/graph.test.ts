@@ -169,6 +169,22 @@ describe("buildTemporalConstraintGraph", () => {
     expect(Object.isFrozen(result.graph.nodes[0]?.subject)).toBe(true);
   });
 
+  it("rejects a malformed timeline reference", async () => {
+    const result = await buildTemporalConstraintGraph(
+      input({
+        timeline: {
+          kind: "bogus",
+        } as unknown as TemporalConstraintGraphBuildInput["timeline"],
+      }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.diagnostics.map(({ code }) => code)).toContain(
+        "TEMPORAL_GRAPH_INVALID_TIMELINE",
+      );
+    }
+  });
+
   it("rejects duplicate ids, dangling refs, and graph/node timeline mismatches", async () => {
     const result = await buildTemporalConstraintGraph(
       input({

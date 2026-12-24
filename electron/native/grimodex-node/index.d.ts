@@ -881,6 +881,7 @@ export declare class Backend {
    * target Run's unavailable reason).
    */
   nir1EntityRelationRevisionRestore(payload: any, callerIdentity?: string | undefined | null): Promise<string>
+  chronicleTemporalInputsRead(payload: any, callerIdentity?: string | undefined | null): Promise<string>
   /**
    * Read the Native-owned A1 scene Scope binding and registry from the
    * workspace selected at IPC arrival. The renderer supplies identity only;

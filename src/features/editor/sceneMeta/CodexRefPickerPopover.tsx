@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import type { RefObject } from "react";
 import { Check, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
+import { debugLog, errorDetail } from "@/lib/debugLog";
 import { cn } from "@/lib/utils";
 import { AnchoredPopoverShell } from "./AnchoredPopoverShell";
 
@@ -18,7 +21,7 @@ interface CodexRefPickerPopoverProps {
   searchPlaceholder: string;
   entries: CodexRefEntry[];
   value: string | null;
-  onSelect: (id: string | null) => void;
+  onSelect: (id: string | null) => Promise<void>;
   /** 行頭ドットの色（人物 / 場所のタイプ色）。 */
   dotColor: string;
 }
@@ -58,7 +61,12 @@ export function CodexRefPickerPopover({
     : entries;
 
   const pick = (id: string | null) => {
-    onSelect(id);
+    void onSelect(id).catch((error: unknown) => {
+      debugLog.error("CodexRefPicker", "select failed", errorDetail(error));
+      if (!notifyIfWorkspaceQuarantined(error)) {
+        toast.error(t("mobileWorkspace.scenes.actionFailed"));
+      }
+    });
     onClose();
   };
 

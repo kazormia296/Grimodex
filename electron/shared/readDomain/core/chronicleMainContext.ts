@@ -24,26 +24,9 @@ import { SharedLoader } from "./sharedLoader.js";
 
 /**
  * The ports of the chronicle read tools for Electron main (Mastra migration
- * MP-4b PR-7a, DR-MP4-37). Nothing calls this yet (flag L is closed); it is the
- * Main-side counterpart of the renderer's `chronicleReadContext.ts`, and
- * `readCore.mainAdapter.test.ts` and the real-addon spec run the core over it.
- *
- * One call builds the context of ONE turn: the tree state and the reading order
- * are the turn's inputs (`readChronicleReadInputs`, one tree select, read when
- * the turn starts and then held), and the events, the scene-event bridges and the
- * Codex names are loaded on first use and kept by a cache instance made here.
- * Nothing in this module is module-level state (no registry, no module
- * singleton): two turns that run at once cannot see each other's cache, reading
- * order or project (`chronicleMainContext.test.ts` runs them against each other).
- *
- * The cache lives as long as the context, i.e. the turn, unless `clear()` is
- * called (wiring it to each send is 4c-1's). The renderer's cache is dropped for
- * every batch, so a change made in the middle of a turn (an event's title, say)
- * reaches the renderer's next batch and not this context: a difference that is
- * not decided here and is held for Q5 (DR-MP4-37). It is not claimed equal and
- * the equivalence tests leave it out. (The event's `secret` no longer decides
- * what the AI may read, CSR/1; a hidden Codex entry is judged per call by the
- * port `listHiddenCodexIds`, which is not cached.)
+ * MP-4b PR-7a, DR-MP4-37). Each context has its own tree and visibility inputs.
+ * Within a turn, only the events, scene-event bridges and Codex names are
+ * shared until `clear()`. A Codex visibility decision is never cached.
  *
  * The events are read with every column and with `revealSceneId` checked (a row
  * that lost it is an error, never an event with no disclosure scene).
@@ -56,7 +39,7 @@ import { SharedLoader } from "./sharedLoader.js";
 export interface MainChronicleReadContextArgs {
   /** `createCoreReadDb(checkedClient)`. */
   readonly db: CoreReadDb;
-  /** The turn's inputs: from `readChronicleReadInputs`, at the start of the turn. */
+  /** This call's inputs from `readChronicleReadInputs`. */
   readonly turn: ChronicleReadInputs;
   readonly countTokens: (text: string) => number;
   readonly getUiLanguage: () => CoreUiLanguage;
@@ -70,17 +53,10 @@ export interface MainChronicleReadContext {
 
 export function createMainChronicleReadContext(
   args: MainChronicleReadContextArgs,
+  cache = createMainChronicleReadCache(args.db),
 ): MainChronicleReadContext {
   const { db, turn } = args;
-  const events = new SharedLoader((projectId) =>
-    readEventsFailClosed(db, projectId),
-  );
-  const sceneEvents = new SharedLoader((projectId) =>
-    readSceneEventsForProject(db, projectId),
-  );
-  const codexNames = new SharedLoader((projectId) =>
-    readCodexNames(db, projectId),
-  );
+  const { events, sceneEvents, codexNames } = cache;
   const treeState = turnTreeState(turn);
   const visibilityPorts = createMainCodexVisibilityPorts({
     db,
@@ -115,7 +91,6 @@ export function createMainChronicleReadContext(
           visibilityPorts,
           visibilityRequest(projectId, ids),
         ),
-      // The turn's reading order, whatever nodes are passed (they are the turn's).
       getReadingOrder: () => turn.inputs.readingOrder,
       listParticipants: (projectId, eventIds) =>
         readEventParticipantsForProject(db, projectId, eventIds),
@@ -123,8 +98,23 @@ export function createMainChronicleReadContext(
       getCalendar: (projectId) => readProjectCalendar(db, projectId),
     },
   };
+  return { ctx, clear: cache.clear };
+}
+
+export function createMainChronicleReadCache(db: CoreReadDb) {
+  const events = new SharedLoader((projectId) =>
+    readEventsFailClosed(db, projectId),
+  );
+  const sceneEvents = new SharedLoader((projectId) =>
+    readSceneEventsForProject(db, projectId),
+  );
+  const codexNames = new SharedLoader((projectId) =>
+    readCodexNames(db, projectId),
+  );
   return {
-    ctx,
+    events,
+    sceneEvents,
+    codexNames,
     clear: () => {
       events.clear();
       sceneEvents.clear();
@@ -150,7 +140,7 @@ function turnTreeState(turn: ChronicleReadInputs): CoreTreeState {
 export interface MainChronicleSearchContextArgs {
   /** `createCoreReadDb(checkedClient)`. */
   readonly db: CoreReadDb;
-  /** The turn's inputs: from `readChronicleReadInputs`, at the start of the turn. */
+  /** This call's inputs from `readChronicleReadInputs`. */
   readonly turn: ChronicleReadInputs;
   readonly countTokens: (text: string) => number;
   /** Main's typed read (`createMainTypedReads(...)`): only the dense read of the events index is used. */

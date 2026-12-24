@@ -355,6 +355,11 @@ export async function readResumeCurrent(
           assertShape(injectedDefinitionIds.size <= MAX_BASIS_ITEMS);
         }
       }
+      let basisSize = current.size;
+      for (const id of injectedDefinitionIds) {
+        if (!current.has(`codex_detail_definition:${id}`)) basisSize++;
+      }
+      assertShape(basisSize <= MAX_BASIS_ITEMS);
     }
     const trashedHiddenEntryIds = new Set<string>();
     const missingWithoutRecord = new Set(

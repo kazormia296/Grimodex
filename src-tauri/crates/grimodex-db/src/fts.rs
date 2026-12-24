@@ -43,7 +43,8 @@ impl Database {
     /// `scope`: "all" | "scenes" | "scenes_live" | "codex" | "snippets" | "chat" | "chat_history"
     /// "scenes_live" は "scenes" と同じ検索で、`archived_at` が付いた場面だけを SQL の
     /// WHERE で除く（`LIMIT` の前に効くので、archived が rank の上位でも live の上位
-    /// `limit` 件が返る）。core の `search_scenes` だけが使う。"scenes" と "all" は
+    /// `limit` 件が返る）。core の `search_scenes` と、renderer の意味検索と組み合わせる
+    /// 全文検索（`fetchSparseSceneIds`）が使う。"scenes" と "all" は
     /// archived の場面も返したまま（他の呼び手の結果を変えない）。"all" に
     /// "scenes_live" は含めない。行単位（場面自身の `archived_at` だけを見る。祖先の
     /// folder は見ない）。不明な scope は error でなく空の list（従来どおり）。

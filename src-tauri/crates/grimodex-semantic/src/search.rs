@@ -242,7 +242,8 @@ pub fn load_scene_chunks_from_db(
 }
 
 /// 指定 project_id 配下で、現行 model/dim/chunker_version に一致する chunks を持つ
-/// scene_id 一覧を返す。`run_search` がスコープ未指定時に走査対象を決めるのに使う。
+/// scene_id 一覧を返す。保管中の場面は含めない（索引と cache に残る chunk は読まれない）。
+/// `run_search` がスコープ未指定時に走査対象を決めるのに使う。
 pub fn list_indexed_scene_ids(
     db: &Database,
     project_id: &str,
@@ -256,6 +257,7 @@ pub fn list_indexed_scene_ids(
              FROM scene_chunks sc
              JOIN tree_nodes tn ON sc.scene_id = tn.id
              WHERE tn.project_id = ?
+               AND tn.archived_at IS NULL
                AND sc.model_id = ?
                AND sc.embedding_dim = ?
                AND sc.chunker_version = ?",
@@ -745,6 +747,42 @@ mod tests {
         assert!((hits[0].score - 1.0).abs() < 1e-5);
         // s2 は直交なので 0.0
         assert!(hits[1].score.abs() < 1e-5);
+    }
+
+    #[test]
+    fn search_skips_archived_scenes_with_indexed_or_cached_chunks() {
+        let db = mem_db();
+        let cache = SearchCache::new();
+        seed_two_scenes_with_known_vectors(&db);
+        let query = unit_vec(4, 0);
+        let search = || {
+            run_search(
+                &db,
+                &cache,
+                &query,
+                "p1",
+                None,
+                5,
+                false,
+                MODEL_ID,
+                4,
+                CHUNKER_VERSION,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.scene_id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(search(), ["s1", "s2"]);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET archived_at = datetime('now') WHERE id = 's1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(search(), ["s2"]);
     }
 
     #[test]

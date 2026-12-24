@@ -114,6 +114,13 @@ function entries(backend, workspace) {
           identity,
         ),
       ),
+    chronicle_temporal_inputs_read: (identity) =>
+      backend.chronicleTemporalInputsRead(
+        ...withIdentity(
+          [workspaceRequest(workspace, { projectId: "no-project" })],
+          identity,
+        ),
+      ),
     narrative_scene_scope_read: (identity) =>
       backend.narrativeSceneScopeRead(
         ...withIdentity(
@@ -180,6 +187,7 @@ const COMMANDS = [
   "nir1_entity_relation_approved_codex_filter",
   "nir1_entity_relation_revision_read_current",
   "nir1_entity_relation_revision_restore",
+  "chronicle_temporal_inputs_read",
   "narrative_scene_scope_read",
   "narrative_scene_scope_update",
   "narrative_scene_scope_registry_update",
@@ -302,6 +310,79 @@ test("restricted: the registered identity of the active workspace is admitted", 
       JSON.parse(await rig.call.nir1_evidence_qualify(rig.wire)).reason,
       "cancelled",
     );
+  } finally {
+    await rig.close();
+  }
+});
+
+test("制限中は登録された作業場の年表の入力だけを読める", async () => {
+  const rig = await restrictedRig("chronicle");
+  try {
+    const projectId = "default-project";
+    const sceneId = "scene";
+    const created = JSON.parse(
+      await rig.backend.treeNodeCreate({
+        requestId: "create",
+        sessionId: "session",
+        eventUid: "event",
+        origin: "human",
+        authorityRoute: "human-direct",
+        caller: "manual-wrapper",
+        controls: [
+          "runtime-policy",
+          "actor-context",
+          "typed-writer",
+          "occ",
+          "change-event",
+          "change-feed",
+        ],
+        provenance: null,
+        writesAuthorityProtectedField: false,
+        originalTransactionId: null,
+        undoJournalId: null,
+        id: sceneId,
+        projectId,
+        parentId: null,
+        nodeType: "scene",
+        title: "Scene",
+        sortOrder: "a0",
+      }),
+    );
+    const request = workspaceRequest(rig.workspace, { projectId });
+    const scope = JSON.parse(
+      await rig.backend.narrativeSceneScopeRead(
+        { ...request, sceneId },
+        rig.wire,
+      ),
+    );
+    const read = (args) =>
+      rig.backend.chronicleTemporalInputsRead(args, rig.wire);
+    assert.deepEqual(JSON.parse(await read(request)), {
+      projectId,
+      calendar: null,
+      events: [],
+      scenes: [
+        {
+          sceneId,
+          storyTimeOrder: null,
+          queryIdentity: scope.binding.queryIdentity,
+          chronicleStartTime: null,
+          chronicleStartMinute: null,
+          chronicleStartGranularity: "none",
+          chronicleEndTime: null,
+          chronicleEndMinute: null,
+          chronicleEndGranularity: "none",
+          chroniclePrecision: "exact",
+          version: created.version,
+          updatedAt: created.updatedAt,
+        },
+      ],
+    });
+    await assert.rejects(
+      read({ ...request, expectedWorkspacePath: rig.root }),
+      /NEX_CHRONICLE_WORKSPACE_AUTHORITY_CHANGED/,
+    );
+    await assert.rejects(read({ ...request, sceneId }), /unknown field/);
   } finally {
     await rig.close();
   }

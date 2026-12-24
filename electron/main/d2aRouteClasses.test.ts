@@ -332,6 +332,7 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     "agent_run_interrupted_content",
     "agent_run_close_after_preserve",
     "agent_run_resume",
+    "chronicle_temporal_inputs_read",
   ])("%s を internal だけに登録する", (command) => {
     const ledgers = d2aRouteLedgersForTest();
     expect(ledgers.internal).toContain(command);

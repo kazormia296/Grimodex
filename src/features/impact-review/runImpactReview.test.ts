@@ -62,6 +62,7 @@ const sourceRevision = {
 
 const built = {
   snapshot: snap,
+  includedDetailNames: new Set(["年齢"]),
   projectId: "p1",
   entryType: "character",
   entryName: snap.name,

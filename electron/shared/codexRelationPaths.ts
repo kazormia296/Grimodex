@@ -142,13 +142,36 @@ export function findRelationPaths(
   const distances = distancesToEnd(incoming, endId);
   if (!distances.has(startId)) return result;
 
+  type Candidates = { reachable: RelationPathHop[]; tooFar: string[] };
+  const byRemaining: Map<string, Candidates>[] = [];
   let expansions = 0;
   for (let length = 1; length <= maxHops; length++) {
     let mayBeLonger = false;
     // 各段の次の候補だけを保持し、訪問集合の挿入順を現在の項目列として使う。
     const visited = new Set([startId]);
     const hops: RelationPathHop[] = [];
-    const stack = [outgoing.get(startId)!.values()];
+
+    function candidatesFrom(id: string) {
+      const remaining = length - hops.length - 1;
+      const cache = (byRemaining[remaining] ??= new Map<string, Candidates>());
+      let candidates = cache.get(id);
+      if (!candidates) {
+        candidates = { reachable: [], tooFar: [] };
+        for (const hop of outgoing.get(id)!) {
+          const distance = distances.get(hop.toId);
+          if (distance === undefined) continue;
+          if (distance <= remaining) candidates.reachable.push(hop);
+          else candidates.tooFar.push(hop.toId);
+        }
+        cache.set(id, candidates);
+      }
+      // 距離は共通だが、既訪問かどうかはここまでの道ごとに異なる。
+      if (!mayBeLonger && candidates.tooFar.some((toId) => !visited.has(toId)))
+        mayBeLonger = true;
+      return candidates.reachable.values();
+    }
+
+    const stack = [candidatesFrom(startId)];
     while (stack.length) {
       const next = stack[stack.length - 1].next();
       if (next.done) {
@@ -163,15 +186,7 @@ export function findRelationPaths(
       const remaining = length - hops.length - 1;
       if (toId === endId) {
         if (remaining !== 0) continue;
-      } else {
-        if (visited.has(toId)) continue;
-        const distance = distances.get(toId);
-        if (distance === undefined) continue;
-        if (distance > remaining) {
-          mayBeLonger = true;
-          continue;
-        }
-      }
+      } else if (visited.has(toId)) continue;
 
       if (expansions === maxExpansions)
         return { ...result, expansionLimitReached: true };
@@ -183,7 +198,7 @@ export function findRelationPaths(
       } else {
         visited.add(toId);
         hops.push(hop);
-        stack.push(outgoing.get(toId)!.values());
+        stack.push(candidatesFrom(toId));
       }
     }
     if (!mayBeLonger) break;

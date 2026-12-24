@@ -213,13 +213,40 @@ export async function resolveUnderRoot(
   let canonical: string;
   try {
     canonical = await realpath(joined);
-  } catch {
-    throw new Error(`failed to resolve ${joined}`);
+  } catch (error) {
+    // realpath の ENOENT だけでは、登録先の切断やリンク先の不在も含む。
+    if (
+      errorCode(error) === "ENOENT" &&
+      (await isAbsentUnderRoot(canonicalRoot, joined))
+    ) {
+      throw new Error("ENOENT: failed to resolve external path", {
+        cause: error,
+      });
+    }
+    throw new Error(`failed to resolve ${joined}`, { cause: error });
   }
   if (!isPathInside(canonical, canonicalRoot)) {
     throw new Error(`path escapes mount root: ${relPath}`);
   }
   return canonical;
+}
+
+async function isAbsentUnderRoot(
+  root: string,
+  joined: string,
+): Promise<boolean> {
+  let current = root;
+  let entry = await lstat(root).catch(() => null);
+  for (const part of path.relative(root, joined).split(path.sep)) {
+    if (!entry?.isDirectory()) return false;
+    current = path.join(current, part);
+    try {
+      entry = await lstat(current);
+    } catch (error) {
+      return errorCode(error) === "ENOENT";
+    }
+  }
+  return false;
 }
 
 /** UTF-8 テキスト読込（32 MiB 上限 + CRLF→LF）。Rust `read_text_file`。 */

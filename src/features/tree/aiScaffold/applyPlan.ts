@@ -30,6 +30,13 @@ import {
 import { assignNodePlacements } from "./placement";
 import type { AiTreePlan, ApplyContext, ApplyResult } from "./types";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
+import {
+  capturePlacementScope,
+  pendingPlacementRefresh,
+  runTreePlacement,
+  setPlacementRefresh,
+  TreePlacementRefused,
+} from "@/application/tree/treePlacement";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 import {
@@ -153,14 +160,21 @@ async function applyAndRecord(
   initialCommand: InitialCommand,
 ): Promise<ApplyResult> {
   // 先行する再生も木の変更枠を使う。枠の外で待ち、履歴登録まで次の再生を止める。
-  const release = await acquireHistoryReplayHold();
-  try {
-    return await runTreeTopologyMutation(() =>
-      applyAiTreePlanWithAuthority(plan, ctx, initialCommand),
-    );
-  } finally {
-    release();
-  }
+  const current = capturePlacementScope();
+  return runTreePlacement("plan", async () => {
+    const release = await acquireHistoryReplayHold();
+    try {
+      if (!current()) throw new TreePlacementRefused();
+      return await runTreeTopologyMutation(async () => {
+        const refresh = pendingPlacementRefresh();
+        if (refresh) await refresh();
+        if (!current()) throw new TreePlacementRefused();
+        return applyAiTreePlanWithAuthority(plan, ctx, initialCommand);
+      });
+    } finally {
+      release();
+    }
+  });
 }
 
 function validateCurrentTree(
@@ -309,7 +323,12 @@ async function applyAiTreePlanWithAuthority(
   const resyncTree = async () => {
     try {
       await useTreeStore.getState().reloadTreeOrThrow(ctx.projectId);
+      setPlacementRefresh();
     } catch (e) {
+      const { projectId } = ctx;
+      setPlacementRefresh(() =>
+        useTreeStore.getState().reloadTreeOrThrow(projectId),
+      );
       console.error(
         "[aiTree] reload after apply failed; change is committed and undoable",
         e,
@@ -500,6 +519,12 @@ async function applyAiTreePlanWithAuthority(
             pendingInitialTreePlanAttempts.release(initialRequest);
           }
         }
+        if (
+          redo &&
+          rootCause(error).includes("AI_TREE_PLAN_PLACEMENT_CONFLICT:")
+        ) {
+          throw new TreePlacementRefused();
+        }
         throw error;
       }
       await resyncTree();
@@ -574,6 +599,9 @@ async function applyAiTreePlanWithAuthority(
           undoRequests.release(undoRequest);
         }
         const message = rootCause(error);
+        if (message.includes("AI_TREE_PLAN_PLACEMENT_CONFLICT:")) {
+          throw new TreePlacementRefused();
+        }
         if (message.includes(UNDO_CONTENT_ADDED)) {
           throw refuseUndoForAddedContent(message);
         }

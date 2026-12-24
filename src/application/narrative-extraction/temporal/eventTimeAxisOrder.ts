@@ -26,7 +26,7 @@ type Order =
         | ["borrowed-time-axis", "provisional-date"];
     };
 
-function borrowedAxis(event: EventStart, scenes: Scenes) {
+export function borrowedAxis(event: EventStart, scenes: Scenes) {
   let key: string | null = null;
   for (const id of event.linkedSceneIds) {
     const identity = scenes.get(id);
@@ -39,7 +39,10 @@ function borrowedAxis(event: EventStart, scenes: Scenes) {
   return key;
 }
 
-function startSpan(event: EventStart, calendar: ChronicleCalendar | null) {
+function startSpan(
+  event: ChronicleDateInput,
+  calendar: ChronicleCalendar | null,
+) {
   if (event.startTime === null || !hasChronicleDate(event)) return null;
   const day = Math.floor(event.startTime);
   // Calendar periods must not fall back to the stored day.
@@ -55,6 +58,23 @@ function startSpan(event: EventStart, calendar: ChronicleCalendar | null) {
   }
 }
 
+export function compareStartDates(
+  left: ChronicleDateInput,
+  right: ChronicleDateInput,
+  calendar: ChronicleCalendar | null,
+): Order["kind"] {
+  const a = startSpan(left, calendar);
+  const b = startSpan(right, calendar);
+  if (!a || !b) return "undetermined";
+  if (a.end <= b.start) return "before";
+  if (b.end <= a.start) return "after";
+  if (left.startGranularity === "time" && right.startGranularity === "time")
+    return "same-instant";
+  if (left.startGranularity === "day" && right.startGranularity === "day")
+    return "same-day";
+  return "undetermined";
+}
+
 export function eventTimeAxisOrder(
   left: EventStart,
   right: EventStart,
@@ -64,21 +84,8 @@ export function eventTimeAxisOrder(
   const unknown: Order = { kind: "undetermined", marks: [] };
   const axis = borrowedAxis(left, scenes);
   if (!axis || axis !== borrowedAxis(right, scenes)) return unknown;
-  const a = startSpan(left, calendar);
-  const b = startSpan(right, calendar);
-  if (!a || !b) return unknown;
-
-  let kind: Order["kind"];
-  if (a.end <= b.start) kind = "before";
-  else if (b.end <= a.start) kind = "after";
-  else if (
-    left.startGranularity === "time" &&
-    right.startGranularity === "time"
-  )
-    kind = "same-instant";
-  else if (left.startGranularity === "day" && right.startGranularity === "day")
-    kind = "same-day";
-  else return unknown;
+  const kind = compareStartDates(left, right, calendar);
+  if (kind === "undetermined") return unknown;
 
   return {
     kind,

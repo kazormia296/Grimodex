@@ -63,6 +63,31 @@ export function redactRestrictedPhases(
   };
 }
 
+export function impactDiffSnapshots(
+  baseline: CodexSnapshot | null,
+  snapshot: CodexSnapshot,
+  restrictedPhaseIds: ReadonlySet<string>,
+  includedDetailNames: ReadonlySet<string>,
+) {
+  const included = ({ name }: { name: string }) =>
+    includedDetailNames?.has(name);
+  const select = (source: CodexSnapshot): CodexSnapshot => {
+    const visible = redactRestrictedPhases(source, restrictedPhaseIds);
+    return {
+      ...visible,
+      details: visible.details.filter(included),
+      phases: visible.phases?.map((phase) => ({
+        ...phase,
+        details: phase.details.filter(included),
+      })),
+    };
+  };
+  return {
+    safeBaseline: baseline && select(baseline),
+    safeSnapshot: select(snapshot),
+  };
+}
+
 export function evaluateImpactGate(input: {
   contextMode: string | undefined;
   currentHasRestrictedPhases: boolean;

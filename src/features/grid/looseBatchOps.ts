@@ -1,4 +1,5 @@
 import { useTreeStore } from "@/features/tree/treeStore";
+import { moveScenesToChapter } from "./bulkSceneOps";
 
 /**
  * Move all loose scenes into an existing chapter.
@@ -7,10 +8,7 @@ export async function consolidateLooseIntoChapter(
   looseSceneIds: string[],
   targetChapterId: string,
 ): Promise<void> {
-  const { moveNode } = useTreeStore.getState();
-  for (const sceneId of looseSceneIds) {
-    await moveNode(sceneId, targetChapterId, undefined);
-  }
+  await moveScenesToChapter(looseSceneIds, targetChapterId);
 }
 
 /**
@@ -22,7 +20,7 @@ export async function convertLooseToChapter(
   looseSceneIds: string[],
   chapterTitle?: string,
 ): Promise<string | null> {
-  const { createNode, moveNode, nodes } = useTreeStore.getState();
+  const { createNode, nodes } = useTreeStore.getState();
 
   // Auto-number: count existing folders under this container
   const existingFolders = nodes.filter(
@@ -37,9 +35,7 @@ export async function convertLooseToChapter(
   });
   if (!newNode) return null;
 
-  for (const sceneId of looseSceneIds) {
-    await moveNode(sceneId, newNode.id, undefined);
-  }
+  await moveScenesToChapter(looseSceneIds, newNode.id);
 
   return newNode.id;
 }

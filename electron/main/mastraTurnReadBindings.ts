@@ -1,15 +1,15 @@
-import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
+import {
+  M4_READ_TOOL_NAMES,
+  type M4ReadToolName,
+} from "../shared/agentReadToolDefinitions.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { MastraAgentTurnStartRequest } from "../shared/mastraAgentTurnWire.js";
 import type { CoreTokenizer } from "../shared/mastraRead/tokenizer.js";
-import type {
-  CoreCodexEntryContext,
-  CoreReadContext,
-  CoreTreeState,
-} from "../shared/mastraRead/ports.js";
+import type { CoreCodexEntryContext } from "../shared/mastraRead/ports.js";
 import { createCoreReadDb } from "../shared/readDomain/core/readDb.js";
 import { createDbSceneBodyReader } from "../shared/readDomain/core/sceneBody.js";
 import {
+  createMainChronicleReadCache,
   createMainChronicleReadContext,
   createMainChronicleSearchContext,
 } from "../shared/readDomain/core/chronicleMainContext.js";
@@ -56,7 +56,7 @@ interface TurnReadContext {
   readonly tokenizer: CoreTokenizer;
 }
 
-async function readTurnContext({
+function createTurnReader({
   backend,
   identity,
   hooks,
@@ -67,18 +67,21 @@ async function readTurnContext({
   const db = createCoreReadDb(
     createMainReadDb({ backend, identity, ...hooks }),
   );
-  const turnInputs = await readChronicleReadInputs(db, {
-    projectId,
-    currentSceneId,
-  });
   const countTokens = (text: string): number => tokenizer.countTokens(text);
-  const codexEntry = createMainCodexEntryContext({
-    db,
-    inputs: turnInputs.inputs,
-    countTokens,
-    extractPlainText,
-  });
-  return { db, turnInputs, countTokens, codexEntry };
+  async function readContext() {
+    const turn = await readChronicleReadInputs(db, {
+      projectId,
+      currentSceneId,
+    });
+    const codexEntry = createMainCodexEntryContext({
+      db,
+      inputs: turn.inputs,
+      countTokens,
+      extractPlainText,
+    });
+    return { turn, codexEntry };
+  }
+  return { db, countTokens, readContext };
 }
 
 export async function canResolveCodexEntry(
@@ -86,7 +89,7 @@ export async function canResolveCodexEntry(
   id: string,
   turnEntry?: CoreCodexEntryContext,
 ) {
-  const { codexEntry } = await readTurnContext(options);
+  const { codexEntry } = await createTurnReader(options).readContext();
   for (const ctx of [codexEntry, turnEntry]) {
     if (!ctx) continue;
     const { projectId, activeSceneId } = ctx.getTreeState();
@@ -115,58 +118,55 @@ export async function createTurnReadBindings(
   const { backend, identity, hooks, request, toolDefinitions, resultTokenCap } =
     options;
   const definitions = new Map(toolDefinitions.map((tool) => [tool.name, tool]));
-  const { db, turnInputs, countTokens, codexEntry } =
-    await readTurnContext(options);
+  const { db, countTokens, readContext } = createTurnReader(options);
+  // 更新前の二重照合にだけ開始時の記録を残す。
+  const { codexEntry: turnEntry } = await readContext();
   const native = createMainTypedReads({ backend, identity, ...hooks });
-  const treeState: CoreTreeState = {
-    projectId: turnInputs.inputs.projectId,
-    nodes: turnInputs.nodes,
-    activeSceneId: turnInputs.inputs.currentSceneId,
-  };
-  const readContext: CoreReadContext = {
-    getDb: () => db,
-    getTreeState: () => treeState,
-    body: createDbSceneBodyReader(() => db),
-    native,
-    countTokens,
-  };
-  const chronicle = createMainChronicleReadContext({
-    db,
-    turn: turnInputs,
-    countTokens,
-    getUiLanguage: () => request.loop.language,
-  });
-  const executors: Readonly<Record<M4ReadToolName, CoreReadExecutor>> = {
-    ...createReadExecutors(readContext),
-    ...createCodexReadExecutors(
-      createMainCodexReadContext({
-        db,
-        inputs: turnInputs.inputs,
-        countTokens,
+  const body = createDbSceneBodyReader(() => db);
+  const cache = createMainChronicleReadCache(db);
+
+  async function readExecutor(name: M4ReadToolName) {
+    // 並行する呼出しの途中で、別の呼出しの木や Phase 判定に切り替わらないようにする。
+    const { turn, codexEntry } = await readContext();
+    const { ctx } = createMainChronicleReadContext(
+      { db, turn, countTokens, getUiLanguage: () => request.loop.language },
+      cache,
+    );
+    const executors: Readonly<Record<M4ReadToolName, CoreReadExecutor>> = {
+      ...createReadExecutors({
+        getDb: () => db,
+        getTreeState: ctx.getTreeState,
+        body,
         native,
-      }),
-    ),
-    ...createCodexEntryExecutors(codexEntry),
-    ...createChronicleReadExecutors({ ...chronicle.ctx, resultTokenCap }),
-    ...createChronicleSearchExecutors(
-      createMainChronicleSearchContext({
-        db,
-        turn: turnInputs,
         countTokens,
-        native,
       }),
-    ),
-  };
+      ...createCodexReadExecutors(
+        createMainCodexReadContext({
+          db,
+          inputs: turn.inputs,
+          countTokens,
+          native,
+        }),
+      ),
+      ...createCodexEntryExecutors(codexEntry),
+      ...createChronicleReadExecutors({ ...ctx, resultTokenCap }),
+      ...createChronicleSearchExecutors(
+        createMainChronicleSearchContext({ db, turn, countTokens, native }),
+      ),
+    };
+    return executors[name];
+  }
+
   const bindings = request.tools.map((name): MastraAgentToolBinding => {
     const definition = definitions.get(name);
-    const execute = executors[name];
-    if (!definition || !execute)
+    if (!definition || !M4_READ_TOOL_NAMES.includes(name))
       throw new Error("MASTRA_AGENT_READ_TOOL_UNAVAILABLE");
     return {
       name,
       description: definition.description,
       readOnly: true,
       async execute(args, context) {
+        const execute = await readExecutor(name);
         if (
           name === "get_codex_entry" &&
           typeof args === "object" &&
@@ -210,8 +210,8 @@ export async function createTurnReadBindings(
   return {
     bindings,
     codexEntry: request.tools.includes("get_codex_entry")
-      ? codexEntry
+      ? turnEntry
       : undefined,
-    clear: chronicle.clear,
+    clear: cache.clear,
   };
 }

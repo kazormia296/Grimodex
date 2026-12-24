@@ -11,6 +11,8 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "codex_state_changes",
   "narrative_apply_commits",
   "narrative_apply_operations",
+  "narrative_codex_context_texts",
+  "narrative_codex_context_clear_marks",
   "narrative_commit_journals",
   "narrative_consumer_freshness",
   "narrative_extraction_artifacts",

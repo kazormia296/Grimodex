@@ -3,12 +3,15 @@ import {
   codexTypes,
   codexDetailDefinitions,
   codexEntries,
+  codexEntryPhases,
   codexDetailValues,
   codexTags,
   codexEntryTags,
 } from "@/db/schema";
 import { eq, and, inArray } from "drizzle-orm";
 import { createCodexEntry } from "@/features/codex/api";
+import { copiedImportContextMode } from "@/features/codex/copiedContextSettings";
+import { waitEntryStageWrites } from "@/features/codex/phaseApi";
 import { createDefinition, upsertValue } from "@/features/codex/detailApi";
 import { createCodexType, updateCodexType } from "@/features/codex/typeApi";
 import { createCodexTag, setEntryTags } from "@/features/codex/tagApi";
@@ -184,6 +187,28 @@ export async function seedCodexTypesFromProject(
           eq(codexEntries.type, typeSlug),
         ),
       );
+    // 段階の書込みが終わってから、その項目の段階を読む。
+    for (const sourceEntry of sourceEntries) {
+      await waitEntryStageWrites(sourceEntry.id);
+    }
+
+    const phases = await selectInChunks(
+      sourceEntries.map((entry) => entry.id),
+      (chunk) =>
+        db
+          .select({
+            entryId: codexEntryPhases.entryId,
+            contextModeOverride: codexEntryPhases.contextModeOverride,
+          })
+          .from(codexEntryPhases)
+          .where(inArray(codexEntryPhases.entryId, chunk)),
+    );
+    const phasesByEntry = new Map<string, typeof phases>();
+    for (const phase of phases) {
+      const group = phasesByEntry.get(phase.entryId) ?? [];
+      group.push(phase);
+      phasesByEntry.set(phase.entryId, group);
+    }
 
     for (const entry of sortEntriesForInsert(sourceEntries)) {
       const newEntryId = crypto.randomUUID();
@@ -205,7 +230,10 @@ export async function seedCodexTypesFromProject(
           content: entry.content,
           icon: entry.icon,
           tagsCache: entry.tagsCache,
-          contextMode: entry.contextMode,
+          contextMode: copiedImportContextMode(
+            entry,
+            phasesByEntry.get(entry.id) ?? [],
+          ),
           childrenBudget: entry.childrenBudget,
           sourceChatMessageId: null,
           notes: entry.notes,

@@ -3,6 +3,7 @@ import { isChatAuthorityMutationBlocked } from "./chatScopeStoreActions";
 import {
   setChatNavigationBlocker,
   setChatSceneTransitionBlocker,
+  setChatTreeMoveBlocker,
 } from "@/lib/chatNavigationGuard";
 import { registerSceneAuthorityCommitSink } from "@/application/tree/sceneAuthorityRegistry";
 import {
@@ -28,6 +29,7 @@ export function installChatNavigationBlockers(input: {
       hasPendingCompletedTurnPersistence: input.hasPendingPersistence(),
     });
   });
+  setChatTreeMoveBlocker(() => input.hasPendingPersistence());
   setChatSceneTransitionBlocker(() => {
     const state = input.getState();
     const activeTurnSurface = input.activeTurnSurface();

@@ -24,10 +24,11 @@ describe("moveScenesToChapter", () => {
 
     await moveScenesToChapter(["s1", "s2", "s3"], "ch-target");
 
-    expect(moveNode).toHaveBeenCalledTimes(3);
-    expect(moveNode).toHaveBeenNthCalledWith(1, "s1", "ch-target", undefined);
-    expect(moveNode).toHaveBeenNthCalledWith(2, "s2", "ch-target", undefined);
-    expect(moveNode).toHaveBeenNthCalledWith(3, "s3", "ch-target", undefined);
+    expect(moveNode).toHaveBeenCalledExactlyOnceWith(
+      ["s1", "s2", "s3"],
+      "ch-target",
+      undefined,
+    );
   });
 
   it("空配列を渡した場合は何もしない", async () => {
@@ -41,14 +42,7 @@ describe("moveScenesToChapter", () => {
     expect(moveNode).not.toHaveBeenCalled();
   });
 
-  // 全 moveNode を同じ同期 tick で一括 issue することを gate する
-  // (逐次 await 実装は 1 回目しか同期発行せず、残りは前の promise 完了待ちになる)。
-  // 加えて issue の相対順 (s1, s2, s3) も assert する。
-  // NOTE: moveNode は deferred mock なので、各 moveNode が get().nodes 越しに
-  // 前の楽観配置を読む semantics は gate しない (発行の同期性と順序のみ)。
-  // CRITICAL: 呼び出しと assertion の間に await を一切挟まないこと。挟むと逐次実装が
-  // 進んでしまい discriminate しなくなる (両実装で silently pass する)。
-  it("全 moveNode を同じ同期 tick で一括発行し相対順 (s1, s2, s3) を保つ", async () => {
+  it("選択全体を同期的に渡し、完了まで待つ", async () => {
     const releasers: Array<() => void> = [];
     const moveNode = vi.fn(
       () =>
@@ -63,11 +57,15 @@ describe("moveScenesToChapter", () => {
     // 返り値の promise を await せず捕捉する。
     const pending = moveScenesToChapter(["s1", "s2", "s3"], "ch-target");
 
-    // ここで一切 await しないまま同期 assert する。
-    expect(moveNode).toHaveBeenCalledTimes(3);
-    expect(moveNode).toHaveBeenNthCalledWith(1, "s1", "ch-target", undefined);
-    expect(moveNode).toHaveBeenNthCalledWith(2, "s2", "ch-target", undefined);
-    expect(moveNode).toHaveBeenNthCalledWith(3, "s3", "ch-target", undefined);
+    expect(moveNode).toHaveBeenCalledExactlyOnceWith(
+      ["s1", "s2", "s3"],
+      "ch-target",
+      undefined,
+    );
+    const done = vi.fn();
+    void pending.then(done);
+    await Promise.resolve();
+    expect(done).not.toHaveBeenCalled();
 
     // deferred resolver を全て release してから返り値を await する
     // (unhandled rejection / 宙ぶらりんの pending promise を避ける)。

@@ -23,7 +23,7 @@ import {
   currentHasRestrictedPhases,
   effectiveRestrictedPhaseIds,
   evaluateImpactGate,
-  redactRestrictedPhases,
+  impactDiffSnapshots,
   type ImpactGateReason,
 } from "./impactGate";
 
@@ -56,7 +56,7 @@ export function deriveImpactPending(input: {
   baseline: CodexSnapshot | null;
   built: Pick<
     CodexSnapshotResult,
-    "snapshot" | "contextMode" | "hasRestrictedPhases"
+    "snapshot" | "contextMode" | "hasRestrictedPhases" | "includedDetailNames"
   >;
 }): ImpactPending {
   const { baseline, built } = input;
@@ -77,10 +77,13 @@ export function deriveImpactPending(input: {
   // run はこの集合の Phase（証明の無い削除・非公開だった Phase など）を baseline・現在の
   // 両方から除いて差分を取り、そのまま候補絞りへ進む。同じ件数を数える。
   const effective = effectiveRestrictedPhaseIds(baseline, snapshot);
-  const changes = computeCodexDiff(
-    redactRestrictedPhases(baseline, effective),
-    redactRestrictedPhases(snapshot, effective),
+  const { safeBaseline, safeSnapshot } = impactDiffSnapshots(
+    baseline,
+    snapshot,
+    effective,
+    built.includedDetailNames,
   );
+  const changes = computeCodexDiff(safeBaseline, safeSnapshot);
   return changes.length === 0
     ? IMPACT_PENDING_NONE
     : { state: "pending", changeCount: changes.length };

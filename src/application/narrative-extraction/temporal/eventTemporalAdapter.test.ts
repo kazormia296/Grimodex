@@ -1,7 +1,41 @@
 import { describe, expect, it } from "vitest";
 import { adaptEventTemporalRows } from "./eventTemporalAdapter";
 
+const mainEvent = {
+  linkedSceneIds: ["scene-1"],
+  dateOrigin: "authored",
+} as const;
+
 describe("adaptEventTemporalRows", () => {
+  it("places event nodes on the supplied timeline", async () => {
+    const timeline = { kind: "alternate", key: "route-a" } as const;
+    const result = await adaptEventTemporalRows({
+      projectId: "project-1",
+      calendar: null,
+      timeline,
+      rows: [
+        {
+          projectId: "project-1",
+          eventId: "event-a",
+          narrativeEventId: "ne:event-a",
+          ordinal: "a0",
+          linkedSceneIds: ["scene-a"],
+          dateOrigin: "authored",
+          version: 1,
+          updatedAt: "2026-08-10T01:02:03.000Z",
+          startTime: null,
+          startMinute: null,
+          startGranularity: "none",
+          endTime: null,
+          endMinute: null,
+          endGranularity: "none",
+          precision: "exact",
+        },
+      ],
+    });
+    expect(result.nodes[0]?.timeline).toEqual(timeline);
+  });
+
   it("maps Event endpoints and duration while ignoring ordinal", async () => {
     const result = await adaptEventTemporalRows({
       projectId: "project-1",
@@ -15,6 +49,7 @@ describe("adaptEventTemporalRows", () => {
           projectId: "project-1",
           eventId: "event-1",
           narrativeEventId: "ne:event-1",
+          ...mainEvent,
           ordinal: "zzzz",
           version: 4,
           updatedAt: "2026-08-10T01:02:03.000Z",
@@ -116,6 +151,7 @@ describe("adaptEventTemporalRows", () => {
           projectId: "project-1",
           eventId: "event-1",
           narrativeEventId: "ne:event-1",
+          ...mainEvent,
           ordinal: "a0",
           version: 1,
           updatedAt: "2026-08-10T01:02:03.000Z",
@@ -145,6 +181,7 @@ describe("adaptEventTemporalRows", () => {
           projectId: "project-1",
           eventId: "event-1",
           narrativeEventId: "ne:event-1",
+          ...mainEvent,
           ordinal: "a0",
           version: 0,
           updatedAt: "2026-08-10T01:02:03.000Z",
@@ -176,6 +213,7 @@ describe("adaptEventTemporalRows", () => {
           projectId: "project-1",
           eventId: "event-1",
           narrativeEventId: "ne:event-1",
+          ...mainEvent,
           ordinal: "a0",
           version: 1.5,
           updatedAt: "",

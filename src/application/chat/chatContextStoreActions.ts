@@ -329,7 +329,10 @@ export function createChatContextStoreActions(
         publicWebSearchPath || !effectiveAgentMode ? "chat" : "agent";
       const input: ChatContextPreparationInput = {
         requestId: crypto.randomUUID(),
-        ...(seed?.relationPath && { relationPath: seed.relationPath }),
+        ...(seed?.relationPath && {
+          relationPath: seed.relationPath,
+          pathSend: seed.pathSend,
+        }),
         purpose,
         privacy: publicWebSearchPath ? "public-web" : "private",
         projectId,

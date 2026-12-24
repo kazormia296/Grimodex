@@ -1026,7 +1026,8 @@
         "narrative.extraction-task",
         "narrative.extraction-attempt",
         "narrative.extraction-artifact",
-        "narrative.stage-provenance"
+        "narrative.stage-provenance",
+        "narrative.codex-context-text"
       ],
       "scope": "project",
       "requiredIdentities": ["projectId"],
@@ -3433,7 +3434,7 @@
           "module": "electron/native/grimodex-node/src/lib.rs"
         }
       ],
-      "writerIds": ["codex.entry","codex.relation","codex.phase","codex.detail"],
+      "writerIds": ["codex.entry","codex.relation","codex.phase","codex.detail","narrative.codex-context-clear-mark"],
       "scope": "project",
       "requiredIdentities": ["projectId","requestId","sessionId","transactionId"],
       "canonical": { "origin": "renderer", "opType": "codex.delete" }

@@ -552,6 +552,18 @@ export function waitForAuthorityBlockingLifecycleIdle(
   });
 }
 
+export function isOnlyNarrativeSnapshotPending(): boolean {
+  const reasons = [
+    ...activeLeases.values(),
+    ...pendingLeasePreparations.values(),
+  ];
+  return (
+    !rendererTeardownStarted &&
+    reasons.length > 0 &&
+    reasons.every((reason) => reason === "narrative-snapshot")
+  );
+}
+
 /**
  * Wait until a newly-observed external mutation can be admitted.
  *
@@ -561,6 +573,7 @@ export function waitForAuthorityBlockingLifecycleIdle(
  */
 export function waitForQuiescenceMutationAdmission(
   signal?: AbortSignal,
+  options?: { narrativeOnly: boolean },
 ): Promise<boolean> {
   if (signal?.aborted || rendererTeardownStarted) {
     return Promise.resolve(false);
@@ -581,6 +594,8 @@ export function waitForQuiescenceMutationAdmission(
         finish(false);
       } else if (canScheduleQuiescenceMutation()) {
         finish(true);
+      } else if (options?.narrativeOnly && !isOnlyNarrativeSnapshotPending()) {
+        finish(false);
       }
     };
 

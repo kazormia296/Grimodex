@@ -45,14 +45,7 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
   });
 
   it("AI 露出のセクションが Override fields より前に登場する", () => {
-    render(
-      <PhaseDialog
-        entryId="entry-1"
-        phase={null}
-        onClose={() => {}}
-        resolveCurrentContent={() => "{}"}
-      />,
-    );
+    render(<PhaseDialog entryId="entry-1" phase={null} onClose={() => {}} />);
 
     const aiSection = screen.getByTestId("phase-dialog-ai-exposure");
     const overrideSection = screen.getByTestId("phase-dialog-overrides");
@@ -64,14 +57,7 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
   });
 
   it("AI 露出は select として独立表示される（チェックボックスの裏ではない）", () => {
-    render(
-      <PhaseDialog
-        entryId="entry-1"
-        phase={null}
-        onClose={() => {}}
-        resolveCurrentContent={() => "{}"}
-      />,
-    );
+    render(<PhaseDialog entryId="entry-1" phase={null} onClose={() => {}} />);
     const select = screen.getByTestId(
       "phase-dialog-ai-exposure-select",
     ) as HTMLSelectElement;
@@ -81,14 +67,7 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
   });
 
   it("AI 露出 select の初期値は 'デフォルト維持' (空文字)", () => {
-    render(
-      <PhaseDialog
-        entryId="entry-1"
-        phase={null}
-        onClose={() => {}}
-        resolveCurrentContent={() => "{}"}
-      />,
-    );
+    render(<PhaseDialog entryId="entry-1" phase={null} onClose={() => {}} />);
     const select = screen.getByTestId(
       "phase-dialog-ai-exposure-select",
     ) as HTMLSelectElement;
@@ -96,14 +75,7 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
   });
 
   it("AI 露出だけ変更 → contextModeOverride のみで submit 可能", async () => {
-    render(
-      <PhaseDialog
-        entryId="entry-1"
-        phase={null}
-        onClose={() => {}}
-        resolveCurrentContent={() => "{}"}
-      />,
-    );
+    render(<PhaseDialog entryId="entry-1" phase={null} onClose={() => {}} />);
     fireEvent.change(screen.getByPlaceholderText(/追放後/), {
       target: { value: "死亡" },
     });
@@ -134,14 +106,7 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
   });
 
   it("AI 露出デフォルト + summary/content 上書きなし → submit ブロック", () => {
-    render(
-      <PhaseDialog
-        entryId="entry-1"
-        phase={null}
-        onClose={() => {}}
-        resolveCurrentContent={() => "{}"}
-      />,
-    );
+    render(<PhaseDialog entryId="entry-1" phase={null} onClose={() => {}} />);
     fireEvent.change(screen.getByPlaceholderText(/追放後/), {
       target: { value: "死亡" },
     });
@@ -169,7 +134,6 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
           updatedAt: "2026-01-01T00:00:00Z",
         }}
         onClose={() => {}}
-        resolveCurrentContent={() => "{}"}
         existingDetailOverrideCount={2}
       />,
     );
@@ -191,9 +155,21 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
   });
 
   it("新規 Content は選択したアンカー時点の解決値を保存する", async () => {
-    const resolveCurrentContent = vi.fn(
-      (anchorNodeId: string) => `${anchorNodeId}-resolved-content`,
-    );
+    const resolveCurrentContent = vi.fn((anchorNodeId: string) => ({
+      content: `${anchorNodeId}-resolved-content`,
+      contentSource: {
+        id: "earlier",
+        entryId: "entry-1",
+        label: "起点",
+        anchorNodeId,
+        summaryOverride: null,
+        contentOverride: `${anchorNodeId}-resolved-content`,
+        contextModeOverride: "hidden",
+        version: 1,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+    }));
     render(
       <PhaseDialog
         entryId="entry-1"
@@ -239,7 +215,6 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
           updatedAt: "2024-01-01T00:00:00Z",
         }}
         onClose={() => {}}
-        resolveCurrentContent={() => "{}"}
       />,
     );
     const select = screen.getByTestId(
@@ -275,7 +250,6 @@ describe("PhaseDialog: 起点の場面を失った Phase の編集（DR-MP4-46�
         entryId="entry-1"
         phase={orphan}
         onClose={() => {}}
-        resolveCurrentContent={() => "{}"}
         {...props}
       />,
     );
@@ -408,7 +382,7 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
         entryId="entry-1"
         phase={{ ...phase, ...over }}
         onClose={onClose}
-        resolveCurrentContent={() => "seed"}
+        resolveCurrentContent={() => ({ content: "seed", contentSource: null })}
       />,
     );
   const save = async () => {
@@ -454,6 +428,35 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
     open({ contentOverride: null });
     toggle(1);
     expect((await save()).contentOverride).toBe("seed");
+  });
+
+  it("保存の再試行で出所が替わった時は選び直し、閉じてもほかの入力は残す", async () => {
+    const dialog = (id: string) => (
+      <PhaseDialog
+        entryId={phase.entryId}
+        phase={{ ...phase, contentOverride: null }}
+        onClose={onClose}
+        resolveCurrentContent={() => ({
+          content: "起点の本文",
+          contentSource: { ...phase, id, contextModeOverride: "hidden" },
+        })}
+      />
+    );
+    const view = render(dialog("first"));
+    mockUpdatePhase.mockResolvedValueOnce(null);
+    fireEvent.change(screen.getByDisplayValue("P"), {
+      target: { value: "編集中" },
+    });
+    toggle(1);
+    fireEvent.click(screen.getByRole("button", { name: "写す" }));
+    expect((await save()).contentOverride).toBe("起点の本文");
+    view.rerender(dialog("second"));
+    const cancel = screen.getByRole("button", { name: "やめる" });
+    fireEvent.keyDown(cancel, { key: "Escape" });
+    expect(screen.getByDisplayValue("編集中")).toBeInTheDocument();
+    expect(screen.getAllByRole("checkbox")[1]).not.toBeChecked();
+    expect(mockUpdatePhase).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("足す前に本文の上書きが保存されていれば、送らずに残す", async () => {

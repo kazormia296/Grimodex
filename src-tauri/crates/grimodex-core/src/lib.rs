@@ -6,7 +6,7 @@ pub const SCHEMA_VERSION: i32 = 57;
 /// the in-tree previous marker for open fast-path / Schema bump bookkeeping and
 /// can diverge from the physical seed after intermediate bumps (e.g. 3→4).
 pub const LAST_PUBLIC_RELEASE_SCHEMA_VERSION: i32 = 2;
-pub const PREVIOUS_COMPATIBLE_SCHEMA_VERSION: i32 = SCHEMA_VERSION - 1;
+pub const PREVIOUS_COMPATIBLE_SCHEMA_VERSION: i32 = 56;
 pub const PREVIOUS_COMPATIBLE_TARGET_SCHEMA_VERSION: i32 = 57;
 
 /// Commit a manually-opened transaction, rolling back if the COMMIT itself
@@ -31,6 +31,7 @@ pub fn now_rfc3339_millis() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+pub mod atomic_file;
 pub mod authorship_count;
 pub mod authorship_count_html;
 pub mod canonical_json;

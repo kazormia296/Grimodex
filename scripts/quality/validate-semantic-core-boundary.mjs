@@ -84,7 +84,8 @@ const REPO_ROOT = path.resolve(
 // SCHEMA_VERSION 53 adds the cannot-link-surface rule kind (DR-M3-50).
 // v55 は Codex の自前 FTS と dirty 表を追加する。公開経路は増えない。
 // v56 は Native 専用の Codex 状態履歴と写しを追加する。公開経路は増えない。
-export const EXPECTED_SCHEMA_VERSION = 56;
+// v57 は Native 専用の Codex 文脈の文の表と消去の印の表を追加する。公開経路は増えない。
+export const EXPECTED_SCHEMA_VERSION = 57;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,

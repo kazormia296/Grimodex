@@ -37,6 +37,7 @@ import {
   loadEnglishPrompts,
 } from "@/prompts";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { resolveResumeAnchor } from "@/../electron/shared/agentRunResumeAnchor";
 import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
 import type { InterruptedConversation } from "./agentRunInterruptionStore";
 import {
@@ -533,9 +534,22 @@ export async function resumeAgentRun(
           (await fetchRequiredProjectContext(projectId)).language ?? "ja";
         assertTurnAuthority();
         const input = [...history, userMessage];
-        const buildContext = () =>
-          prepareResumeContext(
-            { projectId, sceneId: turn.effectiveSceneId },
+        const buildContext = async () => {
+          let anchor = resolveResumeAnchor(turn);
+          if (!anchor) {
+            const session = await chatApi
+              .getSessionForProject(chatSessionId, projectId)
+              .catch(() => null);
+            assertTurnAuthority();
+            anchor = resolveResumeAnchor(turn, session);
+            if (!anchor) throw new AiVisibilityUnconfirmedError();
+          }
+          return prepareResumeContext(
+            {
+              projectId,
+              sceneId: anchor.anchorSceneId,
+              checkLatest: anchor.checkLatest,
+            },
             () => {
               const current = get();
               return prepareChatContext({
@@ -582,6 +596,7 @@ export async function resumeAgentRun(
             },
             assertTurnAuthority,
           );
+        };
         const recordInjection = (
           exposure: NonNullable<typeof prepared>["injectionExposure"],
         ) =>

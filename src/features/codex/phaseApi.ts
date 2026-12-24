@@ -124,7 +124,89 @@ export async function filterOverridesWithDefinition<
   return overrides.filter((override) => existing.has(override.definitionId));
 }
 
-export async function createPhase(
+/** 書込みの相手の項目。項目が分かるまでは entryId が無く、どの項目の待ちでも待つ。 */
+type StageWriteToken = { entryId?: string };
+
+// 進行中の段階の書込み。値は、その書込みが確定した後に済む Promise。
+const stageWritesInFlight = new Map<StageWriteToken, Promise<void>>();
+// 最後に確定した段階の保存が失敗した項目。同じ項目の保存が後で成功すると外れる。
+const entriesWithFailedStageWrite = new Set<string>();
+
+/**
+ * 段階の書込みを項目ごとの帳簿に載せる。切替・終了が待つ編集中の書込みの列には入れず、
+ * 項目の複製と取り込みだけが waitEntryStageWrites で待つ。呼び手へは元の Promise を返す。
+ */
+function trackStageWrite<T>(
+  token: StageWriteToken,
+  write: Promise<T>,
+): Promise<T> {
+  const done = write.then(
+    (value) =>
+      settleStageWrite(
+        token,
+        value === undefined || value === false ? "none" : "saved",
+      ),
+    (error: unknown) =>
+      settleStageWrite(
+        token,
+        // 書込みは確定している（読み直しだけが失敗した）ので、失敗には数えない。
+        error instanceof PhaseEntryWriteUnverifiedError ? "saved" : "failed",
+      ),
+  );
+  stageWritesInFlight.set(token, done);
+  return write;
+}
+
+function settleStageWrite(
+  token: StageWriteToken,
+  result: "saved" | "failed" | "none",
+): void {
+  stageWritesInFlight.delete(token);
+  const { entryId } = token;
+  // 何も書かなかった結果（対象の段階が無い、削除の対象が無い）は、どちらにも数えない。
+  if (entryId === undefined || result === "none") return;
+  if (result === "saved") entriesWithFailedStageWrite.delete(entryId);
+  else entriesWithFailedStageWrite.add(entryId);
+}
+
+function stageWritesOf(entryId: string): Promise<void>[] {
+  return [...stageWritesInFlight]
+    .filter(
+      ([token]) => token.entryId === undefined || token.entryId === entryId,
+    )
+    .map(([, done]) => done);
+}
+
+/** この項目（と相手の項目が分からないもの）の段階の書込みが進行中か。 */
+export function hasEntryStageWrites(entryId: string): boolean {
+  return stageWritesOf(entryId).length > 0;
+}
+
+/**
+ * 項目の段階の書込みが終わるまで待つ（待つ間に始まった書込みも含む）。
+ * 相手の項目が分からない書込みは、どの項目の待ちでも待つ。
+ * 最後に確定した段階の保存が失敗していれば false を返す。
+ */
+export async function waitEntryStageWrites(entryId: string): Promise<boolean> {
+  let waiting = stageWritesOf(entryId);
+  while (waiting.length > 0) {
+    await Promise.all(waiting);
+    waiting = stageWritesOf(entryId);
+  }
+  return !entriesWithFailedStageWrite.has(entryId);
+}
+
+export function createPhase(
+  data: CreatePhaseData,
+  options?: Parameters<typeof createPhaseWrite>[1],
+): Promise<CodexEntryPhase> {
+  return trackStageWrite(
+    { entryId: data.entryId },
+    createPhaseWrite(data, options),
+  );
+}
+
+async function createPhaseWrite(
   data: CreatePhaseData,
   options: {
     writeContext?: CanonicalWriteContext;
@@ -212,18 +294,30 @@ class PhaseEntryUnverifiedMarker {
   constructor(readonly error: PhaseEntryWriteUnverifiedError) {}
 }
 
-export async function updatePhase(
+export function updatePhase(
   id: string,
-  data: Partial<
-    Pick<
-      CodexEntryPhase,
-      | "label"
-      | "anchorNodeId"
-      | "summaryOverride"
-      | "contentOverride"
-      | "contextModeOverride"
-    >
-  >,
+  data: UpdatePhaseData,
+  opts: { baseVersion: number; preexistingDraft?: boolean },
+): Promise<CodexEntryPhase | undefined> {
+  const token: StageWriteToken = {};
+  return trackStageWrite(token, updatePhaseWrite(token, id, data, opts));
+}
+
+type UpdatePhaseData = Partial<
+  Pick<
+    CodexEntryPhase,
+    | "label"
+    | "anchorNodeId"
+    | "summaryOverride"
+    | "contentOverride"
+    | "contextModeOverride"
+  >
+>;
+
+async function updatePhaseWrite(
+  token: StageWriteToken,
+  id: string,
+  data: UpdatePhaseData,
   opts: { baseVersion: number; preexistingDraft?: boolean },
 ): Promise<CodexEntryPhase | undefined> {
   const changesContextMode = Object.prototype.hasOwnProperty.call(
@@ -232,6 +326,7 @@ export async function updatePhase(
   );
   let current = await getPhase(id);
   if (!current) return undefined;
+  token.entryId = current.entryId;
   const projectId = (
     await db
       .select({ projectId: codexEntries.projectId })
@@ -313,7 +408,16 @@ export async function updatePhase(
   return outcome;
 }
 
-export async function deletePhase(
+export function deletePhase(
+  id: string,
+  opts?: { expectedVersion?: number },
+): Promise<boolean> {
+  const token: StageWriteToken = {};
+  return trackStageWrite(token, deletePhaseWrite(token, id, opts));
+}
+
+async function deletePhaseWrite(
+  token: StageWriteToken,
   id: string,
   opts?: { expectedVersion?: number },
 ): Promise<boolean> {
@@ -324,6 +428,7 @@ export async function deletePhase(
     }
     return false;
   }
+  token.entryId = phase.entryId;
   if (
     opts?.expectedVersion !== undefined &&
     phase.version !== opts.expectedVersion
@@ -418,13 +523,22 @@ export type PatchPhaseAggregateResult = {
  * Atomically update Phase root fields and replace detail overrides, bumping
  * `codex_entry_phases.version` exactly once under OCC.
  */
-export async function patchPhaseAggregate(
+export function patchPhaseAggregate(
+  input: PatchPhaseAggregateInput,
+): Promise<PatchPhaseAggregateResult> {
+  const token: StageWriteToken = {};
+  return trackStageWrite(token, patchPhaseAggregateWrite(token, input));
+}
+
+async function patchPhaseAggregateWrite(
+  token: StageWriteToken,
   input: PatchPhaseAggregateInput,
 ): Promise<PatchPhaseAggregateResult> {
   let current = await getPhase(input.phaseId);
   if (!current) {
     throw new Error(`Phase '${input.phaseId}' not found`);
   }
+  token.entryId = current.entryId;
   let projectId = await resolveEntryProjectId(current.entryId);
   if (!projectId) {
     throw new Error(`Codex entry '${current.entryId}' not found`);

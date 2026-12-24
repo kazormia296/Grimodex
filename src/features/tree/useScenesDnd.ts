@@ -23,7 +23,7 @@ interface DndArgs {
   childMap: Record<string, string[]>;
   flatNodes: TreeNodeData[];
   moveNode: (
-    id: string,
+    id: string | readonly string[],
     newParentId: string | null,
     afterId: string | null,
   ) => Promise<void>;
@@ -124,22 +124,32 @@ export function useScenesDnd({
       if (!over) return;
 
       const rawOverId = String(over.id);
+      const { selectedIds } = useTreeStore.getState();
+      const selection =
+        selectedIds.includes(activeId) && selectedIds.length > 1
+          ? selectedIds
+              .map((id) => nodeMap[id])
+              .filter(Boolean)
+              .sort((a, b) => cmpKeys(a!.sortOrder, b!.sortOrder))
+              .map((n) => n!.id)
+          : activeId;
+      const moving = new Set(
+        typeof selection === "string" ? [selection] : selection,
+      );
 
       if (rawOverId === BOTTOM_DROP_ZONE_ID) {
-        const lastNode = flatNodes
-          .filter((n) => n.id !== activeId)
-          .slice(-1)[0];
+        const lastNode = flatNodes.filter((n) => !moving.has(n.id)).at(-1);
         if (!lastNode) return;
         const parentNode = lastNode.parentId
           ? nodeMap[lastNode.parentId]
           : null;
         if (parentNode && !canHaveChildren(parentNode.nodeType)) return;
-        moveNode(activeId, lastNode.parentId, lastNode.id).catch(() => {});
+        void moveNode(selection, lastNode.parentId, lastNode.id);
         return;
       }
 
       const overId = rawOverId.replace(/^drop-/, "");
-      if (activeId === overId) return;
+      if (moving.has(overId)) return;
 
       const overNode = nodeMap[overId];
       if (!overNode) return;
@@ -164,7 +174,9 @@ export function useScenesDnd({
         if (position === "after") {
           afterId = overId;
         } else {
-          const siblings = childMap[newParentId ?? "root"] ?? [];
+          const siblings = (childMap[newParentId ?? "root"] ?? []).filter(
+            (id) => !moving.has(id),
+          );
           const idx = siblings.indexOf(overId);
           afterId = idx > 0 ? siblings[idx - 1] : null;
         }
@@ -173,22 +185,7 @@ export function useScenesDnd({
       const parentNode = newParentId ? nodeMap[newParentId] : null;
       if (parentNode && !canHaveChildren(parentNode.nodeType)) return;
 
-      const { selectedIds } = useTreeStore.getState();
-      if (selectedIds.includes(activeId) && selectedIds.length > 1) {
-        const selectedNodes = selectedIds
-          .map((id) => nodeMap[id])
-          .filter(Boolean)
-          .sort((a, b) =>
-            cmpKeys(a!.sortOrder, b!.sortOrder),
-          ) as TreeNodeData[];
-        let prevAfterId = afterId;
-        for (const selNode of selectedNodes) {
-          moveNode(selNode.id, newParentId, prevAfterId).catch(() => {});
-          prevAfterId = selNode.id;
-        }
-      } else {
-        moveNode(activeId, newParentId, afterId).catch(() => {});
-      }
+      void moveNode(selection, newParentId, afterId);
     },
     [nodeMap, childMap, moveNode, flatNodes, applyDropIndicator],
   );

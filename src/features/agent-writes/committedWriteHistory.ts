@@ -11,6 +11,7 @@ import {
   useGlobalHistoryStore,
   type HistoryCommand,
 } from "@/store/globalHistoryStore";
+import { writeHistorySink } from "./writeHistorySink";
 import { applyUndoJournal } from "./undoJournal";
 
 /**
@@ -24,7 +25,7 @@ export interface ReplayVersionMemory {
 
 /**
  * The journal stays replayable after the turn ends, within its original workspace and project.
- * 積んだ段を返す（再生中・重複で積めなかった時は undefined）。行が無いと後で分かった時に
+ * 積んだ段を返す（移動以外の再生中・重複で積めなかった時は undefined。移動の再生中は保留した段を返す）。行が無いと後で分かった時に
  * {@link discardCommittedWriteHistory} で、その段だけを外すために使う。
  */
 export function pushCommittedWriteHistory(
@@ -39,8 +40,8 @@ export function pushCommittedWriteHistory(
   /** AI の作成と更新の段で渡す。再生が書いた版を、画面の覚えに進めるかを決める。 */
   versions?: ReplayVersionMemory,
 ): HistoryCommand | undefined {
-  const history = useGlobalHistoryStore.getState();
-  if (history.isReplaying) return undefined;
+  const history = writeHistorySink();
+  if (!history) return undefined;
   const authority = captureMutationAuthority(projectId, getCurrentProjectId);
   const isCurrent = () => isCurrentMutationAuthority(authority);
   const stickies = createOwnerStickyMemory(projectId);

@@ -55,15 +55,25 @@ fn invalid_tree(reason: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("NEX_PROJECT_SCOPE_AUTHORITY_TREE_INVALID: {reason}")
 }
 
+#[derive(Clone, Copy)]
+enum SiblingTies {
+    Reject,
+    OrderById,
+}
+
 fn sort_siblings(
     indices: &mut [usize],
     nodes: &[PersistedProjectTreeNode],
     owner: &str,
+    ties: SiblingTies,
 ) -> anyhow::Result<()> {
     indices.sort_by(|left, right| {
         compare_utf16(&nodes[*left].sort_order, &nodes[*right].sort_order)
             .then_with(|| compare_utf16(&nodes[*left].id, &nodes[*right].id))
     });
+    if matches!(ties, SiblingTies::OrderById) {
+        return Ok(());
+    }
     for pair in indices.windows(2) {
         anyhow::ensure!(
             compare_utf16(&nodes[pair[0]].sort_order, &nodes[pair[1]].sort_order)
@@ -105,6 +115,13 @@ fn has_archived_ancestor(
 fn derive_live_scene_projection(
     nodes: &[PersistedProjectTreeNode],
 ) -> anyhow::Result<Vec<NarrativeProjectScopeAuthoritySceneInputV1>> {
+    derive_live_scene_projection_with_ties(nodes, SiblingTies::Reject)
+}
+
+fn derive_live_scene_projection_with_ties(
+    nodes: &[PersistedProjectTreeNode],
+    ties: SiblingTies,
+) -> anyhow::Result<Vec<NarrativeProjectScopeAuthoritySceneInputV1>> {
     let node_by_id = nodes
         .iter()
         .enumerate()
@@ -121,7 +138,7 @@ fn derive_live_scene_projection(
             None => roots.push(index),
         }
     }
-    sort_siblings(&mut roots, nodes, "the project root")?;
+    sort_siblings(&mut roots, nodes, "the project root", ties)?;
     let mut traversal = Vec::with_capacity(roots.len());
     for root in roots.iter().rev() {
         traversal.push(Traversal::Enter(*root));
@@ -149,7 +166,7 @@ fn derive_live_scene_projection(
                     .get(node.id.as_str())
                     .cloned()
                     .unwrap_or_default();
-                sort_siblings(&mut children, nodes, &format!("parent '{}'", node.id))?;
+                sort_siblings(&mut children, nodes, &format!("parent '{}'", node.id), ties)?;
                 if node.node_type != "folder" {
                     anyhow::ensure!(
                         children.is_empty(),
@@ -303,6 +320,7 @@ fn load_live_project_scope_authority_in_snapshot(
     project_id: &str,
     collect_scene_bindings: bool,
     ownership: ExtensionOwnership,
+    ties: SiblingTies,
 ) -> anyhow::Result<LiveProjectScopeRead> {
     #[cfg(test)]
     super::nir1_capacity::project_read_probe::record(
@@ -322,7 +340,7 @@ fn load_live_project_scope_authority_in_snapshot(
     );
 
     let nodes = read_project_tree(conn, project_id)?;
-    let scenes = derive_live_scene_projection(&nodes)?;
+    let scenes = derive_live_scene_projection_with_ties(&nodes, ties)?;
     // The tree rows and the scene inputs are not read again; release them
     // before the extension digest so they are not live at the peak (DR-GRW-5).
     // What the extension needs of the tree, which ids are the project's
@@ -362,6 +380,7 @@ pub(crate) fn load_live_project_scope_authority(
         source_key,
         false,
         ExtensionOwnership::SceneIds,
+        SiblingTies::Reject,
     )?
     .authority)
 }
@@ -380,7 +399,24 @@ pub(crate) fn load_live_project_scope_authority_with_scene_bindings(
         source_key,
         true,
         ExtensionOwnership::SceneIds,
+        SiblingTies::Reject,
     )
+}
+
+/// 年表の順序は live_scenes の SQL が決めるため、同順位を許した読みからは束縛だけを返す。
+pub(super) fn load_chronicle_scene_bindings(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<BTreeMap<String, NarrativeSceneScopeBindingV1>> {
+    Ok(load_live_project_scope_read(
+        conn,
+        project_id,
+        &format!("{PROJECT_SCOPE_AUTHORITY_SOURCE_PREFIX}{project_id}"),
+        true,
+        ExtensionOwnership::SceneIds,
+        SiblingTies::OrderById,
+    )?
+    .scene_bindings)
 }
 
 /// [`load_live_project_scope_authority_with_scene_bindings`] with the extension
@@ -399,6 +435,7 @@ pub(crate) fn load_live_project_scope_authority_with_legacy_join(
         source_key,
         collect_scene_bindings,
         ExtensionOwnership::LegacyJoin,
+        SiblingTies::Reject,
     )
 }
 
@@ -408,6 +445,7 @@ fn load_live_project_scope_read(
     source_key: &str,
     collect_scene_bindings: bool,
     ownership: ExtensionOwnership,
+    ties: SiblingTies,
 ) -> anyhow::Result<LiveProjectScopeRead> {
     anyhow::ensure!(
         !project_id.is_empty() && project_id.trim() == project_id,
@@ -432,6 +470,7 @@ fn load_live_project_scope_read(
         project_id,
         collect_scene_bindings,
         ownership,
+        ties,
     );
     match result {
         Ok(read) => {

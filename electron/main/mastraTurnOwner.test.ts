@@ -80,6 +80,7 @@ vi.mock("./events.js", async (importOriginal) => {
 });
 
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
+import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
 import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
@@ -975,6 +976,32 @@ function mainReadFixture(title: string): NapiBackendLike["dbExecute"] {
     }
     return readAnswer();
   };
+}
+
+async function bindReads(
+  tools: readonly M4ReadToolName[],
+  dbExecute: NapiBackendLike["dbExecute"],
+) {
+  const { createTurnReadBindings } =
+    await import("./mastraTurnReadBindings.js");
+  return createTurnReadBindings({
+    backend: { dbExecute } as NapiBackendLike,
+    identity: {
+      senderId: 7,
+      workspaceId: WORKSPACE,
+      profileId: "profile",
+      sessionId: "session",
+      callerId: "caller",
+      callerEpoch: 1,
+    },
+    hooks: {},
+    request: { ...startRequest(TURN_A), tools },
+    projectId: PROJECT_ID,
+    currentSceneId: "scene-1",
+    tokenizer: createPerCodePointTokenizer(),
+    toolDefinitions: tools.map((name) => ({ name, description: name })),
+    resultTokenCap: 500,
+  });
 }
 
 /** Drives the real T-a tool adapter and the owner's selected core bindings. */
@@ -3532,9 +3559,10 @@ describe("M4 read bindings (T-b)", () => {
       tokensOut: 5,
       cost: 0.1 + 0.2,
     });
+    // 開始時・各呼出しの木と作品モード、list_chapters 本体の読み。
     expect(
       h.dbQueries.filter(({ sql }) => sql !== CHAT_POLICY_SQL),
-    ).toHaveLength(3);
+    ).toHaveLength(7);
     expect(
       h.dbQueries.filter(({ sql }) => sql === CHAT_POLICY_SQL),
     ).toHaveLength(2);
@@ -3659,25 +3687,9 @@ describe("M4 read bindings (T-b)", () => {
       }),
       countTokens: (text: string) => text.length,
     } as unknown as CoreReadContext).get_scene;
-    const readBindings = await import("./mastraTurnReadBindings.js");
-    const { bindings } = await readBindings.createTurnReadBindings({
-      backend: {
-        async dbExecute() {
-          return readAnswer();
-        },
-      } as unknown as NapiBackendLike,
-      identity: { senderId: 7, workspaceId: WORKSPACE } as never,
-      hooks: {},
-      request: {
-        ...startRequest(TURN_A, { tools: ["get_scene"] }),
-        tools: ["get_scene"],
-      },
-      projectId: PROJECT_ID,
-      currentSceneId: "scene-1",
-      tokenizer: createPerCodePointTokenizer(),
-      toolDefinitions: [{ name: "get_scene", description: "scene" }],
-      resultTokenCap: 500,
-    });
+    const { bindings } = await bindReads(["get_scene"], async () =>
+      readAnswer(),
+    );
     const mainGetScene = bindings[0]!;
     for (const params of [null, [], "raw", 7]) {
       const [main, legacy] = await Promise.allSettled([
@@ -3918,7 +3930,10 @@ describe("M4 read bindings (T-b)", () => {
       ),
     );
 
-    expect(toolQueryCount()).toBe(toolQueriesAtRun);
+    expect(toolQueryCount()).toBe(toolQueriesAtRun + 2);
+    expect(h.dbQueries.some(({ sql }) => sql.includes("codex_entries"))).toBe(
+      false,
+    );
     expect(h.sends[1]?.args.messages).toContainEqual({
       role: "tool_result",
       toolUseId: "injected-call",
@@ -9212,6 +9227,16 @@ describe("MP-5 main-owned question holds", () => {
         );
       }
       if (sql.includes("codex_entries")) {
+        if (sql.includes("tags_cache") && !sql.includes("context_mode")) {
+          return readAnswer([
+            {
+              id: "entry-1",
+              name: "MARK_NAME",
+              summary: "MARK_SUMMARY",
+              tags_cache: null,
+            },
+          ]);
+        }
         if (!sql.includes("context_mode")) return readAnswer([{ version: 7 }]);
         if (mode === "error") throw new Error("MARK_NAME MARK_SUMMARY");
         if (!mode) return readAnswer();
@@ -9233,6 +9258,78 @@ describe("MP-5 main-owned question holds", () => {
       return scene(sql, ...args);
     };
   }
+
+  it("場面を動かすと次の読みの公開判定が変わり、開始時の更新用の記録は残る", async () => {
+    let read = codexFixture("hidden", "mentioned", "Zz");
+    const turn = await bindReads(["get_codex_entry"], (...args) =>
+      read(...args),
+    );
+    const initial = turn.codexEntry!.getPhaseState();
+    const signal = new AbortController().signal;
+    const get = (toolCallId: string) =>
+      turn.bindings[0]!.execute({ id: "entry-1" }, { signal, toolCallId });
+    expect((await get("before")).text).toContain("MARK_NAME");
+    read = codexFixture("hidden", "mentioned", "a1");
+    expect((await get("after")).text).toBe("Entry not found");
+    turn.clear();
+    expect(turn.codexEntry!.getPhaseState()).toBe(initial);
+    expect([...initial.sceneTimeIndex.readingOrder.keys()]).toEqual([
+      "anchor",
+      "scene-1",
+    ]);
+  });
+
+  it("並行する詳細と一覧は、前の読みが終わる前に場面を動かしても互いの順を使わない", async () => {
+    let read = codexFixture("hidden", "mentioned", "a1");
+    const started = deferred<void>();
+    const resume = deferred<void>();
+    const { bindings } = await bindReads(
+      ["get_codex_entry", "list_codex_by_type"],
+      async (sql, ...args) => {
+        if (sql.includes("excluded_aliases")) {
+          started.resolve();
+          await resume.promise;
+        }
+        return read(sql, ...args);
+      },
+    );
+    const signal = new AbortController().signal;
+    const detail = bindings[0]!.execute(
+      { id: "entry-1" },
+      { signal, toolCallId: "detail" },
+    );
+    await started.promise;
+    read = codexFixture("hidden", "mentioned", "Zz");
+    const list = await bindings[1]!
+      .execute({ type: "MARK_TYPE" }, { signal, toolCallId: "list" })
+      .finally(() => resume.resolve());
+    expect((await detail).text).toBe("Entry not found");
+    expect(list.text).toContain("MARK_NAME");
+  });
+
+  it("年表は毎回木を読み直し、出来事・場面との対応・項目名だけは clear まで共有する", async () => {
+    let title = "before";
+    const db = vi.fn<NapiBackendLike["dbExecute"]>((...args) =>
+      mainReadFixture(title)(...args),
+    );
+    const turn = await bindReads(["list_events"], db);
+    const signal = new AbortController().signal;
+    const list = (toolCallId: string) =>
+      turn.bindings[0]!.execute({}, { signal, toolCallId });
+    const counts = () =>
+      ["events", "scene_events", "codex_entries"].map(
+        (table) =>
+          db.mock.calls.filter(([sql]) => sql.includes(`from "${table}"`))
+            .length,
+      );
+    expect((await list("before")).text).toContain("before");
+    title = "after";
+    expect((await list("after")).text).toContain("after");
+    expect(counts()).toEqual([1, 1, 1]);
+    turn.clear();
+    await list("cleared");
+    expect(counts()).toEqual([2, 2, 2]);
+  });
 
   function startCodexUpdate(
     read: NapiBackendLike["dbExecute"],
@@ -9284,13 +9381,6 @@ describe("MP-5 main-owned question holds", () => {
       runTurn: async (turn) => {
         await sendPreparedRequest(turn, auditRequestFor(turn), 0);
         executing = true;
-        const binding = turn.bindings?.find(
-          (candidate) => candidate.name === name,
-        );
-        const outcome = await binding
-          ?.execute(input, { toolCallId: "call", signal: turn.signal })
-          .catch((e: unknown) => String(e));
-        toolResult.resolve(outcome);
         const reader = turn.bindings?.find(
           (item) => item.name === "get_codex_entry",
         );
@@ -9301,6 +9391,13 @@ describe("MP-5 main-owned question holds", () => {
           );
           readSummary = result.summary;
         }
+        const binding = turn.bindings?.find(
+          (candidate) => candidate.name === name,
+        );
+        const outcome = await binding
+          ?.execute(input, { toolCallId: "call", signal: turn.signal })
+          .catch((e: unknown) => String(e));
+        toolResult.resolve(outcome);
       },
     });
     const { context, sender } = h.newContext();
@@ -9499,7 +9596,7 @@ describe("MP-5 main-owned question holds", () => {
         companion: "get_codex_entry",
       });
       expect(readSummary).toBe(
-        start === "Zz" ? "MARK_NAME (MARK_TYPE)" : "Entry not found",
+        now === "Zz" ? "MARK_NAME (MARK_TYPE)" : "Entry not found",
       );
       expect(writer).toHaveBeenCalledTimes(found ? 1 : 0);
       if (found) expect(outcome).toHaveProperty("text");

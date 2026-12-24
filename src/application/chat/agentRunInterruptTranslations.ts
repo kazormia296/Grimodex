@@ -9,14 +9,19 @@ const translations = {
       resume: "続きから再開",
       discard: "破棄",
       confirmTitle: "中断した実行の確認",
+      discardTitle: "途中で止まった返答を破棄しますか？",
+      discardNotice: "すでに行った書き換えは取り消されません。",
+      discardCancel: "やめる",
+      discardAccept: "破棄する",
       keepsRequest: "依頼文は会話に残します。",
+      keepsReply: "依頼文と途中までの返答は会話に残ります。",
       confirmDiscard: {
         send: "中断した実行を破棄してから、送信します。",
         regenerate: "中断した実行を破棄してから、返答を再生成します。",
         continue: "中断した実行を破棄してから、続行します。",
         deleteReply: "中断した実行を破棄してから、この返答を削除します。",
         adopt: "中断した実行を破棄してから、選んだ返答を採用します。",
-        discard: "中断した実行を破棄します。",
+        discard: "続きから再開できなくなります。",
       },
       confirmReplay: {
         send: "停止した回を会話に保存してから、送信します。",
@@ -94,7 +99,13 @@ const translations = {
       resume: "Resume",
       discard: "Discard",
       confirmTitle: "Interrupted run",
+      discardTitle: "Discard the interrupted response?",
+      discardNotice: "Changes already made will not be undone.",
+      discardCancel: "Cancel",
+      discardAccept: "Discard response",
       keepsRequest: "Your request will remain in the conversation.",
+      keepsReply:
+        "Your request and the partial response will remain in the conversation.",
       confirmDiscard: {
         send: "Discard the interrupted run, then send your request.",
         regenerate:
@@ -102,7 +113,7 @@ const translations = {
         continue: "Discard the interrupted run, then continue.",
         deleteReply: "Discard the interrupted run, then delete this response.",
         adopt: "Discard the interrupted run, then keep the selected response.",
-        discard: "Discard the interrupted run.",
+        discard: "You won’t be able to resume this response.",
       },
       confirmReplay: {
         send: "Save the stopped turn to the conversation before sending your request.",

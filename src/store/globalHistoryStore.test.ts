@@ -904,6 +904,25 @@ describe("useGlobalHistoryStore", () => {
       expect(history().past[0]).toBe(again);
     });
 
+    it("移動でない段の再生中は外さず、再生している段の行き先を保つ", async () => {
+      let release!: () => void;
+      const target: HistoryCommand = {
+        ...command("対象", "op-replaying"),
+        undo: () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      };
+      history().push(target);
+      const replay = history().undo();
+      history().discard(target);
+      release();
+      await replay;
+      expect(history().past).toEqual([]);
+      expect(history().future).toHaveLength(1);
+      expect(history().future[0]).toBe(target);
+    });
+
     it("past に同じ参照が無ければ何もしない", () => {
       const kept = command("残", "op-kept");
       history().push(kept);

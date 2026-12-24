@@ -189,7 +189,7 @@ export function ScenePropertyGrid({ node }: { node: TreeNodeData }) {
         searchPlaceholder={t("editor.sceneDetail.searchCharacter")}
         entries={characters}
         value={node.povCharacterId ?? null}
-        onSelect={(id) => void updatePovCharacter(node.id, id)}
+        onSelect={(id) => updatePovCharacter(node.id, id)}
         dotColor={CHARACTER_DOT_COLOR}
       />
       <CodexRefPickerPopover
@@ -200,7 +200,7 @@ export function ScenePropertyGrid({ node }: { node: TreeNodeData }) {
         searchPlaceholder={t("editor.sceneDetail.searchLocation")}
         entries={locations}
         value={node.locationId ?? null}
-        onSelect={(id) => void updateLocation(node.id, id)}
+        onSelect={(id) => updateLocation(node.id, id)}
         dotColor={LOCATION_DOT_COLOR}
       />
       <SceneDatePopover

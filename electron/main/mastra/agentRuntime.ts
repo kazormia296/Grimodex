@@ -165,6 +165,7 @@ export interface MastraAgentTurnInput {
   readonly assertSendAllowed?: AgentSendGuard;
   /** audit.complete 後、Mastra に応答を返す前に同期的に観測する。 */
   readonly observeResponse?: AgentObserveResponse;
+  readonly toolNames?: readonly string[];
   /** The turn-start tool definitions restored to the wire by name. */
   readonly toolDefinitions?: readonly AgentWireToolDefinition[];
   /** T-b supplies the selected closure set; absent keeps the current no-tool turn. */
@@ -467,7 +468,9 @@ function createRuntime(
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
-      assertAgentToolsAllowed(bindingNames);
+      const toolNames = input.toolNames ?? MASTRA_AGENT_TOOL_ALLOWLIST;
+      assertAgentToolsAllowed(toolNames);
+      assertAgentToolsAllowed(bindingNames, toolNames);
       const definitionsByName = new Map(
         (input.toolDefinitions ?? []).map((tool) => [tool.name, tool]),
       );
@@ -485,7 +488,7 @@ function createRuntime(
       const toolDefinitions =
         bindings.length === 0
           ? []
-          : MASTRA_AGENT_TOOL_ALLOWLIST.map(
+          : toolNames.map(
               (name) =>
                 definitionsByName.get(name) ?? {
                   name,
@@ -526,7 +529,7 @@ function createRuntime(
         bindings.length > 0
           ? createMastraAgentTools({
               logReadFailure: (line) => options.log?.("warn", line),
-              names: MASTRA_AGENT_TOOL_ALLOWLIST,
+              names: toolNames,
               bindings,
               providerIdsBySdkId,
               tokenBudget: input.tokenBudget!,
