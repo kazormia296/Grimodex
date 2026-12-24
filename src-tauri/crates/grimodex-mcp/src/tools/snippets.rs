@@ -89,10 +89,21 @@ fn tag_end(raw: &str) -> Option<usize> {
             Some(q) if b == q => quote = None,
             None if b == b'"' || b == b'\'' => quote = Some(b),
             None if b == b'>' => return Some(i),
+            None if b == b'<' => return None,
             _ => {}
         }
     }
     None
+}
+
+// 「<」の直後から、末尾で切れた span 名と属性の途中を判定する。
+fn is_cut_span(raw: &str) -> bool {
+    let name = raw.strip_prefix('/').unwrap_or(raw).as_bytes();
+    let n = name.len().min(4);
+    name[..n].eq_ignore_ascii_case(&b"span"[..n])
+        && name
+            .get(n)
+            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'/')
 }
 
 fn is_mention(tag: &str) -> bool {
@@ -155,7 +166,15 @@ fn snippet_html_text(mut raw: &str) -> String {
             }
             continue;
         }
-        let Some(end) = tag_end(raw) else { break };
+        let Some(end) = tag_end(raw) else {
+            if is_cut_span(raw) {
+                break;
+            }
+            if visible {
+                text.push('<');
+            }
+            continue;
+        };
         let tag = &raw[..end];
         raw = &raw[end + 1..];
         let name = tag
@@ -396,6 +415,27 @@ mod tests {
             "snippet-mcp-session".to_string(),
             policy,
         )
+    }
+
+    #[test]
+    fn snippet_html_keeps_comparisons_and_hides_following_mentions() {
+        for text in [
+            "HP<MAX の時に鍵が光る。第三章で回収",
+            "I </3 you と書かれた手紙が鍵になる",
+            "前<spanish",
+        ] {
+            assert_eq!(snippet_html_text(&format!("<p>{text}")), text);
+        }
+        let html = concat!(
+            r#"<p>a<b と <span data-type="mention" data-id="hidden-id" data-label="<b>">"#,
+            "隠した名</span>で終わる</p>",
+        );
+        assert_eq!(snippet_html_text(html), "a<b と で終わる\n");
+        for tail in [
+            "<s", "<sp", "<spa", "<span", "</", "</s", "</sp", "</spa", "</SPAN",
+        ] {
+            assert_eq!(snippet_html_text(&format!("<p>前{tail}")), "前");
+        }
     }
 
     #[tokio::test]

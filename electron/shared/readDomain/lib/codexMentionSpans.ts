@@ -41,8 +41,19 @@ export function replaceMentionSpansInHtml(
   let from = 0;
   for (let i = 0; i < html.length; i++) {
     if (html[i] !== "<" || !/[a-zA-Z/]/.test(html[i + 1] ?? "")) continue;
-    const end = findTagEnd(html, i + 1);
-    if (end < 0) return text + html.slice(from, mention?.start ?? i);
+    // 手書きの a<b が、後続の言及の > まで取り込まないようにする。
+    const end = findTagEnd(html, i + 1, true);
+    if (end < 0) {
+      const tail = html.slice(i);
+      if (
+        "<span".startsWith(tail) ||
+        "</span".startsWith(tail) ||
+        /^<\/?span[\s/]/.test(tail)
+      ) {
+        return text + html.slice(from, mention?.start ?? i);
+      }
+      continue;
+    }
     const tag = html.slice(i, end + 1);
     if (/^<span[\s/>]/.test(tag)) {
       if (mention) {

@@ -27,6 +27,43 @@ it("印だけを判定し、属性順・引用符・深さを考慮して完全�
 });
 
 it.each([
+  "HP<MAX の時に鍵が光る。第三章で回収",
+  "I </3 you と書かれた手紙が鍵になる",
+  "前<spanish",
+  "前<SPAN",
+])("手書きの意図で span ではない < を残す: %s", (raw) => {
+  expect(replaceMentionSpansInHtml(raw, name)).toBe(raw);
+});
+
+const hiddenMention =
+  '<span data-type="mention" data-id="hidden-id" data-label="隠した名">隠した名</span>';
+
+it("比較の後ろの言及も判定し、非表示の名前を除く", () => {
+  const raw = `a<b と ${hiddenMention}で終わる`;
+  expect(mentionIdsInHtml(raw)).toEqual(["hidden-id"]);
+  expect(replaceMentionSpansInHtml(raw, name)).toBe("a<b と で終わる");
+});
+
+it("属性の引用符の中の < は別のタグの始まりにしない", () => {
+  const raw = hiddenMention.replace('data-label="', 'data-label="<b>');
+  expect(replaceMentionSpansInHtml(`${raw}後`, name)).toBe("後");
+});
+
+it("どこで切った言及にも非表示の名前や id を残さない", () => {
+  for (let end = hiddenMention.length; end >= 0; end--) {
+    const raw = `前${hiddenMention.slice(0, end)}`;
+    expect(replaceMentionSpansInHtml(raw, name), `end=${end}`).toBe(
+      end === 1 ? "前<" : "前",
+    );
+  }
+});
+
+it.each([
+  "</",
+  "</s",
+  "</sp",
+  "</spa",
+  "</span",
   '<span data-type="mention" data-id="x',
   '<span data-type="mention" data-id="x" data-label="名">@名',
   '<span data-type="mention" data-id="x" data-label="名">@名</sp',
