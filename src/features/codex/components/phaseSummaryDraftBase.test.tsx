@@ -13,6 +13,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import i18next from "@/lib/i18n";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import type { CodexEntry } from "../api";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -711,6 +712,80 @@ it("土台の文書の文字列そのものを打った下書きは、表示の�
     { summaryOverride: stored },
     expect.objectContaining({ baseVersion: 4 }),
   );
+});
+
+it("伏せた段階から写した下書きを書込みの返事の前に打ち直すと、保持で打った文を送る", async () => {
+  // 写した文は写し元の改行(CRLF)のまま送る。欄で打った値は LF になる。
+  const source: CodexEntryPhase = {
+    ...phase,
+    id: "a",
+    summaryOverride: "一行目\r\n二行目",
+    contextModeOverride: "hidden",
+  };
+  const target = { ...phase, summaryOverride: null };
+  phaseRead.row = target;
+  usePhaseStore.setState({
+    phasesByEntry: { [entry.id]: [source, target] },
+    loadPhasesForEntry: async () => {
+      usePhaseStore.setState({
+        phasesByEntry: { [entry.id]: [source, phaseRead.row!] },
+      });
+    },
+  });
+  view();
+  writeThrough();
+  let release!: () => void;
+  vi.mocked(updatePhase).mockImplementationOnce(
+    (_id, data) =>
+      new Promise<CodexEntryPhase>((resolve) => {
+        release = () => {
+          const written = { ...target, ...data, version: 4 };
+          // 返事の後に、外の書込みが来る。
+          phaseRead.row = {
+            ...target,
+            summaryOverride: "外の概要",
+            version: 5,
+          };
+          resolve(attachWrittenVersion(written, 4));
+        };
+      }),
+  );
+  fireEvent.click(summaryField());
+  fireEvent.click(screen.getByText(i18next.t("phase.copyAction")));
+  let flushing!: Promise<void>;
+  act(() => {
+    flushing = flushAllAutoSaves().catch(() => {});
+  });
+  await waitFor(() => expect(updatePhase).toHaveBeenCalledTimes(1));
+  fireEvent.change(summaryField(), {
+    target: { value: "一行目\n二行目の先" },
+  });
+  fireEvent.change(summaryField(), { target: { value: "一行目\n二行目" } });
+  await act(async () => {
+    release();
+    await flushing;
+  });
+  expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+    phase.id,
+    { summaryOverride: "一行目\r\n二行目" },
+    expect.objectContaining({ baseVersion: 3 }),
+  );
+  expect(conflicts().length).toBeGreaterThan(0);
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
+  });
+  await waitFor(() => expect(conflicts()).toHaveLength(0));
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(updatePhase).toHaveBeenCalledTimes(2);
+  expect(updatePhase).toHaveBeenLastCalledWith(
+    phase.id,
+    { summaryOverride: "一行目\n二行目" },
+    expect.objectContaining({ baseVersion: 5 }),
+  );
+  expect(summaryField()).toHaveValue("一行目\n二行目");
 });
 
 it.each(replies)(
