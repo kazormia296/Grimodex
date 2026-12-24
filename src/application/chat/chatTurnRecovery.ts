@@ -31,6 +31,10 @@ import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { isFinalizingWord, terminalWordForStop } from "./agentRunTerminalWord";
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 import {
+  AGENT_RUN_NOTIFY_ENABLED,
+  adoptTurnAgentRun,
+} from "./agentRunTurnWiring";
+import {
   ChatTurnPersistenceError,
   createRetryableCompletedTurnPersistence,
 } from "./chatTurnPersistence";
@@ -47,6 +51,7 @@ type CompletedTurn = {
   assistantMessage?: ChatMessage;
   terminalWord?: FinalizingWord;
   closedWord?: ClosingWord;
+  mastraRun?: AgentRunTurnHooks;
 };
 
 function stoppedAgentMetadata(
@@ -206,6 +211,7 @@ export function createTurnRecovery(input: {
     hasMastraToolCalls?: boolean;
     outputTruncated: boolean;
     terminalWord?: ClosingWord;
+    mastraWord?: ClosingWord;
     commitAssistantReplacement: () => Promise<void>;
     finalize: () => Promise<void>;
   }) => Promise<void>;
@@ -288,7 +294,8 @@ export function createTurnRecovery(input: {
     agentRun,
   } = input;
   const persistCompletedTurn = async (turn: CompletedTurn): Promise<void> => {
-    const { terminalWord, closedWord } = turn;
+    const { terminalWord, closedWord, mastraRun } = turn;
+    let mastraEnded = false;
     await runtime.persistCompletedTurn({
       turnId,
       workspaceIdentity,
@@ -339,14 +346,24 @@ export function createTurnRecovery(input: {
         ]);
         return {
           onPersisted: reservation.commit,
-          onDiscarded: reservation.discard,
+          onDiscarded: () => {
+            try {
+              reservation.discard();
+            } finally {
+              // 保存の再試行を打ち切った時だけ閉じる。
+              if (mastraRun && !mastraEnded) {
+                mastraEnded = true;
+                void mastraRun.closed("record_failed").catch(() => {});
+              }
+            }
+          },
         };
       },
       retry: async () => {
         // A completed turn can predate a later retrying lifecycle. Emit both
         // durability boundaries in whichever transition drains the retained payload.
         advanceActiveLifecycleTransition("old-stream-completed");
-        if (agentRun && terminalWord) {
+        if (!mastraRun && agentRun && terminalWord) {
           try {
             await agentRun.finalizing(terminalWord);
           } catch {
@@ -361,10 +378,16 @@ export function createTurnRecovery(input: {
             : new ChatTurnPersistenceError(error);
         }
         advanceActiveLifecycleTransition("old-scope-persisted");
-        if (agentRun && (terminalWord || closedWord)) {
+        const hooks = mastraRun ?? agentRun;
+        if (hooks && !mastraEnded && (terminalWord || closedWord)) {
+          mastraEnded = !!mastraRun;
           try {
-            if (closedWord) await agentRun.closed(closedWord);
-            else await agentRun.finalized();
+            if (closedWord) await hooks.closed(closedWord);
+            else {
+              if (mastraRun && terminalWord)
+                await mastraRun.finalizing(terminalWord);
+              await hooks.finalized();
+            }
           } catch {
             // The saved turn must not be retried because of a notification.
           }
@@ -836,14 +859,27 @@ export function createTurnRecovery(input: {
               metadata,
             }
           : undefined;
+      const mastraRun =
+        AGENT_RUN_NOTIFY_ENABLED && turn.mastraWord && workspaceIdentity?.path
+          ? adoptTurnAgentRun({
+              mastra: true,
+              operationId: turnId,
+              projectId,
+              expectedWorkspacePath: workspaceIdentity.path,
+              chatSessionId: turn.sessionId,
+              assistantMessageId: input.assistantMessage.id,
+            })
+          : undefined;
+      const word = turn.mastraWord ?? turn.terminalWord;
       return persistCompletedTurn({
         retry,
         sessionId: turn.sessionId,
-        ...(turn.terminalWord &&
-        isFinalizingWord(turn.terminalWord) &&
-        (savesAssistant || turn.terminalWord === "author_stop")
-          ? { terminalWord: turn.terminalWord }
-          : { closedWord: turn.terminalWord }),
+        mastraRun,
+        ...(word &&
+        isFinalizingWord(word) &&
+        (savesAssistant || (!turn.mastraWord && word === "author_stop"))
+          ? { terminalWord: word }
+          : { closedWord: word }),
         ...(turn.userMetadata ? { userMetadata: turn.userMetadata } : {}),
         ...(writeOnly ? { recordAssistantTimelapse: false } : {}),
         ...(assistantMessage ? { assistantMessage } : {}),

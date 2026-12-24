@@ -67,6 +67,7 @@ describe("AgentRun terminal words", () => {
         },
       },
     ],
+    ["context_window_exceeded", new Error("AI_CONTEXT_WINDOW_EXCEEDED")],
     ["provider_error", new Error("network connection refused")],
     ["provider_error", undefined],
   ])("maps failure to %s (%#)", (word, error) => {

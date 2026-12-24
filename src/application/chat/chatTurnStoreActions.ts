@@ -63,7 +63,12 @@ import {
   sendableHistory,
   turnErrorText,
 } from "./chatStoreSupport";
-import { createTurnAgentRun } from "./agentRunTurnWiring";
+import {
+  AGENT_RUN_NOTIFY_ENABLED,
+  createTurnAgentRun,
+  mastraStopWord,
+  retryTurnTerminals,
+} from "./agentRunTurnWiring";
 import {
   allocateLayerBudgets,
   ensureTokenizer,
@@ -614,6 +619,11 @@ export function createChatTurnStoreActions(
         }
       }
       if (cancelBeforeTransport()) return;
+      if (useAgentPath && AGENT_RUN_NOTIFY_ENABLED && sessionIdForPersist) {
+        const retry = retryTurnTerminals(sessionIdForPersist);
+        if (retry) await retry;
+        if (cancelBeforeTransport()) return;
+      }
       const mastraTurnAttempt = useAgentPath
         ? await turnRuntime.tryMastraTurn({
             turnId: sendTurnId,
@@ -681,22 +691,12 @@ export function createChatTurnStoreActions(
         debugLog,
         errorDetail,
       });
-      const persistCompletedTurn = recovery.persistCompletedTurn;
-      const preserveFailedAnchoredTurn = recovery.preserveFailedAnchoredTurn;
-      const hasManualSessionTitleInStore =
-        recovery.hasManualSessionTitleInStore;
-      const hasManualSessionTitle = recovery.hasManualSessionTitle;
+      const { persistCompletedTurn, preserveFailedAnchoredTurn } = recovery;
+      const { hasManualSessionTitleInStore, hasManualSessionTitle } = recovery;
       const titleEligibleAtTurnStart =
         get().sessions.find((session) => session.id === sessionIdForPersist)
           ?.titleManual === 0;
-      // -----------------------------------------------------------------------
-      // Agent mode path — tool-use loop
-      //
-      // 通常モードと同じ application preparation port 経由で
-      // L1〜L4（自動検出 Codex の summary + Spotlight された Codex/Snippet の content）
-      // を注入する。Agent はその上で必要に応じて search_codex / get_codex_entry を
-      // 叩いて未注入エントリの探索や詳細深掘りを行う、という階層的アクセス前提。
-      // -----------------------------------------------------------------------
+      // 通常モードと同じ L1〜L4 を注入し、Agent は未注入の項目を必要に応じて検索する。
       if (useAgentPath) {
         let systemPromptForAgent = "";
         let sentSystemPromptForAgent = "";
@@ -1033,6 +1033,7 @@ export function createChatTurnStoreActions(
                   projectId: turnProjectId,
                   currentSceneId: effectiveSceneId,
                   chatMessageId: assistantMsg.id,
+                  userMessageId: userMsg.id,
                   assistantMessage: assistantMsg,
                   messages: agentMsgs,
                   route: turnRoute,
@@ -1092,8 +1093,7 @@ export function createChatTurnStoreActions(
               outputTruncatedForContinuation =
                 mastraResult.outputTruncatedForContinuation;
             } else {
-              const executeWithUiLimit =
-                withUiOperationLimit(guardedExecuteTool);
+              const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
                 tools: agentTools,
@@ -1152,10 +1152,10 @@ export function createChatTurnStoreActions(
                     parentInputTokenDrift = totals;
                   },
                 }),
-                executeTool: executeWithUiLimit,
+                executeTool: runWithUiLimit,
                 onCheckpoint: agentRun?.checkpointFor(
                   runResearchSubagent,
-                  executeWithUiLimit,
+                  runWithUiLimit,
                   toolContext,
                 ),
                 onProgress: (progress) => {
@@ -1243,8 +1243,7 @@ export function createChatTurnStoreActions(
             );
           }
 
-          // tool_calls / thinking / 引用 / コストをまとめた最終 metadata。
-          // in-memory メッセージ (UI 即時表示) と DB 永続化で共有する。
+          // 最終 metadata は即時表示と DB 保存で共有する。
           const finalAgentMetadata = JSON.stringify({
             tool_calls: toolCallRecords,
             // 条件の変化で loop が途中で止まった回は、停止した回と同じ印で残す。
@@ -1271,7 +1270,6 @@ export function createChatTurnStoreActions(
             return { messages: msgs };
           });
 
-          // Persist
           turnCoordinator.transition(sendControl, "persisting");
           const userMetadata =
             options?.mentionedSceneIds && options.mentionedSceneIds.length > 0
@@ -1282,8 +1280,7 @@ export function createChatTurnStoreActions(
           const lastMsg = get().messages.find(
             (message) => message.id === assistantMsg.id,
           );
-          // 実際に使用したモデル（xprov / agent ロール / chat 一時 override）を
-          // 完了payloadへ固定し、retryでも同じID・同じ値を使用する。
+          // 実際のモデルを完了時に固定し、再試行も同じ ID と値を使う。
           const agentModel = currentModel || undefined;
           const assistantForPersistence =
             mastraTurnAdmitted &&
@@ -1297,9 +1294,11 @@ export function createChatTurnStoreActions(
                   finalAgentMetadata,
                 ) ?? lastMsg)
               : lastMsg;
-          // 表示先から消えた返信は保存用に復元する。
-          // 使用量と題名の確定には、従来どおり表示中の行を使う。
+          // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
+            mastraWord: mastraTurnAdmitted
+              ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
+              : undefined,
             terminalWord: agentRun?.terminalWordForLoop(
               agentLoopResult,
               sendControl,

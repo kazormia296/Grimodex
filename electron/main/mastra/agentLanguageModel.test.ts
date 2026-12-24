@@ -355,6 +355,8 @@ describe("境界（注入だけ・未配線）", () => {
       ],
       "mastraAgentLoader.ts": ["./mastra/agentRuntime.js"],
       "mastraTurnReadBindings.ts": ["./mastra/agentRuntime.js"],
+      // 回の登録は、曖昧な結果の理由の型だけを読む（下で型だけであることを固定する）。
+      "mastraRunRegistry.ts": ["./mastra/agentAuditSink.js"],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {
@@ -366,7 +368,10 @@ describe("境界（注入だけ・未配線）", () => {
         /^import\s+(type\s+)?[^;]*?from\s+"([^"]*\/mastra\/[^"]+)";/gms,
       )) {
         const isType = match[1] !== undefined;
-        if (/agentRuntime|agentWire/.test(match[2]!)) {
+        if (
+          /agentRuntime|agentWire/.test(match[2]!) ||
+          path.basename(file) === "mastraRunRegistry.ts"
+        ) {
           expect(isType, `${file}: ${match[2]}`).toBe(true);
         }
         expect(match[2], file).not.toMatch(/agentLanguageModel/);

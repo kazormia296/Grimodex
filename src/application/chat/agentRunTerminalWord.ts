@@ -54,7 +54,10 @@ export function failureWord(error: unknown) {
   if (error instanceof IpcInvokeError && error.code === "IPC_TIMEOUT") {
     return "timeout";
   }
-  if (contextWindowUsageFromError(error)) {
+  if (
+    contextWindowUsageFromError(error) ||
+    (error instanceof Error && error.message === "AI_CONTEXT_WINDOW_EXCEEDED")
+  ) {
     return "context_window_exceeded";
   }
   return "provider_error";

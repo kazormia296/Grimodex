@@ -313,6 +313,8 @@ export interface MastraAgentTurnStartRequest {
    * arguments, not an audit row. A claim, form-checked only.
    */
   readonly chatMessageId: string;
+  /** The user row for Main's run record, not part of the provider request. */
+  readonly userMessageId: string;
   readonly messages: readonly MastraAgentTurnMessage[];
   readonly route: MastraAgentTurnRoute;
   readonly systemCacheSegments: readonly string[] | null;
@@ -411,6 +413,7 @@ const START_KEYS = [
   "projectId",
   "currentSceneId",
   "chatMessageId",
+  "userMessageId",
   "messages",
   "route",
   "systemCacheSegments",
@@ -548,6 +551,7 @@ export type MastraAgentTurnWireIssue =
   | "project-id"
   | "current-scene-id"
   | "chat-message-id"
+  | "user-message-id"
   | "messages"
   | "message"
   | "text-too-long"
@@ -889,9 +893,9 @@ function parseMessages(
 }
 
 /**
- * Checks a start request: exactly the twelve keys, a UUID turn ID, a trimmed
- * session ID, the three scope fields (`projectId`, `currentSceneId`,
- * `chatMessageId`), text messages, a supported route, loop values, injected
+ * Checks a start request: exact keys, a UUID turn ID, trimmed session IDs,
+ * the scope fields (`projectId`, `currentSceneId`, `chatMessageId`,
+ * `userMessageId`), text messages, a supported route, loop values, injected
  * IDs and declared M4 tool names. The returned value is the same object,
  * except that an empty
  * `currentSceneId` is read as `null` (a shallow copy with that one field
@@ -923,6 +927,7 @@ export function parseMastraAgentTurnStartRequest(
     return fail("current-scene-id");
   }
   if (!isScopeId(entries.get("chatMessageId"))) return fail("chat-message-id");
+  if (!isScopeId(entries.get("userMessageId"))) return fail("user-message-id");
   const messages = parseMessages(entries.get("messages"));
   if (!messages.ok) return messages;
   const route = parseRoute(entries.get("route"));
