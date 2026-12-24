@@ -23,7 +23,7 @@
       "maxLines": 921
     },
     "src/features/workspace/store.ts": {
-      "maxLines": 249
+      "maxLines": 207
     }
   }
 }
