@@ -61,9 +61,18 @@ type PendingTerminal = {
   retry(): Promise<void>;
 };
 
+// 再送の一回。その回が受け持つ保留は、進行中の間は別の回で重ねて再送しない。
+type Round = {
+  terms: Set<PendingTerminal>;
+  // 回ごと（同じ回の鍵ごと）の再送の完了。後続の回は、同じ回の分だけを待つ。
+  turns: Map<object, Promise<void>>;
+  done: Promise<void>;
+};
+
 type Session = {
   tail?: Promise<void>;
   startTail?: Promise<void>;
+  rounds: Set<Round>;
   terminals: Set<PendingTerminal>;
 };
 
@@ -86,21 +95,6 @@ async function waitFor<T>(
   }
 }
 
-// 回の中は作られた順に、回どうしは並列に再送する。通知は捨てず、待ちだけを区切る。
-function retryByTurn(terminals: PendingTerminal[]): Promise<void> {
-  const turns = new Map<object, PendingTerminal[]>();
-  for (const terminal of terminals) {
-    const turn = turns.get(terminal.turn);
-    if (turn) turn.push(terminal);
-    else turns.set(terminal.turn, [terminal]);
-  }
-  return Promise.all(
-    [...turns.values()].map(async (turn) => {
-      for (const terminal of turn) await terminal.retry();
-    }),
-  ).then(() => undefined);
-}
-
 export function createAgentRunNotifier({
   enabled,
   notify,
@@ -112,11 +106,67 @@ export function createAgentRunNotifier({
   function forgetIdleSession(id: string, session: Session) {
     if (
       !session.tail &&
+      !session.startTail &&
       session.terminals.size === 0 &&
       sessions.get(id) === session
     ) {
       sessions.delete(id);
     }
+  }
+
+  // 進行中の回が受け持つ保留を除き、いま保留の新しい分だけを返す。
+  function freshTerminals(
+    session: Session,
+    terminals: Iterable<PendingTerminal>,
+  ) {
+    const covered = new Set<PendingTerminal>();
+    for (const round of session.rounds) {
+      for (const terminal of round.terms) covered.add(terminal);
+    }
+    return [...terminals].filter(
+      (terminal) => session.terminals.has(terminal) && !covered.has(terminal),
+    );
+  }
+
+  // 新しい回を始める。先行の送信は一回分だけ待ち、回の中は作られた順、回どうしは並列に再送する。
+  function openRound(
+    session: Session,
+    fresh: PendingTerminal[],
+    previous?: Promise<void>,
+  ): Round {
+    // 回が受け持つ保留は、積み残しの初回送信に飛ばさせる。
+    for (const terminal of fresh) terminal.claimed = true;
+    // 回の中は作られた順（同じ回の鍵ごとに直列）、回どうしは並列に再送する。
+    const groups = new Map<object, PendingTerminal[]>();
+    for (const terminal of fresh) {
+      const group = groups.get(terminal.turn);
+      if (group) group.push(terminal);
+      else groups.set(terminal.turn, [terminal]);
+    }
+    const turns = new Map<object, Promise<void>>();
+    for (const [key, group] of groups) {
+      // 同じ回（鍵）の先行の再送が返るまで、その回の終端だけを待つ。別の回は待たない。
+      const priors = [...session.rounds]
+        .map((other) => other.turns.get(key))
+        .filter((prior): prior is Promise<void> => prior !== undefined);
+      turns.set(
+        key,
+        (async () => {
+          if (previous) await waitFor(previous, waitMs.start);
+          if (priors.length > 0) await Promise.all(priors);
+          for (const terminal of group) await terminal.retry();
+        })().catch(() => undefined),
+      );
+    }
+    const round: Round = {
+      terms: new Set(fresh),
+      turns,
+      done: Promise.all(turns.values()).then(() => {
+        session.rounds.delete(round);
+      }),
+    };
+    session.rounds.add(round);
+    return round;
   }
 
   function expireTerminals() {
@@ -150,6 +200,13 @@ export function createAgentRunNotifier({
     const previous = session.tail;
     const previousStart = session.startTail;
     const beforeStart = event === "start" ? [...session.terminals] : [];
+    // 開始を積んだ時点で進行中の回が受け持っていた保留は、この開始では再送し直さない。
+    const ownedAtQueue = new Set<PendingTerminal>();
+    if (event === "start") {
+      for (const round of session.rounds) {
+        for (const terminal of round.terms) ownedAtQueue.add(terminal);
+      }
+    }
     const task = Promise.resolve()
       .then(async () => {
         if (event === "start") {
@@ -157,17 +214,19 @@ export function createAgentRunNotifier({
           if (previous && previous !== previousStart) {
             await waitFor(previous, waitMs.start);
           }
-          const retained = beforeStart.filter((terminal) =>
-            session.terminals.has(terminal),
+          // 次の開始は、自分の保留を受け持つ再送の回が済むか上限に達した後に送る。上限は件数によらず開始の待ちの二倍。
+          const before = new Set(beforeStart);
+          const awaited = [...session.rounds]
+            .filter((round) =>
+              [...round.terms].some((terminal) => before.has(terminal)),
+            )
+            .map((round) => round.done);
+          const fresh = freshTerminals(session, beforeStart).filter(
+            (terminal) => !ownedAtQueue.has(terminal),
           );
-          // Claim queued terminals before awaiting a retry so their initial queue jobs cannot overtake it.
-          for (const terminal of retained) terminal.claimed = true;
-          // 次の開始は、再送が済むか上限に達した後に送る。上限は件数によらず開始の待ちの二倍。
-          if (retained.length > 0) {
-            await waitFor(
-              retryByTurn(retained).catch(() => undefined),
-              2 * waitMs.start,
-            );
+          if (fresh.length > 0) awaited.push(openRound(session, fresh).done);
+          if (awaited.length > 0) {
+            await waitFor(Promise.all(awaited), 2 * waitMs.start);
           }
         } else {
           await previous;
@@ -192,12 +251,22 @@ export function createAgentRunNotifier({
       expireTerminals();
       const session = sessions.get(chatSessionId);
       if (!session?.terminals.size) return;
-      // 各再送の待ちは transmit で区切り、最後の通知より先に開始しない。
-      // 呼び手の待ちは、先行の待ち（開始の待ち一回分）と再送の上限（その二倍）の合計で止める。
-      return waitFor(
-        queueSession(chatSessionId, session, "start", noop),
-        3 * waitMs.start,
-      );
+      // 進行中の回の終わりは共有して待つ。回が受け持たない新しい保留だけを、新しい回で再送する。
+      const fresh = freshTerminals(session, session.terminals);
+      const waits = [...session.rounds].map((round) => round.done);
+      if (fresh.length > 0) {
+        const previous = session.tail;
+        waits.push(openRound(session, fresh, previous).done);
+        const all = Promise.all(waits).then(() => undefined);
+        // 開始の鎖（startTail）には入れない。開始は自分の保留を受け持つ回を、上限つきで別に待つ。
+        const tail: Promise<void> = all.then(() => {
+          if (session.tail === tail) session.tail = undefined;
+          forgetIdleSession(chatSessionId, session);
+        });
+        session.tail = tail;
+      }
+      // 呼び手の待ちは三単位で止める（先行の一単位と、回の二単位）。
+      return waitFor(Promise.all(waits), 3 * waitMs.start);
     },
     forTurn(turn: Turn | AdoptedTurn): TurnNotifier & {
       start(): Promise<void>;
@@ -238,7 +307,8 @@ export function createAgentRunNotifier({
       let turnTail: Promise<void> | undefined;
 
       function getSession() {
-        const session = sessions.get(chatSessionId) ?? {
+        const session: Session = sessions.get(chatSessionId) ?? {
+          rounds: new Set<Round>(),
           terminals: new Set<PendingTerminal>(),
         };
         sessions.set(chatSessionId, session);
