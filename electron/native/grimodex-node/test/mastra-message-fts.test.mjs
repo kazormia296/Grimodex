@@ -82,20 +82,28 @@ for (const [language, original, revised] of [
       { type: "text", text: revised },
       { type: "data-fts-proof", data: { included: true } },
     ];
-    const saved = JSON.parse(
-      await backend.memoryMessageWrite({
-        operation: "save",
-        messages: [
-          {
-            id: messageId,
-            threadId: sessionId,
-            role: "assistant",
-            content: { format: 2, parts },
-            createdAt,
-          },
-        ],
-      }),
-    );
+    const save = async (content) =>
+      JSON.parse(
+        await backend.memoryMessageWrite({
+          operation: "save",
+          messages: [
+            {
+              id: messageId,
+              threadId: sessionId,
+              role: "assistant",
+              content: { format: 2, parts: content },
+              createdAt,
+            },
+          ],
+        }),
+      );
+    // A row without stored parts keeps the text the author sees.
+    assert.deepEqual((await save(parts)).messages, []);
+    assert.deepEqual(await message(), [{ rowid, content: original }]);
+    assert.deepEqual(await matches(original), expected, "text kept");
+    // Saving the same text stores the parts, and later saves may revise them.
+    await save([{ type: "text", text: original }]);
+    const saved = await save(parts);
     assert.deepEqual(saved.messages[0].content.parts, parts);
     assert.deepEqual(await message(), [{ rowid, content: revised }]);
     assert.deepEqual(await matches(original), [[], []], "old content removed");
