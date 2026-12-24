@@ -3864,12 +3864,40 @@ pub fn tree_node_create_wire_with_authority(
         let now = chrono::Utc::now().to_rfc3339();
         let content = payload.content.clone().unwrap_or_else(|| "{}".to_string());
         let char_count = grimodex_core::pm_text::pm_doc_text_len(&content);
+        let replay = matches!(
+            payload.origin,
+            NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
+        );
+        let version = if replay {
+            use crate::restore_version::RestoreTable;
+            let tree = RestoreTable::TreeNodes.recreate(
+                &tx,
+                &payload.project_id,
+                &payload.id,
+                Some(&payload.node_type),
+                0,
+            )?;
+            // 再作成で Feed に残るのは場面だけなので、範囲と同じ版を記録する。
+            if payload.node_type == "scene" {
+                tree.max(RestoreTable::SceneScopes.recreate(
+                    &tx,
+                    &payload.project_id,
+                    &payload.id,
+                    None,
+                    0,
+                )?)
+            } else {
+                tree
+            }
+        } else {
+            0
+        };
         Database::execute_with_conn(
             &tx,
             "INSERT INTO tree_nodes
               (id, project_id, parent_id, node_type, title, sort_order, synopsis, status,
-               source_uri, source_mtime, content, char_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+               source_uri, source_mtime, content, char_count, created_at, updated_at, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14)",
             &[
                 Value::String(payload.id.clone()),
                 Value::String(payload.project_id.clone()),
@@ -3890,6 +3918,7 @@ pub fn tree_node_create_wire_with_authority(
                 Value::String(content),
                 Value::from(char_count),
                 Value::String(now.clone()),
+                Value::from(version),
             ],
             "run",
         )?;
@@ -3899,13 +3928,23 @@ pub fn tree_node_create_wire_with_authority(
             restore_tree_node_state_in_tx(&tx, &payload.project_id, &payload.id, restore_state)?;
         }
         if payload.node_type == "scene" {
-            crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
-                &tx,
-                &payload.project_id,
-                &payload.id,
-                &now,
-                scene_scope_init,
-            )?;
+            if replay {
+                crate::narrative_extraction::recreate_scene_scope_binding_in_tx(
+                    &tx,
+                    &payload.project_id,
+                    &payload.id,
+                    &now,
+                    version,
+                )?;
+            } else {
+                crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                    &tx,
+                    &payload.project_id,
+                    &payload.id,
+                    &now,
+                    scene_scope_init,
+                )?;
+            }
         }
         let row = select_tree_node(&tx, &payload.project_id, &payload.id)?;
         let journal_id = payload
@@ -3913,10 +3952,7 @@ pub fn tree_node_create_wire_with_authority(
             .clone()
             .unwrap_or_else(|| payload.request_id.clone());
         let after_json = serde_json::to_string(&row)?;
-        if !matches!(
-            payload.origin,
-            NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
-        ) {
+        if !replay {
             crate::undo_journal::insert_undo_journal_in_tx(
                 &tx,
                 crate::undo_journal::UndoJournalInsert {

@@ -567,11 +567,31 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(sceneCall[0]).toMatchObject({ content: "scene-body" });
   });
 
+  it("削除前の名前の変更を再作成後にも取り消し、やり直せる", async () => {
+    useTreeStore.setState({ nodes: [sceneNode] });
+    vi.mocked(api.createNode).mockResolvedValueOnce({
+      ...sceneNode,
+      version: 37,
+    } as never);
+    const history = useGlobalHistoryStore.getState;
+    const tree = useTreeStore.getState;
+    await tree().updateNodeTitle(sceneNode.id, "改題");
+    await tree().deleteNode(sceneNode.id);
+    await history().undo();
+    await history().undo();
+    expect(tree().nodes[0]).toMatchObject({
+      title: sceneNode.title,
+      version: 37,
+    });
+    await history().redo();
+    expect(tree().nodes[0]).toMatchObject({ title: "改題", version: 37 });
+  });
+
   it("takes version, updatedAt and a nulled Codex reference from the re-created row", async () => {
     vi.mocked(api.createNode).mockImplementation((node) =>
       Promise.resolve({
         ...node,
-        version: 0,
+        version: 37,
         updatedAt: "2026-11-24T00:00:00Z",
         povCharacterId: null,
         locationId: "place-1",
@@ -581,7 +601,7 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(useTreeStore.getState().nodes).toContainEqual(
       expect.objectContaining({
         id: "scene-a",
-        version: 0,
+        version: 37,
         updatedAt: "2026-11-24T00:00:00Z",
         povCharacterId: null,
         locationId: "place-1",
