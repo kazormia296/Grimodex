@@ -1562,7 +1562,8 @@ const FEED_APPEND_CALLERS: [(&str, usize); 26] = [
 
 /// Files that can name a Scene feed object key, and why each can or cannot
 /// write a body-only transaction.
-const SCENE_KEY_BUILDER_FILES: [(&str, &str); 16] = [
+const SCENE_KEY_BUILDER_FILES: [(&str, &str); 17] = [
+    ("authorship_fields.rs", "returns a Scene key to the caller; read only, no feed append"),
     ("chat_source_unlink_feed.rs", "the source links a chat deletion clears: Codex entry and snippet keys only, never a Scene key"),
     ("chronicle_bulk.rs", "Chronicle date paths, outside P_body"),
     ("domain_writes.rs", "tree_node_patch and the Codex rename propagation: body-only for body fields (hook-tested); AI tree plan and folders name structural paths or component keys"),
