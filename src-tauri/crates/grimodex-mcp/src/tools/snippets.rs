@@ -442,6 +442,10 @@ mod tests {
     async fn list_snippets_reads_html_like_preview_text() {
         let server = make_writable_server();
         let cases = [
+            ("<p>HP<MAX で発動</p>", "HP<MAX で発動\n"),
+            ("<p>A</B を確認</p>", "A</B を確認\n"),
+            ("<p>手紙に <3 と記す</p>", "手紙に <3 と記す\n"),
+            ("<p>a<b>c を記す</p>", "ac を記す\n"),
             ("<h2>見出し</h2><p>本文</p>", "見出し\n本文\n"),
             ("<ul><li><p>一</p></li><li><p>二</p></li></ul>", "一\n二\n"),
             ("<p>a<br><br>b</p>", "a\n\nb\n"),

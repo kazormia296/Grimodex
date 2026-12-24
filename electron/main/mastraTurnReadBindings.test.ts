@@ -47,7 +47,11 @@ it("Main の検索はターンの場面で名前を絞り、判定の失敗時�
     return read([]);
   };
   const { bindings, clear } = await createTurnReadBindings({
-    backend: { dbExecute } as unknown as NapiBackendLike,
+    backend: {
+      dbExecute,
+      ftsSearch: async () =>
+        JSON.stringify([{ sourceType: "snippet", id: "sn" }]),
+    } as unknown as NapiBackendLike,
     identity: { senderId: 7, workspaceId: "workspace" } as never,
     hooks: {},
     projectId: "p",
@@ -64,6 +68,16 @@ it("Main の検索はターンの場面で名前を絞り、判定の失敗時�
         { toolCallId: "read", signal: new AbortController().signal },
       );
       expect(JSON.parse(result.text)).toMatchObject([{ preview }]);
+    }
+    hidden
+      .mockResolvedValueOnce(new Set(["h"]))
+      .mockRejectedValueOnce(new Error("DB"));
+    for (const query of ["旧名", "@旧名"]) {
+      const result = await bindings[0]!.execute(
+        { query },
+        { toolCallId: "read", signal: new AbortController().signal },
+      );
+      expect(result).toMatchObject({ text: "[]", summary: "0 snippets found" });
     }
     expect(hidden).toHaveBeenCalledWith(expect.anything(), {
       projectId: "p",

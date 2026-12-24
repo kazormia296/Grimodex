@@ -181,6 +181,23 @@ it.each(["visible", "absent", "reject"])(
   },
 );
 
+it.each(["HP<MAX で発動", "A</B を確認", "手紙に <3 と記す", "a<b>c を記す"])(
+  "一覧と詳細で手書きの意図をそのまま残す: %s",
+  async (intent) => {
+    const { executors } = makeCtx({
+      foreshadowOpen: async () => ({
+        foreshadows: [nativeForeshadow({ intent })],
+        setups: [],
+      }),
+      answers: { foreshadows: [foreshadowRow({ intent })] },
+    });
+    const list = await executors.list_open_foreshadows({});
+    expect(list.content).toMatchObject([{ intent }]);
+    const detail = await executors.get_foreshadow_detail({ id: "f1" });
+    expect(detail.content).toMatchObject({ intent });
+  },
+);
+
 describe("list_open_foreshadows", () => {
   it("asks foreshadowOpen for the project only (once), reads no database and does not use fts", async () => {
     const {

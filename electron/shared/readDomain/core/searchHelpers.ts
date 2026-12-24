@@ -87,20 +87,36 @@ export function plainTextExcerpt(content: unknown, tokens: string[]): string {
 /**
  * The same excerpt of a snippet body, which is stored as a doc JSON, a plain text or an
  * HTML (`storedBodyPreviewText` reads each; a doc JSON gives what `plainTextExcerpt` gives).
- * Only `search_snippets` reads a body this way: `search_scenes` keeps `plainTextExcerpt`.
+ * Return null only when hiding a mention leaves no match, not for an empty preview.
  */
 export function snippetBodyExcerpt(
   content: unknown,
   tokens: string[],
   mentionText?: (id: string | null) => string,
-): string {
-  const raw = typeof content === "string" ? content : "";
-  if (!raw) return "";
-  const body =
-    mentionText && isStoredBodyHtml(raw)
-      ? replaceMentionSpansInHtml(raw, (id) => escapeHtmlText(mentionText(id)))
-      : raw;
-  return cutExcerpt(storedBodyPreviewText(body), tokens);
+  matchesAfterOmission?: (text: string) => boolean,
+): string | null {
+  let body = typeof content === "string" ? content : "";
+  let omitted = false;
+  if (mentionText && isStoredBodyHtml(body)) {
+    body = replaceMentionSpansInHtml(
+      body,
+      (id) => {
+        const name = mentionText(id);
+        if (!name) omitted = true;
+        return escapeHtmlText(name);
+      },
+      {
+        onCutMention: () => {
+          omitted = true;
+        },
+      },
+    );
+  }
+  const text = storedBodyPreviewText(body);
+  // 短い抜粋には一致箇所が入らないことがあるため、切る前に判定する。
+  if (omitted && matchesAfterOmission && !matchesAfterOmission(text))
+    return null;
+  return cutExcerpt(text, tokens);
 }
 
 /** The white space folded, then cut to `EXCERPT_MAX_CHARS` around the first token that is found. */

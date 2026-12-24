@@ -274,6 +274,78 @@ describe("search_scenes", () => {
 });
 
 describe("search_snippets", () => {
+  it.each(["旧名札", "旧名"])(
+    "非表示の言及だけが一致した候補は結果にも件数にも含めない: %s",
+    async (query) => {
+      const hidden = '<span data-type="mention" data-id="h">@旧名札</span>';
+      const visible = hidden.replace('"h"', '"v"');
+      const rows = [
+        ["hidden", "題", null, `<p>${hidden}</p>`],
+        ["mixed", "題", null, `<p>${visible}${hidden}</p>`],
+        ["missing", "題", null, `<p>${hidden.replace(' data-id="h"', "")}</p>`],
+        ["cut", "題", null, `<p>${hidden.slice(0, -3)}`],
+        ["attribute", "題", null, `<p title="旧名札">${hidden}</p>`],
+        ["body", "題", null, `<p>${hidden}${"あ".repeat(300)}旧名札</p>`],
+        ["title", "旧名札", null, `<p>${hidden}</p>`],
+        ["tag", "題", '[{"name":"旧名札"}]', `<p>${hidden}</p>`],
+        ["visible", "題", null, `<p>${visible}</p>`],
+        ["plain", "題", null, '<p title="旧名札">本文</p>'],
+      ];
+      const { executors } = makeCtx({
+        visibleCodexNames: async () => new Map([["v", "今の名"]]),
+        fts: async () => rows.map(([id]) => ({ sourceType: "snippet", id })),
+        answers: { snippets: rows },
+      });
+      const result = await executors.search_snippets({ query });
+      expect(result.content).toMatchObject([
+        { id: "body", preview: expect.stringContaining("旧名札") },
+        { id: "title", preview: "" },
+        { id: "tag", tags: ["旧名札"], preview: "" },
+        { id: "visible", preview: "@今の名" },
+        { id: "plain", preview: "本文" },
+      ]);
+      expect(result.summary).toBe("5 snippets found");
+      expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+    },
+  );
+
+  it("切れた言及の属性も除き、FTS の _ は文字として照合する", async () => {
+    const { executors } = makeCtx({
+      fts: async () => [{ sourceType: "snippet", id: "s1" }],
+      answers: {
+        snippets: [
+          ["s1", "題", null, '<p>KEY<span data-type = "mention" data-id="k_y'],
+        ],
+      },
+    });
+    const result = await executors.search_snippets({ query: "k_y" });
+    expect(result.content).toEqual([]);
+    expect(result.summary).toBe("0 snippets found");
+  });
+
+  it.each(["旧名札 key", "旧名 k_y"])(
+    "判定に失敗しても本文全体に別の語が一致すれば残す: %s",
+    async (query) => {
+      const hidden = '<span data-type="mention" data-id="h">@旧名札</span>';
+      const { executors } = makeCtx({
+        visibleCodexNames: async () => {
+          throw new Error("DB");
+        },
+        fts: async () =>
+          ["s1", "s2"].map((id) => ({ sourceType: "snippet", id })),
+        answers: {
+          snippets: [
+            ["s1", "題", null, `<p>${hidden}</p>`],
+            ["s2", "題", null, `<p>${hidden}${"あ".repeat(300)}KEY</p>`],
+          ],
+        },
+      });
+      const result = await executors.search_snippets({ query });
+      expect(result.content).toMatchObject([{ id: "s2" }]);
+      expect(result.summary).toBe("1 snippets found");
+    },
+  );
+
   it.each(["visible", "absent", "reject"])(
     "HTML の言及は全行まとめて読む: %s",
     async (mode) => {
@@ -418,6 +490,11 @@ describe("search_snippets: the preview of each stored form of a body", () => {
     expect(await previewOf("老魔術師は言った。\n\n「待て」\r\n終わり")).toBe(
       "老魔術師は言った。 「待て」 終わり",
     );
+  });
+
+  it("a<b>c の <b> は保存 HTML の場合だけタグとして読む", async () => {
+    expect(await previewOf("a<b>c を記す")).toBe("a<b>c を記す");
+    expect(await previewOf("<p>a<b>c を記す</p>")).toBe("ac を記す");
   });
 
   it("a stored HTML: its text, with no tag and no character reference", async () => {

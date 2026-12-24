@@ -8,6 +8,7 @@ import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
   ftsHitIds,
+  likeContains,
   orderByIds,
   parseTagsCacheNames,
   plainTextExcerpt,
@@ -236,12 +237,22 @@ export async function searchSnippets(
     projectId,
     rows.map((row) => row.content).filter(isStoredBodyHtml),
   );
-  const content = rows.map((row) => ({
-    id: row.id,
-    title: row.title,
-    tags: parseTagsCacheNames(row.tagsCache),
-    preview: snippetBodyExcerpt(row.content, tokens, mentionText),
-  }));
+  const matches = (text: string) => {
+    if (!allTrigramFriendly)
+      return tokens.some((token) => likeContains(text, token));
+    const folded = text.toLowerCase();
+    return tokens.some((token) => folded.includes(token.toLowerCase()));
+  };
+  const content = rows.flatMap(({ id, title, tagsCache, content: body }) => {
+    const tags = parseTagsCacheNames(tagsCache);
+    const preview = snippetBodyExcerpt(
+      body,
+      tokens,
+      mentionText,
+      (text) => matches(title) || tags.some(matches) || matches(text),
+    );
+    return preview === null ? [] : [{ id, title, tags, preview }];
+  });
   const json = JSON.stringify(content);
   return {
     name: "search_snippets",
