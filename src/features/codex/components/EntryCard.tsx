@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useLayoutEffect, useEffectEvent, useRef } from "react";
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { EntryIcon } from "./EntryIcon";
@@ -92,32 +92,52 @@ export function EntryCardBody({
   );
 }
 
+export interface EntryRename {
+  id: string;
+  draft?: { value: string; lastAttempt: string };
+  commit: (name: string) => Promise<void>;
+  close: (discard: boolean, value?: string) => void;
+}
+
 export function EntryCard({
   entry,
   isSelected,
   onSelect,
   onContextMenu,
   searchQuery = "",
-  isRenaming = false,
-  onRenameCommit,
-  onRenameCancel,
+  rename,
 }: {
   entry: CodexEntry;
   isSelected: boolean;
   onSelect: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
   searchQuery?: string;
-  isRenaming?: boolean;
-  onRenameCommit?: (id: string, name: string) => void;
-  onRenameCancel?: () => void;
+  rename?: EntryRename;
 }) {
   const [renameValue, setRenameValue] = useState(entry.name);
+  const [committing, setCommitting] = useState(false);
+  const lastAttempt = useRef<string | undefined>(undefined);
+  const close = rename?.close;
+  const draft = rename?.draft;
+  const readRenameValue = useEffectEvent(() => renameValue);
+  useLayoutEffect(() => {
+    if (!close) return;
+    setRenameValue(draft?.value ?? entry.name);
+    lastAttempt.current = draft?.lastAttempt;
+    return () => close(false, readRenameValue());
+  }, [close, draft, entry.name]);
 
-  useEffect(() => {
-    if (isRenaming) setRenameValue(entry.name);
-  }, [isRenaming, entry.name]);
-
-  if (isRenaming) {
+  if (rename) {
+    const commitRename = async () => {
+      if (committing) return;
+      lastAttempt.current = renameValue;
+      setCommitting(true);
+      try {
+        await rename.commit(renameValue);
+      } finally {
+        setCommitting(false);
+      }
+    };
     return (
       <div className="border-b border-border px-3 py-2">
         <input
@@ -125,18 +145,19 @@ export function EntryCard({
           autoFocus
           type="text"
           value={renameValue}
+          readOnly={committing}
           onChange={(e) => setRenameValue(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
-              onRenameCommit?.(entry.id, renameValue.trim() || entry.name);
+              void commitRename();
             } else if (e.key === "Escape") {
-              onRenameCancel?.();
+              rename.close(true);
             }
           }}
-          onBlur={() =>
-            onRenameCommit?.(entry.id, renameValue.trim() || entry.name)
-          }
+          onBlur={() => {
+            if (lastAttempt.current !== renameValue) void commitRename();
+          }}
           className="w-full rounded border border-input bg-background px-2 py-0.5 text-sm outline-none focus:ring-1 focus:ring-ring"
         />
       </div>
