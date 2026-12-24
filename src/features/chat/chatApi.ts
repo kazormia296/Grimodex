@@ -107,7 +107,7 @@ export async function sendChatMessage(
  */
 export async function sendChatMessageOnceAb(
   messages: { role: string; content: string }[],
-  auditContext: AiAuditTransportContext,
+  auditContext: SingleShotAuditContext,
   model?: string | null,
   /**
    * A/B 比較 (③): プロバイダ override。None/空なら設定の既定プロバイダ。
@@ -165,7 +165,6 @@ import {
 
 export type { ChatMessageResult };
 
-/** Send a tool-aware agent message and return a structured response. */
 export async function sendAgentMessage(
   messages: AgentMessagePayload[],
   tools: AgentToolDefinition[],
@@ -175,28 +174,17 @@ export async function sendAgentMessage(
   apiVariant?: string | null,
   webSearch?: WebSearchConfig | null,
   systemVolatileTail?: string,
-  /** agent ロールのモデル override（undefined/null = 既定モデルへフォールバック）。 */
+  // この送信だけの指定。モデルと provider は同じ名前空間、未指定なら設定の既定値。
   model?: string | null,
-  /**
-   * Chat の別プロバイダ一時送信: プロバイダ override（null/未指定 = 設定の既定プロバイダ）。
-   * 値は `AiProvider` 文字列。送信モデル(model)と同じプロバイダの名前空間に属していること。
-   */
   provider?: string | null,
-  /**
-   * OpenAI 互換: この agent 送信だけ別エンドポイントへ向ける override。
-   * null/未指定なら設定の active エンドポイント。provider!=互換 では無視される。
-   */
-  endpointId?: string | null,
-  /** Finalized output limit; backend uses this exact value on the provider wire. */
-  requestMaxOutputTokens?: number | null,
-  /** Immutable route snapshot; takes precedence over the legacy override. */
-  resolvedProvider?: string | null,
+  endpointId?: string | null, // OpenAI 互換のみ
+  requestMaxOutputTokens?: number | null, // 送信時の確定上限
+  resolvedProvider?: string | null, // 以下は回の開始時に確定。一時指定より優先。
   resolvedEndpointId?: string | null,
-  /** Turn-start protocol snapshot; prevents backend settings drift mid-turn. */
   resolvedToolProtocol?: TurnToolProtocol | null,
-  /** Ollama endpoint authority snapshot; backend compares but never trusts it as a URL. */
-  expectedOllamaEndpoint?: string | null,
+  expectedOllamaEndpoint?: string | null, // 照合専用。送信先には使わない。
   signal?: AbortSignal,
+  allowDispatch?: () => boolean,
 ): Promise<AgentLLMResponse> {
   const auditRuntime = await loadAiAuditRuntime();
   const chatMessageId = auditContext.chatMessageId;
@@ -226,13 +214,25 @@ export async function sendAgentMessage(
     ...auditRuntime.chatAuditRouteCoverage(route),
   });
   args.auditContext = auditRuntime.nativeAiAuditContext(audit);
+  const command = "send_agent_message";
   await auditRuntime.markAiAuditDispatched(
     audit,
-    auditRuntime.beforeIpcDispatchDetails("send_agent_message"),
+    auditRuntime.beforeIpcDispatchDetails(command),
   );
+  const cancelledValue = Symbol("send-authority-lost");
+  type Result = AgentLLMResponse | typeof cancelledValue;
   const response = await runStoppableAgentSend(signal, audit, () =>
-    invoke<AgentLLMResponse>("send_agent_message", args),
+    allowDispatch
+      ? invoke<Result>(command, args, { allow: allowDispatch, cancelledValue })
+      : invoke<AgentLLMResponse>(command, args),
   );
+  if (response === cancelledValue) {
+    await auditRuntime.cancelAiAuditExecution(audit, {
+      reason: "send-authority-lost",
+      metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
+    });
+    throw new Error("send-authority-lost");
+  }
   await auditRuntime.completeAiAuditExecution(audit, {
     response: response as unknown as AiAuditJsonObject,
     usage: {

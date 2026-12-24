@@ -35,6 +35,7 @@ import {
 } from "./agentApprovalIpc.js";
 import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
+import { isMastraRunRegistered } from "./mastraRunRegistry.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -530,7 +531,7 @@ export function prepareAgentAuthorityCapability(
   input: PrepareAgentAuthorityCapabilityInput,
 ): {
   readonly grant: AgentAuthorityCapabilityGrant;
-  activate(ledgerCall?: AgentLedgerCall): void;
+  activate(ledgerCall?: AgentLedgerCall, ttlMs?: number): void;
   revoke(): void;
 } | null {
   const definition = AGENT_TOOL_COMMANDS[input.toolName];
@@ -596,15 +597,17 @@ export function prepareAgentAuthorityCapability(
   let revoked = false;
   return {
     grant,
-    activate(ledgerCall) {
+    activate(ledgerCall, ttlMs = input.ttlMs) {
       if (activated || revoked) return;
+      if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > input.ttlMs)
+        throw new Error("Invalid capability TTL");
       const issuedAt = Date.now();
       pruneAgentAuthorityCapabilities(issuedAt);
       agentAuthorityCapabilities.set(token, {
         ...record,
         ...(ledgerCall ? { ledgerCall } : {}),
         issuedAt,
-        expiresAt: issuedAt + input.ttlMs,
+        expiresAt: issuedAt + ttlMs,
       });
       activated = true;
     },
@@ -1424,6 +1427,7 @@ export async function recordLegacyAgentResponse(
   )
     return false;
   const execution = { senderId, operationId, projectId, executionId };
+  if (isMastraRunRegistered(execution)) return false;
   try {
     if (audit.pathId === "agent_research_subagent") {
       await recorder.recordSubagentExecution(execution);
@@ -2654,6 +2658,14 @@ export function registerIpcRouter(
                     isNonEmptyTrimmedString(operationId)
                       ? legacyRunRecording.lifecycle?.recorder.prepareResumeSend?.(
                           { senderId: event.sender.id, operationId, projectId },
+                          {
+                            backend,
+                            callerIdentity,
+                            isCurrent: (binding) =>
+                              approvalOwnerIsCurrent() &&
+                              legacyRunRecording.lifecycle?.switching?.currentBindingToken() ===
+                                binding,
+                          },
                         )
                       : undefined
                 : undefined,

@@ -16,6 +16,7 @@ import {
   vi,
 } from "vitest";
 import type { CodexEntry } from "../api";
+import { announceOwnWrite } from "../announceOwnWrite";
 import {
   summaryDisplay,
   summaryDocFromPlain,
@@ -208,19 +209,34 @@ vi.mock("./RelationsTab", () => ({ RelationsTab: () => null }));
 vi.mock("./TrackingTab", () => ({
   TrackingTab: (props: {
     contextMode: string;
+    readings: Record<string, string[]>;
+    onReadingsChange: (next: Record<string, string[]>) => void;
     onEstimateReadings: () => void;
     estimateBlockedHidden?: boolean;
     estimatingReadings?: boolean;
   }) => (
-    <button
-      data-context-mode={props.contextMode}
-      data-testid="estimate-readings"
-      data-estimating={String(props.estimatingReadings ?? false)}
-      data-blocked-hidden={String(props.estimateBlockedHidden ?? false)}
-      onClick={props.onEstimateReadings}
-    >
-      estimate
-    </button>
+    <>
+      <button
+        data-context-mode={props.contextMode}
+        data-testid="estimate-readings"
+        data-estimating={String(props.estimatingReadings ?? false)}
+        data-blocked-hidden={String(props.estimateBlockedHidden ?? false)}
+        onClick={props.onEstimateReadings}
+      >
+        estimate
+      </button>
+      <button
+        data-testid="add-alias-reading"
+        onClick={() =>
+          props.onReadingsChange({
+            ...props.readings,
+            剣聖: ["けんせい"],
+          })
+        }
+      >
+        add alias reading
+      </button>
+    </>
   ),
 }));
 vi.mock("./MentionsTab", () => ({ MentionsTab: () => null }));
@@ -921,6 +937,137 @@ describe("CodexDetailContent draft integrity", () => {
     fireEvent.click(screen.getByTestId("keep-mine"));
     await waitFor(() => expect(mockGetCodexEntry).toHaveBeenCalledTimes(2));
     expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it("読み直しの読みを待つ間に読みを確定しても、読み直しの後に一回目の読みが残り、二回目の保存は両方の読みを残す", async () => {
+    const entry: CodexEntry = {
+      ...INITIAL_ENTRY,
+      name: "刹那",
+      readings: null,
+      version: 1,
+    };
+    function deferredValue<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    }
+    const firstSave = deferredValue<{ persisted: boolean; version: number }>();
+    const update = vi
+      .fn()
+      .mockImplementationOnce(() => firstSave.promise)
+      .mockImplementation(async () => ({ persisted: true, version: 3 }));
+    useCodexStore.setState({ entries: [entry], selectedEntry: entry, update });
+    // 読み直しの読みだけを、返すまで保留する（それ以外の読みは直ちに返す）。
+    const reloadRead = deferredValue<CodexEntry>();
+    let holdReload = false;
+    mockGetCodexEntry.mockImplementation(() =>
+      holdReload ? reloadRead.promise : Promise.resolve(entry),
+    );
+
+    render(
+      <CodexDetailContent
+        entry={entry}
+        onDelete={vi.fn()}
+        initialTab="tracking"
+      />,
+    );
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: { kind: "codex", id: entry.id, phaseId: null },
+        sceneId: entry.id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: entry.id,
+      });
+    });
+    holdReload = true;
+    act(() => {
+      useExternalWriteStore.getState().bumpReloadNonce({
+        kind: "codex",
+        id: entry.id,
+        phaseId: null,
+      });
+    });
+
+    // 読み直しの読みが返る前に、一回目の読みを確定する（この保存は、まだ決着しない）。
+    fireEvent.click(screen.getByTestId("commit-primary-reading"));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+
+    // 読み直しの読みを、確定の前の行として返す。
+    await act(async () => {
+      reloadRead.resolve(entry);
+      await new Promise((done) => setTimeout(done, 0));
+    });
+
+    // 読み直しの後に、二回目の読み（別の表記）を確定する。
+    fireEvent.click(screen.getByTestId("add-alias-reading"));
+
+    // 一回目の保存が決着する（版 2）。
+    await act(async () => {
+      firstSave.resolve({ persisted: true, version: 2 });
+    });
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+
+    // 二回目の保存は、一回目の読みを含み、決着した版（2）を基準にする。
+    const secondPatch = update.mock.calls[1]?.[1] as
+      | { readings?: string }
+      | undefined;
+    expect(JSON.parse(secondPatch?.readings ?? "{}")).toEqual({
+      刹那: ["せつなあらた"],
+      剣聖: ["けんせい"],
+    });
+    expect(update.mock.calls[1]?.[2]).toEqual({ baseVersion: 2 });
+  });
+
+  it("保留の読みがある時に、一括の保存の知らせを受けても、次の保存に一括の読みが残る", async () => {
+    const entry: CodexEntry = {
+      ...INITIAL_ENTRY,
+      name: "刹那",
+      readings: null,
+      version: 1,
+    };
+    // 一回目の読みは版の不一致で拒まれ、保留に残る。
+    const update = vi
+      .fn()
+      .mockResolvedValueOnce({ persisted: false, version: 0 })
+      .mockResolvedValue({ persisted: true, version: 3 });
+    useCodexStore.setState({ entries: [entry], selectedEntry: entry, update });
+
+    render(
+      <CodexDetailContent
+        entry={entry}
+        onDelete={vi.fn()}
+        initialTab="tracking"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("commit-primary-reading"));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+
+    // 一括の推定が版 2 を書き、その行（霧雨の読み）を知らせる。
+    const bulk: CodexEntry = {
+      ...entry,
+      version: 2,
+      readings: JSON.stringify({ 霧雨: ["きりさめ"] }),
+    };
+    act(() => {
+      useCodexStore.setState({ entries: [bulk], selectedEntry: bulk });
+      announceOwnWrite("codex", entry.id, 2);
+    });
+
+    // 保留の読みを残したまま、次の読みを確定する。一括の読みを含み、版 2 を基準にする。
+    fireEvent.click(screen.getByTestId("add-alias-reading"));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    const secondPatch = update.mock.calls[1]?.[1] as
+      | { readings?: string }
+      | undefined;
+    expect(JSON.parse(secondPatch?.readings ?? "{}")).toEqual({
+      霧雨: ["きりさめ"],
+      刹那: ["せつなあらた"],
+      剣聖: ["けんせい"],
+    });
+    expect(update.mock.calls[1]?.[2]).toEqual({ baseVersion: 2 });
   });
 
   it("tracks structural writes until workspace quiescence can observe completion", async () => {

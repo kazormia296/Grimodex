@@ -81,6 +81,7 @@ import {
   agentCreateForeshadow,
   agentUpdateForeshadow,
   type AgentForeshadowLoadBearing,
+  type AgentAuthorityWriteOptions,
 } from "@/features/agent-writes/foreshadow";
 import {
   listEventsTool,
@@ -569,6 +570,12 @@ function codexWriteFailure(
   };
 }
 
+function turnGuardFor(context?: ChatToolRunContext) {
+  return context?.shouldAbort && context.assertCurrent
+    ? { shouldAbort: context.shouldAbort, assertCurrent: context.assertCurrent }
+    : undefined;
+}
+
 async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
@@ -596,6 +603,7 @@ async function createCodexEntryTool(
     if (!requestId) {
       throw new Error("create_codex_entry request identity is missing");
     }
+    const turnGuard = turnGuardFor(context);
     const result = await agentCreateCodexEntry(
       {
         requestId,
@@ -621,6 +629,7 @@ async function createCodexEntryTool(
             }
           : {}),
         sceneId: turnSceneId(context),
+        ...(turnGuard && { turnGuard }),
       },
       recordReceipt,
     );
@@ -690,6 +699,7 @@ async function updateCodexEntryTool(
     if (!resolved || !isCurrentCodexOwner(owner)) {
       throw new Error("Entry not found");
     }
+    const turnGuard = turnGuardFor(context);
     const entry = await agentUpdateCodexEntry(
       {
         requestId,
@@ -721,6 +731,7 @@ async function updateCodexEntryTool(
               }
             : {}),
           sceneId: turnSceneId(context),
+          ...(turnGuard && { turnGuard }),
         },
       },
       recordReceipt,
@@ -997,6 +1008,7 @@ async function createSnippetTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const title = String(params["title"] ?? "").trim();
   if (!title) {
@@ -1012,6 +1024,7 @@ async function createSnippetTool(
     if (!requestId) {
       throw new Error("create_snippet request identity is missing");
     }
+    const turnGuard = turnGuardFor(context);
     const snippet = await agentCreateSnippet(
       {
         requestId,
@@ -1029,6 +1042,7 @@ async function createSnippetTool(
             mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
           }
         : undefined,
+      ...(turnGuard ? [turnGuard] : []),
     );
     const content = { id: snippet.id, title: snippet.title };
     const json = JSON.stringify(content);
@@ -1054,6 +1068,7 @@ async function applyAiTreePlanTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const kind = params["kind"];
   const ops = params["ops"];
@@ -1077,7 +1092,9 @@ async function applyAiTreePlanTool(
   }
   try {
     const plan = { kind, ops } as AiTreePlan;
+    const turnGuard = turnGuardFor(context);
     const result = await agentApplyTreePlan(plan, {
+      ...(turnGuard && { turnGuard }),
       requestId,
       agentAuthorityCapability: authorization?.capability,
       chatMessageId: authorization?.chatMessageId,
@@ -1138,7 +1155,7 @@ async function proposeSceneBodyTool(
       executionId: authorization?.executionId,
       mainOwnedProvenanceId: authorization?.mainOwnedProvenanceId,
     });
-    useProseStagingStore.getState().enqueue({
+    useProseStagingStore.getState().enqueueArrival({
       stagingId: result.stagingId,
       sceneId: result.sceneId,
       text,
@@ -1172,6 +1189,7 @@ async function createForeshadowTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
     return {
@@ -1207,15 +1225,10 @@ async function createForeshadowTool(
         : undefined,
       secret: false,
     };
-    const item = authorization
-      ? await agentCreateForeshadow(input, {
-          agentAuthorityCapability: authorization.capability,
-          chatMessageId: authorization.chatMessageId,
-          toolCallId: authorization.toolCallId,
-          executionId: authorization.executionId,
-          mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-        })
-      : await agentCreateForeshadow(input);
+    const item = await agentCreateForeshadow(
+      input,
+      ...foreshadowOptions(authorization, context),
+    );
     const content = { id: item.id, title: item.title };
     const json = JSON.stringify(content);
     return {
@@ -1236,10 +1249,32 @@ async function createForeshadowTool(
   }
 }
 
+function foreshadowOptions(
+  authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
+): [
+  authority?: AgentAuthorityWriteOptions,
+  turnGuard?: ReturnType<typeof turnGuardFor>,
+] {
+  const turnGuard = turnGuardFor(context);
+  const authority = authorization
+    ? {
+        agentAuthorityCapability: authorization.capability,
+        chatMessageId: authorization.chatMessageId,
+        toolCallId: authorization.toolCallId,
+        executionId: authorization.executionId,
+        mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
+      }
+    : undefined;
+  if (turnGuard) return [authority, turnGuard];
+  return authority ? [authority] : [];
+}
+
 async function updateForeshadowTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   if (Object.hasOwn(params, "secret")) {
     return {
@@ -1305,15 +1340,10 @@ async function updateForeshadowTool(
           ? params["abandoned"]
           : undefined,
     };
-    const item = authorization
-      ? await agentUpdateForeshadow(input, {
-          agentAuthorityCapability: authorization.capability,
-          chatMessageId: authorization.chatMessageId,
-          toolCallId: authorization.toolCallId,
-          executionId: authorization.executionId,
-          mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-        })
-      : await agentUpdateForeshadow(input);
+    const item = await agentUpdateForeshadow(
+      input,
+      ...foreshadowOptions(authorization, context),
+    );
     // 読み直しが得られない更新では、題や欄が無いことがある。無い欄は返さず、summary は ID で言い表す。
     const content = {
       id: item.id,
@@ -1354,41 +1384,61 @@ export const MUTATING_EXECUTORS: Record<string, Executor> = {
   apply_ai_tree_plan: applyAiTreePlanTool,
   propose_scene_body: proposeSceneBodyTool,
   // 年表の書く道具。実装は初回の呼び出しで読む（起動時の JS の予算）。
-  create_event: async (params, requestId, authorization) =>
-    (await chronicleWrite()).createEventTool(params, requestId, authorization),
-  update_event: async (params, requestId, authorization) =>
-    (await chronicleWrite()).updateEventTool(params, requestId, authorization),
-  delete_event: async (params, requestId, authorization) =>
-    (await chronicleWrite()).deleteEventTool(params, requestId, authorization),
-  stamp_scene_event: async (params, requestId, authorization) =>
+  create_event: async (params, requestId, authorization, context) =>
+    (await chronicleWrite()).createEventTool(
+      params,
+      requestId,
+      authorization,
+      context,
+    ),
+  update_event: async (params, requestId, authorization, context) =>
+    (await chronicleWrite()).updateEventTool(
+      params,
+      requestId,
+      authorization,
+      context,
+    ),
+  delete_event: async (params, requestId, authorization, context) =>
+    (await chronicleWrite()).deleteEventTool(
+      params,
+      requestId,
+      authorization,
+      context,
+    ),
+  stamp_scene_event: async (params, requestId, authorization, context) =>
     (await chronicleWrite()).stampSceneEventTool(
       params,
       requestId,
       authorization,
+      context,
     ),
-  unstamp_scene_event: async (params, requestId, authorization) =>
+  unstamp_scene_event: async (params, requestId, authorization, context) =>
     (await chronicleWrite()).unstampSceneEventTool(
       params,
       requestId,
       authorization,
+      context,
     ),
-  set_event_participants: async (params, requestId, authorization) =>
+  set_event_participants: async (params, requestId, authorization, context) =>
     (await chronicleWrite()).setEventParticipantsTool(
       params,
       requestId,
       authorization,
+      context,
     ),
-  add_event_relation: async (params, requestId, authorization) =>
+  add_event_relation: async (params, requestId, authorization, context) =>
     (await chronicleWrite()).addEventRelationTool(
       params,
       requestId,
       authorization,
+      context,
     ),
-  remove_event_relation: async (params, requestId, authorization) =>
+  remove_event_relation: async (params, requestId, authorization, context) =>
     (await chronicleWrite()).removeEventRelationTool(
       params,
       requestId,
       authorization,
+      context,
     ),
   // アプリの UI 操作（view のみ）。実装（layout／tab の store）は初回の呼び出しで読む。
   run_app_command: async (params) =>

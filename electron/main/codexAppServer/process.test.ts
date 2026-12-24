@@ -33,6 +33,13 @@ import {
 } from "./process.js";
 import { JsonRpcConnection } from "./jsonRpcConnection.js";
 
+// electron の試験設定は 1 本の上限が既定の 5 秒。waitFor10s の 10 秒を効かせるため、この file だけ 30 秒にする。
+vi.setConfig({ testTimeout: 30_000 });
+
+// vi.waitFor の既定の上限（1 秒）を 10 秒にした待ち。確かめる内容は callback のまま。
+const waitFor10s = <T>(callback: () => T | Promise<T>): Promise<T> =>
+  vi.waitFor(callback, { timeout: 10_000 });
+
 const temporaryRoots: string[] = [];
 
 async function temporaryRoot(): Promise<string> {
@@ -45,7 +52,10 @@ async function temporaryHomeOptions() {
   const root = await temporaryRoot();
   const sourceCodexHomeDir = path.join(root, "source-codex-home");
   await mkdir(sourceCodexHomeDir);
-  await writeFile(path.join(sourceCodexHomeDir, "auth.json"), "{}");
+  await writeFile(
+    path.join(sourceCodexHomeDir, "auth.json"),
+    JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-fake-A" }),
+  );
   return {
     chatLaunchBaseDir: root,
     codexHomeDir: path.join(root, "isolated-codex-home"),
@@ -517,6 +527,101 @@ describe("CodexAppServerProcess", () => {
     await h.manager.dispose();
   });
 
+  function useFixture(h: Launch) {
+    const fixture = fileURLToPath(
+      new URL("../../test-fixtures/fake-codex-app-server.mjs", import.meta.url),
+    );
+    h.spawn.mockImplementation(() =>
+      spawnNode(nodeProcess.execPath, [fixture], {
+        detached: nodeProcess.platform !== "win32",
+        stdio: "pipe",
+        env: {},
+      }),
+    );
+  }
+
+  it.each(["利用者側", "隔離側", "写しの条件", "承認の取消"])(
+    "起動ごとの承認と写しの確認: %s",
+    async (kind) => {
+      const h = await setupFeatureListTurn(nodeProcess.platform, 2_000);
+      useFixture(h);
+      try {
+        await h.manager.listModels();
+        expect(h.authorizeExecutable).toHaveBeenCalledOnce();
+        const copy = path.join(h.home.codexHomeDir, "auth.json");
+        const changed = JSON.stringify({
+          auth_mode: "apikey",
+          OPENAI_API_KEY: "sk-fake-B",
+        });
+        await writeFile(kind === "隔離側" ? copy : h.auth, changed);
+        if (kind === "写しの条件") {
+          await rm(copy);
+          await mkdir(copy);
+        }
+        if (kind === "承認の取消")
+          h.authorizeExecutable.mockResolvedValue(false);
+        const result = await h.startTurn();
+        const count = kind === "隔離側" ? 1 : 2;
+        expect(h.authorizeExecutable).toHaveBeenCalledTimes(count);
+        const turns = h.methods.filter((method) => method === "turn/start");
+        if (kind === "写しの条件" || kind === "承認の取消") {
+          expect(h.spawn).toHaveBeenCalledOnce();
+          expect(turns).toHaveLength(0);
+          expect(result).toMatchObject({
+            ok: true,
+            value: {
+              status: "rejected-before-turn",
+              message: `Codex App Serverとの接続に失敗しました: ${h.manager.getStatus().lastError}`,
+            },
+          });
+        } else {
+          expect(h.spawn).toHaveBeenCalledTimes(count);
+          expect(turns).toHaveLength(1);
+          expect(result).toMatchObject({
+            ok: true,
+            value: { status: "started" },
+          });
+          expect((await readFile(copy, "utf8")) === changed).toBe(true);
+        }
+      } finally {
+        await h.manager.dispose();
+      }
+    },
+  );
+
+  it("機能一覧の取得中に認証が替わった時は写しの識別で照合する", async () => {
+    const h = await setupFeatureListTurn(nodeProcess.platform, 2_000);
+    useFixture(h);
+    const original = await readFile(h.auth);
+    h.file.runner.run.mockImplementationOnce(async () => {
+      await writeFile(
+        h.auth,
+        JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-fake-B" }),
+      );
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: "apps stable true",
+        stderr: "",
+      };
+    });
+    try {
+      await expect(h.startTurn()).resolves.toMatchObject({
+        ok: true,
+        value: {
+          status: "rejected-before-turn",
+          message: "Codex App Server cannot start this turn right now.",
+        },
+      });
+      expect(h.authorizeExecutable).toHaveBeenCalledOnce();
+      expect(h.methods).toEqual(["initialize", "initialized"]);
+      const copy = await readFile(path.join(h.home.codexHomeDir, "auth.json"));
+      expect(copy.equals(original)).toBe(true);
+    } finally {
+      await h.manager.dispose();
+    }
+  });
+
   it.each(["既定", "auth.json の期限の値", "turn の model"])(
     "起動と再接続の確認: %s",
     async (kind) => {
@@ -525,19 +630,7 @@ describe("CodexAppServerProcess", () => {
       if (model) await writeFile(h.config, 'model = "-x"');
       if (kind === "auth.json の期限の値")
         await writeFile(h.auth, '{"expires_at":"2000-01-01T00:00:00Z"}');
-      const fixture = fileURLToPath(
-        new URL(
-          "../../test-fixtures/fake-codex-app-server.mjs",
-          import.meta.url,
-        ),
-      );
-      h.spawn.mockImplementation(() =>
-        spawnNode(nodeProcess.execPath, [fixture], {
-          detached: nodeProcess.platform !== "win32",
-          stdio: "pipe",
-          env: {},
-        }),
-      );
+      useFixture(h);
       try {
         await expect(h.startTurn(model)).resolves.toMatchObject({
           ok: true,
@@ -1019,8 +1112,8 @@ describe("CodexAppServerProcess", () => {
 
     const disposing = server.dispose();
     child.emit("close", null, "SIGTERM");
-    await vi.waitFor(() => expect(child.kill).toHaveBeenCalledWith("SIGKILL"));
-    await vi.waitFor(() => expect(isProcessTreeAlive).toHaveBeenCalled());
+    await waitFor10s(() => expect(child.kill).toHaveBeenCalledWith("SIGKILL"));
+    await waitFor10s(() => expect(isProcessTreeAlive).toHaveBeenCalled());
     await disposing;
   });
 

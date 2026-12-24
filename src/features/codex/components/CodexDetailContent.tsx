@@ -556,6 +556,21 @@ export function CodexDetailContent({
             ? selectedEntry
             : entries.find((row) => row.id === entry.id);
         if (latest?.version !== binding.loadedVersion) return;
+        // 保留の読み（まだ決着していない読みの保存）は、手元の土台から変えた分だけを、行の読みの上に
+        // 載せ直す（読み直しと同じ統合）。これで、次の保存に一括で足された読みが残る。
+        const heldReadings = pendingStructuralPatchRef.current.readings;
+        if (typeof heldReadings === "string") {
+          const merged = mergeReadings(
+            parseReadings(readingsBaseRef.current),
+            parseReadings(heldReadings),
+            parseReadings(latest.readings),
+          );
+          pendingStructuralPatchRef.current = {
+            ...pendingStructuralPatchRef.current,
+            readings: serializeReadings(merged),
+          };
+          setReadings(merged);
+        }
         // Tracking groups are keyed by surface. Keep a reading input mounted
         // while its user finishes typing, even if replay removed its surface.
         const surface = readingDraftRef.current?.input.closest<HTMLElement>(
@@ -802,6 +817,15 @@ export function CodexDetailContent({
         ...patch,
       };
       if (patch.tagsCache != null) latestTagsCacheRef.current = patch.tagsCache;
+      // 読み直しの間の構造の確定は、打鍵と同じに数える（当てずに帯を出す）。読み直しの行は、
+      // この保存より前に読まれているので、まだ決着していないこの保存の値を含まない。
+      // 一覧の控え（tagsCache）だけはタグの保存が書くので、数えない（下書きの扱いと同じ）。
+      if (
+        draftBase.reloading > 0 &&
+        Object.keys(patch).some((key) => key !== "tagsCache")
+      ) {
+        reloadEditGenerationRef.current += 1;
+      }
       markDirty();
       // 本文を運ぶ保存だけが、保存前の版を渡さない。名前の保存も本文を運ばないので渡し、
       // その版を持つ未保存の中央は版だけを引き継ぐ。引き継がないと、名前の確定の直後から

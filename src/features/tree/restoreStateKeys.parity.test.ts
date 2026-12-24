@@ -180,6 +180,7 @@ describe("the real-addon spec's TreeApiShape matches api.ts", () => {
         "getNode",
         "historyWriteContext",
         "loadTreeNodeRestoreSnapshot",
+        "saveSceneBeatsOnly",
         "updateNode",
         "updateTemporalScene",
       ].sort(),
@@ -192,6 +193,7 @@ describe("the real-addon spec's TreeApiShape matches api.ts", () => {
     "getNode",
     "historyWriteContext",
     "loadTreeNodeRestoreSnapshot",
+    "saveSceneBeatsOnly",
     "updateNode",
     "updateTemporalScene",
   ]) {

@@ -163,7 +163,19 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
   let requestClose: ReturnType<typeof vi.fn>;
   let forceClose: ReturnType<typeof vi.fn>;
   let controller: CloseVetoController;
-  const confirm = vi.fn(async () => false);
+  const confirm = vi.fn(async (_signal: AbortSignal) => false);
+  function holdDialog() {
+    let resolve!: (answer: boolean) => void;
+    let reject!: (reason: Error) => void;
+    confirm.mockReturnValueOnce(
+      new Promise<boolean>((ok, fail) => {
+        resolve = ok;
+        reject = fail;
+      }),
+    );
+    return { resolve, reject };
+  }
+  const signal = () => confirm.mock.calls.at(-1)![0];
   const canIssue = vi.fn(() => true);
   const mark = vi.fn<(m: CloseVetoMark) => void>();
   const marks = () => mark.mock.calls.map(([m]) => m);
@@ -179,7 +191,7 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
       requestClose: requestClose as () => void,
       issue: forceClose as () => void,
       canIssue: canIssue.mockReset(),
-      confirm: confirm.mockClear(),
+      confirm: confirm.mockReset(),
       mark: mark.mockReset(),
     });
   });
@@ -263,7 +275,7 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
   });
 
   it.each([false, true])(
-    "確認中・待った後・次回中の旧返事は無効（静止中 %s）",
+    "取消の後・次回中の旧返事と旧 control は無効（静止中 %s）",
     async (saving) => {
       controller.setHandlerRegistered(true);
       controller.onCloseEvent();
@@ -274,15 +286,26 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
         controller.setUnresponsive(true);
       } else vi.advanceTimersByTime(CLOSE_VETO_TIMEOUT_MS);
       expect(confirm).toHaveBeenCalledOnce();
-      controller.onReply({ ...old, veto: false });
       await Promise.resolve();
+      controller.onReply({ ...old, veto: false });
+      expect(
+        controller.control({
+          phase: "continue",
+          requestId: old.requestId,
+          discard: false,
+        }),
+      ).toBe(false);
       expect(requestClose).toHaveBeenLastCalledWith({
         ...old,
         phase: "cancel",
       });
       controller.setUnresponsive(false);
       controller.onCloseEvent();
+      const next = requestClose.mock.calls.at(-1)![0];
       controller.onReply({ ...old, veto: false });
+      expect(requestClose).toHaveBeenLastCalledWith(next);
+      reply();
+      reply();
       expect(
         controller.control({
           phase: "continue",
@@ -293,6 +316,170 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
       expect(forceClose).not.toHaveBeenCalled();
     },
   );
+
+  it.each([false, true, "例外"])(
+    "固まりを検知済みでも request を送り、再開後は確認の結果（%s）を捨てて保存と final を待つ",
+    async (answer) => {
+      const dialog = holdDialog();
+      controller.setHandlerRegistered(true);
+      controller.setUnresponsive(true);
+      controller.onCloseEvent();
+      expect(requestClose).toHaveBeenCalledBefore(confirm);
+      const { requestId } = requestClose.mock.calls[0][0];
+      expect(confirm).toHaveBeenCalledWith(signal(), "resumable");
+      controller.onReply({ requestId, phase: "request", veto: false });
+      expect(signal().aborted).toBe(true);
+      if (typeof answer === "boolean") dialog.resolve(answer);
+      else dialog.reject(Error());
+      await Promise.resolve();
+      expect(requestClose.mock.calls.map(([m]) => m.phase)).toEqual([
+        "request",
+        "continue",
+      ]);
+      expect(marks().some((m) => m.event === "dialog-answer")).toBe(false);
+      reply();
+      vi.advanceTimersByTime(1500);
+      reply();
+      expect(forceClose).not.toHaveBeenCalled();
+      expect(
+        controller.control({ requestId, phase: "continue", discard: false }),
+      ).toBe(true);
+      expect(requestClose).toHaveBeenLastCalledWith({
+        requestId,
+        phase: "final",
+        discard: false,
+      });
+      expect(forceClose).not.toHaveBeenCalled();
+      forceClose.mockImplementationOnce(() => controller.onCloseEvent());
+      reply();
+      expect(forceClose).toHaveBeenCalledExactlyOnceWith("close");
+    },
+  );
+
+  it("次の段の確認は一つだけ開き、古い確認の結果で閉じない", async () => {
+    const first = holdDialog();
+    const second = holdDialog();
+    controller.setHandlerRegistered(true);
+    controller.onCloseEvent();
+    vi.advanceTimersByTime(1500);
+    const old = signal();
+    reply();
+    expect(old.aborted).toBe(true);
+    vi.advanceTimersByTime(1500);
+    controller.setUnresponsive(true);
+    controller.onCloseEvent();
+    expect(confirm).toHaveBeenCalledTimes(2);
+    const next = signal();
+    first.resolve(true);
+    await Promise.resolve();
+    expect(next.aborted).toBe(false);
+    expect(forceClose).not.toHaveBeenCalled();
+    reply(true);
+    expect(next.aborted).toBe(true);
+    second.resolve(true);
+    await Promise.resolve();
+    expect(controller.pending()).toBe(false);
+    expect(requestClose.mock.calls.map(([m]) => m.phase)).toEqual([
+      "request",
+      "continue",
+      "cancel",
+    ]);
+    expect(forceClose).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "保存中の確認は control で再開し、遅い final でも通常発行は一度だけ（破棄 %s）",
+    async (discard) => {
+      const saving = holdDialog();
+      const final = holdDialog();
+      controller.setHandlerRegistered(true);
+      controller.onCloseEvent();
+      reply();
+      reply();
+      const { requestId } = requestClose.mock.calls[0][0];
+      vi.advanceTimersByTime(3000);
+      expect(requestClose).toHaveBeenCalledTimes(3);
+      expect(
+        controller.control({
+          requestId: requestId + 1,
+          phase: "continue",
+          discard,
+        }),
+      ).toBe(false);
+      expect(signal().aborted).toBe(false);
+      expect(
+        controller.control({ requestId, phase: "continue", discard }),
+      ).toBe(true);
+      expect(signal().aborted).toBe(true);
+      saving.resolve(false);
+      await Promise.resolve();
+      vi.advanceTimersByTime(1500);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(confirm).toHaveBeenLastCalledWith(
+        signal(),
+        discard ? "cancelable" : "resumable",
+      );
+      controller.onReply({ requestId, phase: "continue", veto: false });
+      controller.onReply({
+        requestId,
+        phase: "final",
+        discard: !discard,
+        veto: true,
+      });
+      expect(signal().aborted).toBe(false);
+      expect(forceClose).not.toHaveBeenCalled();
+      forceClose.mockImplementationOnce(() => controller.onCloseEvent());
+      reply();
+      expect(signal().aborted).toBe(true);
+      final.resolve(true);
+      await Promise.resolve();
+      reply();
+      expect(forceClose).toHaveBeenCalledExactlyOnceWith(
+        discard ? "discard" : "close",
+      );
+      expect(marks().filter((m) => m.event === "resumed")).toMatchObject([
+        { phase: "continue" },
+        { phase: "final" },
+      ]);
+      expect(marks().some((m) => m.event === "cancel")).toBe(false);
+    },
+  );
+
+  it("前段は送れても探りの送信例外後は再開しない", async () => {
+    const dialog = holdDialog();
+    controller.setHandlerRegistered(true);
+    controller.onCloseEvent();
+    reply();
+    reply();
+    requestClose.mockImplementationOnce(() => {
+      throw Error();
+    });
+    controller.setUnresponsive(true);
+    expect(confirm).toHaveBeenCalledWith(signal(), "cancelable");
+    reply();
+    expect(
+      controller.control({
+        requestId: requestClose.mock.calls[0][0].requestId,
+        phase: "continue",
+        discard: false,
+      }),
+    ).toBe(false);
+    expect(signal().aborted).toBe(false);
+    dialog.resolve(false);
+    await Promise.resolve();
+    expect(controller.pending()).toBe(false);
+    expect(forceClose).not.toHaveBeenCalled();
+  });
+
+  it("保存を待たずに閉じる選択が先なら、遅い返事は採らない", async () => {
+    controller.setHandlerRegistered(true);
+    confirm.mockResolvedValueOnce(true);
+    controller.onCloseEvent();
+    await vi.advanceTimersByTimeAsync(1500);
+    reply();
+    expect(requestClose).toHaveBeenCalledOnce();
+    expect(forceClose).toHaveBeenCalledExactlyOnceWith("force");
+  });
 
   it("静止中に固まっても Electron の unresponsive 通知だけに頼らない", async () => {
     controller.setHandlerRegistered(true);
@@ -412,7 +599,7 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     expect(confirm).not.toHaveBeenCalled();
     expect(controller.onCloseEvent()).toBe(false);
     await vi.advanceTimersByTimeAsync(1500);
-    expect(confirm).toHaveBeenCalledOnce();
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(signal(), "issued");
     expect(forceClose).toHaveBeenCalledExactlyOnceWith("close");
     expect(controller.pending()).toBe(true);
     expect(requestClose.mock.calls.at(-1)![0].phase).toBe("final");
@@ -542,7 +729,8 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
       expect(forceClose).toHaveBeenCalledExactlyOnceWith("force");
     });
 
-    it("確認中は同じ番号の返事だけを遅着として記し、採用しない", async () => {
+    it("確認中は同じ番号・同じ段の遅着だけで再開を記す", async () => {
+      const dialog = holdDialog();
       controller.setHandlerRegistered(true);
       controller.onCloseEvent();
       reply();
@@ -550,17 +738,26 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
       controller.setUnresponsive(true);
       controller.onReply({
         requestId: requestId + 1,
-        phase: "request",
+        phase: "continue",
         veto: false,
       });
+      controller.onReply({ requestId, phase: "request", veto: true });
+      expect(
+        controller.control({ requestId, phase: "continue", discard: false }),
+      ).toBe(false);
+      expect(signal().aborted).toBe(false);
       reply();
+      expect(signal().aborted).toBe(true);
+      dialog.resolve(false);
       await Promise.resolve();
       expect(marks()).toMatchObject([
         { event: "ask", phase: "continue", cause: "unresponsive" },
         { event: "dialog-open" },
+        { event: "reply-late", requestId, phase: "request" },
+        { event: "control-ignored", reason: "not-saving" },
         { event: "reply-late", requestId, phase: "continue" },
-        { event: "dialog-answer", choice: "wait" },
-        { event: "cancel", phase: "continue" },
+        { event: "resumed", requestId, phase: "continue" },
+        { event: "saving" },
       ]);
       expect(forceClose).not.toHaveBeenCalled();
     });
@@ -645,7 +842,10 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
       controller.setUnresponsive(true);
       controller.onCloseEvent();
       await Promise.resolve();
-      expect(marks()[0]).toMatchObject({ event: "ask", cause: "unresponsive" });
+      expect(marks()).toContainEqual(
+        expect.objectContaining({ event: "ask", cause: "unresponsive" }),
+      );
+      expect(confirm).toHaveBeenCalledWith(signal(), "cancelable");
       expect(forceClose).toHaveBeenCalledExactlyOnceWith("force");
     });
   });

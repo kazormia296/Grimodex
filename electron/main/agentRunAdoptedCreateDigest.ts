@@ -1,11 +1,17 @@
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
-import type { AgentRunAdoptLedger } from "./agentRunAdoptBatch.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
+import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
 // 既存の採用記録（adoptedCreateIds）に、作成と同じ条件で更新の call も束縛する。
 export function isCodexEntryWrite(name: string): boolean {
   return name === "create_codex_entry" || name === "update_codex_entry";
+}
+
+export function isCommittedWrite(row: AgentRunLedgerEntry): boolean {
+  return (
+    row.capabilityState === "consumed" && row.executionState === "committed"
+  );
 }
 
 export function isAlreadyExecuted(content: unknown): boolean {
@@ -17,11 +23,12 @@ export function isAlreadyExecuted(content: unknown): boolean {
 // 読む側の照合候補。書く側の ID は、これを使わず fold が受領を検証した時点で決める。
 export function fixedCreateCallIds(
   checkpoint: Pick<AgentRunCheckpointV1, "conversation">,
-  ledger: AgentRunAdoptLedger,
+  ledger: readonly AgentRunLedgerEntry[],
 ): string[] {
+  // 未発行の行は、保存本文が実行済みの固定文と同じでも受領ではない。
   const writes = new Map(
     ledger
-      .filter(({ name }) => isCodexEntryWrite(name))
+      .filter((row) => isCodexEntryWrite(row.name) && isCommittedWrite(row))
       .map(({ executionId, toolCallId }) => [toolCallId, executionId]),
   );
   const ids: string[] = [];

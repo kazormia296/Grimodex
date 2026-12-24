@@ -40,6 +40,16 @@ describe("index.ts: the recording is built once, closed by one constant", () => 
     expect(INDEX.match(/createProductAgentRunRecording\(/g)).toHaveLength(1);
   });
 
+  it("記録の状態を持つ工場の値だけを Mastra の回に渡す", () => {
+    expect(INDEX).toContain(
+      'const mastraTurnOwner = createMastraTurnOwner({ open: mastraAgentTurnOpen, ...("recordingState" in agentRunRecording && { runRecording: agentRunRecording, }),',
+    );
+    expect(INDEX.indexOf("const agentRunRecording:")).toBeLessThan(
+      INDEX.indexOf("const mastraTurnOwner ="),
+    );
+    expect(INDEX.match(/runRecording:/g)).toHaveLength(1);
+  });
+
   it("the router gets the factory's value, never a literal (a literal would bypass the closed flag)", () => {
     expect(INDEX).toMatch(
       /mastraTurnOwner, legacyRunRecording, undefined, createPanelWorkspaceFollow\(\{/,
@@ -146,10 +156,7 @@ describe("index.ts: the recording ends before Native shuts down, and only there"
   });
 
   it("complete does not end the recording: it starts at once, in parallel, and would end the runs before the renderer's notices", () => {
-    const complete =
-      /complete: \(\) => runIndependentShutdownCleanups\(\[(.*?)\]\),/.exec(
-        INDEX,
-      );
+    const complete = /complete: \{ (.*?) \}, quit: /.exec(INDEX);
     expect(complete?.[1]).toBeDefined();
     expect(complete?.[1]).not.toContain("agentRunRecording");
   });

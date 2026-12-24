@@ -9,6 +9,7 @@ export function buildAdoptedBatchCheckpoint(
     phase: AgentRunCheckpointV1["phase"] | "approval";
   },
   batch: AgentRunResumeBatch,
+  emptyExposureToolCallIds?: ReadonlySet<string>,
 ): AgentRunCheckpointV1 | undefined {
   const { conversation } = checkpoint;
   if (
@@ -38,15 +39,17 @@ export function buildAdoptedBatchCheckpoint(
               saved.tokensUsed === tokensUsed
             )
               return saved;
+            const exposure =
+              !saved && emptyExposureToolCallIds?.has(toolUseId)
+                ? []
+                : saved?.exposure;
             return {
               toolUseId,
               content,
               isError,
               summary,
               tokensUsed,
-              ...(saved?.exposure !== undefined
-                ? { exposure: saved.exposure }
-                : {}),
+              ...(exposure !== undefined ? { exposure } : {}),
             };
           },
         ),

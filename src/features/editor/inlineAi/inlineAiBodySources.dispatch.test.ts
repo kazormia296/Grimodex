@@ -34,6 +34,10 @@ import type { InlineAiContext } from "./inlineAiTypes";
 import { sendWhenFresh } from "./sendWhenFresh";
 
 vi.mock("@/lib/tauri", { spy: true });
+const getEntry = vi.hoisted(() =>
+  vi.fn(async () => ({ contextMode: "always" })),
+);
+vi.mock("@/features/codex/api", () => ({ getCodexEntry: getEntry }));
 vi.mock("@/features/tree/api", () => ({
   getNode: async (id: string) => ({
     nodeType: id === "note" ? "note" : "scene",
@@ -175,6 +179,7 @@ function expectBlocked(result: unknown, started = true, stopped = false) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mark.mockReset();
   listeners.clear();
   sent.length = 0;
   dbRows = undefined;
@@ -222,19 +227,22 @@ beforeEach(() => {
     })),
   );
   recordLoadedPhaseBodySource(key, "S");
-  vi.spyOn(phaseApi, "getPhase").mockImplementation(async (id) =>
-    rows.find((p) => p.id === id),
-  );
+  vi.spyOn(phaseApi, "getPhase")
+    .mockReset()
+    .mockImplementation(async (id) => rows.find((p) => p.id === id));
   vi.stubGlobal("grimodex", {
     shell: "electron",
     listen(event: string, handler: (payload: unknown) => void) {
       listeners.set(handler, event);
       return () => listeners.delete(handler);
     },
-    async invoke(cmd: string, args: { streamId: string }) {
+    async invoke(cmd: string, args: { streamId: string; params?: unknown[] }) {
       if (cmd === "busy_mutation") await busy;
       if (cmd === "db_execute" && dbRows)
-        return { ok: true, value: { rows: dbRows } };
+        return {
+          ok: true,
+          value: { rows: dbRows.filter((row) => row.id === args.params?.[0]) },
+        };
       if (cmd === stream) {
         sent.push(args.streamId);
         for (const [handler, event] of listeners) {
@@ -273,6 +281,79 @@ describe.each(["生成", "比較"])("%s", (path) => {
           );
     return result.catch((error: unknown) => error);
   }
+
+  describe("送る前に保存済みの段階の設定を読み直す", () => {
+    beforeEach(save);
+
+    function readPhase(read: typeof phaseApi.getPhase) {
+      vi.mocked(phaseApi.getPhase).mockImplementation(async (id) =>
+        id === key.phaseId ? read(id) : rows.find((p) => p.id === id),
+      );
+    }
+
+    it.each(["非表示", "行なし", "別の項目", "不明な値", "読取失敗"])(
+      "保存済みの設定が非表示・行なし・別の項目・不明な値・読取失敗のときは送らない（%s）",
+      async (mode) => {
+        const phase = rows.find((p) => p.id === key.phaseId)!;
+        readPhase(async () => {
+          if (mode === "読取失敗") throw new Error(mode);
+          if (mode === "行なし") return undefined;
+          if (mode === "別の項目") return { ...phase, entryId: "other" };
+          return {
+            ...phase,
+            contextModeOverride: mode === "非表示" ? "hidden" : "unknown",
+          };
+        });
+        expectBlocked(await start(await build()));
+        expect(phaseApi.getPhase).toHaveBeenCalledWith("P");
+      },
+    );
+
+    it("窓と保存済みの設定が見えるときは送る", async () => {
+      await start(await build());
+      expect(counts().sent).toBe(1);
+      expect(phaseApi.getPhase).toHaveBeenCalledWith("P");
+    });
+
+    async function duringRead(change: () => void, signal?: AbortSignal) {
+      const pending = gate();
+      const phase = rows.find((p) => p.id === key.phaseId);
+      readPhase(async () => {
+        await pending.wait;
+        return phase;
+      });
+      const result = start(await build(), key, signal);
+      try {
+        await vi.waitFor(
+          () => expect(phaseApi.getPhase).toHaveBeenCalledWith("P"),
+          { timeout: 1000 },
+        );
+        change();
+      } finally {
+        pending.release();
+      }
+      return result;
+    }
+
+    if (path === "生成") {
+      it("読み直しの間に中止されたら送らない", async () => {
+        const controller = new AbortController();
+        const result = await duringRead(
+          () => controller.abort(),
+          controller.signal,
+        );
+        await vi.waitFor(
+          () => expect(audit.cancelAiAuditExecution).toHaveBeenCalledOnce(),
+          { timeout: 1000 },
+        );
+        expectBlocked(result, true, true);
+      });
+    }
+
+    it("読み直しの間に窓で非表示にしたら送らない", async () => {
+      expectBlocked(await duringRead(() => hide("P")));
+    });
+  });
 
   async function interrupt(
     stage: (typeof stages)[number],
@@ -498,7 +579,7 @@ describe.each(["生成", "比較"])("%s", (path) => {
     ["年表の出来事", { kind: "chronicle-event", id: "event" }],
     ["項目の本体", { ...key, phaseId: null }],
   ] as const)(
-    "Phase でない文書は DB を読み直さずに送る（%s）",
+    "段階のない文書は項目のときだけ公開設定を読み直して送る（%s）",
     async (_, documentKey) => {
       await start(await build(documentKey), documentKey);
       expect(counts()).toMatchObject({
@@ -508,11 +589,14 @@ describe.each(["生成", "比較"])("%s", (path) => {
         listeners: 0,
       });
       expect(phaseApi.getPhase).not.toHaveBeenCalled();
+      expect(getEntry).toHaveBeenCalledTimes(
+        documentKey.kind === "codex" ? 1 : 0,
+      );
     },
   );
 });
 
-it("準備の間に参照元を非表示にして保存しても、送信の直前の確認で止める", async () => {
+it("準備の間に参照元を非表示にして保存しても、準備の最後の確認で止める", async () => {
   // 準備の同期の区間で参照元を控えてから、待ちの間に非表示にして保存する。
   const pending = build();
   save();
@@ -522,7 +606,7 @@ it("準備の間に参照元を非表示にして保存しても、送信の直�
 
 it("公開の参照元は、実際の DB の読みを通しても送れる", async () => {
   vi.mocked(phaseApi.getPhase).mockRestore();
-  dbRows = rows.filter((p) => p.id === "S").map(dbRow);
+  dbRows = rows.filter((p) => p.id === "S" || p.id === "P").map(dbRow);
   const context = await build();
   await generateInlineAi(command, context, vi.fn(), undefined, "ja", key);
   expect(counts()).toMatchObject({

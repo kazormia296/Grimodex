@@ -1,5 +1,6 @@
 import { isAgentRunReadRecord } from "../shared/agentRunResumeWire.js";
 import { AGENT_RUN_TOOL_EXPOSURE } from "../shared/agentRunToolExposure.js";
+import { isCodexEntryWrite } from "./agentRunAdoptedCreateDigest.js";
 import {
   ledgerCoveredByCheckpoint,
   type AgentRunCheckpointV1,
@@ -37,6 +38,7 @@ function isLedgerTool(value: unknown): value is LedgerTool {
 export function judgeBatchResumeRecords(
   checkpoint: AgentRunCheckpointV1,
   ledger: readonly unknown[],
+  closedCodexWriteIds?: ReadonlySet<string>,
 ): BatchResumeRecordsJudgement {
   const tools = ledger.filter(isLedgerTool);
   if (
@@ -89,8 +91,12 @@ export function judgeBatchResumeRecords(
     const result = responses
       .get(executionId)
       ?.results.find(({ toolUseId }) => toolUseId === toolCallId);
-    if (exposure === "codex") {
-      if (result && !Array.isArray(result.exposure))
+    if (exposure === "codex" && result && !Array.isArray(result.exposure)) {
+      if (
+        !isCodexEntryWrite(name) ||
+        !closedCodexWriteIds?.has(toolCallId) ||
+        Object.hasOwn(result, "exposure")
+      )
         return { ok: false, reason: "records_incomplete" };
     }
     // DR-A3R-32 決定 4：Main が run_research の結果に basis がないことを強制する。

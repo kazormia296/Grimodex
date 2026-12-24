@@ -260,6 +260,18 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     h.currentProjectId = "p1";
   });
 
+  it("agentCreateEvent は作成の返事の版を onCreatedVersion に知らせる", async () => {
+    h.invoke.mockResolvedValueOnce({ ...writeResult, version: 7 });
+    const onCreatedVersion = vi.fn();
+    const created = await agentCreateEvent(
+      { requestId: "event-create-version", title: "作成" },
+      undefined,
+      onCreatedVersion,
+    );
+    expect(onCreatedVersion).toHaveBeenCalledExactlyOnceWith(7);
+    expect(created).toEqual({ id: "e1", title: "作成" });
+  });
+
   it("AI 経路 agentCreateEvent は detail に authorship マークを焼き込む", async () => {
     await agentCreateEvent({
       requestId: "event-detail-create",
@@ -356,14 +368,82 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     );
   });
 
-  it("手動作成では版の読みの誤りをそのまま返す", async () => {
-    const error = new Error("read");
-    h.invoke.mockResolvedValueOnce(writeResult).mockRejectedValueOnce(error);
-    await expect(uiCreateEvent({ title: "T" })).rejects.toBe(error);
+  it("作成の確定後に版の読み直しが失敗しても、作成は成功として返り、取り消しの記録に積まれる", async () => {
+    h.invoke
+      .mockResolvedValueOnce(writeResult)
+      .mockRejectedValueOnce(new Error("read"));
+    await expect(uiCreateEvent({ title: "T" })).resolves.toStrictEqual({
+      id: "e1",
+      title: "T",
+    });
+    expect(h.invoke.mock.calls.map(([command]) => command)).toEqual([
+      "event_create",
+      "event_get_version",
+    ]);
+    expect(h.notifySameRendererDocumentWrite).toHaveBeenCalledOnce();
+    expect(h.bumpRevision).toHaveBeenCalledOnce();
+    expect(h.scheduleEventIndex).toHaveBeenCalledExactlyOnceWith("e1");
+    expect(h.push).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ entityId: "e1", operationId: "j1" }),
+    );
+  });
+
+  function expectNoProjection() {
     expect(h.notifySameRendererDocumentWrite).not.toHaveBeenCalled();
     expect(h.bumpRevision).not.toHaveBeenCalled();
     expect(h.scheduleEventIndex).not.toHaveBeenCalled();
     expect(h.push).not.toHaveBeenCalled();
+  }
+
+  it("作成の書込みが失敗したら、作成は失敗として返り、取り消しの記録は積まれない", async () => {
+    const error = new Error("write");
+    h.invoke.mockRejectedValueOnce(error);
+    await expect(uiCreateEvent({ title: "T" })).rejects.toBe(error);
+    expect(h.invoke).toHaveBeenCalledExactlyOnceWith(
+      "event_create",
+      expect.anything(),
+    );
+    expectNoProjection();
+  });
+
+  it("作成の確定時に作品が変わったら、投影せず失敗として返る", async () => {
+    h.invoke.mockImplementationOnce(async () => {
+      h.currentProjectId = "p2";
+      return writeResult;
+    });
+    await expect(uiCreateEvent({ title: "T" })).rejects.toThrow(
+      "event write authority changed",
+    );
+    expect(h.invoke).toHaveBeenCalledExactlyOnceWith(
+      "event_create",
+      expect.anything(),
+    );
+    expectNoProjection();
+  });
+
+  it("版の読みの最中に作品が変わったら、投影せず失敗として返る", async () => {
+    h.invoke
+      .mockResolvedValueOnce(writeResult)
+      .mockImplementationOnce(async () => {
+        h.currentProjectId = "p2";
+        throw new Error("read");
+      });
+    await expect(uiCreateEvent({ title: "T" })).rejects.toThrow(
+      "event write authority changed",
+    );
+    expect(h.invoke).toHaveBeenLastCalledWith("event_get_version", {
+      projectId: "p1",
+      eventId: "e1",
+    });
+    expectNoProjection();
+  });
+
+  it("作成の確定後に行が見つからなければ、失敗として返り、投影は行わない", async () => {
+    h.invoke.mockResolvedValueOnce(writeResult).mockResolvedValueOnce(null);
+    await expect(uiCreateEvent({ title: "T" })).rejects.toThrow(
+      "Created event 'e1' not found after replay",
+    );
+    expectNoProjection();
   });
 
   it("手動更新の確定時に作品が変われば投影せずに拒む", async () => {

@@ -1,4 +1,7 @@
-import { renderPmDocToArchiveMarkdown } from "../exportEngine";
+import {
+  renderCodexNotesMarkdown,
+  renderPmDocToArchiveMarkdown,
+} from "../exportEngine";
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { ZipExportSettings } from "./types";
@@ -55,6 +58,12 @@ export function serializeCodexEntries(
 ): CodexFileEntry[] {
   const usedByDir = new Map<string, Set<string>>();
   const files: CodexFileEntry[] = [];
+  const markdownOptions = {
+    rubyStyle: settings.rubyFormatForArchive,
+    emphasisDotsStyle: settings.emphasisDotsFormatForArchive,
+    // See sceneSerializer.ts for the cross-mode hardBreak rationale.
+    strictLineBreaks: true,
+  };
 
   for (const entry of entries) {
     const typeSlug = slugifyTitle(entry.type || "misc");
@@ -62,16 +71,9 @@ export function serializeCodexEntries(
     usedByDir.set(typeSlug, used);
     const nameSlug = resolveUniqueSlug(entry.name, used);
 
-    const body = renderPmDocToArchiveMarkdown(entry.content, {
-      rubyStyle: settings.rubyFormatForArchive,
-      emphasisDotsStyle: settings.emphasisDotsFormatForArchive,
-      // See sceneSerializer.ts for the cross-mode hardBreak rationale.
-      strictLineBreaks: true,
-    });
-
-    const notesSection = entry.notes?.trim()
-      ? `\n## Notes\n\n${entry.notes.trim()}\n`
-      : "";
+    const body = renderPmDocToArchiveMarkdown(entry.content, markdownOptions);
+    const notes = renderCodexNotesMarkdown(entry.notes ?? "", markdownOptions);
+    const notesSection = notes ? `\n## Notes\n\n${notes}\n` : "";
 
     files.push({
       path: `codex/${typeSlug}/${nameSlug}.md`,

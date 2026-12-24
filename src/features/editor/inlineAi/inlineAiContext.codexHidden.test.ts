@@ -4,6 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EditorState, TextSelection } from "@tiptap/pm/state";
 import { schema } from "prosemirror-schema-basic";
 import type { Editor } from "@tiptap/core";
+import {
+  unreadableSummary,
+  unreadableMark,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 // インライン AI が AI へ送る Codex の要約は、作者が hidden（AI に秘匿）と印したものを含まない。
@@ -187,6 +191,10 @@ describe("Phase が hidden を解除した Codex", () => {
       '- Bob: {"type":"doc"}',
     );
     expect((await send("scene-1")).codexSummaries).toBe("");
+    h.phases[0]!.summaryOverride = unreadableSummary;
+    expect((await send("scene-2")).codexSummaries).toBe(
+      `- Bob: ${unreadableMark}`,
+    );
     h.phases = [];
   });
 

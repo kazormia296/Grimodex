@@ -6,6 +6,8 @@ const listeners = new Map<string, ListenHandler>();
 const invokeMock = vi.fn();
 const getNode = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({ getNode }));
+const getEntry = vi.hoisted(() => vi.fn());
+vi.mock("@/features/codex/api", () => ({ getCodexEntry: getEntry }));
 const beforeBridgeMock = vi.fn();
 const auditMocks = vi.hoisted(() => ({
   begin: vi.fn(async (input: Record<string, unknown>) => ({
@@ -51,6 +53,21 @@ vi.mock("@/lib/tauri", () => ({
     };
   }),
 }));
+
+// 判定の実装は保つ。試験ごとに返り値だけ差し替える（既定は実装どおり）。
+vi.mock(
+  "@/features/codex/context/codexHiddenFromAi",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("@/features/codex/context/codexHiddenFromAi")
+      >();
+    return {
+      ...actual,
+      visibleCodexForAi: vi.fn(actual.visibleCodexForAi),
+    };
+  },
+);
 
 const createMock = vi.fn();
 vi.mock("@/features/snippets/snippetStore", () => ({
@@ -104,6 +121,8 @@ import { createElement } from "react";
 import { SceneBeatEditorContextProvider } from "./SceneBeatEditorContext";
 import { generateBeatAlternative } from "./generateBeatAlternative";
 import { seedWritableProject } from "@/test-utils/writableProject";
+import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { createCodexMentionNodeExtension } from "@/features/codex/CodexMentionExtension";
 
 function emit(event: string, payload: unknown) {
   listeners.get(event)?.({
@@ -156,6 +175,38 @@ function createEditorWithBeat(
   return editor;
 }
 
+// 言及（Codex の mention）だけの指示を持つ beat。
+function createEditorWithMentionBeat(beatId: string, mentionId: string) {
+  const editor = new Editor({
+    extensions: [
+      StarterKit,
+      AuthorshipMark,
+      SceneBeatNode,
+      GeneratedProseBlockNode,
+      createCodexMentionNodeExtension(),
+    ],
+    content: "<p>冒頭文。</p>",
+  });
+  editor
+    .chain()
+    .focus("end")
+    .insertContent({
+      type: "sceneBeat",
+      attrs: { id: beatId, beatType: "free", pov: null, collapsed: false },
+      content: [
+        {
+          type: "mention",
+          attrs: { id: mentionId, label: "隠れた人物", role: "mentioned" },
+        },
+      ],
+    })
+    .run();
+  editor.commands.insertContentAt(editor.state.doc.content.size, {
+    type: "paragraph",
+  });
+  return editor;
+}
+
 describe("generateBeatAlternative", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -200,6 +251,8 @@ describe("generateBeatAlternative", () => {
     usePhaseStore.setState({ phasesByEntry: {} });
     useAiSettingsStore.setState({ settings: null });
     seedWritableProject();
+    getEntry.mockReset().mockResolvedValue({ contextMode: "always" });
+    stubOpenedPhaseRead();
   });
 
   const phaseDocument = {
@@ -208,6 +261,22 @@ describe("generateBeatAlternative", () => {
     phaseId: "phase",
   } as const;
   const phaseContext = { sceneId: "entry", documentKey: phaseDocument };
+
+  // 送る前の読み直しは、窓と同じ entryId の保存済みの段階の行を返す。
+  // 窓の hidden は store の判定だけで扱うので、保存済みの行は変えない。
+  function stubOpenedPhaseRead() {
+    vi.spyOn(phaseApi, "getPhase")
+      .mockReset()
+      .mockImplementation(async (id) =>
+        id === phaseDocument.phaseId
+          ? ({
+              id,
+              entryId: phaseDocument.id,
+              contextModeOverride: "mentioned",
+            } as CodexEntryPhase)
+          : undefined,
+      );
+  }
 
   function setBaseMode(contextMode: string) {
     const target = {
@@ -329,6 +398,31 @@ describe("generateBeatAlternative", () => {
         emit("inline-ai:stream-done", { stop_reason: "end_turn" });
         dispose();
         notify.mockRestore();
+      }
+    },
+  );
+
+  it.each(["regenerate", "generate-alternative"])(
+    "別の窓で項目を非表示にしたら公開の段階も送らない（%s）",
+    async (action) => {
+      setPhaseMode("mentioned");
+      getEntry.mockResolvedValue({ contextMode: "hidden" });
+      const dispose = renderPhaseBeat();
+      try {
+        fireEvent.click(await screen.findByTestId("beat-menu-btn"));
+        fireEvent.click(await screen.findByTestId(`beat-menu-${action}`));
+        await waitFor(() =>
+          expect(
+            auditMocks.cancel.mock.calls.length + invokeMock.mock.calls.length,
+          ).toBeGreaterThan(0),
+        );
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(auditMocks.cancel).toHaveBeenCalledOnce();
+        expect(getEntry).toHaveBeenCalledOnce();
+        expect(listeners.size).toBe(0);
+      } finally {
+        emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+        dispose();
       }
     },
   );
@@ -549,6 +643,21 @@ describe("generateBeatAlternative", () => {
     editor.destroy();
   });
 
+  it("代案の自動保存は、読み直しの失敗を失敗として返す指定（strictReadBack）を付けて保存する", async () => {
+    const editor = createEditorWithBeat("b1");
+    try {
+      invokeMock.mockImplementation(async (command) => {
+        if (command !== "send_inline_ai_stream") return;
+        emit("inline-ai:stream-chunk", { delta: "代案", block_type: "text" });
+        emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+      });
+      await generateBeatAlternative(editor, "b1", "scene-1");
+      expect(createMock.mock.calls[0][1]).toEqual({ strictReadBack: true });
+    } finally {
+      editor.destroy();
+    }
+  });
+
   it("snippet のタイトルは生成テキストの先頭から作られる", async () => {
     const editor = createEditorWithBeat("b1", "決断シーン");
 
@@ -715,6 +824,23 @@ describe("generateBeatAlternative", () => {
     editor.destroy();
   });
 
+  it("非公開の言及だけの指示は、別案を生成せず、今の本文も変えない", async () => {
+    // 判定は、この言及を見せない（名前を出せない）と返す。
+    vi.mocked(visibleCodexForAi).mockResolvedValueOnce({
+      ids: [],
+      summaries: new Map(),
+      suppressed: new Set(),
+    });
+    const editor = createEditorWithMentionBeat("b1", "h1");
+    const before = editor.getText();
+    // 生成を始めるなら、この await の間に送信が始まる。始めなければ、すぐ終わる。
+    await generateBeatAlternative(editor, "b1", "scene-1");
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(editor.getText()).toBe(before);
+    editor.destroy();
+  });
+
   it.each(["監査待ち", "IPC 待ち", "公開のまま"])(
     "準備の間に保存した別案も、押した時の参照元を確かめる（%s）",
     async (stage) => {
@@ -752,9 +878,16 @@ describe("generateBeatAlternative", () => {
       recordLoadedPhaseBodySource(key, source.id);
       const read = vi
         .spyOn(phaseApi, "getPhase")
-        .mockImplementation(async (id) =>
-          id === source.id ? source : undefined,
-        );
+        .mockImplementation(async (id) => {
+          if (id === source.id) return source;
+          return id === key.phaseId
+            ? ({
+                id,
+                entryId: key.id,
+                contextModeOverride: "mentioned",
+              } as CodexEntryPhase)
+            : undefined;
+        });
       const hide = () => {
         source = { ...source, contextModeOverride: "hidden" };
         setBody(JSON.stringify(editor.getJSON()));

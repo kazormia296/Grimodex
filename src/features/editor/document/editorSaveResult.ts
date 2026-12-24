@@ -4,7 +4,16 @@ export interface EditorSaveAttemptResult {
   persisted: boolean;
   /** The saved generation was still current when the write completed. */
   committed: boolean;
+  version?: number;
 }
+
+export type SaveAheadResult =
+  | { kind: "unneeded" }
+  | { kind: "settled"; version: number }
+  | {
+      kind: "unsettled";
+      reason: "not-issued" | "other-save" | "failed" | "changed";
+    };
 
 /**
  * Recovery drafts are safe to discard only after the write committed for the

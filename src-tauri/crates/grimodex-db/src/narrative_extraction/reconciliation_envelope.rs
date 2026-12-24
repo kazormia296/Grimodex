@@ -701,6 +701,15 @@ pub(crate) fn validate_envelope_source_tokens_with_memo(
         }
         return Ok(());
     }
+    if super::d4_save_check::is_review_envelope(envelope) {
+        return super::d4_save_check::check_source_tokens(
+            conn,
+            project_id,
+            run_id,
+            envelope,
+            super::d4_save_check::TokenCheck::Write(control),
+        );
+    }
     let read_set = required_array(
         envelope
             .as_object()

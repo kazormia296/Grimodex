@@ -12,6 +12,9 @@ beforeEach(() => {
 });
 const getNode = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({ getNode }));
+vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: async () => ({ contextMode: "always" }),
+}));
 const auditMocks = vi.hoisted(() => ({
   begin: vi.fn(async (input: Record<string, unknown>) => ({
     ...input,
@@ -140,7 +143,7 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
-import type { CodexEntry } from "@/features/codex/api";
+import type { CodexEntry, CodexMatchRow } from "@/features/codex/api";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import * as phaseApi from "@/features/codex/phaseApi";
 import {
@@ -597,6 +600,22 @@ describe("useBeatGeneration", () => {
           { id: "x", name: "ミヌ", summary: "予定の要約" },
           { id: "y", name: "ルポ", summary: "予定の要約" },
         ] as CodexEntry[],
+        completionTargets: [
+          {
+            id: "x",
+            name: "ミヌ",
+            type: "character",
+            aliases: "[]",
+            excludedAliases: "[]",
+          },
+          {
+            id: "y",
+            name: "ルポ",
+            type: "character",
+            aliases: "[]",
+            excludedAliases: "[]",
+          },
+        ] as CodexMatchRow[],
       });
       useUnplacedBeatsStore.getState().setBeats(
         "scene-1",
@@ -621,7 +640,140 @@ describe("useBeatGeneration", () => {
     });
     afterEach(() => {
       visible.mockReset();
+      useCodexStore.setState({ completionTargets: [] });
       useUnplacedBeatsStore.getState().clearScene("scene-1");
+    });
+
+    // 後ろの予定ビート（b2）に言及を持つ。指示文（b1）には言及が無い。
+    function createMentionBeatEditor() {
+      return new Editor({
+        extensions: [
+          StarterKit,
+          AuthorshipMark,
+          SceneBeatNode,
+          GeneratedProseBlockNode,
+          createCodexMentionNodeExtension(),
+        ],
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "sceneBeat",
+              attrs: { id: "b1" },
+              content: [{ type: "text", text: "岬で霧が出る。" }],
+            },
+            {
+              type: "sceneBeat",
+              attrs: { id: "b2", pov: "x" },
+              content: [
+                { type: "text", text: "進む" },
+                {
+                  type: "mention",
+                  attrs: { id: "y", label: "旧ルポ", role: "target" },
+                },
+                {
+                  type: "mention",
+                  attrs: { id: "x", label: "旧ミヌ", role: "mentioned" },
+                },
+              ],
+            },
+          ],
+        },
+      });
+    }
+
+    it("予定ビートの言及は、見せてよい項目の今の名前だけを送る", async () => {
+      // y は見せてよく、x は非公開。保存された label（旧ルポ・旧ミヌ）は送らない。
+      visible.mockImplementation(async (ids) => ({
+        ids: ids.filter((id) => id === "y"),
+        summaries: new Map(),
+        suppressed: new Set(),
+      }));
+      const editor = createMentionBeatEditor();
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await act(async () => {
+        await result.current.generate();
+      });
+      const call = invokeMock.mock.calls.find(
+        ([cmd]) => cmd === "send_inline_ai_stream",
+      );
+      const prompt = call?.[1].messages
+        .map((m: { content: string }) => m.content)
+        .join("\n");
+      expect(prompt).toContain("進む@ルポ");
+      expect(prompt).not.toContain("旧ルポ");
+      expect(prompt).not.toContain("旧ミヌ");
+      expect(prompt).not.toContain("ミヌ");
+    });
+
+    it("一覧の絞り込みに無い見せてよい項目も、全件の一覧から今の名前を送る", async () => {
+      // y は一覧（entries）には無く、全件の一覧（completionTargets）にだけある。
+      useCodexStore.setState({
+        entries: [
+          { id: "x", name: "ミヌ", summary: "予定の要約" },
+        ] as CodexEntry[],
+        completionTargets: [
+          {
+            id: "x",
+            name: "ミヌ",
+            type: "character",
+            aliases: "[]",
+            excludedAliases: "[]",
+          },
+          {
+            id: "y",
+            name: "ルポ",
+            type: "character",
+            aliases: "[]",
+            excludedAliases: "[]",
+          },
+        ] as CodexMatchRow[],
+      });
+      visible.mockImplementation(async (ids) => ({
+        ids: ids.filter((id) => id === "y"),
+        summaries: new Map(),
+        suppressed: new Set(),
+      }));
+      const editor = createMentionBeatEditor();
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await act(async () => {
+        await result.current.generate();
+      });
+      const call = invokeMock.mock.calls.find(
+        ([cmd]) => cmd === "send_inline_ai_stream",
+      );
+      const prompt = call?.[1].messages
+        .map((m: { content: string }) => m.content)
+        .join("\n");
+      expect(prompt).toContain("進む@ルポ");
+      expect(prompt).not.toContain("旧ルポ");
+    });
+
+    it("予定ビートの言及の名前を出した後に非公開へ変えたら、送らない", async () => {
+      // 準備（判定に x を含む）では y を見せてよい。送る直前の照合（y だけ）では見せてよくない。
+      visible.mockImplementation(async (ids) => {
+        const beforeSend = ids.includes("x");
+        return {
+          ids: beforeSend ? ids.filter((id) => id === "y") : [],
+          summaries: new Map(),
+          suppressed: new Set(),
+        };
+      });
+      const editor = createMentionBeatEditor();
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await act(async () => {
+        await result.current.generate();
+      });
+      expect(
+        invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+      ).toBe(false);
+      expect(result.current.state.status).toBe("error");
     });
 
     it.each([false, true])(
@@ -1276,11 +1428,67 @@ describe("runRoleInference (C-7)", () => {
       activeWorkspacePath: "/workspace/test.gdx",
       workspaceSwitchInProgress: false,
     });
-    useCodexStore.setState({ entries: [] });
+    useCodexStore.setState({ entries: [], completionTargets: [] });
     // policy 既定はクリア（projects 空 → fail-open=full）。bodyWrite ガードを
     // 素通りさせ、既存テストの generate を従来どおり走らせる。
     useProjectStore.setState({ currentProjectId: null, projects: [] });
     seedWritableProject();
+  });
+
+  it("役割推定の入力は、見せてよい言及の今の名前を全件の一覧から引く", async () => {
+    // c1 は一覧（entries）には無く、全件の一覧（completionTargets）にだけある。
+    useCodexStore.setState({
+      entries: [],
+      completionTargets: [
+        {
+          id: "c1",
+          name: "星乃ミツ",
+          type: "character",
+          aliases: "[]",
+          excludedAliases: "[]",
+        },
+      ] as CodexMatchRow[],
+    });
+    extractBeatMentionsMock.mockReturnValue([
+      { beatId: "b1", codexId: "c1", role: "mentioned" },
+    ]);
+    const editor = new Editor({
+      extensions: [
+        StarterKit,
+        AuthorshipMark,
+        SceneBeatNode,
+        GeneratedProseBlockNode,
+        createCodexMentionNodeExtension(),
+      ],
+      content: {
+        type: "doc",
+        content: [
+          {
+            type: "sceneBeat",
+            attrs: { id: "b1" },
+            content: [
+              { type: "text", text: "岬で霧が出る。" },
+              {
+                type: "mention",
+                attrs: { id: "c1", label: "旧名", role: "mentioned" },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const { result } = renderHook(() =>
+      useBeatGeneration(editor, "b1", "scene-1"),
+    );
+    await runGeneration(result);
+    await waitFor(() => expect(inferMentionRolesMock).toHaveBeenCalled());
+
+    const [input] = inferMentionRolesMock.mock.calls[0];
+    expect(input.beatInstructions).toContain("@星乃ミツ");
+    expect(input.mentions).toEqual([
+      expect.objectContaining({ codexId: "c1", name: "星乃ミツ" }),
+    ]);
+    editor.destroy();
   });
 
   it("onDone 後に inferMentionRoles が呼ばれ、提案が store に保存される", async () => {
@@ -1404,11 +1612,14 @@ describe("runRoleInference (C-7)", () => {
           ],
         },
       });
+      const named = [
+        { id: "private-id", name: "甲の新名" },
+        { id: "public-id", name: "乙の新名" },
+      ];
+      // 名前は全件の一覧（completionTargets）から引く。実際の読込みと同じく両方に入れる。
       useCodexStore.setState({
-        entries: [
-          { id: "private-id", name: "甲の新名" },
-          { id: "public-id", name: "乙の新名" },
-        ] as CodexEntry[],
+        entries: named as CodexEntry[],
+        completionTargets: named as CodexMatchRow[],
       });
     });
     afterEach(() => {
@@ -1450,7 +1661,9 @@ describe("runRoleInference (C-7)", () => {
       await runGeneration(result, ["待つ。"]);
       expect(send).toHaveBeenCalledOnce();
       const prompt = send.mock.calls[0][0][0].content;
-      expect(prompt).toContain("@旧名@乙");
+      // 指示文の言及は、見せてよい項目の今の名前だけ。非公開の項目は保存された label を出さない。
+      expect(prompt).toContain("@乙の新名");
+      expect(prompt).not.toContain("旧名");
       expect(prompt).toContain("public-id");
       expect(prompt).toContain("乙の新名");
       expect(prompt).not.toContain("private-id");
@@ -1467,7 +1680,97 @@ describe("runRoleInference (C-7)", () => {
       ).toEqual(originalBeat);
     });
 
+    it("指示の言及の名前は、送る直前にも見せてよければ生成を送る", async () => {
+      visible.mockResolvedValue({
+        ids: ["public-id"],
+        summaries: new Map(),
+        suppressed: new Set(),
+      });
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await runGeneration(result, ["待つ。"]);
+      expect(
+        invokeMock.mock.calls.filter(
+          ([cmd]) => cmd === "send_inline_ai_stream",
+        ),
+      ).toHaveLength(1);
+    });
+
+    it("指示の言及の名前は、送る直前に見せてよくなくなれば送らない", async () => {
+      // 作る時点では public-id が見せてよく、送る直前の判定では見せない。
+      visible
+        .mockResolvedValueOnce({
+          ids: ["public-id"],
+          summaries: new Map(),
+          suppressed: new Set(),
+        })
+        .mockResolvedValue({
+          ids: [],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await act(async () => {
+        await result.current.generate();
+      });
+      expect(
+        invokeMock.mock.calls.filter(
+          ([cmd]) => cmd === "send_inline_ai_stream",
+        ),
+      ).toHaveLength(0);
+      expect(result.current.state.status).toBe("error");
+    });
+
+    it("隠した言及だけのビートを再生成しても、AI へ送らず今の生成文も変えない", async () => {
+      // 生成文のあるビート。生成の経路で書いた生成文は、手で直した扱いにならない（再生成の確認も出ない）。
+      ensureGeneratedBlock(editor, "b1");
+      expect(
+        appendBeatChunk(editor, "b1", "元の本文", {
+          model: "test",
+          traceId: "trace",
+        }),
+      ).toBe(true);
+      const generated = findGeneratedBlockForBeat(editor, "b1");
+      expect(generated).not.toBeNull();
+      expect(editor.getText()).toContain("元の本文");
+      expect(
+        editor.state.doc.nodeAt(generated!.blockPos)?.attrs.modified,
+      ).not.toBe(true);
+      // 判定は両方の言及を見せないと返す。名前を組み立てると指示は空になる。
+      visible.mockResolvedValue({
+        ids: [],
+        summaries: new Map(),
+        suppressed: new Set(),
+      });
+      const before = editor.getJSON();
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await act(async () => {
+        await result.current.generate(true);
+      });
+      // 指示 empty で停止：visible の呼出しと state.status で確認（別の gate ではない）。
+      expect(visible).toHaveBeenCalled();
+      expect(result.current.state.status).toBe("error");
+      expect(
+        invokeMock.mock.calls.filter(
+          ([cmd]) => cmd === "send_inline_ai_stream",
+        ),
+      ).toHaveLength(0);
+      expect(beforeBridgeMock).not.toHaveBeenCalled();
+      expect(inferMentionRolesMock).not.toHaveBeenCalled();
+      expect(editor.getJSON()).toEqual(before);
+    });
+
     it("コピー先で通常生成しても同じ beatId のコピー元の提案は消さない", async () => {
+      // 指示に本文を置く（言及だけの指示は、隠すと空になり生成を始めないため）。
+      editor.commands.insertContentAt(
+        findBeatById(editor, "b1")!.beatPos + 1,
+        "岬で霧が出る。",
+      );
       const copy = new Editor({
         extensions: editor.options.extensions,
         content: editor.getJSON(),
@@ -1533,6 +1836,11 @@ describe("runRoleInference (C-7)", () => {
     it.each(["全員除外", "有効な応答なし"])(
       "通常生成で前回の提案を失効させる: %s",
       async (mode) => {
+        // 指示に本文を置く（言及だけの指示は、隠すと空になり生成を始めないため）。
+        editor.commands.insertContentAt(
+          findBeatById(editor, "b1")!.beatPos + 1,
+          "岬で霧が出る。",
+        );
         inferMentionRolesMock.mockResolvedValue([
           { codexId: "private-id", role: "actor", confidence: 1 },
         ]);
@@ -1893,7 +2201,8 @@ describe("runRoleInference (C-7)", () => {
         vi.mocked(getProject).mock.invocationCallOrder.at(-1)!,
       ).toBeLessThan(visible.mock.invocationCallOrder.at(-1)!);
       expect(inferMentionRolesMock.mock.calls[0][0]).toMatchObject({
-        beatInstructions: "@乙",
+        // 見せてよい言及は、保存された label ではなく今の名前で出す。
+        beatInstructions: "@乙の新名",
         mentions: [{ codexId: "public-id", currentRole: "actor" }],
       });
     });
@@ -1957,7 +2266,8 @@ describe("runRoleInference (C-7)", () => {
       phaseId: "phase",
     } as const;
     const phase = {
-      id: "phase",
+      id: documentKey.phaseId,
+      entryId: documentKey.id,
       contextModeOverride: "mentioned",
     } as CodexEntryPhase;
     const previousPhases = usePhaseStore.getState().phasesByEntry;
@@ -1975,6 +2285,10 @@ describe("runRoleInference (C-7)", () => {
       ],
     });
     usePhaseStore.setState({ phasesByEntry: { entry: [phase] } });
+    const read = vi
+      .spyOn(phaseApi, "getPhase")
+      .mockReset()
+      .mockResolvedValue(phase);
     auditMocks.complete.mockImplementationOnce(async () => {
       usePhaseStore.setState({
         phasesByEntry: { entry: [{ ...phase, contextModeOverride: "hidden" }] },
@@ -1991,6 +2305,7 @@ describe("runRoleInference (C-7)", () => {
       await runGeneration(result);
       expect(inferMentionRolesMock).not.toHaveBeenCalled();
     } finally {
+      read.mockRestore();
       editor.destroy();
       useCodexStore.setState({ completionTargets });
       usePhaseStore.setState({ phasesByEntry: previousPhases });

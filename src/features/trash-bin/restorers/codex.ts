@@ -39,6 +39,8 @@ export async function restoreCodexEntry(
       summary: payload.summary ?? undefined,
       aliases: payload.aliases ?? undefined,
       excludedAliases: payload.excludedAliases ?? undefined,
+      readings:
+        typeof payload.readings === "string" ? payload.readings : undefined,
       parentId: parentId ?? undefined,
       content: payload.body,
       icon: payload.icon ?? undefined,

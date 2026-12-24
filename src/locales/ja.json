@@ -267,6 +267,7 @@
     "unitWords": "語",
     "cancel": "キャンセル",
     "save": "保存",
+    "saving": "保存中…",
     "delete": "削除",
     "copy": "コピー",
     "close": "閉じる",
@@ -450,6 +451,7 @@
       "novelcrafter": "Novelcrafter",
       "kakuyomu": "カクヨム",
       "markdown": "Markdown",
+      "scan": "Grimodex Scan",
       "novel": "AIのべりすと"
     },
     "target": {
@@ -2755,7 +2757,9 @@
       "backfillRunning": "推定中… ({{done}}/{{total}})",
       "backfillNone": "推定が必要な表記はありません",
       "backfillDone": "{{count}} 件の読みを登録しました",
-      "backfillFailed": "読みの一括推定に失敗しました"
+      "backfillPartial": "{{count}} 件の読みを追加しました。{{failed}} 件は保存できませんでした。もう一度実行すると保存できることがあります。",
+      "backfillFailed": "読みの一括推定に失敗しました",
+      "backfillInterrupted": "読みの追加に失敗しました（{{count}} 件は追加済みです）。"
     },
     "mentions": {
       "sourceChat": "抽出元チャット: {{title}}"
@@ -4389,7 +4393,8 @@
       "save": "左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした"
     },
     "proposalApplyFailed": "反映できませんでした。本文は変わっていません。",
-    "proposalSaveNotConfirmed": "本文の保存を確認できず、提案を表示しませんでした。",
+    "proposalSaveNotConfirmed": "本文の保存を確認できず、この提案は表示を見送りました。場面を開き直すと表示される場合があります。",
+    "proposalSavePaused": "本文の保存を続けて確認できないため、この場面では提案の表示を止めました。場面を開き直すと再開します。",
     "proposalApplyUnknown": "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。",
     "proposalApplyConflictRetry": "本文が更新されたため、読み直して提案を出し直しました。",
     "proposalApplyConflictReplace": "本文が更新されたため、提案を閉じました。提案は残っています。",
@@ -5511,6 +5516,9 @@
     "modelLabel": "モデル",
     "loadModels": "モデルを取得",
     "connected": "接続済み"
+  },
+  "aiVisibility": {
+    "unconfirmed": "AI に見せてよいかを確かめられなかったため、送りませんでした。もう一度実行してください。続く時は、作品を開き直してください。"
   },
   "aiTree": {
     "scaffoldTitle": "AI でアウトラインを生成",

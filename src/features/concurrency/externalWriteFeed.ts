@@ -336,7 +336,6 @@ async function fanOut(
     const targets = parseChronicleBulkChangeTargets(event);
     if (targets) bulkTargets.set(event, targets);
   }
-
   if (
     domains.has("grid") ||
     [...bulkTargets.values()].some((targets) => targets.sceneIds.size > 0)
@@ -345,7 +344,8 @@ async function fanOut(
     if (!isAuthoritative()) return;
   }
   if (domains.has("codex")) {
-    await useCodexStore.getState().loadEntries();
+    const options = { afterWrite: isAuthoritative, propagateError: true };
+    await useCodexStore.getState().loadEntries({ ...options, forFeed: true });
     if (!isAuthoritative()) return;
     scheduleImeExportRefresh(projectId);
   }
@@ -417,7 +417,7 @@ async function fanOut(
         }
       }
       if (!isAuthoritative()) return;
-      if (!consumed) useProseStagingStore.getState().enqueue(proposal);
+      if (!consumed) useProseStagingStore.getState().enqueueArrival(proposal);
     } catch {
       // ignore load failures; user can reopen scene to retry
     }

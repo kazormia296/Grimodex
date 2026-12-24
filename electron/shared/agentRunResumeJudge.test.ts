@@ -109,6 +109,12 @@ interface Case {
 describe("再開の判定", () => {
   it.each<Case>([
     {
+      name: "公開の段階で解除した読みと同じ項目でも、基本設定が非公開なら引数は送らない",
+      before: { ...exposure([releasedInjection]), updateTargetIds: [base.id] },
+      current: now(publicSummaryOverHiddenBase),
+      expected: blocked,
+    },
+    {
       name: "変化がない",
       before: exposure(),
       current: now(),

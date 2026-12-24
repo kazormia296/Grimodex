@@ -17,6 +17,7 @@ import { PanelHeader } from "@/features/layout/PanelHeader";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { exportPlainText } from "@/features/export/exportPlainText";
 import {
   copyWithAttribution,
   handleCopyWithAttribution,
@@ -175,7 +176,13 @@ export function SnippetPanel() {
         title: t("snippets.newSnippet"),
         content: "",
       });
-      setSelectedSnippet(created);
+      const row =
+        "readBack" in created
+          ? useSnippetStore
+              .getState()
+              .entries.find((entry) => entry.id === created.id)
+          : created;
+      if (row) setSelectedSnippet(row);
     } catch {
       // error toast shown by store
     }
@@ -185,7 +192,7 @@ export function SnippetPanel() {
     async (snippet: Snippet) => {
       try {
         await copyWithAttribution(
-          snippet.content,
+          exportPlainText(snippet.content),
           (snippet.contentSource as AuthorshipSource) ?? "human",
         );
         toast.success(t("snippets.copied"));
@@ -219,7 +226,13 @@ export function SnippetPanel() {
             title: text.slice(0, 40).trim() || t("snippets.clipboard"),
             content: text,
           });
-          setSelectedSnippet(created);
+          const row =
+            "readBack" in created
+              ? useSnippetStore
+                  .getState()
+                  .entries.find((entry) => entry.id === created.id)
+              : created;
+          if (row) setSelectedSnippet(row);
         } catch {
           // clipboard permission denied - silently ignore
         }

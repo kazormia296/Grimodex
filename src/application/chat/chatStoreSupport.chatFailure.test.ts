@@ -45,6 +45,51 @@ describe("chatFailure", () => {
     },
   );
 
+  it.each([
+    [
+      "ja",
+      "前の Codex の停止を確認できないため、送信できません。アプリを再起動してください。",
+    ],
+    [
+      "en",
+      "The previous Codex process could not be confirmed to have stopped, so nothing was sent. Restart the app.",
+    ],
+  ] as const)(
+    "前の Codex の停止を確認できない断りは、%s の専用の文になる",
+    async (language, expected) => {
+      await changeUiLanguage(language);
+      try {
+        expect(chatFailure(new Error("CLI_CODEX_STOP_UNCONFIRMED"))).toEqual({
+          msg: "CLI_CODEX_STOP_UNCONFIRMED",
+          fixed: expected,
+          kind: null,
+        });
+      } finally {
+        await changeUiLanguage("ja");
+      }
+    },
+  );
+
+  it.each(["ja", "en"] as const)(
+    "汎用の断りは、%s でも専用の文にならない",
+    async (language) => {
+      await changeUiLanguage(language);
+      try {
+        expect(
+          chatFailure(
+            new Error("Codex App Server cannot start this turn right now."),
+          ),
+        ).toEqual({
+          msg: "Codex App Server cannot start this turn right now.",
+          fixed: null,
+          kind: "unknown",
+        });
+      } finally {
+        await changeUiLanguage("ja");
+      }
+    },
+  );
+
   it("識別子以外は、文字列と分類を今のまま返す", () => {
     expect(chatFailure(new Error("ENOENT"))).toEqual({
       msg: "ENOENT",
