@@ -8,7 +8,7 @@ interface RequestedEditorFocusOptions {
   focus: () => void;
 }
 
-function hasFocusedOtherInput(): boolean {
+export function hasFocusedOtherInput(): boolean {
   const active = document.activeElement;
   // 中央の本文間では移動できる。チャットや広い Codex も TipTap なので区別する。
   return (
