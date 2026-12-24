@@ -265,7 +265,8 @@ it.each([
     });
     const { start } = await setup();
     const decision = start("discard");
-    const dialog = await screen.findByRole("dialog");
+    // 確認画面は遅延読込で、並列実行の初回は既定の 1 秒を超える。
+    const dialog = await screen.findByRole("dialog", {}, { timeout: 10_000 });
     expect(dialog).toHaveAccessibleName("途中で止まった返答を破棄しますか？");
     expect(dialog.textContent?.includes("続きから再開できなくなります。")).toBe(
       warns,
