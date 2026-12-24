@@ -9,15 +9,21 @@ const entries = ["a", "b", "c", "d", "x"].map((id) => ({
   id,
   projectId: "project-1",
 }));
+type TestRelation = RelationPathRow & {
+  label?: string | null;
+  inverseLabel?: string | null;
+};
 const relation = (
   id: string,
   fromCodexId: string,
   toCodexId: string,
-): RelationPathRow => ({
+  label?: string | null,
+): TestRelation => ({
   id,
   fromCodexId,
   toCodexId,
   directionality: "directed",
+  label,
 });
 const input = (
   relations: readonly RelationPathRow[],
@@ -210,6 +216,103 @@ describe("searchConnections", () => {
       }),
     ).toEqual({ kind: "no_path_within_limit", maxHops: 6 });
     expect(searchConnections(input([]))).toEqual({ kind: "not_connected" });
+  });
+
+  it("絞り込みは関係を先に減らして数え、種類は途中の項目だけに効く", () => {
+    const rels = [
+      relation("ab", "a", "b", "wanted"),
+      relation("bd", "b", "d", "wanted"),
+      relation("ac", "a", "c", "other"),
+      relation("cd", "c", "d", "other"),
+    ];
+    const result = searchConnections({
+      ...input(rels),
+      entries: entries.map((entry) =>
+        entry.id === "b" ? { ...entry, kind: "character" } : entry,
+      ),
+      filter: { names: ["wanted"], kinds: ["character"] },
+    });
+    expect(result).toMatchObject({
+      kind: "list",
+      paths: [{ entryIds: ["a", "b", "d"] }],
+    });
+    expect(
+      searchConnections({ ...input(rels), filter: { names: ["missing"] } }),
+    ).toEqual({
+      kind: "filter_zero",
+    });
+  });
+
+  it("逆向きだけを選んでも矢印の向きは登録のまま", () => {
+    const result = searchConnections({
+      ...input([
+        relation("ba", "b", "a", "mentor"),
+        relation("db", "d", "b", "mentor"),
+      ]),
+      filter: { directions: ["reverse"] },
+    });
+    expect(result).toMatchObject({
+      kind: "list",
+      paths: [
+        {
+          entryIds: ["a", "b", "d"],
+          hops: [
+            { relations: [{ relationId: "ba", reversed: true }] },
+            { relations: [{ relationId: "db", reversed: true }] },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("絞り込みで 0 件は、絞り込まないと道がある時だけ", () => {
+    expect(
+      searchConnections({
+        ...input([
+          relation("ab", "a", "b", "no"),
+          relation("bd", "b", "d", "no"),
+        ]),
+        filter: { names: ["yes"] },
+      }),
+    ).toEqual({ kind: "filter_zero" });
+    expect(
+      searchConnections({ ...input([]), filter: { names: ["yes"] } }),
+    ).toEqual({ kind: "not_connected" });
+  });
+
+  it("絞り込み中でも、つながりの有無は絞り込まない関係で確かめる", () => {
+    const chain = Array.from({ length: 3 }, (_, index) =>
+      relation(`r${index}`, `n${index}`, `n${index + 1}`, "ok"),
+    );
+    expect(
+      searchConnections({
+        relations: chain,
+        entries: Array.from({ length: 4 }, (_, i) => ({
+          id: `n${i}`,
+          projectId: "project-1",
+        })),
+        projectId: "project-1",
+        startId: "n0",
+        endId: "n3",
+        filter: { names: ["no"] },
+      }),
+    ).toEqual({ kind: "filter_zero" });
+    const tooLong = Array.from({ length: 7 }, (_, index) =>
+      relation(`long-${index}`, `n${index}`, `n${index + 1}`, "ok"),
+    );
+    expect(
+      searchConnections({
+        relations: tooLong,
+        entries: Array.from({ length: 8 }, (_, i) => ({
+          id: `n${i}`,
+          projectId: "project-1",
+        })),
+        projectId: "project-1",
+        startId: "n0",
+        endId: "n7",
+        filter: { names: ["no"] },
+      }),
+    ).toEqual({ kind: "no_path_within_limit", maxHops: SEARCH_LIMITS.maxHops });
   });
 
   it("6 段の道は出し、7 段は上限超過にする", () => {

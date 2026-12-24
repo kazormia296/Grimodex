@@ -10,15 +10,29 @@ export const SEARCH_LIMITS = {
   maxExpansions: 10_000,
 } as const;
 
+export type ConnectionKind = "character" | "location" | "item" | "lore";
+type ConnectionDirection = "forward" | "reverse" | "symmetric";
+
+export interface SearchConnectionsFilter {
+  readonly names?: readonly string[];
+  readonly directions?: readonly ConnectionDirection[];
+  readonly kinds?: readonly ConnectionKind[];
+  readonly evidenceRelationIds?: ReadonlySet<string>;
+}
+
 export interface SearchConnectionsInput {
-  readonly relations: readonly RelationPathRow[];
+  readonly relations: readonly (RelationPathRow & {
+    readonly label?: string | null;
+  })[];
   readonly entries: readonly {
     readonly id: string;
     readonly projectId: string;
+    readonly kind?: string;
   }[];
   readonly projectId: string;
   readonly startId: string;
   readonly endId: string;
+  readonly filter?: SearchConnectionsFilter;
 }
 
 export type SearchConnectionsResult =
@@ -32,6 +46,7 @@ export type SearchConnectionsResult =
       readonly paths: readonly RelationPath[];
     }
   | { readonly kind: "list"; readonly paths: readonly RelationPath[] }
+  | { readonly kind: "filter_zero" }
   | { readonly kind: "no_path_within_limit"; readonly maxHops: number }
   | { readonly kind: "not_connected" };
 
@@ -70,27 +85,101 @@ export function searchConnections({
   projectId,
   startId,
   endId,
+  filter = {},
 }: SearchConnectionsInput): SearchConnectionsResult {
   const allowedEntryIds = new Set(
     entries
       .filter((entry) => entry.projectId === projectId)
       .map(({ id }) => id),
   );
-  const result = findRelationPaths({
-    ...SEARCH_LIMITS,
-    relations,
-    allowedEntryIds,
-    startId,
-    endId,
-    direction: "ignore",
-  });
+  const active = Object.values(filter).some((values) =>
+    values instanceof Set ? values.size > 0 : values?.length,
+  );
+  const names = filter.names ?? [];
+  const directions = filter.directions ?? [];
+  const reverseOnly =
+    directions.includes("reverse") && !directions.includes("forward");
+  const filteredRelations = relations
+    .filter((row) => {
+      if (names.length && (!row.label?.trim() || !names.includes(row.label)))
+        return false;
+      if (
+        filter.evidenceRelationIds?.size &&
+        !filter.evidenceRelationIds.has(row.id)
+      )
+        return false;
+      if (directions.length) {
+        if (row.directionality === "symmetric") {
+          if (!directions.includes("symmetric")) return false;
+        } else if (
+          !directions.includes("forward") &&
+          !directions.includes("reverse")
+        )
+          return false;
+      }
+      return true;
+    })
+    .map((row) =>
+      reverseOnly && row.directionality !== "symmetric"
+        ? { ...row, fromCodexId: row.toCodexId, toCodexId: row.fromCodexId }
+        : row,
+    );
+  const allowedForSearch = new Set(allowedEntryIds);
+  if (filter.kinds?.length) {
+    const kindById = new Map(entries.map((entry) => [entry.id, entry.kind]));
+    for (const id of allowedForSearch) {
+      if (
+        id !== startId &&
+        id !== endId &&
+        !filter.kinds.includes(kindById.get(id) as ConnectionKind)
+      )
+        allowedForSearch.delete(id);
+    }
+  }
+  const runSearch = (
+    searchRelations: typeof relations,
+    allowed: ReadonlySet<string>,
+  ) =>
+    findRelationPaths({
+      ...SEARCH_LIMITS,
+      relations: searchRelations,
+      allowedEntryIds: allowed,
+      startId,
+      endId,
+      direction: "ignore",
+    });
+  let result = runSearch(
+    active ? filteredRelations : relations,
+    active ? allowedForSearch : allowedEntryIds,
+  );
   if (result.kind === "endpoint_unavailable") return result;
+  if (reverseOnly) {
+    const originalRows = new Map(relations.map((row) => [row.id, row]));
+    result = {
+      ...result,
+      paths: result.paths.map((path) => ({
+        ...path,
+        hops: path.hops.map((hop) => ({
+          ...hop,
+          relations: hop.relations.map(({ relationId }) => ({
+            relationId,
+            reversed: originalRows.get(relationId)?.toCodexId === hop.fromId,
+          })),
+        })),
+      })),
+    };
+  }
   if (result.expansionLimitReached)
     return { kind: "cutoff_expansions", paths: result.paths };
   if (result.pathLimitReached)
     return { kind: "cutoff_paths", paths: result.paths };
   if (result.paths.length) return { kind: "list", paths: result.paths };
 
+  const all = active ? runSearch(relations, allowedEntryIds) : result;
+  if (active && all.kind === "searched" && all.paths.length)
+    return { kind: "filter_zero" };
+  if (active && all.kind === "searched" && all.expansionLimitReached)
+    return { kind: "cutoff_expansions", paths: all.paths };
   const searchableRelations = relations.filter(
     ({ fromCodexId, toCodexId }) =>
       allowedEntryIds.has(fromCodexId) && allowedEntryIds.has(toCodexId),
