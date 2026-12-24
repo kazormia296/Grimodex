@@ -1,8 +1,9 @@
 import { db } from "@/db/client";
 import { changeEvents } from "@/db/schema";
 import { and, asc, eq, gt, ne } from "drizzle-orm";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
-type ChangeEventRow = typeof changeEvents.$inferSelect;
+export type ChangeEventRow = typeof changeEvents.$inferSelect;
 
 /**
  * The feed reads `change_events` as an own-data-read (O-2). Its D2a refusal is
@@ -17,10 +18,41 @@ type ChangeEventRow = typeof changeEvents.$inferSelect;
  */
 const MAX_DENIED_POLLS = 160;
 let deniedPolls = 0;
+/** 履歴を消した、作品の復元の通知の sequence の最大。 */
+let clearedRestoreSequence = 0;
 
-/** A new feed (or a stopped one) starts with the whole retry budget. */
-export function resetDeniedPolls(): void {
+/**
+ * A new feed (or a stopped one) starts with the whole retry budget and no
+ * memory of handled restores.
+ */
+export function resetFeedReadState(): void {
   deniedPolls = 0;
+  clearedRestoreSequence = 0;
+}
+
+/**
+ * ほかの session の作品の復元の通知を読んだら、この窓の「元に戻す・やり直し」の
+ * 履歴を全部消す（復元した窓も自分の履歴を消す）。ここに届く行は、ほかの
+ * session のもの。同じ行を読み直しても、二度は消さない。
+ *
+ * 段だけを空にし、再生中の印は変えない。再生中の段は、途中でその印を読む。
+ */
+export function clearHistoryForRestore(rows: readonly ChangeEventRow[]): void {
+  for (const row of rows) {
+    if (
+      row.opType === "project.snapshot.restore" &&
+      row.sequence > clearedRestoreSequence
+    ) {
+      clearedRestoreSequence = row.sequence;
+      useGlobalHistoryStore.getState().duringMove?.invalidate(() => true);
+      useGlobalHistoryStore.setState({
+        past: [],
+        future: [],
+        canUndo: false,
+        canRedo: false,
+      });
+    }
+  }
 }
 
 /** Counts one D2a refusal of a poll and calls `stop` once the budget is spent. */

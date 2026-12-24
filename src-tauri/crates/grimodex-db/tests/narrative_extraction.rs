@@ -6660,6 +6660,66 @@ fn apply_commit_rejects_revision_payload_mismatch() {
 }
 
 #[test]
+fn chronicle_lists_surface_filter_and_unfiltered_compatibility() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let chronicle_payloads = [event_create_payload("event-chronicle", "Chronicle", "scene-1", 0)];
+    seed_approved_proposals(
+        &db,
+        "run-chronicle-list",
+        "set-chronicle-list",
+        &chronicle_payloads,
+    );
+    let d4_payloads = [event_create_payload("event-d4", "D4", "scene-1", 0)];
+    seed_approved_proposals(&db, "run-d4-list", "set-d4-list", &d4_payloads);
+    db.execute(
+        "UPDATE narrative_extraction_runs SET surface_path_id = 'd4.review' WHERE id = ?",
+        &[Value::String("run-d4-list".to_string())],
+        "run",
+    )
+    .expect("set D4 surface");
+
+    let list = |surface_path_id| {
+        narrative_extraction::narrative_extraction_list_resumable_runs(
+            &db,
+            ListResumableRunsPayload {
+                project_id: "project-1".to_string(),
+                surface_path_id,
+                limit: Some(20),
+            },
+        )
+        .expect("list resumable runs")
+    };
+    let chronicle_runs = list(Some("chronicle.extract".to_string()));
+    let chronicle_ids: Vec<&str> = chronicle_runs
+        .as_array()
+        .expect("chronicle array")
+        .iter()
+        .map(|row| row["runId"].as_str().expect("run id"))
+        .collect();
+    assert!(chronicle_ids.contains(&"run-chronicle-list"));
+    assert!(!chronicle_ids.contains(&"run-d4-list"));
+
+    let all_runs = narrative_extraction::narrative_extraction_list_resumable_runs(
+        &db,
+        ListResumableRunsPayload {
+            project_id: "project-1".to_string(),
+            surface_path_id: None,
+            limit: Some(20),
+        },
+    )
+    .expect("list all resumable runs");
+    let all_ids: Vec<&str> = all_runs
+        .as_array()
+        .expect("unfiltered array")
+        .iter()
+        .map(|row| row["runId"].as_str().expect("run id"))
+        .collect();
+    assert!(all_ids.contains(&"run-chronicle-list"));
+    assert!(all_ids.contains(&"run-d4-list"));
+}
+
+#[test]
 fn list_resumable_runs_excludes_applied_completed_runs() {
     let db = migrated_db();
     insert_scene(&db, "scene-1", 0);

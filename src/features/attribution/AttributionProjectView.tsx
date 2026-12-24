@@ -15,6 +15,8 @@ import {
   loadProjectAttributionStats,
   loadKnowledgeAttributionStats,
 } from "./projectStats";
+import { loadKnowledgeSummaryAdjust } from "./knowledgeSummaryRead";
+import { mergeKnowledgeSummaryStats } from "./knowledgeSummaryStats";
 import { BreakdownBar } from "./BreakdownBar";
 import type { AttributionStats } from "./attributionStats";
 import { buildProjectAuthorshipReport } from "./projectAuthorship";
@@ -113,9 +115,11 @@ export function AttributionProjectView() {
     Promise.all([
       loadProjectAttributionStats(sceneIds),
       loadKnowledgeAttributionStats(projectId),
+      loadKnowledgeSummaryAdjust(projectId),
     ])
-      .then(([map, knowledge]) => {
+      .then(([map, base, adjust]) => {
         setStatsMap(map);
+        const knowledge = mergeKnowledgeSummaryStats(base, adjust);
         const aiTotal = Object.values(knowledge).reduce((n, k) => n + k.ai, 0);
         setKnowledgeAiChars(aiTotal);
       })

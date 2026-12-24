@@ -180,7 +180,10 @@ pub use scene_scope::{
     NarrativeSceneScopeRegistryUpdatePayload, NarrativeSceneScopeUpdatePayload,
     NarrativeSceneScopeUpdateV1,
 };
-pub(crate) use scene_scope::{scene_scope_init_for_create, SceneCreateLineage, SceneScopeInit};
+pub(crate) use scene_scope::{
+    scene_scope_create_event_in_tx, scene_scope_delete_event_in_tx, scene_scope_init_for_create,
+    SceneCreateLineage, SceneScopeInit,
+};
 pub(crate) use scene_scope_default::write_main_line_project_default_in_tx;
 pub use scene_scope_default::{
     read_narrative_scope_project_default, update_narrative_scope_project_default,
