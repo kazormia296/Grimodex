@@ -212,6 +212,7 @@ import { useEditorStore } from "./editorStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
+import { useForeshadowNavStore } from "../foreshadow/foreshadowNavStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
@@ -652,6 +653,57 @@ describe("場面を開いた時の焦点の受け渡し", () => {
       }
     },
   );
+
+  it("ジャンプしてすぐ打つと本文のジャンプ位置に入る", async () => {
+    const { editor, pm } = await mountPane();
+    useForeshadowNavStore.getState().requestJump({
+      sceneId: SCENE_ID,
+      fromPos: 1,
+      toPos: 1,
+    });
+    await nextFrame();
+    expect(document.activeElement).toBe(pm);
+    await userEvent.keyboard("X");
+    expect(editor.state.doc.textContent).toBe("Xstart");
+  });
+
+  it("読み込み中にチャットへ移ったジャンプは、位置だけ移して焦点を奪わない", async () => {
+    const other = { ...SCENE, id: "scene-jump-target" };
+    const scenes = [SCENE, other];
+    useTreeStore.setState({ nodes: scenes, scenes });
+    const { editor, rerender } = await mountPane();
+    const chat = render(<ChatInput onSend={async () => true} />);
+    const input = chat.container.querySelector<HTMLElement>(
+      ".chat-input-prosemirror",
+    );
+    if (!input) throw new Error("chat input not mounted");
+    const { started, release } = holdNextLoad();
+    useForeshadowNavStore.getState().requestJump({
+      sceneId: other.id,
+      fromPos: 1,
+      toPos: 4,
+    });
+    rerender(pane(other.id));
+    try {
+      await waitFor(() => expect(started).toHaveBeenCalled());
+      input.focus();
+      await userEvent.keyboard("X");
+      expect(input.textContent).toContain("X");
+    } finally {
+      release();
+    }
+
+    await waitFor(() => {
+      expect(editor.state.doc.textContent).toBe("other");
+      expect(editor.state.selection.from).toBe(1);
+      expect(editor.state.selection.to).toBe(4);
+    });
+    expect(document.activeElement).toBe(input);
+    await userEvent.keyboard("Y");
+    expect(input.textContent).toContain("XY");
+    expect(editor.state.doc.textContent).toBe("other");
+    await userEvent.keyboard("{Control>}a{/Control}{Backspace}");
+  });
 
   it("読み込み中にチャットで打ち始めたら、完了後の文字もチャットに入る", async () => {
     const chat = render(<ChatInput onSend={async () => true} />);
