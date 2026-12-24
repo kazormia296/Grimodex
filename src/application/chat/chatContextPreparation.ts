@@ -15,6 +15,13 @@ import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRout
 
 export type ChatContextPrivacy = "private" | "public-web";
 
+export interface PathSendState {
+  token?: number;
+  preparedId?: string;
+  createdSessionId?: string;
+  acceptedId?: string;
+}
+
 export interface ChatContextThreadFocus {
   threadId: string;
   title: string;
@@ -27,6 +34,7 @@ export interface ChatContextThreadFocus {
 export interface ChatContextPreparationInput {
   requestId: string;
   relationPath?: ChatRelationPathAttachment;
+  pathSend?: PathSendState;
   purpose: ContextPlanningPurpose;
   privacy: ChatContextPrivacy;
   projectId: string;
@@ -111,7 +119,23 @@ export interface PreparedChatContext {
   authority: ChatContextPreparationAuthority;
 }
 
+type BindCreatedSession = (
+  sessionId: string,
+  source: ChatRelationPathAttachment["target"],
+) => void;
+
 export interface ChatContextPreparationPort {
+  capturePendingRelationPathBinding?(): BindCreatedSession;
+  beginRelationPathSend?(
+    id: string,
+    attempt: PathSendState,
+  ):
+    | {
+        bindCreatedSession: BindCreatedSession;
+        accept(): void;
+        finish(): void;
+      }
+    | undefined;
   capture?(
     input: ChatContextPreparationSnapshotInput,
   ): ChatContextPreparationSnapshot;
@@ -146,6 +170,14 @@ function chatContextPreparation(): ChatContextPreparationPort {
     throw new Error("Chat context preparation dependencies are not registered");
   }
   return registeredChatContextPreparation;
+}
+
+export function capturePendingRelationPathBinding() {
+  return registeredChatContextPreparation?.capturePendingRelationPathBinding?.();
+}
+
+export function beginRelationPathSend(id: string, attempt: PathSendState) {
+  return chatContextPreparation().beginRelationPathSend?.(id, attempt);
 }
 
 function immutableSnapshot<T>(value: T): T {
