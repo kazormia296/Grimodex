@@ -28,6 +28,7 @@ use super::{
     Database,
 };
 
+mod exposure;
 pub(crate) mod links;
 pub(crate) mod phases;
 
@@ -692,6 +693,7 @@ fn restore_codex_in_tx(
     item_id: &str,
     payload: &Value,
     phase_events: &mut Vec<NarrativeChangeEventInput>,
+    withhold_sessions: &mut bool,
 ) -> anyhow::Result<RestoredStructure> {
     let new_id = restore_id("codex-entry", item_id);
     let mut broken_links = Vec::new();
@@ -721,7 +723,16 @@ fn restore_codex_in_tx(
         broken_links.push("category".to_string());
         "lore"
     };
-    let context_mode = phases::entry_context_mode(payload, &mut broken_links);
+    let recorded_mode = phases::entry_context_mode(payload, &mut broken_links);
+    let exposure = exposure::reconcile(conn, project_id, item_id, payload, recorded_mode)?;
+    let context_mode = exposure.context_mode;
+    *withhold_sessions = exposure.withhold_sessions;
+    if context_mode == "hidden"
+        && recorded_mode != "hidden"
+        && !broken_links.iter().any(|link| link == "entryHidden")
+    {
+        broken_links.push("entryHidden".to_string());
+    }
     conn.execute(
         "INSERT INTO codex_entries (
              id, project_id, parent_id, type, name, aliases, excluded_aliases,
@@ -755,7 +766,7 @@ fn restore_codex_in_tx(
         project_id,
         item_id,
         &new_id,
-        payload,
+        exposure.payload.as_ref().unwrap_or(payload),
         &mut broken_links,
     )?;
     let snapshot = Database::execute_with_conn(
@@ -1077,6 +1088,7 @@ pub fn restore(
         );
         let item_payload: Value = serde_json::from_str(&trash_row.2)?;
         let mut phase_events = Vec::new();
+        let mut withhold_sessions = false;
         let mut restored = match trash_row.1.as_str() {
             "scene" => {
                 restore_scene_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
@@ -1093,6 +1105,7 @@ pub fn restore(
                 &payload.item_id,
                 &item_payload,
                 &mut phase_events,
+                &mut withhold_sessions,
             )?,
             "snippet" => {
                 restore_snippet_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
@@ -1130,6 +1143,7 @@ pub fn restore(
                     original,
                     &payload.item_id,
                     &restored.new_id,
+                    withhold_sessions,
                 )?,
                 None => None,
             };
@@ -1305,6 +1319,7 @@ pub fn prune(
 mod tests {
     use super::*;
 
+    mod exposure;
     mod fields;
     mod links;
     mod phases;

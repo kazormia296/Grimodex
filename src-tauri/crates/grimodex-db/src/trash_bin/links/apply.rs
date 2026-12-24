@@ -39,6 +39,7 @@ pub(super) fn write(
     original: &str,
     id: &str,
     raw: &str,
+    withhold_sessions: bool,
 ) -> anyhow::Result<Outcome> {
     let mut outcome = Outcome::default();
     let Ok(snapshot) = serde_json::from_str::<Snapshot>(raw) else {
@@ -95,6 +96,9 @@ pub(super) fn write(
         }
     }
     for (name, rows) in &snapshot.rows {
+        if withhold_sessions && matches!(name.as_str(), "spotlight" | "anchor") {
+            continue;
+        }
         for (index, row) in rows.iter().enumerate() {
             if ["event_id", "foreshadow_id"].iter().any(|&field| {
                 key(row, field).is_some_and(|peer| unreadable_peers.contains(&(field, peer)))

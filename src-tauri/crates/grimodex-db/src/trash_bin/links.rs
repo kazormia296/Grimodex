@@ -365,7 +365,7 @@ pub(crate) fn undo(
             ..Outcome::default()
         }
     } else {
-        apply::write(conn, project, kind, original, original, &raw)?
+        apply::write(conn, project, kind, original, original, &raw, false)?
     };
     if unbound {
         conn.execute(
@@ -400,6 +400,7 @@ pub(super) fn restore(
     original: &str,
     item: &str,
     new_id: &str,
+    withhold_sessions: bool,
 ) -> anyhow::Result<Option<Outcome>> {
     let row = conn
         .query_row(
@@ -411,7 +412,17 @@ pub(super) fn restore(
         .optional()?;
     let outcome = row
         .as_ref()
-        .map(|(_, raw)| apply::write(conn, project, kind, original, new_id, raw))
+        .map(|(_, raw)| {
+            apply::write(
+                conn,
+                project,
+                kind,
+                original,
+                new_id,
+                raw,
+                withhold_sessions,
+            )
+        })
         .transpose()?;
     conn.execute(
         "INSERT INTO trash_restored_ids (project_id,kind,original_id,new_id,created_at,receipt_id)
