@@ -832,6 +832,40 @@ describe("最初の送信に採択された Codex の露出", () => {
         }
       },
     );
+    it("会話が未定のままなら選んだ道を添える", async () => {
+      await prepare({ ...args, sessionId: null });
+      expect(attachments.getState().outcome).toBe("included");
+    });
+    it.each([false, true])(
+      "未定の会話の道は既存の別の会話では断る（再送 %s）",
+      async (resend) => {
+        await expect(
+          prepare({
+            workspaceIdentity,
+            sessionId: "other",
+            relationPath: { ...path, resend },
+          }),
+        ).rejects.toThrow(RelationPathSendError);
+        expect(check()).not.toHaveBeenCalled();
+      },
+    );
+    it("未定の会話の道は受付済みの同じ送信の再送でだけ作成先に引き継ぐ", async () => {
+      const state = attachments.getState();
+      state.begin(path.id);
+      state.bindCreatedSession(path.id, "created");
+      await prepare({ ...args, sessionId: "created" });
+      state.accept(path.id);
+      state.finish(path.id);
+      const retry = { ...args, relationPath: { ...path, resend: true } };
+      await expect(prepare({ ...args, sessionId: "created" })).rejects.toThrow(
+        RelationPathSendError,
+      );
+      await expect(prepare({ ...retry, sessionId: "other" })).rejects.toThrow(
+        RelationPathSendError,
+      );
+      await prepare({ ...retry, sessionId: "created" });
+      expect(check()).toHaveBeenCalledTimes(2);
+    });
     it("再送で道を載せない時は、確認の後の時点で文脈を作り直し、確認の間に AI から外れた項目を含めない", async () => {
       const row = codex("late", "晩の航海士", { contextMode: "always" });
       m.entries.mockResolvedValue([row]);

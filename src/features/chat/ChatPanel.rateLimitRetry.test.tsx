@@ -305,7 +305,6 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
   });
   function attach(attachment: ChatRelationPathAttachment = path) {
     attachments.getState().offer(attachment);
-    attachments.getState().begin(attachment.id);
     useChatStore.setState({
       sendMessage: (text, instruction, options) => {
         if (options?._retryTurn)
@@ -319,7 +318,6 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
           _onCliNoResponse: restore,
           _onAccepted: () => {
             accepted();
-            attachments.getState().accept(attachment.id);
             options?._onAccepted?.();
           },
         });
@@ -332,11 +330,77 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
     await wait(send);
     expect(accepted).toHaveBeenCalledOnce();
     expect(JSON.stringify(send.mock.calls[0])).toContain(path.shownText);
-    expect(attachments.getState().attachment).toBeNull();
+    expect(attachments.getState()).toMatchObject({
+      attachment: null,
+      preparingId: null,
+      acceptedId: path.id,
+    });
     expect(JSON.stringify(saved()) ?? "").not.toMatch(/甲と乙|entry-a/);
     vi.mocked(toast.error).mockClear();
     return send;
   }
+  it.each([false, true])(
+    "準備中は取り消せず、別の会話に移った時だけ終了時に外す（移動 %s）",
+    async (moveTarget) => {
+      const send = setup(transport);
+      const store = attachments.getState();
+      store.offer(path);
+      vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+        async () => {
+          store.remove(path.id);
+          if (moveTarget) store.syncTarget({ ...path.target, sessionId: "s2" });
+          return { kind: "unavailable" };
+        },
+      );
+      await original.sendMessage(A, undefined, { relationPath: path });
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      expect(attachments.getState()).toMatchObject({
+        attachment: moveTarget ? null : path,
+        preparingId: null,
+        notices: moveTarget ? [] : [10, 11],
+      });
+    },
+  );
+  it("道を添えなかった送信は受付後も選択を保つ", async () => {
+    const send = setup(transport);
+    attach();
+    useChatStore.setState({
+      refreshContextLayers: async () => {
+        attachments.getState().record(path.id, "webSearch");
+        return null;
+      },
+    });
+    await submit(send);
+    expect(accepted).toHaveBeenCalledOnce();
+    expect(attachments.getState()).toMatchObject({
+      attachment: path,
+      preparingId: null,
+      notices: [12],
+    });
+  });
+  it("未定から自動作成した会話では初回と同じ送信の再送に道を添える", async () => {
+    const send = setup(transport);
+    vi.spyOn(chatApi, "createSession").mockResolvedValue(session);
+    useChatStore.setState({
+      activeSessionId: null,
+      sessions: [],
+      messages: [],
+    });
+    const relationPath = {
+      ...path,
+      target: { ...path.target, sessionId: null },
+    };
+    attach(relationPath);
+    await submit(send);
+    expect(state().activeSessionId).toBe(session.id);
+    expect(attachments.getState().attachment).toBeNull();
+    await rateLimit(send);
+    await advance();
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const call of send.mock.calls)
+      expect(JSON.stringify(call)).toContain(path.shownText);
+  });
   it.each(["ok", "changed", "missing", "hidden"] as const)(
     "再確認が %s の時の送信内容",
     async (kind) => {

@@ -116,6 +116,7 @@ import type {
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
+import { beginRelationPathSend } from "./chatContextPreparation";
 import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
@@ -167,6 +168,40 @@ interface ChatTurnStoreActionDependencies {
   i18next: typeof i18next;
 }
 
+type Send = ChatState["sendMessage"];
+
+function withRelationPathPreparation(
+  send: (
+    ...args: [
+      ...Parameters<Send>,
+      begin?: () => ReturnType<typeof beginRelationPathSend>,
+    ]
+  ) => Promise<void>,
+): Send {
+  return (content, instruction, options) => {
+    const path = options?.relationPath;
+    if (!path) return send(content, instruction, options);
+    let preparation: ReturnType<typeof beginRelationPathSend>;
+    const finish = () => {
+      preparation?.finish();
+      preparation = undefined;
+    };
+    return send(
+      content,
+      instruction,
+      {
+        ...options,
+        _onAccepted: () => {
+          preparation?.accept();
+          finish();
+          options._onAccepted?.();
+        },
+      },
+      () => (preparation = beginRelationPathSend(path.id)),
+    ).finally(finish);
+  };
+}
+
 export function createChatTurnStoreActions(
   ports: ChatTurnStoreActionCompositionPorts & ChatTurnStoreActionDependencies,
 ): Pick<ChatState, "sendMessage" | "stopGeneration"> {
@@ -212,7 +247,8 @@ export function createChatTurnStoreActions(
     errorDetail,
   });
   return {
-    sendMessage: async (content, commandInstruction, options) => {
+    sendMessage: withRelationPathPreparation(async (...args) => {
+      const [content, commandInstruction, options, begin] = args;
       if (!content.trim() || englishPrompts.guard()) return;
       if (options?._retryTurn && !options._retryTurn.current()) return;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
@@ -295,6 +331,7 @@ export function createChatTurnStoreActions(
           (turnRoute?.provider === "cli" ? "cli-exec" : "http"),
       });
       if (!turnCoordinator.claim(sendControl)) return;
+      const pathSend = begin?.();
       // A turn that starts without a persisted session is allowed to adopt the
       // session it creates below. Any other session transition invalidates it.
       let turnSessionId = activeSessionId;
@@ -539,6 +576,7 @@ export function createChatTurnStoreActions(
           sessionIdForPersist = session.id;
           turnSessionId = session.id;
           sendControl.sessionId = session.id;
+          pathSend?.bindCreatedSession(session.id);
           set((state) => ({
             sessions: [session, ...state.sessions],
             activeSessionId: session.id,
@@ -2321,7 +2359,7 @@ export function createChatTurnStoreActions(
           turnCoordinator.release(sendControl);
         }
       }
-    },
+    }),
 
     stopGeneration: turnLifecycle.stopGeneration,
   };

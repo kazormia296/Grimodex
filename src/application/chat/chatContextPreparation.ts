@@ -112,6 +112,11 @@ export interface PreparedChatContext {
 }
 
 export interface ChatContextPreparationPort {
+  beginRelationPathSend?(id: string): {
+    bindCreatedSession(sessionId: string): void;
+    accept(): void;
+    finish(): void;
+  };
   capture?(
     input: ChatContextPreparationSnapshotInput,
   ): ChatContextPreparationSnapshot;
@@ -146,6 +151,10 @@ function chatContextPreparation(): ChatContextPreparationPort {
     throw new Error("Chat context preparation dependencies are not registered");
   }
   return registeredChatContextPreparation;
+}
+
+export function beginRelationPathSend(id: string) {
+  return chatContextPreparation().beginRelationPathSend?.(id);
 }
 
 function immutableSnapshot<T>(value: T): T {

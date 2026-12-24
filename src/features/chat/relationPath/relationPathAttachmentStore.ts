@@ -24,7 +24,7 @@ export function sameRelationPathTarget(a: Target, b: Target) {
     a.projectId === b.projectId &&
     a.chatScope === b.chatScope &&
     scopeSessionKeysEqual(scopeKey(a), scopeKey(b)) &&
-    (a.sessionId === null || a.sessionId === b.sessionId)
+    a.sessionId === b.sessionId
   );
 }
 
@@ -32,6 +32,7 @@ interface State {
   attachment: Attachment | null;
   target: Target | null;
   preparingId: string | null;
+  createdSessionId: string | null;
   pendingTarget: Target | null;
   acceptedId: string | null;
   outcome: Outcome | null;
@@ -39,6 +40,7 @@ interface State {
   offer(attachment: Attachment): void;
   remove(id: string): void;
   begin(id: string | null): void;
+  bindCreatedSession(id: string, sessionId: string): void;
   finish(id: string): void;
   record(id: string, outcome: Outcome): void;
   accept(id: string): void;
@@ -49,6 +51,7 @@ const empty = {
   attachment: null,
   target: null,
   preparingId: null,
+  createdSessionId: null,
   pendingTarget: null,
   acceptedId: null,
   outcome: null,
@@ -71,7 +74,23 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     },
     begin: (id) => {
       if (id === (get().attachment?.id ?? null))
-        set({ preparingId: id, acceptedId: null, outcome: null, notices: [] });
+        set({
+          preparingId: id,
+          createdSessionId: null,
+          acceptedId: null,
+          outcome: null,
+          notices: [],
+        });
+    },
+    bindCreatedSession: (id, sessionId) => {
+      const { preparingId, attachment } = get();
+      if (preparingId !== id || attachment?.target.sessionId !== null) return;
+      const target = { ...attachment.target, sessionId };
+      set({
+        createdSessionId: sessionId,
+        target,
+        attachment: { ...attachment, target },
+      });
     },
     finish: (id) => {
       const { preparingId, target, pendingTarget } = get();
@@ -129,11 +148,7 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
         : target;
       if (!sameRelationPathTarget(bound, next)) {
         set(preparingId ? { pendingTarget: next } : empty);
-      } else if (
-        bound !== target ||
-        target.sessionId !== next.sessionId ||
-        get().pendingTarget
-      ) {
+      } else if (bound !== target || get().pendingTarget) {
         set({
           pendingTarget: null,
           target: next,

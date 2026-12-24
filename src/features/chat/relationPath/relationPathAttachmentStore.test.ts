@@ -87,12 +87,11 @@ it("場面以外では場面を照合せず、起点が変われば外す", () =
   expect(state().attachment).toBeNull();
 });
 
-it("未定の場面と会話を順に一度だけ確定する", () => {
+it("未定の場面は確定し、既存の会話へ移ると外す", () => {
   state().offer({ ...first, target: { ...target, activeSceneId: null } });
   state().syncTarget(target);
+  expect(state().attachment?.target).toEqual(target);
   state().syncTarget({ ...target, sessionId: "1" });
-  expect(state().attachment?.target).toEqual({ ...target, sessionId: "1" });
-  state().syncTarget({ ...target, sessionId: "2" });
   expect(state().attachment).toBeNull();
 });
 
@@ -117,8 +116,18 @@ it("準備中に元の送信先へ戻ったら添付を保つ", () => {
   expect(state().attachment).toEqual(first);
 });
 
+it("準備中に既存の会話へ移ると終了時に添付と知らせを外す", () => {
+  state().begin(first.id);
+  state().syncTarget({ ...target, sessionId: "1" });
+  state().reject(first.id, "unavailable");
+  expect(state().attachment).toEqual(first);
+  state().finish(first.id);
+  expect(state()).toMatchObject({ attachment: null, notices: [] });
+});
+
 it("準備中に会話が決まり送信を見送った時は添付と知らせを保つ", () => {
   state().begin(first.id);
+  state().bindCreatedSession(first.id, "1");
   state().syncTarget({ ...target, sessionId: "1" });
   state().reject(first.id, "unavailable");
   state().finish(first.id);
