@@ -282,6 +282,18 @@ describe("PhaseDialog：概要の変更と照合した行", () => {
     },
   );
 
+  it("表示文の前後の空白だけを変えた概要は送らない", async () => {
+    const stored = summaryDocFromPlain("summary");
+    await openDialog({ ...phase, summaryOverride: stored });
+    const field = screen.getByPlaceholderText("このフェーズ以降の概要...");
+    fireEvent.change(field, { target: { value: "  summary  " } });
+    await submit();
+
+    expect(phaseWrites).toHaveLength(0);
+    expect(persistedPhase.summaryOverride).toBe(stored);
+    expect(dialogOpen()).toBe(false);
+  });
+
   it("戻した概要が外で変わっていなければ、本文の上書きだけを外せる", async () => {
     await restoreSummaryCheck("summary");
     fireEvent.click(screen.getAllByRole("checkbox")[1]!);
