@@ -218,29 +218,60 @@ describe("searchConnections", () => {
     expect(searchConnections(input([]))).toEqual({ kind: "not_connected" });
   });
 
-  it("絞り込みは関係を先に減らして数え、種類は途中の項目だけに効く", () => {
+  it("種類で、関係名が合う道でも途中の項目が落ちる", () => {
     const rels = [
       relation("ab", "a", "b", "wanted"),
       relation("bd", "b", "d", "wanted"),
-      relation("ac", "a", "c", "other"),
-      relation("cd", "c", "d", "other"),
     ];
-    const result = searchConnections({
-      ...input(rels),
-      entries: entries.map((entry) =>
-        entry.id === "b" ? { ...entry, kind: "character" } : entry,
-      ),
-      filter: { names: ["wanted"], kinds: ["character"] },
-    });
-    expect(result).toMatchObject({
-      kind: "list",
-      paths: [{ entryIds: ["a", "b", "d"] }],
-    });
     expect(
-      searchConnections({ ...input(rels), filter: { names: ["missing"] } }),
-    ).toEqual({
-      kind: "filter_zero",
-    });
+      searchConnections({
+        ...input(rels),
+        entries: entries.map((entry) =>
+          entry.id === "b" ? { ...entry, type: "location" } : entry,
+        ),
+        filter: { names: ["wanted"], kinds: ["character"] },
+      }),
+    ).toEqual({ kind: "filter_zero" });
+  });
+
+  it("向きの片方だけを選ぶと反対向きの登録は通らない", () => {
+    const reverseOnlyRoute = [
+      relation("ba", "b", "a"),
+      relation("db", "d", "b"),
+    ];
+    expect(
+      searchConnections({
+        ...input(reverseOnlyRoute),
+        filter: { directions: ["forward"] },
+      }),
+    ).toEqual({ kind: "filter_zero" });
+    const forwardOnlyRoute = [
+      relation("ab", "a", "b"),
+      relation("bd", "b", "d"),
+    ];
+    expect(
+      searchConnections({
+        ...input(forwardOnlyRoute),
+        filter: { directions: ["reverse"] },
+      }),
+    ).toEqual({ kind: "filter_zero" });
+  });
+
+  it("逆向きと向きなしを選んでも対称の矢印は絞り込み無しと同じ", () => {
+    const symmetric: TestRelation = {
+      ...relation("ad", "a", "d"),
+      directionality: "symmetric",
+    };
+    const relationShape = (result: ReturnType<typeof searchConnections>) =>
+      result.kind === "list" ? result.paths : result;
+    expect(relationShape(searchConnections(input([symmetric])))).toEqual(
+      relationShape(
+        searchConnections({
+          ...input([symmetric]),
+          filter: { directions: ["reverse", "symmetric"] },
+        }),
+      ),
+    );
   });
 
   it("逆向きだけを選んでも矢印の向きは登録のまま", () => {
@@ -265,6 +296,48 @@ describe("searchConnections", () => {
     });
   });
 
+  it("記録あり・記録なし・両方で絞り込む", () => {
+    const relations = [
+      relation("ad", "a", "d"),
+      relation("ac", "a", "c"),
+      relation("cd", "c", "d"),
+    ];
+    const evidenceRelationIds = new Set(["ad"]);
+    expect(
+      searchConnections({
+        ...input(relations),
+        filter: { evidenceRelationIds, evidence: ["recorded"] },
+      }),
+    ).toMatchObject({ kind: "list", paths: [{ entryIds: ["a", "d"] }] });
+    expect(
+      searchConnections({
+        ...input(relations),
+        filter: { evidenceRelationIds, evidence: ["unrecorded"] },
+      }),
+    ).toMatchObject({ kind: "list", paths: [{ entryIds: ["a", "c", "d"] }] });
+    expect(
+      searchConnections({
+        ...input(relations),
+        filter: { evidenceRelationIds, evidence: ["recorded", "unrecorded"] },
+      }),
+    ).toMatchObject({ kind: "list" });
+    expect(
+      searchConnections({
+        ...input([relation("ad", "a", "d")]),
+        filter: { evidenceRelationIds: new Set(), evidence: ["recorded"] },
+      }),
+    ).toEqual({ kind: "filter_zero" });
+  });
+
+  it("前後の空白のある名前は空白を除いて照合する", () => {
+    expect(
+      searchConnections({
+        ...input([relation("ad", "a", "d", "  mentor  ")]),
+        filter: { names: ["mentor"] },
+      }),
+    ).toMatchObject({ kind: "list" });
+  });
+
   it("絞り込みで 0 件は、絞り込まないと道がある時だけ", () => {
     expect(
       searchConnections({
@@ -278,6 +351,30 @@ describe("searchConnections", () => {
     expect(
       searchConnections({ ...input([]), filter: { names: ["yes"] } }),
     ).toEqual({ kind: "not_connected" });
+  });
+
+  it("絞り込み探索で上限に達し、未絞り込み探索が 0 本でも cutoff を返す", () => {
+    const search = vi.spyOn(relationPaths, "findRelationPaths");
+    search
+      .mockReturnValueOnce({
+        kind: "searched",
+        paths: [],
+        pathLimitReached: false,
+        expansionLimitReached: false,
+      })
+      .mockReturnValueOnce({
+        kind: "searched",
+        paths: [],
+        pathLimitReached: false,
+        expansionLimitReached: true,
+      });
+    expect(
+      searchConnections({
+        ...input([relation("ad", "a", "d", "other")]),
+        filter: { names: ["wanted"] },
+      }),
+    ).toMatchObject({ kind: "cutoff_expansions", paths: [] });
+    search.mockRestore();
   });
 
   it("絞り込み中でも、つながりの有無は絞り込まない関係で確かめる", () => {

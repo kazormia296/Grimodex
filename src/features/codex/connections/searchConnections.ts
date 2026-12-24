@@ -18,6 +18,7 @@ export interface SearchConnectionsFilter {
   readonly directions?: readonly ConnectionDirection[];
   readonly kinds?: readonly ConnectionKind[];
   readonly evidenceRelationIds?: ReadonlySet<string>;
+  readonly evidence?: readonly ("recorded" | "unrecorded")[];
 }
 
 export interface SearchConnectionsInput {
@@ -27,7 +28,7 @@ export interface SearchConnectionsInput {
   readonly entries: readonly {
     readonly id: string;
     readonly projectId: string;
-    readonly kind?: string;
+    readonly type?: string;
   }[];
   readonly projectId: string;
   readonly startId: string;
@@ -92,41 +93,42 @@ export function searchConnections({
       .filter((entry) => entry.projectId === projectId)
       .map(({ id }) => id),
   );
-  const active = Object.values(filter).some((values) =>
-    values instanceof Set ? values.size > 0 : values?.length,
-  );
   const names = filter.names ?? [];
   const directions = filter.directions ?? [];
-  const reverseOnly =
-    directions.includes("reverse") && !directions.includes("forward");
-  const filteredRelations = relations
-    .filter((row) => {
-      if (names.length && (!row.label?.trim() || !names.includes(row.label)))
-        return false;
-      if (
-        filter.evidenceRelationIds?.size &&
-        !filter.evidenceRelationIds.has(row.id)
+  const evidence = filter.evidence ?? [];
+  const active = [names, directions, filter.kinds ?? [], evidence].some(
+    (values) => values.length > 0,
+  );
+  const forward = !directions.length || directions.includes("forward");
+  const reverse = !directions.length || directions.includes("reverse");
+  const reverseOnly = !forward && reverse;
+  const filteredRelations = relations.flatMap((row) => {
+    if (
+      names.length &&
+      (!row.label?.trim() || !names.includes(row.label.trim()))
+    )
+      return [];
+    if (
+      evidence.length &&
+      !evidence.includes(
+        filter.evidenceRelationIds?.has(row.id) ? "recorded" : "unrecorded",
       )
-        return false;
-      if (directions.length) {
-        if (row.directionality === "symmetric") {
-          if (!directions.includes("symmetric")) return false;
-        } else if (
-          !directions.includes("forward") &&
-          !directions.includes("reverse")
-        )
-          return false;
-      }
-      return true;
-    })
-    .map((row) =>
-      reverseOnly && row.directionality !== "symmetric"
-        ? { ...row, fromCodexId: row.toCodexId, toCodexId: row.fromCodexId }
-        : row,
-    );
+    )
+      return [];
+    if (row.directionality === "symmetric")
+      return directions.length && !directions.includes("symmetric")
+        ? []
+        : [row];
+    if (forward) return [row];
+    if (reverse)
+      return [
+        { ...row, fromCodexId: row.toCodexId, toCodexId: row.fromCodexId },
+      ];
+    return [];
+  });
   const allowedForSearch = new Set(allowedEntryIds);
   if (filter.kinds?.length) {
-    const kindById = new Map(entries.map((entry) => [entry.id, entry.kind]));
+    const kindById = new Map(entries.map((entry) => [entry.id, entry.type]));
     for (const id of allowedForSearch) {
       if (
         id !== startId &&
@@ -139,6 +141,10 @@ export function searchConnections({
   const runSearch = (
     searchRelations: typeof relations,
     allowed: ReadonlySet<string>,
+    direction: "ignore" | "follow" = directions.includes("forward") ===
+    directions.includes("reverse")
+      ? "ignore"
+      : "follow",
   ) =>
     findRelationPaths({
       ...SEARCH_LIMITS,
@@ -146,7 +152,7 @@ export function searchConnections({
       allowedEntryIds: allowed,
       startId,
       endId,
-      direction: "ignore",
+      direction,
     });
   let result = runSearch(
     active ? filteredRelations : relations,
@@ -175,7 +181,7 @@ export function searchConnections({
     return { kind: "cutoff_paths", paths: result.paths };
   if (result.paths.length) return { kind: "list", paths: result.paths };
 
-  const all = active ? runSearch(relations, allowedEntryIds) : result;
+  const all = active ? runSearch(relations, allowedEntryIds, "ignore") : result;
   if (active && all.kind === "searched" && all.paths.length)
     return { kind: "filter_zero" };
   if (active && all.kind === "searched" && all.expansionLimitReached)
