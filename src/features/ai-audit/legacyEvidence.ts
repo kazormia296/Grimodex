@@ -1255,13 +1255,15 @@ function classifyTrashRow(row: Readonly<Record<string, unknown>>): {
 /**
  * ゴミ箱の記録の payload のうち、復元のためだけに写した欄。監査の書き出しの中身を
  * 広げないため、行を選んだ後に payload から除く。
- * - `stickies`：Editor の付箋は監査の対象外（editor_stickies は書き出さない）。
+ * - `stickies`／`stickiesUnreadable`：Editor の付箋は監査の対象外（editor_stickies は書き出さない）。
  * - `phases`／`phasesUnreadable`：Codex のフェーズ（hidden の内容を含む）の写し。
  */
 const TRASH_RESTORE_ONLY_FIELDS = [
   "stickies",
   "phases",
   "phasesUnreadable",
+  "stickiesUnreadable",
+  "readings",
 ] as const;
 
 function withoutTrashRestoreOnlyFields(

@@ -740,6 +740,45 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   };
 }
 
+export interface DeletedCodexPhase {
+  id: string;
+  entryId: string;
+  anchorNodeId: string | null;
+  label: string;
+  summaryOverride: string | null;
+  contentOverride: string | null;
+  contextModeOverride: string | null;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+  detailOverrides: { definitionId: string; value: string | null }[];
+}
+
+/** codex_delete の応答。控えは削除を実行した時だけ添える。 */
+export interface CodexDeleteResult {
+  entityId: string;
+  version: number;
+  changeEventUid: string;
+  maintenanceTransactionId: string;
+  undoJournalId: string;
+  deletedPhases?: DeletedCodexPhase[];
+  deletedStickiesUnreadable?: boolean;
+  deletedStickies?: {
+    id: string;
+    projectId: string;
+    documentKey: { kind: "codex"; id: string; phaseId: string | null };
+    body: string;
+    paletteId: string;
+    colorSlot: number;
+    inlineOffset: number;
+    blockOffset: number;
+    zIndex: number;
+    version: number;
+    createdAt: string;
+    updatedAt: string;
+  }[];
+}
+
 /** Identity correction fields on Codex Entity rows in the Native review bundle. */
 export interface CodexEntityIdentityReviewFlags {
   /** The canonical name from the proposal's first revision. */
@@ -8619,6 +8658,83 @@ function requireChatAgentIrSelectRequest(args: CommandArgs) {
   };
 }
 
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isDeletedCodexPhase(value: unknown): value is DeletedCodexPhase {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<DeletedCodexPhase>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.entryId === "string" &&
+    isNullableString(row.anchorNodeId) &&
+    typeof row.label === "string" &&
+    isNullableString(row.summaryOverride) &&
+    isNullableString(row.contentOverride) &&
+    isNullableString(row.contextModeOverride) &&
+    typeof row.createdAt === "string" &&
+    typeof row.updatedAt === "string" &&
+    Number.isSafeInteger(row.version) &&
+    Array.isArray(row.detailOverrides) &&
+    row.detailOverrides.every(
+      (detail) =>
+        typeof detail?.definitionId === "string" &&
+        isNullableString(detail.value),
+    )
+  );
+}
+
+type DeletedCodexSticky = NonNullable<
+  CodexDeleteResult["deletedStickies"]
+>[number];
+
+function isDeletedCodexSticky(value: unknown): value is DeletedCodexSticky {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<DeletedCodexSticky>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.projectId === "string" &&
+    row.documentKey?.kind === "codex" &&
+    typeof row.documentKey.id === "string" &&
+    isNullableString(row.documentKey.phaseId) &&
+    typeof row.body === "string" &&
+    typeof row.paletteId === "string" &&
+    Number.isSafeInteger(row.colorSlot) &&
+    Number.isFinite(row.inlineOffset) &&
+    Number.isFinite(row.blockOffset) &&
+    Number.isSafeInteger(row.zIndex) &&
+    Number.isSafeInteger(row.version) &&
+    typeof row.createdAt === "string" &&
+    typeof row.updatedAt === "string"
+  );
+}
+
+function parseCodexDeleteResponse(json: string): unknown {
+  const value = parseWire(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as Record<string, unknown>;
+  const { deletedPhases, deletedStickies, deletedStickiesUnreadable } = receipt;
+  if (
+    !Array.isArray(deletedPhases) ||
+    !deletedPhases.every(isDeletedCodexPhase)
+  ) {
+    delete receipt.deletedPhases;
+  }
+  if (
+    !Array.isArray(deletedStickies) ||
+    !deletedStickies.every(isDeletedCodexSticky)
+  ) {
+    delete receipt.deletedStickies;
+  }
+  if (typeof deletedStickiesUnreadable !== "boolean")
+    delete receipt.deletedStickiesUnreadable;
+  return receipt;
+}
+
 function isRelatedRuleScene(value: unknown): value is RelatedRuleScene {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return false;
@@ -13012,7 +13128,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   codex_delete: {
     run: async (b, a) =>
-      parseWire(
+      parseCodexDeleteResponse(
         await requireNapiMethod(
           b,
           b.codexDelete,
@@ -14371,7 +14487,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
       );
       const audit = requireNativeAiAuditContext(a, "send_agent_message");
-      const assertResumeEndpoint = d.prepareLegacyAgentSend?.(audit);
+      const resumeGate = d.prepareLegacyAgentSend?.(audit);
       const sendAgentMessage = requireNapiMethod(
         b,
         b.sendAgentMessage,
@@ -14384,7 +14500,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
         true,
       );
-      assertResumeEndpoint?.(settings, a);
+      if (resumeGate?.reread) await resumeGate.reread();
+      resumeGate?.assertCurrent(settings, a);
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
       let authorityArgs = a;
       if (d.recordLegacyAgentResponse) {
@@ -14809,9 +14926,12 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
-  prepareLegacyAgentSend?: (
-    audit: CommandArgs,
-  ) => ((settings: unknown, args: CommandArgs) => void) | undefined;
+  prepareLegacyAgentSend?: (audit: CommandArgs) =>
+    | {
+        reread?: () => Promise<void>;
+        assertCurrent(settings: unknown, args: CommandArgs): void;
+      }
+    | undefined;
   /** Only the legacy send records before Main considers issuing tool capabilities. */
   recordLegacyAgentResponse?: (
     args: CommandArgs,

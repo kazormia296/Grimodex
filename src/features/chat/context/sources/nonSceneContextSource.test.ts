@@ -14,12 +14,18 @@ import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { CodexRelationRow } from "@/features/codex/codexRelationApi";
 import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import {
+  readableSummaries,
+  unreadableSummary,
+  englishMark,
+  unreadableMark,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { Snippet } from "@/features/snippets/api";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { PinnedCodexEntryWithData } from "../../chatApi";
-import { buildSystemPrompt } from "../../contextBuilder";
+import { buildSystemPrompt, countTokens } from "../../contextBuilder";
 import { createApprovedCodexRanker } from "../../context/approvedCodexRank";
 import {
   createNonSceneTurnContextRequest,
@@ -203,6 +209,122 @@ describe("collectNonSceneContext", () => {
             fetchProjectContext: async () => ({ title: "P", language: "ja" }),
           }),
         ),
+      );
+    },
+  );
+
+  async function focusInput(
+    summary: string | null,
+    override?: string,
+    language = "en",
+    minimum = false,
+  ) {
+    const selected = codexEntry("selected", {
+      summary,
+      content: doc("BODY-7Q2-DETAIL".repeat(minimum ? 5000 : 1)),
+    });
+    const child = codexEntry("child", {
+      name: "Child",
+      parentId: selected.id,
+      contextMode: "always",
+      summary,
+      content: doc("BODY-7Q2-FALLBACK"),
+    });
+    const anchor = scene("scene-1", "a0");
+    const result = await collectNonSceneContext(
+      request({
+        scope: { kind: "codex", entryId: selected.id },
+        containerScope: "codex",
+        scopeAnchorId: selected.id,
+      }),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "P", language }),
+        listCodexEntries: async () => [selected, child],
+        getTemporalResolution: () => ({
+          sceneTimeIndex: buildSceneTimeIndex([anchor]),
+          resolutionMode: "reading",
+        }),
+        listPhases: async () =>
+          override === undefined
+            ? []
+            : [
+                phase("p", selected.id, anchor.id, {
+                  summaryOverride: override,
+                }),
+              ],
+      }),
+    );
+    return result.promptInput;
+  }
+
+  async function focusPrompt(...args: Parameters<typeof focusInput>) {
+    return buildSystemPrompt(await focusInput(...args)).prompt;
+  }
+
+  it.each([
+    [unreadableSummary, undefined, englishMark],
+    ["基本", unreadableSummary, englishMark],
+    [unreadableSummary, "公開", "公開"],
+  ] as const)(
+    "主題と変遷は有効な概要か印を使う %#",
+    async (base, override, expected) => {
+      const prompt = await focusPrompt(base, override);
+      expect(prompt).not.toMatch(/TEXT-|-TAIL|EXTRA-|-META|BODY-7Q2-FALLBACK/u);
+      expect(prompt).toContain(`Summary: ${expected}`);
+      const trimmed = buildSystemPrompt({
+        ...(await focusInput(base, override, "en", true)),
+        contextWindow: 1200,
+        conversationTokens: 0,
+        outputReservationTokens: 100,
+      });
+      expect(trimmed.trimmedLayers).toContain("FOCUS");
+      expect(trimmed.prompt).toContain(`Summary: ${expected}`);
+      expect(trimmed.prompt).not.toMatch(
+        /TEXT-|-TAIL|EXTRA-|-META|BODY-7Q2-FALLBACK/u,
+      );
+      expect(prompt).toContain("BODY-7Q2-DETAIL");
+      expect(prompt).toContain(
+        `Child: ${base === unreadableSummary ? englishMark : base}`,
+      );
+      if (override) {
+        expect(prompt).toContain(`Current state: ${expected}`);
+        expect(prompt).toContain(`@ scene-1: ${expected}`);
+      }
+    },
+  );
+  it("主題の変遷と子を短縮するときも印を分割しない", async () => {
+    const input = {
+      ...(await focusInput(unreadableSummary, unreadableSummary)),
+      conversationTokens: 0,
+      outputReservationTokens: 0,
+    };
+    const limit = countTokens(buildSystemPrompt(input).prompt);
+    for (let delta = 0; delta < limit; delta++) {
+      const { prompt, trimmedLayers } = buildSystemPrompt({
+        ...input,
+        contextWindow: limit - delta,
+      });
+      expect(prompt.replaceAll(englishMark, "")).not.toContain("(summary");
+      if (
+        trimmedLayers?.includes("FOCUS") &&
+        !prompt.includes("Current state:")
+      )
+        return;
+    }
+    throw new Error("変遷の短縮に達しなかった");
+  });
+  it("主題の日本語の印を状態と変遷にも出す", async () => {
+    const prompt = await focusPrompt("基本", unreadableSummary, "ja");
+    expect(prompt.split(unreadableMark)).toHaveLength(4);
+  });
+
+  it.each(readableSummaries)(
+    "場面外の主題と子の文脈: $name",
+    async ({ stored, plain }) => {
+      const prompt = await focusPrompt(stored);
+      const template = await focusPrompt(plain?.trim() ? "FIXED" : null);
+      expect(prompt).toBe(
+        template.replaceAll("FIXED", () => plain?.trim() ?? ""),
       );
     },
   );

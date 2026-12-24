@@ -12,6 +12,7 @@ import {
 import type { CodexTextForAi } from "../features/codex/context/codexAiVisibility.js";
 import {
   codexToolRow,
+  toolSummary,
   dropHiddenCodexRows,
   resolveCodexAiVisibility,
   resolveCodexAiVisibilityWithDetails,
@@ -35,7 +36,7 @@ type CodexEntryValue = Pick<
 type CodexEntryChild = Pick<
   typeof codexEntries.$inferSelect,
   "id" | "name" | "type" | "summary"
-> & { version?: number };
+> & { version?: number; summaryUnreadable?: true };
 
 function entryNotFound(): CoreToolResult {
   return {
@@ -99,7 +100,7 @@ export function assembleCodexEntry(
     name: entry.name,
     type: entry.type,
     aliases: entry.aliases ? (JSON.parse(entry.aliases) as string[]) : [],
-    summary: text.summary ?? "",
+    ...toolSummary(text),
     body: text.content ? ctx.extractPlainText(text.content) : "",
     details,
     children: children.map((child) => {
@@ -108,7 +109,7 @@ export function assembleCodexEntry(
         id: child.id,
         name: child.name,
         type: child.type,
-        summary: child.summary ?? "",
+        ...toolSummary(child),
       };
     }),
   };

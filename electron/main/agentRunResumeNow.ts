@@ -14,7 +14,13 @@ import {
 } from "../shared/readDomain/core/readInputs.js";
 import { isUnknownPhaseOverride } from "../shared/readDomain/features/codex/context/codexAiVisibility.js";
 import { isCodexContextModeHiddenFromAi } from "../shared/readDomain/features/codex/context/codexVisibilityPolicy.js";
+import {
+  isCodexEntryWrite,
+  isCommittedWrite,
+} from "./agentRunAdoptedCreateDigest.js";
 import { ReadFailure } from "./agentRunInterrupted.js";
+import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
+import { resumeUpdateId, resumeWriteRequestId } from "./agentRunResumeBatch.js";
 
 const MAX_BASIS_ITEMS = 4096;
 const IDS_PER_SELECT = 500;
@@ -31,14 +37,20 @@ const versionReads = {
   tree_node: `SELECT id, version FROM tree_nodes
     WHERE project_id = ? AND archived_at IS NULL AND id IN`,
   codex_detail_definition: `SELECT id, version FROM codex_detail_definitions
-    WHERE project_id = ? AND id IN`,
+    WHERE project_id = ? AND include_in_context = 1 AND id IN`,
   codex_detail_value: `SELECT v.id, v.version FROM codex_detail_values v
     JOIN codex_entries e ON e.id = v.entry_id
     JOIN codex_detail_definitions d ON d.id = v.definition_id AND d.project_id = e.project_id
-    WHERE e.project_id = ? AND v.id IN`,
+    WHERE e.project_id = ? AND d.include_in_context = 1 AND v.id IN`,
 } as const;
 
 type BasisKind = "codex_entry" | keyof typeof versionReads;
+type TreeTarget = {
+  id: string;
+  nodeType: string;
+  contextMode: string | null;
+  required: boolean;
+};
 
 function assertShape(condition: unknown): asserts condition {
   if (!condition) throw new Error("Invalid resume read shape");
@@ -84,6 +96,109 @@ function rowId(row: Record<string, unknown>, seen: Set<string>): string {
   return id;
 }
 
+async function readCommittedVersions(
+  readRows: (
+    sql: string,
+    params: unknown[],
+  ) => Promise<Record<string, unknown>[]>,
+  projectId: string,
+  runId: string,
+  codexIds: ReadonlySet<string>,
+  treeIds: ReadonlySet<string> | undefined,
+) {
+  const rows = await readRows(
+    `SELECT tool_call_ledger FROM agent_runs
+     WHERE project_id = ? AND run_id = ? AND route = 'legacy' AND status = 'running'`,
+    [projectId, runId],
+  );
+  assertShape(
+    rows.length === 1 && typeof rows[0].tool_call_ledger === "string",
+  );
+  const raw: unknown = JSON.parse(rows[0].tool_call_ledger);
+  const ledger = Array.isArray(raw) && parseAgentRunLedger(raw);
+  assertShape(ledger);
+  const requests = new Map<
+    string,
+    { id?: string; domain: string; provenance: string }
+  >();
+  for (const row of ledger) {
+    if (!isCommittedWrite(row)) continue;
+    const request = resumeWriteRequestId(projectId, row);
+    const provenance = row.mainOwnedProvenanceId;
+    if (isCodexEntryWrite(row.name)) {
+      assertShape(isRecord(row.canonicalArgs));
+      const update = row.name === "update_codex_entry";
+      const id = update
+        ? resumeUpdateId(row.canonicalArgs)
+        : `codex-entry:${request}`;
+      assertShape(isId(id));
+      if (!codexIds.has(id)) continue;
+      assertShape(!requests.has(request) && isId(provenance));
+      requests.set(request, {
+        id,
+        domain: update ? "agent_codex_update" : "renderer_agent_codex_create",
+        provenance,
+      });
+    } else if (row.name === "apply_ai_tree_plan" && treeIds?.size) {
+      assertShape(!requests.has(request) && isId(provenance));
+      requests.set(request, { domain: "ai_tree_plan_apply", provenance });
+    }
+  }
+  const versions = new Map<string, Set<number>>();
+  // 読んだ版からの続きを見るので、確定した版をすべて残す。
+  const record = (key: string, version: unknown) => {
+    assertShape(isVersion(version));
+    versions.set(key, (versions.get(key) ?? new Set<number>()).add(version));
+  };
+  for (const ids of chunks(new Set(requests.keys()))) {
+    const receipts = await readRows(
+      `SELECT r.request_id, r.domain, r.tombstone_json,
+         json_extract(c.payload, '$.authorityEvidence.provenance.mainOwnedProvenanceId') AS provenance
+       FROM idempotency_requests r JOIN change_events c
+         ON c.project_id = r.project_id AND c.event_uid = json_extract(r.tombstone_json, '$.changeEventUid')
+       WHERE r.project_id = ? AND r.domain IN ('agent_codex_update', 'renderer_agent_codex_create', 'ai_tree_plan_apply')
+         AND r.request_id IN ${idPlaceholders(ids)}`,
+      [projectId, ...ids],
+    );
+    for (const {
+      request_id: request,
+      domain,
+      tombstone_json: json,
+      provenance,
+    } of receipts) {
+      assertShape(
+        isId(request) && ids.includes(request) && typeof json === "string",
+      );
+      const expected = requests.get(request);
+      const receipt: unknown = JSON.parse(json);
+      assertShape(
+        expected &&
+          domain === expected.domain &&
+          provenance === expected.provenance &&
+          isRecord(receipt) &&
+          receipt.undoJournalId === request,
+      );
+      requests.delete(request);
+      if (expected.id !== undefined) {
+        assertShape(receipt.entityId === expected.id);
+        record(`codex_entry:${expected.id}`, receipt.version);
+      } else {
+        assertShape(
+          receipt.changeEventUid === request && Array.isArray(receipt.versions),
+        );
+        const seen = new Set<string>();
+        for (const node of receipt.versions) {
+          assertShape(isRecord(node));
+          const id = rowId(node, seen);
+          if (treeIds?.has(id)) record(`tree_node:${id}`, node.version);
+        }
+      }
+    }
+  }
+  assertShape(!requests.size);
+  return versions;
+}
+
 /** 照合済みの Run の project と、その Run に束縛済みの reader を受け取る。 */
 export async function readResumeCurrent(
   deps: {
@@ -98,21 +213,33 @@ export async function readResumeCurrent(
   },
   input: {
     projectId: string;
+    runId?: string;
     exposure: ResumeExposure;
     basis: readonly { sourceKind: string; sourceId: string }[];
+    treeTargets?: {
+      renames: ReadonlySet<string>;
+      failed: ReadonlySet<string>;
+      creates: ReadonlyMap<string, { total: number; notes: number }>;
+    };
   },
 ): Promise<
   | {
       kind: "ok";
       now: ResumeJudgeNow;
       current: ReadonlyMap<string, string | null>;
+      committed?: ReadonlyMap<string, ReadonlySet<number>>;
+      treeNodes?: readonly TreeTarget[];
+      missingTreeTargets?: boolean;
     }
   | { kind: "unverifiable" }
 > {
   try {
     const { projectId, exposure, basis } = input;
     assertShape(isId(projectId));
-    const exposedIds = new Set<string>();
+    const { updateTargetIds = [] } = exposure;
+    assertShape(updateTargetIds.every(isId));
+    const exposedIds = new Set(updateTargetIds);
+    assertShape(exposedIds.size <= MAX_EXPOSURE_ITEMS);
     for (const { entryId } of exposure.items) {
       assertShape(isId(entryId));
       exposedIds.add(entryId);
@@ -144,6 +271,20 @@ export async function readResumeCurrent(
       });
     };
 
+    const readIds = new Set(basisIds.get("codex_entry"));
+    for (const item of exposure.items)
+      if (item.source === "tool") readIds.add(item.entryId);
+    const treeIds = basisIds.get("tree_node");
+    const committed =
+      input.runId && (readIds.size || treeIds?.size)
+        ? await readCommittedVersions(
+            readRows,
+            projectId,
+            input.runId,
+            readIds,
+            treeIds,
+          )
+        : undefined;
     const entries: ResumeJudgeEntry[] = [];
     const verifiedExposureIds = new Set<string>();
     const seenEntries = new Set<string>();
@@ -282,6 +423,74 @@ export async function readResumeCurrent(
       }
     }
 
+    const { treeTargets } = input;
+    let missingTreeTargets = false;
+    const targetIds = new Set(treeTargets?.renames);
+    const created = new Map<string, string[]>();
+    if (treeTargets) {
+      assertShape(targetIds.size <= MAX_EXPOSURE_ITEMS);
+      for (const ids of chunks(new Set(treeTargets.creates.keys()))) {
+        const rows = await readRows(
+          `SELECT id, CASE WHEN json_type(after_json, '$.createdIds') = 'array'
+            THEN json_extract(after_json, '$.createdIds') END AS created_ids
+           FROM undo_journal WHERE project_id = ? AND entity_kind = 'tree_batch'
+             AND change_event_uid = id AND id IN ${idPlaceholders(ids)}`,
+          [projectId, ...ids],
+        );
+        for (const { id, created_ids: json } of rows) {
+          assertShape(isId(id) && ids.includes(id) && !created.has(id));
+          if (json === null) {
+            missingTreeTargets = true;
+            continue;
+          }
+          assertShape(typeof json === "string");
+          const nodeIds: unknown = JSON.parse(json);
+          assertShape(
+            Array.isArray(nodeIds) &&
+              nodeIds.length === treeTargets.creates.get(id)?.total &&
+              nodeIds.every(isId) &&
+              new Set(nodeIds).size === nodeIds.length,
+          );
+          created.set(id, nodeIds);
+          for (const nodeId of nodeIds) targetIds.add(nodeId);
+          assertShape(targetIds.size <= MAX_EXPOSURE_ITEMS);
+        }
+      }
+    }
+    const targets = new Map<string, TreeTarget>();
+    const seenTargets = new Set<string>();
+    const lookupIds = new Set([...targetIds, ...(treeTargets?.failed ?? [])]);
+    assertShape(lookupIds.size <= MAX_EXPOSURE_ITEMS);
+    for (const ids of chunks(lookupIds)) {
+      const rows = await readRows(
+        `SELECT id, node_type, context_mode, archived_at FROM tree_nodes
+         WHERE project_id = ? AND id IN ${idPlaceholders(ids)}`,
+        [projectId, ...ids],
+      );
+      for (const row of rows) {
+        const id = rowId(row, seenTargets);
+        const {
+          node_type: nodeType,
+          context_mode: contextMode,
+          archived_at: archivedAt,
+        } = row;
+        assertShape(
+          ids.includes(id) &&
+            (nodeType === "note" ||
+              nodeType === "scene" ||
+              nodeType === "folder") &&
+            (contextMode === null || typeof contextMode === "string") &&
+            (archivedAt === null || typeof archivedAt === "string"),
+        );
+        if (nodeType === "note" && archivedAt !== null) continue;
+        targets.set(id, {
+          id,
+          nodeType,
+          contextMode,
+          required: targetIds.has(id),
+        });
+      }
+    }
     const seenTree = new Set<string>();
     const treeRows: ReadInputTreeRow[] = (
       await readRows(
@@ -312,6 +521,18 @@ export async function readResumeCurrent(
         archivedAt: null,
       };
     });
+    if (treeTargets) {
+      for (const id of treeTargets.renames)
+        if (!targets.has(id)) missingTreeTargets = true;
+      for (const [requestId, { notes }] of treeTargets.creates) {
+        const ids = created.get(requestId);
+        if (
+          ids?.filter((id) => targets.get(id)?.nodeType === "note").length !==
+          notes
+        )
+          missingTreeTargets = true;
+      }
+    }
     const projectRows = await readRows(
       "SELECT phase_resolution_mode FROM projects WHERE id = ?",
       [projectId],
@@ -354,6 +575,11 @@ export async function readResumeCurrent(
         resolutionMode,
       },
       current,
+      ...(committed && { committed }),
+      ...(treeTargets && {
+        treeNodes: [...targets.values()],
+        missingTreeTargets,
+      }),
     };
   } catch (error) {
     if (

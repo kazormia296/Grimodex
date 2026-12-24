@@ -33,7 +33,11 @@ import type {
   TrashStickyPayload,
 } from "../../src/features/trash-bin/types.js";
 import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
-import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+import type {
+  DeletedCodexPhase,
+  Envelope,
+  NapiBackendLike,
+} from "../shared/ipcContract.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import { createCoreReadDb } from "../shared/readDomain/core/readDb.js";
 import { readReadInputs } from "../shared/readDomain/core/readInputsReader.js";
@@ -373,7 +377,12 @@ interface RendererModules {
   };
   "@/features/codex/api": {
     createCodexEntry(entry: CodexEntryFixture): Promise<unknown>;
-    deleteCodexEntry(projectId: string, id: string): Promise<void>;
+    deleteCodexEntry(
+      projectId: string,
+      id: string,
+    ): Promise<
+      { deletedPhases?: DeletedCodexPhase[] | "unreadable" } | undefined
+    >;
   };
   "@/features/codex/codexStickyKeys": {
     codexStickyKeys(entryId: string): Promise<StickyDocumentKey[]>;
@@ -1634,9 +1643,7 @@ describe("Opening a Project prunes the expired Trash (real Main + Native)", () =
   });
 });
 
-// A Codex entry's phases (the hidden ones included) come back from the Trash with the
-// entry (DR-M2R-19, first stage). The calls are made in the order the store makes them:
-// read the phases before the delete, delete, capture to the Trash, restore from the Trash.
+// ゴミ箱の控えから項目と段階を復元する。
 describe("Trash restore brings back the Codex phases (real Main + Native)", () => {
   interface PhaseRow {
     id: string;
@@ -1760,7 +1767,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     };
   }
 
-  it("a visible entry with a hidden phase: both phases, the hidden mark, the values and the anchor come back", async () => {
+  it("削除の応答から段階の表示設定と値とアンカーを復元する", async () => {
     const { w, m, slug, entryOf } = await seed();
     const id = "trash-phase-entry";
     const scene = "trash-phase-scene";
@@ -1806,8 +1813,14 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     const before = await phaseRows(w, id);
     expect(before).toHaveLength(2);
 
-    const phases = await m.snapshot.readCodexPhasesForTrash(id);
-    await m.codex.deleteCodexEntry(w.projectId, id);
+    const deleted = await m.codex.deleteCodexEntry(w.projectId, id);
+    const phases = deleted?.deletedPhases;
+    expect(phases).toContainEqual(
+      expect.objectContaining({
+        id: "trash-phase-hidden",
+        contextModeOverride: "hidden",
+      }),
+    );
     expect(await phaseRows(w, id)).toHaveLength(0);
     m.hooks.captureCodexDeletion({
       projectId: w.projectId,
