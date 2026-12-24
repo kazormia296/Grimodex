@@ -170,7 +170,11 @@ describe.each([
     },
     4,
   ],
-  ["旧平文と同じ値で版が進む", { summaryOverride: "春", version: 5 }, 4],
+  [
+    "保存の前の概要が読み直される",
+    { summaryOverride: "元の概要", version: 5 },
+    4,
+  ],
 ] as const)("返った版が異なる時: %s", (_name, returned, writtenVersion) => {
   it("外の値を維持して競合を知らせる", async () => {
     view();
@@ -318,5 +322,241 @@ describe.each(["保存の返事を待つ間", "保存が返った後"] as const)
         expect.objectContaining({ baseVersion: 5 }),
       );
     });
+  },
+);
+
+const conflicts = () => useExternalWriteStore.getState().conflicts;
+
+/** 画面を開く前に、保存先と一覧の行をそろえる。読み直しは保存先の行を一覧へ写す。 */
+function openWith(row: CodexEntryPhase) {
+  phaseRead.row = row;
+  usePhaseStore.setState({
+    phasesByEntry: { [entry.id]: [row] },
+    loadPhasesForEntry: async () => {
+      usePhaseStore.setState({
+        phasesByEntry: { [entry.id]: [phaseRead.row!] },
+      });
+    },
+  });
+  view();
+}
+
+/** 保存先の行へ書き、その版を返す。 */
+function writeThrough() {
+  vi.mocked(updatePhase).mockImplementation(async (_id, data) => {
+    const version = phaseRead.row!.version + 1;
+    phaseRead.row = { ...phaseRead.row!, ...data, version };
+    return attachWrittenVersion({ ...phaseRead.row }, version);
+  });
+}
+
+/** 読み直した行の返し方。書込みの版が行の版と違うか、版を返さない。 */
+const replies = [
+  [
+    "版が違う",
+    (row: CodexEntryPhase) => attachWrittenVersion({ ...row }, row.version - 1),
+  ],
+  ["版が返らない", (row: CodexEntryPhase) => ({ ...row })],
+] as const;
+
+/** 次の 1 回の書込みは、読み直しの時点で保存先が `row` になっている。 */
+function replyOnce(
+  reply: (row: CodexEntryPhase) => CodexEntryPhase,
+  row: CodexEntryPhase,
+) {
+  vi.mocked(updatePhase).mockImplementationOnce(async () => {
+    phaseRead.row = row;
+    return reply(row);
+  });
+}
+
+function markedSummary(text: string, source: "human" | "ai") {
+  return JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text,
+            marks: [{ type: "authorship", attrs: { source } }],
+          },
+        ],
+      },
+    ],
+  });
+}
+
+it.each(replies)(
+  "継承中の欄の保存で%s時は、読み直した概要を帯なしで上書きしない",
+  async (_name, reply) => {
+    openWith({ ...phase, summaryOverride: null });
+    writeThrough();
+    replyOnce(reply, { ...phase, summaryOverride: "外の概要", version: 5 });
+    await typeSummary("春");
+    await typeSummary("春夏");
+    expect(updatePhase).toHaveBeenCalledTimes(1);
+    expect(conflicts().length).toBeGreaterThan(0);
+    expect(summaryField()).toHaveValue("春夏");
+    expect(phaseRead.row?.summaryOverride).toBe("外の概要");
+  },
+);
+
+// 保存前の照合は getPhase の行の概要の生値だけを見るので、書き手が違っても経路は同じ（値の印だけが違う）。
+describe.each([
+  ["ほかの窓", "human"],
+  ["AI", "ai"],
+] as const)("保存の後に%sが書いた概要", (_writer, source) => {
+  it.each(replies)(
+    "保存の返事で%s時も、次の保存は帯を出して残す",
+    async (_name, reply) => {
+      const written = markedSummary("元の概要", source);
+      openWith({ ...phase, summaryOverride: written });
+      writeThrough();
+      // 書込みと読み直しの間に、概要でない欄が変わる。
+      replyOnce(reply, {
+        ...phase,
+        label: "別の名前",
+        summaryOverride: "春",
+        version: 5,
+      });
+      await typeSummary("春");
+      phaseRead.row = {
+        ...phaseRead.row!,
+        summaryOverride: written,
+        version: 6,
+      };
+      await typeSummary("春夏");
+      expect(updatePhase).toHaveBeenCalledTimes(1);
+      expect(conflicts().length).toBeGreaterThan(0);
+      expect(summaryField()).toHaveValue("春夏");
+      expect(phaseRead.row.summaryOverride).toBe(written);
+    },
+  );
+});
+
+describe.each(replies)("保存の返事で%s時の帯", (_name, reply) => {
+  /** 読み直した概要が保存の前と同じ状態で、帯の下に打ち足す。 */
+  async function typeUnderBand() {
+    openWith(phase);
+    writeThrough();
+    replyOnce(reply, { ...phase, version: 5 });
+    await typeSummary("春");
+    await typeSummary("春夏");
+    await typeSummary("春夏秋");
+    expect(updatePhase).toHaveBeenCalledTimes(1);
+    expect(conflicts().length).toBeGreaterThan(0);
+    expect(summaryField()).toHaveValue("春夏秋");
+  }
+
+  async function choose(action: "keep" | "reload") {
+    await act(async () => {
+      fireEvent.click(screen.getByTestId(`external-edit-${action}`));
+    });
+    await waitFor(() => expect(conflicts()).toHaveLength(0));
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+  }
+
+  it("保持で打った文を送り、続く保存は帯なしで通る", async () => {
+    await typeUnderBand();
+    await choose("keep");
+    expect(updatePhase).toHaveBeenCalledTimes(2);
+    expect(updatePhase).toHaveBeenLastCalledWith(
+      phase.id,
+      { summaryOverride: "春夏秋" },
+      expect.objectContaining({ baseVersion: 5 }),
+    );
+    expect(summaryField()).toHaveValue("春夏秋");
+    await typeSummary("春夏秋冬");
+    expect(updatePhase).toHaveBeenCalledTimes(3);
+    expect(phaseRead.row?.summaryOverride).toBe("春夏秋冬");
+    expect(conflicts()).toHaveLength(0);
+  });
+
+  it("再読み込みで保存先の概要を出し、続く保存は帯なしで通る", async () => {
+    await typeUnderBand();
+    await choose("reload");
+    expect(updatePhase).toHaveBeenCalledTimes(1);
+    expect(summaryField()).toHaveValue("元の概要");
+    await typeSummary("元の概要と冬");
+    expect(updatePhase).toHaveBeenCalledTimes(2);
+    expect(phaseRead.row?.summaryOverride).toBe("元の概要と冬");
+    expect(conflicts()).toHaveLength(0);
+  });
+});
+
+/** 次の 1 回の書込みの返事を待たせる。返す時点で保存先が `row` になる。 */
+function holdOnce(
+  reply: (row: CodexEntryPhase) => CodexEntryPhase,
+  row: CodexEntryPhase,
+) {
+  let release!: () => void;
+  vi.mocked(updatePhase).mockImplementationOnce(
+    () =>
+      new Promise<CodexEntryPhase>((resolve) => {
+        release = () => {
+          phaseRead.row = row;
+          resolve(reply(row));
+        };
+      }),
+  );
+  return () => release();
+}
+
+/** 予約された保存を始め、返事を待つ間に `value` まで打ち足してから返す。 */
+async function typeWhileSaving(
+  calls: number,
+  value: string,
+  release: () => void,
+) {
+  let flushing!: Promise<void>;
+  act(() => {
+    flushing = flushAllAutoSaves().catch(() => {});
+  });
+  await waitFor(() => expect(updatePhase).toHaveBeenCalledTimes(calls));
+  fireEvent.change(summaryField(), { target: { value } });
+  await act(async () => {
+    release();
+    await flushing;
+  });
+}
+
+it.each(replies)(
+  "返事を待つ間に打ち足した下書きは、保存の返事で%s時に帯を出す",
+  async (_name, reply) => {
+    openWith(phase);
+    writeThrough();
+    const release = holdOnce(reply, { ...phase, version: 5 });
+    fireEvent.change(summaryField(), { target: { value: "春" } });
+    await typeWhileSaving(1, "春夏", release);
+    expect(updatePhase).toHaveBeenCalledTimes(1);
+    expect(conflicts().length).toBeGreaterThan(0);
+    expect(summaryField()).toHaveValue("春夏");
+    expect(phaseRead.row?.summaryOverride).toBe("元の概要");
+  },
+);
+
+it.each(replies)(
+  "保持の後の保存の返事で%s時も、打ち足した下書きは帯を出す",
+  async (_name, reply) => {
+    openWith(phase);
+    writeThrough();
+    const outside = { ...phase, summaryOverride: "外の概要", version: 5 };
+    replyOnce(reply, outside);
+    await typeSummary("春");
+    await typeSummary("春夏");
+    const release = holdOnce(reply, { ...outside, version: 7 });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+    await waitFor(() => expect(conflicts()).toHaveLength(0));
+    await typeWhileSaving(2, "春夏秋", release);
+    expect(updatePhase).toHaveBeenCalledTimes(2);
+    expect(conflicts().length).toBeGreaterThan(0);
+    expect(summaryField()).toHaveValue("春夏秋");
+    expect(phaseRead.row?.summaryOverride).toBe("外の概要");
   },
 );

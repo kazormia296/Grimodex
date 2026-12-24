@@ -481,6 +481,7 @@ export function DetailsTab({
           }
           // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
           const written = writtenVersionOf(updated);
+          // 概要は、書込みの版が読み直した行と合わなければ土台を不明にする（次の照合は帯を出す）。
           const nextBase =
             field === "summary" &&
             (returnedWrittenVersionOf(updated) === undefined ||
@@ -490,7 +491,6 @@ export function DetailsTab({
                 ? updated.summaryOverride
                 : snapshot.value;
           if (
-            nextBase !== undefined &&
             drafts.get(phaseId) === draft &&
             shownPhaseIdRef.current === phaseId
           ) {

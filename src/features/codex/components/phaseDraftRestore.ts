@@ -98,7 +98,7 @@ export function requestPhaseChoice(entryId: string, phaseId: string) {
   });
 }
 
-/** 書けた下書きを外す。書く間に打ち足された下書きは、書けた値を土台にする。 */
+/** 書けた下書きを外す。書く間に打ち足された下書きは `nextBase`（不明なら undefined）を土台にする。 */
 export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
@@ -112,10 +112,8 @@ export function settlePhaseDraft(
   } else {
     draft.retyped =
       nextBase === undefined ? true : draft.value === snapshot.value;
-    if (nextBase !== undefined) {
-      draft.base = nextBase;
-      delete draft.keptBase;
-    }
+    draft.base = nextBase;
+    delete draft.keptBase;
   }
 }
 
