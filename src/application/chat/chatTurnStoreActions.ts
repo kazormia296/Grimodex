@@ -106,7 +106,9 @@ import {
 import {
   buildCodexBootstrapHistory,
   computeChatHistoryRevision,
-} from "@/features/chat/historyRevision";
+  createCompletedCodexBinding,
+  createNormalTurnFinalize,
+} from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
 import type {
@@ -1737,45 +1739,17 @@ export function createChatTurnStoreActions(
               // draft を一度だけ確定 messages へ移し、以後は通常 message として扱う。
               finalizeStreamingDraft(chatMetadata);
 
-              // A binding stores the history that existed before this turn. Once
-              // both messages are durable, advance it to the exact active-history
-              // projection that the next turn will hash. Synthetic local Stop and
-              // exec fallback deliberately leave the old revision in place, which
-              // forces a safe new thread on the next send.
-              const completedCodexBinding =
-                sendControl.transport === "codex-app-server" &&
-                info.stopReason !== "stopped" &&
-                codexHistoryRevision !== null &&
-                codexThreadId &&
-                codexTurnId &&
-                get().messages.some(
-                  (message) =>
-                    message.id === assistantMsg.id &&
-                    message.role === "assistant" &&
-                    message.content.length > 0,
-                )
-                  ? {
-                      threadId: codexThreadId,
-                      turnId: codexTurnId,
-                      expectedHistoryRevision: codexHistoryRevision,
-                      // Hash the exact pre-turn projection plus only the two
-                      // messages owned by this turn. A live-store mutation must
-                      // not become the revision of an already-running thread.
-                      nextHistoryRevision: computeChatHistoryRevision([
-                        ...priorHistoryMessages.map((message) => ({
-                          ...message,
-                        })),
-                        { ...userMsg },
-                        {
-                          ...assistantMsg,
-                          content:
-                            get().messages.find(
-                              (message) => message.id === assistantMsg.id,
-                            )?.content ?? "",
-                        },
-                      ]),
-                    }
-                  : null;
+              const completedCodexBinding = createCompletedCodexBinding({
+                transport: sendControl.transport,
+                stopReason: info.stopReason,
+                codexHistoryRevision,
+                codexThreadId,
+                codexTurnId,
+                get,
+                priorHistoryMessages,
+                userMsg,
+                assistantMsg,
+              });
 
               // Persist to DB
               const lastMsg = get().messages.find(
@@ -1865,121 +1839,29 @@ export function createChatTurnStoreActions(
                       },
                     }
                   : {}),
-                finalize: async () => {
-                  if (!sessionIdForPersist) return;
-                  if (completedCodexBinding) {
-                    try {
-                      const nextHistoryRevision =
-                        await completedCodexBinding.nextHistoryRevision;
-                      const liveHistoryRevision =
-                        await computeChatHistoryRevision(
-                          get().messages.map((message) => ({ ...message })),
-                        );
-                      if (liveHistoryRevision !== nextHistoryRevision) {
-                        debugLog.warn(
-                          "ChatStore",
-                          "skip Codex history revision after concurrent history mutation",
-                        );
-                      } else {
-                        await codexAppApi.advanceCodexHistoryRevision({
-                          projectId: turnProjectId,
-                          sessionId: sessionIdForPersist,
-                          grimodexTurnId: sendTurnId,
-                          codexThreadId: completedCodexBinding.threadId,
-                          codexTurnId: completedCodexBinding.turnId,
-                          expectedHistoryRevision:
-                            completedCodexBinding.expectedHistoryRevision,
-                          nextHistoryRevision,
-                        });
-                      }
-                    } catch (error: unknown) {
-                      // Persistence already succeeded. Keeping the old revision is
-                      // the fail-safe: the next send archives instead of resuming a
-                      // thread whose local history could be stale.
-                      debugLog.warn(
-                        "ChatStore",
-                        "advance Codex history revision",
-                        errorDetail(error),
-                      );
-                    }
-                  }
-
-                  const currentSession = get().sessions.find(
-                    (s) => s.id === sessionIdForPersist,
-                  );
-                  const titleEligible = currentSession
-                    ? currentSession.titleManual === 0
-                    : titleEligibleAtTurnStart;
-                  if (
-                    isFirstResponse &&
-                    titleEligible &&
-                    lastMsg?.role === "assistant" &&
-                    lastMsg.content
-                  ) {
-                    const titleGeneration = chatApi
-                      .generateSessionTitle(
-                        content,
-                        lastMsg.content,
-                        chatModel,
-                        projectCtx?.language ?? "ja",
-                        turnProjectId,
-                      )
-                      .then(async (title) => {
-                        if (!title) {
-                          title = content.slice(0, 30);
-                        }
-                        if (sessionIdForPersist) {
-                          const updated =
-                            await chatApi.updateSessionTitleIfAutomatic(
-                              sessionIdForPersist,
-                              title,
-                            );
-                          if (!updated) return;
-                          if (
-                            (await hasManualSessionTitle(
-                              sessionIdForPersist,
-                              turnProjectId,
-                            )) ||
-                            hasManualSessionTitleInStore(sessionIdForPersist)
-                          ) {
-                            return;
-                          }
-                          if (isCodexAppServer && turnWorkspaceIdentity) {
-                            void codexAppApi
-                              .setCodexSessionThreadName({
-                                projectId: turnProjectId,
-                                sessionId: sessionIdForPersist,
-                                expectedWorkspacePath:
-                                  turnWorkspaceIdentity.path,
-                                name: title,
-                              })
-                              .catch((error: unknown) =>
-                                debugLog.warn(
-                                  "ChatStore",
-                                  "sync Codex thread title",
-                                  errorDetail(error),
-                                ),
-                              );
-                          }
-                          set((state) => ({
-                            sessions: state.sessions.map((s) =>
-                              s.id === sessionIdForPersist
-                                ? { ...s, title }
-                                : s,
-                            ),
-                          }));
-                        }
-                      })
-                      .catch((e) => {
-                        const detail = errorDetail(e);
-                        const log = /IPC_\w+_CANCELLED/.test(detail)
-                          ? debugLog.warn // a lifecycle switch cancelled it
-                          : debugLog.error;
-                        log("ChatStore", "title generation", detail);
-                      });
-                    void turnRuntime.trackTurn(titleGeneration);
-                  }
-                },
+                finalize: createNormalTurnFinalize({
+                  sessionIdForPersist,
+                  completedCodexBinding,
+                  get,
+                  set,
+                  chatApi,
+                  codexAppApi,
+                  turnRuntime,
+                  turnProjectId,
+                  sendTurnId,
+                  titleEligibleAtTurnStart,
+                  isFirstResponse,
+                  lastMsg,
+                  content,
+                  chatModel,
+                  projectCtx,
+                  isCodexAppServer,
+                  turnWorkspaceIdentity,
+                  hasManualSessionTitle,
+                  hasManualSessionTitleInStore,
+                  debugLog,
+                  errorDetail,
+                }),
               });
 
               void persistCompletedTurn({
