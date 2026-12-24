@@ -614,22 +614,36 @@ export function AiCategory() {
       <SettingScopeHeader title={t("settings.scopeGlobal")} />
       {unsaved && (
         <div className="sticky top-0 z-10 bg-background text-sm text-destructive">
-          <span>{t("editor.status.unsaved")}</span>{" "}
           {conflict ? (
-            <button
-              type="button"
-              className="underline"
-              onClick={() => {
-                checkKeyInputs();
-                resetDraft();
-              }}
-            >
-              {t("common.reset")}
-            </button>
+            <div role="status" className="space-y-1 py-2">
+              <h3 className="font-semibold">
+                {t("settings.ai.saveConflict.title")}
+              </h3>
+              <p>{t("settings.ai.saveConflict.body")}</p>
+              <button
+                type="button"
+                className="underline"
+                onClick={async () => {
+                  if (await resetDraft()) checkKeyInputs();
+                }}
+              >
+                {t("settings.ai.saveConflict.action")}
+              </button>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.ai.saveConflict.hint")}
+              </p>
+            </div>
           ) : (
-            <button type="button" className="underline" onClick={saveTextDraft}>
-              {t("common.retry")}
-            </button>
+            <>
+              <span>{t("editor.status.unsaved")}</span>{" "}
+              <button
+                type="button"
+                className="underline"
+                onClick={saveTextDraft}
+              >
+                {t("common.retry")}
+              </button>
+            </>
           )}
         </div>
       )}

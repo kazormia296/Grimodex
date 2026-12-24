@@ -136,6 +136,10 @@ let settingsLoadGeneration = 0;
 let settingsWriteGeneration = 0;
 let settingsSaveTail: Promise<void> = Promise.resolve();
 
+export function getAiSettingsWriteGeneration(): number {
+  return settingsWriteGeneration;
+}
+
 /**
  * 進行中の AI 設定の保存が全部終わるまで待つ。main は API キーを「保存済みの
  * 設定」の接続先に結び付けるので、キーの保存・照会はこの後に行う。

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { showAiSettingsConflict } from "@/features/chat/aiSettingsWriteback";
 import {
+  getAiSettingsWriteGeneration,
   useAiSettingsStore,
   whenAiSettingsSaveSettled,
 } from "@/features/chat/store";
@@ -10,6 +11,18 @@ import type { AiSettings } from "@/features/chat/types";
 import { applyDraftEdits, sameConnection } from "./aiSettingsDraft";
 
 type TextSave = "editing" | "pending" | "failed" | "conflict";
+
+async function reloadSettings() {
+  await useAiSettingsStore.getState().loadSettings();
+  // 読み直しの途中で同じ画面の保存が始まると、store は読込結果を捨てる。
+  await whenAiSettingsSaveSettled();
+}
+
+function showSaveFailed() {
+  toast.error(i18next.t("common.saveFailed"), {
+    id: "ai-settings-save-failed",
+  });
+}
 
 export function useAiSettingsDraft(
   settings: AiSettings | null,
@@ -32,11 +45,27 @@ export function useAiSettingsDraft(
     [],
   );
 
-  function resetDraft() {
-    ++latest.current;
+  async function resetDraft() {
+    const attempt = ++latest.current;
+    const write = getAiSettingsWriteGeneration();
+    const isCurrent = () =>
+      attempt === latest.current && write === getAiSettingsWriteGeneration();
+    try {
+      await reloadSettings();
+    } catch {
+      if (isCurrent()) showSaveFailed();
+      return false;
+    }
+    if (!isCurrent()) return false;
+    const current = useAiSettingsStore.getState().settings;
+    if (!current) {
+      showSaveFailed();
+      return false;
+    }
     baseline.current = null;
     setTextSave(null);
-    setLocalSettings(settings);
+    setLocalSettings(current);
+    return true;
   }
 
   function editText(next: AiSettings) {
@@ -56,9 +85,7 @@ export function useAiSettingsDraft(
       const before = baseline.current;
       if (before && retry && current && sameConnection(before, current)) {
         // まだこの画面に届いていない変更も、保存の前に確認する。
-        await useAiSettingsStore.getState().loadSettings();
-        // 読み直しの途中で同じ画面の保存が始まると、store は読込結果を捨てる。
-        await whenAiSettingsSaveSettled();
+        await reloadSettings();
         if (attempt !== latest.current) return false;
         current = useAiSettingsStore.getState().settings;
       }
@@ -101,9 +128,7 @@ export function useAiSettingsDraft(
           setLocalSettings((shown) => (shown === next ? previous : shown));
         }
       }
-      toast.error(i18next.t("common.saveFailed"), {
-        id: "ai-settings-save-failed",
-      });
+      showSaveFailed();
       return false;
     }
   }

@@ -22,7 +22,7 @@ import {
 } from "@/features/chat/codexAppApi";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "@/features/chat/types";
-import i18next from "@/lib/i18n";
+import i18next, { ensureLocale } from "@/lib/i18n";
 import { RuntimeCapabilitiesProvider } from "@/runtime/runtimeCapabilitiesContext";
 import { useSettingsStore } from "../settingsStore";
 import { AiCategory } from "./AiCategory";
@@ -441,6 +441,40 @@ it("sampling の連続入力では保存失敗の通知を一つにまとめる"
   expect(input).toHaveValue("third");
 });
 
+const conflictAction = "settings.ai.saveConflict.action";
+
+function expectConflictNotice() {
+  expect(screen.getByText("settings.ai.saveConflict.title")).toBeVisible();
+  expect(screen.getByText("settings.ai.saveConflict.body")).toBeVisible();
+  expect(screen.getByRole("button", { name: conflictAction })).toBeEnabled();
+  expect(screen.getByText("settings.ai.saveConflict.hint")).toBeVisible();
+  expect(screen.queryByText("editor.status.unsaved")).toBeNull();
+  expect(screen.queryByText("common.reset")).toBeNull();
+  expect(screen.queryByText("common.retry")).toBeNull();
+}
+
+async function discardDraft() {
+  await act(async () => fireEvent.click(screen.getByText(conflictAction)));
+}
+
+it("競合の案内は日本語と英語で表示できる", async () => {
+  await ensureLocale("en");
+  const notice = (lng: string) =>
+    i18next.t("settings.ai.saveConflict", { lng, returnObjects: true });
+  expect(notice("ja")).toEqual({
+    title: "この変更はまだ保存されていません",
+    body: "ほかの画面で接続設定が変わりました。今の設定を表示してから、入力し直してください。",
+    action: "入力を取り消して今の設定を表示",
+    hint: "このボタンは、保存済みの API キーや接続先を消しません。",
+  });
+  expect(notice("en")).toEqual({
+    title: "This change has not been saved",
+    body: "Connection settings were changed in another window. Show the current settings, then enter your change again.",
+    action: "Discard input and show current settings",
+    hint: "This button does not delete saved API keys or endpoints.",
+  });
+});
+
 it.each([false, true])(
   "競合後に読み直せた時だけ入力を確定値に戻す（読込失敗: %s）",
   async (reloadFails) => {
@@ -453,13 +487,13 @@ it.each([false, true])(
     await act(async () => fireEvent.blur(input));
     expect(toast.error).toHaveBeenCalledOnce();
     expect(input).toHaveValue(reloadFails ? "/typed/codex" : "/old/codex");
-    expect(!!screen.queryByText("editor.status.unsaved")).toBe(reloadFails);
     if (reloadFails) {
-      expect(screen.queryByText("common.retry")).toBeNull();
-      fireEvent.click(screen.getByText("common.reset"));
+      expectConflictNotice();
+      await discardDraft();
       expect(input).toHaveValue("/old/codex");
-      expect(screen.queryByText("editor.status.unsaved")).toBeNull();
     }
+    expect(screen.queryByText(conflictAction)).toBeNull();
+    expect(screen.queryByText("editor.status.unsaved")).toBeNull();
     expect(persisted).toEqual(foreign);
   },
 );
@@ -473,7 +507,7 @@ it("入力中に設定を読み直しても打ち始めた時の接続と照合�
   await act(async () => fireEvent.blur(input));
   expect(api.saveAiSettings).not.toHaveBeenCalled();
   expect(input).toHaveValue("/typed/codex");
-  expect(screen.getByText("editor.status.unsaved")).toBeVisible();
+  expectConflictNotice();
 });
 
 async function failPathSave() {
@@ -504,12 +538,90 @@ it.each([false, true])(
       expect.objectContaining({ id: "ai-connection-settings-conflict" }),
     );
     expect(input).toHaveValue("/typed/codex");
-    expect(screen.getByText("editor.status.unsaved")).toBeVisible();
-    expect(screen.queryByText("common.retry")).toBeNull();
-    expect(screen.getByText("common.reset")).toBeVisible();
+    expectConflictNotice();
     expect(persisted).toEqual(foreign);
   },
 );
+
+async function conflictAfterPathEdit() {
+  const input = await failPathSave();
+  expect(screen.getByText("editor.status.unsaved")).toBeVisible();
+  expect(screen.getByText("common.retry")).toBeVisible();
+  expect(screen.queryByText(conflictAction)).toBeNull();
+  expect((await saveInMain(foreign, initial)).ok).toBe(true);
+  await retryDraft();
+  vi.mocked(toast.error).mockClear();
+  return input;
+}
+
+it("競合の読み直しに失敗しても入力を残し、もう一度押すと最新の設定を編集できる", async () => {
+  const input = await conflictAfterPathEdit();
+  const current = {
+    ...foreign,
+    cli: { ...foreign.cli!, binaryPath: "/current/codex" },
+  };
+  expect((await saveInMain(current, foreign)).ok).toBe(true);
+  vi.mocked(api.getAiSettings).mockRejectedValueOnce(new Error());
+  await discardDraft();
+  expect(input).toHaveValue("/typed/codex");
+  expectConflictNotice();
+  expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+    i18next.t("common.saveFailed"),
+    { id: "ai-settings-save-failed" },
+  );
+  await discardDraft();
+  expect(input).toHaveValue("/current/codex");
+  expect(screen.queryByText(conflictAction)).toBeNull();
+  expect(api.saveAiSettings).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: "/new/codex" } });
+  await act(async () => fireEvent.blur(input));
+  expect(persisted).toEqual({
+    ...current,
+    cli: { ...current.cli, binaryPath: "/new/codex" },
+  });
+});
+
+function deferSettingsRead(snapshot: AiSettings) {
+  let finish!: () => void;
+  vi.mocked(api.getAiSettings).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = () => resolve(snapshot);
+    }),
+  );
+  return finish;
+}
+
+it.each([false, true])(
+  "競合の読み直し中の次の入力を消さない（保存を開始: %s）",
+  async (save) => {
+    const input = await conflictAfterPathEdit();
+    const finish = deferSettingsRead(foreign);
+    await discardDraft();
+    fireEvent.change(input, { target: { value: "/next/codex" } });
+    if (save) {
+      vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+      await act(async () => fireEvent.blur(input));
+    }
+    await act(async () => finish());
+    expect(input).toHaveValue("/next/codex");
+    if (save) expect(screen.getByText("common.retry")).toBeVisible();
+  },
+);
+
+it("競合の読み直し中に同じ画面で別の保存が始まったら入力を取り消さない", async () => {
+  const input = await conflictAfterPathEdit();
+  const finish = deferSettingsRead(foreign);
+  await discardDraft();
+  await act(async () => {
+    await useAiSettingsStore.getState().saveSettings({
+      ...foreign,
+      thinkingEnabled: false,
+    });
+    finish();
+  });
+  expect(input).toHaveValue("/typed/codex");
+  expectConflictNotice();
+});
 
 async function conflictAfterSamplingEdit() {
   persisted = {
@@ -570,7 +682,7 @@ it("Ollama のコンテキスト長の打ち直しは同じモデルに限る", 
   const other = { ...persisted, model: "second" };
   expect((await saveInMain(other, persisted)).ok).toBe(true);
   await retryDraft();
-  expect(screen.getByText("common.reset")).toBeVisible();
+  expectConflictNotice();
   fireEvent.change(input, { target: { value: "8192" } });
   await act(async () => fireEvent.blur(input));
   expect(api.saveAiSettings).toHaveBeenCalledOnce();
@@ -580,12 +692,7 @@ it("Ollama のコンテキスト長の打ち直しは同じモデルに限る", 
 
 it("再試行の読込中に始まった保存も確定してから接続を比べる", async () => {
   const input = await failPathSave();
-  let finishRead!: () => void;
-  vi.mocked(api.getAiSettings).mockReturnValueOnce(
-    new Promise((resolve) => {
-      finishRead = () => resolve(initial);
-    }),
-  );
+  const finishRead = deferSettingsRead(initial);
   await retryDraft();
   const save = vi.mocked(api.saveAiSettings);
   const submit = save.getMockImplementation()!;
@@ -606,7 +713,7 @@ it("再試行の読込中に始まった保存も確定してから接続を比�
   expect(save).toHaveBeenCalledOnce();
   expect(persisted).toEqual(foreign);
   expect(input).toHaveValue("/typed/codex");
-  expect(screen.getByText("editor.status.unsaved")).toBeVisible();
+  expectConflictNotice();
 });
 
 it("競合後にパスを打ち直すと直近の設定を基準に保存する", async () => {
@@ -629,7 +736,7 @@ it("提供元が変わったら未保存の入力をリセットして今の設�
   expect((await saveInMain(other, initial)).ok).toBe(true);
   await retryDraft();
   expect(input).toHaveValue("/typed/codex");
-  fireEvent.click(screen.getByText("common.reset"));
+  await discardDraft();
   const endpoint = screen.getByDisplayValue(other.ollamaEndpoint);
   fireEvent.change(endpoint, { target: { value: foreign.ollamaEndpoint } });
   await act(async () => fireEvent.blur(endpoint));
@@ -696,6 +803,28 @@ it.each(["保存失敗", "別の窓の接続先を再読込"])(
   },
 );
 
+it("競合中にほかの窓で消えた接続先を読み直しても保存済みのキーを削除しない", async () => {
+  vi.mocked(api.hasApiKey).mockResolvedValue(true);
+  const { first, second } = await renderEndpoints();
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.change(screen.getByDisplayValue(second.label), {
+      target: { value: "edited" },
+    }),
+  );
+  await changeSecondUrl();
+  await retryDraft();
+  expect(screen.getByDisplayValue("edited")).toBeVisible();
+  const current = { ...persisted, openaiCompatibleEndpoints: [first] };
+  expect((await saveInMain(current, persisted)).ok).toBe(true);
+  await discardDraft();
+  expect(screen.queryByDisplayValue("edited")).toBeNull();
+  expect(screen.queryByDisplayValue(second.label)).toBeNull();
+  expect(screen.getByDisplayValue(first.label)).toBeVisible();
+  expect(api.deleteApiKey).not.toHaveBeenCalled();
+  expect(api.saveAiSettings).toHaveBeenCalledOnce();
+});
+
 it("接続先の再試行失敗とリセットでは URL が変わった欄だけ消す", async () => {
   const { first } = await renderEndpoints();
   vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
@@ -705,7 +834,7 @@ it("接続先の再試行失敗とリセットでは URL が変わった欄だ�
     }),
   );
   await changeSecondUrl();
-  for (const action of ["common.retry", "common.reset"]) {
+  for (const action of ["common.retry", conflictAction]) {
     typeEndpointKeys();
     await act(async () => fireEvent.click(screen.getByText(action)));
     expect(screen.getAllByPlaceholderText("sk-...")).toHaveLength(2);
