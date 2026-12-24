@@ -388,6 +388,48 @@ describe("readResumeCurrent", () => {
     },
   );
 
+  it.each([
+    ["異なり 4097 件", 4096, false, "unverifiable"],
+    ["異なり 4096 件", 4095, false, "ok"],
+    ["同じ定義を含む異なり 4096 件", 4095, true, "ok"],
+  ] as const)(
+    "claim と送信で根拠と注入の定義を合わせて数える：%s",
+    async (_, count, overlap, expected) => {
+      const definition = {
+        sourceKind: "codex_detail_definition",
+        sourceId: "0",
+      };
+      const basis = Array.from({ length: count }, (_, i) => ({
+        sourceKind: "codex_detail_value",
+        sourceId: String(i),
+      }));
+      if (overlap) basis.push(definition);
+      const injection = exposure([
+        {
+          source: "injection",
+          entryId: base.id,
+          entryVersion: 1,
+          appliedPhases: [],
+          released: false,
+        },
+      ]);
+      const f = fixture((sql) => {
+        if (sql.includes("FROM codex_entries")) return [entryRow(base)];
+        if (sql.includes("SELECT DISTINCT d.id"))
+          return [{ id: definition.sourceId }];
+        return [];
+      });
+      const claim = await f.run({ basis, exposure: injection });
+      const send = await f.run({
+        runId: "run",
+        basis: [...basis, definition],
+        exposure: injection,
+      });
+      expect([claim.kind, send.kind]).toEqual([expected, expected]);
+      if (claim.kind === "ok") expect(claim.current.size).toBe(basis.length);
+    },
+  );
+
   it.each(["exposure", "basis"] as const)(
     "%s の異なり数が 4097 なら読み始めない",
     async (field) => {

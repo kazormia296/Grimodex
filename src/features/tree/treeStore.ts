@@ -46,6 +46,7 @@ import {
   type DeleteNodeOptions,
 } from "./deleteConfirmGate";
 import { moveTreeNode } from "@/application/tree/moveTreeNode";
+import { notifyTreePlacementFailure } from "@/application/tree/treePlacement";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
   deleteTreeSubtree,
@@ -77,6 +78,7 @@ import type { NodeType, SceneStatus, TreeNodeData } from "./types";
 import {
   isChatSceneTransitionBlocked,
   tryAcquireTreeCreationLease,
+  tryAcquireTreeMoveLease,
   tryAcquireTreeNavigationLease,
 } from "@/lib/chatNavigationGuard";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
@@ -114,10 +116,12 @@ async function withTreeCreationAuthority<T>(
   }
 }
 
-function tryAcquireTreeNavigationAuthority() {
+function tryAcquireTreeNavigationAuthority(
+  acquire = tryAcquireTreeNavigationLease,
+) {
   const topology = tryAcquireTreeTopologyMutationLease();
   if (!topology) return null;
-  const navigation = tryAcquireTreeNavigationLease();
+  const navigation = acquire();
   if (!navigation) {
     topology.release();
     return null;
@@ -822,7 +826,7 @@ interface TreeState {
   updateIntent: (id: string, intent: string) => Promise<void>;
   setStatus: (id: string, status: SceneStatus) => Promise<void>;
   moveNode: (
-    id: string,
+    id: string | readonly string[],
     newParentId: string | null,
     afterId: string | null | undefined,
   ) => Promise<void>;
@@ -2268,8 +2272,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
   },
 
   async moveNode(id, newParentId, afterId) {
+    const projectId = get().projectId;
     await moveTreeNode(id, newParentId, afterId, {
-      tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
+      tryAcquireNavigationAuthority: () =>
+        get().projectId === projectId
+          ? tryAcquireTreeNavigationAuthority(tryAcquireTreeMoveLease)
+          : null,
       getNodes: () => get().nodes,
       applyNodes: (nodes) => set({ nodes, scenes: computeScenes(nodes) }),
       persist: async (nodeId, patch) => {
@@ -2279,9 +2287,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       recomputeSceneOrder: recomputeCodexSceneOrder,
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,
       pushHistory: (command) => useGlobalHistoryStore.getState().push(command),
-      recordChange: () => {},
       movedLabel: i18next.t("tree.undo.moved"),
-    });
+    }).catch(notifyTreePlacementFailure);
   },
 
   setCharCount(id, count) {

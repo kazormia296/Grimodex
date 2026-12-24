@@ -5040,6 +5040,37 @@ where
     .map_err(|error| Error::from_reason(format!("{error:#}")))
 }
 
+fn closed_memory_embed_word(reason: &str) -> Option<&'static str> {
+    use grimodex_db::LifecycleError;
+
+    const WORDS: [&str; 13] = [
+        "MEMORY_EMBED_INVALID_COUNT",
+        "MEMORY_EMBED_INVALID_TEXT",
+        "MEMORY_EMBED_INVALID_LANGUAGE",
+        "MEMORY_EMBED_MODEL_UNAVAILABLE",
+        "MEMORY_EMBED_INFERENCE_FAILED",
+        "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+        "AI_AUDIT_DURABILITY_RESTORE_FAILED",
+        "SEMANTIC_INDEX_WORKSPACE_CHANGED",
+        "WORKSPACE_SWITCHING",
+        "WORKSPACE_QUARANTINED",
+        "WORKSPACE_SAFE_MODE",
+        "No workspace is open",
+        "NEX_NATIVE_SHUTDOWN_REQUESTED",
+    ];
+    let prefix = reason.split_once(": ").map_or(reason, |(word, _)| word);
+    if let Some(word) = WORDS.into_iter().find(|word| *word == prefix) {
+        return Some(word);
+    }
+    if reason == LifecycleError::ActiveOperations.to_string() {
+        return Some("WORKSPACE_SWITCHING");
+    }
+    if reason == LifecycleError::WorkspaceQuarantined.to_string() {
+        return Some("WORKSPACE_QUARANTINED");
+    }
+    None
+}
+
 async fn run_scoped_semantic_wire<T, F>(
     state: Arc<AppState>,
     expected_workspace_path: String,
@@ -14772,6 +14803,13 @@ impl Backend {
             },
         )
         .await
+        .map_err(|error| {
+            let word = closed_memory_embed_word(&error.reason).unwrap_or_else(|| {
+                eprintln!("memory embed failed: kind=other");
+                "MEMORY_EMBED_INFERENCE_FAILED"
+            });
+            Error::from_reason(word)
+        })
     }
 
     #[napi]
@@ -19844,6 +19882,57 @@ mod timelapse_genesis_baseline_tests {
         );
         drop(backend);
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod memory_embed_tests {
+    use super::*;
+    use grimodex_db::LifecycleError;
+
+    #[test]
+    fn memory_embed_word_maps_only_listed_words() {
+        for word in [
+            "MEMORY_EMBED_INVALID_COUNT",
+            "MEMORY_EMBED_INVALID_TEXT",
+            "MEMORY_EMBED_INVALID_LANGUAGE",
+            "MEMORY_EMBED_MODEL_UNAVAILABLE",
+            "MEMORY_EMBED_INFERENCE_FAILED",
+            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+            "AI_AUDIT_DURABILITY_RESTORE_FAILED",
+            "SEMANTIC_INDEX_WORKSPACE_CHANGED",
+            "WORKSPACE_SWITCHING",
+            "WORKSPACE_QUARANTINED",
+            "WORKSPACE_SAFE_MODE",
+            "No workspace is open",
+            "NEX_NATIVE_SHUTDOWN_REQUESTED",
+        ] {
+            assert_eq!(closed_memory_embed_word(word), Some(word));
+            assert_eq!(
+                closed_memory_embed_word(&format!("{word}: 詳細")),
+                Some(word)
+            );
+        }
+        for reason in [
+            "failed to load /models/test.onnx",
+            "other: WORKSPACE_SWITCHING",
+            "WORKSPACE_SWITCHING:detail",
+            "WORKSPACE_SWITCHING_EXTRA",
+            "",
+        ] {
+            assert_eq!(closed_memory_embed_word(reason), None);
+        }
+        assert_eq!(
+            closed_memory_embed_word(&LifecycleError::ActiveOperations.to_string()),
+            Some("WORKSPACE_SWITCHING")
+        );
+        assert_eq!(
+            closed_memory_embed_word(&LifecycleError::WorkspaceQuarantined.to_string()),
+            Some("WORKSPACE_QUARANTINED")
+        );
+        let closed = LifecycleError::Closed.to_string();
+        assert_eq!(closed_memory_embed_word(&closed), None);
+        assert_eq!(closed_memory_embed_word("unknown"), None);
     }
 }
 
