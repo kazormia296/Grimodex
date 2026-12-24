@@ -153,7 +153,10 @@ export function createTurnAgentRunFactory(notify: typeof notifyAgentRun) {
       closeUnconfirmed: (cause) => hooks?.closeUnconfirmed(cause) ?? noop(),
     };
   };
-  return Object.assign(create, { adopt: notifier.adopt });
+  return Object.assign(create, {
+    adopt: notifier.adopt,
+    retryTerminals: notifier.retryTerminals,
+  });
 }
 
 let forProductionTurn: ReturnType<typeof createTurnAgentRunFactory> | undefined;
@@ -162,6 +165,12 @@ export function createTurnAgentRun(turn: Turn): TurnAgentRun | undefined {
   if (!AGENT_RUN_NOTIFY_ENABLED) return undefined;
   forProductionTurn ??= createTurnAgentRunFactory(notifyAgentRun);
   return forProductionTurn(turn);
+}
+
+export { AGENT_RUN_NOTIFY_ENABLED };
+
+export function retryTurnTerminals(chatSessionId: string) {
+  return forProductionTurn?.retryTerminals(chatSessionId);
 }
 
 export function adoptTurnAgentRun(
