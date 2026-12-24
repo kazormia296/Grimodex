@@ -52,7 +52,8 @@ vi.mock("../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../src/features/chat/agent/toolTurnCache", () => ({
+vi.mock("../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/features/chat/agent/toolTurnCache.js")>()),
   beginAgentToolTurn: () => undefined,
 }));
 vi.mock("electron", () => ({
@@ -2320,13 +2321,15 @@ it.each(["interrupted", "running", "waiting_approval"] as const)(
         "db",
         "db",
         "db",
+        "db",
         "markHidden",
       ]);
       expect(f.row.version).toBe(request.expectedVersion);
     } else {
-      expect(f.order().slice(-8)).toEqual([
+      expect(f.order().slice(-9)).toEqual([
         "persistence",
         "checkpoint",
+        "db",
         "db",
         "db",
         "db",

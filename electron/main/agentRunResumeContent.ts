@@ -35,7 +35,16 @@ export function buildResumeExposure(
 type Result = AgentRunCheckpointV1["conversation"][number]["results"][number];
 export type ResumeRead = Pick<Result, "toolUseId" | "basis"> & {
   unknownSource: boolean;
+  hasLaterOutput: boolean;
 };
+
+export function hasResumeOutput({
+  text,
+  thinkingBlocks,
+  toolUseIds,
+}: AgentRunCheckpointV1["conversation"][number]) {
+  return text.length > 0 || thinkingBlocks.length > 0 || toolUseIds.length > 0;
+}
 
 export function collectResumeReads(
   conversation: AgentRunCheckpointV1["conversation"],
@@ -58,7 +67,8 @@ export function collectResumeReads(
   }
 
   const reads: ResumeRead[] = [];
-  for (const { executionId, results } of conversation) {
+  const lastOutput = conversation.findLastIndex(hasResumeOutput);
+  for (const [index, { executionId, results }] of conversation.entries()) {
     for (const { toolUseId, basis, exposure } of results) {
       const kind = kinds.get(JSON.stringify([executionId, toolUseId]));
       if (kind === undefined) return;
@@ -67,6 +77,7 @@ export function collectResumeReads(
           toolUseId,
           basis,
           unknownSource: !basis?.length && !exposure?.length,
+          hasLaterOutput: index < lastOutput,
         });
     }
   }

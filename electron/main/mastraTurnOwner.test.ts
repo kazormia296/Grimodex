@@ -8,6 +8,30 @@ import { readFileSync } from "node:fs";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const writeCalls = vi.hoisted(() => ({ open: 0, start: 0 }));
+vi.mock("./agentWriteTicket.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./agentWriteTicket.js")>();
+  return {
+    ...actual,
+    createAgentWriteCounter: (
+      options: Parameters<typeof actual.createAgentWriteCounter>[0],
+    ) => {
+      const writes = actual.createAgentWriteCounter(options);
+      const { open } = writes;
+      writes.open = () => {
+        writeCalls.open++;
+        const ticket = open();
+        const { start } = ticket;
+        ticket.start = () => {
+          writeCalls.start++;
+          return start();
+        };
+        return ticket;
+      };
+      return writes;
+    },
+  };
+});
 const progressDeliveries = vi.hoisted(() => [] as unknown[][]);
 const questionDeliveries = vi.hoisted(() => [] as unknown[][]);
 const knownSenderIds = vi.hoisted(() => new Set<number>());
@@ -15,7 +39,8 @@ vi.mock("../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../src/features/chat/agent/toolTurnCache", () => ({
+vi.mock("../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/features/chat/agent/toolTurnCache.js")>()),
   beginAgentToolTurn: () => undefined,
 }));
 vi.mock("../shared/mastraAgentTurnWire.js", async (importOriginal) => {
@@ -1013,6 +1038,8 @@ beforeEach(() => {
   progressDeliveries.length = 0;
   questionDeliveries.length = 0;
   knownSenderIds.clear();
+  writeCalls.open = 0;
+  writeCalls.start = 0;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -7103,6 +7130,75 @@ describe("MP-5 main-owned question holds", () => {
     },
   );
 
+  it("回が束縛より先に終わったら、後から返った束縛の札は始まらず、Native の書込みは呼ばれない", async () => {
+    const toolName = "create_foreshadow";
+    const toolCallId = "write-after-turn";
+    const bindingStarted = deferred<void>();
+    const bindingReady = deferred<void>();
+    const executed = deferred<unknown>();
+    const agentForeshadowCreate = vi.fn(async (_payload: unknown) =>
+      JSON.stringify({ entityId: "item", undoJournalId: "undo" }),
+    );
+    const bindWriteCapability = vi.fn(
+      async (
+        ...args: Parameters<typeof consumeAndBindAgentAuthorityCapability>
+      ) => {
+        bindingStarted.resolve();
+        await bindingReady.promise;
+        return consumeAndBindAgentAuthorityCapability(...args);
+      },
+    );
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: toolCallId,
+              name: toolName,
+              input: { title: "clue" },
+            },
+          ],
+          stopReason: "tool_use",
+        },
+      ],
+      nativeWriterMethods: { agentForeshadowCreate },
+      issueWriteCapabilities: (senderId, args, response, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          { ...args },
+          response,
+          backend,
+          identity as Parameters<
+            typeof issueAgentAuthorityCapabilitiesForSender
+          >[4],
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability,
+      sendWriteCompleted: () => true,
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        const binding = input.bindings?.find((item) => item.name === toolName);
+        if (!binding) throw new Error("書き込みツールが見つかりません");
+        // The call is not awaited: the turn ends while its binding is held.
+        void binding
+          .execute({ title: "clue" }, { toolCallId, signal: input.signal })
+          .then(executed.resolve, executed.resolve);
+        await Promise.race([bindingStarted.promise, executed.promise]);
+      },
+    });
+    const { context } = h.newContext();
+    await expect(
+      h.owner.start(context, startRequest(TURN_A, { tools: [toolName] })),
+    ).resolves.toMatchObject({ status: "completed" });
+    expect(bindWriteCapability).toHaveBeenCalledOnce();
+    bindingReady.resolve();
+    expect(await executed.promise).toEqual(
+      new Error("AGENT_WRITE_TICKET_UNAVAILABLE"),
+    );
+    expect(agentForeshadowCreate).not.toHaveBeenCalled();
+  });
+
   function foreshadowWriteHarness(
     responses: AgentWireResponse[],
     agentForeshadowCreate: NapiBackendLike["agentForeshadowCreate"],
@@ -7204,6 +7300,131 @@ describe("MP-5 main-owned question holds", () => {
     const writer = async () => JSON.stringify(records[n++]!.content);
     return { name, records, responses, writer };
   }
+
+  it.each([false, true])(
+    "直接の書込みは許可がある時だけ札を一度使う（許可: %s）",
+    async (granted) => {
+      const { name, responses, writer } = foreshadowWriteSequence(["write"]);
+      const native = vi.fn(writer);
+      const h = foreshadowWriteHarness(
+        responses,
+        native,
+        granted
+          ? {}
+          : {
+              issueWriteCapabilities: async (_sender, _args, response) =>
+                response,
+            },
+      );
+      const { context } = h.newContext();
+      completed(
+        await h.owner.start(context, startRequest(TURN_A, { tools: [name] })),
+      );
+      if (granted) {
+        expect(native).toHaveBeenCalledTimes(1);
+        expect(writeCalls).toEqual({ open: 1, start: 1 });
+      } else {
+        expect(h.sends[1]?.args.messages.at(-1)).toMatchObject({
+          isError: true,
+          content: expect.stringContaining(
+            "MASTRA_AGENT_WRITE_CAPABILITY_MISSING",
+          ),
+        });
+        expect(native).not.toHaveBeenCalled();
+        expect(writeCalls).toEqual({ open: 0, start: 0 });
+      }
+    },
+  );
+
+  async function holdDirectWrite() {
+    const { name, responses, records } = foreshadowWriteSequence(["write"]);
+    const dispatched = deferred<void>();
+    const native = deferred<string>();
+    const h = foreshadowWriteHarness(responses, () => {
+      dispatched.resolve();
+      return native.promise;
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: [name] }),
+    );
+    await dispatched.promise;
+    return {
+      owner: h.owner,
+      started,
+      native,
+      finish: () => native.resolve(JSON.stringify(records[0]!.content)),
+    };
+  }
+
+  it("直接の書込みが Native で失敗しても枠を解放する", async () => {
+    const { owner, native, started } = await holdDirectWrite();
+    expect(writeCalls.start).toBe(1);
+    native.reject(new Error("write failed"));
+    completed(await started);
+    expect(owner.slotsInUse()).toBe(0);
+  });
+
+  it.each([
+    ["workspace-switch", MASTRA_TURN_FORCED_BOUND_MS],
+    ["quit", MASTRA_TURN_QUIT_BOUND_MS],
+  ] as const)(
+    "%s は直接の書込みを上限まで待ち、その後も結果が届くまで枠を保つ",
+    async (cause, bound) => {
+      vi.useFakeTimers();
+      const { owner, started, finish } = await holdDirectWrite();
+      const done = vi.fn();
+      const wait =
+        cause === "quit" ? owner.shutdown() : owner.quiesceForWorkspaceSwitch();
+      void wait.then(done);
+      await expect(started).rejects.toThrow(`ABORTED: ${cause}`);
+      await vi.advanceTimersByTimeAsync(bound - 1);
+      expect(done).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toHaveBeenCalledTimes(1);
+      expect(owner.activeTurnCount()).toBe(0);
+      expect(owner.slotsInUse()).toBe(1);
+      const lease = await wait;
+      if (lease) await lease.resume(false);
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(owner.slotsInUse()).toBe(0);
+    },
+  );
+
+  it("二度目の切替も切り離した回の直接の書込みを待ち、結果が届けばすぐ進む", async () => {
+    vi.useFakeTimers();
+    const { owner, started, finish } = await holdDirectWrite();
+    const first = owner.quiesceForWorkspaceSwitch();
+    await expect(started).rejects.toThrow("ABORTED: workspace-switch");
+    await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS);
+    await (await first).resume(false);
+    const done = vi.fn();
+    const second = owner.quiesceForWorkspaceSwitch();
+    void second.then(done);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).not.toHaveBeenCalled();
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toHaveBeenCalledTimes(1);
+    await (await second).resume(false);
+    expect(owner.slotsInUse()).toBe(0);
+  });
+
+  it("終了は直接の書込みが返れば上限を待たない", async () => {
+    vi.useFakeTimers();
+    const { owner, started, finish } = await holdDirectWrite();
+    const done = vi.fn();
+    void owner.shutdown().then(done);
+    await expect(started).rejects.toThrow("ABORTED: quit");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).not.toHaveBeenCalled();
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(owner.slotsInUse()).toBe(0);
+  });
 
   it.each([
     { ids: ["A", "A", "A"], checks: 1 },
@@ -9669,6 +9890,7 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
     expect.soft(Object.hasOwn(record, "undoId")).toBe(false);
     expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
     expect(sendWriteCompleted).not.toHaveBeenCalled();
+    expect(writeCalls.open).toBe(0);
   });
 
   it("records the native tree plan undo id and emits the identifier-only completion", async () => {
@@ -9707,6 +9929,7 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
         undoId: "undo-tree-1",
       },
     );
+    expect(writeCalls.open).toBe(0);
   });
 });
 

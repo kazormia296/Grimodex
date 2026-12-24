@@ -543,6 +543,8 @@ export async function loadTreeNodeRestoreSnapshot(
   const row = rows[0];
   if (!row) return null;
   const restoreState: TreeNodeRestoreState = {};
+  // ゴミ箱には読み値をそのまま渡し、取り消しの送信時に配列か確かめる。
+  restoreState.unplacedBeatsDoc = row.unplacedBeatsDoc;
   for (const key of [
     "intent",
     "storyTimeOrder",
@@ -552,7 +554,6 @@ export async function loadTreeNodeRestoreSnapshot(
     "contextMode",
     "aliases",
     "excludedAliases",
-    "unplacedBeatsDoc",
     "unplacedBeatPreview",
     "placedBeatPreview",
     "createdAt",
