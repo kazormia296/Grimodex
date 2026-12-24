@@ -1,4 +1,6 @@
 import { Editor, type JSONContent } from "@tiptap/core";
+import { Fragment, Slice } from "@tiptap/pm/model";
+import { Plugin } from "@tiptap/pm/state";
 import { afterEach, describe, expect, it } from "vitest";
 import { getFileBackedEditorExtensions } from "@/features/external-mount/fileBackedEditorExtensions";
 import { markdownToPmJson } from "@/features/external-mount/markdownBridge";
@@ -11,6 +13,8 @@ const doc = markdownToPmJson(
 const editors: Editor[] = [];
 
 afterEach(() => {
+  // TipTap はドラッグ元の editor を window の dragend まで覚えている。
+  window.dispatchEvent(new DragEvent("dragend"));
   for (const editor of editors.splice(0)) {
     editor.view.dom.remove();
     editor.destroy();
@@ -147,16 +151,24 @@ it("clipboard の印をまねた外の HTML からは画像も項目も増えな
   }
 });
 
-it("OS の clipboard が足す meta と comment があっても自分の切り取りを貼る", () => {
+it.each([
+  [
+    "meta と comment",
+    (own: string) =>
+      `<meta charset='utf-8'><html><body><!--StartFragment-->${own}<!--EndFragment--></body></html>`,
+  ],
+  [
+    "CRLF の枠",
+    (own: string) =>
+      `<html>\r\n<body>\r\n<!--StartFragment-->${own}<!--EndFragment-->\r\n</body>\r\n</html>`,
+  ],
+])("OS の clipboard が%sを足しても自分の切り取りを貼る", (_label, wrap) => {
   const source = mount(getEditorExtensions(), doc);
   const data = new DataTransfer();
   selectMiddle(source);
   clipboard(source, "cut", data);
   const target = mount();
-  pasteHtml(
-    target,
-    `<meta charset='utf-8'><html><body><!--StartFragment-->${data.getData("text/html")}<!--EndFragment--></body></html>`,
-  );
+  pasteHtml(target, wrap(data.getData("text/html")));
   expect(summary(target)).toEqual(kept);
 });
 
@@ -220,3 +232,155 @@ it("ビートの欄でも画像を表示し、切り取りと貼り付けで残�
   clipboard(source, "paste", data);
   expect(summary(source)).toEqual(["image:page.png:null"]);
 });
+
+it("画像と一緒に選んだ印とルビは、画像以外が今の貼り付けと同じになる", () => {
+  const results = [
+    getEditorExtensions(),
+    getEditorExtensions().filter((e) => e.name !== "storedNodeClipboard"),
+  ].map((extensions) => {
+    const source = mount(extensions);
+    const { schema } = source;
+    // 互いに排他でない印をすべて重ねる。
+    let marks = schema.text("x").marks;
+    for (const type of Object.values(schema.marks)) {
+      if (!marks.some((mark) => mark.type.excludes(type)))
+        marks = type.create().addToSet(marks);
+    }
+    source.commands.setContent({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "印", marks: marks.map((m) => m.toJSON()) },
+            { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+            { type: "image", attrs: { src: "page.png" } },
+            { type: "text", text: "後" },
+          ],
+        },
+      ],
+    });
+    expect(summary(source)).toHaveLength(1);
+    const data = new DataTransfer();
+    source.commands.selectAll();
+    clipboard(source, "copy", data);
+    const target = mount(extensions);
+    clipboard(target, "paste", data);
+    const images = summary(target).length;
+    target.state.doc.descendants((node, pos) => {
+      if (node.type.name !== "image") return;
+      target.commands.deleteRange({ from: pos, to: pos + node.nodeSize });
+    });
+    return { images, rest: target.getJSON() };
+  });
+  expect(results.map((r) => r.images)).toEqual([1, 0]);
+  expect(results[0]!.rest).toEqual(results[1]!.rest);
+});
+
+const image = { type: "image", attrs: { src: "page.png" } };
+const imageLine = {
+  type: "doc",
+  content: [
+    {
+      type: "paragraph",
+      content: [{ type: "text", text: "前" }, image],
+    },
+  ],
+};
+
+/** 文字の範囲をドラッグし始める。 */
+function dragStart(editor: Editor, from: number, to: number) {
+  editor.commands.setTextSelection({ from, to });
+  const data = new DataTransfer();
+  const rect = editor.view.dom.getBoundingClientRect();
+  editor.view.dom.dispatchEvent(
+    new DragEvent("dragstart", {
+      dataTransfer: data,
+      clientX: rect.left + 1,
+      clientY: rect.top + 1,
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  return data;
+}
+
+it("同じウィンドウの文字のドラッグの後も、切り取った画像を貼る", () => {
+  const source = mount(getEditorExtensions(), imageLine);
+  const data = new DataTransfer();
+  source.commands.selectAll();
+  clipboard(source, "copy", data);
+  const dragged = dragStart(source, 1, 2);
+  expect(dragged.getData("text/plain")).toBe("前");
+  const target = mount();
+  clipboard(target, "paste", data);
+  expect(summary(target)).toEqual(["image:page.png:null"]);
+});
+
+it("ドラッグした画像は別の editor の貼り付けの読み方でも残る", () => {
+  const source = mount(getEditorExtensions(), imageLine);
+  const dragged = dragStart(source, 1, 3);
+  const target = mount();
+  pasteHtml(target, dragged.getData("text/html"));
+  expect(summary(target)).toEqual(["image:page.png:null"]);
+});
+
+it("作ったばかりのリストの中の画像を貼る", () => {
+  const source = mount(getEditorExtensions(), imageLine);
+  source.commands.selectAll();
+  source.commands.toggleBulletList();
+  expect(source.state.doc.child(0).type.name).toBe("bulletList");
+  // 段落の中だけを選ぶ（外側のリストは clipboard の文脈になる）。
+  source.commands.setTextSelection({ from: 3, to: 5 });
+  const data = new DataTransfer();
+  clipboard(source, "copy", data);
+  const target = mount();
+  clipboard(target, "paste", data);
+  expect(summary(target)).toEqual(["image:page.png:null"]);
+});
+
+it.each(["plain", "drop"])(
+  "読み取りが途中で止まった後の %s には、前の範囲を使わない",
+  (kind) => {
+    const source = mount(getEditorExtensions(), imageLine);
+    const data = new DataTransfer();
+    source.commands.selectAll();
+    clipboard(source, "copy", data);
+    const target = mount();
+    let stop = true;
+    target.registerPlugin(
+      new Plugin({
+        props: {
+          transformPastedHTML(html) {
+            if (!stop) return html;
+            stop = false;
+            throw new Error("stop");
+          },
+        },
+      }),
+    );
+    expect(() => target.view.pasteHTML(data.getData("text/html"))).toThrow(
+      "stop",
+    );
+    if (kind === "plain") {
+      target.view.pasteText("外");
+    } else {
+      const rect = target.view.dom.getBoundingClientRect();
+      target.view.dragging = {
+        slice: new Slice(Fragment.from(target.schema.text("外")), 0, 0),
+        move: false,
+      };
+      target.view.dom.dispatchEvent(
+        new DragEvent("drop", {
+          dataTransfer: new DataTransfer(),
+          clientX: rect.left + 2,
+          clientY: rect.top + 2,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }
+    expect(summary(target)).toEqual([]);
+    expect(target.getText()).toContain("外");
+  },
+);

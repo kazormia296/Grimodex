@@ -20,8 +20,11 @@ export const StoredImage = Image.extend(storedNode).configure({
 // HTML から読まない node。切り取り・コピーは、覚えている内容をそのまま貼る。
 const STORED_NODES = new Set(["taskList", "taskItem", "image"]);
 
-/** 直近に切り取り・コピーした、上の node を含む範囲。この window の中だけで持つ。 */
+// 直近の切り取り・コピーと、直近のドラッグの、上の node を含む範囲。
+// この window の中だけで持つ。ドラッグは clipboard を変えないので分ける。
 let copied: unknown = null;
+let dragged: unknown = null;
+let fromDrag = false;
 let comparing = false;
 
 function hasStoredNode(slice: Slice): boolean {
@@ -40,7 +43,7 @@ function bodyHtml(html: string): string {
   const found: Node[] = [];
   while (comments.nextNode()) found.push(comments.currentNode);
   for (const comment of found) comment.parentNode?.removeChild(comment);
-  return body.innerHTML;
+  return body.innerHTML.trim();
 }
 
 /**
@@ -48,13 +51,18 @@ function bodyHtml(html: string): string {
  * 一致しない HTML は外から来たものとして扱う。HTML の中身は挿入に使わない。
  */
 function ownSlice(html: string, view: EditorView): Slice | null {
-  if (!copied) return null;
   comparing = true;
   try {
-    const slice = Slice.fromJSON(view.state.schema, copied);
-    const written = view.serializeForClipboard(slice).dom.innerHTML;
-    return bodyHtml(written) === bodyHtml(html) ? slice : null;
-  } catch {
+    for (const json of [copied, dragged]) {
+      if (!json) continue;
+      try {
+        const slice = Slice.fromJSON(view.state.schema, json);
+        const written = view.serializeForClipboard(slice).dom.innerHTML;
+        if (bodyHtml(written) === bodyHtml(html)) return slice;
+      } catch {
+        // この schema にない node を含む範囲は使わない。
+      }
+    }
     return null;
   } finally {
     comparing = false;
@@ -67,20 +75,39 @@ export const StoredNodeClipboard = Extension.create({
   priority: 1000,
   addProseMirrorPlugins() {
     let pending: Slice | null = null;
+    // 前の貼り付けの途中の値は、次の操作の入口で捨てる。
+    const discard = () => {
+      pending = null;
+      return false;
+    };
+    const copyFrom = (drag: boolean) => () => {
+      fromDrag = drag;
+      return false;
+    };
     return [
       new Plugin({
         props: {
-          transformCopied(slice) {
-            if (!comparing)
-              copied = hasStoredNode(slice) ? slice.toJSON() : null;
-            return slice;
+          handleDOMEvents: {
+            copy: copyFrom(false),
+            cut: copyFrom(false),
+            dragstart: copyFrom(true),
+            paste: discard,
+            drop: discard,
+          },
+          transformCopied(slice, view) {
+            if (comparing) return slice;
+            const json = hasStoredNode(slice) ? slice.toJSON() : null;
+            if (fromDrag) dragged = json;
+            else copied = json;
+            // 書き出す形を、覚えた範囲を読み直した時の形にそろえる。
+            return json ? Slice.fromJSON(view.state.schema, json) : slice;
           },
           transformPastedHTML(html, view) {
             pending = ownSlice(html, view);
             return html;
           },
-          transformPasted(slice) {
-            const own = pending;
+          transformPasted(slice, _view, plain) {
+            const own = plain ? null : pending;
             pending = null;
             return own ?? slice;
           },
