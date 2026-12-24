@@ -36,6 +36,24 @@ struct ProjectedTarget {
     before_digest: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeedHeadState {
+    /// 先頭が無い。
+    Absent,
+    /// 先頭の (版, digest) が今の保存状態と一致する。
+    Continuous,
+    /// 先頭はあるが一致しない。
+    Broken,
+}
+
+pub(crate) fn read_feed_head_state(
+    _conn: &rusqlite::Connection,
+    _project_id: &str,
+    _object_key: &serde_json::Value,
+) -> anyhow::Result<FeedHeadState> {
+    anyhow::bail!("not implemented")
+}
+
 pub(crate) fn write_and_append_feed_updates_in_tx(
     conn: &Connection,
     project_id: &str,

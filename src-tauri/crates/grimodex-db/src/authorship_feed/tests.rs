@@ -110,6 +110,67 @@ fn update_content(conn: &rusqlite::Connection, id: &str, value: &str) -> anyhow:
 }
 
 #[test]
+fn h1_missing_head_is_absent_without_writing() {
+    let db = db();
+    project(&db);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, type, name, content) VALUES ('entry-a', ?1, 'character', 'Entry', ?2)",
+            params![PROJECT, CONTENT],
+        )?;
+        let before: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        let state = read_feed_head_state(
+            conn,
+            PROJECT,
+            &json!({"kind":"codex-entry", "entryId":"entry-a"}),
+        )?;
+        let after: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        assert_eq!(state, FeedHeadState::Absent);
+        assert_eq!(after, before);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn h2_created_entry_has_continuous_head_without_writing() {
+    let db = db();
+    project(&db);
+    create_entry(&db, "entry-a");
+    db.with_conn(|conn| {
+        let before: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        let state = read_feed_head_state(
+            conn,
+            PROJECT,
+            &json!({"kind":"codex-entry", "entryId":"entry-a"}),
+        )?;
+        let after: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        assert_eq!(state, FeedHeadState::Continuous);
+        assert_eq!(after, before);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn h3_changed_snapshot_has_broken_head_without_writing() {
+    let db = db();
+    project(&db);
+    create_entry(&db, "entry-a");
+    db.with_conn(|conn| update_content(conn, "entry-a", "outside")).unwrap();
+    db.with_conn(|conn| {
+        let before: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        let state = read_feed_head_state(
+            conn,
+            PROJECT,
+            &json!({"kind":"codex-entry", "entryId":"entry-a"}),
+        )?;
+        let after: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        assert_eq!(state, FeedHeadState::Broken);
+        assert_eq!(after, before);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn appends_one_update_and_next_update_continues() {
     let db = db();
     project(&db);
