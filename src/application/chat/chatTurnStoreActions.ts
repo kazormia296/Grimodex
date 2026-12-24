@@ -120,12 +120,11 @@ import type {
   CodexAppItem,
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
-import { resolveScopeSessionKey } from "@/features/chat/chatScope";
-import { CodexContextReadError } from "@/features/chat/context/codexContextReadError";
 import {
-  beginRelationPathSend,
-  capturePendingRelationPathBinding,
-} from "./chatContextPreparation";
+  beginTurnSessionCreation,
+  isNotifiedCodexReadError,
+  withRelationPathPreparation,
+} from "./chatTurnRelationPath";
 import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
@@ -175,47 +174,6 @@ interface ChatTurnStoreActionDependencies {
   errorDetail: typeof errorDetail;
   toast: typeof toast;
   i18next: typeof i18next;
-}
-
-type Send = ChatState["sendMessage"];
-
-function withRelationPathPreparation(
-  send: (
-    ...args: [
-      ...Parameters<Send>,
-      begin?: () => ReturnType<typeof beginRelationPathSend>,
-    ]
-  ) => Promise<void>,
-): Send {
-  return (content, instruction, options) => {
-    const path = options?.relationPath;
-    if (!path) return send(content, instruction, options);
-    // seed と再送の札で共有する記録は試行ごとに作り、前の準備の印は引き継がない。
-    const retry = (options._rateLimitRetry ?? 0) >= 1;
-    const attempt = retry ? { ...options._pathSend, token: undefined } : {};
-    let preparation: ReturnType<typeof beginRelationPathSend>;
-    const finish = () => {
-      preparation?.finish();
-      preparation = undefined;
-    };
-    return send(
-      content,
-      instruction,
-      {
-        ...options,
-        _pathSend: attempt,
-        _onAccepted: () => {
-          preparation?.accept();
-          finish();
-          options._onAccepted?.();
-        },
-      },
-      () => {
-        if (retry && options._pathSend?.preparedId !== path.id) return;
-        return (preparation = beginRelationPathSend(path.id, attempt));
-      },
-    ).finally(finish);
-  };
 }
 
 export function createChatTurnStoreActions(
@@ -575,19 +533,15 @@ export function createChatTurnStoreActions(
       // -----------------------------------------------------------------------
       let sessionIdForPersist = activeSessionId;
       if (!sessionIdForPersist) {
-        const { nodeId, codexAnchorId, snippetAnchorId } =
-          resolveScopeSessionKey(chatScope, effectiveSceneId, scopeAnchorId);
         try {
-          const bindCreatedSession = options?.relationPath
-            ? pathSend?.bindCreatedSession
-            : capturePendingRelationPathBinding();
-          const session = await createSessionForCurrentRuntime(
-            turnProjectId,
-            "New session",
-            nodeId === null ? undefined : nodeId,
-            codexAnchorId,
-            snippetAnchorId,
+          // 除外の控えは作成を待つ前に取り、確かめた後の session に結び付ける。
+          const creation = beginTurnSessionCreation(
+            { set, createSessionForCurrentRuntime },
+            preflight,
+            Boolean(options?.relationPath),
+            pathSend,
           );
+          const session = await creation.created;
           if (cancelBeforeTransport()) return;
           if (session.projectId !== turnProjectId) {
             throw new Error("chat session project mismatch");
@@ -595,24 +549,7 @@ export function createChatTurnStoreActions(
           sessionIdForPersist = session.id;
           turnSessionId = session.id;
           sendControl.sessionId = session.id;
-          if (turnWorkspaceIdentity)
-            bindCreatedSession?.(session.id, {
-              workspacePath: turnWorkspaceIdentity.path,
-              workspaceOpenRevision: turnWorkspaceIdentity.openRevision,
-              projectId: turnProjectId,
-              chatScope,
-              activeSceneId,
-              scopeAnchorId,
-              sessionId: null,
-            });
-          set((state) => ({
-            sessions: [session, ...state.sessions],
-            activeSessionId: session.id,
-            messages: state.messages.map((m) => ({
-              ...m,
-              sessionId: session.id,
-            })),
-          }));
+          creation.adopt(session);
         } catch (e) {
           debugLog.error("ChatStore", "auto-create session", errorDetail(e));
           failBeforeTransport(e);
@@ -1385,7 +1322,7 @@ export function createChatTurnStoreActions(
             currentAgentModel,
             agentRun,
           );
-          if (e instanceof CodexContextReadError && e.notified) return;
+          if (isNotifiedCodexReadError(e)) return;
           if (kind === "context") toast.error(msg);
           else if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
@@ -2319,7 +2256,7 @@ export function createChatTurnStoreActions(
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
-        if (e instanceof CodexContextReadError && e.notified) return;
+        if (isNotifiedCodexReadError(e)) return;
         if (kind === "context") toast.error(msg);
         else if (kind === "auth") {
           toast.error(i18next.t("chat.invalidApiKey"), {
