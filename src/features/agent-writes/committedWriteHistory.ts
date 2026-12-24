@@ -25,7 +25,7 @@ export interface ReplayVersionMemory {
 
 /**
  * The journal stays replayable after the turn ends, within its original workspace and project.
- * 積んだ段を返す（再生中・重複で積めなかった時は undefined）。行が無いと後で分かった時に
+ * 積んだ段を返す（移動以外の再生中・重複で積めなかった時は undefined。移動の再生中は保留した段を返す）。行が無いと後で分かった時に
  * {@link discardCommittedWriteHistory} で、その段だけを外すために使う。
  */
 export function pushCommittedWriteHistory(
