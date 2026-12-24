@@ -1,4 +1,5 @@
 use super::super::{
+    author_declaration_text_diff::{same_text, PairText},
     chronicle_event_hints::{bundle_event_hints, revision_fields},
     repository::{load_current_chronicle_proposal_matches, CurrentChronicleProposalPlanAuthority},
     scene_proposals::{evidence_entries, SCENE_SOURCE_PREFIX},
@@ -98,11 +99,32 @@ const ROWS:&str = "SELECT p.id, p.proposal_key, p.status, r.id, r.payload_json, 
        ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
  WHERE s.project_id=?1 AND s.run_id=?2 AND s.id=?3 AND p.kind=?4 ORDER BY p.id";
 
+struct RevisionText {
+    title: Option<String>,
+    note: Option<String>,
+}
+
+fn revision_text(payload: rusqlite::types::ValueRef<'_>) -> Option<RevisionText> {
+    let Value::Object(mut fields) = serde_json::from_str(payload.as_str().ok()?).ok()? else {
+        return None;
+    };
+    let mut field = |key: &str| match fields.remove(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => Some(Some(text)),
+        _ => None,
+    };
+    Some(RevisionText {
+        title: field("title")?,
+        note: field("note")?,
+    })
+}
+
 struct Row {
     id: String,
     key: String,
     status: String,
     card: Value,
+    text: Option<RevisionText>,
     envelope: Value,
     decision: Option<String>,
     applied: bool,
@@ -115,7 +137,16 @@ fn rows(conn: &Connection, project: &str, run: &str, set: &str) -> Result<Vec<Ro
         let id:String=r.get(0)?;
         let revision:String=r.get(3)?;
         let (title,envelope) = revision_fields(r.get_ref(4)?.as_str().unwrap_or_default(),r.get_ref(5)?.as_str().unwrap_or_default());
-        Ok(Row {card:json!({"proposalId":id,"currentRevisionId":revision,"payloadJson":{"title":title}}),id,key:r.get(1)?,status:r.get(2)?,envelope,decision:r.get_ref(6)?.as_str().ok().map(str::to_owned),applied:r.get(7)?})
+        Ok(Row {
+            card: json!({"proposalId":id,"currentRevisionId":revision,"payloadJson":{"title":title}}),
+            text: revision_text(r.get_ref(4)?),
+            id,
+            key: r.get(1)?,
+            status: r.get(2)?,
+            envelope,
+            decision: r.get_ref(6)?.as_str().ok().map(str::to_owned),
+            applied: r.get(7)?,
+        })
     })?;
     for row in rows {
         match row {
@@ -130,12 +161,13 @@ fn rows(conn: &Connection, project: &str, run: &str, set: &str) -> Result<Vec<Ro
 struct Roster<'a> {
     project: &'a str,
     runs: &'a HashMap<String, String>,
-    events: HashSet<String>,
+    events: HashMap<String, journal::EventText>,
+    texts: Vec<PairText>,
 }
 
 impl Roster<'_> {
     fn append(
-        &self,
+        &mut self,
         conn: &Connection,
         run: &str,
         set: &str,
@@ -193,7 +225,15 @@ impl Roster<'_> {
                 None => (PairRelation::Candidate, vec![]),
             };
             for event_id in ids {
-                if self.events.contains(&event_id) {
+                if let Some(event) = self.events.get(&event_id) {
+                    if let (PairRelation::Same, Some(text)) = (relation, &row.text) {
+                        self.texts.push(PairText {
+                            proposal_id: row.id.clone(),
+                            event_id: event_id.clone(),
+                            title_same: same_text(Some(&event.title), text.title.as_deref()),
+                            note_same: same_text(event.note.as_deref(), text.note.as_deref()),
+                        });
+                    }
                     answered.insert((row.id.clone(), event_id.clone()));
                     input.pairs.push(PairInput {
                         proposal_id: row.id.clone(),
@@ -252,20 +292,27 @@ impl Roster<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn collect(
     conn: &Connection,
     project: &str,
     runs: &HashMap<String, String>,
     input: &mut WorkInput,
 ) -> Result<()> {
-    let mut live = conn.prepare("SELECT id FROM events WHERE project_id=?1")?;
-    let events = live
-        .query_map([project], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let roster = Roster {
+    collect_with_texts(conn, project, runs, input).map(|_| ())
+}
+
+pub(super) fn collect_with_texts(
+    conn: &Connection,
+    project: &str,
+    runs: &HashMap<String, String>,
+    input: &mut WorkInput,
+) -> Result<Vec<PairText>> {
+    let mut roster = Roster {
         project,
         runs,
-        events,
+        events: journal::event_texts(conn, project)?,
+        texts: vec![],
     };
     let mut stmt = conn.prepare(
         "SELECT run_id,id FROM narrative_proposal_sets WHERE project_id=?1 ORDER BY run_id,id",
@@ -284,5 +331,5 @@ pub(super) fn collect(
             roster.append(conn, &run, &set, &plan, input)?;
         }
     }
-    Ok(())
+    Ok(roster.texts)
 }

@@ -1,5 +1,6 @@
 //! 作者の宣言と、場面ごとに採用した抽出の照合。外には件数だけを返す。
 use super::author_declaration_reconcile::*;
+use super::author_declaration_text_diff::{count_compared, count_text_differences, PairText};
 use crate::Database;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
@@ -35,17 +36,29 @@ fn local<T>(result: Result<T>, binding: bool) -> Result<Option<T>> {
     }
 }
 
-pub(super) fn read_input(conn: &Connection, project: &str) -> Result<WorkInput> {
+fn prepare_input(conn: &Connection, project: &str) -> Result<(WorkInput, HashMap<String, String>)> {
     let events = journal::events(conn, project)?;
     let adoption = scenes::adopt(conn, project, &events)?;
-    let mut input = WorkInput {
+    let input = WorkInput {
         scenes: adoption.scenes,
         events,
         proposals: vec![],
         pairs: vec![],
     };
-    proposals::collect(conn, project, &adoption.runs, &mut input)?;
+    Ok((input, adoption.runs))
+}
+
+#[cfg(test)]
+pub(super) fn read_input(conn: &Connection, project: &str) -> Result<WorkInput> {
+    let (mut input, runs) = prepare_input(conn, project)?;
+    proposals::collect(conn, project, &runs, &mut input)?;
     Ok(input)
+}
+
+fn read_input_with_texts(conn: &Connection, project: &str) -> Result<(WorkInput, Vec<PairText>)> {
+    let (mut input, runs) = prepare_input(conn, project)?;
+    let texts = proposals::collect_with_texts(conn, project, &runs, &mut input)?;
+    Ok((input, texts))
 }
 
 fn counts(c: ReconcileCounts) -> Value {
@@ -106,7 +119,10 @@ impl Drop for ReadGuard<'_> {
     }
 }
 
-pub(super) fn read_only<T>(db: &Database, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+pub(super) fn read_only<T>(
+    db: &Database,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     db.with_conn(|conn| {
         anyhow::ensure!(conn.is_autocommit(), READ_FAILED);
         let original = conn.pragma_query_value(None, "query_only", |row| row.get(0))?;
@@ -126,7 +142,19 @@ pub(super) fn read_only<T>(db: &Database, read: impl FnOnce(&Connection) -> Resu
 
 pub fn summary(db: &Database, project: &str) -> Result<Value> {
     read_only(db, |conn| {
-        Ok(counts(reconcile_work(&read_input(conn, project)?).counts))
+        let (input, pairs) = read_input_with_texts(conn, project)?;
+        let work = reconcile_work(&input);
+        let diff = count_text_differences(&work.events, &pairs);
+        let compared = count_compared(&work.events, &pairs);
+        let mut value = counts(work.counts);
+        value["textSame"] = json!(diff.same);
+        value["titleOnlyDiffers"] = json!(diff.title_only);
+        value["noteOnlyDiffers"] = json!(diff.note_only);
+        value["titleAndNoteDiffer"] = json!(diff.both);
+        value["textNotComparable"] = json!(diff.outside);
+        value["titleCompared"] = json!(compared.title_compared);
+        value["noteCompared"] = json!(compared.note_compared);
+        Ok(value)
     })
     .map_err(|_| anyhow::anyhow!(READ_FAILED))
 }

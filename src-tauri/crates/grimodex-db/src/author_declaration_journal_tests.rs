@@ -19,6 +19,8 @@ pub(super) fn response(
         "notHandMade":0, "undeterminable":0, "notCounted":0, "fieldsUndeterminable":0,
         "matchedConfirmed":0, "matchedNotConfirmed":0, "candidatePending":0,
         "notComparable":0, "declarationOnly":0,
+        "textSame":0, "titleOnlyDiffers":0, "noteOnlyDiffers":0, "titleAndNoteDiffer":0,
+        "textNotComparable":0, "titleCompared":0, "noteCompared":0,
         "notComparableByReason":{
             "sceneNotInScope":0, "runNotCompleted":0, "sceneNotInSnapshot":0,
             "bodyVersionMismatch":0, "unknown":0, "noBoundScene":0
@@ -31,7 +33,9 @@ pub(super) fn response(
         expected["notComparable"] = json!(1);
         expected["notComparableByReason"][key] = json!(1);
     }
-    assert_eq!(summary(db, project)?, expected);
+    let result = summary(db, project)?;
+    text::counts(&result);
+    assert_eq!(result, expected);
     Ok(())
 }
 

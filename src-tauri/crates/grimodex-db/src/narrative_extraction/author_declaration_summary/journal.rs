@@ -125,6 +125,26 @@ fn marks(
     ])
 }
 
+pub(super) struct EventText {
+    pub title: String,
+    pub note: Option<String>,
+}
+
+pub(super) fn event_texts(conn: &Connection, project: &str) -> Result<HashMap<String, EventText>> {
+    let mut stmt =
+        conn.prepare("SELECT id,title,note FROM events WHERE project_id=?1 ORDER BY id")?;
+    let rows = stmt.query_map([project], |r| {
+        Ok((
+            r.get(0)?,
+            EventText {
+                title: r.get(1)?,
+                note: r.get(2)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub(super) fn events(conn: &Connection, project: &str) -> Result<Vec<AuthorEventInput>> {
     let restored = has_restore_record(conn, project)?;
     let mut stmt =

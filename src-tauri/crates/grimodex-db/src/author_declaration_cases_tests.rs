@@ -42,7 +42,8 @@ fn check_project(
     let input = db.with_conn(|conn| read_input(conn, project))?;
     assert_eq!(reconcile_work(&input).counts, expected);
     let dto = summary(db, project)?;
-    assert_eq!(dto.as_object().unwrap().len(), 10);
+    assert_eq!(dto.as_object().unwrap().len(), 17);
+    text::counts(&dto);
     assert_eq!(dto["notComparableByReason"].as_object().unwrap().len(), 6);
     Ok(input)
 }

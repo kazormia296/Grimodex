@@ -16,8 +16,11 @@ mod chronicle_apply_revisions {
 
 const SECOND: &str = "project-2";
 
-fn expected_json(c: ReconcileCounts, reason: Option<NotComparableReason>) -> Value {
+fn expected_json(c: ReconcileCounts, reason: Option<NotComparableReason>, same: usize) -> Value {
+    let titles = c.matched_confirmed + c.matched_not_confirmed;
     json!({
+        "textSame":same, "titleOnlyDiffers":titles-same, "noteOnlyDiffers":0,
+        "titleAndNoteDiffer":0, "textNotComparable":0, "titleCompared":titles, "noteCompared":0,
         "notHandMade":c.not_hand_made, "undeterminable":0, "notCounted":0,
         "fieldsUndeterminable":0, "matchedConfirmed":c.matched_confirmed,
         "matchedNotConfirmed":c.matched_not_confirmed, "candidatePending":c.candidate_pending,
@@ -32,11 +35,14 @@ fn expected_json(c: ReconcileCounts, reason: Option<NotComparableReason>) -> Val
 }
 
 macro_rules! verify {
-    ($db:expr, $cols:expr, $reason:expr $(, $field:ident:$n:expr)* $(,)?) => {{
+    ($db:expr, $cols:expr, $reason:expr $(, $field:ident:$n:expr)* $(,)?) => {
+        verify!(@titles 0, $db, $cols, $reason $(, $field:$n)*)
+    };
+    (@titles $same:expr, $db:expr, $cols:expr, $reason:expr $(, $field:ident:$n:expr)*) => {{
         let response = summary(&$db, PROJECT)?;
         let input = check!($db, $cols, $reason $(, $field:$n)*);
         let expected = ReconcileCounts { $($field:$n,)* ..Default::default() };
-        assert_eq!(response, expected_json(expected, $reason));
+        assert_eq!(response, expected_json(expected, $reason, $same));
         input
     }};
 }
@@ -288,7 +294,7 @@ case!(project_answers, db, two_projects(), {
         ..Default::default()
     };
     let second = check_project(&db, SECOND, expected.clone(), None, M)?;
-    assert_eq!(summary(&db, SECOND)?, expected_json(expected, None));
+    assert_eq!(summary(&db, SECOND)?, expected_json(expected, None, 0));
     inspect(
         &second,
         &[("E2", &["s2"])],
@@ -987,7 +993,7 @@ case!(same_with_another_hint, db, database(), {
     run(&db, "R", &["s1"], OLD)?;
     plan(&db, "R", &[proposal("P", "B", &["s1"], true)], None)?;
     same(&db, "P", "E1")?;
-    let input = verify!(db,M,None,matched_confirmed:1,candidate_pending:1);
+    let input = verify!(@titles 1,db,M,None,matched_confirmed:1,candidate_pending:1);
     inspect(
         &input,
         &[("E1", &["s1"]), ("E2", &["s1"])],
@@ -1081,7 +1087,7 @@ case!(latest_on_another_revision, db, with_p("B", true, false), {
         SELECT 'later','P',id,'approved','{"probableDuplicateChoice":"create-as-new","differentEventIds":["E"]}',
         'test','2026-12-01T10:00:01Z','human' FROM narrative_proposal_revisions WHERE proposal_id='P' AND revision_number=1"#,
     )?;
-    let input = verify!(db,M,None,matched_confirmed:1);
+    let input = verify!(@titles 1,db,M,None,matched_confirmed:1);
     basic_input(&input, &[("P", Rejected)], &[("P", "E", Same)]);
     hints(&db, "P", &[("E", &["same-title"])])?;
 });

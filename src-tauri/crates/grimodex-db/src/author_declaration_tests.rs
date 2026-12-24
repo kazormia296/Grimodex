@@ -175,7 +175,9 @@ fn verified_scene_with_a_manual_title_edit() -> anyhow::Result<()> {
     event(&db, "E", "B", &["s1"])?;
     assert_eq!(
         summary(&db, PROJECT)?,
-        json!({"notHandMade":0,"undeterminable":0,"notCounted":0,"fieldsUndeterminable":0,"matchedConfirmed":0,"matchedNotConfirmed":0,"candidatePending":0,"notComparable":0,"notComparableByReason":{"sceneNotInScope":0,"runNotCompleted":0,"sceneNotInSnapshot":0,"bodyVersionMismatch":0,"unknown":0,"noBoundScene":0},"declarationOnly":1})
+        json!({"notHandMade":0,"undeterminable":0,"notCounted":0,"fieldsUndeterminable":0,"matchedConfirmed":0,"matchedNotConfirmed":0,"candidatePending":0,"notComparable":0,"notComparableByReason":{"sceneNotInScope":0,"runNotCompleted":0,"sceneNotInSnapshot":0,"bodyVersionMismatch":0,"unknown":0,"noBoundScene":0},"declarationOnly":1,
+            "textSame":0,"titleOnlyDiffers":0,"noteOnlyDiffers":0,"titleAndNoteDiffer":0,
+            "textNotComparable":0,"titleCompared":0,"noteCompared":0})
     );
     Ok(())
 }

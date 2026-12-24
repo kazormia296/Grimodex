@@ -1,5 +1,5 @@
 use super::author_declaration_reconcile::{EventOutcome, EventResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 値なしと空文字だけを同一視し、それ以外はそのまま比べる。
 pub fn same_text(a: Option<&str>, b: Option<&str>) -> bool {
@@ -68,6 +68,38 @@ pub fn count_text_differences(events: &[EventResult], pairs: &[PairText]) -> Tex
     counts
 }
 
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct ComparedCounts {
+    pub title_compared: usize,
+    pub note_compared: usize,
+}
+
+pub fn count_compared(events: &[EventResult], pairs: &[PairText]) -> ComparedCounts {
+    let usable: HashSet<_> = pairs
+        .iter()
+        .map(|p| (&p.event_id, &p.proposal_id))
+        .collect();
+    let mut counts = ComparedCounts::default();
+    for event in events {
+        let EventOutcome::Matched {
+            proposal_ids,
+            declared,
+            ..
+        } = &event.outcome
+        else {
+            continue;
+        };
+        if proposal_ids
+            .iter()
+            .any(|id| usable.contains(&(&event.event_id, id)))
+        {
+            counts.title_compared += usize::from(declared.title);
+            counts.note_compared += usize::from(declared.note);
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::author_declaration_reconcile::DeclaredFields;
@@ -88,6 +120,7 @@ mod tests {
             (Some("New event"), None, false),
             (Some("a"), Some("a\n"), false),
             (Some("é"), Some("e\u{301}"), false),
+            (Some("が"), Some("か\u{3099}"), false),
         ];
         let failures: Vec<_> = cases
             .into_iter()
@@ -147,6 +180,8 @@ mod tests {
             matched("E11", TITLE, &["P11"]),
             matched("E12", TITLE, &["P12"]),
             matched("E13", DeclaredFields::default(), &["P13"]),
+            matched("E14", TITLE, &["P14a", "P14b"]),
+            matched("E15", BOTH, &["P15a"]),
         ];
         let pairs = vec![
             pair("E1", "P1", true, true),
@@ -164,6 +199,9 @@ mod tests {
             pair("E11", "P11", true, false),
             pair("E12", "P12", false, false),
             pair("E13", "P13", true, true),
+            pair("E14", "P14a", true, false),
+            pair("E14", "P14b", false, true),
+            pair("E15", "P15b", true, true),
         ];
         (events, pairs)
     }
@@ -176,14 +214,31 @@ mod tests {
             let mut expected = TextDiffCounts::default();
             match event.event_id.as_str() {
                 "E1" | "E9" | "E10" | "E11" => expected.same = 1,
-                "E2" | "E5" | "E12" => expected.title_only = 1,
+                "E2" | "E5" | "E12" | "E14" => expected.title_only = 1,
                 "E3" => expected.note_only = 1,
                 "E4" | "E6" => expected.both = 1,
                 "E7" => {}
-                "E8" | "E13" => expected.outside = 1,
+                "E8" | "E13" | "E15" => expected.outside = 1,
                 id => panic!("unexpected event: {id}"),
             }
-            let actual = count_text_differences(std::slice::from_ref(event), &pairs);
+            let (title_compared, note_compared) = match event.event_id.as_str() {
+                "E7" | "E8" | "E13" | "E15" => (0, 0),
+                "E10" => (0, 1),
+                "E11" | "E12" | "E14" => (1, 0),
+                _ => (1, 1),
+            };
+            let one = std::slice::from_ref(event);
+            let actual = (
+                count_text_differences(one, &pairs),
+                count_compared(one, &pairs),
+            );
+            let expected = (
+                expected,
+                ComparedCounts {
+                    title_compared,
+                    note_compared,
+                },
+            );
             if actual != expected {
                 failures.push((&event.event_id, actual, expected));
             }
@@ -198,10 +253,17 @@ mod tests {
             count_text_differences(&events, &pairs),
             TextDiffCounts {
                 same: 4,
-                title_only: 3,
+                title_only: 4,
                 note_only: 1,
                 both: 2,
-                outside: 2,
+                outside: 3,
+            }
+        );
+        assert_eq!(
+            count_compared(&events, &pairs),
+            ComparedCounts {
+                title_compared: 10,
+                note_compared: 8,
             }
         );
     }
@@ -245,5 +307,6 @@ mod tests {
     #[test]
     fn empty_input_has_zero_counts() {
         assert_eq!(count_text_differences(&[], &[]), TextDiffCounts::default());
+        assert_eq!(count_compared(&[], &[]), ComparedCounts::default());
     }
 }
