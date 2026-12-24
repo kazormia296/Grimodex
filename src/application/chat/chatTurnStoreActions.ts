@@ -66,9 +66,9 @@ import {
 import {
   AGENT_RUN_NOTIFY_ENABLED,
   createTurnAgentRun,
+  mastraStopWord,
   retryTurnTerminals,
 } from "./agentRunTurnWiring";
-import { terminalWordForStop } from "./agentRunTerminalWord";
 import {
   allocateLayerBudgets,
   ensureTokenizer,
@@ -1236,11 +1236,8 @@ export function createChatTurnStoreActions(
               : lastMsg;
           // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
-            // 停止した回は旧経路と同じ停止の原因の語で閉じる。それ以外は完了。
             mastraWord: mastraTurnAdmitted
-              ? stoppedAgentTurnCanFinalize
-                ? terminalWordForStop(sendControl.stopCause)
-                : "completed"
+              ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
               : undefined,
             terminalWord: agentRun?.terminalWordForLoop(
               agentLoopResult,

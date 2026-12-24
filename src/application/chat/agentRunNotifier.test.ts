@@ -1095,6 +1095,40 @@ describe("途中経過を送る条件", () => {
     expect(events(notify)).toEqual(["closed"]);
   });
 
+  it("再開の注入で読込期限を過ぎたら、閉じた後から発行しない", async () => {
+    vi.useFakeTimers();
+    const load = heldReply();
+    const loading = heldReply();
+    vi.doMock("./agentRunCheckpointSend", async () => {
+      loading.resolve("recorded");
+      await load.promise;
+      return { sendAgentRunCheckpoint: sendCheckpoint };
+    });
+    try {
+      const { adopt, notify } = setup();
+      const adopted = adopt({ ...identity, ...scope });
+      const receipt = adopted.checkpoint({
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: 4,
+      });
+      await loading.promise;
+      await vi.advanceTimersByTimeAsync(30);
+      expect(await receipt).toBeUndefined();
+      await adopted.closed("abandoned");
+      expect(events(notify)).toEqual(["closed"]);
+      load.resolve("recorded");
+      await vi.dynamicImportSettled();
+      expect(sendCheckpoint).not.toHaveBeenCalled();
+    } finally {
+      load.resolve("recorded");
+      vi.doMock("./agentRunCheckpointSend", () => ({
+        sendAgentRunCheckpoint: sendCheckpoint,
+      }));
+    }
+  });
+
   it.each(["finalizing", "closed"] as const)(
     "%s を呼んだ後は送らない",
     async (event) => {
