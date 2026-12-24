@@ -10,6 +10,8 @@ import {
 import { useChatStore } from "@/features/chat/chatStore";
 import * as chatApi from "@/features/chat/chatApi";
 import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
+import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
+import * as planner from "@/features/chat/context/prepareTurn";
 import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -568,6 +570,91 @@ describe("Mastra の道具だけの返答の保存", () => {
       } satisfies MastraAgentTurnStartOutcome;
     });
   }
+
+  it.each(["openai", "openai-compatible"] as const)(
+    "%s で道の確認を断った回は保存も送信もせず、次の回を受け付ける",
+    async (provider) => {
+      const relationPath = {
+        id: "chosen",
+        entryIds: ["entry-a", "entry-b"],
+        shownText: "甲と乙は友人。",
+        shownDecisions: [],
+        target: {
+          workspacePath: "/workspace",
+          workspaceOpenRevision: 1,
+          projectId: session.projectId,
+          chatScope: "project" as const,
+          activeSceneId: session.nodeId,
+          scopeAnchorId: null,
+          sessionId: session.id,
+        },
+      };
+      const accepted = vi.fn();
+      const prev = useChatStore.getState().chatScope;
+      const save = vi
+        .spyOn(chatApi, "saveMessagePrompt")
+        .mockResolvedValue(undefined as never);
+      const verify = vi
+        .spyOn(paths, "checkRelationPathForChat")
+        .mockResolvedValueOnce({ kind: "hidden" })
+        .mockResolvedValue({ ...relationPath, kind: "ok", lang: "ja" });
+      vi.spyOn(planner, "prepareTurn").mockResolvedValue({
+        prompt: "system",
+        layers: [],
+        totalTokens: 0,
+        detectedEntries: [],
+        alwaysEntries: [],
+        fullyInjectedIds: [],
+        stableContextIds: [],
+        recalledMessages: [],
+        chapterOutlines: [],
+      } as never);
+      useAiSettingsStore.setState({
+        settings: { ...DEFAULT_AI_SETTINGS, provider, model: session.model },
+      });
+      useChatStore.setState({
+        chatScope: "project",
+        refreshContextLayers:
+          useChatStore.getInitialState().refreshContextLayers,
+      });
+      const send = () =>
+        useChatStore.getState().sendMessage("test", undefined, {
+          relationPath,
+          _onAccepted: accepted,
+        });
+      try {
+        await send();
+        expect(verify).toHaveBeenCalledOnce();
+        expect(accepted).not.toHaveBeenCalled();
+        expect(mastraMocks.start).not.toHaveBeenCalled();
+        expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+        expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+        expect(chatApi.addMessage).not.toHaveBeenCalled();
+        expect(save).not.toHaveBeenCalled();
+        expect(useChatStore.getState().messages).toEqual([]);
+        await send();
+        if (provider === "openai") {
+          expect(mastraMocks.start).toHaveBeenCalledOnce();
+          expect(JSON.stringify(mastraMocks.start.mock.calls[0])).toContain(
+            relationPath.shownText,
+          );
+        } else {
+          expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
+          expect(
+            vi.mocked(legacy.runAgentLoop).mock.calls[0][0].messages,
+          ).toContainEqual({
+            role: "system",
+            content: expect.stringContaining(relationPath.shownText),
+          });
+        }
+        expect(
+          JSON.stringify(vi.mocked(chatApi.addMessage).mock.calls),
+        ).not.toMatch(/甲と乙|entry-a/);
+      } finally {
+        useChatStore.setState({ chatScope: prev });
+      }
+    },
+  );
 
   function savedAssistants() {
     return vi

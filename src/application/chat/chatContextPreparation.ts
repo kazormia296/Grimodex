@@ -1,3 +1,4 @@
+import type { ChatRelationPathAttachment } from "@/features/chat/relationPath/relationPathAttachment";
 import type { AgentRunInjectionExposure } from "@/features/chat/context/agentRunInjectionExposure";
 import type { CodexContextEntry } from "@/features/codex/api";
 import type { ChatMessage } from "@/features/chat/chatTypes";
@@ -25,6 +26,7 @@ export interface ChatContextThreadFocus {
  */
 export interface ChatContextPreparationInput {
   requestId: string;
+  relationPath?: ChatRelationPathAttachment;
   purpose: ContextPlanningPurpose;
   privacy: ChatContextPrivacy;
   projectId: string;
