@@ -259,7 +259,7 @@ pub(super) fn bind(
             [receipt, project, kind, original],
         )?;
         if expired == 0 {
-            // 掃除が先行した場合も、同じ作品・対象の削除応答で期限を確認する。
+            // 取り消しや掃除が控えを先に消した場合も、同じ作品・対象の削除応答と合えば記録する。
             let domain = match kind {
                 "codex-entry" => "renderer_agent_codex_delete",
                 "snippet" => "snippet_delete",
@@ -269,7 +269,7 @@ pub(super) fn bind(
             let pruned: bool = conn.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM trash_link_snapshots WHERE receipt_id=?1)
                     AND EXISTS(SELECT 1 FROM idempotency_requests
-                        WHERE project_id=?2 AND domain=?3 AND created_at < datetime('now','-1 day')
+                        WHERE project_id=?2 AND domain=?3
                           AND CASE WHEN domain='tree_node_delete' THEN EXISTS(
                               SELECT 1 FROM json_each(tombstone_json,'$.sceneLinkSnapshots')
                                WHERE value->>'receiptId'=?1 AND value->>'sceneId'=?4)

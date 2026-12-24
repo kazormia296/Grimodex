@@ -567,3 +567,165 @@ fn 空の控えを記録に結び復元に使った受け取りを記す() -> an
         Ok(())
     })
 }
+#[test]
+fn 取り消しで控えが使われた後の記録は紐づけなしで作る() -> anyhow::Result<()> {
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO snippets (id, project_id) VALUES ('s',?1)",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    let payload = serde_json::from_value(json!({
+        "projectId":PROJECT, "requestId":"del", "eventUid":"uid", "sessionId":"session",
+        "authorityRoute":"human-direct", "caller":"human-ui", "origin":"human",
+        "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+        "snippetId":"s", "baseVersion":0, "collectLinks":true
+    }))?;
+    let deleted = crate::snippet_writes::delete(&db, payload)?;
+    let receipt = &deleted["linkSnapshot"];
+    db.with_conn(|conn| {
+        let journal: String =
+            conn.query_row("SELECT journal_id FROM trash_link_snapshots", [], |r| {
+                r.get(0)
+            })?;
+        conn.execute(
+            "INSERT INTO snippets (id, project_id) VALUES ('s',?1)",
+            [PROJECT],
+        )?;
+        super::super::links::undo(
+            conn,
+            PROJECT,
+            "snippet",
+            "s",
+            &journal,
+            receipt["receiptId"].as_str(),
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_link_snapshots")?, 0);
+    assert!(record(&db, "wrong", "snippet", "other", receipt).is_err());
+    assert!(record(&db, "wrong", "codex-entry", "s", receipt).is_err());
+    assert!(record(&db, "wrong", "snippet", "s", &json!({"receiptId":"other"})).is_err());
+    record(&db, "late", "snippet", "s", receipt)?;
+    assert_eq!(
+        restore(&db, restore_request("late"))?.broken_links,
+        ["linksNotSaved"]
+    );
+    Ok(())
+}
+
+#[test]
+fn 相手の行を読めなくても項目は戻し読めた相手だけに結ぶ() -> anyhow::Result<()> {
+    let db = test_db();
+    let receipt = db.with_conn(|c| {
+        c.execute_batch("INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore');
+        INSERT INTO events(id,project_id) VALUES ('ok','default-project'),('bad','default-project');
+        INSERT INTO event_participants VALUES('ok','x','参加'),('bad','x','参加');
+        INSERT INTO foreshadows(id,project_id,title,created_at,updated_at) VALUES ('f','default-project','伏線',0,0);
+        INSERT INTO foreshadow_codex_links VALUES ('f','x');")?;
+        let receipt = super::super::links::capture(c,PROJECT,"codex-entry","x","j")?;
+        c.execute_batch("DELETE FROM codex_entries WHERE id='x';
+        UPDATE events SET title=x'ff' WHERE id='bad';
+        UPDATE foreshadows SET title=x'00' WHERE id='f';")?;
+        Ok(receipt)
+    })?;
+    record(&db, "item", "codex-entry", "x", &receipt)?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM codex_entries WHERE id='restored-codex-entry:item'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM event_participants WHERE event_id='ok'"
+        )?,
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM event_participants")?, 1);
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM foreshadow_codex_links")?,
+        0
+    );
+    assert_eq!(
+        serde_json::to_value(result)?["skippedLinks"],
+        json!([
+            {"kind":"foreshadow","reason":"unreadable","count":1},
+            {"kind":"participant","reason":"unreadable","count":1}
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn 開示の相手を読めなくても場面は戻し読めた欄だけに書く() -> anyhow::Result<()> {
+    let db = test_db();
+    let receipt = db.with_conn(|c| {
+        c.execute_batch("INSERT INTO tree_nodes(id,project_id,node_type) VALUES('old-scene','default-project','scene');
+        INSERT INTO events(id,project_id,reveal_scene_id) VALUES
+        ('ok','default-project','old-scene'),('bad','default-project','old-scene');")?;
+        let receipt = super::super::links::capture(c,PROJECT,"scene","old-scene","j")?;
+        c.execute_batch("DELETE FROM tree_nodes WHERE id='old-scene';
+        UPDATE events SET title=x'ff' WHERE id='bad';")?;
+        Ok(receipt)
+    })?;
+    let mut request = serde_json::to_value(scene_structure_payload("item"))?;
+    request["linkReceiptId"] = receipt["receiptId"].clone();
+    create(&db, serde_json::from_value(request)?)?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM tree_nodes WHERE id='restored-scene:item'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM events WHERE id='ok' AND reveal_scene_id='restored-scene:item'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM events WHERE id='bad' AND reveal_scene_id IS NOT NULL"
+        )?,
+        0
+    );
+    assert_eq!(
+        serde_json::to_value(result)?["skippedLinks"],
+        json!([{"kind":"reveal","reason":"unreadable","count":1}])
+    );
+    Ok(())
+}
+
+#[test]
+fn 紐づけの書込みに失敗した復元は全体を巻き戻す() -> anyhow::Result<()> {
+    let db = test_db();
+    let receipt = db.with_conn(|c| {
+        c.execute_batch(
+            "INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore');
+        INSERT INTO events(id,project_id) VALUES ('e','default-project');
+        INSERT INTO event_participants VALUES('e','x','参加');",
+        )?;
+        let receipt = super::super::links::capture(c, PROJECT, "codex-entry", "x", "j")?;
+        c.execute_batch(
+            "DELETE FROM codex_entries WHERE id='x';
+        CREATE TRIGGER refuse_participant BEFORE INSERT ON event_participants
+        BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        Ok(receipt)
+    })?;
+    record(&db, "item", "codex-entry", "x", &receipt)?;
+    assert!(restore(&db, restore_request("item")).is_err());
+    assert_eq!(count(&db, "SELECT count(*) FROM codex_entries")?, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_items")?, 1);
+    Ok(())
+}

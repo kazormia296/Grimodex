@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::agent_writes::restored_cascade_event;
 use crate::canonical_feed_snapshots::{
@@ -58,12 +60,30 @@ pub(super) fn write(
             .filter_map(|r| key(r, field))
             .collect::<Vec<_>>()
     };
-    let before = crate::reference_cascade_feed::collect_for_link_restore(
-        conn,
-        project,
-        &ids("event_id"),
-        &ids("foreshadow_id"),
-    )?;
+    // 写しが取れない相手は、その紐づけだけを書かない。
+    let mut before = Vec::new();
+    let mut unreadable_peers = BTreeSet::new();
+    for field in ["event_id", "foreshadow_id"] {
+        for peer in ids(field).into_iter().collect::<BTreeSet<_>>() {
+            let one = [peer];
+            let (events, foreshadows): (&[&str], &[&str]) = if field == "event_id" {
+                (&one, &[])
+            } else {
+                (&[], &one)
+            };
+            match crate::reference_cascade_feed::collect_for_link_restore(
+                conn,
+                project,
+                events,
+                foreshadows,
+            ) {
+                Ok(cascade) => before.push(cascade),
+                Err(_) => {
+                    unreadable_peers.insert((field, peer));
+                }
+            }
+        }
+    }
     for (name, count) in &snapshot.unreadable {
         if *count > 0 {
             outcome.skip(name, UNREADABLE, *count);
@@ -76,6 +96,12 @@ pub(super) fn write(
     }
     for (name, rows) in &snapshot.rows {
         for (index, row) in rows.iter().enumerate() {
+            if ["event_id", "foreshadow_id"].iter().any(|&field| {
+                key(row, field).is_some_and(|peer| unreadable_peers.contains(&(field, peer)))
+            }) {
+                outcome.skip(name, UNREADABLE, 1);
+                continue;
+            }
             if let Some(reason) = owner.insert(name, row, index, &mut outcome.events)? {
                 outcome.skip(name, reason, 1);
             }
@@ -89,7 +115,9 @@ pub(super) fn write(
     {
         owner.rebuild_tags()?;
     }
-    outcome.events.extend(before.update_events(conn, project)?);
+    for cascade in before {
+        outcome.events.extend(cascade.update_events(conn, project)?);
+    }
     Ok(outcome)
 }
 
