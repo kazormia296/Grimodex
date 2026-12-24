@@ -151,6 +151,7 @@ describe("createProductAgentRunRecording（DR 5-4b-2）", () => {
         approvalRuns: approvalWaits(),
       });
 
+      expect(recording.recordingState).toBe("unavailable");
       expect(recording.legacyRunRecording).toEqual({ enabled: false });
       expect(recording.approvalRecorder).toBeUndefined();
       expect(stub.registerMainEgressParticipant).not.toHaveBeenCalled();
@@ -164,6 +165,7 @@ describe("createProductAgentRunRecording（DR 5-4b-2）", () => {
 
   it("開いている時は参加者を 1 つだけ登録し、quiesce と forceStop が同じ中断を呼ぶ", async () => {
     const built = build();
+    expect(built.recording.recordingState).toBe("recording");
     expect(built.recording.legacyRunRecording.enabled).toBe(true);
     expect(built.registerMainEgressParticipant).toHaveBeenCalledTimes(1);
     const [name, quiesce, forceStop] =
@@ -192,6 +194,7 @@ describe("createProductAgentRunRecording（DR 5-4b-2）", () => {
     const built = build({
       profile: stubProfile({ registerMainEgressParticipant }).profile,
     });
+    expect(built.recording.recordingState).toBe("unavailable");
     expect(built.recording.legacyRunRecording).toEqual({ enabled: false });
     expect(built.recording.approvalRecorder).toBeUndefined();
     expect(built.warn).toHaveBeenCalledWith(

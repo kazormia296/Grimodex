@@ -91,6 +91,7 @@ const START = {
   projectId: "project-1",
   currentSceneId: "scene-1",
   chatMessageId: "message-1",
+  userMessageId: "user-1",
   messages: [
     { role: "system", content: "You write." },
     { role: "user", content: "Continue." },
@@ -888,6 +889,10 @@ describe("with the gate open (3b: the checks run, a start is not run)", () => {
       answer: vi.fn(async () => ({ status: "refused", reason: "no-pending" })),
     };
     const open = await rig({ launch: activeLaunch(), owner });
+    const { userMessageId: _user, ...missingUser } = START;
+    expect(
+      valueOf(await open.invoke(MASTRA_AGENT_TURN_START_COMMAND, missingUser)),
+    ).toEqual(REFUSED("start", "invalid"));
     expect(
       valueOf(
         await open.invoke(MASTRA_AGENT_TURN_START_COMMAND, {

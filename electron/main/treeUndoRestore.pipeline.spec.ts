@@ -927,13 +927,13 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(withoutToken(after)).toEqual(withoutToken(deleted.before));
     expect(created).toMatchObject({
       id: "undo-scene-1",
-      version: 0,
+      version: after.version,
       povCharacterId: w.codexId,
       locationId: w.codexId,
     });
     expect(typeof created.updatedAt).toBe("string");
     // version and updated_at are not rolled back.
-    expect(after.version).toBe(0);
+    expect(after.version).toBeGreaterThan(Number(deleted.before.version));
     expect(after.updated_at).toBe(created.updatedAt);
   });
 
