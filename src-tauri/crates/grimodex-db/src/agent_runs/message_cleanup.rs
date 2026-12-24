@@ -128,6 +128,21 @@ impl MemoryRun {
     }
 }
 
+/// 回が書いた行のうち、本文と部品を空にして残っている行。
+fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Vec<String>> {
+    let mut pending = tx.prepare(
+        "SELECT 1 FROM chat_messages m WHERE m.id=?1 AND m.session_id=?2 AND m.content=''
+           AND NOT EXISTS(SELECT 1 FROM mastra_message_parts WHERE message_id=m.id)",
+    )?;
+    let mut present = Vec::new();
+    for id in written_message_ids(tx, &run.id).unwrap_or_default() {
+        if id != run.origin && pending.exists(params![id, run.session])? {
+            present.push(id);
+        }
+    }
+    Ok(present)
+}
+
 fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
     let mut stmt = tx.prepare(
         "SELECT run_id,chat_session_id,origin_user_message_id FROM agent_runs
@@ -136,21 +151,12 @@ fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
     let runs = stmt
         .query_map([], MemoryRun::read)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut pending = tx.prepare(
-        "SELECT 1 FROM chat_messages m WHERE m.id=?1 AND m.session_id=?2 AND m.content=''
-           AND NOT EXISTS(SELECT 1 FROM mastra_message_parts WHERE message_id=m.id)",
-    )?;
     let mut rows = Vec::new();
     for run in runs {
-        let Some(ids) = written_message_ids(tx, &run.id) else {
+        if written_message_ids(tx, &run.id).is_none() {
             continue;
-        };
-        let mut present = Vec::new();
-        for id in ids {
-            if id != run.origin && pending.exists(params![id, run.session])? {
-                present.push(id);
-            }
         }
+        let present = emptied_rows(tx, &run)?;
         rows.push((run, present));
     }
     Ok(rows)
@@ -307,14 +313,22 @@ fn clean_session(
     Ok(())
 }
 
-pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<Vec<(String, Vec<String>)>> {
+#[derive(Default)]
+pub(super) struct CopyRows {
+    /// 破棄済みの回と、空にした行。
+    pub(super) discarded: Vec<(String, Vec<String>)>,
+    /// この写しで本文を空にした、未終了の回と行。
+    pub(super) emptied: Vec<(String, Vec<String>)>,
+}
+
+pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<CopyRows> {
     let supported: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='mastra_memory_turn')
             AND EXISTS(SELECT 1 FROM pragma_table_info('mastra_message_parts') WHERE name='run_id')",
         [], |r| r.get(0),
     )?;
     if !supported {
-        return Ok(Vec::new());
+        return Ok(CopyRows::default());
     }
     let mut stmt = tx.prepare(
         "SELECT run_id,chat_session_id,origin_user_message_id,
@@ -322,6 +336,7 @@ pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<Vec<(String, Vec<String
          FROM agent_runs WHERE route='mastra' AND mastra_memory_turn=1",
     )?;
     let mut sessions = BTreeMap::new();
+    let mut emptied = Vec::new();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let run = MemoryRun::read(row)?;
@@ -329,12 +344,8 @@ pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<Vec<(String, Vec<String
         if row.get::<_, bool>(3)? {
             if let Some(ids) = written_message_ids(tx, &run.id) {
                 if run.clean_listed(tx, ids, Cleanup::Copy)? == Outcome::Retry {
-                    // 本文を空にした行が残る回は、写しでは破棄した回にして記憶の履歴から外す。
-                    tx.execute(
-                        "UPDATE agent_runs SET status='discarded',terminal_reason='discarded_by_author'
-                          WHERE run_id=?1",
-                        [&run.id],
-                    )?;
+                    let ids = emptied_rows(tx, &run)?;
+                    emptied.push((run.id, ids));
                 }
             } else {
                 *strip = true;
@@ -344,9 +355,10 @@ pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<Vec<(String, Vec<String
     for (session, strip) in sessions {
         clean_session(tx, &session, strip, None)?;
     }
-    Ok(pending_rows(tx)?
+    let discarded = pending_rows(tx)?
         .into_iter()
         .filter(|(_, ids)| !ids.is_empty())
         .map(|(run, ids)| (run.id, ids))
-        .collect())
+        .collect();
+    Ok(CopyRows { discarded, emptied })
 }

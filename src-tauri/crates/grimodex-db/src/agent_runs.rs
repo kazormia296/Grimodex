@@ -2549,7 +2549,7 @@ pub(crate) fn scrub_copy(conn: &mut Connection, clean_messages: bool) -> Result<
     let pending = if clean_messages {
         message_cleanup::scrub_copy(&tx)?
     } else {
-        Vec::new()
+        Default::default()
     };
     let messages_changed = tx.total_changes() != before;
     let runs = tx.execute(
@@ -2569,7 +2569,7 @@ pub(crate) fn scrub_copy(conn: &mut Connection, clean_messages: bool) -> Result<
         [],
     )?;
     // 写しにも、破棄済みの空行を取り除くための ID だけを引き継ぐ。
-    for (run, ids) in pending {
+    for (run, ids) in pending.discarded {
         mastra_steps::retain_message_ids(&tx, &run, ids)?;
     }
     let interactions = tx.execute(
@@ -2595,6 +2595,17 @@ pub(crate) fn scrub_copy(conn: &mut Connection, clean_messages: bool) -> Result<
     } else {
         0
     };
+    // 本文を空にした行が残る回は、写しでは破棄した回にして記憶の履歴から外す。
+    // 途中の行を消した後に状態を変える。
+    for (run, ids) in pending.emptied {
+        tx.execute(CLEAR_TERMINAL_INTERACTIONS_SQL, [&run])?;
+        tx.execute(
+            "UPDATE agent_runs SET status='discarded',terminal_reason='discarded_by_author'
+              WHERE run_id=?1",
+            [&run],
+        )?;
+        mastra_steps::retain_message_ids(&tx, &run, ids)?;
+    }
     tx.commit()?;
     if disposable {
         conn.pragma_update(None, "journal_mode", "OFF")?;

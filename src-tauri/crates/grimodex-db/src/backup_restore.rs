@@ -2331,9 +2331,14 @@ mod tests {
                 assert!(!conn
                     .prepare("SELECT 1 FROM mastra_message_parts WHERE parts_json LIKE '%snapshotthought%'
                               UNION ALL SELECT 1 FROM agent_runs WHERE checkpoint LIKE '%snapshotthought%'
-                              UNION ALL SELECT 1 FROM agent_runs WHERE checkpoint IS NOT NULL
-                                AND (status <> 'discarded' OR json_extract(checkpoint,'$.writtenMessageIds') IS NULL)")?
+")?
                     .exists([])?);
+                assert!(!conn
+                    .prepare(
+                        "SELECT 1 FROM agent_runs WHERE checkpoint IS NOT NULL
+                                AND (?1 = 0 OR status <> 'discarded')"
+                    )?
+                    .exists([changed])?);
             }
             assert_snapshot_body_bytes(&live, true);
             std::fs::remove_dir_all(dir)?;
@@ -2348,6 +2353,10 @@ mod tests {
         let dir = crate::agent_runs_schema_tests::temp_workspace();
         let live = dir.join("live.db");
         let db = sourced_reply(&live, true)?;
+        db.lock()?.execute_batch(
+            "INSERT INTO mastra_message_parts(run_id,project_id,chat_session_id,step_number,sdk_message_id,parts_json)
+             VALUES ('mastra-active','p','mastra-active',99,'sdk-step','{\"arg\":\"copiedstepargument\"}');",
+        )?;
         let backup = dir.join("backup.db");
         db.backup_to(&backup)?;
         drop(db);
@@ -2378,12 +2387,24 @@ mod tests {
                     file.display()
                 );
             }
+            assert!(!std::fs::read(&file)?
+                .windows(b"copiedstepargument".len())
+                .any(|window| window == b"copiedstepargument"));
+            assert!(copy
+                .lock()?
+                .prepare("SELECT 1 FROM agent_runs WHERE run_id='mastra-active'
+                            AND status='discarded' AND terminal_reason='discarded_by_author'
+                            AND NOT EXISTS(SELECT 1 FROM mastra_message_parts WHERE run_id='mastra-active')")?
+                .exists([])?);
             assert_reply_links(&*copy.lock()?, true)?;
             assert!(!copy
                 .lock()?
                 .prepare("SELECT 1 FROM chat_messages WHERE id='active-reply' AND content<>''")?
                 .exists([])?);
         }
+        assert!(rusqlite::Connection::open(&live)?
+            .prepare("SELECT 1 FROM agent_runs WHERE run_id='mastra-active' AND status='running'")?
+            .exists([])?);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
