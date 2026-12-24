@@ -2241,6 +2241,14 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             rusqlite::params![payload.project_id],
         )?;
         tx.execute(
+            "DELETE FROM narrative_codex_context_texts WHERE project_id = ?1",
+            rusqlite::params![payload.project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM narrative_codex_context_clear_marks WHERE project_id = ?1",
+            rusqlite::params![payload.project_id],
+        )?;
+        tx.execute(
             "DELETE FROM narrative_extraction_artifacts
               WHERE run_id IN (
                 SELECT id FROM narrative_extraction_runs WHERE project_id = ?1
