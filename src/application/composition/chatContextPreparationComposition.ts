@@ -105,6 +105,7 @@ import {
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
+import { visiblePendingBeatNames } from "@/features/editor/beat/visiblePendingBeatNames";
 import { useMapStore } from "@/features/map/mapStore";
 import {
   getMapBoard,
@@ -876,6 +877,7 @@ function appendProjectGroupedParts(
 }
 
 async function buildAggregatedScene(input: {
+  projectId: string;
   anchorId: string;
   anchorTitle: string;
   descendants: TreeNodeData[];
@@ -1042,12 +1044,21 @@ async function buildAggregatedScene(input: {
         } catch {
           unplacedBeats = [];
         }
-        const section = buildPendingBeatsSection({
+        const pendingSource = {
           sceneDocJson: sceneDocument,
           unplacedBeats,
-          resolveCharacterName,
           currentBeatId: null,
           scenePovCharacterId: scene.povCharacterId ?? null,
+        };
+        const mentionNames = await visiblePendingBeatNames(
+          pendingSource,
+          allEntries,
+          { projectId: input.projectId, sceneId: scene.id },
+        );
+        const section = buildPendingBeatsSection({
+          ...pendingSource,
+          resolveCharacterName,
+          resolveMentionName: (id) => mentionNames.get(id) ?? null,
         });
         if (section) beatSectionBySceneId.set(scene.id, section);
       }
@@ -1587,10 +1598,12 @@ function createProductionNonSceneSourceDeps(
       );
     },
     getSnippet,
-    buildAggregatedScene:
-      AGENT_RUN_NOTIFY_ENABLED && exposure
-        ? (input) => buildAggregatedScene({ ...input, exposure })
-        : buildAggregatedScene,
+    buildAggregatedScene: (input) =>
+      buildAggregatedScene(
+        AGENT_RUN_NOTIFY_ENABLED && exposure
+          ? { ...input, projectId: request.projectId, exposure }
+          : { ...input, projectId: request.projectId },
+      ),
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
     listContextDetails: listContextDetailsByEntryIds,

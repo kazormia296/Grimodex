@@ -146,10 +146,7 @@ describe("index.ts: the recording ends before Native shuts down, and only there"
   });
 
   it("complete does not end the recording: it starts at once, in parallel, and would end the runs before the renderer's notices", () => {
-    const complete =
-      /complete: \(\) => runIndependentShutdownCleanups\(\[(.*?)\]\),/.exec(
-        INDEX,
-      );
+    const complete = /complete: \{ (.*?) \}, quit: /.exec(INDEX);
     expect(complete?.[1]).toBeDefined();
     expect(complete?.[1]).not.toContain("agentRunRecording");
   });
