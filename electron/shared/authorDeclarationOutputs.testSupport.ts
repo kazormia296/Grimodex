@@ -111,7 +111,7 @@ export async function exerciseSummary(
 export async function exerciseNativeSummary(
   invoke: (command: string, args: { projectId: string }) => Promise<Envelope>,
   projectId: string,
-  setAvailable: (available: boolean) => void,
+  setAvailable: (available: boolean) => void | Promise<void>,
 ) {
   const read = () => invoke(COMMAND, { projectId });
   const success = await read();
@@ -119,7 +119,8 @@ export async function exerciseNativeSummary(
   expect(summaryTraces(JSON.stringify(success), [1543])).toEqual(
     expect.arrayContaining(["undeterminable", "1543"]),
   );
-  setAvailable(false);
+  // 切替の書込みが終わってから読む（書込みが非同期でも、読みとの順序を保つ）。
+  await setAvailable(false);
   try {
     const response = await read();
     for (const word of [
@@ -132,7 +133,7 @@ export async function exerciseNativeSummary(
     }
     expect(response).toStrictEqual(FAILURE);
   } finally {
-    setAvailable(true);
+    await setAvailable(true);
   }
   expect(await read()).toStrictEqual(success);
 }

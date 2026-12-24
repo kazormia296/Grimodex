@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import {
@@ -22,6 +21,7 @@ import {
   type Envelope,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const handlers = vi.hoisted(
   () => new Map<string, (...args: unknown[]) => Promise<Envelope>>(),
@@ -68,22 +68,16 @@ function ok(response: Envelope) {
   return response.value;
 }
 let workspace: string;
-// Native と同じプロセスでは SQLite の接続を開閉しない。
-function writeFromAnotherProcess(sql: string) {
-  execFileSync(
-    process.execPath,
-    [
-      "--no-warnings",
-      "-e",
-      `
-    const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
-    db.exec('PRAGMA busy_timeout=10000');
-    db.exec(require('node:fs').readFileSync(0, 'utf8'));
-    db.close();`,
-      path.join(workspace, "grimodex.db"),
-    ],
-    { input: sql, timeout: 30_000 },
+// Native と同じプロセスでは SQLite の接続を開閉しない。子 process で開いて書き、閉じる。
+async function writeFromAnotherProcess(sql: string) {
+  const db = await openSqliteInChildProcess(
+    path.join(workspace, "grimodex.db"),
   );
+  try {
+    await db.exec(sql);
+  } finally {
+    await db.close();
+  }
 }
 const projectId = "output-project";
 function checkSummary() {
@@ -184,7 +178,7 @@ beforeAll(async () => {
   ) as { path: string; projectId: string };
   workspace = seed.path;
   ok(await invoke("open_workspace", { path: workspace }));
-  writeFromAnotherProcess(`
+  await writeFromAnotherProcess(`
     INSERT INTO projects(id, title, ai_policy) SELECT '${projectId}', 'Output project', ai_policy FROM projects WHERE id='${seed.projectId}';
     INSERT INTO events(id, project_id, title)
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1543)
@@ -214,7 +208,7 @@ it.each([
   async (kind, command) => {
     requests.length = 0;
     if (kind === "edited title") {
-      writeFromAnotherProcess(editedTitleSeed);
+      await writeFromAnotherProcess(editedTitleSeed);
       const success = ok(
         await invoke("author_declaration_summary", { projectId: "project-1" }),
       );
