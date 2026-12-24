@@ -16,15 +16,14 @@
  * IPC（window.grimodex.invoke の fake。T-10 では timelapse の採番器と snapshot の anchor も
  * 同じ fake が持つ）。
  *
- * 範囲：mount するのは EditorPane 単体。SceneEditor など上位の単位は通していない（コードを読んだ範囲では、
- * 上位に editable の変化で focus を戻す処理は無い。useRequestedEditorFocus は store の明示の focus 要求だけ
- * を消費する）。T-10 以外では timelapse の recorder は既定の状態（未 bind）。
+ * 範囲：Ctrl+Enter の試験は ScenesPanel と EditorArea を通し、それ以外は EditorPane 単体。
+ * T-10 以外では timelapse の recorder は既定の状態（未 bind）。
  *
  * 入力は vitest/browser の userEvent.keyboard（CDP の実キー入力）。focus を失えば文字は
  * document.body に飛ぶので、「打った文字が本文に入るか」を実際に確かめられる。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 
@@ -203,6 +202,10 @@ vi.mock(
 import { EditorPane } from "./EditorPane";
 import { loadEditorDocument } from "./document/loadEditorDocument";
 import { ChatInput } from "../chat/components/ChatInput";
+import { EditorArea } from "../layout/EditorArea";
+import { ScenesPanel } from "../tree/ScenesPanel";
+import { useTabStore } from "./tabStore";
+import { useEditorStore } from "./editorStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
@@ -398,6 +401,7 @@ afterEach(async () => {
   // genesis barrier で失敗する）と、遅れた保存が次の試験へ漏れるのを先に断つ。
   discardAllAutoSaves();
   cleanup();
+  useTabStore.setState(useTabStore.getInitialState());
   await nextFrame();
   _resetDocumentSaveCoordinatorForTests();
   _resetRetainedEditorRecoveryDraftsForTests();
@@ -455,20 +459,67 @@ async function typeAndSave(
 const KEY = { kind: "tree", id: SCENE_ID, storage: "database" } as const;
 const isDirty = () => useEditorSessionStore.getState().isDocumentDirty(KEY);
 
+function holdNextLoad() {
+  const load = vi.mocked(loadEditorDocument);
+  const original = load.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const started = vi.fn();
+  load.mockImplementationOnce(async (...args) => {
+    started();
+    await gate;
+    return original(...args);
+  });
+  return { started, release };
+}
+
 describe("場面を開いた時の焦点の受け渡し", () => {
+  it("ツリーで Ctrl+Enter を押し、左の本文が先に焦点を受けても、読み込み後は右の場面に打てる", async () => {
+    const other = { ...SCENE, id: "scene-other", title: "B", sortOrder: "a1" };
+    const scenes = [SCENE, other];
+    useTreeStore.setState({ nodes: scenes, scenes });
+    // B を既存タブにして、ツリーの選択だけでは左の A をプレビューで置き換えない。
+    useTabStore.getState().openPinned(other.id);
+    useTabStore.getState().openPinned(SCENE_ID);
+    const { container } = render(
+      <>
+        <ScenesPanel />
+        <EditorArea />
+      </>,
+    );
+    await waitFor(() =>
+      expect(useEditorStore.getState().editor?.getText()).toBe("start"),
+    );
+    const left = useEditorStore.getState().editor!;
+    act(() => useTreeStore.getState().selectNode(other.id, false));
+    const tree = container.querySelector<HTMLElement>(
+      '[data-droptarget-id="scenes-panel"] div[tabindex="0"]',
+    )!;
+    tree.focus();
+    const { started, release } = holdNextLoad();
+    try {
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      await waitFor(() => expect(started).toHaveBeenCalled());
+      await waitFor(() => expect(document.activeElement).toBe(left.view.dom));
+      expect(useEditorSessionStore.getState().focusRequests[1]).toBe(true);
+    } finally {
+      release();
+    }
+    await waitFor(() =>
+      expect(useEditorStore.getState().rightEditor?.getText()).toBe("other"),
+    );
+    const right = useEditorStore.getState().rightEditor!;
+    await waitFor(() => expect(document.activeElement).toBe(right.view.dom));
+    await userEvent.keyboard("X");
+    expect(right.getText()).toContain("X");
+    expect(left.getText()).toBe("start");
+  });
+
   it("読み込み中にチャットで打ち始めたら、完了後の文字もチャットに入る", async () => {
     const chat = render(<ChatInput onSend={async () => true} />);
     const input = await chat.findByRole("textbox");
-    const load = vi.mocked(loadEditorDocument);
-    const original = load.getMockImplementation()!;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const started = vi.fn();
-    load.mockImplementationOnce(async (...args) => {
-      started();
-      await gate;
-      return original(...args);
-    });
+    expect(input.isContentEditable).toBe(true);
+    const { started, release } = holdNextLoad();
 
     useEditorSessionStore.getState().requestEditorFocus(0);
     const loading = mountPane();

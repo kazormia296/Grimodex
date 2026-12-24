@@ -8,12 +8,17 @@ interface RequestedEditorFocusOptions {
   focus: () => void;
 }
 
-function hasFocusedInput(): boolean {
+function hasFocusedOtherInput(): boolean {
   const active = document.activeElement;
+  // 分割を開くと左の本文に先に焦点が入る。チャットも TipTap なので本文だけを除く。
   return (
     active instanceof HTMLInputElement ||
     active instanceof HTMLTextAreaElement ||
-    (active instanceof HTMLElement && active.isContentEditable)
+    (active instanceof HTMLElement &&
+      active.isContentEditable &&
+      !active.matches(
+        '[data-editor-input-authority="workspace"] [data-editor-pane-body]',
+      ))
   );
 }
 
@@ -40,10 +45,10 @@ export function useRequestedEditorFocus({
       }
       if (focusFrame !== null) cancelAnimationFrame(focusFrame);
       // 別の欄での入力を優先し、要求は残さない。描画までの移動も確認する。
-      if (hasFocusedInput()) return;
+      if (hasFocusedOtherInput()) return;
       focusFrame = requestAnimationFrame(() => {
         focusFrame = null;
-        if (!disposed && !hasFocusedInput()) focus();
+        if (!disposed && !hasFocusedOtherInput()) focus();
       });
     };
 
