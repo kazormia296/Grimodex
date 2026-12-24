@@ -332,6 +332,13 @@ it.each([
       );
     const sent = vi.fn();
     m.write.mockReset().mockImplementation(async (cmd, guard) => {
+      // 本文が描画フレームで反映されてから停止する。
+      await vi.waitFor(
+        () => {
+          expect(useChatStore.getState().messages.at(-1)?.content).toBe("応答");
+        },
+        { timeout: 5000 },
+      );
       useChatStore.getState().stopGeneration();
       if (guard && !guard.allow()) return guard.cancelledValue;
       sent(cmd);
