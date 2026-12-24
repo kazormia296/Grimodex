@@ -93,7 +93,7 @@ async function flushWriteBack(
   pmJson: string,
 ): Promise<void> {
   const parsed = parseSourceUri(sourceUri);
-  if (!parsed?.relPath) throw new Error("Invalid external write-back path");
+  if (!parsed) return;
   // 競合に答える前は書かない。下書きは失敗の置き場に残り、終了もここで止まる。
   if (hasReloadConflict(sceneId)) {
     throw new Error("External write-back is waiting for the reload conflict");

@@ -161,8 +161,10 @@ vi.mock("sonner", () => ({
 }));
 
 const mockCreateRevision = vi.fn().mockResolvedValue(null);
+const mockWriteRevision = vi.fn().mockResolvedValue({ created: true });
 vi.mock("@/features/revision/api", () => ({
   createRevision: (params: unknown) => mockCreateRevision(params),
+  writeRevision: (...args: unknown[]) => mockWriteRevision(...args),
 }));
 const mockGetProjectSetting = vi.fn().mockResolvedValue(null);
 const mockSetProjectSetting = vi.fn().mockResolvedValue(undefined);
@@ -198,7 +200,7 @@ import {
 } from "./writeBack";
 import { pmJsonToMarkdown } from "./markdownBridge";
 import { subscribeExternalDocumentReloads } from "@/lib/externalDocumentReloadRegistry";
-import { forgetDiskContents } from "./diskContentBaseline";
+import { forgetDiskContents, rememberDiskContent } from "./diskContentBaseline";
 import {
   createDocumentSaveSession,
   _resetDocumentSaveCoordinatorForTests,
@@ -2963,4 +2965,192 @@ describe("外部フォルダの照合", () => {
       expect(mockScanMount).toHaveBeenCalledOnce();
     },
   );
+
+  describe("保管中の行と同じパスの file", () => {
+    const previous = JSON.stringify(markdownToPmJson("Before.\n"));
+    const oldUri = buildSourceUri(root.id, "old.md");
+    const versions = () =>
+      mockWriteRevision.mock.calls.map(([, , payload]) => [
+        payload.entityId,
+        payload.content,
+        payload.snapshotType,
+      ]);
+    const callsFor = (mock: typeof mockUpdateNode, id: string) =>
+      mock.mock.calls.filter(([nodeId]) => nodeId === id);
+
+    beforeEach(() => {
+      mockWriteRevision.mockReset().mockResolvedValue({ created: true });
+      mockRegisterMount.mockResolvedValue(scanFiles("a.md", "b.md", "old.md"));
+      mockScanMount.mockResolvedValue(scanFiles("a.md", "b.md", "old.md"));
+      mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
+      mockReadExternalFile.mockResolvedValue("Hello.\n");
+      mockLoadSceneContent.mockImplementation(async (id: string) =>
+        id === "old" ? previous : body,
+      );
+      mockLoadSceneContents.mockResolvedValue(
+        new Map([
+          ["a", body],
+          ["b", body],
+          ["old", previous],
+        ]),
+      );
+    });
+
+    function expectReplaced() {
+      expect(versions()).toEqual([["old", previous, "manual"]]);
+      expect(callsFor(mockUpdateNode, "old")).toContainEqual([
+        "old",
+        expect.objectContaining({ archivedAt: null }),
+      ]);
+      expect(callsFor(mockSaveSceneContent, "old")).toEqual([
+        ["old", expect.objectContaining({ content: body })],
+      ]);
+      expect(mockWriteRevision.mock.invocationCallOrder[0]).toBeLessThan(
+        mockSaveSceneContent.mock.invocationCallOrder[0],
+      );
+      expect(mockCreateNode).not.toHaveBeenCalled();
+    }
+
+    function expectUntouched() {
+      expect(callsFor(mockUpdateNode, "old")).toEqual([]);
+      expect(callsFor(mockSaveSceneContent, "old")).toEqual([]);
+      expect(mockCreateNode).not.toHaveBeenCalled();
+    }
+
+    const notify = async (kind: "added" | "changed") => {
+      useExternalRootStore.setState({ roots: [root] });
+      await handleFileEvent({ kind, rootId: root.id, relPath: "old.md" });
+    };
+
+    it("起動の照合は前の本文を版に残して同じ場面に file の本文を入れる", async () => {
+      await initializeExternalMounts();
+      expectReplaced();
+    });
+
+    it.each(["added", "changed"] as const)(
+      "%s の通知は前の本文を版に残して同じ場面に file の本文を入れる",
+      async (kind) => {
+        rememberDiskContent("old", oldUri, "Hello.\n");
+        await notify(kind);
+        expectReplaced();
+      },
+    );
+
+    it.each(["起動", "added", "changed"] as const)(
+      "版を残せない時は本文も保管も変えない（%s）",
+      async (kind) => {
+        mockWriteRevision.mockRejectedValue(new Error("busy"));
+        if (kind === "起動") await initializeExternalMounts();
+        else await notify(kind);
+        expect(mockWriteRevision).toHaveBeenCalled();
+        expectUntouched();
+      },
+    );
+
+    it("版の書き込みが受け付けられない時は本文も保管も変えない", async () => {
+      mockWriteRevision.mockResolvedValue(undefined);
+      await initializeExternalMounts();
+      expect(mockWriteRevision).toHaveBeenCalled();
+      expectUntouched();
+    });
+
+    it("最新の版が同じ本文の時は整理の対象にならない版を残し直す", async () => {
+      mockWriteRevision.mockResolvedValueOnce({ created: false });
+      await initializeExternalMounts();
+      expect(versions()).toEqual([
+        ["old", previous, "manual"],
+        ["old", body, "auto"],
+        ["old", previous, "manual"],
+      ]);
+      expect(callsFor(mockSaveSceneContent, "old")).toHaveLength(1);
+    });
+  });
+
+  describe("同じパスを表示中と保管中の行が持つ時", () => {
+    const uri = buildSourceUri(root.id, "a.md");
+    const older = { ...scene("a"), id: "a-old", archivedAt };
+
+    beforeEach(() => {
+      useExternalRootStore.setState({ roots: [root] });
+      mockListAllNodes.mockResolvedValue([
+        folder,
+        older,
+        scene("a"),
+        scene("b"),
+      ]);
+      mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
+      mockReadExternalFile.mockResolvedValue("Updated.\n");
+    });
+
+    it("変更の通知は表示中の場面に取り込む", async () => {
+      await handleFileEvent({
+        kind: "changed",
+        rootId: root.id,
+        relPath: "a.md",
+      });
+      expect(mockSaveSceneContent.mock.calls.map(([id]) => id)).toEqual(["a"]);
+    });
+
+    it("削除の通知は表示中の場面を保管する", async () => {
+      vi.useFakeTimers();
+      _resetPendingArchives();
+      mockScanMount.mockResolvedValue(scanFiles("b.md"));
+      mockGetExternalFileMtime.mockRejectedValue(absentPath);
+      mockReadExternalFile.mockRejectedValue(absentPath);
+      await handleFileEvent({
+        kind: "removed",
+        rootId: root.id,
+        relPath: "a.md",
+      });
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(archives()).toEqual(["a"]);
+    });
+
+    it("改名の通知は表示中の場面のパスを変える", async () => {
+      await handleFileEvent({
+        kind: "renamed",
+        rootId: root.id,
+        relPath: "c.md",
+        oldRelPath: "a.md",
+      });
+      expect(mockUpdateNode.mock.calls.map(([id]) => id)).toEqual(["a"]);
+      expect(older.sourceUri).toBe(uri);
+    });
+
+    it("表記が違う時は表示中の場面を先に対応させる", async () => {
+      mockListAllNodes.mockResolvedValue([
+        folder,
+        { ...older, sourceUri: buildSourceUri(root.id, "A.md") },
+        scene("a"),
+      ]);
+      mockRegisterMount.mockResolvedValue(scanFiles("A.md"));
+      await initializeExternalMounts();
+      expect(mockUpdateNode).toHaveBeenCalledWith(
+        "a",
+        expect.objectContaining({
+          sourceUri: buildSourceUri(root.id, "A.md"),
+        }),
+      );
+      expect(mockUpdateNode.mock.calls.map(([id]) => id)).not.toContain(
+        "a-old",
+      );
+      expect(archives()).toEqual([]);
+      expect(mockCreateNode).not.toHaveBeenCalled();
+    });
+  });
+
+  it("本文が違う保管中の場面は表記の違うパスに結ばない", async () => {
+    mockRegisterMount.mockResolvedValue(scanFiles("a.md", "b.md", "OLD.md"));
+    mockLoadSceneContent.mockResolvedValue(
+      JSON.stringify(markdownToPmJson("Before.\n")),
+    );
+    await initializeExternalMounts();
+    expect(mockUpdateNode.mock.calls.map(([id]) => id)).not.toContain("old");
+    expect(mockCreateNode).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceUri: buildSourceUri(root.id, "OLD.md"),
+      }),
+      expect.anything(),
+    );
+  });
 });

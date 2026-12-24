@@ -62,7 +62,7 @@ import {
   hasPendingWriteBack,
   scheduleWriteBack,
 } from "./writeBack";
-import { createRevision } from "@/features/revision/api";
+import { createRevision, writeRevision } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   beginDiskScan,
@@ -1032,54 +1032,67 @@ async function confirmedAbsent(
 }
 
 // 完全一致を先に確保し、表記をそろえて一対一になるパスだけを本文比較より先に結ぶ。
+// 表示中の行を先に対応させ、残るパスに保管中の行を canBindArchived の時だけ結ぶ。
 async function reconcilePathSpellings(
   rootId: string,
   nodes: Awaited<ReturnType<typeof listAllNodes>>,
   nodeType: "scene" | "folder",
   paths: ReadonlySet<string>,
   isCurrent: MountAuthorityGuard,
+  canBindArchived: (
+    nodeId: string,
+    path: string,
+  ) => Promise<boolean> = async () => true,
 ): Promise<void> {
   const prefix = rootPrefix(rootId);
   const keyOf = (path: string) => path.normalize("NFC").toLowerCase();
-  const exact = new Set([".mount"]);
-  const candidates = new Map<string, number | null>();
-  for (const [index, node] of nodes.entries()) {
-    if (node.nodeType !== nodeType || !node.sourceUri?.startsWith(prefix))
-      continue;
-    const path = node.sourceUri.slice(prefix.length);
-    if (path === ".mount") continue;
-    if (paths.has(path)) {
-      exact.add(path);
-      continue;
+  const taken = new Set([".mount"]);
+  for (const archived of [false, true]) {
+    const candidates = new Map<string, number | null>();
+    for (const [index, node] of nodes.entries()) {
+      if (
+        node.nodeType !== nodeType ||
+        Boolean(node.archivedAt) !== archived ||
+        !node.sourceUri?.startsWith(prefix)
+      )
+        continue;
+      const path = node.sourceUri.slice(prefix.length);
+      if (path === ".mount") continue;
+      if (paths.has(path)) {
+        taken.add(path);
+        continue;
+      }
+      const key = keyOf(path);
+      candidates.set(key, candidates.has(key) ? null : index);
     }
-    const key = keyOf(path);
-    candidates.set(key, candidates.has(key) ? null : index);
-  }
-  if (!candidates.size) return;
-  const matches = new Map<number, string | null>();
-  for (const path of paths) {
-    if (exact.has(path)) continue;
-    const index = candidates.get(keyOf(path));
-    if (index == null) continue;
-    matches.set(index, matches.has(index) ? null : path);
-  }
-  for (const [index, path] of matches) {
-    if (!path) continue;
-    const node = nodes[index];
-    const name = basename(path);
-    const patch = {
-      sourceUri: buildSourceUri(rootId, path),
-      ...(nodeType === "scene"
-        ? {
-            title: titleFromFilename(name),
-            sortOrder: sortOrderForFilename(path),
-          }
-        : { title: name }),
-    };
-    assertMountAuthorityCurrent(isCurrent);
-    await updateNode(node.id, patch);
-    assertMountAuthorityCurrent(isCurrent);
-    nodes[index] = { ...node, ...patch };
+    if (!candidates.size) continue;
+    const matches = new Map<number, string | null>();
+    for (const path of paths) {
+      if (taken.has(path)) continue;
+      const index = candidates.get(keyOf(path));
+      if (index == null) continue;
+      matches.set(index, matches.has(index) ? null : path);
+    }
+    for (const [index, path] of matches) {
+      if (!path) continue;
+      const node = nodes[index];
+      if (archived && !(await canBindArchived(node.id, path))) continue;
+      const name = basename(path);
+      const patch = {
+        sourceUri: buildSourceUri(rootId, path),
+        ...(nodeType === "scene"
+          ? {
+              title: titleFromFilename(name),
+              sortOrder: sortOrderForFilename(path),
+            }
+          : { title: name }),
+      };
+      assertMountAuthorityCurrent(isCurrent);
+      await updateNode(node.id, patch);
+      assertMountAuthorityCurrent(isCurrent);
+      nodes[index] = { ...node, ...patch };
+      taken.add(path);
+    }
   }
 }
 
@@ -1127,6 +1140,12 @@ async function reconcileRoot(
     "scene",
     diskPaths,
     isCurrent,
+    async (nodeId, path) => {
+      const content = await loadSceneContent(nodeId);
+      assertMountAuthorityCurrent(isCurrent);
+      const file = scan.files.find((candidate) => candidate.relPath === path);
+      return file !== undefined && isSameBody(content, file.content);
+    },
   );
   assertMountAuthorityCurrent(isCurrent);
   const dbByUri = await buildDbByUriMap(
@@ -1254,13 +1273,17 @@ async function reconcileRoot(
       mountFolder.id,
       folderIds,
     );
+    let replaceBody = false;
     if (existing?.archivedAt) {
-      assertMountAuthorityCurrent(isCurrent);
-      await updateNode(existing.id, {
-        archivedAt: null,
-        sourceMtime: file.mtime,
-      });
-      assertMountAuthorityCurrent(isCurrent);
+      const outcome = await unarchiveSceneForFile(
+        existing.id,
+        file,
+        projectId,
+        isCurrent,
+        existingFileContents.get(existing.id),
+      );
+      if (outcome === "kept") continue;
+      replaceBody = outcome === "replaced";
     }
     if (existing) {
       if (existing.parentId !== parentId) {
@@ -1278,6 +1301,7 @@ async function reconcileRoot(
         projectId,
         isCurrent,
         existingFileContents.get(existing.id),
+        replaceBody,
       );
     } else {
       await upsertSceneFromFile(
@@ -1427,20 +1451,28 @@ async function upsertSceneFromFile(
 ): Promise<void> {
   assertMountAuthorityCurrent(isCurrent);
   const uri = buildSourceUri(root.id, file.relPath);
-  const existing = (await listAllNodes(projectId)).find(
-    (n) => n.sourceUri === uri,
-  );
-  assertMountAuthorityCurrent(isCurrent);
+  const existing = await findNodeByUri(uri, projectId, isCurrent);
   if (existing) {
+    let replaceBody = false;
     if (existing.archivedAt) {
-      assertMountAuthorityCurrent(isCurrent);
-      await updateNode(existing.id, {
-        archivedAt: null,
-        sourceMtime: file.mtime,
-      });
-      assertMountAuthorityCurrent(isCurrent);
+      const outcome = await unarchiveSceneForFile(
+        existing.id,
+        file,
+        projectId,
+        isCurrent,
+      );
+      if (outcome === "kept") return;
+      replaceBody = outcome === "replaced";
     }
-    await syncFileCache(existing.id, uri, file, projectId, isCurrent);
+    await syncFileCache(
+      existing.id,
+      uri,
+      file,
+      projectId,
+      isCurrent,
+      undefined,
+      replaceBody,
+    );
     return;
   }
 
@@ -1550,6 +1582,65 @@ function importUnlessLocalDraft(
   );
 }
 
+/**
+ * 本文を版の履歴に、自動の整理の対象にならない "manual" の版として残す。最新の版が
+ * 同じ本文の時は版が増えないので、取り込む本文の版を挟んでから残す。
+ */
+async function keepArchivedBody(
+  nodeId: string,
+  body: string,
+  incoming: string,
+  projectId: string,
+): Promise<boolean> {
+  const scope = captureWorkspaceWriteScope(projectId);
+  const save = (content: string, snapshotType: "auto" | "manual") =>
+    writeRevision(scope, "revision_create", {
+      entityType: "scene",
+      entityId: nodeId,
+      content,
+      snapshotType,
+    });
+  try {
+    const first = await save(body, "manual");
+    if (!first) return false;
+    if (first.created) return true;
+    if (!(await save(incoming, "auto"))) return false;
+    return (await save(body, "manual"))?.created === true;
+  } catch (error) {
+    debugLog.warn("ExternalMount", "revision failed", errorDetail(error));
+    return false;
+  }
+}
+
+/**
+ * 保管中の場面を、同じパスの file に合わせて表示中にする。本文が違う時は、先に
+ * 保管していた本文を版の履歴に残す。"kept" は場面を何も変えていない。
+ */
+async function unarchiveSceneForFile(
+  nodeId: string,
+  file: ScannedFile,
+  projectId: string,
+  isCurrent: MountAuthorityGuard,
+  knownPersistedContent?: string,
+): Promise<"same" | "replaced" | "kept"> {
+  assertMountAuthorityCurrent(isCurrent);
+  const persisted = knownPersistedContent ?? (await loadSceneContent(nodeId));
+  assertMountAuthorityCurrent(isCurrent);
+  const differs = !isSameBody(persisted, file.content);
+  if (differs) {
+    if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return "kept";
+    if (persisted !== "{}") {
+      const incoming = JSON.stringify(markdownToPmJson(file.content));
+      if (!(await keepArchivedBody(nodeId, persisted, incoming, projectId)))
+        return "kept";
+      assertMountAuthorityCurrent(isCurrent);
+    }
+  }
+  await updateNode(nodeId, { archivedAt: null, sourceMtime: file.mtime });
+  assertMountAuthorityCurrent(isCurrent);
+  return differs ? "replaced" : "same";
+}
+
 async function syncFileCache(
   nodeId: string,
   uri: string,
@@ -1557,10 +1648,12 @@ async function syncFileCache(
   projectId: string,
   isCurrent: MountAuthorityGuard = () => true,
   knownPersistedContent?: string,
+  replaceBody = false,
 ): Promise<void> {
   // 前に取り込んだか書いた内容のままの時と、競合に答える前は、DB に何も書かない。
+  // 保管中の本文と違う file は、前の内容のままでも取り込む。
   if (hasReloadConflict(nodeId)) return;
-  if (isKnownDiskContent(nodeId, uri, file.content)) return;
+  if (!replaceBody && isKnownDiskContent(nodeId, uri, file.content)) return;
   assertMountAuthorityCurrent(isCurrent);
   const persistedContent =
     knownPersistedContent ?? (await loadSceneContent(nodeId));
@@ -1848,15 +1941,18 @@ async function handleFileEventImpl(
   try {
     switch (event.kind) {
       case "changed":
-        await handleFileChanged(
-          root,
-          event.relPath,
-          authority.projectId,
-          authority.isCurrent,
-          authority.workspaceOpenRevision,
-          isQuiescenceMutationPermitted,
+        return (
+          (await handleFileChanged(
+            root,
+            event.relPath,
+            authority.projectId,
+            authority.isCurrent,
+            authority.workspaceOpenRevision,
+            isQuiescenceMutationPermitted,
+            markRootWide,
+            markFailurePath,
+          )) ?? { kind: "paths", keys: eventPathKeys(event) }
         );
-        return { kind: "paths", keys: eventPathKeys(event) };
       case "added":
         return await handleFileAdded(
           root,
@@ -1905,12 +2001,27 @@ async function handleFileChanged(
   isCurrent: MountAuthorityGuard,
   workspaceOpenRevision?: number,
   isQuiescenceMutationPermitted: () => boolean = () => false,
-): Promise<void> {
+  markRootWide: () => void = () => {},
+  markFailurePath: (relPath: string) => void = () => {},
+): Promise<FileEventReconciliation | void> {
   assertMountAuthorityCurrent(isCurrent);
   cancelPendingArchive(root.id, relPath);
   const uri = buildSourceUri(root.id, relPath);
   const node = await findNodeByUri(uri, projectId, isCurrent);
   if (!node) return;
+  // 保管中の行しか無いパスは、追加の通知と同じく照合で扱う。
+  if (node.archivedAt) {
+    return await handleFileAdded(
+      root,
+      relPath,
+      projectId,
+      isCurrent,
+      workspaceOpenRevision,
+      markRootWide,
+      markFailurePath,
+      false,
+    );
+  }
 
   const content = await mountApi.readExternalFile(root.id, relPath);
   assertMountAuthorityCurrent(isCurrent);
@@ -2207,7 +2318,7 @@ async function handleFileRemoved(
         if (!isCurrent() || batch.held) return false;
         const nodes = await listAllNodes(projectId);
         assertMountAuthorityCurrent(isCurrent);
-        const still = nodes.find((n) => n.sourceUri === capturedUri);
+        const still = pickBySourceUri(nodes, capturedUri);
         if (!still || still.archivedAt) return true;
         const scan = await mountApi.scanMount(root.id);
         assertMountAuthorityCurrent(isCurrent);
@@ -2284,7 +2395,7 @@ async function handleFileRenamed(
   assertMountAuthorityCurrent(isCurrent);
   const nodes = await listAllNodes(projectId);
   assertMountAuthorityCurrent(isCurrent);
-  const node = nodes.find((candidate) => candidate.sourceUri === oldUri);
+  const node = pickBySourceUri(nodes, oldUri);
   if (!node) {
     return await handleFileAdded(
       root,
@@ -2349,6 +2460,17 @@ async function handleFileRenamed(
   };
 }
 
+/** 同じ sourceUri の行が複数ある時は表示中を選び、無い時だけ保管中を選ぶ。 */
+function pickBySourceUri(
+  nodes: Awaited<ReturnType<typeof listAllNodes>>,
+  uri: string,
+) {
+  return (
+    nodes.find((n) => n.sourceUri === uri && !n.archivedAt) ??
+    nodes.find((n) => n.sourceUri === uri)
+  );
+}
+
 async function findNodeByUri(
   uri: string,
   projectId = getCurrentProjectId(),
@@ -2357,7 +2479,7 @@ async function findNodeByUri(
   assertMountAuthorityCurrent(isCurrent);
   const nodes = await listAllNodes(projectId);
   assertMountAuthorityCurrent(isCurrent);
-  return nodes.find((n) => n.sourceUri === uri);
+  return pickBySourceUri(nodes, uri);
 }
 
 /** @internal Exported for unit tests. */

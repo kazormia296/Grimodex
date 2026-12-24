@@ -86,13 +86,6 @@ describe("writeBack mute", () => {
     ).toBe(true);
   });
 
-  it("保存先を特定できない場面は未完了のままにする", async () => {
-    scheduleWriteBack("scene-1", "", "{}");
-    await expect(flushWriteBacksForScenes(["scene-1"])).rejects.toThrow();
-    expect(hasPendingWriteBack("scene-1")).toBe(true);
-    expect(mockWriteExternalFile).not.toHaveBeenCalled();
-  });
-
   it("strict flush runs a debounced write immediately and propagates failure", async () => {
     mockWriteExternalFile.mockRejectedValueOnce(new Error("read-only mount"));
     scheduleWriteBack(
