@@ -1325,8 +1325,10 @@ it.each([
   [true, "応答", "update_event", true],
   [true, "", "update_event", true],
   [false, "応答", "update_event", true],
-  [false, "", "update_event", false],
+  [false, "", "update_event", true],
   [false, "", "create_codex_entry", true],
+  [false, "", "search_codex", false],
+  [false, "", "run_app_command", false],
   [false, "応答", "run_app_command", true],
 ] as const)(
   "再開後の新しい応答で作者停止（batch=%s、本文=%s、%s）",
@@ -1377,7 +1379,9 @@ it.each([
     const loop = await vi.mocked(runAgentLoop).mock.results.at(-1)!.value;
     expect(loop.stoppedReason).toBe("aborted");
     const expected =
-      name === "run_app_command" ? [] : [{ name, resultSummary: "成功" }];
+      name === "update_event" || name === "create_codex_entry"
+        ? [{ name, resultSummary: "成功" }]
+        : [];
     expect(loop.toolCallRecords).toMatchObject(expected);
     if (save) {
       expect(storedReply().content).toBe(text);
