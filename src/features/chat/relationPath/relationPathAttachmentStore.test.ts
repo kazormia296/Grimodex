@@ -41,7 +41,7 @@ it("後に選んだ一本だけを保持し、前の準備の終了・拒否・�
   });
 });
 
-it("文に入れた回の受付でだけ空にし、再送の知らせは受付済みの道だけに出す", () => {
+it("再送で外した道は受付時にだけ知らせ、次の再試行に引き継がない", () => {
   const token = state().begin(first.id)!;
   state().accept(token);
   expect(state().attachment).toEqual(first);
@@ -56,6 +56,7 @@ it("文に入れた回の受付でだけ空にし、再送の知らせは受付�
   expect(state().notices).toEqual([]);
   state().accept(retry);
   expect(state().notices).toEqual([14]);
+  expect(state().begin(first.id, true)).toBeUndefined();
   state().offer(second);
   state().reject(retry, "unavailable", true);
   expect(state().notices).toEqual([]);

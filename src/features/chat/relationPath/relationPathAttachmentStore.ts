@@ -116,7 +116,11 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
       }),
     remove: (id) => {
       const state = get();
-      if (selectNextRelationPathAttachment(state)?.id !== id) return;
+      if (
+        state.preparingId === id ||
+        (state.attachment?.id ?? state.acceptedId) !== id
+      )
+        return;
       set(
         state.preparingId
           ? { attachment: null, target: null, notices: [] }
@@ -168,16 +172,20 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     },
     accept: (token) => {
       if (!matches(token)) return;
-      const { attachment, acceptedId, outcome, preparingId: id } = get();
+      const { attachment, outcome, preparingId: id } = get();
       if (attachment?.id === id && outcome === "included")
         set({ attachment: null, acceptedId: id });
-      else if (acceptedId === id && outcome === "resendDropped")
-        set({ notices: noticesByOutcome.resendDropped });
+      else if (outcome === "resendDropped")
+        set({
+          attachment: null,
+          acceptedId: null,
+          notices: noticesByOutcome.resendDropped,
+        });
     },
     reject: (token, reason, resend) => {
       if (!matches(token)) return;
       const { attachment } = get();
-      if (resend) finish(token, { outcome: null, notices: [10] });
+      if (resend) finish(token, { outcome: null, notices: [10, 11] });
       else if (typeof reason !== "string" && attachment) {
         const { shownText, shownDecisions } = reason;
         set({

@@ -1807,12 +1807,9 @@ async function prepareWithRelationPath(
       openRevision: target.workspaceOpenRevision,
     });
   // 未定で始めた送信は、自分で作成した会話だけを使える。
-  const { createdSessionId, preparedId, acceptedId, token } =
-    input.pathSend ?? {};
+  const { createdSessionId, preparedId, token } = input.pathSend ?? {};
   const bound =
-    target.sessionId === null &&
-    createdSessionId &&
-    (resend ? acceptedId : preparedId) === id
+    target.sessionId === null && createdSessionId && preparedId === id
       ? { ...target, sessionId: createdSessionId }
       : target;
   if (
@@ -1920,13 +1917,12 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
   prepare(input, snapshot) {
     const captured = resolveCapturedSnapshot(input, snapshot);
     if (input.purpose === "send" && input.relationPath) {
-      const { id, resend } = input.relationPath;
-      const { token, preparedId, acceptedId } = input.pathSend ?? {};
+      const { token, preparedId } = input.pathSend ?? {};
       const state = useRelationPathAttachmentStore.getState();
-      const acceptedRetry = resend && acceptedId === id;
+      // 受付済みでも、待機中に外した道や入れ替えた道には今回の印がない。
       if (
-        preparedId !== id ||
-        (!acceptedRetry && token !== state.preparationToken)
+        preparedId !== input.relationPath.id ||
+        token !== state.preparationToken
       )
         return prepareCaptured(input, captured);
       const web = captured.kind === "public-web";

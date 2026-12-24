@@ -884,36 +884,39 @@ describe("最初の送信に採択された Codex の露出", () => {
       expect(second).toHaveProperty("acceptedId", path.id);
       expect(attachments.getState().attachment).toBeNull();
     });
-    it("未定の会話の道は受付済みの同じ送信の再送でだけ作成先に引き継ぐ", async () => {
-      const state = attachments.getState();
-      const initial = {};
-      const send = chatContextPreparationComposition.beginRelationPathSend!(
-        path.id,
-        initial,
-      )!;
-      send.bindCreatedSession("created", target);
-      await prepare({ ...args, pathSend: initial, sessionId: "created" });
-      const retry = {
-        ...args,
-        pathSend: initial,
-        relationPath: { ...path, resend: true },
-      };
-      await expect(prepare({ ...retry, sessionId: "created" })).rejects.toThrow(
-        RelationPathSendError,
-      );
-      send.accept();
-      send.finish();
-      await expect(prepare({ ...retry, sessionId: "other" })).rejects.toThrow(
-        RelationPathSendError,
-      );
-      await prepare({ ...retry, sessionId: "created" });
-      state.offer(path);
-      begin(path.id);
-      await expect(prepare({ ...args, sessionId: "created" })).rejects.toThrow(
-        RelationPathSendError,
-      );
-      expect(check()).toHaveBeenCalledTimes(2);
-    });
+    it.each([false, true])(
+      "未定の道は同じ送信の新しい準備の印でだけ作成先に再送する（受付済み %s）",
+      async (accepted) => {
+        const beginSend =
+          chatContextPreparationComposition.beginRelationPathSend!;
+        const initial = {};
+        const send = beginSend(path.id, initial)!;
+        send.bindCreatedSession("created", target);
+        await prepare({ ...args, pathSend: initial, sessionId: "created" });
+        if (accepted) send.accept();
+        send.finish();
+        const retry = {
+          ...args,
+          pathSend: { ...initial },
+          relationPath: { ...path, resend: true },
+          sessionId: "created",
+        };
+        const stale = await prepare(retry);
+        expect(stale.prompt).not.toContain(path.shownText);
+        const next = beginSend(path.id, retry.pathSend)!;
+        await expect(prepare({ ...retry, sessionId: "other" })).rejects.toThrow(
+          RelationPathSendError,
+        );
+        expect((await prepare(retry)).prompt).toContain(path.shownText);
+        next.finish();
+        attachments.getState().offer(path);
+        begin(path.id);
+        await expect(
+          prepare({ ...args, sessionId: "created" }),
+        ).rejects.toThrow(RelationPathSendError);
+        expect(check()).toHaveBeenCalledTimes(2);
+      },
+    );
     it("再送で道を載せない時は、確認の後の時点で文脈を作り直し、確認の間に AI から外れた項目を含めない", async () => {
       const row = codex("late", "晩の航海士", { contextMode: "always" });
       m.entries.mockResolvedValue([row]);
