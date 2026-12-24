@@ -2281,7 +2281,7 @@ async function prepareCodexResume(
     exposeEntry?: boolean;
     definition?: "対象" | "別の型" | "除外済み";
     otherRead?: "後の応答" | "並列";
-    deletion?: "記録なし" | "公開" | "再削除";
+    deletion?: "記録なし" | "公開" | "公開（Native 時刻）" | "再削除";
   } = {},
 ) {
   const sceneId = read ? "read-scene" : null;
@@ -2520,6 +2520,8 @@ async function prepareCodexResume(
     if (definition === "除外済み") await changeDefinition(f, "除外");
   }
   if (deletion === "再削除") await deleteAgain(f, "非公開");
+  else if (deletion === "公開（Native 時刻）")
+    await deleteEntry(f, "always", true, 1, null);
   else if (deletion) await deleteEntry(f, "always", deletion === "公開");
   return { f, tools, research, second };
 }
@@ -2972,7 +2974,7 @@ async function deleteEntry(
   mode: "hidden" | "always",
   record: boolean,
   baseVersion = 1,
-  deletedAt = new Date(Date.now() + 60_000).toISOString(),
+  deletedAt: string | null = new Date(Date.now() + 60_000).toISOString(),
   requestId = "delete",
 ) {
   if (mode === "hidden") await hideEntry(f, entryId);
@@ -2990,7 +2992,7 @@ async function deleteEntry(
       previewText: "項目",
       charCount: 2,
       isInteresting: false,
-      deletedAt,
+      ...(deletedAt === null ? {} : { deletedAt }),
       payload: JSON.stringify({ originalId: entryId, contextMode: mode }),
     });
 }
@@ -3192,6 +3194,22 @@ it("注入の送信前照合：claim 後の公開記録のある削除は送ら�
     status: "interrupted",
     not_resumable_reason: null,
   });
+});
+
+it("注入の項目を Native が付けた削除時刻の公開記録で再開して送れる", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+    deletion: "公開（Native 時刻）",
+  });
+  const [row] = await fixtureSql<{ deleted_at: string }[]>(f.file, {
+    sql: `SELECT deleted_at FROM trash_items
+          WHERE project_id = ? AND json_extract(payload, '$.originalId') = ?`,
+    params: [f.scope.projectId, entryId],
+    mode: "get",
+  });
+  expect(row).toMatchObject({ deleted_at: expect.stringMatching(/\S/) });
+  await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+  expect(send).toHaveBeenCalledOnce();
 });
 
 it("B5 応答前の注入は記録なしで削除しても組み直して送れる", async () => {
