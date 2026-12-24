@@ -4592,7 +4592,8 @@ describe("useChatStore", () => {
     );
 
     it("会話の紐づけを復元しても生成中の返事を保存する", async () => {
-      const { reloadRestoredChatLinks } = await import("./chatStore");
+      const { reloadRestoredChatLinks } =
+        await import("@/application/composition/restoredLinkListsComposition");
       useProjectStore.setState({ currentProjectId: session1.projectId });
       useChatStore.setState({
         chatScope: "project",

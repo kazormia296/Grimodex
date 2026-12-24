@@ -5,7 +5,6 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import * as chatApi from "./chatApi";
-import { resolveScopeSessionKey } from "./chatScope";
 import { resolveRolePathConfig } from "./modelRouting";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -390,23 +389,6 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
     }
   },
 }));
-
-export async function reloadRestoredChatLinks(
-  projectId: string,
-): Promise<void> {
-  const chat = useChatStore.getState();
-  if ((chat.activeProjectId ?? getCurrentProjectId()) !== projectId) return;
-  useChatStore.setState({ pinsVersion: chat.pinsVersion + 1 });
-  // 生成中の会話は useChatSessionLifecycle が返事の保存後に読み直す。
-  if (chat.isStreaming) return;
-  const { nodeId, codexAnchorId, snippetAnchorId } = resolveScopeSessionKey(
-    chat.chatScope,
-    chat.activeSceneId,
-    chat.scopeAnchorId,
-  );
-  if (nodeId === undefined && !codexAnchorId && !snippetAnchorId) return;
-  await chat.loadSessions(nodeId, codexAnchorId, snippetAnchorId);
-}
 
 installChatNavigationBlockers({
   getState: useChatStore.getState,

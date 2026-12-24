@@ -4,6 +4,21 @@ import { getCurrentProjectId } from "@/application/project/currentProjectAuthori
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
 
+/** 復元の確定後に、紐づけを表示している一覧を読み直す。 */
+export type RestoredLinkListsReloader = (
+  projectId: string,
+  isCurrent: () => boolean,
+) => Promise<void>;
+
+// 一覧の store は知らせの呼び手でもあるので、読み手は composition から登録する。
+let reloadLists: RestoredLinkListsReloader | null = null;
+
+export function registerRestoredLinkListsReloader(
+  next: RestoredLinkListsReloader,
+): void {
+  reloadLists = next;
+}
+
 export function skippedLinkMessage(
   skipped: readonly { kind: string; reason: string; count: number }[],
 ): string {
@@ -46,31 +61,9 @@ export async function afterLinkRestore(
 export async function reloadRestoredLinks(projectId: string): Promise<void> {
   const isCurrent = () => getCurrentProjectId() === projectId;
   if (!isCurrent()) return;
-  // 履歴を持つストアからも呼ぶので、復元の確定後に一覧の読み手を取得する。
   try {
-    const [chat, history, chronicle, foreshadow, pins, tree] =
-      await Promise.all([
-        import("@/features/chat/chatStore"),
-        import("@/features/chat/chatHistoryStore"),
-        import("@/features/chronicle/chronicleStore"),
-        import("@/features/foreshadow/foreshadowStore"),
-        import("@/features/codex/sceneCodexPinsStore"),
-        import("@/features/tree/treeStore"),
-      ]);
-    if (!isCurrent()) return;
-    chronicle.useChronicleStore.getState().bumpRevision();
-    const chatHistory = history.useChatHistoryStore.getState();
-    await Promise.all([
-      chat.reloadRestoredChatLinks(projectId),
-      chatHistory.isLoading
-        ? chatHistory.loadSessions(projectId).then(() => {
-            if (isCurrent()) return chatHistory.loadSessions(projectId);
-          })
-        : chatHistory.loadSessions(projectId),
-      foreshadow.reloadForeshadowsAfterCommit(projectId, isCurrent),
-      pins.useSceneCodexPinsStore.getState().loadAllForProject(projectId),
-      tree.useTreeStore.getState().loadPinnedCodexIds(),
-    ]);
+    if (!reloadLists) throw new Error("一覧の読み手が未登録です");
+    await reloadLists(projectId, isCurrent);
   } catch (error) {
     debugLog.warn("TrashBin", "復元後の一覧の読み込み", errorDetail(error));
   }
