@@ -1,23 +1,18 @@
 import { useChatStore } from "@/features/chat/chatStore";
-import {
-  entryExclusionGeneration,
-  isEntryExclusionPending,
-  isEntryUnverified,
-} from "@/features/codex/entryExclusion";
 import { listCodexEntriesForContextByIds } from "@/features/codex/api";
 import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { listPhasesByEntryIds } from "@/features/codex/phaseApi";
-import { capturePhaseExclusionCheck } from "@/features/codex/phaseExclusion";
 import type {
   SceneTimeIndex,
   TemporalAnchor,
 } from "@/features/codex/phaseResolver";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
 import {
-  hasUnverifiedPhaseList,
-  usePhaseStore,
-} from "@/features/codex/phaseStore";
-import { isPhaseExclusionPending } from "@/features/codex/phaseExclusion";
+  nonSceneTemporalAnchor,
+  scopeForInput,
+} from "../context/sources/nonSceneContextSource";
 import { resolveCodexContextRows } from "../context/sources/codexContextIndex";
 
 export function resolveRelationPathTemporalInput(): {
@@ -27,16 +22,18 @@ export function resolveRelationPathTemporalInput(): {
     resolutionMode: unknown;
   };
 } {
-  const { chatScope, activeSceneId, threadFocusOverride } =
+  const { chatScope, activeSceneId, threadFocusOverride, scopeAnchorId } =
     useChatStore.getState();
   const phaseState = usePhaseStore.getState();
   return {
-    anchor:
-      chatScope === "codex" && !threadFocusOverride
-        ? { kind: "latest" }
-        : activeSceneId
-          ? { kind: "scene", sceneId: activeSceneId }
-          : { kind: "base" },
+    anchor: nonSceneTemporalAnchor({
+      scope: scopeForInput({
+        threadFocus: threadFocusOverride,
+        chatScope,
+        scopeAnchorId,
+      }),
+      activeSceneId,
+    }),
     temporalResolution: {
       sceneTimeIndex: phaseState.sceneTimeIndex,
       resolutionMode: readAiPhaseModeValue(phaseState),
@@ -51,19 +48,9 @@ export async function resolveHiddenEntryIds(
   if (entryIds.length === 0) return new Set();
   const { anchor, temporalResolution } = resolveRelationPathTemporalInput();
   const { projectEpoch } = usePhaseStore.getState();
-  const phaseUnsettled = capturePhaseExclusionCheck();
-  const generations = entryIds.map(entryExclusionGeneration);
+  const exclusionWatch = createEntryExclusionWatch(entryIds);
   const assertSettled = (phaseIds: readonly string[] = []) => {
-    if (
-      hasUnverifiedPhaseList(entryIds) ||
-      entryIds.some(
-        (id, index) =>
-          isEntryExclusionPending(id) ||
-          isEntryUnverified(id) ||
-          generations[index] !== entryExclusionGeneration(id),
-      ) ||
-      phaseIds.some((id) => phaseUnsettled(id) || isPhaseExclusionPending(id))
-    )
+    if (exclusionWatch.unsettled(phaseIds) || exclusionWatch.changed())
       throw new Error("Codex exclusion changed during relation path read");
   };
   assertSettled();

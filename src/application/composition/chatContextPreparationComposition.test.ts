@@ -7,7 +7,11 @@ import { useRelationPathAttachmentStore as attachments } from "@/features/chat/r
 import { RelationPathSendError } from "@/features/chat/relationPath/relationPathSendError";
 import * as inserter from "@/features/chat/relationPath/insertRelationPathBlock";
 import { relationPathBlock } from "@/features/chat/relationPath/insertRelationPathBlock";
-import { beginEntryExclusion } from "@/features/codex/entryExclusion";
+import {
+  beginEntryExclusion,
+  clearEntryUnverified,
+  markEntryUnverified,
+} from "@/features/codex/entryExclusion";
 import {
   beginPhaseExclusion,
   clearPhaseUnverified,
@@ -996,6 +1000,17 @@ describe("最初の送信に採択された Codex の露出", () => {
         }
       },
     );
+    it("再確認が戻っても項目の除外が未確認なら送らない", async () => {
+      const entryId = path.entryIds[0];
+      markEntryUnverified(entryId);
+      try {
+        await expect(
+          prepare({ ...args, relationPath: { ...path, resend: true } }),
+        ).rejects.toThrow(RelationPathSendError);
+      } finally {
+        clearEntryUnverified(entryId);
+      }
+    });
     it("再確認が戻っても項目の除外を保存中なら送らない", async () => {
       let finish: (() => void) | undefined;
       check().mockImplementationOnce(async () => {

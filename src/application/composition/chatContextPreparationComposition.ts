@@ -58,6 +58,7 @@ import {
 import {
   createNonSceneContextSourceDeps,
   nonSceneTemporalAnchor,
+  scopeForInput,
   type NonSceneContextSourceDeps,
 } from "@/features/chat/context/sources/nonSceneContextSource";
 import type { ChatContextPlan } from "@/features/chat/context/types";
@@ -93,11 +94,8 @@ import {
   canExposeResolvedCodexIdentity,
   isCodexContextModeHiddenFromAi,
 } from "@/features/codex/context/codexVisibilityPolicy";
-import {
-  hasUnverifiedPhaseList,
-  usePhaseStore,
-} from "@/features/codex/phaseStore";
-import { capturePhaseExclusionCheck } from "@/features/codex/phaseExclusion";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
 import {
   computeGlobalSceneOrder,
   type SceneTimeIndex,
@@ -150,11 +148,6 @@ import {
 import { listNodeLabels } from "@/features/labels/labelApi";
 import { getAgentControlPrompts } from "@/prompts/index";
 import { checkRelationPathForChat } from "@/features/chat/relationPath/checkRelationPathForChat";
-import {
-  entryExclusionGeneration,
-  isEntryExclusionPending,
-  isEntryUnverified,
-} from "@/features/codex/entryExclusion";
 import {
   insertRelationPathBlock,
   relationPathBlock,
@@ -503,32 +496,6 @@ async function preparePublicWebContext(
     chapterOutlines: [],
     authority,
   };
-}
-
-function scopeForInput(
-  input: Pick<
-    ChatContextPreparationSnapshotInput,
-    "threadFocus" | "chatScope" | "scopeAnchorId"
-  >,
-): Exclude<ContextScopeTarget, { kind: "scene" }> {
-  if (input.threadFocus) {
-    return {
-      kind: "thread",
-      threadId: input.threadFocus.threadId,
-      title: input.threadFocus.title,
-    };
-  }
-  if (input.chatScope === "folder" && input.scopeAnchorId) {
-    return { kind: "folder", folderId: input.scopeAnchorId };
-  }
-  if (input.chatScope === "project") return { kind: "project" };
-  if (input.chatScope === "codex" && input.scopeAnchorId) {
-    return { kind: "codex", entryId: input.scopeAnchorId };
-  }
-  if (input.chatScope === "snippet" && input.scopeAnchorId) {
-    return { kind: "snippet", snippetId: input.scopeAnchorId };
-  }
-  return { kind: "global" };
 }
 
 function preparedSceneResult(
@@ -1795,31 +1762,9 @@ async function prepareWithRelationPath(
   const path = input.relationPath!;
   const { id, target, resend } = path;
   const block = relationPathBlock(path.shownText);
-  const phaseUnsettled = capturePhaseExclusionCheck();
-  const phaseIds = new Set(
-    path.entryIds.flatMap((entryId) =>
-      (usePhaseStore.getState().phasesByEntry[entryId] ?? []).map(
-        ({ id: phaseId }) => phaseId,
-      ),
-    ),
-  );
-  const unsettled = () => {
-    const { phasesByEntry } = usePhaseStore.getState();
-    const currentPhaseIds = path.entryIds.flatMap((entryId) =>
-      (phasesByEntry[entryId] ?? []).map(({ id: phaseId }) => phaseId),
-    );
-    currentPhaseIds.forEach((phaseId) => phaseIds.add(phaseId));
-    return (
-      hasUnverifiedPhaseList(path.entryIds) ||
-      path.entryIds.some(
-        (entryId) =>
-          isEntryExclusionPending(entryId) || isEntryUnverified(entryId),
-      ) ||
-      [...phaseIds].some(phaseUnsettled)
-    );
-  };
+  const exclusionWatch = createEntryExclusionWatch(path.entryIds);
+  const unsettled = () => exclusionWatch.unsettled();
   const pending = unsettled();
-  const generations = path.entryIds.map(entryExclusionGeneration);
   await ensureTokenizer();
   const tokens = countTokens(block);
   const budget = {
@@ -1890,7 +1835,7 @@ async function prepareWithRelationPath(
         : captured.captured.temporalResolution,
     entryIds: path.entryIds,
     shown: path,
-    phaseUnsettled,
+    phaseUnsettled: (phaseId) => exclusionWatch.unsettled([phaseId]),
   });
   if (!current()) {
     debugLog.warn("relation-path", "workspace");
@@ -1901,10 +1846,7 @@ async function prepareWithRelationPath(
     const notified = token !== undefined && state.rejectPendingExclusion(token);
     throw new RelationPathSendError(notified);
   };
-  const exclusionStarted = generations.some(
-    (generation, i) =>
-      generation !== entryExclusionGeneration(path.entryIds[i]),
-  );
+  const exclusionStarted = exclusionWatch.changed();
   // 外した後に何も選んでいなければ、途中の入れ替えより取り消しを優先する。
   const cancelled = state.removedRetryToken === token && !state.attachment;
   const replaced =
@@ -1929,14 +1871,7 @@ async function prepareWithRelationPath(
       debugLog.warn("relation-path", "workspace");
       throw new RelationPathSendError();
     }
-    if (
-      unsettled() ||
-      generations.some(
-        (generation, i) =>
-          generation !== entryExclusionGeneration(path.entryIds[i]),
-      )
-    )
-      stopUnconfirmed();
+    if (unsettled() || exclusionWatch.changed()) stopUnconfirmed();
     if (token !== undefined) state.record(token, "resendDropped");
     return rebuilt;
   }

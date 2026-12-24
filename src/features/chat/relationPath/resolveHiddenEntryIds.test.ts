@@ -23,6 +23,7 @@ const db = vi.hoisted(() => ({
   chat: {
     chatScope: "project",
     activeSceneId: "scene-1",
+    scopeAnchorId: null as string | null,
     threadFocusOverride: null as null | { threadId: string; title: string },
   },
 }));
@@ -48,6 +49,7 @@ beforeEach(() => {
   db.chat.chatScope = "project";
   db.chat.activeSceneId = "3";
   db.chat.threadFocusOverride = null;
+  db.chat.scopeAnchorId = null;
   db.entries.mockImplementation(async (_projectId: string, ids: string[]) =>
     [
       { id: "shown", contextMode: "hidden" },
@@ -108,6 +110,7 @@ it("thread の指定がある時は codex でも最新の時期にしない", ()
 
 it("codex の会話は最新の時期で解く", () => {
   db.chat.chatScope = "codex";
+  db.chat.scopeAnchorId = "candidate";
   expect(resolveRelationPathTemporalInput()).toEqual({
     anchor: { kind: "latest" },
     temporalResolution: {
@@ -146,6 +149,7 @@ it("未確認の除外がある時は例外を投げる", async () => {
   await expect(
     resolveHiddenEntryIds("project", ["candidate"]),
   ).rejects.toThrow();
+  clearEntryUnverified("candidate");
   db.phases.mockResolvedValue([{ id: "phase", entryId: "candidate" }]);
   markPhaseUnverified("phase");
   await expect(
