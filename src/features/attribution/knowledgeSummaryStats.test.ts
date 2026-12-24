@@ -113,6 +113,7 @@ describe("knowledge summary attribution", () => {
       CREATE TABLE codex_entry_phases (entry_id, context_mode_override, summary_override);
       CREATE TABLE authorship_spans (codex_entry_id, from_pos, to_pos, model, phase_id, source);
       INSERT INTO codex_entries VALUES ('E1', 'p1', 'mentioned', NULL);
+      INSERT INTO authorship_spans VALUES ('E5', 0, 5, '__lane_summary__', NULL, 'ai');
     `);
     sqlite
       .prepare("INSERT INTO codex_entries VALUES ('E5', 'p1', 'hidden', ?)")
@@ -120,6 +121,9 @@ describe("knowledge summary attribution", () => {
     sqlite
       .prepare("INSERT INTO codex_entry_phases VALUES ('E1', 'hidden', ?)")
       .run(doc(["UV"]));
+    sqlite
+      .prepare("INSERT INTO codex_entry_phases VALUES ('E5', NULL, ?)")
+      .run(doc(["ST"]));
     execute.mockImplementation(
       async (
         command,
@@ -131,10 +135,25 @@ describe("knowledge summary attribution", () => {
     );
 
     const adjust = await loadKnowledgeSummaryAdjust("p1");
-    const result = mergeKnowledgeSummaryStats({}, adjust);
-    expect(result["codex:E5"]?.ai ?? 0).toBe(2);
+    const result = mergeKnowledgeSummaryStats(
+      {
+        "codex:E5": {
+          lane: "codex",
+          entityId: "E5",
+          human: 0,
+          ai: 5,
+          unknown: 0,
+          unmarked: 0,
+          total: 5,
+          modelBreakdown: { __lane_summary__: 5 },
+        },
+      },
+      adjust,
+    );
+    expect(result["codex:E5"]?.ai ?? 0).toBe(4);
+    expect(result["codex:E5"]?.modelBreakdown).toEqual({ "test-model": 4 });
     expect(result["codex:E1"]?.ai ?? 0).toBe(2);
-    expect(Object.values(result).reduce((sum, row) => sum + row.ai, 0)).toBe(4);
+    expect(Object.values(result).reduce((sum, row) => sum + row.ai, 0)).toBe(6);
   });
 
   it("counts UTF-16 units", () => {
