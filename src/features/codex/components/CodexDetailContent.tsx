@@ -2,10 +2,12 @@ import {
   useState,
   useEffect,
   useLayoutEffect,
+  useImperativeHandle,
   useRef,
   useCallback,
   useMemo,
 } from "react";
+import { shallow } from "zustand/shallow";
 import i18next from "i18next";
 import { toast } from "sonner";
 import {
@@ -31,6 +33,10 @@ import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRe
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useCodexStore } from "../codexStore";
+import {
+  clearEntryContextModeUnsaved,
+  markEntryContextModeUnsaved,
+} from "../entryExclusion";
 import { parseAliases } from "../codexMatcher";
 import {
   deriveReading,
@@ -183,6 +189,7 @@ function getTabs() {
 
 interface CodexDetailContentProps {
   entry: CodexEntry;
+  matchesDetail?: React.Ref<(row: CodexEntry) => boolean>;
   onDelete: (id: string) => void;
   onBack?: () => void;
   initialTab?: string;
@@ -199,6 +206,7 @@ interface CodexDetailContentProps {
 
 export function CodexDetailContent({
   entry,
+  matchesDetail,
   onDelete,
   onBack,
   initialTab = "details",
@@ -810,6 +818,11 @@ export function CodexDetailContent({
           patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
         }
         const outcome = await update(entry.id, patch, { baseVersion });
+        // AI への指定が保存されなかった項目は、写しの元にしない（画面は新しい指定、DB は前の値）。
+        if (patch.contextMode !== undefined) {
+          if (outcome.persisted) clearEntryContextModeUnsaved(entry.id);
+          else markEntryContextModeUnsaved(entry.id);
+        }
         if (outcome.persisted) {
           if (typeof patch.name === "string") savedNameRef.current = patch.name;
           if (typeof patch.readings === "string") {
@@ -1647,6 +1660,31 @@ export function CodexDetailContent({
     childrenBudget,
     icon,
   };
+
+  // 選び直す時点の欄の値を、一覧の行と同じ表示形式で照合する。
+  useImperativeHandle(
+    matchesDetail,
+    () => (row: CodexEntry) =>
+      !bodyWriteBlocked &&
+      !isReloading &&
+      !hasExternalConflict &&
+      !readChangedReadingDraft() &&
+      shallow(
+        {
+          ...draftEntry,
+          summary: summaryRef.current,
+          content: contentRef.current,
+          notes: notesRef.current,
+        },
+        {
+          ...row,
+          summary: summaryDisplay(row.summary),
+          content: row.content === "{}" ? "" : row.content,
+          notes: row.notes === "{}" ? "" : (row.notes ?? ""),
+          readings: row.readings ?? "{}",
+        },
+      ),
+  );
 
   const leadingAction = onBack ? (
     <button

@@ -93,6 +93,7 @@ function built(
 ): CodexSnapshotResult {
   return {
     snapshot: baseSnap,
+    includedDetailNames: new Set(["年齢"]),
     projectId: "p1",
     entryType: "character",
     entryName: "アリス",
@@ -723,6 +724,12 @@ it("impact review omits private reference fields and untyped old values before s
   });
   vi.mocked(buildCodexSnapshot).mockResolvedValue(
     built({
+      includedDetailNames: new Set([
+        "Changed target",
+        "Public target",
+        "Phase target",
+        "Deleted legacy field",
+      ]),
       snapshot: {
         ...baseSnap,
         details: [

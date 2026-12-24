@@ -247,6 +247,7 @@ describe("validate-change-feed-writers", () => {
         "narrative.extraction-attempt",
         "narrative.extraction-artifact",
         "narrative.stage-provenance",
+        "narrative.codex-context-text",
       ],
       "narrative.workflow.fail-task": [
         "narrative.extraction-task",

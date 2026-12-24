@@ -569,6 +569,33 @@ async function keep(text = draft) {
   expect(central()?.getText()).toBe(text);
 }
 
+it("中央で保存した本文を詳細欄に表示し、要約を編集して削除する", async () => {
+  render(<SceneEditor />);
+  const panel = render(<CodexManagementPanel />);
+  await openDetail(1);
+  await openCenter(1);
+  panel.unmount();
+  await typeEditor(central()!, draft);
+  await flush();
+  expect(body(row().content)).toBe(draft);
+  expect(row().version).toBe(1);
+
+  render(<CodexManagementPanel />);
+  await waitFor(() => expect(editorIn(detail())?.getText()).toBe(draft));
+  fireEvent.change(screen.getByTestId("codex-detail-summary"), {
+    target: { value: "新しい要約" },
+  });
+  await flush();
+  expect(log).toMatchObject([
+    { base: 0, ok: true },
+    { base: 1, ok: true, sent: { summary: "新しい要約" } },
+  ]);
+  await click(screen.getByTestId("codex-detail-delete"));
+  await click(screen.getByRole("button", { name: t("common.deleteConfirm") }));
+  await waitFor(() => expect(row()).toBeUndefined());
+  expect(deleted?.root.version).toBe(2);
+});
+
 async function rejectAndKeep() {
   const before = row();
   const start = log.length;

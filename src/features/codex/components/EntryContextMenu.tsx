@@ -25,7 +25,7 @@ interface EntryContextMenuProps {
   onRename: (id: string) => void;
   onDuplicate?: (id: string) => void;
   onFindInScenes?: (id: string) => void;
-  onChangeType?: (id: string, newType: string) => void;
+  onChangeType?: (entry: CodexEntry, newType: string) => void;
   onPinToChat?: (id: string) => void;
   codexTypes?: CodexType[];
   customSets?: Array<{ id: string; name: string }>;
@@ -97,7 +97,7 @@ export function EntryContextMenu({
   };
 
   const handleChangeType = (newType: string) => {
-    onChangeType?.(entry.id, newType);
+    onChangeType?.(entry, newType);
     onClose();
   };
 
