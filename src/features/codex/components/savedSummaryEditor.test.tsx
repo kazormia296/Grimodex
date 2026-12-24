@@ -369,6 +369,68 @@ it("保存先が平文だけの古い形なら、出典が分からないだけ�
   expect(writes).toEqual([plain("甲乙丙丁追")]);
 });
 
+// メモの欄は doc の JSON を返すので、保存が平文や空でも同じ文書として比べる。
+function editNotes(undo: boolean) {
+  const { editor } = document.querySelector(
+    '[data-testid="codex-content-editor"] .ProseMirror',
+  ) as HTMLElement & { editor: Editor };
+  act(() => {
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, "追");
+  });
+  if (undo)
+    act(() => {
+      editor.commands.undo();
+    });
+}
+async function keepAfterOutsideNotes() {
+  row = { ...row, notes: "外の変更", version: 2 };
+  showConflict();
+  await choose("keep");
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+}
+
+it.each(["甲\r\n乙", "甲\n乙", null])(
+  "メモを打って戻しただけなら、「保持」で外の値を古い文で上書きしない（%#）",
+  async (memo) => {
+    row = { ...row, notes: memo };
+    render(detail("research"));
+    editNotes(true);
+    await keepAfterOutsideNotes();
+    expect(notes).toEqual([]);
+    expect(row.notes).toBe("外の変更");
+  },
+);
+
+it("戻したメモの下書きは、保存先の改行の形だけが違っても競合にせず書く", async () => {
+  row = { ...row, notes: "甲\r\n乙" };
+  const view = render(detail("research"));
+  failed = true;
+  editNotes(false);
+  await tick(2500);
+  await act(async () => view.unmount());
+  await tick();
+  notes.length = 0;
+  failed = false;
+  row = { ...row, notes: "甲\n乙", version: 2 };
+  render(detail("research"));
+  await tick(2500);
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(conflict()).toBeNull();
+  expect(notes.map(summaryDisplay)).toEqual(["甲\n乙追"]);
+});
+
+it("打ったままのメモは、「保持」で今までどおり書く", async () => {
+  row = { ...row, notes: "甲\r\n乙" };
+  render(detail("research"));
+  editNotes(false);
+  await keepAfterOutsideNotes();
+  expect(notes.map(summaryDisplay)).toEqual(["甲\n乙追"]);
+});
+
 function mockSummaryRead(reject: () => boolean) {
   const original = Object.getOwnPropertyDescriptor(
     Editor.prototype,

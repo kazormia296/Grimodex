@@ -11,6 +11,7 @@ import {
   type useAutoSave,
 } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { readStoredBody } from "@/features/editor/document/readStoredBody";
 import {
   detailDraftKey,
   type DetailDraftSource,
@@ -34,6 +35,18 @@ function storedText(row: Texts, field: CodexTextField): string {
   return field === "summary"
     ? summaryDraftFromStored(row.summary)
     : sentText(row, field);
+}
+
+/**
+ * メモの欄は doc の JSON を返す。保存が平文（CRLF を含む）や空でも、打って戻した欄を
+ * 手元の変更に数えないように、比べる時だけ両方を欄が読む doc にそろえる。保存する文は
+ * 変えない。
+ */
+function comparable(field: CodexTextField, text: string): string {
+  if (field !== "notes") return text;
+  return JSON.stringify(
+    readStoredBody(text) || { type: "doc", content: [{ type: "paragraph" }] },
+  );
 }
 
 export interface CodexDraftBase {
@@ -82,7 +95,7 @@ export function createCodexDraftBase(
       }
     },
     same(field, value) {
-      return base.saved[field] === value;
+      return comparable(field, base.saved[field]) === comparable(field, value);
     },
     // 版は項目全体で進むので、欄の値で比べる（DR-M4G-23）。
     async assertStillBased(data) {
@@ -94,9 +107,10 @@ export function createCodexDraftBase(
       const moved =
         !latest ||
         fields.some((field) => {
-          const stored = storedText(latest, field);
+          const stored = comparable(field, storedText(latest, field));
           return (
-            stored !== base.saved[field] && stored !== sentText(data, field)
+            stored !== comparable(field, base.saved[field]) &&
+            stored !== comparable(field, sentText(data, field))
           );
         });
       if (!moved) return;
