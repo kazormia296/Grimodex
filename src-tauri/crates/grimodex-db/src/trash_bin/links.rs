@@ -47,7 +47,7 @@ impl Outcome {
 
 pub(crate) fn read_row(row: &rusqlite::Row<'_>) -> Option<Value> {
     let mut object = serde_json::Map::new();
-    for (i, name) in row.as_ref().column_names().into_iter().enumerate() {
+    for (i, name) in row.as_ref().column_names().enumerate() {
         let value = match row.get_ref(i).ok()? {
             ValueRef::Null => Value::Null,
             ValueRef::Text(bytes) => Value::from(std::str::from_utf8(bytes).ok()?),
