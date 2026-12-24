@@ -1,7 +1,6 @@
 /**
- * Main-process owner for the will-quit maintenance barrier. Maintenance must
- * terminate before independent process teardown starts. Failed maintenance
- * cleanup is never promoted to success, but cannot skip child-process cleanup.
+ * Main-process owner for the will-quit barrier. Graceful quit requires both
+ * Native termination and independent process teardown.
  */
 
 export interface NarrativeMaintenanceQuitEvent {
@@ -10,7 +9,8 @@ export interface NarrativeMaintenanceQuitEvent {
 
 export interface NarrativeMaintenanceQuitFinalizerOptions {
   dispose(): void | Promise<void>;
-  complete(): void | Promise<void>;
+  complete: Readonly<Record<string, () => void | Promise<void>>>;
+  waitForAllWindowsClosed(signal: AbortSignal): Promise<void>;
   quit(): void;
   exit(code: number): void;
   error?(error: unknown): void;
@@ -31,19 +31,76 @@ export interface NarrativeMaintenanceQuitFinalizerOptions {
   confirmFatalExit?(): "exit" | "stay" | Promise<"exit" | "stay">;
 }
 
-/** Attempt every independent teardown, including after another one rejects. */
-export async function runIndependentShutdownCleanups(
-  cleanups: ReadonlyArray<() => void | Promise<void>>,
+interface ShutdownWindow {
+  once(event: "closed", listener: () => void): void;
+  removeListener(event: "closed", listener: () => void): void;
+}
+
+export function waitForAllWindowsClosed(
+  getAllWindows: () => readonly ShutdownWindow[],
+  signal: AbortSignal,
 ): Promise<void> {
-  const results = await Promise.allSettled(
-    cleanups.map((cleanup) => Promise.resolve().then(cleanup)),
+  return new Promise((resolve) => {
+    let watched: readonly ShutdownWindow[] = [];
+    const check = () => {
+      for (const win of watched) win.removeListener("closed", check);
+      watched = signal.aborted ? [] : getAllWindows();
+      if (watched.length === 0) {
+        signal.removeEventListener("abort", check);
+        resolve();
+        return;
+      }
+      for (const win of watched) win.once("closed", check);
+    };
+    signal.addEventListener("abort", check);
+    check();
+  });
+}
+
+async function runIndependentShutdownCleanups(
+  options: NarrativeMaintenanceQuitFinalizerOptions,
+  reportError: (error: unknown) => void,
+): Promise<boolean> {
+  const pending = new Set(Object.keys(options.complete));
+  const settled = Promise.allSettled(
+    Object.entries(options.complete).map(async ([name, cleanup]) => {
+      try {
+        await cleanup();
+      } finally {
+        pending.delete(name);
+      }
+    }),
   );
-  const failures: unknown[] = [];
-  for (const result of results) {
-    if (result.status === "rejected") failures.push(result.reason);
-  }
-  if (failures.length > 0) {
-    throw new AggregateError(failures, "independent process teardown failed");
+  const windows = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // Only the deadline waits for the windows, not the cleanups or their result.
+    await Promise.race([
+      settled,
+      options.waitForAllWindowsClosed(windows.signal),
+    ]);
+    if (pending.size > 0) {
+      const expired = new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), 30_000);
+      });
+      if ((await Promise.race([settled, expired])) === false) {
+        reportError(
+          `NEX_INDEPENDENT_SHUTDOWN_TIMEOUT: ${[...pending].join(",")}`,
+        );
+        return false;
+      }
+    }
+    const failures: unknown[] = [];
+    for (const result of await settled) {
+      if (result.status === "rejected") failures.push(result.reason);
+    }
+    if (failures.length > 0) {
+      throw new AggregateError(failures, "independent process teardown failed");
+    }
+    return true;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    windows.abort();
   }
 }
 
@@ -132,14 +189,11 @@ export function createNarrativeMaintenanceQuitFinalizer(
     // budget. Both outcomes are required before graceful quit is allowed.
     const nativeResult = observeNativeTermination();
     const independentResult = Promise.resolve()
-      .then(() => options.complete())
-      .then(
-        () => true,
-        (error) => {
-          reportError(error);
-          return false;
-        },
-      );
+      .then(() => runIndependentShutdownCleanups(options, reportError))
+      .catch((error) => {
+        reportError(error);
+        return false;
+      });
     const [maintenanceComplete, independentCleanupComplete] = await Promise.all(
       [nativeResult, independentResult],
     );

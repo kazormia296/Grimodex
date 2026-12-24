@@ -86,7 +86,10 @@ vi.mock("./api", () => ({
 
 // 付箋の読み戻し自体は ownerStickyMemory.test.ts。ここでは呼ぶ順序だけを見る。
 const stickyMemory = vi.hoisted(() => ({
-  capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
+  capture: vi.fn(async (_id: string, keys: unknown) => {
+    await keys;
+  }),
+  rememberDeleted: vi.fn(),
   restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
   captured: vi.fn((_id: string): unknown[] => []),
 }));
@@ -97,16 +100,18 @@ vi.mock(
     createOwnerStickyMemory: () => stickyMemory,
   }),
 );
-vi.mock("./codexStickyKeys", () => ({
-  codexStickyKeys: vi.fn(async (id: string) => [
-    { kind: "codex", id, phaseId: null },
-  ]),
+const stickyKeys = vi.hoisted(() =>
+  vi.fn(
+    async (id: string): Promise<unknown> => [
+      { kind: "codex", id, phaseId: null },
+    ],
+  ),
+);
+vi.mock("./codexStickyKeys", () => ({ codexStickyKeys: stickyKeys }));
+const readCodexPhasesForTrash = vi.hoisted(() => vi.fn());
+vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => ({
+  readCodexPhasesForTrash,
 }));
-// フェーズの読み取り自体は codexPhaseSnapshot.test.ts。ここでは呼ぶ順序と渡し先だけを見る。
-const phaseSnapshot = vi.hoisted(() => ({
-  readCodexPhasesForTrash: vi.fn(async (_id: string): Promise<unknown> => []),
-}));
-vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => phaseSnapshot);
 vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
@@ -1557,7 +1562,7 @@ describe("codexStore", () => {
       await useCodexStore.getState().update("codex-1", { name: "B" });
 
       let releasePhases!: (phases: unknown) => void;
-      phaseSnapshot.readCodexPhasesForTrash.mockImplementationOnce(
+      stickyKeys.mockImplementationOnce(
         () => new Promise((resolve) => (releasePhases = resolve)),
       );
       mockDeleteCodexEntry.mockImplementationOnce(async () => {
@@ -1567,9 +1572,7 @@ describe("codexStore", () => {
       mockListCodexEntries.mockResolvedValueOnce([]);
       const removing = useCodexStore.getState().remove("codex-1");
       await vi.waitFor(() =>
-        expect(phaseSnapshot.readCodexPhasesForTrash).toHaveBeenCalledWith(
-          "codex-1",
-        ),
+        expect(stickyKeys).toHaveBeenCalledWith("codex-1"),
       );
 
       await replay("undo");
@@ -1927,31 +1930,45 @@ describe("codexStore", () => {
   });
 
   describe("phases kept for the Trash record", () => {
-    it("reads the phases before the delete and passes them to the Trash record", async () => {
-      const phases = [{ id: "phase-1", contextModeOverride: "hidden" }];
-      phaseSnapshot.readCodexPhasesForTrash.mockResolvedValueOnce(phases);
+    it("付箋の対象を先に調べ、削除時の段階をゴミ箱に渡す", async () => {
+      const phases = [
+        {
+          id: "phase-1",
+          entryId: mockEntry.id,
+          anchorNodeId: null,
+          label: "後半",
+          summaryOverride: null,
+          contentOverride: null,
+          contextModeOverride: "hidden",
+          createdAt: mockEntry.createdAt,
+          updatedAt: mockEntry.updatedAt,
+          version: 2,
+          detailOverrides: [],
+        },
+      ];
       useCodexStore.setState({ entries: [mockEntry] });
-      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockDeleteCodexEntry.mockResolvedValue({
+        ...TEST_WRITE_RECEIPT,
+        deletedPhases: phases,
+      });
       mockListCodexEntries.mockResolvedValue([]);
 
       await useCodexStore.getState().remove("codex-1");
 
-      expect(phaseSnapshot.readCodexPhasesForTrash).toHaveBeenCalledWith(
-        "codex-1",
-      );
-      // 削除してからでは、フェーズ（hidden を含む）は CASCADE で消えている。
-      expect(order(phaseSnapshot.readCodexPhasesForTrash)).toBeLessThan(
-        order(mockDeleteCodexEntry),
-      );
+      expect(stickyKeys).toHaveBeenCalledWith("codex-1");
+      expect(order(stickyKeys)).toBeLessThan(order(mockDeleteCodexEntry));
+      expect(readCodexPhasesForTrash).not.toHaveBeenCalled();
       expect(captureCodexDeletion).toHaveBeenLastCalledWith(
         expect.objectContaining({ phases }),
       );
     });
 
     it("passes 'unreadable' through, so the record can restore the entry as hidden", async () => {
-      phaseSnapshot.readCodexPhasesForTrash.mockResolvedValueOnce("unreadable");
       useCodexStore.setState({ entries: [mockEntry] });
-      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockDeleteCodexEntry.mockResolvedValue({
+        ...TEST_WRITE_RECEIPT,
+        deletedPhases: "unreadable",
+      });
       mockListCodexEntries.mockResolvedValue([]);
 
       await useCodexStore.getState().remove("codex-1");
@@ -1970,7 +1987,8 @@ describe("codexStore", () => {
 
         await useCodexStore.getState().remove("codex-1");
 
-        expect(phaseSnapshot.readCodexPhasesForTrash).not.toHaveBeenCalled();
+        expect(stickyKeys).not.toHaveBeenCalled();
+        expect(readCodexPhasesForTrash).not.toHaveBeenCalled();
         expect(captureCodexDeletion).not.toHaveBeenCalled();
       } finally {
         useGlobalHistoryStore.setState({ isReplaying: false });

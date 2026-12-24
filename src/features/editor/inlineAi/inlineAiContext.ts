@@ -1,6 +1,8 @@
 import type { Editor } from "@tiptap/core";
 import {
   addInlineAiBodySources,
+  inheritInlineAiBodySources,
+  readInlineAiCodexSources,
   setInlineAiCodexSources,
 } from "./inlineAiBodySources";
 import {
@@ -80,7 +82,12 @@ export function buildInlineAiContext(
     cursorContext = `${before}【カーソル】${after}`;
   }
 
-  const codexSummaries = buildCodexSummaries(matchedCodexIds, codexEntries);
+  const codexSummaries = buildCodexSummaries(
+    matchedCodexIds,
+    codexEntries,
+    undefined,
+    { lang: useSettingsStore.getState().projectLanguage },
+  );
 
   return {
     projectTitle,
@@ -97,6 +104,13 @@ export function buildInlineAiContext(
   };
 }
 
+type InlineAiSendScope = {
+  projectId?: string | null;
+  documentKey?: DocumentKey | null;
+  /** 現在の場面。Codex・Snippet の編集中など場面でないときは null。 */
+  sceneId?: string | null;
+};
+
 /**
  * AI へ送る context を作る。`buildInlineAiContext` との違いは、作者が hidden（AI に
  * 秘匿）と印した Codex を要約から除くこと。エディタ由来の項目（選択・カーソル・本文）は
@@ -105,19 +119,45 @@ export function buildInlineAiContext(
  * あればその場面の Phase で解決する。AI へ送る経路は必ずこちらを使う。
  */
 export async function buildInlineAiContextForSend(
-  input: BuildInlineAiContextInput & {
-    projectId?: string | null;
-    documentKey?: DocumentKey | null;
-    /** 現在の場面。Codex・Snippet の編集中など場面でないときは null。 */
-    sceneId?: string | null;
-  },
+  input: BuildInlineAiContextInput & InlineAiSendScope,
 ): Promise<InlineAiContext> {
-  const { projectId, sceneId, documentKey, ...rest } = input;
+  const { documentKey } = input;
   assertInlineAiPhaseBodyCanSend(documentKey);
-  const base = buildInlineAiContext({ ...rest, matchedCodexIds: [] });
+  const base = buildInlineAiContext({ ...input, matchedCodexIds: [] });
   addInlineAiBodySources(base, captureInlineAiBodySources(documentKey));
+  const matchedCodexIds = [...input.matchedCodexIds];
+  return withCodexSummaries(base, input.codexEntries, input, matchedCodexIds);
+}
+
+/** 再試行では最初の検出項目について、公開の判定と要約だけを読み直す。 */
+export async function rebuildInlineAiContextForSend(
+  first: InlineAiContext,
+  codexEntries: CodexEntryLike[],
+  documentKey: DocumentKey | null | undefined,
+): Promise<InlineAiContext> {
+  const sources = readInlineAiCodexSources(first);
+  if (!sources?.matchedCodexIds)
+    throw new Error("Missing inline AI Codex sources");
+  const { projectId, sceneId, matchedCodexIds } = sources;
+  const present = new Set(codexEntries.map(({ id }) => id));
+  return withCodexSummaries(
+    first,
+    codexEntries,
+    { projectId, sceneId, documentKey },
+    matchedCodexIds,
+    matchedCodexIds.filter((id) => present.has(id)),
+  );
+}
+
+async function withCodexSummaries(
+  base: InlineAiContext,
+  codexEntries: CodexEntryLike[],
+  { projectId, sceneId, documentKey }: InlineAiSendScope,
+  matchedCodexIds: readonly string[],
+  ids = matchedCodexIds,
+): Promise<InlineAiContext> {
   // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
-  const visible = await visibleCodexForAi(rest.matchedCodexIds, {
+  const visible = await visibleCodexForAi(ids, {
     projectId,
     sceneId,
   });
@@ -127,18 +167,23 @@ export async function buildInlineAiContextForSend(
   assertInlineAiPhaseBodyCanSend(documentKey);
   assertInlineAiBodySourcesCanSend(base);
   const summaries = new Map<string, string>();
-  base.codexSummaries = buildCodexSummaries(
+  const lang = useSettingsStore.getState().projectLanguage;
+  const codexSummaries = buildCodexSummaries(
     visible.ids,
-    rest.codexEntries,
+    codexEntries,
     visible.summaries,
-    summaries,
+    { unreadable: visible.unreadable, lang, included: summaries },
   );
   const released = new Set(
     [...summaries.keys()].filter((id) => visible.summaries.has(id)),
   );
-  return setInlineAiCodexSources(base, {
+  const context = { ...base, codexSummaries };
+  inheritInlineAiBodySources(base, context);
+  return setInlineAiCodexSources(context, {
+    matchedCodexIds,
     summaries,
     released,
+    lang,
     projectId,
     sceneId,
   });

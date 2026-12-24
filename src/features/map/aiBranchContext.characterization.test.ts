@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Node } from "@xyflow/react";
+import {
+  readableSummaries,
+  unreadableSummary,
+  unreadableMark,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import {
@@ -265,6 +270,50 @@ describe("fetchActiveSessionSpotlight（今の形）", () => {
       { type: "sticky", title: "(Sticky)", body: "付箋本文" },
     ]);
   });
+
+  async function seedAndPin(summary: string | null) {
+    const row = {
+      ...storeEntry("a", "mentioned", { content: pm("BODY-7Q2-FALLBACK") }),
+      summary,
+    };
+    useCodexStore.setState({ entries: [row] } as never);
+    vi.spyOn(chatApi, "listPinnedCodexEntries").mockResolvedValue([
+      row,
+    ] as never);
+    vi.spyOn(chatApi, "listPinnedSnippetEntries").mockResolvedValue([]);
+    vi.spyOn(chatApi, "listPinnedStickyEntries").mockResolvedValue([]);
+    return [
+      collectAiBranchSeeds(nodesOf("codex:a"), [], []),
+      await fetchActiveSessionSpotlight(),
+    ].map((rows) => JSON.stringify(rows));
+  }
+
+  it("構造図の読めない概要は種と pin に印だけを載せる", async () => {
+    const expected = JSON.stringify([
+      {
+        type: "codex",
+        title: "name-a",
+        body: unreadableMark,
+        codexEntryId: "a",
+      },
+    ]);
+    expect(await seedAndPin(unreadableSummary)).toEqual([expected, expected]);
+  });
+
+  it.each(readableSummaries)(
+    "構造図の種と pin: $name",
+    async ({ stored, plain }) => {
+      const expected = JSON.stringify([
+        {
+          type: "codex",
+          title: "name-a",
+          body: plain?.trim() || "BODY-7Q2-FALLBACK",
+          codexEntryId: "a",
+        },
+      ]);
+      expect(await seedAndPin(stored)).toEqual([expected, expected]);
+    },
+  );
 
   it("Codex の pin も文書の概要を平文にしてから本文へ fallback する", async () => {
     vi.spyOn(chatApi, "listPinnedCodexEntries").mockResolvedValue([

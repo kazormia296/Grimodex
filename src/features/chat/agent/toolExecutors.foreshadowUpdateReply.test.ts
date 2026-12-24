@@ -38,6 +38,7 @@ vi.mock("@/features/foreshadow/api", () => ({
 
 vi.mock("@/features/foreshadow/foreshadowStore", () => ({
   reloadForeshadowsAfterCommit: vi.fn().mockResolvedValue(undefined),
+  foreshadowReplayVersions: () => undefined,
   useForeshadowStore: {
     getState: () => ({ load: h.load, items: h.items }),
   },

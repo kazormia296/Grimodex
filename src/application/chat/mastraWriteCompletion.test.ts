@@ -132,16 +132,18 @@ function insertReceipt(
   session = "writer",
   message = "m",
   fields: readonly string[] = [],
+  resultVersion = 1,
 ) {
   const domain = op.startsWith("entry.") ? "codex" : op.split(".")[0];
   const kind = domain === "codex" ? "codex_entry" : domain;
-  database.run("INSERT INTO undo_journal VALUES (?,?,?,?,?,?)", [
+  database.run("INSERT INTO undo_journal VALUES (?,?,?,?,?,?,?)", [
     id,
     project,
     "target",
     kind,
     "in-app-agent",
     id,
+    resultVersion,
   ]);
   database.run("INSERT INTO change_events VALUES (?,?,?,?,?,?,?,?)", [
     id,
@@ -165,7 +167,7 @@ function deliver(id: string) {
 beforeAll(async () => {
   const SQL = await initSqlJs();
   database = new SQL.Database();
-  database.run(`CREATE TABLE undo_journal (id TEXT PRIMARY KEY, project_id TEXT, entity_id TEXT, entity_kind TEXT, surface TEXT, change_event_uid TEXT);
+  database.run(`CREATE TABLE undo_journal (id TEXT PRIMARY KEY, project_id TEXT, entity_id TEXT, entity_kind TEXT, surface TEXT, change_event_uid TEXT, result_version INTEGER NOT NULL);
     CREATE TABLE change_events (event_uid TEXT, project_id TEXT, entity_id TEXT, domain TEXT, entity_type TEXT, op_type TEXT, session_id TEXT, payload TEXT);
     CREATE TABLE codex_entries (id TEXT PRIMARY KEY, project_id TEXT); CREATE TABLE snippets (id TEXT PRIMARY KEY, project_id TEXT);`);
 });
@@ -253,6 +255,58 @@ describe("Mastra の完了通知", () => {
     expect(mock.project).not.toHaveBeenCalled();
   });
 
+  it("作成の完了は、作成が書いた版を projectCodexWrite の writtenVersion へ渡す", async () => {
+    insertReceipt("codex-created", "entry.create", "p", "writer", "m", [], 3);
+    onStart = () => {
+      deliver("codex-created");
+      deliver("codex-created");
+    };
+    await startMastraAgentTurn(request);
+    expect(mock.codex.mock.calls).toEqual([
+      [
+        "create_codex_entry",
+        "p",
+        "target",
+        "codex-created",
+        true,
+        expect.any(Function),
+        undefined,
+        undefined,
+        3,
+      ],
+    ]);
+  });
+
+  it("更新の完了は、更新が書いた版を projectCodexWrite の writtenVersion へ渡す", async () => {
+    insertReceipt(
+      "codex-updated",
+      "entry.update",
+      "p",
+      "writer",
+      "m",
+      ["notes"],
+      5,
+    );
+    onStart = () => {
+      deliver("codex-updated");
+      deliver("codex-updated");
+    };
+    await startMastraAgentTurn(request);
+    expect(mock.codex.mock.calls).toEqual([
+      [
+        "update_codex_entry",
+        "p",
+        "target",
+        "codex-updated",
+        false,
+        expect.any(Function),
+        undefined,
+        undefined,
+        5,
+      ],
+    ]);
+  });
+
   it("Codex・伏線・スニペットの既存行を照合し、名前・別名の変更だけをIMEへ渡す", async () => {
     insertReceipt("codex", "entry.create");
     insertReceipt("changed-name", "entry.update", "p", "writer", "m", ["name"]);
@@ -282,10 +336,50 @@ describe("Mastra の完了通知", () => {
     await startMastraAgentTurn(request);
     const live = expect.any(Function);
     expect(mock.codex.mock.calls).toEqual([
-      ["create_codex_entry", "p", "target", "codex", true, live],
-      ["update_codex_entry", "p", "target", "changed-name", true, live],
-      ["update_codex_entry", "p", "target", "changed-alias", true, live],
-      ["update_codex_entry", "p", "target", "changed-other", false, live],
+      [
+        "create_codex_entry",
+        "p",
+        "target",
+        "codex",
+        true,
+        live,
+        undefined,
+        undefined,
+        1,
+      ],
+      [
+        "update_codex_entry",
+        "p",
+        "target",
+        "changed-name",
+        true,
+        live,
+        undefined,
+        undefined,
+        1,
+      ],
+      [
+        "update_codex_entry",
+        "p",
+        "target",
+        "changed-alias",
+        true,
+        live,
+        undefined,
+        undefined,
+        1,
+      ],
+      [
+        "update_codex_entry",
+        "p",
+        "target",
+        "changed-other",
+        false,
+        live,
+        undefined,
+        undefined,
+        1,
+      ],
     ]);
     expect(mock.foreshadow.mock.calls).toEqual([
       ["create_foreshadow", "p", "target", "hint", live],

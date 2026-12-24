@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
 import { SESSION_PLAN_TOOL_NAMES } from "../../../../electron/shared/sessionPlanTools";
 import { AGENT_TOOL_MANIFEST, validateAgentToolManifest } from "./toolManifest";
 
@@ -52,6 +53,12 @@ const golden = {
 } as const;
 
 describe("agent tool manifest safety metadata", () => {
+  it("保護する書込み道具は mutate と destructive の14本だけ", () => {
+    expect([...PROTECTED_TOOLS.keys()].sort()).toEqual(
+      [...golden.mutate, ...golden.destructive].sort(),
+    );
+  });
+
   it("keeps the 45 tool classifications and approval modes at the reviewed golden", () => {
     expect(AGENT_TOOL_MANIFEST).toHaveLength(45);
     for (const [effect, names] of Object.entries(golden)) {
