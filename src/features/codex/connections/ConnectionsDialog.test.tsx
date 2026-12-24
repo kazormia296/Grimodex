@@ -55,7 +55,7 @@ describe("相手の項目を選ぶ小窓", () => {
     expect(screen.queryByText("候補別作品")).toBeNull();
   });
   it("AI から除外の項目にも札を付けて選べる", async () => {
-    const hidden = entry("hidden", "秘密", "p", "exclude");
+    const hidden = entry("hidden", "秘密", "p", "hidden");
     holder.entries = [self, hidden];
     const user = userEvent.setup();
     open();
@@ -94,6 +94,11 @@ describe("相手の項目を選ぶ小窓", () => {
     expect(screen.getByText("相手の項目：ミナ")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "選び直す" }));
     expect(screen.getByRole("textbox", { name: "相手の項目" })).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("textbox", { name: "相手の項目" }),
+      ),
+    );
   });
   it("閉じて開き直すと相手は未定に戻る", async () => {
     holder.entries = [self, entry("other", "ミナ")];

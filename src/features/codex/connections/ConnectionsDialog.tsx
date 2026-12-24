@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Dialog,
@@ -18,24 +18,30 @@ interface ConnectionsDialogProps {
   entry: CodexEntry;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }
 
 export function ConnectionsDialog({
   entry,
   open,
   onOpenChange,
+  onCloseAutoFocus,
 }: ConnectionsDialogProps) {
   const { t } = useTranslation();
   const entries = useCodexStore((s) => s.entries);
   const types = useCodexStore((s) => s.types);
   const [query, setQuery] = useState("");
   const [other, setOther] = useState<CodexEntry | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (!open) {
       setOther(null);
       setQuery("");
     }
   }, [open]);
+  useEffect(() => {
+    if (!other) inputRef.current?.focus();
+  }, [other]);
   const trimmed = query.trim();
   const candidates = trimmed
     ? entries
@@ -62,23 +68,26 @@ export function ConnectionsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[calc(100%-2rem)] max-h-[calc(100%-2rem)] max-w-[452px] gap-3 overflow-y-auto p-4 text-sm max-[420px]:w-[calc(100%-1rem)] max-[420px]:px-3">
+      <DialogContent
+        className="w-[calc(100%-2rem)] max-h-[calc(100%-2rem)] max-w-[452px] gap-3 overflow-y-auto p-4 text-sm max-[420px]:w-[calc(100%-1rem)] max-[420px]:px-3"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader className="gap-3">
-          <DialogTitle className="text-base">
+          <DialogTitle className="min-w-0 text-base">
             {t("codex.connections.title")}
           </DialogTitle>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md bg-muted px-3 py-2">
-            <span>
+            <span className="min-w-0 flex-1 break-all">
               {t("codex.connections.thisEntry", { name: entry.name })}
             </span>
             {other && (
               <>
-                <span>
+                <span className="min-w-0 flex-1 break-all">
                   {t("codex.connections.otherEntry", { name: other.name })}
                 </span>
                 <button
                   type="button"
-                  className="ml-auto rounded px-1 text-xs underline underline-offset-2 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  className="ml-auto shrink-0 rounded px-1 text-xs underline underline-offset-2 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   onClick={() => {
                     setOther(null);
                     setQuery("");
@@ -94,6 +103,7 @@ export function ConnectionsDialog({
               <label className="block space-y-1">
                 <span>{t("codex.connections.otherEntryLabel")}</span>
                 <input
+                  ref={inputRef}
                   className="w-full rounded border border-input bg-background px-2 py-1.5"
                   type="text"
                   placeholder={t("codex.connections.searchPlaceholder")}
@@ -107,17 +117,19 @@ export function ConnectionsDialog({
                     <li key={candidate.id}>
                       <button
                         type="button"
-                        className="flex w-full items-center gap-2 px-2 py-2 text-left hover:bg-accent"
+                        className="flex w-full min-w-0 items-center gap-2 px-2 py-2 text-left hover:bg-accent"
                         onClick={() => setOther(candidate)}
                       >
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-xs">
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs">
                           {kindLabel(candidate.type)}
                         </span>
-                        <span className="truncate">{candidate.name}</span>
+                        <span className="min-w-0 flex-1 break-all">
+                          {candidate.name}
+                        </span>
                         {isCodexContextModeHiddenFromAi(
                           candidate.contextMode,
                         ) && (
-                          <span className="rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground">
+                          <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground">
                             {t("codex.connections.excludedTag")}
                           </span>
                         )}

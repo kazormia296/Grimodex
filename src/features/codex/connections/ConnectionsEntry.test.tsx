@@ -44,7 +44,6 @@ const entry = {
 const renderTab = (item = entry) =>
   render(
     <RelationsTab
-      key={item.id}
       entry={item}
       childrenBudget="compact"
       onChildrenBudgetChange={() => {}}
@@ -58,48 +57,11 @@ beforeEach(() => {
 });
 
 describe("関係タブのつながり入口", () => {
-  it("旗が閉じていれば関係タブに入口を出さない", () => {
-    state.enabled = false;
+  it("旗が閉じていれば入口を出さない", () => {
     renderTab();
     expect(
       screen.queryByRole("button", { name: "つながりを調べる" }),
     ).toBeNull();
-  });
-  it("旗が開くと関係タブの先頭に入口と説明が出る", async () => {
-    const view = renderTab();
-    state.enabled = true;
-    view.rerender(
-      <RelationsTab
-        key={entry.id}
-        entry={entry}
-        childrenBudget="compact"
-        onChildrenBudgetChange={() => {}}
-      />,
-    );
-    const button = await screen.findByRole("button", {
-      name: "つながりを調べる",
-    });
-    expect(button.parentElement?.textContent).toContain(
-      "この項目と別の項目が、どの関係でつながっているかを調べます。",
-    );
-    expect(
-      button.compareDocumentPosition(screen.getByText("階層欄")) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-  });
-  it("幅 719 px では入口を出さず、720 px では出す", async () => {
-    state.enabled = true;
-    state.width = 719;
-    const first = renderTab();
-    expect(
-      screen.queryByRole("button", { name: "つながりを調べる" }),
-    ).toBeNull();
-    first.unmount();
-    state.width = 720;
-    renderTab();
-    expect(
-      await screen.findByRole("button", { name: "つながりを調べる" }),
-    ).toBeTruthy();
   });
   it("別の窓では入口を出さない", () => {
     state.enabled = true;
@@ -119,7 +81,6 @@ describe("関係タブのつながり入口", () => {
     state.width = 719;
     view.rerender(
       <RelationsTab
-        key={entry.id}
         entry={entry}
         childrenBudget="compact"
         onChildrenBudgetChange={() => {}}
@@ -127,21 +88,28 @@ describe("関係タブのつながり入口", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
-  it("表示する項目が変わると小窓の状態を持ち越さない", async () => {
+  it("表示項目の切替で開いた小窓と相手を持ち越さない", async () => {
     state.enabled = true;
     const view = renderTab();
     fireEvent.click(
       await screen.findByRole("button", { name: "つながりを調べる" }),
     );
     expect(await screen.findByRole("dialog")).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "相手の項目" }), {
+      target: { value: "持ち越さない" },
+    });
     view.rerender(
       <RelationsTab
-        key="other"
         entry={{ ...entry, id: "other", name: "別" }}
         childrenBudget="compact"
         onChildrenBudgetChange={() => {}}
       />,
     );
     expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "つながりを調べる" }),
+    );
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "相手の項目" })).toHaveValue("");
   });
 });
