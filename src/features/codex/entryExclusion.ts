@@ -33,6 +33,21 @@ export function isEntryUnverified(id: string): boolean {
   return unverified.has(id);
 }
 
+// AI への指定の保存が確定しなかった項目。画面の値と DB の値がずれたままなので、写しの元にしない。
+const contextModeUnsaved = new Set<string>();
+
+export function markEntryContextModeUnsaved(id: string): void {
+  contextModeUnsaved.add(id);
+}
+
+export function clearEntryContextModeUnsaved(id: string): void {
+  contextModeUnsaved.delete(id);
+}
+
+export function isEntryContextModeUnsaved(id: string): boolean {
+  return contextModeUnsaved.has(id);
+}
+
 /** `api.ts` が投げ、`codexStore` が読む。`./api` を factory で差し替える試験でも同じ型を使えるよう、ここに置く。 */
 export class CodexEntryWriteUnverifiedError extends Error {
   constructor(
