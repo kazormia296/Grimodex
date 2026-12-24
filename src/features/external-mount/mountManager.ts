@@ -28,22 +28,13 @@ import { getPersistedActiveSceneId } from "@/features/editor/tabPersistence";
 import {
   discardRegisteredDocumentDrafts,
   hasRetainedRecoveryDraftForDocument,
-  saveDocument,
 } from "@/features/editor/editorSaveRegistry";
-import {
-  acquireExclusiveDocumentMutationLease,
-  awaitCoordinatedDocumentMutationsForDocuments,
-  hasPendingCoordinatedDocumentMutation,
-  runExclusiveDocumentMutation,
-} from "@/features/editor/document/documentSaveCoordinator";
+import { runExclusiveDocumentMutation } from "@/features/editor/document/documentSaveCoordinator";
 import {
   encodeDocumentKey,
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
-import {
-  awaitPendingSceneContentWrite,
-  awaitPendingSceneWriteStrict,
-} from "@/features/tree/pendingSceneWrites";
+import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import {
   canScheduleQuiescenceMutation,
   isQuiescenceLeaseActive,
@@ -52,7 +43,6 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 import {
   discardAutoSavesForDocument,
-  flushAutoSavesForEntity,
   hasPendingOrFailedAutoSaveForDocument,
 } from "@/hooks/useAutoSave";
 import * as mountApi from "./api";
@@ -71,7 +61,6 @@ import type { ExternalRoot, FileEvent, ScanResult, ScannedFile } from "./types";
 import { EXTERNAL_ROOTS_KEY } from "./types";
 import {
   cancelWriteBack,
-  flushWriteBacksForScenes,
   hasPendingWriteBack,
   scheduleWriteBack,
 } from "./writeBack";
@@ -961,127 +950,34 @@ export async function removeExternalMount(rootId: string): Promise<void> {
 async function removeExternalMountWithAuthority(rootId: string): Promise<void> {
   const authority = captureMountAuthority(rootId);
   if (!authority) return;
-  const project = captureMountAuthority();
-  if (!project) return;
   const { projectId, isCurrent } = authority;
-  const prefix = rootPrefix(rootId);
-  const hasConflict = () =>
-    useExternalRootStore.getState().conflicts.some((c) => c.rootId === rootId);
-  let nodes: Awaited<ReturnType<typeof listAllNodes>>;
-  let documents: Extract<DocumentKey, { kind: "tree" }>[];
-  try {
-    nodes = (await listAllNodes(projectId)).filter((n) =>
-      n.sourceUri?.startsWith(prefix),
-    );
-    assertMountAuthorityCurrent(isCurrent);
-    if (hasConflict()) throw new Error("Unresolved external conflict");
-    const scenes = nodes.filter((n) => n.nodeType === "scene");
-    documents = scenes.map(({ id }) => ({ kind: "tree", id, storage: "file" }));
-    await awaitCoordinatedDocumentMutationsForDocuments(documents);
-    for (const key of documents) {
-      assertMountAuthorityCurrent(isCurrent);
-      if (hasPendingOrFailedAutoSaveForDocument(key)) {
-        await flushAutoSavesForEntity("tree", key.id);
-        assertMountAuthorityCurrent(isCurrent);
-      }
-      if (useEditorSessionStore.getState().isDocumentDirty(key)) {
-        await saveDocument(key);
-        assertMountAuthorityCurrent(isCurrent);
-      }
-      await awaitPendingSceneWriteStrict(key.id);
-    }
-    assertMountAuthorityCurrent(isCurrent);
-    const sceneIds = scenes.map(({ id }) => id);
-    await flushWriteBacksForScenes(sceneIds);
-    assertMountAuthorityCurrent(isCurrent);
-    // 書き出し予約はメモリだけにある。再起動をまたいだ本文も実ファイルと照合する。
-    if (scenes.length > 0) {
-      const scan = await mountApi.scanMount(rootId);
-      assertMountAuthorityCurrent(isCurrent);
-      const disk = new Map(
-        scan.files.map((file) => [
-          buildSourceUri(rootId, file.relPath),
-          file.content,
-        ]),
-      );
-      const contents = await loadSceneContents(sceneIds);
-      assertMountAuthorityCurrent(isCurrent);
-      for (const scene of scenes) {
-        const markdown = disk.get(scene.sourceUri!);
-        const body = contents.get(scene.id);
-        if (
-          markdown === undefined ||
-          body === undefined ||
-          !isSameBody(body, markdown)
-        ) {
-          throw new Error("External scene sync could not be verified");
-        }
-      }
-    }
-    // 保存中に対象が変わった場合や、親の削除が別の場面に及ぶ場合は解除しない。
-    const sources = new Map(nodes.map((node) => [node.id, node.sourceUri]));
-    const latest = await listAllNodes(projectId);
-    assertMountAuthorityCurrent(isCurrent);
-    const targetsChanged = latest.some((node) => {
-      if (sources.has(node.id)) return sources.get(node.id) !== node.sourceUri;
-      return (
-        node.sourceUri?.startsWith(prefix) ||
-        (node.parentId && sources.has(node.parentId))
-      );
-    });
-    if (
-      targetsChanged ||
-      hasConflict() ||
-      fileEventRootChains.has(rootFileEventChainKey(rootId, authority.token)) ||
-      documents.some(
-        (key) =>
-          hasLocalSceneDraft(key.id) ||
-          hasPendingCoordinatedDocumentMutation(key),
-      )
-    ) {
-      throw new Error("External mount is not settled");
-    }
-  } catch (error) {
-    if (!isCurrent()) return;
-    debugLog.error(
-      "ExternalMount",
-      "sync before removal failed",
-      errorDetail(error),
-    );
-    const label = useExternalRootStore
-      .getState()
-      .roots.find((root) => root.id === rootId)?.label;
-    toast.error(i18next.t("externalMount.toast.reconcileFailed", { label }));
-    return;
-  }
+  await mountApi.unregisterMount(rootId);
+  assertMountAuthorityCurrent(isCurrent);
+  rootAuthorityTokens.delete(rootId);
+  const roots = (await loadRootsFromSettings(projectId)).filter(
+    (r) => r.id !== rootId,
+  );
+  assertMountAuthorityCurrent(isCurrent);
+  await saveRootsToSettings(roots, projectId);
+  assertMountAuthorityCurrent(isCurrent);
+  useExternalRootStore.getState().removeRoot(rootId);
 
-  const leases = documents.map(acquireExclusiveDocumentMutationLease);
-  try {
-    await mountApi.unregisterMount(rootId);
+  const prefix = rootPrefix(rootId);
+  const nodes = await listAllNodes(projectId);
+  assertMountAuthorityCurrent(isCurrent);
+  const { deleteNode } = await import("@/features/tree/api");
+  for (const node of nodes) {
     assertMountAuthorityCurrent(isCurrent);
-    rootAuthorityTokens.delete(rootId);
-    // 監視を外した後は、引き続き同じ作品と作業場であることを確認する。
-    const roots = (await loadRootsFromSettings(projectId)).filter(
-      (r) => r.id !== rootId,
-    );
-    assertMountAuthorityCurrent(project.isCurrent);
-    await saveRootsToSettings(roots, projectId);
-    assertMountAuthorityCurrent(project.isCurrent);
-    useExternalRootStore.getState().removeRoot(rootId);
-    for (const node of nodes) {
-      assertMountAuthorityCurrent(project.isCurrent);
+    if (node.sourceUri?.startsWith(prefix)) {
       await deleteNode(node.id);
+      assertMountAuthorityCurrent(isCurrent);
     }
-    assertMountAuthorityCurrent(project.isCurrent);
-    await useTreeStore
-      .getState()
-      .loadTree(projectId, authority.workspaceOpenRevision);
-    assertMountAuthorityCurrent(project.isCurrent);
-    clearFileEventFailuresForRoot(rootId);
-    toast.success(i18next.t("externalMount.toast.removed"));
-  } finally {
-    for (const lease of leases) lease.release();
   }
+  await useTreeStore
+    .getState()
+    .loadTree(projectId, authority.workspaceOpenRevision);
+  clearFileEventFailuresForRoot(rootId);
+  toast.success(i18next.t("externalMount.toast.removed"));
 }
 
 function rootPrefix(rootId: string): string {
