@@ -461,7 +461,7 @@ impl Owner<'_> {
                     return Ok(Some(reason));
                 }
                 usize::from(crate::foreshadow::restore_codex_link_in_tx(
-                    conn, project, foreshadow, id,
+                    conn, foreshadow, id,
                 )?)
             }
             "dismissed" if codex => {

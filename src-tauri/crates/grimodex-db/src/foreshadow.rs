@@ -2151,37 +2151,14 @@ fn insert_codex_link_in_tx(
     )? == 1)
 }
 
-/// 項目の復元で紐づけを 1 件戻す。画面の紐づけと同じ書き込みと版の照合を通す。
-/// 既にあれば書かず、版も進めずに false。
+/// 項目の復元で紐づけを 1 件戻す。削除で紐づけが消える時と同じく伏線の版は変えないので、
+/// 削除の前に積んだ取り消しはそのまま当たる。呼び手は、伏線が同じ作品にあることを確かめる。
 pub(crate) fn restore_codex_link_in_tx(
     conn: &Connection,
-    project_id: &str,
     foreshadow_id: &str,
     codex_id: &str,
 ) -> anyhow::Result<bool> {
-    let base_version: i64 = conn.query_row(
-        "SELECT version FROM foreshadows WHERE id = ?1 AND project_id = ?2",
-        params![foreshadow_id, project_id],
-        |row| row.get(0),
-    )?;
-    if !insert_codex_link_in_tx(conn, foreshadow_id, codex_id)? {
-        return Ok(false);
-    }
-    finish_foreshadow_child_write(
-        conn,
-        foreshadow_id,
-        true,
-        Some(base_version),
-        chrono::Utc::now().timestamp_millis(),
-    )?;
-    grimodex_core::undo_journal::rebind_foreshadow_journal_state_token(
-        conn,
-        project_id,
-        foreshadow_id,
-        base_version,
-        base_version + 1,
-    )?;
-    Ok(true)
+    insert_codex_link_in_tx(conn, foreshadow_id, codex_id)
 }
 
 pub fn link_codex(db: &Database, payload: ForeshadowCodexLinkPayload) -> anyhow::Result<Value> {

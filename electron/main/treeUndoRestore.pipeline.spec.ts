@@ -85,6 +85,7 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
 vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleChatIndex: vi.fn(),
   scheduleCodexIndex: vi.fn(),
+  scheduleEventIndex: vi.fn(),
 }));
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -380,7 +381,7 @@ interface RendererModules {
   "@/features/trash-bin/pickupHandlers": {
     pickupAndDispatch(
       item: TrashItemData,
-      target: { kind: "scenes-panel" },
+      target: { kind: "scenes-panel" | "codex-panel" },
       point: { x: number; y: number },
     ): Promise<
       | { ok: true; newId: string; brokenLinks: string[] }
@@ -415,6 +416,35 @@ interface RendererModules {
     ): Promise<
       { deletedPhases?: DeletedCodexPhase[] | "unreadable" } | undefined
     >;
+  };
+  "@/features/foreshadow/foreshadowStore": {
+    useForeshadowStore: {
+      getState(): {
+        load(projectId: string): Promise<void>;
+        create(data: {
+          projectId: string;
+          title: string;
+        }): Promise<{ id: string }>;
+        update(
+          id: string,
+          patch: { title: string },
+          projectId: string,
+        ): Promise<void>;
+      };
+    };
+  };
+  "@/features/chronicle/api": {
+    updateEvent(
+      projectId: string,
+      id: string,
+      patch: { title: string },
+    ): Promise<unknown>;
+  };
+  "@/features/trash-bin/restoreLinks": {
+    registerRestoredLinkListsReloader(next: unknown): void;
+  };
+  "@/application/composition/restoredLinkListsComposition": {
+    reloadRestoredLinkLists: unknown;
   };
   "@/features/codex/codexStickyKeys": {
     codexStickyKeys(entryId: string): Promise<StickyDocumentKey[]>;
@@ -2307,6 +2337,160 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
       success.mockRestore();
     }
   });
+
+  it.each([
+    ["foreshadows", "ゴミ箱", "戻す"],
+    ["foreshadows", "取り消し", "戻す"],
+    ["foreshadows", "ゴミ箱", "戻さない"],
+    ["foreshadows", "取り消し", "戻さない"],
+    ["events", "ゴミ箱", "戻す"],
+    ["events", "取り消し", "戻す"],
+  ] as const)(
+    "復元より前の%sの編集を履歴で戻せる（%s、紐づけを%s）",
+    async (table, path, links) => {
+      const { w, store, trash } = await prepare();
+      const prefix = `history-${table}-${path}-${links}`;
+      const entry = `${prefix}-entry`;
+      const foreshadow = table === "foreshadows";
+      const { createCodexEntry } = await renderer("@/features/codex/api");
+      await createCodexEntry({
+        id: entry,
+        projectId: w.projectId,
+        type: "character",
+        name: entry,
+        summary: "",
+        content: "{}",
+        contextMode: "mentioned",
+        childrenBudget: "none",
+      });
+      const { useCodexStore } = await renderer("@/features/codex/codexStore");
+      const { useForeshadowStore } = await renderer(
+        "@/features/foreshadow/foreshadowStore",
+      );
+      const { useGlobalHistoryStore } = await renderer(
+        "@/store/globalHistoryStore",
+      );
+      const { registerRestoredLinkListsReloader } = await renderer(
+        "@/features/trash-bin/restoreLinks",
+      );
+      const { reloadRestoredLinkLists } = await renderer(
+        "@/application/composition/restoredLinkListsComposition",
+      );
+      registerRestoredLinkListsReloader(reloadRestoredLinkLists);
+      const history = useGlobalHistoryStore.getState;
+      const db = await openSqliteInChildProcess(w.dbPath);
+      const { toast } = await renderer("sonner");
+      const warning = vi.spyOn(toast, "warning").mockReturnValue(1);
+      try {
+        let target = prefix;
+        if (foreshadow) {
+          await useForeshadowStore.getState().load(w.projectId);
+          target = (
+            await useForeshadowStore
+              .getState()
+              .create({ projectId: w.projectId, title: "変更前" })
+          ).id;
+          await db
+            .prepare(
+              "INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id) VALUES (?, ?)",
+            )
+            .run(target, entry);
+        } else {
+          await db
+            .prepare(
+              "INSERT INTO events (id, project_id, title) VALUES (?, ?, '変更前')",
+            )
+            .run(target, w.projectId);
+          await db
+            .prepare(
+              "INSERT INTO event_participants (event_id, codex_entry_id) VALUES (?, ?)",
+            )
+            .run(target, entry);
+        }
+        const current = () =>
+          db
+            .prepare(`SELECT title, version FROM ${table} WHERE id = ?`)
+            .get(target);
+        const edit = async () => {
+          if (foreshadow) {
+            await useForeshadowStore
+              .getState()
+              .update(target, { title: "変更後" }, w.projectId);
+          } else {
+            const { updateEvent } = await renderer("@/features/chronicle/api");
+            await updateEvent(target, w.projectId, { title: "変更後" });
+          }
+          expect((await current())?.title).toBe("変更後");
+        };
+        // 紐づけの復元は、出来事の版を進めて履歴を付け替え、伏線の版は変えない。
+        const restoredVersion = async (edited: unknown) => {
+          if (links !== "戻す") return;
+          const version = (await current())?.version;
+          if (foreshadow) expect(version).toBe(edited);
+          else expect(version).toBeGreaterThan(Number(edited));
+        };
+        const remove = async () => {
+          await useCodexStore.getState().loadEntries();
+          await useCodexStore.getState().remove(entry);
+          if (links === "戻さない") {
+            await db
+              .prepare("DELETE FROM trash_link_snapshots WHERE original_id = ?")
+              .run(entry);
+          }
+        };
+
+        history().clear();
+        let restored = entry;
+        if (path === "取り消し") {
+          await edit();
+          await remove();
+          const edited = await current();
+          await history().undo();
+          await restoredVersion(edited?.version);
+        } else {
+          await remove();
+          await edit();
+          const edited = await current();
+          await store.flushPendingTrashItemsStrict();
+          const item = (await trash.listTrashItems(w.projectId)).find(
+            ({ payload }) =>
+              "originalId" in payload && payload.originalId === entry,
+          )!;
+          const { pickupAndDispatch } = await renderer(
+            "@/features/trash-bin/pickupHandlers",
+          );
+          const result = await pickupAndDispatch(
+            item,
+            { kind: "codex-panel" },
+            { x: 0, y: 0 },
+          );
+          if (!result.ok) throw new Error(result.reason);
+          restored = result.newId;
+          await restoredVersion(edited?.version);
+        }
+        const linked = () =>
+          db
+            .prepare(
+              foreshadow
+                ? "SELECT foreshadow_id FROM foreshadow_codex_links WHERE codex_entry_id = ?"
+                : "SELECT event_id FROM event_participants WHERE codex_entry_id = ?",
+            )
+            .all(restored);
+        expect(await linked()).toHaveLength(links === "戻す" ? 1 : 0);
+
+        await history().undo();
+        expect((await current())?.title).toBe("変更前");
+        await history().redo();
+        expect((await current())?.title).toBe("変更後");
+        await history().undo();
+        expect((await current())?.title).toBe("変更前");
+        expect(await linked()).toHaveLength(links === "戻す" ? 1 : 0);
+      } finally {
+        warning.mockRestore();
+        await db.close();
+      }
+    },
+  );
 
   it("場面の削除直後の取り消しで未配置ビートを復元する", async () => {
     const { w } = await prepare();

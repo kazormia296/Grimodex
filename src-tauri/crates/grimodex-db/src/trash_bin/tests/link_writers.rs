@@ -126,7 +126,7 @@ const SETUP: &str = "
       VALUES('d','default-project','lore','定義');";
 
 #[test]
-fn 復元は対象ごとに版を1回進めて記録し後の普通の編集につながる() -> anyhow::Result<()> {
+fn 復元は出来事の版を進め伏線の版は保って記録し後の普通の編集につながる() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SETUP)?;
     assert_eq!(set_participants(&db, 0, &["x"])?, Some(1));
@@ -172,7 +172,7 @@ fn 復元は対象ごとに版を1回進めて記録し後の普通の編集に�
             assert_eq!((*before_version, *after_version), (event, event + 1));
         }
         if key["kind"] == "foreshadow" {
-            assert_eq!(*after_version, foreshadow + 1);
+            assert_eq!((*before_version, *after_version), (foreshadow, foreshadow));
         }
     }
     assert_eq!(
@@ -181,7 +181,7 @@ fn 復元は対象ごとに版を1回進めて記録し後の普通の編集に�
     );
     assert_eq!(
         one::<i64>(&db, "SELECT version FROM foreshadows WHERE id='f'")?,
-        foreshadow + 1
+        foreshadow
     );
 
     // 復元の前の版では書けず、後の版からの普通の編集は記録の連続性を保って通る。
@@ -191,8 +191,7 @@ fn 復元は対象ごとに版を1回進めて記録し後の普通の編集に�
         set_participants(&db, event + 1, &[new_id])?,
         Some(event + 2)
     );
-    assert!(crate::foreshadow::unlink_codex(&db, link_payload(new_id, foreshadow)).is_err());
-    crate::foreshadow::unlink_codex(&db, link_payload(new_id, foreshadow + 1))?;
+    crate::foreshadow::unlink_codex(&db, link_payload(new_id, foreshadow))?;
     mutate_codex(
         &db,
         "detail.value.upsert",
@@ -387,6 +386,38 @@ fn 削除の取り消しの後も前の出来事と伏線の編集を取り消�
     assert_eq!(
         one::<String>(&db, "SELECT title FROM foreshadows WHERE id='f'")?,
         "伏線"
+    );
+    Ok(())
+}
+
+#[test]
+fn 伏線の紐づけの復元は伏線の履歴の中身によらず全部戻る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    run(
+        &db,
+        "INSERT INTO foreshadow_codex_links VALUES ('f','x');
+         INSERT INTO undo_journal(id,project_id,surface,entity_kind,entity_id,op_kind,
+           before_json,after_json,base_version,result_version)
+         VALUES ('j','default-project','manual','foreshadow','f','update','{','{',0,0);",
+    )?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+
+    let result = restore(&db, restore_request("item"))?;
+    assert!(
+        result.skipped_links.is_empty(),
+        "{:?}",
+        result.skipped_links
+    );
+    assert_eq!(
+        one::<i64>(&db, "SELECT count(*) FROM foreshadow_codex_links")?,
+        1
+    );
+    assert_eq!(
+        one::<i64>(&db, "SELECT version FROM foreshadows WHERE id='f'")?,
+        0
     );
     Ok(())
 }
