@@ -146,6 +146,39 @@ describe("captureSceneDeletion", () => {
     expect(options).toEqual({ tempId: "tmp-1" });
   });
 
+  it.each(['[ {"content":null} ]', "[null]"])(
+    "本文が空でも未配置ビートの配列 %s を控える",
+    (beats) => {
+      captureSceneDeletion({
+        projectId: "p",
+        node: makeNode(),
+        content: "",
+        beats,
+        folderHintName: null,
+        tempId: "beats-only",
+      });
+      expect(enqueueSpy.mock.calls[0]?.[0].payload).toMatchObject({
+        body: "{}",
+        beats,
+      });
+    },
+  );
+
+  it.each(["[]", "not-json", "{}", "null"])(
+    "本文が空で未配置ビートが %s なら記録を見送る",
+    (beats) => {
+      captureSceneDeletion({
+        projectId: "p",
+        node: makeNode(),
+        content: "{}",
+        beats,
+        folderHintName: null,
+        tempId: "empty",
+      });
+      expect(enqueueSpy).not.toHaveBeenCalled();
+    },
+  );
+
   it("title が空のときは body プレビューを previewText に使う", () => {
     const content = JSON.stringify({
       type: "doc",

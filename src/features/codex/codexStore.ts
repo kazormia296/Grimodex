@@ -22,6 +22,7 @@ import type {
 import { CodexVersionConflictError } from "./occ";
 import { isCodexContextModeHiddenFromAi } from "./context/codexVisibilityPolicy";
 import { registerEntryBaseContextMode } from "./phaseExclusion";
+import { clearUnverifiedPhaseList } from "./phaseStore";
 import {
   beginEntryExclusion,
   clearEntryUnverified,
@@ -59,6 +60,7 @@ import {
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
+  type MutationAuthority,
   runAuthoritativeMutation,
 } from "@/features/concurrency/mutationAuthority";
 import {
@@ -234,6 +236,8 @@ interface CodexState {
           | "aliases"
           | "excludedAliases"
           | "readings"
+          | "contextMode"
+          | "childrenBudget"
           | "sourceChatMessageId"
         >
       >,
@@ -341,6 +345,17 @@ function entryCount(id: string): number {
 function recordWrite(id: string) {
   writeCount++;
   entryCounts.set(id, entryCount(id) + 1);
+}
+
+function recordDeletion(
+  id: string,
+  authority: MutationAuthority,
+  receipt: CanonicalWriteReceipt | undefined,
+) {
+  recordWrite(id);
+  if (receipt && isCurrentMutationAuthority(authority)) {
+    clearUnverifiedPhaseList(id);
+  }
 }
 
 function recordRows(entries: CodexEntry[], targets: CodexMatchRow[] = []) {
@@ -832,7 +847,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                   baseVersion: captured.version,
                 },
               );
-              recordWrite(captured.id);
+              recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(
                   captured.id,
@@ -1402,7 +1417,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       let deletionReceipt: Awaited<ReturnType<typeof deleteCodexEntry>>;
       try {
         deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id);
-        recordWrite(id);
+        recordDeletion(id, authority, deletionReceipt);
         await get().loadEntries();
         removeDeletedTarget();
       } catch (e) {
@@ -1492,7 +1507,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                   writeContext: redoWrite.acquire(),
                 },
               );
-              recordWrite(captured.id);
+              recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(
                   captured.id,

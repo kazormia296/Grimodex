@@ -1101,6 +1101,7 @@ pub mod profile_egress_policy;
 pub mod project_snapshots;
 pub mod protected_writers;
 mod reference_cascade_feed;
+mod restore_version;
 pub mod revision_restore;
 pub mod revision_writes;
 pub mod runtime_performance_seed;

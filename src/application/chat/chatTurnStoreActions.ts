@@ -66,6 +66,7 @@ import {
 import {
   AGENT_RUN_NOTIFY_ENABLED,
   createTurnAgentRun,
+  mastraStopWord,
   retryTurnTerminals,
 } from "./agentRunTurnWiring";
 import {
@@ -119,7 +120,11 @@ import type {
   CodexAppItem,
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
-import { resolveScopeSessionKey } from "@/features/chat/chatScope";
+import {
+  beginTurnSessionCreation,
+  isNotifiedCodexReadError,
+  withRelationPathPreparation,
+} from "./chatTurnRelationPath";
 import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
@@ -216,7 +221,8 @@ export function createChatTurnStoreActions(
     errorDetail,
   });
   return {
-    sendMessage: async (content, commandInstruction, options) => {
+    sendMessage: withRelationPathPreparation(async (...args) => {
+      const [content, commandInstruction, options, begin] = args;
       if (!content.trim() || englishPrompts.guard()) return;
       if (options?._retryTurn && !options._retryTurn.current()) return;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
@@ -299,6 +305,7 @@ export function createChatTurnStoreActions(
           (turnRoute?.provider === "cli" ? "cli-exec" : "http"),
       });
       if (!turnCoordinator.claim(sendControl)) return;
+      const pathSend = begin?.();
       // A turn that starts without a persisted session is allowed to adopt the
       // session it creates below. Any other session transition invalidates it.
       let turnSessionId = activeSessionId;
@@ -526,16 +533,15 @@ export function createChatTurnStoreActions(
       // -----------------------------------------------------------------------
       let sessionIdForPersist = activeSessionId;
       if (!sessionIdForPersist) {
-        const { nodeId, codexAnchorId, snippetAnchorId } =
-          resolveScopeSessionKey(chatScope, effectiveSceneId, scopeAnchorId);
         try {
-          const session = await createSessionForCurrentRuntime(
-            turnProjectId,
-            "New session",
-            nodeId === null ? undefined : nodeId,
-            codexAnchorId,
-            snippetAnchorId,
+          // 除外の控えは作成を待つ前に取り、確かめた後の session に結び付ける。
+          const creation = beginTurnSessionCreation(
+            { set, createSessionForCurrentRuntime },
+            preflight,
+            Boolean(options?.relationPath),
+            pathSend,
           );
+          const session = await creation.created;
           if (cancelBeforeTransport()) return;
           if (session.projectId !== turnProjectId) {
             throw new Error("chat session project mismatch");
@@ -543,14 +549,7 @@ export function createChatTurnStoreActions(
           sessionIdForPersist = session.id;
           turnSessionId = session.id;
           sendControl.sessionId = session.id;
-          set((state) => ({
-            sessions: [session, ...state.sessions],
-            activeSessionId: session.id,
-            messages: state.messages.map((m) => ({
-              ...m,
-              sessionId: session.id,
-            })),
-          }));
+          creation.adopt(session);
         } catch (e) {
           debugLog.error("ChatStore", "auto-create session", errorDetail(e));
           failBeforeTransport(e);
@@ -1236,9 +1235,7 @@ export function createChatTurnStoreActions(
           // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
             mastraWord: mastraTurnAdmitted
-              ? sendControl.authorStopRequested
-                ? "author_stop"
-                : "completed"
+              ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
               : undefined,
             terminalWord: agentRun?.terminalWordForLoop(
               agentLoopResult,
@@ -1325,6 +1322,7 @@ export function createChatTurnStoreActions(
             currentAgentModel,
             agentRun,
           );
+          if (isNotifiedCodexReadError(e)) return;
           if (kind === "context") toast.error(msg);
           else if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
@@ -2258,6 +2256,7 @@ export function createChatTurnStoreActions(
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
+        if (isNotifiedCodexReadError(e)) return;
         if (kind === "context") toast.error(msg);
         else if (kind === "auth") {
           toast.error(i18next.t("chat.invalidApiKey"), {
@@ -2321,7 +2320,7 @@ export function createChatTurnStoreActions(
           turnCoordinator.release(sendControl);
         }
       }
-    },
+    }),
 
     stopGeneration: turnLifecycle.stopGeneration,
   };

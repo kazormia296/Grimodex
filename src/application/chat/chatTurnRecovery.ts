@@ -211,7 +211,7 @@ export function createTurnRecovery(input: {
     hasMastraToolCalls?: boolean;
     outputTruncated: boolean;
     terminalWord?: ClosingWord;
-    mastraWord?: "author_stop" | "completed";
+    mastraWord?: ClosingWord;
     commitAssistantReplacement: () => Promise<void>;
     finalize: () => Promise<void>;
   }) => Promise<void>;

@@ -179,3 +179,11 @@ export function adoptTurnAgentRun(
   forProductionTurn ??= createTurnAgentRunFactory(notifyAgentRun);
   return forProductionTurn.adopt(turn);
 }
+
+/** Mastra の回の終わりの語。停止した回は旧経路と同じ停止の原因の語、それ以外は完了。 */
+export function mastraStopWord(
+  stopped: boolean,
+  control: { readonly stopCause?: ChatStopCause },
+) {
+  return stopped ? terminalWordForStop(control.stopCause) : "completed";
+}

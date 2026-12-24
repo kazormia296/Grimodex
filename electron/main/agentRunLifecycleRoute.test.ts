@@ -7,6 +7,7 @@ import {
 import type { AgentRunApprovalCloseReason } from "./agentRunApprovalWaits.js";
 import {
   notifyAgentRun,
+  recordAgentRunCheckpoint,
   type AgentRunLifecycle,
 } from "./agentRunLifecycleRoute.js";
 import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
@@ -128,6 +129,29 @@ function fixture() {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it("agent_run_checkpoint は記録器の unrecorded を返す", async () => {
+  const { lifecycle, getContext, profile } = fixture();
+  const recordCheckpointCut = vi.fn(async () => "unrecorded" as const);
+  const cut = { kind: "injection", items: [], unrecorded: false };
+  await expect(
+    recordAgentRunCheckpoint(
+      { ...scope, cut },
+      () => ({
+        ...lifecycle,
+        recorder: {
+          ...lifecycle.recorder,
+          beginSwitch: vi.fn(),
+          recoverWorkspace: vi.fn(),
+          recordCheckpointCut,
+        },
+      }),
+      getContext,
+      profile,
+    ),
+  ).resolves.toEqual({ status: "unrecorded" });
+  expect(recordCheckpointCut).toHaveBeenCalledExactlyOnceWith(projectKey, cut);
 });
 
 describe("agent_run_notify route", () => {

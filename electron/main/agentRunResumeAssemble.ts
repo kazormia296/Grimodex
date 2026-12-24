@@ -1,3 +1,4 @@
+import type { ResumeAnchor } from "../shared/agentRunResumeAnchor.js";
 import { isBoundedId } from "../shared/agentRunLifecycleWire.js";
 import {
   judgeResume,
@@ -26,6 +27,7 @@ import {
   advanceByOwnWrites,
   collectBasisStrips,
   collectResumeReads,
+  hasResumeOutput,
   type ResumeRead,
 } from "./agentRunResumeContent.js";
 import type { readResumeCurrent } from "./agentRunResumeNow.js";
@@ -52,6 +54,9 @@ const stop = (reason: AssembleStopReason) => ({
 export type ResumeSendTargets = ResumeExposure & {
   updateTargetIds: readonly string[];
   reads: readonly ResumeRead[];
+  entriesWithLaterOutput: ReadonlySet<string>;
+  injectedEntryIds: ReadonlySet<string>;
+  injectedDefinitionIds: ReadonlySet<string>;
   stripped: ReadonlySet<string>;
   treeTargets?: Parameters<typeof readResumeCurrent>[1]["treeTargets"];
 };
@@ -67,6 +72,7 @@ export function judgeResumeSnapshot(
   snapshot: Awaited<ReturnType<typeof readResumeCurrent>>,
   treeTargets: ResumeSendTargets["treeTargets"],
   reads: readonly ResumeRead[],
+  entriesWithLaterOutput: ReadonlySet<string>,
 ): ResumeJudgement {
   if (snapshot.kind === "unverifiable") return snapshot;
   const { committed } = snapshot;
@@ -87,6 +93,9 @@ export function judgeResumeSnapshot(
     snapshot.treeNodes?.some(isNoteHiddenFromAi)
   )
     return { kind: "blocked_hidden" };
+  for (const id of snapshot.missingWithoutRecord ?? []) {
+    if (entriesWithLaterOutput.has(id)) return { kind: "unverifiable" };
+  }
   if (treeTargets && (!snapshot.treeNodes || snapshot.missingTreeTargets))
     return { kind: "unverifiable" };
   if (visibility.kind !== "continue" && visibility.kind !== "strip")
@@ -102,23 +111,26 @@ export function judgeResumeSnapshot(
     : { kind: "continue" };
 }
 
+type SourceInput = Pick<FoldInput, "ledger"> & {
+  projectId: string;
+  anchor?: ResumeAnchor;
+  checkpoint: Omit<AgentRunCheckpointV1, "phase"> &
+    Pick<FoldInput["checkpoint"], "phase">;
+};
+type ReadCurrent = (
+  input: Parameters<typeof readResumeCurrent>[1],
+) => ReturnType<typeof readResumeCurrent>;
+type ReadInteractionStates = () => Promise<
+  (toolCallId: string) => ApprovalLedgerInput["interactionState"]
+>;
+
 export async function assembleBatchResume(
   deps: {
-    readCurrent: (
-      input: Parameters<typeof readResumeCurrent>[1],
-    ) => ReturnType<typeof readResumeCurrent>;
-    readInteractionStates: () => Promise<
-      (toolCallId: string) => ApprovalLedgerInput["interactionState"]
-    >;
+    readCurrent: ReadCurrent;
+    readInteractionStates: ReadInteractionStates;
   },
-  input: Pick<
-    FoldInput,
-    "ledger" | "fixedTexts" | "maxBytes" | "adoptedCreateIds"
-  > & {
-    projectId: string;
-    checkpoint: Omit<AgentRunCheckpointV1, "phase"> &
-      Pick<FoldInput["checkpoint"], "phase">;
-  },
+  input: SourceInput &
+    Pick<FoldInput, "fixedTexts" | "maxBytes" | "adoptedCreateIds">,
 ): Promise<
   | {
       kind: "ok";
@@ -132,7 +144,82 @@ export async function assembleBatchResume(
     }
   | ReturnType<typeof stop>
 > {
+  const sources = await judgeBatchSources(
+    deps.readCurrent,
+    input,
+    deps.readInteractionStates,
+  );
+  if (sources.kind === "stop") return sources;
+  const {
+    checkpoint,
+    tools,
+    judgement,
+    strippedToolCallIds,
+    exposure,
+    snapshot,
+    updateTargetIds,
+    failed,
+    reads,
+    entriesWithLaterOutput,
+  } = sources;
   const { projectId, ledger, fixedTexts, maxBytes } = input;
+  const interactionState =
+    sources.interactionState ?? (await deps.readInteractionStates());
+  const actions = reconcileApprovalLedger(
+    Array.from(tools.values(), (entry) => ({
+      ...entry,
+      interactionState: interactionState(entry.toolCallId),
+    })),
+  );
+  const folded = foldBatchResume({
+    adoptedCreateIds: input.adoptedCreateIds,
+    checkpoint,
+    ledger,
+    projectId,
+    actions,
+    judgement,
+    fixedTexts,
+    maxBytes,
+  });
+  if (folded.kind === "stop") return stop(folded.reason);
+  // fold は最後の未完了 batch だけのカードを見る。履歴を含む plan でも一意か確かめる。
+  const reissues = actions.filter(({ action }) => action === "reissue_card");
+  const reissueCardToolCallId =
+    folded.hasReissueCard && reissues.length === 1
+      ? reissues[0].toolCallId
+      : null;
+  const notes = new Set<string>();
+  for (const node of snapshot.treeNodes ?? []) {
+    if (node.required && node.nodeType === "note") notes.add(node.id);
+  }
+  const sendTree =
+    notes.size || failed.size
+      ? { renames: notes, failed, creates: new Map() }
+      : undefined;
+  const sendTargets =
+    reads.length || exposure.items.length || updateTargetIds.length || sendTree
+      ? {
+          ...exposure,
+          updateTargetIds,
+          reads,
+          entriesWithLaterOutput,
+          injectedEntryIds: snapshot.injectedEntryIds ?? new Set<string>(),
+          injectedDefinitionIds:
+            snapshot.injectedDefinitionIds ?? new Set<string>(),
+          stripped: new Set(strippedToolCallIds),
+          treeTargets: sendTree,
+        }
+      : undefined;
+  return { ...folded, reissueCardToolCallId, strippedToolCallIds, sendTargets };
+}
+
+/** fold の前の記録と公開状態の照合。再開と、破棄で返答を残す判定が共に通る。 */
+export async function judgeBatchSources(
+  readCurrent: ReadCurrent,
+  input: SourceInput,
+  readInteractionStates: ReadInteractionStates,
+) {
+  const { projectId, ledger } = input;
   // 台帳の検査でも fold と同じく、承認待ちは途中バッチとして扱う。
   const checkpoint: AgentRunCheckpointV1 = {
     ...input.checkpoint,
@@ -143,12 +230,10 @@ export async function assembleBatchResume(
   const pending =
     checkpoint.phase === "batch" ? conversation.at(-1) : undefined;
   const closedCodexWriteIds = new Set<string>();
-  let interactionState:
-    | Awaited<ReturnType<typeof deps.readInteractionStates>>
-    | undefined;
+  let interactionState: Awaited<ReturnType<ReadInteractionStates>> | undefined;
   for (const row of ledger) {
     if (isUnissuedCodexWrite(row)) {
-      interactionState ??= await deps.readInteractionStates();
+      interactionState ??= await readInteractionStates();
       const state = interactionState(row.toolCallId);
       if (state === "rejected" || state === "superseded")
         closedCodexWriteIds.add(row.toolCallId);
@@ -248,7 +333,12 @@ export async function assembleBatchResume(
         : "records_incomplete",
     );
 
-  const exposure = buildResumeExposure(checkpoint, ledger, closedCodexWriteIds);
+  const exposure = buildResumeExposure(
+    checkpoint,
+    ledger,
+    closedCodexWriteIds,
+    input.anchor,
+  );
   if (updateTargetIds.length) exposure.updateTargetIds = updateTargetIds;
   const reads = collectResumeReads(conversation, ledger);
   if (!reads) return stop("unverifiable");
@@ -272,10 +362,34 @@ export async function assembleBatchResume(
           },
           current: new Map(),
         }
-      : await deps.readCurrent({ projectId, exposure, basis, treeTargets });
+      : await readCurrent({ projectId, exposure, basis, treeTargets });
   if (snapshot.kind === "unverifiable") return stop("unverifiable");
 
-  const judgement = judgeResumeSnapshot(exposure, snapshot, treeTargets, reads);
+  const entriesWithLaterOutput = new Set<string>();
+  const callsWithLaterOutput = new Set<string>();
+  for (const read of reads) {
+    if (!read.hasLaterOutput) continue;
+    callsWithLaterOutput.add(read.toolUseId);
+    for (const { sourceKind, sourceId } of read.basis ?? []) {
+      if (sourceKind === "codex_entry") entriesWithLaterOutput.add(sourceId);
+    }
+  }
+  const hasOutput = conversation.some(hasResumeOutput);
+  for (const item of exposure.items) {
+    if (
+      item.source === "injection"
+        ? hasOutput
+        : callsWithLaterOutput.has(item.toolCallId)
+    )
+      entriesWithLaterOutput.add(item.entryId);
+  }
+  const judgement = judgeResumeSnapshot(
+    exposure,
+    snapshot,
+    treeTargets,
+    reads,
+    entriesWithLaterOutput,
+  );
   if (judgement.kind !== "continue" && judgement.kind !== "strip")
     return stop(judgement.kind);
   const strippedToolCallIds =
@@ -309,47 +423,18 @@ export async function assembleBatchResume(
     return stop("strip_on_non_read");
   }
 
-  interactionState ??= await deps.readInteractionStates();
-  const actions = reconcileApprovalLedger(
-    Array.from(tools.values(), (entry) => ({
-      ...entry,
-      interactionState: interactionState(entry.toolCallId),
-    })),
-  );
-  const folded = foldBatchResume({
-    adoptedCreateIds: input.adoptedCreateIds,
+  return {
+    kind: "ok" as const,
     checkpoint,
-    ledger,
-    projectId,
-    actions,
+    tools,
     judgement,
-    fixedTexts,
-    maxBytes,
-  });
-  if (folded.kind === "stop") return stop(folded.reason);
-  // fold は最後の未完了 batch だけのカードを見る。履歴を含む plan でも一意か確かめる。
-  const reissues = actions.filter(({ action }) => action === "reissue_card");
-  const reissueCardToolCallId =
-    folded.hasReissueCard && reissues.length === 1
-      ? reissues[0].toolCallId
-      : null;
-  const notes = new Set<string>();
-  for (const node of snapshot.treeNodes ?? []) {
-    if (node.required && node.nodeType === "note") notes.add(node.id);
-  }
-  const sendTree =
-    notes.size || failed.size
-      ? { renames: notes, failed, creates: new Map() }
-      : undefined;
-  const sendTargets =
-    reads.length || exposure.items.length || updateTargetIds.length || sendTree
-      ? {
-          ...exposure,
-          updateTargetIds,
-          reads,
-          stripped: new Set(strippedToolCallIds),
-          treeTargets: sendTree,
-        }
-      : undefined;
-  return { ...folded, reissueCardToolCallId, strippedToolCallIds, sendTargets };
+    strippedToolCallIds,
+    exposure,
+    snapshot,
+    updateTargetIds,
+    failed,
+    reads,
+    entriesWithLaterOutput,
+    interactionState,
+  };
 }

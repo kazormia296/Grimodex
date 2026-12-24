@@ -668,7 +668,7 @@ manifest の read は 26 本。`READ_ONLY_EXECUTORS` は 24 本†（`toolExecut
 
 ### DR-MP4-22 `run_research`（技術判断）
 
-- DR-MP3-3 どおり MP-4 では移さない。main の tool 集合（M4）に含めない。
+- DR-MP3-3 どおり MP-4 では移さない。main の tool 集合（M4）に含めない。 注：[調べ役の判断記録](mastra-research-subagent-decisions.md) の決定に従い、`run_research` は Mastra に移す。
 - renderer は毎 turn 44 本を宣言するので、「使う turn を legacy に落とす」は宣言集合では判定できない（DR-MP4-19）。MP-4 の間は旗 L が閉で、Mastra に届くのは journey だけ。
 - 旗 L を開ける（MP-13）までに、全 tool の扱いを決める。子の tool 集合は `get_ui_state` と help 2 本を含む。将来移すなら、子 loop の予算の導出（親/2、`max(3, …)`、下限 2,000、1 turn に 4 回まで）と audit の `agent_research_subagent` を rules module のパラメータにする（U-4(e)、MP-6 の決定待ち）。
 - 代案：MP-4 で子 loop も移す：DR-MP3-3（移さない）に反し、子の tool 集合（`get_ui_state`・help 2 本を含む）が RPC を要る。退けた。
@@ -1917,11 +1917,11 @@ Q4・C-6（DR-MP4-52）の回答を受けて、4c-1 を次の PR 列に分ける
 | 8 | W2 | 進捗の新しい typed main→renderer event channel（新しい IPC。`ipcContract.ts`・preload・renderer の受信口。呼び手なし） | W1 |
 | 9 | T | `agentToolAdapter.ts` と `agentRuntime.ts` の結線（allowlist を M4 の 21 名へ、実行時の名前照合、導出した `maxSteps`） | R2-b・W2 |
 
-**(1) `parentExecutionId` は `null` のまま。** 計画書の「sink の `begin` に親 `executionId`」は採らない。sink は turn 内で 1 つの `operationId` を持ち、send ごとに新しい `executionId` を作るので、複数 send は同じ operation の複数 execution として記録できる。親子の意味を audit に足すと保存の意味の変更に当たり（Rust 側の reader は未確認）、確認が要る。要らないので足さない。
+**(1) 送信の `parentExecutionId`。** [調べ役の判断記録](mastra-research-subagent-decisions.md) に従い、調べ役の最初の行には親の送信の `executionId` を、以後の行には調べ役の直前の送信の `executionId` を付けて鎖にする。親の本体の行では、親の側の別の作業が入るまで `parentExecutionId` は `null` のままとする。
 
 **(2) 継ぎ目の形（R2-a。DR-MP4-28 の案 A の実装）。** 順序は `buildAuditRequest → prepareSend → audit.begin → buildWireArgs（同じ prepared request）→ dispatched → send → audit.complete → observeResponse → Mastra へ返す`。`request.prepared` と wire は全 send で bytes 一致する（4c-1a で実測した send の位置での変形のずれを避ける）。`prepareSend` が throw した send は audit の行を残さない。closure は runTurn の引数で渡し、runtime の生成時には持たせない（DR-MP3-28）。両 closure は**同期専用**で、戻りが Promise なら `TypeError`（fail-closed）。`observeResponse` には複製を deep readonly で渡す（audit 済みの応答を書き換えさせない）。`observeResponse` の同期の throw は turn を失敗にする（audit の complete は残る。規則側の失敗を成功扱いにしない）。
 
-**(3) send の間の user-stop。** 既存の cancel エラーでなく、**`stoppedReason: "aborted"` と途中の text を持つ集約結果**として返す。legacy の `runAgentLoop` が同じ形を返し、Q4 (d)（結果と進捗の wire。Stop 時の途中 text）に含まれるため。進行中の Native send は切らない。
+**(3) send の間の user-stop。** 既存の cancel エラーでなく、**`stoppedReason: "aborted"` と途中の text を持つ集約結果**として返す。legacy の `runAgentLoop` が同じ形を返し、Q4 (d)（結果と進捗の wire。Stop 時の途中 text）に含まれるため。進行中の Native send は切らない。 注：調べ役についてはこの扱いを改め、[調べ役の判断記録](mastra-research-subagent-decisions.md) に従って、停止時に進行中の Native send もすぐ切れる形にしてからつなぐ。
 
 **(4) 窓超過の型付きエラーの運び方（Q4 (d) の解釈。ユーザーが異議を述べたら変える）。** main が `ContextWindowExceededError` を throw すると、今の経路は `message` だけが renderer へ届く（`usage`・`overflowTokens` が落ちる）ので、renderer が legacy と同じ ContextBar の更新を出せない。新しい IPC は足さず、R2-b の結果 wire の終端 variant と W2 の進捗 event に `usage`・`overflowTokens`・`cacheDowngradeReason` を載せる。新しい authority・保存範囲は無い。
 

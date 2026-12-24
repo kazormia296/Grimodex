@@ -759,9 +759,11 @@ fn snapshot_body_restore_keeps_typed_revision_ineligible_when_the_token_returns(
     })?;
     assert_eq!(body_token(&db, "a3-source")?, token_at_approval);
     for (before, after) in generations_before.iter().zip(generations(&db)?) {
+        // The rebuild takes the version above the project change-log tail (5 in
+        // this fixture), then the source refresh adds one: 6, then 7.
         assert_eq!(
-            after.version, 2,
-            "binding rebuilt at generation 1, refreshed to 2"
+            after.version, 7,
+            "binding rebuilt above the change-log tail, then refreshed"
         );
         assert_ne!(after.source_token, before.source_token);
     }

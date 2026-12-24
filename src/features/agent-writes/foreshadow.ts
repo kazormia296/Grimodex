@@ -109,7 +109,7 @@ type ForeshadowUpdateResult =
 
 /**
  * AI の書込みの段を、応答の直後に積む（読みより前）。読みの間に手で変えられても、AI の段は
- * 手の段より前に載る。再生中と同じ操作の重複では積まない（積んだ段があれば返す）。
+ * 手の段より前に載る。移動以外の再生中と同じ操作の重複では積まない（移動の再生中は保留する。積んだか保留した段があれば返す）。
  */
 function recordForeshadowHistory(
   tool: ForeshadowWriteTool,

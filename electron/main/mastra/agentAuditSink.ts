@@ -84,14 +84,14 @@ export interface MainAgentAuditHandle extends AgentAuditHandle {
 }
 
 export interface MainAgentAuditSink extends AgentAuditSink<MainAgentAuditHandle> {
-  /**
-   * The terminal of an execution the user stopped before Main's send to Native (the dispatch row may already be written)
-   * (`execution.cancelled`, with no ambiguous mark: nothing was sent, so the
-   * outcome is known). It is the one terminal of the execution like the others.
-   */
+  begin(
+    request: AgentAuditRequest,
+    input?: { readonly parentExecutionId?: string | null },
+  ): Promise<MainAgentAuditHandle>;
+  /** 利用者が止めた実行。送信の前に止めた時と、送信の中で止めた時に使う */
   cancel(
     handle: MainAgentAuditHandle,
-    input: { readonly reason: "user-stop" },
+    input: { readonly reason: "user-stop" | "stopped" },
   ): Promise<void>;
   /**
    * The ambiguous terminal of an execution Main cannot close with an observed
@@ -109,7 +109,10 @@ export interface MainAgentAuditSink extends AgentAuditSink<MainAgentAuditHandle>
 
 export interface MainAgentAuditSinkOptions {
   readonly backend: Pick<NapiBackendLike, "aiAuditAppendBatch">;
-  readonly pathId?: "memory_observer" | "memory_reflector";
+  readonly pathId?:
+    | "memory_observer"
+    | "memory_reflector"
+    | "agent_research_subagent";
   /** `app.getVersion()` (the renderer reads `package.json`; the two agree). */
   readonly appVersion: string;
   /** The turn's project (`null` records in the workspace chain). */
@@ -296,7 +299,7 @@ export function createMainAgentAuditSink(
   }
 
   return {
-    async begin(request) {
+    async begin(request, input) {
       const snapshot = requestSnapshot(request);
       const executionId = randomUUID();
       const startedAt = now();
@@ -305,7 +308,7 @@ export function createMainAgentAuditSink(
         projectId: options.projectId,
         operationId,
         executionId,
-        parentExecutionId: null,
+        parentExecutionId: input?.parentExecutionId ?? null,
         pathId: options.pathId ?? MAIN_AGENT_AUDIT_PATH_ID,
       };
       const handle: MainAgentAuditHandle = {
@@ -346,9 +349,11 @@ export function createMainAgentAuditSink(
         buildAiAuditDispatchedEvent(
           contextOf(handle),
           {
-            command: options.pathId
-              ? "send_chat_message"
-              : "send_agent_message",
+            command:
+              options.pathId === "memory_observer" ||
+              options.pathId === "memory_reflector"
+                ? "send_chat_message"
+                : "send_agent_message",
             runtimeTarget: "electron",
             dispatchBoundary: "before_electron_main_native_send",
             transportTarget: "electron-main-native",
@@ -416,7 +421,9 @@ export function createMainAgentAuditSink(
         buildAiAuditCancelledEvents(
           contextOf(handle),
           await sanitizeAiAuditDiagnostic(
-            `main agent turn stopped by the user before the send to Native: ${input.reason}`,
+            input.reason === "stopped"
+              ? "research sub-agent stopped by the user (before or during the send)"
+              : `main agent turn stopped by the user before the send to Native: ${input.reason}`,
             "reason",
           ),
           {},

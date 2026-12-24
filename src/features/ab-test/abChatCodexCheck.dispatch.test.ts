@@ -4,7 +4,13 @@ import * as audit from "@/features/ai-audit/api";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { codexSettingsStamp } from "@/features/codex/context/codexExclusionCheck";
+import { shouldBlockCodexSend } from "@/features/codex/context/codexExclusionCheck";
+import * as phaseApi from "@/features/codex/phaseApi";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import i18next from "@/lib/i18n";
 import { invoke } from "@/lib/tauri";
 import { createChatAbDispatcher, type AbRecheckResult } from "./abDispatchers";
@@ -118,6 +124,103 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals());
 
+const entry = {
+  id: "entry",
+  name: "項目",
+  type: "character",
+  aliases: null,
+  excludedAliases: null,
+  contextMode: "mentioned",
+};
+
+function sendWithStamp() {
+  const stamp = codexSettingsStamp();
+  const dispatch = createChatAbDispatcher("project", {
+    current: {
+      canSend: () => stamp !== null && codexSettingsStamp() === stamp,
+      recheck,
+    },
+  });
+  return dispatch(
+    [{ role: "user", content: prompt }],
+    { model: "model-0" },
+    {
+      projectId: "project",
+      expectedWorkspacePath: "/test.gdx",
+      operationId: "operation",
+      slotIndex: 0,
+      configFingerprint: "0",
+    },
+  );
+}
+
+it("時期の作成中は比較を送らず、作成後の再試行は一度だけ送る", async ({
+  onTestFinished,
+}) => {
+  useCodexStore.setState({ completionTargets: [entry] });
+  const create = vi
+    .spyOn(phaseApi, "createPhase")
+    .mockImplementationOnce(async ({ id, entryId, label }) => {
+      await rest;
+      return {
+        id,
+        entryId,
+        label,
+        anchorNodeId: null,
+        contextModeOverride: null,
+        contentOverride: null,
+        summaryOverride: null,
+        version: 0,
+        createdAt: "2026-01-01",
+        updatedAt: "2026-01-01",
+      };
+    });
+  onTestFinished(() => {
+    create.mockRestore();
+    useGlobalHistoryStore.getState().clear();
+    usePhaseStore.setState({ phasesByEntry: {} });
+    useCodexStore.setState({ completionTargets: [] });
+  });
+  resume();
+  const creation = usePhaseStore
+    .getState()
+    .createPhase({ entryId: entry.id, label: "時期" });
+  try {
+    expect(await sendWithStamp()).toEqual(visibilityFailure());
+    expect(sent).toHaveLength(0);
+  } finally {
+    resumeRest();
+    await creation;
+  }
+  expect(await sendWithStamp()).toMatchObject({ ok: true });
+  expect(sent).toEqual(["model-0"]);
+});
+
+it.each(["渡し方", "名前"])(
+  "監査待ちに項目の%sを変えた場合の比較送信",
+  async (change) => {
+    useCodexStore.setState({ completionTargets: [entry] });
+    vi.mocked(audit.markAiAuditDispatched).mockImplementationOnce(async () => {
+      const patch =
+        change === "渡し方" ? { contextMode: "suppress" } : { name: "別名" };
+      useCodexStore.setState({ completionTargets: [{ ...entry, ...patch }] });
+    });
+    resume();
+    try {
+      const result = await sendWithStamp();
+      if (change === "渡し方") {
+        expect(result).toEqual(visibilityFailure());
+        expect(sent).toHaveLength(0);
+      } else {
+        expect(result).toMatchObject({ ok: true });
+        expect(sent).toEqual(["model-0"]);
+      }
+    } finally {
+      useCodexStore.setState({ completionTargets: [] });
+    }
+  },
+);
+
 it.each(["監査", "IPC"])(
   "チャットの比較の枠は送る時点の公開の設定で扱う（%s）",
   async (stage) => {
@@ -190,5 +293,51 @@ it.each(["同じ設定", "DB の変更", "公開の設定", "4 枠"])(
     if (mode === "DB の変更") expect(slots[4].result).toEqual(failure());
     if (mode === "公開の設定")
       expect(slots[4].result).toEqual(visibilityFailure());
+  },
+);
+
+it.each([
+  ["always", "mentioned", 0],
+  ["always", "suppress", 0],
+  ["mentioned", "suppress", 0],
+  ["mentioned", "always", 1],
+  ["suppress", "always", 1],
+  ["suppress", "mentioned", 1],
+] as const)(
+  "監査待ちの渡し方 %s → %s で比較送信は %i 回",
+  async (from, to, count) => {
+    const setMode = (contextMode: string) =>
+      useCodexStore.setState({
+        completionTargets: [{ ...entry, contextMode }],
+      });
+    setMode(from);
+    const before = codexSettingsStamp();
+    const dispatch = createChatAbDispatcher("project", {
+      current: {
+        canSend: () => !shouldBlockCodexSend(before, codexSettingsStamp()),
+        recheck,
+      },
+    });
+    vi.mocked(audit.markAiAuditDispatched).mockImplementationOnce(async () =>
+      setMode(to),
+    );
+    resume();
+    try {
+      const result = await dispatch(
+        [{ role: "user", content: prompt }],
+        { model: "model-0" },
+        {
+          projectId: "project",
+          expectedWorkspacePath: "/test.gdx",
+          operationId: "operation",
+          slotIndex: 0,
+          configFingerprint: "0",
+        },
+      );
+      expect(result).toMatchObject(count ? { ok: true } : visibilityFailure());
+      expect(sent).toHaveLength(count);
+    } finally {
+      useCodexStore.setState({ completionTargets: [] });
+    }
   },
 );

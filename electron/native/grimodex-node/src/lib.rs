@@ -1329,6 +1329,95 @@ mod narrative_freshness_restore_lock_tests {
         (cleanup, root, state, authority)
     }
 
+    fn seed_temporal_inputs(db: &Database) {
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version)
+                   VALUES ('s', 'default-project', 'scene', 'Scene', 'a0', 1);
+                 INSERT INTO events (id, project_id, version) VALUES ('e', 'default-project', 2);
+                 INSERT INTO scene_events (scene_id, event_id) VALUES ('s', 'e');
+                 INSERT INTO project_calendar (project_id, days_per_year) VALUES ('default-project', 360);",
+            )?;
+            Ok(())
+        }).expect("seed temporal inputs");
+    }
+
+    async fn temporal_inputs(backend: &Backend, path: &std::path::Path) -> serde_json::Value {
+        let request =
+            serde_json::json!({"expectedWorkspacePath": path, "projectId": "default-project"});
+        let wire = backend
+            .chronicle_temporal_inputs_read(request, None)
+            .await
+            .expect("read inputs");
+        let value: serde_json::Value = serde_json::from_str(&wire).expect("inputs JSON");
+        assert_eq!(value["projectId"], "default-project");
+        assert_eq!(value["scenes"][0]["sceneId"], "s");
+        assert_eq!(value["events"][0]["eventId"], "e");
+        assert_eq!(
+            value["events"][0]["linkedSceneIds"],
+            serde_json::json!(["s"])
+        );
+        serde_json::json!([
+            value["scenes"][0]["version"],
+            value["events"][0]["version"],
+            value["calendar"]["daysPerYear"]
+        ])
+    }
+
+    #[tokio::test]
+    async fn temporal_inputs_share_one_read_transaction() {
+        let (_cleanup, _, state, authority) =
+            freshness_publish_race_workspace_with_seed("snapshot", seed_temporal_inputs);
+        let backend = Backend { state };
+        let file = authority.path().join("grimodex.db");
+        let _race = authority.db().with_conn(|conn| {
+            Ok(narrative_extraction::temporal_read_race_for_test::arm(
+                conn.path().expect("database path"), move || {
+                    Database::new(&file).expect("writer").with_conn(|writer| {
+                        writer.execute_batch(
+                            "BEGIN;
+                             UPDATE tree_nodes SET version = 11 WHERE id = 's';
+                             UPDATE events SET version = 12 WHERE id = 'e';
+                             UPDATE project_calendar SET days_per_year = 365 WHERE project_id = 'default-project';
+                             COMMIT;",
+                        )?;
+                        Ok(())
+                    }).expect("commit during read");
+                },
+            ))
+        }).expect("arm read hook");
+        assert_eq!(
+            temporal_inputs(&backend, authority.path()).await,
+            serde_json::json!([1, 2, 360])
+        );
+        assert_eq!(
+            temporal_inputs(&backend, authority.path()).await,
+            serde_json::json!([11, 12, 365])
+        );
+    }
+
+    #[tokio::test]
+    async fn temporal_inputs_use_the_admitted_workspace_during_open() {
+        let (_cleanup, _, state, authority) =
+            freshness_publish_race_workspace_with_seed("transition", seed_temporal_inputs);
+        let _race = temporal_admission_race::arm(&state, |state| {
+            state
+                .ws
+                .lifecycle_core()
+                .begin_transition(grimodex_db::AdmissionKind::Open)
+                .expect("begin opening workspace")
+        });
+        let backend = Backend { state };
+        assert_eq!(
+            temporal_inputs(&backend, authority.path()).await,
+            serde_json::json!([1, 2, 360])
+        );
+        assert!(matches!(
+            active_workspace_snapshot(&backend.state.ws),
+            Err(AppError::WorkspaceSwitching)
+        ));
+    }
+
     #[tokio::test]
     async fn freshness_publish_race_requeues_without_recovery_or_switching() {
         let (cleanup, root, state, authority) = freshness_publish_race_workspace("publish-race");
@@ -4951,6 +5040,37 @@ where
     .map_err(|error| Error::from_reason(format!("{error:#}")))
 }
 
+fn closed_memory_embed_word(reason: &str) -> Option<&'static str> {
+    use grimodex_db::LifecycleError;
+
+    const WORDS: [&str; 13] = [
+        "MEMORY_EMBED_INVALID_COUNT",
+        "MEMORY_EMBED_INVALID_TEXT",
+        "MEMORY_EMBED_INVALID_LANGUAGE",
+        "MEMORY_EMBED_MODEL_UNAVAILABLE",
+        "MEMORY_EMBED_INFERENCE_FAILED",
+        "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+        "AI_AUDIT_DURABILITY_RESTORE_FAILED",
+        "SEMANTIC_INDEX_WORKSPACE_CHANGED",
+        "WORKSPACE_SWITCHING",
+        "WORKSPACE_QUARANTINED",
+        "WORKSPACE_SAFE_MODE",
+        "No workspace is open",
+        "NEX_NATIVE_SHUTDOWN_REQUESTED",
+    ];
+    let prefix = reason.split_once(": ").map_or(reason, |(word, _)| word);
+    if let Some(word) = WORDS.into_iter().find(|word| *word == prefix) {
+        return Some(word);
+    }
+    if reason == LifecycleError::ActiveOperations.to_string() {
+        return Some("WORKSPACE_SWITCHING");
+    }
+    if reason == LifecycleError::WorkspaceQuarantined.to_string() {
+        return Some("WORKSPACE_QUARANTINED");
+    }
+    None
+}
+
 async fn run_scoped_semantic_wire<T, F>(
     state: Arc<AppState>,
     expected_workspace_path: String,
@@ -6498,6 +6618,47 @@ fn reauthorize_profile_egress_workspace(
     state
         .profile_egress
         .reauthorize_dispatch(dispatch, identity, Some(&workspace_id))
+}
+
+#[cfg(test)]
+mod temporal_admission_race {
+    use super::AppState;
+    use grimodex_db::{AdmissionOutcome, AdmissionTicket};
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    type Hook = Box<dyn FnOnce(&AppState) -> AdmissionOutcome + Send>;
+    static HOOKS: Mutex<BTreeMap<usize, Hook>> = Mutex::new(BTreeMap::new());
+
+    fn hooks() -> MutexGuard<'static, BTreeMap<usize, Hook>> {
+        HOOKS.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    #[must_use]
+    pub(super) struct Armed(usize);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            hooks().remove(&self.0);
+        }
+    }
+
+    pub(super) fn arm(
+        state: &AppState,
+        hook: impl FnOnce(&AppState) -> AdmissionOutcome + Send + 'static,
+    ) -> Armed {
+        let key = state as *const AppState as usize;
+        hooks().insert(key, Box::new(hook));
+        Armed(key)
+    }
+
+    pub(super) fn fire(state: &AppState) -> Option<AdmissionTicket> {
+        let hook = hooks().remove(&(state as *const AppState as usize))?;
+        match hook(state) {
+            AdmissionOutcome::Admitted(ticket) => Some(ticket),
+            AdmissionOutcome::NotAdmitted { reason, .. } => panic!("open refused: {reason:?}"),
+        }
+    }
 }
 
 /// Start-time admission of a `nir1-publication` / Scope entry from inside a
@@ -11370,6 +11531,19 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn author_declaration_summary(&self, project_id: String) -> Result<String> {
+        use grimodex_db::narrative_extraction::author_declaration_summary::{summary, READ_FAILED};
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(&summary(db, &project_id)?)?)
+            })
+        })
+        .await
+        .map_err(|_| Error::from_reason(READ_FAILED))
+    }
+
+    #[napi]
     pub async fn event_set_participants(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
@@ -14304,6 +14478,40 @@ impl Backend {
         .await
     }
 
+    #[napi]
+    pub async fn chronicle_temporal_inputs_read(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let workspace_result = active_workspace_snapshot(&state.ws);
+            publication_guard::PublicationGuard::admit_on(
+                &state,
+                caller_identity,
+                workspace_result.as_ref().ok(),
+            )?;
+            #[cfg(test)]
+            let _transition = temporal_admission_race::fire(&state);
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = workspace_result?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_chronicle_temporal_inputs(conn, &request.project_id)
+            })?;
+            Ok(serde_json::to_string(&response).map_err(anyhow::Error::from)?)
+        })
+        .await
+    }
+
     /// Read the Native-owned A1 scene Scope binding and registry from the
     /// workspace selected at IPC arrival. The renderer supplies identity only;
     /// the active workspace path remains the Native authority check.
@@ -14595,6 +14803,13 @@ impl Backend {
             },
         )
         .await
+        .map_err(|error| {
+            let word = closed_memory_embed_word(&error.reason).unwrap_or_else(|| {
+                eprintln!("memory embed failed: kind=other");
+                "MEMORY_EMBED_INFERENCE_FAILED"
+            });
+            Error::from_reason(word)
+        })
     }
 
     #[napi]
@@ -19671,6 +19886,57 @@ mod timelapse_genesis_baseline_tests {
 }
 
 #[cfg(test)]
+mod memory_embed_tests {
+    use super::*;
+    use grimodex_db::LifecycleError;
+
+    #[test]
+    fn memory_embed_word_maps_only_listed_words() {
+        for word in [
+            "MEMORY_EMBED_INVALID_COUNT",
+            "MEMORY_EMBED_INVALID_TEXT",
+            "MEMORY_EMBED_INVALID_LANGUAGE",
+            "MEMORY_EMBED_MODEL_UNAVAILABLE",
+            "MEMORY_EMBED_INFERENCE_FAILED",
+            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+            "AI_AUDIT_DURABILITY_RESTORE_FAILED",
+            "SEMANTIC_INDEX_WORKSPACE_CHANGED",
+            "WORKSPACE_SWITCHING",
+            "WORKSPACE_QUARANTINED",
+            "WORKSPACE_SAFE_MODE",
+            "No workspace is open",
+            "NEX_NATIVE_SHUTDOWN_REQUESTED",
+        ] {
+            assert_eq!(closed_memory_embed_word(word), Some(word));
+            assert_eq!(
+                closed_memory_embed_word(&format!("{word}: 詳細")),
+                Some(word)
+            );
+        }
+        for reason in [
+            "failed to load /models/test.onnx",
+            "other: WORKSPACE_SWITCHING",
+            "WORKSPACE_SWITCHING:detail",
+            "WORKSPACE_SWITCHING_EXTRA",
+            "",
+        ] {
+            assert_eq!(closed_memory_embed_word(reason), None);
+        }
+        assert_eq!(
+            closed_memory_embed_word(&LifecycleError::ActiveOperations.to_string()),
+            Some("WORKSPACE_SWITCHING")
+        );
+        assert_eq!(
+            closed_memory_embed_word(&LifecycleError::WorkspaceQuarantined.to_string()),
+            Some("WORKSPACE_QUARANTINED")
+        );
+        let closed = LifecycleError::Closed.to_string();
+        assert_eq!(closed_memory_embed_word(&closed), None);
+        assert_eq!(closed_memory_embed_word("unknown"), None);
+    }
+}
+
+#[cfg(test)]
 mod semantic_reranker_lane_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22832,6 +23098,53 @@ mod native_open_restore_only_tests {
         .expect("restore-only session");
         state.ws.safe_mode.enter(session).expect("enter Safe Mode");
         state
+    }
+
+    #[tokio::test]
+    async fn temporal_inputs_refuse_restore_only_before_and_after_restriction() {
+        let root = std::env::temp_dir().join(format!("grimodex-temporal-{}", Uuid::new_v4()));
+        let state = restore_only_state(&root, None);
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        let path = root.join("workspace").to_string_lossy().into_owned();
+        let request =
+            serde_json::json!({"expectedWorkspacePath": path, "projectId": "default-project"});
+        let error = backend
+            .chronicle_temporal_inputs_read(request.clone(), None)
+            .await
+            .expect_err("restore-only has no active workspace");
+        assert!(error.to_string().contains("WORKSPACE_SAFE_MODE"), "{error}");
+
+        let status = state
+            .profile_egress
+            .activate_first_restricted_publication(
+                &crate::main_grant::ConsumedProfileActivation::for_test(),
+                true,
+            )
+            .expect("restrict");
+        state
+            .profile_egress
+            .bind_recovery_workspace(Some(path.clone()));
+        let identity = serde_json::json!({
+            "profileId": status.profile_id, "callerEpoch": status.caller_epoch,
+            "callerId": "main", "senderId": 42, "workspaceId": path, "sessionId": "session"
+        })
+        .to_string();
+        backend
+            .register_profile_egress_caller(identity.clone())
+            .expect("register recovery caller");
+        let error = backend
+            .chronicle_temporal_inputs_read(request, Some(identity))
+            .await
+            .expect_err("recovery identity cannot read project data");
+        assert!(
+            error
+                .to_string()
+                .contains("no active workspace for the caller identity"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

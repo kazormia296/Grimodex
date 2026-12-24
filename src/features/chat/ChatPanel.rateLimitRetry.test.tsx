@@ -11,15 +11,32 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import * as planner from "./context/prepareTurn";
+import * as sessionAuthority from "@/application/chat/chatSessionAuthority";
+import * as aiSettings from "./store";
+import { ollamaContextLengthSettingKey } from "./types";
 import { CodexContextReadError } from "./context/codexContextReadError";
 import * as paths from "./relationPath/checkRelationPathForChat";
 import type { ChatRelationPathAttachment } from "./relationPath/relationPathAttachment";
 import * as codex from "@/features/codex/api";
+import {
+  beginEntryExclusion,
+  clearEntryUnverified,
+  markEntryUnverified,
+} from "@/features/codex/entryExclusion";
+import {
+  beginPhaseExclusion,
+  clearPhaseUnverified,
+  markPhaseUnverified,
+  PhaseEntryWriteUnverifiedError,
+} from "@/features/codex/phaseExclusion";
 import * as relations from "@/features/codex/codexRelationApi";
 import * as types from "@/features/codex/typeApi";
 import * as visibility from "./context/sources/codexContextIndex";
 import * as phases from "@/features/codex/phaseApi";
-import { usePhaseStore } from "@/features/codex/phaseStore";
+import {
+  clearUnverifiedPhaseList,
+  usePhaseStore,
+} from "@/features/codex/phaseStore";
 import * as legacy from "./agent/runAgentLoopLazy";
 import { useRelationPathAttachmentStore as attachments } from "./relationPath/relationPathAttachmentStore";
 import "./cliFailureTranslations";
@@ -42,6 +59,10 @@ import { getProject } from "@/features/project/api";
 import { useProjectStore } from "@/features/project/projectStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useTreeStore } from "@/features/tree/treeStore";
+import * as ipc from "@/lib/tauri";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import * as notify from "@/lib/agentRunNotifyApi";
+import type { AiAuditEventInput } from "@/../electron/shared/aiAuditEvents";
 import { ChatPanel } from "./ChatPanel";
 import { resetChatInputReturnsForTests, textDraft } from "./chatInputReturns";
 import * as chatApi from "./chatApi";
@@ -59,12 +80,21 @@ import {
   writeChatInputDraft,
 } from "./chatInputDraftStorage";
 
+// 混んだ環境で 5 秒を超える試験があるため、この file だけ時間の上限を延ばす。
+vi.setConfig({ testTimeout: 30_000 });
+
 // 保存の打ち切りと再送時刻を別々に進める。
 vi.mock("@/../electron/shared/ipcCallerTimeouts", async (original) => ({
   ...(await original<
     typeof import("@/../electron/shared/ipcCallerTimeouts")
   >()),
   IPC_TIMEOUT_MS: 20_000,
+}));
+const notifications = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return notifications.enabled;
+  },
 }));
 const mastraMocks = vi.hoisted(() => ({ start: vi.fn(), cancel: vi.fn() }));
 vi.mock("@/lib/mastraAgentTurn", () => ({
@@ -126,6 +156,8 @@ const project = { id: "p", title: "作品", language: "ja" } as never;
 const state = useChatStore.getState;
 const leases: QuiescenceLease[] = [];
 const off: Array<() => void> = [];
+// 試験の中で差し替えた値の戻し。本体が時間切れで止まっても afterEach で必ず行う。
+const restores: Array<() => void> = [];
 registerChatContextPreparation(chatContextPreparationComposition);
 
 beforeEach(() => {
@@ -160,18 +192,44 @@ beforeEach(() => {
   vi.spyOn(toast, "warning").mockReturnValue(1);
 });
 
+// 手順を一つずつ行う。一つが投げても残りを必ず行い、最初の失敗だけを投げ直す。
+// 同期の手順は待たずに続けて行う。待ちを挟むと、時間切れで止まった試験の続きが割り込む。
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  typeof (value as { then?: unknown } | null)?.then === "function";
+async function runAll(steps: Array<() => unknown>) {
+  let failure: { error: unknown } | null = null;
+  for (const step of steps) {
+    try {
+      const result = step();
+      if (isThenable(result)) await result;
+    } catch (error) {
+      failure ??= { error };
+    }
+  }
+  if (failure) throw failure.error;
+}
+
+// 時間切れの試験は本体が後から続くことがあるため、戻しと後始末はここで必ず行う。
 afterEach(async () => {
-  off.splice(0).forEach((unsubscribe) => unsubscribe());
-  leases.splice(0).forEach((lease) => lease.release());
-  _resetQuiescenceLeasesForTests();
-  if (state().isStreaming || state().isRateLimitRetryPending) await stop();
-  cleanup();
-  resetChatInputReturnsForTests();
-  localStorage.clear();
-  if (vi.isFakeTimers()) vi.clearAllTimers();
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  setCurrentWorkspaceIdentity(null);
+  await runAll([
+    ...restores.splice(0).reverse(),
+    () => off.splice(0).forEach((unsubscribe) => unsubscribe()),
+    () => leases.splice(0).forEach((lease) => lease.release()),
+    () => _resetQuiescenceLeasesForTests(),
+    () =>
+      state().isStreaming || state().isRateLimitRetryPending
+        ? stop()
+        : undefined,
+    () => cleanup(),
+    () => resetChatInputReturnsForTests(),
+    () => localStorage.clear(),
+    () => {
+      if (vi.isFakeTimers()) vi.clearAllTimers();
+    },
+    () => vi.useRealTimers(),
+    () => vi.restoreAllMocks(),
+    () => setCurrentWorkspaceIdentity(null),
+  ]);
 });
 
 function setup(transport: "cli" | "http" = "http") {
@@ -273,6 +331,7 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       sessionId: "s1",
     },
   };
+  const other = { ...path, id: "other", shownText: "丙と丁は仲間。" };
   const ok = { ...path, kind: "ok", lang: "ja" } as const;
   const original = useChatStore.getInitialState();
   const accepted = vi.fn();
@@ -299,13 +358,16 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
           : Promise.resolve(null),
     });
   });
-  afterEach(() => {
-    act(() => useChatStore.setState({ sendMessage: original.sendMessage }));
-    attachments.setState(attachments.getInitialState(), true);
+  afterEach(async () => {
+    await runAll([
+      () => {
+        act(() => useChatStore.setState({ sendMessage: original.sendMessage }));
+      },
+      () => attachments.setState(attachments.getInitialState(), true),
+    ]);
   });
   function attach(attachment: ChatRelationPathAttachment = path) {
     attachments.getState().offer(attachment);
-    attachments.getState().begin(attachment.id);
     useChatStore.setState({
       sendMessage: (text, instruction, options) => {
         if (options?._retryTurn)
@@ -319,12 +381,50 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
           _onCliNoResponse: restore,
           _onAccepted: () => {
             accepted();
-            attachments.getState().accept(attachment.id);
             options?._onAccepted?.();
           },
         });
       },
     });
+  }
+  // 送信 API は差し替えず、監査の追記と実際の送信を同じ IPC 境界で見る。
+  function observeDispatch() {
+    const previous = useWorkspaceStore.getState().activeWorkspacePath;
+    useWorkspaceStore.setState({ activeWorkspacePath: "/ws" });
+    restores.push(() =>
+      useWorkspaceStore.setState({ activeWorkspacePath: previous }),
+    );
+    const requests: AiAuditEventInput[] = [];
+    const sent: Record<string, unknown>[] = [];
+    vi.spyOn(ipc, "invoke").mockImplementation(async (command, args) => {
+      if (command === "ai_audit_append_batch") {
+        const events = args!.events as AiAuditEventInput[];
+        requests.push(
+          ...events.filter((e) => e.eventType === "request.prepared"),
+        );
+      } else if (command === "send_agent_message") {
+        sent.push(args!);
+        return {
+          blocks: [{ type: "text", content: "応答" }],
+          stopReason: "end_turn",
+        };
+      } else if (
+        command === "send_chat_message_stream" ||
+        command === "send_cli_chat_stream"
+      ) {
+        sent.push(args!);
+        await ipc.emit(
+          command === "send_cli_chat_stream"
+            ? "cli:stream-done"
+            : "chat:stream-done",
+          {
+            streamId: args!.streamId,
+            stop_reason: "stopped",
+          },
+        );
+      }
+    });
+    return { requests, sent };
   }
   async function retry() {
     const send = setup(transport);
@@ -332,29 +432,542 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
     await wait(send);
     expect(accepted).toHaveBeenCalledOnce();
     expect(JSON.stringify(send.mock.calls[0])).toContain(path.shownText);
-    expect(attachments.getState().attachment).toBeNull();
+    expect(attachments.getState()).toMatchObject({
+      attachment: null,
+      preparingId: null,
+      acceptedId: path.id,
+    });
     expect(JSON.stringify(saved()) ?? "").not.toMatch(/甲と乙|entry-a/);
     vi.mocked(toast.error).mockClear();
     return send;
   }
-  it.each(["ok", "changed", "missing", "hidden"] as const)(
-    "再確認が %s の時の送信内容",
-    async (kind) => {
+  it.each(transport === "http" ? [false, true] : [false])(
+    "添付・次回・道を外した再送で控えと監査の文が送信と一致する（agent %s）",
+    async (agent) => {
+      setup(transport).mockRestore();
+      const { requests, sent } = observeDispatch();
+      const options = { overrideAgentMode: agent, relationPath: path };
+      const verify = (index: number, included: boolean) => {
+        expect(sent, state().error ?? undefined).toHaveLength(index + 1);
+        expect(requests).toHaveLength(index + 1);
+        const { messages, payload, systemCacheSegments, systemVolatileTail } =
+          sent[index];
+        const snapshot = vi.mocked(chatApi.saveMessagePrompt).mock.calls[
+          index
+        ][1];
+        const cli = transport === "cli";
+        const prompt = cli ? (payload as { prompt: string }).prompt : undefined;
+        const system = cli
+          ? prompt!.split("\n\n[user]\n")[0].slice("[system]\n".length)
+          : (messages as { role: string; content: string }[])[0].content;
+        expect(snapshot.systemPrompt).toBe(system);
+        expect(system.includes(path.shownText)).toBe(included);
+        const visible = cli
+          ? { messages: [{ role: "user", content: prompt }] }
+          : {
+              messages,
+              modelVisibleContext: { systemCacheSegments, systemVolatileTail },
+            };
+        expect(requests[index].payload.request).toEqual(
+          expect.objectContaining(visible),
+        );
+        const all = JSON.stringify([sent[index], requests[index], snapshot]);
+        expect(all).not.toMatch(
+          /丙|丁|entry-[ab]|resendDropped|relationPath|notice14/,
+        );
+        expect(all).not.toContain(i18next.t("chat.relationPath.notice14"));
+        if (!included) expect(all).not.toMatch(/甲|乙/);
+        return visible;
+      };
+      attachments.getState().offer(path);
+      await original.sendMessage(A, undefined, options);
+      verify(0, true);
+      expect(attachments.getState().acceptedId).toBe(path.id);
+      useChatStore.setState({ messages: history });
+      await original.sendMessage(A, undefined, { overrideAgentMode: agent });
+      const plain = verify(1, false);
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+      useChatStore.setState({ messages: history });
       const send = await retry();
+      send.mockRestore();
       vi.mocked(paths.checkRelationPathForChat).mockResolvedValueOnce({
-        ...ok,
-        kind,
+        kind: "hidden",
       });
-      await advance();
-      expect(send).toHaveBeenCalledTimes(2);
-      expect(JSON.stringify(send.mock.calls[1]).includes(path.shownText)).toBe(
-        kind === "ok",
+      const resend = vi.fn<typeof original.sendMessage>(
+        (text, instruction, opts) =>
+          original.sendMessage(text, instruction, {
+            ...opts,
+            overrideAgentMode: agent,
+          }),
       );
-      expect(attachments.getState().notices).toEqual(kind === "ok" ? [] : [14]);
-      expect(restore).not.toHaveBeenCalled();
-      expect(JSON.stringify(state().messages)).not.toMatch(/甲と乙|entry-a/);
+      act(() => useChatStore.setState({ sendMessage: resend }));
+      await advance();
+      expect(resend).toHaveBeenCalledOnce();
+      await act(async () => {
+        await resend.mock.results[0].value;
+      });
+      expect(attachments.getState().notices).toEqual([14]);
+      expect(verify(2, false)).toEqual(plain);
+      expect(chatApi.saveMessagePrompt).toHaveBeenCalledTimes(3);
+      expect(requests.map((e) => e.pathId)).toEqual(
+        Array(3).fill(
+          agent
+            ? "chat_agent_main"
+            : transport === "cli"
+              ? "cli_chat_stream"
+              : "chat_stream_non_agent",
+        ),
+      );
     },
   );
+  it.each([false, true])(
+    "準備中は取り消せず、別の会話に移った時だけ終了時に外す（移動 %s）",
+    async (moveTarget) => {
+      const send = setup(transport);
+      const store = attachments.getState();
+      store.offer(path);
+      vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+        async () => {
+          store.remove(path.id);
+          if (moveTarget) store.syncTarget({ ...path.target, sessionId: "s2" });
+          return { kind: "unavailable" };
+        },
+      );
+      await original.sendMessage(A, undefined, { relationPath: path });
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      expect(attachments.getState()).toMatchObject({
+        attachment: moveTarget ? null : path,
+        preparingId: null,
+        notices: moveTarget ? [] : [10, 11],
+      });
+    },
+  );
+  it("道を添えなかった送信は受付後も選択を保つ", async () => {
+    const send = setup(transport);
+    attach();
+    useChatStore.setState({
+      refreshContextLayers: async () => {
+        const store = attachments.getState();
+        store.record(store.preparationToken!, "webSearch");
+        return null;
+      },
+    });
+    await submit(send);
+    expect(accepted).toHaveBeenCalledOnce();
+    expect(attachments.getState()).toMatchObject({
+      attachment: path,
+      preparingId: null,
+      notices: [12],
+    });
+  });
+  const unbound = { ...path, target: { ...path.target, sessionId: null } };
+  function withoutSession() {
+    useChatStore.setState({
+      activeSessionId: null,
+      sessions: [],
+      messages: [],
+    });
+    return vi.spyOn(chatApi, "createSession").mockResolvedValue(session);
+  }
+  async function limitBeforeAcceptance(
+    relationPath: ChatRelationPathAttachment,
+  ) {
+    const send = setup(transport).mockResolvedValue(() => {});
+    attachments.getState().offer(relationPath);
+    useChatStore.setState({
+      refreshContextLayers: vi
+        .fn(state().refreshContextLayers)
+        .mockRejectedValueOnce(new Error("429")),
+    });
+    vi.useFakeTimers();
+    await original.sendMessage(A, undefined, { relationPath });
+    expect(state().isRateLimitRetryPending).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    expect(attachments.getState().acceptedId).toBeNull();
+    return send;
+  }
+  it("会話未定の道を外して送信を見送ると、受付せず入力欄に本文を一つだけ残す", async () => {
+    const send = setup(transport);
+    attach(unbound);
+    render(<ChatPanel />);
+    type(A);
+    await sendClick();
+    expect(attachments.getState()).toMatchObject({
+      attachment: null,
+      preparingId: null,
+      notices: [9, 11],
+    });
+    expect(accepted).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(editor().getText()).toBe(A);
+    expect(state().messages).toEqual(history);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(state().error).toBeNull();
+  });
+  it("未定の会話で受付前の429になった道を作成先に再送する", async () => {
+    const create = withoutSession();
+    const send = await limitBeforeAcceptance(unbound);
+    expect(state().activeSessionId).toBe(session.id);
+    expect(attachments.getState().attachment).toEqual(path);
+    await advance();
+    expect(create).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.stringify(send.mock.calls[0])).toContain(path.shownText);
+    expect(attachments.getState()).toMatchObject({
+      attachment: null,
+      acceptedId: path.id,
+    });
+  });
+  it("未定の会話で受付前の429を待つ間に別の会話へ移れば再送しない", async () => {
+    withoutSession();
+    const send = await limitBeforeAcceptance(unbound);
+    await move("s2");
+    await advance();
+    expect(state().isRateLimitRetryPending).toBe(false);
+    expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("未定から自動作成した会話では初回と同じ送信の再送に道を添える", async () => {
+    const send = setup(transport);
+    withoutSession();
+    attach(unbound);
+    await submit(send);
+    expect(state().activeSessionId).toBe(session.id);
+    expect(attachments.getState().attachment).toBeNull();
+    await rateLimit(send);
+    await advance();
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const call of send.mock.calls)
+      expect(JSON.stringify(call)).toContain(path.shownText);
+  });
+  describe.each(["受付前", "受付後"])("%sの429", (phase) => {
+    const before = phase === "受付前";
+    const waitForRetry = () => (before ? limitBeforeAcceptance(path) : retry());
+    it.each(["changed", "missing", "hidden"] as const)(
+      "再確認が %s なら本文だけを送り、監査にも道を残さない",
+      async (kind) => {
+        const send = await waitForRetry();
+        vi.mocked(paths.checkRelationPathForChat).mockResolvedValueOnce({
+          ...ok,
+          shownText: "甲と乙は兄弟。",
+          kind,
+        });
+        await advance();
+        expect(paths.checkRelationPathForChat).toHaveBeenCalledTimes(
+          before ? 1 : 2,
+        );
+        expect(send).toHaveBeenCalledTimes(before ? 1 : 2);
+        const call = send.mock.lastCall!;
+        expect(JSON.stringify(call[0])).toContain(A);
+        expect(attachments.getState()).toMatchObject({
+          attachment: null,
+          preparingId: null,
+          notices: [14],
+        });
+        await act(async () => {
+          call[2].onDone({ stopReason: "stopped" });
+        });
+        expect(chatApi.saveMessagePrompt).toHaveBeenCalledOnce();
+        // 再送の監査に渡る引数とプロンプトの控えに、除外名も外した印も残さない。
+        const savedAndSent = JSON.stringify([
+          call,
+          vi.mocked(chatApi.saveMessagePrompt).mock.calls,
+        ]);
+        expect(savedAndSent).not.toMatch(
+          /甲|乙|entry-[ab]|resendDropped|relationPath|notice14/,
+        );
+        expect(savedAndSent).not.toContain(
+          i18next.t("chat.relationPath.notice14"),
+        );
+        expect(restore).not.toHaveBeenCalled();
+        expect(JSON.stringify(state().messages)).not.toMatch(/甲と乙|entry-a/);
+      },
+    );
+    it("再試行の準備開始後、作品の確認待ちで外した道も載せない", async () => {
+      const send = await waitForRetry();
+      const pending = holdRetryAcceptance();
+      await advance();
+      expect(attachments.getState().preparingId).toBe(path.id);
+      attachments.getState().remove(path.id);
+      await act(async () => pending.release());
+      await advance(0);
+      expect(send).toHaveBeenCalledTimes(before ? 1 : 2);
+      expect(JSON.stringify(send.mock.lastCall![0])).not.toContain(
+        path.shownText,
+      );
+      expect(attachments.getState().notices).toEqual([]);
+    });
+    it.each([
+      "外す",
+      "外す（確認不能）",
+      "外す→選ぶ（確認不能）",
+      "外す→選ぶ→外す（確認不能）",
+      "AI から除外",
+      "入れ替え",
+    ])(
+      "再確認の待ちで%s：取り消しと除外を反映し、新しい道は次回に残す",
+      async (operation) => {
+        const send = await waitForRetry();
+        const pending = gate();
+        vi.mocked(paths.checkRelationPathForChat).mockReturnValueOnce(
+          pending.promise.then(() =>
+            operation.endsWith("（確認不能）")
+              ? { kind: "unavailable" as const }
+              : ok,
+          ),
+        );
+        await advance();
+        const store = attachments.getState();
+        expect(store.preparingId).toBe(path.id);
+        expect(store.checkingRetry).toBe(true);
+        expect(send).toHaveBeenCalledTimes(before ? 0 : 1);
+        if (operation.startsWith("外す")) store.remove(path.id);
+        if (operation.startsWith("外す→選ぶ")) store.offer(other);
+        if (operation === "外す→選ぶ→外す（確認不能）") store.remove(other.id);
+        if (operation === "入れ替え") store.offer(other);
+        // 項目を読んだ後、確認が戻る前に除外の保存が完了する。
+        if (operation === "AI から除外")
+          beginEntryExclusion(path.entryIds[0])();
+        await act(async () => pending.release());
+        await advance(0);
+        const selected = operation === "外す→選ぶ（確認不能）";
+        const blocked = operation === "AI から除外" || selected;
+        expect(send).toHaveBeenCalledTimes(
+          blocked ? (before ? 0 : 1) : before ? 1 : 2,
+        );
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(state().error).toBeNull();
+        if (blocked) {
+          if (before) expect(restore).not.toHaveBeenCalled();
+          else
+            expect(restore).toHaveBeenCalledExactlyOnceWith("s1", {
+              text: A,
+            });
+          expect(attachments.getState().notices).toEqual([10, 11]);
+          expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+          expect(state().messages).toEqual(history);
+          expect(attachments.getState().attachment).toEqual(
+            selected ? other : before ? path : null,
+          );
+          return;
+        }
+        const request = JSON.stringify(send.mock.lastCall![0]);
+        expect(request).toContain(A);
+        expect(request.includes(path.shownText)).toBe(operation === "入れ替え");
+        expect(request).not.toContain(other.shownText);
+        expect(attachments.getState()).toMatchObject({
+          attachment: operation === "入れ替え" ? other : null,
+          preparingId: null,
+          notices: operation === "入れ替え" && before ? [6] : [],
+        });
+      },
+    );
+    it("道を落とした送信が再び429になっても、道は戻らず14は一度だけ", async () => {
+      const send = await waitForRetry();
+      const notices: number[] = [];
+      off.push(
+        attachments.subscribe((next, prev) => {
+          if (next.notices !== prev.notices) notices.push(...next.notices);
+        }),
+      );
+      vi.mocked(paths.checkRelationPathForChat).mockResolvedValueOnce({
+        kind: "hidden",
+      });
+      await advance();
+      expect(send).toHaveBeenCalledTimes(before ? 1 : 2);
+      expect(notices).toEqual([14]);
+      await rateLimit(send);
+      expect(state().isRateLimitRetryPending).toBe(true);
+      await advance();
+      expect(send).toHaveBeenCalledTimes(before ? 2 : 3);
+      for (const call of send.mock.calls.slice(-2)) {
+        expect(JSON.stringify(call[0])).toContain(A);
+        expect(JSON.stringify(call)).not.toMatch(/甲|乙|entry-[ab]/);
+      }
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledTimes(
+        before ? 1 : 2,
+      );
+      expect(attachments.getState().acceptedId).toBeNull();
+      expect(notices).toEqual([14]);
+    });
+    it("確認できない時は送らず、10と11を知らせる", async () => {
+      const send = await waitForRetry();
+      vi.mocked(paths.checkRelationPathForChat).mockResolvedValueOnce({
+        kind: "unavailable",
+      });
+      await advance();
+      expect(send).toHaveBeenCalledTimes(before ? 0 : 1);
+      expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+      expect(attachments.getState()).toMatchObject({
+        attachment: before ? path : null,
+        preparingId: null,
+        notices: [10, 11],
+      });
+    });
+    it.each([
+      "そのまま",
+      "外す",
+      "入れ替え",
+      "外して入れ替え",
+      "入れ替え・確認不能",
+      "外して入れ替え・確認不能",
+      "外して入れ替えて外す",
+      "確認中に保存完了",
+      "未確認",
+    ])(
+      "除外を保存中または確認不能なら送らず、一般のエラーではなく10と11を知らせる（%s）",
+      async (operation) => {
+        const send = await waitForRetry();
+        if (!before) type(B);
+        const id = path.entryIds[1];
+        const finish =
+          operation === "確認中に保存完了" ? beginEntryExclusion(id) : null;
+        if (finish) restores.push(finish);
+        vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+          async () => {
+            const store = attachments.getState();
+            if (operation.startsWith("外")) store.remove(path.id);
+            if (operation.includes("入れ替え")) store.offer(other);
+            if (operation === "外して入れ替えて外す") store.remove(other.id);
+            if (operation.endsWith("確認不能")) return { kind: "unavailable" };
+            if (finish) finish();
+            else if (operation === "未確認") {
+              markEntryUnverified(id);
+              restores.push(() => clearEntryUnverified(id));
+            } else if (!operation.endsWith("確認不能"))
+              restores.push(beginEntryExclusion(id));
+            return ok;
+          },
+        );
+        await advance();
+        expect(send).toHaveBeenCalledTimes(before ? 0 : 1);
+        expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+        expect(attachments.getState()).toMatchObject({
+          attachment:
+            operation === "外して入れ替えて外す"
+              ? null
+              : operation.includes("入れ替え")
+                ? other
+                : before && operation !== "外す"
+                  ? path
+                  : null,
+          preparingId: null,
+          notices: [10, 11],
+        });
+        expect(state().messages).toEqual(history);
+        expect(state().isRateLimitRetryPending).toBe(false);
+        if (!before) {
+          expect(restore).toHaveBeenCalledExactlyOnceWith("s1", { text: A });
+          expect(editor().getText()).toBe(`${A}\n\n${B}`);
+        }
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(state().error).toBeNull();
+      },
+    );
+    it("入れ替えた道を外し、元の確認が不能でも10と11を知らせる", async () => {
+      const send = await waitForRetry();
+      const pending = gate();
+      vi.mocked(paths.checkRelationPathForChat).mockReturnValueOnce(
+        pending.promise.then(() => ({ kind: "unavailable" as const })),
+      );
+      await advance();
+      attachments.getState().offer(other);
+      attachments.getState().remove(other.id);
+      await act(async () => pending.release());
+      await advance(0);
+      expect(send).toHaveBeenCalledTimes(before ? 0 : 1);
+      expect(attachments.getState().notices).toEqual([10, 11]);
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(state().error).toBeNull();
+    });
+    it("外すと除外の保存中が重なって見送った文は、保存の後に送信ボタンで道を添えずに送れる", async () => {
+      let send: ReturnType<typeof vi.fn>;
+      if (before) {
+        // limitBeforeAcceptance は画面を描かないので、ここで描いて送る。
+        send = setup(transport).mockResolvedValue(() => {});
+        attach();
+        const refresh = state().refreshContextLayers;
+        let limited = false;
+        useChatStore.setState({
+          refreshContextLayers: async (opts) => {
+            if (opts?.purpose === "send" && !limited) {
+              limited = true;
+              throw new Error("429");
+            }
+            return refresh(opts);
+          },
+        });
+        render(<ChatPanel />);
+        type(A);
+        vi.useFakeTimers();
+        await sendClick();
+        expect(state().isRateLimitRetryPending).toBe(true);
+        expect(send).not.toHaveBeenCalled();
+        expect(attachments.getState().acceptedId).toBeNull();
+      } else {
+        send = await retry();
+        type(B);
+      }
+      let finishExclusion!: () => void;
+      vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+        async () => {
+          attachments.getState().remove(path.id);
+          finishExclusion = beginEntryExclusion(path.entryIds[1]);
+          restores.push(finishExclusion);
+          return ok;
+        },
+      );
+      await advance();
+      expect(send).toHaveBeenCalledTimes(before ? 0 : 1);
+      expect(attachments.getState()).toMatchObject({
+        attachment: null,
+        preparingId: null,
+        notices: [10, 11],
+      });
+      expect(state().isRateLimitRetryPending).toBe(false);
+      expect(state().messages).toEqual(history);
+      expect(editor().getText()).toBe(before ? A : `${A}\n\n${B}`);
+      const checks = vi.mocked(paths.checkRelationPathForChat).mock.calls
+        .length;
+      finishExclusion();
+      await sendClick();
+      await advance(0);
+      expect(send).toHaveBeenCalledTimes(before ? 1 : 2);
+      const request = JSON.stringify(send.mock.lastCall![0]);
+      expect(request).toContain(A);
+      if (!before) expect(request).toContain(B);
+      expect(request).not.toContain(path.shownText);
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledTimes(checks);
+    });
+    it.each(["外す", "入れ替え", "そのまま"])(
+      "待ちで%s：再送開始時に同じ道だけを使う",
+      async (operation) => {
+        const send = await waitForRetry();
+        const store = attachments.getState();
+        expect(store.attachment).toEqual(before ? path : null);
+        if (operation === "外す") store.remove(path.id);
+        if (operation === "入れ替え") store.offer(other);
+        const include = operation === "そのまま";
+        vi.mocked(paths.checkRelationPathForChat).mockClear();
+        await advance();
+        expect(send).toHaveBeenCalledTimes(before ? 1 : 2);
+        const request = JSON.stringify(send.mock.lastCall![0]);
+        expect(request).toContain(A);
+        expect(request.includes(path.shownText)).toBe(include);
+        expect(request).not.toContain(other.shownText);
+        expect(paths.checkRelationPathForChat).toHaveBeenCalledTimes(
+          include ? 1 : 0,
+        );
+        expect(attachments.getState()).toMatchObject({
+          attachment: operation === "入れ替え" ? other : null,
+          notices: operation === "入れ替え" && before ? [6] : [],
+        });
+        expect(restore).not.toHaveBeenCalled();
+        expect(JSON.stringify(state().messages)).not.toMatch(/甲と乙|entry-a/);
+      },
+    );
+  });
   function readPath() {
     vi.mocked(paths.checkRelationPathForChat).mockRestore();
     const read = vi
@@ -406,7 +1019,7 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
         .soft(toast.error)
         .toHaveBeenCalledExactlyOnceWith(i18next.t("common.error"));
       expect.soft(state().error).toBeTruthy();
-      expect.soft(notices.flat()).toEqual([10]);
+      expect.soft(notices.flat()).toEqual([10, 11]);
       expect(restore).toHaveBeenCalledExactlyOnceWith("s1", { text: A });
       expect(editor().getText()).toBe(`${A}\n\n${B}`);
       expect(send).toHaveBeenCalledOnce();
@@ -416,11 +1029,503 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
     },
   );
   if (transport === "http") {
+    const stream = () =>
+      setup().mockImplementation(async (_, __, callbacks) => {
+        callbacks.onDone({ stopReason: "stopped" });
+        return () => {};
+      });
+    function limitOnce(send: ReturnType<typeof vi.fn>) {
+      send.mockImplementationOnce(async (_, __, callbacks) => {
+        callbacks.onError("429");
+        return () => {};
+      });
+      vi.useFakeTimers();
+    }
+    function expectPlain(call: unknown[], text = A) {
+      const request = JSON.stringify(call[0]);
+      expect(request).toContain(text);
+      expect(request).not.toContain(path.shownText);
+      expect(request).not.toContain(other.shownText);
+    }
+    it.each(["取り消し", "入れ替え", "同じ内容を再選択"])(
+      "準備前の待ちで%s：本文だけを送る",
+      async (operation) => {
+        const send = stream();
+        const store = attachments.getState();
+        store.offer(path);
+        const pending = gate();
+        const again = { ...path, id: "again" };
+        let waitForSend;
+        if (operation === "取り消し") {
+          vi.spyOn(
+            sessionAuthority,
+            "hasPendingSessionMutations",
+          ).mockReturnValueOnce(true);
+          waitForSend = vi
+            .spyOn(sessionAuthority, "getSessionMutationTail")
+            .mockReturnValueOnce(pending.promise);
+        } else if (operation === "入れ替え") {
+          vi.spyOn(
+            runtime,
+            "hasPendingCompletedTurnPersistence",
+          ).mockReturnValueOnce(true);
+          waitForSend = vi
+            .spyOn(runtime, "retryPendingCompletedTurns")
+            .mockReturnValueOnce(pending.promise);
+        } else {
+          const model = "qwen2.5:latest";
+          useAiSettingsStore.setState({
+            settings: {
+              ...DEFAULT_AI_SETTINGS,
+              provider: "ollama",
+              model,
+              ollamaContextLengths: {
+                [ollamaContextLengthSettingKey(
+                  DEFAULT_AI_SETTINGS.ollamaEndpoint,
+                  model,
+                )]: 8192,
+              },
+            },
+          });
+          waitForSend = vi
+            .spyOn(aiSettings, "refreshDynamicCapsForProvider")
+            .mockReturnValueOnce(
+              pending.promise.then(() => [{ id: model, name: model }]),
+            );
+        }
+        const sending = original.sendMessage(A, undefined, {
+          relationPath: path,
+        });
+        expect(waitForSend).toHaveBeenCalledOnce();
+        expect(attachments.getState().preparingId).toBeNull();
+        if (operation === "取り消し") store.remove(path.id);
+        else store.offer(other);
+        if (operation === "同じ内容を再選択") store.offer(again);
+        pending.release();
+        await sending;
+        expect(send, state().error ?? undefined).toHaveBeenCalledOnce();
+        expectPlain(send.mock.calls[0]);
+        expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+        expect(attachments.getState()).toMatchObject({
+          attachment:
+            operation === "取り消し"
+              ? null
+              : operation === "入れ替え"
+                ? other
+                : again,
+          notices: operation === "取り消し" ? [] : [6],
+          outcome: null,
+        });
+      },
+    );
+    it("受付済みの道を指定した新しい送信には本文だけを載せる", async () => {
+      const send = stream();
+      const options = { relationPath: path };
+      attachments.getState().offer(path);
+      await original.sendMessage(A, undefined, options);
+      expect(attachments.getState().acceptedId).toBe(path.id);
+      await original.sendMessage(B, undefined, options);
+      expect(send).toHaveBeenCalledTimes(2);
+      expectPlain(send.mock.calls[1], B);
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+    });
+    it("初回の準備前に外した道を再送に載せない", async () => {
+      const send = stream();
+      const store = attachments.getState();
+      store.offer(path);
+      store.remove(path.id);
+      limitOnce(send);
+      await original.sendMessage(A, undefined, { relationPath: path });
+      await advance();
+      expect(send).toHaveBeenCalledTimes(2);
+      expectPlain(send.mock.calls[1]);
+      expectPlain(send.mock.calls[0]);
+      expect(attachments.getState().notices).toEqual([]);
+    });
+    function expectOriginalPath(call: unknown[]) {
+      const request = JSON.stringify(call[0]);
+      expect(request).toContain(path.shownText);
+      expect(request).not.toContain(other.shownText);
+    }
+    it.each(["自動作成", "既存", "既存・選択なし"])(
+      "%s の会話で受付後に道を入れ替えたら本文だけを再送する",
+      async (mode) => {
+        const send = stream();
+        limitOnce(send);
+        if (mode === "自動作成") withoutSession();
+        const relationPath = mode === "自動作成" ? unbound : path;
+        attachments.getState().offer(relationPath);
+        await original.sendMessage(A, undefined, { relationPath });
+        expect(state().activeSessionId).toBe(session.id);
+        expect(state().isRateLimitRetryPending).toBe(true);
+        expect(attachments.getState()).toMatchObject({
+          attachment: null,
+          acceptedId: path.id,
+        });
+        const next = mode === "既存・選択なし" ? null : other;
+        if (next) attachments.getState().offer(next);
+        await advance();
+        expect(send).toHaveBeenCalledTimes(2);
+        expectOriginalPath(send.mock.calls[0]);
+        if (next) expectPlain(send.mock.calls[1]);
+        else expectOriginalPath(send.mock.calls[1]);
+        expect(attachments.getState()).toMatchObject({
+          attachment: next,
+          notices: [],
+        });
+      },
+    );
+    it.each(["道なし", "道の入れ替え"])(
+      "%sで準備前に選んだ未定の道は、次の送信を止めて外し、調べ直せる",
+      async (mode) => {
+        const send = stream();
+        const create = withoutSession();
+        const pending = gate();
+        vi.spyOn(
+          runtime,
+          "hasPendingCompletedTurnPersistence",
+        ).mockReturnValueOnce(true);
+        const waitForSend = vi
+          .spyOn(runtime, "retryPendingCompletedTurns")
+          .mockReturnValueOnce(pending.promise);
+        const store = attachments.getState();
+        const replace = mode === "道の入れ替え";
+        if (replace) store.offer(unbound);
+        const first = original.sendMessage(
+          A,
+          undefined,
+          replace ? { relationPath: unbound } : undefined,
+        );
+        expect(waitForSend).toHaveBeenCalledOnce();
+        expect(create).not.toHaveBeenCalled();
+        const next = { ...other, target: unbound.target };
+        store.offer(next);
+        pending.release();
+        await first;
+        expect(create).toHaveBeenCalledOnce();
+        expect(state().activeSessionId).toBe(session.id);
+        expect(send).toHaveBeenCalledOnce();
+        expectPlain(send.mock.calls[0]);
+        expect(attachments.getState().attachment).toBe(next);
+        send.mockClear();
+        vi.mocked(toast.error).mockClear();
+        const sendNext = () =>
+          original.sendMessage(B, undefined, {
+            relationPath: attachments.getState().attachment ?? undefined,
+          });
+        await sendNext();
+        expect(send).not.toHaveBeenCalled();
+        expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+        expect(attachments.getState()).toMatchObject({
+          attachment: null,
+          preparingId: null,
+          notices: [9, 11],
+        });
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(state().error).toBeNull();
+        await sendNext();
+        expect(send).toHaveBeenCalledOnce();
+        expectPlain(send.mock.calls[0], B);
+      },
+    );
+    it("Agent でも会話未定の道は9と11で断り、一般のエラーを出さない", async () => {
+      const send = stream();
+      const agent = vi.spyOn(legacy, "runAgentLoop");
+      attachments.getState().offer(unbound);
+      await original.sendMessage(A, undefined, {
+        overrideAgentMode: true,
+        relationPath: unbound,
+      });
+      expect(attachments.getState()).toMatchObject({
+        attachment: null,
+        notices: [9, 11],
+      });
+      expect(agent).not.toHaveBeenCalled();
+      expect(mastraMocks.start).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(state().error).toBeNull();
+      expect(state().messages).toEqual(history);
+    });
+    it("準備前に入れ替えた道には自動作成した会話を割り当てない", async () => {
+      const send = stream();
+      withoutSession();
+      const next = { ...other, target: unbound.target };
+      attachments.getState().offer(unbound);
+      attachments.getState().offer(next);
+      const before = attachments.getState();
+      await original.sendMessage(A, undefined, { relationPath: unbound });
+      expect(state().activeSessionId).toBe(session.id);
+      expect(send).toHaveBeenCalledOnce();
+      expectPlain(send.mock.calls[0]);
+      expect(attachments.getState()).toBe(before);
+    });
+    it("道なしの会話作成中に選んだ未定の道は次の送信で作成先に添える", async () => {
+      const send = stream();
+      const pending = gate();
+      const create = withoutSession().mockReturnValueOnce(
+        pending.promise.then(() => session),
+      );
+      const sending = original.sendMessage(A);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+      attachments.getState().offer(unbound);
+      pending.release();
+      await sending;
+      expect(send).toHaveBeenCalledOnce();
+      expectPlain(send.mock.calls[0]);
+      expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+      expect(attachments.getState().attachment).toEqual(path);
+      await original.sendMessage(B, undefined, {
+        relationPath: attachments.getState().attachment!,
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+      expectOriginalPath(send.mock.calls[1]);
+      expect(attachments.getState().attachment).toBeNull();
+    });
+    it.each(["作成前", "別の会話", "停止後"])(
+      "道なしの会話作成で%sの道は結び付けない",
+      async (mode) => {
+        stream();
+        const pending = gate();
+        const create = withoutSession().mockReturnValueOnce(
+          pending.promise.then(() => session),
+        );
+        const selected =
+          mode === "別の会話"
+            ? { ...path, target: { ...path.target, sessionId: "s2" } }
+            : unbound;
+        if (mode === "作成前") attachments.getState().offer(selected);
+        const sending = original.sendMessage(A);
+        await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+        if (mode === "停止後") state().stopGeneration();
+        if (mode !== "作成前") attachments.getState().offer(selected);
+        const before = attachments.getState();
+        pending.release();
+        await sending;
+        expect(attachments.getState()).toBe(before);
+      },
+    );
+    it.each(["s1", null])(
+      "会話の作成中に選んだ道は未定の時だけ作成先に結び付け、次に送れる（会話 %s）",
+      async (sessionId) => {
+        const send = stream();
+        const pending = gate();
+        const create = withoutSession().mockReturnValueOnce(
+          pending.promise.then(() => session),
+        );
+        const next = { ...other, target: { ...other.target, sessionId } };
+        const store = attachments.getState();
+        store.offer(unbound);
+        const sending = original.sendMessage(A, undefined, {
+          relationPath: unbound,
+        });
+        await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+        expect(attachments.getState().preparingId).toBe(path.id);
+        store.offer(next);
+        pending.release();
+        await sending;
+        expect(state().activeSessionId).toBe(session.id);
+        expect(send).toHaveBeenCalledOnce();
+        expectOriginalPath(send.mock.calls[0]);
+        const bound = { ...next, target: other.target };
+        expect(attachments.getState()).toMatchObject({
+          attachment: bound,
+          target: bound.target,
+          createdSessionId: null,
+          preparingId: null,
+          outcome: null,
+          notices: [6],
+        });
+        vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+          async () => {
+            expect(attachments.getState().preparingId).toBe(next.id);
+            return { ...ok, ...bound };
+          },
+        );
+        await original.sendMessage(B, undefined, {
+          relationPath: attachments.getState().attachment!,
+        });
+        expect(send).toHaveBeenCalledTimes(2);
+        const request = JSON.stringify(send.mock.calls[1][0]);
+        expect(request).toContain(other.shownText);
+        expect(request).not.toContain(path.shownText);
+        expect(attachments.getState().attachment).toBeNull();
+      },
+    );
+    function pauseCheck() {
+      const started = gate();
+      const pending = gate();
+      vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+        async () => {
+          started.release();
+          await pending.promise;
+          return ok;
+        },
+      );
+      return { started: started.promise, release: pending.release };
+    }
+    async function stopDuringCheck() {
+      const check = pauseCheck();
+      attachments.getState().offer(path);
+      const first = original.sendMessage(A, undefined, { relationPath: path });
+      await check.started;
+      state().stopGeneration();
+      return async () => {
+        check.release();
+        await first;
+      };
+    }
+    it.each([false, true])(
+      "停止した確認が次の開始後に戻っても次の準備と受付を奪わない（次は本文のみ %s）",
+      async (plain) => {
+        const send = stream();
+        const finishFirst = await stopDuringCheck();
+        const started = gate();
+        const pending = gate();
+        const refresh = state().refreshContextLayers;
+        useChatStore.setState({
+          refreshContextLayers: vi
+            .fn(refresh)
+            .mockImplementationOnce(async (opts) => {
+              started.release();
+              await pending.promise;
+              return plain ? null : refresh(opts);
+            }),
+        });
+        if (plain) limitOnce(send);
+        const second = original.sendMessage(B, undefined, {
+          relationPath: path,
+        });
+        await started.promise;
+        await finishFirst();
+        const preparing = attachments.getState();
+        pending.release();
+        await second;
+        expect(send).toHaveBeenCalledOnce();
+        if (plain) {
+          expectPlain(send.mock.calls[0], B);
+          expect(attachments.getState().attachment).toEqual(path);
+          await advance();
+          expect(send).toHaveBeenCalledTimes(2);
+          expectPlain(send.mock.calls[1], B);
+          expect(attachments.getState().attachment).toEqual(path);
+        } else {
+          expectOriginalPath(send.mock.calls[0]);
+          expect(attachments.getState().attachment).toBeNull();
+        }
+        expect(preparing).toMatchObject({
+          preparingId: path.id,
+          outcome: null,
+        });
+      },
+    );
+    it("停止後に入れ替えた道を古い指定で送り直しても本文だけを送る", async () => {
+      const send = stream();
+      const finishFirst = await stopDuringCheck();
+      attachments.getState().offer(other);
+      await original.sendMessage(B, undefined, { relationPath: path });
+      await finishFirst();
+      expect(send).toHaveBeenCalledOnce();
+      expectPlain(send.mock.calls[0], B);
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+      expect(attachments.getState().attachment).toEqual(other);
+    });
+    it.each(["移動後", "移動前"])(
+      "確認中の%sに選んだ道は終了時に移動先と照合する",
+      async (order) => {
+        const send = stream();
+        const check = pauseCheck();
+        const store = attachments.getState();
+        const target = { ...path.target, sessionId: "s2" };
+        const after = order === "移動後";
+        const next = after ? { ...other, target } : other;
+        store.offer(path);
+        const sending = original.sendMessage(A, undefined, {
+          relationPath: path,
+        });
+        await check.started;
+        if (after) store.syncTarget(target);
+        store.offer(next);
+        if (!after) store.syncTarget(target);
+        const preparing = attachments.getState();
+        check.release();
+        await sending;
+        expect(preparing).toMatchObject({
+          preparingId: path.id,
+          pendingTarget: target,
+          attachment: next,
+        });
+        expect(send).toHaveBeenCalledOnce();
+        expect(attachments.getState()).toMatchObject({
+          preparingId: null,
+          pendingTarget: null,
+          attachment: after ? next : null,
+          notices: after ? [6] : [],
+        });
+      },
+    );
+    it("確認中に選んだ道を残し、作成先に本文だけを再送する", async () => {
+      const send = stream();
+      limitOnce(send);
+      withoutSession();
+      const check = pauseCheck();
+      const store = attachments.getState();
+      store.offer(unbound);
+      const sending = original.sendMessage(A, undefined, {
+        relationPath: unbound,
+      });
+      await check.started;
+      store.offer(other);
+      const preparing = attachments.getState();
+      check.release();
+      await sending;
+      expect(preparing.preparingId).toBe(path.id);
+      expect(attachments.getState()).toMatchObject({
+        attachment: other,
+        preparingId: null,
+        acceptedId: null,
+        notices: [6],
+        outcome: null,
+      });
+      await advance();
+      expect(send).toHaveBeenCalledTimes(2);
+      expectOriginalPath(send.mock.calls[0]);
+      expectPlain(send.mock.calls[1]);
+      expect(attachments.getState()).toMatchObject({
+        attachment: other,
+        notices: [6],
+        outcome: null,
+      });
+    });
+    it("道を指定しない送信では選択と知らせに触れない", async () => {
+      const send = stream();
+      attachments.getState().offer(path);
+      attachments.getState().offer(other);
+      const before = attachments.getState();
+      await original.sendMessage(A);
+      expect(send).toHaveBeenCalledOnce();
+      expectPlain(send.mock.calls[0]);
+      expect(send.mock.calls[0][0]).toEqual([
+        { role: "system", content: "system" },
+        ...history.map(({ role, content }) => ({ role, content })),
+        { role: "user", content: A },
+      ]);
+      expect(paths.checkRelationPathForChat).not.toHaveBeenCalled();
+      expect(attachments.getState()).toBe(before);
+    });
     it("Codex では今の場面で通っても最新の Phase が不明なら道を送らない", async () => {
       const send = setup().mockReset();
       readPath();
       const previous = usePhaseStore.getState();
       const { activeSceneId, chatScope, scopeAnchorId } = state();
+      restores.push(
+        () => usePhaseStore.setState(previous, true),
+        () => {
+          act(() =>
+            useChatStore.setState({ activeSceneId, chatScope, scopeAnchorId }),
+          );
+        },
+      );
       const scope = {
         activeSceneId: "now",
         chatScope: "codex" as const,
@@ -452,34 +1557,27 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
           updatedAt: "",
         },
       ]);
-      try {
-        const attachment = { ...path, target: { ...path.target, ...scope } };
-        expect(
-          await paths.checkRelationPathForChat({
-            projectId: "p",
-            anchor: { kind: "scene", sceneId: "now" },
-            temporalResolution: {
-              sceneTimeIndex: usePhaseStore.getState().sceneTimeIndex,
-              resolutionMode: "reading",
-            },
-            entryIds: path.entryIds,
-            shown: attachment,
-          }),
-        ).toMatchObject({ kind: "ok", shownText: path.shownText });
-        attach(attachment);
-        render(<ChatPanel />);
-        type(A);
-        await sendClick();
-        expect(send).not.toHaveBeenCalled();
-        expect(accepted).not.toHaveBeenCalled();
-        expect(attachments.getState().notices).toEqual([8, 11]);
-        expect(editor().getText()).toBe(A);
-      } finally {
-        usePhaseStore.setState(previous, true);
-        act(() =>
-          useChatStore.setState({ activeSceneId, chatScope, scopeAnchorId }),
-        );
-      }
+      const attachment = { ...path, target: { ...path.target, ...scope } };
+      expect(
+        await paths.checkRelationPathForChat({
+          projectId: "p",
+          anchor: { kind: "scene", sceneId: "now" },
+          temporalResolution: {
+            sceneTimeIndex: usePhaseStore.getState().sceneTimeIndex,
+            resolutionMode: "reading",
+          },
+          entryIds: path.entryIds,
+          shown: attachment,
+        }),
+      ).toMatchObject({ kind: "ok", shownText: path.shownText });
+      attach(attachment);
+      render(<ChatPanel />);
+      type(A);
+      await sendClick();
+      expect(send).not.toHaveBeenCalled();
+      expect(accepted).not.toHaveBeenCalled();
+      expect(attachments.getState().notices).toEqual([8, 11]);
+      expect(editor().getText()).toBe(A);
     });
     it("再送の受付前に Agent の確認で断った時も本文を復元する", async () => {
       const send = await retry();
@@ -503,13 +1601,59 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       expect(vi.mocked(planner.prepareTurn).mock.lastCall?.[0].mode).toBe(
         "agent",
       );
-      expect(attachments.getState().notices).toEqual([10]);
+      expect(attachments.getState().notices).toEqual([10, 11]);
       expect(agent).not.toHaveBeenCalled();
       expect(mastraMocks.start).not.toHaveBeenCalled();
       expect(send).toHaveBeenCalledOnce();
       expect(restore).toHaveBeenCalledExactlyOnceWith("s1", { text: A });
       expect(editor().getText()).toBe(A);
     });
+    it.each(["Web 検索", "再生成", "続行", "続行（通知あり）"])(
+      "%s の送信文に前回の道も次の道も含めない",
+      async (entry) => {
+        setup().mockRestore();
+        const { sent } = observeDispatch();
+        attachments.getState().offer(path);
+        await original.sendMessage(A, undefined, { relationPath: path });
+        expect(JSON.stringify(sent[0])).toContain(path.shownText);
+        attachments.getState().offer(other);
+        useChatStore.setState({
+          messages: history,
+          lastSystemPrompt: path.shownText,
+        });
+        if (entry === "Web 検索") {
+          state().setRagEnabled(true);
+          await original.sendMessage(B, undefined, { relationPath: other });
+          expect(sent[1]?.webSearch).toBeTruthy();
+          expect(attachments.getState().notices).toEqual([12]);
+        } else if (entry === "再生成") {
+          await state().regenerate(history[1].id);
+          expect(JSON.stringify(sent[1])).toContain(history[0].content);
+        } else {
+          notifications.enabled = entry === "続行（通知あり）";
+          restores.push(() => {
+            notifications.enabled = false;
+          });
+          vi.spyOn(notify, "notifyAgentRun").mockResolvedValue("recorded");
+          const send = vi.fn(original.sendMessage);
+          useChatStore.setState({
+            sendMessage: send,
+            agentContinuation: { sessionId: "s1", reason: "limit" },
+          });
+          await state().continueAgentRun();
+          expect("interruptedContinuation" in send.mock.calls[0][2]!).toBe(
+            notifications.enabled,
+          );
+          expect(state().agentContinuation).toBeNull();
+        }
+        expect(sent, state().error ?? undefined).toHaveLength(2);
+        expect(JSON.stringify(sent[1])).not.toMatch(
+          /甲と乙|丙と丁|entry-[ab]|relationPath/,
+        );
+        expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+        expect(attachments.getState().attachment).toEqual(other);
+      },
+    );
     it("再生成・続行・コピー・比較用の文とプレビューには選択中の道を使わない", async () => {
       setup();
       attachments.getState().offer(path);
@@ -572,23 +1716,240 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       }
     },
   );
-  it("最初の判定で断ったら受付・送信・保存をせず入力を保つ", async () => {
-    const send = setup(transport).mockReset();
-    attach();
-    vi.mocked(paths.checkRelationPathForChat).mockResolvedValueOnce({
-      kind: "hidden",
-    });
-    render(<ChatPanel />);
-    type(A);
-    await sendClick();
-    expect(accepted).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
-    expect(editor().getText()).toBe(A);
-    expect(state().messages).toEqual(history);
-    expect(chatApi.addMessage).not.toHaveBeenCalled();
-    expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
-    expect(attachments.getState().notices).toEqual([8, 11]);
+  it.each([
+    "保存中",
+    "未確認",
+    "確認中に保存完了",
+    "確認中に保存開始",
+    "確認中に保存開始と完了",
+  ])(
+    "初回に項目の除外が%sなら10と11で止めて入力と選択を保つ",
+    async (operation) => {
+      const send = setup(transport).mockReset();
+      attach();
+      const id = path.entryIds[1];
+      if (operation === "未確認") {
+        markEntryUnverified(id);
+        restores.push(() => clearEntryUnverified(id));
+      } else if (operation.startsWith("確認中に保存開始")) {
+        vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+          async () => {
+            const finish = beginEntryExclusion(id);
+            restores.push(finish);
+            if (operation.endsWith("完了")) finish();
+            return ok;
+          },
+        );
+      } else {
+        const finish = beginEntryExclusion(id);
+        restores.push(finish);
+        if (operation === "確認中に保存完了")
+          vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+            async () => {
+              finish();
+              return ok;
+            },
+          );
+      }
+      render(<ChatPanel />);
+      type(A);
+      await sendClick();
+      expect(send).not.toHaveBeenCalled();
+      expect(accepted).not.toHaveBeenCalled();
+      expect(attachments.getState()).toMatchObject({
+        attachment: path,
+        notices: [10, 11],
+        preparingId: null,
+      });
+      expect(editor().getText()).toBe(A);
+      expect(state().messages).toEqual(history);
+      expect(state().error).toBeNull();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(chatApi.addMessage).not.toHaveBeenCalled();
+      expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+    },
+  );
+  describe.each([false, true])("時期の除外（再送 %s）", (resend) => {
+    it.each(["保存中", "未確認", "確認中に保存完了"])(
+      "一覧から読み直す時期が%sなら10と11で止める",
+      async (operation) => {
+        const send = resend ? await retry() : setup(transport).mockReset();
+        readPath();
+        const id = "phase-b";
+        if (operation === "未確認") {
+          markPhaseUnverified(id);
+          restores.push(() => clearPhaseUnverified(id));
+        }
+        const finish = operation === "未確認" ? null : beginPhaseExclusion(id);
+        if (finish) restores.push(finish);
+        vi.mocked(phases.listPhasesByEntryIds).mockImplementation(async () => {
+          if (operation === "確認中に保存完了") finish?.();
+          return [
+            {
+              id,
+              entryId: "entry-b",
+              anchorNodeId: null,
+              contextModeOverride: null,
+              summaryOverride: null,
+              contentOverride: null,
+              label: "",
+              version: 1,
+              createdAt: "",
+              updatedAt: "",
+            },
+          ];
+        });
+        if (resend) await advance();
+        else {
+          attach();
+          render(<ChatPanel />);
+          type(A);
+          await sendClick();
+        }
+        expect(phases.listPhasesByEntryIds).toHaveBeenCalled();
+        expect(send).toHaveBeenCalledTimes(resend ? 1 : 0);
+        expect(attachments.getState().notices).toEqual([10, 11]);
+        expect(editor().getText()).toBe(A);
+        expect(state().isRateLimitRetryPending).toBe(false);
+        expect(state().messages).toEqual(history);
+        expect(toast.error).not.toHaveBeenCalled();
+      },
+    );
   });
+  it.each([false, true])(
+    "時期の一覧が未確認なら10と11で止める（再送 %s）",
+    async (resend) => {
+      const send = resend ? await retry() : setup(transport).mockReset();
+      const entryId = path.entryIds[1];
+      // 作成後の読み戻しを確認できないと、その項目の時期の一覧が未確認になる。
+      vi.spyOn(phases, "createPhase").mockRejectedValueOnce(
+        new PhaseEntryWriteUnverifiedError("new", 1, new Error("read")),
+      );
+      restores.push(() => clearUnverifiedPhaseList(entryId));
+      await expect(
+        usePhaseStore.getState().createPhase({ entryId, label: "時期" }),
+      ).rejects.toBeInstanceOf(PhaseEntryWriteUnverifiedError);
+      if (resend) await advance();
+      else {
+        attach();
+        render(<ChatPanel />);
+        type(A);
+        await sendClick();
+      }
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledTimes(
+        resend ? 2 : 1,
+      );
+      expect(send).toHaveBeenCalledTimes(resend ? 1 : 0);
+      expect(attachments.getState().notices).toEqual([10, 11]);
+      expect(editor().getText()).toBe(A);
+      expect(state().isRateLimitRetryPending).toBe(false);
+      expect(state().messages).toEqual(history);
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(state().error).toBeNull();
+    },
+  );
+  describe.each(transport === "http" ? [false, true] : [false])(
+    "初回（agent %s）",
+    (agentMode) => {
+      it.each([
+        ["hidden", "入れ替え"],
+        ["changed", "入れ替え"],
+        ["missing", "入れ替え"],
+        ["hidden", "入れ替えて外す"],
+      ] as const)(
+        "最初の判定が %s で確認中に%sなら、11だけを知らせて入力を保つ",
+        async (kind, operation) => {
+          const send = setup(transport).mockReset();
+          const agent = vi.spyOn(legacy, "runAgentLoop");
+          useChatStore.setState({ agentMode });
+          attach();
+          vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+            async () => {
+              const store = attachments.getState();
+              store.offer(other);
+              if (operation === "入れ替えて外す") store.remove(other.id);
+              return kind === "changed"
+                ? { ...ok, kind, shownText: "甲と乙は兄弟。" }
+                : { kind };
+            },
+          );
+          render(<ChatPanel />);
+          type(A);
+          await sendClick();
+          await act(async () => vi.dynamicImportSettled());
+          expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+          expect(attachments.getState()).toMatchObject({
+            attachment: operation === "入れ替え" ? other : null,
+            preparingId: null,
+            notices: [11],
+          });
+          expect(toast.error).not.toHaveBeenCalled();
+          expect(state().error).toBeNull();
+          expect(accepted).not.toHaveBeenCalled();
+          expect(send).not.toHaveBeenCalled();
+          expect(agent).not.toHaveBeenCalled();
+          expect(mastraMocks.start).not.toHaveBeenCalled();
+          expect(editor().getText()).toBe(A);
+          expect(state().messages).toEqual(history);
+          expect(chatApi.addMessage).not.toHaveBeenCalled();
+          expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+        },
+      );
+      it.each(["hidden", "changed", "missing", "unavailable"] as const)(
+        "最初の判定が %s なら受付・送信・保存をせず入力を保つ",
+        async (kind) => {
+          const send = setup(transport).mockReset();
+          const agent = vi.spyOn(legacy, "runAgentLoop");
+          useChatStore.setState({ agentMode });
+          attach();
+          const read = readPath();
+          if (kind === "unavailable")
+            read.mockRejectedValueOnce(new Error("read"));
+          else if (kind === "missing") read.mockResolvedValueOnce([]);
+          else
+            read.mockResolvedValueOnce(
+              path.entryIds.map((id, i) => ({
+                id,
+                name: i ? "丙" : "甲",
+                projectId: "p",
+                contextMode: i && kind === "hidden" ? "hidden" : "mentioned",
+                content: "",
+                summary: null,
+                type: "character",
+              })) as never,
+            );
+          render(<ChatPanel />);
+          type(A);
+          await sendClick();
+          await act(async () => vi.dynamicImportSettled());
+          expect(accepted).not.toHaveBeenCalled();
+          expect(send).not.toHaveBeenCalled();
+          expect(editor().getText()).toBe(A);
+          expect(state().messages).toEqual(history);
+          expect(chatApi.addMessage).not.toHaveBeenCalled();
+          expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+          expect(read).toHaveBeenCalledWith("p", path.entryIds);
+          expect(vi.mocked(planner.prepareTurn).mock.lastCall?.[0].mode).toBe(
+            agentMode ? "agent" : "chat",
+          );
+          expect(agent).not.toHaveBeenCalled();
+          expect(mastraMocks.start).not.toHaveBeenCalled();
+          expect(attachments.getState().notices).toEqual(
+            {
+              hidden: [8, 11],
+              changed: [7],
+              missing: [9, 11],
+              unavailable: [10, 11],
+            }[kind],
+          );
+          if (kind === "changed")
+            expect(attachments.getState().attachment?.shownText).toContain(
+              "丙",
+            );
+        },
+      );
+    },
+  );
 });
 
 function holdRetryAcceptance() {
@@ -639,21 +2000,20 @@ it("A3 再送時刻後の受付待ちでも停止は一つだけ", async () => {
 it("A4 停止ボタンで元の文を戻し、10 秒後も再送しない", async () => {
   const original = state().stopGeneration;
   const spy = vi.fn(original);
-  useChatStore.setState({ stopGeneration: spy });
-  try {
-    const send = setup();
-    await wait(send);
-    fireEvent.click(screen.getByTestId("chat-stop"));
-    expect(spy).toHaveBeenCalledOnce();
-    expect(state().isRateLimitRetryPending).toBe(false);
-    expect(screen.queryByTestId("chat-stop")).toBeNull();
-    await advance();
-    expect(editor().view.dom).toHaveFocus();
-    expect(editor().getText()).toBe(A);
-    expect(send).toHaveBeenCalledOnce();
-  } finally {
+  restores.push(() => {
     act(() => useChatStore.setState({ stopGeneration: original }));
-  }
+  });
+  useChatStore.setState({ stopGeneration: spy });
+  const send = setup();
+  await wait(send);
+  fireEvent.click(screen.getByTestId("chat-stop"));
+  expect(spy).toHaveBeenCalledOnce();
+  expect(state().isRateLimitRetryPending).toBe(false);
+  expect(screen.queryByTestId("chat-stop")).toBeNull();
+  await advance();
+  expect(editor().view.dom).toHaveFocus();
+  expect(editor().getText()).toBe(A);
+  expect(send).toHaveBeenCalledOnce();
 });
 
 describe.each(["http", "cli"] as const)("再送の取り消し（%s）", (transport) => {

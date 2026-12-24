@@ -547,7 +547,7 @@ jobs:
 
       - name: 型チェック
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm exec tsc --noEmit
 
       - name: Lint
@@ -561,7 +561,7 @@ jobs:
 
       - name: Web Editor-only production artifact
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm build:web-editor
 
   frontend-unit:
@@ -1125,7 +1125,7 @@ jobs:
       - name: Electron production build
         if: ${{ !inputs.source_focused }}
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm electron:build
 
       # Mastra 移行 MP-3a：製品の bundle（main／preload に @mastra が無い、mastra-agent.cjs は ee の stub を通る）。
@@ -1304,7 +1304,7 @@ jobs:
       - name: Build native module and production Electron app
         if: steps.product-journey-impact.outputs.should_run == 'true'
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           pnpm napi:build
           pnpm electron:build
@@ -1735,6 +1735,23 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --lib profile_lease::
 
+      - name: Test settings file replacement in grimodex-core on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-core --lib atomic_file
+
+      - name: Test settings file replacement in grimodex-ai on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-ai --lib --
+          replace_error_preserves_original_bytes
+          replaces_existing_settings_twice
+
+      - name: Test workspace metadata creation on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-db --lib ensure_workspace_meta
+
       - name: Parse the migration E2E PowerShell script
         shell: pwsh
         run: |
@@ -1752,7 +1769,7 @@ jobs:
 
       - name: Build Electron JavaScript
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm electron:build
 
       # This job validates electron-builder's two makensis passes, not the

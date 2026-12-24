@@ -807,7 +807,7 @@ describe("release workflow boundary", () => {
   it("gives every root TypeScript build explicit Node heap headroom", async () => {
     const ci = await readWorkflow("ci.yml");
     const release = await readWorkflow("release.yml");
-    const expectedNodeOptions = "--max-old-space-size=4096";
+    const expectedNodeOptions = "--max-old-space-size=6144";
     const expectedGuardedSteps = [
       ["ci.yml", "frontend-static", "型チェック"],
       ["ci.yml", "frontend-static", "Web Editor-only production artifact"],

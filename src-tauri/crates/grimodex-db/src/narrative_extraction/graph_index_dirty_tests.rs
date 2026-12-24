@@ -1561,7 +1561,7 @@ const FEED_APPEND_CALLERS: [(&str, usize); 25] = [
 
 /// Files that can name a Scene feed object key, and why each can or cannot
 /// write a body-only transaction.
-const SCENE_KEY_BUILDER_FILES: [(&str, &str); 15] = [
+const SCENE_KEY_BUILDER_FILES: [(&str, &str); 16] = [
     ("chat_source_unlink_feed.rs", "the source links a chat deletion clears: Codex entry and snippet keys only, never a Scene key"),
     ("chronicle_bulk.rs", "Chronicle date paths, outside P_body"),
     ("domain_writes.rs", "tree_node_patch and the Codex rename propagation: body-only for body fields (hook-tested); AI tree plan and folders name structural paths or component keys"),
@@ -1573,6 +1573,7 @@ const SCENE_KEY_BUILDER_FILES: [(&str, &str); 15] = [
     ("plot_threads.rs", "plot markers and branches: not Scene keys"),
     ("project_snapshots.rs", "snapshot restore: origin restore"),
     ("reference_cascade_feed.rs", "the rows a deletion changes by cascade: change kind association or metadata and no body path, never content"),
+    ("restore_version.rs", "reads the Feed head version of a row a restore rebuilds; no append, so no event and no dirty mark"),
     ("revision_restore.rs", "body version restore: origin restore"),
     ("scene_body.rs", "the body save: body-only (hook-tested)"),
     ("trash_bin.rs", "restore from the trash: mutation restore"),

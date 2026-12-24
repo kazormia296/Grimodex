@@ -36,7 +36,10 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { TimelineItemSkeletonList } from "@/components/ui/skeleton-patterns";
-import { resolveApplicablePhases } from "../context/resolveApplicablePhases";
+import {
+  resolveApplicablePhases,
+  resolvePhaseEditState,
+} from "../context/resolveApplicablePhases";
 import { CODEX_STATE_HISTORY_UI_ENABLED } from "../stateHistoryAvailability";
 
 interface TimelineTabProps {
@@ -64,7 +67,7 @@ export function resolvePhaseContentSeed(input: {
   anchorNodeId: string;
   baseContent: string;
   targetPhaseId?: string;
-}): string {
+}) {
   const targetId = input.targetPhaseId ?? "__new_phase_content_seed__";
   const existingTarget = input.phases.find(
     (phase) => phase.id === input.targetPhaseId,
@@ -98,11 +101,10 @@ export function resolvePhaseContentSeed(input: {
     mode: input.mode,
     anchor: { kind: "phase", phaseId: targetId },
   });
-  for (let i = resolution.applicablePhases.length - 1; i >= 0; i--) {
-    const content = resolution.applicablePhases[i].contentOverride;
-    if (content !== null) return content;
-  }
-  return input.baseContent;
+  return resolvePhaseEditState(resolution, {
+    summary: null,
+    content: input.baseContent,
+  });
 }
 
 export function TimelineTab({
@@ -163,7 +165,7 @@ export function TimelineTab({
   // Resolve the seed only after the dialog has selected an anchor. A global
   // latest value would copy future Phase content into an earlier Phase.
   const resolveContentAtAnchor = useCallback(
-    (anchorNodeId: string, targetPhaseId?: string): string =>
+    (anchorNodeId: string, targetPhaseId?: string) =>
       resolvePhaseContentSeed({
         phases,
         index: sceneTimeIndex,
