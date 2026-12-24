@@ -27,6 +27,8 @@ const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   send: vi.fn(),
   visible: vi.fn(),
+  session: vi.fn(),
+  latest: vi.fn(),
   readIds: vi.fn(),
   toast: vi.fn(),
   cut: vi.fn(),
@@ -47,6 +49,7 @@ vi.mock("@/features/codex/context/codexHiddenFromAi", async (original) => ({
     typeof import("@/features/codex/context/codexHiddenFromAi")
   >()),
   visibleCodexForAi: mocks.visible,
+  listResumeLatestHiddenIds: mocks.latest,
 }));
 vi.mock("@/features/timelapse/captureChat", async (original) => ({
   ...(await original<typeof import("@/features/timelapse/captureChat")>()),
@@ -82,7 +85,7 @@ vi.mock("@/features/chat/chatApi", async (original) => ({
   addMessage: mocks.add,
   sendAgentMessage: mocks.send,
   saveMessagePrompt: async () => {},
-  getSessionForProject: async () => ({ id: "session", projectId: "project" }),
+  getSessionForProject: mocks.session,
   listSummaries: mocks.summaries,
 }));
 vi.mock("@/features/tree/api", async (original) => ({
@@ -245,6 +248,10 @@ beforeEach(() => {
   };
   mocks.cut.mockReset().mockResolvedValue({ status: "recorded" });
   mocks.visible.mockReset().mockImplementation(async (ids) => visible(ids));
+  mocks.session
+    .mockReset()
+    .mockResolvedValue({ id: "session", projectId: "project" });
+  mocks.latest.mockReset().mockResolvedValue(new Set());
   mocks.readIds.mockReset().mockImplementation(() => []);
   mocks.invoke.mockImplementation(async (command, request) => {
     if (command === "db_execute")
@@ -2397,6 +2404,101 @@ function duringTool(change: () => void | Promise<void>) {
   });
 }
 
+const unrecordedContext = {
+  ...preparedContext,
+  injectionExposure: { items: [], unrecorded: true },
+};
+function mockProjectEntryIds(read: () => string[]) {
+  mocks.readIds.mockImplementation((sql: string) =>
+    sql.includes("codex_entries") &&
+    sql.includes("project_id") &&
+    !/\bin\s*\(/i.test(sql)
+      ? read()
+      : [],
+  );
+}
+
+it.each(["空", "一部"])(
+  "記録外の文：一覧が%sなら中断し、揃ってから再開できる",
+  async (loaded) => {
+    const { resume, interruptedStatus } = await setup();
+    const { useCodexStore } = await import("@/features/codex/codexStore");
+    const all = useCodexStore.getState().completionTargets;
+    useCodexStore.setState({
+      completionTargets: loaded === "空" ? [] : [target],
+    });
+    let ids = [target.id];
+    mockProjectEntryIds(() => ids);
+    mocks.prepare.mockImplementation(async () => {
+      ids = [target.id, "other"];
+      return unrecordedContext;
+    });
+    await resume!();
+    await expectStopped();
+    expect(injections()).toEqual([emptyCut]);
+    expect(interruptedStatus!()).toEqual(status);
+
+    useCodexStore.setState({ completionTargets: all });
+    const { useAgentRunInterruptionStore } =
+      await import("./agentRunInterruptionStore");
+    const current = useAgentRunInterruptionStore.getState();
+    await current.resume(current.selection!, status);
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.toast).toHaveBeenCalledOnce();
+  },
+);
+
+it("記録外の文：保留後の組み直しでも一覧が足りなければ中断する", async () => {
+  const { answer } = await waitForAnswer();
+  mockProjectEntryIds(() => [target.id, "未読込"]);
+  mocks.prepare.mockResolvedValue(unrecordedContext);
+  await answer();
+  expect(mocks.prepare).toHaveBeenCalledTimes(2);
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+});
+
+it("記録外の文：作品の項目 ID を読めなければ中断する", async () => {
+  const { resume } = await setup();
+  mockProjectEntryIds(() => {
+    throw new Error("項目未確認");
+  });
+  mocks.prepare.mockResolvedValue(unrecordedContext);
+  await resume!();
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+});
+
+it.each([
+  ["記録外なしで一覧が一部", false, [target.id, "未読込"]],
+  ["一覧が全部", true, [target.id, "other"]],
+  ["DB が空", true, []],
+] as const)("記録外の文：%sなら送る", async (_, unrecorded, ids) => {
+  const { resume } = await setup();
+  const read = vi.fn(() => [...ids]);
+  mockProjectEntryIds(read);
+  mocks.prepare.mockResolvedValue(
+    unrecorded ? unrecordedContext : preparedContext,
+  );
+  await resume!();
+  expect(mocks.send).toHaveBeenCalledOnce();
+  expect(read).toHaveBeenCalledTimes(unrecorded ? 1 : 0);
+});
+
+it("記録外の文：組み立て後に項目が増えても次の送信を続ける", async () => {
+  const { resume } = await setup();
+  const ids = [target.id];
+  mockProjectEntryIds(() => ids);
+  mocks.prepare.mockResolvedValue(unrecordedContext);
+  duringTool(() => {
+    ids.push("追加");
+  });
+  await resume!();
+  expect(mocks.prepare).toHaveBeenCalledOnce();
+  expect(mocks.send).toHaveBeenCalledTimes(2);
+  expect(mocks.toast).not.toHaveBeenCalled();
+});
+
 it.each([
   "画面",
   "DB",
@@ -2573,15 +2675,127 @@ it("要約差による再試行の準備に失敗したら空の cut で中断�
   expect(injections()).toEqual([emptyCut]);
 });
 
+function nonSceneClaim(activeSceneId: string | null = "origin", batch = false) {
+  if (batch) claimBatch(agentResumeBatch({ phase: "awaiting_response" }));
+  const previous = claim;
+  claim = () => {
+    const result = previous() as typeof claimed;
+    return {
+      ...result,
+      bundle: {
+        ...result.bundle,
+        turn: { ...result.bundle.turn, activeSceneId, effectiveSceneId: null },
+      },
+    };
+  };
+  mocks.prepare.mockResolvedValue(context("人物"));
+  mocks.readIds.mockImplementation((sql: string) =>
+    sql.includes("codex_entries") ? [target.id] : [],
+  );
+}
+
+it.each([false, true])(
+  "作品全体の照合は今の場面でなく控えの場面で送る（batch: %s）",
+  async (batch) => {
+    nonSceneClaim("origin", batch);
+    const { resume, chat } = await setup();
+    chat.setState({ activeSceneId: "different", chatScope: "project" });
+    mocks.visible.mockImplementation(async (ids, scope) =>
+      visible(scope.sceneId === "origin" ? ids : [], "人物"),
+    );
+    await resume!();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.session).toHaveBeenCalledWith("session", "project");
+    expect(mocks.visible.mock.calls.length).toBeGreaterThanOrEqual(4);
+    for (const [, scope] of mocks.visible.mock.calls)
+      expect(scope).toEqual({ projectId: "project", sceneId: "origin" });
+  },
+);
+
+it.each([
+  "latest 非公開",
+  "latest 読込失敗",
+  "行なし",
+  "行読込失敗",
+  "複数の対象",
+])("作品全体の照合：%s なら空の注入で中断する", async (reason) => {
+  nonSceneClaim();
+  const { resume } = await setup();
+  if (reason === "latest 非公開")
+    mocks.latest.mockResolvedValue(new Set([target.id]));
+  if (reason === "latest 読込失敗")
+    mocks.latest.mockRejectedValue(new Error("読込失敗"));
+  if (reason === "行なし") mocks.session.mockResolvedValue(null);
+  if (reason === "行読込失敗")
+    mocks.session.mockRejectedValue(new Error("読込失敗"));
+  if (reason === "複数の対象")
+    mocks.session.mockResolvedValue({
+      nodeId: "chapter",
+      codexAnchorId: target.id,
+    });
+  await resume!();
+  await expectStopped();
+  expect(injections()).toEqual([emptyCut]);
+});
+
+it.each(["章", "スニペット", "章の注視", "場面", "控えなし"])(
+  "再開の照合：%s では latest を読まない",
+  async (kind) => {
+    if (kind === "場面") {
+      claim = () => ({
+        ...claimed,
+        bundle: {
+          ...claimed.bundle,
+          turn: { ...claimed.bundle.turn, activeSceneId: "another" },
+        },
+      });
+    } else nonSceneClaim(kind === "控えなし" ? null : "origin");
+    const { resume, chat } = await setup();
+    if (kind === "章の注視")
+      chat.setState({
+        threadFocusOverride: { threadId: "thread", title: "注視" },
+      });
+    mocks.prepare.mockResolvedValue(context("人物"));
+    mocks.session.mockResolvedValue(
+      kind === "スニペット"
+        ? { snippetAnchorId: "snippet" }
+        : { nodeId: "chapter" },
+    );
+    mocks.latest.mockResolvedValue(new Set([target.id]));
+    await resume!();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.latest).not.toHaveBeenCalled();
+    if (kind === "場面" || kind === "控えなし")
+      expect(mocks.session).not.toHaveBeenCalled();
+    expect(mocks.visible).toHaveBeenCalledWith([target.id], {
+      projectId: "project",
+      sceneId: kind === "控えなし" ? null : "origin",
+    });
+  },
+);
+
+it.each(["控え", "latest"])(
+  "作品全体の照合：組み立て後に%sで非公開なら次の送信を止める",
+  async (kind) => {
+    nonSceneClaim();
+    const { resume } = await setup();
+    duringTool(() => {
+      if (kind === "控え") mocks.visible.mockResolvedValue(visible([]));
+      else mocks.latest.mockResolvedValue(new Set([target.id]));
+    });
+    await resume!();
+    await expectStopped(1);
+  },
+);
+
 it("Codex scope の latest で入っても照合は場面なしなら base", async () => {
   const { resume, chat } = await setup();
   chat.setState({ chatScope: "codex", scopeAnchorId: target.id });
-  claim = () => ({
-    ...claimed,
-    bundle: {
-      ...claimed.bundle,
-      turn: { ...claimed.bundle.turn, effectiveSceneId: null },
-    },
+  nonSceneClaim();
+  mocks.session.mockResolvedValue({
+    id: "session",
+    projectId: "project",
+    codexAnchorId: target.id,
   });
   mocks.prepare.mockResolvedValue(context("latest"));
   mocks.visible.mockResolvedValue(visible([]));
@@ -2592,6 +2806,7 @@ it("Codex scope の latest で入っても照合は場面なしなら base", asy
     sceneId: null,
   });
   await expectStopped();
+  expect(mocks.latest).not.toHaveBeenCalled();
 });
 
 it.each(["遅延", "拒否", "例外"])(

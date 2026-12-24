@@ -1,3 +1,5 @@
+import type { ResumeAnchor } from "./agentRunResumeAnchor.js";
+import { resumeLatestHiddenIds } from "./agentRunResumeLatest.js";
 import type { CodexEntryPhase } from "./readDomain/db/schema.js";
 import {
   decideCodexAiVisibility,
@@ -25,9 +27,7 @@ export type ResumeExposureItem = {
   | { source: "injection"; toolCallId?: never }
 );
 
-export interface ResumeExposure {
-  /** 回の開始時に記録した起点の場面。null は場面なし。 */
-  anchorSceneId: string | null;
+export interface ResumeExposure extends ResumeAnchor {
   /** 注入の記録や Codex の結果の根拠が欠けていれば偽。 */
   complete: boolean;
   items: readonly ResumeExposureItem[];
@@ -84,7 +84,20 @@ function isValidExposureItem(item: ResumeExposureItem): boolean {
   return true;
 }
 
-function isValidSceneTimeIndex(index: SceneTimeIndex): boolean {
+export function isValidResumePhase(phase: CodexEntryPhase): boolean {
+  return (
+    isId(phase?.id) &&
+    isId(phase.entryId) &&
+    (phase.anchorNodeId === null || isId(phase.anchorNodeId)) &&
+    isNonnegativeInteger(phase.version) &&
+    isNullableText(phase.contextModeOverride) &&
+    isNullableText(phase.summaryOverride) &&
+    isNullableText(phase.contentOverride) &&
+    typeof phase.createdAt === "string"
+  );
+}
+
+export function isValidSceneTimeIndex(index: SceneTimeIndex): boolean {
   if (
     !(index?.readingOrder instanceof Map) ||
     !(index.explicitStoryOrder instanceof Map) ||
@@ -161,17 +174,7 @@ export function judgeResume(
     const phases = new Map<string, CodexEntryPhase>();
     let hasOrphanPhase = false;
     for (const phase of now.phases) {
-      if (
-        !isId(phase?.id) ||
-        phases.has(phase.id) ||
-        !isId(phase.entryId) ||
-        (phase.anchorNodeId !== null && !isId(phase.anchorNodeId)) ||
-        !isNonnegativeInteger(phase.version) ||
-        !isNullableText(phase.contextModeOverride) ||
-        !isNullableText(phase.summaryOverride) ||
-        !isNullableText(phase.contentOverride) ||
-        typeof phase.createdAt !== "string"
-      ) {
+      if (!isValidResumePhase(phase) || phases.has(phase.id)) {
         return { kind: "unverifiable" };
       }
       phases.set(phase.id, phase);
@@ -263,6 +266,19 @@ export function judgeResume(
       updateTargetIds.some((id) => !visibility.texts.has(id))
     )
       return { kind: "unverifiable" };
+    if (exposure.checkLatest && resolutionMode.kind === "resolved") {
+      const ids = new Set([
+        ...items.map((item) => item.entryId),
+        ...updateTargetIds,
+      ]);
+      const hidden = resumeLatestHiddenIds(
+        now.entries.filter((entry) => ids.has(entry.id)),
+        now.phases,
+        sceneTimeIndex,
+        resolutionMode.mode,
+      );
+      if (hidden.size) return { kind: "blocked_hidden" };
+    }
     if (strip.size > 0) {
       return {
         kind: "strip",
