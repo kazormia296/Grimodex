@@ -14,6 +14,10 @@ import {
 } from "./mastraBackgroundConsent.js";
 import { app, BrowserWindow, ipcMain } from "electron";
 import { randomUUID } from "node:crypto";
+import {
+  attachMainEventUpdateApproval,
+  type AgentEventUpdateApproval,
+} from "../shared/humanApprovalGuard.js";
 import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import {
   bindCanonicalAuthorityContext,
@@ -31,6 +35,7 @@ import {
 } from "./agentApprovalIpc.js";
 import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
+import { isMastraRunRegistered } from "./mastraRunRegistry.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -39,6 +44,8 @@ import {
 } from "./agentRunSwitchCoordinator.js";
 import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
+import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
+import { runNativeRead } from "./mastraRead/nativeCall.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -282,6 +289,12 @@ export interface AgentAuthorityCapabilityRecord {
   readonly issuer?: "mastra";
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
+  readonly humanApproval?: AgentEventUpdateApproval;
+  /**
+   * Main-issued staging id of a `propose_scene_body` capability (D47). The
+   * renderer and the model never supply it; bind replaces any payload value.
+   */
+  readonly stagingId?: string;
   readonly ledgerCall?: AgentLedgerCall;
   readonly issuedAt: number;
   readonly expiresAt: number;
@@ -503,6 +516,14 @@ export interface PrepareAgentAuthorityCapabilityInput {
   readonly issuer?: "mastra";
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
+  readonly humanApproval?: AgentEventUpdateApproval;
+}
+
+function snapshotHumanApproval(approval: AgentEventUpdateApproval) {
+  const copy = structuredClone(approval);
+  copy.approvedPaths.forEach(Object.freeze);
+  Object.freeze(copy.approvedPaths);
+  return Object.freeze(copy);
 }
 
 /** Builds an inactive capability; activate() issues it and revoke() removes it. */
@@ -510,14 +531,23 @@ export function prepareAgentAuthorityCapability(
   input: PrepareAgentAuthorityCapabilityInput,
 ): {
   readonly grant: AgentAuthorityCapabilityGrant;
-  activate(ledgerCall?: AgentLedgerCall): void;
+  activate(ledgerCall?: AgentLedgerCall, ttlMs?: number): void;
   revoke(): void;
 } | null {
   const definition = AGENT_TOOL_COMMANDS[input.toolName];
   if (!definition || !Number.isSafeInteger(input.ttlMs) || input.ttlMs <= 0) {
     return null;
   }
+  if (
+    input.humanApproval !== undefined &&
+    (input.toolName !== "update_event" || input.origin !== "approval-exchange")
+  )
+    return null;
   const token = randomUUID();
+  // D47: every proposal gets its staging id here, at issue time, so the owner can
+  // refer to the same id before the renderer runs. The grant shape is unchanged.
+  const stagingId =
+    input.toolName === "propose_scene_body" ? randomUUID() : null;
   const requestId = agentAuthorityRequestId(input);
   const expectedEntityId = mainOwnedEntityId(input.toolName, requestId);
   const mainOwnedProvenanceId = randomUUID();
@@ -529,6 +559,7 @@ export function prepareAgentAuthorityCapability(
     ...(expectedEntityId ? { expectedEntityId } : {}),
   };
   const record = {
+    ...(stagingId ? { stagingId } : {}),
     senderId: input.senderId,
     projectId: input.projectId,
     toolName: input.toolName,
@@ -546,6 +577,9 @@ export function prepareAgentAuthorityCapability(
     ...(input.origin ? { origin: input.origin } : {}),
     ...(input.issuer ? { issuer: input.issuer } : {}),
     ...(input.stillApproved ? { stillApproved: input.stillApproved } : {}),
+    ...(input.humanApproval
+      ? { humanApproval: snapshotHumanApproval(input.humanApproval) }
+      : {}),
     ...(input.approvedTarget !== undefined
       ? {
           approvedTarget: {
@@ -563,15 +597,17 @@ export function prepareAgentAuthorityCapability(
   let revoked = false;
   return {
     grant,
-    activate(ledgerCall) {
+    activate(ledgerCall, ttlMs = input.ttlMs) {
       if (activated || revoked) return;
+      if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > input.ttlMs)
+        throw new Error("Invalid capability TTL");
       const issuedAt = Date.now();
       pruneAgentAuthorityCapabilities(issuedAt);
       agentAuthorityCapabilities.set(token, {
         ...record,
         ...(ledgerCall ? { ledgerCall } : {}),
         issuedAt,
-        expiresAt: issuedAt + input.ttlMs,
+        expiresAt: issuedAt + ttlMs,
       });
       activated = true;
     },
@@ -586,6 +622,34 @@ function pruneAgentAuthorityCapabilities(now = Date.now()): void {
   for (const [token, record] of agentAuthorityCapabilities) {
     if (record.expiresAt <= now) agentAuthorityCapabilities.delete(token);
   }
+}
+
+/**
+ * Main-internal read of the staging id a proposal capability carries (D47).
+ * It does not consume the grant, and it returns the id only when the sender,
+ * project, tool call, and execution all match what the turn owner holds.
+ */
+export function agentAuthorityStagingIdFor(
+  capability: string,
+  expected: {
+    readonly senderId: number;
+    readonly projectId: string;
+    readonly toolCallId: string;
+    readonly executionId: string;
+  },
+): string | null {
+  pruneAgentAuthorityCapabilities();
+  const record = agentAuthorityCapabilities.get(capability);
+  if (!record || record.toolName !== "propose_scene_body") return null;
+  if (
+    record.senderId !== expected.senderId ||
+    record.projectId !== expected.projectId ||
+    record.toolCallId !== expected.toolCallId ||
+    record.executionId !== expected.executionId
+  ) {
+    return null;
+  }
+  return record.stagingId ?? null;
 }
 
 const UNREADABLE_POLICY_ROW = Symbol("unreadable-policy-row");
@@ -657,7 +721,12 @@ function recheckApprovedAgentPolicy(
   const token = payload.agentAuthorityCapability;
   const record = agentAuthorityCapabilities.get(token);
   if (
-    record?.origin !== "approval-exchange" ||
+    !record ||
+    !(
+      record.origin === "approval-exchange" ||
+      (record.issuer === "mastra" &&
+        AGENT_APPROVAL_PROTECTED_TOOLS.has(record.toolName))
+    ) ||
     record.command !== cmd ||
     record.senderId !== senderId ||
     record.projectId !== payload.projectId
@@ -674,12 +743,19 @@ function recheckApprovedAgentPolicy(
   } catch {
     return Promise.resolve(deny());
   }
-  return policyAllowsAgentTool(
-    backend,
-    record.projectId,
-    record.policy,
-    callerIdentity,
-    agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+  return runNativeRead(
+    () =>
+      policyAllowsAgentTool(
+        backend,
+        record.projectId,
+        record.policy,
+        callerIdentity,
+        agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+      ),
+    {
+      command: "db_execute",
+      timeoutMs: MAIN_READ_CALLER_TIMEOUT_MS.db_execute,
+    },
   ).then((allowed) => allowed || deny(), deny);
 }
 
@@ -1245,6 +1321,10 @@ function bindMainOwnedAgentMutation(
     bound.surface = "in-app-agent";
   }
   if (capability.toolName === "propose_scene_body") {
+    // D47: the staging id is main-issued for every proposal. A value from the
+    // renderer or the model is replaced; a record without one is refused.
+    if (!capability.stagingId) return null;
+    bound.stagingId = capability.stagingId;
     bound.sourceSurface = "in-app-agent";
   }
   bindMainOwnedRichTextFields(bound, capability);
@@ -1347,6 +1427,7 @@ export async function recordLegacyAgentResponse(
   )
     return false;
   const execution = { senderId, operationId, projectId, executionId };
+  if (isMastraRunRegistered(execution)) return false;
   try {
     if (audit.pathId === "agent_research_subagent") {
       await recorder.recordSubagentExecution(execution);
@@ -1424,7 +1505,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   }
 
   pruneAgentAuthorityCapabilities();
-  const issued: Record<string, AgentAuthorityCapabilityGrant> = {};
+  const issued = new Map<string, AgentAuthorityCapabilityGrant>();
   for (const block of responseBlocks(response)) {
     if (block.type !== "tool_use") continue;
     const toolCallId = block.id;
@@ -1486,10 +1567,13 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     }
     if (deferActivation) deferActivation(() => prepared.activate(ledgerCall));
     else prepared.activate(ledgerCall);
-    issued[toolCallId] = prepared.grant;
+    issued.set(toolCallId, prepared.grant);
   }
-  if (Object.keys(issued).length === 0 || !isRecord(response)) return response;
-  return { ...response, agentAuthorityCapabilities: issued };
+  if (issued.size === 0 || !isRecord(response)) return response;
+  return {
+    ...response,
+    agentAuthorityCapabilities: Object.fromEntries(issued),
+  };
 }
 
 /** Main-only one-shot capability consumer shared by renderer and Main writers. */
@@ -2311,12 +2395,14 @@ export function registerIpcRouter(
           approvalOwnerIsCurrent,
         );
         let stillApproved: AgentAuthorityCapabilityRecord["stillApproved"];
+        let humanApproval: AgentEventUpdateApproval | undefined;
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
           rawArgs,
           event.sender.id,
           (capability) => {
             const { stillApproved: check, expiresAt } = capability;
+            humanApproval = capability.humanApproval;
             // 承認の後の期限は、受付だけでなく書込みの直前にも守る。
             if (check) stillApproved = () => Date.now() < expiresAt && check();
             ledger?.bindCapability(capability);
@@ -2364,6 +2450,10 @@ export function registerIpcRouter(
               configurable: true,
             })
           : rendererSafeArgs;
+        if (humanApproval) {
+          if (!callerIdentity) dispatchArgs = { ...dispatchArgs };
+          attachMainEventUpdateApproval(dispatchArgs, humanApproval);
+        }
         // DA-2 (DR-DA2-9, DR-DA2-16): Main answers these two itself, before
         // the invoke check, with closed codes only; they never reach Native.
         // The state also answers while unavailable or after a failed caller
@@ -2568,6 +2658,14 @@ export function registerIpcRouter(
                     isNonEmptyTrimmedString(operationId)
                       ? legacyRunRecording.lifecycle?.recorder.prepareResumeSend?.(
                           { senderId: event.sender.id, operationId, projectId },
+                          {
+                            backend,
+                            callerIdentity,
+                            isCurrent: (binding) =>
+                              approvalOwnerIsCurrent() &&
+                              legacyRunRecording.lifecycle?.switching?.currentBindingToken() ===
+                                binding,
+                          },
                         )
                       : undefined
                 : undefined,

@@ -1143,6 +1143,66 @@ fn apply_entry_detail_phase(db: &Database, tag: &str) -> String {
 }
 
 #[test]
+fn recreate_phase_commit_keeps_the_undone_state_on_preflight_refusal() -> anyhow::Result<()> {
+    let db = migrated_db();
+    db.execute(
+        "INSERT INTO codex_entries (id, project_id, type, name)
+         VALUES ('entry-cycle', 'project-1', 'character', 'Existing')",
+        &[],
+        "run",
+    )?;
+    let create = json!({
+        "phaseId":"phase-cycle", "entryId":"entry-cycle", "label":"Cycle", "detailOverrides":[]
+    });
+    let kind = "codex.phase.create";
+    let pairs = seed_approved_proposals(&db, "run-cycle", "set-cycle", &[(kind, create.clone())]);
+    let applied = prepare_and_apply(&db, build_prepare(
+        "req-cycle", "digest-cycle", "set-cycle", "run-cycle",
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), kind.to_owned(), create)], vec![],
+    ));
+    let commit = applied["commitId"].as_str().unwrap();
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(commit, "cycle-undo"))?;
+    // 同じ ID の段階が別にある間は事前検査で拒み、取り消した状態を保つ。
+    db.execute(
+        "INSERT INTO codex_entry_phases (id, entry_id, label, version)
+         VALUES ('phase-cycle', 'entry-cycle', 'Other', 0)",
+        &[],
+        "run",
+    )?;
+    let redo = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(commit, "cycle-redo"),
+    );
+    assert!(redo.unwrap_err().to_string().contains("already exists"));
+    assert_eq!(commit_status(&db, commit), "undone");
+    let other = db.execute(
+        "SELECT label, version FROM codex_entry_phases WHERE id = 'phase-cycle'",
+        &[],
+        "all",
+    )?;
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0]["label"], "Other");
+    assert_eq!(other[0]["version"], 0);
+    db.execute(
+        "DELETE FROM codex_entry_phases WHERE id = 'phase-cycle'",
+        &[],
+        "run",
+    )?;
+    let redone = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(commit, "cycle-redo-again"),
+    )?;
+    assert_eq!(redone["status"], "redone");
+    let recreated = db.execute(
+        "SELECT version FROM codex_entry_phases WHERE id = 'phase-cycle'",
+        &[],
+        "all",
+    )?;
+    assert!(recreated[0]["version"].as_i64().unwrap() > 0);
+    Ok(())
+}
+
+#[test]
 fn undo_of_a_phase_commit_after_a_snapshot_restore_is_refused_and_changes_nothing() {
     let db = migrated_db();
     seed_definition(&db, "def-age", "年齢");
@@ -1417,8 +1477,15 @@ fn check_phase_summary_replay(previous: Option<&str>) -> anyhow::Result<()> {
         )?;
         assert_eq!(redone["status"], "redone");
         // 概要は採用時と同じ、版は Undo 後より前へ進む（同じ版の番号を別の内容に使わない）。
-        version += 1;
-        assert_eq!(phase_summary_and_version(&db), (marked.clone(), version));
+        let (summary, redone_version) = phase_summary_and_version(&db);
+        assert_eq!(summary, marked);
+        if previous.is_some() {
+            assert_eq!(redone_version, version + 1);
+        } else {
+            // 作り直しの版は、作品の下限より後ろになる。
+            assert!(redone_version > version, "{redone_version} <= {version}");
+        }
+        version = redone_version;
     }
     grimodex_db::codex_writes::agent_codex_mutate_impl(
         &db,

@@ -1,3 +1,8 @@
+import type { AgentEventUpdateApproval } from "../shared/humanApprovalGuard.js";
+import {
+  agentApprovalCardFieldNames,
+  checkAgentEventUpdateApproval,
+} from "./agentApprovalEventUpdateCheck.js";
 import { checkAgentApprovalResume } from "./agentApprovalResumeCheck.js";
 import type {
   AgentApprovalCardFacts,
@@ -81,7 +86,7 @@ export interface AgentApprovalPendingInfo {
 
 export interface PreparedAgentApprovalCapability<TGrant> {
   readonly grant: TGrant;
-  activate(): void;
+  activate(ttlMs: number): void;
   revoke(): void;
 }
 
@@ -112,6 +117,7 @@ export interface AgentApprovalExchangeDependencies<TGrant> {
   prepareCapability(
     request: AgentApprovalRequest,
     target: AgentApprovalTarget,
+    humanApproval: AgentEventUpdateApproval | null,
   ): PreparedAgentApprovalCapability<TGrant> | null;
   onPending(info: AgentApprovalPendingInfo): void;
   setTimer(ms: number, fn: () => void): () => void;
@@ -143,7 +149,11 @@ type AgentApprovalReopenResult<TGrant> =
   | { readonly kind: "unavailable" };
 
 type Settlement =
-  | { readonly kind: "answer"; readonly decision: ApprovalResolution }
+  | {
+      readonly kind: "answer";
+      readonly decision: ApprovalResolution;
+      readonly acceptedAtMs: number;
+    }
   | { readonly kind: "timeout" }
   | { readonly kind: "aborted" }
   | { readonly kind: "notification_failed" };
@@ -496,6 +506,7 @@ export function createAgentApprovalExchange<
   const watchCapability = (
     request: AgentApprovalRequest,
     prepared: PreparedAgentApprovalCapability<TGrant>,
+    ttlMs: number,
   ): boolean => {
     const key = requestKey(request);
     let active = true;
@@ -523,10 +534,7 @@ export function createAgentApprovalExchange<
     request.signal.addEventListener("abort", onAbort, { once: true });
     capabilityWatches.set(key, { cleanup, revoke });
     try {
-      cancelTimer = dependencies.setTimer(
-        AGENT_APPROVAL_CAPABILITY_TTL_MS,
-        revoke,
-      );
+      cancelTimer = dependencies.setTimer(ttlMs, revoke);
       if (!active) cancelTimer();
     } catch {
       revoke();
@@ -591,6 +599,8 @@ export function createAgentApprovalExchange<
     live: LiveWait,
     originalTarget: AgentApprovalTarget,
     requestDigest: string,
+    shownFields: readonly string[] | null | undefined,
+    acceptedAtMs: number,
   ): Promise<AgentApprovalExchangeOutcome<TGrant>> => {
     if (request.signal.aborted) return { kind: "aborted" };
     if (!(await policyAllowed(request))) return supersede(request, live);
@@ -628,6 +638,22 @@ export function createAgentApprovalExchange<
       return supersede(request, live);
     if (request.signal.aborted) return { kind: "aborted" };
 
+    let humanApproval: AgentEventUpdateApproval | null = null;
+    if (request.toolName === "update_event" && shownFields !== undefined) {
+      const result = checkAgentEventUpdateApproval({
+        shownPreview: originalTarget.cardFacts?.eventPreview,
+        currentPreview: target.cardFacts?.eventPreview,
+        shownFields,
+        projectId: request.projectId,
+        eventId: request.modelInput.eventId,
+        approvalId: live.info.interactionId,
+        toolCallId: request.toolCallId,
+        approvedAt: acceptedAtMs,
+      });
+      if (result.kind === "refused") return supersede(request, live);
+      if (result.kind === "approval") humanApproval = result.approval;
+    }
+
     try {
       await transact(live.run, request.signal, (expectedVersion) =>
         dependencies.port.decideApproval({
@@ -646,7 +672,7 @@ export function createAgentApprovalExchange<
 
     let prepared: PreparedAgentApprovalCapability<TGrant> | null;
     try {
-      prepared = dependencies.prepareCapability(request, target);
+      prepared = dependencies.prepareCapability(request, target, humanApproval);
     } catch {
       prepared = null;
     }
@@ -669,31 +695,38 @@ export function createAgentApprovalExchange<
       prepared.revoke();
       return { kind: "aborted" };
     }
-    try {
-      prepared.activate();
-    } catch {
+    const now = dependencies.now?.() ?? Date.now();
+    const remainingMs =
+      AGENT_APPROVAL_CAPABILITY_TTL_MS - Math.max(0, now - acceptedAtMs);
+    if (remainingMs <= 0) {
       prepared.revoke();
-      return { kind: "refused", reason: "port_failed" };
-    }
-    if (!watchCapability(request, prepared)) {
+    } else {
       try {
-        await dependencies.port.updateToolCall(
-          request.run.runId,
-          { executionId: request.executionId, toolCallId: request.toolCallId },
-          { executionState: "failed" },
-        );
+        prepared.activate(remainingMs);
       } catch {
-        // Revocation already happened; keep the watch setup failure outcome.
+        prepared.revoke();
+        return { kind: "refused", reason: "port_failed" };
       }
-      return request.signal.aborted
-        ? { kind: "aborted" }
-        : { kind: "refused", reason: "port_failed" };
+      if (watchCapability(request, prepared, remainingMs)) {
+        return {
+          kind: "approved",
+          grant: prepared.grant,
+          interactionId: live.info.interactionId,
+        };
+      }
     }
-    return {
-      kind: "approved",
-      grant: prepared.grant,
-      interactionId: live.info.interactionId,
-    };
+    try {
+      await dependencies.port.updateToolCall(
+        request.run.runId,
+        { executionId: request.executionId, toolCallId: request.toolCallId },
+        { executionState: "failed" },
+      );
+    } catch {
+      // 期限切れでもタイマーの設定失敗でも、許可はすでに取り消している。
+    }
+    return request.signal.aborted
+      ? { kind: "aborted" }
+      : { kind: "refused", reason: "port_failed" };
   };
 
   function startWait(
@@ -746,6 +779,7 @@ export function createAgentApprovalExchange<
     live: LiveWait,
     target: AgentApprovalTarget,
     digest: string,
+    shownFields: readonly string[] | null | undefined,
   ): Promise<AgentApprovalExchangeOutcome<TGrant>> {
     const settlement = await live.promise;
     if (settlement.kind === "timeout") {
@@ -784,7 +818,14 @@ export function createAgentApprovalExchange<
         ? { kind: "refused", reason: "port_failed" }
         : { kind: "rejected" };
     }
-    return finishApproval(captured, live, target, digest);
+    return finishApproval(
+      captured,
+      live,
+      target,
+      digest,
+      shownFields,
+      settlement.acceptedAtMs,
+    );
   }
 
   async function request(
@@ -865,6 +906,7 @@ export function createAgentApprovalExchange<
         return { kind: "refused", reason: "request_too_large" };
 
       let card: AgentApprovalCard | undefined;
+      let shownFields: readonly string[] | null | undefined;
       if (dependencies.buildCard) {
         try {
           const result = dependencies.buildCard(
@@ -875,6 +917,8 @@ export function createAgentApprovalExchange<
           if (result.kind === "refused")
             return { kind: "refused", reason: result.reason };
           card = cloneFrozenJson(result.card);
+          if (captured.toolName === "update_event")
+            shownFields = agentApprovalCardFieldNames(card);
         } catch {
           return { kind: "refused", reason: "input_unsupported" };
         }
@@ -940,7 +984,7 @@ export function createAgentApprovalExchange<
         opened.interactionVersion,
         card,
       );
-      return await completeWait(captured, live, target, digest);
+      return await completeWait(captured, live, target, digest, shownFields);
     } finally {
       activeRequests.delete(key);
     }
@@ -1027,6 +1071,10 @@ export function createAgentApprovalExchange<
       );
       if (result?.kind !== "card") return unavailable;
       const card = cloneFrozenJson(result.card);
+      const shownFields =
+        toolName === "update_event"
+          ? agentApprovalCardFieldNames(card)
+          : undefined;
       // Another reopen can register during the policy or target read.
       if (
         dependencies.isOwnerLive?.() === false ||
@@ -1053,7 +1101,7 @@ export function createAgentApprovalExchange<
       return {
         kind: "opened",
         expiresAt,
-        completion: completeWait(captured, live, target, digest),
+        completion: completeWait(captured, live, target, digest, shownFields),
       };
     } catch {
       return unavailable;
@@ -1115,14 +1163,16 @@ export function createAgentApprovalExchange<
       return "mismatch";
     }
     // タイマーが遅れて未発火でも、期限後の回答は受け付けず時間切れにする。
-    if (
-      live.expiresAtMs !== undefined &&
-      (dependencies.now?.() ?? Date.now()) >= live.expiresAtMs
-    ) {
+    const acceptedAtMs = dependencies.now?.() ?? Date.now();
+    if (live.expiresAtMs !== undefined && acceptedAtMs >= live.expiresAtMs) {
       live.settle({ kind: "timeout" });
       return "unknown";
     }
-    return live.settle({ kind: "answer", decision: input.decision })
+    return live.settle({
+      kind: "answer",
+      decision: input.decision,
+      acceptedAtMs,
+    })
       ? "accepted"
       : "unknown";
   }

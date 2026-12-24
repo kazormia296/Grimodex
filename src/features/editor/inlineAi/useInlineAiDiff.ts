@@ -8,9 +8,11 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
 import type { AutoSave } from "@/hooks/useAutoSave";
+import { debugLog, errorDetail } from "@/lib/debugLog";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { isBeatStreaming } from "../beat/insertBeatStream";
+import { BEAT_STREAM_META } from "../GeneratedProseBlockNode";
 import { isGridBeatPending } from "../beat/gridBeatMutationQueue";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { useInlineAiStore } from "./inlineAiStore";
@@ -19,10 +21,12 @@ import {
   createInlineAIDiffPlugin,
 } from "./InlineAIDiffPlugin";
 import { generateInlineAi } from "./inlineAiApi";
+import { inheritInlineAiBodySources } from "./inlineAiBodySources";
 import {
   assertInlineAiNoteCanSend,
   assertInlineAiPhaseBodyCanSend,
   InlineAiPhaseBodyBlockedError,
+  isAiVisibilityUnconfirmed,
 } from "./inlineAiPhaseBody";
 import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -48,6 +52,7 @@ import {
 } from "./prepareSplitInlineAi";
 import {
   captureEditorSendSnapshot,
+  isEditorSendSnapshotCurrent,
   requestInlineAiAttention,
   type EditorSendSnapshot,
 } from "./sendWhenFresh";
@@ -62,9 +67,26 @@ import {
   writeInlineAiAcceptance,
 } from "./stagedProsePreview";
 import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
-import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
+import { settleReorderForInlineAi } from "../reorder/ReorderInteractionExtension";
+import { sameDocumentEditors } from "./editorDocumentRegistry";
+import { isReorderActiveInSameDocument } from "./sameDocumentReorder";
+import {
+  markDriftedInlineAiText,
+  notifyInlineAiDrift,
+  rangeHoldsText,
+  stopInlineAiAfterDrift,
+} from "./inlineAiDrift";
+import {
+  type GeneratedInsertCursor,
+  insertGeneratedChunk,
+  startGeneratedInsertCursor,
+} from "./generatedInsertCursor";
 
 const SAVE_TIMEOUT_MS = 10_000;
+type InlineAiRebuild = {
+  projectId: string | null;
+  build: (first: InlineAiContext) => Promise<InlineAiContext>;
+};
 type SplitPriority = {
   waiting(): boolean;
   shown(): boolean;
@@ -137,17 +159,34 @@ function isSessionOwnedByEditor(
   );
 }
 
+/** Rolls back the session shown in `editor`, if one is in progress there. */
+export function rollbackActiveInlineAi(
+  editor: Editor | null,
+  projection: InlineAiProjectionAuthority | undefined,
+  leaving: boolean,
+): void {
+  const ai = useInlineAiStore.getState();
+  if (ai.activeEditor === editor && ai.status !== "idle") {
+    rollbackInlineAiSession(editor, projection, ai.sessionId, { leaving });
+  }
+}
+
 /**
  * Remove an unaccepted preview only when the session still owns the editor.
  * If the projection has already changed, the old absolute range is no longer
  * meaningful and must not be applied to the new document; the canonical load
  * will replace that document instead. `inlineAiRollback` is consumed by the
  * editor update policy so cleanup never becomes a persisted body edit.
+ *
+ * When the range no longer holds the generated text, nothing is deleted and the
+ * remaining text is marked instead. `options.leaving` (the pane is going away)
+ * suppresses the notice.
  */
 export function rollbackInlineAiSession(
   editor: Editor | null,
   projection: InlineAiProjectionAuthority | undefined,
   expectedSessionId?: string | null,
+  options?: { leaving?: boolean; traceId?: string | null },
 ): boolean {
   if (!editor) return false;
   const state = useInlineAiStore.getState();
@@ -160,9 +199,16 @@ export function rollbackInlineAiSession(
   }
 
   const generatedRange = state.generatedRange;
+  const drifted =
+    generatedRange != null &&
+    generatedRange.from < generatedRange.to &&
+    !editor.isDestroyed &&
+    isEditorViewReady(editor) &&
+    !rangeHoldsText(editor, generatedRange, state.generatedText);
   const canDeletePreview =
     generatedRange != null &&
     generatedRange.from < generatedRange.to &&
+    !drifted &&
     !editor.isDestroyed &&
     isEditorViewReady(editor) &&
     isProjectionCurrent(projection, state.projectionKey) &&
@@ -179,19 +225,47 @@ export function rollbackInlineAiSession(
       .setMeta("inlineAiRollback", true)
       .setMeta("preventUpdate", true)
       .setMeta("addToHistory", false);
+    let restoredStaged = false;
     if (staged) {
       transaction.setMeta(STAGED_PROSE_PREVIEW, true);
       if (isProjectionCurrent(projection, state.projectionKey)) {
         if (transaction.doc.eq(staged.doc)) {
           for (const step of staged.inverse) transaction.step(step);
+          transaction.setMeta(BEAT_STREAM_META, true);
+          restoredStaged = true;
         } else if (canDeletePreview) {
+          transaction.setMeta(BEAT_STREAM_META, true);
           transaction.delete(generatedRange.from, generatedRange.to);
         }
       }
     } else if (canDeletePreview) {
+      transaction.setMeta(BEAT_STREAM_META, true);
       transaction.delete(generatedRange!.from, generatedRange!.to);
     }
+    // A drifted range is never deleted, so this transaction has no steps yet and
+    // the marks below are positioned on the current document. They ride in the
+    // same transaction as `preventUpdate`, which the projection guard admits
+    // even while writes are restricted.
+    let marked = false;
+    if (
+      drifted &&
+      !restoredStaged &&
+      !transaction.docChanged &&
+      generatedRange &&
+      isProjectionCurrent(projection, state.projectionKey)
+    ) {
+      marked = markDriftedInlineAiText(transaction, {
+        generatedText: state.generatedText,
+        staleRange: generatedRange,
+        model: state.model ?? DEFAULT_MODEL,
+        traceId: options?.traceId ?? null,
+      });
+    }
     editor.view.dispatch(transaction);
+    // 印を付けられた時だけ知らせる。印を付けずに「止めた」と知らせない。
+    if (marked && !options?.leaving) {
+      notifyInlineAiDrift(state.mode);
+    }
   } catch {
     // The editor may be destroyed between the readiness check and dispatch.
     // The store reset is still the safe outcome; never rethrow during cleanup.
@@ -241,7 +315,12 @@ export function useInlineAiDiff(
     ownerEditor: Editor;
     projectionKey: string | null;
     sessionId: string;
+    from: number;
+    to: number;
+    /** 生成時の範囲の文。context.selectedText は AI に渡す文字なので別に控える。 */
+    rangeText: string;
     splitSnapshot?: EditorSendSnapshot;
+    rebuild?: InlineAiRebuild;
     /** Full prompt sent to the model, captured on a successful generation so
      * the process-disclosure export can show it. Set after generateInlineAi
      * resolves; absent on abort/error. */
@@ -281,26 +360,36 @@ export function useInlineAiDiff(
    * `addToHistory:false` によって Undo スタックを汚染せず、Accept 時の
    * 1トランザクションのみが Undo 1 ステップになる。
    *
-   * 戻り値は挿入した内容の終わりの位置。段落の外（文書の末尾など）への挿入は
-   * 段落が作られ、`pos + chunk.length` より後ろになる。
+   * 戻り値は次の字を入れる位置と、生成文の範囲の終わり。段落の外（文書の末尾など）から
+   * 入った時は段落を作り、範囲の終わりはその閉じの後ろになる。
    */
   const insertChunkHistoryLess = useCallback(
-    (ed: Editor, pos: number, chunk: string): number => {
+    (
+      ed: Editor,
+      cursor: GeneratedInsertCursor,
+      chunk: string,
+    ): GeneratedInsertCursor => {
       const { tr } = ed.state;
-      tr.insertText(chunk, pos);
-      const insertedEnd = tr.mapping.map(pos, 1);
+      const next = insertGeneratedChunk(
+        tr,
+        cursor,
+        chunk,
+        ed.state.schema.nodes["paragraph"]!,
+      );
       tr.setMeta("addToHistory", false);
       tr.setMeta("inlineAiInsert", true);
       tr.setMeta("programmaticInsert", true);
       ed.view.dispatch(tr);
-      return insertedEnd;
+      return next;
     },
     [],
   );
 
   const rollback = useCallback(
     (expectedSessionId?: string | null) =>
-      rollbackInlineAiSession(editor, projection, expectedSessionId),
+      rollbackInlineAiSession(editor, projection, expectedSessionId, {
+        traceId: lastCallRef.current?.traceId ?? null,
+      }),
     [editor, projection],
   );
 
@@ -309,6 +398,8 @@ export function useInlineAiDiff(
       command: InlineAiCommand,
       context: InlineAiContext,
       retrySnapshot?: EditorSendSnapshot,
+      rebuild?: InlineAiRebuild,
+      target?: { from: number; to: number; text: string },
     ) => {
       if (!editor || editor.isDestroyed || currentEditor.current !== editor)
         return;
@@ -338,6 +429,13 @@ export function useInlineAiDiff(
         if (splitKey) notifySplitInlineAiFailure("busy");
         return;
       }
+      // 並べ替えの途中（Alt+Shift・ドラッグ）は、今の順で確定してから生成を始める。
+      // 確定できなければ生成は始めない。分割では同じ本文の相手の画面も今の順で確定する。
+      // 相手の並べ替えが途中のままだと、生成の後でその画面の Undo が効かなくなる。
+      if (
+        !sameDocumentEditors(editor).every((ed) => settleReorderForInlineAi(ed))
+      )
+        return;
       const projectionKey = projection?.keyRef.current ?? null;
       const documentKey = projection?.documentKeyRef?.current;
       const sessionId = crypto.randomUUID();
@@ -350,7 +448,17 @@ export function useInlineAiDiff(
       const splitSnapshot = splitKey
         ? (retrySnapshot ?? inputSnapshot)
         : undefined;
-      const { from, to } = splitSnapshot ?? editor.state.selection;
+      const { from, to } = target ?? splitSnapshot ?? editor.state.selection;
+      if (
+        target &&
+        (from < 0 ||
+          from >= to ||
+          to > editor.state.doc.content.size ||
+          editor.state.doc.textBetween(from, to) !== target.text)
+      ) {
+        notifySplitInlineAiFailure("changed");
+        return;
+      }
       const isReplace = command.mode === "replace" && from !== to;
       const originalText = isReplace
         ? (splitSnapshot?.doc ?? editor.state.doc).textBetween(from, to)
@@ -363,6 +471,8 @@ export function useInlineAiDiff(
       const start = () => {
         if (splitKey) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
+        // 分割の準備や保存を待つ間に並べ替えが始まっていれば、この生成は始めない。
+        if (isReorderActiveInSameDocument(editor)) return false;
         lastCallRef.current = {
           command,
           context,
@@ -371,7 +481,11 @@ export function useInlineAiDiff(
           ownerEditor: editor,
           projectionKey,
           sessionId,
-          splitSnapshot,
+          from,
+          to,
+          splitSnapshot: splitSnapshot && { ...splitSnapshot, from, to },
+          rebuild,
+          rangeText: isReplace ? editor.state.doc.textBetween(from, to) : "",
         };
         return useInlineAiStore.getState().startGeneration({
           commandId: command.id,
@@ -569,7 +683,7 @@ export function useInlineAiDiff(
         // 付与を1トランザクションで行い、Undo は1ステップで戻せる。
         // 挿入モードでは従来通り選択位置（= 選択なしなら caret 位置）に挿入。
         const insertedFrom = isReplace ? (originalRange?.to ?? from) : from;
-        let insertedTo = insertedFrom;
+        let cursor = startGeneratedInsertCursor(insertedFrom);
 
         let project;
         try {
@@ -626,11 +740,10 @@ export function useInlineAiDiff(
               return;
             }
             useInlineAiStore.getState().appendChunk(chunk);
-            insertChunkHistoryLess(editor, insertedTo, chunk);
-            insertedTo += chunk.length;
+            cursor = insertChunkHistoryLess(editor, cursor, chunk);
             useInlineAiStore
               .getState()
-              .setGeneratedRange({ from: insertedFrom, to: insertedTo });
+              .setGeneratedRange({ from: insertedFrom, to: cursor.rangeEnd });
           },
           abortController.signal,
           lang,
@@ -669,7 +782,7 @@ export function useInlineAiDiff(
         if (useInlineAiStore.getState().status === "generating") {
           useInlineAiStore.getState().setGeneratedRange({
             from: insertedFrom,
-            to: insertedTo,
+            to: cursor.rangeEnd,
           });
           if (result.stopReason === "stopped") {
             useInlineAiStore.getState().abortGeneration(result.model);
@@ -704,7 +817,14 @@ export function useInlineAiDiff(
         if (!isProjectionWritable(projection)) {
           rollback(sessionId);
         } else {
-          useInlineAiStore.getState().setError(msg);
+          useInlineAiStore
+            .getState()
+            .setError(
+              msg,
+              isAiVisibilityUnconfirmed(err)
+                ? "ai-visibility-unconfirmed"
+                : null,
+            );
         }
       }
     },
@@ -776,6 +896,7 @@ export function useInlineAiDiff(
             generatedText,
             model: resolvedModel,
             traceId,
+            staleRange: generatedRange,
           });
         }
       }
@@ -814,6 +935,13 @@ export function useInlineAiDiff(
       return;
     }
     const { generatedRange, generatedText, mode, model } = state;
+    const lastCall = lastCallRef.current;
+    const traceId =
+      lastCall?.ownerEditor === editor &&
+      lastCall.projectionKey === projectionKey &&
+      lastCall.sessionId === state.sessionId
+        ? lastCall.traceId
+        : null;
 
     // accept と同じく、先に idle に戻してから削除トランザクションを発行する。
     useInlineAiStore.getState().reset();
@@ -827,8 +955,24 @@ export function useInlineAiDiff(
           generatedText,
           model: model ?? DEFAULT_MODEL,
           traceId: lastCallRef.current?.traceId ?? null,
+          staleRange: generatedRange,
         });
       } else if (from < to) {
+        // 履歴から入れ直す文に印を含めるため、削除とは別に履歴の外で付ける。
+        const authorship = editor.schema.marks.authorship;
+        if (authorship) {
+          const mark = authorship.create({
+            source: "ai",
+            model: model ?? DEFAULT_MODEL,
+            traceId,
+          });
+          const tr = editor.state.tr
+            .addMark(from, to, mark)
+            .setMeta(BEAT_STREAM_META, true)
+            .setMeta("addToHistory", false)
+            .setMeta("preventUpdate", true);
+          editor.view.dispatch(tr);
+        }
         editor
           .chain()
           .focus()
@@ -837,6 +981,7 @@ export function useInlineAiDiff(
             // a user deletion. Keep it out of Trash Bin capture while
             // preserving normal Delete/Backspace capture for human edits.
             tr.setMeta(META_SKIP, true);
+            tr.setMeta(BEAT_STREAM_META, true);
             return true;
           })
           .deleteRange({ from, to })
@@ -876,23 +1021,106 @@ export function useInlineAiDiff(
       getStagedProsePreview(editor, state.sessionId) ||
       lastCall.ownerEditor !== editor ||
       lastCall.projectionKey !== projectionKey ||
-      (lastCall.splitSnapshot && state.sessionId !== lastCall.sessionId) ||
+      state.sessionId !== lastCall.sessionId ||
       !isSessionOwnedByEditor(editor, projection, projectionKey) ||
       state.projectionKey !== projectionKey
     ) {
       return;
     }
+    const { rebuild, splitSnapshot } = lastCall;
+    let context = lastCall.context;
+    const snapshot =
+      state.errorKind === "ai-visibility-unconfirmed" && rebuild
+        ? captureEditorSendSnapshot(editor)
+        : null;
+    const isRebuildCurrent = () =>
+      !snapshot ||
+      (currentEditor.current === editor &&
+        !editor.isDestroyed &&
+        lastCallRef.current === lastCall &&
+        isProjectionWritable(projection) &&
+        useTreeStore.getState().projectId === rebuild?.projectId &&
+        isEditorSendSnapshotCurrent(editor, snapshot));
+    if (snapshot && rebuild) {
+      if (useTreeStore.getState().projectId !== rebuild.projectId) return;
+      try {
+        context = await rebuild.build(lastCall.context);
+      } catch (error) {
+        debugLog.warn(
+          "inline-ai",
+          "インライン AI の context の作成または送信に失敗した",
+          errorDetail(error),
+        );
+        requestInlineAiAttention();
+        return;
+      }
+      // 同じエラーを表示している間だけ、却下と次の生成へ進む。
+      const current = useInlineAiStore.getState();
+      if (
+        current.status !== "error" ||
+        current.sessionId !== lastCall.sessionId ||
+        !isSessionOwnedByEditor(editor, projection, projectionKey)
+      ) {
+        return;
+      }
+      const { from, to } = snapshot;
+      if (
+        !isRebuildCurrent() ||
+        from !== lastCall.from ||
+        to !== lastCall.to ||
+        (lastCall.context.selectedText !== undefined &&
+          (from === to || context.selectedText === undefined))
+      ) {
+        notifySplitInlineAiFailure("changed");
+        return;
+      }
+      inheritInlineAiBodySources(lastCall.context, context);
+    }
+    const { from, to } = lastCall;
+    const target =
+      !snapshot && lastCall.command.mode === "replace" && from !== to
+        ? { from, to, text: lastCall.rangeText }
+        : undefined;
+    const checkInsertion = !snapshot && !target;
+    const sameRange = (selection: { from: number; to: number }) =>
+      selection.from === from && selection.to === to;
+    if (checkInsertion) {
+      // 却下の後に生成が読む選択を、画面には反映せずに確かめる。
+      const { tr } = editor.state;
+      const range = state.generatedRange;
+      if (
+        range &&
+        range.from < range.to &&
+        rangeHoldsText(editor, range, state.generatedText)
+      ) {
+        tr.delete(range.from, range.to);
+      }
+      if (!sameRange(tr.selection)) {
+        notifySplitInlineAiFailure("changed");
+        return;
+      }
+    }
     reject();
+    let sessionStarted = false;
+    const unsubscribe = useInlineAiStore.subscribe((next) => {
+      if (next.sessionId !== null) sessionStarted = true;
+    });
     const splitRetry = needsSplitInlineAiPreparation(editor, splitSceneKey);
     const retryInput = splitRetry ? captureEditorSendSnapshot(editor) : null;
     setTimeout(() => {
+      unsubscribe();
+      if (sessionStarted || lastCallRef.current !== lastCall) {
+        notifySplitInlineAiFailure("busy");
+        return;
+      }
       if (
         !isProjectionCurrent(projection, projectionKey) ||
+        !isRebuildCurrent() ||
         (retryInput &&
           (editor.isDestroyed ||
             !isSplitInlineAiSnapshotCurrent(editor, retryInput)))
       ) {
-        if (splitRetry) notifySplitInlineAiFailure("changed");
+        notifySplitInlineAiFailure("changed");
         return;
       }
       const current = useInlineAiStore.getState();
@@ -901,10 +1129,17 @@ export function useInlineAiDiff(
         current.activeEditor !== null ||
         current.projectionKey !== null
       ) {
-        if (splitRetry) notifySplitInlineAiFailure("busy");
+        notifySplitInlineAiFailure("busy");
         return;
       }
-      void generate(lastCall.command, lastCall.context, lastCall.splitSnapshot);
+      if (
+        checkInsertion &&
+        (editor.isDestroyed || !sameRange(editor.state.selection))
+      ) {
+        notifySplitInlineAiFailure("changed");
+        return;
+      }
+      void generate(lastCall.command, context, splitSnapshot, rebuild, target);
     }, 50);
   }, [editor, generate, projection, reject, splitSceneKey]);
 
@@ -958,6 +1193,7 @@ export function useInlineAiDiff(
       const start = () => {
         if (splitKey && !fromStaging) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
+        if (isReorderActiveInSameDocument(editor)) return false;
         const insertPos =
           (silent || opts.captureStagedBase) && !originalRange
             ? opts.appendAtEnd
@@ -1011,7 +1247,11 @@ export function useInlineAiDiff(
             return false;
           }
         } else if (text) {
-          insertedTo = insertChunkHistoryLess(editor, insertedFrom, text);
+          insertedTo = insertChunkHistoryLess(
+            editor,
+            startGeneratedInsertCursor(insertedFrom),
+            text,
+          ).rangeEnd;
         }
 
         useInlineAiStore.getState().setGeneratedRange({

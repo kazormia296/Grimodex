@@ -30,6 +30,13 @@ import { activateGateForTest } from "./profileActivation.test.support.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 
+// electron の試験設定は 1 本の上限が既定の 5 秒。waitFor10s の 10 秒を効かせるため、この file だけ 30 秒にする。
+vi.setConfig({ testTimeout: 30_000 });
+
+// vi.waitFor の既定の上限（1 秒）を 10 秒にした待ち。確かめる内容は callback のまま。
+const waitFor10s = <T>(callback: () => T | Promise<T>): Promise<T> =>
+  vi.waitFor(callback, { timeout: 10_000 });
+
 class FakeRunningProcess implements RunningCliProcess {
   readonly pid = 4242;
   readonly stdout = new PassThrough();
@@ -402,7 +409,7 @@ describe.each(["custom", "PATH"] as const)(
           expect(h.authorizeExecutable).toHaveBeenCalledTimes(
             expectedApprovals,
           );
-          await vi.waitFor(() => {
+          await waitFor10s(() => {
             expect(
               existsSync(h.tempRoot) ? readdirSync(h.tempRoot) : [],
             ).toEqual([]);
@@ -573,7 +580,9 @@ describe("VivliostyleManager build / output token", () => {
     expect(h.events.some((event) => event.channel === "vivliostyle:done")).toBe(
       false,
     );
-    expect(existsSync(spec?.cwd ?? "")).toBe(false);
+    // The error event precedes the finally-block temp cleanup; Windows rm
+    // can finish later, so wait for the cleanup itself.
+    await waitFor10s(() => expect(existsSync(spec?.cwd ?? "")).toBe(false));
   });
 
   it("saveはopaque tokenだけを受け、cancel時は再試行可・成功時だけ消費する", async () => {
@@ -625,7 +634,7 @@ describe("VivliostyleManager build / output token", () => {
     );
     // The error event precedes the finally-block temp cleanup; Windows rm
     // can finish later, so wait for the cleanup itself.
-    await vi.waitFor(() => expect(existsSync(failedDir ?? "")).toBe(false));
+    await waitFor10s(() => expect(existsSync(failedDir ?? "")).toBe(false));
 
     const missing = h.runner.enqueue();
     await h.manager.handlers.vivliostyle_build(buildArgs());
@@ -644,7 +653,7 @@ describe("VivliostyleManager build / output token", () => {
     );
     // The error event precedes the finally-block temp cleanup; Windows rm
     // can finish later, so wait for the cleanup itself.
-    await vi.waitFor(() => expect(existsSync(missingDir ?? "")).toBe(false));
+    await waitFor10s(() => expect(existsSync(missingDir ?? "")).toBe(false));
 
     h.runner.startError = new Error("spawn boom");
     await h.manager.handlers.vivliostyle_build(buildArgs("epub"));

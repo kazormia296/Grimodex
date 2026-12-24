@@ -114,6 +114,8 @@ function makeFixture(
   let pendingInfo: AgentApprovalPendingInfo | null = null;
   const pendingEntered = deferred<void>();
   const activated: TestGrant[] = [];
+  const activationTtls: number[] = [];
+  const revoked = vi.fn();
   const dependencies: AgentApprovalExchangeDependencies<TestGrant> = {
     port,
     isOwnerLive: options.isOwnerLive,
@@ -135,10 +137,12 @@ function makeFixture(
         };
         return {
           grant,
-          activate() {
+          activate(ttlMs: number) {
+            activationTtls.push(ttlMs);
             activated.push(grant);
           },
           revoke() {
+            revoked();
             activated.splice(activated.indexOf(grant), 1);
           },
         };
@@ -180,6 +184,8 @@ function makeFixture(
 
   return {
     activated,
+    activationTtls,
+    revoked,
     appendToolCall,
     dependencies,
     exchange,
@@ -326,6 +332,489 @@ describe("reopening a saved approval", () => {
     };
   }
 
+  const title = { eventId: "event-1", path: "/title" };
+  const note = { eventId: "event-1", path: "/note" };
+  const preview = {
+    status: "preview",
+    classification: "needs-approval",
+    approvalFields: [title],
+    touchedFields: [title, note],
+    eventVersion: 7,
+    eventFingerprint: "event-fingerprint",
+    eventTitle: "Event",
+    plannedState: {
+      fields: [
+        { path: "/title", before: "Event", after: "Updated" },
+        { path: "/note", before: "Note", after: null },
+      ],
+    },
+  };
+  const eventTarget = (eventPreview: unknown): AgentApprovalTarget => ({
+    ...defaultTarget,
+    cardFacts: { refLabels: new Map(), eventPreview },
+  });
+  const allowedTarget = eventTarget({
+    ...preview,
+    classification: "allow",
+    approvalFields: [],
+  });
+  const updateCard = {
+    ...card,
+    fields: [
+      {
+        field: "title",
+        before: { kind: "text", text: "Event" },
+        after: { kind: "text", text: "Updated" },
+      },
+      { field: "note", before: { kind: "text", text: "Note" }, after: null },
+    ],
+  } satisfies AgentApprovalCard;
+
+  describe.each(["update_event", "create_foreshadow"])(
+    "受理からの許可期限 %s",
+    (toolName) => {
+      async function approve(
+        decisionMs: number,
+        ledgerMs: number,
+        failure?: "abort" | "failed write",
+      ) {
+        let clock = 100_000;
+        const f = makeFixture({
+          toolName,
+          now: () => clock,
+          ...(toolName === "update_event"
+            ? {
+                target: eventTarget(preview),
+                buildCard: () => ({ kind: "card", card: updateCard }) as const,
+              }
+            : {
+                input: { title: "Clue" },
+                target: {
+                  summary: "Clue",
+                  basis: null,
+                  baseVersions: null,
+                  expected: null,
+                },
+              }),
+        });
+        await f.appendToolCall();
+        const completion = f.exchange.request(f.request);
+        await f.pendingEntered;
+        const decide = f.port.decideApproval.bind(f.port);
+        vi.spyOn(f.port, "decideApproval").mockImplementation((input) => {
+          clock += decisionMs;
+          return decide(input);
+        });
+        const update = f.port.updateToolCall.bind(f.port);
+        vi.spyOn(f.port, "updateToolCall").mockImplementation(
+          async (id, key, patch) => {
+            if (patch.capabilityState === "issued") {
+              clock += ledgerMs;
+              if (failure === "abort") f.signal.abort();
+            }
+            if (patch.executionState === "failed" && failure === "failed write")
+              throw new Error("ledger unavailable");
+            return update(id, key, patch);
+          },
+        );
+        clock += 10_000;
+        expect(
+          f.exchange.resolve({
+            ...query,
+            interactionId: "interaction-1",
+            decision: "approved",
+          }),
+        ).toBe("accepted");
+        return { ...f, result: await completion };
+      }
+
+      it.each([
+        [20_000, 15_000, 25_000],
+        [20_000, 39_999, 1],
+        [-1_000, 0, 60_000],
+      ])(
+        "承認に %i ms、台帳に %i ms で許可とタイマーは %i ms",
+        async (decision, ledger, ttl) => {
+          const f = await approve(decision, ledger);
+          expect(f.result.kind).toBe("approved");
+          expect(f.activationTtls).toHaveLength(1);
+          expect(typeof f.activationTtls[0]).toBe("number");
+          expect(f.activationTtls[0]).toBe(ttl);
+          expect(f.timers[1]?.ms).toBe(ttl);
+        },
+      );
+
+      it.each([60_000, 60_001])(
+        "受理後 %i ms では許可を有効にせず実行失敗を記録する",
+        async (elapsed) => {
+          const f = await approve(20_000, elapsed - 20_000);
+          expect(f.activationTtls).toEqual([]);
+          expect(f.revoked).toHaveBeenCalledOnce();
+          expect(f.timers).toHaveLength(1);
+          expect(f.result).toEqual({ kind: "refused", reason: "port_failed" });
+          expect(f.port.readInteraction("interaction-1")?.resolution).toBe(
+            "approved",
+          );
+          expect(f.port.readToolCall("run-1", f.request)).toMatchObject({
+            capabilityState: "issued",
+            executionState: "failed",
+          });
+        },
+      );
+
+      it("受理後の中断では許可を有効にしない", async () => {
+        const f = await approve(20_000, 15_000, "abort");
+        expect(f.result).toEqual({ kind: "aborted" });
+        expect(f.activationTtls).toEqual([]);
+      });
+
+      it("期限切れで実行失敗の追記ができなくても許可を有効にしない", async () => {
+        const f = await approve(20_000, 40_000, "failed write");
+        expect(f.result).toEqual({ kind: "refused", reason: "port_failed" });
+        expect(f.activationTtls).toEqual([]);
+        expect(f.revoked).toHaveBeenCalledOnce();
+        expect(f.port.updateToolCall).toHaveBeenCalledWith(
+          "run-1",
+          expect.anything(),
+          { executionState: "failed" },
+        );
+      });
+    },
+  );
+
+  describe.each(["request", "reopen"])("出来事の承認 %s", (entry) => {
+    async function open(
+      target = eventTarget(preview),
+      shown: AgentApprovalCard = updateCard,
+    ) {
+      const readTarget = vi.fn(() => target);
+      const now = vi.fn(() => 1000);
+      const policy = vi.fn(() => true);
+      const options = {
+        readTarget,
+        now,
+        isPolicyAllowed: policy,
+        buildCard: () => ({ kind: "card", card: shown }) as const,
+      };
+      const saved = entry === "reopen" ? await savedApproval(options) : null;
+      const f = saved ?? makeFixture(options);
+      const decide = vi.spyOn(f.port, "decideApproval");
+      const openApproval = vi.spyOn(f.port, "openApproval");
+      const update = vi.spyOn(f.port, "updateToolCall");
+      const answer = {
+        ...query,
+        interactionId: entry === "reopen" ? "saved" : "interaction-1",
+        decision: "approved",
+      } as const;
+      let completion;
+      if (saved) {
+        const opened = await f.exchange.reopen(saved.input);
+        if (opened.kind !== "opened") throw new Error("expected an open card");
+        completion = opened.completion;
+      } else {
+        await f.appendToolCall();
+        completion = f.exchange.request(f.request);
+        await f.pendingEntered;
+      }
+      return {
+        ...f,
+        decide,
+        readTarget,
+        now,
+        policy,
+        openApproval,
+        update,
+        answer,
+        completion,
+      };
+    }
+
+    it("回答を受理した時計と表示した欄で一度だけ印を作る", async () => {
+      const f = await open();
+      const awaiting = f.exchange.getAwaiting(f.answer);
+      expect(awaiting?.card).toEqual(updateCard);
+      f.now.mockClear().mockReturnValue(2000);
+      f.policy.mockImplementationOnce(() => {
+        f.now.mockReturnValue(3000);
+        return true;
+      });
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      expect(f.now).toHaveBeenCalledOnce();
+      expect(f.exchange.resolve(f.answer)).toBe("unknown");
+      await expect(f.completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.decide).toHaveBeenCalledWith(
+        expect.objectContaining({ decision: "approved" }),
+      );
+      expect(f.activated).toHaveLength(1);
+      const prepare = vi.mocked(f.dependencies.prepareCapability);
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(prepare.mock.calls[0][2]).toStrictEqual({
+        approvalId: f.answer.interactionId,
+        operation: "event.update",
+        projectId: f.request.projectId,
+        eventId: "event-1",
+        approvedPaths: [title],
+        eventVersion: 7,
+        eventFingerprint: preview.eventFingerprint,
+        toolCallId: f.request.toolCallId,
+        approvedAt: 2000,
+      });
+      expect(
+        JSON.stringify([
+          f.openApproval.mock.calls,
+          f.openApproval.mock.settledResults,
+          f.update.mock.calls,
+          f.update.mock.settledResults,
+          vi.mocked(f.dependencies.onPending).mock.calls,
+          vi.mocked(f.dependencies.onPending).mock.results,
+          f.answer,
+          awaiting,
+        ]),
+      ).not.toContain(preview.eventFingerprint);
+    });
+
+    it.each([
+      [
+        "指紋の変更",
+        eventTarget({ ...preview, eventFingerprint: "different" }),
+      ],
+      [
+        "承認欄の追加",
+        eventTarget({ ...preview, approvalFields: [title, note] }),
+      ],
+      [
+        "触る欄の追加",
+        eventTarget({
+          ...preview,
+          touchedFields: [title, note, { ...title, path: "/kind" }],
+        }),
+      ],
+      ["カードの材料なし", defaultTarget],
+      ["下見なし", { ...defaultTarget, cardFacts: { refLabels: new Map() } }],
+      ["下見が null", eventTarget(null)],
+      [
+        "承認欄の表示なし",
+        eventTarget(preview),
+        { ...updateCard, fields: updateCard.fields.slice(1) },
+      ],
+      [
+        "項目以外のカード",
+        eventTarget(preview),
+        { layout: "tree", toolName: "apply_ai_tree_plan", changes: [] },
+      ],
+    ] as const)("回答時に無効にする：%s", async (...[, current, shown]) => {
+      const f = await open(eventTarget(preview), shown);
+      f.readTarget.mockReturnValueOnce(current);
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      const result = await f.completion;
+      expect(f.decide).not.toHaveBeenCalled();
+      expect(result).toEqual({ kind: "superseded" });
+      expect(f.port.readInteraction(f.answer.interactionId)?.status).toBe(
+        "superseded",
+      );
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+      expect(f.activated).toEqual([]);
+    });
+
+    it.each(["allow", "unknown"])(
+      "表示時の分類だけが %s なら承認を記録せず無効にする",
+      async (classification) => {
+        const f = await open(eventTarget({ ...preview, classification }));
+        f.readTarget.mockReturnValueOnce(eventTarget(preview));
+        expect(f.exchange.resolve(f.answer)).toBe("accepted");
+        await expect(f.completion).resolves.toEqual({ kind: "superseded" });
+        expect(f.decide).not.toHaveBeenCalled();
+        expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+      },
+    );
+
+    it("承認の要らない下見には印を付けない", async () => {
+      const f = await open(allowedTarget);
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      await expect(f.completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.dependencies.prepareCapability).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.anything(),
+        null,
+      );
+    });
+
+    it("読み直しの間に中断すると承認を記録しない", async () => {
+      const f = await open();
+      f.readTarget.mockImplementationOnce(() => {
+        f.signal.abort();
+        return eventTarget(preview);
+      });
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      await expect(f.completion).resolves.toEqual({ kind: "aborted" });
+      expect(f.decide).not.toHaveBeenCalled();
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+    });
+
+    type ClockSteps = {
+      readonly policyMs?: number;
+      readonly targetMs?: number;
+      readonly decisionMs?: number;
+      readonly ledgerMs?: number;
+      readonly abortOnFailedWrite?: boolean;
+    };
+
+    // 回答の後の各段（方針と対象の読み直し、承認の記録、台帳）で時計を進める。
+    async function openWithClock(steps: ClockSteps) {
+      const f = await open();
+      let clock = 1_000;
+      f.now.mockImplementation(() => clock);
+      f.policy.mockImplementationOnce(() => {
+        clock += steps.policyMs ?? 0;
+        return true;
+      });
+      f.readTarget.mockImplementationOnce(() => {
+        clock += steps.targetMs ?? 0;
+        return eventTarget(preview);
+      });
+      f.decide.mockImplementationOnce((input) => {
+        clock += steps.decisionMs ?? 0;
+        return FakeAgentRunApprovalPort.prototype.decideApproval.call(
+          f.port,
+          input,
+        );
+      });
+      f.update.mockImplementation(async (runId, key, patch) => {
+        if (patch.capabilityState === "issued") clock += steps.ledgerMs ?? 0;
+        if (patch.executionState === "failed" && steps.abortOnFailedWrite)
+          f.signal.abort();
+        return FakeAgentRunApprovalPort.prototype.updateToolCall.call(
+          f.port,
+          runId,
+          key,
+          patch,
+        );
+      });
+      return {
+        ...f,
+        // 受理の後、結果を待つ前に gapMs だけ時計を進める。
+        async accept(gapMs = 0) {
+          expect(f.exchange.resolve(f.answer)).toBe("accepted");
+          clock += gapMs;
+          return f.completion;
+        },
+      };
+    }
+
+    it("回答の後の読み直し・承認・台帳の時間を差し引き、残りの 15,000 ms を有効化とタイマーに渡す", async () => {
+      const f = await openWithClock({
+        policyMs: 5_000,
+        targetMs: 5_000,
+        decisionMs: 20_000,
+        ledgerMs: 15_000,
+      });
+      await expect(f.accept()).resolves.toMatchObject({ kind: "approved" });
+      expect(f.activationTtls).toEqual([15_000]);
+      expect(f.timers[1]?.ms).toBe(15_000);
+    });
+
+    it("回答の直後に時計が進んでも、残りは回答を受理した時刻から数える", async () => {
+      const f = await openWithClock({
+        policyMs: 5_000,
+        decisionMs: 20_000,
+        ledgerMs: 15_000,
+      });
+      await expect(f.accept(5_000)).resolves.toMatchObject({
+        kind: "approved",
+      });
+      expect(f.activationTtls).toEqual([15_000]);
+      expect(f.timers[1]?.ms).toBe(15_000);
+    });
+
+    it("読み直しだけで 59,999 ms なら、残りの 1 ms を有効化とタイマーに渡す", async () => {
+      const f = await openWithClock({ policyMs: 30_000, targetMs: 29_999 });
+      await expect(f.accept()).resolves.toMatchObject({ kind: "approved" });
+      expect(f.activationTtls).toEqual([1]);
+      expect(f.timers[1]?.ms).toBe(1);
+    });
+
+    it("読み直しだけで 60,000 ms 経つと許可を有効にせず実行失敗を記録する", async () => {
+      const f = await openWithClock({ policyMs: 30_000, targetMs: 30_000 });
+      await expect(f.accept()).resolves.toEqual({
+        kind: "refused",
+        reason: "port_failed",
+      });
+      expect(f.activationTtls).toEqual([]);
+      expect(f.revoked).toHaveBeenCalledOnce();
+      expect(f.timers).toHaveLength(1);
+      expect(f.port.readToolCall("run-1", f.request)).toMatchObject({
+        capabilityState: "issued",
+        executionState: "failed",
+      });
+    });
+
+    it("期限切れの実行失敗を記録している最中に中断すると aborted を返す", async () => {
+      const f = await openWithClock({
+        decisionMs: 20_000,
+        ledgerMs: 40_000,
+        abortOnFailedWrite: true,
+      });
+      await expect(f.accept()).resolves.toEqual({ kind: "aborted" });
+      expect(f.activationTtls).toEqual([]);
+      expect(f.revoked).toHaveBeenCalledOnce();
+    });
+
+    it("有効化が例外を出したら許可を取り消し、タイマーを作らない", async () => {
+      const f = await openWithClock({});
+      const revoke = vi.fn();
+      f.dependencies.prepareCapability = vi.fn(() => ({
+        grant: { capability: "cap-1", mainOwnedProvenanceId: "provenance-1" },
+        activate() {
+          throw new Error("activation failed");
+        },
+        revoke,
+      }));
+      await expect(f.accept()).resolves.toEqual({
+        kind: "refused",
+        reason: "port_failed",
+      });
+      expect(revoke).toHaveBeenCalledOnce();
+      expect(f.timers).toHaveLength(1);
+    });
+  });
+
+  it("ほかの道具とカードのない更新には印を付けない", async () => {
+    for (const options of [
+      {},
+      {
+        toolName: "update_codex_entry",
+        input: { id: "entry", summary: "edit" },
+        target: {
+          ...defaultTarget,
+          baseVersions: [{ id: "entry", version: 7 }],
+        },
+        buildCard: () =>
+          ({
+            kind: "card",
+            card: { ...card, toolName: "update_codex_entry" },
+          }) as const,
+      },
+    ]) {
+      const f = makeFixture(options);
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      expect(
+        f.exchange.resolve({
+          ...query,
+          interactionId: "interaction-1",
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      await expect(completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.dependencies.prepareCapability).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.anything(),
+        null,
+      );
+    }
+  });
+
   it.each(["approved", "rejected"] as const)(
     "starts without recorder work and decides %s with the two saved versions",
     async (decision) => {
@@ -339,7 +828,7 @@ describe("reopening a saved approval", () => {
       ];
       const now = () => Date.parse("2026-12-08T01:00:00.000Z");
       const f = await savedApproval(
-        { target: { ...defaultTarget, basis }, now },
+        { target: { ...allowedTarget, basis }, now },
         [...basis].reverse(),
       );
       const decide = vi.spyOn(f.port, "decideApproval");
@@ -549,7 +1038,7 @@ describe("reopening a saved approval", () => {
   });
 
   it("cannot grant approval with a replacement handle after the original handle becomes stale", async () => {
-    const f = await savedApproval();
+    const f = await savedApproval({ target: allowedTarget });
     const replacementUsed = vi.fn();
     const replacement: AgentApprovalRunHandle = {
       runId: f.input.run.runId,
@@ -939,7 +1428,7 @@ describe("agent approval exchange", () => {
   });
 
   it("opens a pending interaction without activating a capability, then activates after approval", async () => {
-    const f = makeFixture();
+    const f = makeFixture({ now: () => 1000 });
     await f.appendToolCall();
     const completion = f.exchange.request(f.request);
     await f.pendingEntered;
@@ -1044,7 +1533,7 @@ describe("agent approval exchange", () => {
     });
     expect(failed.activated).toEqual([]);
 
-    const expired = makeFixture();
+    const expired = makeFixture({ now: () => 1000 });
     await expired.appendToolCall();
     const expiredCompletion = expired.exchange.request(expired.request);
     await expired.pendingEntered;
@@ -1399,6 +1888,7 @@ describe("agent approval exchange", () => {
       expect(f.dependencies.prepareCapability).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ expected: empty }),
+        null,
       );
     });
 
@@ -1428,6 +1918,7 @@ describe("agent approval exchange", () => {
       expect(f.dependencies.prepareCapability).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ expected }),
+        null,
       );
     });
 

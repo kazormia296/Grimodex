@@ -699,8 +699,11 @@ it.each(["段階", "項目"])(
     expect(await screen.findByTestId(fieldTestId())).toHaveValue(original);
     expect(banner()).not.toBeInTheDocument();
     view.rerender(<PhaseDetails />);
-    expect(await screen.findByTestId(fieldTestId())).toHaveValue(local);
-    expect(banner()).toBeInTheDocument();
+    // 欄の初回描画ではなく、退避した下書きが戻った描画を待つ。
+    await waitFor(() => {
+      expect(input()).toHaveValue(local);
+      expect(banner()).toBeInTheDocument();
+    });
     expect(savedValue()).toBe(remote);
     expect(savedValue(fieldId, otherPhase)).toBe(original);
     expect(mutate).not.toHaveBeenCalled();

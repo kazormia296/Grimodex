@@ -44,11 +44,16 @@ import {
 } from "./bodyDeclarationCiSeam.js";
 import {
   agentAuthorityRequestId,
+  agentAuthorityStagingIdFor,
   consumeAndBindAgentAuthorityCapability,
   issueAgentAuthorityCapabilitiesForSender,
   nir1LocalGenerationLaunchFromApp,
   registerIpcRouter,
 } from "./ipc.js";
+import {
+  linkSessionPlanProposal,
+  settleSessionPlanProposal,
+} from "./sessionWork/sessionPlanProposal.js";
 import type { CommandArgs, LegacyRunRecording } from "./ipc.js";
 import { createMastraAgentLoader } from "./mastraAgentLoader.js";
 import {
@@ -59,7 +64,10 @@ import {
   openMastraAgentTurnGate,
   parseMastraAgentTurnCiSeam,
 } from "./mastraAgentTurnGate.js";
-import { createMastraTurnOwner } from "./mastraTurnOwner.js";
+import {
+  createMastraTurnOwner,
+  SESSION_PLAN_TOOLS_OPEN,
+} from "./mastraTurnOwner.js";
 import {
   createMainGrantController,
   createMainGrantInFlight,
@@ -91,7 +99,7 @@ import { createNarrativeFreshnessScheduler } from "./narrativeFreshness.js";
 import { bootstrapNarrativeMaintenance } from "./narrativeMaintenanceBootstrap.js";
 import {
   createNarrativeMaintenanceQuitFinalizer,
-  runIndependentShutdownCleanups,
+  waitForAllWindowsClosed,
 } from "./narrativeMaintenanceShutdown.js";
 import {
   createUnsavedEditsGuard,
@@ -118,6 +126,7 @@ import {
   defaultUserDataDirectoriesForApp,
 } from "./userData.js";
 import {
+  cancelInstallOnStay,
   createElectronUpdaterManager,
   resolveElectronUpdaterAvailability,
 } from "./updater.js";
@@ -127,6 +136,7 @@ import {
   getWindow,
   panelWindowControl,
   resetWindowTitles,
+  setWindowCloseCancelledListener,
   setWindowTitleLock,
 } from "./windows.js";
 import {
@@ -490,6 +500,7 @@ if (!gotSingleInstanceLock) {
         : undefined,
       threadBindings: createRuntimeThreadBindingStore(backend),
       appVersion: app.getVersion(),
+      chatLaunchBaseDir: configuredUserDataDir,
       codexHomeDir: isolatedCodexHome(configuredUserDataDir),
       getConfiguredExecutable: async () =>
         (await readPersistedCodexAppServerSettings(backend)).binaryPath,
@@ -636,6 +647,7 @@ if (!gotSingleInstanceLock) {
     const updater = createElectronUpdaterManager(broadcastMainEvent, {
       availability: updaterAvailability,
     });
+    setWindowCloseCancelledListener(updater.cancelPendingInstall);
     const mozkeyInstaller = createMozkeyInstallerManager();
     const licenseValidation = createLicenseValidationScheduler(
       backend,
@@ -662,69 +674,6 @@ if (!gotSingleInstanceLock) {
     const mastraAgentLoader = createMastraAgentLoader({
       isOpen: () => mastraAgentTurnOpen,
     });
-    const mastraTurnOwner = createMastraTurnOwner({
-      open: mastraAgentTurnOpen,
-      backend,
-      tokenizer: createMainO200kTokenizer(() =>
-        resolveMainTokenizerAssetPaths({
-          isPackaged: app.isPackaged,
-          resourcesPath: process.resourcesPath,
-          mainDir: __dirname,
-        }),
-      ),
-      secrets: keyStore,
-      profile: profileEgress,
-      loadRuntime: () => mastraAgentLoader.load(),
-      loadReadBindings: () => import("./mastraTurnReadBindings.js"),
-      issueWriteCapabilities: (
-        senderId,
-        args,
-        response,
-        writer,
-        identity,
-        deferActivation,
-      ) =>
-        issueAgentAuthorityCapabilitiesForSender(
-          senderId,
-          args as unknown as CommandArgs,
-          response,
-          writer,
-          identity as MainIssuedCallerIdentity,
-          deferActivation,
-          { issuer: "mastra" },
-        ),
-      agentAuthorityRequestId,
-      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
-      appVersion: app.getVersion(),
-      log: (level, message) => {
-        console[level](`[mastra-turn-owner] ${message}`);
-      },
-    });
-    if (!profileEgress.unavailable) {
-      // The turn owner is an egress participant: quiesce closes admission,
-      // aborts what is reserved, and waits (inside the 30 s frame) for each
-      // turn's terminal row, before Native persists the restriction.
-      profileEgress.registerMainEgressParticipant(
-        "mastra-turn-owner",
-        (context) => mastraTurnOwner.quiesceForProfileEgress(context),
-        () => mastraTurnOwner.forceStopForProfileEgress(),
-      );
-      profileEgress.registerMainEgressParticipant(
-        "cli-ai",
-        () => cliAi.quiesceForProfileEgress(),
-        () => cliAi.disposeAll(),
-      );
-      profileEgress.registerMainEgressParticipant(
-        "codex-app-server",
-        () => codexApp.quiesceForProfileEgress(),
-        () => codexApp.dispose(),
-      );
-      profileEgress.registerMainEgressParticipant(
-        "vivliostyle",
-        () => vivliostyle.quiesceForProfileEgress(),
-        () => vivliostyle.disposeAll(),
-      );
-    }
     // DR-A3-23 / DR 5-4b-2: the recording of agent runs stays closed until the
     // author approves enabling it together with the other flags of the release
     // candidate. Closed, no recorder, egress participant or timer is created
@@ -766,6 +715,81 @@ if (!gotSingleInstanceLock) {
             legacyRunRecording: { enabled: false },
             shutdown: async () => undefined,
           };
+    const mastraTurnOwner = createMastraTurnOwner({
+      open: mastraAgentTurnOpen,
+      ...("recordingState" in agentRunRecording && {
+        runRecording: agentRunRecording,
+      }),
+      backend,
+      tokenizer: createMainO200kTokenizer(() =>
+        resolveMainTokenizerAssetPaths({
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          mainDir: __dirname,
+        }),
+      ),
+      secrets: keyStore,
+      profile: profileEgress,
+      loadRuntime: () => mastraAgentLoader.load(),
+      loadReadBindings: () => import("./mastraTurnReadBindings.js"),
+      issueWriteCapabilities: (
+        senderId,
+        args,
+        response,
+        writer,
+        identity,
+        deferActivation,
+      ) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as unknown as CommandArgs,
+          response,
+          writer,
+          identity as MainIssuedCallerIdentity,
+          deferActivation,
+          { issuer: "mastra" },
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      // D66: the proposal's plan link is wired with the flag. While the flag is
+      // closed nothing is injected, and a proposal makes no plan read or write.
+      sessionPlanProposal: SESSION_PLAN_TOOLS_OPEN
+        ? {
+            stagingIdOf: agentAuthorityStagingIdFor,
+            link: linkSessionPlanProposal,
+            settle: settleSessionPlanProposal,
+          }
+        : undefined,
+      appVersion: app.getVersion(),
+      log: (level, message) => {
+        console[level](`[mastra-turn-owner] ${message}`);
+      },
+    });
+    if (!profileEgress.unavailable) {
+      // The turn owner is an egress participant: quiesce closes admission,
+      // aborts what is reserved, and waits (inside the 30 s frame) for each
+      // turn's terminal row, before Native persists the restriction.
+      profileEgress.registerMainEgressParticipant(
+        "mastra-turn-owner",
+        (context) => mastraTurnOwner.quiesceForProfileEgress(context),
+        () => mastraTurnOwner.forceStopForProfileEgress(),
+      );
+      profileEgress.registerMainEgressParticipant(
+        "cli-ai",
+        () => cliAi.quiesceForProfileEgress(),
+        () => cliAi.disposeAll(),
+      );
+      profileEgress.registerMainEgressParticipant(
+        "codex-app-server",
+        () => codexApp.quiesceForProfileEgress(),
+        () => codexApp.dispose(),
+      );
+      profileEgress.registerMainEgressParticipant(
+        "vivliostyle",
+        () => vivliostyle.quiesceForProfileEgress(),
+        () => vivliostyle.disposeAll(),
+      );
+    }
     // 閉じている間は、記録の組み立てが返した値をそのまま router へ渡す。
     const { legacyRunRecording: recording, approvalRecorder } =
       agentRunRecording;
@@ -854,20 +878,29 @@ if (!gotSingleInstanceLock) {
     let rendererTeardown: Promise<void> = Promise.resolve();
     // PUB-G #36 (DR-PUBG-36-1): each window reports whether it still holds
     // unsaved edits; a fatal shutdown failure asks before it calls exit(1).
-    const unsavedEditsGuard = createUnsavedEditsGuard({
-      isOwnerAlive: (ownerId) => {
-        const target = webContents.fromId(ownerId);
-        return target !== undefined && !target.isDestroyed();
-      },
-      liveWindowCount: () =>
-        BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
-          .length,
-      confirm: () => showUnsavedFatalExitDialog(dialog),
-      notifyRetained: (ownerId, channel, payload) =>
-        sendMainEventToWindow(ownerId, channel, payload),
-    });
+    const unsavedEditsGuard = cancelInstallOnStay(
+      createUnsavedEditsGuard({
+        isOwnerAlive: (ownerId) => {
+          const target = webContents.fromId(ownerId);
+          return target !== undefined && !target.isDestroyed();
+        },
+        liveWindowCount: () =>
+          BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
+            .length,
+        confirm: () => showUnsavedFatalExitDialog(dialog),
+        notifyRetained: (ownerId, channel, payload) =>
+          sendMainEventToWindow(ownerId, channel, payload),
+      }),
+      updater,
+    );
     const quitFinalizer = createNarrativeMaintenanceQuitFinalizer({
       confirmFatalExit: () => unsavedEditsGuard.confirmBeforeFatalExit(),
+      waitForAllWindowsClosed: async (signal) => {
+        await Promise.all([
+          rendererTeardown,
+          waitForAllWindowsClosed(() => BrowserWindow.getAllWindows(), signal),
+        ]);
+      },
       dispose: async () => {
         // Native shutdown observes Open/Restore through the shared lifecycle
         // owner. Always issue that idempotent request even when the scheduler
@@ -960,23 +993,29 @@ if (!gotSingleInstanceLock) {
           error,
         );
       },
-      complete: () =>
-        runIndependentShutdownCleanups([
-          () => vivliostyle.disposeAll(),
-          () => updater.dispose(),
-          () => licenseValidation.dispose(),
-          // 待ちは短い上限つきで、reject しない（失敗は fatal exit の判断に混ぜない）。
-          () => modelCapability.dispose(),
-          () => narrativeFreshness.dispose(),
-          () => narrativeMaintenanceTriggers?.dispose(),
-          () => narrativeMaintenanceCiHeldFreshnessWriter?.dispose(),
-          () => cliAi.disposeAll(),
-          () => codexApp.dispose(),
-          () => externalMount.disposeAll(),
-          // The same call as dispose's (idempotent), for a quit that reaches here without it.
-          () => mastraTurnOwner.shutdown(),
-        ]),
-      quit: () => app.quit(),
+      complete: {
+        vivliostyle: () => vivliostyle.disposeAll(),
+        licenseValidation: () => licenseValidation.dispose(),
+        // 待ちは短い上限つきで、reject しない（失敗は fatal exit の判断に混ぜない）。
+        modelCapability: () => modelCapability.dispose(),
+        narrativeFreshness: () => narrativeFreshness.dispose(),
+        narrativeMaintenanceTriggers: () =>
+          narrativeMaintenanceTriggers?.dispose(),
+        heldFreshnessWriter: () =>
+          narrativeMaintenanceCiHeldFreshnessWriter?.dispose(),
+        cliAi: () => cliAi.disposeAll(),
+        codexApp: () => codexApp.dispose(),
+        externalMount: () => externalMount.disposeAll(),
+        // The same call as dispose's (idempotent), for a quit that reaches here without it.
+        mastraTurnOwner: () => mastraTurnOwner.shutdown(),
+      },
+      quit: () =>
+        updater.finishQuit({
+          liveWindowCount: () =>
+            BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
+              .length,
+          quit: () => app.quit(),
+        }),
       exit: (code) => {
         console.error(
           "[grimodex-electron] maintenance shutdown could not be proven after bounded retries; exiting fatally",

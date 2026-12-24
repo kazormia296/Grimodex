@@ -884,6 +884,33 @@ fn backup_copy_edits_with_and_without_normal_migration() -> anyhow::Result<()> {
 }
 
 #[test]
+fn backup_copy_edits_after_full_migration() -> anyhow::Result<()> {
+    let db = fixture();
+    let version = create_note(&db);
+    create_payoff(&db);
+    for preflight in [true, false] {
+        let backup = Backup::new(&db)?;
+        let path = backup.path();
+        Database::new(&path)?.with_conn(crate::migrate::drop_clock_trigger_for_full_migration)?;
+        if preflight {
+            crate::backup_restore::preflight_candidate(&path)?;
+        } else {
+            Database::new(&path)?.migrate()?;
+        }
+        let copy = Database::new(&path)?;
+        prepare_indexes(&copy)?;
+        assert_eq!(
+            snapshot(&copy, PROJECT, NOTE).get("contextMode"),
+            Some(&Value::Null)
+        );
+        assert!(foreshadow_rows(&copy)[2].is_empty());
+        rename_and_save(&copy, version);
+        move_payoff(&copy);
+    }
+    Ok(())
+}
+
+#[test]
 fn note_rename_and_save_after_backup_preflight() -> anyhow::Result<()> {
     let db = fixture();
     let version = create_note(&db);

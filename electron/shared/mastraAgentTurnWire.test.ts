@@ -125,6 +125,7 @@ function start(overrides: Record<string, unknown> = {}) {
     projectId: "project-1",
     currentSceneId: "scene-1",
     chatMessageId: "message-1",
+    userMessageId: "user-1",
     messages: [
       { role: "system", content: "You write." },
       { role: "user", content: "Continue." },
@@ -310,6 +311,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
       "projectId",
       "currentSceneId",
       "chatMessageId",
+      "userMessageId",
       "messages",
       "route",
       "systemCacheSegments",
@@ -486,7 +488,14 @@ describe("parseMastraAgentTurnStartRequest", () => {
     expect(issueOf(start({ currentSceneId: false }))).toBe("current-scene-id");
   });
 
-  it("the start request has thirteen exact required keys", () => {
+  it("requires a bounded user message ID with the same form as the assistant ID", () => {
+    for (const userMessageId of BAD_SCOPE_IDS) {
+      expect(issueOf(start({ userMessageId }))).toBe("user-message-id");
+    }
+    expect(issueOf(start({ userMessageId: "user-1" }))).toBeNull();
+  });
+
+  it("the start request has fourteen exact required keys", () => {
     const wire = readFileSync(
       new URL("./mastraAgentTurnWire.ts", import.meta.url),
       "utf8",
@@ -494,7 +503,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     const keys = /const START_KEYS = \[([^\]]*)\]/u
       .exec(wire)?.[1]
       ?.match(/"([A-Za-z]+)"/gu);
-    expect(keys).toHaveLength(13);
+    expect(keys).toHaveLength(14);
     expect(Object.keys(start()).sort()).toEqual(
       keys?.map((key) => key.slice(1, -1)).sort(),
     );
@@ -1083,6 +1092,12 @@ describe("parseMastraAgentTurnStartRequest", () => {
     }
   });
 
+  it("refuses both session-plan names as turn-start tools, so the renderer cannot request them (D63, D33 replaced)", () => {
+    for (const name of ["get_session_plan", "update_session_plan"]) {
+      expect(issueOf(start({ tools: [name] })), name).toBe("tools");
+    }
+  });
+
   it("allows only distinct M4, MP-5 UI and MP-6 write tool names", () => {
     expect(issueOf(start({ tools: [...M4_READ_TOOL_NAMES] }))).toBeNull();
     expect(issueOf(start({ tools: [...MASTRA_UI_TOOL_NAMES] }))).toBeNull();
@@ -1408,6 +1423,25 @@ describe("MP-5 UI question and answer wire", () => {
         }),
       ),
     ).toEqual({ ok: false, issue: "args" });
+  });
+
+  it("rejects a scene-body question whose mode is not append or insert", () => {
+    const parse = (mode: string) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "propose_scene_body",
+          args: { sceneId: "scene-1", text: "Proposal", mode },
+          authorization: {
+            capability: "cap-1",
+            executionId: "execution-1",
+            chatMessageId: "message-1",
+            mainOwnedProvenanceId: "provenance-1",
+          },
+        }),
+      );
+    expect(parse("replace")).toEqual({ ok: false, issue: "args" });
+    expect(parse("append").ok).toBe(true);
+    expect(parse("insert").ok).toBe(true);
   });
 
   it("bounds the absolute deadline to the tool's approved wait", () => {
@@ -1869,6 +1903,19 @@ describe("parseMastraAgentTurnLoopResult", () => {
 });
 
 describe("parseMastraAgentTurnProgressPayload", () => {
+  it("keeps the wire parser closed to reply text", () => {
+    expect(
+      parseMastraAgentTurnProgressPayload(
+        progress({ kind: "response-text", text: "A" }),
+      ),
+    ).toEqual({ ok: false, issue: "progress-event" });
+    expect(
+      parseMastraAgentTurnProgressPayload(
+        progress({ kind: "stopped", reason: "user-stop" }),
+      ).ok,
+    ).toBe(true);
+  });
+
   it("accepts bounded progress events without arbitrary text", () => {
     const events = [
       {

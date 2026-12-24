@@ -15,6 +15,11 @@ pub mod params;
 #[cfg(test)]
 mod mastra_wire_parity_tests;
 
+// build.rs と同じ一件ごとの検査を、試験でも読む（手順の効果 plan が名指しの 1 本だけに付くこと）。
+#[cfg(test)]
+#[path = "../tool_manifest_rules.rs"]
+mod tool_manifest_rules;
+
 include!(concat!(env!("OUT_DIR"), "/agent_tool_manifest.rs"));
 
 // チャット送信パラメータ準備の pure helper（Tauri / napi 共用）を crate root へ
@@ -7263,6 +7268,13 @@ mod tests {
     }
 
     #[test]
+    fn session_tasks_are_not_hermes_read_tools() {
+        for name in ["get_session_plan", "update_session_plan"] {
+            assert!(!HERMES_READ_ONLY_TOOL_NAMES.contains(&name));
+        }
+    }
+
+    #[test]
     fn hermes_allowed_tool_names_drops_mutating_tools() {
         let tool = |n: &str| AgentToolDef {
             name: n.to_string(),
@@ -7510,6 +7522,8 @@ mod tests {
             "update_codex_entry",
             "update_event",
             "update_foreshadow",
+            // 手順の道具（2026-12-20 の決定）。main が実行し、Hermes の本文の経路から遮断する。
+            "update_session_plan",
             "run_app_command",
             "apply_layout_preset",
         ];
@@ -8824,6 +8838,47 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_agent_body_keeps_tool_input_schema_keywords_verbatim() {
+        // The session-plan update definition sends JSON Schema keywords (maxItems,
+        // nested additionalProperties). The TS side sends `inputSchema`; it must reach
+        // `input_schema` of the request body unchanged. Whether the API accepts these
+        // keywords needs a live call and is not checked here.
+        let settings = AiSettings::default();
+        let params = anthropic_audit_test_params(&settings, "claude-sonnet-4-6");
+        let messages = vec![AgentMessage::User {
+            content: "update the plan".to_string(),
+        }];
+        let input_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                        "type": "object",
+                        "properties": { "title": { "type": "string" } },
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }
+                },
+                "expectedPlanVersion": { "type": "integer", "minimum": 0 }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        });
+        let definition: AgentToolDef = serde_json::from_value(serde_json::json!({
+            "name": "update_session_plan",
+            "description": "Change the plan.",
+            "inputSchema": input_schema.clone(),
+        }))
+        .expect("the wire tool definition deserializes");
+        let body = build_anthropic_agent_body(&params, &messages, &[definition]);
+
+        assert_eq!(body["tools"][0]["name"], "update_session_plan");
+        assert_eq!(body["tools"][0]["input_schema"], input_schema);
+    }
+
+    #[test]
     fn anthropic_stream_prepared_receipt_equals_final_body() {
         let settings = AiSettings::default();
         let mut params = anthropic_audit_test_params(&settings, "claude-sonnet-4-6");
@@ -9388,6 +9443,82 @@ mod tests {
         response.push_str(body);
         stream.write_all(response.as_bytes()).await?;
         stream.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_errors_omit_ciphertext_before_truncating() -> anyhow::Result<()> {
+        let long = "opaque".repeat(400);
+        let body = format!(
+            r#"{{"reason":"前", "encrypted_content" : "{long}", "next":"後", "encrypted_content":"cut-off"#
+        );
+        for (status, stream, prefix) in [
+            ("400 Bad Request", false, "Responses API request failed"),
+            ("200 OK", false, "Responses API JSON parse failed"),
+            ("400 Bad Request", true, "HTTP 400"),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let mut settings = AiSettings {
+                provider: AiProvider::OpenaiCompatible,
+                ..Default::default()
+            };
+            settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
+            let mut params = anthropic_audit_test_params(&settings, "test-model");
+            params.provider = &settings.provider;
+            params.api_variant = Some("responses".to_string());
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_test_http_request(&mut socket).await?;
+                write_test_http_response(&mut socket, status, &[], &body).await
+            };
+            let send = async {
+                if stream {
+                    send_chat_stream(&params, &[], Arc::default(), &RedirectTestEmitter, "chat")
+                        .await
+                } else {
+                    send_chat_with_tools(&params, &[], &[]).await.map(|_| ())
+                }
+            };
+            let (result, served) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
+                    .await?;
+            served?;
+            let error = result.unwrap_err().to_string();
+            assert!(error.starts_with(prefix));
+            assert!(!error.contains("opaque") && !error.contains("cut-off"));
+            assert!(error.contains(r#""reason":"前""#) && error.contains(r#""next":"後""#));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_invalid_reasoning_mark_fails_before_preparing_request() -> anyhow::Result<()>
+    {
+        use serde_json::json;
+        let settings = AiSettings::default();
+        let mut params = anthropic_audit_test_params(&settings, "gpt-5.6");
+        params.provider = &AiProvider::OpenAI;
+        params.api_variant = Some("responses".to_string());
+        params.http_retry_observer = Some(Arc::new(RecordingHttpRetryObserver::failing_prepared()));
+        for marker in [
+            json!(-1),
+            json!(1),
+            json!(""),
+            json!(null),
+            json!(false),
+            json!(["call"]),
+        ] {
+            let signature = json!({"id":"rs", "ec":"opaque", "afterCall":marker});
+            let message = serde_json::from_value(json!({
+                "role":"assistant", "content":"private text",
+                "thinkingBlocks":[{"thinking":"", "signature":signature.to_string()}],
+                "toolUses":[{"id":"call", "name":"lookup", "input":{}}]
+            }))?;
+            let error = send_chat_with_tools(&params, &[message], &[])
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Invalid Responses reasoning order");
+        }
         Ok(())
     }
 

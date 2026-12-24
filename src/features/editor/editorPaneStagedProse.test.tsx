@@ -7,7 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { Editor } from "@tiptap/core";
+import { Editor, type TiptapEditorHTMLElement } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { redo, redoDepth } from "@tiptap/pm/history";
 import { Plugin } from "@tiptap/pm/state";
@@ -21,15 +21,26 @@ import {
 import { flushQuiescenceParticipants } from "@/application/lifecycle/quiescenceParticipants";
 import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { autoApplyProseProposal } from "@/features/agent-writes/autoApplyProse";
 import * as prose from "@/features/agent-writes/prose";
-import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import {
+  useProseStagingStore,
+  type PendingProseProposal,
+} from "@/features/agent-writes/proseStagingStore";
 import {
   acquireReproposalPriority,
   isReproposalPriorityHeld,
 } from "@/features/agent-writes/reproposalPriority";
 import { DEFAULT_AI_POLICY } from "@/features/ai-policy/types";
+import { createCodexMatcher } from "@/features/codex/codexMatcher";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { useCodexHighlightStore } from "./codexHighlightStore";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  processExternalEventsForTest,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
 import { treeDocumentKey } from "./document/treeDocumentStorage";
 import { useProjectStore } from "@/features/project/projectStore";
 import {
@@ -73,6 +84,7 @@ import {
 import * as registry from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { STAGED_PROSE_COMMITTED } from "./inlineAi/stagedProsePreview";
+import { readInlineAiCodexSources } from "./inlineAi/inlineAiBodySources";
 import { INLINE_AI_COMMANDS } from "./inlineAi/inlineAiCommands";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import {
@@ -82,7 +94,12 @@ import {
   resetPendingGuardThrottle,
 } from "./inlineAi/pendingGuard";
 import { useSceneContentStore } from "./sceneContentStore";
+import {
+  handOffSceneVersion,
+  readOpenSceneBodies,
+} from "./sceneVersionHandoff";
 import type { SaveSceneBodyBundlePayload } from "./sceneBodyBundleApi";
+import * as tabGroups from "./tabGroupInvariant";
 import { useTabStore } from "./tabStore";
 
 const harness = vi.hoisted(() => ({
@@ -94,6 +111,29 @@ const harness = vi.hoisted(() => ({
   recorded: [] as unknown[][],
 }));
 
+// 並べ替えの途中かどうかを試験から立てる。立てない時は実物の判定をそのまま使う。
+const reorderHarness = vi.hoisted(() => ({
+  active: false,
+  activeEditors: new Set<unknown>(),
+}));
+vi.mock(
+  "@/features/editor/reorder/ReorderInteractionExtension",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("@/features/editor/reorder/ReorderInteractionExtension")
+      >();
+    return {
+      ...actual,
+      isReorderActiveInEditor: (
+        editor: Parameters<typeof actual.isReorderActiveInEditor>[0],
+      ) =>
+        reorderHarness.active ||
+        reorderHarness.activeEditors.has(editor) ||
+        actual.isReorderActiveInEditor(editor),
+    };
+  },
+);
 vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/timelapse/recorder")>();
@@ -112,10 +152,10 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
 vi.mock("./inlineAi/inlineAiApi", () => ({
   generateInlineAi: async (
     _command: unknown,
-    _context: unknown,
+    context: unknown,
     onChunk: (chunk: string) => void,
   ) => {
-    harness.generate();
+    harness.generate(context);
     onChunk("白い鳥が");
     onChunk("飛び立った。");
     return { stopReason: "end", model: "test-model", promptText: "" };
@@ -169,8 +209,15 @@ vi.mock("@/features/editor/SceneMetaPanel", () => ({
 }));
 
 const SCENE = "scene-manual-apply";
+vi.mock("@/application/externalWrites/externalWriteProjectors", () => ({
+  getExternalWriteProjectors: () => ({}),
+}));
+
+const OTHER_SCENE = "scene-garden";
 const PROJECT = "project-1";
 const STAGING = "proposal-1";
+const AUTO_ID = "proposal-mcp";
+const AUTO_TEXT = "庭に雨が降り始めた。";
 const ORIGINAL = "窓が開いていた。";
 const PROPOSAL = "白い鳥が飛び立った。";
 const EXTERNAL = "外の書き手が窓を閉めた。";
@@ -241,6 +288,9 @@ let revertGate: ReturnType<typeof deferred> | null;
 let bodyReads: number;
 let discards: number;
 let saveFault: "none" | "fail";
+// 本文の保存を、開けるまで止める。止まった回数を数える。
+let bodySaveGate: ReturnType<typeof deferred> | null = null;
+let bodySaveHeld = 0;
 let acceptGate: ReturnType<typeof deferred>;
 let proposalGate: ReturnType<typeof deferred>;
 let acceptRequests: string[];
@@ -251,10 +301,61 @@ let deferralMarker: string | null;
 let deferralSaveFails: boolean;
 let deferralGate: ReturnType<typeof deferred> | null;
 
+let sourceSurface: "mcp" | "in-app-agent";
+let autoStatus: "proposed" | "accepted";
+let autoPayloads: SaveSceneBodyBundlePayload[];
+let manualAutoRequests: Pick<
+  SaveSceneBodyBundlePayload,
+  "origin" | "baseVersion"
+>[];
+let autoGate: ReturnType<typeof deferred> | null;
+let bodyReadGate: ReturnType<typeof deferred> | null;
+let loseAutoReply: boolean;
+
+async function applyExternalRow(payload: SaveSceneBodyBundlePayload) {
+  const { origin, baseVersion } = payload;
+  if (origin === "human") {
+    manualAutoRequests.push({ origin, baseVersion });
+  } else {
+    autoPayloads.push(payload);
+    expect(origin).toBe("ai-apply");
+    expect(baseVersion).toBeTypeOf("number");
+    if (autoGate) await autoGate.promise;
+  }
+  if (autoStatus !== "proposed") {
+    return failure("staging entry is not in proposed status");
+  }
+  if (baseVersion != null && baseVersion !== body.version) {
+    return failure(
+      `scene content conflict or scene not found in project: ${PROJECT} / ${SCENE}`,
+    );
+  }
+  body = {
+    content: payload.contentJson,
+    version: body.version + 1,
+    updatedAt: payload.updatedAt,
+  };
+  autoStatus = "accepted";
+  if (loseAutoReply) throw new Error("reply lost after auto apply");
+  return success({
+    placedBeatPreview: null,
+    unplacedBeatPreview: null,
+    contentVersion: body.version,
+    contentUpdatedAt: body.updatedAt,
+    foreshadowRows: savedForeshadows,
+    dbTransactionCount: 1,
+  });
+}
+
 function installBridge() {
   vi.stubGlobal("grimodex", {
     shell: "electron",
     invoke: async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "codex_rebuild_matcher") return success("matcher");
+      if (cmd === "codex_match_text") {
+        const match = createCodexMatcher(useCodexStore.getState().entries);
+        return success(match(String(args?.text)));
+      }
       if (
         cmd === "agent_accept_prose_stage" ||
         cmd === "agent_discard_prose_stage"
@@ -299,6 +400,8 @@ function installBridge() {
           atomic || reverting
             ? request.body
             : (args?.payload as SaveSceneBodyBundlePayload);
+        if (atomic && request.stagingId === AUTO_ID)
+          return applyExternalRow(payload);
         if (reverting) {
           revertRequests.push(request);
           if (revertGate) await revertGate.promise;
@@ -325,6 +428,10 @@ function installBridge() {
           dbVersion: body.version,
           result: "pending",
         };
+        if (bodySaveGate) {
+          bodySaveHeld += 1;
+          await bodySaveGate.promise;
+        }
         saves.push(save);
         if (
           atomic &&
@@ -398,25 +505,39 @@ function installBridge() {
             });
           }
         }
+        if (sql.includes('from "codex_entries"')) {
+          const rows = useCodexStore
+            .getState()
+            .entries.filter(({ id }) => params.includes(id))
+            .map(({ id, summary, contextMode }) => [id, summary, contextMode]);
+          return success({ rows });
+        }
         if (sql.includes('from "prose_staging"')) {
-          expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
+          if (params[1] === OTHER_SCENE) return success({ rows: [] });
+          const byId = params.length === 5 && params[3] === "proposed";
+          if (byId) {
+            expect(params.slice(1)).toEqual([PROJECT, SCENE, "proposed", 1]);
+            if (params[0] !== STAGING && params[0] !== "new-proposal")
+              return success({ rows: [] });
+          } else expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
+          const incoming = byId && params[0] === "new-proposal";
           await proposalGate.promise;
           const rows =
             staging === "proposed"
               ? [
                   {
-                    id: STAGING,
+                    id: incoming ? "new-proposal" : STAGING,
                     projectId: PROJECT,
                     sceneId: SCENE,
                     proposedContent: JSON.stringify({
                       mode,
                       replaceFrom: mode === "replace" ? 1 : undefined,
                       replaceTo: mode === "replace" ? replaceTo : undefined,
-                      text: PROPOSAL,
+                      text: incoming ? "新着の提案。" : PROPOSAL,
                     }),
                     baseVersion: 0,
                     status: staging,
-                    sourceSurface: "mcp",
+                    sourceSurface,
                     sourceSessionId: null,
                     createdAt: DATE,
                     updatedAt: DATE,
@@ -427,6 +548,12 @@ function installBridge() {
           return success({ rows });
         }
         if (sql.includes('left join "prose_staging"')) {
+          if (params[0] === AUTO_ID) {
+            expect(params).toEqual([AUTO_ID, SCENE, PROJECT]);
+            return success({
+              rows: [[autoStatus, body.content, "[]", body.version]],
+            });
+          }
           expect(params).toEqual([STAGING, SCENE, PROJECT]);
           recoveryReads++;
           if (recoveryReadGate) await recoveryReadGate.promise;
@@ -444,6 +571,12 @@ function installBridge() {
                 : [["foreshadow-1", foreshadowVersion]],
           });
         }
+        if (
+          params[0] === OTHER_SCENE &&
+          sql.startsWith('select "content", "unplaced_beats_doc"')
+        ) {
+          return success({ rows: [[paragraph(AUTO_TEXT), "[]", PROJECT, 0]] });
+        }
         if (sql.includes('from "tree_nodes"') && params[0] === SCENE) {
           if (sql.startsWith('select "version" from')) {
             // 競合の帯の「保持」は場面の ID だけで版を読む。
@@ -458,13 +591,15 @@ function installBridge() {
             )
           ) {
             bodyReads++;
+            const { content, version } = body;
+            if (bodyReads === 1 && bodyReadGate) await bodyReadGate.promise;
             return success({
               rows: [
                 {
-                  content: body.content,
+                  content,
                   unplacedBeatsDoc: "[]",
                   projectId: PROJECT,
-                  version: body.version,
+                  version,
                 },
               ],
             });
@@ -508,12 +643,13 @@ function installBridge() {
       }
       if (cmd === "list_annotations_for_scene")
         return success({ annotations: [] });
+      if (cmd === "lint_text")
+        return success({ diagnostics: [], warnings: [], computed_at: 0 });
       if (
         [
           "editor_sticky_list",
           "foreshadow_load_anchors_for_scene",
           "lint_ignore_list_scene",
-          "lint_text",
         ].includes(cmd)
       )
         return success([]);
@@ -573,6 +709,42 @@ async function openScene(
   });
 }
 
+function externalProposal(
+  extra: Partial<PendingProseProposal> = {},
+): PendingProseProposal {
+  return {
+    stagingId: AUTO_ID,
+    sceneId: SCENE,
+    mode: "append",
+    text: AUTO_TEXT,
+    baseVersion: body.version,
+    sourceSurface: "mcp",
+    ...extra,
+  };
+}
+
+function autoApply(extra?: Partial<PendingProseProposal>) {
+  return autoApplyProseProposal(externalProposal(extra));
+}
+
+function handOffExternal() {
+  const from = body.version;
+  const contentJson = JSON.stringify({
+    type: "doc",
+    content: [ORIGINAL, AUTO_TEXT].map((text) => ({
+      type: "paragraph",
+      content: [{ type: "text", text }],
+    })),
+  });
+  body = { content: contentJson, version: from + 1, updatedAt: DATE };
+  handOffSceneVersion(SCENE, {
+    from,
+    to: body.version,
+    contentJson,
+    unplacedBeatsDoc: "[]",
+  });
+}
+
 async function start() {
   const view = render(<Workspace />);
   await openScene(ORIGINAL, true);
@@ -600,8 +772,16 @@ beforeEach(() => {
   replaceTo = 3;
   savedBeats = "[]";
   staging = "proposed";
+  sourceSurface = "mcp";
+  autoStatus = "proposed";
+  autoPayloads = [];
+  manualAutoRequests = [];
+  autoGate = bodyReadGate = null;
+  loseAutoReply = false;
   mode = "insert";
   acceptFault = saveFault = "none";
+  bodySaveGate = null;
+  bodySaveHeld = 0;
   acceptGate = deferred();
   proposalGate = deferred();
   acceptRequests = [];
@@ -682,11 +862,485 @@ afterEach(async () => {
     acceptGate.release();
     proposalGate.release();
     revertGate?.release();
+    autoGate?.release();
+    bodyReadGate?.release();
     await awaitAllPendingSceneWrites().catch(() => {});
   });
   resetRenderer();
+  useCodexStore.setState({ entries: [], completionTargets: [] });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("自動で入った文と提案の反映", () => {
+  const anchored = {
+    mode: "insert",
+    anchorText: "窓が",
+    anchorPosition: "after",
+  } as const;
+  const externalModes = [
+    ["追記", {}],
+    ["位置つき", anchored],
+  ] as const;
+  const conflicts = () => useExternalWriteStore.getState().conflicts;
+  const editor = () => useEditorStore.getState().editor!;
+  const stored = () => editor().schema.nodeFromJSON(JSON.parse(body.content));
+
+  beforeEach(() => {
+    sourceSurface = "in-app-agent";
+  });
+
+  async function openBeforeProposal(duringRead?: () => Promise<void>) {
+    render(<Workspace />);
+    act(() => useTabStore.getState().openPinned(SCENE));
+    if (duringRead) await duringRead();
+    await waitFor(() => {
+      expect(editorBody()?.textContent).toBe(ORIGINAL);
+      expect(editorBody()?.getAttribute("contenteditable")).toBe("true");
+    });
+  }
+
+  function expectTexts(text: string, external: number, proposal: number) {
+    expect(text.split(AUTO_TEXT).length - 1, text).toBe(external);
+    expect(text.split(PROPOSAL).length - 1, text).toBe(proposal);
+  }
+
+  function expectSaved(external: number, proposal: number) {
+    expectTexts(stored().textContent, external, proposal);
+    expectTexts(editorBody()!.textContent, external, proposal);
+    expect(editor().getJSON()).toEqual(stored().toJSON());
+  }
+
+  it.each(externalModes)(
+    "自動の書込みは、開いている画面と保存の両方に文を入れる（%s）",
+    async (_, extra) => {
+      await openBeforeProposal();
+      await act(async () => {
+        expect(await autoApply(extra)).toEqual({ applied: true });
+      });
+      expect(body.version).toBe(1);
+      expect(autoPayloads.map((p) => p.baseVersion)).toEqual([0]);
+      expect(autoStatus).toBe("accepted");
+      expectSaved(1, 0);
+      expect(conflicts()).toHaveLength(0);
+    },
+  );
+
+  const versions = () => atomicPayloads.map((p) => p.baseVersion);
+  const retryNotice = () => i18next.t("inlineAi.proposalApplyConflictRetry");
+  const kinds = ["append", "insert"] as const;
+
+  async function showProposal() {
+    await act(async () => proposalGate.release());
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+  }
+
+  async function applyAndCheckBoth(expectedVersions: number[]) {
+    await apply();
+    await waitFor(() => {
+      expect(staging).toBe("accepted");
+      expect(diff()).toBeNull();
+    });
+    expect(versions()).toEqual(expectedVersions);
+    expect(body.version).toBe(2);
+    expectSaved(1, 1);
+  }
+
+  async function applyAfterAuto(extra: Partial<PendingProseProposal>) {
+    await openBeforeProposal();
+    await act(async () => {
+      expect(await autoApply(extra)).toEqual({ applied: true });
+    });
+    await showProposal();
+    await applyAndCheckBoth([1]);
+  }
+
+  it.each(
+    externalModes.flatMap(([name, extra]) =>
+      kinds.map((kind) => [name, kind, extra] as const),
+    ),
+  )(
+    "自動の書込みの後に出した提案を反映すると、両方の文がそろう（自動 %s、提案 %s）",
+    async (_, kind, extra) => {
+      mode = kind;
+      await applyAfterAuto(extra);
+      expect(harness.toasts).not.toContain(retryNotice());
+      expect(conflicts()).toHaveLength(0);
+    },
+  );
+
+  async function applyAfterConflict() {
+    const saved = body;
+    expect(diff()).toBe(PROPOSAL);
+    expectTexts(editorBody()!.textContent, 0, 1);
+    await apply();
+    await waitFor(() => {
+      expect(harness.toasts).toContain(retryNotice());
+      expect(diff()).toBe(PROPOSAL);
+      expectTexts(editorBody()!.textContent, 1, 1);
+    });
+    expect(body).toEqual(saved);
+    expect(body.version).toBe(1);
+    expectTexts(stored().textContent, 1, 0);
+    expect(staging).toBe("proposed");
+    expect(versions()).toEqual([0]);
+    await applyAndCheckBoth([0, 1]);
+  }
+
+  it.each(kinds)(
+    "差分の表示中に引き継ぎが届いた提案は、読み直して出し直した後に両方の文がそろう（%s）",
+    async (kind) => {
+      mode = kind;
+      await start();
+      act(handOffExternal);
+      expect(readOpenSceneBodies(SCENE).map((pane) => pane.version)).toEqual([
+        0,
+      ]);
+      await applyAfterConflict();
+    },
+  );
+
+  it.each(["破棄", "あとで"])(
+    "差分の表示中に引き継ぎが届いた提案を閉じると、画面が届いた本文になる（%s）",
+    async (action) => {
+      await start();
+      act(handOffExternal);
+      expect(diff()).toBe(PROPOSAL);
+      expectTexts(editorBody()!.textContent, 0, 1);
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: action === "破棄" ? /^破棄/ : action,
+          }),
+        );
+      });
+      await waitFor(() => {
+        expect(diff()).toBeNull();
+        expectSaved(1, 0);
+      });
+      act(() => {
+        editor().commands.insertContentAt(
+          editor().state.doc.content.size - 1,
+          "打鍵。",
+        );
+      });
+      await act(flushAllAutoSaves);
+      expect(ordinaryPayloads.at(-1)?.baseVersion).toBe(1);
+      expect(stored().textContent).toBe(ORIGINAL + AUTO_TEXT + "打鍵。");
+      expectSaved(1, 0);
+    },
+  );
+
+  function expectPendingExternal() {
+    expect(autoPayloads).toHaveLength(0);
+    expect(autoStatus).toBe("proposed");
+    expect(staging).toBe("accepted");
+    expect(body.version).toBe(1);
+    expectSaved(0, 1);
+  }
+
+  it("差分の表示中は自動の書込みを始めず、反映の後も行を残す", async () => {
+    await start();
+    await act(async () => {
+      expect(await autoApply()).toEqual({
+        applied: false,
+        reason: "inline-ai-pending",
+      });
+    });
+    expect(autoPayloads).toHaveLength(0);
+    expect(autoStatus).toBe("proposed");
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expectPendingExternal();
+    await act(async () => {
+      expect(await autoApply({ baseVersion: 0 })).toEqual({
+        applied: false,
+        reason: "stale-base-version",
+      });
+    });
+    expect(conflicts()).toHaveLength(1);
+    expectPendingExternal();
+  });
+
+  it("反映の応答を待つ間に始めた自動の書込みは、本文を変えずに行を残す", async () => {
+    acceptFault = "hold";
+    await start();
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    await act(async () => {
+      const pending = autoApply({ baseVersion: 0 });
+      acceptGate.release();
+      const result = await pending;
+      expect(result.applied).toBe(false);
+      expect(["stale-base-version", "inline-ai-pending"]).toContain(
+        result.reason,
+      );
+    });
+    await waitFor(() => expect(diff()).toBeNull());
+    expectPendingExternal();
+  });
+
+  it.each(kinds)(
+    "自動の書込みを送っている間は差分を出さず、終わった後の反映で両方の文がそろう（%s）",
+    async (kind) => {
+      mode = kind;
+      await openBeforeProposal();
+      autoGate = deferred();
+      let pending!: ReturnType<typeof autoApply>;
+      act(() => {
+        pending = autoApply();
+      });
+      await Promise.race([
+        pending,
+        waitFor(() => expect(autoPayloads).toHaveLength(1)),
+      ]);
+      expect(autoPayloads).toHaveLength(1);
+      expect(autoStatus).toBe("proposed");
+      await act(async () => proposalGate.release());
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending?.stagingId).toBe(
+          STAGING,
+        ),
+      );
+      expect(diff()).toBeNull();
+      expect(editorBody()?.getAttribute("contenteditable")).toBe("false");
+      await act(async () => {
+        autoGate!.release();
+        expect(await pending).toEqual({ applied: true });
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      await apply();
+      await waitFor(() =>
+        expect(
+          staging === "accepted" || harness.toasts.includes(retryNotice()),
+        ).toBe(true),
+      );
+      if (staging === "proposed") {
+        await waitFor(() => expect(diff()).toBe(PROPOSAL));
+        await apply();
+      }
+      await waitFor(() => expect(diff()).toBeNull());
+      expect(body.version).toBe(2);
+      expect(staging).toBe("accepted");
+      expect([[1], [0, 1]]).toContainEqual(versions());
+      expectSaved(1, 1);
+    },
+  );
+
+  async function commitWithoutReply(proposal: PendingProseProposal) {
+    loseAutoReply = true;
+    await act(async () => {
+      await expect(autoApplyProseProposal(proposal)).rejects.toThrow();
+    });
+    expect(autoStatus).toBe("accepted");
+    expect(body.version).toBe(1);
+    expectTexts(stored().textContent, 1, 0);
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+  }
+
+  it.each(
+    ["応答なし", "読込みの途中"].flatMap((order) =>
+      kinds.map((kind) => [order, kind] as const),
+    ),
+  )(
+    "画面が受け取っていない書込みがあると、反映は読み直して出し直し、両方の文がそろう（%s、%s）",
+    async (order, kind) => {
+      mode = kind;
+      if (order === "応答なし") {
+        await openBeforeProposal();
+        await commitWithoutReply(externalProposal());
+      } else {
+        bodyReadGate = deferred();
+        await openBeforeProposal(async () => {
+          await waitFor(() => expect(bodyReads).toBe(1));
+          await act(async () => {
+            expect(await autoApply()).toEqual({ applied: true });
+            bodyReadGate!.release();
+          });
+        });
+      }
+      await showProposal();
+      await applyAfterConflict();
+    },
+  );
+
+  it.each(externalModes)(
+    "確定済みの行の差分を反映しても文は 1 回だけで、続けて次の提案を反映できる（%s）",
+    async (_, extra) => {
+      await openBeforeProposal();
+      const proposal = externalProposal(extra);
+      await commitWithoutReply(proposal);
+      act(() => useProseStagingStore.getState().enqueue(proposal));
+      await waitFor(() => expect(diff()).toBe(AUTO_TEXT));
+      await act(async () => proposalGate.release());
+      await waitFor(() => expect(proposalReads).toBeGreaterThan(0));
+      expect(diff()).toBe(AUTO_TEXT);
+      await apply();
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      expect(body.version).toBe(1);
+      expectTexts(stored().textContent, 1, 0);
+      expectTexts(editorBody()!.textContent, 1, 1);
+      expect(manualAutoRequests).toEqual([{ origin: "human", baseVersion: 0 }]);
+      await applyAndCheckBoth([1]);
+    },
+  );
+
+  it("打った文がある画面に引き継ぎが届くと、帯を出して差分を見送り、再読み込みの後に反映できる", async () => {
+    harness.autoSaveDelay = 60_000;
+    await openBeforeProposal();
+    act(() => {
+      editor().commands.insertContent("打鍵。");
+    });
+    const typed = editorBody()!.textContent;
+    expect(typed).toContain("打鍵。");
+    act(handOffExternal);
+    expect(conflicts()).toHaveLength(1);
+    expect(editorBody()?.textContent).toBe(typed);
+    expect(stored().textContent).toBe(ORIGINAL + AUTO_TEXT);
+    await act(async () => {
+      proposalGate.release();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(proposalReads).toBeGreaterThan(0);
+    expect(diff()).toBeNull();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: i18next.t("externalWrite.reload") }),
+      );
+    });
+    await waitFor(() => {
+      expect(conflicts()).toHaveLength(0);
+      expect(editorBody()?.textContent).toContain(AUTO_TEXT);
+      expect(diff()).toBe(PROPOSAL);
+    });
+    await applyAndCheckBoth([1]);
+    expect(stored().textContent).not.toContain("打鍵。");
+  });
+
+  const paneBody = (i: number) =>
+    screen
+      .getByTestId(`pane-${i}`)
+      .querySelector<TiptapEditorHTMLElement>(".tiptap.ProseMirror")!;
+  const paneDiff = (i: number) =>
+    paneBody(i).querySelector(".diff-add")?.textContent ?? null;
+
+  // 製品の画面は同じ場面を 2 つ並べない。EditorPane を直接 2 つ描いて、版の照合が画面ごとに働くことを見る。
+  it.each([
+    ["自動が先・画面0", 0, true],
+    ["自動が先・画面1", 1, true],
+    ["差分の表示中に引き継ぎ・画面0", 0, false],
+    ["差分の表示中に引き継ぎ・画面1", 1, false],
+  ] as const)(
+    "2 つの画面で同じ場面を開いていても、両方の画面と保存に両方の文がそろう（%s）",
+    async (_, active, autoFirst) => {
+      const panes = [0, 1] as const;
+      const peer = 1 - active;
+      const tab = {
+        nodeId: SCENE,
+        contentType: "scene",
+        isPreview: false,
+      } as const;
+      vi.spyOn(tabGroups, "repairTabGroups").mockImplementation(
+        (_, next) => next,
+      );
+      useTabStore.setState({
+        tabs: [tab],
+        activeTabId: SCENE,
+        secondaryTabs: [tab],
+        secondaryActiveTabId: SCENE,
+        secondaryGroupOpen: true,
+        activeGroupIndex: active,
+      });
+      render(
+        <>
+          {panes.map((i) => (
+            <div key={i} data-testid={`pane-${i}`}>
+              <EditorPane
+                nodeId={SCENE}
+                groupIndex={i}
+                contentType="scene"
+                inputProjectionAuthority="workspace"
+                onFocus={() => {}}
+              />
+            </div>
+          ))}
+        </>,
+      );
+      await waitFor(() => {
+        for (const i of panes) {
+          expect(paneBody(i).textContent).toBe(ORIGINAL);
+          expect(paneBody(i).getAttribute("contenteditable")).toBe("true");
+        }
+      });
+      if (autoFirst) {
+        await act(async () => {
+          expect(await autoApply()).toEqual({ applied: true });
+        });
+        for (const i of panes) expectTexts(paneBody(i).textContent, 1, 0);
+      }
+      const checkDiff = () => {
+        expect(useTabStore.getState()).toMatchObject({
+          activeGroupIndex: active,
+          secondaryActiveTabId: SCENE,
+          activeTabId: SCENE,
+        });
+        expect(paneDiff(active)).toBe(PROPOSAL);
+        expect(paneDiff(peer)).toBeNull();
+        expect(applyButton()).toBeInstanceOf(HTMLButtonElement);
+      };
+      await act(async () => proposalGate.release());
+      await waitFor(checkDiff);
+      if (!autoFirst) {
+        act(handOffExternal);
+        expectTexts(paneBody(peer).textContent, 1, 0);
+        expectTexts(paneBody(active).textContent, 0, 1);
+        await apply();
+        await waitFor(() => {
+          expect(harness.toasts).toContain(retryNotice());
+          checkDiff();
+        });
+        expect(staging).toBe("proposed");
+        expectTexts(stored().textContent, 1, 0);
+      }
+      await apply();
+      await waitFor(() => {
+        expect(staging).toBe("accepted");
+        for (const i of panes) {
+          expect(paneDiff(i)).toBeNull();
+          expectTexts(paneBody(i).textContent, 1, 1);
+          expect(paneBody(i).editor?.getJSON()).toEqual(
+            JSON.parse(body.content),
+          );
+        }
+      });
+      expect(body.version).toBe(2);
+      expect(versions()).toEqual(autoFirst ? [1] : [0, 1]);
+      expectTexts(stored().textContent, 1, 1);
+    },
+  );
+
+  it("反映の取り消し 1 回の後も、先に入った文は画面と保存に残る", async () => {
+    harness.autoSaveDelay = 60_000;
+    mode = "append";
+    await applyAfterAuto({});
+    act(() => {
+      expect(editor().commands.undo()).toBe(true);
+    });
+    expectTexts(editorBody()!.textContent, 1, 0);
+    expect(revertRequests).toHaveLength(0);
+    await act(flushAllAutoSaves);
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    expect(revertRequests).toHaveLength(1);
+    expect(staging).toBe("proposed");
+    expectTexts(stored().textContent, 1, 0);
+  });
+
+  it("開く前に入った文は、開いた後の反映でも残る", async () => {
+    expect(await autoApply()).toEqual({ applied: true });
+    render(<Workspace />);
+    await openScene(AUTO_TEXT, true);
+    await applyAndCheckBoth([1]);
+  });
 });
 
 describe("作者の本文提案の取り消し", () => {
@@ -881,14 +1535,15 @@ describe("作者の本文提案の取り消し", () => {
       },
     );
 
-    it("別 ID に交替してから届いた旧通知で新 pending を上書きしない", async () => {
+    it("別 ID に交替した後の旧通知では新しい提案を保ち、先に届いた提案を一度表示する", async () => {
       await undoAndWait();
       const next = { sceneId: "other", stagingId: "other", mode, text: "次" };
       act(() => state().enqueue(next));
       await act(async () => revertGate!.release());
       expect(state().lastReleaseReason).toBe("superseded");
-      expect(state().pending).toBe(next);
-      expect(shown).toEqual([]);
+      expect(state().queue.other?.[0] ?? state().pending).toBe(next);
+      expect(staging).toBe("proposed");
+      expect(shown).toEqual([STAGING]);
       act(() => state().clear());
       checkExit();
     });
@@ -933,17 +1588,32 @@ describe("作者の本文提案の取り消し", () => {
       checkExit();
     });
 
-    it("再読中に別の生成が始まっても pending は idle で一度表示する", async () => {
+    it("再読中に別の生成が始まったら列の先頭で待ち、idle で同じ提案を一度表示する", async () => {
       const { release } = await undoAndWait();
       const { gate } = pauseRead(2);
       await act(async () => revertGate!.release());
       act(() => useInlineAiStore.setState({ status: "generating" }));
+      const received: PendingProseProposal[] = [];
+      const stop = useProseStagingStore.subscribe(({ pending }) => {
+        if (pending) received.push(pending);
+      });
       await act(async () => gate.release());
+      stop();
       expect(release).toHaveBeenCalledExactlyOnceWith("suppressed");
-      expect(state().pending?.stagingId).toBe(STAGING);
+      const original = received[0];
+      expect(original.stagingId).toBe(STAGING);
+      expect(original.receipt).toBeDefined();
+      expect(state().pending).toBeNull();
+      expect(state().queue[SCENE][0]).toBe(original);
       expect(shown).toEqual([]);
+      const capture = vi.spyOn(
+        await import("./inlineAi/applyStagedProse"),
+        "captureStagedProse",
+      );
       await act(async () => useInlineAiStore.getState().reset());
       expect(shown).toEqual([STAGING]);
+      expect(capture.mock.calls[0][1]).toBe(original);
+      expect(capture.mock.calls[0][1].receipt).toBe(original.receipt);
       checkExit();
     });
 
@@ -1500,8 +2170,8 @@ describe("本文提案を『あとで』にする", () => {
       mode: "insert",
     });
 
-  it("保存完了まで差分を保持し、本文を戻してからは新着だけを出す", async () => {
-    await start();
+  it("保存完了まで差分を保持し、開き直すと新着より先に延期した提案を出す", async () => {
+    const view = await start();
     const readsBefore = proposalReads;
     act(() => enqueue("already-queued"));
     const gate = deferred();
@@ -1524,8 +2194,44 @@ describe("本文提案を『あとで』にする", () => {
     await act(async () => enqueue(STAGING));
     expect(diff()).toBeNull();
     expect(useProseStagingStore.getState().pending).toBeNull();
-    await act(async () => enqueue("new-proposal", "新着の提案。"));
-    expect(diff()).toBe("新着の提案。");
+    try {
+      await act(() =>
+        processExternalEventsForTest(
+          [
+            {
+              id: 1,
+              eventUid: "proposal",
+              projectId: PROJECT,
+              sceneId: SCENE,
+              domain: "prose",
+              opType: "prose.propose",
+              entityType: "prose_staging",
+              entityId: "new-proposal",
+              payload: "{}",
+              sessionId: "external",
+              sequence: 1,
+              timestamp: 1,
+              prevHash: "0",
+              hash: "1",
+            },
+          ],
+          PROJECT,
+        ),
+      );
+    } finally {
+      stopExternalWriteFeed();
+    }
+    expect(diff()).toBeNull();
+    const { pending, queue } = useProseStagingStore.getState();
+    expect(pending).toBeNull();
+    expect(queue?.[SCENE]?.map((p) => p.stagingId)).toEqual([
+      STAGING,
+      "already-queued",
+      "new-proposal",
+    ]);
+    view.unmount();
+    render(<Workspace />);
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
   });
 
   it("印があっても場面を開き直すと同じ提案を表示する", async () => {
@@ -1550,6 +2256,31 @@ describe("本文提案を『あとで』にする", () => {
 });
 
 describe("作者の本文提案の反映", () => {
+  it("提供文の下書きを採用すると生成ブロックに印が付く", async () => {
+    render(<Workspace />);
+    let pos: number;
+    const block = () =>
+      useEditorStore.getState().editor!.state.doc.nodeAt(pos)!;
+    await openScene(ORIGINAL, true, () => {
+      const ed = useEditorStore.getState().editor!;
+      ed.commands.insertContentAt(ed.state.doc.content.size, {
+        type: "sceneBeat",
+        attrs: { id: "beat-1", beatType: "free" },
+        content: [{ type: "text", text: "ビート" }],
+      });
+      pos = ensureGeneratedBlock(ed, "beat-1")!.blockPos;
+      ed.commands.setTextSelection(pos + 2);
+      expect(block().attrs.modified).toBe(false);
+    });
+    expect(block().textContent).toBe(PROPOSAL);
+    expect(block().attrs.modified).toBe(false);
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(block().textContent).toBe(PROPOSAL);
+    expect(block().attrs.modified).toBe(true);
+  });
+
   // 反映の保存が書いた列と保存の結果の版を、Grid の書込みの基点にする（W10a-1 の R6）。
   it("反映の保存が成功したら、書いた列と保存の結果の版を基点にする", async () => {
     await start();
@@ -2581,6 +3312,165 @@ describe("確定の後の取り消し", () => {
     20_000,
   );
 
+  it.each([
+    ["コマンド", "continue"],
+    ["パレット", "tone"],
+  ] as const)(
+    "照合で止まった生成の再試行は、%s から始めた時も文脈を組み直す",
+    async (entry, id) => {
+      staging = null;
+      harness.generate.mockImplementationOnce(() => {
+        throw Object.assign(new Error("照合"), {
+          aiVisibilityUnconfirmed: true,
+        });
+      });
+      render(<Workspace />);
+      await openScene(ORIGINAL, false, type);
+      if (entry === "パレット")
+        act(() => {
+          editor().commands.setTextSelection({ from: 1, to: 3 });
+        });
+      await settle();
+      const command = INLINE_AI_COMMANDS.find((item) => item.id === id)!;
+      act(() => {
+        editor().view.dom.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command },
+            bubbles: true,
+          }),
+        );
+      });
+      if (entry === "パレット") {
+        const input = await screen.findByPlaceholderText(
+          i18next.t("inlineAi.additionalPrompt"),
+        );
+        fireEvent.change(input, { target: { value: "丁寧に" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      }
+      await waitFor(() =>
+        expect(useInlineAiStore.getState().errorKind).toBe(
+          "ai-visibility-unconfirmed",
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /↺/ }));
+      await waitFor(() => expect(harness.generate).toHaveBeenCalledTimes(2));
+      const [[first], [second]] = harness.generate.mock.calls;
+      expect(second).not.toBe(first);
+      expect(second).toEqual(first);
+      if (entry === "パレット") expect(second).toMatchObject({ arg: "丁寧に" });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    },
+    20_000,
+  );
+
+  it.each([
+    ["コマンド", "continue"],
+    ["パレット", "tone"],
+  ] as const)(
+    "別の画面を触った後の再試行は、%s から始めた時も最初の送信で検出した項目で組み直す",
+    async (entry, id) => {
+      staging = null;
+      const nodes = [scene, { ...scene, id: OTHER_SCENE, title: "庭の場面" }];
+      useTreeStore.setState({ nodes, scenes: nodes });
+      const entries = [
+        { id: "window", name: "窓", summary: "北向きの窓" },
+        { id: "garden", name: "庭", summary: "バラの庭" },
+      ].map((item) => ({
+        ...item,
+        projectId: PROJECT,
+        type: "location",
+        contextMode: "mentioned",
+        parentId: null,
+        aliases: null,
+        excludedAliases: null,
+        content: "{}",
+        icon: null,
+        readings: null,
+        tagsCache: null,
+        childrenBudget: "compact",
+        sourceChatMessageId: null,
+        notes: null,
+        version: 0,
+        createdAt: DATE,
+        updatedAt: DATE,
+      }));
+      useCodexStore.setState({ entries, completionTargets: entries });
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      act(() =>
+        useTabStore.setState({
+          secondaryTabs: [
+            { nodeId: OTHER_SCENE, contentType: "scene", isPreview: false },
+          ],
+          secondaryActiveTabId: OTHER_SCENE,
+          secondaryGroupOpen: true,
+        }),
+      );
+      const other = render(
+        <EditorPane
+          nodeId={OTHER_SCENE}
+          groupIndex={1}
+          contentType="scene"
+          onFocus={() => useTabStore.getState().setActiveGroup(1)}
+        />,
+      );
+      const peer = () =>
+        other.container.querySelector<HTMLElement>(".tiptap.ProseMirror")!;
+      const matched = () => useCodexHighlightStore.getState().matchedEntryIds;
+      await waitFor(() => {
+        expect(peer().textContent).toBe(AUTO_TEXT);
+        expect(peer().getAttribute("contenteditable")).toBe("true");
+        expect(matched()).toEqual(["window"]);
+      });
+      harness.generate.mockImplementationOnce(() => {
+        throw Object.assign(new Error("照合"), {
+          aiVisibilityUnconfirmed: true,
+        });
+      });
+      if (entry === "パレット")
+        act(() => {
+          editor().commands.setTextSelection({ from: 1, to: 3 });
+        });
+      const command = INLINE_AI_COMMANDS.find((item) => item.id === id)!;
+      act(() => {
+        editorBody()!.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command },
+            bubbles: true,
+          }),
+        );
+      });
+      if (entry === "パレット") {
+        const input = await screen.findByPlaceholderText(
+          i18next.t("inlineAi.additionalPrompt"),
+        );
+        fireEvent.keyDown(input, { key: "Enter" });
+      }
+      await waitFor(() =>
+        expect(useInlineAiStore.getState().errorKind).toBe(
+          "ai-visibility-unconfirmed",
+        ),
+      );
+      expect(harness.generate.mock.calls[0][0].codexSummaries).toContain(
+        "北向きの窓",
+      );
+      act(() => peer().focus());
+      await waitFor(() => expect(matched()).toEqual(["garden"]));
+      fireEvent.click(screen.getByRole("button", { name: /↺/ }));
+      await waitFor(() => expect(harness.generate).toHaveBeenCalledTimes(2));
+      const [[first], [second]] = harness.generate.mock.calls;
+      expect(second.codexSummaries).toContain("北向きの窓");
+      expect(second.codexSummaries).not.toContain("バラの庭");
+      expect(second).toEqual(first);
+      expect(readInlineAiCodexSources(second)).toMatchObject({
+        matchedCodexIds: ["window"],
+        sceneId: SCENE,
+        projectId: PROJECT,
+      });
+    },
+    20_000,
+  );
+
   it("置換で外れた配置済みのビートは、取り消すと本文に戻り二重にならない", async () => {
     mode = "replace";
     replaceTo = 11;
@@ -2613,4 +3503,175 @@ describe("確定の後の取り消し", () => {
     await flushQuiescenceParticipants();
     useTrashBinStore.setState({ pendingQueue: [] });
   }, 20_000);
+
+  describe("並べ替えの途中で届いた提案", () => {
+    afterEach(() => {
+      reorderHarness.active = false;
+      reorderHarness.activeEditors.clear();
+    });
+
+    it("分割の相手の画面だけが並べ替え中なら出さず、相手の並べ替えが終わった次の変化で出す", async () => {
+      // 相手の画面は、同じ場面を分割で映す別の編集画面として登録する。
+      const peer = new Editor({ extensions: [StarterKit] });
+      const key = encodeDocumentKey(documentKeyForEditor("scene", SCENE));
+      const unregister = registerEditorDocument(
+        peer,
+        () => key,
+        () => true,
+      );
+      reorderHarness.activeEditors.add(peer);
+      try {
+        render(<Workspace />);
+        await openScene(ORIGINAL, false);
+        expect(staging).toBe("proposed");
+        expect(bodyHasProposal()).toBe(false);
+
+        // 保留中の非同期の処理を流し切ってから、相手の画面だけで並べ替えを終える。
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        });
+        reorderHarness.activeEditors.delete(peer);
+        // 相手の画面の変化が来るまでは、こちらの画面から出し直さない。
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        });
+        expect(diff()).toBeNull();
+        act(() => {
+          peer.view.dispatch(peer.state.tr.setMeta("addToHistory", false));
+        });
+        await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      } finally {
+        unregister();
+        peer.destroy();
+      }
+    });
+
+    it("並べ替えの途中では出さず、並べ替えが終わった次の変化で出す（本文の順は変わらない）", async () => {
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+      expect(bodyHasProposal()).toBe(false);
+
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      expect(applyButton()).toBeInstanceOf(HTMLButtonElement);
+    });
+
+    it("並べ替えの途中に届いた置換は、並べ替えで本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      // 並べ替えの途中で本文の先頭に字が入り、置換の範囲（先頭の 2 字）がずれる。
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      // 捨てた時も出した時も保留は外れる。出さなかったことは、状態と画面で確かめる。
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
+    it("保存の待ちの間に並べ替えが始まり、待ちが終わっても並べ替えが続いていて本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      // 本文の保存の列が終わるまで、置換は保存の待ちで止まる。
+      const gate = deferred();
+      const holding = runCoordinatedDocumentSave(
+        documentKeyForEditor("scene", SCENE),
+        async () => {
+          await gate.promise;
+        },
+      );
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      // 待ちの間に並べ替えが始まり、本文の先頭に字が入る。並べ替えはまだ続いている。
+      reorderHarness.active = true;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      await act(async () => {
+        gate.release();
+        await holding;
+      });
+      // 置換は古い範囲に出さず、保留は外れる。
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
+    it("保存が終わる前に並べ替えが始まり、保存が失敗して始められなかった置換も、並べ替えで本文の順が変わったら、古い範囲には出さず捨てる", async () => {
+      mode = "replace";
+      // 本文の保存は開けるまで止める。
+      bodySaveGate = deferred();
+      render(<Workspace />);
+      // 保存が要るように、提案の届く前に本文の末尾へ字を足す（置換の範囲は動かない）。
+      await openScene(ORIGINAL, false, () => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(
+          editor.state.tr.insertText("。", editor.state.doc.content.size - 1),
+        );
+      });
+      await waitFor(() => expect(bodySaveHeld).toBe(1));
+
+      // 保存の待ちの間に並べ替えが始まる。
+      reorderHarness.active = true;
+      // 保存は失敗し、置換は始められないまま決着する。並べ替えはまだ続いている。
+      saveFault = "fail";
+      await act(async () => {
+        bodySaveGate!.release();
+      });
+      await waitFor(() => expect(saves[0]?.result).toBe("failed"));
+      saveFault = "none";
+      // 並べ替えの途中で、本文の先頭に字が入る。置換の範囲が古くなる。
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.insertText("先", 1));
+      });
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      await waitFor(() =>
+        expect(useProseStagingStore.getState().pending).toBeNull(),
+      );
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      expect(diff()).toBeNull();
+    });
+
+    it("並べ替えの途中に届いた置換は、本文の順が変わらなければ、並べ替えが終わった次の変化で出す", async () => {
+      mode = "replace";
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    });
+  });
 });

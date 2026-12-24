@@ -9,33 +9,54 @@ const {
   mockInvoke,
   mockLoadEntries,
   mockGetCodexEntryVersion,
+  readEntry,
   mockNotifySameRendererDocumentWrite,
   mockScheduleCodexIndex,
   mockScheduleImeExportRefresh,
   mockEntries,
   history,
   mockApplyUndoJournal,
-} = vi.hoisted(() => ({
-  history: {
+  mockCanResolve,
+} = vi.hoisted(() => {
+  // 履歴の store の代わり。実物と同じく、再生中は積まず、同じ操作は二度積まず、
+  // 指定の段は参照で外す。残った段を records で見る。
+  const records: HistoryCommand[] = [];
+  const history = {
     isReplaying: true,
-    push: vi.fn<(command: HistoryCommand) => void>(),
-  },
-  mockApplyUndoJournal: vi.fn(),
-  mockInvoke: vi.fn(),
-  mockLoadEntries: vi.fn(),
-  mockGetCodexEntryVersion: vi.fn(),
-  mockNotifySameRendererDocumentWrite: vi.fn(),
-  mockScheduleCodexIndex: vi.fn(),
-  mockScheduleImeExportRefresh: vi.fn(),
-  mockEntries: [
-    {
-      id: "entry-1",
-      name: "Before",
-      type: "character",
-      version: 4,
-    },
-  ],
-}));
+    records,
+    push: vi.fn((command: HistoryCommand): boolean => {
+      if (history.isReplaying) return false;
+      if (records.some((r) => r.operationId === command.operationId))
+        return false;
+      records.push(command);
+      return true;
+    }),
+    discard: vi.fn((command: HistoryCommand): void => {
+      const index = records.lastIndexOf(command);
+      if (index >= 0) records.splice(index, 1);
+    }),
+  };
+  return {
+    history,
+    mockApplyUndoJournal: vi.fn(),
+    mockCanResolve: vi.fn(async () => true),
+    mockInvoke: vi.fn(),
+    mockLoadEntries: vi.fn(),
+    mockGetCodexEntryVersion: vi.fn(),
+    readEntry: vi.fn(),
+    mockNotifySameRendererDocumentWrite: vi.fn(),
+    mockScheduleCodexIndex: vi.fn(),
+    mockScheduleImeExportRefresh: vi.fn(),
+    mockEntries: [
+      {
+        id: "entry-1",
+        name: "Before",
+        type: "character",
+        version: 4,
+      },
+    ],
+  };
+});
 
 vi.mock("i18next", () => ({ default: { t: (key: string) => key } }));
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
@@ -59,6 +80,8 @@ vi.mock("@/features/codex/codexStore", () => ({
 vi.mock("@/store/globalHistoryStore", () => ({
   useGlobalHistoryStore: {
     getState: () => history,
+    // 版の覚えは履歴が空になった時の掃除を購読する（この試験では発火させない）。
+    subscribe: () => () => undefined,
   },
 }));
 vi.mock("@/features/attribution/aiAuthorship", () => ({
@@ -79,6 +102,10 @@ vi.mock("./authorshipSpans", () => ({
   syntheticAiSpans: () => [],
 }));
 vi.mock("./undoJournal", () => ({ applyUndoJournal: mockApplyUndoJournal }));
+vi.mock("@/features/codex/api", () => ({ getCodexEntry: readEntry }));
+vi.mock("@/features/chat/agent/codexEntryReadContext", () => ({
+  canResolveCodexEntry: mockCanResolve,
+}));
 vi.mock("@/features/codex/version", () => ({
   getCodexEntryVersion: mockGetCodexEntryVersion,
 }));
@@ -190,6 +217,160 @@ describe("agentUpdateCodexEntry document notification", () => {
     mockGetCodexEntryVersion.mockResolvedValue(4);
   });
 
+  describe("確定した項目の確認", () => {
+    const create = () =>
+      agentCreateCodexEntry(
+        { requestId: "request", name: "N", type: "T" },
+        null,
+        { sceneId: "scene-1" },
+      );
+    const ack = {
+      id: "created",
+      name: "N",
+      type: "T",
+      version: 5,
+      changeEventUid: "change-1",
+    };
+    const row = {
+      id: "created",
+      name: "DB-N",
+      type: "DB-T",
+      contextMode: "mentioned",
+    };
+    function recorded(entityId: string) {
+      expect(history.push).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ entityId, operationId: "undo-1" }),
+      );
+    }
+    beforeEach(() => {
+      history.isReplaying = false;
+      history.push.mockClear();
+      history.discard.mockClear();
+      history.records.splice(0);
+      readEntry.mockReset().mockResolvedValue(row);
+      mockInvoke.mockResolvedValue({
+        entityId: "created",
+        version: 5,
+        changeEventUid: "change-1",
+        undoJournalId: "undo-1",
+      });
+    });
+
+    it("作成した ID の行を返し、取り消しの記録を積む", async () => {
+      await expect(create()).resolves.toBe(row);
+      expect(readEntry).toHaveBeenCalledExactlyOnceWith("project-1", "created");
+      expect(mockCanResolve).toHaveBeenCalledWith(
+        "project-1",
+        "scene-1",
+        "created",
+      );
+      recorded("created");
+    });
+
+    it("作成後の読みが失敗したら確定した ID と入力を返す", async () => {
+      readEntry.mockRejectedValueOnce(new Error("read"));
+      await expect(create()).resolves.toStrictEqual(ack);
+      recorded("created");
+    });
+
+    it("作成後の判定が除外なら、入力だけを名前と種類に使う", async () => {
+      readEntry.mockResolvedValueOnce({ ...row, contextMode: "hidden" });
+      mockCanResolve.mockResolvedValueOnce(false);
+      await expect(create()).resolves.toStrictEqual(ack);
+      recorded("created");
+    });
+
+    it.each([null, undefined])(
+      "作成後の行が %s なら記録しない",
+      async (missing) => {
+        readEntry.mockResolvedValueOnce(missing);
+        await expect(create()).resolves.toStrictEqual(ack);
+        // 書込みの応答の直後に積み、行が無いと分かったら、その段だけを外す。
+        expect(history.push).toHaveBeenCalledTimes(1);
+        expect(history.discard).toHaveBeenCalledTimes(1);
+        expect(history.records).toEqual([]);
+      },
+    );
+
+    it("更新後の読みが失敗したら、入力だけを名前と種類に使う", async () => {
+      mockInvoke.mockResolvedValueOnce({
+        entityId: "entry-1",
+        undoJournalId: "undo-1",
+        version: 5,
+        changeEventUid: "change-1",
+      });
+      readEntry.mockRejectedValueOnce(new Error("read"));
+      await expect(
+        agentUpdateCodexEntry({ entryId: "entry-1", name: "After" }),
+      ).resolves.toStrictEqual({
+        ...ack,
+        id: "entry-1",
+        name: "After",
+        type: "",
+      });
+      expect(readEntry).toHaveBeenCalledExactlyOnceWith("project-1", "entry-1");
+      recorded("entry-1");
+    });
+
+    it("更新後の判定が除外なら、更新前の名前と種類を使わない", async () => {
+      mockInvoke.mockResolvedValueOnce({
+        entityId: "entry-1",
+        undoJournalId: "undo-1",
+        version: 5,
+        changeEventUid: "change-1",
+      });
+      readEntry.mockResolvedValueOnce({
+        ...row,
+        id: "entry-1",
+        contextMode: "hidden",
+      });
+      mockCanResolve.mockResolvedValueOnce(false);
+      await expect(
+        agentUpdateCodexEntry({ entryId: "entry-1", summary: "S" }, null, {
+          writeOpts: { sceneId: "scene-1" },
+        }),
+      ).resolves.toStrictEqual({ ...ack, id: "entry-1", name: "", type: "" });
+      expect(mockCanResolve).toHaveBeenCalledWith(
+        "project-1",
+        "scene-1",
+        "entry-1",
+      );
+      recorded("entry-1");
+    });
+
+    it.each(["invoke", "read"])(
+      "%s 中の開き直しでは記録しない",
+      async (when) => {
+        const reopen = () =>
+          setCurrentWorkspaceIdentity({
+            path: "/workspace/codex-rich-text.test.gdx",
+            openRevision: 2,
+          });
+        if (when === "invoke")
+          mockInvoke.mockImplementationOnce(async () => {
+            reopen();
+            return { entityId: "entry-1", undoJournalId: "undo-1" };
+          });
+        else
+          readEntry.mockImplementationOnce(async () => {
+            reopen();
+            return row;
+          });
+        await expect(create()).rejects.toThrow(
+          "mutation authority is not current",
+        );
+        expect(mockLoadEntries).toHaveBeenCalledOnce();
+        expect(readEntry).toHaveBeenCalledTimes(when === "invoke" ? 0 : 1);
+        // invoke の後に作品が変わった時は積まない。読みの後なら積んでから外すので、残る段は無い。
+        expect(history.push).toHaveBeenCalledTimes(when === "invoke" ? 0 : 1);
+        expect(history.discard).toHaveBeenCalledTimes(
+          when === "invoke" ? 0 : 1,
+        );
+        expect(history.records).toEqual([]);
+      },
+    );
+  });
+
   it("notifies the exact base-document key after a successful update", async () => {
     await agentUpdateCodexEntry({ entryId: "entry-1", name: "After" });
 
@@ -228,6 +409,7 @@ describe("Native Codex write projection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     history.isReplaying = false;
+    history.records.splice(0);
     setCurrentWorkspaceIdentity({ path: "/fixture", openRevision: 3 });
   });
 

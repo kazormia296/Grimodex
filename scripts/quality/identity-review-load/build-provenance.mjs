@@ -63,6 +63,8 @@ export const GUARD_FILES = Object.freeze([
   "vite.config.ts",
   "tsconfig.json",
   "tsconfig.node.json",
+  // vite.config.ts が import する module（起動時 JS の先読みの閉包。Vite が実行時に読む）。vite.config.ts と同じく sha256 を照合する。
+  "src/lib/startupJsPreload.ts",
 ]);
 /**
  * build の入力の source（root からの相対 path）。renderer は Vite が source から配る（build 物ではない）が、測定が

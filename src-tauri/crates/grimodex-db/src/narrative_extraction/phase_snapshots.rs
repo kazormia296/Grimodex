@@ -356,9 +356,14 @@ pub(crate) fn reapply_phase_create_snapshot(
     let summary = snapshot.get("summaryOverride").and_then(Value::as_str);
     let content = snapshot.get("contentOverride").and_then(Value::as_str);
     let context_mode = snapshot.get("contextModeOverride").and_then(Value::as_str);
-    let replay_version = phase_snapshot_version(snapshot)?
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("phase version overflow during redo"))?;
+    let previous_version = phase_snapshot_version(snapshot)?;
+    let replay_version = crate::restore_version::RestoreTable::Phases.recreate(
+        conn,
+        project_id,
+        phase_id,
+        None,
+        previous_version,
+    )?;
 
     conn.execute(
         "INSERT INTO codex_entry_phases
@@ -594,6 +599,17 @@ mod tests {
                 "codex entry 'entry-3' not found in project 'proj-1'"
             );
             Ok(())
+        })
+    }
+
+    #[test]
+    fn recreate_phase_uses_the_entry_project_and_returns_the_written_version() -> anyhow::Result<()> {
+        with_phases(|conn| {
+            let snapshot = json!({"id":"phase-new", "entryId":"entry-1", "version":0});
+            let written = reapply_phase_create_snapshot(conn, "proj-1", &snapshot, "t")?;
+            assert_eq!(written, 4);
+            assert_eq!(collect_phase_snapshot(conn, "phase-new")?["version"], written);
+            undo_created_phase(conn, "proj-1", "phase-new", written)
         })
     }
 

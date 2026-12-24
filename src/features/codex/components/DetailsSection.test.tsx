@@ -108,6 +108,8 @@ const { mockUpsertOverride, mockDeleteOverride, phaseStoreState } = vi.hoisted(
 );
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: Object.assign(
     vi.fn((sel: (s: unknown) => unknown) =>
       sel({

@@ -194,16 +194,33 @@ export async function readAgentApprovalEventPreview(
     hooks?.assertLive?.();
   }
 
-  if (!isRecord(preview) || preview.status !== "preview") return;
+  if (!isRecord(preview)) return;
+  if (toolName === "update_event" && preview.status === "no-change") {
+    return { refLabels: new Map(), updateRefusal: "event_no_change" };
+  }
+  if (preview.status !== "preview") return;
+  if (
+    toolName === "update_event" &&
+    preview.classification === "locked" &&
+    preview.eventVersion === event?.version
+  ) {
+    return { refLabels: new Map(), updateRefusal: "event_field_locked" };
+  }
+  const canRequestApproval =
+    toolName === "update_event" &&
+    preview.classification === "needs-approval" &&
+    Object.hasOwn(preview, "updateApprovalEnabled") &&
+    preview.updateApprovalEnabled === true;
   if (
     toolName !== "create_event" &&
-    (preview.classification !== "allow" ||
-      preview.eventVersion !== event?.version)
+    (preview.eventVersion !== event?.version ||
+      (preview.classification !== "allow" && !canRequestApproval))
   )
     return;
+  const { updateApprovalEnabled: _enabled, ...eventPreview } = preview;
   if (toolName === "set_event_participants") {
     if (!Array.isArray(preview.before) || !Array.isArray(preview.after)) return;
-    return { eventPreview: preview, refLabels: new Map() };
+    return { eventPreview, refLabels: new Map() };
   }
   const planned = preview.plannedState;
   if (!isRecord(planned) || !Array.isArray(planned.fields)) return;
@@ -234,7 +251,7 @@ export async function readAgentApprovalEventPreview(
   ]);
   hooks?.assertLive?.();
   return {
-    eventPreview: preview,
+    eventPreview,
     refLabels: new Map([...codexLabels, ...sceneLabels]),
   };
 }

@@ -52,7 +52,10 @@ vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
 vi.mock("../contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
-vi.mock("@/features/tree/api", () => ({ loadSceneContent: vi.fn() }));
+vi.mock("@/features/tree/api", () => ({
+  loadSceneContent: vi.fn(),
+  updateNode: vi.fn(),
+}));
 vi.mock("@/features/agent-writes/codex", () => ({
   agentCreateCodexEntry: vi.fn(),
   agentUpdateCodexEntry: h.update,
@@ -577,6 +580,59 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
       createdAt: now,
       updatedAt: now,
     });
+    it("移動の確定前は保存済みの場面順で公開を判定する", async () => {
+      const { useTreeStore } = await vi.importActual<
+        typeof import("@/features/tree/treeStore")
+      >("@/features/tree/treeStore");
+      const { updateNode } = await import("@/features/tree/api");
+      publishCurrentProjectId("proj-A");
+      const nodes = [node("scene-1", "a0"), node("scene-2", "a1")];
+      useTreeStore.setState({
+        nodes,
+        projectId: "proj-A",
+        activeSceneId: "scene-1",
+      });
+      usePhaseStore.getState().recomputeSceneOrder(nodes);
+      h.activeSceneId = "scene-1";
+      h.entries = [HIDDEN];
+      h.phases = [
+        {
+          id: "reveal",
+          entryId: HIDDEN.id,
+          anchorNodeId: "scene-2",
+          contextModeOverride: "mentioned",
+          summaryOverride: "公開後の要約",
+        },
+      ];
+      let reject!: () => void;
+      vi.mocked(updateNode).mockImplementationOnce(
+        () =>
+          new Promise((_, fail) => {
+            reject = () => fail(new Error("refused"));
+          }),
+      );
+      const move = useTreeStore.getState().moveNode("scene-2", null, null);
+      try {
+        await vi.waitFor(() => expect(updateNode).toHaveBeenCalled());
+        const read = await executeTool("list_codex_by_type", "c", {
+          type: "character",
+        });
+        expect(read.error).toBeUndefined();
+        expect(ids(read.content)).not.toContain(HIDDEN.id);
+      } finally {
+        reject();
+        await move;
+      }
+      vi.mocked(updateNode).mockResolvedValueOnce({
+        updatedAt: now,
+      } as NonNullable<Awaited<ReturnType<typeof updateNode>>>);
+      await useTreeStore.getState().moveNode("scene-2", null, null);
+      const committed = await executeTool("list_codex_by_type", "c", {
+        type: "character",
+      });
+      expect(ids(committed.content)).toContain(HIDDEN.id);
+    });
+
     const phase = (entryId: string, over: Record<string, unknown>) => ({
       id: `ph-${entryId}`,
       entryId,
@@ -724,7 +780,11 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
                 grant.chatMessageId,
                 {
                   baseVersion: target.version,
-                  writeOpts: { ...ids, agentAuthorityCapability: capability },
+                  writeOpts: {
+                    ...ids,
+                    agentAuthorityCapability: capability,
+                    sceneId: currentSceneId,
+                  },
                 },
                 includeSourceBasis,
               );

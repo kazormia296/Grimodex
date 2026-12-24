@@ -8,6 +8,7 @@
  */
 
 import { db } from "@/db/client";
+import { summaryForAi } from "@/../electron/shared/summaryReadSafety";
 import {
   summaryPlain,
   summaryPlainOrNull,
@@ -30,6 +31,8 @@ import type { SqliteSourceRevisionGuard } from "@/features/post-effect/types";
 
 export interface CodexSnapshotResult {
   snapshot: CodexSnapshot;
+  summaryUnreadable: boolean;
+  unreadablePhaseSummaryIds: ReadonlySet<string>;
   projectId: string;
   entryType: string;
   entryName: string;
@@ -244,8 +247,13 @@ export async function buildCodexSnapshot(
       details: CodexSnapshotDetail[];
     }
   >();
+  // 平文化で空になり snapshot.phases に残らない段階も、旧値の送信判定に使う。
+  const unreadablePhaseSummaryIds = new Set<string>();
   for (const row of rows) {
     if (row.kind === "phase" && row.phaseId !== null) {
+      if (summaryForAi(row.phaseSummary).unreadable) {
+        unreadablePhaseSummaryIds.add(row.phaseId);
+      }
       phaseRows.set(row.phaseId, {
         label: row.phaseLabel ?? "",
         summary: row.phaseSummary,
@@ -319,6 +327,8 @@ export async function buildCodexSnapshot(
 
   return {
     snapshot,
+    summaryUnreadable: summaryForAi(entry.summary).unreadable,
+    unreadablePhaseSummaryIds,
     projectId: entry.projectId,
     entryType: entry.entryType,
     entryName: entry.entryName,

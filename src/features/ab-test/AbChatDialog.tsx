@@ -10,12 +10,16 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { useAiSettingsStore } from "@/features/chat/store";
+import {
+  codexSettingsStamp,
+  shouldBlockCodexSend,
+} from "@/features/codex/context/codexExclusionCheck";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { AiProvider } from "@/features/chat/types";
 import { AbConfigForm } from "./AbConfigForm";
 import { AbComparePanel, type AbCompareColumnView } from "./AbComparePanel";
 import { currentAbSettingsAuthority, useAbComparison } from "./useAbComparison";
-import { createChatAbDispatcher } from "./abDispatchers";
+import { createChatAbDispatcher, type ChatAbGuard } from "./abDispatchers";
 import {
   createBaselineSlot,
   createVariantSlot,
@@ -83,8 +87,11 @@ export function AbChatDialog({
     }),
   ]);
 
+  const guardRef = useRef<ChatAbGuard | null>(null);
+  // 基底プロンプトを組んだ時の AI 露出の設定（mount の時点で読む）。止めた時の文の選び方にだけ使う。
+  const [mountStamp] = useState(() => codexSettingsStamp());
   const dispatch = useMemo(
-    () => createChatAbDispatcher(projectId),
+    () => createChatAbDispatcher(projectId, guardRef),
     [projectId],
   );
   const { state, run, adopt, reset, invalidate } = useAbComparison({
@@ -161,6 +168,24 @@ export function AbChatDialog({
     pendingRun.current = token;
     setPending(true);
     try {
+      const stamp = codexSettingsStamp();
+      const canSend = () => !shouldBlockCodexSend(stamp, codexSettingsStamp());
+      // 公開の設定が mount の時から変わったか。止める条件は変えず、文の選び方だけに使う。
+      // mount 時に保留だった設定は比べる基準が無いので、後で確定しても変化とは数えない。
+      const mountChanged = () =>
+        mountStamp !== null && codexSettingsStamp() !== mountStamp;
+      guardRef.current = {
+        canSend,
+        recheck: async () => {
+          const rebuilt = await rebuildPrompt().catch(() => undefined);
+          if (!canSend()) return "visibility";
+          if (rebuilt === basePrompt) return "ok";
+          // 組み直せて文が違う時だけ、設定の変化を照合の停止として数える。
+          return rebuilt !== undefined && mountChanged()
+            ? "visibility"
+            : "changed";
+        },
+      };
       const settingsAuthority = currentAbSettingsAuthority();
       // 既定の提供元は、照合に使う押下の時の設定と同じ読みから取る (描画時の値は使わない)。
       const defaultProviderAtPress =
@@ -177,7 +202,17 @@ export function AbChatDialog({
         !isConversationCurrent() ||
         currentAbSettingsAuthority() !== settingsAuthority
       ) {
-        toast.error(t("abTest.buildPromptFailed"));
+        // 押下の時の公開の設定が外れた時、または組み直せた文が mount の時から設定の変化で違う時だけ照合の停止。
+        const visibility =
+          !canSend() ||
+          (prompt !== undefined && prompt !== basePrompt && mountChanged());
+        toast.error(
+          t(
+            visibility
+              ? "aiVisibility.unconfirmed"
+              : "abTest.buildPromptFailed",
+          ),
+        );
         return;
       }
       const result = await run(
@@ -187,10 +222,18 @@ export function AbChatDialog({
           config: normalizeAbConfig(s.config, true, defaultProviderAtPress),
         })),
         settingsAuthority,
-        () => pendingRun.current === token && isConversationCurrent(),
+        () =>
+          pendingRun.current === token && isConversationCurrent() && canSend(),
       );
+      // 送る途中で押下の時の公開の設定が外れた時だけ照合の停止。会話や文の変化は従来の文。
       if (result === "mismatch" && pendingRun.current === token) {
-        toast.error(t("abTest.buildPromptFailed"));
+        toast.error(
+          t(
+            !canSend()
+              ? "aiVisibility.unconfirmed"
+              : "abTest.buildPromptFailed",
+          ),
+        );
       }
     } finally {
       if (pendingRun.current === token) clearPendingRun();

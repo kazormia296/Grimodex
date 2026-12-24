@@ -51,6 +51,17 @@ vi.mock("@/features/timelapse/recorder", () => ({
     release: vi.fn(),
   })),
 }));
+vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: async (_projectId: string, id: string) =>
+    mocks.codexEntries.find((entry) => entry.id === id),
+}));
+vi.mock("@/features/snippets/api", () => ({
+  getSnippet: async (_projectId: string, id: string) =>
+    mocks.snippetEntries.find((entry) => entry.id === id),
+}));
+vi.mock("@/features/chat/agent/codexEntryReadContext", () => ({
+  canResolveCodexEntry: async () => true,
+}));
 vi.mock("@/features/codex/codexStore", () => ({
   useCodexStore: {
     getState: () => ({
@@ -70,6 +81,7 @@ vi.mock("@/features/snippets/snippetStore", () => ({
 vi.mock("@/store/globalHistoryStore", () => ({
   useGlobalHistoryStore: {
     getState: () => ({ isReplaying: true, push: vi.fn() }),
+    subscribe: () => () => undefined,
   },
 }));
 vi.mock("@/features/codex/version", () => ({

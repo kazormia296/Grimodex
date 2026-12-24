@@ -1,9 +1,9 @@
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::read::require_task_and_plan;
 use super::write::{
-    finish_task, immediate, is_finished, raise_expects_write, require_active, require_plan_chat,
-    validate_id,
+    finish_task, immediate, is_finished, raise_expects_write, reopen_task, require_active,
+    require_plan_chat, validate_id,
 };
 use super::{
     evidence_from_links, is_valid_effect_outcome, transition, DoneBy, LinkKind, LinkOutcome,
@@ -144,8 +144,83 @@ pub fn main_complete_applied_proposal(
     })
 }
 
+/// 本文保存・取り消し・破棄の取引内でのみ呼ぶ。手順の正本は保護された link。
+pub(crate) fn record_prose_outcome_in_tx(
+    tx: &Connection,
+    project_id: &str,
+    staging_id: &str,
+    outcome: LinkOutcome,
+) -> Result<()> {
+    use LinkOutcome::{
+        Applied, Failed, Pending, PendingApproval, Proposed, Rejected, Reverted, Unknown,
+    };
+    let (task_id, stored) = {
+        let mut query = tx.prepare(
+            "SELECT task_id, outcome FROM session_work_task_links
+             WHERE kind = 'tool_call' AND ref_id = ?1 AND effect = 'stage' LIMIT 2",
+        )?;
+        let mut rows = query.query([staging_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(());
+        };
+        let task_id: String = row.get(0)?;
+        let stored = row.get::<_, Option<String>>(1)?;
+        if rows.next()?.is_some() {
+            return Err(SessionWorkError::Conflict);
+        }
+        let stored = stored
+            .as_deref()
+            .map(|value| LinkOutcome::parse(value).ok_or(SessionWorkError::Conflict))
+            .transpose()?;
+        (task_id, stored)
+    };
+    let (task, plan) = require_task_and_plan(tx, project_id, &task_id)?;
+    match (stored, outcome) {
+        // 旧 accept は本文の反映を link に記録しない。
+        (Some(Proposed), Reverted) => return Ok(()),
+        // 結び付けの pending のまま反映が走った時（settle(proposed) より先の自動反映）も、
+        // 反映は本文の保存と同じ取引で記録する。staging の実在は accept_prose_stage_in_tx が見る。
+        // 取り消しの後で同じ提案が proposed の状態に再び反映された時も、staging が proposed の時だけ許す。
+        (Some(Pending | Proposed | Reverted), Applied) | (Some(Applied), Reverted) => {}
+        (
+            None
+            | Some(Pending | PendingApproval | Proposed | Unknown | Failed | Reverted | Rejected),
+            Rejected,
+        ) => {}
+        _ => return Err(SessionWorkError::Conflict),
+    }
+    // 破棄では解決済みの link に触れず、取り消しは新しい反映まで未解決のままにする。
+    if outcome == Rejected && matches!(stored, Some(Reverted | Rejected)) {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE session_work_task_links SET outcome = ?1, updated_at = datetime('now')
+         WHERE task_id = ?2 AND kind = 'tool_call' AND ref_id = ?3 AND effect = 'stage'",
+        params![outcome.as_str(), task_id, staging_id],
+    )?;
+    if outcome == Applied {
+        tx.execute(
+            "UPDATE session_work_task_links SET outcome = 'rejected', updated_at = datetime('now')
+             WHERE task_id = ?1 AND kind = 'tool_call' AND effect = 'stage' AND outcome = 'reverted'",
+            [&task_id],
+        )?;
+    }
+    if outcome != Reverted {
+        return complete_review_if_eligible(tx, &task, &plan);
+    }
+    if task.status == WorkTaskStatus::Done && task.done_by == Some(DoneBy::Main) {
+        let reason = Some("提案の反映が取り消された");
+        if plan.status == PlanStatus::Closed {
+            reopen_task(tx, &task, &plan, WorkTaskStatus::Review, reason)?;
+        } else {
+            finish_task(tx, &task, &plan, WorkTaskStatus::Review, reason, None)?;
+        }
+    }
+    Ok(())
+}
+
 fn complete_review_if_eligible(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     task: &SessionTask,
     plan: &SessionPlan,
 ) -> Result<()> {
@@ -197,7 +272,7 @@ fn update_outcome(
     }
     if matches!(
         stored.and_then(LinkOutcome::parse),
-        Some(Confirmed | Rejected | Failed | Applied)
+        Some(Confirmed | Rejected | Failed | Applied | LinkOutcome::Reverted)
     ) {
         if matches!(outcome, Some(Pending | PendingApproval | Proposed)) {
             return Ok(false);
@@ -233,10 +308,7 @@ impl CompletionEvidence {
     }
 }
 
-pub(super) fn completion_evidence(
-    tx: &Transaction<'_>,
-    task_id: &str,
-) -> Result<CompletionEvidence> {
+pub(super) fn completion_evidence(tx: &Connection, task_id: &str) -> Result<CompletionEvidence> {
     let mut stmt = tx.prepare(&format!(
         "SELECT effect, outcome FROM session_work_task_links
          WHERE task_id = ?1 AND {COMPLETION_LINK} ORDER BY ref_id LIMIT ?2"

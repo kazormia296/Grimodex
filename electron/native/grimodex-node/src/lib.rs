@@ -1192,7 +1192,7 @@ mod narrative_freshness_restore_lock_tests {
         grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::arm(
             authority.db(),
             |db| {
-                db.with_conn(|conn| {
+                let written = db.with_conn(|conn| {
                     conn.execute(
                         "UPDATE tree_nodes SET version = version + 1
                           WHERE id = ?1 AND project_id = ?2",
@@ -1236,10 +1236,33 @@ mod narrative_freshness_restore_lock_tests {
                         ],
                     )?;
                     Ok(())
-                })
-                .expect("foreground write with a Feed event racing the publication");
+                });
+                if let Err(error) = written {
+                    // Not a panic: a panic inside the cycle poisons its serializer.
+                    // The test's outcome assertion reports the write that is missing.
+                    eprintln!("foreground write with a Feed event failed: {error:#}");
+                }
             },
         )
+    }
+
+    /// The race seed with its only Feed event acknowledged: the Feed head is 1,
+    /// the cursor has acknowledged 1, and no Freshness Run exists in the current
+    /// Epoch, so the next cycle reserves a zero-width idle checkpoint at 1.
+    fn seed_idle_freshness_publish_race_fixture(database: &Database) {
+        seed_freshness_publish_race_fixture(database);
+        database
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO narrative_change_cursors
+                        (project_id, consumer_id, acknowledged_through_sequence, updated_at)
+                     VALUES (?1, 'narrative-incremental-freshness/v1', 1,
+                             '2026-08-19T00:00:11.000Z')",
+                    [RACE_PROJECT_ID],
+                )?;
+                Ok(())
+            })
+            .expect("acknowledged race fixture for an idle checkpoint");
     }
 
     fn race_cursor_and_attempt(
@@ -1272,6 +1295,18 @@ mod narrative_freshness_restore_lock_tests {
         Arc<AppState>,
         PinnedWorkspaceDb,
     ) {
+        freshness_publish_race_workspace_with_seed(label, seed_freshness_publish_race_fixture)
+    }
+
+    fn freshness_publish_race_workspace_with_seed(
+        label: &str,
+        seed: fn(&Database),
+    ) -> (
+        TestRoot,
+        std::path::PathBuf,
+        Arc<AppState>,
+        PinnedWorkspaceDb,
+    ) {
         let root = std::env::temp_dir().join(format!(
             "grimodex-node-freshness-{label}-{}-{}",
             std::process::id(),
@@ -1283,7 +1318,7 @@ mod narrative_freshness_restore_lock_tests {
         std::fs::create_dir_all(&workspace_path).expect("workspace directory");
         let database = Database::new(&workspace_path.join("grimodex.db")).expect("database");
         database.migrate().expect("database migration");
-        seed_freshness_publish_race_fixture(&database);
+        seed(&database);
         let authority = WorkspaceAuthority::from_database_for_test(database, workspace_path)
             .expect("workspace authority");
         let state = Arc::new(
@@ -1292,6 +1327,95 @@ mod narrative_freshness_restore_lock_tests {
         );
         install_test_workspace(&state, Arc::clone(&authority));
         (cleanup, root, state, authority)
+    }
+
+    fn seed_temporal_inputs(db: &Database) {
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version)
+                   VALUES ('s', 'default-project', 'scene', 'Scene', 'a0', 1);
+                 INSERT INTO events (id, project_id, version) VALUES ('e', 'default-project', 2);
+                 INSERT INTO scene_events (scene_id, event_id) VALUES ('s', 'e');
+                 INSERT INTO project_calendar (project_id, days_per_year) VALUES ('default-project', 360);",
+            )?;
+            Ok(())
+        }).expect("seed temporal inputs");
+    }
+
+    async fn temporal_inputs(backend: &Backend, path: &std::path::Path) -> serde_json::Value {
+        let request =
+            serde_json::json!({"expectedWorkspacePath": path, "projectId": "default-project"});
+        let wire = backend
+            .chronicle_temporal_inputs_read(request, None)
+            .await
+            .expect("read inputs");
+        let value: serde_json::Value = serde_json::from_str(&wire).expect("inputs JSON");
+        assert_eq!(value["projectId"], "default-project");
+        assert_eq!(value["scenes"][0]["sceneId"], "s");
+        assert_eq!(value["events"][0]["eventId"], "e");
+        assert_eq!(
+            value["events"][0]["linkedSceneIds"],
+            serde_json::json!(["s"])
+        );
+        serde_json::json!([
+            value["scenes"][0]["version"],
+            value["events"][0]["version"],
+            value["calendar"]["daysPerYear"]
+        ])
+    }
+
+    #[tokio::test]
+    async fn temporal_inputs_share_one_read_transaction() {
+        let (_cleanup, _, state, authority) =
+            freshness_publish_race_workspace_with_seed("snapshot", seed_temporal_inputs);
+        let backend = Backend { state };
+        let file = authority.path().join("grimodex.db");
+        let _race = authority.db().with_conn(|conn| {
+            Ok(narrative_extraction::temporal_read_race_for_test::arm(
+                conn.path().expect("database path"), move || {
+                    Database::new(&file).expect("writer").with_conn(|writer| {
+                        writer.execute_batch(
+                            "BEGIN;
+                             UPDATE tree_nodes SET version = 11 WHERE id = 's';
+                             UPDATE events SET version = 12 WHERE id = 'e';
+                             UPDATE project_calendar SET days_per_year = 365 WHERE project_id = 'default-project';
+                             COMMIT;",
+                        )?;
+                        Ok(())
+                    }).expect("commit during read");
+                },
+            ))
+        }).expect("arm read hook");
+        assert_eq!(
+            temporal_inputs(&backend, authority.path()).await,
+            serde_json::json!([1, 2, 360])
+        );
+        assert_eq!(
+            temporal_inputs(&backend, authority.path()).await,
+            serde_json::json!([11, 12, 365])
+        );
+    }
+
+    #[tokio::test]
+    async fn temporal_inputs_use_the_admitted_workspace_during_open() {
+        let (_cleanup, _, state, authority) =
+            freshness_publish_race_workspace_with_seed("transition", seed_temporal_inputs);
+        let _race = temporal_admission_race::arm(&state, |state| {
+            state
+                .ws
+                .lifecycle_core()
+                .begin_transition(grimodex_db::AdmissionKind::Open)
+                .expect("begin opening workspace")
+        });
+        let backend = Backend { state };
+        assert_eq!(
+            temporal_inputs(&backend, authority.path()).await,
+            serde_json::json!([1, 2, 360])
+        );
+        assert!(matches!(
+            active_workspace_snapshot(&backend.state.ws),
+            Err(AppError::WorkspaceSwitching)
+        ));
     }
 
     #[tokio::test]
@@ -1354,6 +1478,86 @@ mod narrative_freshness_restore_lock_tests {
             race_cursor_and_attempt(&authority),
             (1, None, None),
             "the next cycle publishes the requeued range"
+        );
+
+        drop(authority);
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(backend);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
+    #[tokio::test]
+    async fn idle_checkpoint_feed_advance_race_keeps_the_workspace_ready() {
+        let (cleanup, root, state, authority) = freshness_publish_race_workspace_with_seed(
+            "idle-publish-race",
+            seed_idle_freshness_publish_race_fixture,
+        );
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+
+        // The checkpoint is zero-width at the Feed head, so the Feed write lands
+        // between its reservation and its publication.
+        let _race = arm_freshness_publish_race_with_feed_write(&authority);
+        let result = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("a publish race on an idle checkpoint is not a scheduler failure")
+            .expect("a requeued cycle reports its backlog");
+        let result: serde_json::Value = serde_json::from_str(&result).expect("result JSON");
+        assert_eq!(result["requeued"], true, "{result}");
+        assert_eq!(
+            result["hasMore"], true,
+            "the scheduler retries soon: {result}"
+        );
+        assert_eq!(result["projectId"], RACE_PROJECT_ID);
+        assert!(
+            result.get("reason").is_none(),
+            "no recovery transfer: {result}"
+        );
+        assert!(
+            result.get("descriptorId").is_none(),
+            "no recovery descriptor is recorded: {result}"
+        );
+        assert!(
+            matches!(
+                state
+                    .workspace_lifecycle
+                    .lifecycle_snapshot()
+                    .expect("lifecycle")
+                    .state,
+                LifecycleState::Ready(_)
+            ),
+            "the workspace stays Ready"
+        );
+        let snapshot = active_workspace_snapshot(&state.ws)
+            .expect("ordinary DB access is never WORKSPACE_SWITCHING after a publish race");
+        assert_eq!(snapshot.authority.identity(), authority.identity());
+        drop(snapshot);
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (
+                1,
+                Some("NEX_INCREMENTAL_FRESHNESS_RETRYABLE".to_owned()),
+                Some("retryable".to_owned()),
+            ),
+            "the requeue is durable and the cursor stays at the checkpoint"
+        );
+
+        let next = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("the next cycle")
+            .expect("the next cycle result");
+        let next: serde_json::Value = serde_json::from_str(&next).expect("next JSON");
+        assert_eq!(next["throughSequenceInclusive"], 2, "{next}");
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (2, None, None),
+            "the next cycle publishes the Feed range that moved"
         );
 
         drop(authority);
@@ -6385,6 +6589,47 @@ fn reauthorize_profile_egress_workspace(
         .reauthorize_dispatch(dispatch, identity, Some(&workspace_id))
 }
 
+#[cfg(test)]
+mod temporal_admission_race {
+    use super::AppState;
+    use grimodex_db::{AdmissionOutcome, AdmissionTicket};
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    type Hook = Box<dyn FnOnce(&AppState) -> AdmissionOutcome + Send>;
+    static HOOKS: Mutex<BTreeMap<usize, Hook>> = Mutex::new(BTreeMap::new());
+
+    fn hooks() -> MutexGuard<'static, BTreeMap<usize, Hook>> {
+        HOOKS.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    #[must_use]
+    pub(super) struct Armed(usize);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            hooks().remove(&self.0);
+        }
+    }
+
+    pub(super) fn arm(
+        state: &AppState,
+        hook: impl FnOnce(&AppState) -> AdmissionOutcome + Send + 'static,
+    ) -> Armed {
+        let key = state as *const AppState as usize;
+        hooks().insert(key, Box::new(hook));
+        Armed(key)
+    }
+
+    pub(super) fn fire(state: &AppState) -> Option<AdmissionTicket> {
+        let hook = hooks().remove(&(state as *const AppState as usize))?;
+        match hook(state) {
+            AdmissionOutcome::Admitted(ticket) => Some(ticket),
+            AdmissionOutcome::NotAdmitted { reason, .. } => panic!("open refused: {reason:?}"),
+        }
+    }
+}
+
 /// Start-time admission of a `nir1-publication` / Scope entry from inside a
 /// blocking section (K3/2). See `publication_guard`.
 fn admit_publication_entry(
@@ -11255,6 +11500,19 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn author_declaration_summary(&self, project_id: String) -> Result<String> {
+        use grimodex_db::narrative_extraction::author_declaration_summary::{summary, READ_FAILED};
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(&summary(db, &project_id)?)?)
+            })
+        })
+        .await
+        .map_err(|_| Error::from_reason(READ_FAILED))
+    }
+
+    #[napi]
     pub async fn event_set_participants(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
@@ -14189,6 +14447,40 @@ impl Backend {
         .await
     }
 
+    #[napi]
+    pub async fn chronicle_temporal_inputs_read(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let workspace_result = active_workspace_snapshot(&state.ws);
+            publication_guard::PublicationGuard::admit_on(
+                &state,
+                caller_identity,
+                workspace_result.as_ref().ok(),
+            )?;
+            #[cfg(test)]
+            let _transition = temporal_admission_race::fire(&state);
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = workspace_result?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_chronicle_temporal_inputs(conn, &request.project_id)
+            })?;
+            Ok(serde_json::to_string(&response).map_err(anyhow::Error::from)?)
+        })
+        .await
+    }
+
     /// Read the Native-owned A1 scene Scope binding and registry from the
     /// workspace selected at IPC arrival. The renderer supplies identity only;
     /// the active workspace path remains the Native authority check.
@@ -14601,6 +14893,7 @@ impl Backend {
             };
             let spec = *request.validate()?;
             let (normalized_query, _, _) = request.normalized_query();
+            use grimodex_semantic::audit::SemanticFailureKind;
             let appender: Arc<dyn grimodex_semantic::audit::SemanticAuditAppender> =
                 pinned_database.clone();
             let mut audit = grimodex_semantic::audit::SemanticAuditSession::start(
@@ -14649,7 +14942,10 @@ impl Backend {
                     lane_entered = true;
                     let prepared = match runtime.prepare_score(&request) {
                         Ok(prepared) => prepared,
-                        Err(error) => return audit.fail_preparation(error),
+                        Err(error) => {
+                            return audit
+                                .fail_preparation(SemanticFailureKind::ArtifactPreparation, error);
+                        }
                     };
                     let model_identity = prepared.model_identity();
                     let effective_model = serde_json::json!({
@@ -14670,7 +14966,8 @@ impl Backend {
                     if let Err(error) =
                         audit.record_effective_model_before_inference(effective_model)
                     {
-                        return audit.fail_preparation(error);
+                        return audit
+                            .fail_preparation(SemanticFailureKind::EffectiveReceiptRecord, error);
                     }
                     audit.dispatch_and_run(
                         || runtime.score_prepared(request, prepared),
@@ -14686,7 +14983,9 @@ impl Backend {
                 });
             let result = match lane_result {
                 Ok(result) => result,
-                Err(error) if !lane_entered => return audit.fail_preparation(error),
+                Err(error) if !lane_entered => {
+                    return audit.fail_preparation(SemanticFailureKind::LaneUnavailable, error);
+                }
                 Err(error) => return Err(error),
             };
             Ok(serde_json::to_string(&result)?)
@@ -15709,6 +16008,49 @@ impl Backend {
             payload,
             grimodex_db::snippet_writes::delete,
         )
+        .await
+    }
+
+    /// main 専用。NAPI_COMMANDS に載せない。
+    #[napi]
+    pub async fn session_work_main(&self, payload: serde_json::Value) -> Result<String> {
+        use grimodex_db::session_work::{session_work_main, SessionWorkError};
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _operation = state.begin_workspace_operation().map_err(AppError::Anyhow)?;
+            let mut payload = payload;
+            convert::normalize_integer_numbers(&mut payload);
+            with_db_state(&state.ws, |db| {
+                let response = session_work_main(db, payload).map_err(|error| match error {
+                    SessionWorkError::Database(_) => anyhow::anyhow!("database"),
+                    SessionWorkError::VersionConflict { .. } => anyhow::anyhow!("version-conflict"),
+                    other => anyhow::anyhow!(other.to_string()),
+                })?;
+                Ok(response.to_string())
+            })
+        })
+        .await
+    }
+
+    /// main 専用。NAPI_COMMANDS に載せない。
+    #[napi]
+    pub async fn agent_event_delete_check_main(&self, payload: serde_json::Value) -> Result<String> {
+        use grimodex_db::agent_writes::event_delete_check::agent_event_delete_check_impl;
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let project_id = payload.get("projectId").and_then(serde_json::Value::as_str);
+            let event_id = payload.get("eventId").and_then(serde_json::Value::as_str);
+            let verdict = match (project_id, event_id) {
+                (Some(project_id), Some(event_id)) => with_db_state(&state.ws, |db| {
+                    Ok(agent_event_delete_check_impl(db, project_id, event_id))
+                })
+                .unwrap_or("refused"),
+                _ => "refused",
+            };
+            Ok(verdict.to_string())
+        })
         .await
     }
 
@@ -19554,6 +19896,29 @@ mod semantic_reranker_lane_tests {
         );
     }
 
+    fn assert_reranker_failure(
+        failed: &grimodex_db::ai_audit::AiAuditEvent,
+        dir: &std::path::Path,
+        code: &str,
+        message: &str,
+    ) {
+        assert_eq!(failed.event_type, "execution.failed");
+        let text = serde_json::to_string(failed).expect("serialize row");
+        assert!(!text.contains(dir.file_name().expect("dir").to_str().expect("name")));
+        assert!(!text.contains("originalByteLength"));
+        assert!(!text.contains("originalSha256"));
+        assert_eq!(failed.payload["captureState"], "partial");
+        assert_eq!(
+            failed.payload["limitations"],
+            serde_json::json!(["error-detail-not-retained"])
+        );
+        assert_eq!(failed.payload["redactions"], serde_json::json!([]));
+        assert_eq!(
+            failed.payload["error"],
+            serde_json::json!({ "code": code, "message": message })
+        );
+    }
+
     #[tokio::test]
     async fn pinned_project_db_records_exact_reranker_input_before_model_load_failure() {
         let dir = std::env::temp_dir().join(format!(
@@ -19673,7 +20038,12 @@ mod semantic_reranker_lane_tests {
             "not-retained"
         );
         let failed = &snapshot.events[3];
-        assert_eq!(failed.payload["captureState"], "complete");
+        assert_reranker_failure(
+            failed,
+            &dir,
+            "artifact-preparation-failed",
+            "local inference artifacts could not be prepared before inference; error details are not retained in the audit",
+        );
         assert_eq!(
             failed.payload["phase"],
             "local-inference-artifact-preparation"
@@ -19681,6 +20051,223 @@ mod semantic_reranker_lane_tests {
         assert_eq!(failed.payload["modelDispatched"], false);
         assert_eq!(failed.payload["onnxSessionRunObserved"], false);
 
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pinned_project_db_records_reranker_manifest_failure_with_fixed_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-node-reranker-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        let workspace_path = dir.join("workspace");
+        std::fs::create_dir_all(&workspace_path).expect("workspace dir");
+        let expected_workspace_path = workspace_path.to_string_lossy().into_owned();
+        let database = Arc::new(
+            grimodex_db::Database::new(&workspace_path.join("grimodex.db"))
+                .expect("open audit database"),
+        );
+        database.migrate().expect("migrate audit database");
+        database
+            .with_conn(|connection| {
+                connection.execute(
+                    "INSERT INTO projects (id, title, language) VALUES (?1, 'Audit', 'ja')",
+                    ["project-a"],
+                )?;
+                Ok(())
+            })
+            .expect("seed project");
+
+        let resources = dir.join("missing-semantic-resources");
+        let resources_root = resources.to_string_lossy().into_owned();
+        let state = AppState::new_with_reranker_root(
+            &dir.to_string_lossy(),
+            &resources.to_string_lossy(),
+            Some(resources_root.as_str()),
+        )
+        .expect("app state");
+        let database = Arc::into_inner(database).expect("database Arc must be unique");
+        let authority =
+            grimodex_db::WorkspaceAuthority::from_database_for_test(database, workspace_path)
+                .expect("authority");
+        install_test_workspace(&state, authority);
+        let backend = Backend {
+            state: Arc::new(state),
+        };
+
+        let error = backend
+            .semantic_reranker_shadow_score(serde_json::json!({
+                "requestId": "request-a",
+                "expectedWorkspacePath": expected_workspace_path,
+                "projectId": "project-a",
+                "auditPathId": "semantic_reranker_shadow",
+                "language": "ja",
+                "userMessage": "exact user message",
+                "sceneTail": "exact scene tail",
+                "candidates": [{
+                    "candidateId": "scene-a:0:10",
+                    "text": "exact candidate text",
+                }],
+            }))
+            .await
+            .expect_err("missing manifest fails after audit");
+        assert!(error.to_string().contains("missing reranker manifest"));
+
+        let snapshot = {
+            let guard = backend.state.ws.inner.lock().expect("workspace lock");
+            let active = guard.as_ref().expect("workspace still open");
+            active
+                .db()
+                .read_ai_audit_snapshot("project-a", None, None, None)
+                .expect("read native reranker audit")
+        };
+        assert_eq!(
+            snapshot
+                .events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "execution.started",
+                "request.prepared",
+                "request.dispatched",
+                "execution.failed",
+            ]
+        );
+        let prepared = &snapshot.events[1];
+        assert_eq!(prepared.path_id, "semantic_reranker_shadow");
+        assert_eq!(
+            prepared.payload["input"]["userMessage"],
+            "exact user message"
+        );
+        assert_eq!(prepared.payload["input"]["sceneTail"], "exact scene tail");
+        assert_eq!(
+            prepared.payload["input"]["normalizedQuery"],
+            "exact user message\nexact scene tail"
+        );
+        assert_eq!(
+            prepared.payload["input"]["candidates"][0]["text"],
+            "exact candidate text"
+        );
+        assert_eq!(
+            prepared.payload["model"]["modelId"],
+            "hotchpotch/japanese-reranker-xsmall-v2"
+        );
+        assert_eq!(prepared.payload["captureState"], "partial");
+        assert_eq!(
+            prepared.payload["model"]["tokenizerIdentityStatus"],
+            "pending-effective-receipt"
+        );
+        assert_eq!(
+            prepared.payload["tokenizationCapture"]["realizedTokenIds"],
+            "not-retained"
+        );
+        assert_eq!(
+            prepared.payload["tokenizationCapture"]["specialTokenExpansion"],
+            "not-retained"
+        );
+        assert_eq!(
+            prepared.payload["tokenizationCapture"]["postTruncationTokenSequence"],
+            "not-retained"
+        );
+        let failed = &snapshot.events[3];
+        assert_reranker_failure(
+            failed,
+            &dir,
+            "artifact-preparation-failed",
+            "local inference artifacts could not be prepared before inference; error details are not retained in the audit",
+        );
+        assert_eq!(
+            failed.payload["phase"],
+            "local-inference-artifact-preparation"
+        );
+        assert_eq!(failed.payload["modelDispatched"], false);
+        assert_eq!(failed.payload["onnxSessionRunObserved"], false);
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn occupied_lane_audit_row_uses_lane_unavailable_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-node-reranker-lane-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let workspace_path = dir.join("workspace");
+        std::fs::create_dir_all(&workspace_path).expect("workspace dir");
+        let expected_workspace_path = workspace_path.to_string_lossy().into_owned();
+        let database = grimodex_db::Database::new(&workspace_path.join("grimodex.db"))
+            .expect("open audit database");
+        database.migrate().expect("migrate audit database");
+        database
+            .with_conn(|connection| {
+                connection.execute(
+                    "INSERT INTO projects (id, title, language) VALUES (?1, 'Audit', 'ja')",
+                    ["project-a"],
+                )?;
+                Ok(())
+            })
+            .expect("seed project");
+        let resources = dir.join("missing-semantic-resources");
+        let state =
+            AppState::new(&dir.to_string_lossy(), &resources.to_string_lossy()).expect("app state");
+        let authority =
+            grimodex_db::WorkspaceAuthority::from_database_for_test(database, workspace_path)
+                .expect("authority");
+        install_test_workspace(&state, authority);
+        let backend = Backend {
+            state: Arc::new(state),
+        };
+        let state = Arc::clone(&backend.state);
+        let (ready, held) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            let _guard = state.semantic_reranker.lock().expect("own lane");
+            ready.send(()).expect("signal ownership");
+            resume
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release");
+        });
+        held.recv_timeout(Duration::from_secs(5)).expect("occupied");
+        let result = backend
+            .semantic_reranker_shadow_score(serde_json::json!({
+                "requestId": "request-a",
+                "expectedWorkspacePath": expected_workspace_path,
+                "projectId": "project-a",
+                "auditPathId": "semantic_reranker_shadow",
+                "language": "ja",
+                "userMessage": "exact user message",
+                "sceneTail": "exact scene tail",
+                "candidates": [{
+                    "candidateId": "scene-a:0:10",
+                    "text": "exact candidate text",
+                }],
+            }))
+            .await;
+        release.send(()).expect("release lane");
+        owner.join().expect("lane owner");
+        let error = result.expect_err("busy");
+        assert!(error.to_string().contains("RERANKER_BUSY:"));
+        let snapshot = {
+            let guard = backend.state.ws.inner.lock().expect("workspace lock");
+            let active = guard.as_ref().expect("workspace still open");
+            active
+                .db()
+                .read_ai_audit_snapshot("project-a", None, None, None)
+                .expect("read native reranker audit")
+        };
+        assert_reranker_failure(
+            snapshot.events.last().expect("terminal"),
+            &dir,
+            "reranker-lane-unavailable",
+            "the semantic reranker lane was unavailable before inference; error details are not retained in the audit",
+        );
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -22422,6 +23009,53 @@ mod native_open_restore_only_tests {
         .expect("restore-only session");
         state.ws.safe_mode.enter(session).expect("enter Safe Mode");
         state
+    }
+
+    #[tokio::test]
+    async fn temporal_inputs_refuse_restore_only_before_and_after_restriction() {
+        let root = std::env::temp_dir().join(format!("grimodex-temporal-{}", Uuid::new_v4()));
+        let state = restore_only_state(&root, None);
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        let path = root.join("workspace").to_string_lossy().into_owned();
+        let request =
+            serde_json::json!({"expectedWorkspacePath": path, "projectId": "default-project"});
+        let error = backend
+            .chronicle_temporal_inputs_read(request.clone(), None)
+            .await
+            .expect_err("restore-only has no active workspace");
+        assert!(error.to_string().contains("WORKSPACE_SAFE_MODE"), "{error}");
+
+        let status = state
+            .profile_egress
+            .activate_first_restricted_publication(
+                &crate::main_grant::ConsumedProfileActivation::for_test(),
+                true,
+            )
+            .expect("restrict");
+        state
+            .profile_egress
+            .bind_recovery_workspace(Some(path.clone()));
+        let identity = serde_json::json!({
+            "profileId": status.profile_id, "callerEpoch": status.caller_epoch,
+            "callerId": "main", "senderId": 42, "workspaceId": path, "sessionId": "session"
+        })
+        .to_string();
+        backend
+            .register_profile_egress_caller(identity.clone())
+            .expect("register recovery caller");
+        let error = backend
+            .chronicle_temporal_inputs_read(request, Some(identity))
+            .await
+            .expect_err("recovery identity cannot read project data");
+        assert!(
+            error
+                .to_string()
+                .contains("no active workspace for the caller identity"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

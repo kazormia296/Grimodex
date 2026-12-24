@@ -3,7 +3,9 @@ import type { DocumentKey } from "../document/documentKey";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
+  isAiVisibilityUnconfirmed,
 } from "./inlineAiPhaseBody";
+import { copyInlineAiSourcesToPrompt } from "./inlineAiBodySources";
 import { sendInlineAiStream } from "./inlineAiStreamLoader";
 import { getPromptCatalog } from "@/prompts/index";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
@@ -53,6 +55,7 @@ export async function generateInlineAi(
     { role: "user", content: buildUserPrompt(command, context, lang) },
   ];
 
+  copyInlineAiSourcesToPrompt(context, messages[0]);
   if (documentKey) bindInlineAiPrompt(messages, documentKey);
 
   // 機能別モデル: inline ロールが設定されていればそれを使い、未設定なら
@@ -135,7 +138,8 @@ export async function generateInlineAi(
         onError: (message, cause) => {
           signal?.removeEventListener("abort", onAbort);
           rejectOnce(
-            cause instanceof InlineAiPhaseBodyBlockedError
+            cause instanceof InlineAiPhaseBodyBlockedError ||
+              isAiVisibilityUnconfirmed(cause)
               ? cause
               : new Error(message),
           );

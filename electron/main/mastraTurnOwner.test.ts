@@ -3,11 +3,44 @@ import { deferred, type Deferred } from "../test-fixtures/deferred.js";
 // runtime here is a stand-in that makes the adapter's calls in the adapter's
 // order (begin, dispatched, send, complete or fail) against Main's real audit
 // sink; the real Agent and the third bundle are in `mastra/agentRuntime.bundle.test.ts`.
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
+const writeCalls = vi.hoisted(() => ({ open: 0, start: 0 }));
+vi.mock("./agentWriteTicket.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./agentWriteTicket.js")>();
+  return {
+    ...actual,
+    createAgentWriteCounter: (
+      options: Parameters<typeof actual.createAgentWriteCounter>[0],
+    ) => {
+      const writes = actual.createAgentWriteCounter(options);
+      const { open } = writes;
+      writes.open = () => {
+        writeCalls.open++;
+        const ticket = open();
+        const { start } = ticket;
+        ticket.start = () => {
+          writeCalls.start++;
+          return start();
+        };
+        return ticket;
+      };
+      return writes;
+    },
+  };
+});
 const progressDeliveries = vi.hoisted(() => [] as unknown[][]);
 const questionDeliveries = vi.hoisted(() => [] as unknown[][]);
 const knownSenderIds = vi.hoisted(() => new Set<number>());
@@ -15,7 +48,8 @@ vi.mock("../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../src/features/chat/agent/toolTurnCache", () => ({
+vi.mock("../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/features/chat/agent/toolTurnCache.js")>()),
   beginAgentToolTurn: () => undefined,
 }));
 vi.mock("../shared/mastraAgentTurnWire.js", async (importOriginal) => {
@@ -46,6 +80,13 @@ vi.mock("./events.js", async (importOriginal) => {
 });
 
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
+import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
+import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
+import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
+import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
+import * as registry from "./mastraRunRegistry.js";
+import * as deadlines from "./workspaceSwitchOutcome.js";
+import { D2A_EGRESS_DENIED_MARKER } from "./profileEgress.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 import {
@@ -55,13 +96,23 @@ import {
 import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
 import {
   agentAuthorityRequestId,
+  agentAuthorityStagingIdFor,
   consumeAndBindAgentAuthorityCapability,
   issueAgentAuthorityCapabilitiesForSender,
 } from "./ipc.js";
+import {
+  linkSessionPlanProposal,
+  SESSION_PLAN_LINK_UNSETTLED_MESSAGE,
+  SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
+  type SessionPlanProposalPort,
+  SessionPlanProposalRefused,
+  settleSessionPlanProposal,
+} from "./sessionWork/sessionPlanProposal.js";
 import type { CoreReadContext } from "../shared/mastraRead/ports.js";
 import { createReadExecutors } from "../shared/readDomain/core/readExecutors.js";
 import type {
   MastraAgentTurnAnswerRequest,
+  MastraAgentTurnProgressPayload,
   MastraAgentTurnStartRequest,
   MastraAgentTurnStartResult,
   MastraAgentTurnQuestionPayload,
@@ -79,6 +130,7 @@ import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
   alreadyInjectedCodexEntryContent,
 } from "../shared/readDomain/features/codex/alreadyInjectedEntry.js";
+import * as turnEvents from "./mastraAgentTurnEvents.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
@@ -106,6 +158,7 @@ import {
   MASTRA_TURN_PER_SENDER_MAX,
   MASTRA_TURN_QUIT_BOUND_MS,
   MASTRA_TURN_TOTAL_MAX,
+  SESSION_PLAN_TOOLS_OPEN,
   type MastraTurnInvokeContext,
   type MastraTurnOwner,
   type MastraTurnOwnerOptions,
@@ -182,6 +235,7 @@ function startRequest(
     projectId: PROJECT_ID,
     currentSceneId: "scene-1",
     chatMessageId: `message-${turnId}`,
+    userMessageId: `user-${turnId}`,
     route: {
       provider: "anthropic",
       model: "claude-x",
@@ -257,6 +311,8 @@ function harness(
   overrides: Partial<Omit<MastraTurnOwnerOptions, "loadReadBindings">> & {
     loadReadBindings?: MastraTurnOwnerOptions["loadReadBindings"] | null;
     native?: "hold" | "immediate";
+    getSettings?: () => string;
+    sendError?: (index: number) => Error | undefined;
     loadFails?: boolean;
     responses?: readonly AgentWireResponse[];
     /** Runs in the turn after the dispatch row and before the send (a tool's read, as PR-4 will). */
@@ -353,7 +409,9 @@ function harness(
     },
     async getAiSettings(): Promise<string> {
       settingsReads.count += 1;
-      return JSON.stringify({ provider: "anthropic" });
+      return (
+        overrides.getSettings?.() ?? JSON.stringify({ provider: "anthropic" })
+      );
     },
     async sendAgentMessage(
       args: unknown,
@@ -361,6 +419,8 @@ function harness(
       apiKey: string,
     ): Promise<string> {
       sends.push({ args: args as AgentWireArgs, settings, apiKey });
+      const error = overrides.sendError?.(sends.length);
+      if (error) throw error;
       if (native === "immediate")
         return JSON.stringify(
           overrides.responses?.[sends.length - 1] ?? RESPONSE,
@@ -918,6 +978,32 @@ function mainReadFixture(title: string): NapiBackendLike["dbExecute"] {
   };
 }
 
+async function bindReads(
+  tools: readonly M4ReadToolName[],
+  dbExecute: NapiBackendLike["dbExecute"],
+) {
+  const { createTurnReadBindings } =
+    await import("./mastraTurnReadBindings.js");
+  return createTurnReadBindings({
+    backend: { dbExecute } as NapiBackendLike,
+    identity: {
+      senderId: 7,
+      workspaceId: WORKSPACE,
+      profileId: "profile",
+      sessionId: "session",
+      callerId: "caller",
+      callerEpoch: 1,
+    },
+    hooks: {},
+    request: { ...startRequest(TURN_A), tools },
+    projectId: PROJECT_ID,
+    currentSceneId: "scene-1",
+    tokenizer: createPerCodePointTokenizer(),
+    toolDefinitions: tools.map((name) => ({ name, description: name })),
+    resultTokenCap: 500,
+  });
+}
+
 /** Drives the real T-a tool adapter and the owner's selected core bindings. */
 async function driveCoreReadOwnerLoop(
   input: MastraAgentTurnInput,
@@ -1001,9 +1087,1335 @@ beforeEach(() => {
   progressDeliveries.length = 0;
   questionDeliveries.length = 0;
   knownSenderIds.clear();
+  writeCalls.open = 0;
+  writeCalls.start = 0;
 });
 afterEach(() => {
   vi.useRealTimers();
+});
+
+type Recorder = ReturnType<
+  typeof import("./agentRunRecorder.js").createAgentRunRecorder
+>;
+const recorded = { kind: "recorded", runId: "test-run" } as const;
+function recording() {
+  const recorder = {
+    start: vi.fn<Recorder["start"]>().mockResolvedValue(recorded),
+    recordResponse: vi
+      .fn<Recorder["recordResponse"]>()
+      .mockResolvedValue("recorded"),
+    finishWithoutMessages: vi
+      .fn<Recorder["finishWithoutMessages"]>()
+      .mockResolvedValue({
+        runId: recorded.runId,
+        status: "failed",
+        version: 1,
+      }),
+    interruptSender: vi.fn<Recorder["interruptSender"]>(),
+    interrupt: vi.fn<Recorder["interrupt"]>().mockResolvedValue({
+      runId: recorded.runId,
+      status: "interrupted",
+      version: 1,
+    }),
+  };
+  onTestFinished(() => {
+    for (const [key] of recorder.start.mock.calls)
+      registry.forgetMastraRun(key);
+  });
+  const runRecording = {
+    recordingState: "recording",
+    legacyRunRecording: { enabled: true, recorder, lifecycle: { recorder } },
+  } as unknown as NonNullable<MastraTurnOwnerOptions["runRecording"]>;
+  return { recorder, runRecording };
+}
+
+describe("Mastra の回の記録", () => {
+  const writeName = "create_foreshadow";
+  const readName = "get_foreshadow_detail";
+  function tools(...names: string[]): AgentWireResponse {
+    return {
+      stopReason: "tool_use",
+      blocks: names.map((name, index) => ({
+        type: "tool_use",
+        id: `call-${index}`,
+        name,
+        input: { title: `fixture-${index}` },
+      })),
+    };
+  }
+
+  function writes(
+    runRecording: MastraTurnOwnerOptions["runRecording"],
+    overrides: Parameters<typeof harness>[0] = {},
+  ) {
+    const write = vi.fn(async () =>
+      JSON.stringify({ entityId: "clue", undoJournalId: "undo" }),
+    );
+    const read = vi.fn(async () => ({
+      text: "read result",
+      summary: "read",
+      tokensUsed: 1,
+    }));
+    const activate = vi.fn();
+    const issue = vi.fn<
+      NonNullable<MastraTurnOwnerOptions["issueWriteCapabilities"]>
+    >(async (sender, args, response, backend, identity, defer) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        sender,
+        { ...args },
+        response,
+        backend,
+        identity as never,
+        defer &&
+          ((publish) =>
+            defer(() => {
+              activate();
+              publish();
+            })),
+        { issuer: "mastra" },
+      ),
+    );
+    const bind = vi.fn(consumeAndBindAgentAuthorityCapability);
+    const h = harness({
+      runRecording,
+      responses: [tools(writeName, readName)],
+      runTurn: driveCoreReadOwnerLoop,
+      issueWriteCapabilities: issue,
+      bindWriteCapability: bind,
+      agentAuthorityRequestId,
+      sendWriteCompleted: () => true,
+      nativeWriterMethods: { agentForeshadowCreate: write },
+      loadReadBindings: async () =>
+        ({
+          createTurnReadBindings: async () => ({
+            clear: vi.fn(),
+            bindings: [{ name: readName, description: "read", execute: read }],
+          }),
+        }) as never,
+      ...overrides,
+    });
+    const request = startRequest(TURN_A, { tools: [writeName, readName] });
+    return { ...h, request, write, read, activate, issue, bind };
+  }
+
+  async function expectReadOnly(h: ReturnType<typeof writes>) {
+    const result = completed(
+      await h.owner.start(h.newContext().context, h.request),
+    );
+    expect(h.sends).toHaveLength(2);
+    expect(result.loopResult?.finalText).toBe("ok");
+    expect(
+      result.loopResult?.toolCallRecords.map((call) => call.resultSummary),
+    ).toEqual([registry.MASTRA_WRITE_REFUSED_SUMMARY, "read"]);
+    expect(
+      h.sends[1]!.args.messages.filter(({ role }) => role === "tool_result"),
+    ).toMatchObject([
+      {
+        content: expect.stringContaining(registry.MASTRA_WRITE_REFUSED),
+        isError: true,
+      },
+      { content: "read result", isError: false },
+    ]);
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(h.activate).not.toHaveBeenCalled();
+    expect(h.bind).not.toHaveBeenCalled();
+    expect(h.write).not.toHaveBeenCalled();
+    expect(h.read).toHaveBeenCalledOnce();
+    expect(writeCalls.open).toBe(0);
+    expect(JSON.stringify(result)).not.toContain(registry.MASTRA_WRITE_REFUSED);
+    expect(JSON.stringify(result)).not.toContain("recordingState");
+  }
+
+  it.each(["no backend", "profile", "participant"])(
+    "工場が利用できない回でも読みと応答が続く: %s",
+    async (why) => {
+      const product = createProductAgentRunRecording({
+        backend: why === "no backend" ? null : ({} as NapiBackendLike),
+        profile: {
+          unavailable: why === "profile",
+          readTrustedWorkspaceBinding: () => null,
+          registerMainEgressParticipant: () => {
+            throw new Error("closed");
+          },
+        },
+        approvalRuns: {
+          close: vi.fn(),
+          closeSender: vi.fn(),
+          closeAll: vi.fn(),
+        },
+        logger: { warn: vi.fn() },
+      });
+      expect(product.recordingState).toBe("unavailable");
+      await expectReadOnly(writes(product));
+    },
+  );
+
+  it.each([{}, { recordingState: "other" }])(
+    "状態が確定しない回は読みだけを行う: %j",
+    async (state) => {
+      const { runRecording, recorder } = recording();
+      const { recordingState: _state, ...rest } = runRecording;
+      await expectReadOnly(
+        writes({ ...rest, ...state } as typeof runRecording),
+      );
+      expect(recorder.start).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "unrecorded",
+    "not_recording",
+    "throw",
+    "missing settings",
+    "invalid model",
+  ] as const)(
+    "記録の開始（recorder.start）が成立しない回は読みと応答だけを続ける: %s",
+    async (kind) => {
+      const { runRecording, recorder } = recording();
+      if (kind === "throw")
+        recorder.start.mockRejectedValue(new Error("unavailable"));
+      if (kind === "not_recording" || kind === "unrecorded")
+        recorder.start.mockResolvedValue({ kind });
+      const h = writes(
+        runRecording,
+        kind === "missing settings" ? { getSettings: () => "null" } : {},
+      );
+      if (kind === "invalid model")
+        h.request = {
+          ...h.request,
+          route: { ...h.request.route, model: "invalid model" },
+        };
+      await expectReadOnly(h);
+      expect(recorder.start).toHaveBeenCalledTimes(
+        kind === "invalid model" || kind === "missing settings" ? 0 : 1,
+      );
+      expect(recorder.recordResponse).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(AGENT_APPROVAL_PROTECTED_TOOL_NAMES)(
+    "記録できない回の %s は書き込まない",
+    async (name) => {
+      const h = writes(
+        { ...recording().runRecording, recordingState: "unavailable" },
+        { responses: [tools(name, readName)] },
+      );
+      h.request = { ...h.request, tools: [name, readName] };
+      await expectReadOnly(h);
+      expect(questionDeliveries).toHaveLength(0);
+    },
+  );
+
+  it("記録の開始（recorder.start）を待ってから送信を受理し、同じ設定で送る", async () => {
+    const { runRecording, recorder } = recording();
+    const pending = deferred<typeof recorded>();
+    recorder.start.mockReturnValue(pending.promise);
+    const h = harness({ runRecording });
+    const request = startRequest(TURN_A);
+    const result = h.owner.start(h.newContext().context, request);
+    await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
+    expect(h.sends).toHaveLength(0);
+    expect(progressDeliveries).toHaveLength(0);
+    pending.resolve(recorded);
+    completed(await result);
+    expect(h.sends).toHaveLength(1);
+    expect(
+      progressDeliveries.filter(
+        ([, , payload]) =>
+          (payload as MastraAgentTurnProgressPayload).event.kind ===
+          "send-accepted",
+      ),
+    ).toHaveLength(1);
+    expect(JSON.stringify(h.sends[0]!.args)).not.toContain(
+      request.userMessageId,
+    );
+    expect(recorder.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        route: "mastra",
+        mastraMemoryTurn: true,
+        operationId: request.turnId,
+        userMessageId: request.userMessageId,
+        assistantMessageId: request.chatMessageId,
+      }),
+    );
+  });
+
+  it.each([true, false])(
+    "メモリと同じ記録器では登録後から回を照合し、段は渡さない（継続: %s）",
+    async (live) => {
+      const { runRecording, recorder } = recording();
+      let current: string | undefined;
+      const lookup = vi.fn(() => current);
+      const memoryRunRecorder = Object.assign(recorder, {
+        resolveMastraMemoryRun: lookup,
+      });
+      recorder.start.mockImplementation(async () => {
+        current = recorded.runId;
+        return recorded;
+      });
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder,
+        beforeModel: async (input) => {
+          expect(input.memory).toBeDefined();
+          expect(input.memory).not.toHaveProperty("durableRun");
+          expect(recorder.start).not.toHaveBeenCalled();
+        },
+        issueWriteCapabilities: async (_, __, response) => {
+          if (!live) current = undefined;
+          return response;
+        },
+      });
+      const result = h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A),
+      );
+      if (live) completed(await result);
+      else await expect(result).rejects.toThrow("MASTRA_MEMORY_RUN_MISMATCH");
+      expect(recorder.start).toHaveBeenCalledOnce();
+      expect(lookup).toHaveBeenCalled();
+      expect(h.sends).toHaveLength(1);
+    },
+  );
+
+  it("初回の送信の設定から接続先を解決し、応答の記録後にだけ有効化する", async () => {
+    const { runRecording, recorder } = recording();
+    const settings = vi
+      .fn()
+      .mockReturnValueOnce(
+        JSON.stringify({ provider: "openai", model: "other" }),
+      )
+      .mockReturnValue(
+        JSON.stringify({
+          provider: "ollama",
+          ollamaEndpoint: "http://localhost",
+        }),
+      );
+    const pending = deferred<"recorded">();
+    recorder.recordResponse.mockReturnValueOnce(pending.promise);
+    const h = writes(runRecording, { getSettings: settings });
+    const result = h.owner.start(h.newContext().context, h.request);
+    await vi.waitFor(() =>
+      expect(recorder.recordResponse).toHaveBeenCalledOnce(),
+    );
+    expect(h.issue).not.toHaveBeenCalled();
+    pending.resolve("recorded");
+    completed(await result);
+    expect(h.sends).toHaveLength(2);
+    expect(settings).toHaveBeenCalledOnce();
+    expect(recorder.start).toHaveBeenCalledOnce();
+    const first = h.sends[0]!;
+    expect(recorder.start.mock.calls[0]![0]).toMatchObject(
+      resolveAgentRunBinding(first.settings, first.args)!,
+    );
+    expect(recorder.recordResponse).toHaveBeenCalledTimes(2);
+    expect(recorder.recordResponse.mock.calls[0]![0]).toEqual({
+      senderId: 1,
+      operationId: TURN_A,
+      projectId: PROJECT_ID,
+      chatMessageId: h.request.chatMessageId,
+      executionId: first.args.auditContext.executionId,
+      model: first.args.model,
+      toolUses: [
+        { id: "call-0", name: writeName, input: { title: "fixture-0" } },
+      ],
+    });
+    expect(recorder.recordResponse.mock.calls[1]![0].toolUses).toEqual([]);
+    expect(h.activate).toHaveBeenCalledOnce();
+    expect(h.bind).toHaveBeenCalledOnce();
+    expect(h.write).toHaveBeenCalledOnce();
+    expect(writeCalls.start).toBe(1);
+  });
+
+  it.each([
+    "failed",
+    "marked_not_resumable",
+    "not_recording",
+    "throw",
+  ] as const)(
+    "応答を記録できなければ以降の書込みも断る: %s",
+    async (failure) => {
+      const { runRecording, recorder } = recording();
+      recorder.recordResponse.mockResolvedValueOnce("recorded");
+      if (failure === "throw")
+        recorder.recordResponse.mockRejectedValueOnce(new Error("failed"));
+      else recorder.recordResponse.mockResolvedValueOnce(failure);
+      const h = writes(runRecording, {
+        responses: [
+          tools(writeName),
+          tools(writeName),
+          tools(writeName, readName),
+        ],
+      });
+      const result = completed(
+        await h.owner.start(h.newContext().context, h.request),
+      );
+      expect(h.sends).toHaveLength(4);
+      expect(recorder.recordResponse).toHaveBeenCalledTimes(2);
+      expect(h.issue).toHaveBeenCalledOnce();
+      expect(h.activate).toHaveBeenCalledOnce();
+      expect(h.bind).toHaveBeenCalledOnce();
+      expect(h.write).toHaveBeenCalledOnce();
+      expect(
+        result.loopResult?.toolCallRecords.map(
+          ({ resultSummary }) => resultSummary,
+        ),
+      ).toEqual([
+        `${writeName} completed`,
+        registry.MASTRA_WRITE_REFUSED_SUMMARY,
+        registry.MASTRA_WRITE_REFUSED_SUMMARY,
+        "read",
+      ]);
+      expect(result.loopResult?.finalText).toBe("ok");
+    },
+  );
+
+  it("応答の記録が失敗した後は発行済みの札も照会・消費しない", async () => {
+    const { runRecording, recorder } = recording();
+    recorder.recordResponse
+      .mockResolvedValueOnce("recorded")
+      .mockResolvedValueOnce("failed");
+    const h = writes(runRecording, {
+      responses: [tools(writeName, writeName)],
+      runTurn: async (input) => {
+        const { response } = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          0,
+        );
+        const binding = input.bindings!.find(
+          (item) => item.name === writeName,
+        )!;
+        const execute = (index: number) =>
+          binding.execute(
+            { title: `fixture-${index}` },
+            { toolCallId: `call-${index}`, signal: input.signal },
+          );
+        expect(response.agentAuthorityCapabilities?.["call-1"]).toBeDefined();
+        await execute(0);
+        // Keep the execution ID so the second call still names an issued grant.
+        const ctx = { sendIndex: 1, previous: null };
+        input.prepareSend!(auditRequestFor(input), ctx);
+        await input.assertSendAllowed!(ctx);
+        await input.send(h.sends[0]!.args, { signal: input.signal });
+        const lookup = vi.spyOn(Map.prototype, "get");
+        try {
+          await expect(execute(1)).rejects.toThrow(
+            registry.MASTRA_WRITE_REFUSED,
+          );
+          expect(lookup).not.toHaveBeenCalledWith(
+            JSON.stringify([
+              h.sends[0]!.args.auditContext.executionId,
+              "call-1",
+            ]),
+          );
+        } finally {
+          lookup.mockRestore();
+        }
+      },
+    });
+    completed(await h.owner.start(h.newContext().context, h.request));
+    expect(recorder.recordResponse).toHaveBeenCalledTimes(2);
+    expect(h.issue).toHaveBeenCalledOnce();
+    expect(h.bind).toHaveBeenCalledOnce();
+    expect(h.write).toHaveBeenCalledOnce();
+  });
+
+  it("応答の記録を待つ間に窓が閉じたら発行しない", async () => {
+    const { runRecording, recorder } = recording();
+    const pending = deferred<"recorded">();
+    recorder.recordResponse.mockReturnValueOnce(pending.promise);
+    const h = writes(runRecording);
+    const { context, win } = h.newContext();
+    const result = h.owner.start(context, h.request);
+    await vi.waitFor(() =>
+      expect(recorder.recordResponse).toHaveBeenCalledOnce(),
+    );
+    win.emit("closed");
+    await expect(result).rejects.toThrow("sender-gone");
+    pending.resolve("recorded");
+    await flush();
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(h.activate).not.toHaveBeenCalled();
+  });
+
+  it("応答時に記録の対象外になったら有効化も実行も行わない", async () => {
+    const { runRecording, recorder } = recording();
+    recorder.recordResponse.mockResolvedValueOnce("not_recording");
+    await expectReadOnly(writes(runRecording));
+    expect(recorder.recordResponse).toHaveBeenCalledOnce();
+  });
+
+  function recordedTurn(overrides: Parameters<typeof harness>[0] = {}) {
+    const { runRecording, recorder } = recording();
+    const h = harness({ runRecording, ...overrides });
+    const key = { senderId: 37, operationId: TURN_A };
+    const { context, sender, win } = h.newContext(key.senderId);
+    const start = () => h.owner.start(context, startRequest(TURN_A));
+    const stop = () => h.owner.cancel(context, { turnId: TURN_A });
+    const registered = () => registry.isMastraRunRegistered(key);
+    onTestFinished(async () => {
+      await registry.closeRegistered(key, async () => ({
+        runId: recorded.runId,
+        status: "interrupted",
+        version: 1,
+      }));
+    });
+    return { h, recorder, key, context, sender, win, start, stop, registered };
+  }
+
+  it.each([
+    "destroyed",
+    "render-process-gone",
+    "did-start-navigation",
+    "closed",
+    "quit",
+  ])("応答後に窓を閉じた回だけを中断する: %s", async (event) => {
+    const { h, recorder, key, sender, win, start, registered } = recordedTurn();
+    const other = { ...key, operationId: "active" };
+    registry.registerMastraRun(other);
+    onTestFinished(() => registry.forgetMastraRun(other));
+    completed(await start());
+    expect(sender.listenerCount("destroyed")).toBe(1);
+    expect(sender.listenerCount("render-process-gone")).toBe(1);
+    expect(sender.listenerCount("did-start-navigation")).toBe(1);
+    expect(win.listenerCount("closed")).toBe(1);
+    sender.emit("did-start-navigation", { isMainFrame: false });
+    sender.emit("did-start-navigation", {
+      isMainFrame: true,
+      isSameDocument: true,
+    });
+    if (event === "quit") await h.owner.shutdown();
+    expect(sender.listenerCount("destroyed")).toBe(1);
+    if (event === "closed") win.emit(event);
+    else
+      sender.emit(event === "quit" ? "destroyed" : event, {
+        isMainFrame: true,
+      });
+    expect(sender.eventNames()).toEqual([]);
+    expect(win.eventNames()).toEqual([]);
+    win.emit("closed");
+    await flush();
+    expect(recorder.interrupt).toHaveBeenCalledExactlyOnceWith(
+      { ...key, projectId: PROJECT_ID },
+      event === "quit" ? "app_shutdown" : "renderer_lost",
+    );
+    expect(recorder.interruptSender).not.toHaveBeenCalled();
+    expect(registry.isMastraRunRegistered(other)).toBe(true);
+    expect(registered()).toBe(false);
+  });
+
+  it("同じ窓の監視を共有し、最後の回の終端で外す", async () => {
+    const { h, recorder, key, context, sender, win, start, registered } =
+      recordedTurn();
+    const other = { ...key, operationId: TURN_A.slice(0, -1) + "b" };
+    onTestFinished(() => registry.forgetMastraRun(other));
+    for (let i = 0; i < 5; i++) {
+      completed(await start());
+      completed(await h.owner.start(context, startRequest(other.operationId)));
+      expect(sender.listenerCount("destroyed")).toBe(1);
+      expect(win.listenerCount("closed")).toBe(1);
+      registry.forgetMastraRun(other);
+      expect(sender.listenerCount("destroyed")).toBe(1);
+      await registry.closeRegistered(key, async () => ({
+        runId: recorded.runId,
+        status: "completed",
+        version: 2,
+      }));
+      expect(registered()).toBe(false);
+      expect(sender.eventNames()).toEqual([]);
+      expect(win.eventNames()).toEqual([]);
+      sender.emit("destroyed");
+    }
+    expect(recorder.interrupt).not.toHaveBeenCalled();
+  });
+
+  it("次の開始前に同じ窓・作品・会話の返却済みの回だけを閉じる", async () => {
+    const { h, context, key, recorder, start, registered } = recordedTurn();
+    completed(await start());
+    const chatSessionId = startRequest(TURN_A).chatSessionId;
+    const other = { ...key, operationId: TURN_A.slice(0, -1) + "b" };
+    const next = { ...key, operationId: TURN_A.slice(0, -1) + "c" };
+    onTestFinished(() => {
+      registry.forgetMastraRun(other);
+      registry.forgetMastraRun(next);
+    });
+    completed(await h.owner.start(context, startRequest(other.operationId)));
+    expect(recorder.interrupt).not.toHaveBeenCalled();
+    recorder.start.mockClear();
+    completed(
+      await h.owner.start(
+        context,
+        startRequest(next.operationId, { chatSessionId }),
+      ),
+    );
+    expect(recorder.interrupt).toHaveBeenCalledExactlyOnceWith(
+      { ...key, projectId: PROJECT_ID },
+      "renderer_lost",
+    );
+    expect(recorder.start).toHaveBeenCalledOnce();
+    expect(recorder.interrupt).toHaveBeenCalledBefore(recorder.start);
+    expect(registered()).toBe(false);
+    expect(registry.isMastraRunRegistered(other)).toBe(true);
+  });
+
+  it.each([true, false])(
+    "片付けが三回失敗したら開始せず、書込みだけを断る（書込み: %s）",
+    async (write) => {
+      const { runRecording, recorder } = recording();
+      const h = writes(runRecording, {
+        responses: write ? [tools(writeName)] : [],
+      });
+      const { context } = h.newContext(41);
+      const key = {
+        senderId: context.sender.id,
+        operationId: "prior",
+        projectId: PROJECT_ID,
+        chatSessionId: h.request.chatSessionId,
+      };
+      registry.registerMastraRun(key);
+      registry.watchReturnedMastraRun(key, context, vi.fn());
+      onTestFinished(() => registry.forgetMastraRun(key));
+      recorder.interrupt.mockRejectedValue(new Error("busy"));
+      const result = completed(await h.owner.start(context, h.request));
+      expect(recorder.interrupt).toHaveBeenCalledTimes(3);
+      expect(registry.isMastraRunRegistered(key)).toBe(true);
+      expect(recorder.start).not.toHaveBeenCalled();
+      expect(h.write).not.toHaveBeenCalled();
+      expect(
+        result.loopResult?.toolCallRecords.map((call) => call.resultSummary),
+      ).toEqual(write ? [registry.MASTRA_WRITE_REFUSED_SUMMARY] : []);
+    },
+  );
+
+  it("片付けで保留中の中断を共有し、六秒で開始を断る", async () => {
+    vi.useFakeTimers();
+    const { h, context, recorder, start, registered } = recordedTurn();
+    completed(await start());
+    const pending = deferred<Awaited<ReturnType<Recorder["interrupt"]>>>();
+    recorder.interrupt.mockReturnValue(pending.promise);
+    const done = vi.fn();
+    const next = startRequest(TURN_A.slice(0, -1) + "b", {
+      chatSessionId: startRequest(TURN_A).chatSessionId,
+    });
+    const sending = h.owner.start(context, next).then(done);
+    await vi.advanceTimersByTimeAsync(5_999);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await sending;
+    expect(recorder.start).toHaveBeenCalledOnce();
+    expect(recorder.interrupt).toHaveBeenCalledOnce();
+    expect(registered()).toBe(true);
+    pending.resolve({
+      runId: recorded.runId,
+      status: "interrupted",
+      version: 1,
+    });
+    await flush();
+    expect(registered()).toBe(false);
+  });
+
+  it("窓の終了時に中断できなければ監視だけを外す", async () => {
+    vi.useFakeTimers();
+    const { h, recorder, sender, start, registered } = recordedTurn();
+    const pending = deferred<Awaited<ReturnType<Recorder["interrupt"]>>>();
+    recorder.interrupt.mockReturnValue(pending.promise);
+    await start();
+    expect(sender.listenerCount("destroyed")).toBe(1);
+    sender.emit("destroyed");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sender.eventNames()).toEqual([]);
+    expect(recorder.interrupt).toHaveBeenCalledOnce();
+    expect(h.logs).toEqual(["MASTRA_RUN_INTERRUPT_FAILED"]);
+    expect(registered()).toBe(true);
+    pending.resolve(undefined);
+    await flush();
+  });
+
+  it.each([false, true])(
+    "記録中の回がなければ切替と終了に待機を加えない: %s",
+    async (enabled) => {
+      const { runRecording, recorder } = recording();
+      const h = harness(enabled ? { runRecording } : {});
+      const { context, sender, win } = h.newContext(39);
+      const race = vi.spyOn(deadlines, "raceDeadline");
+      const watch = vi.spyOn(registry, "watchReturnedMastraRun");
+      onTestFinished(() => {
+        race.mockRestore();
+        watch.mockRestore();
+      });
+      if (!enabled)
+        completed(await h.owner.start(context, startRequest(TURN_A)));
+      await (await h.owner.quiesceForWorkspaceSwitch()).resume(true);
+      await h.owner.shutdown();
+      expect(sender.eventNames()).toEqual([]);
+      expect(win.eventNames()).toEqual([]);
+      expect(watch).not.toHaveBeenCalled();
+      expect(race).not.toHaveBeenCalled();
+      expect(recorder.interrupt).not.toHaveBeenCalled();
+      expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["sender-gone", "renderer_lost"],
+    ["workspace-switch", "workspace_switched"],
+  ] as const)("送信中に一度だけ中断する: %s", async (cause, reason) => {
+    const { h, recorder, key, sender, start, registered } = recordedTurn({
+      native: "hold",
+    });
+    const result = start();
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    expect(registered()).toBe(true);
+    const aborted = expect(result).rejects.toThrow(cause);
+    if (cause === "sender-gone") sender.emit("destroyed");
+    else await h.owner.quiesceForWorkspaceSwitch();
+    await aborted;
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    await flush();
+    expect(recorder.interrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining(key),
+      reason,
+    );
+    expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+    expect(registered()).toBe(false);
+  });
+
+  it("窓の終了で中断が失敗しても同じ理由で再試行する", async () => {
+    const { h, recorder, key, sender, start, registered } = recordedTurn({
+      native: "hold",
+    });
+    recorder.interrupt.mockRejectedValueOnce(new Error("busy"));
+    const result = start();
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    sender.emit("destroyed");
+    await expect(result).rejects.toThrow("sender-gone");
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    const call = [expect.objectContaining(key), "renderer_lost"];
+    expect(recorder.interrupt.mock.calls).toEqual([call, call]);
+    expect(h.logs).toEqual(["MASTRA_RUN_INTERRUPT_FAILED"]);
+    expect(registered()).toBe(false);
+  });
+
+  it("閉じ口の例外と未確定の結果を合わせて三回で打ち切り、送信の例外を伝える", async () => {
+    const log = vi.fn(() => {
+      throw new Error("log failed");
+    });
+    const { recorder, start, registered } = recordedTurn({
+      sendError: () => new Error("provider 500"),
+      log,
+    });
+    recorder.finishWithoutMessages
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({
+        runId: recorded.runId,
+        status: "running",
+        version: 0,
+      });
+    await expect(start()).rejects.toThrow("provider 500");
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(3);
+    expect(log.mock.calls).toEqual(
+      Array(3).fill(["warn", "MASTRA_RUN_INTERRUPT_FAILED"]),
+    );
+    expect(registered()).toBe(true);
+  });
+
+  it("未完了の閉じ口を共有し、二秒ずつ計六秒で待機を終える", async () => {
+    vi.useFakeTimers();
+    const { h, recorder, start, registered } = recordedTurn({
+      sendError: () => new Error("provider 500"),
+    });
+    const pending =
+      deferred<Awaited<ReturnType<Recorder["finishWithoutMessages"]>>>();
+    recorder.finishWithoutMessages.mockReturnValue(pending.promise);
+    const settled = vi.fn();
+    void start().then(settled, settled);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledOnce();
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(settled).not.toHaveBeenCalled();
+      expect(h.logs).toHaveLength(attempt - 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.logs).toEqual(
+        Array(attempt).fill("MASTRA_RUN_INTERRUPT_FAILED"),
+      );
+    }
+    expect(settled).toHaveBeenCalledExactlyOnceWith(new Error("provider 500"));
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledOnce();
+    expect(registered()).toBe(true);
+    pending.resolve({ runId: recorded.runId, status: "failed", version: 1 });
+    await flush();
+    expect(registered()).toBe(false);
+  });
+
+  it("切替の後に登録された回でも中断を再試行する", async () => {
+    const { h, recorder, start, registered } = recordedTurn();
+    const pending = deferred<typeof recorded>();
+    recorder.start.mockReturnValue(pending.promise);
+    recorder.interrupt.mockRejectedValueOnce(new Error("busy"));
+    const result = start();
+    await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
+    const aborted = expect(result).rejects.toThrow("workspace-switch");
+    await h.owner.quiesceForWorkspaceSwitch();
+    await aborted;
+    expect(registered()).toBe(false);
+    pending.resolve(recorded);
+    await flush();
+    expect(recorder.interrupt).toHaveBeenCalledTimes(2);
+    expect(registered()).toBe(false);
+    expect(h.sends).toHaveLength(0);
+  });
+
+  it.each([false, true])("応答を返す回は閉じない: %s", async (cancel) => {
+    const { recorder, start, stop, registered } = recordedTurn({
+      responses: cancel ? [tools("get_scene")] : undefined,
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        if (cancel) {
+          stop();
+          await sendPreparedRequest(input, request, 1);
+        }
+      },
+    });
+    const reply = completed(await start());
+    if (cancel) expect(reply.loopResult?.stoppedReason).toBe("aborted");
+    expect(recorder.interrupt).not.toHaveBeenCalled();
+    expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+    expect(registered()).toBe(true);
+  });
+
+  it("送信後の文脈上限超過で回を閉じ、上限超過を返す", async () => {
+    const { h, recorder, start, registered, key } = recordedTurn({
+      responses: [tools("get_scene")],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        await sendPreparedRequest(
+          input,
+          {
+            ...request,
+            messages: [
+              ...request.messages,
+              { role: "user", content: "x".repeat(8_000) },
+            ],
+          },
+          1,
+        );
+      },
+    });
+    await expect(start()).resolves.toMatchObject({
+      status: "context-window-exceeded",
+    });
+    expect(h.sends).toHaveLength(1);
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining(key),
+      "context_window_exceeded",
+    );
+    expect(registered()).toBe(false);
+  });
+
+  it.each([true, false])("開始待ちの停止で送信しない: %s", async (success) => {
+    const { h, recorder, start, stop, registered, key } = recordedTurn();
+    const pending = deferred<typeof recorded>();
+    recorder.start.mockReturnValue(pending.promise);
+    if (!success)
+      recorder.finishWithoutMessages.mockRejectedValue(new Error("busy"));
+    const result = start();
+    await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
+    expect(stop()).toMatchObject({ found: true });
+    pending.resolve(recorded);
+    await expect(result).rejects.toThrow("MASTRA_AGENT_TURN_CANCELLED");
+    expect(h.sends).toHaveLength(0);
+    expect(recorder.interrupt).not.toHaveBeenCalled();
+    expect(recorder.finishWithoutMessages.mock.calls).toEqual(
+      Array(success ? 1 : 3).fill([expect.objectContaining(key), "user_stop"]),
+    );
+    expect(registered()).toBe(!success);
+  });
+
+  it.each([false, true])("送信失敗時の停止の印: %s", async (cancel) => {
+    const { h, recorder, start, stop, registered, key } = recordedTurn({
+      native: "hold",
+    });
+    const result = start();
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    if (cancel) stop();
+    h.nativeSends[0]!.reject(new Error("provider 500"));
+    await expect(result).rejects.toThrow("provider 500");
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining(key),
+      cancel ? "user_stop" : "provider_error",
+    );
+    expect(registered()).toBe(false);
+  });
+
+  it.each(["recorded", "unrecorded", "not_recording", "throw"] as const)(
+    "記録の開始（recorder.start）の待機中に切替を受けたら送信しない: %s",
+    async (kind) => {
+      const { runRecording, recorder } = recording();
+      const pending = deferred<Awaited<ReturnType<Recorder["start"]>>>();
+      recorder.start.mockReturnValue(pending.promise);
+      const h = writes(runRecording);
+      const key = { senderId: 35, operationId: TURN_A };
+      const result = h.owner.start(
+        h.newContext(key.senderId).context,
+        h.request,
+      );
+      await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
+      const aborted = expect(result).rejects.toThrow("workspace-switch");
+      await h.owner.quiesceForWorkspaceSwitch();
+      await aborted;
+      expect(recorder.interrupt).not.toHaveBeenCalled();
+      recorder.interrupt.mockImplementation(async () => {
+        expect(registry.isMastraRunRegistered(key)).toBe(true);
+        return { runId: recorded.runId, status: "interrupted", version: 1 };
+      });
+      if (kind === "throw") pending.reject(new Error("failed"));
+      else pending.resolve(kind === "recorded" ? recorded : { kind });
+      await flush();
+      expect(recorder.interrupt).toHaveBeenCalledTimes(
+        kind === "recorded" ? 1 : 0,
+      );
+      if (kind === "recorded")
+        expect(recorder.interrupt).toHaveBeenCalledWith(
+          expect.objectContaining(key),
+          "workspace_switched",
+        );
+      expect(registry.isMastraRunRegistered(key)).toBe(false);
+      expect(h.sends).toHaveLength(0);
+      expect(h.issue).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "sender-gone",
+    "sender-gone during quit",
+    "quit",
+    "restricted",
+    "unknown",
+  ])("保留した回の登録後に強制の原因を判定する: %s", async (cause) => {
+    const { runRecording, recorder } = recording();
+    const pending = deferred<typeof recorded>();
+    recorder.start.mockReturnValue(pending.promise);
+    const h = harness({ runRecording });
+    const { context, sender } = h.newContext(36);
+    const result = h.owner.start(context, startRequest(TURN_A));
+    await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
+    const aborted = expect(result).rejects.toThrow("MASTRA_AGENT_TURN_ABORTED");
+    if (cause === "quit") await h.owner.shutdown();
+    else if (cause === "restricted") h.owner.forceStopForProfileEgress();
+    else sender.emit("destroyed");
+    await aborted;
+    if (cause.endsWith("during quit")) await h.owner.shutdown();
+    const interrupt = registry.interruptAfterMastraStart;
+    const close = vi.spyOn(registry, "interruptAfterMastraStart");
+    try {
+      if (cause === "unknown")
+        close.mockImplementation((key, _, ...args) =>
+          interrupt(key, "unknown", ...args),
+        );
+      pending.resolve(recorded);
+      await flush();
+      expect(h.sends).toHaveLength(0);
+      if (cause === "unknown") {
+        expect(close).toHaveBeenCalledTimes(3);
+        expect(recorder.interrupt).not.toHaveBeenCalled();
+        expect(
+          registry.isMastraRunRegistered({
+            senderId: sender.id,
+            operationId: TURN_A,
+          }),
+        ).toBe(true);
+        await expect(close.mock.results[0]!.value).rejects.toThrow(
+          "MASTRA_RUN_UNKNOWN_ABORT",
+        );
+        expect(h.logs).toEqual(Array(3).fill("MASTRA_RUN_INTERRUPT_FAILED"));
+      } else {
+        expect(close).toHaveBeenCalledOnce();
+        const reason =
+          cause === "sender-gone"
+            ? "renderer_lost"
+            : cause === "restricted"
+              ? "profile_switched"
+              : "app_shutdown";
+        expect(recorder.interrupt).toHaveBeenCalledExactlyOnceWith(
+          expect.anything(),
+          reason,
+        );
+      }
+    } finally {
+      close.mockRestore();
+    }
+  });
+
+  it.each([0, 1, 2])(
+    "方針照会中に強制が立てば一括で有効化を控える（保留位置: %i）",
+    async (hold) => {
+      const { runRecording } = recording();
+      const pending = deferred<void>();
+      const entered = deferred<void>();
+      let calls = 0;
+      const h = writes(runRecording, {
+        responses: [
+          hold === 2 ? tools(writeName, writeName) : tools(writeName),
+        ],
+        policyDbExecute: async () => {
+          if (++calls === hold + 1 && hold !== 0) {
+            entered.resolve();
+            await pending.promise;
+          }
+          return readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]);
+        },
+      });
+      const result = h.owner.start(h.newContext().context, h.request);
+      if (hold) {
+        await entered.promise;
+        const aborted = expect(result).rejects.toThrow("workspace-switch");
+        await h.owner.quiesceForWorkspaceSwitch();
+        await aborted;
+        pending.resolve();
+        await h.issue.mock.results[0]!.value;
+        await flush();
+      } else completed(await result);
+      expect(h.activate).toHaveBeenCalledTimes(hold ? 0 : 1);
+      expect(h.write).toHaveBeenCalledTimes(hold ? 0 : 1);
+    },
+  );
+
+  it.each(["refused", "overflow", "audit"])(
+    "送信前に終わる回は記録しない: %s",
+    async (why) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({ open: why !== "refused", runRecording });
+      h.appendBehavior.fail = why === "audit";
+      const request = startRequest(TURN_A);
+      const result = h.owner.start(
+        h.newContext().context,
+        why === "overflow"
+          ? {
+              ...request,
+              loop: { ...request.loop, contextWindow: 50 },
+            }
+          : request,
+      );
+      if (why === "audit") await expect(result).rejects.toThrow();
+      else
+        expect((await result).status).toBe(
+          why === "refused" ? "refused" : "context-window-exceeded",
+        );
+      expect(recorder.start).not.toHaveBeenCalled();
+      expect(h.sends).toHaveLength(0);
+      expect(h.appended).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    [false, false, D2A_EGRESS_DENIED_MARKER],
+    [
+      false,
+      true,
+      "MASTRA_AGENT_TURN_FAILED: the turn failed after a write request",
+    ],
+    [
+      true,
+      true,
+      "MASTRA_AGENT_TURN_FAILED: the turn failed after a write request",
+    ],
+    [true, false, registry.MASTRA_REGISTERED_TURN_FAILED],
+    [true, false, "network failure"],
+  ] as const)(
+    "送信失敗の文は登録と書込みの有無で決める: %s, %s, %s",
+    async (registered, dispatched, expected) => {
+      const { runRecording, recorder } = recording();
+      if (!registered) recorder.start.mockResolvedValue({ kind: "unrecorded" });
+      const h = writes(!registered && dispatched ? undefined : runRecording, {
+        responses: [tools(writeName)],
+        sendError: (index) =>
+          index === (dispatched ? 2 : 1)
+            ? new Error(
+                expected === "network failure"
+                  ? expected
+                  : D2A_EGRESS_DENIED_MARKER,
+              )
+            : undefined,
+      });
+      await expect(
+        h.owner.start(h.newContext().context, h.request),
+      ).rejects.toEqual(new Error(expected));
+      expect(h.write).toHaveBeenCalledTimes(dispatched ? 1 : 0);
+    },
+  );
+});
+
+describe("reply text progress", () => {
+  function progress() {
+    return progressDeliveries.map(([windowId, , payload]) => ({
+      windowId,
+      ...(payload as MastraAgentTurnProgressPayload),
+    }));
+  }
+
+  function replies() {
+    return progress().flatMap(({ windowId, turnId, event }) =>
+      event.kind === "response-text"
+        ? [{ windowId, turnId, text: event.text }]
+        : [],
+    );
+  }
+
+  it("sends each response's text once, before its tools run, and the pieces add up to the final text", async () => {
+    const h = harness({
+      runTurn: driveOwnerLoop,
+      responses: [
+        responseWith("tool_use", "A", ["get_scene"]),
+        responseWith("end_turn", "B"),
+      ],
+    });
+    const result = completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+    expect(
+      progress().map(({ sequence, event }) => [sequence, event.kind]),
+    ).toEqual([
+      [1, "send-accepted"],
+      [2, "response-text"],
+      [3, "tool"],
+      [4, "tool"],
+      [5, "send-accepted"],
+      [6, "response-text"],
+    ]);
+    const pieces = replies().map(({ text }) => text);
+    expect(pieces).toEqual(["A", "B"]);
+    expect(result.loopResult?.finalText).toBe(pieces.join(""));
+  });
+
+  it("sends only the text blocks of a response", async () => {
+    const h = harness({
+      responses: [
+        {
+          stopReason: "tool_use",
+          blocks: [
+            { type: "text", content: "A" },
+            { type: "thinking", content: "private-thought", signature: "sig" },
+            { type: "text", content: "B" },
+            {
+              type: "tool_use",
+              id: "call-1",
+              name: "get_scene",
+              input: { id: "private-argument" },
+            },
+          ],
+        },
+      ],
+    });
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+    expect(replies().map(({ text }) => text)).toEqual(["A\nB"]);
+    expect(JSON.stringify(progressDeliveries)).not.toMatch(
+      /private-thought|private-argument/,
+    );
+  });
+
+  it("sends nothing for a response without text", async () => {
+    const h = harness({
+      runTurn: driveOwnerLoop,
+      responses: [
+        responseWith("tool_use", "", ["get_scene"]),
+        responseWith("end_turn", "B"),
+      ],
+    });
+    const create = turnEvents.createMastraAgentTurnProgressSender;
+    const sender = vi
+      .spyOn(turnEvents, "createMastraAgentTurnProgressSender")
+      .mockImplementationOnce((...args) => {
+        const target = create(...args);
+        return { send: vi.fn(target.send) };
+      });
+    try {
+      const result = completed(
+        await h.owner.start(
+          h.newContext().context,
+          startRequest(TURN_A, { tools: ["get_scene"] }),
+        ),
+      );
+      expect(sender.mock.results[0]!.value.send).not.toHaveBeenCalledWith({
+        kind: "response-text",
+        text: "",
+      });
+      expect(replies().map(({ text }) => text)).toEqual(["B"]);
+      expect(result.loopResult?.finalText).toBe("B");
+    } finally {
+      sender.mockRestore();
+    }
+  });
+
+  it("sends no reply text after a Stop that lands during a send", async () => {
+    for (const stop of [true, false]) {
+      const h = harness({ native: "hold" });
+      const { context } = h.newContext();
+      const started = h.owner.start(context, startRequest(TURN_A));
+      await flush();
+      if (stop)
+        expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+          found: true,
+        });
+      h.nativeSends[0]!.resolve(
+        JSON.stringify(responseWith("end_turn", "partial")),
+      );
+      expect(completed(await started).loopResult?.finalText).toBe("partial");
+      expect(replies().map(({ text }) => text)).toEqual(
+        stop ? [] : ["partial"],
+      );
+    }
+  });
+
+  it("sends no reply text after a forced abort", async () => {
+    const h = harness({ native: "hold" });
+    const c = h.newContext();
+    const started = h.owner.start(c.context, startRequest(TURN_A));
+    await flush();
+    c.sender.emit("did-start-navigation", {
+      isMainFrame: true,
+      isSameDocument: false,
+    });
+    await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_ABORTED/);
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    await flush();
+    expect(h.owner.slotsInUse()).toBe(0);
+    expect(replies()).toEqual([]);
+  });
+
+  it.each([
+    "restricted",
+    "unavailable",
+    "activating",
+    "identity",
+    "window",
+  ] as const)(
+    "sends no reply text once the profile closes, the window is gone or the identity is replaced, and the turn still completes: %s",
+    async (change) => {
+      const h = harness();
+      const c = h.newContext();
+      h.hooks.onAppend = (types) => {
+        if (!types.includes("response.completed")) return;
+        if (change === "identity") h.issued.delete(c.identity);
+        else if (change === "window") c.sender.destroyed = true;
+        else h.profile[change] = true;
+      };
+      completed(await h.owner.start(c.context, startRequest(TURN_A)));
+      expect(h.types()).toContain("response.completed");
+      expect(h.terminalsOf()).toHaveLength(1);
+      expect(replies()).toEqual([]);
+    },
+  );
+
+  it("does not resume reply text after a response it did not send", async () => {
+    const h = harness({
+      responses: [responseWith("end_turn", "A"), responseWith("end_turn", "B")],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        h.hooks.onAppend = null;
+        h.profile.activating = false;
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    h.hooks.onAppend = (types) => {
+      if (types.includes("response.completed")) h.profile.activating = true;
+    };
+    const result = completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+    expect(result.loopResult?.finalText).toBe("AB");
+    expect(replies()).toEqual([]);
+  });
+
+  it("sends no reply text when the response is not recorded", async () => {
+    const h = harness();
+    h.hooks.onAppend = (types) => {
+      if (types.includes("response.completed")) h.appendBehavior.fail = true;
+    };
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow();
+    expect(h.appendBehavior.fail).toBe(true);
+    expect(replies()).toEqual([]);
+    const control = harness();
+    completed(
+      await control.owner.start(
+        control.newContext().context,
+        startRequest(TURN_A),
+      ),
+    );
+    expect(replies().map(({ text }) => text)).toEqual(["ok"]);
+  });
+
+  it("stops reply text at the reply's total bound", async () => {
+    const full = "A".repeat(MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX);
+    const h = harness({
+      responses: [
+        responseWith("end_turn", full),
+        responseWith("end_turn", "B"),
+      ],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    await h.owner
+      .start(h.newContext().context, startRequest(TURN_A))
+      .catch(() => undefined);
+    expect(
+      h.types().filter((type) => type === "response.completed"),
+    ).toHaveLength(2);
+    expect(replies()).toHaveLength(1);
+    expect(replies()[0]?.text).toBe(full);
+  }, 30000);
+
+  it("completes the turn when the delivery check throws", async () => {
+    const h = harness();
+    const c = h.newContext();
+    h.hooks.onAppend = (types) => {
+      if (types.includes("response.completed"))
+        c.sender.isDestroyed = () => {
+          throw new Error("window unavailable");
+        };
+    };
+    completed(await h.owner.start(c.context, startRequest(TURN_A)));
+    expect(h.terminalsOf()).toHaveLength(1);
+    expect(replies()).toEqual([]);
+  });
+
+  it("delivers each turn's reply text to the window that started it", async () => {
+    const h = harness({ native: "hold" });
+    const a = h.newContext(41);
+    const b = h.newContext(42);
+    const turnB = uuid();
+    const first = h.owner.start(a.context, startRequest(TURN_A));
+    await flush();
+    const second = h.owner.start(b.context, startRequest(turnB));
+    await flush();
+    h.nativeSends[1]!.resolve(JSON.stringify(responseWith("end_turn", "B")));
+    completed(await second);
+    h.nativeSends[0]!.resolve(JSON.stringify(responseWith("end_turn", "A")));
+    completed(await first);
+    expect(replies()).toEqual([
+      { windowId: b.sender.id, turnId: turnB, text: "B" },
+      { windowId: a.sender.id, turnId: TURN_A, text: "A" },
+    ]);
+  });
 });
 
 describe("start: the turn's route and result", () => {
@@ -1227,6 +2639,171 @@ describe("start: the turn's route and result", () => {
   });
 });
 
+describe("監査の行の操作 ID", () => {
+  const rowsOf = (h: Harness): AiAuditEventInput[] =>
+    h.appended.flatMap((call) => call.events);
+  const operationsOf = (rows: readonly AiAuditEventInput[]) => [
+    ...new Set(rows.map((row) => row.operationId)),
+  ];
+
+  it("1 つの回で 2 回送っても、全部の行と送信の文脈の操作 ID は、その回の ID になる", async () => {
+    const h = harness({
+      responses: [
+        responseWith("tool_use", "Earlier answer.", ["get_scene"]),
+        RESPONSE as AgentWireResponse,
+      ],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        input.onToolResult?.({
+          toolCallId: "call-1",
+          tokens: 1,
+          toolName: "get_scene",
+          summary: "get_scene result",
+        });
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    const { context } = h.newContext();
+    completed(await h.owner.start(context, startRequest(TURN_A)));
+    const rows = rowsOf(h);
+    expect(rows).toHaveLength(10);
+    expect(operationsOf(rows)).toEqual([TURN_A]);
+    const contexts = h.sends.map(
+      (send) =>
+        send.args.auditContext as { operationId: string; executionId: string },
+    );
+    expect(contexts.map((sent) => sent.operationId)).toEqual([TURN_A, TURN_A]);
+    const executions = new Set(rows.map((row) => row.executionId));
+    expect(executions.size).toBe(2);
+    expect(executions.has(TURN_A)).toBe(false);
+    expect(new Set(contexts.map((sent) => sent.executionId))).toEqual(
+      executions,
+    );
+  });
+
+  it("同時に動く 2 つの回の行は、それぞれの回の ID を操作 ID に持つ", async () => {
+    const h = harness({ native: "hold" });
+    const { context } = h.newContext();
+    const ids = [TURN_A, uuid()];
+    const starts = ids.map((turnId, index) =>
+      h.owner.start(
+        context,
+        startRequest(turnId, { chatSessionId: `s${index}` }),
+      ),
+    );
+    await flush();
+    expect(h.nativeSends).toHaveLength(2);
+    h.nativeSends[1]!.resolve(JSON.stringify(RESPONSE));
+    await flush();
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    const results = (await Promise.all(starts)).map((value) =>
+      completed(value),
+    );
+    expect(results.map((result) => result.turnId)).toEqual(ids);
+    for (const result of results) {
+      const rows = rowsOf(h).filter(
+        (row) => row.executionId === result.executionId,
+      );
+      expect(rows).toHaveLength(5);
+      expect(operationsOf(rows)).toEqual([result.turnId]);
+    }
+    expect(rowsOf(h)).toHaveLength(10);
+  });
+
+  it.each<
+    [
+      string,
+      (h: Harness, c: ReturnType<Harness["newContext"]>) => Promise<void>,
+    ]
+  >([
+    [
+      "成功",
+      async (h, c) => {
+        const started = h.owner.start(c.context, startRequest(TURN_A));
+        await flush();
+        h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+        completed(await started);
+      },
+    ],
+    [
+      "provider の失敗",
+      async (h, c) => {
+        const started = h.owner.start(c.context, startRequest(TURN_A));
+        started.catch(() => undefined);
+        await flush();
+        h.nativeSends[0]!.reject(new Error("provider 500"));
+        await expect(started).rejects.toThrow("provider 500");
+      },
+    ],
+    [
+      "送信の前の停止",
+      async (h, c) => {
+        h.appendBehavior.hang = deferred<void>();
+        const started = h.owner.start(c.context, startRequest(TURN_A));
+        started.catch(() => undefined);
+        await flush();
+        h.owner.cancel(c.context, { turnId: TURN_A });
+        h.appendBehavior.hang.resolve();
+        await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+        expect(h.sends).toHaveLength(0);
+      },
+    ],
+    [
+      "送信中の送り手の破棄",
+      async (h, c) => {
+        const started = h.owner.start(c.context, startRequest(TURN_A));
+        started.catch(() => undefined);
+        await flush();
+        c.sender.emit("destroyed");
+        await expect(started).rejects.toThrow(/ABORTED: sender-gone/);
+        await flush();
+        h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+        await flush();
+      },
+    ],
+  ])(
+    "終わり方が違っても、終端の行の操作 ID は、その回の ID になる（%s）",
+    async (_label, run) => {
+      const h = harness({ native: "hold" });
+      await run(h, h.newContext());
+      expect(h.terminalsOf()).toHaveLength(1);
+      expect(rowsOf(h).length).toBeGreaterThanOrEqual(3);
+      expect(operationsOf(rowsOf(h))).toEqual([TURN_A]);
+    },
+  );
+
+  it.each(["restricted", "sender-refused", "invalid", "busy"] as const)(
+    "受け付けなかった回は、監査の行を書かない（%s）",
+    async (reason) => {
+      const h = harness({ native: "hold" });
+      const c = h.newContext();
+      const base = startRequest(TURN_A);
+      let request = base;
+      let first: Promise<unknown> | null = null;
+      if (reason === "restricted") h.profile.restricted = true;
+      if (reason === "sender-refused") h.issued.delete(c.identity);
+      if (reason === "invalid")
+        request = { ...base, route: { ...base.route, model: null } };
+      if (reason === "busy") {
+        first = h.owner.start(c.context, base);
+        await flush();
+        request = startRequest(TURN_A, { chatSessionId: "other" });
+      }
+      const before = rowsOf(h).length;
+      expect(before).toBe(reason === "busy" ? 3 : 0);
+      expect(refusalReason(await h.owner.start(c.context, request))).toBe(
+        reason,
+      );
+      expect(rowsOf(h)).toHaveLength(before);
+      if (first) {
+        h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+        completed(await first);
+      }
+    },
+  );
+});
+
 describe("per-send payload finalization (R2-b1)", () => {
   it("sends one ordered send-accepted event per successful send", async () => {
     const h = harness({
@@ -1246,7 +2823,7 @@ describe("per-send payload finalization (R2-b1)", () => {
     completed(await h.owner.start(context, startRequest(TURN_A)));
 
     expect(h.sends).toHaveLength(2);
-    expect(deliveriesAtDispatchAppend).toEqual([0, 1]);
+    expect(deliveriesAtDispatchAppend).toEqual([0, 2]);
     const events = progressDeliveries.map(
       ([, , payload]) =>
         payload as {
@@ -1262,7 +2839,9 @@ describe("per-send payload finalization (R2-b1)", () => {
       ]),
     ).toEqual([
       [1, "send-accepted", 1],
-      [2, "send-accepted", 2],
+      [2, "response-text", undefined],
+      [3, "send-accepted", 2],
+      [4, "response-text", undefined],
     ]);
   });
 
@@ -1425,16 +3004,17 @@ describe("per-send payload finalization (R2-b1)", () => {
           };
         },
     );
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events.map(({ event }) => event.kind)).toEqual([
       "send-accepted",
+      "response-text",
       "context-overflow",
     ]);
     expect(events[0]?.event).toMatchObject({
       sendIndex: 1,
       cacheDowngradeReason: "too-many-blocks",
     });
-    expect(events[1]?.event).toMatchObject({
+    expect(events[2]?.event).toMatchObject({
       cacheDowngradeReason: "too-many-blocks",
     });
   });
@@ -1708,6 +3288,7 @@ describe("turn owner payload and tokenizer guards", () => {
     );
     expect(events.map(({ event }) => event.kind)).toEqual([
       "send-accepted",
+      "response-text",
       "stopped",
     ]);
     expect(events.at(-1)?.event.reason).toBe("user-stop");
@@ -1978,9 +3559,10 @@ describe("M4 read bindings (T-b)", () => {
       tokensOut: 5,
       cost: 0.1 + 0.2,
     });
+    // 開始時・各呼出しの木と作品モード、list_chapters 本体の読み。
     expect(
       h.dbQueries.filter(({ sql }) => sql !== CHAT_POLICY_SQL),
-    ).toHaveLength(3);
+    ).toHaveLength(7);
     expect(
       h.dbQueries.filter(({ sql }) => sql === CHAT_POLICY_SQL),
     ).toHaveLength(2);
@@ -2105,25 +3687,9 @@ describe("M4 read bindings (T-b)", () => {
       }),
       countTokens: (text: string) => text.length,
     } as unknown as CoreReadContext).get_scene;
-    const readBindings = await import("./mastraTurnReadBindings.js");
-    const { bindings } = await readBindings.createTurnReadBindings({
-      backend: {
-        async dbExecute() {
-          return readAnswer();
-        },
-      } as unknown as NapiBackendLike,
-      identity: { senderId: 7, workspaceId: WORKSPACE } as never,
-      hooks: {},
-      request: {
-        ...startRequest(TURN_A, { tools: ["get_scene"] }),
-        tools: ["get_scene"],
-      },
-      projectId: PROJECT_ID,
-      currentSceneId: "scene-1",
-      tokenizer: createPerCodePointTokenizer(),
-      toolDefinitions: [{ name: "get_scene", description: "scene" }],
-      resultTokenCap: 500,
-    });
+    const { bindings } = await bindReads(["get_scene"], async () =>
+      readAnswer(),
+    );
     const mainGetScene = bindings[0]!;
     for (const params of [null, [], "raw", 7]) {
       const [main, legacy] = await Promise.allSettled([
@@ -2364,7 +3930,10 @@ describe("M4 read bindings (T-b)", () => {
       ),
     );
 
-    expect(toolQueryCount()).toBe(toolQueriesAtRun);
+    expect(toolQueryCount()).toBe(toolQueriesAtRun + 2);
+    expect(h.dbQueries.some(({ sql }) => sql.includes("codex_entries"))).toBe(
+      false,
+    );
     expect(h.sends[1]?.args.messages).toContainEqual({
       role: "tool_result",
       toolUseId: "injected-call",
@@ -5681,6 +7250,25 @@ describe("the per-send chat policy check (DR-MP4-26)", () => {
     expect(result.loopResult?.stoppedReason).toBe("aborted");
   });
 
+  it("返答の後に AI 使用ポリシーが壊れたときは完了済みの返答を返す", async () => {
+    let reads = 0;
+    const h = harness({
+      responses: [responseWith("tool_use", "", ["probe"])],
+      runTurn: driveOwnerLoop,
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: reads++ === 0 ? storedPolicy(true) : "bad" }]),
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, startRequest(uuid())),
+    );
+    expect(reads).toBe(2);
+    expect(h.sends).toHaveLength(1);
+    expect(result.loopResult?.stoppedReason).toBe("aborted");
+    expect(progressDeliveries.at(-1)?.[2]).toMatchObject({
+      event: { kind: "stopped", reason: "user-stop" },
+    });
+  });
+
   it("allows NULL and rejects a missing row, malformed row, or unreadable policy", async () => {
     const allowed = harness({
       policyDbExecute: async () => readAnswer([{ ai_policy: null }]),
@@ -5701,7 +7289,11 @@ describe("the per-send chat policy check (DR-MP4-26)", () => {
       const { context } = h.newContext();
       await expect(
         h.owner.start(context, startRequest(uuid())),
-      ).rejects.toThrow(/CANCELLED/);
+      ).rejects.toThrow(
+        result === readAnswer([{ ai_policy: "not-json" }])
+          ? /^MASTRA_AI_POLICY_DAMAGED:/
+          : /CANCELLED/,
+      );
       expect(h.appended).toEqual([]);
       expect(h.sends).toEqual([]);
     }
@@ -6632,6 +8224,75 @@ describe("MP-5 main-owned question holds", () => {
     },
   );
 
+  it("回が束縛より先に終わったら、後から返った束縛の札は始まらず、Native の書込みは呼ばれない", async () => {
+    const toolName = "create_foreshadow";
+    const toolCallId = "write-after-turn";
+    const bindingStarted = deferred<void>();
+    const bindingReady = deferred<void>();
+    const executed = deferred<unknown>();
+    const agentForeshadowCreate = vi.fn(async (_payload: unknown) =>
+      JSON.stringify({ entityId: "item", undoJournalId: "undo" }),
+    );
+    const bindWriteCapability = vi.fn(
+      async (
+        ...args: Parameters<typeof consumeAndBindAgentAuthorityCapability>
+      ) => {
+        bindingStarted.resolve();
+        await bindingReady.promise;
+        return consumeAndBindAgentAuthorityCapability(...args);
+      },
+    );
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: toolCallId,
+              name: toolName,
+              input: { title: "clue" },
+            },
+          ],
+          stopReason: "tool_use",
+        },
+      ],
+      nativeWriterMethods: { agentForeshadowCreate },
+      issueWriteCapabilities: (senderId, args, response, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          { ...args },
+          response,
+          backend,
+          identity as Parameters<
+            typeof issueAgentAuthorityCapabilitiesForSender
+          >[4],
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability,
+      sendWriteCompleted: () => true,
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        const binding = input.bindings?.find((item) => item.name === toolName);
+        if (!binding) throw new Error("書き込みツールが見つかりません");
+        // The call is not awaited: the turn ends while its binding is held.
+        void binding
+          .execute({ title: "clue" }, { toolCallId, signal: input.signal })
+          .then(executed.resolve, executed.resolve);
+        await Promise.race([bindingStarted.promise, executed.promise]);
+      },
+    });
+    const { context } = h.newContext();
+    await expect(
+      h.owner.start(context, startRequest(TURN_A, { tools: [toolName] })),
+    ).resolves.toMatchObject({ status: "completed" });
+    expect(bindWriteCapability).toHaveBeenCalledOnce();
+    bindingReady.resolve();
+    expect(await executed.promise).toEqual(
+      new Error("AGENT_WRITE_TICKET_UNAVAILABLE"),
+    );
+    expect(agentForeshadowCreate).not.toHaveBeenCalled();
+  });
+
   function foreshadowWriteHarness(
     responses: AgentWireResponse[],
     agentForeshadowCreate: NapiBackendLike["agentForeshadowCreate"],
@@ -6657,6 +8318,55 @@ describe("MP-5 main-owned question holds", () => {
       ...overrides,
     });
   }
+
+  it.each([false, true])(
+    "監査・書込み結果・表示用の記録を固定する（回の記録: %s）",
+    async (enabled) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const ids = vi
+        .spyOn(crypto, "randomUUID")
+        .mockImplementation(uuid as typeof crypto.randomUUID);
+      try {
+        const { responses, name, writer } = foreshadowWriteSequence([
+          "fixed-call",
+        ]);
+        const write = vi.fn(writer);
+        const { recorder, runRecording } = recording();
+        const h = foreshadowWriteHarness(
+          responses,
+          write,
+          enabled ? { runRecording } : {},
+        );
+        const result = completed(
+          await h.owner.start(
+            h.newContext().context,
+            startRequest(TURN_A, { tools: [name] }),
+          ),
+        );
+        expect(recorder.start).toHaveBeenCalledTimes(Number(enabled));
+        expect(recorder.recordResponse).toHaveBeenCalledTimes(enabled ? 2 : 0);
+        expect(write).toHaveBeenCalledOnce();
+        expect(writeCalls).toEqual({ open: 1, start: 1 });
+        const digest = (value: unknown) =>
+          createHash("sha256").update(JSON.stringify(value)).digest("hex");
+        expect(digest(h.appended)).toBe(
+          "41238f58789c63d6149faa63f67063ce9c4eb4ac9d7cbe0a39fcd12e20c9cb68",
+        );
+        expect(
+          digest([
+            h.sends.map(({ args }) => args.messages),
+            result,
+            progressDeliveries,
+          ]),
+        ).toBe(
+          "f490850bb3f66b13049f34bf7067b62df22ab31251075d425372a986681fb82f",
+        );
+      } finally {
+        ids.mockRestore();
+      }
+    },
+  );
 
   // 代替ループの送信は実行の確認用。保証するのは owner の記録で、実 SDK の履歴ではない（U2c）。
   it("keeps both write records and undo IDs in the owner when two responses reuse a toolCallId", async () => {
@@ -6733,6 +8443,131 @@ describe("MP-5 main-owned question holds", () => {
     const writer = async () => JSON.stringify(records[n++]!.content);
     return { name, records, responses, writer };
   }
+
+  it.each([false, true])(
+    "直接の書込みは許可がある時だけ札を一度使う（許可: %s）",
+    async (granted) => {
+      const { name, responses, writer } = foreshadowWriteSequence(["write"]);
+      const native = vi.fn(writer);
+      const h = foreshadowWriteHarness(
+        responses,
+        native,
+        granted
+          ? {}
+          : {
+              issueWriteCapabilities: async (_sender, _args, response) =>
+                response,
+            },
+      );
+      const { context } = h.newContext();
+      completed(
+        await h.owner.start(context, startRequest(TURN_A, { tools: [name] })),
+      );
+      if (granted) {
+        expect(native).toHaveBeenCalledTimes(1);
+        expect(writeCalls).toEqual({ open: 1, start: 1 });
+      } else {
+        expect(h.sends[1]?.args.messages.at(-1)).toMatchObject({
+          isError: true,
+          content: expect.stringContaining(
+            "MASTRA_AGENT_WRITE_CAPABILITY_MISSING",
+          ),
+        });
+        expect(native).not.toHaveBeenCalled();
+        expect(writeCalls).toEqual({ open: 0, start: 0 });
+      }
+    },
+  );
+
+  async function holdDirectWrite() {
+    const { name, responses, records } = foreshadowWriteSequence(["write"]);
+    const dispatched = deferred<void>();
+    const native = deferred<string>();
+    const h = foreshadowWriteHarness(responses, () => {
+      dispatched.resolve();
+      return native.promise;
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: [name] }),
+    );
+    await dispatched.promise;
+    return {
+      owner: h.owner,
+      started,
+      native,
+      finish: () => native.resolve(JSON.stringify(records[0]!.content)),
+    };
+  }
+
+  it("直接の書込みが Native で失敗しても枠を解放する", async () => {
+    const { owner, native, started } = await holdDirectWrite();
+    expect(writeCalls.start).toBe(1);
+    native.reject(new Error("write failed"));
+    completed(await started);
+    expect(owner.slotsInUse()).toBe(0);
+  });
+
+  it.each([
+    ["workspace-switch", MASTRA_TURN_FORCED_BOUND_MS],
+    ["quit", MASTRA_TURN_QUIT_BOUND_MS],
+  ] as const)(
+    "%s は直接の書込みを上限まで待ち、その後も結果が届くまで枠を保つ",
+    async (cause, bound) => {
+      vi.useFakeTimers();
+      const { owner, started, finish } = await holdDirectWrite();
+      const done = vi.fn();
+      const wait =
+        cause === "quit" ? owner.shutdown() : owner.quiesceForWorkspaceSwitch();
+      void wait.then(done);
+      await expect(started).rejects.toThrow(`ABORTED: ${cause}`);
+      await vi.advanceTimersByTimeAsync(bound - 1);
+      expect(done).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toHaveBeenCalledTimes(1);
+      expect(owner.activeTurnCount()).toBe(0);
+      expect(owner.slotsInUse()).toBe(1);
+      const lease = await wait;
+      if (lease) await lease.resume(false);
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(owner.slotsInUse()).toBe(0);
+    },
+  );
+
+  it("二度目の切替も切り離した回の直接の書込みを待ち、結果が届けばすぐ進む", async () => {
+    vi.useFakeTimers();
+    const { owner, started, finish } = await holdDirectWrite();
+    const first = owner.quiesceForWorkspaceSwitch();
+    await expect(started).rejects.toThrow("ABORTED: workspace-switch");
+    await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS);
+    await (await first).resume(false);
+    const done = vi.fn();
+    const second = owner.quiesceForWorkspaceSwitch();
+    void second.then(done);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).not.toHaveBeenCalled();
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toHaveBeenCalledTimes(1);
+    await (await second).resume(false);
+    expect(owner.slotsInUse()).toBe(0);
+  });
+
+  it("終了は直接の書込みが返れば上限を待たない", async () => {
+    vi.useFakeTimers();
+    const { owner, started, finish } = await holdDirectWrite();
+    const done = vi.fn();
+    void owner.shutdown().then(done);
+    await expect(started).rejects.toThrow("ABORTED: quit");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).not.toHaveBeenCalled();
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(owner.slotsInUse()).toBe(0);
+  });
 
   it.each([
     { ids: ["A", "A", "A"], checks: 1 },
@@ -7392,6 +9227,16 @@ describe("MP-5 main-owned question holds", () => {
         );
       }
       if (sql.includes("codex_entries")) {
+        if (sql.includes("tags_cache") && !sql.includes("context_mode")) {
+          return readAnswer([
+            {
+              id: "entry-1",
+              name: "MARK_NAME",
+              summary: "MARK_SUMMARY",
+              tags_cache: null,
+            },
+          ]);
+        }
         if (!sql.includes("context_mode")) return readAnswer([{ version: 7 }]);
         if (mode === "error") throw new Error("MARK_NAME MARK_SUMMARY");
         if (!mode) return readAnswer();
@@ -7414,7 +9259,79 @@ describe("MP-5 main-owned question holds", () => {
     };
   }
 
-  async function runCodexUpdate(
+  it("場面を動かすと次の読みの公開判定が変わり、開始時の更新用の記録は残る", async () => {
+    let read = codexFixture("hidden", "mentioned", "Zz");
+    const turn = await bindReads(["get_codex_entry"], (...args) =>
+      read(...args),
+    );
+    const initial = turn.codexEntry!.getPhaseState();
+    const signal = new AbortController().signal;
+    const get = (toolCallId: string) =>
+      turn.bindings[0]!.execute({ id: "entry-1" }, { signal, toolCallId });
+    expect((await get("before")).text).toContain("MARK_NAME");
+    read = codexFixture("hidden", "mentioned", "a1");
+    expect((await get("after")).text).toBe("Entry not found");
+    turn.clear();
+    expect(turn.codexEntry!.getPhaseState()).toBe(initial);
+    expect([...initial.sceneTimeIndex.readingOrder.keys()]).toEqual([
+      "anchor",
+      "scene-1",
+    ]);
+  });
+
+  it("並行する詳細と一覧は、前の読みが終わる前に場面を動かしても互いの順を使わない", async () => {
+    let read = codexFixture("hidden", "mentioned", "a1");
+    const started = deferred<void>();
+    const resume = deferred<void>();
+    const { bindings } = await bindReads(
+      ["get_codex_entry", "list_codex_by_type"],
+      async (sql, ...args) => {
+        if (sql.includes("excluded_aliases")) {
+          started.resolve();
+          await resume.promise;
+        }
+        return read(sql, ...args);
+      },
+    );
+    const signal = new AbortController().signal;
+    const detail = bindings[0]!.execute(
+      { id: "entry-1" },
+      { signal, toolCallId: "detail" },
+    );
+    await started.promise;
+    read = codexFixture("hidden", "mentioned", "Zz");
+    const list = await bindings[1]!
+      .execute({ type: "MARK_TYPE" }, { signal, toolCallId: "list" })
+      .finally(() => resume.resolve());
+    expect((await detail).text).toBe("Entry not found");
+    expect(list.text).toContain("MARK_NAME");
+  });
+
+  it("年表は毎回木を読み直し、出来事・場面との対応・項目名だけは clear まで共有する", async () => {
+    let title = "before";
+    const db = vi.fn<NapiBackendLike["dbExecute"]>((...args) =>
+      mainReadFixture(title)(...args),
+    );
+    const turn = await bindReads(["list_events"], db);
+    const signal = new AbortController().signal;
+    const list = (toolCallId: string) =>
+      turn.bindings[0]!.execute({}, { signal, toolCallId });
+    const counts = () =>
+      ["events", "scene_events", "codex_entries"].map(
+        (table) =>
+          db.mock.calls.filter(([sql]) => sql.includes(`from "${table}"`))
+            .length,
+      );
+    expect((await list("before")).text).toContain("before");
+    title = "after";
+    expect((await list("after")).text).toContain("after");
+    expect(counts()).toEqual([1, 1, 1]);
+    turn.clear();
+    await list("cleared");
+    expect(counts()).toEqual([2, 2, 2]);
+  });
+
+  function startCodexUpdate(
     read: NapiBackendLike["dbExecute"],
     {
       id = "entry-1",
@@ -7437,7 +9354,7 @@ describe("MP-5 main-owned question holds", () => {
       }),
     );
     const bind = vi.fn(consumeAndBindAgentAuthorityCapability);
-    let outcome: unknown;
+    const toolResult = deferred<unknown>();
     let executing = false;
     let readSummary: string | undefined;
     const h = harness({
@@ -7464,12 +9381,6 @@ describe("MP-5 main-owned question holds", () => {
       runTurn: async (turn) => {
         await sendPreparedRequest(turn, auditRequestFor(turn), 0);
         executing = true;
-        const binding = turn.bindings?.find(
-          (candidate) => candidate.name === name,
-        );
-        outcome = await binding
-          ?.execute(input, { toolCallId: "call", signal: turn.signal })
-          .catch((e: unknown) => String(e));
         const reader = turn.bindings?.find(
           (item) => item.name === "get_codex_entry",
         );
@@ -7480,20 +9391,175 @@ describe("MP-5 main-owned question holds", () => {
           );
           readSummary = result.summary;
         }
+        const binding = turn.bindings?.find(
+          (candidate) => candidate.name === name,
+        );
+        const outcome = await binding
+          ?.execute(input, { toolCallId: "call", signal: turn.signal })
+          .catch((e: unknown) => String(e));
+        toolResult.resolve(outcome);
       },
     });
-    const { context } = h.newContext();
-    await h.owner.start(
+    const { context, sender } = h.newContext();
+    const started = h.owner.start(
       context,
       startRequest(TURN_A, {
         tools: companion ? [companion, name] : [name],
       }),
     );
-    const queries = h.dbQueries.filter(({ sql }) =>
+    return {
+      h,
+      context,
+      sender,
+      started,
+      writer,
+      bind,
+      outcome: toolResult.promise,
+      get readSummary() {
+        return readSummary;
+      },
+    };
+  }
+
+  async function runCodexUpdate(...args: Parameters<typeof startCodexUpdate>) {
+    const update = startCodexUpdate(...args);
+    await update.started;
+    const queries = update.h.dbQueries.filter(({ sql }) =>
       sql.includes("codex_entries"),
     );
-    return { writer, bind, outcome, queries, readSummary };
+    return { ...update, outcome: await update.outcome, queries };
   }
+
+  describe("項目の更新前の版の読み", () => {
+    async function holdVersionRead() {
+      const reading = deferred<void>();
+      const native = deferred<string>();
+      const read = codexFixture("mentioned");
+      const update = startCodexUpdate((...args) => {
+        if (!args[0].includes("SELECT version FROM codex_entries")) {
+          return read(...args);
+        }
+        reading.resolve();
+        return native.promise;
+      });
+      await reading.promise;
+      return {
+        ...update,
+        answer: () => native.resolve(readAnswer([{ version: 7 }])),
+      };
+    }
+
+    it("強制終了後も答えが来るまで読みを数え、席を保つ", async () => {
+      const { h, sender, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+      sender.emit("destroyed");
+      await expect(started).rejects.toThrow(/ABORTED: sender-gone/);
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+      expect.soft(h.owner.slotsInUse()).toBe(1);
+
+      answer();
+      await expect(outcome).resolves.toMatch(/ABORTED: sender-gone/);
+      expect(h.owner.readsInFlight()).toBe(0);
+      expect(h.owner.slotsInUse()).toBe(0);
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("作業場の切替は版の読みが答えるまで待つ", async () => {
+      const { h, started, answer, outcome, writer } = await holdVersionRead();
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await expect(started).rejects.toThrow(/ABORTED: workspace-switch/);
+      await flush();
+      expect.soft(leased).toBe(false);
+
+      answer();
+      await (await lease).resume(false);
+      await outcome;
+      expect(leased).toBe(true);
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("終了は版の読みが答えるまで待つ", async () => {
+      const { h, started, answer, outcome } = await holdVersionRead();
+      let done = false;
+      const quit = h.owner.shutdown().then(() => {
+        done = true;
+      });
+      await expect(started).rejects.toThrow(/ABORTED: quit/);
+      await flush();
+      expect.soft(done).toBe(false);
+
+      answer();
+      await quit;
+      await outcome;
+      expect(done).toBe(true);
+    });
+
+    it("10 秒で確認不能を返し、遅い答えまで読みを数える", async () => {
+      vi.useFakeTimers();
+      const { h, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      const result = () =>
+        Promise.race([outcome, Promise.resolve("still waiting")]);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect.soft(await result()).toBe("still waiting");
+      await vi.advanceTimersByTimeAsync(1);
+      expect
+        .soft(await result())
+        .toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+      expect.soft(bind).not.toHaveBeenCalled();
+      expect.soft(writer).toHaveBeenCalledTimes(0);
+      expect.soft(h.owner.readsInFlight()).toBe(1);
+
+      answer();
+      await started;
+      await flush();
+      expect(h.owner.readsInFlight()).toBe(0);
+      expect.soft(bind).toHaveBeenCalledTimes(0);
+      expect(writer).toHaveBeenCalledTimes(0);
+    });
+
+    it("版の読みが失敗した時は確認不能を返す", async () => {
+      const read = vi
+        .fn(codexFixture("mentioned"))
+        .mockRejectedValueOnce(new Error("MARK_VERSION"));
+      const { outcome, bind, writer, queries } = await runCodexUpdate(read);
+      expect(queries[0]?.sql).toContain("SELECT version FROM codex_entries");
+      expect(outcome).toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("版の行がない時は Entry not found を返す", async () => {
+      const read = vi
+        .fn(codexFixture("mentioned"))
+        .mockResolvedValueOnce(readAnswer());
+      const { outcome, bind, writer, queries } = await runCodexUpdate(read);
+      expect(queries[0]?.sql).toContain("SELECT version FROM codex_entries");
+      expect(outcome).toBe("Error: Entry not found");
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+
+    it("版の応答時に利用者の停止を反映する", async () => {
+      const { h, context, started, answer, outcome, bind, writer } =
+        await holdVersionRead();
+      expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+        status: "ok",
+        found: true,
+      });
+      answer();
+      await expect(outcome).resolves.toMatch(/MASTRA_AGENT_TURN_CANCELLED/);
+      await started;
+      expect(bind).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    });
+  });
 
   it.each([
     ["基本が非公開", "hidden", null, false],
@@ -7501,7 +9567,7 @@ describe("MP-5 main-owned question holds", () => {
     ["現在の段階で公開", "hidden", "mentioned", true],
     ["現在の段階が不明な mode", "mentioned", "unknown", false],
     ["作品にない項目", null, null, false],
-    ["読取失敗", "error", null, false],
+    ["公開判定の読みが失敗", "error", null, false],
   ] as const)("更新の対象の解決: %s", async (_, mode, override, found) => {
     const { writer, bind, outcome, queries } = await runCodexUpdate(
       codexFixture(mode, override),
@@ -7511,6 +9577,8 @@ describe("MP-5 main-owned question holds", () => {
     expect(writer).toHaveBeenCalledTimes(found ? 1 : 0);
     expect(bind).toHaveBeenCalledTimes(found ? 1 : 0);
     if (found) expect(outcome).toHaveProperty("text");
+    else if (mode === "error")
+      expect(outcome).toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
     else expect(outcome).toBe("Error: Entry not found");
     expect(JSON.stringify(outcome)).not.toContain("MARK_");
   });
@@ -7528,7 +9596,7 @@ describe("MP-5 main-owned question holds", () => {
         companion: "get_codex_entry",
       });
       expect(readSummary).toBe(
-        start === "Zz" ? "MARK_NAME (MARK_TYPE)" : "Entry not found",
+        now === "Zz" ? "MARK_NAME (MARK_TYPE)" : "Entry not found",
       );
       expect(writer).toHaveBeenCalledTimes(found ? 1 : 0);
       if (found) expect(outcome).toHaveProperty("text");
@@ -7688,6 +9756,1307 @@ describe("MP-5 main-owned question holds", () => {
   );
 });
 
+describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
+  /** The owner's proposal turn, with the link port injected (or not). */
+  async function startProposalTurn(
+    port: SessionPlanProposalPort | undefined,
+    observed: { error?: unknown },
+    extra: Partial<Parameters<typeof harness>[0]> = {},
+  ) {
+    const name = "propose_scene_body";
+    const args = { sceneId: "scene-1", text: "Proposal", mode: "append" };
+    const response: AgentWireResponse = {
+      blocks: [{ type: "tool_use", id: `call-${name}`, name, input: args }],
+      stopReason: "tool_use",
+    };
+    const h = harness({
+      // The link is written only while the plan tools are open (D66).
+      sessionPlanToolsOpen: true,
+      ...extra,
+      sessionPlanProposal: port,
+      responses: [response, { blocks: [], stopReason: "end_turn" }],
+      issueWriteCapabilities: (
+        senderId,
+        request,
+        result,
+        backend,
+        identity,
+        defer,
+      ) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          request as never,
+          result,
+          backend,
+          identity as never,
+          defer,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: vi.fn(() => true),
+      runTurn: async (input) => {
+        const first = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          0,
+        );
+        const tool = first.response.blocks[0];
+        if (tool?.type !== "tool_use") throw new Error("write tool missing");
+        const binding = input.bindings?.find((item) => item.name === name);
+        if (!binding) throw new Error("write binding missing");
+        try {
+          await binding.execute(tool.input, {
+            toolCallId: tool.id,
+            signal: input.signal,
+          });
+        } catch (error) {
+          observed.error = error;
+        }
+        await sendPreparedRequest(input, auditRequestFor(input), 1);
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: [name] as never }),
+    );
+    return { h, context, started };
+  }
+
+  const resultFor = (
+    question: MastraAgentTurnQuestionPayload,
+    content: unknown,
+    error?: string,
+  ) => ({
+    requestId: question.requestId,
+    result: {
+      toolCallId: question.toolCallId,
+      name: "propose_scene_body" as const,
+      content,
+      summary: "staged",
+      tokensUsed: 1,
+      ...(error === undefined ? {} : { error }),
+    },
+  });
+
+  it("記録できない回では提案の staging ID を照会しない", async () => {
+    const observed: { error?: unknown } = {};
+    const port = { stagingIdOf: vi.fn(), link: vi.fn(), settle: vi.fn() };
+    const { started } = await startProposalTurn(port, observed, {
+      runRecording: {
+        recordingState: "unavailable",
+        legacyRunRecording: { enabled: false },
+        shutdown: async () => undefined,
+      },
+    });
+    completed(await started);
+    expect(observed.error).toEqual(new Error(registry.MASTRA_WRITE_REFUSED));
+    expect(port.stagingIdOf).not.toHaveBeenCalled();
+    expect(port.link).not.toHaveBeenCalled();
+    expect(questionDeliveries).toHaveLength(0);
+  });
+
+  it("links the proposal before it is delivered, then settles it proposed (D9a, D51a)", async () => {
+    const link = vi.fn(async (input: { stagingId: string }) => {
+      expect(questionDeliveries).toHaveLength(0);
+      expect(input.stagingId).toEqual(expect.any(String));
+      return { taskId: "task-1" };
+    });
+    const settle = vi.fn(async () => undefined);
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      {},
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const stagingId = link.mock.calls[0]?.[0].stagingId;
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+    expect(settle).toHaveBeenCalledExactlyOnceWith({
+      backend: expect.anything(),
+      projectId: "project-1",
+      chatSessionId: `session-${TURN_A}`,
+      stagingId,
+      taskId: "task-1",
+      outcome: "proposed",
+    });
+  });
+
+  it("sends no proposal and settles nothing when the link refuses (D9a, D50)", async () => {
+    const link = vi.fn(async () => {
+      throw new SessionPlanProposalRefused(
+        SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
+      );
+    });
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      observed,
+    );
+    await started;
+    expect(questionDeliveries).toHaveLength(0);
+    expect(observed.error).toBeInstanceOf(SessionPlanProposalRefused);
+    expect((observed.error as Error).message).toBe(
+      SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
+    );
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("settles failed only for the renderer's authority-revoked refusal (D51c)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      {},
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await started.catch(() => undefined);
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: "failed", taskId: "task-1" }),
+    );
+  });
+
+  it("keeps the link pending when the renderer reports an error result (D51b)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      observed,
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(context, resultFor(question, null, "renderer failed"));
+    await started;
+    expect((observed.error as Error).message).toBe("renderer failed");
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("keeps the link pending when the renderer's staging id differs from the issued one (D47, D51a)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      observed,
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId: "stage-other",
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    await started;
+    expect((observed.error as Error).message).toBe(
+      "MASTRA_AGENT_WRITE_RESULT_INVALID",
+    );
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("refuses before the question when the proposal has no main-issued staging id (D47)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { started } = await startProposalTurn(
+      { stagingIdOf: () => null, link, settle },
+      observed,
+    );
+    await started;
+    expect(questionDeliveries).toHaveLength(0);
+    expect((observed.error as Error).message).toBe(
+      "MASTRA_AGENT_WRITE_CAPABILITY_MISSING",
+    );
+    expect(link).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  // The real link module through the owner, with the native `sessionWorkMain` spied.
+  const onePlan = JSON.stringify({
+    planId: "plan",
+    version: 1,
+    tasks: [
+      {
+        taskId: "task-1",
+        version: 1,
+        title: "T",
+        criterion: null,
+        expectsWrite: false,
+        status: "in_progress",
+        statusReason: null,
+        doneBy: null,
+      },
+    ],
+  });
+
+  it("reads the plan, links pending before delivery, then settles proposed through the owner (D35)", async () => {
+    const sessionWorkMain = vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.op === "read_plan") return onePlan;
+      if (payload.op === "record_task_link") {
+        // The pending link must already be written when the question is delivered.
+        if (payload.outcome === "pending") {
+          expect(questionDeliveries).toHaveLength(0);
+        }
+        return '"recorded"';
+      }
+      throw new Error(`unexpected op ${String(payload.op)}`);
+    });
+    const port = {
+      stagingIdOf: agentAuthorityStagingIdFor,
+      link: (input: Parameters<typeof linkSessionPlanProposal>[0]) =>
+        linkSessionPlanProposal(input),
+      settle: (input: Parameters<typeof settleSessionPlanProposal>[0]) =>
+        settleSessionPlanProposal(input),
+    };
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(port, observed, {
+      nativeWriterMethods: { sessionWorkMain } as never,
+    });
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const pending = sessionWorkMain.mock.calls.find(
+      ([payload]) => payload.outcome === "pending",
+    )?.[0];
+    const stagingId = pending?.refId;
+    expect(stagingId).toEqual(expect.any(String));
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+    expect(observed.error).toBeUndefined();
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload)).toEqual([
+      {
+        projectId: "project-1",
+        chatSessionId: `session-${TURN_A}`,
+        op: "read_plan",
+      },
+      expect.objectContaining({
+        op: "record_task_link",
+        projectId: "project-1",
+        chatSessionId: `session-${TURN_A}`,
+        taskId: "task-1",
+        kind: "tool_call",
+        refId: stagingId,
+        effect: "stage",
+        outcome: "pending",
+      }),
+      expect.objectContaining({
+        op: "record_task_link",
+        projectId: "project-1",
+        chatSessionId: `session-${TURN_A}`,
+        taskId: "task-1",
+        refId: stagingId,
+        outcome: "proposed",
+      }),
+    ]);
+  });
+
+  it("makes no plan read or write and still stages the proposal when no port is injected (closed default, D49)", async () => {
+    const sessionWorkMain = vi.fn(async () => "null");
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      undefined,
+      observed,
+      {
+        sessionPlanToolsOpen: false,
+        nativeWriterMethods: { sessionWorkMain } as never,
+      },
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId: "stage-1",
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+    expect(observed.error).toBeUndefined();
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+});
+
+describe("the session-plan tools: the flag, the presentation, the bindings (D35, D61–D68)", () => {
+  const PROPOSAL_ARGS = {
+    sceneId: "scene-1",
+    text: "Proposal",
+    mode: "append",
+  };
+  const DISABLED_POLICY_JSON = JSON.stringify({
+    preset: "off",
+    toggles: {
+      chat: false,
+      bodyWrite: false,
+      analysis: false,
+      structureWrite: false,
+      knowledgeWrite: false,
+    },
+  });
+  const linkPort: SessionPlanProposalPort = {
+    stagingIdOf: agentAuthorityStagingIdFor,
+    link: linkSessionPlanProposal,
+    settle: settleSessionPlanProposal,
+  };
+
+  interface ScriptedCall {
+    readonly id: string;
+    readonly name: string;
+    readonly input: Record<string, unknown>;
+  }
+
+  /** A response that asks for these calls, in this order. */
+  const callsResponse = (
+    calls: readonly ScriptedCall[],
+  ): AgentWireResponse => ({
+    blocks: calls.map((call): AgentWireResponse["blocks"][number] => ({
+      type: "tool_use",
+      id: call.id,
+      name: call.name,
+      input: call.input,
+    })),
+    stopReason: "tool_use",
+  });
+  const END_RESPONSE: AgentWireResponse = {
+    blocks: [],
+    stopReason: "end_turn",
+  };
+
+  interface Observed {
+    readonly results: { readonly id: string; readonly text: string }[];
+    readonly errors: { readonly id: string; readonly message: string }[];
+    readonly bindings: string[][];
+    readonly toolDefinitions: string[][];
+  }
+  const newObserved = (): Observed => ({
+    results: [],
+    errors: [],
+    bindings: [],
+    toolDefinitions: [],
+  });
+
+  /**
+   * The turn as the adapter runs it: each response's calls run in order through the
+   * turn's own bindings. A call that throws is recorded, and the next call still runs.
+   */
+  function scriptedRun(observed: Observed) {
+    return async (input: MastraAgentTurnInput) => {
+      observed.bindings.push(
+        (input.bindings ?? []).map((binding) => binding.name),
+      );
+      observed.toolDefinitions.push(
+        (input.toolDefinitions ?? []).map((definition) => definition.name),
+      );
+      for (let sendIndex = 0; sendIndex < 8; sendIndex += 1) {
+        const { response } = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          sendIndex,
+        );
+        let asked = 0;
+        for (const block of response.blocks) {
+          if (block.type !== "tool_use") continue;
+          asked += 1;
+          try {
+            const binding = input.bindings?.find(
+              (candidate) => candidate.name === block.name,
+            );
+            if (!binding) throw new Error(`no binding: ${block.name}`);
+            const result = await binding.execute(block.input, {
+              toolCallId: block.id,
+              signal: input.signal,
+            });
+            observed.results.push({ id: block.id, text: result.text });
+          } catch (error) {
+            observed.errors.push({
+              id: block.id,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (asked === 0) return;
+      }
+    };
+  }
+
+  /**
+   * The native plan. `read_plan` returns it, a status write changes it, and a
+   * link is recorded. A pending link must be written before the question is delivered.
+   */
+  function planNative(
+    initialStatus: "ready" | "in_progress",
+    onLinkWrite: (payload: Record<string, unknown>) => void = () => undefined,
+  ) {
+    let status: string = initialStatus;
+    let version = 1;
+    return vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.op === "read_plan") {
+        return JSON.stringify({
+          planId: "plan-1",
+          version: 1,
+          tasks: [
+            {
+              taskId: "task-1",
+              version,
+              title: "T",
+              criterion: null,
+              expectsWrite: false,
+              status,
+              statusReason: null,
+              doneBy: null,
+            },
+          ],
+        });
+      }
+      if (payload.op === "set_task_status_agent") {
+        status = String(payload.status);
+        version += 1;
+        return "null";
+      }
+      if (payload.op === "record_task_link") {
+        if (payload.outcome === "pending") {
+          expect(questionDeliveries).toHaveLength(0);
+        }
+        onLinkWrite(payload);
+        return '"recorded"';
+      }
+      throw new Error(`unexpected op ${String(payload.op)}`);
+    });
+  }
+
+  const proposalWiring = (): Pick<
+    MastraTurnOwnerOptions,
+    | "issueWriteCapabilities"
+    | "agentAuthorityRequestId"
+    | "bindWriteCapability"
+    | "sendWriteCompleted"
+  > => ({
+    issueWriteCapabilities: (
+      senderId,
+      request,
+      result,
+      backend,
+      identity,
+      defer,
+    ) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        senderId,
+        request as never,
+        result,
+        backend,
+        identity as never,
+        defer,
+      ),
+    agentAuthorityRequestId,
+    bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+    sendWriteCompleted: vi.fn(() => true),
+  });
+
+  const proposalAnswer = (
+    question: MastraAgentTurnQuestionPayload,
+    content: unknown,
+  ) => ({
+    requestId: question.requestId,
+    result: {
+      toolCallId: question.toolCallId,
+      name: "propose_scene_body" as const,
+      content,
+      summary: "staged",
+      tokensUsed: 1,
+    },
+  });
+
+  it("(a) with the flag open, reads, sets a task in progress, links the proposal pending before delivery, and settles it proposed (D35, D62)", async () => {
+    const sessionWorkMain = planNative("ready");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          { id: "call-read", name: "get_session_plan", input: {} },
+        ]),
+        callsResponse([
+          {
+            id: "call-set",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+          },
+        ]),
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    // The request names only the proposal; main presents the two plan tools itself.
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const pending = sessionWorkMain.mock.calls.find(
+      ([payload]) =>
+        payload.op === "record_task_link" && payload.outcome === "pending",
+    )?.[0];
+    await h.owner.answer(
+      context,
+      proposalAnswer(question, {
+        stagingId: pending?.refId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+
+    expect(observed.errors).toEqual([]);
+    expect(observed.bindings[0]).toEqual(
+      expect.arrayContaining([
+        "get_session_plan",
+        "update_session_plan",
+        "propose_scene_body",
+      ]),
+    );
+    const readText = observed.results.find((r) => r.id === "call-read")?.text;
+    expect(JSON.parse(readText ?? "null")).toMatchObject({
+      plan: { tasks: [{ taskId: "task-1", status: "ready" }] },
+    });
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "set_task_status_agent",
+      "read_plan",
+      "record_task_link",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      op: "record_task_link",
+      outcome: "proposed",
+      refId: pending?.refId,
+    });
+  });
+
+  it("(b) by default the flag is closed: no plan tool is presented, and a proposal with the port injected reads and writes no plan (D61, D66)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          { id: "call-read", name: "get_session_plan", input: {} },
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      proposalAnswer(question, { sceneId: "scene-1", status: "proposed" }),
+    );
+    completed(await started);
+
+    // 名前ごとに見る（片方だけが外れても通す形にしない。P3-6）。
+    for (const name of ["get_session_plan", "update_session_plan"]) {
+      expect(observed.bindings[0]).not.toContain(name);
+      expect(observed.toolDefinitions[0]).not.toContain(name);
+    }
+    // A call to a plan tool that is not presented has no binding and runs nothing.
+    expect(observed.errors).toEqual([
+      { id: "call-read", message: "no binding: get_session_plan" },
+    ]);
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "既定の回は計画の更新を実行も記録もしない（回の記録: %s）",
+    async (enabled) => {
+      const sessionWorkMain = planNative("ready");
+      const observed = newObserved();
+      const { recorder, runRecording } = recording();
+      const h = harness({
+        ...(enabled && { runRecording }),
+        nativeWriterMethods: { sessionWorkMain } as never,
+        responses: [
+          callsResponse([
+            {
+              id: "update",
+              name: "update_session_plan",
+              input: {
+                action: "set_task_status",
+                taskId: "task-1",
+                expectedTaskVersion: 1,
+                status: "in_progress",
+              },
+            },
+          ]),
+          END_RESPONSE,
+        ],
+        runTurn: scriptedRun(observed),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(observed.bindings[0]).not.toContain("update_session_plan");
+      expect(observed.errors).toEqual([
+        { id: "update", message: "no binding: update_session_plan" },
+      ]);
+      expect(sessionWorkMain).not.toHaveBeenCalled();
+      const uses = recorder.recordResponse.mock.calls.map(([r]) => r.toolUses);
+      expect(uses).toEqual(enabled ? [[], []] : []);
+    },
+  );
+
+  it("(b2) with the flag closed, a request that names a plan tool is refused at start (D62)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+    });
+    const { context } = h.newContext();
+    for (const name of ["get_session_plan", "update_session_plan"]) {
+      expect(
+        await h.owner.start(
+          context,
+          startRequest(uuid(), { tools: [name] as never }),
+        ),
+      ).toEqual({ status: "refused", command: "start", reason: "invalid" });
+    }
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
+  it("(c) a stop of the turn refuses the plan read before it reaches Native (D30, D64)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    let stop: () => void = () => undefined;
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [END_RESPONSE],
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        stop();
+        const binding = input.bindings?.find(
+          (candidate) => candidate.name === "get_session_plan",
+        );
+        if (!binding) throw new Error("read binding missing");
+        await expect(
+          binding.execute(
+            {},
+            { toolCallId: "call-read", signal: input.signal },
+          ),
+        ).rejects.toThrow();
+        const write = input.bindings?.find(
+          (candidate) => candidate.name === "update_session_plan",
+        );
+        if (!write) throw new Error("write binding missing");
+        await expect(
+          write.execute(
+            {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+            { toolCallId: "call-set", signal: input.signal },
+          ),
+        ).rejects.toThrow();
+      },
+    });
+    const { context } = h.newContext();
+    stop = () => {
+      h.owner.cancel(context, { turnId: TURN_A });
+    };
+    await h.owner.start(context, startRequest(TURN_A));
+
+    // Neither the read nor the write reached Native.
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
+  it("(d) a revoked chat policy refuses the plan read before it reaches Native, as the send check does (D64)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    let policyAllowed = true;
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [END_RESPONSE],
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        policyAllowed = false;
+        const binding = input.bindings?.find(
+          (candidate) => candidate.name === "get_session_plan",
+        );
+        if (!binding) throw new Error("read binding missing");
+        await expect(
+          binding.execute(
+            {},
+            { toolCallId: "call-read", signal: input.signal },
+          ),
+        ).rejects.toThrow();
+        const write = input.bindings?.find(
+          (candidate) => candidate.name === "update_session_plan",
+        );
+        if (!write) throw new Error("write binding missing");
+        await expect(
+          write.execute(
+            {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+            { toolCallId: "call-set", signal: input.signal },
+          ),
+        ).rejects.toThrow();
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(context, startRequest(TURN_A));
+
+    // Neither the read nor the write reached Native.
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
+  it("(e) a done in the same response as a proposal is refused before Native, and the proposal still runs (D65)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          {
+            id: "call-done",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "done",
+            },
+          },
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const pending = sessionWorkMain.mock.calls.find(
+      ([payload]) =>
+        payload.op === "record_task_link" && payload.outcome === "pending",
+    )?.[0];
+    await h.owner.answer(
+      context,
+      proposalAnswer(question, {
+        stagingId: pending?.refId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+
+    expect(observed.errors).toEqual([
+      { id: "call-done", message: "SESSION_PLAN_REFUSED" },
+    ]);
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+      "record_task_link",
+    ]);
+  });
+
+  it("(e2) a provider id reused in a later response is not refused by an earlier response's done (D65, P3-1)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          {
+            id: "call-done",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "done",
+            },
+          },
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        callsResponse([
+          {
+            id: "call-done",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "ready",
+            },
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const pending = sessionWorkMain.mock.calls.find(
+      ([payload]) =>
+        payload.op === "record_task_link" && payload.outcome === "pending",
+    )?.[0];
+    await h.owner.answer(
+      context,
+      proposalAnswer(question, {
+        stagingId: pending?.refId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+
+    // Only the first response's done is refused; the second response reuses the id,
+    // and its update reaches Native.
+    expect(observed.errors).toEqual([
+      { id: "call-done", message: "SESSION_PLAN_REFUSED" },
+    ]);
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toContain(
+      "set_task_status_agent",
+    );
+  });
+
+  it("(f) the plan writes are capped by the turn's tool-call budget, and a refused call never reaches Native (D54)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const setStatus = (id: string): ScriptedCall => ({
+      id,
+      name: "update_session_plan",
+      input: {
+        action: "set_task_status",
+        taskId: "task-1",
+        expectedTaskVersion: 1,
+        status: "in_progress",
+      },
+    });
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([setStatus("call-1")]),
+        callsResponse([setStatus("call-2")]),
+        callsResponse([setStatus("call-3")]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    await h.owner.start(
+      context,
+      startRequest(TURN_A, { loop: { maxToolCalls: 2 } as never }),
+    );
+
+    expect(
+      sessionWorkMain.mock.calls.filter(
+        ([payload]) => payload.op === "set_task_status_agent",
+      ),
+    ).toHaveLength(2);
+    expect(observed.results.map((r) => r.id)).toEqual(["call-1", "call-2"]);
+    expect(observed.errors).toEqual([
+      { id: "call-3", message: "SESSION_PLAN_LIMIT_EXCEEDED" },
+    ]);
+  });
+
+  it("(g) after the renderer reports the authority revoked, the link settles failed once and no plan read or write follows (D67)", async () => {
+    // The revocation takes effect once the renderer's refusal has settled the link: from
+    // then on the chat policy refuses every plan call (D67).
+    let policyAllowed = true;
+    const sessionWorkMain = planNative("in_progress", (payload) => {
+      if (payload.outcome === "failed") policyAllowed = false;
+    });
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+          { id: "call-read", name: "get_session_plan", input: {} },
+          {
+            id: "call-set",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+          },
+          {
+            id: "call-again",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await started.catch(() => undefined);
+
+    // After the revocation: the read, the write and a new proposal are all refused,
+    // and no second question is delivered.
+    expect(observed.errors.map((error) => error.id)).toEqual([
+      "call-propose",
+      "call-read",
+      "call-set",
+      "call-again",
+    ]);
+    expect(questionDeliveries).toHaveLength(1);
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      op: "record_task_link",
+      outcome: "failed",
+    });
+  });
+
+  it("(g2) when main's own chat check refuses at the answer, the link settles failed, as a revocation does (D51c, D67)", async () => {
+    let policyAllowed = true;
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    policyAllowed = false;
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await started.catch(() => undefined);
+
+    // The refusal is the same as an authority revocation (U4): pending -> failed, once.
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      outcome: "failed",
+    });
+    expect(observed.errors.map((error) => error.id)).toEqual(["call-propose"]);
+  });
+
+  it("(g2b) when the settle of a refused answer fails, a fixed warning is logged and the settle's own error comes out (P3-3)", async () => {
+    let policyAllowed = true;
+    const base = planNative("in_progress");
+    const sessionWorkMain = vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.op === "record_task_link" && payload.outcome === "failed") {
+        throw new Error("database is locked");
+      }
+      return base(payload);
+    });
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    policyAllowed = false;
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await started.catch(() => undefined);
+
+    // The fixed code is logged; the error that comes out is the settle's own (unchanged).
+    expect(h.logs).toContain("MASTRA_AGENT_SESSION_PLAN_LINK_SETTLE_FAILED");
+    expect(observed.errors).toEqual([
+      { id: "call-propose", message: SESSION_PLAN_LINK_UNSETTLED_MESSAGE },
+    ]);
+  });
+
+  it("(g3) a user's stop while the question waits keeps the link pending: a stop is not a refusal (g2, D67)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    h.owner.cancel(context, { turnId: TURN_A });
+    await started.catch(() => undefined);
+
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      outcome: "pending",
+    });
+    expect(observed.errors.map((error) => error.id)).toEqual(["call-propose"]);
+  });
+
+  it("(g4) a result answer that main's chat check refuses keeps the link pending: the renderer had already run the proposal (D51c, g2)", async () => {
+    let policyAllowed = true;
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    policyAllowed = false;
+    await h.owner.answer(context, proposalAnswer(question, { stagingId: "s" }));
+    await started.catch(() => undefined);
+
+    // A result answer is not a refusal: the proposal was run, so nothing settles it failed.
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      outcome: "pending",
+    });
+    expect(observed.errors.map((error) => error.id)).toEqual(["call-propose"]);
+  });
+
+  it("keeps the flag closed in this change (D15, D61)", () => {
+    expect(SESSION_PLAN_TOOLS_OPEN).toBe(false);
+  });
+});
+
 describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
   async function startWrite(
     name: "apply_ai_tree_plan" | "propose_scene_body",
@@ -7802,6 +11171,7 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
     expect.soft(Object.hasOwn(record, "undoId")).toBe(false);
     expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
     expect(sendWriteCompleted).not.toHaveBeenCalled();
+    expect(writeCalls.open).toBe(0);
   });
 
   it("records the native tree plan undo id and emits the identifier-only completion", async () => {
@@ -7840,6 +11210,7 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
         undoId: "undo-tree-1",
       },
     );
+    expect(writeCalls.open).toBe(0);
   });
 });
 

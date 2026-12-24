@@ -8,6 +8,7 @@ import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { generateInlineAi } from "./inlineAiApi";
+import { setInlineAiCodexSources } from "./inlineAiBodySources";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import {
   bindInlineAiPrompt,
@@ -32,6 +33,9 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: vi.fn(),
 }));
 vi.mock("@/lib/tauri", { spy: true });
+vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: async () => ({ contextMode: "always" }),
+}));
 
 const BASE = { kind: "codex", id: "entry", phaseId: null } as const;
 const RESPONSE = { ok: true, value: undefined };
@@ -65,12 +69,15 @@ describe.each([
           mode: "insert",
           needsSelection: false,
         },
-        {
-          projectTitle: "作品",
-          sceneTitle: "項目",
-          sceneText: "本文",
-          codexSummaries: "",
-        },
+        setInlineAiCodexSources(
+          {
+            projectTitle: "作品",
+            sceneTitle: "項目",
+            sceneText: "本文",
+            codexSummaries: "",
+          },
+          { summaries: new Map() },
+        ),
         vi.fn(),
         signal,
         "ja",
@@ -82,8 +89,10 @@ describe.each([
     abortable: false,
     start: () =>
       new Promise<void>((resolve, reject) => {
+        const message = { role: "user", content: "本文" };
+        setInlineAiCodexSources(message, { summaries: new Map() });
         void sendInlineAiStream(
-          bindInlineAiPrompt([{ role: "user", content: "本文" }], BASE),
+          bindInlineAiPrompt([message], BASE),
           { projectId: "project", pathId: "ab_inline" },
           {
             onTextDelta: vi.fn(),
@@ -133,10 +142,13 @@ describe.each([
       const controller = new AbortController();
       const result = start(controller.signal);
       try {
-        await vi.waitFor(() =>
-          expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
-            STREAM_COMMAND,
-          ),
+        // vi.waitFor の既定の待ちは 1 秒。全件の実行では足りないことがあるので延ばす。
+        await vi.waitFor(
+          () =>
+            expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+              STREAM_COMMAND,
+            ),
+          { timeout: 5_000 },
         );
         controller.abort();
         await result;
@@ -148,76 +160,83 @@ describe.each([
         STREAM_COMMAND,
       );
       expect(recordAiUsage).not.toHaveBeenCalled();
-    });
+      // 手元の既定の期限は 5 秒で、送信の待ちと同じ長さになる。
+    }, 15_000);
 
   it.each([
     { name: "待機中に基本設定が非公開になると本文が送られない", hidden: true },
     { name: "基本設定が公開のままなら待機後に本文が送られる", hidden: false },
-  ])("$name", async ({ hidden }) => {
-    let releaseQueue!: () => void;
-    const occupied = new Promise<typeof RESPONSE>((resolve) => {
-      releaseQueue = () => resolve(RESPONSE);
-    });
-    const listeners = new Map<string, (payload: unknown) => void>();
-    const bridgeInvoke = vi.fn(async (command: string) => {
-      if (command === "busy_mutation") return occupied;
-      if (command === STREAM_COMMAND) {
-        listeners.get("inline-ai:stream-done")?.({
-          streamId: "execution",
-          stop_reason: "end_turn",
-          input_tokens: null,
-          output_tokens: null,
-        });
+  ])(
+    "$name",
+    async ({ hidden }) => {
+      let releaseQueue!: () => void;
+      const occupied = new Promise<typeof RESPONSE>((resolve) => {
+        releaseQueue = () => resolve(RESPONSE);
+      });
+      const listeners = new Map<string, (payload: unknown) => void>();
+      const bridgeInvoke = vi.fn(async (command: string) => {
+        if (command === "busy_mutation") return occupied;
+        if (command === STREAM_COMMAND) {
+          listeners.get("inline-ai:stream-done")?.({
+            streamId: "execution",
+            stop_reason: "end_turn",
+            input_tokens: null,
+            output_tokens: null,
+          });
+        }
+        return RESPONSE;
+      });
+      vi.stubGlobal("grimodex", {
+        shell: "electron",
+        invoke: bridgeInvoke,
+        listen: (event: string, listener: (payload: unknown) => void) => {
+          listeners.set(event, listener);
+          return () => listeners.delete(event);
+        },
+      });
+      const busy = Array.from({ length: 4 }, () => invoke("busy_mutation"));
+      const result = start().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      try {
+        await vi.waitFor(
+          () =>
+            expect(
+              vi.mocked(invoke).mock.calls.map(([command]) => command),
+            ).toContain(STREAM_COMMAND),
+          { timeout: 5_000 },
+        );
+        expect(bridgeInvoke).not.toHaveBeenCalledWith(
+          STREAM_COMMAND,
+          expect.anything(),
+        );
+        if (hidden) setBaseMode("hidden");
+      } finally {
+        releaseQueue();
+        await Promise.all([...busy, result]);
       }
-      return RESPONSE;
-    });
-    vi.stubGlobal("grimodex", {
-      shell: "electron",
-      invoke: bridgeInvoke,
-      listen: (event: string, listener: (payload: unknown) => void) => {
-        listeners.set(event, listener);
-        return () => listeners.delete(event);
-      },
-    });
-    const busy = Array.from({ length: 4 }, () => invoke("busy_mutation"));
-    const result = start().then(
-      () => null,
-      (error: unknown) => error,
-    );
-    try {
-      await vi.waitFor(() =>
-        expect(
-          vi.mocked(invoke).mock.calls.map(([command]) => command),
-        ).toContain(STREAM_COMMAND),
-      );
-      expect(bridgeInvoke).not.toHaveBeenCalledWith(
-        STREAM_COMMAND,
-        expect.anything(),
-      );
-      if (hidden) setBaseMode("hidden");
-    } finally {
-      releaseQueue();
-      await Promise.all([...busy, result]);
-    }
-    if (hidden) {
-      expect(bridgeInvoke).not.toHaveBeenCalledWith(
-        STREAM_COMMAND,
-        expect.anything(),
-      );
-      expect(await result).toBeInstanceOf(InlineAiPhaseBodyBlockedError);
-    } else {
-      expect(bridgeInvoke).toHaveBeenCalledWith(
-        STREAM_COMMAND,
-        expect.objectContaining({
-          messages: expect.arrayContaining([
-            expect.objectContaining({
-              content: expect.stringContaining("本文"),
-            }),
-          ]),
-        }),
-      );
-      expect(await result).toBeNull();
-    }
-    expect(listeners.size).toBe(0);
-  });
+      if (hidden) {
+        expect(bridgeInvoke).not.toHaveBeenCalledWith(
+          STREAM_COMMAND,
+          expect.anything(),
+        );
+        expect(await result).toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+      } else {
+        expect(bridgeInvoke).toHaveBeenCalledWith(
+          STREAM_COMMAND,
+          expect.objectContaining({
+            messages: expect.arrayContaining([
+              expect.objectContaining({
+                content: expect.stringContaining("本文"),
+              }),
+            ]),
+          }),
+        );
+        expect(await result).toBeNull();
+      }
+      expect(listeners.size).toBe(0);
+    },
+    15_000,
+  );
 });

@@ -1,3 +1,7 @@
+import type {
+  CodexDeleteResult,
+  DeletedCodexPhase,
+} from "@/../electron/shared/ipcContract";
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import {
@@ -10,6 +14,8 @@ import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
+import { CodexEntryWriteUnverifiedError } from "./entryExclusion";
+import { debugLog } from "@/lib/debugLog";
 import { attachWrittenVersion } from "./writtenVersion";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { markImpactBaselinePhasesRestricted } from "./impactBaselineVisibility";
@@ -569,19 +575,46 @@ async function commitCodexEntryUpdate(
   return { result };
 }
 
+// 確定した書込みの通知を済ませてから、呼び手に読み直しの結果を伝える。
+class CodexEntryUnverifiedMarker {
+  constructor(readonly error: CodexEntryWriteUnverifiedError) {}
+}
+
 async function projectCodexEntryUpdate(
   projectId: string,
   id: string,
   data: CodexEntryUpdateData,
   opts: CodexEntryUpdateOptions | undefined,
   committed: CodexUpdateCommit | null,
-): Promise<CodexEntryWriteResult | undefined> {
+): Promise<CodexEntryWriteResult | CodexEntryUnverifiedMarker | undefined> {
   if (!committed) return undefined;
-  const updated = await getCodexEntry(projectId, id);
-  if (!updated) return undefined;
-  if (committed.result.relatedForeshadows?.length) {
-    publishAuthoritativeForeshadowRows(
-      committed.result.relatedForeshadows.map(normalizeForeshadowRow),
+  let updated: CodexEntry | undefined;
+  let unverified: CodexEntryUnverifiedMarker | undefined;
+  try {
+    updated = await getCodexEntry(projectId, id);
+  } catch (cause) {
+    try {
+      updated = await getCodexEntry(projectId, id);
+    } catch {
+      unverified = new CodexEntryUnverifiedMarker(
+        new CodexEntryWriteUnverifiedError(id, committed.result.version, cause),
+      );
+    }
+  }
+  if (!updated && !unverified) return undefined;
+
+  const followUp = (run: () => void) => {
+    if (!unverified) return run();
+    try {
+      run();
+    } catch {
+      debugLog.warn("Codex", "書込みの後の処理を完了できなかった");
+    }
+  };
+  const related = committed.result.relatedForeshadows;
+  if (related?.length) {
+    followUp(() =>
+      publishAuthoritativeForeshadowRows(related.map(normalizeForeshadowRow)),
     );
   }
 
@@ -591,7 +624,7 @@ async function projectCodexEntryUpdate(
     data.aliases !== undefined ||
     data.excludedAliases !== undefined
   ) {
-    void enqueueRescan(id);
+    followUp(() => void enqueueRescan(id));
   }
 
   // 埋め込み対象 (name/aliases/summary/content) または索引に保存する種別の更新で再索引する。
@@ -603,12 +636,13 @@ async function projectCodexEntryUpdate(
     data.summary !== undefined ||
     data.content !== undefined
   ) {
-    scheduleCodexIndex(id);
+    followUp(() => scheduleCodexIndex(id));
   }
 
   if (affectsImeExport(data) && !opts?.suppressImeExport)
-    scheduleImeExportRefresh(projectId);
+    followUp(() => scheduleImeExportRefresh(projectId));
 
+  if (!updated) return unverified;
   return attachWriteReceipt(
     attachWrittenVersion(updated, committed.result.version),
     {
@@ -619,12 +653,23 @@ async function projectCodexEntryUpdate(
   );
 }
 
-export function updateCodexEntry(
+export async function updateCodexEntry(
   projectId: string,
   id: string,
   data: CodexEntryUpdateData,
   opts?: CodexEntryUpdateOptions,
 ): Promise<CodexEntryWriteResult | undefined> {
+  const outcome = await runCodexEntryWrite(projectId, id, data, opts);
+  if (outcome instanceof CodexEntryUnverifiedMarker) throw outcome.error;
+  return outcome;
+}
+
+function runCodexEntryWrite(
+  projectId: string,
+  id: string,
+  data: CodexEntryUpdateData,
+  opts?: CodexEntryUpdateOptions,
+): Promise<CodexEntryWriteResult | CodexEntryUnverifiedMarker | undefined> {
   const commit = (coverage: TimelapseCoverageProof | undefined) =>
     commitCodexEntryUpdate(projectId, id, data, opts, coverage);
   const project = (committed: CodexUpdateCommit | null) =>
@@ -697,7 +742,17 @@ export async function deleteCodexEntry(
   projectId: string,
   id: string,
   opts?: { writeContext?: CanonicalWriteContext; baseVersion?: number },
-): Promise<CanonicalWriteReceipt | undefined> {
+): Promise<
+  | (CanonicalWriteReceipt & {
+      deletedEntry?: CodexEntry;
+      deletedPhases?: DeletedCodexPhase[] | "unreadable";
+      deletedStickies?: CodexDeleteResult["deletedStickies"];
+      deletedStickiesUnreadable?: boolean;
+      deletedContextMode?: string;
+      deletedReadings?: string | null;
+    })
+  | undefined
+> {
   const deletionAuthority = tryAcquireChatAnchorDeletionLease();
   if (!deletionAuthority) throw new ChatAnchorDeletionBlockedError();
   try {
@@ -707,7 +762,7 @@ export async function deleteCodexEntry(
       const baseVersion = opts?.baseVersion ?? existing?.version;
       if (baseVersion === undefined) return undefined;
       const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
-      const result = await invoke<NativeCodexWriteResult>("codex_delete", {
+      const result = await invoke<CodexDeleteResult>("codex_delete", {
         payload: {
           ...writeContext,
           canonicalPayload: {
@@ -722,7 +777,29 @@ export async function deleteCodexEntry(
       });
       notifyCodexAnchorDeletedIfRegistered(id);
       scheduleImeExportRefresh(projectId);
+      const phases = result.deletedPhases;
       return {
+        deletedPhases:
+          Array.isArray(phases) &&
+          phases.every(
+            (phase) =>
+              phase?.entryId === id &&
+              typeof phase.id === "string" &&
+              (phase.contextModeOverride === null ||
+                typeof phase.contextModeOverride === "string") &&
+              Array.isArray(phase.detailOverrides),
+          )
+            ? phases
+            : ("unreadable" as const),
+        deletedStickies: result.deletedStickies,
+        deletedStickiesUnreadable: result.deletedStickiesUnreadable,
+        ...(existing?.version === baseVersion
+          ? {
+              deletedEntry: existing,
+              deletedContextMode: existing.contextMode,
+              deletedReadings: existing.readings,
+            }
+          : {}),
         changeEventUid: result.changeEventUid,
         maintenanceTransactionId: result.maintenanceTransactionId,
         undoJournalId: result.undoJournalId,

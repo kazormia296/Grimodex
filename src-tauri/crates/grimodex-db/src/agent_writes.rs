@@ -60,6 +60,8 @@ mod snippet_history_feed_tests;
 #[cfg(test)]
 #[path = "agent_writes/author_reveal_tests.rs"]
 mod author_reveal_tests;
+pub mod event_delete_check;
+#[cfg(test)] #[path = "agent_writes/event_delete_check_tests.rs"] mod event_delete_check_tests;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2749,7 +2751,14 @@ fn patch_codex_entry(
     }
     if let Some(aliases) = input.aliases {
         sets.push(format!("aliases = ?{param_idx}"));
-        params.push(Box::new(aliases.to_string()));
+        // 履歴の再生は保存した値を NULL ごと書く。renderer は NULL を空文字で送るため、
+        // 空文字のまま書くと作成の行の写しと一致せず、版が付け替わらない。
+        params.push(Box::new(match replay {
+            Some(target) if target.get("aliases").is_some() => {
+                target["aliases"].as_str().map(str::to_string)
+            }
+            _ => Some(aliases.to_string()),
+        }));
         param_idx += 1;
     }
     if let Some(excluded_aliases) = normalize_nullable_sentinel(input.excluded_aliases) {
@@ -4465,7 +4474,7 @@ fn agent_codex_update_internal(
                 payload.summary = (codex_summary(&source) != codex_summary(&target)).then(String::new);
                 payload.authorship_spans = None;
                 let token = if undo { row.base_version } else { row.result_version };
-                Some((source, target, token))
+                Some((source, target, token, undo))
             } else {
                 None
             };
@@ -4532,19 +4541,31 @@ fn agent_codex_update_internal(
                     write_change_event: false,
                     aliases_and_empty_summary_only: false,
                 },
-                replay.as_ref().map(|(_, target, _)| target),
+                replay.as_ref().map(|(_, target, _, _)| target),
                 writer,
             )?;
-            if let Some((source, target, token)) = replay {
+            if let Some((source, target, token, undo)) = replay {
                 let previous_mode = patched.before_snapshot["contextMode"].as_str().unwrap_or("hidden");
                 check_replay_visibility(&target, &patched.after_snapshot, previous_mode)?;
                 grimodex_core::snapshots::restore_codex_span_changes(
                     conn, &payload.entry_id, Some(&source), &target, true,
                     latest_codex_restore_sequence(conn, &payload.project_id)?,
                 )?;
+                let adjacent = if undo {
+                    grimodex_core::undo_journal::find_adjacent_agent_codex_row(
+                        conn, &payload.project_id, &payload.entry_id, &undo_id, token,
+                    )
+                } else {
+                    grimodex_core::undo_journal::find_adjacent_agent_codex_row_for_redo(
+                        conn, &payload.project_id, &payload.entry_id, &undo_id, token,
+                    )
+                };
                 advance_codex_replay_token(
                     conn, &payload.project_id, &payload.entry_id, token, patched.version, Some(&undo_id),
                 )?;
+                grimodex_core::undo_journal::reattach_adjacent_agent_codex_row(
+                    conn, &payload.project_id, &payload.entry_id, adjacent, token, patched.version,
+                );
             }
             // A renderer proof cannot authorize snapshot suppression. Keep the
             // full Codex body snapshot for every content update until a sealed
@@ -4708,6 +4729,59 @@ pub fn renderer_codex_delete_impl(
     agent_codex_delete_internal(db, payload, Some(context))
 }
 
+fn codex_phases_for_trash(
+    conn: &rusqlite::Connection,
+    cascade: &CodexDeleteCascadeSnapshot,
+) -> anyhow::Result<Vec<Value>> {
+    // 詳細値を含む台帳用の写しに、ゴミ箱で使う日時を添える。
+    let mut phases = cascade.phase_feed.clone();
+    let mut dates =
+        conn.prepare("SELECT created_at, updated_at FROM codex_entry_phases WHERE id = ?1")?;
+    for phase in &mut phases {
+        let (created, updated): (String, String) =
+            dates.query_row([phase["id"].as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        phase["createdAt"] = Value::String(created);
+        phase["updatedAt"] = Value::String(updated);
+    }
+    phases.sort_by(|a, b| a["createdAt"].as_str().cmp(&b["createdAt"].as_str()));
+    Ok(phases)
+}
+
+fn codex_stickies_for_deletion(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entry_id: &str,
+) -> anyhow::Result<(Vec<Value>, bool)> {
+    let mut statement = conn.prepare(
+        "SELECT id, project_id, document_key, phase_id, body, palette_id, color_slot,
+                inline_offset, block_offset, z_index, version, created_at, updated_at
+         FROM editor_stickies
+         WHERE project_id = ?1 AND codex_entry_id = ?2
+           AND (phase_id IS NULL OR phase_id IN (SELECT id FROM codex_entry_phases WHERE entry_id = ?2))
+         ORDER BY z_index, created_at, id",
+    )?;
+    let mut rows = statement.query(rusqlite::params![project_id, entry_id])?;
+    let mut stickies = Vec::new();
+    let mut unreadable = false;
+    while let Some(row) = rows.next()? {
+        let (Ok(sticky), Ok(phase_id)) = (
+            crate::editor_stickies::row_to_entry(row),
+            row.get::<_, Option<String>>("phase_id"),
+        ) else {
+            unreadable = true;
+            continue;
+        };
+        if !sticky.inline_offset.is_finite() || !sticky.block_offset.is_finite() {
+            unreadable = true;
+            continue;
+        }
+        let mut value = serde_json::to_value(sticky)?;
+        value["documentKey"] = json!({"kind": "codex", "id": entry_id, "phaseId": phase_id});
+        stickies.push(value);
+    }
+    Ok((stickies, unreadable))
+}
+
 fn agent_codex_delete_internal(
     db: &Database,
     payload: AgentCodexDeletePayload,
@@ -4743,6 +4817,9 @@ fn agent_codex_delete_internal(
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut check_surfaces = false;
+        // 控えはコミット後の応答にだけ添える。
+        let mut deleted_phases = None;
+        let mut deleted_stickies = None;
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = idempotency_request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
@@ -4787,6 +4864,21 @@ fn agent_codex_delete_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
+            if let Some(context) = &renderer_context {
+                if context.authority_route == "human-direct" {
+                    deleted_phases = Some(codex_phases_for_trash(conn, &cascade_snapshot)?);
+                }
+                if matches!(
+                    context.authority_route.as_str(),
+                    "human-direct" | "history-replay"
+                ) {
+                    deleted_stickies = Some(codex_stickies_for_deletion(
+                        conn,
+                        &payload.project_id,
+                        &payload.entry_id,
+                    )?);
+                }
+            }
             let mut journal_entry = before_snapshot.clone();
             journal_entry["authorshipSpans"] =
                 grimodex_core::snapshots::codex_span_items(conn, &payload.entry_id, true, true)?;
@@ -4930,7 +5022,18 @@ fn agent_codex_delete_internal(
             Ok(res) => {
                 commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 if renderer_context.is_some() {
-                    attach_maintenance_transaction_id(conn, &payload.project_id, &res)
+                    let mut receipt =
+                        attach_maintenance_transaction_id(conn, &payload.project_id, &res)?;
+                    if let Some(phases) = deleted_phases {
+                        receipt["deletedPhases"] = Value::Array(phases);
+                    }
+                    if let Some((stickies, unreadable)) = deleted_stickies {
+                        receipt["deletedStickies"] = Value::Array(stickies);
+                        if unreadable {
+                            receipt["deletedStickiesUnreadable"] = Value::Bool(true);
+                        }
+                    }
+                    Ok(receipt)
                 } else {
                     Ok(serde_json::to_value(res)?)
                 }
@@ -5293,6 +5396,7 @@ fn agent_snippet_create_with_surface_and_renderer_context(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProposeSceneBodyPayload {
+    pub staging_id: Option<String>,
     pub project_id: String,
     pub session_id: String,
     pub scene_id: String,
@@ -5334,7 +5438,28 @@ pub fn agent_propose_scene_body_impl(
     db: &Database,
     payload: AgentProposeSceneBodyPayload,
 ) -> anyhow::Result<Value> {
-    let staging_id = uuid::Uuid::new_v4().to_string();
+    let staging_id = payload
+        .staging_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    crate::session_work::validate_id(&staging_id)?;
+    // 控えには本文・その指紋・再送時に変わりうる場面の版を残さない。
+    let mut identity = json!({
+        "stagingId": staging_id,
+        "projectId": payload.project_id,
+        "sessionId": payload.session_id,
+        "sceneId": payload.scene_id,
+        "mode": payload.mode,
+        "replaceFrom": payload.replace_from,
+        "replaceTo": payload.replace_to,
+    });
+    canonicalize_json_value(&mut identity);
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&identity)?));
+    let request = IdempotencyRequest {
+        domain: "agent_prose_propose",
+        request_id: Some(&staging_id),
+        payload_hash: &hash,
+        conflict_marker: "AGENT_PROSE_PROPOSE_IDEMPOTENCY_CONFLICT",
+    };
     let event_uid = uuid::Uuid::new_v4().to_string();
     let timestamp = chrono::Utc::now().timestamp_millis();
     let now = chrono::Utc::now().to_rfc3339();
@@ -5343,6 +5468,9 @@ pub fn agent_propose_scene_body_impl(
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<ProseStageResult> {
+            if let Some(saved) = load_idempotent_response(conn, &request)? {
+                return Ok(serde_json::from_value(saved)?);
+            }
             let (base_version, source_uri): (i64, Option<String>) = conn.query_row(
                 "SELECT version, source_uri FROM tree_nodes
                  WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
@@ -5401,11 +5529,18 @@ pub fn agent_propose_scene_body_impl(
                 }],
             )?;
 
-            Ok(ProseStageResult {
+            let response = ProseStageResult {
                 staging_id: staging_id.clone(),
                 scene_id: payload.scene_id.clone(),
                 status: "proposed".to_string(),
-            })
+            };
+            insert_idempotent_response(
+                conn,
+                &request,
+                &payload.project_id,
+                &serde_json::to_value(&response)?,
+            )?;
+            Ok(response)
         })();
 
         match result {
@@ -5670,6 +5805,12 @@ pub fn agent_discard_prose_stage_impl(
                 "UPDATE prose_staging SET status = 'discarded', updated_at = ?1
                  WHERE id = ?2 AND project_id = ?3",
                 rusqlite::params![now, payload.staging_id, payload.project_id],
+            )?;
+            crate::session_work::record_prose_outcome_in_tx(
+                conn,
+                &payload.project_id,
+                &payload.staging_id,
+                crate::session_work::LinkOutcome::Rejected,
             )?;
 
             let change_payload = json!({
@@ -6447,6 +6588,7 @@ fn replay_undo_journal_via_core_in_tx(
     journal_id: &str,
     row: &grimodex_core::undo_journal::UndoJournalRow,
     direction: &str,
+    written_version: &mut Option<i64>,
 ) -> anyhow::Result<(Vec<NarrativeChangeEventInput>, Option<Vec<String>>)> {
     let guarded = row.entity_kind == "codex_entry";
     let before = if guarded {
@@ -6513,7 +6655,7 @@ fn replay_undo_journal_via_core_in_tx(
     } else {
         None
     };
-    match direction {
+    *written_version = match direction {
         "undo" => grimodex_core::undo_journal::revert_undo_journal_in_tx(
             conn, project_id, journal_id, restore_sequence,
         )?,
@@ -6521,7 +6663,7 @@ fn replay_undo_journal_via_core_in_tx(
             conn, project_id, journal_id, restore_sequence,
         )?,
         other => anyhow::bail!("invalid undo direction: {other}"),
-    }
+    };
     let Some((before_type, pov_scene_ids)) = before else {
         return Ok((Vec::new(), None));
     };
@@ -6650,6 +6792,7 @@ pub fn agent_undo_journal_impl(
             let mut replay_narrative_events = None;
             let mut journal_scope_events = Vec::new();
             let mut removed_relation_ids = None;
+            let mut replayed_version: Option<i64> = None;
             // Chronicle events carry a composite snapshot (eventData +
             // participants + sceneLinks + relations) that the single-table
             // grimodex-core restorers don't understand, so they're handled by
@@ -6669,6 +6812,7 @@ pub fn agent_undo_journal_impl(
                             &payload.journal_id,
                             &row,
                             &payload.direction,
+                            &mut replayed_version,
                         )?;
                 }
             } else if row.entity_kind == "foreshadow" && row.op_kind == "delete" {
@@ -6715,6 +6859,7 @@ pub fn agent_undo_journal_impl(
                     &payload.journal_id,
                     &row,
                     &payload.direction,
+                    &mut replayed_version,
                 )?;
             }
             let (domain, entity_type, op_type, entity_id) =
@@ -6846,12 +6991,16 @@ pub fn agent_undo_journal_impl(
                     &[target],
                 )?;
             }
-            let response = json!({
+            let mut response = json!({
                 "ok": true,
                 "changeEventUid": canonical_event.event_uid,
                 "maintenanceTransactionId": append.narrative.transaction_id,
                 "undoJournalId": payload.journal_id,
             });
+            // 同じ取引で再生が行の版を書いた時だけ付ける（書かない・衝突の時は付けない）。
+            if let Some(version) = replayed_version {
+                response["resultVersion"] = json!(version);
+            }
             insert_idempotent_response(conn, &request, &payload.project_id, &response)?;
             if let Some(relation_ids) = removed_relation_ids {
                 resolve_deleted_codex_entry_health_in_tx(
@@ -10220,7 +10369,7 @@ fn validate_event_update_references(
     Ok(())
 }
 
-const AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED: bool = false;
+pub(crate) const AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED: bool = false;
 
 fn agent_event_update_with_request_and_authority_impl(
     db: &Database,
@@ -14400,6 +14549,8 @@ pub(crate) mod tests {
             },
         )
         .expect("an entry with a writer-created phase must delete");
+        assert!(result.get("deletedPhases").is_none());
+        assert!(result.get("deletedStickies").is_none());
         let transaction_id = result["maintenanceTransactionId"]
             .as_str()
             .expect("maintenance transaction id");
@@ -15846,6 +15997,398 @@ pub(crate) mod tests {
             },
             context,
         )
+    }
+
+    /// 履歴の再生の取り消しは、作成の行と同じく別名と除外語の NULL を保つ。
+    /// renderer は NULL を空文字で送るが、再生は保存した値（NULL）をそのまま書く。
+    #[test]
+    fn codex_history_alias_undo_writes_null_like_the_created_row() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "alias-null-undo";
+        let mut create = tracked_codex_create_payload(&project, entry, "A", 1);
+        create.aliases = None;
+        create.excluded_aliases = None;
+        agent_codex_create_impl(&db, create).expect("create without aliases");
+        db.with_conn(|conn| {
+            let aliases: Option<String> = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            assert_eq!(aliases, None);
+            Ok(())
+        })
+        .expect("created row keeps aliases NULL");
+        let mut forward = tracked_codex_update_payload(&project, entry, 1, "A", 1);
+        forward.name = None;
+        forward.type_slug = None;
+        forward.summary = None;
+        forward.content = None;
+        forward.readings = None;
+        forward.tags_cache = None;
+        forward.context_mode = None;
+        forward.icon = None;
+        forward.children_budget = None;
+        forward.notes = None;
+        forward.authorship_spans = None;
+        forward.aliases = Some(r#"["手"]"#.to_string());
+        forward.excluded_aliases = Some(r#"["除外"]"#.to_string());
+        let updated = agent_codex_update_impl(&db, forward).expect("manual alias update");
+        let version = codex_root_and_spans(&db, entry)["version"]
+            .as_i64()
+            .expect("version after the manual update");
+        let undo = AgentCodexUpdatePayload {
+            project_id: project.clone(),
+            session_id: "sess".to_string(),
+            surface: Some("manual".to_string()),
+            entry_id: entry.to_string(),
+            base_version: version,
+            type_slug: None,
+            name: None,
+            summary: None,
+            content: None,
+            timelapse_doc_step_coverage: None,
+            aliases: Some(String::new()),
+            excluded_aliases: Some(String::new()),
+            readings: None,
+            tags_cache: None,
+            parent_id: None,
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+            authorship_spans: None,
+            authorship_span_lanes: None,
+        };
+        renderer_codex_update_wire_impl(
+            &db,
+            RendererCodexUpdateWire {
+                payload: undo,
+                require_scan_staging: false,
+            },
+            codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
+        )
+        .expect("replay the alias undo through the renderer");
+        db.with_conn(|conn| {
+            let aliases: Option<String> = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            let excluded: Option<String> = conn.query_row(
+                "SELECT excluded_aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            assert_eq!((aliases, excluded), (None, None));
+            Ok(())
+        })
+        .expect("replayed alias undo keeps NULL");
+    }
+
+    /// 空文字の別名は、取り消しでも空文字のまま書く（NULL に変えない）。
+    /// 作成の行と同じく、再生は保存した値（空文字）をそのまま書く。
+    #[test]
+    fn codex_history_alias_undo_keeps_empty_string_like_the_created_row() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "alias-empty-undo";
+        let mut create = tracked_codex_create_payload(&project, entry, "A", 1);
+        create.aliases = Some(String::new());
+        create.excluded_aliases = None;
+        agent_codex_create_impl(&db, create).expect("create with an empty alias");
+        db.with_conn(|conn| {
+            let aliases: Option<String> = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            assert_eq!(aliases, Some(String::new()));
+            Ok(())
+        })
+        .expect("created row keeps the empty alias");
+        let mut forward = tracked_codex_update_payload(&project, entry, 1, "A", 1);
+        forward.name = None;
+        forward.type_slug = None;
+        forward.summary = None;
+        forward.content = None;
+        forward.readings = None;
+        forward.tags_cache = None;
+        forward.context_mode = None;
+        forward.icon = None;
+        forward.children_budget = None;
+        forward.notes = None;
+        forward.authorship_spans = None;
+        forward.aliases = Some(r#"["手"]"#.to_string());
+        forward.excluded_aliases = Some(r#"["除外"]"#.to_string());
+        let updated = agent_codex_update_impl(&db, forward).expect("manual alias update");
+        let version = codex_root_and_spans(&db, entry)["version"]
+            .as_i64()
+            .expect("version after the manual update");
+        let undo = AgentCodexUpdatePayload {
+            project_id: project.clone(),
+            session_id: "sess".to_string(),
+            surface: Some("manual".to_string()),
+            entry_id: entry.to_string(),
+            base_version: version,
+            type_slug: None,
+            name: None,
+            summary: None,
+            content: None,
+            timelapse_doc_step_coverage: None,
+            aliases: Some(String::new()),
+            excluded_aliases: Some(String::new()),
+            readings: None,
+            tags_cache: None,
+            parent_id: None,
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+            authorship_spans: None,
+            authorship_span_lanes: None,
+        };
+        renderer_codex_update_wire_impl(
+            &db,
+            RendererCodexUpdateWire {
+                payload: undo,
+                require_scan_staging: false,
+            },
+            codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
+        )
+        .expect("replay the alias undo through the renderer");
+        db.with_conn(|conn| {
+            let aliases: Option<String> = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            assert_eq!(aliases, Some(String::new()));
+            Ok(())
+        })
+        .expect("replayed alias undo keeps the empty alias");
+    }
+
+    #[test]
+    fn codex_delete_経路ごとに応答の欄を確かめる() -> anyhow::Result<()> {
+        use NarrativeChangeOrigin::{AiApply, Import, Migration};
+        for (route, caller, origin) in [
+            ("interactive-agent-command", "chat-tool-executor", AiApply),
+            ("import-apply", "import-session", Import),
+            ("restore-or-migration", "migration-runner", Migration),
+            ("mcp", "", AiApply),
+        ] {
+            let db = test_db();
+            let project = insert_project(&db);
+            tracked_codex_create(&db, &project, "entry", "A", 1);
+            grant_agent_codex_authority(&db, &project, "entry");
+            seed_hidden_writer_phase_with_value(&db, &project, "entry", "phase");
+            db.execute(
+                "INSERT INTO editor_stickies (id, project_id, document_key, codex_entry_id, body)
+                 VALUES ('note', ?1, 'codex:entry:base', 'entry', 'memo'),
+                        ('other', ?1, 'codex:entry:base', 'entry', x'ff')",
+                &[json!(project)],
+                "run",
+            )?;
+            let payload = AgentCodexDeletePayload {
+                project_id: project,
+                session_id: "sess".into(),
+                surface: None,
+                entry_id: "entry".into(),
+                base_version: 1,
+            };
+            let receipt = if route == "mcp" {
+                agent_codex_delete_impl(&db, payload)?
+            } else {
+                let mut context = renderer_agent_context("delete", "delete:event");
+                (context.authority_route, context.caller, context.controls) =
+                    renderer_authority_fields(route, caller);
+                context.origin = origin;
+                if origin != AiApply {
+                    context.provenance = None;
+                }
+                renderer_codex_delete_impl(&db, payload, context)?
+            };
+            assert_eq!(receipt["entityId"], "entry", "{route}");
+            for key in [
+                "deletedPhases",
+                "deletedStickies",
+                "deletedStickiesUnreadable",
+            ] {
+                assert!(receipt.get(key).is_none(), "{route}: {key}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_delete_読めた付箋と読み取りの印を返す() -> anyhow::Result<()> {
+        use NarrativeChangeOrigin::{Human, Redo, Undo};
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "entry";
+        codex_history_renderer_create(&db, &project, entry, Human, None)?;
+        let mut deleted = None;
+        let mut version = 1;
+        for origin in [Human, Redo] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO editor_stickies
+                     (id, project_id, document_key, codex_entry_id, body, inline_offset, z_index)
+                     VALUES ('first', ?1, 'codex:entry:base', 'entry', 'A', 0, 1),
+                            ('middle', ?1, 'codex:entry:base', 'entry',
+                             CASE WHEN ?2 THEN x'ff' ELSE 'B' END, CASE WHEN ?2 THEN 0 ELSE 1e999 END, 2),
+                            ('last', ?1, 'codex:entry:base', 'entry', 'C', 0, 3)",
+                    rusqlite::params![project, origin == Human],
+                )?;
+                Ok(())
+            })?;
+            let receipt = codex_history_renderer_delete(
+                &db,
+                &project,
+                entry,
+                version,
+                origin,
+                deleted.as_ref(),
+            )?;
+            assert_eq!(j1_entry_type(&db, entry), None);
+            assert_eq!(receipt["deletedStickiesUnreadable"], true);
+            let notes = receipt["deletedStickies"].as_array().expect("付箋");
+            assert_eq!(notes.len(), 2);
+            assert_eq!(notes[0]["body"], "A");
+            assert_eq!(notes[1]["body"], "C");
+            if origin == Human {
+                assert_eq!(receipt["deletedPhases"], json!([]));
+                deleted = Some(receipt);
+                let restored =
+                    codex_history_renderer_create(&db, &project, entry, Undo, deleted.as_ref())?;
+                version = restored["version"].as_i64().expect("版");
+            } else {
+                assert!(receipt.get("deletedPhases").is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_delete_別の窓で非表示にした段階をゴミ箱と取り消しで復元する() -> anyhow::Result<()> {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        use crate::trash_bin;
+
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "entry";
+        tracked_codex_create(&db, &project, entry, "A", 1);
+        grant_agent_codex_authority(&db, &project, entry);
+        db.execute(
+            "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+             VALUES ('fact', ?1, 'character', 'Fact')",
+            &[json!(project)],
+            "run",
+        )?;
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project,
+                "phase.create",
+                "initial",
+                "phase",
+                json!({
+                    "entryId": entry, "label": "Later", "contextModeOverride": "always",
+                    "detailOverrides": [{"definitionId": "fact", "value": "detail"}]
+                }),
+            ),
+        )?;
+        let version = codex_root_and_spans(&db, entry)["version"]
+            .as_i64()
+            .expect("項目の版");
+        let phase_mode = |id: &str| -> anyhow::Result<Value> {
+            Ok(db.execute(
+                "SELECT context_mode_override AS mode FROM codex_entry_phases WHERE entry_id = ?1",
+                &[json!(id)],
+                "get",
+            )?[0]["mode"]
+                .clone())
+        };
+        assert_eq!(phase_mode(entry)?, "always");
+        let mut update = writer_phase_mutation(
+            &project,
+            "phase.update",
+            "hide",
+            "phase",
+            json!({"baseVersion": 0, "contextModeOverride": "hidden"}),
+        );
+        update.session_id = "other-window".into();
+        agent_codex_mutate_impl(&db, update)?;
+        assert_eq!(codex_root_and_spans(&db, entry)["version"], version);
+        db.execute(
+            "INSERT INTO editor_stickies (id, project_id, document_key, codex_entry_id, phase_id, body)
+             VALUES ('note', ?1, 'codex:entry:phase:phase', 'entry', 'phase', 'memo')",
+            &[json!(project)],
+            "run",
+        )?;
+        let receipt = codex_history_renderer_delete(
+            &db,
+            &project,
+            entry,
+            version,
+            NarrativeChangeOrigin::Human,
+            None,
+        )?;
+        codex_history_renderer_create(
+            &db,
+            &project,
+            entry,
+            NarrativeChangeOrigin::Undo,
+            Some(&receipt),
+        )?;
+        assert_eq!(phase_mode(entry)?, "hidden");
+
+        let fields = json!({
+            "originalId": entry, "name": "A", "category": "character", "contextMode": "mentioned",
+            "phases": receipt["deletedPhases"]
+        });
+        trash_bin::create(
+            &db,
+            serde_json::from_value(json!({
+                "id": "item", "projectId": project, "kind": "structure-item", "subKind": "codex-entry",
+                "previewText": "A", "payload": fields.to_string(), "charCount": 1, "isInteresting": true
+            }))?,
+        )?;
+        let restored = trash_bin::restore(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": project, "itemId": "item", "requestId": "restore", "sessionId": "sess"
+            }))?,
+        )?;
+        assert!(
+            restored.broken_links.is_empty(),
+            "{:?}",
+            restored.broken_links
+        );
+        assert_eq!(phase_mode(&restored.new_id)?, "hidden");
+        let phase = &receipt["deletedPhases"][0];
+        assert_eq!(phase["version"], 1);
+        assert!(phase["createdAt"].is_string() && phase["updatedAt"].is_string());
+        assert_eq!(
+            phase["detailOverrides"],
+            json!([{"definitionId":"fact","value":"detail"}])
+        );
+        assert!(receipt.get("deletedStickiesUnreadable").is_none());
+        let sticky = &receipt["deletedStickies"][0];
+        assert_eq!(sticky["body"], "memo");
+        assert_eq!(
+            sticky["documentKey"],
+            json!({"kind":"codex", "id":entry, "phaseId":"phase"})
+        );
+        Ok(())
     }
 
     #[test]
@@ -17669,6 +18212,94 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn session_tasks_proposal_receipt_replays_without_body_or_extra_events() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let scene = insert_scene(&db, &project);
+        let input = json!({
+            "stagingId": "proposal", "projectId": project, "sceneId": scene,
+            "sessionId": "chat", "sourceSurface": "in-app-agent", "proposedContent": "first text",
+            "mode": "replace", "replaceFrom": 1, "replaceTo": 3,
+        });
+        let propose =
+            |value| agent_propose_scene_body_impl(&db, serde_json::from_value(value).unwrap());
+        let expected = json!({"stagingId":"proposal", "sceneId":scene, "status":"proposed"});
+        assert_eq!(propose(input.clone()).unwrap(), expected);
+        db.execute(
+            "UPDATE tree_nodes SET version = version + 1 WHERE id = ?",
+            &[json!(scene)],
+            "run",
+        )
+        .unwrap();
+        assert_eq!(propose(input.clone()).unwrap(), expected);
+        for (key, value) in [
+            ("proposedContent", "second text"),
+            ("sourceSurface", "other"),
+        ] {
+            let mut retry = input.clone();
+            retry[key] = json!(value);
+            assert_eq!(propose(retry).unwrap(), expected);
+        }
+        for (key, value) in [
+            ("projectId", json!("other")),
+            ("sessionId", json!("other")),
+            ("sceneId", json!("other")),
+            ("mode", json!("append")),
+            ("replaceFrom", json!(2)),
+            ("replaceTo", json!(4)),
+        ] {
+            let mut retry = input.clone();
+            retry[key] = value;
+            assert!(
+                propose(retry)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("AGENT_PROSE_PROPOSE_IDEMPOTENCY_CONFLICT"),
+                "{key}"
+            );
+        }
+        assert_eq!(table_count(&db, "prose_staging"), 1);
+        assert_eq!(table_count(&db, "change_events"), 1);
+        db.with_conn(|conn| {
+            let (receipt, hash, content): (String, String, String) = conn.query_row(
+                "SELECT r.tombstone_json, r.payload_hash, s.proposed_content FROM idempotency_requests r
+                 JOIN prose_staging s ON s.id = r.request_id AND s.project_id = r.project_id
+                 WHERE r.domain = 'agent_prose_propose' AND r.request_id = 'proposal'",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(serde_json::from_str::<Value>(&receipt)?, expected);
+            assert_eq!(serde_json::from_str::<Value>(&content)?["text"], "first text");
+            let mut identity = input.clone();
+            identity.as_object_mut().unwrap().remove("proposedContent");
+            identity.as_object_mut().unwrap().remove("sourceSurface");
+            canonicalize_json_value(&mut identity);
+            assert_eq!(hash, hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn session_tasks_proposal_id_uses_native_id_bounds() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let scene = insert_scene(&db, &project);
+        for id in ["", "a\0b", &"あ".repeat(257), &"あ".repeat(256)] {
+            let input = serde_json::from_value(json!({
+                "stagingId": id, "projectId": project, "sceneId": scene, "sessionId": "chat",
+                "sourceSurface": "in-app-agent", "proposedContent": "text", "mode": "append",
+            }))
+            .unwrap();
+            let result = agent_propose_scene_body_impl(&db, input);
+            if id.chars().count() == 256 {
+                assert_eq!(result.unwrap()["stagingId"], id);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(table_count(&db, "prose_staging"), 1);
+    }
+
+    #[test]
     fn prose_propose_matches_parity_fixture_in_app() {
         let fixture: serde_json::Value = serde_json::from_str(PROSE_FIXTURE).unwrap();
         let db = test_db();
@@ -17688,6 +18319,7 @@ pub(crate) mod tests {
         agent_propose_scene_body_impl(
             &db,
             AgentProposeSceneBodyPayload {
+                staging_id: None,
                 project_id: project_id.clone(),
                 session_id: "sess".to_string(),
                 scene_id: scene_id.clone(),
@@ -17751,6 +18383,7 @@ pub(crate) mod tests {
         let proposed = agent_propose_scene_body_impl(
             &db,
             AgentProposeSceneBodyPayload {
+                staging_id: None,
                 project_id: project_id.clone(),
                 session_id: "prose-session".to_string(),
                 scene_id: scene_id.clone(),
@@ -17800,6 +18433,7 @@ pub(crate) mod tests {
         let second_proposed = agent_propose_scene_body_impl(
             &db,
             AgentProposeSceneBodyPayload {
+                staging_id: None,
                 project_id: project_id.clone(),
                 session_id: "prose-session".to_string(),
                 scene_id,
@@ -24135,7 +24769,23 @@ pub(crate) mod tests {
         assert_eq!(event_title(&db, &event_id), Some("new".to_string()));
         assert_eq!(event_start(&db, &event_id), Some(200));
 
+        let edges = || {
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT base_version, result_version FROM undo_journal
+                     WHERE project_id=?1 AND entity_kind='event' AND entity_id=?2
+                     ORDER BY base_version",
+                )?;
+                let rows = stmt.query_map([&project_id, &event_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+        };
+        assert_eq!(edges(), [(0, 1), (1, 2), (2, 3)]);
         agent_undo_journal_impl(&db, undo_payload(&project_id, &journal_id, "undo")).unwrap();
+        assert_eq!(edges(), [(0, 1), (1, 4), (4, 3)]);
         assert_eq!(event_title(&db, &event_id), Some("old".to_string()));
         assert_eq!(event_start(&db, &event_id), Some(100));
         assert_eq!(
@@ -24152,6 +24802,7 @@ pub(crate) mod tests {
             5,
             "redo must allocate another fresh version instead of restoring version 3"
         );
+        assert_eq!(edges(), [(0, 1), (1, 4), (4, 5)]);
 
         agent_undo_journal_impl(&db, undo_payload(&project_id, &journal_id, "undo")).unwrap();
         assert_eq!(event_title(&db, &event_id), Some("old".to_string()));

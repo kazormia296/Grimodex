@@ -4,20 +4,27 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { getProject } from "@/features/project/api";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import {
+  buildCodexSummaries,
+  type CodexSummarySources,
+} from "@/features/codex/context/codexSummaryLines";
+import {
+  codexLeafTextForAi,
+  codexMentionIds,
+  codexMentionIdsBetween,
+  codexMentionText,
+  isCodexMentionAttrs,
+} from "@/features/codex/context/codexMentionText";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 // NOTE: findBeatById must come from "./insertBeatStream" — generateBeatOnce's
 // tests mock that module and assert the call goes through the mock.
 import { findBeatById } from "./insertBeatStream";
 import { extractBeatMentions } from "./extractBeatMentions";
-import { extractBeatTextFromNode } from "./listPlacedBeats";
+import { extractBeatTextFromNode, mentionToText } from "./listPlacedBeats";
 import type { BeatType } from "./beatTypes";
 
 type TreeNode = ReturnType<typeof useTreeStore.getState>["nodes"][number];
 type CodexEntries = ReturnType<typeof useCodexStore.getState>["entries"];
-
-/** codexSummaries の合計文字数上限（inline AI の CODEX_SUMMARIES_LIMIT と同水準） */
-const CODEX_SUMMARIES_LIMIT = 3000;
 
 export interface BeatGenerationContext {
   beatPos: number;
@@ -37,39 +44,28 @@ export interface BeatGenerationContext {
   lang: string;
   /** 検出 codex の `- name: summary` 行（inline AI の codexSummaries と同形式）。 */
   codexSummaries: string;
+  /**
+   * 指示と場面本文の言及の名前を送る文に出した時の、送信の直前の照合の材料。名前を出さなければ null。
+   * 送信の経路は、この材料を文の先頭メッセージに付けてから送る。
+   */
+  codexSources: CodexSummarySources | null;
   /** Scene tree node — useBeatGeneration needs it for the pending-beats section. */
   node: TreeNode | undefined;
   codexEntries: CodexEntries;
 }
 
-/**
- * matchedIds の codex を `- name: summary` 行に整形する（合計 3000 字 cap、
- * summary 空のエントリは除外）。inline AI の buildCodexSummaries と同じ規則。
- */
 export function buildBeatCodexSummaries(
   matchedIds: readonly string[],
   entries: ReadonlyArray<{ id: string; name: string; summary: string | null }>,
   /** Phase 解決後の要約（id 単位）。あれば entries の base の要約より優先する。 */
   resolvedSummaries?: ReadonlyMap<string, string | null>,
+  unreadable?: ReadonlySet<string>,
+  lang?: string,
 ): string {
-  if (matchedIds.length === 0) return "";
-  const idSet = new Set(matchedIds);
-  const lines: string[] = [];
-  let total = 0;
-  for (const entry of entries) {
-    if (!idSet.has(entry.id)) continue;
-    const summary = (
-      resolvedSummaries?.has(entry.id)
-        ? (resolvedSummaries.get(entry.id) ?? "")
-        : summaryPlain(entry.summary ?? "")
-    ).trim();
-    if (!summary) continue;
-    const line = `- ${entry.name}: ${summary}`;
-    if (total + line.length + 1 > CODEX_SUMMARIES_LIMIT) break;
-    lines.push(line);
-    total += line.length + 1;
-  }
-  return lines.join("\n");
+  return buildCodexSummaries(matchedIds, entries, resolvedSummaries, {
+    unreadable,
+    lang,
+  });
 }
 
 export type BuildBeatContextResult =
@@ -99,10 +95,13 @@ export async function buildBeatContextForGeneration(
   const beatNode = doc.nodeAt(beat.beatPos);
   if (!beatNode) return { ok: false, reason: "no-beat" };
 
-  const instructions = extractBeatTextFromNode(beatNode);
-  if (instructions.trim().length === 0) {
+  if (extractBeatTextFromNode(beatNode).trim().length === 0) {
     return { ok: false, reason: "empty-instructions" };
   }
+  // 指示の言及の id は、この同期の時点の節から取る（判定の間に文書が変わっても、この節のものだけを使う）。
+  const beatMentionIds = codexMentionIds(beatNode);
+  // 場面本文（この beat より前）の Codex の言及の id。同じ同期の文書から取る（送る文の範囲と一致させる）。
+  const sceneMentionIds = codexMentionIdsBetween(doc, 0, beat.beatPos);
 
   const beatType = (beatNode.attrs.beatType ?? "free") as BeatType;
   const beatPov = (beatNode.attrs.pov ?? null) as string | null;
@@ -118,6 +117,8 @@ export async function buildBeatContextForGeneration(
   const projectTitle = useWorkspaceStore.getState().activeWorkspaceName ?? "";
   const sceneTitle = node?.title ?? "";
   const codexEntries = useCodexStore.getState().entries;
+  // 名前は全件の一覧から引く（絞り込みの結果の entries には無い項目も、見せてよければ名前を出す）。
+  const nameTargets = useCodexStore.getState().completionTargets;
   let project;
   try {
     project = await getProject(projectId);
@@ -128,8 +129,6 @@ export async function buildBeatContextForGeneration(
 
   const povCharId = beatPov ?? node?.povCharacterId ?? null;
 
-  const sceneTextSoFar = doc.textBetween(0, beat.beatPos, "\n", " ");
-
   // 検出 codex = シーン本文の自動検出 (inline AI と同じソース) ∪ この beat の
   // @mention（mention は atom で本文検出に乗らないため明示的に拾う）。
   const matchedIds = new Set(useCodexHighlightStore.getState().matchedEntryIds);
@@ -138,14 +137,53 @@ export async function buildBeatContextForGeneration(
   }
   // 作者が hidden（AI に秘匿）と印した Codex は、検出・@mention のどちらでも要約を渡さない。
   // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
-  const visible = await visibleCodexForAi([...matchedIds], {
-    projectId,
-    sceneId,
-  });
+  // 指示と場面本文の言及の名前も、この 1 回の判定の結果で決める。
+  const visible = await visibleCodexForAi(
+    [...new Set([...matchedIds, ...beatMentionIds, ...sceneMentionIds])],
+    { projectId, sceneId },
+  );
+  const visibleIds = new Set(visible.ids);
+  const targetNames = new Map<string, string>(
+    (nameTargets ?? []).map((target) => [target.id, target.name]),
+  );
+  const names = new Map<string, string>();
+  for (const id of new Set([...beatMentionIds, ...sceneMentionIds])) {
+    const name = visibleIds.has(id) ? targetNames.get(id) : undefined;
+    if (name) names.set(id, name);
+  }
+  // 指示の言及は、見せてよい Codex の今の名前だけを出す（ほかは空文字）。
+  const instructions = extractBeatTextFromNode(beatNode, (attrs) =>
+    isCodexMentionAttrs(attrs)
+      ? codexMentionText(String(attrs?.id ?? ""), names)
+      : mentionToText(attrs),
+  );
+  // 名前を組み立てた後の指示が空なら（隠した言及だけの指示など）、生成も再生成も始めない。
+  // 送らないので、再生成で今の生成文が置き換わることも無い。言及の無い指示は、ここまでと同じ。
+  if (instructions.trim().length === 0) {
+    return { ok: false, reason: "empty-instructions" };
+  }
+  // 場面本文（この beat より前）の言及も、同じ名前の決まりで出す。ルビは元の語だけ。
+  const sceneTextSoFar = doc.textBetween(
+    0,
+    beat.beatPos,
+    "\n",
+    codexLeafTextForAi(" ", names),
+  );
+  const codexSources: CodexSummarySources | null =
+    names.size > 0
+      ? {
+          summaries: new Map(),
+          mentionIds: [...names.keys()],
+          projectId,
+          sceneId,
+        }
+      : null;
   const codexSummaries = buildBeatCodexSummaries(
-    visible.ids,
+    visible.ids.filter((id) => matchedIds.has(id)),
     codexEntries ?? [],
     visible.summaries,
+    visible.unreadable,
+    lang,
   );
 
   let povName: string | null = null;
@@ -172,6 +210,7 @@ export async function buildBeatContextForGeneration(
       povName,
       lang,
       codexSummaries,
+      codexSources,
       node,
       codexEntries,
     },

@@ -860,6 +860,131 @@ describe("useGlobalHistoryStore", () => {
     expect(s.canRedo).toBe(false);
   });
 
+  describe("discard（積んだ直後の段だけを外す）", () => {
+    const command = (label: string, operationId: string): HistoryCommand => ({
+      kind: "codex",
+      label,
+      operationId,
+      undo: async () => {},
+      redo: async () => {},
+    });
+    const history = () => useGlobalHistoryStore.getState();
+
+    it("push は積めた時 true を返し、同じ操作の重複では false を返す", () => {
+      const first = command("一", "op-1");
+      expect(history().push(first)).toBe(true);
+      expect(history().push(command("二", "op-1"))).toBe(false);
+      expect(history().past).toHaveLength(1);
+      expect(history().past[0]).toBe(first);
+    });
+
+    it("同じ段（参照）だけを past から外し、後に積まれた段と future には触れない", async () => {
+      const target = command("対象", "op-target");
+      const later = command("後の段", "op-later");
+      const newest = command("最新", "op-newest");
+      history().push(target);
+      history().push(later);
+      history().push(newest);
+      await history().undo();
+      history().discard(target);
+      expect(history().past).toHaveLength(1);
+      expect(history().past[0]).toBe(later);
+      expect(history().future).toHaveLength(1);
+      expect(history().future[0]).toBe(newest);
+    });
+
+    it("外した段の操作は忘れるので、同じ操作を積み直せる", () => {
+      const first = command("一", "op-retry");
+      history().push(first);
+      history().discard(first);
+      expect(history().past).toEqual([]);
+      const again = command("再", "op-retry");
+      expect(history().push(again)).toBe(true);
+      expect(history().past).toHaveLength(1);
+      expect(history().past[0]).toBe(again);
+    });
+
+    it("移動でない段の再生中は外さず、再生している段の行き先を保つ", async () => {
+      let release!: () => void;
+      const target: HistoryCommand = {
+        ...command("対象", "op-replaying"),
+        undo: () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      };
+      history().push(target);
+      const replay = history().undo();
+      history().discard(target);
+      release();
+      await replay;
+      expect(history().past).toEqual([]);
+      expect(history().future).toHaveLength(1);
+      expect(history().future[0]).toBe(target);
+    });
+
+    it("past に同じ参照が無ければ何もしない", () => {
+      const kept = command("残", "op-kept");
+      history().push(kept);
+      history().discard(command("別", "op-other"));
+      expect(history().past).toHaveLength(1);
+      expect(history().past[0]).toBe(kept);
+    });
+
+    it("取り消し済みで future にある段は、discard では外さない", async () => {
+      const undone = command("取", "op-undone");
+      history().push(undone);
+      await history().undo();
+      history().discard(undone);
+      expect(history().past).toEqual([]);
+      expect(history().future).toHaveLength(1);
+      expect(history().future[0]).toBe(undone);
+    });
+
+    it("積んだ時に空にした redo は、その段を外した時に future へ再び載る", async () => {
+      const undone = command("取", "op-undone-redo");
+      const added = command("追", "op-added-redo");
+      history().push(undone);
+      await history().undo();
+      history().push(added);
+      expect(history().future).toEqual([]);
+      history().discard(added);
+      expect(history().past).toEqual([]);
+      expect(history().future).toHaveLength(1);
+      expect(history().future[0]).toBe(undone);
+      expect(history().canRedo).toBe(true);
+    });
+
+    it("外す前に段の除外が走っていたら、空にした redo は future へ載せない", async () => {
+      const undone = command("取", "op-undone-epoch");
+      const added = command("追", "op-added-epoch");
+      history().push(undone);
+      await history().undo();
+      history().push(added);
+      history().invalidateKind("chronicle");
+      history().discard(added);
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([]);
+      expect(history().canRedo).toBe(false);
+    });
+
+    it("外す段の後に別の段が積まれていたら、空にした redo は future に入れない", async () => {
+      const undone = command("取", "op-undone-later");
+      const added = command("追", "op-added-later");
+      const later = command("後", "op-later-after");
+      history().push(undone);
+      await history().undo();
+      history().push(added);
+      history().push(later);
+      expect(history().future).toEqual([]);
+      history().discard(added);
+      expect(history().past).toHaveLength(1);
+      expect(history().past[0]).toBe(later);
+      expect(history().future).toEqual([]);
+      expect(history().canRedo).toBe(false);
+    });
+  });
+
   describe("replay guard (inline-AI pending veto)", () => {
     afterEach(() => setHistoryReplayGuard(null));
 

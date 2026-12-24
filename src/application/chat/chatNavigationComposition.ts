@@ -3,14 +3,19 @@ import { isChatAuthorityMutationBlocked } from "./chatScopeStoreActions";
 import {
   setChatNavigationBlocker,
   setChatSceneTransitionBlocker,
+  setChatTreeMoveBlocker,
 } from "@/lib/chatNavigationGuard";
 import { registerSceneAuthorityCommitSink } from "@/application/tree/sceneAuthorityRegistry";
-import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import {
+  flushUnboundChatInputReturns,
+  registerActiveTurnStopper,
+} from "@/lib/activeTurnStopRegistry";
 
 type ChatNavigationState = Pick<
   ChatState,
   "agentMode" | "isStreaming" | "setActiveSceneId" | "stopGeneration"
->;
+> &
+  Partial<Pick<ChatState, "cancelRateLimitRetry">>;
 
 export function installChatNavigationBlockers(input: {
   getState: () => ChatNavigationState;
@@ -24,6 +29,7 @@ export function installChatNavigationBlockers(input: {
       hasPendingCompletedTurnPersistence: input.hasPendingPersistence(),
     });
   });
+  setChatTreeMoveBlocker(() => input.hasPendingPersistence());
   setChatSceneTransitionBlocker(() => {
     const state = input.getState();
     const activeTurnSurface = input.activeTurnSurface();
@@ -40,6 +46,10 @@ export function installChatNavigationBlockers(input: {
   // 終了や切替の前の確認（chatStopConfirm）が使う。
   registerActiveTurnStopper({
     isActive: () => input.getState().isStreaming,
+    cancelPendingRetry: () => {
+      input.getState().cancelRateLimitRetry?.();
+      flushUnboundChatInputReturns?.();
+    },
     stop: (cause) => input.getState().stopGeneration(cause),
   });
 }

@@ -1255,7 +1255,11 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
     ).toBe("rev-rel-9");
   });
 
-  it("prefers entityTitles over artifact labels after endpoint swap", async () => {
+  async function restoreUnreviewedRelation(
+    payload: CreateCodexRelationProposal["payload"],
+    labels: { subjectLabel: string; objectLabel: string },
+    quote: string,
+  ) {
     const entityA = sampleEntityProposal("prop-entity-a");
     const entityB = createNewBindCodexEntityProposal(
       {
@@ -1271,19 +1275,10 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
       },
       { proposalId: "prop-entity-b" },
     );
-    const relation = sampleRelationProposal("prop-rel-swap", [
-      "prop-entity-a",
-      "prop-entity-b",
-    ]);
-    const swappedPayload = {
-      ...relation.payload,
-      subjectEntityId: "ne-2",
-      objectEntityId: "ne-1",
-    };
     const evidence = [
       {
         anchorId: "a1",
-        quote: "quote",
+        quote,
         documentRef: "doc:1",
         method: "exact" as const,
       },
@@ -1332,10 +1327,7 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
               "prop-rel-swap": evidence,
             },
             relationLabelsByProposalId: {
-              "prop-rel-swap": {
-                subjectLabel: "ライカ",
-                objectLabel: "ベルカ",
-              },
+              "prop-rel-swap": labels,
             },
           },
           payloadRef: null,
@@ -1401,7 +1393,7 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
           kind: CODEX_RELATION_CREATE_PROPOSAL_KIND,
           status: "unreviewed",
           payloadJson: buildCodexReviewRevisionEnvelope({
-            reviewPayload: swappedPayload,
+            reviewPayload: payload,
           }) as unknown as Record<string, unknown>,
           currentRevisionId: "rev-rel",
           createdAt: "t",
@@ -1419,12 +1411,50 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
       folderId: "folder-cold",
     });
 
-    const row = restored.relationProposals[0];
+    return restored.relationProposals[0];
+  }
+
+  it("prefers entityTitles over artifact labels after endpoint swap", async () => {
+    const row = await restoreUnreviewedRelation(
+      {
+        ...sampleRelationProposal().payload,
+        subjectEntityId: "ne-2",
+        objectEntityId: "ne-1",
+      },
+      { subjectLabel: "ライカ", objectLabel: "ベルカ" },
+      "quote",
+    );
     expect(row?.proposal.payload.subjectEntityId).toBe("ne-2");
     expect(row?.proposal.payload.objectEntityId).toBe("ne-1");
     expect(row?.subjectLabel).toBe("ベルカ");
     expect(row?.objectLabel).toBe("ライカ");
     expect(row?.displayTitle).toBe("ベルカ → 友人 → ライカ");
+  });
+
+  it("旧方向で保存した未承認の父の候補は読み直しても向きが変わらない", async () => {
+    const payload: CreateCodexRelationProposal["payload"] = {
+      subjectEntityId: "ne-2",
+      objectEntityId: "ne-1",
+      relation: {
+        relationType: "parent",
+        directionality: "directed",
+        forwardLabel: "父",
+        inverseLabel: "子",
+      },
+      validity: "current",
+    };
+    const row = await restoreUnreviewedRelation(
+      payload,
+      { subjectLabel: "ベルカ", objectLabel: "ライカ" },
+      "ベルカはライカの父だ",
+    );
+    expect(row).toMatchObject({
+      status: "unreviewed",
+      proposal: { payload },
+      subjectLabel: "ベルカ",
+      objectLabel: "ライカ",
+      displayTitle: "ベルカ → 父 → ライカ",
+    });
   });
 
   it("fails closed when review-projection artifact is missing", async () => {
