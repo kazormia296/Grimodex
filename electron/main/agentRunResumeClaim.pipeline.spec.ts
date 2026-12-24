@@ -2753,6 +2753,11 @@ it("未承認の Codex 更新を未実行にして再中断した回を破棄し
   await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
     value: { phase: "not_resumable", resumable: false },
   });
+  await discardAndSendNext(f, expectedVersion);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+async function discardAndSendNext(f: Fixture, expectedVersion: number) {
   await fixtureSql(f.file, {
     sql: "INSERT INTO chat_messages (id,session_id,role,content,created_at) VALUES (?,?,'user','依頼',?)",
     params: [
@@ -2814,8 +2819,7 @@ it("未承認の Codex 更新を未実行にして再中断した回を破棄し
       },
     }),
   ).resolves.toMatchObject({ ok: true });
-  expect(send).toHaveBeenCalledOnce();
-});
+}
 
 const laterHidden = {
   sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, version) VALUES ('private', ?, 'later', '非公開', 'hidden', 1)",
@@ -2863,6 +2867,29 @@ it.each(["作品全体", "削除したCodex"] as const)(
     expect(send).not.toHaveBeenCalled();
   },
 );
+
+it("作品全体：最後に非公開の項目の照合で止まった回を破棄し、同じ会話で次の依頼を送る", async () => {
+  const { f } = await prepareCodexResume("送信", undefined, {
+    activeSceneId: "origin",
+    exposeEntry: true,
+  });
+  const send = vi
+    .spyOn(f.native, "sendAgentMessage")
+    .mockResolvedValue(JSON.stringify({ blocks: [] }));
+  await expectNoClaim(f, f.request, true);
+  await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+    value: {
+      phase: "not_resumable",
+      reason: { kind: "not_resumable", code: "hidden_source_read" },
+    },
+  });
+  expect(send).not.toHaveBeenCalled();
+  await discardAndSendNext(f, f.request.expectedVersion);
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0][0]).toHaveProperty("messages", [
+    { role: "user", content: "次の依頼" },
+  ]);
+});
 
 it.each(["章", "スニペット"] as const)(
   "%s：後で非公開でも控えで公開なら送る",
