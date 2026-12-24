@@ -11,6 +11,7 @@ const MISSING: &str = "missing";
 const MISMATCH: &str = "mismatch";
 const OCCUPIED: &str = "occupied";
 const UNREADABLE: &str = "unreadable";
+const WITHHELD: &str = "withheld";
 
 struct Owner<'a> {
     conn: &'a Connection,
@@ -97,6 +98,9 @@ pub(super) fn write(
     }
     for (name, rows) in &snapshot.rows {
         if withhold_sessions && matches!(name.as_str(), "spotlight" | "anchor") {
+            if !rows.is_empty() {
+                outcome.skip(name, WITHHELD, rows.len());
+            }
             continue;
         }
         for (index, row) in rows.iter().enumerate() {

@@ -15,7 +15,11 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import type { RestoreOutcome } from "./restorers";
 import { restoreStructuralTrashItem } from "./api";
-import { reloadRestoredLinks, skippedLinkMessage } from "./restoreLinks";
+import {
+  LINE_BREAKS,
+  reloadRestoredLinks,
+  skippedLinkMessage,
+} from "./restoreLinks";
 import type { DropTarget, DropPoint } from "@/store/dropTargetRegistry";
 import { getFocusedEditor } from "@/store/focusedContentEditorStore";
 import { isEditorLockedByInlineAiPeer } from "@/features/editor/inlineAi/inlineAiPeerGuard";
@@ -182,12 +186,17 @@ const HIDDEN_FALLBACK_LINKS: ReadonlySet<string> = new Set([
   "phaseHidden",
 ]);
 
+const DEDICATED_LINKS: ReadonlySet<string> = new Set([
+  "linksNotSaved",
+  "entryExcluded",
+]);
+
 // 本体の参照は別作品でも同じ印になるので、削除が確かな紐づけと区別する。
 const FIELD_REASONS = new Map([
-  ["chronicle", "fieldUnreadable"],
-  ["aliases", "fieldUnreadable"],
-  ["stickies", "fieldUnreadable"],
-  ["phases", "fieldUnreadable"],
+  ["chronicle", "unreadable"],
+  ["aliases", "unreadable"],
+  ["stickies", "unreadable"],
+  ["phases", "unreadable"],
   ["folder", "notFound"],
   ["povCharacter", "notFound"],
   ["location", "notFound"],
@@ -217,13 +226,16 @@ export function notifyRestoreOutcome(
   if (result.brokenLinks.includes("linksNotSaved")) {
     toast.warning(i18next.t("trashBin.linksNotSaved"));
   }
+  if (result.brokenLinks.includes("entryExcluded")) {
+    toast.warning(i18next.t("trashBin.restoredExcludedWarning"));
+  }
   if (result.brokenLinks.some((link) => HIDDEN_FALLBACK_LINKS.has(link))) {
     toast.warning(i18next.t("trashBin.restoredHiddenWarning"));
   }
   const fields = [];
   const other = [];
   for (const link of result.brokenLinks) {
-    if (link === "linksNotSaved" || HIDDEN_FALLBACK_LINKS.has(link)) continue;
+    if (DEDICATED_LINKS.has(link) || HIDDEN_FALLBACK_LINKS.has(link)) continue;
     const kind =
       link === "parent" && subKind === "grid-chapter" ? "folder" : link;
     const reason = FIELD_REASONS.get(kind);
@@ -234,7 +246,7 @@ export function notifyRestoreOutcome(
     ...fields,
     ...(result.skippedLinks ?? []),
   ]);
-  if (message) toast.warning(message);
+  if (message) toast.warning(message, LINE_BREAKS);
   if (other.length) {
     toast.warning(
       i18next.t("trashBin.brokenLinkWarning") + ` (${other.join(", ")})`,

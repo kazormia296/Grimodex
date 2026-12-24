@@ -746,7 +746,7 @@ export interface LinkSnapshot {
   unreadable: number;
 }
 
-const LINK_KINDS = [
+export const LINK_KINDS = [
   "detail",
   "relation",
   "tag",
@@ -761,12 +761,13 @@ const LINK_KINDS = [
   "authorReveal",
   "unknown",
 ] as const;
-const LINK_REASONS = [
+export const LINK_REASONS = [
   "missing",
   "mismatch",
   "occupied",
   "unreadable",
   "unauthorized",
+  "withheld",
 ] as const;
 
 export interface SkippedLink {

@@ -19,6 +19,9 @@ export function registerRestoredLinkListsReloader(
   reloadLists = next;
 }
 
+// 理由ごとの行を、知らせの上でも改行して見せる。
+export const LINE_BREAKS = { className: "whitespace-pre-line" };
+
 export function skippedLinkMessage(
   skipped: readonly { kind: string; reason: string; count: number }[],
 ): string {
@@ -52,6 +55,7 @@ export async function afterLinkRestore(
       [result.linksExpired && i18next.t("trashBin.linksExpired"), message]
         .filter(Boolean)
         .join("\n"),
+      LINE_BREAKS,
     );
   }
 

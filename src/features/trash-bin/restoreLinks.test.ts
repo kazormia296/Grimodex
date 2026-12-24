@@ -12,7 +12,7 @@ import { useChatHistoryStore } from "@/features/chat/chatHistoryStore";
 import { useChatStore } from "@/features/chat/chatStore";
 import * as chatApi from "@/features/chat/chatApi";
 import { pickupAndDispatch } from "./pickupHandlers";
-import { afterLinkRestore } from "./restoreLinks";
+import { afterLinkRestore, LINE_BREAKS } from "./restoreLinks";
 import { restoreStructuralTrashItem } from "./api";
 import type { TrashItemData } from "./types";
 
@@ -112,9 +112,11 @@ describe("ゴミ箱の復元結果", () => {
       expect.stringContaining(
         "Spotlight 2 件、会話の起点 2 件は、相手が削除されていたため戻していません",
       ),
+      LINE_BREAKS,
     );
     expect(toast.warning).toHaveBeenCalledWith(
       expect.stringContaining("作者の開示場面 1 件"),
+      LINE_BREAKS,
     );
     expect(toast.success).toHaveBeenCalledExactlyOnceWith("復元しました");
     expect(toast.success).toHaveBeenCalledBefore(vi.mocked(toast.warning));
@@ -130,7 +132,8 @@ describe("ゴミ箱の復元結果", () => {
       ],
     });
     expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
-      "Not restored because the saved links could not be read: Reveal scenes: 1, Author disclosure scenes: 2.",
+      "Not restored because the saved data could not be read: Reveal scenes: 1, Author disclosure scenes: 2.",
+      LINE_BREAKS,
     );
   });
 
@@ -158,7 +161,8 @@ describe("ゴミ箱の復元結果", () => {
       [i18next.t("trashBin.linksNotSaved")],
       [i18next.t("trashBin.restoredHiddenWarning")],
       [
-        "チャットメッセージ 1 件は、相手が見つからなかったため戻していません\nピン 2 件は、相手が削除されていたため戻していません",
+        "チャットメッセージ 1 件は、相手が見つからないため戻していません\nシーンのピン 2 件は、相手が削除されていたため戻していません",
+        LINE_BREAKS,
       ],
     ]);
   });
@@ -167,6 +171,7 @@ describe("ゴミ箱の復元結果", () => {
     await afterLinkRestore("p", { linksExpired: true });
     expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
       "紐づけの保存期限を過ぎていたため戻せません",
+      LINE_BREAKS,
     );
   });
 });

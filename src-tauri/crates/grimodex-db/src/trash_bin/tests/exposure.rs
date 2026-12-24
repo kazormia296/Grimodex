@@ -89,6 +89,7 @@ struct Copy {
     pinned: i64,
     anchored: i64,
     notices: Vec<String>,
+    skipped: Vec<(String, String, usize)>,
 }
 
 fn restore_copy(db: &Database) -> anyhow::Result<Copy> {
@@ -124,7 +125,16 @@ fn restore_item(db: &Database, item: &str) -> anyhow::Result<Copy> {
             &format!("SELECT count(*) FROM chat_sessions WHERE codex_anchor_id='{id}'"),
         )?,
         notices: result.broken_links,
+        skipped: result
+            .skipped_links
+            .into_iter()
+            .map(|link| (link.kind, link.reason, link.count))
+            .collect(),
     })
+}
+
+fn withheld() -> [(String, String, usize); 2] {
+    ["anchor", "spotlight"].map(|kind| (kind.to_string(), "withheld".to_string(), 1))
 }
 
 fn some(mode: &str) -> Option<String> {
@@ -141,7 +151,7 @@ fn 原本が除外なら項目と段階を除外にして知らせる() -> anyho
     let copy = restore_copy(&db)?;
     assert_eq!(copy.mode, "hidden");
     assert_eq!(copy.phases, [some("hidden"), some("hidden")]);
-    assert_eq!(copy.notices, ["entryHidden"]);
+    assert_eq!(copy.notices, ["entryExcluded"]);
     // 除外は固定より優先されるので、紐づけは戻す。
     assert_eq!((copy.pinned, copy.anchored), (1, 1));
     Ok(())
@@ -159,6 +169,8 @@ fn 原本が手動のみなら下げた写しを会話の固定と起点に結�
     assert_eq!(copy.phases, [some("suppress"), None]);
     assert!(copy.notices.is_empty());
     assert_eq!((copy.pinned, copy.anchored), (0, 0));
+    // 結ばなかった分は件数で知らせる。
+    assert_eq!(copy.skipped, withheld());
     Ok(())
 }
 
@@ -204,7 +216,7 @@ fn 原本が消えていれば新しい削除の控えの設定に合わせる()
     newer_record(&db, "hidden")?;
     let copy = restore_copy(&db)?;
     assert_eq!(copy.mode, "hidden");
-    assert_eq!(copy.notices, ["entryHidden"]);
+    assert_eq!(copy.notices, ["entryExcluded"]);
 
     let db = deleted_entry("always", json!([]))?;
     let copy = restore_copy(&db)?;
@@ -222,7 +234,7 @@ fn 控えに無い原本の除外の段階があれば写し全体を除外に�
     let copy = restore_copy(&db)?;
     assert_eq!(copy.mode, "hidden");
     assert_eq!(copy.phases, [some("hidden")]);
-    assert_eq!(copy.notices, ["entryHidden"]);
+    assert_eq!(copy.notices, ["entryExcluded"]);
     Ok(())
 }
 
@@ -268,7 +280,7 @@ fn 起点の無い別の段階の除外は控えにある扱いにしない() ->
     let copy = restore_copy(&db)?;
     assert_eq!(copy.mode, "hidden");
     assert_eq!(copy.phases, [some("hidden"), some("hidden")]);
-    assert_eq!(copy.notices, ["entryHidden"]);
+    assert_eq!(copy.notices, ["entryExcluded"]);
     Ok(())
 }
 
@@ -458,6 +470,9 @@ fn 原本の設定が読めない時は除外にする() -> anyhow::Result<()> {
     let db = deleted_entry("always", json!([]))?;
     original(&db, PROJECT, "always")?;
     run(&db, "PRAGMA ignore_check_constraints=1; UPDATE codex_entries SET context_mode=X'00' WHERE id='x'; PRAGMA ignore_check_constraints=0;")?;
-    assert_eq!(restore_copy(&db)?.mode, "hidden");
+    let copy = restore_copy(&db)?;
+    assert_eq!(copy.mode, "hidden");
+    // 今の設定を読めない時は、合わせたとは知らせない。
+    assert_eq!(copy.notices, ["entryHidden"]);
     Ok(())
 }

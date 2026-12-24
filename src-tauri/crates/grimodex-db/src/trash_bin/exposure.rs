@@ -13,6 +13,8 @@ pub(super) struct Exposure {
     pub payload: Option<Value>,
     /// 下げた写しが「手動のみ」になる時は、設定より優先される会話の固定と起点を結ばない。
     pub withhold_sessions: bool,
+    /// 今の設定に読めない値があった。
+    pub unreadable: bool,
 }
 
 struct Phase {
@@ -24,6 +26,11 @@ struct Phase {
 struct Settings {
     mode: &'static str,
     phases: Vec<Phase>,
+    readable: bool,
+}
+
+fn is_known(raw: Option<&str>) -> bool {
+    matches!(raw, Some("always" | "mentioned" | "suppress" | "hidden"))
 }
 
 /// 知らない値は隠す側として扱う。
@@ -74,10 +81,13 @@ fn original(conn: &Connection, project: &str, id: &str) -> anyhow::Result<Option
         .query_row(
             "SELECT context_mode FROM codex_entries WHERE id=?1 AND project_id=?2",
             [id, project],
-            |row| Ok(known(text(row.get_ref(0)?))),
+            |row| {
+                let raw = text(row.get_ref(0)?);
+                Ok((known(raw), is_known(raw)))
+            },
         )
         .optional()?;
-    let Some(mode) = mode else {
+    let Some((mode, mut readable)) = mode else {
         return Ok(None);
     };
     let phases = conn
@@ -91,12 +101,19 @@ fn original(conn: &Connection, project: &str, id: &str) -> anyhow::Result<Option
                 anchor: text(row.get_ref(1)?).map(str::to_owned),
                 mode: match row.get_ref(2)? {
                     ValueRef::Null => None,
-                    value => Some(known(text(value))),
+                    value => {
+                        readable &= is_known(text(value));
+                        Some(known(text(value)))
+                    }
                 },
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(Some(Settings { mode, phases }))
+    Ok(Some(Settings {
+        mode,
+        phases,
+        readable,
+    }))
 }
 
 fn newer_record(
@@ -123,12 +140,15 @@ fn newer_record(
     let Some(payload) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
         return Ok(None);
     };
+    let mut notices = Vec::new();
+    let mode = known(Some(phases::entry_context_mode(&payload, &mut notices)));
     Ok(Some(Settings {
-        mode: known(Some(phases::entry_context_mode(&payload, &mut Vec::new()))),
+        mode,
         phases: payload["phases"]
             .as_array()
             .map(|rows| rows.iter().map(recorded_phase).collect())
             .unwrap_or_default(),
+        readable: !notices.iter().any(|notice| notice == "entryHidden"),
     }))
 }
 
@@ -272,6 +292,7 @@ pub(super) fn reconcile(
         context_mode: recorded_mode,
         payload: None,
         withhold_sessions: false,
+        unreadable: false,
     };
     let Some(id) = payload["originalId"].as_str().filter(|id| !id.is_empty()) else {
         return Ok(unchanged);
@@ -339,5 +360,6 @@ pub(super) fn reconcile(
         context_mode: entry,
         payload,
         withhold_sessions,
+        unreadable: current.iter().any(|now| !now.readable),
     })
 }

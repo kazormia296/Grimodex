@@ -727,11 +727,14 @@ fn restore_codex_in_tx(
     let exposure = exposure::reconcile(conn, project_id, item_id, payload, recorded_mode)?;
     let context_mode = exposure.context_mode;
     *withhold_sessions = exposure.withhold_sessions;
-    if context_mode == "hidden"
-        && recorded_mode != "hidden"
-        && !broken_links.iter().any(|link| link == "entryHidden")
-    {
-        broken_links.push("entryHidden".to_string());
+    // 今の設定に合わせて除外にした時は、控えを読めない時とは違う知らせにする。
+    if context_mode == "hidden" && recorded_mode != "hidden" {
+        let notice = if exposure.unreadable {
+            "entryHidden"
+        } else {
+            "entryExcluded"
+        };
+        broken_links.push(notice.to_string());
     }
     conn.execute(
         "INSERT INTO codex_entries (
