@@ -4,7 +4,8 @@ use rusqlite::Connection;
 const DUPLICATES: &str = "SELECT project_id, parent_id, sort_order FROM tree_nodes
     GROUP BY project_id, parent_id, sort_order HAVING COUNT(*) > 1";
 
-type Groups = BTreeMap<String, BTreeMap<Option<String>, HashSet<String>>>;
+type ParentGroups = BTreeMap<Option<String>, HashSet<String>>;
+type Groups = BTreeMap<String, ParentGroups>;
 
 fn live_groups(conn: &Connection) -> anyhow::Result<Groups> {
     let mut candidates = conn.prepare(DUPLICATES)?;
@@ -151,32 +152,43 @@ fn write_position(
     Ok(())
 }
 
-fn repair_in_tx(tx: &Connection, groups: Groups) -> anyhow::Result<usize> {
-    let session = uuid::Uuid::new_v4().to_string();
+#[cfg(test)]
+thread_local! {
+    pub(super) static LIST_IDS_BEFORE_WRITE: std::cell::Cell<Option<Vec<String>>> = const { std::cell::Cell::new(None) };
+}
+
+fn repair_in_tx(
+    tx: &Connection,
+    session: &str,
+    project: &str,
+    parents: &ParentGroups,
+) -> anyhow::Result<usize> {
     let mut skipped = 0;
-    let mut originals = Vec::new();
-    for (project, parents) in groups {
-        let nodes = screen_order(tx, &project)?;
-        for siblings in nodes.chunk_by(|a, b| a.parent == b.parent) {
-            let Some(targets) = parents.get(&siblings[0].parent) else {
-                continue;
-            };
-            for (node, key) in plan_siblings(siblings, targets, &mut skipped) {
-                write_position(tx, &session, &project, node, &key)?;
-            }
+    #[cfg(test)]
+    if LIST_IDS_BEFORE_WRITE.take().is_some() {
+        let ids = tx
+            .prepare(include_str!("list_nodes.sql"))?
+            .query_map([project], |row| row.get("id"))?
+            .collect::<rusqlite::Result<_>>()?;
+        LIST_IDS_BEFORE_WRITE.set(Some(ids));
+    }
+    let before = screen_order(tx, project)?;
+    for siblings in before.chunk_by(|a, b| a.parent == b.parent) {
+        let Some(targets) = parents.get(&siblings[0].parent) else {
+            continue;
+        };
+        for (node, key) in plan_siblings(siblings, targets, &mut skipped) {
+            write_position(tx, session, project, node, &key)?;
         }
-        originals.push((project, nodes));
     }
-    for (project, before) in originals {
-        let after = screen_order(tx, &project)?;
-        anyhow::ensure!(
-            before
-                .iter()
-                .map(|n| (&n.parent, &n.id))
-                .eq(after.iter().map(|n| (&n.parent, &n.id))),
-            "tree sibling order changed during maintenance"
-        );
-    }
+    let after = screen_order(tx, project)?;
+    anyhow::ensure!(
+        before
+            .iter()
+            .map(|n| (&n.parent, &n.id))
+            .eq(after.iter().map(|n| (&n.parent, &n.id))),
+        "tree sibling order changed during maintenance"
+    );
     Ok(skipped)
 }
 
@@ -185,9 +197,28 @@ pub(crate) fn repair(db: &Database, path: &std::path::Path) -> anyhow::Result<()
     if groups.is_empty() {
         return Ok(());
     }
-    let maintenance = Database::new_for_workspace_maintenance(path)?;
-    let skipped = maintenance
-        .with_conn_mut(|conn| with_immediate_transaction(conn, |tx| repair_in_tx(tx, groups)))?;
+    let session = uuid::Uuid::new_v4().to_string();
+    let mut skipped = 0;
+    let mut failed_projects = 0;
+    for (project, parents) in groups {
+        let result = Database::new_for_workspace_maintenance(path).and_then(|maintenance| {
+            maintenance.with_conn_mut(|conn| {
+                with_immediate_transaction(conn, |tx| {
+                    repair_in_tx(tx, &session, &project, &parents)
+                })
+            })
+        });
+        match result {
+            Ok(count) => skipped += count,
+            Err(_) => failed_projects += 1,
+        }
+    }
+    if failed_projects > 0 {
+        tracing::warn!(
+            failed_projects,
+            "workspace tree order maintenance skipped projects"
+        );
+    }
     if skipped > 0 {
         tracing::warn!(skipped, "tree order groups without an available interval");
     }

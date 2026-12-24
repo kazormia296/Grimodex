@@ -16,6 +16,10 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn new() -> anyhow::Result<Self> {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(dir: &std::path::Path) -> anyhow::Result<Self> {
         let workspace = Self {
             state: WorkspaceState {
                 inner: Mutex::new(None),
@@ -23,7 +27,7 @@ impl Workspace {
                 switching: WorkspaceLifecycleCompatibilityView::new(false),
                 open_lock: Mutex::new(Default::default()),
             },
-            path: std::env::temp_dir().join(format!("tree-order-{}", uuid::Uuid::new_v4())),
+            path: dir.join(format!("tree-order-{}", uuid::Uuid::new_v4())),
         };
         workspace.open()?;
         Ok(workspace)
@@ -342,6 +346,84 @@ fn assigns_sibling_keys_across_projects() -> anyhow::Result<()> {
 }
 
 #[test]
+fn uses_the_list_order_observed_during_open() -> anyhow::Result<()> {
+    use tree_order_maintenance::LIST_IDS_BEFORE_WRITE;
+
+    for analyze in [false, true] {
+        let ws = Workspace::new()?;
+        ws.db(|db| {
+            for id in ["z", "a", "m"] {
+                seed(db, id, "scene", None, "a1", RFC)?;
+            }
+            if analyze {
+                db.with_conn(|conn| Ok(conn.execute_batch("ANALYZE")?))?;
+            }
+            Ok(())
+        })?;
+        // 全行が同じ親・鍵なので、振り直し前の表示順は全件読みの順になる。
+        LIST_IDS_BEFORE_WRITE.set(Some(Vec::new()));
+        ws.open()?;
+        let before = LIST_IDS_BEFORE_WRITE.take().unwrap();
+        assert_eq!(before.len(), 3);
+        assert_eq!(ws.db(screen)?, before);
+        ws.db(|db| {
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT COUNT(DISTINCT sort_order) AS keys FROM tree_nodes",
+                )?,
+                [json!({"keys": 3})]
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn commits_sibling_orders_per_project() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    seed_keys(&ws, &["a1", "a1", "a1"])?;
+    let original = |db: &Database| {
+        rows(
+            db,
+            "SELECT * FROM tree_nodes WHERE project_id = 'default-project' ORDER BY id",
+        )
+    };
+    let before = ws.db(|db| {
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('p1', 'One');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order)
+                 VALUES ('a', 'p1', 'note', 'a1'), ('b', 'p1', 'note', 'a1');
+                 CREATE TRIGGER check_order BEFORE UPDATE OF sort_order ON tree_nodes
+                 WHEN NEW.project_id = 'default-project' AND EXISTS (
+                     SELECT 1 FROM tree_nodes WHERE project_id = NEW.project_id AND version = 2
+                 ) BEGIN SELECT RAISE(ABORT, 'stop'); END;",
+            )?;
+            Ok(())
+        })?;
+        for id in ["a", "b"] {
+            seed_head(db, "p1", id, "note", RFC)?;
+        }
+        original(db)
+    })?;
+    ws.open()?;
+    ws.db(|db| {
+        assert_eq!(original(db)?, before);
+        assert_eq!(
+            rows(
+                db,
+                "SELECT COUNT(DISTINCT sort_order) AS keys, SUM(version) AS versions
+                 FROM tree_nodes WHERE project_id = 'p1'",
+            )?,
+            [json!({"keys": 2, "versions": 3})]
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn assigns_keys_within_adjacent_intervals() -> anyhow::Result<()> {
     for (keys, changed) in [
         (&["a1", "a1", "a11", "a11", "a110"][..], &[1, 2][..]),
@@ -388,6 +470,51 @@ fn keeps_the_tree_on_patch_or_feed_conflict() -> anyhow::Result<()> {
         let before = ws.db(snapshot)?;
         ws.open()?;
         assert_eq!(ws.db(snapshot)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "ファイル DB で開く時の並びの処理時間を測る"]
+fn measures_tree_order_on_disk() -> anyhow::Result<()> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".artifacts/tmp");
+    for (case, folders, scenes, expected) in [
+        ("distinct", 0, 3000, 0),
+        ("equal scenes", 0, 3000, 2999),
+        ("equal folders", 100, 50, 99),
+    ] {
+        let ws = Workspace::new_in(&dir)?;
+        let path = ws.path.join("ws/grimodex.db");
+        ws.db(|db| {
+            let keys = generate_n_keys_between(None, None, scenes)?;
+            for i in 0..folders.max(1) {
+                let folder = format!("folder-{i}");
+                let parent = (folders > 0).then_some(folder.as_str());
+                if parent.is_some() {
+                    seed(db, &folder, "folder", None, "a1", RFC)?;
+                }
+                for (j, key) in keys.iter().enumerate() {
+                    let key = if case == "equal scenes" { "a1" } else { key };
+                    seed(db, &format!("scene-{i}-{j}"), "scene", parent, key, RFC)?;
+                }
+            }
+            assert!(path.is_file());
+            db.optimize_without_wait()?;
+            let start = std::time::Instant::now();
+            tree_order_maintenance::repair(db, &path)?;
+            let elapsed = start.elapsed();
+            assert_eq!(
+                rows(db, "SELECT COUNT(*) AS n FROM tree_nodes WHERE version = 2")?,
+                [json!({"n": expected})]
+            );
+            assert!(rows(db, "SELECT 1 FROM tree_nodes GROUP BY project_id, parent_id, sort_order HAVING COUNT(*) > 1")?.is_empty());
+            println!("{case}: folders={folders}, scenes_per_parent={scenes}, time={elapsed:?}");
+            Ok(())
+        })?;
     }
     Ok(())
 }
