@@ -2272,7 +2272,9 @@ fn nex_summary_record_feed_discontinuity_keeps_the_current_summary_row() {
     });
     let before_snapshot = &record_journal_entity(&db, &commit)["beforeSnapshot"]["authorshipSpans"];
     let before_times = before_snapshot.as_array().expect("authorship span array");
-    assert!(before_times.iter().all(|row| row["timestamp"] != RECORD_LATER));
+    assert!(before_times
+        .iter()
+        .all(|row| row["timestamp"] != RECORD_LATER));
     let before = record_live_rows_with_ids(&db);
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].0, "kept-row");
