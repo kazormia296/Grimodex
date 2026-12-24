@@ -595,7 +595,7 @@ export async function resumeAgentRun(
           if (receipt !== "recorded")
             debugLog.warn(
               "ChatStore",
-              "再開の注入の記録を確認できませんでした",
+              "再開時の注入の記録が未確認です",
             );
           throw error;
         });
