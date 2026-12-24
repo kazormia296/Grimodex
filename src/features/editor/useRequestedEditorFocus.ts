@@ -8,6 +8,15 @@ interface RequestedEditorFocusOptions {
   focus: () => void;
 }
 
+function hasFocusedInput(): boolean {
+  const active = document.activeElement;
+  return (
+    active instanceof HTMLInputElement ||
+    active instanceof HTMLTextAreaElement ||
+    (active instanceof HTMLElement && active.isContentEditable)
+  );
+}
+
 /**
  * Consume an explicit focus handoff both for a document that is still loading
  * and for an already-loaded pane that was merely revealed on phone.
@@ -30,9 +39,11 @@ export function useRequestedEditorFocus({
         return;
       }
       if (focusFrame !== null) cancelAnimationFrame(focusFrame);
+      // 別の欄での入力を優先し、要求は残さない。描画までの移動も確認する。
+      if (hasFocusedInput()) return;
       focusFrame = requestAnimationFrame(() => {
         focusFrame = null;
-        if (!disposed) focus();
+        if (!disposed && !hasFocusedInput()) focus();
       });
     };
 

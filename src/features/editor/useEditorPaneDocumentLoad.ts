@@ -44,10 +44,7 @@ import {
   createLoadedTimelapseDescriptor,
   type LoadedTimelapseDescriptor,
 } from "@/features/editor/sceneEditorTransactionPipeline";
-import {
-  getLogicalScrollOffset,
-  setLogicalScrollOffset,
-} from "@/features/editor/editorLayout";
+import { getLogicalScrollOffset } from "@/features/editor/editorLayout";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -746,12 +743,6 @@ export function useEditorPaneDocumentLoad({
 
         prevSceneIdRef.current = nodeId;
 
-        // Decide whether to focus the editor immediately.
-        // Tab clicks set the flag; Scenes-panel navigation does not.
-        const focusNow = useEditorSessionStore
-          .getState()
-          .consumeEditorFocusRequest(groupIndex);
-
         // Clear any pending lazy restore from a previous scene switch so stale
         // state is never applied if this new switch doesn't produce saved data.
         pendingCursorRestoreRef.current = null;
@@ -805,47 +796,11 @@ export function useEditorPaneDocumentLoad({
               .scrollIntoView()
               .run();
           });
-        } else {
-          // Restore cursor/scroll state if this node was previously visited.
-          const saved = savedEditorStateRef.current.get(nodeId);
-          if (saved && !cancelled) {
-            if (focusNow) {
-              // Tab click: focus the editor and restore cursor/scroll immediately.
-              requestAnimationFrame(() => {
-                if (cancelled) return;
-                const ed = editorRef.current;
-                if (ed) {
-                  const docSize = ed.state.doc.content.size;
-                  const from = Math.min(saved.from, Math.max(0, docSize - 1));
-                  const to = Math.min(saved.to, Math.max(0, docSize - 1));
-                  ed.chain().focus().setTextSelection({ from, to }).run();
-                }
-                if (editorContainerRef.current && saved.scrollOffset != null) {
-                  setLogicalScrollOffset(
-                    editorContainerRef.current,
-                    saved.scrollOffset,
-                    isVerticalModeNow(),
-                  );
-                }
-              });
-            } else {
-              // Scenes-panel navigation: defer restore until the editor is focused
-              // so keyboard navigation in the panel is not interrupted.
-              pendingCursorRestoreRef.current = {
-                from: saved.from,
-                to: saved.to,
-                scrollOffset: saved.scrollOffset,
-              };
-            }
-          } else if (focusNow && !cancelled) {
-            // A freshly created scene has no saved cursor state yet. Mobile
-            // bootstrap/navigation still requested explicit editing focus, so
-            // focus the loaded editor instead of leaving the bottom navigation
-            // (or the temporary preparing state) as the keyboard target.
-            requestAnimationFrame(() => {
-              if (!cancelled) editorRef.current?.chain().focus().run();
-            });
-          }
+        } else if (!cancelled) {
+          // 要求は読み込み後に useRequestedEditorFocus が受け取る。
+          // カーソルとスクロールは実際に本文へ移った時に onFocus で戻す。
+          pendingCursorRestoreRef.current =
+            savedEditorStateRef.current.get(nodeId) ?? null;
         }
         if (externalReloadRequested && loadedDocumentKeyRef.current) {
           const reloadedDocumentKey = loadedDocumentKeyRef.current;

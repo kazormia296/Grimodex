@@ -239,7 +239,6 @@ export function EditorPane({
   // -scrollLeft when vertical) — see editorLayout.getLogicalScrollOffset.
   const savedEditorStateRef = useRef<Map<string, EditorCursorState>>(new Map());
   // Pending cursor/scroll restore for lazy application on next editor focus.
-  // Set when the scene switch was triggered from the Scenes panel (no focus steal).
   // Cleared either when consumed by onFocus or when a new scene starts loading.
   // scrollOffset=null は「無効（縦横トグルで軸が変わった等）— スクロールは
   // 復元しない」。0 を無効値に使うと onFocus 復元が先頭へのジャンプになる。
@@ -890,11 +889,7 @@ export function EditorPane({
     };
   }, [mountedEditor]);
 
-  // Register the primary editor in global store (for ChatPanel inserts).
-  // The right group of a split registers into its own slot.
-  // Standalone mounts (Codex panel wide mode, identified by phaseIdOverride)
-  // are NOT the primary scene editor and must not claim this slot — otherwise
-  // two groupIndex=0 panes fight over it and chat inserts misroute.
+  // 広い Codex はグループ 0 を共用するが、チャットの挿入先にもタブの焦点要求の受け手にもしない。
   const setGlobalEditor = useEditorStore((s) => s.setEditor);
   const setRightEditor = useEditorStore((s) => s.setRightEditor);
   useLayoutEffect(() => {
@@ -1028,11 +1023,16 @@ export function EditorPane({
   });
 
   const focusLoadedEditor = useCallback(() => {
-    editorRef.current?.chain().focus().run();
+    const ed = editorRef.current;
+    if (!isEditorViewReady(ed)) return;
+    // TipTap の focus コマンドはさらに 1 フレーム待つので、判定した時点で移す。
+    ed.view.focus();
+    ed.commands.scrollIntoView();
   }, []);
   useRequestedEditorFocus({
     groupIndex,
     ready:
+      phaseIdOverride === undefined &&
       !isSceneContentLoading &&
       prevSceneIdRef.current === nodeId &&
       (!phoneWorkspace ||

@@ -266,11 +266,13 @@ function installBridge(kind: Kind) {
 
 async function mountPane(
   kind: Kind,
+  phaseIdOverride?: string | null,
 ): Promise<{ editor: TiptapEditor; pm: HTMLElement }> {
   const view = render(
     <EditorPane
       nodeId={ENTRY_ID}
       contentType={kind}
+      phaseIdOverride={phaseIdOverride}
       groupIndex={0}
       onFocus={() => {}}
     />,
@@ -321,6 +323,21 @@ afterEach(async () => {
   publishCurrentProjectId(null);
   setCurrentWorkspaceIdentity(null);
 });
+
+it.each(["読み込み前", "読み込み後"])(
+  "広い Codex の編集器は%sに出たグループ 0 の焦点要求を消費しない",
+  async (timing) => {
+    h.kind = "codex";
+    const session = useEditorSessionStore.getState();
+    if (timing === "読み込み前") session.requestEditorFocus(0);
+    const { pm } = await mountPane("codex", null);
+    if (timing === "読み込み後") session.requestEditorFocus(0);
+    await nextFrame();
+    await nextFrame();
+    expect(useEditorSessionStore.getState().focusRequests[0]).toBe(true);
+    expect(document.activeElement).not.toBe(pm);
+  },
+);
 
 describe.each<[string, Kind]>([
   ["Codex タブ", "codex"],

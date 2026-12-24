@@ -92,10 +92,10 @@ vi.mock("@/features/editor/document/loadEditorDocument", () => ({
     nodeType: options?.tree?.nodeType ?? "scene",
     storage: options?.tree?.storage ?? "database",
   }),
-  loadEditorDocument: vi.fn(async () => ({
+  loadEditorDocument: vi.fn(async ({ id }: { id: string }) => ({
     binding: {
       kind: "tree",
-      id: SCENE_ID,
+      id,
       nodeType: "scene",
       storage: "database",
       loadedVersion: 0,
@@ -103,7 +103,12 @@ vi.mock("@/features/editor/document/loadEditorDocument", () => ({
     content: {
       type: "doc",
       content: [
-        { type: "paragraph", content: [{ type: "text", text: "start" }] },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: id === SCENE_ID ? "start" : "other" },
+          ],
+        },
       ],
     },
     unplacedBeatsDoc: "[]",
@@ -196,6 +201,8 @@ vi.mock(
 );
 
 import { EditorPane } from "./EditorPane";
+import { loadEditorDocument } from "./document/loadEditorDocument";
+import { ChatInput } from "../chat/components/ChatInput";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
@@ -329,15 +336,19 @@ function installBridge() {
   };
 }
 
-async function mountPane(): Promise<{ editor: TiptapEditor; pm: HTMLElement }> {
-  const view = render(
+function pane(nodeId: string) {
+  return (
     <EditorPane
-      nodeId={SCENE_ID}
+      nodeId={nodeId}
       contentType="scene"
       groupIndex={0}
       onFocus={() => {}}
-    />,
+    />
   );
+}
+
+async function mountPane() {
+  const view = render(pane(SCENE_ID));
   const pm = await waitFor(
     () => {
       const el = view.container.querySelector<HTMLElement>(".ProseMirror");
@@ -354,7 +365,7 @@ async function mountPane(): Promise<{ editor: TiptapEditor; pm: HTMLElement }> {
     },
     { timeout: 10_000 },
   );
-  return { editor: latestEditor(), pm };
+  return { editor: latestEditor(), pm, rerender: view.rerender };
 }
 
 beforeEach(() => {
@@ -443,6 +454,68 @@ async function typeAndSave(
 
 const KEY = { kind: "tree", id: SCENE_ID, storage: "database" } as const;
 const isDirty = () => useEditorSessionStore.getState().isDocumentDirty(KEY);
+
+describe("場面を開いた時の焦点の受け渡し", () => {
+  it("読み込み中にチャットで打ち始めたら、完了後の文字もチャットに入る", async () => {
+    const chat = render(<ChatInput onSend={async () => true} />);
+    const input = await chat.findByRole("textbox");
+    const load = vi.mocked(loadEditorDocument);
+    const original = load.getMockImplementation()!;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const started = vi.fn();
+    load.mockImplementationOnce(async (...args) => {
+      started();
+      await gate;
+      return original(...args);
+    });
+
+    useEditorSessionStore.getState().requestEditorFocus(0);
+    const loading = mountPane();
+    try {
+      await waitFor(() => expect(started).toHaveBeenCalled());
+      input.focus();
+      await userEvent.keyboard("A");
+      expect(input.textContent).toBe("A");
+    } finally {
+      release();
+    }
+    const { editor } = await loading;
+    await nextFrame();
+    await nextFrame();
+    expect(useEditorSessionStore.getState().focusRequests[0]).toBe(false);
+    expect(document.activeElement).toBe(input);
+    await userEvent.keyboard("B");
+    expect(input.textContent).toBe("AB");
+    expect(editor.state.doc.textContent).toBe("start");
+  });
+
+  it("場面を切り替えて戻ると、焦点を受け取った本文の元の位置に打てる", async () => {
+    const other = { ...SCENE, id: "scene-other" };
+    const scenes = [SCENE, other];
+    useTreeStore.setState({ nodes: scenes, scenes });
+    const { editor, pm, rerender } = await mountPane();
+    editor.commands.setTextSelection(3);
+    rerender(pane(other.id));
+    await waitFor(() => {
+      expect(editor.state.doc.textContent).toBe("other");
+      expect(editor.isEditable).toBe(true);
+    });
+    rerender(pane(SCENE_ID));
+    useEditorSessionStore.getState().requestEditorFocus(0);
+    await waitFor(() => expect(document.activeElement).toBe(pm));
+    await userEvent.keyboard("X");
+    expect(editor.state.doc.textContent).toBe("stXart");
+  });
+
+  it("ほかの欄へ移らなければ、開いた場面の本文にそのまま打てる", async () => {
+    useEditorSessionStore.getState().requestEditorFocus(0);
+    const { editor, pm } = await mountPane();
+    await waitFor(() => expect(document.activeElement).toBe(pm));
+    await userEvent.keyboard("X");
+    expect(editor.state.doc.textContent).toContain("X");
+  });
+});
 
 describe("EditorPane の autosave と editor focus（実 Chromium）", () => {
   it("対照（web・window.grimodex なし）：autosave が走っても fence を取らず、focus が残って続きが入る", async () => {

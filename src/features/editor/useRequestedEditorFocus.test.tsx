@@ -42,6 +42,38 @@ describe("useRequestedEditorFocus", () => {
     expect(useEditorSessionStore.getState().focusRequests[1]).toBe(false);
   });
 
+  it("別の入力欄で受けた要求は、その欄を離れても再適用しない", async () => {
+    const focus = vi.fn();
+    const { getByRole } = render(
+      <>
+        <Harness ready focus={focus} />
+        <input />
+      </>,
+    );
+    const input = getByRole("textbox");
+    input.focus();
+    useEditorSessionStore.getState().requestEditorFocus(1);
+    input.blur();
+    await new Promise(requestAnimationFrame);
+    expect(focus).not.toHaveBeenCalled();
+    expect(useEditorSessionStore.getState().focusRequests[1]).toBe(false);
+  });
+
+  it("要求を受けた後、描画前に textarea に移った場合も焦点を奪わない", async () => {
+    const focus = vi.fn();
+    const { getByRole } = render(
+      <>
+        <Harness ready focus={focus} />
+        <textarea />
+      </>,
+    );
+    useEditorSessionStore.getState().requestEditorFocus(1);
+    getByRole("textbox").focus();
+    await new Promise(requestAnimationFrame);
+    expect(focus).not.toHaveBeenCalled();
+    expect(useEditorSessionStore.getState().focusRequests[1]).toBe(false);
+  });
+
   it("reacts to a request made after the pane is ready", async () => {
     const focus = vi.fn();
     render(<Harness ready focus={focus} />);
