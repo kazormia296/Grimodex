@@ -282,17 +282,98 @@ describe("PhaseDialog：概要の変更と照合した行", () => {
     },
   );
 
-  it("表示文の前後の空白だけを変えた概要は送らない", async () => {
-    const stored = summaryDocFromPlain("summary");
-    await openDialog({ ...phase, summaryOverride: stored });
-    const field = screen.getByPlaceholderText("このフェーズ以降の概要...");
-    fireEvent.change(field, { target: { value: "  summary  " } });
-    await submit();
+  /** 出典の印がある 1 段落の概要の文書。 */
+  const markedSummary = (text: string, source: "human" | "ai") =>
+    JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text,
+              marks: [{ type: "authorship", attrs: { source } }],
+            },
+          ],
+        },
+      ],
+    });
+  const summaryField = () =>
+    screen.getByPlaceholderText("このフェーズ以降の概要...");
+  const typeSummaryText = (value: string) =>
+    fireEvent.change(summaryField(), { target: { value } });
 
-    expect(phaseWrites).toHaveLength(0);
-    expect(persistedPhase.summaryOverride).toBe(stored);
-    expect(dialogOpen()).toBe(false);
-  });
+  it.each([
+    ["末尾に空白を足す", "summary", "summary  "],
+    ["末尾に空白がある文へ、さらに足す", "summary  ", "summary    "],
+    ["前後の空白を消す", "  summary  ", "summary"],
+    ["前後に空白を足す", "summary", "  summary  "],
+  ])(
+    "表示文の前後の空白だけを変えた概要は送らない：%s",
+    async (_name, text, typed) => {
+      const stored = markedSummary(text, "human");
+      await openDialog({ ...phase, summaryOverride: stored });
+      typeSummaryText(typed);
+      await submit();
+
+      expect(phaseWrites).toHaveLength(0);
+      expect(persistedPhase.summaryOverride).toBe(stored);
+      expect(dialogOpen()).toBe(false);
+    },
+  );
+
+  it.each([
+    ["末尾に空白を足しただけ", ["summary  "]],
+    ["打って元の文へ戻した", ["other", "summary"]],
+    ["文を変えた", ["summary and more"]],
+  ])(
+    "打っている間に出典だけが変われば、競合を知らせて書かない：%s",
+    async (_name, edits) => {
+      const error = vi.spyOn(toast, "error");
+      await openDialog({
+        ...phase,
+        summaryOverride: markedSummary("summary", "human"),
+      });
+      edits.forEach(typeSummaryText);
+      const outside = markedSummary("summary", "ai");
+      changeElsewhere({ summaryOverride: outside });
+      await submit();
+
+      expect.soft(phaseWrites).toHaveLength(0);
+      expect.soft(persistedPhase.summaryOverride).toBe(outside);
+      expect.soft(error).toHaveBeenCalledWith(i18next.t("phase.editConflict"));
+      expect.soft(dialogOpen()).toBe(true);
+      expect(summaryField()).toHaveValue(edits.at(-1));
+    },
+  );
+
+  it.each([
+    ["概要なしの段階が明示の空に", null, ""],
+    ["明示の空の段階が概要なしに", "", null],
+  ])(
+    "打っている間に%s変われば、競合を知らせて書かない",
+    async (_name, opened, outside) => {
+      const error = vi.spyOn(toast, "error");
+      await openDialog({ ...phase, summaryOverride: opened });
+      // 触った後、開いた時の状態へ戻す。
+      if (opened === null) {
+        const checkbox = screen.getAllByRole("checkbox")[0]!;
+        fireEvent.click(checkbox);
+        fireEvent.click(checkbox);
+      } else {
+        typeSummaryText("x");
+        typeSummaryText("");
+      }
+      changeElsewhere({ summaryOverride: outside });
+      await submit();
+
+      expect.soft(phaseWrites).toHaveLength(0);
+      expect.soft(persistedPhase.summaryOverride).toBe(outside);
+      expect.soft(error).toHaveBeenCalledWith(i18next.t("phase.editConflict"));
+      expect(dialogOpen()).toBe(true);
+    },
+  );
 
   it("戻した概要が外で変わっていなければ、本文の上書きだけを外せる", async () => {
     await restoreSummaryCheck("summary");

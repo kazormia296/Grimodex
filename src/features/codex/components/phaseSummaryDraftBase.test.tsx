@@ -560,3 +560,77 @@ it.each(replies)(
     expect(phaseRead.row?.summaryOverride).toBe("外の概要");
   },
 );
+
+describe("出典の印がある概要を打って、表示の文へ戻した下書き", () => {
+  function typeBack() {
+    openWith({ ...phase, summaryOverride: markedSummary("元の概要", "human") });
+    writeThrough();
+    fireEvent.change(summaryField(), { target: { value: "春" } });
+    fireEvent.change(summaryField(), { target: { value: "元の概要" } });
+  }
+
+  it("打ち直しとして 1 回保存する", async () => {
+    typeBack();
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+      phase.id,
+      { summaryOverride: "元の概要" },
+      expect.objectContaining({ baseVersion: 3 }),
+    );
+  });
+
+  it("保存の前に出典だけが変われば帯を出し、保持で打った文を送る", async () => {
+    typeBack();
+    const outside = markedSummary("元の概要", "ai");
+    phaseRead.row = { ...phase, summaryOverride: outside, version: 4 };
+    await act(async () => {
+      await flushAllAutoSaves().catch(() => {});
+    });
+    expect(updatePhase).not.toHaveBeenCalled();
+    expect(conflicts().length).toBeGreaterThan(0);
+    expect(phaseRead.row.summaryOverride).toBe(outside);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+    await waitFor(() => expect(conflicts()).toHaveLength(0));
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+      phase.id,
+      { summaryOverride: "元の概要" },
+      expect.objectContaining({ baseVersion: 4 }),
+    );
+  });
+});
+
+it.each(replies)(
+  "保存の返事で%s時の後に空にした下書きは、保持で空を送る",
+  async (_name, reply) => {
+    openWith(phase);
+    writeThrough();
+    replyOnce(reply, { ...phase, summaryOverride: "春", version: 5 });
+    await typeSummary("春");
+    await typeSummary("");
+    expect(updatePhase).toHaveBeenCalledTimes(1);
+    expect(conflicts().length).toBeGreaterThan(0);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+    await waitFor(() => expect(conflicts()).toHaveLength(0));
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(updatePhase).toHaveBeenCalledTimes(2);
+    expect(updatePhase).toHaveBeenLastCalledWith(
+      phase.id,
+      { summaryOverride: "" },
+      expect.objectContaining({ baseVersion: 5 }),
+    );
+    expect(summaryField()).toHaveValue("");
+  },
+);
