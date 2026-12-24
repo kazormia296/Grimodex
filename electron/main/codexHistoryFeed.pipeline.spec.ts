@@ -105,7 +105,7 @@ const projectId = "default-project";
 let root: string | undefined;
 let backend: NapiBackendLike | undefined;
 let route: Route;
-let bridge: { invoke: Route };
+let bridge: { invoke: Route; listen: () => () => void };
 let history: () => {
   past: unknown[];
   future: unknown[];
@@ -189,7 +189,8 @@ beforeAll(async () => {
 
   const workspacePath = path.join(root, "workspace");
   ok(await route("open_workspace", { path: workspacePath }));
-  bridge = { invoke: route };
+  // この試験は窓の間の通知を受けない。購読は解除の関数だけを返す。
+  bridge = { invoke: route, listen: () => () => {} };
   vi.stubGlobal("grimodex", bridge);
   const { default: i18next } = await import("i18next");
   await i18next.init({ lng: "ja", fallbackLng: false, resources: {} });
