@@ -4000,6 +4000,16 @@ pub fn tree_node_create_wire_with_authority(
         } else {
             canonical_payload
         };
+        // 削除の取り消し・やり直しで場面を作り直す時、範囲の事象の並びをつなぐ。
+        let scope_event = if replay && payload.node_type == "scene" {
+            crate::narrative_extraction::recreated_scene_scope_feed_event(
+                &tx,
+                &payload.project_id,
+                &payload.id,
+            )?
+        } else {
+            None
+        };
         let maintenance_transaction_id = append_tree_feed(
             &tx,
             TreeFeedAppend {
@@ -4019,7 +4029,7 @@ pub fn tree_node_create_wire_with_authority(
                 origin: payload.origin,
                 original_transaction_id: payload.original_transaction_id.as_deref(),
                 undo_journal_id: Some(&journal_id),
-                events: vec![tree_feed_event(
+                events: std::iter::once(tree_feed_event(
                     &payload.id,
                     None,
                     Some(&row),
@@ -4027,7 +4037,9 @@ pub fn tree_node_create_wire_with_authority(
                     "create",
                     vec!["/".to_string()],
                     live_scene_subtree_impact,
-                )?],
+                )?)
+                .chain(scope_event)
+                .collect(),
             },
         )?;
         let response = tree_write_response(
@@ -6462,6 +6474,18 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 &payload.updated_at,
             )?,
         );
+        // やり直しで場面を作り直す時も、範囲の事象の並びをつなぐ。
+        if payload.redo {
+            for create in payload.creates.iter().filter(|c| c.node_type == "scene") {
+                scene_scope_refresh_events.extend(
+                    crate::narrative_extraction::recreated_scene_scope_feed_event(
+                        &tx,
+                        &payload.project_id,
+                        &create.id,
+                    )?,
+                );
+            }
+        }
         let created_ids = payload
             .creates
             .iter()

@@ -795,3 +795,32 @@ fn ai_tree_plan_undo_refuses_sticky_added_after_redo() {
         "SELECT * FROM editor_stickies WHERE id = 'sticky'",
     );
 }
+
+/// 作った場面の範囲が動いた後の取り消しとやり直しでも、範囲の書込みが続く。
+#[test]
+fn ai_tree_plan_redo_keeps_a_scene_scope_write_accepted() {
+    let db = fixture();
+    let plan = scaffold("forward", "ai-scene", "root", "scene");
+    let receipt = apply_ai_tree_plan(&db, plan.clone()).unwrap();
+    let move_parent = |sort_order: &str, updated_at: &str| {
+        let patch = json!({ "sortOrder": sort_order });
+        tree_node_patch(
+            &db,
+            tree_patch_payload(
+                "root",
+                serde_json::from_value(patch).unwrap(),
+                None,
+                updated_at,
+            ),
+        )
+        .unwrap();
+    };
+    move_parent("a5", "2026-08-13T01:00:20Z");
+    let scope_events = "SELECT object_key_json FROM narrative_change_events
+          WHERE json_extract(object_key_json, '$.kind') = 'scene-scope'
+            AND json_extract(object_key_json, '$.sceneId') = 'ai-scene'";
+    assert_eq!(rows(&db, scope_events).len(), 1);
+    undo_ai_tree_plan(&db, undo_payload(&receipt, "undo")).unwrap();
+    apply_ai_tree_plan(&db, redo_plan(plan, &receipt)).unwrap();
+    move_parent("a6", "2026-08-13T01:02:20Z");
+}

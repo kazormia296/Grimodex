@@ -924,6 +924,33 @@ pub(crate) fn backfill_scene_scope_storage_in_tx(conn: &Connection) -> Result<()
     Ok(())
 }
 
+/// 削除で外した範囲の行を同じ場面 id で作り直す時、feed の先頭の状態からつなぐ事象を返す。
+/// 先頭が無い場面（範囲を一度も変えていない）には事象を足さない。
+pub(crate) fn recreated_scene_scope_feed_event(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> Result<Option<NarrativeChangeEventInput>> {
+    let identity = crate::canonical_feed_snapshots::object_key_identity(&json!({
+        "kind": SCENE_SCOPE_OBJECT_KIND,
+        "sceneId": scene_id,
+    }))?;
+    let Some((Some(version), Some(digest))) =
+        super::change_feed::previous_event_after_state(conn, project_id, &identity)?
+    else {
+        return Ok(None);
+    };
+    let after = canonical_scene_scope_snapshot(conn, project_id, scene_id)?;
+    let mut event = scene_scope_feed_event(
+        scene_id,
+        &json!({ "binding": { "version": version } }),
+        &after,
+        vec!["/binding".to_owned()],
+    )?;
+    event.before_digest = Some(digest);
+    Ok(Some(event))
+}
+
 pub(crate) fn refresh_scene_scope_source_token_in_tx(
     conn: &Connection,
     project_id: &str,

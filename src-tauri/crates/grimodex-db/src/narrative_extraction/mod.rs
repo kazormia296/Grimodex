@@ -159,6 +159,7 @@ pub(crate) use scene_scope::backfill_scene_scope_storage_in_tx;
 pub(crate) use scene_scope::ensure_scene_scope_binding_in_tx;
 pub(crate) use scene_scope::ensure_scope_registry_in_tx;
 pub(crate) use scene_scope::recreate_scene_scope_binding_in_tx;
+pub(crate) use scene_scope::recreated_scene_scope_feed_event;
 pub(crate) use scene_scope::refresh_scene_scope_source_token_for_scene_in_tx;
 pub(crate) use scene_scope::refresh_scene_scope_source_token_in_tx;
 pub(crate) use scene_scope::refresh_scene_scope_source_tokens_in_tx;
