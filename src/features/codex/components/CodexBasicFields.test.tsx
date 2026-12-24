@@ -46,6 +46,8 @@ vi.mock("@/features/codex/phaseStore", () => {
     deleteDetailOverride: vi.fn(),
   };
   return {
+    clearUnverifiedPhaseList: () => undefined,
+    hasUnverifiedPhaseList: () => false,
     usePhaseStore: Object.assign(
       (selector: (value: typeof state) => unknown) => selector(state),
       { getState: () => state },

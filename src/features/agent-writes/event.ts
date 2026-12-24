@@ -432,6 +432,7 @@ export interface AgentEventCreateInput {
 export async function agentCreateEvent(
   input: AgentEventCreateInput,
   opts?: TrackedWriteOpts,
+  onCreatedVersion?: (version: number) => void,
 ): Promise<{ id: string; title: string }> {
   // AI/agent 経路では detail（リッチテキスト = PM JSON）に AI 帰属マークを
   // 焼き込む。codex/snippet 経路と同じ markCodexContentAsAi を再利用し、
@@ -479,6 +480,7 @@ export async function agentCreateEvent(
     "chronicle.agentHistoryCreate",
     opts,
   );
+  onCreatedVersion?.(result.version);
   return { id: result.entityId, title: input.title ?? "" };
 }
 

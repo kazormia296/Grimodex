@@ -401,7 +401,7 @@
   - 中断と終端は、すべての終わり方で一度だけ記録する。
   - quit の 5 秒の上限の内側に収める。
 - 段ごとの message の正本は MP-9（`mastra_message_parts`）が持つ。
-  - Mastra の経路の checkpoint は、MP-9 の message への参照（`turn_id`、最後の段）と、未解決の 1 件だけにする。
+  - **2026-12-24 追記。** 旗 M の回では「MP-9 の message への参照（`turn_id`、最後の段）と、未解決の 1 件だけ」という制限を改める。checkpoint には開始時の起点、各段で更新する `counts`（`tokensUsed`・`limitNoticeSend`）、記憶が新規作成した会話行の ID（`writtenMessageIds`）も持たせる。保存する項目と寿命は [DR-MP9-9 の改訂・追記](mastra-mp9-decisions.md#dr-mp9-9) を参照。
   - source の印は、MP-9 の parts が持つ（Mastra の担当）。
 - MP-9 と再入の実証が済むまでは、Mastra の Run は `resumable` を偽で記録する。
 - W12 と DR-MP5-11 の改訂は、Mastra の担当の PR で行う。

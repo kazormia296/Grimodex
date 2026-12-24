@@ -82,6 +82,7 @@ fn scalar<T: rusqlite::types::FromSql>(db: &Database, query: &str) -> T {
 }
 
 mod claim;
+mod incremental;
 
 #[test]
 fn batch_round_trip_matches_wire_order_and_advances_only_once() {

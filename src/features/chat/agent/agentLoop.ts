@@ -13,7 +13,11 @@ import type {
 } from "./agentTypes";
 import { isTruncatedStopReason } from "./agentTypes";
 import { ensureTokenizer, countTokens } from "../contextBuilder";
-import { beginAgentToolTurn } from "./toolTurnCache";
+import {
+  beginAgentToolTurn,
+  bindAgentToolLoop,
+  createAgentToolLoop,
+} from "./toolTurnCache";
 import { DEFAULT_MAX_USER_QUESTIONS } from "./agentLoopDefaults";
 import {
   ASK_USER_TOOL,
@@ -50,7 +54,11 @@ export interface AgentLoopOptions {
     authorization?: AgentToolAuthorization,
   ) => Promise<ToolResult>;
   onProgress: (progress: AgentLoopProgress) => void;
-  onToolComplete?: (record: ToolCallRecord, afterStop?: boolean) => void;
+  /** keepsAfterStop を使う回では、成功時だけ停止の前（false）か後（true）かを渡す。 */
+  onToolComplete?: (
+    record: ToolCallRecord,
+    succeededAfterStop?: boolean,
+  ) => void;
   keepsAfterStop?: (toolName: string) => boolean;
   onCheckpoint?: (cut: AgentLoopCut) => void;
   resume?: AgentLoopResume;
@@ -154,7 +162,6 @@ export async function runAgentLoop(
     sendToLLM,
     executeTool,
     onProgress,
-    onToolComplete,
     onCheckpoint,
     onTextChunk,
     resume,
@@ -166,6 +173,7 @@ export async function runAgentLoop(
 
   await ensureTokenizer();
 
+  const toolLoop = createAgentToolLoop();
   const conversation: AgentMessagePayload[] = [...options.messages];
   const toolCallRecords = [...(resume?.toolCallRecords ?? [])];
   let {
@@ -200,6 +208,15 @@ export async function runAgentLoop(
     if (resp.outputTokens != null) {
       tokensOut = (tokensOut ?? 0) + resp.outputTokens;
     }
+  };
+  const onToolComplete = (
+    record: ToolCallRecord,
+    succeeded: boolean,
+    afterStop = false,
+  ) => {
+    if (succeeded && options.keepsAfterStop)
+      options.onToolComplete?.(record, afterStop);
+    else options.onToolComplete?.(record);
   };
   const checkpoint = (cut: AgentLoopCut) => {
     try {
@@ -280,9 +297,11 @@ export async function runAgentLoop(
     // Execute each tool. ターン内共有キャッシュ（toolTurnCache）はバッチ開始時に
     // 破棄し、同一バッチのツール間でのみデータロードを共有する（stale 防止）。
     beginAgentToolTurn();
+    toolLoop.beginBatch();
     const toolResults: AgentMessagePayload[] = [];
     const addToolResult = (result: ToolResult) => {
       const cut = formatAgentLoopToolResult(result, tokenBudget, countTokens);
+      toolLoop.deliver(cut.content);
       toolResults.push(agentLoopToolResultMessage(cut.toolUseId, cut));
       checkpoint(cut);
     };
@@ -320,7 +339,7 @@ export async function runAgentLoop(
           tokensUsed: 0,
         };
         toolCallRecords.push(record);
-        onToolComplete?.(record);
+        onToolComplete(record, false);
         addToolResult(rejected);
         continue;
       }
@@ -338,9 +357,15 @@ export async function runAgentLoop(
         ? undefined
         : response.agentAuthorityCapabilities?.[tu.id];
       const authorization = capability ? { ...capability } : undefined;
-      const toolRes = authorization
-        ? await executeTool(tu.name, tu.id, tu.input, authorization)
-        : await executeTool(tu.name, tu.id, tu.input);
+      const unbind = bindAgentToolLoop(tu.input, toolLoop);
+      let toolRes: ToolResult;
+      try {
+        toolRes = authorization
+          ? await executeTool(tu.name, tu.id, tu.input, authorization)
+          : await executeTool(tu.name, tu.id, tu.input);
+      } finally {
+        unbind();
+      }
 
       const recordTool = () => {
         totalTokens += toolRes.tokensUsed;
@@ -366,20 +391,21 @@ export async function runAgentLoop(
           options.keepsAfterStop?.(tu.name) === true
         ) {
           const record = recordTool();
-          onToolComplete?.(record, true);
+          onToolComplete(record, true, true);
         }
         aborted = true;
         return result(textContent, currentThinkingBlocks);
       }
 
       const record = recordTool();
-      onToolComplete?.(record);
+      onToolComplete(record, toolRes.error === undefined);
 
       addToolResult(toolRes);
     }
 
     // Append tool results to conversation
     for (const message of toolResults) conversation.push(message);
+    toolLoop.commit();
 
     onProgress({
       totalCalls,
