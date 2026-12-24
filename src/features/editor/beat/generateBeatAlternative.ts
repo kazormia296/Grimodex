@@ -20,7 +20,10 @@ import {
   documentKeyForEditor,
   type DocumentKey,
 } from "../document/documentKey";
-import { addInlineAiBodySources } from "../inlineAi/inlineAiBodySources";
+import {
+  addInlineAiBodySources,
+  setInlineAiCodexSources,
+} from "../inlineAi/inlineAiBodySources";
 import {
   bindInlineAiPrompt,
   captureInlineAiBodySources,
@@ -110,6 +113,8 @@ export async function generateBeatAlternative(
       .get("aiPrompt.custom.beat", ""),
   });
   addInlineAiBodySources(messages[0], bodySources);
+  // 指示の言及の名前を出した時は、送信の直前に見せてよいままかを確かめる材料を付ける。
+  if (ctx.codexSources) setInlineAiCodexSources(messages[0], ctx.codexSources);
   bindInlineAiPrompt(
     messages,
     documentKey ?? documentKeyForEditor("scene", sceneId),
