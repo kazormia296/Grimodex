@@ -75,6 +75,7 @@ export interface SceneRestoreFields {
   chronicleEndGranularity?: string;
   chroniclePrecision?: string;
   chronicleUnreadable?: true;
+  aliasesUnreadable?: true;
   aliases?: string;
   excludedAliases?: string;
 }

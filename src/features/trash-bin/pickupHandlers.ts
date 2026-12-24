@@ -15,7 +15,7 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import type { RestoreOutcome } from "./restorers";
 import { restoreStructuralTrashItem } from "./api";
-import { afterLinkRestore } from "./restoreLinks";
+import { reloadRestoredLinks, skippedLinkMessage } from "./restoreLinks";
 import type { DropTarget, DropPoint } from "@/store/dropTargetRegistry";
 import { getFocusedEditor } from "@/store/focusedContentEditorStore";
 import { isEditorLockedByInlineAiPeer } from "@/features/editor/inlineAi/inlineAiPeerGuard";
@@ -148,10 +148,6 @@ export async function dispatchDrop(
 }
 
 /**
- * `pickup` のラッパ: dispatchDrop を呼んで失敗時は toast、成功時は brokenLinks
- * を warning として表示。
- */
-/**
  * 復元先パネルのストアを更新して即時反映させる。restorer は API を直接叩くだけで
  * Zustand ストアを触らないため、target.kind から該当ストアの reload を発火する。
  * editor 系は TipTap に直接挿入されるのでパネルリロードは不要。
@@ -186,8 +182,30 @@ const HIDDEN_FALLBACK_LINKS: ReadonlySet<string> = new Set([
   "phaseHidden",
 ]);
 
-/** 復元の結果を toast で知らせる。 */
-export function notifyRestoreOutcome(result: RestoreOutcome): void {
+// 本体の参照は別作品でも同じ印になるので、削除が確かな紐づけと区別する。
+const FIELD_REASONS = new Map([
+  ["chronicle", "fieldUnreadable"],
+  ["aliases", "fieldUnreadable"],
+  ["stickies", "fieldUnreadable"],
+  ["phases", "fieldUnreadable"],
+  ["folder", "notFound"],
+  ["povCharacter", "notFound"],
+  ["location", "notFound"],
+  ["parent", "notFound"],
+  ["category", "notFound"],
+  ["phaseAnchor", "notFound"],
+  ["sourceChatMessage", "notFound"],
+  ["scene", "notFound"],
+  ["payoffScene", "notFound"],
+  ["phaseValues", "notRestored"],
+  ["board", "notRestored"],
+  ["setups", "notSaved"],
+]);
+
+export function notifyRestoreOutcome(
+  result: RestoreOutcome,
+  subKind?: TrashSubKind,
+): void {
   if (!result.ok) {
     toast.error(
       i18next.t("trashBin.pickupFailed") +
@@ -195,31 +213,32 @@ export function notifyRestoreOutcome(result: RestoreOutcome): void {
     );
     return;
   }
-  // Native が「AI から除外（hidden）」に倒して戻した時は、専用の知らせを出す
-  // （項目全体、またはフェーズ。情報を戻せなかったので隠す側に倒した、DR-M2R-19）。
-  const hiddenFallback = result.brokenLinks.some((link) =>
-    HIDDEN_FALLBACK_LINKS.has(link),
-  );
-  const linksNotSaved = result.brokenLinks.includes("linksNotSaved");
-  const links = result.brokenLinks.filter(
-    (link) => link !== "linksNotSaved" && !HIDDEN_FALLBACK_LINKS.has(link),
-  );
-  if (linksNotSaved) {
+  toast.success(i18next.t("trashBin.pickupSuccess"));
+  if (result.brokenLinks.includes("linksNotSaved")) {
     toast.warning(i18next.t("trashBin.linksNotSaved"));
   }
-  if (hiddenFallback) {
+  if (result.brokenLinks.some((link) => HIDDEN_FALLBACK_LINKS.has(link))) {
     toast.warning(i18next.t("trashBin.restoredHiddenWarning"));
   }
-  if (links.length > 0) {
+  const fields = [];
+  const other = [];
+  for (const link of result.brokenLinks) {
+    if (link === "linksNotSaved" || HIDDEN_FALLBACK_LINKS.has(link)) continue;
+    const kind =
+      link === "parent" && subKind === "grid-chapter" ? "folder" : link;
+    const reason = FIELD_REASONS.get(kind);
+    if (reason) fields.push({ kind, reason, count: 1 });
+    else other.push(link);
+  }
+  const message = skippedLinkMessage([
+    ...fields,
+    ...(result.skippedLinks ?? []),
+  ]);
+  if (message) toast.warning(message);
+  if (other.length) {
     toast.warning(
-      i18next.t("trashBin.brokenLinkWarning") + ` (${links.join(", ")})`,
+      i18next.t("trashBin.brokenLinkWarning") + ` (${other.join(", ")})`,
     );
-  } else if (
-    !hiddenFallback &&
-    !linksNotSaved &&
-    !result.skippedLinks?.length
-  ) {
-    toast.success(i18next.t("trashBin.pickupSuccess"));
   }
 }
 
@@ -229,6 +248,7 @@ export async function pickupAndDispatch(
   dropPoint: DropPoint,
 ): Promise<RestoreOutcome> {
   const result = await dispatchDrop(item, target, dropPoint);
+  notifyRestoreOutcome(result, item.subKind);
   if (result.ok && item.projectId === getCurrentProjectId()) {
     refreshAfterRestore(target);
     if (
@@ -236,9 +256,8 @@ export async function pickupAndDispatch(
       target.kind === "codex-panel" ||
       target.kind === "snippets-panel"
     ) {
-      await afterLinkRestore(item.projectId, result);
+      await reloadRestoredLinks(item.projectId);
     }
   }
-  notifyRestoreOutcome(result);
   return result;
 }

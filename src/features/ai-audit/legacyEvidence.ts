@@ -1268,7 +1268,10 @@ const COMMON_TRASH_RESTORE_FIELDS = [
 ] as const;
 
 const TRASH_RESTORE_ONLY_FIELDS = new Map<string, readonly string[]>([
-  ["scene", [...SCENE_RESTORE_KEYS, "chronicleUnreadable"]],
+  [
+    "scene",
+    [...SCENE_RESTORE_KEYS, "chronicleUnreadable", "aliasesUnreadable"],
+  ],
   ["codex-entry", ["tagsCache", "sourceChatMessageId"]],
   ["snippet", ["usageCount", "sourceChatMessageId"]],
 ]);

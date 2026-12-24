@@ -1,20 +1,15 @@
 import { toast } from "sonner";
-import type {
-  LinkRestoreResult,
-  SkippedLink,
-} from "../../../electron/shared/ipcContract.js";
+import type { LinkRestoreResult } from "../../../electron/shared/ipcContract.js";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
 
-function skippedLinkMessage(skipped: SkippedLink[]): string {
-  const byReason = new Map<
-    SkippedLink["reason"],
-    Map<SkippedLink["kind"], number>
-  >();
+export function skippedLinkMessage(
+  skipped: readonly { kind: string; reason: string; count: number }[],
+): string {
+  const byReason = new Map<string, Map<string, number>>();
   for (const { kind, reason, count } of skipped) {
-    const counts =
-      byReason.get(reason) ?? new Map<SkippedLink["kind"], number>();
+    const counts = byReason.get(reason) ?? new Map<string, number>();
     counts.set(kind, (counts.get(kind) ?? 0) + count);
     byReason.set(reason, counts);
   }
@@ -35,8 +30,7 @@ export async function afterLinkRestore(
   projectId: string,
   result: LinkRestoreResult,
 ): Promise<void> {
-  const isCurrent = () => getCurrentProjectId() === projectId;
-  if (!isCurrent()) return;
+  if (getCurrentProjectId() !== projectId) return;
   const message = skippedLinkMessage(result.skippedLinks ?? []);
   if (result.linksExpired || message) {
     toast.warning(
@@ -46,6 +40,12 @@ export async function afterLinkRestore(
     );
   }
 
+  await reloadRestoredLinks(projectId);
+}
+
+export async function reloadRestoredLinks(projectId: string): Promise<void> {
+  const isCurrent = () => getCurrentProjectId() === projectId;
+  if (!isCurrent()) return;
   // 履歴を持つストアからも呼ぶので、復元の確定後に一覧の読み手を取得する。
   try {
     const [chat, history, chronicle, foreshadow, pins, tree] =

@@ -92,6 +92,55 @@ fn 場面の作中日付は組で検証し狙いと別名は個別に復元す�
 }
 
 #[test]
+fn 場面の控えの未知の欄は読み飛ばして本文と狙いを復元する() -> anyhow::Result<()> {
+    let db = test_db();
+    create(
+        &db,
+        structure_payload(
+            "extra",
+            "scene",
+            json!({
+                "title": "場面", "body": "{}", "intent": "狙い",
+                "chronicleUnreadable": true, "aliasesUnreadable": true, "futureField": true
+            }),
+        ),
+    )?;
+    let restored = restore(&db, restore_request("extra"))?;
+    let rows = db.execute(
+        "SELECT content, intent, aliases, excluded_aliases FROM tree_nodes WHERE id = ?1",
+        &[json!(restored.new_id)],
+        "get",
+    )?;
+    assert_eq!(rows[0]["content"], "{}");
+    assert_eq!(rows[0]["intent"], "狙い");
+    assert_eq!(rows[0]["aliases"], "[]");
+    assert_eq!(rows[0]["excluded_aliases"], "[]");
+    Ok(())
+}
+
+#[test]
+fn 場面の読み取りの印に応じて作中日付と別名を一度ずつ知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    create(
+        &db,
+        structure_payload(
+            "marked",
+            "scene",
+            json!({
+                "title": "場面", "body": "{}", "chronicleUnreadable": true, "aliasesUnreadable": true
+            }),
+        ),
+    )?;
+    let restored = restore(&db, restore_request("marked"))?;
+    assert_eq!(
+        restored.broken_links,
+        ["chronicle", "aliases", "linksNotSaved"]
+    );
+    assert_eq!(restore(&db, restore_request("marked"))?, restored);
+    Ok(())
+}
+
+#[test]
 fn 従来の場面の控えから未配置ビートを復元する() -> anyhow::Result<()> {
     let db = test_db();
     for (id, beats) in [("empty", "[]"), ("beats", r#"[{"id":"beat"}]"#)] {

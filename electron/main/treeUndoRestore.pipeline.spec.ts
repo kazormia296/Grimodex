@@ -2207,6 +2207,50 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     ).toBe(false);
   });
 
+  it("行を読めなかった空の場面も記録し、復元時に作中日付と別名を知らせる", async () => {
+    const { w } = await prepare();
+    const id = "trash-unreadable-scene";
+    await sceneWithBeats(w, id, "[]");
+    const read = vi.spyOn(await treeApi(), "loadTreeNodeRestoreSnapshot");
+    try {
+      read.mockRejectedValueOnce(new Error("read"));
+      await deleteInTree(w, id);
+    } finally {
+      read.mockRestore();
+    }
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, id);
+    expect(brokenLinks).toEqual(["chronicle", "aliases", "linksNotSaved"]);
+    expect(await row(w, newId)).toMatchObject({
+      chronicle_start_time: null,
+      aliases: "[]",
+      excluded_aliases: "[]",
+    });
+  });
+
+  it("やり直しで行を読めなかった場面は前回の狙いを復元して作中日付と別名を知らせる", async () => {
+    const { w } = await prepare();
+    const { scene } = await seedFields(w, "trash-redo-read", "{}");
+    const history = await deleteInTree(w, scene);
+    await history.undo();
+    expect((await row(w, scene)).intent).toBe("狙い");
+    const read = vi.spyOn(await treeApi(), "loadTreeNodeRestoreSnapshot");
+    try {
+      read.mockResolvedValueOnce(null);
+      await history.redo();
+    } finally {
+      read.mockRestore();
+    }
+    expect(await row(w, scene)).toEqual({});
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, scene);
+    expect(brokenLinks).toEqual(["chronicle", "aliases", "linksNotSaved"]);
+    expect(await row(w, newId)).toMatchObject({
+      intent: "狙い",
+      chronicle_start_time: null,
+      aliases: "[]",
+      excluded_aliases: "[]",
+    });
+  });
+
   it("旧形式の作中日付だけの場面を既定値で復元して知らせる", async () => {
     const { w } = await prepare();
     const id = "trash-legacy-date";
@@ -2255,7 +2299,8 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
       expect(warning.mock.calls).toEqual([
         ["この記録は紐づけを保存していないため、紐づけは戻りません"],
       ]);
-      expect(success).not.toHaveBeenCalled();
+      expect(success).toHaveBeenCalledExactlyOnceWith("復元しました");
+      expect(success).toHaveBeenCalledBefore(warning);
       expect((await row(w, result.newId)).unplaced_beats_doc).toBe(beats);
     } finally {
       warning.mockRestore();

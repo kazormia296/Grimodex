@@ -530,6 +530,15 @@ fn restore_scene_in_tx(
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let date = scene_chronicle(payload, &mut broken_links);
+    let (aliases, excluded_aliases) = if optional_bool(payload, "aliasesUnreadable", false) {
+        broken_links.push("aliases".into());
+        ("[]", "[]")
+    } else {
+        (
+            payload["aliases"].as_str().unwrap_or("[]"),
+            payload["excludedAliases"].as_str().unwrap_or("[]"),
+        )
+    };
     conn.execute(
         "INSERT INTO tree_nodes (
              id, project_id, parent_id, node_type, title, synopsis, sort_order,
@@ -557,8 +566,8 @@ fn restore_scene_in_tx(
             unplaced_beat_preview(beats),
             char_count,
             payload["intent"].as_str(),
-            payload["aliases"].as_str().unwrap_or("[]"),
-            payload["excludedAliases"].as_str().unwrap_or("[]"),
+            aliases,
+            excluded_aliases,
             date.chronicle_start_time,
             date.chronicle_start_minute,
             date.chronicle_start_granularity.as_deref().unwrap_or("none"),

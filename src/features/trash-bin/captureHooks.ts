@@ -188,6 +188,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
     !hasLinks(opts.linkSnapshot) &&
     !sceneFields?.chroniclePrecision &&
     !sceneFields?.chronicleUnreadable &&
+    !sceneFields?.aliasesUnreadable &&
     !kept.stickies &&
     !arrayLength(beats)
   )

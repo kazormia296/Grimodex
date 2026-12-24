@@ -476,6 +476,7 @@ describe("空コンテンツのキャプチャは skip される", () => {
       },
     },
     { sceneFields: { chronicleUnreadable: true as const } },
+    { sceneFields: { aliasesUnreadable: true as const } },
     { povCharacterId: "person" },
     { locationId: "place" },
   ])(

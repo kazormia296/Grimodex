@@ -115,7 +115,8 @@ describe("ゴミ箱の復元結果", () => {
     expect(toast.warning).toHaveBeenCalledWith(
       expect.stringContaining("作者の開示場面 1 件"),
     );
-    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith("復元しました");
+    expect(toast.success).toHaveBeenCalledBefore(vi.mocked(toast.warning));
     expect(useChronicleStore.getState().bumpRevision).toHaveBeenCalledOnce();
   });
 
@@ -141,6 +142,24 @@ describe("ゴミ箱の復元結果", () => {
     expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
       "この記録は紐づけを保存していないため、紐づけは戻りません",
     );
+  });
+
+  it("本体の復元に続けて専用の注意と種類ごとの件数を一度ずつ知らせる", async () => {
+    vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+      newId: "entry",
+      brokenLinks: ["linksNotSaved", "entryHidden", "sourceChatMessage"],
+      skippedLinks: [{ kind: "scenePin", reason: "missing", count: 2 }],
+    });
+    await restore();
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith("復元しました");
+    expect(toast.success).toHaveBeenCalledBefore(vi.mocked(toast.warning));
+    expect(vi.mocked(toast.warning).mock.calls).toEqual([
+      [i18next.t("trashBin.linksNotSaved")],
+      [i18next.t("trashBin.restoredHiddenWarning")],
+      [
+        "チャットメッセージ 1 件は、相手が見つからなかったため戻していません\nピン 2 件は、相手が削除されていたため戻していません",
+      ],
+    ]);
   });
 
   it("取り消しの時に保存期限を知らせる", async () => {

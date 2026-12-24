@@ -914,6 +914,7 @@ describe("legacy AI evidence collection", () => {
           chronicleEndGranularity: "time",
           chroniclePrecision: "approx",
           chronicleUnreadable: true,
+          aliasesUnreadable: true,
         },
       ],
       [
