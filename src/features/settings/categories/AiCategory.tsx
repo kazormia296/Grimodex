@@ -1,7 +1,14 @@
 import { d2aFailureText, d2aMessageText } from "@/lib/d2aFailureText";
 import { isElectron } from "@/lib/shell";
 import { AlertTriangle, Check, X } from "lucide-react";
-import { useState, useEffect, useCallback, useReducer } from "react";
+import {
+  useState,
+  useEffect,
+  useCallback,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+} from "react";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
 import { toast } from "sonner";
@@ -282,6 +289,15 @@ export function AiCategory() {
     unsaved,
   } = useAiSettingsDraft(settings, persist);
   const [resettingDraft, setResettingDraft] = useState(false);
+  const sectionStart = useRef<HTMLDivElement>(null);
+  const resetTrigger = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    if (resettingDraft || !resetTrigger.current) return;
+    const button = resetTrigger.current;
+    resetTrigger.current = null;
+    if (document.activeElement !== document.body) return;
+    (button.isConnected ? button : sectionStart.current)?.focus();
+  }, [resettingDraft]);
   const [keyCheck, checkKeyInputs] = useReducer((n) => n + 1, 0);
   const [keyReset, resetEndpointKeys] = useReducer((n) => n + 1, 0);
   useEffect(() => {
@@ -329,7 +345,8 @@ export function AiCategory() {
     return saved;
   }
 
-  async function handleResetDraft() {
+  async function handleResetDraft(event: React.MouseEvent<HTMLButtonElement>) {
+    resetTrigger.current = event.currentTarget;
     setResettingDraft(true);
     try {
       if (!(await resetDraft())) return;
@@ -624,7 +641,9 @@ export function AiCategory() {
 
   return (
     <div className="p-6" inert={resettingDraft}>
-      <SettingScopeHeader title={t("settings.scopeGlobal")} />
+      <div ref={sectionStart} tabIndex={-1}>
+        <SettingScopeHeader title={t("settings.scopeGlobal")} />
+      </div>
       {unsaved && (
         <div className="sticky top-0 z-10 bg-background text-sm text-destructive">
           {conflict ? (
