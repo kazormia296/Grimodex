@@ -3,7 +3,10 @@ import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
 import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
-import { PROTECTED_TOOLS } from "@/features/chat/agent/toolWriteAuthorization";
+import {
+  PROPOSAL_AND_UI_TOOLS,
+  PROTECTED_TOOLS,
+} from "@/features/chat/agent/toolWriteAuthorization";
 import type { chatFailure } from "./chatStoreSupport";
 import { reserveChatMessageAdds } from "@/features/timelapse/captureChat";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
@@ -90,12 +93,19 @@ export function createAuthorStopToolRecords(
   },
 ) {
   const calls: ToolCallRecord[] = [];
+  // 成功した提案と画面の操作の記録。予約も本文も無い新しい行の列から外す。
+  const proposalAndUiSuccesses = new Set<ToolCallRecord>();
   let hasWrite = false;
   const isAuthorStop = (): boolean => control.stopCause === "author_stop";
   const savesTools = () => isAuthorStop() && input.savesStoppedTools();
   return {
     getAuthorStoppedTools: (): readonly ToolCallRecord[] | undefined =>
       savesTools() ? [...calls] : undefined,
+    // 予約も本文も無い新しい行へ入れる列。成功した提案と画面の操作は外す。
+    getNewRowAuthorStoppedTools: (): readonly ToolCallRecord[] | undefined =>
+      savesTools()
+        ? calls.filter((record) => !proposalAndUiSuccesses.has(record))
+        : undefined,
     hasAuthorStoppedWrite: () => hasWrite && savesTools(),
     keepsAfterStop: (name: string): boolean =>
       PROTECTED_TOOLS.has(name) &&
@@ -111,11 +121,16 @@ export function createAuthorStopToolRecords(
       if (succeededAfterStop ? !isAuthorStop() || !write : control.aborted)
         return;
       calls.push(record);
+      if (
+        succeededAfterStop !== undefined &&
+        PROPOSAL_AND_UI_TOOLS.has(record.name)
+      )
+        proposalAndUiSuccesses.add(record);
       if (write && !SOURCE_CHAT_MESSAGE_TOOLS.has(record.name)) hasWrite = true;
     },
-    // 停止の後に完了した呼び出しは、停止の後も残す書込み（afterStop）だけ画面へ入れる。
-    dropsToolCompletion: (afterStop?: boolean): boolean =>
-      control.aborted && !(afterStop === true && isAuthorStop()),
+    // 停止の後に完了した呼び出しは、停止の後も残す書込み（停止の後の成功）だけ画面へ入れる。
+    dropsToolCompletion: (succeededAfterStop?: boolean): boolean =>
+      control.aborted && !(succeededAfterStop === true && isAuthorStop()),
     // 作者の停止ボタンによる停止では、描画の前に届いた本文も画面へ反映してから保存を判定する。
     // ほかの停止（作品・会話の切替など）の後は、未反映の本文を画面へ入れない。
     dropsPendingText: (): boolean =>
@@ -496,9 +511,16 @@ export function createTurnRecovery(input: {
   };
 
   // 次の送信が中断されて結果がない場合も、成功した書込みがあれば完了の列を使う。
-  function metadataForPersistence(metadata: string, content?: string): string {
+  // 予約も本文も無い新しい行は、成功した提案と画面の操作を外した列にする。
+  function metadataForPersistence(
+    metadata: string,
+    content: string | undefined,
+    reserved: boolean,
+  ): string {
     if (content) return metadata;
-    const calls = input.authorStop?.getAuthorStoppedTools();
+    const calls = reserved
+      ? input.authorStop?.getAuthorStoppedTools()
+      : input.authorStop?.getNewRowAuthorStoppedTools();
     if (!calls) return metadata;
     const parsed = parseMetadataRecord(metadata);
     if (
@@ -585,11 +607,25 @@ export function createTurnRecovery(input: {
     const persistedMetadata = metadataForPersistence(
       stoppedMetadata,
       latestAssistant?.content,
+      args.assistantRow.reserved,
     );
     const hasReplacement =
       Boolean(latestAssistant?.content) || args.assistantRow.reserved;
     const writeOnly =
       !latestAssistant?.content && input.authorStop?.hasAuthorStoppedWrite();
+    // 予約も本文も無い新しい行は、画面の行も保存と同じ列にする（開き直しても中身が変わらないように）。
+    if (
+      !latestAssistant?.content &&
+      !args.assistantRow.reserved &&
+      persistedMetadata !== stoppedMetadata
+    )
+      args.set((state) => ({
+        messages: state.messages.map((message) =>
+          message.id === args.assistantMessageId
+            ? { ...message, metadata: persistedMetadata }
+            : message,
+        ),
+      }));
     const recoverableStoppedAssistant =
       latestAssistant?.role === "assistant" &&
       (latestAssistant.content || approvalTimedOut || writeOnly) &&
@@ -711,9 +747,23 @@ export function createTurnRecovery(input: {
       const metadata = metadataForPersistence(
         turn.metadata,
         turn.lastMessage?.content,
+        turn.assistantRow.reserved,
       );
       const writeOnly =
         !turn.lastMessage?.content && input.authorStop?.hasAuthorStoppedWrite();
+      // 予約も本文も無い新しい行は、画面の行も保存と同じ列にする（開き直しても中身が変わらないように）。
+      if (
+        !turn.lastMessage?.content &&
+        !turn.assistantRow.reserved &&
+        metadata !== turn.metadata
+      ) {
+        const id = turn.lastMessage?.id;
+        input.set((s) => ({
+          messages: s.messages.map((message) =>
+            message.id === id ? { ...message, metadata } : message,
+          ),
+        }));
+      }
       // 書込みの記録だけで新しく作る行は、再生成前の返答を置き換えない。
       const replacesAssistant =
         turn.lastMessage?.content ||

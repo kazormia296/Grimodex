@@ -1103,14 +1103,14 @@ export function createChatTurnStoreActions(
                     set({ agentProgress: progress });
                   }
                 },
-                onToolComplete: (record, afterStop) => {
+                onToolComplete: (record, succeededAfterStop) => {
                   toolContext.attachUsedIds(record);
                   if (
                     !isCurrentTurn() ||
-                    authorStop.dropsToolCompletion(afterStop)
+                    authorStop.dropsToolCompletion(succeededAfterStop)
                   )
                     return;
-                  authorStop.noteCompletion(record, afterStop);
+                  authorStop.noteCompletion(record, succeededAfterStop);
                   accToolCalls.push(record);
                   recovery.publishToolCalls(assistantMsg.id, accToolCalls);
                 },

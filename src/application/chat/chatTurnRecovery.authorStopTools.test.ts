@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
 import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
-import { PROTECTED_TOOLS } from "@/features/chat/agent/toolWriteAuthorization";
+import {
+  PROPOSAL_AND_UI_TOOLS,
+  PROTECTED_TOOLS,
+} from "@/features/chat/agent/toolWriteAuthorization";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { createAuthorStopToolRecords } from "./chatTurnRecovery";
 
@@ -205,5 +208,74 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     expect(tools.dropsToolCompletion(undefined)).toBe(true);
     expect(tools.dropsToolCompletion(false)).toBe(true);
     expect(tools.dropsToolCompletion(true)).toBe(false);
+  });
+
+  it("提案と画面の操作は、stage と ui の道具の 4 つだけ", () => {
+    expect(new Set(PROPOSAL_AND_UI_TOOLS)).toEqual(
+      new Set([
+        "propose_scene_body",
+        "run_app_command",
+        "apply_layout_preset",
+        "propose_setting_change",
+      ]),
+    );
+  });
+
+  it.each([
+    "propose_scene_body",
+    "run_app_command",
+    "apply_layout_preset",
+    "propose_setting_change",
+  ])(
+    "%s の成功は新しい行の列からだけ外し、失敗と通常の列は変えない",
+    (name) => {
+      const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+        aborted: false,
+      };
+      const tools = createAuthorStopToolRecords(control, {
+        savesStoppedTools: () => true,
+        keepsAfterStopAllowed: () => true,
+      });
+      const succeeded = record(name);
+      const failed = { ...record(name), resultSummary: "失敗" };
+      tools.noteCompletion(succeeded, false);
+      tools.noteCompletion(failed);
+      control.aborted = true;
+      control.stopCause = "author_stop";
+      expect(tools.hasAuthorStoppedWrite()).toBe(false);
+      expect(tools.getAuthorStoppedTools()).toEqual([succeeded, failed]);
+      expect(tools.getNewRowAuthorStoppedTools()).toEqual([failed]);
+    },
+  );
+
+  it("書込みと提案が同じ回にあれば、新しい行の列は書込みと読み取り・失敗を順のまま残す", () => {
+    const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+      aborted: false,
+    };
+    const tools = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => true,
+      keepsAfterStopAllowed: () => true,
+    });
+    tools.noteCompletion(record(READ_ONLY), false);
+    tools.noteCompletion(record("propose_scene_body"), false);
+    tools.noteCompletion(record(PROTECTED_WRITE), false);
+    tools.noteCompletion({
+      ...record("run_app_command"),
+      resultSummary: "失敗",
+    });
+    control.aborted = true;
+    control.stopCause = "author_stop";
+    expect(tools.hasAuthorStoppedWrite()).toBe(true);
+    expect(namesOf(tools.getNewRowAuthorStoppedTools())).toEqual([
+      READ_ONLY,
+      PROTECTED_WRITE,
+      "run_app_command",
+    ]);
+    expect(namesOf(tools.getAuthorStoppedTools())).toEqual([
+      READ_ONLY,
+      "propose_scene_body",
+      PROTECTED_WRITE,
+      "run_app_command",
+    ]);
   });
 });

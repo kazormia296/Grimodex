@@ -748,13 +748,13 @@ export async function resumeAgentRun(
           onProgress: (agentProgress) => {
             if (!shouldAbortTurn()) set({ agentProgress });
           },
-          onToolComplete: (record, afterStop) => {
+          onToolComplete: (record, succeededAfterStop) => {
             toolContext.attachUsedIds(record);
-            authorStop.noteCompletion(record, afterStop);
+            authorStop.noteCompletion(record, succeededAfterStop);
             if (
               !resumedToolCalls ||
               (shouldAbortTurn() &&
-                !(afterStop === true && canSaveAuthorStop()))
+                !(succeededAfterStop === true && canSaveAuthorStop()))
             )
               return;
             resumedToolCalls.push(record);
@@ -867,9 +867,13 @@ export async function resumeAgentRun(
     }
     const citations = sanitizeCitations(result?.citations ?? []);
     const writeOnly = !observedText && authorStop.hasAuthorStoppedWrite();
+    // 予約も本文も無い新しい行は、成功した提案と画面の操作を外した列にする（保存と画面で同じ列）。
+    const writeOnlyCalls = assistantRow.reserved
+      ? authorStop.getAuthorStoppedTools()
+      : authorStop.getNewRowAuthorStoppedTools();
     const metadata = JSON.stringify({
       tool_calls: writeOnly
-        ? authorStop.getAuthorStoppedTools()
+        ? writeOnlyCalls
         : (resumedToolCalls ?? result?.toolCallRecords ?? []),
       ...(word === "author_stop" ? { stopped: true } : {}),
       ...(result?.outputTruncated ? { output_truncated: true } : {}),

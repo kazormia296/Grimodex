@@ -456,13 +456,15 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
         stop?: () => void;
         regenerate?: string;
         stopOnNextSend?: boolean;
+        // 道具ごとの入力（提案の本文が記録に入らないことを見るため）。
+        inputs?: Record<string, Record<string, unknown>>;
       } = {},
     ) {
       const tools = names.map((name, i) => ({
         type: "tool_use",
         name,
         id: `call-${i}`,
-        input: {},
+        input: options.inputs?.[name] ?? {},
       }));
       m.send
         .mockReset()
@@ -673,6 +675,132 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
         expect(assistants).toEqual([]);
       },
     );
+
+    // 提案（stage）と画面の操作（ui）の成功は、本文も予約も無い新しい行には入れない。
+    // 書込みの成功と読み取り・失敗は、今のとおり残す。
+    const PROPOSAL_MARK = "提案の本文の目印";
+    const proposalInputs = { propose_scene_body: { text: PROPOSAL_MARK } };
+    const namesWithResults = (
+      calls: ReadonlyArray<{ name: string; resultSummary: string }>,
+    ) => calls.map(({ name, resultSummary }) => [name, resultSummary]);
+    const uiToolCalls = () =>
+      JSON.parse(useChatStore.getState().messages.at(-1)!.metadata!).tool_calls;
+
+    it.each([
+      "propose_scene_body",
+      "run_app_command",
+      "apply_layout_preset",
+      "propose_setting_change",
+    ])(
+      "停止前の提案・画面の操作の成功だけでは行を作らない（%s）",
+      async (name) => {
+        const { assistants } = await stopDuringTool(
+          [name],
+          "",
+          "author_stop",
+          undefined,
+          {},
+          { stopOnNextSend: true },
+        );
+        expect(assistants).toEqual([]);
+        // 画面の行も保存と同じ列にして、提案や画面の操作の記録を出さない。
+        expect(uiToolCalls()).toEqual([]);
+      },
+    );
+
+    it("停止が提案・画面の操作の実行中でも、行を作らず画面の道具の記録も出さない", async () => {
+      const { assistants } = await stopDuringTool(
+        ["propose_scene_body", "run_app_command"],
+        "",
+        "author_stop",
+        undefined,
+        {},
+        { inputs: proposalInputs },
+      );
+      expect(assistants).toEqual([]);
+      expect(uiToolCalls()).toEqual([]);
+    });
+
+    it("作品・会話の切替で止まった提案だけの回は、空の行を保存しない", async () => {
+      const renderFrames = stubFrames();
+      const { assistants } = await stopDuringTool(
+        ["propose_scene_body"],
+        "",
+        "author_stop",
+        undefined,
+        {},
+        {
+          inputs: proposalInputs,
+          waitForRender: false,
+          stop: () => {
+            useChatStore.getState().setActiveSceneId("other-scene");
+            renderFrames();
+          },
+        },
+      );
+      expect(assistants).toEqual([]);
+    });
+
+    it("本文なしの作者停止で、提案と書込みが同じ回にあれば、停止が書込みの実行中でも書込みの分だけ残す", async () => {
+      const { assistant, metadata } = await stopDuringTool(
+        [
+          "list_events",
+          "update_event",
+          "propose_scene_body",
+          "run_app_command",
+          "update_event",
+        ],
+        "",
+        "author_stop",
+        undefined,
+        { 1: "失敗" },
+        { inputs: proposalInputs },
+      );
+      expect(assistant?.content).toBe("");
+      expect(namesWithResults(metadata.tool_calls)).toEqual([
+        ["list_events", "成功"],
+        ["update_event", "失敗"],
+        ["update_event", "成功"],
+      ]);
+      expect(assistant?.metadata).not.toContain(PROPOSAL_MARK);
+      expect(uiToolCalls()).toEqual(metadata.tool_calls);
+    });
+
+    it("本文なしの作者停止で、提案と書込みが同じ回にあれば、次の送信で止めても書込みの分だけ残す", async () => {
+      const { assistant, metadata } = await stopDuringTool(
+        ["list_events", "propose_scene_body", "update_event"],
+        "",
+        "author_stop",
+        undefined,
+        {},
+        { stopOnNextSend: true, inputs: proposalInputs },
+      );
+      expect(assistant?.content).toBe("");
+      expect(namesWithResults(metadata.tool_calls)).toEqual([
+        ["list_events", "成功"],
+        ["update_event", "成功"],
+      ]);
+      expect(assistant?.metadata).not.toContain(PROPOSAL_MARK);
+      expect(uiToolCalls()).toEqual(metadata.tool_calls);
+    });
+
+    it("出典の予約がある回は、書込みがあっても提案の成功を今のとおり残す", async () => {
+      const { assistant, metadata } = await stopDuringTool(
+        ["propose_scene_body", "create_snippet", "update_event"],
+        "",
+        "author_stop",
+        undefined,
+        {},
+        { inputs: proposalInputs },
+      );
+      expect(assistant?.content).toBe("");
+      expect(namesWithResults(metadata.tool_calls)).toEqual([
+        ["propose_scene_body", "成功"],
+        ["create_snippet", "成功"],
+        ["update_event", "成功"],
+      ]);
+      expect(uiToolCalls()).toEqual(metadata.tool_calls);
+    });
 
     it("停止後の失敗は画面にも保存にも加えない", async () => {
       const { loop, metadata } = await stopDuringTool(
@@ -892,6 +1020,27 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
         ]);
       },
     );
+
+    it("本文ありの作者停止では、提案の成功も今のとおり残す", async () => {
+      const renderFrames = stubFrames();
+      const { assistant, metadata } = await stopDuringTool(
+        ["propose_scene_body", "update_event"],
+        "応答",
+        "author_stop",
+        undefined,
+        {},
+        {
+          origin: "author_button",
+          beforeStop: renderFrames,
+          inputs: proposalInputs,
+        },
+      );
+      expect(assistant?.content).toBe("応答");
+      expect(namesWithResults(metadata.tool_calls)).toEqual([
+        ["propose_scene_body", "成功"],
+        ["update_event", "成功"],
+      ]);
+    });
 
     // 描画フレームを手で進める。進めるまで、届いた本文は画面に出ない。
     function stubFrames() {

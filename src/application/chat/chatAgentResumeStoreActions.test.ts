@@ -10,6 +10,7 @@ import type { AgentRunCheckpointRequest } from "@/../electron/shared/agentRunChe
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import { AGENT_APPROVAL_BEGIN_COMMAND } from "@/../electron/shared/agentApprovalChannel";
 import { MAX_UI_OPERATIONS_PER_TURN } from "@/features/chat/agent/uiOperationTools";
+import { visibleChatRows } from "@/features/chat/chatMessageRows";
 import {
   agentResumeBatch,
   savedResumeToolCalls,
@@ -926,7 +927,11 @@ it("出典付き tool が続けて呼ばれても元の assistant の予約は�
   );
 });
 
-function resumeTools(names: string[], text = "") {
+function resumeTools(
+  names: string[],
+  text = "",
+  inputs: Record<string, Record<string, unknown>> = {},
+) {
   const ids = names.map((_, i) => `call-${i}`);
   mocks.send.mockResolvedValueOnce({
     blocks: [
@@ -935,7 +940,7 @@ function resumeTools(names: string[], text = "") {
         type: "tool_use",
         id: ids[i],
         name,
-        input: {},
+        input: inputs[name] ?? {},
       })),
     ],
     stopReason: "tool_use",
@@ -990,6 +995,162 @@ it.each(["create_snippet", "update_event"])(
     ]);
   },
 );
+
+// 提案（stage）と画面の操作（ui）の成功は、本文も予約も無い新しい行には入れない。
+const RESUME_PROPOSAL_MARK = "提案の本文の目印";
+const savedToolResults = (metadata: string | null | undefined) =>
+  JSON.parse(metadata!).tool_calls.map(
+    (record: { name: string; resultSummary: string }) => [
+      record.name,
+      record.resultSummary,
+    ],
+  );
+
+it.each(["propose_scene_body", "run_app_command"])(
+  "予約なしの再開は停止前の提案・画面の操作の成功だけでは行を作らない（%s）",
+  async (name) => {
+    db = db.filter(({ id }) => id !== assistant.id);
+    const { resume, actions, chat } = await setup();
+    chat.setState({ messages: db });
+    resumeTools([name]);
+    mocks.send.mockImplementationOnce(async () => {
+      actions.stopGeneration();
+      throw new Error("送信を中断");
+    });
+    await resume!();
+    expect(mocks.send).toHaveBeenCalledTimes(2);
+    expect(mocks.add.mock.calls.map(([, role]) => role)).toEqual(["user"]);
+    expect(storedReply()).toBeUndefined();
+    expect(chat.getState().messages.some(({ id }) => id === assistant.id)).toBe(
+      false,
+    );
+  },
+);
+
+it("一括でない再開の本文なし作者停止で、提案と書込みが同じ回にあれば、保存と画面は書込みの分だけ", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions, chat } = await setup();
+  chat.setState({ messages: db });
+  const names = [
+    "list_events",
+    "update_event",
+    "propose_scene_body",
+    "run_app_command",
+    "update_event",
+  ];
+  resumeTools(names, "", {
+    propose_scene_body: { text: RESUME_PROPOSAL_MARK },
+  });
+  mocks.tool.mockImplementation(async (name, toolCallId) => {
+    if (toolCallId === "call-4") actions.stopGeneration();
+    const error = toolCallId === "call-1" ? "失敗" : undefined;
+    return {
+      name,
+      toolCallId,
+      content: null,
+      summary: error ?? "成功",
+      tokensUsed: 0,
+      error,
+    };
+  });
+  await resume!();
+  expect(mocks.tool.mock.calls.map(([name]) => name)).toEqual(names);
+  expect(storedReply().content).toBe("");
+  const saved = storedReply().metadata;
+  expect(saved).not.toContain(RESUME_PROPOSAL_MARK);
+  expect(savedToolResults(saved)).toEqual([
+    ["list_events", "成功"],
+    ["update_event", "失敗"],
+    ["update_event", "成功"],
+  ]);
+  const visible = chat
+    .getState()
+    .messages.find(({ id }) => id === assistant.id);
+  expect(JSON.parse(visible!.metadata!)).toEqual(JSON.parse(saved!));
+});
+
+it("一括でない再開で本文がある作者停止では、提案の成功も今のとおり残す", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions } = await setup();
+  resumeTools(["propose_scene_body", "update_event"], "応答", {
+    propose_scene_body: { text: RESUME_PROPOSAL_MARK },
+  });
+  mocks.tool.mockImplementation(async (name, toolCallId) => {
+    if (name === "update_event") actions.stopGeneration();
+    return {
+      name,
+      toolCallId,
+      content: null,
+      summary: "成功",
+      tokensUsed: 0,
+    };
+  });
+  await resume!();
+  expect(storedReply().content).toBe("応答");
+  expect(savedToolResults(storedReply().metadata)).toEqual([
+    ["propose_scene_body", "成功"],
+    ["update_event", "成功"],
+  ]);
+});
+
+it("一括でない再開の出典の予約がある回は、書込みがあっても提案の成功を今のとおり残す", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions, chat } = await setup();
+  chat.setState({ messages: db });
+  resumeTools(["propose_scene_body", "create_snippet", "update_event"]);
+  mocks.tool.mockImplementation(async (name, toolCallId) => {
+    if (name === "update_event") actions.stopGeneration();
+    return {
+      name,
+      toolCallId,
+      content: null,
+      summary: "成功",
+      tokensUsed: 0,
+    };
+  });
+  await resume!();
+  const saved = storedReply().metadata;
+  expect(savedToolResults(saved)).toEqual([
+    ["propose_scene_body", "成功"],
+    ["create_snippet", "成功"],
+    ["update_event", "成功"],
+  ]);
+  const visible = chat
+    .getState()
+    .messages.find(({ id }) => id === assistant.id);
+  expect(JSON.parse(visible!.metadata!)).toEqual(JSON.parse(saved!));
+});
+
+it("一括でない再開の本文なし作者停止で、提案だけの回は行を作らず画面の道具の記録も出さない", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions, chat } = await setup();
+  chat.setState({ messages: db });
+  resumeTools(["propose_scene_body", "run_app_command"]);
+  mocks.tool.mockImplementation(async (name, toolCallId) => {
+    if (name === "run_app_command") actions.stopGeneration();
+    return {
+      name,
+      toolCallId,
+      content: null,
+      summary: "成功",
+      tokensUsed: 0,
+    };
+  });
+  await resume!();
+  expect(mocks.add.mock.calls.map(([, role]) => role)).toEqual(["user"]);
+  // 保存しない回は、画面にも応答の行を一覧に出さない。
+  expect(
+    visibleChatRows(chat.getState().messages, false).filter(
+      ({ role }) => role === "assistant",
+    ),
+  ).toEqual([]);
+  const shown = chat
+    .getState()
+    .messages.flatMap(({ metadata }) =>
+      metadata ? (JSON.parse(metadata).tool_calls ?? []) : [],
+    ) as Array<{ name: string }>;
+  expect(shown.map(({ name }) => name)).not.toContain("propose_scene_body");
+});
 
 it.each([false, true])(
   "予約なしの再開は書込みの成功と全件の記録を一行に残す（次の送信で中断=%s）",
