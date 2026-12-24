@@ -37,7 +37,7 @@ const detailSchema = () => (schema ??= getSchema(getDetailEditorExtensions()));
 
 /** 毎 render の新しい配列は editor の設定し直しを起こすので、1 度だけ作る。 */
 export function getDetailEditorExtensions(): Extensions {
-  extensions ??= getEditorExtensions()
+  extensions ??= getEditorExtensions({ scene: false })
     .filter((extension) => !DETAIL_REMOVED_EXTENSIONS.has(extension.name))
     .map((extension) => {
       // ビートは node を残し、中央のメニュー（NodeView）だけを外して素の表示にする。

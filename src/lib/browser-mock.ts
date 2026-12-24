@@ -21,6 +21,11 @@ import protectedWriterPolicy from "../../policies/narrative/protected-writers.js
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
 import { nextEventOrdinal } from "@/features/chronicle/chronicleTime";
 import { parseSourceUri } from "@/features/external-mount/sourceUri";
+import {
+  cmpKeys,
+  generateKeyBetween,
+  generateNKeysBetween,
+} from "@/features/tree/fractionalIndex";
 import { instantFrom } from "./time";
 import {
   resolveActiveOpenaiCompatibleEndpoint,
@@ -27201,6 +27206,56 @@ export async function createBrowserMock(
     });
   }
 
+  function browserMountOrder(
+    projectId: string,
+    rootId: string,
+    markerId: string,
+  ) {
+    const rows = queryAll(
+      `SELECT id, parent_id, sort_order, id<>? AND instr(source_uri,?)=1 AS member
+         FROM tree_nodes WHERE project_id=? ORDER BY rowid`,
+      [markerId, `external-root://${rootId}/`, projectId],
+    );
+    const groups = new Map<SqlValue, typeof rows>();
+    for (const row of rows) {
+      const group = groups.get(row.parent_id) ?? [];
+      group.push(row);
+      groups.set(row.parent_id, group);
+    }
+    const order: [string, string][] = [];
+    for (const siblings of groups.values()) {
+      if (!siblings.some((row) => row.member)) continue;
+      siblings.sort((a, b) =>
+        cmpKeys(String(a.sort_order), String(b.sort_order)),
+      );
+      let left: string | null = null;
+      const pending: string[] = [];
+      const assign = (right: string | null) => {
+        if (right !== null && left === right) return;
+        const keys = generateNKeysBetween(left, right, pending.length);
+        pending.forEach((id, i) => order.push([id, keys[i]]));
+        pending.length = 0;
+        left = right;
+      };
+      for (const row of siblings) {
+        if (row.member) pending.push(String(row.id));
+        else {
+          const key = String(row.sort_order);
+          if (!/^[A-Za-z0-9]+$/.test(key)) continue;
+          try {
+            generateKeyBetween(key, null);
+          } catch {
+            // ファイル名や旧形式のキーは区間の境界にはしない。
+            continue;
+          }
+          assign(key);
+        }
+      }
+      assign(null);
+    }
+    return order;
+  }
+
   function removeBrowserMountSetting(projectId: string, rootId: string) {
     const setting = queryOne(
       "SELECT value FROM project_settings WHERE project_id=? AND key='external.roots'",
@@ -27349,19 +27404,18 @@ export async function createBrowserMock(
       ) {
         throw new Error("Mount folder not found");
       }
-      const memberIds = () =>
+      const memberOrder = () =>
         source
-          ? queryAll(
-              `SELECT id FROM tree_nodes WHERE project_id=? AND id<>? AND instr(source_uri,?)=1 ORDER BY id`,
-              [identity.projectId, nodeId, `external-root://${source.rootId}/`],
-            ).map((row) => String(row.id))
+          ? browserMountOrder(identity.projectId, source.rootId, nodeId)
           : [];
       const prepare = async (
         id: string,
         row: Record<string, unknown>,
         writer: BrowserCanonicalWriteIdentity,
         tail?: PreparedBrowserTrackedChangeEvent,
+        sortOrder?: string,
       ) => {
+        const changes = sortOrder ? { ...patch, sortOrder } : patch;
         let at = updatedAt;
         if (detach && row.nodeType === "scene") {
           const current = instantFrom(String(row.updatedAt));
@@ -27374,12 +27428,12 @@ export async function createBrowserMock(
             at = current.add({ nanoseconds: 1 }).toString();
           }
         }
-        const fields = Object.keys(patch).sort();
+        const fields = Object.keys(changes).sort();
         const audit = detach
           ? {
               fields,
               before: Object.fromEntries(fields.map((key) => [key, row[key]])),
-              after: patch,
+              after: changes,
             }
           : (payload.canonicalPayload ?? { fields, before: row, after: patch });
         const preparedEvent = await prepareBrowserTrackedChangeEvent(
@@ -27410,15 +27464,16 @@ export async function createBrowserMock(
           before: row,
           identity: writer,
           updatedAt: at,
+          patch: changes,
           preparedEvent,
         };
       };
       // ハッシュ計算中は取引を開かず、確定時に対象の集合と各行を再照合する。
-      const ids = memberIds();
+      const order = memberOrder();
       const marker = await prepare(nodeId, before, identity);
       const members = [];
       let tail = marker.preparedEvent;
-      for (const id of ids) {
+      for (const [id, sortOrder] of order) {
         const row = browserTreeNodeRow(id, identity.projectId);
         if (!row) throw new Error("Mount member not found");
         const member = await prepare(
@@ -27430,6 +27485,7 @@ export async function createBrowserMock(
             eventUid: crypto.randomUUID(),
           },
           tail,
+          sortOrder,
         );
         members.push(member);
         tail = member.preparedEvent;
@@ -27439,6 +27495,7 @@ export async function createBrowserMock(
         before,
         identity,
         updatedAt,
+        patch,
         preparedEvent,
       }: typeof marker) => {
         const journalId = identity.undoJournalId ?? identity.requestId;
@@ -27574,11 +27631,23 @@ export async function createBrowserMock(
       };
       db.run("BEGIN IMMEDIATE");
       try {
-        if (source && JSON.stringify(ids) !== JSON.stringify(memberIds())) {
+        if (source && JSON.stringify(order) !== JSON.stringify(memberOrder())) {
           throw new Error("Mount members changed before patch");
         }
         const response = apply(marker);
-        for (const member of members) apply(member);
+        const stickyKeys = new Map<string, string>();
+        for (const member of members) {
+          apply(member);
+          const id = encodeURIComponent(member.nodeId);
+          const from = `tree:file:${id}`;
+          const to = `tree:database:${id}`;
+          db.run(
+            `UPDATE editor_stickies SET document_key=?
+            WHERE project_id=? AND tree_node_id=? AND document_key=?`,
+            [to, identity.projectId, member.nodeId, from],
+          );
+          stickyKeys.set(from, to);
+        }
         if (source)
           removeBrowserMountSetting(identity.projectId, source.rootId);
         insertBrowserCanonicalWriteReceipt({
@@ -27589,6 +27658,13 @@ export async function createBrowserMock(
           now: updatedAt,
         });
         db.run("COMMIT");
+        if (source) {
+          for (const sticky of editorStickyRows.values()) {
+            const key = stickyKeys.get(sticky.documentKey);
+            if (key && sticky.projectId === identity.projectId)
+              sticky.documentKey = key;
+          }
+        }
         options.onDatabaseDirty?.();
         return response;
       } catch (error) {

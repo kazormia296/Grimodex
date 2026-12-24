@@ -66,6 +66,7 @@ export interface DeleteTreeSubtreePorts {
     node: TreeNodeData,
     content?: string,
     snapshot?: TreeNodeRestoreSnapshot,
+    restoringSiblings?: Pick<TreeNodeData, "id" | "sortOrder">[],
   ): Promise<TreeRestoredFields | void>;
   applyNodes(nodes: TreeNodeData[], activeSceneId: string): void;
   recomputeSceneOrder(nodes: readonly TreeNodeData[]): void;
@@ -104,6 +105,7 @@ export type TreeRestoredFields = Partial<
     | "locationId"
     | "sourceUri"
     | "sourceMtime"
+    | "sortOrder"
   >
 >;
 
@@ -346,9 +348,29 @@ async function deleteTreeSubtreeWithAuthority(
             const content =
               node.nodeType === "scene" ? contentSnapshots[node.id] : undefined;
             const snapshot = restoreSnapshots[node.id];
-            const fields = snapshot
-              ? await ports.restorePersisted(node, content, snapshot)
-              : await ports.restorePersisted(node, content);
+            let fields: TreeRestoredFields | void;
+            if (
+              node.nodeType === "scene" &&
+              (snapshot?.sourceUri || node.sourceUri)
+            ) {
+              // 一覧の更新前なので、採番済みの兄弟とこれから復元する兄弟の両方を含める。
+              const siblings = undoNodes
+                .filter((n) => n.parentId === node.parentId && n.id !== node.id)
+                .map((n) => ({
+                  id: n.id,
+                  sortOrder: restoredFields.get(n.id)?.sortOrder ?? n.sortOrder,
+                }));
+              fields = await ports.restorePersisted(
+                node,
+                content,
+                snapshot,
+                siblings,
+              );
+            } else {
+              fields = snapshot
+                ? await ports.restorePersisted(node, content, snapshot)
+                : await ports.restorePersisted(node, content);
+            }
             if (fields) restoredFields.set(node.id, fields);
             restoredIds.add(node.id);
           }

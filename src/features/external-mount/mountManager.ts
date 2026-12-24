@@ -28,6 +28,11 @@ import { generateNKeysBetween } from "@/features/tree/fractionalIndex";
 import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import {
+  reloadLoadedEditorStickies,
+  settleEditorStickyMutations,
+} from "@/features/editor/stickies/editorStickyStore";
+import { treeStickyKeys } from "@/features/editor/stickies/ownerStickyMemory";
 import { useTabStore } from "@/features/editor/tabStore";
 import { getPersistedActiveSceneId } from "@/features/editor/tabPersistence";
 import {
@@ -982,6 +987,7 @@ function hasMountConflict(rootId: string, documents: DocumentKey[]): boolean {
 async function prepareMountRemoval(
   rootId: string,
   { projectId, token, isCurrent }: CapturedMountAuthority,
+  missing: boolean,
 ) {
   const chainKey = rootFileEventChainKey(rootId, token);
   const prefix = rootPrefix(rootId);
@@ -1025,8 +1031,15 @@ async function prepareMountRemoval(
     assertMountAuthorityCurrent(isCurrent);
     const sceneIds = documents.map(({ id }) => id);
     if (hasMountConflict(rootId, documents)) return null;
+    if (missing && sceneIds.some(hasLocalSceneDraft)) return null;
     try {
       await wait(awaitCoordinatedDocumentMutationsForDocuments(documents));
+      assertMountAuthorityCurrent(isCurrent);
+      await wait(
+        Promise.all(
+          documents.map((key) => settleEditorStickyMutations(projectId, key)),
+        ),
+      );
       assertMountAuthorityCurrent(isCurrent);
       if (hasMountConflict(rootId, documents)) return null;
       await wait(
@@ -1038,7 +1051,7 @@ async function prepareMountRemoval(
       await waitForEvents();
       assertMountAuthorityCurrent(isCurrent);
       if (hasMountConflict(rootId, documents)) return null;
-      await wait(flushWriteBacksForScenes(sceneIds));
+      if (!missing) await wait(flushWriteBacksForScenes(sceneIds));
     } catch {
       assertMountAuthorityCurrent(isCurrent);
       return null;
@@ -1051,10 +1064,14 @@ async function prepareMountRemoval(
 }
 
 async function removeExternalMountWithAuthority(rootId: string): Promise<void> {
-  const authority = captureMountAuthority(rootId);
+  // 起動時に登録できなかった root には監視の世代がない。解除だけ作品と作業場で判定する。
+  const missing = useExternalRootStore
+    .getState()
+    .missingRoots.some((r) => r.id === rootId);
+  const authority = captureMountAuthority(missing ? undefined : rootId);
   if (!authority) throw new ExternalMountAuthoritySupersededError();
   const { token, isCurrent } = authority;
-  const ready = await prepareMountRemoval(rootId, authority);
+  const ready = await prepareMountRemoval(rootId, authority, missing);
   assertMountAuthorityCurrent(isCurrent);
   if (
     !ready ||
@@ -1074,7 +1091,7 @@ async function removeExternalMountWithAuthority(rootId: string): Promise<void> {
   const leases = ready.documents.map(acquireExclusiveDocumentMutationLease);
   try {
     // 監視の停止中に届いた通知も、同じフォルダの解除が終わってから判定する。
-    const removal = detachMount(rootId, ready.nodes, authority);
+    const removal = detachMount(rootId, ready.nodes, authority, missing);
     extendRootFileEventChain(rootId, token, removal);
     await removal;
   } finally {
@@ -1086,6 +1103,7 @@ async function detachMount(
   rootId: string,
   nodes: TreeNodeLite[],
   { projectId, workspaceOpenRevision, isCurrent }: CapturedMountAuthority,
+  missing: boolean,
 ): Promise<void> {
   assertMountAuthorityCurrent(isCurrent);
   const marker = nodes.find(
@@ -1096,7 +1114,7 @@ async function detachMount(
   if (!marker) throw new Error("Mount folder not found");
   let failure: { error: unknown; value: string | null } | undefined;
   try {
-    await mountApi.unregisterMount(rootId);
+    if (!missing) await mountApi.unregisterMount(rootId);
     assertMountAuthorityCurrent(isCurrent);
     const result = await updateNode(marker.id, {
       sourceUri: null,
@@ -1107,6 +1125,7 @@ async function detachMount(
   } catch (error) {
     assertMountAuthorityCurrent(isCurrent);
     // 確定後に応答だけ受け取れない場合もある。再登録の判断には永続設定を使う。
+    let recovery: { root: ExternalRoot; scan: ScanResult } | undefined;
     try {
       const raw = await getProjectSetting(projectId, EXTERNAL_ROOTS_KEY);
       assertMountAuthorityCurrent(isCurrent);
@@ -1114,8 +1133,16 @@ async function detachMount(
       const root = roots.find((r) => r.id === rootId);
       if (root) {
         useExternalRootStore.getState().setRoots(roots);
-        await mountApi.registerMount(root.id, root.path, root.label);
-        if (!isCurrent()) await mountApi.unregisterMount(root.id);
+        if (!missing) {
+          beginDiskScan();
+          const scan = await mountApi.registerMount(
+            root.id,
+            root.path,
+            root.label,
+          );
+          if (!isCurrent()) await mountApi.unregisterMount(root.id);
+          else recovery = { root, scan };
+        }
       } else {
         failure = { error, value: raw };
       }
@@ -1130,6 +1157,17 @@ async function detachMount(
       throw new AggregateError([error, restoreError], "Mount recovery failed", {
         cause: restoreError,
       });
+    }
+    if (recovery) {
+      try {
+        await reconcileRoot(recovery.root, recovery.scan, projectId, isCurrent);
+      } finally {
+        if (isCurrent()) {
+          await useTreeStore
+            .getState()
+            .reloadTreeOrThrow(projectId, workspaceOpenRevision);
+        }
+      }
     }
     if (!failure) throw error;
   }
@@ -1154,6 +1192,12 @@ async function detachMount(
         await useTreeStore
           .getState()
           .reloadTreeOrThrow(projectId, workspaceOpenRevision);
+        assertMountAuthorityCurrent(isCurrent);
+        await Promise.all(
+          nodes
+            .flatMap(({ id }) => treeStickyKeys(id))
+            .map((key) => reloadLoadedEditorStickies(projectId, key)),
+        );
         assertMountAuthorityCurrent(isCurrent);
       } finally {
         if (isCurrent()) rootAuthorityTokens.delete(rootId);

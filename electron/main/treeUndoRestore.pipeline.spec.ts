@@ -647,9 +647,23 @@ it("印への直接操作だけで章と場面の紐付けと登録を一緒に�
     projectId,
     nodeType: "scene",
     parentId: folder,
-    sortOrder: "a0",
+    sortOrder: "01.md",
     title: "Scene",
     sourceUri: "external-root://A/01.md",
+  });
+  const stickyApi = await renderer(
+    "@/features/editor/stickies/editorStickyApi",
+  );
+  const fileKey = { kind: "tree", id: scene, storage: "file" } as const;
+  const sticky = await stickyApi.createEditorSticky({
+    projectId,
+    documentKey: fileKey,
+    body: '{"type":"doc","content":[{"type":"paragraph"}]}',
+    paletteId: "post-it-playful",
+    colorSlot: 1,
+    inlineOffset: 20,
+    blockOffset: 30,
+    zIndex: 2,
   });
   const patch = { sourceUri: null, sourceMtime: null, archivedAt: null };
   await expect(
@@ -679,10 +693,18 @@ it("印への直接操作だけで章と場面の紐付けと登録を一緒に�
   );
   await api.updateNode(folder, patch);
   expect((await row(w, folder)).source_uri).toBeNull();
-  expect(await row(w, scene)).toMatchObject({
+  expect.soft(await row(w, scene)).toMatchObject({
     parent_id: folder,
     source_uri: null,
+    sort_order: "a0",
   });
+  const dbKey = { ...fileKey, storage: "database" } as const;
+  expect
+    .soft(await stickyApi.listEditorStickies(projectId, fileKey))
+    .toEqual([]);
+  expect(await stickyApi.listEditorStickies(projectId, dbKey)).toEqual([
+    { ...sticky, documentKey: dbKey },
+  ]);
   expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
     '[{"id":"AB"}]',
   );

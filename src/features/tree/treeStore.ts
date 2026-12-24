@@ -38,6 +38,7 @@ import {
 } from "@/features/codex/phaseProjection";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
+import { hasRegisteredSourceRoot } from "@/features/external-mount/api";
 import {
   APPROVED_BY_GATE,
   requestDeleteConfirm,
@@ -942,7 +943,7 @@ function isValidOrderKey(key: string): boolean {
  * は不正キーで例外を投げるので、無効な兄弟は事前に除外する。
  */
 function nextSortOrder(
-  siblings: TreeNodeData[],
+  siblings: Pick<TreeNodeData, "id" | "sortOrder">[],
   afterId: string | null | undefined,
 ): string {
   const sorted = siblings
@@ -1650,7 +1651,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
-      restorePersisted: async (node, content, snapshot) => {
+      restorePersisted: async (
+        node,
+        content,
+        snapshot,
+        restoringSiblings = [],
+      ) => {
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
         // node for a file that has none, and two Scenes on one file are refused
@@ -1664,10 +1670,24 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
                 node.projectId,
                 snapshot.sourceUri,
                 node.id,
-              )) === null;
+              )) === null && hasRegisteredSourceRoot(snapshot.sourceUri);
           } catch {
             restoreSource = false;
           }
+        }
+        const detached =
+          !restoreSource && (snapshot?.sourceUri ?? node.sourceUri) != null;
+        let sortOrder = node.sortOrder;
+        if (detached && node.nodeType === "scene") {
+          const siblings = get().nodes.filter(
+            (n) => n.parentId === node.parentId,
+          );
+          sortOrder = nextSortOrder(
+            [...siblings, ...restoringSiblings].filter((n) =>
+              /^[A-Za-z0-9]+$/.test(n.sortOrder),
+            ),
+            null,
+          );
         }
         const created = await api.createNode(
           {
@@ -1677,7 +1697,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             nodeType: node.nodeType,
             title: node.title,
             synopsis: node.synopsis ?? undefined,
-            sortOrder: node.sortOrder,
+            sortOrder,
             status: node.status ?? undefined,
             // A note's body comes from the database row read before the
             // delete; the store's copy is the value from when the note was
@@ -1707,7 +1727,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           // delete; the store's node may be older.
           fields.sourceUri = snapshot.sourceUri;
           fields.sourceMtime = snapshot.sourceMtime ?? null;
-        } else if ((snapshot?.sourceUri ?? node.sourceUri) != null) {
+        } else if (detached) {
+          fields.sortOrder = sortOrder;
           fields.sourceUri = null;
           fields.sourceMtime = null;
         }

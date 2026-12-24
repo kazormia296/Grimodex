@@ -4268,6 +4268,51 @@ pub fn tree_node_patch_with_authority(
     tree_node_patch_with_expected_fields(db, payload, renderer_context, None)
 }
 
+fn detached_mount_order(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    root_id: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut statement = conn.prepare(
+        "SELECT parent_id, id, sort_order, instr(coalesce(source_uri,''), ?2) = 1
+         FROM tree_nodes WHERE project_id = ?1 ORDER BY rowid",
+    )?;
+    let mut rows = statement.query(params![project_id, format!("external-root://{root_id}/")])?;
+    let mut groups = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let parent: Option<String> = row.get(0)?;
+        let id: String = row.get(1)?;
+        let key: String = row.get(2)?;
+        let member: bool = row.get(3)?;
+        groups
+            .entry(parent)
+            .or_insert_with(Vec::new)
+            .push((id, key, member));
+    }
+    let mut order = Vec::new();
+    for mut siblings in groups.into_values() {
+        if !siblings.iter().any(|row| row.2) {
+            continue;
+        }
+        // cmpKeys と同じ UTF-16 順。同値は取得順を保ち、通常の兄弟の間だけを採番する。
+        siblings.sort_by(|a, b| a.1.encode_utf16().cmp(b.1.encode_utf16()));
+        let mut left = None;
+        let mut pending = Vec::new();
+        for (id, key, member) in siblings {
+            if member {
+                pending.push(id);
+            } else if validate_order_key(&key).is_ok() && left.as_ref() != Some(&key) {
+                let keys = generate_n_keys_between(left.as_deref(), Some(&key), pending.len())?;
+                order.extend(pending.drain(..).zip(keys));
+                left = Some(key);
+            }
+        }
+        let keys = generate_n_keys_between(left.as_deref(), None, pending.len())?;
+        order.extend(pending.into_iter().zip(keys));
+    }
+    Ok(order)
+}
+
 fn remove_mount_setting_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -4389,6 +4434,12 @@ pub fn tree_node_patch_with_expected_fields(
             "tree node content event requires a content-only patch"
         );
     }
+    let detach_order_param = detach.then(|| {
+        let index = params.len();
+        assignments.push(format!("sort_order = ?{}", index + 1));
+        params.push(Value::Null);
+        index
+    });
     let is_restore = payload.origin == NarrativeChangeOrigin::Restore;
     if payload.source_domain.is_some() || payload.op_type.is_some() {
         anyhow::ensure!(
@@ -4479,6 +4530,13 @@ pub fn tree_node_patch_with_expected_fields(
         let mut params = params.clone();
         params[updated_at_param_index] = Value::String(effective_updated_at.clone());
         params[id_param - 1] = Value::String(payload.node_id.clone());
+        if let Some(index) = detach_order_param {
+            params[index] = payload
+                .patch
+                .get("sortOrder")
+                .unwrap_or(&before["sortOrder"])
+                .clone();
+        }
         let timestamp = payload
             .change_event
             .as_ref()
@@ -4706,13 +4764,15 @@ pub fn tree_node_patch_with_expected_fields(
                 )?;
         }
         let canonical_payload = if detach {
+            let mut fields: Vec<_> = payload.patch.keys().cloned().collect();
+            fields.sort();
+            let previous: serde_json::Map<_, _> = fields
+                .iter()
+                .map(|key| (key.clone(), before[key].clone()))
+                .collect();
             json!({
-                "fields": ["archivedAt", "sourceMtime", "sourceUri"],
-                "before": {
-                    "sourceUri": before["sourceUri"],
-                    "sourceMtime": before["sourceMtime"],
-                    "archivedAt": before["archivedAt"],
-                },
+                "fields": fields,
+                "before": previous,
                 "after": payload.patch,
             })
         } else {
@@ -4864,23 +4924,20 @@ pub fn tree_node_patch_with_expected_fields(
             let response = apply(tx, &payload, before)?;
             if let Some(root_id) = root_id {
                 // 印は既に更新済み。残りも通常の履歴・通知・版の処理を通す。
-                let ids = tx
-                    .prepare(
-                        "SELECT id FROM tree_nodes WHERE project_id = ?1
-                         AND instr(source_uri, ?2) = 1 ORDER BY id",
-                    )?
-                    .query_map(
-                        params![payload.project_id, format!("external-root://{root_id}/")],
-                        |r| r.get::<_, String>(0),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut member = payload.clone();
-                for id in ids {
+                for (id, key) in detached_mount_order(tx, &payload.project_id, &root_id)? {
                     let before = select_tree_node(tx, &payload.project_id, &id)?;
+                    member.patch.insert("sortOrder".into(), Value::String(key));
                     member.node_id = id;
                     member.request_id = uuid::Uuid::new_v4().to_string();
                     member.event_uid = uuid::Uuid::new_v4().to_string();
                     apply(tx, &member, before)?;
+                    let encoded = crate::editor_stickies::encode_component(&member.node_id);
+                    tx.execute(
+                        "UPDATE editor_stickies SET document_key = 'tree:database:' || ?3
+                         WHERE project_id = ?1 AND tree_node_id = ?2 AND document_key = 'tree:file:' || ?3",
+                        params![member.project_id, member.node_id, encoded],
+                    )?;
                 }
                 remove_mount_setting_in_tx(tx, &payload.project_id, &root_id)?;
             }

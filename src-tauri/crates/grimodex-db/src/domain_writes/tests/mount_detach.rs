@@ -92,6 +92,135 @@ fn mount_detach_matches_literal_root_and_project_with_ordinary_metadata_history(
 }
 
 #[test]
+fn mount_detach_assigns_distinct_keys_in_display_order_per_parent() {
+    let db = mounted("A");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "UPDATE tree_nodes SET sort_order='a.md' WHERE id='moved';
+             INSERT INTO tree_nodes(id, project_id, node_type, parent_id, sort_order, source_uri) VALUES
+             ('case', 'p1', 'scene', 'root', 'a.md', 'external-root://A/A.md'),
+             ('local', 'p1', 'scene', 'root', 'a0', NULL),
+             ('last', 'p1', 'scene', 'root', 'z.md', 'external-root://A/z.md'),
+             ('deep', 'p1', 'scene', 'created-parent', 'z.md', 'external-root://A/sub/z.md');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    apply(&db, detach()).unwrap();
+    db.with_conn(|conn| {
+        let key = |id| -> anyhow::Result<String> {
+            Ok(select_tree_node(conn, "p1", id)?["sortOrder"]
+                .as_str()
+                .unwrap()
+                .to_owned())
+        };
+        let first = key("moved")?;
+        let second = key("case")?;
+        let last = key("last")?;
+        assert_eq!(key("local")?, "a0");
+        assert_eq!(key("deep")?, "a0");
+        assert!(first < second && second.as_str() < "a0" && last.as_str() > "a0");
+        tree_generate_key_between(Some(&first), Some(&second))?;
+        tree_generate_key_between(Some(&last), None)?;
+        let audit: String = conn.query_row(
+            "SELECT payload FROM change_events WHERE entity_id='moved'",
+            [],
+            |row| row.get(0),
+        )?;
+        let event: Value = serde_json::from_str(&audit)?;
+        assert_eq!(event["before"]["sortOrder"], "a.md");
+        assert_eq!(event["after"]["sortOrder"], first);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn mount_detach_restores_a_revision_with_tasks_and_image_and_indexes_text() {
+    use crate::revision_restore::{restore_scene_revision, RestoreSceneRevisionPayload};
+    let db = mounted("A");
+    let doc = json!({"type":"doc", "content":[
+        {"type":"taskList", "content":[{"type":"taskItem", "attrs":{"checked":true},
+            "content":[{"type":"paragraph", "content":[{"type":"text", "text":"draft"}]}]}]},
+        {"type":"paragraph", "content":[{"type":"image", "attrs":{"src":"page.png"}},
+            {"type":"text", "text":"caption"}]}
+    ]})
+    .to_string();
+    let head = doc.replace("draft", "notes");
+    db.with_conn(|conn| {
+        conn.execute("UPDATE tree_nodes SET content=?1 WHERE id='moved'", [&head])?;
+        conn.execute(
+            "INSERT INTO content_versions(id,entity_type,entity_id,content,version_number,snapshot_type)
+             VALUES('tasks','scene','moved',?1,1,'manual')", [&doc],
+        )?;
+        Ok(())
+    }).unwrap();
+    apply(&db, detach()).unwrap();
+    let result = restore_scene_revision(
+        &db,
+        RestoreSceneRevisionPayload {
+            request_id: "restore".into(),
+            session_id: "session".into(),
+            project_id: "p1".into(),
+            entity_type: "scene".into(),
+            entity_id: "moved".into(),
+            revision_id: "tasks".into(),
+            content: doc.clone(),
+            current_content: head.clone(),
+            expected_version: 4,
+            char_count: 12,
+            placed_beat_preview: None,
+        },
+    )
+    .unwrap();
+    db.with_conn(|conn| {
+        let safety: String = conn.query_row(
+            "SELECT content FROM content_versions WHERE id=?1", [&result.safety_revision_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(safety, head);
+        let found: String = conn.query_row(
+            "SELECT n.content FROM tree_nodes n JOIN tree_nodes_fts f ON n.rowid=f.rowid
+             WHERE n.id='moved' AND n.source_uri IS NULL AND tree_nodes_fts MATCH 'draft AND caption'",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(found, doc);
+        Ok(())
+    }).unwrap();
+}
+
+fn add_stickies(db: &Database) {
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO editor_stickies(id,project_id,tree_node_id,document_key,version,body) VALUES
+             ('file','p1','moved','tree:file:moved',7,'one'),
+             ('db','p1','moved','tree:database:moved',4,'two'),
+             ('else','p2','foreign-node','tree:file:foreign-node',2,'three');
+             CREATE TEMP TRIGGER keep_stickies BEFORE DELETE ON editor_stickies
+             BEGIN SELECT RAISE(ABORT, 'keep sticky'); END;",
+        )?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn mount_detach_joins_stickies_in_place_for_this_project() {
+    let db = mounted("A");
+    add_stickies(&db);
+    apply(&db, detach()).unwrap();
+    let list = |project: &str, key: &str| {
+        crate::editor_stickies::list(&db, project.into(), key.into()).unwrap()
+    };
+    let entries = list("p1", "tree:database:moved");
+    assert_eq!(entries.len(), 2);
+    let moved = entries.iter().find(|entry| entry.id == "file").unwrap();
+    assert_eq!(moved.body, "one");
+    assert_eq!(moved.version, 7);
+    assert!(list("p1", "tree:file:moved").is_empty());
+    assert_eq!(list("p2", "tree:file:foreign-node").len(), 1);
+}
+
+#[test]
 fn mount_detach_requires_human_marker_and_only_the_three_nulls() {
     let db = mounted("A");
     let mut mixed = detach();
@@ -119,9 +248,11 @@ fn mount_detach_requires_human_marker_and_only_the_three_nulls() {
 #[test]
 fn mount_detach_setting_trigger_aborts_rows_history_feed_and_receipt() {
     let db = mounted("A");
+    add_stickies(&db);
     db.with_conn(|conn| {
         conn.execute_batch(
-            "CREATE TEMP TRIGGER abort_detach BEFORE UPDATE ON project_settings
+            "UPDATE tree_nodes SET sort_order='one.md' WHERE id='moved';
+             CREATE TEMP TRIGGER abort_detach BEFORE UPDATE ON project_settings
              WHEN OLD.key='external.roots' AND (SELECT COUNT(*) FROM undo_journal)=3
              BEGIN SELECT RAISE(ABORT, 'setting busy'); END;",
         )?;
@@ -151,6 +282,16 @@ fn mount_detach_setting_trigger_aborts_rows_history_feed_and_receipt() {
             assert_eq!(row["sourceMtime"], "time");
             assert_eq!(row["updatedAt"], NOW);
         }
+        assert_eq!(
+            select_tree_node(conn, "p1", "moved")?["sortOrder"],
+            "one.md"
+        );
+        let key: String = conn.query_row(
+            "SELECT document_key FROM editor_stickies WHERE id='file'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(key, "tree:file:moved");
         conn.execute_batch("DROP TRIGGER abort_detach")?;
         Ok(())
     })

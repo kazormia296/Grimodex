@@ -5,6 +5,9 @@ import { Table } from "@tiptap/extension-table";
 import TableRow from "@tiptap/extension-table-row";
 import TableHeader from "@tiptap/extension-table-header";
 import TableCell from "@tiptap/extension-table-cell";
+import TaskList from "@tiptap/extension-task-list";
+import TaskItem from "@tiptap/extension-task-item";
+import Image from "@tiptap/extension-image";
 import Placeholder from "@tiptap/extension-placeholder";
 import CharacterCount from "@tiptap/extension-character-count";
 import Paragraph from "@tiptap/extension-paragraph";
@@ -52,7 +55,21 @@ import i18next from "@/lib/i18n";
 import type { Extensions } from "@tiptap/core";
 import { ConsumeUndoKeysExtension } from "./ConsumeUndoKeysExtension";
 
+// 保存済みの場面の JSON 用。打鍵、HTML/Markdown の貼り付け、挿入操作は増やさない。
+const storedNode = {
+  parseHTML: () => [],
+  addInputRules: () => [],
+  addCommands: () => ({}),
+  addStorage: () => ({ markdown: { parse: {} } }),
+};
+const storedSceneNodes = [
+  TaskList.extend({ ...storedNode, addKeyboardShortcuts: () => ({}) }),
+  TaskItem.extend(storedNode).configure({ nested: true }),
+  Image.extend(storedNode).configure({ inline: true, allowBase64: true }),
+];
+
 export interface EditorExtensionOptions {
+  scene?: boolean;
   getTreeNodeId?: () => string | undefined;
   /** When set, registers the Codex @mention extension and routes suggestion state here. */
   setMentionPopup?: (state: CodexMentionPopupState | null) => void;
@@ -216,6 +233,7 @@ export function getEditorExtensions(
     TableRow,
     TableHeader,
     TableCell,
+    ...(options.scene === false ? [] : storedSceneNodes),
     ToolbarShortcutsExtension,
     // 段落(最上位ブロック)を Alt+↑/↓ で上下移動
     ParagraphMoveExtension,

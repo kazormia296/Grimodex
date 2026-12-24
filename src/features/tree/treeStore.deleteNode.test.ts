@@ -1,6 +1,7 @@
 import { captureSceneDeletion } from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
+import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import {
   toDatabaseTreeKey,
   treeStickyKeys,
@@ -394,6 +395,9 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
   };
 
   beforeEach(() => {
+    useExternalRootStore
+      .getState()
+      .setRoots([{ id: "r", path: "/r", label: "r" }]);
     vi.mocked(api.createNode).mockImplementation((node) =>
       Promise.resolve(node as never),
     );
@@ -477,6 +481,61 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
       "sourceUri",
     );
     vi.mocked(api.findNodeIdBySourceUri).mockResolvedValue(null);
+  });
+
+  it("解除後の取り消しは本文だけを普通の場面として復元する", async () => {
+    useTreeStore.setState({ nodes: [{ ...sceneNode, sortOrder: "a.md" }] });
+    await useTreeStore.getState().deleteNode(sceneNode.id);
+    useExternalRootStore.getState().setRoots([]);
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    const input = vi.mocked(api.createNode).mock.calls.at(-1)![0];
+    expect(input).not.toHaveProperty("sourceUri");
+    expect(input).not.toHaveProperty("sourceMtime");
+    expect(input).toMatchObject({ content: "scene-body", sortOrder: "a0" });
+    expect(useTreeStore.getState().nodes[0]).toMatchObject({
+      sourceUri: null,
+      sourceMtime: null,
+      sortOrder: "a0",
+    });
+  });
+
+  it("部分木の取り消しでは解除後の同じ親の場面に別々の並び値を付ける", async () => {
+    const folder = { ...baseNode, id: "parent" };
+    const first = { ...sceneNode, parentId: folder.id, sortOrder: "a.md" };
+    const second = {
+      ...first,
+      id: "scene-b",
+      sortOrder: "b.md",
+      sourceUri: "external-root://r/b.md",
+    };
+    const local = { ...first, id: "local", sourceUri: null, sortOrder: "a0" };
+    useTreeStore.setState({ nodes: [folder, first, second, local] });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockImplementation(async (id) =>
+      id === second.id
+        ? { ...snapshots[first.id], sourceUri: second.sourceUri }
+        : (snapshots[id] ?? null),
+    );
+    await useTreeStore.getState().deleteNode(folder.id);
+    useExternalRootStore.getState().setRoots([]);
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    expect(
+      useTreeStore
+        .getState()
+        .nodes.filter((n) => n.parentId === folder.id)
+        .map((n) => n.sortOrder)
+        .sort(),
+    ).toEqual(["a0", "a1", "a2"]);
+  });
+
+  it("同じファイルを別の場面が使っていても通常の並び値で復元する", async () => {
+    const sibling = { ...sceneNode, id: "other", sortOrder: "az.md" };
+    useTreeStore.setState({ nodes: [sceneNode, sibling] });
+    await useTreeStore.getState().deleteNode(sceneNode.id);
+    vi.mocked(api.findNodeIdBySourceUri).mockResolvedValueOnce(sibling.id);
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    expect(vi.mocked(api.createNode).mock.calls.at(-1)![0].sortOrder).toBe(
+      "a0",
+    );
   });
 
   it("mirrors the link that went into the row, not an older one the store held", async () => {

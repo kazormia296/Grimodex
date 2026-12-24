@@ -14,8 +14,18 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { db } from "@/db/client";
 import { editorStickies, treeNodes } from "@/db/schema";
 import * as treeApi from "@/features/tree/api";
+import {
+  loadEditorStickies,
+  useEditorStickyStore,
+} from "@/features/editor/stickies/editorStickyStore";
+import { generateExport } from "@/features/export/exportEngine";
+import { loadContentMap } from "@/features/export/exportDataService";
+import { DEFAULT_EXPORT_SETTINGS } from "@/features/export/types";
+import { Editor } from "@tiptap/core";
+import { getFileBackedEditorExtensions } from "./fileBackedEditorExtensions";
 import * as settings from "@/features/settings/api";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { cmpKeys } from "@/features/tree/fractionalIndex";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import i18next, { ensureLocale } from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -156,7 +166,12 @@ it("起動後に解除すると章・本文・ビート・付箋を保ち、保�
     sourceMtime: null,
   });
   expect(await db.select().from(editorStickies)).toMatchObject([
-    { id: "sticky", treeNodeId: sceneId, body: pm("付箋") },
+    {
+      id: "sticky",
+      treeNodeId: sceneId,
+      documentKey: `tree:database:${sceneId}`,
+      body: pm("付箋"),
+    },
   ]);
   expect(await getNode("archived")).toMatchObject({
     archivedAt: null,
@@ -174,6 +189,120 @@ it("起動後に解除すると章・本文・ビート・付箋を保ち、保�
     kind: "changed",
   });
   expect(mountApi.readExternalFile).not.toHaveBeenCalled();
+});
+
+it("読み込み済みの付箋は解除後の本文にまとめて並ぶ", async () => {
+  const fileKey = { kind: "tree", storage: "file", id: sceneId } as const;
+  const dbKey = { ...fileKey, storage: "database" } as const;
+  const store = useEditorStickyStore.getState;
+  for (const key of [dbKey, fileKey]) {
+    await loadEditorStickies(projectId, key);
+    await store().create(projectId, key, {
+      body: pm(key.storage),
+      inlineOffset: 10,
+      blockOffset: 20,
+    });
+  }
+  await removeExternalMount(root.id);
+  expect(store().getForDocument(projectId, fileKey)).toEqual([]);
+  expect(
+    store()
+      .getForDocument(projectId, dbKey)
+      .map((s) => s.body)
+      .sort(),
+  ).toEqual([pm("database"), pm("file")]);
+});
+
+it("解除後は同名の大小文字違いも表示順に並び、間に移動できる", async () => {
+  const parentId = (await getNode(sceneId))!.parentId!;
+  await db.insert(treeNodes).values(
+    ["01-First.md", "03.md"].map((name) => ({
+      id: name,
+      projectId,
+      parentId,
+      nodeType: "scene" as const,
+      title: name,
+      sortOrder: name.toLowerCase(),
+      sourceUri: buildSourceUri(root.id, name),
+    })),
+  );
+  await removeExternalMount(root.id);
+  const order = async () =>
+    (await listNodes(projectId, parentId))
+      .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder))
+      .map((n) => n.id);
+  expect(await order()).toEqual([sceneId, "01-First.md", "03.md"]);
+  await useTreeStore.getState().moveNode("03.md", parentId, sceneId);
+  expect(await order()).toEqual([sceneId, "03.md", "01-First.md"]);
+});
+
+async function startOffline() {
+  vi.mocked(mountApi.registerMount).mockRejectedValueOnce(new Error("offline"));
+  await initializeExternalMounts();
+  expect(useExternalRootStore.getState().missingRoots).toEqual([root]);
+  vi.clearAllMocks();
+}
+
+it("起動時に見つからなかったフォルダも保存済みなら解除する", async () => {
+  await startOffline();
+  await removeExternalMount(root.id);
+  expect(useExternalRootStore.getState().missingRoots).toEqual([]);
+  expect(await loadRootsFromSettings()).toEqual([]);
+  expect(await getNode(sceneId)).toMatchObject({
+    sourceUri: null,
+    content: pm(file.content),
+  });
+  expect(mountApi.writeExternalFile).not.toHaveBeenCalled();
+  expect(toast.success).toHaveBeenCalledWith(
+    i18next.t("externalMount.toast.removed"),
+  );
+});
+
+it("見つからないフォルダの書き出し待ちは本文と登録を保って知らせる", async () => {
+  await startOffline();
+  const content = pm("編集した本文");
+  await saveSceneContent(sceneId, { content });
+  scheduleWriteBack(sceneId, uri, content);
+  await removeExternalMount(root.id);
+  await expectStillMounted();
+  expect(hasPendingWriteBack(sceneId)).toBe(true);
+  expect(toast.error).toHaveBeenCalledWith(unsaved);
+  const saved = await treeApi.loadSceneContent(sceneId);
+  expect(saved).toBe(content);
+  const editor = new Editor({
+    extensions: getFileBackedEditorExtensions(),
+    content: JSON.parse(saved),
+  });
+  try {
+    editor.commands.selectAll();
+    const { from, to } = editor.state.selection;
+    expect(editor.state.doc.textBetween(from, to)).toBe("編集した本文");
+  } finally {
+    editor.destroy();
+  }
+  expect(
+    generateExport({
+      nodes: useTreeStore.getState().nodes,
+      checkedIds: new Set([sceneId]),
+      contentMap: await loadContentMap(),
+      settings: DEFAULT_EXPORT_SETTINGS,
+    }),
+  ).toContain("編集した本文");
+});
+
+it("監視を再開した時の走査で新しい場面と本文を照合する", async () => {
+  vi.spyOn(treeApi, "updateNode").mockRejectedValueOnce(new Error("busy"));
+  const changed = { ...file, content: "編集後\n" };
+  vi.mocked(mountApi.registerMount).mockResolvedValueOnce({
+    files: [changed, { ...file, relPath: "new.md" }],
+    dirs: [],
+  });
+  vi.mocked(mountApi.readExternalFile).mockResolvedValueOnce(changed.content);
+  await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  expect(await treeApi.loadSceneContent(sceneId)).toBe(pm(changed.content));
+  expect(useTreeStore.getState().nodes.map((n) => n.sourceUri)).toContain(
+    buildSourceUri(root.id, "new.md"),
+  );
 });
 
 it("解除の書込みを断られた時は設定から監視を再開し、再度解除できる", async () => {

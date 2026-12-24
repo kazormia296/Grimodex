@@ -85,9 +85,9 @@ describe("browser mock typed Tree writes", () => {
           method: "run",
         },
         {
-          sql: `INSERT INTO tree_nodes(id,project_id,node_type,source_uri,source_mtime,archived_at,updated_at) VALUES
-            ('mark',?1,'folder',?2,'t',NULL,?5), ('old',?1,'scene',?3,'t','a',?5),
-            ('other',?1,'folder',?4,'t',NULL,?5)`,
+          sql: `INSERT INTO tree_nodes(id,project_id,node_type,source_uri,source_mtime,archived_at,updated_at,sort_order) VALUES
+            ('mark',?1,'folder',?2,'t',NULL,?5,'a0'), ('old',?1,'scene',?3,'t','a',?5,'page.md'),
+            ('other',?1,'folder',?4,'t',NULL,?5,'z0')`,
           params: [
             projectId,
             `${root}.mount`,
@@ -112,7 +112,13 @@ describe("browser mock typed Tree writes", () => {
     };
     const send = (extra = {}) =>
       mock.invoke("tree_node_patch", { payload: { ...request, ...extra } });
+    await mock.invoke("editor_sticky_create", {
+      payload: { projectId, id: "memo", documentKey: "tree:file:old" },
+    });
+    const stickies = (documentKey: string) =>
+      mock.invoke("editor_sticky_list", { projectId, documentKey });
     await expect(send()).rejects.toThrow("Mount not registered");
+    expect(await stickies("tree:file:old")).toMatchObject([{ id: "memo" }]);
     expect(await rows(mock, "SELECT id FROM undo_journal")).toEqual([]);
     expect(await rows(mock, "SELECT id FROM change_events")).toEqual([]);
     await mock.invoke("db_execute", {
@@ -130,6 +136,8 @@ describe("browser mock typed Tree writes", () => {
     }
     const response = await send();
     expect(await send()).toEqual(response);
+    expect(await stickies("tree:file:old")).toEqual([]);
+    expect(await stickies("tree:database:old")).toMatchObject([{ id: "memo" }]);
     expect(
       await rows(
         mock,
@@ -137,8 +145,13 @@ describe("browser mock typed Tree writes", () => {
       ),
     ).toEqual([{ id: "mark" }, { id: "old" }]);
     expect(
-      await rows(mock, "SELECT updated_at FROM tree_nodes WHERE id='old'"),
-    ).toEqual([{ updated_at: "2026-12-24T01:00:00.000000001Z" }]);
+      await rows(
+        mock,
+        "SELECT updated_at, sort_order FROM tree_nodes WHERE id='old'",
+      ),
+    ).toEqual([
+      { updated_at: "2026-12-24T01:00:00.000000001Z", sort_order: "a1" },
+    ]);
     expect(
       await rows(mock, "SELECT source_uri FROM tree_nodes WHERE id='other'"),
     ).toEqual([{ source_uri: "external-root://AB/.mount" }]);

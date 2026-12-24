@@ -124,6 +124,7 @@ export function useEditorPaneTipTap({
     const extensions = isFileBacked
       ? getFileBackedEditorExtensions()
       : getEditorExtensions({
+          scene: !isEntryMode,
           getTreeNodeId: () => {
             const key = loadedDocumentKeyRef.current;
             return key?.kind === "tree" ? key.id : undefined;
@@ -145,6 +146,7 @@ export function useEditorPaneTipTap({
     editorWritableRef,
     inputProjectionReadyRef,
     isApplyingProgrammaticProjectionUpdate,
+    isEntryMode,
     isFileBacked,
     loadedDocumentKeyRef,
     setMentionIndex,
