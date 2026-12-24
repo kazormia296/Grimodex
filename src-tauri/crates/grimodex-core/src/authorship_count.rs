@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Default, Debug, PartialEq, Clone)]
@@ -95,6 +96,80 @@ pub fn count_json_or_plain(text: &str) -> AuthorshipCounts {
     }
 }
 
+/// `count_json_or_plain` と同じ読み。ただし先頭が `{` なのに parse できない値は None（数えられない）。
+/// 読めた値（doc・平文）の結果は `count_json_or_plain` と変わらない。
+pub fn try_count_json_or_plain(text: &str) -> Option<AuthorshipCounts> {
+    try_count_with(text, count_json_or_plain)
+}
+
+/// 件数の読みの共通部分。組になっていない surrogate の escape を置き換えた文字列で JSON を読み、
+/// 読めない `{` の値は None にする。平文・HTML へ渡すのは元の文字列（置き換えは parse にだけ使う）。
+pub(crate) fn try_count_with(
+    text: &str,
+    plain: fn(&str) -> AuthorshipCounts,
+) -> Option<AuthorshipCounts> {
+    match serde_json::from_str::<Value>(&replace_lone_surrogate_escapes(text)) {
+        Ok(doc) if doc.get("type").and_then(Value::as_str) == Some("doc") => Some(count_doc(&doc)),
+        Err(_) if text.trim_start().starts_with('{') => None,
+        _ => Some(plain(text)),
+    }
+}
+
+/// JSON の文字列 escape のうち、組になっていない surrogate（`\ud800`〜`\udfff`）だけを `\ufffd` に置き換える。
+/// 6 バイトを 6 バイトで置き換えるので、UTF-16 の長さは変わらない。
+/// 組になった `\ud83d\ude00` と、`\\` で逃がした文字（`\\ud83d` など）は変えない。
+pub(crate) fn replace_lone_surrogate_escapes(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let Some(unit) = unicode_escape_at(bytes, i) else {
+            // `\\` や `\"` などの 2 バイトの escape は組で飛ばし、2 文字目の `\` を次の escape の始まりにしない。
+            i += 2;
+            continue;
+        };
+        if !(0xD800..=0xDFFF).contains(&unit) {
+            i += 6;
+            continue;
+        }
+        if (0xD800..=0xDBFF).contains(&unit)
+            && unicode_escape_at(bytes, i + 6).is_some_and(|low| (0xDC00..=0xDFFF).contains(&low))
+        {
+            i += 12;
+            continue;
+        }
+        let buf = out.get_or_insert_with(String::new);
+        buf.push_str(&text[copied..i]);
+        buf.push_str(r"\ufffd");
+        i += 6;
+        copied = i;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// `at` に `\uXXXX`（16 進 4 桁。大文字・小文字は問わない）があれば、その code unit を返す。
+fn unicode_escape_at(bytes: &[u8], at: usize) -> Option<u16> {
+    if bytes.get(at) != Some(&b'\\') || bytes.get(at + 1) != Some(&b'u') {
+        return None;
+    }
+    let digits = std::str::from_utf8(bytes.get(at + 2..at + 6)?).ok()?;
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(digits, 16).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +203,44 @@ mod tests {
                 .sum();
             assert_eq!(counts.total(), expected_total, "{name}: total");
         }
+    }
+
+    #[test]
+    fn lone_surrogate_escapes_are_replaced_only_when_unpaired() {
+        for (input, expected) in [
+            (r"\ud83d\ude00", r"\ud83d\ude00"),
+            (r"\\ud83d", r"\\ud83d"),
+            (r"\ud83d", r"\ufffd"),
+            (r"\ude00", r"\ufffd"),
+            (r"\ud83d\\ude00", r"\ufffd\\ude00"),
+            (r"\\\ud83d", r"\\\ufffd"),
+            (r"\ud83d\ud83d\ude00", r"\ufffd\ud83d\ude00"),
+            (r"\uD83D", r"\ufffd"),
+        ] {
+            let replaced = replace_lone_surrogate_escapes(input);
+            assert_eq!(replaced, expected, "{input}");
+            assert_eq!(replaced.len(), input.len(), "{input}: length");
+        }
+        assert!(matches!(
+            replace_lone_surrogate_escapes(r"\ud83d\ude00"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn try_count_separates_split_marks_and_unreadable_values() {
+        let split = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\ud83d","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m1"}}]},{"type":"text","text":"\ude00"}]}]}"#;
+        let counts = try_count_json_or_plain(split).expect("split marks are readable");
+        assert_eq!((counts.ai, counts.unmarked, counts.total()), (1, 1, 2));
+        let deep = format!(
+            r#"{{"type":"doc","x":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        for broken in [r#"{"type":"doc""#, deep.as_str()] {
+            assert_eq!(try_count_json_or_plain(broken), None, "unreadable value");
+        }
+        assert_eq!(try_count_json_or_plain("くけ").map(|c| c.unmarked), Some(2));
+        assert_eq!(try_count_json_or_plain("{}").map(|c| c.unmarked), Some(2));
     }
 }

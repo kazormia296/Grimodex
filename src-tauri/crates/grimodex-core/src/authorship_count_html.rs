@@ -1,4 +1,4 @@
-use crate::authorship_count::{count_doc, parse_doc, AuthorshipCounts};
+use crate::authorship_count::{count_doc, parse_doc, try_count_with, AuthorshipCounts};
 use std::{iter, rc::Rc};
 
 fn entity(tail: &str) -> Option<(char, usize)> {
@@ -151,6 +151,11 @@ pub fn count_json_html_or_plain(text: &str) -> AuthorshipCounts {
     }
 }
 
+/// `count_json_html_or_plain` と同じ読み。ただし先頭が `{` なのに parse できない値は None（数えられない）。
+pub fn try_count_json_html_or_plain(text: &str) -> Option<AuthorshipCounts> {
+    try_count_with(text, count_json_html_or_plain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +188,17 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn try_count_html_keeps_html_and_plain_readings() {
+        assert_eq!(
+            try_count_json_html_or_plain("<p>文</p>"),
+            Some(count_json_html_or_plain("<p>文</p>"))
+        );
+        assert_eq!(try_count_json_html_or_plain(r#"{"type":"doc""#), None);
+        let split = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\ud83d","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m1"}}]},{"type":"text","text":"\ude00"}]}]}"#;
+        let counts = try_count_json_html_or_plain(split).expect("split marks are readable");
+        assert_eq!((counts.ai, counts.unmarked), (1, 1));
     }
 }

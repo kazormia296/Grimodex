@@ -26,7 +26,7 @@ fn attribution_v2_empty_project() {
     insert_project(&conn, "p1", "Novel");
     assert_eq!(
         report(&conn, "p1", None),
-        json!({"schemaVersion":2,"basis":"authorship-mark","unit":"utf16-code-unit","scope":"project","totals":z(),"byKind":{"scene":z(),"note":z(),"codexContent":z(),"codexSummary":z(),"snippet":z()},"byScene":[],"byModel":[],"note":NOTE})
+        json!({"schemaVersion":2,"basis":"authorship-mark","unit":"utf16-code-unit","scope":"project","totals":z(),"uncountedRows":0,"byKind":{"scene":z(),"note":z(),"codexContent":z(),"codexSummary":z(),"snippet":z()},"byScene":[],"byModel":[],"note":NOTE})
     );
 }
 
@@ -282,4 +282,153 @@ fn attribution_v2_reads_inside_caller_transaction() {
     let _ = attribution_report_v2(&tx, "p1", None).unwrap();
     assert!(!tx.is_autocommit());
     tx.commit().unwrap();
+}
+
+#[test]
+fn attribution_v2_counts_split_surrogates_and_keeps_pairs_and_escapes() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    let cases = [
+        (
+            "split",
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\ud83d","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m1"}}]},{"type":"text","text":"\ude00"}]}]}"#,
+        ),
+        (
+            "pair",
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\ud83d\ude00","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m2"}}]}]}]}"#,
+        ),
+        (
+            "escaped",
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\\ud83d","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m3"}}]}]}]}"#,
+        ),
+        (
+            "escaped-then-lone",
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\\\ud83d","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m4"}}]}]}]}"#,
+        ),
+    ];
+    for (id, body) in cases {
+        insert_scene(&conn, id, "p1", id, "draft");
+        conn.execute("UPDATE tree_nodes SET content=?1 WHERE id=?2", [body, id])
+            .unwrap();
+    }
+    let expected = [
+        (
+            "split",
+            json!({"chars":2,"human":0,"ai":1,"unknown":0,"unmarked":1,"aiRatio":0.5}),
+            json!([{"model":"m1","chars":1}]),
+        ),
+        (
+            "pair",
+            json!({"chars":2,"human":0,"ai":2,"unknown":0,"unmarked":0,"aiRatio":1.0}),
+            json!([{"model":"m2","chars":2}]),
+        ),
+        (
+            "escaped",
+            json!({"chars":6,"human":0,"ai":6,"unknown":0,"unmarked":0,"aiRatio":1.0}),
+            json!([{"model":"m3","chars":6}]),
+        ),
+        (
+            "escaped-then-lone",
+            json!({"chars":2,"human":0,"ai":2,"unknown":0,"unmarked":0,"aiRatio":1.0}),
+            json!([{"model":"m4","chars":2}]),
+        ),
+    ];
+    for (id, totals, models) in expected {
+        let r = report(&conn, "p1", Some(id));
+        assert_eq!(r["totals"], totals, "{id}");
+        assert_eq!(r["byModel"], models, "{id}");
+        assert_eq!(r["uncountedRows"], 0, "{id}");
+    }
+}
+
+#[test]
+fn attribution_v2_counts_unreadable_values_apart_from_totals() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    let deep = format!(
+        r#"{{"type":"doc","x":{}{}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    for id in ["broken", "deep", "ok"] {
+        insert_scene(&conn, id, "p1", id, "draft");
+    }
+    conn.execute(
+        "UPDATE tree_nodes SET content=?1 WHERE id='broken'",
+        [r#"{"type":"doc","content":["#],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tree_nodes SET content=?1 WHERE id='deep'",
+        [deep.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tree_nodes SET content=?1 WHERE id='ok'",
+        [doc("合", "ai", Some("m1"))],
+    )
+    .unwrap();
+    insert_codex_entry(&conn, "e", "p1", "Entry", "character");
+    conn.execute(
+        "UPDATE codex_entries SET content=?1, summary=?2 WHERE id='e'",
+        [r#"{"type":"doc""#, "くけ"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO snippets (id,project_id,title,content) VALUES ('bad','p1','Bad',?1),('html','p1','Html','<p>あ</p>')",
+        [r#"{"type":"doc""#],
+    )
+    .unwrap();
+    let r = report(&conn, "p1", None);
+    assert_eq!(r["uncountedRows"], 4);
+    assert_eq!(
+        r["totals"],
+        json!({"chars":4,"human":0,"ai":1,"unknown":0,"unmarked":3,"aiRatio":0.25})
+    );
+    assert_eq!(r["byKind"]["codexContent"], z());
+    assert_eq!(r["byKind"]["codexSummary"]["chars"], 2);
+    assert_eq!(r["byKind"]["snippet"]["chars"], 1);
+    assert_eq!(r["byModel"], json!([{"model":"m1","chars":1}]));
+    assert_eq!(
+        r["byScene"],
+        json!([{"sceneId":"ok","sceneTitle":"ok","human":0,"ai":1,"unknown":0,"unmarked":0,"total":1}])
+    );
+    let broken = report(&conn, "p1", Some("broken"));
+    assert_eq!(broken["uncountedRows"], 1);
+    assert_eq!(broken["totals"], z());
+}
+
+#[test]
+fn attribution_v2_scene_scope_excludes_codex_and_snippets() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    insert_scene(&conn, "s1", "p1", "S1", "draft");
+    conn.execute(
+        "UPDATE tree_nodes SET content=?1 WHERE id='s1'",
+        [doc("あ", "ai", Some("scene-model"))],
+    )
+    .unwrap();
+    insert_codex_entry(&conn, "e", "p1", "Entry", "character");
+    conn.execute(
+        "UPDATE codex_entries SET content=?1, summary=?2 WHERE id='e'",
+        [
+            doc("い", "ai", Some("codex-model")),
+            doc("う", "ai", Some("summary-model")),
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO snippets (id,project_id,title,content) VALUES ('sn','p1','Snippet','<p><span data-authorship=\"ai\" model=\"snippet-model\">え</span></p>')",
+        [],
+    )
+    .unwrap();
+    let scene = report(&conn, "p1", Some("s1"));
+    assert_eq!(
+        scene["totals"],
+        json!({"chars":1,"human":0,"ai":1,"unknown":0,"unmarked":0,"aiRatio":1.0})
+    );
+    assert_eq!(scene["byModel"], json!([{"model":"scene-model","chars":1}]));
+    assert!(!scene.to_string().contains("codex-model"));
+    assert!(!scene.to_string().contains("snippet-model"));
+    assert_eq!(report(&conn, "p1", None)["totals"]["chars"], 4);
 }

@@ -2,8 +2,8 @@
 
 use super::{codex_visible_without_scene_for, NODE_AI_VISIBLE};
 use anyhow::Result;
-use grimodex_core::authorship_count::{count_json_or_plain, AuthorshipCounts};
-use grimodex_core::authorship_count_html::count_json_html_or_plain;
+use grimodex_core::authorship_count::{try_count_json_or_plain, AuthorshipCounts};
+use grimodex_core::authorship_count_html::try_count_json_html_or_plain;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -18,6 +18,8 @@ pub(crate) struct AttributionReportV2 {
     unit: &'static str,
     scope: &'static str,
     totals: TotalsV2,
+    /// 読めない値（先頭が `{` なのに parse できない本文・概要・断片）の数。件数・内訳には入れない。
+    uncounted_rows: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     by_kind: Option<ByKindV2>,
     by_scene: Vec<SceneRowV2>,
@@ -80,10 +82,26 @@ impl TotalsV2 {
     }
 }
 
-fn body_counts(value: Option<String>) -> AuthorshipCounts {
-    value
-        .filter(|text| text != "{}")
-        .map_or_else(AuthorshipCounts::default, |text| count_json_or_plain(&text))
+/// 本文の件数。`{}` は空の本文として数える。読めない値は None（数えない）。
+fn body_counts(value: Option<String>) -> Option<AuthorshipCounts> {
+    match value.filter(|text| text != "{}") {
+        Some(text) => try_count_json_or_plain(&text),
+        None => Some(AuthorshipCounts::default()),
+    }
+}
+
+/// 読めた値の件数を、種類ごとの合計・全体・モデル別へ足す。
+fn add_counts(
+    kind: &mut TotalsV2,
+    totals: &mut TotalsV2,
+    models: &mut BTreeMap<String, u64>,
+    counts: &AuthorshipCounts,
+) {
+    kind.add(counts);
+    totals.add(counts);
+    for (model, chars) in &counts.ai_by_model {
+        *models.entry(model.clone()).or_default() += *chars;
+    }
 }
 
 pub(crate) fn attribution_report_v2(
@@ -106,6 +124,7 @@ pub(crate) fn attribution_report_v2(
     let mut by_scene = Vec::new();
     let mut totals = TotalsV2::default();
     let mut models = BTreeMap::<String, u64>::new();
+    let mut uncounted_rows = 0_u64;
 
     let node_sql = format!(
         "SELECT tn.id, tn.title, tn.node_type, tn.content FROM tree_nodes tn
@@ -124,7 +143,10 @@ pub(crate) fn attribution_report_v2(
     })?;
     for row in rows {
         let (id, title, kind, content) = row?;
-        let counts = body_counts(content);
+        let Some(counts) = body_counts(content) else {
+            uncounted_rows += 1;
+            continue;
+        };
         if scene_id.is_none() {
             let kind_total = if kind == "scene" {
                 &mut by_kind.scene
@@ -161,18 +183,24 @@ pub(crate) fn attribution_report_v2(
             ))
         })? {
             let (summary, content) = row?;
-            let content_counts = body_counts(content);
-            by_kind.codex_content.add(&content_counts);
-            totals.add(&content_counts);
-            for (model, chars) in content_counts.ai_by_model {
-                *models.entry(model).or_default() += chars;
+            match body_counts(content) {
+                Some(counts) => add_counts(
+                    &mut by_kind.codex_content,
+                    &mut totals,
+                    &mut models,
+                    &counts,
+                ),
+                None => uncounted_rows += 1,
             }
             if let Some(text) = summary {
-                let counts = count_json_or_plain(&text);
-                by_kind.codex_summary.add(&counts);
-                totals.add(&counts);
-                for (model, chars) in counts.ai_by_model {
-                    *models.entry(model).or_default() += chars;
+                match try_count_json_or_plain(&text) {
+                    Some(counts) => add_counts(
+                        &mut by_kind.codex_summary,
+                        &mut totals,
+                        &mut models,
+                        &counts,
+                    ),
+                    None => uncounted_rows += 1,
                 }
             }
         }
@@ -185,18 +213,24 @@ pub(crate) fn attribution_report_v2(
             ))
         })? {
             let (content, summary) = row?;
-            let content_counts = body_counts(content);
-            by_kind.codex_content.add(&content_counts);
-            totals.add(&content_counts);
-            for (model, chars) in content_counts.ai_by_model {
-                *models.entry(model).or_default() += chars;
+            match body_counts(content) {
+                Some(counts) => add_counts(
+                    &mut by_kind.codex_content,
+                    &mut totals,
+                    &mut models,
+                    &counts,
+                ),
+                None => uncounted_rows += 1,
             }
             if let Some(text) = summary {
-                let counts = count_json_or_plain(&text);
-                by_kind.codex_summary.add(&counts);
-                totals.add(&counts);
-                for (model, chars) in counts.ai_by_model {
-                    *models.entry(model).or_default() += chars;
+                match try_count_json_or_plain(&text) {
+                    Some(counts) => add_counts(
+                        &mut by_kind.codex_summary,
+                        &mut totals,
+                        &mut models,
+                        &counts,
+                    ),
+                    None => uncounted_rows += 1,
                 }
             }
         }
@@ -204,14 +238,15 @@ pub(crate) fn attribution_report_v2(
         for row in stmt.query_map([project_id], |row| row.get::<_, Option<String>>(0))? {
             if let Some(text) = row? {
                 let counts = if text == "{}" {
-                    AuthorshipCounts::default()
+                    Some(AuthorshipCounts::default())
                 } else {
-                    count_json_html_or_plain(&text)
+                    try_count_json_html_or_plain(&text)
                 };
-                by_kind.snippet.add(&counts);
-                totals.add(&counts);
-                for (model, chars) in counts.ai_by_model {
-                    *models.entry(model).or_default() += chars;
+                match counts {
+                    Some(counts) => {
+                        add_counts(&mut by_kind.snippet, &mut totals, &mut models, &counts)
+                    }
+                    None => uncounted_rows += 1,
                 }
             }
         }
@@ -232,6 +267,7 @@ pub(crate) fn attribution_report_v2(
             "project"
         },
         totals,
+        uncounted_rows,
         by_kind: scene_id.is_none().then_some(by_kind),
         by_scene,
         by_model,
