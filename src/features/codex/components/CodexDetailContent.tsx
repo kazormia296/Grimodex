@@ -1729,7 +1729,7 @@ export function CodexDetailContent({
     icon,
   };
 
-  // 選び直す時点の欄の値を、一覧の行と同じ表示形式で照合する。
+  // 選び直す時点の欄の値を、一覧の行と同じ形にして照合する（概要は出典の印まで比べる）。
   useImperativeHandle(
     matchesDetail,
     () => (row: CodexEntry) =>
@@ -1746,7 +1746,7 @@ export function CodexDetailContent({
         },
         {
           ...row,
-          summary: summaryDisplay(row.summary),
+          summary: summaryDraftFromStored(row.summary),
           content: row.content === "{}" ? "" : row.content,
           notes: row.notes === "{}" ? "" : (row.notes ?? ""),
           readings: row.readings ?? "{}",

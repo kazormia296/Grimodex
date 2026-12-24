@@ -31,7 +31,8 @@ import {
   getCurrentWorkspaceIdentity,
   setCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
-import { flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useTabStore } from "@/features/editor/tabStore";
@@ -617,6 +618,50 @@ it("中央で本文を開いている間の選び直しは選択時の版を保�
   } finally {
     act(() => claim.release());
   }
+});
+
+it("概要のある項目を版の違う行で選び直すと、その版で削除を照合する", async () => {
+  await selectCurrent();
+  row = entryRow("外の名前", 5);
+  await act(() => useCodexStore.getState().loadEntries());
+  await userEvent.click(await card());
+  expect(useCodexStore.getState().selectedActionBase?.version).toBe(5);
+  await userEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: 5 }),
+  });
+  expect(exists).toBe(false);
+});
+
+it("打った概要がある間の選び直しは、下書きと選択時の版を保つ", async ({
+  onTestFinished,
+}) => {
+  // 保存できなかった下書きは詳細欄が預かるので、次の試験へ持ち越さない。
+  onTestFinished(() => {
+    discardDetachedDrafts(`codex:${ENTRY_ID}:summary`);
+    discardAllAutoSaves();
+  });
+  await selectCurrent();
+  replaceSummary(screen.getByTestId("codex-detail-summary"), "打った概要");
+  row = entryRow("外の名前", 5);
+  await act(() => useCodexStore.getState().loadEntries());
+  await userEvent.click(await card());
+  expect(useCodexStore.getState().selectedActionBase?.version).toBe(4);
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "打った概要",
+  );
+  await act(() => flushAllAutoSaves().catch(() => {}));
+  expect(writes()).toMatchObject([
+    { baseVersion: 4, summary: summaryDocFromPlain("打った概要") },
+  ]);
+  expect(toast.error).toHaveBeenCalledWith(
+    i18next.t("codex.store.editConflict"),
+  );
+  expect(row.summary).toBe("主人公");
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "打った概要",
+  );
 });
 
 it("選び直した未確認の項目を一覧と照合行で再確認する", async () => {
