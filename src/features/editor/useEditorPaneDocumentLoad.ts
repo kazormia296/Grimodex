@@ -86,7 +86,7 @@ import {
   useFocusedContentEditorStore,
 } from "@/store/focusedContentEditorStore";
 import { hasPendingNir1EvidenceNavigation } from "@/features/related-scenes/nir1EvidenceNavigation";
-import { hasFocusedOtherInput } from "./useRequestedEditorFocus";
+import { revealJumpTarget } from "./revealJumpTarget";
 import { handlePreSwitchFlushFailure } from "@/features/editor/document/editorSwitchPolicy";
 import type { RefObject } from "react";
 import type { EditorInstanceId } from "./document/documentKey";
@@ -870,14 +870,13 @@ export function useEditorPaneDocumentLoad({
             if (!ed) return;
             const docSize = ed.state.doc.content.size;
             if (fJump.toPos > docSize) {
-              ed.chain().scrollIntoView().run();
-              if (!hasFocusedOtherInput()) ed.view.focus();
+              revealJumpTarget(ed);
               return;
             }
             const from = Math.min(fJump.fromPos, Math.max(0, docSize - 1));
             const to = Math.min(fJump.toPos, Math.max(0, docSize - 1));
-            ed.chain().setTextSelection({ from, to }).scrollIntoView().run();
-            if (!hasFocusedOtherInput()) ed.view.focus();
+            ed.chain().setTextSelection({ from, to }).run();
+            revealJumpTarget(ed);
           });
         } else if (sJump && !cancelled) {
           requestAnimationFrame(() => {
@@ -886,14 +885,14 @@ export function useEditorPaneDocumentLoad({
             if (!ed) return;
             const range = findChunkInDoc(ed.state.doc, sJump.chunkText);
             if (!range) {
-              if (!hasFocusedOtherInput()) ed.view.focus();
+              revealJumpTarget(ed);
               return;
             }
             const docSize = ed.state.doc.content.size;
             const from = Math.min(range.from, Math.max(0, docSize - 1));
             const to = Math.min(range.to, Math.max(0, docSize - 1));
-            ed.chain().setTextSelection({ from, to }).scrollIntoView().run();
-            if (!hasFocusedOtherInput()) ed.view.focus();
+            ed.chain().setTextSelection({ from, to }).run();
+            revealJumpTarget(ed);
           });
         } else if (!cancelled) {
           // 要求は読み込み後に useRequestedEditorFocus が受け取る。

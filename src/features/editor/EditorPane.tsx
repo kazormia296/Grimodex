@@ -104,10 +104,8 @@ import { isInlineAiPeerLocked } from "@/features/editor/inlineAi/inlineAiPeerGua
 import type { InlineAiCommand } from "@/features/editor/inlineAi/inlineAiTypes";
 import { resolvePhoneEditorGroup } from "@/features/editor/phoneEditorGroup";
 import { useTabStore } from "@/features/editor/tabStore";
-import {
-  hasFocusedOtherInput,
-  useRequestedEditorFocus,
-} from "@/features/editor/useRequestedEditorFocus";
+import { useRequestedEditorFocus } from "@/features/editor/useRequestedEditorFocus";
+import { revealJumpTarget } from "./revealJumpTarget";
 import { createSplitLineage } from "./document/splitLineage";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -951,16 +949,14 @@ export function EditorPane({
       pendingCursorRestoreRef.current = null;
       const docSize = editor.state.doc.content.size;
       if (consumed.toPos > docSize) {
-        editor.chain().scrollIntoView().run();
-        if (!hasFocusedOtherInput()) editor.view.focus();
+        revealJumpTarget(editor);
         return;
       }
       editor
         .chain()
         .setTextSelection({ from: consumed.fromPos, to: consumed.toPos })
-        .scrollIntoView()
         .run();
-      if (!hasFocusedOtherInput()) editor.view.focus();
+      revealJumpTarget(editor);
     };
     consumePendingJump();
     const unsubscribe = useForeshadowNavStore.subscribe((state, prev) => {
@@ -979,14 +975,14 @@ export function EditorPane({
       pendingCursorRestoreRef.current = null;
       const range = findChunkInDoc(editor.state.doc, consumed.chunkText);
       if (!range) {
-        if (!hasFocusedOtherInput()) editor.view.focus();
+        revealJumpTarget(editor);
         return;
       }
       const docSize = editor.state.doc.content.size;
       const from = Math.min(range.from, Math.max(0, docSize - 1));
       const to = Math.min(range.to, Math.max(0, docSize - 1));
-      editor.chain().setTextSelection({ from, to }).scrollIntoView().run();
-      if (!hasFocusedOtherInput()) editor.view.focus();
+      editor.chain().setTextSelection({ from, to }).run();
+      revealJumpTarget(editor);
     },
     [editor],
   );

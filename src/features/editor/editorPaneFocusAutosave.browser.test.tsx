@@ -667,6 +667,42 @@ describe("場面を開いた時の焦点の受け渡し", () => {
     expect(editor.state.doc.textContent).toBe("Xstart");
   });
 
+  it.each(["input", "button"])(
+    "%s に焦点がある時のジャンプは、長い本文のジャンプ先まで画面を動かす",
+    async (tag) => {
+      const { editor, pm } = await mountPane();
+      act(() => {
+        editor.commands.setContent("<p>line</p>".repeat(300));
+        editor.commands.setTextSelection(1);
+      });
+      for (let el: Element | null = pm; el; el = el.parentElement) {
+        el.scrollTop = 0;
+      }
+      window.scrollTo(0, 0);
+      expect(
+        editor.view.coordsAtPos(editor.state.doc.content.size - 3).top,
+      ).toBeGreaterThan(window.innerHeight);
+      const other = document.body.appendChild(document.createElement(tag));
+      try {
+        other.focus({ preventScroll: true });
+        const pos = editor.state.doc.content.size - 3;
+        useForeshadowNavStore.getState().requestJump({
+          sceneId: SCENE_ID,
+          fromPos: pos,
+          toPos: pos,
+        });
+        await waitFor(() => {
+          const { top } = editor.view.coordsAtPos(pos);
+          expect(top).toBeGreaterThanOrEqual(0);
+          expect(top).toBeLessThan(window.innerHeight);
+        });
+        expect(document.activeElement).toBe(tag === "input" ? other : pm);
+      } finally {
+        other.remove();
+      }
+    },
+  );
+
   it("読み込み中にチャットへ移ったジャンプは、位置だけ移して焦点を奪わない", async () => {
     const other = { ...SCENE, id: "scene-jump-target" };
     const scenes = [SCENE, other];
