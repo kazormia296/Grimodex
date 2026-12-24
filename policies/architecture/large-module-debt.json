@@ -17,13 +17,13 @@
       "maxLines": 593
     },
     "src/features/editor/EditorPane.tsx": {
-      "maxLines": 1872
+      "maxLines": 1867
     },
     "src/features/project/projectStore.ts": {
       "maxLines": 921
     },
     "src/features/workspace/store.ts": {
-      "maxLines": 249
+      "maxLines": 207
     }
   }
 }

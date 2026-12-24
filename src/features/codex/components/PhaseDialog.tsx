@@ -6,6 +6,8 @@ import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { SceneSelector } from "./SceneSelector";
+import type { PhaseEditState } from "../context/resolveApplicablePhases";
+import { PhaseCopyNotice } from "./PhaseCopyNotice";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { useTreeStore } from "@/features/tree/treeStore";
 
@@ -26,11 +28,11 @@ interface PhaseDialogProps {
   entryId: string;
   phase?: CodexEntryPhase | null;
   onClose: () => void;
-  /** Resolve the inherited Content at the anchor selected for a new Phase. */
+  /** 選んだ起点の本文と出所。 */
   resolveCurrentContent?: (
     anchorNodeId: string,
     targetPhaseId?: string,
-  ) => string;
+  ) => Pick<PhaseEditState, "content" | "contentSource">;
   /**
    * Existing detail overrides already attached to this Phase (spec §18).
    * Allows saving a Detail-only Phase that has no summary/content/AI override.
@@ -111,6 +113,25 @@ export function PhaseDialog({
     summaryDraft?.value.text ?? summaryPlainOrNull(storedSummary) ?? "";
   const [contentDraft, changeContent] = useDraft<boolean, string | null>();
   const contentEnabled = contentDraft?.value ?? storedContent !== null;
+  const [contentChoice, setContentChoice] = useState<
+    "empty" | { sourceId: string; content: string } | null
+  >(null);
+  const toggleContent = (enabled: boolean) => {
+    setContentChoice(null);
+    changeContent(enabled, storedContent);
+  };
+  const seed =
+    phase && anchorNodeId && contentEnabled && storedContent === null
+      ? resolveCurrentContent?.(anchorNodeId, phase.id)
+      : null;
+  const source = seed?.contentSource;
+  const choosing =
+    seed &&
+    source?.contextModeOverride === "hidden" &&
+    source.id !== phase?.id &&
+    contentChoice !== "empty" &&
+    (contentChoice?.sourceId !== source.id ||
+      contentChoice.content !== seed.content);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -119,7 +140,9 @@ export function PhaseDialog({
     contentEnabled ||
     aiExposureValue !== "" ||
     existingDetailOverrideCount > 0;
-  const canSubmit = Boolean(label.trim() && anchorNodeId && hasOverride);
+  const canSubmit = Boolean(
+    label.trim() && anchorNodeId && hasOverride && !choosing,
+  );
 
   const handleSubmit = async () => {
     if (!canSubmit || !anchorNodeId) return;
@@ -132,8 +155,6 @@ export function PhaseDialog({
       };
       const summaryOverride = () =>
         summaryEnabled ? summaryValue.trim() : null;
-      const seedContent = () =>
-        resolveCurrentContent?.(anchorNodeId, phase?.id) ?? null;
       if (isEditing) {
         const list = usePhaseStore.getState().phasesByEntry[phase.entryId];
         // 一覧にあるのに行が無ければ削除されている。開いた時の写しで比べて書かない。
@@ -179,9 +200,11 @@ export function PhaseDialog({
           }
         }
         // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
-        take("contentOverride", contentDraft, () =>
-          contentEnabled ? (row.contentOverride ?? seedContent()) : null,
-        );
+        take("contentOverride", contentDraft, () => {
+          if (!contentEnabled) return null;
+          if (row.contentOverride !== null) return row.contentOverride;
+          return contentChoice === "empty" ? "{}" : (seed?.content ?? null);
+        });
         if (overwrites) {
           toast.error(t("phase.editConflict"));
           return;
@@ -198,7 +221,9 @@ export function PhaseDialog({
           entryId,
           ...data,
           summaryOverride: summaryOverride(),
-          contentOverride: contentEnabled ? seedContent() : null,
+          contentOverride: contentEnabled
+            ? (resolveCurrentContent?.(anchorNodeId, undefined).content ?? null)
+            : null,
         });
       }
       onClose();
@@ -210,7 +235,7 @@ export function PhaseDialog({
   return (
     <AnimatedOverlay
       open
-      onClose={onClose}
+      onClose={choosing ? () => toggleContent(false) : onClose}
       className="w-[420px] rounded-lg border border-border bg-background shadow-xl"
       backdropClassName="bg-black/40"
     >
@@ -346,15 +371,25 @@ export function PhaseDialog({
                   <input
                     type="checkbox"
                     checked={contentEnabled}
-                    onChange={(e) =>
-                      changeContent(e.target.checked, storedContent)
-                    }
+                    onChange={(e) => toggleContent(e.target.checked)}
                     className="h-3.5 w-3.5 rounded accent-primary"
                   />
                   <span className="text-xs font-medium">
                     {t("phase.content")}
                   </span>
                 </label>
+                {choosing && (
+                  <PhaseCopyNotice
+                    onChoose={(choice) => {
+                      if (choice === "cancel") return toggleContent(false);
+                      setContentChoice(
+                        choice === "empty"
+                          ? "empty"
+                          : { sourceId: source.id, content: seed.content },
+                      );
+                    }}
+                  />
+                )}
                 {contentEnabled && (
                   <p className="mt-1.5 rounded-md bg-muted/50 px-2 py-1.5 text-xs text-muted-foreground">
                     {t("phase.contentNote")}
