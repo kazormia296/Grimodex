@@ -342,6 +342,11 @@ impl<'p> RegistrationProjectReads<'p> {
         Ok(self.epoch.get_or_init(|| read))
     }
 
+    #[cfg(feature = "nir1-c-query-test-seam")]
+    pub(crate) fn loaded_scope(&self) -> Option<&LiveProjectScopeRead> {
+        self.scope.get()
+    }
+
     /// The live Scope authority and the validated Scene bindings.
     pub(super) fn scope(&self, conn: &Connection) -> Result<&LiveProjectScopeRead> {
         if let Some(scope) = self.scope.get() {

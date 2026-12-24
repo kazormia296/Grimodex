@@ -50,3 +50,530 @@ fn registered_reads_round_trip_the_authority_and_bindings() -> Result<()> {
     assert_eq!(decoded.scene_bindings, expected.scene_bindings);
     Ok(())
 }
+
+#[cfg(feature = "nir1-c-query-test-seam")]
+mod worker {
+    use super::*;
+    use crate::narrative_extraction::{
+        nir1_entity_relation_index::with_unshared_project_reads,
+        project_scope_authority::registered_scope::{with_copy_fault, COPY_ATTEMPTS},
+    };
+
+    const SEED: &str = "nir1-alice";
+    const FALLBACK: [&str; 5] = ["arena", "mappings", "bindings", "shared", "overflow"];
+
+    fn copy_of(reader: &Nir1GraphReader) -> Option<&RegisteredScope> {
+        reader.registration.as_ref()?.scope_copy.as_ref()
+    }
+
+    fn assert_unregistered(reader: &Nir1GraphReader) {
+        assert!(reader.pending_registration.is_none());
+        assert!(reader.registration.is_none());
+        assert!(copy_of(reader).is_none());
+    }
+
+    fn reopen(f: &Fixture) -> Result<()> {
+        f.authority.db().with_conn(|conn| {
+            conn.execute_batch("PRAGMA query_only=OFF")?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn registered_reads_copy_matches_the_same_connection() -> Result<()> {
+        let f = Fixture::new()?;
+        let reader = f.worker_reader()?;
+        let decoded = copy_of(&reader).unwrap().decode()?;
+        let original = f.authority.with_read_transaction(|conn| {
+            load_live_project_scope_authority_with_scene_bindings(
+                conn,
+                PROJECT,
+                &format!("project:scope-authority:{PROJECT}"),
+            )
+        })?;
+        assert!(!original.authority.mappings.is_empty());
+        assert!(!original.scene_bindings.is_empty());
+        assert_eq!(decoded.authority, original.authority);
+        assert_eq!(decoded.scene_bindings, original.scene_bindings);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_owned_connection_does_not_copy() -> Result<()> {
+        let f = Fixture::new()?;
+        COPY_ATTEMPTS.set(0);
+        let reader = f.registered_reader()?;
+        assert!(copy_of(&reader).is_none());
+        assert_eq!(COPY_ATTEMPTS.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_without_a_memo_still_register() -> Result<()> {
+        let f = Fixture::new()?;
+        COPY_ATTEMPTS.set(0);
+        let reader = with_unshared_project_reads(|| f.worker_reader())?;
+        assert!(copy_of(&reader).is_none());
+        assert_eq!(COPY_ATTEMPTS.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_an_unread_memo_stays_empty() -> Result<()> {
+        let f = Fixture::new()?;
+        f.authority.with_conn(|conn| {
+            conn.execute("DELETE FROM narrative_proposal_decisions", [])?;
+            Ok(())
+        })?;
+        f.republish_graph_index()?;
+        COPY_ATTEMPTS.set(0);
+        let (reader, reads) = project_read_probe::recording(|| f.worker_reader());
+        assert!(copy_of(&reader?).is_none());
+        assert!(!reads.contains_key(&project_read_probe::Read::AuthorityTree));
+        assert_eq!(COPY_ATTEMPTS.get(), 0);
+        Ok(())
+    }
+
+    fn check_rejection(f: &Fixture, expected: Nir1GraphRegistrationStage) -> Result<()> {
+        use crate::narrative_extraction::nir1_entity_relation_index::is_complete_registered_with_control;
+        // The diagnostic stage advances to PostflightIdentity even on Ok(false).
+        f.authority.with_conn_mut(|conn| {
+            let complete = is_complete_registered_with_control(
+                conn,
+                PROJECT,
+                INDEX_KEY,
+                &mut RegistrationOwner,
+            )?;
+            assert_eq!(
+                complete,
+                expected != Nir1GraphRegistrationStage::SemanticIndex
+            );
+            if complete {
+                assert_eq!(
+                    candidates::verify_complete_source_index(
+                        conn,
+                        PROJECT,
+                        &mut RegistrationOwner
+                    )?,
+                    expected != Nir1GraphRegistrationStage::SourceIndex
+                );
+            }
+            Ok(())
+        })?;
+        let mut reader = f.open_worker_reader()?;
+        let mut stage = Nir1GraphRegistrationStage::Maintenance;
+        COPY_ATTEMPTS.set(0);
+        let result = reader.register_with_worker_maintenance_diagnostic(
+            PROJECT,
+            &mut stage,
+            |op| {
+                op();
+                true
+            },
+            || false,
+        );
+        assert_eq!(COPY_ATTEMPTS.get(), 1);
+        assert_eq!(stage, Nir1GraphRegistrationStage::PostflightIdentity);
+        if expected == Nir1GraphRegistrationStage::PostflightIdentity {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("SCRATCH_SEAL_FAILED"));
+        } else {
+            assert!(!result?);
+        }
+        assert_unregistered(&reader);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_drop_the_copy_on_an_incomplete_registration() -> Result<()> {
+        let f = novel_fixture(5, 1, ReviewMode::Scene)?.fixture;
+        f.authority.with_conn(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "DELETE FROM narrative_proposal_decisions WHERE revision_id=(
+                    SELECT revision_id FROM narrative_proposal_decisions LIMIT 1)",
+                    [],
+                )?,
+                1
+            );
+            Ok(())
+        })?;
+        check_rejection(&f, Nir1GraphRegistrationStage::SemanticIndex)
+    }
+
+    #[test]
+    fn registered_reads_drop_the_copy_on_a_source_index_refusal() -> Result<()> {
+        let f = novel_fixture(5, 1, ReviewMode::Scene)?.fixture;
+        f.authority.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO narrative_dependency_edges
+                    (id,project_id,consumer_kind,consumer_key,source_object_identity,read_set_json,created_at)
+                 VALUES ('extra',?1,'proposal-revision',?2,'codex:unlisted','[]','2026-09-22T00:00:00Z')",
+                params![PROJECT, f.revision],
+            )?;
+            Ok(())
+        })?;
+        // Publish the remaining qualified revisions, not the changed revision.
+        f.republish_graph_index()?;
+        check_rejection(&f, Nir1GraphRegistrationStage::SourceIndex)
+    }
+
+    #[test]
+    fn registered_reads_drop_the_copy_on_a_failed_seal() -> Result<()> {
+        check_rejection(
+            &Fixture::new()?,
+            Nir1GraphRegistrationStage::PostflightIdentity,
+        )
+    }
+
+    fn answer(
+        f: &Fixture,
+        request: &Nir1GraphRequest,
+        fault: &'static str,
+    ) -> Result<Nir1GraphResponse> {
+        reopen(f)?;
+        let mut reader = with_copy_fault(fault, || f.worker_reader())?;
+        assert_eq!(copy_of(&reader).is_some(), fault.is_empty(), "{fault}");
+        reader.query_for_worker_with_maintenance_deadline(request, DEADLINE)
+    }
+
+    fn compare_answers(f: &Fixture, request: &Nir1GraphRequest) -> Result<Nir1GraphResponse> {
+        let copied = answer(f, request, "")?;
+        let expected = serde_json::to_value(&copied)?;
+        assert_eq!(
+            serde_json::to_value(answer(f, request, "arena")?)?,
+            expected
+        );
+        let old = with_unshared_reads(|| answer(f, request, "arena"))?;
+        assert_eq!(serde_json::to_value(old)?, expected);
+        Ok(copied)
+    }
+
+    #[test]
+    fn registered_reads_allocation_and_overflow_fall_back_to_the_same_graph() -> Result<()> {
+        let f = Fixture::new()?;
+        let request = graph_request(SEED);
+        let expected = compare_answers(&f, &request)?;
+        assert_eq!(expected.status, "available");
+        assert_eq!(expected.graph.as_ref().unwrap().nodes.len(), 2);
+        for fault in &FALLBACK[1..] {
+            let actual = answer(&f, &request, fault)?;
+            assert_eq!(
+                serde_json::to_value(actual)?,
+                serde_json::to_value(&expected)?,
+                "{fault}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_identity_and_serde_fail_registration() -> Result<()> {
+        for fault in ["identity", "serde"] {
+            let f = Fixture::new()?;
+            let mut reader = f.open_worker_reader()?;
+            let error = with_copy_fault(fault, || {
+                reader.register_with_worker_maintenance(PROJECT, || true)
+            })
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains(&format!("NIR1_GRAPH_SCOPE_COPY_{}", fault.to_uppercase())));
+            assert!(!error.to_string().contains(PROJECT));
+            assert_unregistered(&reader);
+        }
+        Ok(())
+    }
+
+    fn drift(sql: &str) -> Result<()> {
+        let f = Fixture::new()?;
+        let mut reader = f.worker_reader()?;
+        assert!(copy_of(&reader).is_some());
+        let other = Connection::open(f.authority.path().join("grimodex.db"))?;
+        let before = ReadIdentity::read_unpinned(&other)?;
+        other.execute_batch(sql)?;
+        assert_ne!(ReadIdentity::read_unpinned(&other)?, before);
+        assert_drift(&mut reader)
+    }
+
+    fn assert_drift(reader: &mut Nir1GraphReader) -> Result<()> {
+        let response =
+            reader.query_for_worker_with_maintenance_deadline(&graph_request(SEED), DEADLINE)?;
+        assert_unavailable(&response, "registration-drift");
+        assert_unregistered(reader);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_drift_projects() -> Result<()> {
+        drift("UPDATE projects SET title='changed' WHERE id='default-project'")
+    }
+
+    #[test]
+    fn registered_reads_drift_tree_nodes() -> Result<()> {
+        drift("UPDATE tree_nodes SET sort_order='a3' WHERE id='a3-source'")
+    }
+
+    #[test]
+    fn registered_reads_drift_scene_bindings() -> Result<()> {
+        drift("UPDATE narrative_scene_scope_bindings SET version=version+1 WHERE scene_id='a3-source'")
+    }
+
+    #[test]
+    fn registered_reads_drift_registries() -> Result<()> {
+        drift("UPDATE narrative_scope_registries SET version=version+1 WHERE project_id='default-project'")
+    }
+
+    #[test]
+    fn registered_reads_drift_codex_entries() -> Result<()> {
+        drift("UPDATE codex_entries SET summary='changed' WHERE id='nir1-alice'")
+    }
+
+    #[test]
+    fn registered_reads_drift_semantic_epochs() -> Result<()> {
+        drift("UPDATE narrative_semantic_epochs SET created_at='2026-10-15T01:00:00Z'")
+    }
+
+    #[test]
+    fn registered_reads_drift_schema() -> Result<()> {
+        drift("CREATE TABLE added_after_registration(id TEXT)")
+    }
+
+    #[test]
+    fn registered_reads_drift_lineage() -> Result<()> {
+        drift("UPDATE grimodex_db_lineage SET id='0123456789abcdef0123456789abcdef'")
+    }
+
+    #[test]
+    fn registered_reads_discard_a_result_after_an_in_snapshot_commit() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let f = Fixture::new()?;
+        let mut reader = f.worker_reader()?;
+        assert!(copy_of(&reader).is_some());
+        let path = f.authority.path().join("grimodex.db");
+        let committed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&committed);
+        f.authority.with_conn_mut(|conn| {
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "narrative_dependency_edges",
+                        ..
+                    }
+                ) && !done.load(Ordering::SeqCst)
+                {
+                    let result = Connection::open(&path).and_then(|other| {
+                        other.busy_timeout(Duration::ZERO)?;
+                        other.execute(
+                            "UPDATE projects SET title='snapshot' WHERE id='default-project'",
+                            [],
+                        )
+                    });
+                    done.store(matches!(result, Ok(1)), Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })?;
+        let response =
+            reader.query_for_worker_with_maintenance_deadline(&graph_request(SEED), DEADLINE)?;
+        assert!(
+            committed.load(Ordering::SeqCst),
+            "external commit must have succeeded"
+        );
+        assert_unavailable(&response, "registration-drift");
+        assert_unregistered(&reader);
+        Ok(())
+    }
+
+    fn check_disclosure(f: &Fixture, scene: &str, reason: Option<&str>) -> Result<()> {
+        let request = request_for(SEED, scene);
+        let outcome = f.authority.with_read_transaction(|conn| {
+            evaluate_nir1_entity_relation_disclosure_for_graph(
+                conn,
+                PROJECT,
+                &f.revision,
+                scene,
+                None,
+            )
+        })?;
+        match outcome {
+            Nir1EntityRelationDisclosureRead::Eligible(_) => assert_eq!(reason, None),
+            Nir1EntityRelationDisclosureRead::Unavailable { reason: actual } => {
+                assert_eq!(Some(actual.as_str()), reason)
+            }
+        }
+        let answer = compare_answers(f, &request)?;
+        assert_eq!(answer.status, "available");
+        let graph = answer.graph.unwrap();
+        assert_eq!(
+            (graph.nodes.len(), graph.edges.len()),
+            if reason.is_some() { (0, 0) } else { (2, 1) }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_admit_only_anchors_strictly_before() -> Result<()> {
+        let f = Fixture::new()?;
+        f.authority.with_read_transaction(|conn| {
+            let read = load_live_project_scope_authority_with_scene_bindings(
+                conn,
+                PROJECT,
+                &format!("project:scope-authority:{PROJECT}"),
+            )?;
+            let rank = |scene: &str| {
+                read.authority
+                    .mappings
+                    .iter()
+                    .find(|m| m.scene_ref == scene)
+                    .unwrap()
+                    .reading_rank
+            };
+            assert_eq!(rank("scene:a3-source") + 1, rank("scene:nir1"));
+            Ok(())
+        })?;
+        check_disclosure(&f, "nir1", None)?;
+        check_disclosure(&f, "a3-source", Some("a3-reading-before-query-violation"))
+    }
+
+    fn different_holder() -> Result<Fixture> {
+        let mut f = Fixture::new()?;
+        let db = f.authority.db();
+        let b = db
+            .with_read_transaction(|conn| read_narrative_scene_scope(conn, PROJECT, "a3-source"))?
+            .binding;
+        update_narrative_scene_scope(
+            db,
+            NarrativeSceneScopeUpdatePayload {
+                project_id: PROJECT.into(),
+                scene_id: "a3-source".into(),
+                request_id: "holder-request".into(),
+                session_id: "holder-session".into(),
+                event_uid: "holder-event".into(),
+                base_version: b.version,
+                updated_at: "2026-09-17T00:00:06.000Z".into(),
+                scope: NarrativeSceneScopeUpdateV1 {
+                    schema_version: b.schema_version,
+                    compatibility_marker: b.compatibility_marker,
+                    query_identity: b.query_identity,
+                    material_constraint: b.material_constraint,
+                    knowledge_holder: NarrativeScopePrincipalV1::Character {
+                        reference: SEED.into(),
+                    },
+                    audience: b.audience,
+                },
+            },
+        )?;
+        run_incremental_freshness_cycle(db)?;
+        let mut typed = request(db);
+        seed_scope_edits(&mut typed.bundle);
+        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+            db, &mut typed,
+        )?;
+        let created = create_nir1_entity_relation_revision(db, typed)?;
+        approve_typed_revision(db, "nir1-run", &created)?;
+        f.revision = created["revisionId"].as_str().unwrap().to_owned();
+        f.republish_graph_index()?;
+        Ok(f)
+    }
+
+    #[test]
+    fn registered_reads_match_scope_holder() -> Result<()> {
+        check_disclosure(&Fixture::new()?, "nir1", None)?;
+        check_disclosure(
+            &different_holder()?,
+            "nir1",
+            Some("a3-material-scope-mismatch"),
+        )
+    }
+
+    fn child_answer(f: &Fixture, scene: &str, fault: &'static str) -> Result<serde_json::Value> {
+        let mut answer = None;
+        let path = f.authority.path().join(format!("copy-{fault}"));
+        with_real_worker(f, |owner| {
+            owner.scope_copy_for_test = Some((fault, path.clone()));
+            owner.prepare(PROJECT)?;
+            let response = owner
+                .query_projected(&request_for(SEED, scene), &AtomicBool::new(false))?
+                .into_response();
+            assert_eq!(response.status, "available");
+            answer = Some(serde_json::to_value(response)?);
+            Ok(())
+        })?;
+        let marker = std::fs::read_to_string(path)?;
+        if fault.is_empty() {
+            assert_eq!(marker, "present\n");
+        } else {
+            assert_eq!(marker, format!("absent:{fault}"));
+        }
+        Ok(answer.unwrap())
+    }
+
+    #[test]
+    #[ignore = "requires a worker built with nir1-c-query-test-seam"]
+    fn registered_reads_real_worker_preserves_the_answer_without_a_copy() -> Result<()> {
+        let f = Fixture::new()?;
+        let expected = child_answer(&f, "nir1", "")?;
+        assert_eq!(expected["graph"]["nodes"].as_array().unwrap().len(), 2);
+        for fault in FALLBACK {
+            assert_eq!(child_answer(&f, "nir1", fault)?, expected, "{fault}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a worker built with nir1-c-query-test-seam"]
+    fn registered_reads_real_worker_checks_order_and_holder() -> Result<()> {
+        let normal = Fixture::new()?;
+        let mismatch = different_holder()?;
+        for (f, scene, nodes) in [
+            (&normal, "nir1", 2),
+            (&normal, "a3-source", 0),
+            (&mismatch, "nir1", 0),
+        ] {
+            let request = request_for(SEED, scene);
+            let expected = compare_answers(f, &request)?;
+            assert_eq!(expected.graph.as_ref().unwrap().nodes.len(), nodes);
+            let expected = through_the_frame(&expected)?;
+            for fault in ["", "arena"] {
+                assert_eq!(child_answer(f, scene, fault)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a worker built with nir1-c-query-test-seam"]
+    fn registered_reads_real_worker_failure_is_local_to_preparation() -> Result<()> {
+        for fault in ["identity", "serde"] {
+            let f = Fixture::new()?;
+            let path = f.authority.path().join("copy-refusal");
+            with_real_worker(&f, |owner| {
+                owner.scope_copy_for_test = Some((fault, path.clone()));
+                assert!(owner.prepare(PROJECT).is_err());
+                assert_eq!(std::fs::read_to_string(&path)?, format!("absent:{fault}"));
+                Ok(())
+            })?;
+            let db = f.authority.db();
+            crate::scene_body::save_scene_body_bundle(
+                db,
+                serde_json::from_value(serde_json::json!({
+                    "sceneId":"a3-future", "projectId":PROJECT, "requestId":"save-request", "sessionId":"save-session", "eventUid":"save-event",
+                    "origin":"human", "includeSidecars":false, "updatedAt":"2026-10-19T00:00:00.000Z",
+                    "contentJson":r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"lighthouse"}]}]}"#,
+                    "charCount":10,"unplacedBeatsDoc":"[]", "authorshipSpans":[],"foreshadowSetups":[],"foreshadowPayoffs":[],"foreshadowBaseVersions":{},"annotationAnchors":[],"beatMentions":[],"beatPovOverrides":[],"docContentSize":12
+                }))?,
+            )?;
+            let rows = db.search_fts(PROJECT, "lighthouse", "scenes", 10)?;
+            assert_eq!(rows[0]["id"], "a3-future");
+            run_incremental_freshness_cycle(db)?;
+            f.republish_graph_index()?;
+            child_answer(&f, "nir1", "")?;
+        }
+        Ok(())
+    }
+}

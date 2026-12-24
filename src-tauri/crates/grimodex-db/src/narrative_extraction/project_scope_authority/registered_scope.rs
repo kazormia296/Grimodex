@@ -15,6 +15,59 @@ use grimodex_core::narrative_scene_scope::{
 };
 use std::io::{self, Write};
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum CopyError {
+    Allocation(&'static str),
+    Overflow,
+    Identity,
+    Serde,
+}
+
+type Packed<T> = Result<T, CopyError>;
+
+#[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+thread_local! {
+    pub(crate) static COPY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COPY_FAULT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+#[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+pub(crate) fn with_copy_fault<T>(fault: &'static str, run: impl FnOnce() -> T) -> T {
+    struct Restore(&'static str);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COPY_FAULT.set(self.0);
+        }
+    }
+    let _restore = Restore(COPY_FAULT.replace(fault));
+    run()
+}
+
+fn injected(site: &str) -> bool {
+    #[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+    {
+        COPY_FAULT.get() == site
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("NIR1_C_QUERY_TEST_SCOPE_COPY_FAULT").is_some_and(|value| value == site)
+    }
+    #[cfg(not(feature = "nir1-c-query-test-seam"))]
+    {
+        let _ = site;
+        false
+    }
+}
+
+fn reserve<T>(values: &mut Vec<T>, count: usize, site: &'static str) -> Packed<()> {
+    if injected(site) {
+        return Err(CopyError::Allocation(site));
+    }
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| CopyError::Allocation(site))
+}
+
 pub(crate) struct RegisteredScope {
     bytes: Vec<u8>,
     project_id: Span,
@@ -29,7 +82,7 @@ pub(crate) struct RegisteredScope {
     bindings: Vec<BindingRow>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Span(u32, u32);
 
 struct MappingRow {
@@ -61,12 +114,15 @@ struct BindingRow {
 
 // Measure and then write the same fields, without a temporary per string or row.
 #[derive(Default)]
-struct Arena {
+struct Arena<'a> {
     end: u32,
     bytes: Option<Vec<u8>>,
+    // Sorted mapping ids, followed by sorted axis and principal strings.
+    shared: Vec<(&'a str, Span)>,
+    mapping_count: usize,
 }
 
-impl Write for Arena {
+impl Write for Arena<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let len = u32::try_from(buf.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         self.end = self
@@ -74,6 +130,9 @@ impl Write for Arena {
             .checked_add(len)
             .ok_or(io::ErrorKind::InvalidData)?;
         if let Some(bytes) = &mut self.bytes {
+            if self.end as usize > bytes.capacity() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             bytes.extend_from_slice(buf);
         }
         Ok(buf.len())
@@ -84,83 +143,183 @@ impl Write for Arena {
     }
 }
 
-impl Arena {
-    fn text(&mut self, value: &str) -> Option<Span> {
+impl<'a> Arena<'a> {
+    fn text(&mut self, value: &str) -> Packed<Span> {
         let start = self.end;
-        self.write_all(value.as_bytes()).ok()?;
-        Some(Span(start, self.end))
+        self.write_all(value.as_bytes())
+            .map_err(|_| CopyError::Overflow)?;
+        Ok(Span(start, self.end))
+    }
+
+    fn scene(&mut self, id: &str) -> Packed<Span> {
+        let ids = &self.shared[..self.mapping_count];
+        match ids.binary_search_by_key(&id, |entry| entry.0) {
+            Ok(i) => Ok(ids[i].1),
+            Err(_) => self.text(id), // An archived Scene can still have a binding.
+        }
+    }
+
+    fn reference(&mut self, value: &'a str) -> Packed<Span> {
+        let strings = &self.shared[self.mapping_count..];
+        match strings.binary_search_by_key(&value, |entry| entry.0) {
+            Ok(i) => Ok(strings[i].1),
+            Err(i) => {
+                let span = self.text(value)?;
+                self.shared.insert(self.mapping_count + i, (value, span));
+                Ok(span)
+            }
+        }
     }
 
     // The nullable key of an unresolved story order is private to core.
-    fn json(&mut self, value: &impl serde::Serialize) -> Option<Span> {
+    fn json(&mut self, value: &impl serde::Serialize) -> Packed<Span> {
         let start = self.end;
-        serde_json::to_writer(&mut *self, value).ok()?;
-        Some(Span(start, self.end))
+        // This writer's only I/O error is a span overflow.
+        serde_json::to_writer(&mut *self, value).map_err(|error| {
+            if error.is_io() {
+                CopyError::Overflow
+            } else {
+                CopyError::Serde
+            }
+        })?;
+        Ok(Span(start, self.end))
     }
 
-    fn axis(&mut self, value: &Constraint) -> Option<Axis> {
-        Some(match value {
+    fn axis(&mut self, value: &'a Constraint) -> Packed<Axis> {
+        Ok(match value {
             Constraint::Any => Axis::Any,
-            Constraint::Exact { reference } => Axis::Exact(self.text(reference)?),
-            Constraint::Unresolved { reason } => Axis::Unresolved(self.text(reason)?),
+            Constraint::Exact { reference } => Axis::Exact(self.reference(reference)?),
+            Constraint::Unresolved { reason } => Axis::Unresolved(self.reference(reason)?),
         })
     }
 
-    fn principal(&mut self, value: &Principal) -> Option<Option<Span>> {
-        Some(match value {
+    fn principal(&mut self, value: &'a Principal) -> Packed<Option<Span>> {
+        Ok(match value {
             Principal::Reader {} => None,
-            Principal::Character { reference } => Some(self.text(reference)?),
+            Principal::Character { reference } => Some(self.reference(reference)?),
         })
     }
 }
 
+#[test]
+fn registered_reads_share_axis_and_principal_spans() {
+    let mut arena = Arena::default();
+    let axis = Constraint::Exact {
+        reference: "same".into(),
+    };
+    let unknown = Constraint::Unresolved {
+        reason: "same".into(),
+    };
+    let character = Principal::Character {
+        reference: "same".into(),
+    };
+    let Axis::Exact(span) = arena.axis(&axis).unwrap() else {
+        unreachable!()
+    };
+    let Axis::Unresolved(reason) = arena.axis(&unknown).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(span, reason);
+    assert_eq!(arena.principal(&character).unwrap(), Some(span));
+    assert_eq!(arena.end, 4);
+}
+
 impl RegisteredScope {
-    pub(crate) fn encode(read: &LiveProjectScopeRead) -> Option<Self> {
-        let mut measure = Arena::default();
-        Self::pack(read, &mut measure)?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(measure.end as usize).ok()?;
-        let mut arena = Arena {
-            end: 0,
-            bytes: Some(bytes),
-        };
-        Self::pack(read, &mut arena)
+    #[cfg(feature = "nir1-c-query-test-seam")]
+    pub(crate) fn capture(read: &LiveProjectScopeRead) -> anyhow::Result<Option<Self>> {
+        #[cfg(test)]
+        COPY_ATTEMPTS.set(COPY_ATTEMPTS.get() + 1);
+        let result = Self::encode(read);
+        #[cfg(not(test))]
+        if let Some(path) = std::env::var_os("NIR1_C_QUERY_TEST_SCOPE_COPY_MARKER") {
+            let mut marker = std::fs::File::create(path)?;
+            match &result {
+                Ok(_) => writeln!(marker, "present"),
+                Err(CopyError::Allocation(site)) => write!(marker, "absent:{site}"),
+                Err(CopyError::Overflow) => write!(marker, "absent:overflow"),
+                Err(CopyError::Identity) => write!(marker, "absent:identity"),
+                Err(CopyError::Serde) => write!(marker, "absent:serde"),
+            }?;
+        }
+        match result {
+            Ok(copy) => Ok(Some(copy)),
+            Err(CopyError::Allocation(_) | CopyError::Overflow) => Ok(None),
+            Err(CopyError::Identity) => anyhow::bail!("NIR1_GRAPH_SCOPE_COPY_IDENTITY"),
+            Err(CopyError::Serde) => anyhow::bail!("NIR1_GRAPH_SCOPE_COPY_SERDE"),
+        }
     }
 
-    fn pack(read: &LiveProjectScopeRead, arena: &mut Arena) -> Option<Self> {
+    pub(crate) fn encode(read: &LiveProjectScopeRead) -> Packed<Self> {
+        let mut arena = Arena::default();
+        // Each binding contributes at most six axes and two principals.
+        let entries = read
+            .scene_bindings
+            .len()
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(read.authority.mappings.len()))
+            .ok_or(CopyError::Overflow)?;
+        reserve(&mut arena.shared, entries, "shared")?;
+        if injected("overflow") {
+            arena.end = u32::MAX;
+        }
+        if injected("identity") {
+            return Err(CopyError::Identity);
+        }
+        if injected("serde") {
+            return Err(CopyError::Serde);
+        }
+        Self::pack(read, &mut arena)?;
+        let mut bytes = Vec::new();
+        let measured = arena.end as usize;
+        reserve(&mut bytes, measured, "arena")?;
+        arena.end = 0;
+        arena.shared.clear();
+        arena.bytes = Some(bytes);
+        let copy = Self::pack(read, &mut arena)?;
+        debug_assert_eq!(copy.bytes.len(), measured);
+        Ok(copy)
+    }
+
+    fn pack<'a>(read: &'a LiveProjectScopeRead, arena: &mut Arena<'a>) -> Packed<Self> {
         let authority = &read.authority;
         let mut mappings = Vec::new();
         let mut bindings = Vec::new();
         let copying = arena.bytes.is_some();
         if copying {
-            mappings.try_reserve_exact(authority.mappings.len()).ok()?;
-            bindings.try_reserve_exact(read.scene_bindings.len()).ok()?;
+            reserve(&mut mappings, authority.mappings.len(), "mappings")?;
+            reserve(&mut bindings, read.scene_bindings.len(), "bindings")?;
         }
         for mapping in &authority.mappings {
-            let id = mapping.scene_ref.strip_prefix("scene:")?;
+            let id = mapping
+                .scene_ref
+                .strip_prefix("scene:")
+                .ok_or(CopyError::Identity)?;
             if mapping.source_key.strip_prefix("project:scene:") != Some(id)
                 || mapping.reading_order_ref.strip_prefix("reading:") != Some(id)
                 || mapping.story_time_ref.strip_prefix("story:") != Some(id)
             {
-                return None;
+                return Err(CopyError::Identity);
             }
             let row = MappingRow {
                 scene_id: arena.text(id)?,
                 reading_rank: mapping.reading_rank,
                 story_time_order: arena.json(&mapping.story_time_order)?,
             };
+            arena.shared.push((id, row.scene_id));
             if copying {
                 mappings.push(row);
             }
         }
+        arena.shared.sort_unstable_by_key(|entry| entry.0);
+        arena.mapping_count = arena.shared.len();
         for (id, binding) in &read.scene_bindings {
             if id != &binding.scene_id || binding.project_id != authority.project_id {
-                return None;
+                return Err(CopyError::Identity);
             }
             let query = &binding.query_identity;
             let material = &binding.material_constraint;
             let row = BindingRow {
-                scene_id: arena.text(id)?,
+                scene_id: arena.scene(id)?,
                 incarnation: arena.text(&binding.scene_incarnation_id)?,
                 marker: binding.compatibility_marker,
                 query: [
@@ -184,7 +343,7 @@ impl RegisteredScope {
                 bindings.push(row);
             }
         }
-        Some(Self {
+        Ok(Self {
             project_id: arena.text(&authority.project_id)?,
             source_kind: arena.text(&authority.source.source_kind)?,
             source_key: arena.text(&authority.source.source_key)?,
@@ -199,6 +358,8 @@ impl RegisteredScope {
         })
     }
 
+    // Remove when queries use the registered scope.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn decode(&self) -> anyhow::Result<LiveProjectScopeRead> {
         let arena = std::str::from_utf8(&self.bytes)?;
         let text = |Span(start, end)| &arena[start as usize..end as usize];

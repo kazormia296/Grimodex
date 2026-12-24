@@ -740,6 +740,8 @@ pub struct CQueryWorkerOwner {
     reader_completion_hold_for_test: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
     #[cfg(test)]
     partial_terminal_commit_for_test: bool,
+    #[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+    pub(super) scope_copy_for_test: Option<(&'static str, PathBuf)>,
     #[cfg(test)]
     partial_frame_for_test: bool,
     #[cfg(test)]
@@ -854,6 +856,8 @@ impl CQueryWorkerOwner {
             reader_completion_hold_for_test: None,
             #[cfg(test)]
             partial_terminal_commit_for_test: false,
+            #[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+            scope_copy_for_test: None,
             #[cfg(test)]
             partial_frame_for_test: false,
             #[cfg(test)]
@@ -1624,6 +1628,13 @@ impl CQueryWorkerOwner {
         #[cfg(all(test, target_os = "linux"))]
         if self.hold_stdout_open_after_commit_for_test {
             command.env("NIR1_C_QUERY_TEST_HOLD_STDOUT_OPEN_AFTER_COMMIT", "held");
+        }
+        #[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+        if let Some((fault, marker)) = &self.scope_copy_for_test {
+            if !fault.is_empty() {
+                command.env("NIR1_C_QUERY_TEST_SCOPE_COPY_FAULT", fault);
+            }
+            command.env("NIR1_C_QUERY_TEST_SCOPE_COPY_MARKER", marker);
         }
         #[cfg(test)]
         if self.rust_oom_for_test {

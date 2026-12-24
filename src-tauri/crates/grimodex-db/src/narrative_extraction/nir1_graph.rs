@@ -61,6 +61,8 @@ use super::nir1_entity_relation_index::{
     is_complete_registered_with_scratch, GraphProgressCallback, GraphWorkControl, GraphWorkStage,
     INDEX_KEY,
 };
+#[cfg(feature = "nir1-c-query-test-seam")]
+use super::project_scope_authority::registered_scope::RegisteredScope;
 use super::source_revision::{
     validation_terminated, ValidationTerminated, ValidationTerminationReason,
 };
@@ -424,12 +426,18 @@ struct PendingRegistration {
     project: String,
     identity: ReadIdentity,
     seal: Seal,
+    #[cfg(feature = "nir1-c-query-test-seam")]
+    scope_copy: Option<RegisteredScope>,
 }
 
 struct Registration {
     project: String,
     identity: ReadIdentity,
     seal: Seal,
+    #[cfg(feature = "nir1-c-query-test-seam")]
+    // Remove when queries use the registered scope.
+    #[cfg_attr(not(test), allow(dead_code))]
+    scope_copy: Option<RegisteredScope>,
 }
 
 /// The A3 disclosure contains several validation-only structures (material
@@ -693,6 +701,8 @@ impl Nir1GraphReader {
             inner: owner,
             stopped: Arc::clone(&owner_stopped),
         };
+        #[cfg(feature = "nir1-c-query-test-seam")]
+        let mut scope_copy = None;
         let result = (|| {
             // The callback covers the interval inside SQLite; retain a Rust
             // boundary before BEGIN so an owner closure can stop the attempt
@@ -735,6 +745,8 @@ impl Nir1GraphReader {
                     &mut registration_owner,
                     scratch_scope,
                     Some(input::REVISION_A2_BYTES),
+                    #[cfg(feature = "nir1-c-query-test-seam")]
+                    matches!(self.connection, ReaderConnection::Borrowed).then_some(&mut scope_copy),
                 )? {
                     return Ok(None);
                 }
@@ -779,6 +791,8 @@ impl Nir1GraphReader {
                 project: project.to_owned(),
                 identity: before.clone(),
                 seal: seal.clone(),
+                #[cfg(feature = "nir1-c-query-test-seam")]
+                scope_copy,
             });
             Ok(true)
         } else {
@@ -898,6 +912,8 @@ impl Nir1GraphReader {
             project: pending.project,
             identity: pending.identity,
             seal: pending.seal,
+            #[cfg(feature = "nir1-c-query-test-seam")]
+            scope_copy: pending.scope_copy,
         });
         Ok(())
     }

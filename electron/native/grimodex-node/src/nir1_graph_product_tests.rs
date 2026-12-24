@@ -1219,6 +1219,38 @@ fn begin_never_waits_for_db_or_preparation() {
         .expect("blocker commit");
 }
 
+#[tokio::test]
+async fn registered_reads_failed_prepare_keeps_scene_save_and_search_available() {
+    let f = ProductFixture::new();
+    *lock(&f.plan.prepare_mode) = PrepareMode::Fail("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY: fake");
+    assert!(matches!(
+        f.begin("entity"),
+        GraphBegin::Unavailable(GraphUnavailable::Warming)
+    ));
+    wait_until("failed preparation", || {
+        f.diagnostics().prepare_failures == 1 && f.kind() == GraphSlotKind::Empty
+    });
+    let backend = crate::Backend {
+        state: Arc::clone(&f.state),
+    };
+    backend.save_scene_body_bundle(serde_json::json!({
+        "sceneId":SCENE, "projectId":PROJECT, "requestId":"save-request", "sessionId":"save-session", "eventUid":"save-event",
+        "origin":"human", "includeSidecars":false, "updatedAt":"2026-10-19T00:00:00.000Z",
+        "contentJson":r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"lighthouse"}]}]}"#,
+        "charCount":10,"unplacedBeatsDoc":"[]", "authorshipSpans":[],"foreshadowSetups":[],"foreshadowPayoffs":[],
+        "foreshadowBaseVersions":{},"annotationAnchors":[],"beatMentions":[],"beatPovOverrides":[],"docContentSize":12
+    })).await.unwrap();
+    let rows = backend
+        .fts_search(PROJECT.into(), "lighthouse".into(), "scenes".into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&rows).unwrap()[0]["id"],
+        SCENE
+    );
+    assert_eq!(f.plan.creates.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn startup_failures_back_off_then_suspend_until_ready_edge() {
     let fixture = ProductFixture::new();
