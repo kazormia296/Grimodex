@@ -164,11 +164,14 @@ function omRecord(args: unknown[]): Record<string, unknown> {
 }
 
 /** Main-only adapter. Persistence and validation stay in the typed Native commands. */
-/** 1 回の保存の呼びで書けなかった行の数。本文や ID は含まない。 */
+/** 1 回の保存の呼びで書かなかった行の数。本文や ID は含まない。受け手は投げないこと。 */
 export interface MemorySaveOutcome {
   /** 新しい行を断った（行が削除された、または回が受け付けない）。 */
   refusedNewMessages: number;
-  /** 既にある行を書かなかった（主に作者が本文を変えた行）。 */
+  /**
+   * 断りではなく書かなかった行。作者が本文を変えた行のほか、記憶の対象でない
+   * 行や、作者の入力の取込み中の行も含むので、これだけでは失敗と扱わない。
+   */
   skippedMessages: number;
   /** 呼びが失敗した時の、その呼びの行数。 */
   failedMessages: number;
