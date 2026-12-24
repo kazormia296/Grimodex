@@ -243,6 +243,16 @@ fn snippet_html_text(mut raw: &str) -> String {
     text
 }
 
+pub(crate) fn snippet_text(raw: String) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+        prosemirror_to_markdown(&v)
+    } else if is_stored_html(&raw) {
+        snippet_html_text(&raw)
+    } else {
+        raw
+    }
+}
+
 pub async fn list_snippets(
     server: &GrimodexServer,
     params: ListSnippetsParams,
@@ -258,24 +268,15 @@ pub async fn list_snippets(
 
     let results: Vec<SnippetResult> = raw
         .into_iter()
-        .map(|s| {
-            let content = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s.content) {
-                prosemirror_to_markdown(&v)
-            } else if is_stored_html(&s.content) {
-                snippet_html_text(&s.content)
-            } else {
-                s.content
-            };
-            SnippetResult {
-                id: s.id,
-                title: s.title,
-                content,
-                tags_cache: s.tags_cache,
-                scene_id: s.scene_id,
-                usage_count: s.usage_count,
-                created_at: s.created_at,
-                updated_at: s.updated_at,
-            }
+        .map(|s| SnippetResult {
+            id: s.id,
+            title: s.title,
+            content: snippet_text(s.content),
+            tags_cache: s.tags_cache,
+            scene_id: s.scene_id,
+            usage_count: s.usage_count,
+            created_at: s.created_at,
+            updated_at: s.updated_at,
         })
         .collect();
 

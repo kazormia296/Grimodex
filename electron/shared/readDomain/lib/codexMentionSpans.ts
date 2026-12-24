@@ -31,7 +31,7 @@ function spanAttributes(tag: string) {
 export function replaceMentionSpansInHtml(
   html: string,
   mentionText: (id: string | null) => string,
-  options?: { dropSemanticLinks?: boolean; onCutMention?: () => void },
+  options?: { dropSemanticLinks?: boolean; escapeTextLt?: boolean },
 ): string {
   const dropped: boolean[] = [];
   let mention:
@@ -50,18 +50,12 @@ export function replaceMentionSpansInHtml(
         "</span".startsWith(tail) ||
         /^<\/?span[\s/]/.test(tail)
       ) {
-        if (options?.onCutMention) {
-          const attrs = spanAttributes(tail);
-          // data-label が data-type より前に保存されている場合もある。
-          if (
-            mention?.codex ||
-            attrs.get("data-type") === "mention" ||
-            attrs.has("data-label")
-          ) {
-            options.onCutMention();
-          }
-        }
         return text + html.slice(from, mention?.start ?? i);
+      }
+      // 次の文字化で HP<MAX や A</B が後続のタグまで巻き込まないようにする。
+      if (options?.escapeTextLt && !mention && /^<[^<=>]*(?:<|$)/.test(tail)) {
+        text += html.slice(from, i) + "&lt;";
+        from = i + 1;
       }
       continue;
     }
@@ -106,6 +100,5 @@ export function replaceMentionSpansInHtml(
     i = end;
   }
   // 先頭 200 字だけの intent では、言及の途中で文が終わり得る。
-  if (mention?.codex) options?.onCutMention?.();
   return text + html.slice(from, mention?.start);
 }

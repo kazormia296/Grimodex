@@ -38,7 +38,8 @@ import type { CoreToolResult } from "./toolResult.js";
  * its limit), so the top ten it answers are already live ones.
  */
 const SEARCH_SCENES_LIMIT = 10;
-/** What `search_snippets` asks `fts` for, and the most it returns. */
+/** Native FTS は最大50件。LIKE も同じ範囲を調べ、文字化の後に10件まで返す。 */
+const SNIPPET_CANDIDATE_LIMIT = 50;
 const SEARCH_SNIPPETS_LIMIT = 10;
 
 export async function searchScenes(
@@ -185,7 +186,7 @@ export async function searchSnippets(
         projectId,
         query,
         scope: "snippets",
-        limit: SEARCH_SNIPPETS_LIMIT,
+        limit: SNIPPET_CANDIDATE_LIMIT,
       }),
       "snippet",
     );
@@ -229,7 +230,7 @@ export async function searchSnippets(
           ]),
         ),
       )
-      .limit(SEARCH_SNIPPETS_LIMIT);
+      .limit(SNIPPET_CANDIDATE_LIMIT);
   }
 
   const mentionText = await readMentionText(
@@ -243,7 +244,8 @@ export async function searchSnippets(
     const folded = text.toLowerCase();
     return tokens.some((token) => folded.includes(token.toLowerCase()));
   };
-  const content = rows.flatMap(({ id, title, tagsCache, content: body }) => {
+  const content = [];
+  for (const { id, title, tagsCache, content: body } of rows) {
     const tags = parseTagsCacheNames(tagsCache);
     const preview = snippetBodyExcerpt(
       body,
@@ -251,8 +253,10 @@ export async function searchSnippets(
       mentionText,
       (text) => matches(title) || tags.some(matches) || matches(text),
     );
-    return preview === null ? [] : [{ id, title, tags, preview }];
-  });
+    if (preview === null) continue;
+    content.push({ id, title, tags, preview });
+    if (content.length === SEARCH_SNIPPETS_LIMIT) break;
+  }
   const json = JSON.stringify(content);
   return {
     name: "search_snippets",

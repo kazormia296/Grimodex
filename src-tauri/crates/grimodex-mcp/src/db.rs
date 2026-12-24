@@ -737,11 +737,28 @@ pub fn validate_fts_query(query: &str) -> Result<()> {
 /// (trigram-unmatchable) are dropped; an all-short query yields an empty string
 /// so the caller falls back to LIKE.
 fn to_fts_match(raw: &str) -> String {
-    raw.split_whitespace()
-        .filter(|t| t.chars().count() >= 3)
+    fts_tokens(raw)
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+fn fts_tokens(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split_whitespace().filter(|t| t.chars().count() >= 3)
+}
+
+fn register_snippet_search(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("grimodex_snippet_text", 1, flags, |ctx| {
+        Ok(crate::tools::snippets::snippet_text(ctx.get(0)?))
+    })?;
+    conn.create_scalar_function("grimodex_snippet_fts_hit", 2, flags, |ctx| {
+        let text = ctx.get::<String>(0)?.to_lowercase();
+        let query = ctx.get::<String>(1)?;
+        let hit = fts_tokens(&query).any(|token| text.contains(&token.to_lowercase()));
+        Ok(hit)
+    })
 }
 
 pub fn search_fts(
@@ -860,45 +877,60 @@ pub fn search_fts(
     }
 
     if scope == "all" || scope == "snippets" {
-        if use_like {
-            let mut stmt = conn.prepare(
-                "SELECT id, title, COALESCE(tags_cache, '')
-                 FROM snippets
-                 WHERE project_id = ?1 AND (title LIKE ?2 OR content LIKE ?2)
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![project_id, like_pattern, lim], |row| {
-                Ok(SearchResult {
-                    source_type: "snippet".to_string(),
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    excerpt: row.get(2)?,
-                    summary_unreadable: false,
-                })
-            })?;
-            for r in rows {
-                results.push(r.context("search snippets (like)")?);
-            }
+        register_snippet_search(conn)?;
+        // 元の候補と順位を保ち、一覧と同じ本文・題・タグ名で絞ってから件数を決める。
+        let (source, candidate, order, pattern, term) = if use_like {
+            (
+                "snippets s",
+                "(s.title LIKE ?2 OR s.content LIKE ?2)",
+                "",
+                &like_pattern,
+                like_pattern.as_str(),
+            )
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT s.id, s.title, COALESCE(s.tags_cache, '')
-                 FROM snippets_fts
-                 JOIN snippets s ON s.rowid = snippets_fts.rowid
-                 WHERE snippets_fts MATCH ?1 AND s.project_id = ?2
-                 ORDER BY rank LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![match_expr, project_id, lim], |row| {
-                Ok(SearchResult {
-                    source_type: "snippet".to_string(),
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    excerpt: row.get(2)?,
-                    summary_unreadable: false,
-                })
-            })?;
-            for r in rows {
-                results.push(r.context("search snippets")?);
+            (
+                "snippets_fts JOIN snippets s ON s.rowid = snippets_fts.rowid",
+                "snippets_fts MATCH ?2",
+                "ORDER BY rank",
+                &match_expr,
+                query,
+            )
+        };
+        let matches = |field: &str| {
+            if use_like {
+                format!("{field} LIKE ?4")
+            } else {
+                format!("grimodex_snippet_fts_hit({field}, ?4)")
             }
+        };
+        let title = matches("s.title");
+        let body = matches("grimodex_snippet_text(s.content)");
+        let tag = matches(
+            "CASE WHEN t.type = 'text' THEN t.value
+                  WHEN t.type = 'object' AND json_type(t.value, '$.name') = 'text'
+                  THEN json_extract(t.value, '$.name') ELSE '' END",
+        );
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.id, s.title, COALESCE(s.tags_cache, '')
+             FROM {source}
+             WHERE s.project_id = ?1 AND {candidate}
+               AND ({title} OR {body} OR EXISTS (
+                 SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags_cache) THEN s.tags_cache END) t
+                 WHERE typeof(t.key) = 'integer' AND {tag}
+               ))
+             {order} LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![project_id, pattern, lim, term], |row| {
+            Ok(SearchResult {
+                source_type: "snippet".to_string(),
+                id: row.get(0)?,
+                title: row.get(1)?,
+                excerpt: row.get(2)?,
+                summary_unreadable: false,
+            })
+        })?;
+        for r in rows {
+            results.push(r.context("search snippets")?);
         }
     }
 
@@ -5048,6 +5080,57 @@ pub(crate) mod tests {
         // 直近 2 件 (m4, m5) が時系列順で返る
         assert_eq!(recent[0].id, "m4");
         assert_eq!(recent[1].id, "m5");
+    }
+
+    #[test]
+    fn search_snippets_checks_readable_fields_before_limit() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        let mention =
+            r#"<span data-type="mention" data-label="旧名札" data-id="旧名札">@旧名札</span>"#;
+        let link = r#"<p><span data-codex-entry-label="旧名札">文</span></p>"#;
+        let color = r#"[{"name":"札","color":"旧名札"}]"#;
+        // FTS の順位でも、挿入順でも言及だけの行を先頭に置く。
+        let first = mention.replace("@旧名札", &"旧名札".repeat(20));
+        let html = format!("<p>{mention}</p>");
+        for (id, title, body, tags) in [
+            ("mention", "題", format!("<p>{first}</p>"), "[]"),
+            ("link", "題", link.into(), color),
+            ("body", "題", format!("<p>{mention}旧名札</p>"), "[]"),
+            ("title", "旧名札", html.clone(), "[]"),
+            ("tag", "題", html, r#"[{"name":"旧名札"}]"#),
+            ("plain", "題", "HP<MAX A</B <3".into(), "[]"),
+        ] {
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, title, content, tags_cache) VALUES (?1, 'p1', ?2, ?3, ?4)",
+                params![id, title, body, tags],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram');
+             INSERT INTO snippets_fts(rowid, title, content, tags_cache)
+             SELECT rowid, title, content, tags_cache FROM snippets;",
+        )
+        .unwrap();
+        let ids = |query, limit| {
+            search_fts(&conn, "p1", query, "snippets", limit)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>()
+        };
+        for query in ["旧名", "旧名札", "旧名札 なし"] {
+            let hits = ids(query, 10);
+            let mut sorted = hits.clone();
+            sorted.sort();
+            assert_eq!(sorted, ["body", "tag", "title"], "{query}");
+            assert_eq!(ids(query, 3), hits, "{query}");
+            assert_eq!(ids(query, 1), hits[..1], "{query}");
+        }
+        for query in ["HP<MAX", "A</B", "<3"] {
+            assert_eq!(ids(query, 1), ["plain"], "{query}");
+        }
     }
 
     #[test]

@@ -59,6 +59,20 @@ describe("searchSnippets", () => {
     expect(results).toEqual([fakeSnippet]);
   });
 
+  it.each(["旧名札", "旧名"])(
+    "作者の検索では属性の %s に当たった行もそのまま返す",
+    async (query) => {
+      const row = {
+        ...fakeSnippet,
+        content:
+          '<p><span data-codex-entry-label="旧名札">文</span><span data-type="mention" data-label="旧名札">@旧名札</span></p>',
+      };
+      mockInvoke.mockResolvedValue([{ sourceType: "snippet", id: row.id }]);
+      mockDbWhere.mockResolvedValue([row]);
+      expect(await searchSnippets(query)).toEqual([row]);
+    },
+  );
+
   it("returns empty without hydrating when FTS has no hit", async () => {
     mockInvoke.mockResolvedValue([]);
 
