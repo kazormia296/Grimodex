@@ -99,7 +99,7 @@ import { createNarrativeFreshnessScheduler } from "./narrativeFreshness.js";
 import { bootstrapNarrativeMaintenance } from "./narrativeMaintenanceBootstrap.js";
 import {
   createNarrativeMaintenanceQuitFinalizer,
-  runIndependentShutdownCleanups,
+  waitForAllWindowsClosed,
 } from "./narrativeMaintenanceShutdown.js";
 import {
   createUnsavedEditsGuard,
@@ -126,6 +126,7 @@ import {
   defaultUserDataDirectoriesForApp,
 } from "./userData.js";
 import {
+  cancelInstallOnStay,
   createElectronUpdaterManager,
   resolveElectronUpdaterAvailability,
 } from "./updater.js";
@@ -135,6 +136,7 @@ import {
   getWindow,
   panelWindowControl,
   resetWindowTitles,
+  setWindowCloseCancelledListener,
   setWindowTitleLock,
 } from "./windows.js";
 import {
@@ -645,6 +647,7 @@ if (!gotSingleInstanceLock) {
     const updater = createElectronUpdaterManager(broadcastMainEvent, {
       availability: updaterAvailability,
     });
+    setWindowCloseCancelledListener(updater.cancelPendingInstall);
     const mozkeyInstaller = createMozkeyInstallerManager();
     const licenseValidation = createLicenseValidationScheduler(
       backend,
@@ -875,20 +878,29 @@ if (!gotSingleInstanceLock) {
     let rendererTeardown: Promise<void> = Promise.resolve();
     // PUB-G #36 (DR-PUBG-36-1): each window reports whether it still holds
     // unsaved edits; a fatal shutdown failure asks before it calls exit(1).
-    const unsavedEditsGuard = createUnsavedEditsGuard({
-      isOwnerAlive: (ownerId) => {
-        const target = webContents.fromId(ownerId);
-        return target !== undefined && !target.isDestroyed();
-      },
-      liveWindowCount: () =>
-        BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
-          .length,
-      confirm: () => showUnsavedFatalExitDialog(dialog),
-      notifyRetained: (ownerId, channel, payload) =>
-        sendMainEventToWindow(ownerId, channel, payload),
-    });
+    const unsavedEditsGuard = cancelInstallOnStay(
+      createUnsavedEditsGuard({
+        isOwnerAlive: (ownerId) => {
+          const target = webContents.fromId(ownerId);
+          return target !== undefined && !target.isDestroyed();
+        },
+        liveWindowCount: () =>
+          BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
+            .length,
+        confirm: () => showUnsavedFatalExitDialog(dialog),
+        notifyRetained: (ownerId, channel, payload) =>
+          sendMainEventToWindow(ownerId, channel, payload),
+      }),
+      updater,
+    );
     const quitFinalizer = createNarrativeMaintenanceQuitFinalizer({
       confirmFatalExit: () => unsavedEditsGuard.confirmBeforeFatalExit(),
+      waitForAllWindowsClosed: async (signal) => {
+        await Promise.all([
+          rendererTeardown,
+          waitForAllWindowsClosed(() => BrowserWindow.getAllWindows(), signal),
+        ]);
+      },
       dispose: async () => {
         // Native shutdown observes Open/Restore through the shared lifecycle
         // owner. Always issue that idempotent request even when the scheduler
@@ -981,23 +993,29 @@ if (!gotSingleInstanceLock) {
           error,
         );
       },
-      complete: () =>
-        runIndependentShutdownCleanups([
-          () => vivliostyle.disposeAll(),
-          () => updater.dispose(),
-          () => licenseValidation.dispose(),
-          // 待ちは短い上限つきで、reject しない（失敗は fatal exit の判断に混ぜない）。
-          () => modelCapability.dispose(),
-          () => narrativeFreshness.dispose(),
-          () => narrativeMaintenanceTriggers?.dispose(),
-          () => narrativeMaintenanceCiHeldFreshnessWriter?.dispose(),
-          () => cliAi.disposeAll(),
-          () => codexApp.dispose(),
-          () => externalMount.disposeAll(),
-          // The same call as dispose's (idempotent), for a quit that reaches here without it.
-          () => mastraTurnOwner.shutdown(),
-        ]),
-      quit: () => app.quit(),
+      complete: {
+        vivliostyle: () => vivliostyle.disposeAll(),
+        licenseValidation: () => licenseValidation.dispose(),
+        // 待ちは短い上限つきで、reject しない（失敗は fatal exit の判断に混ぜない）。
+        modelCapability: () => modelCapability.dispose(),
+        narrativeFreshness: () => narrativeFreshness.dispose(),
+        narrativeMaintenanceTriggers: () =>
+          narrativeMaintenanceTriggers?.dispose(),
+        heldFreshnessWriter: () =>
+          narrativeMaintenanceCiHeldFreshnessWriter?.dispose(),
+        cliAi: () => cliAi.disposeAll(),
+        codexApp: () => codexApp.dispose(),
+        externalMount: () => externalMount.disposeAll(),
+        // The same call as dispose's (idempotent), for a quit that reaches here without it.
+        mastraTurnOwner: () => mastraTurnOwner.shutdown(),
+      },
+      quit: () =>
+        updater.finishQuit({
+          liveWindowCount: () =>
+            BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
+              .length,
+          quit: () => app.quit(),
+        }),
       exit: (code) => {
         console.error(
           "[grimodex-electron] maintenance shutdown could not be proven after bounded retries; exiting fatally",

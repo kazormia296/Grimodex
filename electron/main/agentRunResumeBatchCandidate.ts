@@ -19,13 +19,18 @@ import { readAgentRunInteractionStates } from "./agentRunInteractions.js";
 import {
   readInterruptedOrigin,
   readPersistence,
+  timedRunReader,
   unavailable,
   type Reader,
   type RunView,
 } from "./agentRunInterrupted.js";
 import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
 import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
-import type { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import type {
+  assembleBatchResume,
+  ResumeSendTargets,
+} from "./agentRunResumeAssemble.js";
+import type { readResumeCurrent } from "./agentRunResumeNow.js";
 import {
   matchFixedTextLocale,
   toBatchFixedTexts,
@@ -92,6 +97,60 @@ export async function readBatchResumeStatus(
   return result.kind === "candidate";
 }
 
+async function readCurrent(
+  reader: Pick<Reader, "read" | "check">,
+  backend: Pick<Backend, "dbExecute">,
+  identity: unknown,
+  input: Parameters<typeof readResumeCurrent>[1],
+) {
+  return (await import("./agentRunResumeNow.js")).readResumeCurrent(
+    {
+      identity,
+      dbExecute: (...args) => reader.read(() => backend.dbExecute(...args)),
+      read: async (start) => {
+        reader.check();
+        try {
+          return await start();
+        } finally {
+          reader.check();
+        }
+      },
+    },
+    input,
+  );
+}
+
+export async function recheckResumeSend(
+  backend: Pick<Backend, "dbExecute">,
+  identity: unknown,
+  checkCurrent: () => void,
+  projectId: string,
+  runId: string,
+  targets: ResumeSendTargets,
+) {
+  const reader = timedRunReader(checkCurrent);
+  const { judgeResumeSnapshot, resumeBasis } =
+    await import("./agentRunResumeAssemble.js");
+  const { reads, stripped, treeTargets } = targets;
+  const snapshot = await readCurrent(reader, backend, identity, {
+    projectId,
+    runId,
+    exposure: targets,
+    treeTargets,
+    basis: resumeBasis(reads),
+  });
+  reader.check();
+  const result = judgeResumeSnapshot(targets, snapshot, treeTargets, reads);
+  if (result.kind !== "strip" && result.kind !== "continue") return result.kind;
+  if (reads.some((read) => read.unknownSource)) return "unverifiable";
+  if (
+    result.kind === "strip" &&
+    !result.toolCallIds.every((id) => stripped.has(id))
+  )
+    return "strip";
+  return "continue";
+}
+
 async function readCandidate(
   reader: Reader,
   request: Omit<Request, "fixedTexts">,
@@ -153,23 +212,8 @@ async function readCandidate(
     await import("./agentRunResumeAssemble.js");
   const assembled = await assemble(
     {
-      readCurrent: async (input) =>
-        (await import("./agentRunResumeNow.js")).readResumeCurrent(
-          {
-            identity: reader.context.callerIdentity,
-            dbExecute: (...args) =>
-              reader.read(() => backend.dbExecute(...args)),
-            read: async (start) => {
-              reader.check();
-              try {
-                return await start();
-              } finally {
-                reader.check();
-              }
-            },
-          },
-          input,
-        ),
+      readCurrent: (input) =>
+        readCurrent(reader, backend, reader.context.callerIdentity, input),
       readInteractionStates: async () =>
         (interactionStateOf = await readAgentRunInteractionStates(
           {
@@ -210,6 +254,7 @@ async function readCandidate(
   const adopted = buildAdoptedBatchCheckpoint(
     verifiedCheckpoint,
     assembled.batch,
+    assembled.emptyExposureToolCallIds,
   );
   if (!adopted) return stop("invalid_adopted_checkpoint");
   if (!interactionStateOf) return unavailable();
@@ -224,6 +269,7 @@ async function readCandidate(
     pending: [view.pendingId, view.pendingVersion] as const,
     digest,
     batch: assembled.batch,
+    sendTargets: assembled.sendTargets,
     adoptedCreateIds: assembled.adoptedCreateIds,
     hasReissueCard: assembled.hasReissueCard,
     reissueCardToolCallId: assembled.reissueCardToolCallId,

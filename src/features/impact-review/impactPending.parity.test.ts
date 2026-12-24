@@ -244,6 +244,8 @@ function arrange(c: Case) {
     sourceRevision,
     contextMode: c.contextMode ?? "mentioned",
     hasRestrictedPhases: c.hasRestrictedPhases ?? false,
+    summaryUnreadable: false,
+    unreadablePhaseSummaryIds: new Set<string>(),
   };
   // contextMode・hasRestrictedPhases は #1048 で必須（run は欠落を公開として補わず門で止める）。
   // 既定の fixture は公開・制限なしで揃え、欠落は omitContextMode の case だけが作る。

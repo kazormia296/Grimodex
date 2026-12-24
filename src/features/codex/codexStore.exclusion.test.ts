@@ -2,10 +2,24 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import i18next from "i18next";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { projectCodexWrite } from "@/features/agent-writes/codex";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import {
+  getExternalWriteCursorForTest,
+  pollExternalWritesForTest,
+  processExternalEventsForTest,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
 import { isInlineAiPhaseBodyBlocked } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
+import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
 import { restoreCodexEntry } from "@/features/trash-bin/restorers/codex";
 import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
+import {
+  registerExternalEditConflict,
+  unregisterExternalEditConflict,
+} from "@/lib/externalEditConflictRegistry";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   setHistoryDropHandler,
@@ -23,24 +37,42 @@ import * as api from "./api";
 import { useCodexStore } from "./codexStore";
 import { CodexVersionConflictError } from "./occ";
 import { usePhaseStore } from "./phaseStore";
+import { searchCodexEntries } from "./search";
 import { attachWrittenVersion } from "./writtenVersion";
 
-const { capture, phases } = vi.hoisted(() => ({
+const { capture, phases, rememberDeleted } = vi.hoisted(() => ({
   capture: vi.fn(),
   phases: vi.fn(),
+  rememberDeleted: vi.fn(),
+}));
+vi.mock("@/features/concurrency/externalWriteFeedRead", () => ({
+  resetDeniedPolls: vi.fn(),
+  fetchExternalRows: async () => [
+    { sequence: 1, domain: "codex", entityType: "codex_entry", entityId: id },
+  ],
+}));
+vi.mock("@/application/externalWrites/externalWriteProjectors", () => ({
+  getExternalWriteProjectors: () => ({}),
+}));
+vi.mock("@/features/concurrency/documentWriteNotification", () => ({
+  notifySameRendererDocumentWrite: vi.fn(),
+}));
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleCodexIndex: vi.fn(),
+}));
+vi.mock("@/features/ime/scheduler", () => ({
+  scheduleImeExportRefresh: vi.fn(),
 }));
 vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
   createOwnerStickyMemory: () => ({
     capture,
     restore: vi.fn(),
-    captured: () => [],
+    rememberDeleted,
+    captured: () => rememberDeleted.mock.calls.at(-1)?.[1] ?? [],
   }),
 }));
 vi.mock("./codexStickyKeys", () => ({
-  codexStickyKeys: (id: string) => [{ kind: "codex", id, phaseId: null }],
-}));
-vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => ({
-  readCodexPhasesForTrash: phases,
+  codexStickyKeys: phases,
 }));
 vi.mock("@/features/trash-bin/captureHooks", { spy: true });
 vi.mock("./search", () => ({ searchCodexEntries: vi.fn(async () => []) }));
@@ -72,6 +104,7 @@ const visible = { contextMode: "always" };
 const write = vi.fn();
 const list = vi.fn();
 const readback = vi.fn();
+const response = vi.fn();
 const dropped = vi.fn();
 const conflict = vi.fn();
 const targets = vi.fn();
@@ -139,10 +172,14 @@ beforeEach(() => {
   write.mockReset().mockResolvedValue(true);
   list.mockReset();
   readback.mockReset().mockResolvedValue(true);
+  response.mockReset();
+  vi.mocked(searchCodexEntries).mockReset();
   setHistoryDropHandler(dropped);
   setUndoConflictHandler(conflict);
   targets.mockReset();
-  capture.mockReset();
+  capture.mockReset().mockImplementation(async (_id, keys) => {
+    await keys;
+  });
   phases.mockReset().mockResolvedValue([]);
   id = crypto.randomUUID();
   db = new Map();
@@ -189,6 +226,9 @@ beforeEach(() => {
   });
   const rows = (project: string) =>
     [...db.values()].filter((e) => e.projectId === project);
+  vi.mocked(api.getCodexEntry).mockImplementation(async (project, entryId) =>
+    db.get(key(project, entryId)),
+  );
   vi.mocked(api.listCodexEntries).mockImplementation(async (project) => {
     const snapshot = rows(project);
     await list();
@@ -228,6 +268,7 @@ beforeEach(() => {
           saved.version,
           new Error("読込み失敗"),
         );
+      await response();
       return saved;
     },
   );
@@ -242,12 +283,18 @@ beforeEach(() => {
       }
       checkVersion(current, opts?.baseVersion);
       opened.delete(key(project, entryId));
-      return { ...receipt, deletedContextMode: current.contextMode };
+      return {
+        ...receipt,
+        deletedEntry: current,
+        deletedContextMode: current.contextMode,
+        deletedReadings: current.readings,
+      };
     },
   );
 });
 
 afterEach(() => {
+  stopExternalWriteFeed();
   clearEntryUnverified(id);
   setHistoryDropHandler(null);
   setUndoConflictHandler(null);
@@ -501,12 +548,28 @@ it.each(
     if (reason === "検索") await store().search("項目");
     hold.open();
     await Promise.all([earlier, done]);
-    expect(api.listCodexEntries).toHaveBeenCalledOnce();
-    expect(api.listCodexMatchTargets).toHaveBeenCalledOnce();
+    const reads = reason === "相乗り" ? 2 : 1;
+    expect(api.listCodexEntries).toHaveBeenCalledTimes(reads);
+    expect(api.listCodexMatchTargets).toHaveBeenCalledTimes(reads);
     expect(blocked()).toBe(true);
+    if (reason === "相乗り") expect(store().entries).toEqual([]);
     expect(store().completionTargets).toEqual([]);
   },
 );
+
+it("削除と共有した一覧の再取得に失敗しても、両方の一覧から対象を外す", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  const joined = vi.spyOn(store(), "loadEntries");
+  const removal = store().remove(id);
+  await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce());
+  list.mockRejectedValueOnce(failure);
+  hold.open();
+  await Promise.all([load, removal]);
+  expect(store().entries).toEqual([]);
+  expect(store().completionTargets).toEqual([]);
+});
 
 function switchScope(change: string) {
   const entry = row();
@@ -556,21 +619,161 @@ it.each(["記録", "取り消し"])(
   },
 );
 
+function capturedTrashItem() {
+  const [data] = vi.mocked(useTrashBinStore.getState().enqueuePending).mock
+    .calls[0];
+  return {
+    ...data,
+    id: "trash",
+    charCount: 2,
+    isInteresting: true,
+    deletedAt: "2026-01-01",
+  };
+}
+
+it("別の窓で非表示にした段階と付箋の控えを削除時の値から作る", async () => {
+  const visiblePhase = usePhaseStore.getState().phasesByEntry[id][0];
+  const deletedPhase = {
+    ...visiblePhase,
+    contextModeOverride: "hidden",
+    version: 2,
+    detailOverrides: [{ definitionId: "fact", value: "detail" }],
+  };
+  const note = {
+    id: "note",
+    projectId: "project",
+    documentKey: { kind: "codex" as const, id, phaseId: "P" },
+    body: "memo",
+    paletteId: "paper",
+    colorSlot: 0,
+    inlineOffset: 0,
+    blockOffset: 0,
+    zIndex: 1,
+    version: 2,
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-02",
+  };
+  phases.mockResolvedValueOnce([
+    { kind: "codex", id, phaseId: visiblePhase.id },
+  ]);
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce({
+    ...receipt,
+    deletedEntry: row(),
+    deletedPhases: [deletedPhase],
+    deletedStickies: [note],
+    deletedStickiesUnreadable: true,
+  });
+  await store().remove(id);
+  expect(rememberDeleted).toHaveBeenCalledWith(id, [note], true);
+  expect(capturedTrashItem().payload).toMatchObject({
+    phases: [{ ...deletedPhase, stickies: [{ body: "memo" }] }],
+    stickiesUnreadable: true,
+  });
+});
+
+it("段階の控えを取得できない時は読み取り不可を記録する", async () => {
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce(receipt);
+  await store().remove(id);
+  expect(capturedTrashItem().payload).toHaveProperty("phasesUnreadable", true);
+  expect(capturedTrashItem().payload).not.toHaveProperty("phases");
+});
+
+it("削除の版が競合した時はゴミ箱と履歴をそのままにする", async () => {
+  vi.mocked(api.deleteCodexEntry).mockRejectedValueOnce(
+    new CodexVersionConflictError(id),
+  );
+  await store().remove(id);
+  expect(captureCodexDeletion).not.toHaveBeenCalled();
+  expect(stacks()).toEqual([0, 0]);
+});
+
+it.each(["取り消し", "ゴミ箱からの復元"])(
+  "一覧が公開のままでも、削除した非表示の行を控えと%sに使う",
+  async (route) => {
+    const fields = {
+      ...hidden,
+      name: "霞",
+      aliases: '["霞姫"]',
+      excludedAliases: '["姫"]',
+      readings: '{"霞":["かすみ"],"霞姫":["かすみひめ"]}',
+      summary: "新しい概要",
+      icon: "Moon",
+      notes: "メモ",
+      childrenBudget: "none",
+      parentId: "parent",
+    };
+    const parent = { ...row(), id: fields.parentId };
+    const type = "lore";
+    const content = '{"type":"doc","content":[{"type":"paragraph"}]}';
+    const undoOnly = { tagsCache: '["夜"]', sourceChatMessageId: "message" };
+    put({ ...row(), ...fields, type, content, ...undoOnly, version: 2 });
+    expect(store().entries[0]).toMatchObject({ ...visible, version: 1 });
+    await store().remove(id);
+    const item = capturedTrashItem();
+    expect(item.payload).toMatchObject({
+      ...fields,
+      category: type,
+      body: content,
+    });
+    expect(item.previewText).toBe(fields.name);
+    expect(item.previewMeta).toMatchObject({ category: type });
+
+    if (route === "取り消し") {
+      await history().undo();
+      expect(row()).toMatchObject({ ...fields, type, content, ...undoOnly });
+      expect(blocked()).toBe(true);
+    } else {
+      vi.mocked(api.getCodexEntry).mockResolvedValueOnce(parent);
+      const restored = await restoreCodexEntry(item, { projectId: "project" });
+      expect(restored.ok).toBe(true);
+      if (!restored.ok) return;
+      expect(db.get(key("project", restored.newId))).toMatchObject({
+        ...fields,
+        type,
+        content,
+      });
+      await store().loadEntries();
+      expect(blocked(null, restored.newId)).toBe(true);
+    }
+  },
+);
+
+it("削除した行と読みがない時は一覧の読みと受け取った非表示設定を使う", async () => {
+  const readings = '{"項目":["こうもく"]}';
+  show({ ...row(), readings });
+  vi.mocked(api.deleteCodexEntry).mockResolvedValueOnce({
+    ...receipt,
+    deletedContextMode: "hidden",
+  });
+  await store().remove(id);
+  expect(capturedTrashItem().payload).toMatchObject({ ...hidden, readings });
+  await history().undo();
+  expect(row()).toMatchObject({ ...hidden, readings });
+});
+
+it.each([
+  '{"項目":["こうもく",42,"こうぼく"],"別名":["べつめい"]}',
+  "{ broken",
+  null,
+])("ゴミ箱に削除時の読みを記録し、復元時に書く（%s）", async (readings) => {
+  show({ ...row(), readings: '{"項目":["まえ"]}' });
+  put({ ...row(), readings });
+  await store().remove(id);
+  const item = capturedTrashItem();
+  expect(item.payload).toMatchObject({ readings });
+  const restored = await restoreCodexEntry(item, { projectId: "project" });
+  expect(restored.ok).toBe(true);
+  if (!restored.ok) return;
+  const created = db.get(key("project", restored.newId))!;
+  expect(created.readings ?? null).toBe(readings);
+});
+
 it("ゴミ箱から復元した非表示の項目も本文を送れない", async () => {
   await store().update(id, hidden);
   await store().remove(id);
-  const [data] = vi.mocked(useTrashBinStore.getState().enqueuePending).mock
-    .calls[0];
-  const restored = await restoreCodexEntry(
-    {
-      ...data,
-      id: "trash",
-      charCount: 2,
-      isInteresting: true,
-      deletedAt: "2026-01-01",
-    },
-    { projectId: "project" },
-  );
+  const restored = await restoreCodexEntry(capturedTrashItem(), {
+    projectId: "project",
+  });
   expect(restored.ok).toBe(true);
   if (!restored.ok) return;
   await store().loadEntries();
@@ -607,6 +810,707 @@ it.each(["作品", "作業場所"])(
 function failReadback() {
   readback.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
 }
+
+it("一覧の読込み中に非表示を保存すると、読み直した行で判定する", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  await store().update(id, hidden);
+  expect(blocked()).toBe(true);
+  hold.open();
+  await load;
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(store().entries).toMatchObject([hidden]);
+  expectBlocked("entryBodyHidden");
+});
+
+it.each(["成功", "失敗"])(
+  "保存の確認待ちになった項目を一覧で読み直し、結果を共有する（%s）",
+  async (result) => {
+    const hold = pause(list);
+    const load = store().loadEntries();
+    await hold.entered;
+    const joined = store().loadEntries({ propagateError: true });
+    failReadback();
+    await store().update(id, hidden);
+    expectBlocked("entryVisibilityUnavailable");
+    if (result === "失敗") list.mockRejectedValueOnce(failure);
+    hold.open();
+    if (result === "失敗") await expect(joined).rejects.toBe(failure);
+    else await joined;
+    expectBlocked(
+      result === "失敗" ? "entryVisibilityUnavailable" : "entryBodyHidden",
+    );
+    await load;
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(isEntryUnverified(id)).toBe(result === "失敗");
+  },
+);
+
+it.each(["成功", "失敗"])(
+  "改名の応答より先に非表示を反映した場合は一覧で確認する（保存時の読込み%s）",
+  async (result) => {
+    const hold = pause(response);
+    const rename = store().update(id, { name: "名称" });
+    await hold.entered;
+    expect(row().name).toBe("名称");
+    if (result === "失敗") failReadback();
+    await store().update(id, hidden);
+    const { entries, selectedEntry, completionTargets } = store();
+    expect(isEntryUnverified(id)).toBe(result === "失敗");
+    list.mockRejectedValueOnce(failure);
+    hold.open();
+    expect(await rename).toEqual({ persisted: true, version: 2 });
+    await vi.waitFor(() => expect(store().isLoading).toBe(false));
+    expectBlocked(
+      result === "失敗" ? "entryVisibilityUnavailable" : "entryBodyHidden",
+    );
+    expect(isEntryUnverified(id)).toBe(true);
+    expect(store().entries).toBe(entries);
+    expect(store().selectedEntry).toBe(selectedEntry);
+    expect(store().completionTargets).toBe(completionTargets);
+    expect(list).toHaveBeenCalledOnce();
+  },
+);
+
+it("改名の応答後、一覧の読込み開始から確認まで本文を送れない", async () => {
+  const hold = pause(response);
+  const rename = store().update(id, { name: "名称" });
+  await hold.entered;
+  failReadback();
+  await store().update(id, hidden);
+  const reload = gate();
+  const atStart: boolean[] = [];
+  list.mockImplementationOnce(() => {
+    atStart.push(isEntryUnverified(id));
+    return reload.wait;
+  });
+  hold.open();
+  await rename;
+  expect(atStart).toEqual([true]);
+  expect(store().isLoading).toBe(true);
+  expectBlocked("entryVisibilityUnavailable");
+  reload.open();
+  await store().ensureEntriesLoaded();
+  expectBlocked("entryBodyHidden");
+});
+
+it("保存の応答を待つ間に一覧が確定したら、確認待ちにしてから読み直す", async () => {
+  const hold = pause(response);
+  const rename = store().update(id, { name: "名称" });
+  await hold.entered;
+  put({ ...row(), ...hidden });
+  await store().loadEntries();
+  const atStart: boolean[] = [];
+  list.mockImplementationOnce(() => {
+    atStart.push(isEntryUnverified(id));
+  });
+  hold.open();
+  await rename;
+  expect(atStart).toEqual([true]);
+  await vi.waitFor(() => expect(store().isLoading).toBe(false));
+  expectBlocked("entryBodyHidden");
+});
+
+it.each(["一覧", "検索対象外"])(
+  "中央の題の改名応答に先行して一覧を反映したら、再取得した名前と版を詳細に示す（%s）",
+  async (view) => {
+    const before = row();
+    const hold = pause(response);
+    const rename = store().update(id, { name: "新名称" }, { baseVersion: 1 });
+    await hold.entered;
+    await store().loadEntries();
+    if (view === "検索対象外") await store().search("別の項目");
+    expect(store().selectedEntry).toBe(before);
+    const reload = pause(targets);
+    hold.open();
+    await rename;
+    await reload.entered;
+    reload.open();
+    await store().ensureEntriesLoaded();
+    expect(store().selectedEntry).toMatchObject({
+      id,
+      name: "新名称",
+      version: 2,
+    });
+    expect(api.getCodexEntry).toHaveBeenCalledTimes(view === "一覧" ? 0 : 1);
+    if (view === "検索対象外") expect(store().entries).toEqual([]);
+  },
+);
+
+async function prepareRenameRefresh() {
+  const hold = pause(response);
+  const rename = store().update(id, { name: "新名称" });
+  await hold.entered;
+  await store().loadEntries();
+  expect(store().selectedEntry?.name).toBe("項目");
+  list.mockClear();
+  return async () => {
+    hold.open();
+    await rename;
+  };
+}
+
+it("通知の一覧と照合行は選択行の確認より先に反映し、読めない行だけ保存と送信を断る", async () => {
+  await processExternalEventsForTest([], "project");
+  const other = put({ ...row(), id: crypto.randomUUID(), name: "別の項目" });
+  const release = await prepareRenameRefresh();
+  await store().search(other.name);
+  const detail = gate();
+  const started = gate();
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(async () => {
+    started.open();
+    await detail.wait;
+    throw failure;
+  });
+  const stale = store().selectedEntry;
+  const reload = pause(targets);
+  await release();
+  await reload.entered;
+  const initial = store().ensureEntriesLoaded();
+  const excluded = put({ ...other, ...hidden });
+  vi.mocked(searchCodexEntries).mockResolvedValue([excluded]);
+  const poll = pollExternalWritesForTest();
+  await started.wait;
+  expect.soft(store().entries).toEqual([excluded]);
+  expect.soft(blocked(null, other.id)).toBe(true);
+  expect.soft(blocked()).toBe(true);
+  detail.open();
+  await poll;
+  expect.soft(getExternalWriteCursorForTest()).toBe(1);
+  expect.soft(blocked(null, other.id)).toBe(true);
+  expect.soft(isEntryUnverified(id)).toBe(true);
+  expect.soft(blocked()).toBe(true);
+  const baseVersion = row().version;
+  expect
+    .soft(await store().update(id, { name: stale!.name }, { baseVersion }))
+    .toEqual({ persisted: false });
+  expect
+    .soft(await store().updateText(id, { notes: "編集" }, { baseVersion }))
+    .toEqual({ persisted: false });
+  expect
+    .soft(await store().saveTypeAndSummary(id, { summary: "編集" }, row()))
+    .toEqual({ status: "failed" });
+  expect.soft(write).toHaveBeenCalledOnce();
+  expect.soft(row().name).toBe("新名称");
+  expect(await store().update(other.id, { name: "別名" })).toMatchObject({
+    persisted: true,
+  });
+  reload.open();
+  await initial;
+  expect(store().selectedEntry).toEqual(row());
+  expect(isEntryUnverified(id)).toBe(false);
+  expect(
+    await store().update(id, { name: "確認後" }, { baseVersion }),
+  ).toMatchObject({ persisted: true });
+});
+
+it.each(["検索", "空の検索", "絞り込み"])(
+  "一覧の読込みに失敗した後は%sの反映時に選択行も差し替える",
+  async (view) => {
+    const release = await prepareRenameRefresh();
+    list.mockRejectedValueOnce(failure);
+    await release();
+    await store().ensureEntriesLoaded();
+    expect(store().selectedEntry?.name).toBe("項目");
+    vi.mocked(searchCodexEntries).mockResolvedValueOnce([row()]);
+    if (view === "絞り込み") await store().setFilterType("character");
+    else await store().search(view === "検索" ? "新名称" : "");
+    expect(store().entries).toEqual([row()]);
+    expect(store().selectedEntry).toEqual(row());
+    expect(api.getCodexEntry).not.toHaveBeenCalled();
+    expect(isEntryUnverified(id)).toBe(true);
+    put({ ...row(), name: "別名" });
+    await store().loadEntries();
+    expect(store().selectedEntry?.name).toBe("新名称");
+    expect(isEntryUnverified(id)).toBe(false);
+  },
+);
+
+it.each(["検索", "絞り込み"])(
+  "%sの一覧外の選択行は確認まで保存と送信を断り、次の読込みで差し替える",
+  async (view) => {
+    const release = await prepareRenameRefresh();
+    list.mockRejectedValueOnce(failure);
+    await release();
+    await store().ensureEntriesLoaded();
+    vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+    vi.mocked(api.listCodexEntries).mockResolvedValueOnce([]);
+    if (view === "検索") await store().search("別の項目");
+    else await store().setFilterType("location");
+    expect(store().entries).toEqual([]);
+    expect(api.getCodexEntry).toHaveBeenCalledWith("project", id);
+    expect(toast.error).toHaveBeenCalledOnce();
+    expect(blocked()).toBe(true);
+    expect(
+      await store().update(id, { name: "項目" }, { baseVersion: 2 }),
+    ).toEqual({ persisted: false });
+    expect(row().name).toBe("新名称");
+    await store().search("別の項目");
+    expect(store().selectedEntry).toEqual(row());
+    expect(isEntryUnverified(id)).toBe(true);
+    expect(
+      await store().updateText(id, { notes: "確認後" }, { baseVersion: 2 }),
+    ).toMatchObject({ persisted: true });
+  },
+);
+
+it("未選択で照合した項目も、選択後に一覧外で詳細が読めなければ確認待ちにする", async () => {
+  const release = await prepareRenameRefresh();
+  const selected = store().selectedEntry;
+  store().setSelectedEntry(null);
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(isEntryUnverified(id)).toBe(false);
+  store().setSelectedEntry(selected);
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  await store().search("別の項目");
+  expect(api.getCodexEntry).toHaveBeenCalledOnce();
+  expect(isEntryUnverified(id)).toBe(true);
+  expect(blocked()).toBe(true);
+  expect(await store().registerRubyReading(id, row().name, "よみ")).toBe(false);
+  expect(write).toHaveBeenCalledOnce();
+  await store().loadEntries();
+  expect(store().selectedEntry).toEqual(row());
+  expect(blocked()).toBe(false);
+});
+
+it("一覧と照合行の公開設定が異なる選択行は一致するまで送らない", async () => {
+  const release = await prepareRenameRefresh();
+  const visibleTarget = row();
+  put({ ...row(), ...hidden, version: 3 });
+  vi.mocked(api.listCodexMatchTargets).mockResolvedValueOnce([visibleTarget]);
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toEqual(row());
+  expectBlocked("entryBodyHidden");
+});
+
+it("非表示の照合行は一覧外の詳細が公開でも維持し、次の一致で確認を終える", async () => {
+  const release = await prepareRenameRefresh();
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([]);
+  vi.mocked(api.listCodexMatchTargets).mockResolvedValueOnce([
+    { ...row(), ...hidden },
+  ]);
+  await release();
+  await store().ensureEntriesLoaded();
+  expectBlocked("entryBodyHidden");
+  expect(isEntryUnverified(id)).toBe(true);
+  expect(vi.mocked(api.getCodexEntry).mock.calls.length).toBeLessThanOrEqual(3);
+  await store().loadEntries();
+  expect(blocked()).toBe(false);
+});
+
+it("検索が三回尽きた後の詳細より後に始めた絞り込みの行を採用する", async () => {
+  const release = await prepareRenameRefresh();
+  list.mockRejectedValueOnce(failure);
+  await release();
+  await store().ensureEntriesLoaded();
+  const stale = row();
+  const started = gate();
+  const detail = gate();
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(async () => {
+    started.open();
+    await detail.wait;
+    return stale;
+  });
+  saveDuringThreeReads();
+  vi.mocked(searchCodexEntries).mockImplementation(async () => {
+    await list();
+    return [];
+  });
+  const search = store().search("別の項目");
+  await started.wait;
+  put({ ...row(), name: "最新", version: 3 });
+  const hold = pause(list);
+  const filter = store().setFilterType("character");
+  await hold.entered;
+  detail.open();
+  await search;
+  expect.soft(store().selectedEntry?.name).toBe("項目");
+  hold.open();
+  await filter;
+  expect(store().selectedEntry).toEqual(row());
+});
+
+it("詳細を読めなかった行は別の項目を選んだ後も一覧と照合行が揃えば送信と保存ができる", async () => {
+  const other = put({ ...row(), id: crypto.randomUUID(), name: "別の項目" });
+  const release = await prepareRenameRefresh();
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([other]);
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(blocked()).toBe(true);
+  store().setSelectedEntry(other);
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([other]);
+  await store().loadEntries();
+  expect(blocked()).toBe(true);
+  vi.mocked(api.listCodexMatchTargets).mockResolvedValueOnce([other]);
+  await store().loadEntries();
+  expect(isEntryUnverified(id)).toBe(true);
+  vi.mocked(api.listCodexEntries).mockResolvedValueOnce([
+    other,
+    { ...row(), ...hidden },
+  ]);
+  await store().loadEntries();
+  expect(blocked()).toBe(true);
+  expect(await store().update(id, { name: "確認前" })).toEqual({
+    persisted: false,
+  });
+  await store().loadEntries();
+  expect(store().selectedEntry).toEqual(other);
+  expect.soft(blocked()).toBe(false);
+  expect(await store().update(id, { name: "確認後" })).toMatchObject({
+    persisted: true,
+  });
+});
+
+it("選択行と通知の読込みに続けて失敗しても、反映まで一度だけ知らせる", async () => {
+  await processExternalEventsForTest([], "project");
+  const release = await prepareRenameRefresh();
+  saveDuringThreeReads();
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(toast.error).toHaveBeenCalledOnce();
+  list.mockRejectedValueOnce(failure);
+  await pollExternalWritesForTest();
+  expect(getExternalWriteCursorForTest()).toBe(0);
+  expect(toast.error).toHaveBeenCalledOnce();
+  await pollExternalWritesForTest();
+  list.mockRejectedValueOnce(failure);
+  await pollExternalWritesForTest();
+  expect(toast.error).toHaveBeenCalledTimes(2);
+});
+
+it("改名の応答と通知の読込みが重なったら、通知の反映時に選択行を更新する", async () => {
+  await processExternalEventsForTest([], "project");
+  const release = await prepareRenameRefresh();
+  vi.useFakeTimers();
+  try {
+    list.mockImplementation(() => new Promise((done) => setTimeout(done, 100)));
+    await release();
+    await vi.advanceTimersByTimeAsync(30);
+    const poll = pollExternalWritesForTest();
+    await vi.advanceTimersByTimeAsync(270);
+    expect(list).toHaveBeenCalledTimes(6);
+    expect(isEntryUnverified(id)).toBe(true);
+    await vi.advanceTimersByTimeAsync(30);
+    await poll;
+    expect(getExternalWriteCursorForTest()).toBe(1);
+    expect(isEntryUnverified(id)).toBe(false);
+    expect(store().selectedEntry).toEqual(row());
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+function saveDuringThreeReads() {
+  const other = put({ ...row(), id: crypto.randomUUID() });
+  for (let i = 1; i <= 3; i++) {
+    list.mockImplementationOnce(() =>
+      store().update(other.id, { name: `名称${i}` }),
+    );
+  }
+}
+
+it("改名後の各読込みと保存が重なったら、次の通常の一覧で選択行を一度更新する", async () => {
+  const release = await prepareRenameRefresh();
+  saveDuringThreeReads();
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(isEntryUnverified(id)).toBe(true);
+  await store().loadEntries();
+  expect(isEntryUnverified(id)).toBe(false);
+  const confirmed = row();
+  expect(store().selectedEntry).toEqual(confirmed);
+  put({ ...confirmed, name: "別の名称" });
+  await store().loadEntries();
+  expect(store().selectedEntry).toEqual(confirmed);
+});
+
+it("作品の初期化後は同じ ID の選択行を通常の一覧で維持する", async () => {
+  const release = await prepareRenameRefresh();
+  const hold = pause(list);
+  await release();
+  await hold.entered;
+  const pending = store().ensureEntriesLoaded();
+  store().resetForProject();
+  hold.open();
+  await pending;
+  const selected = row();
+  show(selected);
+  put({ ...selected, name: "別の名称" });
+  await store().loadEntries();
+  expect(store().selectedEntry).toBe(selected);
+});
+
+it("検索対象外の詳細を読んでいる間に選択が変わったら、その選択を維持する", async () => {
+  const hold = pause(response);
+  const rename = store().update(id, { name: "新名称" }, { baseVersion: 1 });
+  await hold.entered;
+  await store().loadEntries();
+  await store().search("別の項目");
+  const detail = gate();
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(async () => {
+    await detail.wait;
+    return row();
+  });
+  hold.open();
+  await rename;
+  await vi.waitFor(() => expect(api.getCodexEntry).toHaveBeenCalledOnce());
+  store().setSelectedEntry(null);
+  detail.open();
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toBeNull();
+});
+
+it.each(["undo", "redo", "updateText"] as const)(
+  "%s の応答より先に非表示を反映したら、確認待ちにして一覧を読む",
+  async (route) => {
+    if (route !== "updateText") await store().update(id, { name: "名称" });
+    if (route === "redo") await history().undo();
+    const hold = pause(response);
+    const save =
+      route === "updateText"
+        ? store().updateText(id, { content: "本文" })
+        : history()[route]();
+    await hold.entered;
+    await store().update(id, hidden);
+    const { entries, selectedEntry } = store();
+    const reload = pause(list);
+    hold.open();
+    await save;
+    expect(list).toHaveBeenCalledOnce();
+    expect(isEntryUnverified(id)).toBe(true);
+    expect(store().entries).toBe(entries);
+    expect(store().selectedEntry).toBe(selectedEntry);
+    expectBlocked("entryBodyHidden");
+    reload.open();
+    await store().ensureEntriesLoaded();
+    expect(isEntryUnverified(id)).toBe(false);
+    expectBlocked("entryBodyHidden");
+  },
+);
+
+it("一覧の読込み中に削除が確定すると、一覧と照合行は空になる", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  const removal = store().remove(id);
+  await vi.waitFor(() => expect(db.size).toBe(0));
+  hold.open();
+  await Promise.all([load, removal]);
+  expect(store().entries).toEqual([]);
+  expect(store().completionTargets).toEqual([]);
+  expect(blocked()).toBe(true);
+});
+
+it("afterWrite は進行中の一覧とは別に確定後の行を読む", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  put({ ...row(), ...hidden });
+  const next = store().loadEntries({ afterWrite: () => true });
+  expect(list).toHaveBeenCalledTimes(2);
+  await next;
+  hold.open();
+  await load;
+  expect(store().entries).toMatchObject([hidden]);
+  expectBlocked("entryBodyHidden");
+});
+
+it("通知の読込みに続けて失敗したら、成功まで一度だけ知らせる", async () => {
+  await processExternalEventsForTest([], "project");
+  list.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+  await pollExternalWritesForTest();
+  await pollExternalWritesForTest();
+  expect(getExternalWriteCursorForTest()).toBe(0);
+  expect(toast.error).toHaveBeenCalledTimes(1);
+  await pollExternalWritesForTest();
+  expect(getExternalWriteCursorForTest()).toBe(1);
+  list.mockRejectedValueOnce(failure);
+  await pollExternalWritesForTest();
+  expect(toast.error).toHaveBeenCalledTimes(2);
+});
+
+it("確定後の一覧と三回の保存が重なっても、文書に通知し索引と IME を更新する", async () => {
+  saveDuringThreeReads();
+  await projectCodexWrite(
+    "update_codex_entry",
+    "project",
+    id,
+    "journal",
+    true,
+    () => true,
+  );
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(notifySameRendererDocumentWrite).toHaveBeenCalledWith(
+    { kind: "codex", id, phaseId: null },
+    expect.objectContaining({ entityId: id }),
+  );
+  expect(scheduleCodexIndex).toHaveBeenCalledWith(id);
+  expect(scheduleImeExportRefresh).toHaveBeenCalledWith("project");
+});
+
+it("非表示の通知と三回の保存が重なると、次の巡回で同じ位置から反映する", async () => {
+  await processExternalEventsForTest([], "project");
+  put({ ...row(), ...hidden });
+  saveDuringThreeReads();
+  await pollExternalWritesForTest();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(getExternalWriteCursorForTest()).toBe(0);
+  expect(store().isLoading).toBe(false);
+  expect(toast.error).not.toHaveBeenCalled();
+  await pollExternalWritesForTest();
+  expect(getExternalWriteCursorForTest()).toBe(1);
+  expectBlocked("entryBodyHidden");
+});
+
+it("通知の三回の読込みに相乗りした通常の一覧は、保存が重なっても正常に終了する", async () => {
+  await processExternalEventsForTest([], "project");
+  saveDuringThreeReads();
+  const hold = pause(targets);
+  const poll = pollExternalWritesForTest();
+  await hold.entered;
+  const joined = store().loadEntries({ propagateError: true });
+  hold.open();
+  await Promise.all([poll, joined]);
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(getExternalWriteCursorForTest()).toBe(0);
+});
+
+it.each(["検索", "絞り込み"])(
+  "非表示の通知の読込み中に%sを始めると、新しい条件で読み直してから位置を進める",
+  async (view) => {
+    await processExternalEventsForTest([], "project");
+    put({ ...row(), ...hidden });
+    const hold = pause(list);
+    const poll = pollExternalWritesForTest();
+    await hold.entered;
+    if (view === "検索") await store().search("別の項目");
+    else await store().setFilterType("character");
+    hold.open();
+    await poll;
+    expect(getExternalWriteCursorForTest()).toBe(1);
+    expectBlocked("entryBodyHidden");
+    expect(targets).toHaveBeenCalledTimes(2);
+    if (view === "検索") {
+      expect(searchCodexEntries).toHaveBeenCalledTimes(2);
+      expect(store().entries).toEqual([]);
+    } else {
+      expect(api.listCodexEntries).toHaveBeenLastCalledWith(
+        "project",
+        "character",
+      );
+    }
+  },
+);
+
+it("検索と保存が交互に重なる通知の読込みも三回までとする", async () => {
+  await processExternalEventsForTest([], "project");
+  put({ ...row(), ...hidden });
+  const other = put({ ...row(), id: crypto.randomUUID() });
+  targets
+    .mockImplementationOnce(() => store().search("最初"))
+    .mockImplementationOnce(() => store().update(other.id, { name: "名称" }))
+    .mockImplementationOnce(() => store().search("次"));
+  await pollExternalWritesForTest();
+  expect(targets).toHaveBeenCalledTimes(3);
+  expect(getExternalWriteCursorForTest()).toBe(0);
+  expect(store().isLoading).toBe(false);
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it.each(["作品の初期化", "通知の終了"])(
+  "%s の後は確定後の読込みを終了する",
+  async (reason) => {
+    const hold = pause(list);
+    let active = true;
+    const load = store().loadEntries({
+      afterWrite: () => active,
+      propagateError: true,
+    });
+    await hold.entered;
+    if (reason === "作品の初期化") store().resetForProject();
+    else active = false;
+    hold.open();
+    await load;
+    expect(list).toHaveBeenCalledOnce();
+    expect(store().isLoading).toBe(false);
+    expect(toast.error).not.toHaveBeenCalled();
+  },
+);
+
+it("保存と重ならない一覧は一度で全行を反映し、確認を終える", async () => {
+  failReadback();
+  await store().update(id, hidden);
+  expect(isEntryUnverified(id)).toBe(true);
+  put({ ...row(), ...visible, name: "新名称" });
+  put({ ...row(), id: crypto.randomUUID() });
+  await store().loadEntries();
+  expect(list).toHaveBeenCalledOnce();
+  expect(targets).toHaveBeenCalledOnce();
+  expect(store().entries).toEqual([...db.values()]);
+  expect(store().completionTargets).toEqual([...db.values()]);
+  expect(isEntryUnverified(id)).toBe(false);
+  expect(blocked()).toBe(false);
+});
+
+it("一覧の読込み中に作成した項目を一覧と照合行に含める", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  const created = await store().create({ type: "character", name: "新規" });
+  hold.open();
+  await load;
+  expect(store().entries.map((e) => e.id)).toContain(created.id);
+  expect(store().completionTargets.map((e) => e.id)).toContain(created.id);
+});
+
+it("各読込み中に保存が確定したら、三回で一覧を終了し確認待ちを維持する", async () => {
+  list.mockImplementation(async () => {
+    if (list.mock.calls.length > 3) return;
+    failReadback();
+    await store().update(id, hidden);
+  });
+  await store().loadEntries();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(targets).toHaveBeenCalledTimes(3);
+  expect(store().isLoading).toBe(false);
+  expect(store().entries).toEqual([row()]);
+  expect(isEntryUnverified(id)).toBe(true);
+  expectBlocked("entryVisibilityUnavailable");
+});
+
+it.each(["検索", "空の検索", "絞り込み"])(
+  "%sの間に保存が確定したら、同じ条件で読み直す",
+  async (route) => {
+    const hold = pause(list);
+    if (route === "検索") {
+      vi.mocked(searchCodexEntries).mockImplementation(async () => {
+        const snapshot = row();
+        await list();
+        return [snapshot];
+      });
+    }
+    const load =
+      route === "絞り込み"
+        ? store().setFilterType("character")
+        : store().search(route === "検索" ? "項目" : "");
+    await hold.entered;
+    await store().update(id, hidden);
+    hold.open();
+    await load;
+    const calls = vi.mocked(
+      route === "検索" ? searchCodexEntries : api.listCodexEntries,
+    ).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(calls[0]);
+    expect(store().entries).toEqual([row()]);
+  },
+);
 
 function expectBlocked(reason: string, phaseId: string | null = null) {
   expect(blocked(phaseId)).toBe(true);
@@ -859,4 +1763,246 @@ it("一覧の読込みを止めたまま非表示の保存が確定し、読み�
   expect(blocked()).toBe(true);
   await vi.waitFor(() => expect(store().isLoading).toBe(false));
   expectBlocked("entryBodyHidden");
+});
+
+it("改名の応答と通知の読込みが重なり、一覧の読込みが三回尽きた時点で、選択行を新しい行に置き換える", async () => {
+  await processExternalEventsForTest([], "project");
+  const release = await prepareRenameRefresh();
+  vi.useFakeTimers();
+  try {
+    list.mockImplementation(() => new Promise((done) => setTimeout(done, 100)));
+    await release();
+    await vi.advanceTimersByTimeAsync(30);
+    const poll = pollExternalWritesForTest();
+    await vi.advanceTimersByTimeAsync(270);
+    expect(list).toHaveBeenCalledTimes(6);
+    expect(store().selectedEntry).toEqual(row());
+    expect(isEntryUnverified(id)).toBe(true);
+    expect(blocked()).toBe(true);
+    await vi.advanceTimersByTimeAsync(30);
+    await poll;
+    expect(getExternalWriteCursorForTest()).toBe(1);
+    expect(isEntryUnverified(id)).toBe(false);
+    expect(store().selectedEntry).toEqual(row());
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("改名の応答後の読込みが保存の重なりで三回尽きたら、選択行を 1 行の読みで新しい行に置き換え、送信は止めたまま", async () => {
+  const release = await prepareRenameRefresh();
+  saveDuringThreeReads();
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(api.getCodexEntry).toHaveBeenCalledOnce();
+  expect(store().selectedEntry).toMatchObject({
+    id,
+    name: "新名称",
+    version: 2,
+  });
+  expect(row()).toMatchObject({ name: "新名称", version: 2 });
+  expect(isEntryUnverified(id)).toBe(true);
+  expect(blocked()).toBe(true);
+});
+
+it("一覧の読込みが尽きた後の 1 行の読みの間に別の読込みが選択行を反映したら、遅れて読み終えた 1 行で選択を外さない", async () => {
+  const release = await prepareRenameRefresh();
+  saveDuringThreeReads();
+  const detail = gate();
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(
+    async (project, entryId) => {
+      await detail.wait;
+      return db.get(key(project, entryId));
+    },
+  );
+  await release();
+  await vi.waitFor(() => expect(api.getCodexEntry).toHaveBeenCalledOnce());
+  await store().loadEntries({ afterWrite: () => true });
+  expect(store().selectedEntry).toEqual(row());
+  expect(isEntryUnverified(id)).toBe(false);
+  detail.open();
+  await new Promise<void>((done) => setTimeout(done, 0));
+  expect(store().selectedEntry).toEqual(row());
+  expect(isEntryUnverified(id)).toBe(false);
+});
+
+it("一覧の読込みが尽きた後の 1 行の読みが失敗したら、選択を外し、失敗の知らせは続く間一度だけにする", async () => {
+  const release = await prepareRenameRefresh();
+  const stale = store().selectedEntry;
+  saveDuringThreeReads();
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toBeNull();
+  expect(isEntryUnverified(id)).toBe(true);
+  expect(blocked()).toBe(true);
+  expect(toast.error).toHaveBeenCalledTimes(1);
+  useCodexStore.setState({ selectedEntry: stale });
+  saveDuringThreeReads();
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  await store().loadEntries();
+  expect(store().selectedEntry).toBeNull();
+  expect(toast.error).toHaveBeenCalledTimes(1);
+  // 一覧が反映できた後の失敗は、もう一度知らせる。
+  await store().loadEntries();
+  useCodexStore.setState({ selectedEntry: stale });
+  saveDuringThreeReads();
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  await store().loadEntries();
+  expect(store().selectedEntry).toBeNull();
+  expect(toast.error).toHaveBeenCalledTimes(2);
+});
+
+it("一覧の読込みが尽きた後の 1 行の読みの間に同じ項目が保存されたら、選択を外す", async () => {
+  const release = await prepareRenameRefresh();
+  saveDuringThreeReads();
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(
+    async (project, entryId) => {
+      await store().updateText(id, { content: "途中" }, { baseVersion: 2 });
+      return db.get(key(project, entryId));
+    },
+  );
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toBeNull();
+  expect(isEntryUnverified(id)).toBe(true);
+  expect(blocked()).toBe(true);
+});
+
+it("一覧の読込みが尽きた後の 1 行の読みの間に別の項目が保存されても、選択行は新しい行に置き換える", async () => {
+  const release = await prepareRenameRefresh();
+  saveDuringThreeReads();
+  const other = put({ ...row(), id: crypto.randomUUID() });
+  vi.mocked(api.getCodexEntry).mockImplementationOnce(
+    async (project, entryId) => {
+      await store().updateText(
+        other.id,
+        { content: "別" },
+        { baseVersion: other.version },
+      );
+      return db.get(key(project, entryId));
+    },
+  );
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toMatchObject({
+    id,
+    name: "新名称",
+    version: 2,
+  });
+  expect(isEntryUnverified(id)).toBe(true);
+});
+
+it("一覧の読込みが尽きた後に 1 行の読みが失敗して選択が外れたら、選び直すと読み直して置き換える", async () => {
+  const release = await prepareRenameRefresh();
+  const stale = store().selectedEntry;
+  saveDuringThreeReads();
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  await release();
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toBeNull();
+  store().setSelectedEntry(stale);
+  await store().ensureEntriesLoaded();
+  expect(store().selectedEntry).toMatchObject({
+    id,
+    name: "新名称",
+    version: 2,
+  });
+  expect(isEntryUnverified(id)).toBe(false);
+});
+
+it.each(["成功", "失敗"])(
+  "作品の初期化の後に、初期化の前に始まった 1 行の読みを開けても、選択行を入れ替えない（%s）",
+  async (result) => {
+    const release = await prepareRenameRefresh();
+    saveDuringThreeReads();
+    const detail = gate();
+    vi.mocked(api.getCodexEntry).mockImplementationOnce(
+      async (project, entryId) => {
+        await detail.wait;
+        if (result === "失敗") throw failure;
+        return db.get(key(project, entryId));
+      },
+    );
+    await release();
+    await vi.waitFor(() => expect(api.getCodexEntry).toHaveBeenCalledOnce());
+    store().resetForProject();
+    const selected = { ...row(), name: "次の作品の項目" };
+    show(selected);
+    detail.open();
+    await new Promise<void>((done) => setTimeout(done, 0));
+    expect(store().selectedEntry).toBe(selected);
+    expect(store().entries).toEqual([selected]);
+    expect(toast.error).not.toHaveBeenCalled();
+  },
+);
+
+it("通知の読込みが三回で反映できない間も、別の項目の保存は通り、結果を返す", async () => {
+  await processExternalEventsForTest([], "project");
+  const other = put({ ...row(), id: crypto.randomUUID() });
+  const saved: unknown[] = [];
+  for (let i = 1; i <= 3; i++) {
+    list.mockImplementationOnce(async () => {
+      saved.push(await store().update(other.id, { name: `名称${i}` }));
+    });
+  }
+  await pollExternalWritesForTest();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(saved).toEqual([
+    { persisted: true, version: 2 },
+    { persisted: true, version: 3 },
+    { persisted: true, version: 4 },
+  ]);
+  expect(getExternalWriteCursorForTest()).toBe(0);
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it("一覧の読込みが失敗した後も反映待ちの選択行は残り、次に成功した一覧で新しい行に置き換わる", async () => {
+  const release = await prepareRenameRefresh();
+  list.mockRejectedValueOnce(failure);
+  await release();
+  await vi.waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+  expect(store().selectedEntry?.name).toBe("項目");
+  expect(isEntryUnverified(id)).toBe(true);
+  await store().loadEntries();
+  expect(store().selectedEntry).toEqual(row());
+  expect(isEntryUnverified(id)).toBe(false);
+});
+
+it("作品を切り替えた後は、切り替え前に始まった一覧の読込みが返っても、一覧と選択を入れ替えない", async () => {
+  const hold = pause(list);
+  const load = store().loadEntries();
+  await hold.entered;
+  store().resetForProject();
+  const selected = {
+    ...row(),
+    id: crypto.randomUUID(),
+    name: "次の作品の項目",
+  };
+  show(selected);
+  hold.open();
+  await load;
+  expect(store().selectedEntry).toBe(selected);
+  expect(store().entries).toEqual([selected]);
+});
+
+it("競合の知らせが出ている選択行は、一覧の読込みが尽きた後の 1 行の読みが失敗しても外さない", async () => {
+  const release = await prepareRenameRefresh();
+  const stale = store().selectedEntry;
+  saveDuringThreeReads();
+  vi.mocked(api.getCodexEntry).mockRejectedValueOnce(failure);
+  registerExternalEditConflict("codex-conflict", {
+    documentId: id,
+    documentKind: "codex",
+  });
+  try {
+    await release();
+    await store().ensureEntriesLoaded();
+    expect(store().selectedEntry).toBe(stale);
+    expect(isEntryUnverified(id)).toBe(true);
+    expect(blocked()).toBe(true);
+  } finally {
+    unregisterExternalEditConflict("codex-conflict");
+  }
 });

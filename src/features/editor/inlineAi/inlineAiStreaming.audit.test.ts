@@ -9,6 +9,8 @@ import { useInlineAiStore } from "./inlineAiStore";
 
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Listener>();
+const getEntry = vi.hoisted(() => vi.fn());
+vi.mock("@/features/codex/api", () => ({ getCodexEntry: getEntry }));
 const getNode = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({ getNode }));
 vi.mock("@/features/codex/phaseApi", () => ({
@@ -180,6 +182,7 @@ describe("inline stream audit contracts", () => {
     listeners.clear();
     order.length = 0;
     vi.clearAllMocks();
+    getEntry.mockReset().mockResolvedValue({ contextMode: "always" });
     seedWritableProject();
     useAiSettingsStore.setState({
       settings: {
@@ -255,6 +258,31 @@ describe("inline stream audit contracts", () => {
     ).rejects.toThrow();
     expect(invokeMock).toHaveBeenCalledTimes(1);
     expect(beginMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("先行枠の後に別の窓で項目を非表示にしたら次の枠の監査を取り消す", async () => {
+    setPhaseMode("mentioned");
+    const messages = phaseMessages();
+    await sendInlineAiStream(
+      applyPromptVariant(messages, null),
+      abContext,
+      callbacks,
+    );
+    emitInline("inline-ai:stream-done", { stop_reason: "end_turn" });
+    await vi.waitFor(() => expect(listeners.size).toBe(0));
+    getEntry.mockResolvedValue({ contextMode: "hidden" });
+    await expect(
+      sendInlineAiStream(
+        applyPromptVariant(messages, "別の案"),
+        abContext,
+        callbacks,
+      ),
+    ).rejects.toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+    expect(getEntry).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenCalledOnce();
+    expect(completeMock).toHaveBeenCalledOnce();
+    expect(cancelMock).toHaveBeenCalledOnce();
+    expect(listeners.size).toBe(0);
   });
 
   it.each(["開始前", "遅延読込中", "監査準備中"])(

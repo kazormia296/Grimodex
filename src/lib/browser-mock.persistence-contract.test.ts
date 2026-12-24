@@ -60,6 +60,22 @@ afterEach(() => {
 });
 
 describe("BrowserMock persistence contract", () => {
+  it("付箋の作り直しでは削除版と全付箋の最大版の次を使う", async () => {
+    const mock = await createMock();
+    const create = (id: string, previousVersion: unknown) =>
+      mock.invoke<{ version: number }>("editor_sticky_create", {
+        payload: { id, projectId: id, previousVersion },
+      });
+    const max = Number.MAX_SAFE_INTEGER;
+    expect((await create("a", 5)).version).toBe(6);
+    expect((await create("b", 0)).version).toBe(7);
+    for (const invalid of [-1, 0.5, max, "1", null, undefined]) {
+      await expect(create("bad", invalid)).rejects.toThrow();
+    }
+    expect((await create("c", max - 1)).version).toBe(max);
+    await expect(create("d", 0)).rejects.toThrow();
+  });
+
   it("exports database bytes that restore the committed database", async () => {
     const source = await createMock();
     await source.invoke("db_execute", {

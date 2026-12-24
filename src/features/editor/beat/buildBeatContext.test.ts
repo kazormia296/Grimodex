@@ -21,6 +21,11 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import type { CodexEntry } from "@/features/codex/api";
+import {
+  readableSummaries,
+  unreadableMark,
+  unreadableSummary,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   buildBeatCodexSummaries,
@@ -99,13 +104,13 @@ describe("buildBeatContextForGeneration — codexSummaries", () => {
       ],
     });
     useWorkspaceStore.setState({ activeWorkspaceName: "テスト作品" });
-    useCodexStore.setState({
-      entries: [
-        makeEntry("char-akane", "朱音", "主人公。雨を嫌う。"),
-        makeEntry("char-rin", "凛", "朱音の幼馴染。"),
-        makeEntry("char-empty", "名無し", null),
-      ],
-    });
+    const entries = [
+      makeEntry("char-akane", "朱音", "主人公。雨を嫌う。"),
+      makeEntry("char-rin", "凛", "朱音の幼馴染。"),
+      makeEntry("char-empty", "名無し", null),
+    ];
+    // 名前は全件の一覧（completionTargets）から引く。実際の読込みと同じく両方に入れる。
+    useCodexStore.setState({ entries, completionTargets: entries });
     useCodexHighlightStore.setState({ matchedEntryIds: [] });
   });
 
@@ -187,6 +192,16 @@ describe("buildBeatContextForGeneration — codexSummaries", () => {
 });
 
 describe("buildBeatCodexSummaries", () => {
+  it("ビートの読めない概要は印の行にする", () => {
+    expect(
+      buildBeatCodexSummaries(["a"], [makeEntry("a", "A", unreadableSummary)]),
+    ).toBe(`- A: ${unreadableMark}`);
+  });
+  it.each(readableSummaries)("ビートの概要行: $name", ({ stored, plain }) => {
+    expect(
+      buildBeatCodexSummaries(["a"], [{ id: "a", name: "A", summary: stored }]),
+    ).toBe(plain?.trim() ? `- A: ${plain.trim()}` : "");
+  });
   it("matchedIds が空なら空文字", () => {
     expect(buildBeatCodexSummaries([], [makeEntry("a", "A", "s")])).toBe("");
   });

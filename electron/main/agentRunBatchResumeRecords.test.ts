@@ -120,6 +120,24 @@ describe.each([
 });
 
 const incomplete = { ok: false, reason: "records_incomplete" };
+
+it.each(["create_codex_entry", "update_codex_entry", "get_codex_entry"])(
+  "%s の露出欠落は照合済みの書込みだけに限る",
+  (name) => {
+    const value = {
+      ...checkpoint,
+      conversation: [{ ...read, results: [codexResult] }],
+    };
+    const rows = [{ ...readTool, name }];
+    expect(judgeBatchResumeRecords(value, rows)).toEqual(incomplete);
+    expect(judgeBatchResumeRecords(value, rows, new Set(["other"]))).toEqual(
+      incomplete,
+    );
+    expect(judgeBatchResumeRecords(value, rows, new Set(["read"]))).toEqual(
+      name === "get_codex_entry" ? incomplete : { ok: true },
+    );
+  },
+);
 const codexBasis = {
   sourceKind: "codex_entry",
   sourceId: "entry",

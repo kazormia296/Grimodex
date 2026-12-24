@@ -13,11 +13,20 @@ use uuid::Uuid;
 use super::Database;
 
 const CONFLICT_MARKER: &str = "EDITOR_STICKY_CONFLICT";
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+fn deserialize_previous_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePayload {
     pub id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_previous_version")]
+    pub previous_version: Option<i64>,
     pub project_id: String,
     pub document_key: String,
     pub body: String,
@@ -278,7 +287,7 @@ fn validate_patch(patch: &Patch) -> Result<()> {
     Ok(())
 }
 
-fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
+pub(crate) fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         id: row.get("id")?,
         project_id: row.get("project_id")?,
@@ -313,7 +322,12 @@ pub fn list(db: &Database, project_id: String, document_key: String) -> Result<V
 }
 
 pub fn create(db: &Database, payload: CreatePayload) -> Result<Entry> {
-    db.with_conn(|conn| create_with_conn(conn, payload))
+    db.with_conn_mut(|conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let created = create_with_conn(&tx, payload)?;
+        tx.commit()?;
+        Ok(created)
+    })
 }
 
 pub(crate) fn validate_create_content(payload: &CreatePayload) -> Result<()> {
@@ -336,13 +350,29 @@ pub(crate) fn create_with_conn(conn: &Connection, payload: CreatePayload) -> Res
     validate_create_content(&payload)?;
     let owners = owners_for_document_key(&payload.document_key)?;
     ensure_owner_in_project(conn, &payload.project_id, &owners)?;
+    let version = if let Some(previous) = payload.previous_version {
+        if !(0..MAX_SAFE_INTEGER).contains(&previous) {
+            bail!("invalid editor sticky previousVersion");
+        }
+        let latest: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM editor_stickies",
+            [],
+            |row| row.get(0),
+        )?;
+        if latest >= MAX_SAFE_INTEGER {
+            bail!("editor sticky version overflow");
+        }
+        previous.max(latest) + 1
+    } else {
+        0
+    };
     let id = payload.id.unwrap_or_else(|| Uuid::new_v4().to_string());
     Ok(conn.query_row(
         "INSERT INTO editor_stickies (
                  id, project_id, document_key, body, palette_id, color_slot,
                  inline_offset, block_offset, z_index, version,
                  tree_node_id, codex_entry_id, phase_id, snippet_id, chronicle_event_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              RETURNING id, project_id, document_key, body, palette_id, color_slot,
                        inline_offset, block_offset, z_index, version, created_at, updated_at",
         params![
@@ -355,6 +385,7 @@ pub(crate) fn create_with_conn(conn: &Connection, payload: CreatePayload) -> Res
             payload.inline_offset,
             payload.block_offset,
             payload.z_index,
+            version,
             owners.tree_node_id,
             owners.codex_entry_id,
             owners.phase_id,
