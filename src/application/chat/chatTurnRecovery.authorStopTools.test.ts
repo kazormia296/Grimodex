@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
+import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
+import { PROTECTED_TOOLS } from "@/features/chat/agent/toolWriteAuthorization";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { createAuthorStopToolRecords } from "./chatTurnRecovery";
 
@@ -62,7 +64,69 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     ]);
   });
 
-  it("停止の後に完了したもののうち、保存に足すのは出典の道具の成功だけ", () => {
+  const writes = [
+    "update_codex_entry",
+    "create_foreshadow",
+    "update_foreshadow",
+    "apply_ai_tree_plan",
+    "create_event",
+    "update_event",
+    "delete_event",
+    "stamp_scene_event",
+    "unstamp_scene_event",
+    "set_event_participants",
+    "add_event_relation",
+    "remove_event_relation",
+  ];
+  const sources = ["create_codex_entry", "create_snippet"];
+
+  it("承認対象は作品の書込みと出典の作成に分かれる", () => {
+    expect(new Set(SOURCE_CHAT_MESSAGE_TOOLS)).toEqual(new Set(sources));
+    expect(new Set(PROTECTED_TOOLS.keys())).toEqual(
+      new Set([...writes, ...sources]),
+    );
+  });
+
+  it.each([
+    ...writes,
+    ...sources,
+    READ_ONLY,
+    "propose_scene_body",
+    "run_app_command",
+    "apply_layout_preset",
+    "propose_setting_change",
+    "update_session_plan",
+  ])(
+    "%s の成功が本文なしの行を作る条件になるかを停止の前後で判定する",
+    (name) => {
+      for (const afterStop of [false, true]) {
+        const control: { aborted: boolean; stopCause?: ChatStopCause } = {
+          aborted: false,
+        };
+        let enabled = true;
+        const tools = createAuthorStopToolRecords(control, {
+          savesStoppedTools: () => enabled,
+          keepsAfterStopAllowed: () => true,
+        });
+        const call = record(name);
+        if (!afterStop) tools.noteCompletion(call, false);
+        expect(tools.hasAuthorStoppedWrite()).toBe(false);
+        control.aborted = true;
+        control.stopCause = "author_stop";
+        if (afterStop) tools.noteCompletion(call, true);
+        expect(tools.hasAuthorStoppedWrite()).toBe(writes.includes(name));
+        expect(tools.getAuthorStoppedTools()).toEqual(
+          !afterStop || writes.includes(name) || sources.includes(name)
+            ? [call]
+            : [],
+        );
+        enabled = false;
+        expect(tools.hasAuthorStoppedWrite()).toBe(false);
+      }
+    },
+  );
+
+  it("停止の後は出典の作成と作品への書込みの成功を足す", () => {
     const control: { aborted: boolean; stopCause?: ChatStopCause } = {
       aborted: false,
     };
@@ -75,9 +139,12 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     control.stopCause = "author_stop";
     tools.noteCompletion(record(PROTECTED_WRITE), true);
     tools.noteCompletion(record(SOURCE_WRITE), true);
+    tools.noteCompletion(record("create_codex_entry"), true);
     expect(namesOf(tools.getAuthorStoppedTools())).toEqual([
       READ_ONLY,
+      PROTECTED_WRITE,
       SOURCE_WRITE,
+      "create_codex_entry",
     ]);
   });
 

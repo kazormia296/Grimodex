@@ -507,7 +507,12 @@ export async function resumeAgentRun(
     });
     if (batch) assistantRow.observeText(observedText);
     const batcher = createAgentTextBatcher((text) => {
-      if (shouldAbortTurn()) return;
+      if (
+        authorStop.dropsPendingText() ||
+        !coordinator.isCurrent(control) ||
+        !canContinue()
+      )
+        return;
       set((current) => ({
         messages: current.messages.map((message) =>
           message.id === reply.id
@@ -796,7 +801,7 @@ export async function resumeAgentRun(
 
     const createRecovery = () =>
       createTurnRecovery({
-        getAuthorStoppedTools: authorStop.getAuthorStoppedTools,
+        authorStop,
         runtime: turnRuntime,
         turnId: operationId,
         workspaceIdentity: selection.workspace,
@@ -861,8 +866,11 @@ export async function resumeAgentRun(
       return;
     }
     const citations = sanitizeCitations(result?.citations ?? []);
+    const writeOnly = !observedText && authorStop.hasAuthorStoppedWrite();
     const metadata = JSON.stringify({
-      tool_calls: resumedToolCalls ?? result?.toolCallRecords ?? [],
+      tool_calls: writeOnly
+        ? authorStop.getAuthorStoppedTools()
+        : (resumedToolCalls ?? result?.toolCallRecords ?? []),
       ...(word === "author_stop" ? { stopped: true } : {}),
       ...(result?.outputTruncated ? { output_truncated: true } : {}),
       ...(result?.finalThinkingBlocks.length
@@ -884,7 +892,8 @@ export async function resumeAgentRun(
       observedText ||
         assistantRow.reserved ||
         result?.outputTruncated ||
-        hasResumedToolCalls
+        hasResumedToolCalls ||
+        writeOnly
         ? [userMessage, lastMessage]
         : [userMessage],
     );

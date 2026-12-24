@@ -586,7 +586,7 @@ export function createChatTurnStoreActions(
       // Scope changes clear the live session list while the captured turn still
       // owns its persisted session and may need to finish its first title.
       const recovery = createTurnRecovery({
-        getAuthorStoppedTools: authorStop.getAuthorStoppedTools,
+        authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
         workspaceIdentity: turnWorkspaceIdentity,
