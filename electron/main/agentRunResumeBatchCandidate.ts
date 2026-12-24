@@ -1,3 +1,4 @@
+import { resolveResumeAnchor } from "../shared/agentRunResumeAnchor.js";
 import { parseAgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_LEDGER_MAX_BYTES,
@@ -6,6 +7,7 @@ import {
 import {
   AGENT_RUN_FIXED_TEXT_KEYS,
   FIXED_TEXT_MAX_BYTES,
+  isAgentRunReadRecord,
   isAgentRunResumeBatch,
   type AgentRunFixedTexts,
   type AgentRunResumeRequests,
@@ -95,6 +97,38 @@ export async function readBatchResumeStatus(
   if (result.kind === "stop" && result.reason === "injection_awaiting")
     return result.reason;
   return result.kind === "candidate";
+}
+
+/** 照合の起点。控えだけで決まらない時は会話の行を読む。決められなければ null。 */
+export async function readResumeAnchor(
+  reader: Pick<Reader, "read" | "context">,
+  backend: Pick<Backend, "dbExecute">,
+  request: { projectId: string; chatSessionId: string },
+  turn: Parameters<typeof resolveResumeAnchor>[0],
+) {
+  const anchor = resolveResumeAnchor(turn);
+  if (anchor) return anchor;
+  const result = await reader.read(() =>
+    backend.dbExecute(
+      "SELECT node_id, codex_anchor_id, snippet_anchor_id FROM chat_sessions WHERE id = ? AND project_id = ?",
+      [request.chatSessionId, request.projectId],
+      "all",
+      JSON.stringify(reader.context.callerIdentity),
+    ),
+  );
+  if (
+    !isAgentRunReadRecord(result) ||
+    !Array.isArray(result.rows) ||
+    result.rows.length !== 1
+  )
+    return null;
+  const row: unknown = result.rows[0];
+  if (!isAgentRunReadRecord(row)) return null;
+  return resolveResumeAnchor(turn, {
+    nodeId: row.node_id,
+    codexAnchorId: row.codex_anchor_id,
+    snippetAnchorId: row.snippet_anchor_id,
+  });
 }
 
 export function verifyBatchRecords(
@@ -284,6 +318,8 @@ async function readCandidate(
   const verified = verifyBatchRecords(request.runId, state);
   if (verified.kind === "stop") return verified;
   const { checkpoint: verifiedCheckpoint, ledger, calls } = verified;
+  const anchor = await readResumeAnchor(reader, backend, request, w0.turn);
+  if (!anchor) return unavailable();
   let interactionStateOf:
     | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
     | undefined;
@@ -304,6 +340,7 @@ async function readCandidate(
     {
       projectId: request.projectId,
       checkpoint: verifiedCheckpoint,
+      anchor,
       adoptedCreateIds: new Set(calls),
       ledger,
       fixedTexts: toBatchFixedTexts(texts),

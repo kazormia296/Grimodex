@@ -3,6 +3,7 @@ import { judgeBatchSources } from "./agentRunResumeAssemble.js";
 import {
   currentReader,
   interactionStatesReader,
+  readResumeAnchor,
   verifyBatchRecords,
 } from "./agentRunResumeBatchCandidate.js";
 import type { Reader } from "./agentRunInterrupted.js";
@@ -27,9 +28,18 @@ export async function readPartialReply(
   if (!isPartialReplyText(content)) return;
   // 質問の待ちも、承認待ちと同じく最後の応答の道具にまだ結果がない。
   const phase = checkpoint.phase === "question" ? "batch" : checkpoint.phase;
+  // 再開と同じ起点で照合する。決められなければ公開状態を確かめられない。
+  const anchor = await readResumeAnchor(
+    reader,
+    backend,
+    request,
+    checkpoint.turn,
+  );
+  if (!anchor) return;
+  check();
   const sources = await judgeBatchSources(
     currentReader(reader, backend, check),
-    { projectId, checkpoint: { ...checkpoint, phase }, ledger },
+    { projectId, anchor, checkpoint: { ...checkpoint, phase }, ledger },
     interactionStatesReader(reader, backend, request),
   );
   // 再開は後続の出力がある項目だけで止めるが、残す側は削除の記録が無い項目が

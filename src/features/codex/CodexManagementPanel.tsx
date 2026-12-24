@@ -16,8 +16,13 @@ import {
   ResizablePanel,
   ResizableHandle,
 } from "@/components/ui/resizable";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { useCodexStore, type CodexSortOrder } from "./codexStore";
 import { listCodexMatchTargets } from "./api";
+import { buildDuplicateCodexEntry } from "./buildDuplicateCodexEntry";
 import { collectTakenSurfaces, pickUntitledName } from "./newEntryName";
 import { toast } from "sonner";
 import { CodexIntegrityReport } from "./CodexIntegrityReport";
@@ -880,21 +885,25 @@ export function CodexManagementPanel({
 
   const handleDuplicate = useCallback(
     async (id: string) => {
-      const entry = entries.find((e) => e.id === id);
-      if (!entry) return;
-      const newEntry = await create({
-        type: entry.type as CodexEntryType,
-        name: `${entry.name} (copy)`,
-        summary: entry.summary ?? undefined,
-        aliases: entry.aliases ?? undefined,
-        excludedAliases: entry.excludedAliases ?? undefined,
+      const projectId = getCurrentProjectId();
+      const authority = captureMutationAuthority(
+        projectId,
+        getCurrentProjectId,
+      );
+      const data = await buildDuplicateCodexEntry(projectId, id).catch(() => {
+        if (isCurrentMutationAuthority(authority)) {
+          toast.error(t("codex.store.createFailed"));
+        }
       });
+      if (!data || !isCurrentMutationAuthority(authority)) return;
+      const newEntry = await create(data).catch(() => undefined);
+      if (!newEntry) return;
       setActiveDetailTab("details");
       setSelectedEntry(newEntry);
       setScrollToEntryId(newEntry.id);
       if (isStackMode) setShowDetail(true);
     },
-    [create, entries, isStackMode, setSelectedEntry],
+    [create, isStackMode, setSelectedEntry, t],
   );
 
   const handleFindInScenes = useCallback(

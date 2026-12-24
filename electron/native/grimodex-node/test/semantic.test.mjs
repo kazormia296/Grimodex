@@ -98,8 +98,8 @@ test("memoryEmbedTexts checks the scoped durable audit before loading a model", 
     1,
   );
   assert.equal(
-    concurrent.filter(({ reason }) =>
-      /already has a memory embedding dispatch claim/.test(String(reason)),
+    concurrent.filter(
+      ({ reason }) => reason.message === "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
     ).length,
     1,
   );
@@ -114,7 +114,56 @@ test("memoryEmbedTexts checks the scoped durable audit before loading a model", 
       },
     ],
   );
-  await assert.rejects(embed(), /execution already has a terminal event/);
+  await assert.rejects(embed(), {
+    message: "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+  });
+});
+
+test("memory_embed_failures_are_fixed_words", async (t) => {
+  const { root, backend, cleanup } = makeFixture("memory-words");
+  t.after(cleanup);
+  const audit = {
+    expectedWorkspacePath: join(root, "workspace"),
+    projectId: "default-project",
+    executionId: "memory-embedding-test",
+    operationId: "memory-embedding-turn",
+    parentExecutionId: null,
+  };
+  const embed = (context) => backend.memoryEmbedTexts("ja", ["本文"], context);
+  await assert.rejects(backend.memoryEmbedTexts("ja", Array(65).fill("本文")), {
+    message: "MEMORY_EMBED_INVALID_INPUT",
+  });
+  await assert.rejects(embed(), { message: "MEMORY_EMBED_AUDIT_REQUIRED" });
+  await assert.rejects(embed({}), { message: "MEMORY_EMBED_INVALID_AUDIT" });
+  await assert.rejects(embed(audit), { message: "No workspace is open" });
+
+  await backend.openWorkspace(audit.expectedWorkspacePath);
+  await assert.rejects(embed(audit), {
+    message: "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+  });
+  await assert.rejects(embed({ ...audit, expectedWorkspacePath: root }), {
+    message: "SEMANTIC_INDEX_WORKSPACE_CHANGED",
+  });
+  await assert.rejects(
+    embed({ ...audit, expectedWorkspacePath: join(root, "missing") }),
+    { message: "MEMORY_EMBED_INFERENCE_FAILED" },
+  );
+});
+
+test("memory_embedding_digest_matches_golden_a", () => {
+  const texts = ["本文", "日本語の文。改行なし"];
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(["ja", texts])).digest("hex"),
+    "54e5dfba4b952d3baa61dd51bd9479c536bd94b64fb160a54ab494bfa5321045",
+  );
+});
+
+test("memory_embedding_digest_matches_golden_b", () => {
+  const texts = ['line1\nline2\t"q"\\', "\u0001\u001f"];
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(["en", texts])).digest("hex"),
+    "78a58443ba222959bc0d823a9ce7a17051f8d13c863e39d62537b32c0ae95b47",
+  );
 });
 
 function makeFixture(label) {

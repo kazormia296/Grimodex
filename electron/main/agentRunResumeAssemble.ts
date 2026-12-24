@@ -1,3 +1,4 @@
+import type { ResumeAnchor } from "../shared/agentRunResumeAnchor.js";
 import { isBoundedId } from "../shared/agentRunLifecycleWire.js";
 import {
   judgeResume,
@@ -112,6 +113,7 @@ export function judgeResumeSnapshot(
 
 type SourceInput = Pick<FoldInput, "ledger"> & {
   projectId: string;
+  anchor?: ResumeAnchor;
   checkpoint: Omit<AgentRunCheckpointV1, "phase"> &
     Pick<FoldInput["checkpoint"], "phase">;
 };
@@ -331,7 +333,12 @@ export async function judgeBatchSources(
         : "records_incomplete",
     );
 
-  const exposure = buildResumeExposure(checkpoint, ledger, closedCodexWriteIds);
+  const exposure = buildResumeExposure(
+    checkpoint,
+    ledger,
+    closedCodexWriteIds,
+    input.anchor,
+  );
   if (updateTargetIds.length) exposure.updateTargetIds = updateTargetIds;
   const reads = collectResumeReads(conversation, ledger);
   if (!reads) return stop("unverifiable");

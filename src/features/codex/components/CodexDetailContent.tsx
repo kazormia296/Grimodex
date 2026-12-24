@@ -31,6 +31,10 @@ import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRe
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useCodexStore } from "../codexStore";
+import {
+  clearEntryContextModeUnsaved,
+  markEntryContextModeUnsaved,
+} from "../entryExclusion";
 import { parseAliases } from "../codexMatcher";
 import {
   deriveReading,
@@ -810,6 +814,11 @@ export function CodexDetailContent({
           patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
         }
         const outcome = await update(entry.id, patch, { baseVersion });
+        // AI への指定が保存されなかった項目は、写しの元にしない（画面は新しい指定、DB は前の値）。
+        if (patch.contextMode !== undefined) {
+          if (outcome.persisted) clearEntryContextModeUnsaved(entry.id);
+          else markEntryContextModeUnsaved(entry.id);
+        }
         if (outcome.persisted) {
           if (typeof patch.name === "string") savedNameRef.current = patch.name;
           if (typeof patch.readings === "string") {

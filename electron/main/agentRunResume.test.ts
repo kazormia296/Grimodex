@@ -773,6 +773,12 @@ async function batchFixture() {
   ) => {
     f.backend.dbExecute.mockImplementation(async (sql, params) => {
       if (sql.includes("ai_policy")) return dbExecute(sql, params);
+      if (sql.includes("FROM chat_sessions"))
+        return JSON.stringify({
+          rows: [
+            { node_id: null, codex_anchor_id: null, snippet_anchor_id: null },
+          ],
+        });
       if (sql.includes("phase_resolution_mode"))
         return JSON.stringify({ rows: [{ phase_resolution_mode: "reading" }] });
       if (releasedAt && sql.includes("FROM tree_nodes"))
