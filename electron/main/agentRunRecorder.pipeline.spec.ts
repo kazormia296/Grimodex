@@ -844,6 +844,104 @@ describe("AgentRun recorder against the real Native addon", () => {
     expect(summaryPlain(rows[0].summary)).toBe("Second update");
   });
 
+  it("実 Native の create は、概要の出典の行を作らず、概要の印に実モデル名を残す", async () => {
+    const { native, turn, openResult, workspacePath } = await openFixture();
+    const { projectId, senderId, assistantMessageId: chatMessageId } = turn;
+    const profile = await createProfileEgressGate(native);
+    profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    const sender = { id: senderId, isDestroyed: () => false };
+    const identity = profile.issueCallerIdentity(senderId);
+    registerIpcRouter(native, {}, undefined, undefined, undefined, profile);
+    const registration = ipc.handle.mock.calls.findLast(
+      ([name]) => name === IPC.invoke,
+    );
+    if (!registration) throw new Error("Missing IPC handler");
+    const [, route] = registration;
+    await saveTurnMessages(native, turn);
+
+    const executionId = "execution-summary-create";
+    const toolCallId = "call-summary-create";
+    const name = "実Nativeの概要";
+    const summary = "要約";
+    const response = (await issueAgentAuthorityCapabilitiesForSender(
+      senderId,
+      {
+        chatMessageId,
+        model: "gpt-test",
+        auditContext: { projectId, executionId, pathId: "chat_agent_main" },
+      },
+      {
+        blocks: [
+          {
+            type: "tool_use",
+            id: toolCallId,
+            name: "create_codex_entry",
+            input: { type: "character", name, summary },
+          },
+        ],
+      },
+      native,
+      identity,
+    )) as AgentWireResponse;
+    const grant = response.agentAuthorityCapabilities?.[toolCallId];
+    if (!grant) throw new Error("Missing Codex create capability");
+    const requestId = agentAuthorityRequestId({
+      toolName: "create_codex_entry",
+      projectId,
+      executionId,
+      toolCallId,
+    });
+    const result = await route({ sender }, "agent_codex_create", {
+      payload: {
+        projectId,
+        requestId,
+        eventUid: `${requestId}:event`,
+        origin: "ai-apply",
+        sessionId: "writer-session",
+        toolCallId,
+        executionId,
+        chatMessageId,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        agentAuthorityCapability: grant.capability,
+        surface: null,
+        entryId: grant.expectedEntityId,
+        typeSlug: "character",
+        name,
+        summary,
+        content: null,
+        canonicalPayload: { type: "character", name, parentId: null },
+      },
+    });
+    expect(result).toMatchObject({ ok: true });
+    const { rows: spanRows } = JSON.parse(
+      await native.dbExecute(
+        "SELECT model FROM authorship_spans WHERE codex_entry_id = ?",
+        [grant.expectedEntityId],
+        "all",
+      ),
+    ) as { rows: unknown[] };
+    expect(spanRows).toEqual([]);
+    const { rows } = JSON.parse(
+      await native.dbExecute(
+        "SELECT summary FROM codex_entries WHERE id = ?",
+        [grant.expectedEntityId],
+        "all",
+      ),
+    ) as { rows: { summary: string }[] };
+    const summaryDocument = JSON.parse(rows[0]!.summary) as {
+      content?: Array<{
+        content?: Array<{
+          text?: string;
+          marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+        }>;
+      }>;
+    };
+    const mark = summaryDocument.content?.[0]?.content?.[0]?.marks?.find(
+      (candidate) => candidate.type === "authorship",
+    );
+    expect(mark?.attrs).toMatchObject({ source: "ai", model: "gpt-test" });
+  });
+
   it("opens and decides a recorded tool call through the real approval exchange", async () => {
     const { native, recorder, turn, runId, status } = await openFixture({
       toolInputDigest: agentToolInputDigest,
