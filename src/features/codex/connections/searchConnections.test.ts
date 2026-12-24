@@ -40,14 +40,44 @@ describe("searchConnections", () => {
   });
 
   it("除外の項目を通る道も返す", () => {
+    const hiddenEntries = entries.map((entry) =>
+      entry.id === "x" ? { ...entry, contextMode: "hidden" } : entry,
+    );
     expect(
-      searchConnections(
-        input([relation("ab", "a", "x"), relation("xd", "x", "d")]),
-      ),
+      searchConnections({
+        ...input([relation("ab", "a", "x"), relation("xd", "x", "d")]),
+        entries: hiddenEntries,
+      }),
     ).toMatchObject({
       kind: "list",
       paths: [{ entryIds: ["a", "x", "d"] }],
     });
+  });
+
+  it("逆向きの関係もたどる", () => {
+    expect(
+      searchConnections(
+        input([relation("ba", "b", "a"), relation("db", "d", "b")]),
+      ),
+    ).toMatchObject({
+      kind: "list",
+      paths: [{ entryIds: ["a", "b", "d"] }],
+    });
+  });
+
+  it("別作品の項目と一覧にない端を含む関係を使わない", () => {
+    const scopedEntries = [...entries, { id: "other", projectId: "project-2" }];
+    expect(
+      searchConnections({
+        ...input([
+          relation("a-other", "a", "other"),
+          relation("other-d", "other", "d"),
+          relation("a-missing", "a", "missing"),
+          relation("missing-d", "missing", "d"),
+        ]),
+        entries: scopedEntries,
+      }),
+    ).toEqual({ kind: "not_connected" });
   });
 
   it("つながっていないと、間の項目が多すぎるを分ける", () => {
@@ -88,15 +118,15 @@ describe("searchConnections", () => {
       relation(`p${i}-1`, "a", id),
       relation(`p${i}-2`, id, "d"),
     ]);
-    expect(
-      searchConnections({
-        ...input(manyPaths),
-        entries: [
-          ...entries,
-          ...intermediates.map((id) => ({ id, projectId: "project-1" })),
-        ],
-      }).kind,
-    ).toBe("cutoff_paths");
+    const cutoff = searchConnections({
+      ...input(manyPaths),
+      entries: [
+        ...entries,
+        ...intermediates.map((id) => ({ id, projectId: "project-1" })),
+      ],
+    });
+    expect(cutoff.kind).toBe("cutoff_paths");
+    expect(cutoff.kind === "cutoff_paths" ? cutoff.paths : []).toHaveLength(20);
 
     const search = vi
       .spyOn(relationPaths, "findRelationPaths")
@@ -106,7 +136,10 @@ describe("searchConnections", () => {
         pathLimitReached: false,
         expansionLimitReached: true,
       });
-    expect(searchConnections(input([]))).toEqual({ kind: "cutoff_expansions" });
+    expect(searchConnections(input([]))).toMatchObject({
+      kind: "cutoff_expansions",
+      paths: [],
+    });
     search.mockRestore();
   });
 
@@ -143,8 +176,8 @@ describe("searchConnections", () => {
           ...entries,
           ...intermediates.map((id) => ({ id, projectId: "project-1" })),
         ],
-      }).kind,
-    ).toBe("cutoff_paths");
+      }),
+    ).toMatchObject({ kind: "cutoff_paths", paths: expect.any(Array) });
     const search = vi
       .spyOn(relationPaths, "findRelationPaths")
       .mockReturnValue({
@@ -153,7 +186,10 @@ describe("searchConnections", () => {
         pathLimitReached: false,
         expansionLimitReached: true,
       });
-    expect(searchConnections(input([]))).toEqual({ kind: "cutoff_expansions" });
+    expect(searchConnections(input([]))).toMatchObject({
+      kind: "cutoff_expansions",
+      paths: [],
+    });
     search.mockRestore();
     expect(searchConnections(input([relation("ad", "a", "d")])).kind).toBe(
       "list",
@@ -174,5 +210,36 @@ describe("searchConnections", () => {
       }),
     ).toEqual({ kind: "no_path_within_limit", maxHops: 6 });
     expect(searchConnections(input([]))).toEqual({ kind: "not_connected" });
+  });
+
+  it("6 段の道は出し、7 段は上限超過にする", () => {
+    const relations = Array.from({ length: 7 }, (_, index) =>
+      relation(`r${index}`, `n${index}`, `n${index + 1}`),
+    );
+    const chainEntries = Array.from({ length: 8 }, (_, i) => ({
+      id: `n${i}`,
+      projectId: "project-1",
+    }));
+    expect(
+      searchConnections({
+        relations: relations.slice(0, 6),
+        entries: chainEntries.slice(0, 7),
+        projectId: "project-1",
+        startId: "n0",
+        endId: "n6",
+      }),
+    ).toMatchObject({
+      kind: "list",
+      paths: [{ entryIds: ["n0", "n1", "n2", "n3", "n4", "n5", "n6"] }],
+    });
+    expect(
+      searchConnections({
+        relations,
+        entries: chainEntries,
+        projectId: "project-1",
+        startId: "n0",
+        endId: "n7",
+      }),
+    ).toEqual({ kind: "no_path_within_limit", maxHops: 6 });
   });
 });

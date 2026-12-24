@@ -23,8 +23,14 @@ export interface SearchConnectionsInput {
 
 export type SearchConnectionsResult =
   | { readonly kind: "endpoint_unavailable" }
-  | { readonly kind: "cutoff_expansions" }
-  | { readonly kind: "cutoff_paths" }
+  | {
+      readonly kind: "cutoff_expansions";
+      readonly paths: readonly RelationPath[];
+    }
+  | {
+      readonly kind: "cutoff_paths";
+      readonly paths: readonly RelationPath[];
+    }
   | { readonly kind: "list"; readonly paths: readonly RelationPath[] }
   | { readonly kind: "no_path_within_limit"; readonly maxHops: number }
   | { readonly kind: "not_connected" };
@@ -79,8 +85,10 @@ export function searchConnections({
     direction: "ignore",
   });
   if (result.kind === "endpoint_unavailable") return result;
-  if (result.expansionLimitReached) return { kind: "cutoff_expansions" };
-  if (result.pathLimitReached) return { kind: "cutoff_paths" };
+  if (result.expansionLimitReached)
+    return { kind: "cutoff_expansions", paths: result.paths };
+  if (result.pathLimitReached)
+    return { kind: "cutoff_paths", paths: result.paths };
   if (result.paths.length) return { kind: "list", paths: result.paths };
 
   const searchableRelations = relations.filter(
