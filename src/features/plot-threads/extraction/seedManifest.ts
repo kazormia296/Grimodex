@@ -1,5 +1,6 @@
 import { meetsNewThreadMinimum } from "./markerRoleAssigner";
 import type { ThreadSignalIndex } from "./signalIndex";
+import type { ThreadSignalCounts } from "./signalIndex";
 
 export interface PlotThreadSeedManifestEntry {
   readonly seedId: string;
@@ -58,4 +59,18 @@ export function buildPlotThreadSeedManifest(
   }
 
   return { entries };
+}
+
+export function buildPlotThreadSeedManifestWithCounts(
+  index: ThreadSignalIndex & ThreadSignalCounts,
+  options: Required<BuildPlotThreadSeedManifestOptions>,
+): PlotThreadSeedManifest & ThreadSignalCounts {
+  if (typeof options.createId !== "function") {
+    throw new TypeError("createId is required");
+  }
+  return {
+    ...buildPlotThreadSeedManifest(index, options),
+    unresolvedCount: index.unresolvedCount,
+    nonMaterialCount: index.nonMaterialCount,
+  };
 }

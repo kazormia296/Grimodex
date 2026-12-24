@@ -253,26 +253,28 @@ describe("buildPendingBeatsSection", () => {
     expect(result).toContain("ビート2");
   });
 
-  it("Unplaced beat 内の @mention を @名前 として直列化する", () => {
+  it("Unplaced beat 内の言及は、今の名前を @名前 として直列化する（保存された label は使わない）", () => {
     const beat: UnplacedBeat = {
       id: "u1",
       beatType: "free",
       pov: null,
       collapsed: false,
       content: [
-        { type: "mention", attrs: { id: "char-1", label: "主人公" } },
+        { type: "mention", attrs: { id: "char-1", label: "旧主人公" } },
         { type: "text", text: " が裏切る" },
       ],
     };
     const result = buildPendingBeatsSection({
       ...base,
       unplacedBeats: [beat],
+      resolveMentionName: (id) => (id === "char-1" ? "主人公" : null),
       currentBeatId: null,
     });
     expect(result).toContain("@主人公 が裏切る");
+    expect(result).not.toContain("旧主人公");
   });
 
-  it("Placed beat 内の @mention を @名前 として直列化する", () => {
+  it("Placed beat 内の言及は、今の名前を @名前 として直列化する", () => {
     const doc = {
       type: "doc",
       content: [
@@ -291,6 +293,7 @@ describe("buildPendingBeatsSection", () => {
       sceneDocJson: doc,
       unplacedBeats: [],
       resolveCharacterName: noResolver,
+      resolveMentionName: (id) => (id === "char-2" ? "朱音" : null),
       currentBeatId: null,
     });
     expect(result).toContain("ここで @朱音 と再会");

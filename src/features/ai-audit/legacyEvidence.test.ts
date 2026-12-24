@@ -929,7 +929,10 @@ describe("legacy AI evidence collection", () => {
               id: "codex-unreadable",
               kind: "structure-item",
               subKind: "codex-entry",
-              payload: payloadFor({ phasesUnreadable: true }),
+              payload: payloadFor({
+                phasesUnreadable: true,
+                stickiesUnreadable: true,
+              }),
             },
           },
         ],

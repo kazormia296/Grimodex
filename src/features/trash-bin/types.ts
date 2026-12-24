@@ -5,6 +5,8 @@
  * 構造アイテム (`scene` / `codex-entry` / ...) は Phase 4-5 で追加。
  */
 
+import type { DeletedCodexPhase } from "../../../electron/shared/ipcContract.js";
+
 export type TrashKind = "text-fragment" | "structure-item";
 
 export type TrashSubKind =
@@ -70,24 +72,8 @@ export interface ScenePayload {
   charCount: number;
 }
 
-/**
- * 削除の前に読んだ Codex のフェーズ 1 件（DR-M2R-19 の先行段階）。
- * `codex_entry_phases` の行を camelCase のまま全列写し、フェーズごとの値を足す。
- * `contextModeOverride` は AI に渡す範囲を決める列なので、復元は落とさない。
- * 列が足されても黙って落ちないよう、画面は行をそのまま写す（Native 側に列の網羅試験がある）。
- */
-export interface TrashCodexPhasePayload {
-  id: string;
-  entryId: string;
-  anchorNodeId: string | null;
-  label: string;
-  summaryOverride: string | null;
-  contentOverride: string | null;
-  contextModeOverride: string | null;
-  createdAt: string;
-  updatedAt: string;
-  version: number;
-  detailOverrides: { definitionId: string; value: string | null }[];
+/** 削除時の段階に、その段階の付箋を添える。 */
+export interface TrashCodexPhasePayload extends DeletedCodexPhase {
   /** この段階の付箋。持ち主の付箋と同じ欄だけを写す。無ければ欄ごと無い。 */
   stickies?: TrashStickyPayload[];
 }
@@ -97,8 +83,9 @@ export interface TrashCodexPhasePayload {
 export interface CodexEntryPayload {
   originalId: string;
   stickies?: TrashStickyPayload[];
+  stickiesUnreadable?: true;
   /**
-   * 削除の前に読んだフェーズ（hidden を含む全列）。読めて 0 件なら空配列。
+   * 削除時の段階（hidden を含む全列）。読めて 0 件なら空配列。
    * 旧い記録（この欄の追加前）には無く、復元は今まで通りフェーズなしで戻す。
    */
   phases?: TrashCodexPhasePayload[];

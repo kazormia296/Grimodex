@@ -52,6 +52,7 @@ import {
   readInlineAiBodySources,
 } from "./inlineAiBodySources";
 import { useInlineAiDiff } from "./useInlineAiDiff";
+import { RubyNode, getDocText } from "@/features/editor/RubyNode";
 import { useInlineAiStore } from "./inlineAiStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -63,6 +64,15 @@ const hookUnmounts: Array<() => void> = [];
 function makeEditor(content: string): Editor {
   const editor = new Editor({
     extensions: [StarterKit, AuthorshipMark],
+    content,
+  });
+  createdEditors.push(editor);
+  return editor;
+}
+
+function makeRubyEditor(content: string): Editor {
+  const editor = new Editor({
+    extensions: [StarterKit, AuthorshipMark, RubyNode],
     content,
   });
   createdEditors.push(editor);
@@ -111,6 +121,84 @@ describe("useInlineAiDiff", () => {
     createdEditors.splice(0).forEach((editor) => {
       if (!editor.isDestroyed) editor.destroy();
     });
+  });
+
+  it("accept(replace): ルビを含む範囲を置き換えると、元の語は 1 回だけ残る", () => {
+    // 範囲は「岬で」＋ルビ「霧（きり）」＋「が出た。」。生成文は元の語「霧」を含み、読みは含まない。
+    const editor = makeRubyEditor(
+      '<p>岬で<ruby data-base="霧" data-annotation="きり">霧</ruby>が出た。</p>',
+    );
+    const to = editor.state.doc.content.size - 1;
+    const originalText = editor.state.doc.textBetween(1, to);
+    const generated = "岬で霧が出た。";
+    editor
+      .chain()
+      .focus()
+      .command(({ tr }) => {
+        tr.insertText(generated, to);
+        return true;
+      })
+      .run();
+
+    const { result } = renderInlineAiDiffHook(editor);
+    useInlineAiStore.getState().startGeneration({
+      commandId: "rewrite",
+      mode: "replace",
+      originalRange: { from: 1, to },
+      originalText,
+      insertPos: null,
+      abortController: new AbortController(),
+    });
+    useInlineAiStore
+      .getState()
+      .setGeneratedRange({ from: to, to: to + generated.length });
+    useInlineAiStore.getState().finishGeneration("claude-sonnet-4-6");
+
+    act(() => result.current.accept());
+
+    expect(getDocText(editor.state.doc)).toBe("岬で霧が出た。");
+  });
+
+  it("accept(replace): 範囲の外にあるルビは、採用の後も残る", () => {
+    const editor = makeRubyEditor(
+      '<p>岬で<ruby data-base="霧" data-annotation="きり">霧</ruby>が出た。</p>',
+    );
+    // 範囲は「岬で」だけ。ルビは範囲の外なので、採用の後も残る。
+    const from = 1;
+    const to = 3;
+    const originalText = editor.state.doc.textBetween(from, to);
+    const generated = "海で";
+    editor
+      .chain()
+      .focus()
+      .command(({ tr }) => {
+        tr.insertText(generated, to);
+        return true;
+      })
+      .run();
+
+    const { result } = renderInlineAiDiffHook(editor);
+    useInlineAiStore.getState().startGeneration({
+      commandId: "rewrite",
+      mode: "replace",
+      originalRange: { from, to },
+      originalText,
+      insertPos: null,
+      abortController: new AbortController(),
+    });
+    useInlineAiStore
+      .getState()
+      .setGeneratedRange({ from: to, to: to + generated.length });
+    useInlineAiStore.getState().finishGeneration("claude-sonnet-4-6");
+
+    act(() => result.current.accept());
+
+    expect(getDocText(editor.state.doc)).toBe("海で霧が出た。");
+    let rubyCount = 0;
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === "ruby") rubyCount += 1;
+    });
+    expect(rubyCount).toBe(1);
   });
 
   it("accept(insert): leaves generated text intact and adds authorship mark", () => {
