@@ -24,6 +24,46 @@ const copy = {
   kindLocation: ["場所", "Location"],
   kindItem: ["物", "Item"],
   kindLore: ["設定", "Lore"],
+  searching: ["つながりを調べています…", "Looking for connections…"],
+  listHeading: [
+    "見つかったつながり（間の項目が少ない順）",
+    "Connections found (fewest entries in between first)",
+  ],
+  depthNote: [
+    "登録した関係をたどって見つけた、間に {{max}} 項目まで入るつながりです。それより多く入る物は出ません。",
+    "Connections found by following your relations, with up to {{max}} entries in between. Longer ones are not shown.",
+  ],
+  arrowNote: [
+    "→ は登録した時の向きどおり。← は逆向き。↔ は向きの無い関係。",
+    "→ follows the direction you set. ← is the reverse. ↔ has no direction.",
+  ],
+  direct: ["直接つながっている", "Directly connected"],
+  between: ["間に {{count}} 項目", "{{count}} entry in between"],
+  link: [
+    " {{arrow}}（{{label}}）{{arrow}} ",
+    " {{arrow}} ({{label}}) {{arrow}} ",
+  ],
+  notConnected: [
+    "この 2 つの項目は、つながっていません。",
+    "These two entries are not connected.",
+  ],
+  notConnectedHint: [
+    "関係を足すと、つながることがあります。",
+    "Adding a relation may connect them.",
+  ],
+  tooFar: [
+    "この 2 つの項目はつながっていますが、間に {{min}} 項目以上入るため、ここには出ません。",
+    "These two entries are connected, but with more than {{max}} entries in between, so the connection is not shown here.",
+  ],
+  cutoffHeading: ["これ以上は調べていません", "The search stopped here"],
+  cutoffPaths: [
+    "つながりが {{limit}} 件見つかったので、ここで止めています。",
+    "The search stopped after finding {{limit}} connections.",
+  ],
+  cutoffExpansions: [
+    "調べる量が上限に達したため、ここで止めています。",
+    "The search reached its limit, so it stopped here.",
+  ],
 } as const;
 
 function relationPath(locale: "ja" | "en") {
@@ -46,7 +86,7 @@ describe("つながり画面の文", () => {
 
   it("日本語と英語の鍵が対応する", () => {
     const normalize = (keys: string[]) =>
-      keys.map((key) => key.replace(/_(one|other)$/, "")).sort();
+      [...new Set(keys.map((key) => key.replace(/_(one|other)$/, "")))].sort();
     expect(normalize(Object.keys(ja.codex.connections))).toEqual(
       normalize(Object.keys(en.codex.connections)),
     );
@@ -57,9 +97,18 @@ describe("つながり画面の文", () => {
       expect(
         ja.codex.connections[key as keyof typeof ja.codex.connections],
       ).toBe(japanese);
-      expect(
-        en.codex.connections[key as keyof typeof en.codex.connections],
-      ).toBe(english);
+      if (key === "between") {
+        expect(en.codex.connections.between_one).toBe(
+          "{{count}} entry in between",
+        );
+        expect(en.codex.connections.between_other).toBe(
+          "{{count}} entries in between",
+        );
+      } else {
+        expect(
+          en.codex.connections[key as keyof typeof en.codex.connections],
+        ).toBe(english);
+      }
     });
     const expected = {
       add: ["次の送信に添える", "Add to next message"],
