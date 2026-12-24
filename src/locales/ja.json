@@ -4799,6 +4799,10 @@
     "updateFailed": "Phaseの更新に失敗しました",
     "deleteFailed": "Phaseの削除に失敗しました",
     "updateMissing": "保存できませんでした。このPhaseは削除済みか、見つかりません。",
+    "copyNotice": "この内容は、AI に見せない時期に書いたものです",
+    "copyAction": "写す",
+    "emptyAction": "写さず、空から書く",
+    "cancelAction": "やめる",
     "editConflict": "このPhaseは別のウィンドウで更新されたため保存できませんでした。最新を読み込んでから編集し直してください。",
     "history": {
       "created": "Phase作成",
