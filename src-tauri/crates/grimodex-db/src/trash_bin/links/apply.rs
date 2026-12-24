@@ -80,9 +80,10 @@ pub(super) fn write(
                 foreshadows,
             ) {
                 Ok(cascade) => before.push(cascade),
-                Err(_) => {
+                Err(error) if unreadable_data(&error) => {
                     unreadable_peers.insert((field, peer));
                 }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -127,6 +128,25 @@ pub(super) fn write(
         outcome.events.extend(cascade.update_events(conn, project)?);
     }
     Ok(outcome)
+}
+
+/// 相手の行の値や形を読めない失敗。SQL の実行そのものの失敗は含めない。
+fn unreadable_data(error: &anyhow::Error) -> bool {
+    use rusqlite::Error as Sql;
+    match error.chain().find_map(|cause| cause.downcast_ref::<Sql>()) {
+        None => true,
+        Some(
+            Sql::FromSqlConversionFailure(..)
+            | Sql::InvalidColumnType(..)
+            | Sql::IntegralValueOutOfRange(..)
+            | Sql::Utf8Error(..),
+        ) => true,
+        // json_object は BLOB の値を SQL のエラーで返す。
+        Some(Sql::SqliteFailure(_, Some(message))) => {
+            message.contains("JSON cannot hold BLOB") || message.contains("malformed JSON")
+        }
+        Some(_) => false,
+    }
 }
 
 type Skip = Option<&'static str>;

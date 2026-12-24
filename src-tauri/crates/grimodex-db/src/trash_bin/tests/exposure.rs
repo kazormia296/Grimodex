@@ -152,8 +152,9 @@ fn 原本が除外なら項目と段階を除外にして知らせる() -> anyho
     assert_eq!(copy.mode, "hidden");
     assert_eq!(copy.phases, [some("hidden"), some("hidden")]);
     assert_eq!(copy.notices, ["entryExcluded"]);
-    // 除外は固定より優先されるので、紐づけは戻す。
-    assert_eq!((copy.pinned, copy.anchored), (1, 1));
+    // 除外に下がった写しも、会話の固定と起点に結ばない。
+    assert_eq!((copy.pinned, copy.anchored), (0, 0));
+    assert_eq!(copy.skipped, withheld());
     Ok(())
 }
 
@@ -474,5 +475,36 @@ fn 原本の設定が読めない時は除外にする() -> anyhow::Result<()> {
     assert_eq!(copy.mode, "hidden");
     // 今の設定を読めない時は、合わせたとは知らせない。
     assert_eq!(copy.notices, ["entryHidden"]);
+    Ok(())
+}
+
+#[test]
+fn 新しい控えを読めない時は除外にする() -> anyhow::Result<()> {
+    for (broken, expected) in [
+        (r#"{"originalId":"x","contextMode":"always""#, "hidden"),
+        (
+            r#"{"originalId":"x","contextMode":"always","name":"\ud800"}"#,
+            "hidden",
+        ),
+        // 別の項目の壊れた控えは今の値にしない。
+        (r#"{"originalId":"y","contextMode":"always""#, "always"),
+    ] {
+        let db = deleted_entry("always", json!([]))?;
+        newer_record(&db, "always")?;
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE trash_items SET payload=?1 WHERE id='newer'",
+                [broken],
+            )?;
+            Ok(())
+        })?;
+        let copy = restore_copy(&db)?;
+        assert_eq!(copy.mode, expected, "{broken}");
+        assert_eq!(copy.notices.is_empty(), expected == "always", "{broken}");
+        assert!(
+            !copy.notices.contains(&"entryExcluded".to_string()),
+            "{broken}"
+        );
+    }
     Ok(())
 }

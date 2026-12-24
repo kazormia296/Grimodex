@@ -11,7 +11,7 @@ pub(super) struct Exposure {
     pub context_mode: &'static str,
     /// 段階の設定を下げる時だけ、差し替えた控え。
     pub payload: Option<Value>,
-    /// 下げた写しが「手動のみ」になる時は、設定より優先される会話の固定と起点を結ばない。
+    /// 下げた写しが「手動のみ」か除外になる時は、会話の固定と起点を結ばない。
     pub withhold_sessions: bool,
     /// 今の設定に読めない値があった。
     pub unreadable: bool,
@@ -129,16 +129,24 @@ fn newer_record(
               WHERE t.id=?1 AND t.project_id=?2
                 AND n.kind='structure-item' AND n.sub_kind='codex-entry'
                 AND CASE WHEN json_valid(n.payload)
-                         THEN json_extract(n.payload,'$.originalId')=?3 ELSE 0 END
+                         THEN json_extract(n.payload,'$.originalId')=?3
+                         ELSE instr(n.payload, '\"' || ?3 || '\"') > 0 END
                 AND (julianday(n.deleted_at), n.rowid) > (julianday(t.deleted_at), t.rowid)
               ORDER BY julianday(n.deleted_at) DESC, n.rowid DESC LIMIT 1",
             params![item, project, original],
             |row| Ok(text(row.get_ref(0)?).map(str::to_owned)),
         )
-        .optional()?
-        .flatten();
-    let Some(payload) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+        .optional()?;
+    let Some(raw) = raw else {
         return Ok(None);
+    };
+    // 同じ項目の新しい控えらしい行を読めない時は、隠す側にする。
+    let Some(payload) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+        return Ok(Some(Settings {
+            mode: "hidden",
+            phases: Vec::new(),
+            readable: false,
+        }));
     };
     let mut notices = Vec::new();
     let mode = known(Some(phases::entry_context_mode(&payload, &mut notices)));
@@ -333,11 +341,13 @@ pub(super) fn reconcile(
             *mode = stricter(mode, level);
         }
     }
-    let manual = |before, after| after == "suppress" && before != "suppress";
+    // 手動のみ・除外に下がった写しには結ばない。
+    let lowered =
+        |before, after| matches!(after, "suppress" | "hidden") && stricter(after, before) != before;
     let withhold_sessions = level.is_some()
-        || manual(recorded_mode, entry)
+        || lowered(recorded_mode, entry)
         || recorded.iter().zip(&after).any(|(phase, after)| {
-            after.is_some_and(|after| manual(phase.mode.unwrap_or(recorded_mode), after))
+            after.is_some_and(|after| lowered(phase.mode.unwrap_or(recorded_mode), after))
         });
     let changes: Vec<_> = recorded
         .iter()

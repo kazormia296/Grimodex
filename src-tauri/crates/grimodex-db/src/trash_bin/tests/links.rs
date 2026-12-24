@@ -707,6 +707,26 @@ fn 開示の相手を読めなくても場面は戻し読めた欄だけに書�
 }
 
 #[test]
+fn 相手の読み取り以外の失敗は復元全体を巻き戻す() -> anyhow::Result<()> {
+    let db = test_db();
+    let receipt = db.with_conn(|c| {
+        c.execute_batch("INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore');
+        INSERT INTO foreshadows(id,project_id,title,created_at,updated_at) VALUES ('f','default-project','伏線',0,0);
+        INSERT INTO foreshadow_codex_links VALUES ('f','x');")?;
+        let receipt = super::super::links::capture(c, PROJECT, "codex-entry", "x", "j")?;
+        c.execute_batch(
+            "DELETE FROM codex_entries WHERE id='x'; DROP TABLE foreshadow_payoffs;",
+        )?;
+        Ok(receipt)
+    })?;
+    record(&db, "item", "codex-entry", "x", &receipt)?;
+    assert!(restore(&db, restore_request("item")).is_err());
+    assert_eq!(count(&db, "SELECT count(*) FROM codex_entries")?, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_items")?, 1);
+    Ok(())
+}
+
+#[test]
 fn 紐づけの書込みに失敗した復元は全体を巻き戻す() -> anyhow::Result<()> {
     let db = test_db();
     let receipt = db.with_conn(|c| {
