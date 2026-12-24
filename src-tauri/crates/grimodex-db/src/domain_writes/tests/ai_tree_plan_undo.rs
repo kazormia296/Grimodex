@@ -604,6 +604,107 @@ fn tree_order_undo_uses_a_free_sibling_position() -> anyhow::Result<()> {
 }
 
 #[test]
+fn tree_order_replays_movement_with_a_distinct_sibling_key() -> anyhow::Result<()> {
+    let db = tree_sort_order::project()?;
+    seed_ai_tree_authority(&db, "second");
+    let mut plan = ai_tree_payload("move");
+    plan.creates.clear();
+    plan.updates = vec![movement("second", "later", "a1")];
+    plan.ops = Some(vec![
+        json!({"op":"move", "nodeId":"second", "newParentRef":"later", "pos":{}}),
+    ]);
+    let receipt = apply_ai_tree_plan(&db, plan.clone())?;
+    let undo = undo_payload(&receipt, "undo");
+    let undone = undo_ai_tree_plan(&db, undo.clone())?;
+    tree_node_create(
+        &db,
+        tree_create_payload("new", "scene", "a1", Some("later")),
+    )?;
+    let sibling = || {
+        rows(
+            &db,
+            "SELECT sort_order, version FROM tree_nodes WHERE id = 'new'",
+        )
+    };
+    let before = sibling();
+    assert_eq!(before[0]["sort_order"], "a1");
+    plan.updates[0].base_version = undone["versions"][0]["version"].as_i64().unwrap();
+    plan.request_id = "redo".into();
+    plan.original_transaction_id = Some(undo.original_transaction_id);
+    plan.undo_journal_id = Some(undo.undo_journal_id);
+    plan.authority_route = undo.authority_route;
+    plan.caller = undo.caller;
+    plan.controls = undo.controls;
+    plan.provenance = None;
+    plan.redo = true;
+    let redone = apply_ai_tree_plan(&db, plan)?;
+    assert_eq!(sibling(), before);
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT sort_order FROM tree_nodes WHERE id = 'second' AND parent_id = 'later'"
+        )[0]["sort_order"],
+        "a2"
+    );
+    let mut again = undo_payload(&receipt, "again");
+    again.expected_versions = serde_json::from_value(redone["versions"].clone())?;
+    undo_ai_tree_plan(&db, again)?;
+    assert_eq!(sibling(), before);
+    assert_eq!(tree_sort_order::reading(&db)?, ["first", "second"]);
+    Ok(())
+}
+
+#[test]
+fn tree_order_checks_plan_version_and_position_on_reopen() -> anyhow::Result<()> {
+    let ws = tree_order_open::Workspace::new()?;
+    let mut undo = ws.db(|db| {
+        run_sql(db, "INSERT INTO projects (id, title) VALUES ('p1', 'One')");
+        tree_node_create(db, tree_create_payload("root", "folder", "a0", None))?;
+        let plan = scaffold("plan", "created", "root", "scene");
+        let receipt = apply_ai_tree_plan(db, plan)?;
+        run_sql(
+            db,
+            "INSERT INTO tree_nodes (id, project_id, parent_id, node_type, sort_order)
+            VALUES ('peer', 'p1', 'root', 'note', 'a0'), ('bound', 'p1', 'root', 'note', 'a00')",
+        );
+        for id in ["peer", "bound"] {
+            let fields = serde_json::from_value(json!({"title":id}))?;
+            tree_node_patch(
+                db,
+                tree_patch_payload(id, fields, Some(0), "2026-08-13T00:00:00Z"),
+            )?;
+        }
+        Ok(undo_payload(&receipt, "undo"))
+    })?;
+    ws.open()?;
+    ws.db(|db| {
+        let row = db.with_conn(|conn| select_tree_node(conn, "p1", "created"))?;
+        assert_ne!(row["sortOrder"], "a0");
+        assert_refused_unchanged(
+            db,
+            undo.clone(),
+            ai_tree_plan_undo_guard::CONTENT_ADDED,
+            "changed version",
+            "SELECT 1",
+        );
+        undo.expected_versions[0].version = row["version"].as_i64().unwrap();
+        run_sql(
+            db,
+            "UPDATE undo_journal SET after_json = json_set(after_json, '$.created[0].version',
+                (SELECT version FROM tree_nodes WHERE id = 'created')) WHERE id = 'plan'",
+        );
+        assert_refused_unchanged(
+            db,
+            undo,
+            ai_tree_plan_undo_guard::CONTENT_ADDED,
+            "differs from the creation snapshot",
+            "SELECT 1",
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn tree_order_redo_records_and_checks_the_persisted_key() -> anyhow::Result<()> {
     let db = tree_sort_order::project()?;
     let mut plan = scaffold("forward", "created", "chapter", "scene");

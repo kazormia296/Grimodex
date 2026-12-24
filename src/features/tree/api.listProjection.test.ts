@@ -2,6 +2,8 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { canReadNodeForAi } from "./noteAiVisibility";
 import { db } from "@/db/client";
+import * as tauri from "@/lib/tauri";
+import workspaceTreeSql from "../../../src-tauri/crates/grimodex-db/src/domain_writes/list_nodes.sql?raw";
 import {
   changeEvents,
   idempotencyRequests,
@@ -99,6 +101,20 @@ it("保存された AI 設定の判定は id・種別・設定の 3 列だけを
 });
 
 describe("listNodes projection", () => {
+  it("作品の木を開く時と同じ SQL で読む", async () => {
+    const invoke = vi.spyOn(tauri, "invoke");
+    try {
+      await listNodes(PROJECT_ID);
+      expect(invoke).toHaveBeenCalledWith("db_execute", {
+        sql: workspaceTreeSql.trim().replace(/\s+/g, " "),
+        params: [PROJECT_ID],
+        method: "all",
+      });
+    } finally {
+      invoke.mockRestore();
+    }
+  });
+
   it("content / unplacedBeatsDoc を行に含めず、メタ列・preview 列・version は返す", async () => {
     await insertNode({ id: "s1", nodeType: "scene", synopsis: "あらすじ" });
     await saveSceneContent("s1", {

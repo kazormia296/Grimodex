@@ -4100,6 +4100,37 @@ mod tests {
     }
 
     #[test]
+    fn tree_order_restores_equal_keys_in_node_id_order() -> anyhow::Result<()> {
+        let db = fixture();
+        let mut snapshot = empty_snapshot("equal-keys");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE tree_nodes SET sort_order = 'a1' WHERE id = 't1';
+                 INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('t4', 'p1', 'scene', 'Four', 'a1'), ('t3', 'p1', 'scene', 'Three', 'a1')",
+            )?;
+            Ok(())
+        })?;
+        snapshot.tree_rows[0]["sort_order"] = json!("a1");
+        for (id, title) in [("t4", "Four"), ("t3", "Three")] {
+            let mut row = snapshot.tree_rows[0].clone();
+            row["node_id"] = json!(id);
+            row["title"] = json!(title);
+            snapshot.tree_rows.push(row);
+        }
+        create_project_snapshot(&db, snapshot)?;
+        let request =
+            canonical_restore_payload(&db, "order", "equal-keys", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            let order =
+                crate::narrative_extraction::related_past_scene_ids(conn, "p1", "t4", "reading")?;
+            assert_eq!(order, ["t1", "t3"]);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn body_restore_assigns_distinct_live_scene_positions() -> anyhow::Result<()> {
         let db = fixture();
         let mut snapshot = empty_snapshot("s-order");

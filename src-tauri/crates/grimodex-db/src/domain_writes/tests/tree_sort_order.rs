@@ -131,6 +131,50 @@ fn mount_and_filename_keys_use_live_sibling_order() -> anyhow::Result<()> {
 }
 
 #[test]
+fn tree_order_places_filename_after_siblings() -> anyhow::Result<()> {
+    let db = project()?;
+    let keys = ["chapter2", "chapter2.md", "chapter9.md"];
+    for key in keys {
+        tree_node_create(&db, tree_create_payload(key, "folder", key, None))?;
+    }
+    let row = tree_node_create(
+        &db,
+        tree_create_payload("extra", "folder", "chapter2", None),
+    )?;
+    let assigned = row["sortOrder"].as_str().unwrap();
+    assert!(keys
+        .iter()
+        .all(|key| key.encode_utf16().lt(assigned.encode_utf16())));
+    Ok(())
+}
+
+#[test]
+fn tree_order_extends_a_long_fraction_in_the_same_interval() {
+    let lower = format!("a1{}", "z".repeat(32_768));
+    assert_eq!(
+        tree_order_in_gap(Some(&lower), Some("a2")),
+        Some(format!("{lower}V"))
+    );
+}
+
+#[test]
+fn tree_order_assigns_equal_keys_in_input_order() -> anyhow::Result<()> {
+    let targets = [("z", "a1"), ("y", "a1"), ("x", "a1"), ("w", "a2")].map(|(id, sort_order)| {
+        TreeOrderTarget {
+            id,
+            parent_id: None,
+            sort_order,
+        }
+    });
+    let changes = adjusted_tree_orders(&targets, |_| Ok(HashSet::new()))?;
+    assert_eq!(changes.len(), 2);
+    assert!(
+        "a1" < changes["y"].as_str() && changes["y"] < changes["x"] && changes["x"].as_str() < "a2"
+    );
+    Ok(())
+}
+
+#[test]
 fn batch_order_reserves_requested_and_assigned_keys() -> anyhow::Result<()> {
     let targets = [
         ("first", "a1"),
