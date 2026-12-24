@@ -1525,3 +1525,73 @@ mod schema_cascade_feed_pin_tests;
 
 #[path = "schema_cascade_feed_run_tests.rs"]
 mod schema_cascade_feed_run_tests;
+
+#[test]
+fn 一括編集の後に項目を削除して復元しても一括編集を取り消してやり直せる() -> Result<()> {
+    for undo in [false, true] {
+        let db = db()?;
+        create_codex(&db, "character", human())?;
+        create_event(&db, "event", json!({"participantCodexIds": ["codex"]}))?;
+        let bulk = crate::chronicle_bulk::agent_chronicle_bulk_mutate_impl(
+            &db,
+            dto(json!({
+                "requestId": "bulk", "projectId": PROJECT, "sessionId": SESSION, "surface": "manual",
+                "operations": [{
+                    "kind": "eventSetDate", "eventId": "event",
+                    "baseVersion": stamp(&db, "events", "event")?.0,
+                    "startTime": 30, "startGranularity": "day", "endGranularity": "none",
+                }],
+            })),
+        )?;
+        let start = |db: &Database| -> Result<i64> {
+            db.with_conn(|conn| {
+                Ok(
+                    conn.query_row("SELECT start_time FROM events WHERE id='event'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+        };
+        let context = human();
+        let deleted = renderer_codex_delete_wire_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "entryId": "codex", "baseVersion": stamp(&db, "codex_entries", "codex")?.0,
+                    "collectLinks": true,
+                }),
+            )),
+            context,
+        )?;
+        let receipt = &deleted["linkSnapshot"];
+        if undo {
+            let context = replay_context(NarrativeChangeOrigin::Undo, &deleted);
+            renderer_codex_create_wire_impl(
+                &db,
+                dto(wire(
+                    &context,
+                    json!({
+                        "entryId": "codex", "typeSlug": "character", "name": "Codex",
+                        "authorshipSpans": [], "linkReceiptId": receipt["receiptId"],
+                    }),
+                )),
+                context,
+            )?;
+        } else {
+            restore_linked_item(
+                &db,
+                "codex-entry",
+                json!({"originalId": "codex", "category": "character", "name": "Codex", "contextMode": "mentioned"}),
+                receipt,
+            )?;
+        }
+        journal(&db, &bulk, "undo")?;
+        assert_eq!(start(&db)?, 10);
+        journal(&db, &bulk, "redo")?;
+        assert_eq!(start(&db)?, 30);
+        journal(&db, &bulk, "undo")?;
+        assert_eq!(start(&db)?, 10);
+    }
+    Ok(())
+}

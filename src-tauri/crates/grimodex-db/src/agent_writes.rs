@@ -9129,6 +9129,30 @@ fn rebind_event_journal_state_token(
     )?)
 }
 
+/// 紐づけの復元で版を進めた出来事の、単独の編集と一括編集の履歴を新しい版へ付け替える。
+fn rebind_event_history(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    previous_version: i64,
+    replay_version: i64,
+) -> anyhow::Result<()> {
+    rebind_event_journal_state_token(
+        conn,
+        project_id,
+        event_id,
+        previous_version,
+        replay_version,
+    )?;
+    crate::chronicle_bulk::rebind_bulk_event_version(
+        conn,
+        project_id,
+        event_id,
+        previous_version,
+        replay_version,
+    )
+}
+
 /// 参加者を変える時の版の照合。版が違えば何も書かず 0 を返す。
 fn bump_event_version_in_tx(
     conn: &rusqlite::Connection,
@@ -9174,8 +9198,7 @@ pub(crate) fn restore_event_participant_in_tx(
         "event '{event_id}' version conflict: expected {base_version}"
     );
     batch_insert_event_participants(conn, event_id, &[(codex_entry_id, role)])?;
-    rebind_event_journal_state_token(conn, project_id, event_id, base_version, result_version)?;
-    Ok(())
+    rebind_event_history(conn, project_id, event_id, base_version, result_version)
 }
 
 /// 場面の復元で出来事の開示の場面を戻す。履歴の再生と同じ版の照合と書き手を通す。
@@ -9205,7 +9228,7 @@ pub(crate) fn restore_event_reveal_in_tx(
     }
     conn.execute_batch("RELEASE restore_event_reveal")?;
     if unchanged {
-        rebind_event_journal_state_token(conn, project_id, event_id, base_version, result_version)?;
+        rebind_event_history(conn, project_id, event_id, base_version, result_version)?;
     }
     Ok(unchanged)
 }
