@@ -65,6 +65,8 @@ vi.mock("../phaseApi", () => ({
 }));
 
 vi.mock("../phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: Object.assign(
     (selector: (value: unknown) => unknown) => selector(state.phaseState),
     { getState: () => state.phaseState },
