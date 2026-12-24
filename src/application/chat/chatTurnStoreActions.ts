@@ -586,7 +586,8 @@ export function createChatTurnStoreActions(
         commandInstruction,
         workspacePath: turnWorkspaceIdentity?.path,
       });
-      // The captured turn still owns its session's first title after a scope change.
+      // Scope changes clear the live session list while the captured turn still
+      // owns its persisted session and may need to finish its first title.
       const recovery = createTurnRecovery({
         runtime: turnRuntime,
         turnId: sendTurnId,
@@ -1232,8 +1233,7 @@ export function createChatTurnStoreActions(
                   finalAgentMetadata,
                 ) ?? lastMsg)
               : lastMsg;
-          // 表示先から消えた返信は保存用に復元する。
-          // 使用量と題名の確定には、従来どおり表示中の行を使う。
+          // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
             mastraWord: mastraTurnAdmitted
               ? sendControl.authorStopRequested

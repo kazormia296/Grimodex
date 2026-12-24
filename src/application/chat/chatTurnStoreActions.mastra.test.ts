@@ -177,8 +177,9 @@ const { D2A_EGRESS_DENIED_MARKER }: Record<string, string> = await import(
 interface MainFixture {
   context: { sender: { id: number } };
   start(): Promise<MastraAgentTurnStartResult>;
+  stop(): boolean;
   backend: Pick<NapiBackendLike, "sendAgentMessage">;
-  writer: ReturnType<typeof vi.fn>;
+  writer: ReturnType<typeof vi.fn<() => Promise<string>>>;
 }
 const {
   fixture,
@@ -980,6 +981,48 @@ describe("Mastra の道具だけの返答の保存", () => {
         ]);
       },
     );
+
+    it("記録中の回を本文なしで作者が停止し、書込みだけ成功したら保存した行で閉じる", async () => {
+      const { main, recorder } = recordedFixture();
+      mastraMocks.cancel.mockImplementationOnce(async () => ({
+        kind: "ok",
+        found: main.stop(),
+      }));
+      const write = main.writer.getMockImplementation()!;
+      main.writer.mockImplementationOnce(() => {
+        stopButton();
+        return write();
+      });
+      const order: string[] = [];
+      const save = vi.mocked(chatApi.addMessage).getMockImplementation()!;
+      vi.mocked(chatApi.addMessage).mockImplementation(async (...args) => {
+        const row = await save(...args);
+        order.push(row.role);
+        return row;
+      });
+      notify.mockImplementation(async ({ event }) => {
+        order.push(event);
+        return "recorded";
+      });
+
+      const outcome = await sendThroughMain(main);
+      expect(recorder.start).toHaveBeenCalledOnce();
+      expect(outcome).toMatchObject({
+        kind: "completed",
+        loopResult: { stoppedReason: "aborted", finalText: "" },
+      });
+      expect(order).toEqual(["user", "assistant", "finalizing", "finalized"]);
+      const [, , content, extra] = savedAssistants()[0]!;
+      expect(content).toBe("");
+      expect(JSON.parse(extra!.metadata!)).toMatchObject({
+        stopped: true,
+        tool_calls: [{ name: "create_foreshadow", undoId: "undo-first" }],
+      });
+      expect(notify.mock.calls[0]![0]).toMatchObject({
+        word: "author_stop",
+        assistantMessageId: extra!.id,
+      });
+    });
 
     it.each([false, true])(
       "再試行を終えた時に一度だけ通知する（破棄: %s）",
