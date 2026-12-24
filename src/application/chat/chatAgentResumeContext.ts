@@ -7,10 +7,17 @@ import {
   codexSettingsStamp,
   confirmCodexSummaries,
 } from "@/features/codex/context/codexExclusionCheck";
-import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import {
+  listResumeLatestHiddenIds,
+  visibleCodexForAi,
+} from "@/features/codex/context/codexHiddenFromAi";
 import type { PreparedChatContext } from "./chatContextPreparation";
 
-type Scope = { projectId: string; sceneId: string | null };
+type Scope = {
+  projectId: string;
+  sceneId: string | null;
+  checkLatest?: boolean;
+};
 
 async function readIds(query: PromiseLike<{ id: string }[]>) {
   try {
@@ -31,11 +38,24 @@ function includedDefinitions(projectId: string) {
 }
 
 export async function prepareResumeContext(
-  scope: Scope,
+  { checkLatest, ...scope }: Scope,
   prepare: () => Promise<PreparedChatContext>,
   assertCurrent: () => void,
 ) {
   const { projectId } = scope;
+  async function latestHidden(entryIds: string[]) {
+    try {
+      return await listResumeLatestHiddenIds({ projectId, entryIds });
+    } catch {
+      throw new AiVisibilityUnconfirmedError();
+    }
+  }
+  async function visible(ids: string[]) {
+    const result = await visibleCodexForAi(ids, scope);
+    if (!checkLatest || !result.ids.length) return result;
+    const hidden = await latestHidden(result.ids);
+    return { ...result, ids: result.ids.filter((id) => !hidden.has(id)) };
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     assertCurrent();
     const loadedIds = useCodexStore
@@ -45,7 +65,7 @@ export async function prepareResumeContext(
     const settingsUnchanged = () =>
       stamp !== null && codexSettingsStamp(loadedIds) === stamp;
     const definitions = await includedDefinitions(projectId);
-    const before = await visibleCodexForAi(loadedIds, scope);
+    const before = await visible(loadedIds);
     assertCurrent();
     let prepared: PreparedChatContext;
     try {
@@ -71,9 +91,7 @@ export async function prepareResumeContext(
     }
     const itemIds =
       prepared.injectionExposure?.items.map(({ entryId }) => entryId) ?? [];
-    const after = itemIds.length
-      ? await visibleCodexForAi(itemIds, scope)
-      : undefined;
+    const after = itemIds.length ? await visible(itemIds) : undefined;
     for (const id of await includedDefinitions(projectId)) definitions.add(id);
     assertCurrent();
 
@@ -121,6 +139,8 @@ export async function prepareResumeContext(
       for (const id of definitions) {
         if (!current.has(id)) throw new AiVisibilityUnconfirmedError();
       }
+      if (checkLatest && itemIds.length && (await latestHidden(itemIds)).size)
+        throw new AiVisibilityUnconfirmedError();
       const unchanged = summaries.size
         ? await confirmCodexSummaries(sources)
         : undefined;
