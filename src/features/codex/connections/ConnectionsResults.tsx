@@ -39,6 +39,7 @@ export function ConnectionsResults({
         <p>{t("codex.connections.notConnectedHint")}</p>
       </div>
     );
+  if (result.kind === "filter_zero") return null;
   if (result.kind === "no_path_within_limit")
     return (
       <p>
@@ -111,7 +112,9 @@ export function ConnectionsResults({
                       })}
                     {entryNames.get(id) ?? id}
                     {excludedEntryIds.has(id) && (
-                      <span>{t("codex.connections.excludedTag")}</span>
+                      <span className="ml-1 shrink-0">
+                        {t("codex.connections.excludedTag")}
+                      </span>
                     )}
                   </span>
                 ))}

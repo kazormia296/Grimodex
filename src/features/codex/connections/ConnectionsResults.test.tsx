@@ -6,10 +6,19 @@ import { ConnectionsResults } from "./ConnectionsResults";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (key: string, values?: { arrow?: string; label?: string }) =>
-      key === "codex.connections.link" && values
-        ? ` ${values.arrow} (${values.label}) ${values.arrow} `
-        : key,
+    t: (key: string, values?: Record<string, string | number>) => {
+      if (key === "codex.connections.link" && values)
+        return ` ${values.arrow} (${values.label}) ${values.arrow} `;
+      if (key === "codex.connections.tooFar" && values)
+        return `tooFar:${values.min}:${values.max}`;
+      if (key === "codex.connections.cutoffPaths" && values)
+        return `cutoffPaths:${values.limit}`;
+      if (key === "codex.connections.depthNote" && values)
+        return `depthNote:${values.max}`;
+      if (key === "codex.connections.between" && values)
+        return `between:${values.count}`;
+      return key;
+    },
   }),
 }));
 
@@ -88,13 +97,66 @@ describe("ConnectionsResults", () => {
         excludedEntryIds={base.excludedEntryIds}
       />,
     );
-    expect(
-      container.textContent?.indexOf("codex.connections.cutoffPaths"),
-    ).toBeLessThan(container.textContent?.indexOf("始点0"));
+    expect(container.textContent).toContain("cutoffPaths:20");
+    expect(container.textContent).toContain("depthNote:5");
+    expect(container.textContent).not.toContain(
+      "codex.connections.cutoffExpansions",
+    );
+    const cutoffIndex = container.textContent!.indexOf("cutoffPaths:20");
+    const firstPathIndex = container.textContent!.indexOf("始点0");
+    expect(cutoffIndex).not.toBe(-1);
+    expect(firstPathIndex).not.toBe(-1);
+    expect(cutoffIndex).toBeLessThan(firstPathIndex);
     expect(container.textContent?.indexOf("始点1")).toBeGreaterThan(
       container.textContent?.indexOf("始点0"),
     );
     expect(screen.getAllByText(/始点/)).toHaveLength(20);
+  });
+
+  it("renders each non-list result with only its own state copy", () => {
+    const cases = [
+      {
+        kind: "not_connected" as const,
+        expected: "codex.connections.notConnected",
+      },
+      {
+        kind: "no_path_within_limit" as const,
+        maxHops: 6,
+        expected: "tooFar:6:5",
+      },
+      {
+        kind: "endpoint_unavailable" as const,
+        expected: "chat.relationPath.notice9",
+      },
+      {
+        kind: "cutoff_expansions" as const,
+        paths: [],
+        expected: "codex.connections.cutoffExpansions",
+      },
+      { kind: "searching" as const, expected: "codex.connections.searching" },
+    ];
+    const messages = [
+      ...cases.map(({ expected }) => expected),
+      "codex.connections.cutoffPaths",
+    ];
+    for (const result of cases) {
+      const { container, unmount } = render(
+        <ConnectionsResults result={result} {...base} />,
+      );
+      expect(container.textContent).toContain(result.expected);
+      for (const message of messages) {
+        if (message !== result.expected)
+          expect(container.textContent).not.toContain(message);
+      }
+      unmount();
+    }
+  });
+
+  it("renders no result when all paths are filtered out", () => {
+    const { container } = render(
+      <ConnectionsResults result={{ kind: "filter_zero" }} {...base} />,
+    );
+    expect(container.textContent).toBe("");
   });
 
   it("does not show not-connected copy on read failure", () => {
@@ -112,6 +174,7 @@ describe("ConnectionsResults", () => {
     expect(container.textContent).toContain(
       " → (友人) →  ↔ (ally) ↔ 中間 ← (師弟) ← ",
     );
+    expect(container.textContent).toContain("between:1");
   });
 
   it("marks excluded entries and explains the path cannot be sent", () => {

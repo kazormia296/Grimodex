@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "../connections/ConnectionsEntry";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import type { CodexEntry } from "../api";
@@ -49,6 +50,10 @@ const renderTab = (item = entry) =>
       onChildrenBudgetChange={() => {}}
     />,
   );
+const renderEntry = async () => {
+  const { ConnectionsEntry } = await import("../connections/ConnectionsEntry");
+  return render(<ConnectionsEntry entry={entry} />);
+};
 
 beforeEach(() => {
   state.enabled = false;
@@ -57,19 +62,52 @@ beforeEach(() => {
 });
 
 describe("関係タブのつながり入口", () => {
-  it("旗が閉じていれば入口を出さない", () => {
-    renderTab();
+  it("旗が閉じていれば入口を出さない", async () => {
+    state.enabled = true;
+    const enabledView = await renderEntry();
+    expect(
+      await screen.findByRole("button", { name: "つながりを調べる" }),
+    ).toBeTruthy();
+    enabledView.unmount();
+
+    state.enabled = false;
+    await renderEntry();
     expect(
       screen.queryByRole("button", { name: "つながりを調べる" }),
     ).toBeNull();
   });
-  it("別の窓では入口を出さない", () => {
+  it("別の窓では入口を出さない", async () => {
     state.enabled = true;
+    const normalView = await renderEntry();
+    expect(
+      await screen.findByRole("button", { name: "つながりを調べる" }),
+    ).toBeTruthy();
+    normalView.unmount();
+
     state.panel = true;
-    renderTab();
+    await renderEntry();
     expect(
       screen.queryByRole("button", { name: "つながりを調べる" }),
     ).toBeNull();
+  });
+  it("入口の説明文を階層欄より上に表示する", async () => {
+    state.enabled = true;
+    const { container } = renderTab();
+    const entry = await screen.findByRole("button", {
+      name: "つながりを調べる",
+    });
+    const hint = container.querySelector(".text-xs.leading-5");
+    const hierarchy = screen.getByText("階層欄");
+    expect(hint).toHaveTextContent(
+      "この項目と別の項目が、どの関係でつながっているかを調べます。",
+    );
+    expect(
+      entry.compareDocumentPosition(hint!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      hint!.compareDocumentPosition(hierarchy) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
   it("開いている小窓は幅が 720 px 未満になると閉じる", async () => {
     state.enabled = true;
