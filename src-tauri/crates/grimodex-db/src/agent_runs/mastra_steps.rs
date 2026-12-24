@@ -169,6 +169,12 @@ impl Checkpoint {
     }
 }
 
+pub(super) fn written_message_ids(conn: &Connection, run_id: &str) -> Option<Vec<String>> {
+    Checkpoint::load(conn, run_id)
+        .ok()
+        .map(|cp| cp.written_message_ids.unwrap_or_default())
+}
+
 pub(super) fn prepare_origin<'a>(
     run: &RunStart<'a>,
     input: &Value,
@@ -212,7 +218,8 @@ pub(crate) fn record_written_message(
     let run: Option<String> = conn
         .query_row(
             "SELECT run_id FROM agent_runs WHERE project_id=?1 AND chat_session_id=?2
-        AND route='mastra' AND mastra_memory_turn=1 AND status='running'",
+        AND route='mastra' AND mastra_memory_turn=1
+        AND status IN ('running','waiting_user','waiting_approval','finalizing')",
             params![project, session],
             |r| r.get(0),
         )

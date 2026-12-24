@@ -1,4 +1,5 @@
 //! Message deletion and the thread's observational memory share a transaction.
+use crate::chat_source_unlink_feed::DoomedMessages;
 use anyhow::Result;
 use chrono::{DateTime, NaiveDateTime};
 use rusqlite::{params, Connection};
@@ -14,7 +15,34 @@ fn millis(stored: &str) -> Option<i64> {
         .ok()
 }
 
-pub(super) fn purge_if_affected<T: AsRef<str>>(
+/// 呼び手の取引内で、同じ会話に存在することを確認した行だけを消す。
+pub(crate) fn delete_session_messages<T: AsRef<str>>(
+    conn: &Connection,
+    session_id: &str,
+    message_ids: &[T],
+) -> Result<usize> {
+    if !message_ids.is_empty() {
+        purge_if_affected(conn, session_id, message_ids)?;
+    }
+    let unlink = crate::chat_source_unlink_feed::collect(
+        conn,
+        DoomedMessages::Listed {
+            session_id,
+            message_ids: message_ids.iter().map(AsRef::as_ref).collect(),
+        },
+    )?;
+    let mut deleted = 0;
+    for id in message_ids {
+        deleted += conn.execute(
+            "DELETE FROM chat_messages WHERE id = ?1 AND session_id = ?2",
+            params![id.as_ref(), session_id],
+        )?;
+    }
+    unlink.append(conn)?;
+    Ok(deleted)
+}
+
+fn purge_if_affected<T: AsRef<str>>(
     conn: &Connection,
     session: &str,
     message_ids: &[T],
@@ -85,9 +113,25 @@ pub(crate) fn clear_thread_observations(conn: &Connection, session: &str) -> Res
          WHERE session_id=?1 AND json_type(metadata_json,'$.mastra.om') IS NOT NULL",
         [session],
     )?;
-    conn.execute(include_str!("remove_observation_markers.sql"), [session])?;
+    // SQLite の json_valid が受け入れる単独サロゲートも、履歴と同じ読み方で除外する。
+    let mut candidates = conn.prepare(
+        r"SELECT message_id,parts_json FROM mastra_message_parts p JOIN chat_messages m ON m.id=p.message_id
+           WHERE m.session_id=?1 AND typeof(parts_json)='text' AND parts_json GLOB '*\u[dD][89a-fA-F]*'",
+    )?;
+    let mut rows = candidates.query([session])?;
+    let mut invalid = Vec::new();
+    while let Some(row) = rows.next()? {
+        if serde_json::from_slice::<serde_json::Value>(row.get_ref(1)?.as_bytes()?).is_err() {
+            invalid.push(row.get::<_, String>(0)?);
+        }
+    }
+    conn.execute(
+        include_str!("remove_observation_markers.sql"),
+        params![session, serde_json::to_string(&invalid)?],
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
+#[path = "observations/tests.rs"]
 mod tests;

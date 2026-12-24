@@ -352,11 +352,16 @@ impl SnapshotCopy {
     /// The named file written here contains only live, scrubbed rows, even if
     /// writing is interrupted. VACUUM INTO also omits source freelist pages.
     fn write_scrubbed(mut self, destination: &Path) -> anyhow::Result<()> {
+        self.scrub()?;
+        self.vacuum_into(destination)
+    }
+
+    fn scrub(&mut self) -> anyhow::Result<()> {
         agent_runs::scrub_snapshot_copy_on_connection(&mut self.0).map_err(|error| {
             let message = format!("AGENT_RUN_SNAPSHOT_SCRUB_FAILED: {error:#}");
             error.context(message)
         })?;
-        self.vacuum_into(destination)
+        Ok(())
     }
 
     fn vacuum_into(&self, destination: &Path) -> anyhow::Result<()> {
@@ -846,7 +851,7 @@ impl Database {
     ///   live generation in `rotate_backups` (evicting a real one). Temp names end
     ///   in `.tmp`, invisible to `is_backup_file`.
     pub fn backup_to(&self, dest: &Path) -> anyhow::Result<()> {
-        let snapshot = {
+        let mut snapshot = {
             let conn = self.lock_conn()?;
             SnapshotCopy::capture(&conn)?
         };
@@ -855,8 +860,10 @@ impl Database {
             if sqlite_tmp.exists() {
                 std::fs::remove_file(&sqlite_tmp)?;
             }
+            // 行の削除トリガーは slim 化で空にする前の FTS を使う。
+            snapshot.scrub()?;
             slim_backup_copy(&snapshot.0)?;
-            snapshot.write_scrubbed(&sqlite_tmp)?;
+            snapshot.vacuum_into(&sqlite_tmp)?;
             if dest.extension().and_then(|e| e.to_str()) == Some("gz") {
                 let gz_tmp = with_suffix(dest, ".tmp");
                 gzip_file(&sqlite_tmp, &gz_tmp)?;
@@ -1037,7 +1044,8 @@ pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
 pub(crate) mod phase_cascade_feed;
 pub mod change_events;
-#[cfg(any(test, feature = "native-current-human-capture"))]
+#[path = "chat_typed_writes/observations.rs"]
+mod chat_observations;
 mod chat_source_unlink_feed;
 #[cfg(any(test, feature = "native-current-human-capture"))]
 pub mod chat_typed_writes;

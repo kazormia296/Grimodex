@@ -580,6 +580,8 @@ struct RecoverFinalizingPayload {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunStateWire {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    message_cleanup_incomplete: bool,
     run_id: String,
     version: i64,
     status: String,
@@ -591,6 +593,7 @@ impl From<RunState> for RunStateWire {
             run_id: state.run_id,
             version: state.version,
             status: state.status,
+            message_cleanup_incomplete: state.message_cleanup_incomplete,
         }
     }
 }
@@ -634,9 +637,15 @@ struct PendingApprovalWire {
 #[serde(remote = "RecoveryOutcome", tag = "outcome", rename_all = "snake_case")]
 enum RecoveryOutcomeWire {
     Interrupted,
-    Finalized { status: String },
+    Finalized {
+        status: String,
+        #[serde(rename = "messageCleanupIncomplete", skip_serializing_if = "std::ops::Not::not")]
+        message_cleanup_incomplete: bool,
+    },
     NeedsStopMessageReplay,
-    Skipped { reason: &'static str },
+    Skipped {
+        reason: &'static str,
+    },
 }
 
 #[derive(Serialize)]
@@ -908,13 +917,15 @@ impl Backend {
                 input.min_activity_age_secs,
             )?;
             Ok(match result.outcome {
-                RecoveryOutcome::Finalized { status } => {
-                    FinishFinalizingWire::Finished(RunStateWire {
-                        run_id: result.run_id,
-                        version: result.version,
-                        status,
-                    })
-                }
+                RecoveryOutcome::Finalized {
+                    status,
+                    message_cleanup_incomplete,
+                } => FinishFinalizingWire::Finished(RunStateWire {
+                    run_id: result.run_id,
+                    version: result.version,
+                    status,
+                    message_cleanup_incomplete,
+                }),
                 _ => FinishFinalizingWire::Recovery(result.into()),
             })
         })

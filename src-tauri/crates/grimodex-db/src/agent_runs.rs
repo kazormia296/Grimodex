@@ -18,6 +18,7 @@ use crate::Database;
 
 mod commit_evidence;
 mod mastra_steps;
+mod message_cleanup;
 pub use commit_evidence::{read_tool_commit_evidence, ToolCommitEvidence};
 #[cfg(any(test, feature = "native-current-human-capture"))]
 pub(crate) use mastra_steps::record_written_message;
@@ -129,6 +130,8 @@ impl NotResumableReason {
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct RunState {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_cleanup_incomplete: bool,
     pub run_id: String,
     pub version: i64,
     pub status: String,
@@ -140,6 +143,7 @@ impl RunState {
             run_id: run_id.into(),
             version,
             status: status.into(),
+            message_cleanup_incomplete: false,
         }
     }
 }
@@ -321,6 +325,7 @@ fn read_owned_state(conn: &Connection, run_id: &str) -> Result<Option<(String, R
                 Ok((
                     row.get(0)?,
                     RunState {
+                        message_cleanup_incomplete: false,
                         run_id: run_id.into(),
                         version: row.get(1)?,
                         status: row.get(2)?,
@@ -1110,6 +1115,7 @@ fn finish_finalizing_in_tx(
     owner: &str,
     version: i64,
 ) -> Result<RunState> {
+    let message_cleanup_incomplete = message_cleanup::finish(tx, run_id, false)?;
     let status = tx
         .query_row(
             "UPDATE agent_runs SET status=finalizing_target_status,
@@ -1124,7 +1130,10 @@ fn finish_finalizing_in_tx(
         .optional()?;
     let status = require_match(tx, run_id, owner, status)?;
     clear_terminal_payloads(tx, run_id)?;
-    Ok(RunState::new(run_id, version + 1, &status))
+    Ok(RunState {
+        message_cleanup_incomplete,
+        ..RunState::new(run_id, version + 1, &status)
+    })
 }
 
 pub fn finish_finalizing(
@@ -1161,6 +1170,7 @@ fn finish_without_messages_in_tx(
     outcome: TerminalOutcome,
 ) -> Result<RunState> {
     let (status, reason) = outcome.sql();
+    let message_cleanup_incomplete = message_cleanup::finish(tx, run_id, status == "discarded")?;
     require_cas(
         tx,
         run_id,
@@ -1174,7 +1184,10 @@ fn finish_without_messages_in_tx(
         )?,
     )?;
     clear_terminal_payloads(tx, run_id)?;
-    Ok(RunState::new(run_id, version + 1, status))
+    Ok(RunState {
+        message_cleanup_incomplete,
+        ..RunState::new(run_id, version + 1, status)
+    })
 }
 
 pub fn discard_run(db: &Database, run_id: &str, owner: &str, version: i64) -> Result<RunState> {
@@ -2263,9 +2276,14 @@ pub struct FinalizingEvidence<'a> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum RecoveryOutcome {
     Interrupted,
-    Finalized { status: String },
+    Finalized {
+        status: String,
+        message_cleanup_incomplete: bool,
+    },
     NeedsStopMessageReplay,
-    Skipped { reason: &'static str },
+    Skipped {
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -2287,6 +2305,7 @@ fn recover_run_in_tx(
         run_id,
         version,
         status,
+        ..
     } = run;
     let (version, outcome) = match (status.as_str(), evidence) {
         ("finalizing", None) => (
@@ -2303,6 +2322,7 @@ fn recover_run_in_tx(
                 finished.version,
                 RecoveryOutcome::Finalized {
                     status: finished.status,
+                    message_cleanup_incomplete: finished.message_cleanup_incomplete,
                 },
             )
         }
@@ -2392,6 +2412,7 @@ pub fn recover_owner(
             let rows = stmt.query_map(params![owner, min_activity_age_secs], |row| {
                 Ok((
                     RunState {
+                        message_cleanup_incomplete: false,
                         run_id: row.get(0)?,
                         version: row.get(1)?,
                         status: row.get(2)?,
@@ -2500,7 +2521,11 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
         return Ok(false);
     }
     conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = tx.total_changes();
+    message_cleanup::scrub_copy(&tx)?;
+    let messages_changed = tx.total_changes() != before;
     let runs = tx.execute(
         "UPDATE agent_runs SET checkpoint=NULL,checkpoint_step=0,checkpoint_digest=NULL,
                 tool_call_ledger='[]',
@@ -2541,5 +2566,5 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
         0
     };
     tx.commit()?;
-    Ok(runs != 0 || interactions != 0 || steps != 0)
+    Ok(messages_changed || runs != 0 || interactions != 0 || steps != 0)
 }

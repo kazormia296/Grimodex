@@ -746,6 +746,36 @@ test("AgentRun reads the unfinished run by session", async (t) => {
 });
 
 const memoryRun = { ...startPayload, route: "mastra", mastraMemoryTurn: true };
+test("N-API: 読めない控えの破棄には処理結果が付く", async (t) => {
+  const root = tempRoot();
+  const backend = await openWorkspace(t, root);
+  await backend.agentRunStart(incrementalRun);
+  await backend.agentRunInterrupt({
+    runId,
+    expectedStatus: "running",
+    version: 0,
+    reason: "renderer_lost",
+  });
+  execFileSync(process.execPath, [
+    "--no-warnings",
+    "-e",
+    `
+    const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+    db.prepare("UPDATE agent_runs SET checkpoint_digest='invalid' WHERE run_id=?").run(process.argv[2]);
+    db.close();
+  `,
+    join(root, "workspace", "grimodex.db"),
+    runId,
+  ]);
+  assert.deepEqual(
+    JSON.parse(await backend.agentRunDiscard({ runId, version: 1 })),
+    {
+      ...runState(2, "discarded"),
+      messageCleanupIncomplete: true,
+    },
+  );
+});
+
 const stepKey = {
   runId,
   projectId,
