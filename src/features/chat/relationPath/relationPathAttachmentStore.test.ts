@@ -66,14 +66,69 @@ it("再確認中に外した道の確認不能・受付・終了は後の選択�
   const token = state().begin(first.id)!;
   state().startRetryCheck(token);
   state().remove(first.id);
+  expect(state()).toMatchObject({
+    removedRetryToken: token,
+    preparationToken: null,
+    preparingId: null,
+    attachment: null,
+  });
+  state().offer(second);
+  state().remove(second.id);
+  expect(state().removedRetryToken).toBe(token);
   state().reject(token, "unavailable", true);
   expect(state().notices).toEqual([]);
   state().offer(second);
   state().record(token, "resendDropped");
   state().accept(token);
   state().finish(token);
-  expect(state()).toMatchObject({ attachment: second, notices: [] });
+  expect(state()).toMatchObject({
+    attachment: second,
+    notices: [],
+    removedRetryToken: null,
+  });
 });
+
+it("道を入れ替えてから外しても再送 token に拒否を知らせる", () => {
+  const token = state().begin(first.id)!;
+  state().startRetryCheck(token);
+  state().offer(second);
+  expect(state().replacementRetryToken).toBe(token);
+  state().remove(second.id);
+  expect(state()).toMatchObject({
+    attachment: null,
+    replacementRetryToken: token,
+  });
+  expect(state().rejectPendingExclusion(token)).toBe(true);
+  expect(state()).toMatchObject({
+    notices: [10, 11],
+    replacementRetryToken: null,
+  });
+  state().finish(token);
+  expect(state()).toMatchObject({
+    notices: [10, 11],
+    replacementRetryToken: null,
+  });
+});
+
+it.each([false, true])(
+  "除外の知らせは次の道を残し、新しい準備には届かない（先に外す %s）",
+  (remove) => {
+    const token = state().begin(first.id)!;
+    state().startRetryCheck(token);
+    if (remove) state().remove(first.id);
+    state().offer(second);
+    expect(state().rejectPendingExclusion(token)).toBe(true);
+    expect(state()).toMatchObject({
+      attachment: second,
+      notices: [10, 11],
+      removedRetryToken: null,
+      preparationToken: null,
+    });
+    state().begin(second.id);
+    expect(state().rejectPendingExclusion(token)).toBe(false);
+    expect(state().notices).toEqual([]);
+  },
+);
 
 it("添えなかった記録は次の開始で空にし、受付では外さない", () => {
   const token = state().begin(first.id)!;

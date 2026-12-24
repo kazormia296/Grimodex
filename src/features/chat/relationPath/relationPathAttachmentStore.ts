@@ -35,6 +35,7 @@ interface State {
   checkingRetry: boolean;
   preparationToken: number | null;
   removedRetryToken: number | null;
+  replacementRetryToken: number | null;
   includedToken: number | null;
   createdSessionId: string | null;
   pendingTarget: Target | null;
@@ -73,6 +74,7 @@ const empty = {
   checkingRetry: false,
   preparationToken: null,
   removedRetryToken: null,
+  replacementRetryToken: null,
   includedToken: null,
   createdSessionId: null,
   pendingTarget: null,
@@ -97,7 +99,12 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     if (preparationToken !== token) {
       const { removedRetryToken, attachment } = get();
       if (removedRetryToken !== token) return;
-      if (attachment) return set({ removedRetryToken: null });
+      if (attachment)
+        return set({
+          removedRetryToken: null,
+          replacementRetryToken: null,
+          ...result,
+        });
       if (!result) return set(empty);
     }
     if (
@@ -112,6 +119,7 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
         checkingRetry: false,
         preparationToken: null,
         removedRetryToken: null,
+        replacementRetryToken: null,
         includedToken: null,
         pendingTarget: null,
         ...result,
@@ -123,6 +131,10 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     ...empty,
     offer: (attachment) =>
       set({
+        replacementRetryToken:
+          get().preparingId || get().removedRetryToken !== null
+            ? (get().preparationToken ?? get().removedRetryToken)
+            : get().replacementRetryToken,
         attachment,
         target: attachment.target,
         createdSessionId: null,
@@ -145,7 +157,12 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
           target: state.target,
           pendingTarget: state.pendingTarget,
         });
-      } else if (state.preparingId)
+      } else if (
+        state.removedRetryToken !== null ||
+        state.replacementRetryToken !== null
+      )
+        set({ attachment: null, notices: [] });
+      else if (state.preparingId)
         set({ attachment: null, target: null, notices: [] });
       else set(empty);
     },
@@ -158,6 +175,7 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
         checkingRetry: false,
         preparationToken: token,
         removedRetryToken: null,
+        replacementRetryToken: null,
         includedToken: null,
         createdSessionId: null,
         outcome: null,
@@ -212,8 +230,13 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
     },
     rejectPendingExclusion: (token) => {
       // 道を外しても、除外の保存中は本文の送信自体を見送る。
-      const { attachment, removedRetryToken } = get();
-      if (!matches(token) && (removedRetryToken !== token || attachment))
+      const { preparationToken, removedRetryToken, replacementRetryToken } =
+        get();
+      if (
+        token !== preparationToken &&
+        token !== removedRetryToken &&
+        token !== replacementRetryToken
+      )
         return false;
       rejectRetry(token);
       return true;

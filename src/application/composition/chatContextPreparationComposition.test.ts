@@ -7,6 +7,11 @@ import { useRelationPathAttachmentStore as attachments } from "@/features/chat/r
 import { RelationPathSendError } from "@/features/chat/relationPath/relationPathSendError";
 import { relationPathBlock } from "@/features/chat/relationPath/insertRelationPathBlock";
 import { beginEntryExclusion } from "@/features/codex/entryExclusion";
+import {
+  beginPhaseExclusion,
+  clearPhaseUnverified,
+  markPhaseUnverified,
+} from "@/features/codex/phaseExclusion";
 import { resolveChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/store";
 import {
@@ -741,16 +746,20 @@ describe("最初の送信に採択された Codex の露出", () => {
         expect(check()).not.toHaveBeenCalled();
         release();
         await pending;
-        expect(check()).toHaveBeenCalledExactlyOnceWith({
-          projectId: target.projectId,
-          anchor,
-          temporalResolution: {
-            sceneTimeIndex: buildSceneTimeIndex([folder, earlier, scene]),
-            resolutionMode: "reading",
-          },
-          entryIds: relationPath.entryIds,
-          shown: relationPath,
-        });
+        expect(check()).toHaveBeenCalledOnce();
+        expect(check().mock.lastCall?.[0]).toEqual(
+          expect.objectContaining({
+            projectId: target.projectId,
+            anchor,
+            temporalResolution: {
+              sceneTimeIndex: buildSceneTimeIndex([folder, earlier, scene]),
+              resolutionMode: "reading",
+            },
+            entryIds: relationPath.entryIds,
+            shown: relationPath,
+            phaseUnsettled: expect.any(Function),
+          }),
+        );
       },
     );
     it.each(["scene", "project"] as const)(
@@ -786,16 +795,20 @@ describe("最初の送信に採択された Codex の露出", () => {
         });
         release();
         await pending;
-        expect(check()).toHaveBeenCalledExactlyOnceWith({
-          projectId: target.projectId,
-          anchor: { kind: "scene", sceneId: activeSceneId },
-          temporalResolution: {
-            sceneTimeIndex: buildSceneTimeIndex([folder, earlier, scene]),
-            resolutionMode: null,
-          },
-          entryIds: relationPath.entryIds,
-          shown: relationPath,
-        });
+        expect(check()).toHaveBeenCalledOnce();
+        expect(check().mock.lastCall?.[0]).toEqual(
+          expect.objectContaining({
+            projectId: target.projectId,
+            anchor: { kind: "scene", sceneId: activeSceneId },
+            temporalResolution: {
+              sceneTimeIndex: buildSceneTimeIndex([folder, earlier, scene]),
+              resolutionMode: null,
+            },
+            entryIds: relationPath.entryIds,
+            shown: relationPath,
+            phaseUnsettled: expect.any(Function),
+          }),
+        );
       },
     );
     it.each(["scene", "project"] as const)(
@@ -937,6 +950,51 @@ describe("最初の送信に採択された Codex の露出", () => {
         expect(check()).toHaveBeenCalledTimes(2);
       },
     );
+    it.each([false, true])(
+      "確認前から時期の除外が保存中・未確認なら読み直しが欠落でも止める（再送 %s）",
+      async (resend) => {
+        const { phasesByEntry } = usePhaseStore.getState();
+        const phase = {
+          id: "phase-b",
+          entryId: "b",
+          anchorNodeId: scene.id,
+          label: "",
+          contextModeOverride: "mentioned",
+          summaryOverride: null,
+          contentOverride: null,
+          version: 1,
+          createdAt: "",
+          updatedAt: "",
+        };
+        usePhaseStore.setState({ phasesByEntry: { b: [phase] } });
+        try {
+          for (const unverified of [false, true]) {
+            begin(path.id);
+            if (unverified) markPhaseUnverified(phase.id);
+            const finish = unverified
+              ? () => clearPhaseUnverified(phase.id)
+              : beginPhaseExclusion(phase.id);
+            check().mockImplementationOnce(async () => {
+              finish();
+              return { kind: "missing" };
+            });
+            try {
+              await expect(
+                prepare({ ...args, relationPath: { ...path, resend } }),
+              ).rejects.toMatchObject({ notified: true });
+              expect(attachments.getState()).toMatchObject({
+                attachment: path,
+                notices: [10, 11],
+              });
+            } finally {
+              finish();
+            }
+          }
+        } finally {
+          usePhaseStore.setState({ phasesByEntry });
+        }
+      },
+    );
     it("再確認が戻っても項目の除外を保存中なら送らない", async () => {
       let finish: (() => void) | undefined;
       check().mockImplementationOnce(async () => {
@@ -950,6 +1008,63 @@ describe("最初の送信に採択された Codex の露出", () => {
         expect(attachments.getState().notices).toEqual([10, 11]);
       } finally {
         finish?.();
+      }
+    });
+    it("外した再送の文脈を作り直す間に始まって完了した項目除外も送らない", async () => {
+      check().mockResolvedValueOnce({ kind: "hidden" });
+      const plan = vi.spyOn(planner, "prepareTurn");
+      let calls = 0;
+      plan.mockImplementation(async () => {
+        if (++calls === 2) {
+          const finish = beginEntryExclusion(path.entryIds[1]);
+          finish();
+        }
+        return { prompt: "system", layers: [], totalTokens: 0 } as never;
+      });
+      try {
+        await expect(
+          prepare({ ...args, relationPath: { ...path, resend: true } }),
+        ).rejects.toMatchObject({ notified: true });
+        expect(plan).toHaveBeenCalledTimes(2);
+        expect(attachments.getState().notices).toEqual([10, 11]);
+      } finally {
+        plan.mockRestore();
+      }
+    });
+    it("外した再送文脈の再作成中に始まって完了した時期除外も送らない", async () => {
+      const previous = usePhaseStore.getState().phasesByEntry;
+      const phase = {
+        id: "phase-b",
+        entryId: "b",
+        anchorNodeId: scene.id,
+        label: "",
+        contextModeOverride: "mentioned",
+        summaryOverride: null,
+        contentOverride: null,
+        version: 1,
+        createdAt: "",
+        updatedAt: "",
+      };
+      usePhaseStore.setState({ phasesByEntry: { b: [phase] } });
+      check().mockResolvedValueOnce({ kind: "hidden" });
+      const plan = vi.spyOn(planner, "prepareTurn");
+      let calls = 0;
+      plan.mockImplementation(async () => {
+        if (++calls === 2) {
+          const finish = beginPhaseExclusion(phase.id);
+          finish();
+        }
+        return { prompt: "system", layers: [], totalTokens: 0 } as never;
+      });
+      try {
+        await expect(
+          prepare({ ...args, relationPath: { ...path, resend: true } }),
+        ).rejects.toMatchObject({ notified: true });
+        expect(plan).toHaveBeenCalledTimes(2);
+        expect(attachments.getState().notices).toEqual([10, 11]);
+      } finally {
+        plan.mockRestore();
+        usePhaseStore.setState({ phasesByEntry: previous });
       }
     });
     it("再送で道を載せない時は、確認の後の時点で文脈を作り直し、確認の間に AI から外れた項目を含めない", async () => {

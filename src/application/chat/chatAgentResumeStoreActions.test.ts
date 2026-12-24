@@ -486,8 +486,22 @@ it("英語の指示文が未読込なら、claim の前に止め、書込みの 
   ).toEqual([]);
 });
 
-it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して保存する", async () => {
+it("ACK の成功まで文脈も送信も待ち、選択中の関係の道を添えず、起点と経路を固定して保存する", async () => {
   const { resume, chat } = await setup();
+  const { chatContextPreparationComposition } =
+    await import("@/application/composition/chatContextPreparationComposition");
+  const planner = await import("@/features/chat/context/prepareTurn");
+  const plan = vi.spyOn(planner, "prepareTurn").mockResolvedValueOnce({
+    ...preparedContext,
+    detectedEntries: [],
+    alwaysEntries: [],
+    stableCodexIds: [],
+    recalledMessages: [],
+    chapterOutlines: [],
+  } as never);
+  mocks.prepare.mockImplementationOnce(
+    chatContextPreparationComposition.prepare,
+  );
   const { useRelationPathAttachmentStore } =
     await import("@/features/chat/relationPath/relationPathAttachmentStore");
   useRelationPathAttachmentStore.getState().offer({
@@ -515,6 +529,8 @@ it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して
   expect(mocks.send).not.toHaveBeenCalled();
   ack.resolve({ status: "recorded" });
   await task;
+  expect(plan).toHaveBeenCalledOnce();
+  plan.mockRestore();
   const input = mocks.prepare.mock.calls[0]?.[0];
   expect(input).not.toHaveProperty("relationPath");
   expect(JSON.stringify(input)).not.toMatch(/甲と乙|entry-a|entry-b/);
@@ -541,6 +557,12 @@ it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して
   });
   expect(ipc).not.toHaveProperty("fixedTexts");
   expect(mocks.send).toHaveBeenCalledOnce();
+  expect(useRelationPathAttachmentStore.getState().attachment?.id).toBe(
+    "chosen",
+  );
+  expect(JSON.stringify(mocks.send.mock.calls[0])).not.toMatch(
+    /甲と乙|entry-[ab]|relationPath/,
+  );
   expect(mocks.send.mock.calls[0]?.[0]).toEqual([
     { role: "system", content: "文脈" },
     { role: "user", content: "前の発言" },

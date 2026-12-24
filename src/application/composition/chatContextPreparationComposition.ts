@@ -93,7 +93,11 @@ import {
   canExposeResolvedCodexIdentity,
   isCodexContextModeHiddenFromAi,
 } from "@/features/codex/context/codexVisibilityPolicy";
-import { usePhaseStore } from "@/features/codex/phaseStore";
+import {
+  hasUnverifiedPhaseList,
+  usePhaseStore,
+} from "@/features/codex/phaseStore";
+import { capturePhaseExclusionCheck } from "@/features/codex/phaseExclusion";
 import {
   computeGlobalSceneOrder,
   type SceneTimeIndex,
@@ -1791,6 +1795,31 @@ async function prepareWithRelationPath(
   const path = input.relationPath!;
   const { id, target, resend } = path;
   const block = relationPathBlock(path.shownText);
+  const phaseUnsettled = capturePhaseExclusionCheck();
+  const phaseIds = new Set(
+    path.entryIds.flatMap((entryId) =>
+      (usePhaseStore.getState().phasesByEntry[entryId] ?? []).map(
+        ({ id: phaseId }) => phaseId,
+      ),
+    ),
+  );
+  const unsettled = () => {
+    const { phasesByEntry } = usePhaseStore.getState();
+    const currentPhaseIds = path.entryIds.flatMap((entryId) =>
+      (phasesByEntry[entryId] ?? []).map(({ id: phaseId }) => phaseId),
+    );
+    currentPhaseIds.forEach((phaseId) => phaseIds.add(phaseId));
+    return (
+      hasUnverifiedPhaseList(path.entryIds) ||
+      path.entryIds.some(
+        (entryId) =>
+          isEntryExclusionPending(entryId) || isEntryUnverified(entryId),
+      ) ||
+      [...phaseIds].some(phaseUnsettled)
+    );
+  };
+  const pending = unsettled();
+  const generations = path.entryIds.map(entryExclusionGeneration);
   await ensureTokenizer();
   const tokens = countTokens(block);
   const budget = {
@@ -1846,15 +1875,6 @@ async function prepareWithRelationPath(
     debugLog.warn("relation-path", "target");
     throw new RelationPathSendError();
   }
-  const unsettled = () =>
-    path.entryIds.some(
-      (entryId) =>
-        isEntryExclusionPending(entryId) || isEntryUnverified(entryId),
-    );
-  const pending = resend && unsettled();
-  const generations = resend
-    ? path.entryIds.map(entryExclusionGeneration)
-    : undefined;
   const check = await checkRelationPathForChat({
     projectId,
     anchor:
@@ -1870,26 +1890,38 @@ async function prepareWithRelationPath(
         : captured.captured.temporalResolution,
     entryIds: path.entryIds,
     shown: path,
+    phaseUnsettled,
   });
   if (!current()) {
     debugLog.warn("relation-path", "workspace");
     throw new RelationPathSendError();
   }
   const state = useRelationPathAttachmentStore.getState();
-  if (resend && (pending || unsettled())) {
+  const stopUnconfirmed = () => {
     const notified = token !== undefined && state.rejectPendingExclusion(token);
     throw new RelationPathSendError(notified);
-  }
+  };
+  const exclusionStarted = generations.some(
+    (generation, i) =>
+      generation !== entryExclusionGeneration(path.entryIds[i]),
+  );
+  const replaced =
+    state.replacementRetryToken === token ||
+    (state.attachment && state.attachment.id !== id);
+  if (
+    pending ||
+    unsettled() ||
+    exclusionStarted ||
+    (check.kind === "unavailable" && (check.exclusionPending || replaced))
+  )
+    stopUnconfirmed();
   // 入れ替えでは今回の印を保つ。明示的な取り消しや読込中の除外は古い確認より優先する。
   if (
     resend &&
     (state.removedRetryToken === token || check.kind !== "unavailable") &&
     (check.kind !== "ok" ||
       state.preparationToken !== token ||
-      generations?.some(
-        (generation, i) =>
-          generation !== entryExclusionGeneration(path.entryIds[i]),
-      ))
+      exclusionStarted)
   ) {
     // 確認より前に作った文脈にも、後から除外された項目が含まれ得る。
     const rebuilt = await prepareCaptured(input, captured);
@@ -1897,6 +1929,14 @@ async function prepareWithRelationPath(
       debugLog.warn("relation-path", "workspace");
       throw new RelationPathSendError();
     }
+    if (
+      unsettled() ||
+      generations.some(
+        (generation, i) =>
+          generation !== entryExclusionGeneration(path.entryIds[i]),
+      )
+    )
+      stopUnconfirmed();
     if (token !== undefined) state.record(token, "resendDropped");
     return rebuilt;
   }
