@@ -974,6 +974,7 @@ describe("caller timeout policy（electron 分岐）", () => {
   it.each([
     "fts_search",
     "nir1_evidence_qualify",
+    "nir1_entity_relation_bulk_review_list",
     "nir1_entity_relation_revision_read",
     "nir1_entity_relation_approved_codex_filter",
     "nir1_entity_relation_revision_read_current",

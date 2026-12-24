@@ -6,6 +6,7 @@ vi.mock("@/lib/tauri", () => ({ invoke: h.invoke }));
 import {
   createNir1EntityRelationRevision,
   decideNir1EntityRelationRevision,
+  listNir1EntityRelationBulkReview,
   prepareNir1EntityRelationRevision,
   readApprovedNir1EntityRelationCodexEntryIds,
   readCurrentNir1EntityRelationRevision,
@@ -73,6 +74,22 @@ describe("NIR-1 typed Entity/Relation Revision renderer API", () => {
         projectId: "project-1",
         revisionId: "revision-1",
       },
+    );
+  });
+
+  it("requests a review page in the selected workspace", async () => {
+    const request = {
+      expectedWorkspacePath: "/workspace",
+      projectId: "project-1",
+      cursor: "page-2",
+      limit: 50,
+    };
+    const page = { rows: [], nextCursor: null, excludedRelationCount: 1 };
+    h.invoke.mockResolvedValueOnce(page);
+    expect(await listNir1EntityRelationBulkReview(request)).toEqual(page);
+    expect(h.invoke).toHaveBeenCalledExactlyOnceWith(
+      "nir1_entity_relation_bulk_review_list",
+      request,
     );
   });
 

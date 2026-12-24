@@ -1326,6 +1326,10 @@ export interface NapiBackendLike {
     payload: unknown,
     workspaceBinding: unknown,
   ): Promise<string>;
+  nir1EntityRelationBulkReviewList?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
   /** Cold reader for an explicitly human-approved typed Revision. */
   nir1EntityRelationRevisionRead?(
     payload: unknown,
@@ -8925,6 +8929,32 @@ function requireNir1ChangeReviewReadRequest(args: CommandArgs): CommandArgs {
   };
 }
 
+function requireNir1EntityRelationBulkReviewList(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "nir1_entity_relation_bulk_review_list";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "cursor", "limit"],
+    command,
+  );
+  const exact = (key: string) => {
+    const value = requireNonEmptyString(args, key, command);
+    if (/^[\s\u0085]|[\s\u0085]$/u.test(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an exact string`,
+      );
+    }
+    return value;
+  };
+  return {
+    expectedWorkspacePath: exact("expectedWorkspacePath"),
+    projectId: exact("projectId"),
+    cursor: args.cursor === null ? null : exact("cursor"),
+    limit: requireIntegerInRange(args, "limit", 1, 50, command),
+  };
+}
+
 function requireNir1EntityRelationRevisionReadRequest(
   args: CommandArgs,
 ): CommandArgs {
@@ -12204,6 +12234,20 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await callPublicationEntry1(
           requireNapiMethod(b, b.nir1ChangeReviewRead, "nir1ChangeReviewRead"),
           requireNir1ChangeReviewReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  nir1_entity_relation_bulk_review_list: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.nir1EntityRelationBulkReviewList,
+            "nir1EntityRelationBulkReviewList",
+          ),
+          requireNir1EntityRelationBulkReviewList(a),
           callerIdentityWire(a),
         ),
       ),

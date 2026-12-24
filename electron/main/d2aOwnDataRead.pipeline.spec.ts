@@ -1030,6 +1030,25 @@ function leavesNoCredential(envelope: Envelope): void {
   expect(JSON.stringify(envelope).toLowerCase()).not.toContain("bearer ");
 }
 
+it("publishes a relation review page through the router and Native before and after activation", async () => {
+  const rig = await startMain(newAppData());
+  const ws = await seedWorkspace(rig);
+  const list = () =>
+    rig.route("nir1_entity_relation_bulk_review_list", {
+      expectedWorkspacePath: ws.path,
+      projectId: ws.projectId,
+      cursor: null,
+      limit: 1,
+    });
+  const page = ok(await list());
+  expect(page).toMatchObject({
+    rows: expect.any(Array),
+    excludedRelationCount: expect.any(Number),
+  });
+  await rig.activate();
+  expect(ok(await list())).toEqual(page);
+});
+
 describe("own-data-read through the real router, gate and Native", () => {
   it("the test fixture policy is exactly what Native publishes", async () => {
     const appData = newAppData();

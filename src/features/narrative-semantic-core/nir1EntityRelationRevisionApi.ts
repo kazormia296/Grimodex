@@ -87,6 +87,57 @@ export interface Nir1EntityRelationRevisionCreateResult {
   readonly status: "unreviewed";
 }
 
+export interface Nir1EntityRelationBulkReviewRequest {
+  readonly expectedWorkspacePath: string;
+  readonly projectId: string;
+  readonly cursor: string | null;
+  readonly limit: number;
+}
+
+export interface Nir1BulkReviewEndpoint {
+  readonly id: string;
+  readonly name: string;
+  readonly type: string;
+  readonly summary: string | null;
+  readonly updatedAt: string;
+}
+
+export interface Nir1BulkReviewScene {
+  readonly sceneId: string;
+  readonly scopeUnset: boolean;
+}
+
+export interface Nir1EntityRelationBulkReviewRow {
+  readonly relationId: string;
+  readonly version: number;
+  readonly updatedAt: string;
+  readonly from: Nir1BulkReviewEndpoint;
+  readonly to: Nir1BulkReviewEndpoint;
+  readonly relationType: string;
+  readonly label: string | null;
+  readonly inverseLabel: string | null;
+  readonly directionality: "directed" | "symmetric";
+  readonly status: "unconfirmed" | "confirmed" | "needsReview";
+  readonly currentScenes: readonly Nir1BulkReviewScene[];
+  readonly earlierApprovedSceneId: string | null;
+  readonly initialScene: Nir1BulkReviewScene | null;
+  readonly approvedRevisionIds: readonly string[];
+}
+
+export interface Nir1EntityRelationBulkReviewResponse {
+  readonly rows: readonly Nir1EntityRelationBulkReviewRow[];
+  readonly nextCursor: string | null;
+  readonly excludedRelationCount: number;
+  readonly affectedRelations: readonly {
+    readonly relationId: string;
+    readonly availableRevisionIds: readonly string[];
+  }[];
+  readonly excludedByRevision: readonly {
+    readonly revisionId: string;
+    readonly excludedRelationCount: number;
+  }[];
+}
+
 export interface Nir1EntityRelationRevisionReadRequest {
   readonly expectedWorkspacePath: string;
   readonly projectId: string;
@@ -230,6 +281,12 @@ export function prepareNir1EntityRelationRevision(
     payload: request,
     workspaceBinding,
   });
+}
+
+export function listNir1EntityRelationBulkReview(
+  request: Nir1EntityRelationBulkReviewRequest,
+): Promise<Nir1EntityRelationBulkReviewResponse> {
+  return invoke("nir1_entity_relation_bulk_review_list", { ...request });
 }
 
 /**
