@@ -1324,6 +1324,7 @@ mod tests {
 
     mod exposure;
     mod fields;
+    mod link_writers;
     mod links;
     mod phases;
     mod stickies;

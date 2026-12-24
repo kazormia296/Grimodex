@@ -1084,6 +1084,13 @@ fn 場面の復元と取り消しで開示の指定と権限を保ち出来事�
             )
         };
         let mut expected = event()?;
+        // 開示の欄を戻すと、普通の編集と同じく版と更新日時が進む。
+        let advance = |expected: &mut Value| -> Result<()> {
+            let version = expected["eventData"]["version"].as_i64().expect("version");
+            expected["eventData"]["version"] = json!(version + 1);
+            expected["eventData"]["updatedAt"] = event()?["eventData"]["updatedAt"].clone();
+            Ok(())
+        };
         let remove = |context: RendererCanonicalWriteContext| {
             tree::tree_node_delete_wire_with_authority(
                 &db,
@@ -1118,6 +1125,7 @@ fn 場面の復元と取り消しで開示の指定と権限を保ち出来事�
                 Ok(())
             };
             recreate(receipt)?;
+            advance(&mut expected)?;
             assert_eq!(event()?, expected);
             assert_eq!(authority()?, before);
             let redo = remove(replay_context(NarrativeChangeOrigin::Redo, &deleted))?;
@@ -1135,6 +1143,7 @@ fn 場面の復元と取り消しで開示の指定と権限を保ち出来事�
                 receipt,
             )?
         };
+        advance(&mut expected)?;
         expected["eventData"]["revealSceneId"] = json!(scene);
         expected["eventData"]["authorRevealSceneId"] = json!(scene);
         assert_eq!(event()?, expected);

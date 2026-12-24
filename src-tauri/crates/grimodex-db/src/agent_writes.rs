@@ -2987,6 +2987,83 @@ fn normalize_phase_visibility(phases: &mut [Value]) -> anyhow::Result<bool> {
     Ok(hidden)
 }
 
+/// 控えの関係を、版と時刻を保って 1 件戻す。削除の取り消しとゴミ箱の復元が同じ書き手を通る。
+/// 項目を端に持たない行、相手の無い行、重なる行は書かずに false。
+pub(crate) fn insert_restored_codex_relation(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entry_id: &str,
+    relation: &Value,
+) -> anyhow::Result<bool> {
+    let inserted = conn.execute(
+        "INSERT INTO codex_relations
+         (id, project_id, from_codex_id, to_codex_id, relation_type, label,
+          directionality, inverse_label, semantic_key, depth_hint,
+          source_map_edge_id, version, created_at, updated_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                coalesce(?13, datetime('now')), coalesce(?14, datetime('now'))
+          WHERE (?3 = ?15 OR ?4 = ?15)
+            AND EXISTS(SELECT 1 FROM codex_entries WHERE id = ?3 AND project_id = ?2)
+            AND EXISTS(SELECT 1 FROM codex_entries WHERE id = ?4 AND project_id = ?2)
+         ON CONFLICT DO NOTHING",
+        rusqlite::params![
+            relation.get("id").and_then(Value::as_str),
+            project_id,
+            relation.get("fromCodexId").and_then(Value::as_str),
+            relation.get("toCodexId").and_then(Value::as_str),
+            relation
+                .get("relationType")
+                .and_then(Value::as_str)
+                .unwrap_or("custom"),
+            relation.get("label").and_then(Value::as_str),
+            relation
+                .get("directionality")
+                .and_then(Value::as_str)
+                .unwrap_or("directed"),
+            relation.get("inverseLabel").and_then(Value::as_str),
+            relation
+                .get("semanticKey")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            relation.get("depthHint").and_then(Value::as_i64),
+            relation.get("sourceMapEdgeId").and_then(Value::as_str),
+            relation.get("version").and_then(Value::as_i64).unwrap_or(1),
+            relation.get("createdAt").and_then(Value::as_str),
+            relation.get("updatedAt").and_then(Value::as_str),
+            entry_id,
+        ],
+    )?;
+    Ok(inserted == 1)
+}
+
+/// 控えの設定欄の値を、版と時刻を保って 1 件戻す。削除の取り消しとゴミ箱の復元が同じ書き手を通る。
+/// 項目の種類に合う定義が無い行と、重なる行は書かずに false。
+pub(crate) fn insert_restored_codex_detail(
+    conn: &rusqlite::Connection,
+    entry_id: &str,
+    detail: &Value,
+) -> anyhow::Result<bool> {
+    let inserted = conn.execute(
+        "INSERT INTO codex_detail_values
+         (id, entry_id, definition_id, value, version, created_at, updated_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, coalesce(?6, datetime('now')), coalesce(?7, datetime('now'))
+           FROM codex_detail_definitions d JOIN codex_entries e
+             ON e.project_id = d.project_id AND e.type = d.type_slug
+          WHERE e.id = ?2 AND d.id = ?3
+         ON CONFLICT DO NOTHING",
+        rusqlite::params![
+            detail.get("id").and_then(Value::as_str),
+            entry_id,
+            detail.get("definitionId").and_then(Value::as_str),
+            detail.get("value").and_then(Value::as_str),
+            detail.get("version").and_then(Value::as_i64).unwrap_or(0),
+            detail.get("createdAt").and_then(Value::as_str),
+            detail.get("updatedAt").and_then(Value::as_str),
+        ],
+    )?;
+    Ok(inserted == 1)
+}
+
 fn restore_deleted_codex_entry_from_snapshot(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -3092,45 +3169,7 @@ fn restore_deleted_codex_entry_from_snapshot(
             relation.get("projectId").and_then(Value::as_str) == Some(project_id),
             "Codex relation restore snapshot escaped its project"
         );
-        let inserted = conn.execute(
-            "INSERT INTO codex_relations
-             (id, project_id, from_codex_id, to_codex_id, relation_type, label,
-              directionality, inverse_label, semantic_key, depth_hint,
-              source_map_edge_id, version, created_at, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                    coalesce(?13, datetime('now')), coalesce(?14, datetime('now'))
-              WHERE (?3 = ?15 OR ?4 = ?15)
-                AND EXISTS(SELECT 1 FROM codex_entries WHERE id = ?3 AND project_id = ?2)
-                AND EXISTS(SELECT 1 FROM codex_entries WHERE id = ?4 AND project_id = ?2)
-             ON CONFLICT DO NOTHING",
-            rusqlite::params![
-                relation.get("id").and_then(Value::as_str),
-                project_id,
-                relation.get("fromCodexId").and_then(Value::as_str),
-                relation.get("toCodexId").and_then(Value::as_str),
-                relation
-                    .get("relationType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("custom"),
-                relation.get("label").and_then(Value::as_str),
-                relation
-                    .get("directionality")
-                    .and_then(Value::as_str)
-                    .unwrap_or("directed"),
-                relation.get("inverseLabel").and_then(Value::as_str),
-                relation
-                    .get("semanticKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                relation.get("depthHint").and_then(Value::as_i64),
-                relation.get("sourceMapEdgeId").and_then(Value::as_str),
-                relation.get("version").and_then(Value::as_i64).unwrap_or(1),
-                relation.get("createdAt").and_then(Value::as_str),
-                relation.get("updatedAt").and_then(Value::as_str),
-                entry_id,
-            ],
-        )?;
-        if inserted == 1 {
+        if insert_restored_codex_relation(conn, project_id, entry_id, &relation)? {
             cascade.relations.push(relation);
         }
     }
@@ -3157,25 +3196,7 @@ fn restore_deleted_codex_entry_from_snapshot(
         conn, entry_id, entry, base_version, latest_codex_restore_sequence(conn, project_id)?,
     )?;
     for detail in std::mem::take(&mut cascade.details) {
-        let inserted = conn.execute(
-            "INSERT INTO codex_detail_values
-             (id, entry_id, definition_id, value, version, created_at, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, coalesce(?6, datetime('now')), coalesce(?7, datetime('now'))
-               FROM codex_detail_definitions d JOIN codex_entries e
-                 ON e.project_id = d.project_id AND e.type = d.type_slug
-              WHERE e.id = ?2 AND d.id = ?3
-             ON CONFLICT DO NOTHING",
-            rusqlite::params![
-                detail.get("id").and_then(Value::as_str),
-                entry_id,
-                detail.get("definitionId").and_then(Value::as_str),
-                detail.get("value").and_then(Value::as_str),
-                detail.get("version").and_then(Value::as_i64).unwrap_or(0),
-                detail.get("createdAt").and_then(Value::as_str),
-                detail.get("updatedAt").and_then(Value::as_str),
-            ],
-        )?;
-        if inserted == 1 {
+        if insert_restored_codex_detail(conn, entry_id, &detail)? {
             cascade.details.push(detail);
         }
     }
@@ -9074,13 +9095,12 @@ fn advance_event_journal_state_token(
     previous_version: i64,
     replay_version: i64,
 ) -> anyhow::Result<()> {
-    let updated = conn.execute(
-        "UPDATE undo_journal
-         SET base_version = CASE WHEN base_version = ?1 THEN ?2 ELSE base_version END,
-             result_version = CASE WHEN result_version = ?1 THEN ?2 ELSE result_version END
-         WHERE project_id = ?3 AND entity_kind = 'event' AND entity_id = ?4
-           AND (base_version = ?1 OR result_version = ?1)",
-        rusqlite::params![previous_version, replay_version, project_id, event_id],
+    let updated = rebind_event_journal_state_token(
+        conn,
+        project_id,
+        event_id,
+        previous_version,
+        replay_version,
     )?;
     anyhow::ensure!(
         updated > 0,
@@ -9089,6 +9109,105 @@ fn advance_event_journal_state_token(
         previous_version
     );
     Ok(())
+}
+
+/// この版を指す履歴を新しい版へ付け替え、付け替えた件数を返す。
+fn rebind_event_journal_state_token(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    previous_version: i64,
+    replay_version: i64,
+) -> anyhow::Result<usize> {
+    Ok(conn.execute(
+        "UPDATE undo_journal
+         SET base_version = CASE WHEN base_version = ?1 THEN ?2 ELSE base_version END,
+             result_version = CASE WHEN result_version = ?1 THEN ?2 ELSE result_version END
+         WHERE project_id = ?3 AND entity_kind = 'event' AND entity_id = ?4
+           AND (base_version = ?1 OR result_version = ?1)",
+        rusqlite::params![previous_version, replay_version, project_id, event_id],
+    )?)
+}
+
+/// 参加者を変える時の版の照合。版が違えば何も書かず 0 を返す。
+fn bump_event_version_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    base_version: i64,
+    result_version: i64,
+    now: &str,
+) -> anyhow::Result<usize> {
+    Ok(conn.execute(
+        "UPDATE events SET version = ?1, updated_at = ?2
+         WHERE id = ?3 AND project_id = ?4 AND version = ?5",
+        rusqlite::params![result_version, now, event_id, project_id, base_version],
+    )?)
+}
+
+/// 項目の復元で出来事の参加を 1 件戻す。参加者の置き換えと同じ版の照合と書き込みを通す。
+/// 呼び手は、参加がまだ無いことを確かめてから呼ぶ。
+pub(crate) fn restore_event_participant_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    codex_entry_id: &str,
+    role: Option<&str>,
+) -> anyhow::Result<()> {
+    let base_version: i64 = conn.query_row(
+        "SELECT version FROM events WHERE id = ?1 AND project_id = ?2",
+        rusqlite::params![event_id, project_id],
+        |row| row.get(0),
+    )?;
+    let result_version = next_event_replay_version(base_version, "link restore")?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let bumped = bump_event_version_in_tx(
+        conn,
+        project_id,
+        event_id,
+        base_version,
+        result_version,
+        &now,
+    )?;
+    anyhow::ensure!(
+        bumped == 1,
+        "event '{event_id}' version conflict: expected {base_version}"
+    );
+    batch_insert_event_participants(conn, event_id, &[(codex_entry_id, role)])?;
+    rebind_event_journal_state_token(conn, project_id, event_id, base_version, result_version)?;
+    Ok(())
+}
+
+/// 場面の復元で出来事の開示の場面を戻す。履歴の再生と同じ版の照合と書き手を通す。
+/// `keys` は写しの欄の名前。指定の欄のほかの値が保てない時は、何も書かずに false。
+pub(crate) fn restore_event_reveal_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    keys: &[&str],
+    scene_id: &str,
+) -> anyhow::Result<bool> {
+    let mut expected = collect_event_snapshot(conn, event_id)?;
+    let base_version = expected["eventData"]["version"]
+        .as_i64()
+        .ok_or_else(|| anyhow::anyhow!("event '{event_id}' has no version"))?;
+    let result_version = next_event_replay_version(base_version, "link restore")?;
+    for key in keys {
+        expected["eventData"][*key] = json!(scene_id);
+    }
+    expected["eventData"]["updatedAt"] = json!(chrono::Utc::now().to_rfc3339());
+    conn.execute_batch("SAVEPOINT restore_event_reveal")?;
+    restore_event_update_snapshot(conn, project_id, &expected, base_version, result_version)?;
+    expected["eventData"]["version"] = json!(result_version);
+    let unchanged = collect_event_snapshot(conn, event_id)? == expected;
+    if !unchanged {
+        conn.execute_batch("ROLLBACK TO restore_event_reveal")?;
+    }
+    conn.execute_batch("RELEASE restore_event_reveal")?;
+    if unchanged {
+        rebind_event_journal_state_token(conn, project_id, event_id, base_version, result_version)?;
+    }
+    Ok(unchanged)
 }
 
 fn next_event_replay_version(version: i64, direction: &str) -> anyhow::Result<i64> {
@@ -11468,16 +11587,13 @@ fn agent_event_set_participants_with_request_and_authority_impl(
             let before_feed = collect_event_snapshot(conn, &payload.event_id)?;
             let before = collect_participants_json(conn, &payload.event_id)?.to_string();
 
-            let bumped = conn.execute(
-                "UPDATE events SET version = ?1, updated_at = ?2
-                 WHERE id = ?3 AND project_id = ?4 AND version = ?5",
-                rusqlite::params![
-                    result_version,
-                    now,
-                    payload.event_id,
-                    payload.project_id,
-                    base_version
-                ],
+            let bumped = bump_event_version_in_tx(
+                conn,
+                &payload.project_id,
+                &payload.event_id,
+                base_version,
+                result_version,
+                &now,
             )?;
             if bumped == 0 {
                 anyhow::bail!(

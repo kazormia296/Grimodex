@@ -1300,6 +1300,30 @@ pub fn advance_foreshadow_journal_state_token(
     previous_version: i64,
     replay_version: i64,
 ) -> anyhow::Result<()> {
+    let updated = rebind_foreshadow_journal_state_token(
+        conn,
+        project_id,
+        entity_id,
+        previous_version,
+        replay_version,
+    )?;
+    anyhow::ensure!(
+        updated > 0,
+        "foreshadow undo journal chain for '{}' lost state version {}",
+        entity_id,
+        previous_version
+    );
+    Ok(())
+}
+
+/// この版を指す伏線の履歴を新しい版へ付け替え、付け替えた件数を返す。
+pub fn rebind_foreshadow_journal_state_token(
+    conn: &Connection,
+    project_id: &str,
+    entity_id: &str,
+    previous_version: i64,
+    replay_version: i64,
+) -> anyhow::Result<usize> {
     let rows = {
         let mut stmt = conn.prepare(
             "SELECT id, before_json, after_json, base_version, result_version
@@ -1340,13 +1364,7 @@ pub fn advance_foreshadow_journal_state_token(
             params![previous_version, replay_version, journal_id, project_id],
         )?;
     }
-    anyhow::ensure!(
-        updated > 0,
-        "foreshadow undo journal chain for '{}' lost state version {}",
-        entity_id,
-        previous_version
-    );
-    Ok(())
+    Ok(updated)
 }
 
 fn snippet_nullable_string<'a>(

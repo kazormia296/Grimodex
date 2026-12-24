@@ -2138,6 +2138,52 @@ pub fn get(db: &Database, id: String) -> anyhow::Result<Value> {
     Ok(Value::Object(detail))
 }
 
+/// 伏線と Codex の項目の紐づけを 1 件書く。既にあれば書かずに false。
+fn insert_codex_link_in_tx(
+    conn: &Connection,
+    foreshadow_id: &str,
+    codex_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(conn.execute(
+        "INSERT OR IGNORE INTO foreshadow_codex_links
+        (foreshadow_id, codex_entry_id) VALUES (?1, ?2)",
+        params![foreshadow_id, codex_id],
+    )? == 1)
+}
+
+/// 項目の復元で紐づけを 1 件戻す。画面の紐づけと同じ書き込みと版の照合を通す。
+/// 既にあれば書かず、版も進めずに false。
+pub(crate) fn restore_codex_link_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    foreshadow_id: &str,
+    codex_id: &str,
+) -> anyhow::Result<bool> {
+    let base_version: i64 = conn.query_row(
+        "SELECT version FROM foreshadows WHERE id = ?1 AND project_id = ?2",
+        params![foreshadow_id, project_id],
+        |row| row.get(0),
+    )?;
+    if !insert_codex_link_in_tx(conn, foreshadow_id, codex_id)? {
+        return Ok(false);
+    }
+    finish_foreshadow_child_write(
+        conn,
+        foreshadow_id,
+        true,
+        Some(base_version),
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+    grimodex_core::undo_journal::rebind_foreshadow_journal_state_token(
+        conn,
+        project_id,
+        foreshadow_id,
+        base_version,
+        base_version + 1,
+    )?;
+    Ok(true)
+}
+
 pub fn link_codex(db: &Database, payload: ForeshadowCodexLinkPayload) -> anyhow::Result<Value> {
     link_codex_with_context(db, payload, None)
 }
@@ -2204,11 +2250,7 @@ fn link_codex_with_context(
                 "foreshadow Codex link cannot cross projects"
             );
             let before = load_foreshadow_row_in_tx(conn, &payload.foreshadow_id)?;
-            let changed = conn.execute(
-                "INSERT OR IGNORE INTO foreshadow_codex_links
-                (foreshadow_id, codex_entry_id) VALUES (?1, ?2)",
-                params![payload.foreshadow_id, payload.codex_id],
-            )? == 1;
+            let changed = insert_codex_link_in_tx(conn, &payload.foreshadow_id, &payload.codex_id)?;
             let result = finish_foreshadow_child_write(
                 conn,
                 &payload.foreshadow_id,

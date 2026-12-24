@@ -1,7 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::agent_writes::restored_cascade_event;
+use crate::agent_writes::{
+    insert_restored_codex_detail, insert_restored_codex_relation, restore_event_participant_in_tx,
+    restore_event_reveal_in_tx, restored_cascade_event,
+};
 use crate::canonical_feed_snapshots::{
     canonical_codex_detail_snapshot, canonical_codex_relation_snapshot,
 };
@@ -12,6 +15,9 @@ const MISMATCH: &str = "mismatch";
 const OCCUPIED: &str = "occupied";
 const UNREADABLE: &str = "unreadable";
 const WITHHELD: &str = "withheld";
+
+/// 出来事ごとに、戻す開示の欄（控えの種類の名前と写しの欄の名前）をまとめる。版は 1 回だけ進める。
+type Reveals = BTreeMap<String, Vec<(&'static str, &'static str)>>;
 
 struct Owner<'a> {
     conn: &'a Connection,
@@ -79,7 +85,13 @@ pub(super) fn write(
                 events,
                 foreshadows,
             ) {
-                Ok(cascade) => before.push(cascade),
+                Ok(cascade) => {
+                    before.push(cascade);
+                    // 版を照合して書くので、版が数でない相手は読めない扱いにする。
+                    if unversioned(conn, field, peer)? {
+                        unreadable_peers.insert((field, peer));
+                    }
+                }
                 Err(error) if unreadable_data(&error) => {
                     unreadable_peers.insert((field, peer));
                 }
@@ -97,6 +109,7 @@ pub(super) fn write(
             outcome.skip(name, MISMATCH, *count);
         }
     }
+    let mut reveals = Reveals::new();
     for (name, rows) in &snapshot.rows {
         if withhold_sessions && matches!(name.as_str(), "spotlight" | "anchor") {
             if !rows.is_empty() {
@@ -111,8 +124,18 @@ pub(super) fn write(
                 outcome.skip(name, UNREADABLE, 1);
                 continue;
             }
-            if let Some(reason) = owner.insert(name, row, index, &mut outcome.events)? {
+            if let Some(reason) =
+                owner.insert(name, row, index, &mut reveals, &mut outcome.events)?
+            {
                 outcome.skip(name, reason, 1);
+            }
+        }
+    }
+    for (event, fields) in &reveals {
+        let keys = fields.iter().map(|(_, key)| *key).collect::<Vec<_>>();
+        if !restore_event_reveal_in_tx(conn, project, event, &keys, id)? {
+            for (name, _) in fields {
+                outcome.skip(name, UNREADABLE, 1);
             }
         }
     }
@@ -128,6 +151,22 @@ pub(super) fn write(
         outcome.events.extend(cascade.update_events(conn, project)?);
     }
     Ok(outcome)
+}
+
+fn unversioned(conn: &Connection, field: &str, peer: &str) -> rusqlite::Result<bool> {
+    let table = if field == "event_id" {
+        "events"
+    } else {
+        "foreshadows"
+    };
+    let found = conn
+        .query_row(
+            &format!("SELECT typeof(version)<>'integer' FROM {table} WHERE id=?1"),
+            [peer],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.unwrap_or(false))
 }
 
 /// 相手の行の値や形を読めない失敗。SQL の実行そのものの失敗は含めない。
@@ -214,6 +253,7 @@ impl Owner<'_> {
         name: &str,
         row: &Value,
         index: usize,
+        reveals: &mut Reveals,
         events: &mut Vec<NarrativeChangeEventInput>,
     ) -> anyhow::Result<Skip> {
         let conn = self.conn;
@@ -231,12 +271,32 @@ impl Owner<'_> {
                 if let Some(reason) = self.peer("events", event)? {
                     return Ok(Some(reason));
                 }
-                let sql = if name == "authorReveal" {
-                    "UPDATE events SET author_reveal_scene_id=?1 WHERE id=?2 AND project_id=?3 AND author_reveal_scene_id IS NULL"
+                let (name, column, key) = if name == "authorReveal" {
+                    (
+                        "authorReveal",
+                        "author_reveal_scene_id",
+                        "authorRevealSceneId",
+                    )
                 } else {
-                    "UPDATE events SET reveal_scene_id=?1 WHERE id=?2 AND project_id=?3 AND reveal_scene_id IS NULL"
+                    ("reveal", "reveal_scene_id", "revealSceneId")
                 };
-                conn.execute(sql, [id, event, project])?
+                let empty: bool = conn.query_row(
+                    &format!("SELECT {column} IS NULL FROM events WHERE id=?1 AND project_id=?2"),
+                    [event, project],
+                    |r| r.get(0),
+                )?;
+                let queued = reveals
+                    .get(event)
+                    .is_some_and(|fields| fields.iter().any(|(_, k)| *k == key));
+                if empty && !queued {
+                    reveals
+                        .entry(event.to_owned())
+                        .or_default()
+                        .push((name, key));
+                    1
+                } else {
+                    0
+                }
             }
             "spotlight" | "anchor" if codex || snippet => {
                 let Some(session) = key(row, "session_id") else {
@@ -324,7 +384,22 @@ impl Owner<'_> {
                 if let Some(reason) = self.peer("events", event)? {
                     return Ok(Some(reason));
                 }
-                conn.execute("INSERT INTO event_participants(event_id,codex_entry_id,role) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",params![event,id,row["role"].as_str()])?
+                let linked: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM event_participants
+                                    WHERE event_id=?1 AND codex_entry_id=?2)",
+                    [event, id],
+                    |r| r.get(0),
+                )?;
+                if !linked {
+                    restore_event_participant_in_tx(
+                        conn,
+                        project,
+                        event,
+                        id,
+                        row["role"].as_str(),
+                    )?;
+                }
+                usize::from(!linked)
             }
             "foreshadow" if codex && row["codex_entry_id"] == self.original => {
                 let Some(foreshadow) = key(row, "foreshadow_id") else {
@@ -333,7 +408,9 @@ impl Owner<'_> {
                 if let Some(reason) = self.peer("foreshadows", foreshadow)? {
                     return Ok(Some(reason));
                 }
-                conn.execute("INSERT INTO foreshadow_codex_links(foreshadow_id,codex_entry_id) VALUES (?1,?2) ON CONFLICT DO NOTHING",[foreshadow,id])?
+                usize::from(crate::foreshadow::restore_codex_link_in_tx(
+                    conn, project, foreshadow, id,
+                )?)
             }
             "dismissed" if codex => {
                 let (a, b) = match self.edge(row, "entry_id", "dismissed_id")? {
@@ -363,11 +440,18 @@ impl Owner<'_> {
                 } else {
                     format!("restored-detail:{id}:{index}")
                 };
-                let inserted = conn.execute(
-                    "INSERT INTO codex_detail_values (id,entry_id,definition_id,value,version,created_at,updated_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT DO NOTHING",
-                    params![value_id, id, def, row["value"].as_str(), version, created, updated],
-                )?;
+                let inserted = usize::from(insert_restored_codex_detail(
+                    conn,
+                    id,
+                    &json!({
+                        "id": value_id,
+                        "definitionId": def,
+                        "value": row["value"],
+                        "version": version,
+                        "createdAt": created,
+                        "updatedAt": updated,
+                    }),
+                )?);
                 if inserted > 0 {
                     let after = canonical_codex_detail_snapshot(conn, project, id, def)?;
                     events.push(restored_cascade_event(
@@ -444,31 +528,35 @@ impl Owner<'_> {
                 } else {
                     format!("restored-relation:{id}:{index}")
                 };
-                let inserted = conn.execute(
-                    "INSERT INTO codex_relations (id,project_id,from_codex_id,to_codex_id,
-                        relation_type,label,directionality,inverse_label,semantic_key,version,
-                        depth_hint,source_map_edge_id,created_at,updated_at)
-                     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14
-                     WHERE NOT EXISTS (SELECT 1 FROM codex_relations
-                                        WHERE project_id=?2 AND semantic_key=?9)
-                     ON CONFLICT DO NOTHING",
-                    params![
-                        relation_id,
-                        project,
-                        a,
-                        b,
-                        relation,
-                        label,
-                        direction,
-                        inverse,
-                        semantic,
-                        version,
-                        row["depth_hint"].as_i64(),
-                        row["source_map_edge_id"].as_str(),
-                        created,
-                        updated
-                    ],
+                let duplicated: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codex_relations
+                                    WHERE project_id=?1 AND semantic_key=?2)",
+                    [project, &semantic],
+                    |r| r.get(0),
                 )?;
+                let inserted = usize::from(
+                    !duplicated
+                        && insert_restored_codex_relation(
+                            conn,
+                            project,
+                            id,
+                            &json!({
+                                "id": relation_id,
+                                "fromCodexId": a,
+                                "toCodexId": b,
+                                "relationType": relation,
+                                "label": label,
+                                "directionality": direction,
+                                "inverseLabel": inverse,
+                                "semanticKey": semantic,
+                                "version": version,
+                                "depthHint": row["depth_hint"],
+                                "sourceMapEdgeId": row["source_map_edge_id"],
+                                "createdAt": created,
+                                "updatedAt": updated,
+                            }),
+                        )?,
+                );
                 if inserted > 0 {
                     let after = canonical_codex_relation_snapshot(conn, project, &relation_id)?;
                     events.push(restored_cascade_event(
