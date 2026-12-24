@@ -13,7 +13,15 @@
  * DB 読み、文書の読み込み）だけが fake。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, renderHook, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import i18next from "@/lib/i18n";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
@@ -25,6 +33,7 @@ type Kind = "codex" | "snippet";
 
 const h = vi.hoisted(() => ({
   editors: [] as unknown[],
+  needsChoice: false,
   kind: "codex" as "codex" | "snippet",
   /** codex_update／snippet_update が呼ばれた時点の editor 状態。 */
   saves: [] as {
@@ -59,15 +68,24 @@ vi.mock("@/features/editor/document/loadEditorDocument", async () => {
   >("@/features/editor/document/loadEditorDocument");
   return {
     ...actual,
-    loadEditorDocument: vi.fn(async () =>
-      h.kind === "codex"
+    loadEditorDocument: vi.fn(async (target: { kind: string; id: string }) => {
+      if (target.kind === "tree") {
+        return {
+          binding: { ...target, loadedVersion: 0 },
+          content: "<p>scene</p>",
+          unplacedBeatsDoc: "[]",
+          projectId: PROJECT_ID,
+        };
+      }
+      return h.kind === "codex"
         ? {
             binding: {
               kind: "codex",
               id: ENTRY_ID,
-              phaseId: null,
+              phaseId: h.needsChoice ? "target" : null,
               loadedVersion: 0,
             },
+            needsPhaseCopyChoice: h.needsChoice,
             content: {
               type: "doc",
               content: [
@@ -83,10 +101,15 @@ vi.mock("@/features/editor/document/loadEditorDocument", async () => {
             binding: { kind: "snippet", id: ENTRY_ID, loadedVersion: 0 },
             content: "<p>start</p>",
             projectId: PROJECT_ID,
-          },
-    ),
+          };
+    }),
   };
 });
+
+vi.mock("./document/sceneSidecars", () => ({
+  loadSceneSidecars: vi.fn(async () => ({})),
+  applySceneSidecars: vi.fn(),
+}));
 
 vi.mock("@/features/revision/api", () => ({
   writeRevision: vi.fn(() => Promise.resolve(null)),
@@ -118,17 +141,21 @@ vi.mock(
 );
 
 import { EditorPane } from "./EditorPane";
+import { TabBar } from "./TabBar";
+import { useTabStore } from "./tabStore";
 import { useRequestedEditorFocus } from "./useRequestedEditorFocus";
 import { codexEntries, snippets } from "@/db/schema";
 import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import {
@@ -290,7 +317,7 @@ async function mountPane(
   await waitFor(
     () => {
       const ed = latestEditor();
-      if (!ed.isEditable) throw new Error("editor not editable yet");
+      expect(ed.isEditable).toBe(!h.needsChoice);
       if (ed.state.doc.textContent !== "start") throw new Error("not loaded");
     },
     { timeout: 10_000 },
@@ -300,6 +327,7 @@ async function mountPane(
 
 beforeEach(() => {
   h.editors.length = 0;
+  h.needsChoice = false;
   h.saves.length = 0;
   h.holdUpdate = null;
   h.seq = 0;
@@ -317,6 +345,7 @@ beforeEach(() => {
 afterEach(async () => {
   discardAllAutoSaves();
   cleanup();
+  useTabStore.getState().resetForProject();
   await nextFrame();
   _resetDocumentSaveCoordinatorForTests();
   _resetTimelapseBodyWriteTailsForTests();
@@ -324,6 +353,100 @@ afterEach(async () => {
   delete (window as unknown as { grimodex?: unknown }).grimodex;
   publishCurrentProjectId(null);
   setCurrentWorkspaceIdentity(null);
+});
+
+it("場面から時期のタブに切り替えると案内が見え、案内から選ぶと本文を打てる", async () => {
+  h.kind = "codex";
+  h.needsChoice = true;
+  h.row = { ...CODEX_ENTRY };
+  installBridge("codex");
+  useTabStore.setState({
+    tabs: [
+      { nodeId: "scene", contentType: "scene", isPreview: false },
+      { nodeId: ENTRY_ID, contentType: "codex", isPreview: false },
+    ],
+    activeTabId: "scene",
+  });
+  function Tabs() {
+    const id = useTabStore((s) => s.activeTabId)!;
+    return (
+      <>
+        <TabBar />
+        <EditorPane
+          nodeId={id}
+          contentType={id === ENTRY_ID ? "codex" : "scene"}
+          groupIndex={0}
+          onFocus={() => {}}
+        />
+      </>
+    );
+  }
+  render(<Tabs />);
+  await waitFor(() => {
+    expect(latestEditor().getText()).toBe("scene");
+    expect(latestEditor().isEditable).toBe(true);
+  });
+  await act(() => userEvent.click(screen.getByText(CODEX_ENTRY.name)));
+  const name = i18next.t("phase.copyNotice");
+  const hint = await screen.findByRole("button", { name });
+  expect(hint).toBeVisible();
+  await act(nextFrame);
+  expect(screen.queryByRole("dialog", { name })).toBeNull();
+  expect(latestEditor().getText()).toBe("start");
+  expect(useEditorSessionStore.getState().focusRequests[0]).toBe(false);
+  await act(() => userEvent.click(hint));
+  await screen.findByRole("dialog", { name });
+  const updatePhase = vi
+    .spyOn(usePhaseStore.getState(), "updatePhase")
+    .mockImplementation(
+      async (id, data, options) =>
+        ({
+          id,
+          ...data,
+          version: (options?.baseVersion ?? 0) + 1,
+        }) as CodexEntryPhase,
+    );
+  const editor = latestEditor();
+  const pm = editor.view.dom;
+  await act(() =>
+    userEvent.click(screen.getByText(i18next.t("phase.emptyAction"))),
+  );
+  await waitFor(() => expect(document.activeElement).toBe(pm));
+  await act(() => userEvent.keyboard("Z"));
+  expect(editor.getText()).toBe("Z");
+  expect(screen.queryByRole("button", { name })).toBeNull();
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(updatePhase.mock.lastCall?.[1].contentOverride).toContain("Z");
+  updatePhase.mockRestore();
+});
+
+it("時期の本文への焦点要求や Tab 移動では選択を開かず、打鍵で開く", async () => {
+  h.kind = "codex";
+  h.row = { ...CODEX_ENTRY };
+  h.needsChoice = true;
+  installBridge("codex");
+  const { editor, pm } = await mountPane("codex");
+  const name = i18next.t("phase.copyNotice");
+  const press = (keys: string) => act(() => userEvent.keyboard(keys));
+  const hint = await screen.findByRole("button", { name });
+  await act(() => userEvent.click(hint));
+  await screen.findByRole("dialog", { name });
+  await press("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(hint));
+  act(() => useEditorSessionStore.getState().requestEditorFocus(0));
+  await act(nextFrame);
+  expect(screen.queryByRole("dialog", { name })).toBeNull();
+  act(() => pm.focus());
+  await press("{Shift>}{Tab}{/Shift}");
+  expect(document.activeElement).not.toBe(pm);
+  await press("{Tab}");
+  expect(document.activeElement).toBe(pm);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await press("Y");
+  await screen.findByRole("dialog", { name });
+  expect(editor.getText()).toBe("start");
 });
 
 it("広い Codex の本文にある焦点を中央の本文への要求で奪わない", async () => {

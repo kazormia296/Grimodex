@@ -4814,6 +4814,10 @@
     "updateFailed": "Failed to update Phase",
     "deleteFailed": "Failed to delete Phase",
     "updateMissing": "Could not save because this Phase was deleted or could not be found.",
+    "copyNotice": "This content was written in a Phase hidden from AI.",
+    "copyAction": "Copy",
+    "emptyAction": "Start blank without copying",
+    "cancelAction": "Cancel",
     "editConflict": "This Phase was updated in another window. Reload the latest version before editing it again.",
     "history": {
       "created": "Phase created",
