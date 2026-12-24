@@ -592,6 +592,25 @@ function deferSettingsRead(snapshot: AiSettings) {
 }
 
 it.each([false, true])(
+  "競合の読み直しが別の読み込みに追い越されたら入力と案内を残す（後続の失敗: %s）",
+  async (fails) => {
+    const input = await conflictAfterPathEdit();
+    const finish = deferSettingsRead(foreign);
+    await discardDraft();
+    await act(async () => {
+      if (fails)
+        vi.mocked(api.getAiSettings).mockRejectedValueOnce(new Error());
+      const later = useAiSettingsStore.getState().loadSettings();
+      if (fails) await expect(later).rejects.toThrow();
+      else await later;
+      finish();
+    });
+    expect(input).toHaveValue("/typed/codex");
+    expectConflictNotice();
+  },
+);
+
+it.each([false, true])(
   "競合の読み直し中の次の入力を消さない（保存を開始: %s）",
   async (save) => {
     const input = await conflictAfterPathEdit();
@@ -623,7 +642,7 @@ it("競合の読み直し中に同じ画面で別の保存が始まったら入�
   expectConflictNotice();
 });
 
-async function conflictAfterSamplingEdit() {
+async function conflictAfterSamplingEdit(switchProvider = true) {
   persisted = {
     ...initial,
     provider: "ai-novelist",
@@ -636,13 +655,28 @@ async function conflictAfterSamplingEdit() {
       target: { value: "second" },
     }),
   );
-  const other = { ...persisted, provider: "openai" as const };
+  const other = switchProvider
+    ? { ...persisted, provider: "openai" as const }
+    : { ...persisted, ollamaEndpoint: foreign.ollamaEndpoint };
   expect((await saveInMain(other, persisted)).ok).toBe(true);
   await retryDraft();
   expect(useAiSettingsStore.getState().settings).toEqual(other);
   expect(screen.getByDisplayValue("second")).toBeVisible();
   vi.mocked(toast.error).mockClear();
 }
+
+it("同じ提供元でも競合の読み直しに成功した時だけキー入力を取り消す", async () => {
+  await conflictAfterSamplingEdit(false);
+  const input = screen.getByPlaceholderText("sk-...");
+  fireEvent.change(input, { target: { value: "synthetic-input" } });
+  vi.mocked(api.getAiSettings).mockRejectedValueOnce(new Error());
+  await discardDraft();
+  expect(input).toHaveValue("synthetic-input");
+  expectConflictNotice();
+  await discardDraft();
+  expect(screen.getByPlaceholderText("sk-...")).toHaveValue("");
+  expect(api.deleteApiKey).not.toHaveBeenCalled();
+});
 
 it("提供元が競合中のキー保存は入力を消して知らせる", async () => {
   await conflictAfterSamplingEdit();
@@ -825,7 +859,35 @@ it("競合中にほかの窓で消えた接続先を読み直しても保存済�
   expect(api.saveAiSettings).toHaveBeenCalledOnce();
 });
 
-it("接続先の再試行失敗とリセットでは URL が変わった欄だけ消す", async () => {
+it("競合の読み直しに成功した時だけ URL と全接続先のキー入力を取り消す", async () => {
+  const { first } = await renderEndpoints();
+  const draftUrl = `${first.baseUrl}/draft`;
+  vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
+  await act(async () =>
+    fireEvent.change(screen.getByDisplayValue(first.baseUrl), {
+      target: { value: draftUrl },
+    }),
+  );
+  const other = { ...persisted, ollamaEndpoint: foreign.ollamaEndpoint };
+  expect((await saveInMain(other, persisted)).ok).toBe(true);
+  await retryDraft();
+  typeEndpointKeys();
+  vi.mocked(api.getAiSettings).mockRejectedValueOnce(new Error());
+  await discardDraft();
+  expectConflictNotice();
+  expect(screen.getByDisplayValue(draftUrl)).toBeVisible();
+  expect(screen.getAllByDisplayValue("synthetic-input")).toHaveLength(2);
+  await discardDraft();
+  expect(screen.getByDisplayValue(first.baseUrl)).toBeVisible();
+  expect(screen.queryByDisplayValue(draftUrl)).toBeNull();
+  const inputs = screen.getAllByPlaceholderText("sk-...");
+  expect(inputs).toHaveLength(2);
+  for (const input of inputs) expect(input).toHaveValue("");
+  expect(api.deleteApiKey).not.toHaveBeenCalled();
+  expect(api.saveApiKey).not.toHaveBeenCalled();
+});
+
+it("接続先の再試行では一致するキー入力を残し、取り消しでは全欄を空にする", async () => {
   const { first } = await renderEndpoints();
   vi.mocked(api.saveAiSettings).mockRejectedValueOnce(new Error());
   await act(async () =>
@@ -839,7 +901,9 @@ it("接続先の再試行失敗とリセットでは URL が変わった欄だ�
     await act(async () => fireEvent.click(screen.getByText(action)));
     expect(screen.getAllByPlaceholderText("sk-...")).toHaveLength(2);
     const [a, b] = screen.getAllByPlaceholderText("sk-...");
-    expect.soft(a, action).toHaveValue("synthetic-input");
+    expect
+      .soft(a, action)
+      .toHaveValue(action === "common.retry" ? "synthetic-input" : "");
     expect.soft(b, action).toHaveValue("");
   }
   expect(screen.getByDisplayValue("http://localhost:3456/v1")).toBeVisible();

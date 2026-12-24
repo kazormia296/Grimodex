@@ -40,13 +40,14 @@ interface ManagerProps {
   /** 入力中の URL と区別してキーを照会するための保存済み一覧。 */
   savedEndpoints?: OpenaiCompatibleEndpoint[];
   keyCheck?: number;
+  keyReset?: number;
   activeId: string | null;
   /** list / activeId が変わったら呼ぶ（呼び出し側が persist する）。 */
   onChange: (
     list: OpenaiCompatibleEndpoint[],
     activeId: string | null,
   ) => Promise<boolean>;
-  reloadSettings?: () => Promise<void>;
+  reloadSettings?: () => Promise<unknown>;
   /**
    * onChange で頼んだ保存が main に届くまで待つ。main は API キーを保存済みの
    * URL の接続先に結び付けるので、キーの保存・照会の前に待つ。
@@ -81,6 +82,7 @@ export function OpenaiCompatibleEndpointsManager({
   endpoints,
   savedEndpoints = endpoints,
   keyCheck,
+  keyReset,
   activeId,
   onChange,
   whenSettingsSaved,
@@ -124,6 +126,9 @@ export function OpenaiCompatibleEndpointsManager({
       };
     };
   });
+  useEffect(() => {
+    setKeyInput({});
+  }, [keyReset]);
   useEffect(() => {
     const current = latest.current.destinations;
     setKeyInput((inputs) =>

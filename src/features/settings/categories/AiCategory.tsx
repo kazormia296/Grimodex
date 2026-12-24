@@ -282,6 +282,7 @@ export function AiCategory() {
     unsaved,
   } = useAiSettingsDraft(settings, persist);
   const [keyCheck, checkKeyInputs] = useReducer((n) => n + 1, 0);
+  const [keyReset, resetEndpointKeys] = useReducer((n) => n + 1, 0);
   useEffect(() => {
     setApiKeyInput((input) =>
       input?.provider === localSettings?.provider &&
@@ -624,7 +625,9 @@ export function AiCategory() {
                 type="button"
                 className="underline"
                 onClick={async () => {
-                  if (await resetDraft()) checkKeyInputs();
+                  if (!(await resetDraft())) return;
+                  setApiKeyInput(null);
+                  resetEndpointKeys();
                 }}
               >
                 {t("settings.ai.saveConflict.action")}
@@ -697,6 +700,7 @@ export function AiCategory() {
                   : []
               }
               keyCheck={keyCheck}
+              keyReset={keyReset}
               activeId={localSettings.activeOpenaiCompatibleEndpointId ?? null}
               onChange={handleEndpointsChange}
               whenSettingsSaved={whenAiSettingsSaveSettled}

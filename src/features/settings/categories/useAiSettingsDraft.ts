@@ -13,9 +13,10 @@ import { applyDraftEdits, sameConnection } from "./aiSettingsDraft";
 type TextSave = "editing" | "pending" | "failed" | "conflict";
 
 async function reloadSettings() {
-  await useAiSettingsStore.getState().loadSettings();
+  const result = await useAiSettingsStore.getState().loadSettings();
   // 読み直しの途中で同じ画面の保存が始まると、store は読込結果を捨てる。
   await whenAiSettingsSaveSettled();
+  return result;
 }
 
 function showSaveFailed() {
@@ -51,7 +52,7 @@ export function useAiSettingsDraft(
     const isCurrent = () =>
       attempt === latest.current && write === getAiSettingsWriteGeneration();
     try {
-      await reloadSettings();
+      if ((await reloadSettings()) === "superseded") return false;
     } catch {
       if (isCurrent()) showSaveFailed();
       return false;

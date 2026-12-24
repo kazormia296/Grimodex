@@ -97,7 +97,7 @@ export interface AiSettingsState {
    */
   chatEndpointIdOverride: string | null;
 
-  loadSettings: () => Promise<void>;
+  loadSettings: () => Promise<void | "superseded">;
   saveSettings: (settings: AiSettings) => Promise<boolean>;
   /**
    * 「モデル情報の自動更新」の明示の切替。完全な設定の save では変わらず、この経路だけが変える。
@@ -833,7 +833,7 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
       requestGeneration !== settingsLoadGeneration ||
       observedWriteGeneration !== settingsWriteGeneration
     ) {
-      return;
+      return "superseded" as const;
     }
     activateOllamaObservationEndpoint(
       normalizeOllamaEndpoint(settings.ollamaEndpoint),
