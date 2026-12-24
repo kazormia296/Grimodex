@@ -4576,13 +4576,22 @@ fn tree_node_patch_in_tx(
             .unwrap_or(&before["sortOrder"])
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("tree node sortOrder must be a string"))?;
-        let key =
-            tree_sort_order_in_tx(tx, &payload.project_id, &payload.node_id, parent_id, wanted)?;
-        if key != wanted {
-            patch
-                .to_mut()
-                .insert("sortOrder".into(), Value::String(key));
-            adjusted_order = true;
+        if mode == TreePatchMode::OrderMaintenance {
+            tree_order_maintenance::ensure_available(tx, &payload.project_id, parent_id, wanted)?;
+        } else {
+            let key = tree_sort_order_in_tx(
+                tx,
+                &payload.project_id,
+                &payload.node_id,
+                parent_id,
+                wanted,
+            )?;
+            if key != wanted {
+                patch
+                    .to_mut()
+                    .insert("sortOrder".into(), Value::String(key));
+                adjusted_order = true;
+            }
         }
     }
     let mut assignments = Vec::new();

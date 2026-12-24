@@ -612,7 +612,7 @@ fn upsert_object_head(
     conn: &Connection,
     head: NarrativeChangeObjectHead<'_>,
 ) -> anyhow::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO narrative_change_object_heads (
             project_id, object_identity, after_version, after_digest, event_id,
             canonical_sequence, event_ordinal, updated_at
@@ -627,17 +627,17 @@ fn upsert_object_head(
           WHERE excluded.canonical_sequence > narrative_change_object_heads.canonical_sequence
              OR (excluded.canonical_sequence = narrative_change_object_heads.canonical_sequence
                  AND excluded.event_ordinal > narrative_change_object_heads.event_ordinal)",
-        params![
-            head.project_id,
-            head.identity,
-            head.after_version,
-            head.after_digest,
-            head.event_id,
-            head.canonical_sequence,
-            head.event_ordinal,
-            head.occurred_at,
-        ],
-    )?;
+    )?
+    .execute(params![
+        head.project_id,
+        head.identity,
+        head.after_version,
+        head.after_digest,
+        head.event_id,
+        head.canonical_sequence,
+        head.event_ordinal,
+        head.occurred_at,
+    ])?;
     Ok(())
 }
 
@@ -3311,43 +3311,40 @@ fn append_narrative_change_transaction_with_mode_in_tx(
     ensure_event_history_continuity(conn, &input.project_id, &input.events, mode)?;
 
     let transaction_id = Uuid::new_v4().to_string();
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO narrative_change_transactions (
             id, project_id, request_id, source_domain,
             source_change_event_uid, source_change_event_sequence, cause_kind,
             origin, original_transaction_id, commit_id, journal_id,
             undo_journal_id, application_ids_json, payload_digest, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        params![
-            transaction_id,
-            input.project_id,
-            input.request_id,
-            input.source_domain,
-            input.source_change_event_uid,
-            canonical_sequence,
-            input.cause_kind.as_str(),
-            input.origin.as_str(),
-            input.original_transaction_id,
-            input.commit_id,
-            input.journal_id,
-            input.undo_journal_id,
-            serde_json::to_string(
-                &unique_application_ids
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>(),
-            )?,
-            digest,
-            input.occurred_at,
-        ],
-    )?;
+    )?
+    .execute(params![
+        transaction_id,
+        input.project_id,
+        input.request_id,
+        input.source_domain,
+        input.source_change_event_uid,
+        canonical_sequence,
+        input.cause_kind.as_str(),
+        input.origin.as_str(),
+        input.original_transaction_id,
+        input.commit_id,
+        input.journal_id,
+        input.undo_journal_id,
+        serde_json::to_string(
+            &unique_application_ids
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )?,
+        digest,
+        input.occurred_at,
+    ])?;
 
     let mut event_ids = Vec::with_capacity(input.events.len());
-    for (ordinal, event) in input.events.iter().enumerate() {
-        let event_id = Uuid::new_v4().to_string();
-        let identity = crate::canonical_feed_snapshots::object_key_identity(&event.object_key)?;
-        conn.execute(
-            "INSERT INTO narrative_change_events (
+    let mut insert_event = conn.prepare_cached(
+        "INSERT INTO narrative_change_events (
                 id, project_id, transaction_id, canonical_change_event_uid,
                 canonical_sequence, event_ordinal, object_key_json, change_kind,
                 mutation_kind, before_version, before_digest, after_version,
@@ -3355,34 +3352,37 @@ fn append_narrative_change_transaction_with_mode_in_tx(
                 structural_impact_json, occurred_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                        ?13, ?14, ?15, ?16, ?17)",
-            params![
-                event_id,
-                input.project_id,
-                transaction_id,
-                input.source_change_event_uid,
-                canonical_sequence,
-                i64::try_from(ordinal)?,
-                serde_json::to_string(&event.object_key)?,
-                event.change_kind,
-                event.mutation_kind,
-                event.before_version,
-                event.before_digest,
-                event.after_version,
-                event.after_digest,
-                serde_json::to_string(&event.changed_paths)?,
-                event
-                    .text_impact
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                event
-                    .structural_impact
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                input.occurred_at,
-            ],
-        )?;
+    )?;
+    for (ordinal, event) in input.events.iter().enumerate() {
+        let event_id = Uuid::new_v4().to_string();
+        let identity = crate::canonical_feed_snapshots::object_key_identity(&event.object_key)?;
+        insert_event.execute(params![
+            event_id,
+            input.project_id,
+            transaction_id,
+            input.source_change_event_uid,
+            canonical_sequence,
+            i64::try_from(ordinal)?,
+            serde_json::to_string(&event.object_key)?,
+            event.change_kind,
+            event.mutation_kind,
+            event.before_version,
+            event.before_digest,
+            event.after_version,
+            event.after_digest,
+            serde_json::to_string(&event.changed_paths)?,
+            event
+                .text_impact
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            event
+                .structural_impact
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            input.occurred_at,
+        ])?;
         // Epoch markers keep their own identity in the Feed but never
         // advance the durable Project object head: their after state is a
         // synthetic reset sentinel, not the canonical Project row.
