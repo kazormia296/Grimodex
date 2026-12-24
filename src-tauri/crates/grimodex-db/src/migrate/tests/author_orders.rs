@@ -42,6 +42,54 @@ fn verify(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn data_migration_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT migration_id, contract_version, applied_at
+           FROM schema_data_migrations ORDER BY migration_id",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    rows.collect()
+}
+
+fn write_clock_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare("SELECT name, seq FROM grimodex_write_clock ORDER BY name")?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+fn assert_migration_rows_allow_marker_time(
+    before: &[(String, i64, String)],
+    after: &[(String, i64, String)],
+    allow_marker_time: bool,
+) {
+    assert_eq!(before.len(), after.len());
+    let mut marker_count = 0;
+    for (old, new) in before.iter().zip(after) {
+        assert_eq!((&old.0, old.1), (&new.0, new.1));
+        if old.0 == "narrative-c2-finding-identity-v31" {
+            marker_count += 1;
+            if !allow_marker_time {
+                assert_eq!(old.2, new.2, "{}", old.0);
+            }
+        } else {
+            assert_eq!(old.2, new.2, "{}", old.0);
+        }
+    }
+    assert_eq!(marker_count, 1, "the named migration marker must exist once");
+}
+
+fn assert_clock_rows_allow_increment(
+    before: &[(String, i64)],
+    after: &[(String, i64)],
+    increment: i64,
+) {
+    assert_eq!(before.len(), after.len());
+    for (old, new) in before.iter().zip(after) {
+        assert_eq!(old.0, new.0);
+        assert_eq!(new.1 - old.1, if old.0 == "*" { increment } else { 0 }, "{}", old.0);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Entry {
     Open,
@@ -101,6 +149,8 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
     };
     let fast = route == Route::Current && entry != Entry::Restore;
     let omit_context = damage == NO_CONTEXT;
+    let full_migration = route == Route::Full
+        || (entry == Entry::Restore && marker == 58 && omit_context);
     let omit_author = damage.contains("author_reveal_scene_id");
     let recovers = entry == Entry::Open
         || route == Route::Full
@@ -109,6 +159,7 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
     let rows = |conn: &Connection| -> anyhow::Result<_> {
         let mut values = projected_digests(conn, |table, column| match (table, column) {
             ("events", "date_origin") => false,
+            ("schema_data_migrations", "applied_at") => false,
             ("events", "author_reveal_scene_id") => !omit_author,
             ("tree_nodes", "context_mode") => !omit_context,
             ("post_effect_runs", "status" | "error_message" | "completed_at") => false,
@@ -127,8 +178,16 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
         Ok(values)
     };
     let message = if marker == 57 { Some("existing") } else { None };
-    let (before, clock) = db.with_conn(|conn| {
+    let (before, clock, migration_rows, clock_rows) = db.with_conn(|conn| {
         seed(conn)?;
+        assert_eq!(
+            conn.execute(
+                "UPDATE schema_data_migrations SET applied_at='2000-01-01T00:00:00.000Z'
+                  WHERE migration_id='narrative-c2-finding-identity-v31'",
+                [],
+            )?,
+            1
+        );
         conn.execute(
             "INSERT INTO post_effect_runs
                 (id,project_id,effect_type,scope_type,model,prompt_version,status,error_message)
@@ -162,7 +221,12 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
         }
         conn.execute_batch(damage)?;
         conn.pragma_update(None, "user_version", marker)?;
-        Ok((rows(conn)?, read_db_clock(conn)?))
+        Ok((
+            rows(conn)?,
+            read_db_clock(conn)?,
+            data_migration_rows(conn)?,
+            write_clock_rows(conn)?,
+        ))
     })?;
     drop(db);
     let digest = || digest_sha256_file(&path);
@@ -207,9 +271,20 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
         db.with_conn(|conn| {
             verify(conn)?;
             let after = rows(conn)?;
-            for (table, hash) in before {
-                assert_eq!(after.get(&table), Some(&hash), "{table}");
+            for (table, hash) in &before {
+                assert_eq!(after.get(table), Some(hash), "{table}");
             }
+            assert_migration_rows_allow_marker_time(
+                &migration_rows,
+                &data_migration_rows(conn)?,
+                full_migration,
+            );
+            let marker_clock_increment = i64::from(full_migration);
+            assert_clock_rows_allow_increment(
+                &clock_rows,
+                &write_clock_rows(conn)?,
+                marker_clock_increment + i64::from(recovers),
+            );
             let context = conn.prepare(
                 "SELECT 1 FROM pragma_table_info('tree_nodes') WHERE name='context_mode'",
             )?.exists([])?;
@@ -233,7 +308,10 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
             let now = read_db_clock(conn)?;
             assert_eq!(clock.lineage != now.lineage, entry == Entry::Open && !fast);
             eprintln!("{entry:?} {marker} {damage} seq +{}", now.seq-clock.seq);
-            assert_eq!(now.seq-clock.seq, i64::from(recovers));
+            assert_eq!(
+                now.seq - clock.seq,
+                marker_clock_increment + i64::from(recovers)
+            );
             Ok(())
         })?;
     }
