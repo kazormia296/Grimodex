@@ -6224,6 +6224,106 @@ describe("registerIpcRouter fail-soft logging", () => {
     },
   );
 
+  const oneLineDocument = (text: string) =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+
+  const firstMarkModel = (value: unknown) => {
+    const root = JSON.parse(String(value)) as {
+      content?: Array<{
+        content?: Array<{
+          marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+        }>;
+      }>;
+    };
+    return root.content?.[0]?.content?.[0]?.marks?.find(
+      (mark) => mark.type === "authorship",
+    )?.attrs?.model;
+  };
+
+  it.each([
+    ["__lane_x", 750],
+    ["x__lane_a__", 751],
+    ["__LANE_SUMMARY__", 752],
+    [" __lane_a__ ", 753],
+    ["provider/__lane_a__", 754],
+  ])(
+    "予約の形に当たらないモデル名 %j は、そのまま記録に使う",
+    async (model, senderId) => {
+      const grant = await issueAgentCapability(
+        "create_codex_entry",
+        {
+          type: "lore",
+          name: "概要の出典",
+          summary: "要約",
+          content: "AI text",
+        },
+        senderId,
+        model,
+      );
+      const payload = bindRendererAuthorityForIpc(
+        "agent_codex_create",
+        {
+          payload: agentCapabilityPayload(grant, {
+            typeSlug: "lore",
+            name: "概要の出典",
+            entryId: grant.expectedEntityId,
+            summary: "要約",
+            content: oneLineDocument("AI text"),
+          }),
+        },
+        senderId,
+      ).payload as Record<string, unknown>;
+      expect(payload.authorityRoute).toBe("interactive-agent-command");
+      expect(payload.model).toBe(model);
+      expect(
+        (payload.authorshipSpans as Array<Record<string, unknown>>).map(
+          (span) => span.model,
+        ),
+      ).toEqual(["__lane_summary__", model]);
+      expect(firstMarkModel(payload.content)).toBe(model);
+    },
+  );
+
+  it.each([
+    ["__lane_summary__", 770],
+    ["__lane_content__", 771],
+    ["__lane_other__", 772],
+  ])(
+    "予約の形のモデル名 %s は更新の記録にも使わず、更新の束ねは拒まない",
+    async (model, senderId) => {
+      const grant = await issueAgentCapability(
+        "update_codex_entry",
+        { id: "entry-1", summary: "要約", content: "AI text" },
+        senderId,
+        model,
+      );
+      const payload = bindRendererAuthorityForIpc(
+        "agent_codex_update",
+        {
+          payload: agentCapabilityPayload(grant, {
+            entryId: "entry-1",
+            baseVersion: 1,
+            summary: "要約",
+            content: oneLineDocument("AI text"),
+          }),
+        },
+        senderId,
+      ).payload as Record<string, unknown>;
+      expect(payload.authorityRoute).toBe("interactive-agent-command");
+      expect(payload.model).toBeNull();
+      expect(
+        (payload.authorshipSpans as Array<Record<string, unknown>>).map(
+          (span) => span.model,
+        ),
+      ).toEqual(["__lane_summary__", "__lane_content__"]);
+      expect(payload.authorshipSpanLanes).toEqual(["summary", "content"]);
+      expect(firstMarkModel(payload.content)).toBeNull();
+    },
+  );
+
   it("keeps fenced code blocks schema-valid and tracks their authorship spans", async () => {
     const markdown = "```ts\nconst value = 1\n```";
     const grant = await issueAgentCapability(
