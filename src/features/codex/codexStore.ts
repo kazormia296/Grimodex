@@ -39,6 +39,7 @@ import {
   cancelPendingTrash,
   captureCodexDeletion,
 } from "@/features/trash-bin/captureHooks";
+import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
@@ -1401,7 +1402,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       }
       let deletionReceipt: Awaited<ReturnType<typeof deleteCodexEntry>>;
       try {
-        deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id);
+        deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id, {
+          collectLinks:
+            !!before && !useGlobalHistoryStore.getState().isReplaying,
+        });
         recordWrite(id);
         await get().loadEntries();
         removeDeletedTarget();
@@ -1436,8 +1440,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             deletionReceipt.deletedStickiesUnreadable,
           );
         }
+        let linkReceiptId = deletionReceipt.linkSnapshot?.receiptId;
         captureCodexDeletion({
           projectId: captured.projectId,
+          linkSnapshot: deletionReceipt.linkSnapshot,
           entry: captured,
           categoryLabel: matchedType?.label ?? null,
           iconName: matchedType?.icon ?? null,
@@ -1470,15 +1476,22 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 notes: captured.notes ?? undefined,
                 sourceChatMessageId: captured.sourceChatMessageId ?? undefined,
               },
-              { writeContext: undoWrite.acquire() },
+              { writeContext: undoWrite.acquire(), linkReceiptId },
             );
             recordWrite(captured.id);
             // 作成が済んでから、保留中のゴミ箱の記録を外す。
             cancelPendingTrash(trashTempId);
             redoBaseVersion = restored.version;
             undoWrite.committed();
+            if (restored.__writeReceipt?.brokenLinks?.length) {
+              toast.warning(i18next.t("trashBin.restoredHiddenWarning"));
+            }
             await stickies.restore(captured.id);
             await get().loadEntries();
+            await afterLinkRestore(
+              captured.projectId,
+              restored.__writeReceipt ?? {},
+            );
           },
           async redo() {
             const finish = beginEntryExclusion(captured.id);
@@ -1490,8 +1503,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 {
                   baseVersion: redoBaseVersion,
                   writeContext: redoWrite.acquire(),
+                  collectLinks: true,
                 },
               );
+              linkReceiptId = deleted?.linkSnapshot?.receiptId;
               recordWrite(captured.id);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(

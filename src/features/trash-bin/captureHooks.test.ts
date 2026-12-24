@@ -105,6 +105,39 @@ function makeSnippet(over: Partial<Snippet> = {}): Snippet {
   } as Snippet;
 }
 
+it.each([
+  { count: 1, unreadable: 0, expected: 3 },
+  { count: 0, unreadable: 1, expected: 3 },
+  { count: 0, unreadable: 0, expected: 0 },
+])(
+  "本文が空の時は紐づけの有無で記録する ($count / $unreadable)",
+  ({ count, unreadable, expected }) => {
+    const opts = {
+      projectId: "p",
+      tempId: "tmp",
+      linkSnapshot: { receiptId: "receipt", count, unreadable },
+    };
+    captureSceneDeletion({
+      ...opts,
+      node: makeNode(),
+      content: "{}",
+      folderHintName: null,
+    });
+    captureCodexDeletion({
+      ...opts,
+      entry: makeCodex({ summary: "" }),
+      categoryLabel: null,
+      iconName: null,
+    });
+    captureSnippetDeletion({ ...opts, snippet: makeSnippet({ content: "" }) });
+    expect(enqueueSpy).toHaveBeenCalledTimes(expected);
+    for (const [item] of enqueueSpy.mock.calls) {
+      expect(item.linkReceiptId).toBe("receipt");
+      expect(item.payload).not.toHaveProperty("linkReceiptId");
+    }
+  },
+);
+
 describe("captureSceneDeletion", () => {
   const bodyDoc = JSON.stringify({
     type: "doc",

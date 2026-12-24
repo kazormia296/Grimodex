@@ -28,7 +28,8 @@ use super::{
     Database,
 };
 
-mod phases;
+pub(crate) mod links;
+pub(crate) mod phases;
 
 /// `trash_bin_create` の引数 (FE は camelCase で送る — Tauri の引数
 /// deserialize と napi 側 `from_wire` の両方が serde の rename_all で受ける)。
@@ -38,6 +39,8 @@ pub struct TrashBinCreatePayload {
     /// Domain-owned idempotency key supplied by the renderer.
     #[serde(default)]
     id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_receipt_id: Option<String>,
     project_id: String,
     kind: String,
     sub_kind: String,
@@ -80,6 +83,15 @@ pub struct TrashBinRestorePayload {
 pub struct TrashBinRestoreResult {
     pub new_id: String,
     pub broken_links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_links: Vec<SkippedLink>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
+pub struct SkippedLink {
+    pub kind: String,
+    pub reason: String,
+    pub count: usize,
 }
 
 fn require_non_empty(value: &str, name: &str) -> anyhow::Result<()> {
@@ -137,7 +149,7 @@ fn semantic_json(raw: &str) -> Value {
 /// INSERT して作成行 (`SELECT *` の JSON object — 列名は snake_case のまま)
 /// を返す。
 pub fn create(db: &Database, payload: TrashBinCreatePayload) -> anyhow::Result<Value> {
-    let fingerprint_payload = serde_json::json!({
+    let mut fingerprint_payload = serde_json::json!({
         "projectId": payload.project_id,
         "kind": payload.kind,
         "subKind": payload.sub_kind,
@@ -150,6 +162,9 @@ pub fn create(db: &Database, payload: TrashBinCreatePayload) -> anyhow::Result<V
         "isInteresting": payload.is_interesting,
         "deletedAt": payload.deleted_at,
     });
+    if let Some(receipt) = &payload.link_receipt_id {
+        fingerprint_payload["linkReceiptId"] = json!(receipt);
+    }
     let payload_hash = payload_fingerprint("trash_bin_create", &fingerprint_payload)?;
     let has_request_id = payload.id.is_some();
     let id = payload
@@ -178,7 +193,7 @@ pub fn create(db: &Database, payload: TrashBinCreatePayload) -> anyhow::Result<V
         },
         |conn| {
             anyhow::ensure!(char_count >= 0, "charCount must be non-negative");
-            serde_json::from_str::<Value>(&item_payload)
+            let fields = serde_json::from_str::<Value>(&item_payload)
                 .map_err(|error| anyhow::anyhow!("payload must be valid JSON: {error}"))?;
             // List and prune compare timestamps as text. Keep the UTC forms
             // used by the Native default and existing explicit timestamps.
@@ -278,6 +293,10 @@ pub fn create(db: &Database, payload: TrashBinCreatePayload) -> anyhow::Result<V
                     ))
                 }
             })?;
+            if let Some(receipt) = &payload.link_receipt_id {
+                anyhow::ensure!(kind == "structure-item", "link receipt requires a structural item");
+                links::bind(conn, &project_id, &sub_kind, required_string(&fields, "originalId")?, &id, receipt)?;
+            }
             let rows = Database::execute_with_conn(
                 conn,
                 "SELECT * FROM trash_items WHERE id = ?",
@@ -1089,8 +1108,29 @@ pub fn restore(
             &item_payload,
             &mut restored,
         )?;
+        let mut skipped_links = Vec::new();
         if matches!(trash_row.1.as_str(), "scene" | "codex-entry" | "snippet") {
-            restored.broken_links.push("linksNotSaved".into());
+            let links = match item_payload["originalId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+            {
+                Some(original) => links::restore(
+                    &tx,
+                    &payload.project_id,
+                    &trash_row.1,
+                    original,
+                    &payload.item_id,
+                    &restored.new_id,
+                )?,
+                None => None,
+            };
+            if trash_row.1 == "scene" || links.is_none() {
+                restored.broken_links.push("linksNotSaved".into());
+            }
+            if let Some(outcome) = links {
+                skipped_links = outcome.skipped;
+                phase_events.extend(outcome.events);
+            }
         }
         let object_key = narrative_object_key(restored.entity_kind, &restored.new_id);
         let feed_state = restored_feed_state(&tx, &payload.project_id, &object_key, &restored)?;
@@ -1155,6 +1195,7 @@ pub fn restore(
         let result = TrashBinRestoreResult {
             new_id: restored.new_id,
             broken_links: restored.broken_links,
+            skipped_links,
         };
         insert_idempotent_response(
             &tx,
@@ -1213,44 +1254,42 @@ pub fn prune(
     retention_days: i64,
     max_count: i64,
 ) -> anyhow::Result<i64> {
-    // 1. 期日切れ削除（deleted_at < now - retention_days）
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days);
-    let cutoff_str = cutoff.to_rfc3339();
-    db.execute(
-        "DELETE FROM trash_items
-         WHERE project_id = ? AND deleted_at < ?",
-        &[Value::String(project_id.clone()), Value::String(cutoff_str)],
-        "run",
-    )?;
-
-    // 2. 件数超過削除（古い順に max_count 件まで残す）
-    db.execute(
-        "DELETE FROM trash_items
-         WHERE id IN (
-             SELECT id FROM trash_items
-             WHERE project_id = ?
-             ORDER BY deleted_at DESC
-             LIMIT -1 OFFSET ?
-         )",
-        &[
-            Value::String(project_id.clone()),
-            Value::Number(max_count.into()),
-        ],
-        "run",
-    )?;
-
-    // 残件数を返す
-    let rows = db.execute(
-        "SELECT COUNT(*) AS n FROM trash_items WHERE project_id = ?",
-        &[Value::String(project_id)],
-        "get",
-    )?;
-    let count = rows
-        .first()
-        .and_then(|m| m.get("n"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    Ok(count)
+    let cutoff = (Utc::now() - chrono::Duration::days(retention_days)).to_rfc3339();
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM trash_link_snapshots WHERE project_id=?1 AND item_id IS NULL
+                AND julianday(created_at) < julianday('now','-1 day')",
+            [&project_id],
+        )?;
+        for (table, time) in [
+            ("trash_items", "deleted_at"),
+            ("trash_restored_ids", "created_at"),
+            ("trash_pending_links", "created_at"),
+        ] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE project_id=?1 AND julianday({time}) < julianday(?2)"
+                ),
+                params![project_id, cutoff],
+            )?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE rowid IN (
+                    SELECT rowid FROM {table} WHERE project_id=?1
+                    ORDER BY {time} DESC, rowid DESC LIMIT -1 OFFSET ?2)"
+                ),
+                params![project_id, max_count],
+            )?;
+        }
+        let count = tx.query_row(
+            "SELECT count(*) FROM trash_items WHERE project_id=?1",
+            [&project_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(count)
+    })
 }
 
 #[cfg(test)]
@@ -1258,6 +1297,7 @@ mod tests {
     use super::*;
 
     mod fields;
+    mod links;
     mod phases;
     mod stickies;
 
@@ -1272,6 +1312,7 @@ mod tests {
     fn payload(preview: &str, deleted_at: &str) -> TrashBinCreatePayload {
         TrashBinCreatePayload {
             id: None,
+            link_receipt_id: None,
             project_id: PROJECT.to_string(),
             kind: "text-fragment".to_string(),
             sub_kind: "text-fragment".to_string(),
@@ -1289,6 +1330,7 @@ mod tests {
     fn structure_payload(id: &str, sub_kind: &str, value: Value) -> TrashBinCreatePayload {
         TrashBinCreatePayload {
             id: Some(id.to_string()),
+            link_receipt_id: None,
             project_id: PROJECT.to_string(),
             kind: "structure-item".to_string(),
             sub_kind: sub_kind.to_string(),

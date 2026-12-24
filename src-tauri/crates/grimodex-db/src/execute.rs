@@ -579,6 +579,15 @@ fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
         return Some("read from protected codex state history table".to_owned());
     }
 
+    if matches!(ctx.action,
+        AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+        if grimodex_core::workspace_schema::TRASH_LINK_TABLES.iter()
+            .any(|(name, _)| table_name.eq_ignore_ascii_case(name)))
+    {
+        return Some("access to protected trash links".to_owned());
+    }
+
     if let Some(reason) = protected_writer_rejection(&ctx) {
         return Some(reason);
     }
@@ -5994,7 +6003,7 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (47, 58));
+        assert_eq!((closed, read_open), (50, 58));
         for name in [
             CODEX_STATE_CHANGES,
             CODEX_STATE_CAPTURES,
@@ -6010,6 +6019,9 @@ mod tests {
             "session_work_plans",
             "session_work_tasks",
             "session_work_task_links",
+            "trash_link_snapshots",
+            "trash_restored_ids",
+            "trash_pending_links",
         ] {
             assert!(is_closed_table(name), "{name}");
         }

@@ -239,6 +239,7 @@ export interface TrashItemData {
  * `addItem` の入力。永続 ID / `charCount` / `isInteresting` は store/API 側で計算。
  */
 export interface TrashItemInput {
+  linkReceiptId?: string;
   projectId: string;
   kind: TrashKind;
   subKind: TrashSubKind;

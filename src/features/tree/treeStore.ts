@@ -29,6 +29,11 @@ import {
   cancelPendingTrash,
   captureSceneDeletion,
 } from "@/features/trash-bin/captureHooks";
+import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
+import type {
+  LinkSnapshot,
+  SkippedLink,
+} from "@/../electron/shared/ipcContract";
 import {
   listPinnedCodexIds,
   addPinnedCodex,
@@ -1625,7 +1630,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       if (!ok || get().projectId !== startProjectId) return false;
     }
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
-    const stickies = createOwnerStickyMemory(get().projectId);
+    const projectId = get().projectId;
+    const stickies = createOwnerStickyMemory(projectId);
+    const snapshots = new Map<string, LinkSnapshot>();
+    const skippedLinks: SkippedLink[] = [];
+    let linksExpired = false;
+    let restoredScene = false;
     return deleteTreeSubtree(id, {
       guardPending: guardInlineAiPending,
       tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
@@ -1639,12 +1649,16 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       },
       deletePersisted: async (nodeId) => {
         const replaying = useGlobalHistoryStore.getState().isReplaying;
-        const receipt = await api.deleteNode(nodeId, get().projectId, {
+        const receipt = await api.deleteNode(nodeId, projectId, {
+          collectLinks: true,
           writeContext: replaying
             ? api.historyWriteContext("redo", forwardReceipt)
             : undefined,
         });
         if (!replaying) forwardReceipt = receipt;
+        snapshots.clear();
+        for (const scene of receipt?.sceneLinkSnapshots ?? [])
+          snapshots.set(scene.sceneId, scene);
       },
       flushPendingAutoSaves: (nodeId) =>
         flushAutoSavesForEntity("tree", nodeId),
@@ -1709,9 +1723,15 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           },
           {
             writeContext: api.historyWriteContext("undo", forwardReceipt),
+            linkReceiptId: snapshots.get(node.id)?.receiptId,
             ...(restoreState ? { restoreState } : {}),
           },
         );
+        if (node.nodeType === "scene") {
+          restoredScene = true;
+          skippedLinks.push(...(created?.skippedLinks ?? []));
+          linksExpired ||= created?.linksExpired === true;
+        }
         // The re-created row has a new OCC token, and a POV or place whose
         // Codex entry was deleted in the meantime is NULL there. Mirror both
         // in the store (only well-typed values).
@@ -1747,6 +1767,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         );
         return fields;
       },
+      afterRestore: async () => {
+        if (!restoredScene) return;
+        const result = { skippedLinks: skippedLinks.splice(0), linksExpired };
+        restoredScene = false;
+        linksExpired = false;
+        await afterLinkRestore(projectId, result);
+      },
       applyNodes: (nodes, activeSceneId) =>
         set({ nodes, scenes: computeScenes(nodes), activeSceneId }),
       recomputeSceneOrder: recomputeCodexSceneOrder,
@@ -1758,9 +1785,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         return index >= 0 && index < future.length - 1;
       },
       closeTabs: closeEditorDocumentTabs,
+      hasLinkSnapshot: (nodeId) => snapshots.has(nodeId),
       captureTrash: (input) =>
         captureSceneDeletion({
           ...input,
+          linkSnapshot: snapshots.get(input.node.id),
           stickies: stickies.captured(input.node.id),
         }),
       cancelTrash: cancelPendingTrash,

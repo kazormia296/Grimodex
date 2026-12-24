@@ -1,0 +1,450 @@
+use super::*;
+use crate::agent_writes::restored_cascade_event;
+use crate::canonical_feed_snapshots::{
+    canonical_codex_detail_snapshot, canonical_codex_relation_snapshot,
+};
+use crate::codex_relation_keys::build_codex_relation_semantic_key;
+
+const MISSING: &str = "missing";
+const MISMATCH: &str = "mismatch";
+const OCCUPIED: &str = "occupied";
+const UNREADABLE: &str = "unreadable";
+
+struct Owner<'a> {
+    conn: &'a Connection,
+    project: &'a str,
+    kind: &'a str,
+    original: &'a str,
+    id: &'a str,
+}
+
+fn key<'a>(row: &'a Value, name: &str) -> Option<&'a str> {
+    row[name].as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn optional_text(row: &Value, name: &str) -> bool {
+    row.get(name).is_some_and(|v| v.is_null() || v.is_string())
+}
+
+fn shape(row: &Value, n: usize) -> bool {
+    row.as_object().is_some_and(|r| r.len() == n)
+}
+
+pub(super) fn write(
+    conn: &Connection,
+    project: &str,
+    kind: &str,
+    original: &str,
+    id: &str,
+    raw: &str,
+) -> anyhow::Result<Outcome> {
+    let mut outcome = Outcome::default();
+    let Ok(snapshot) = serde_json::from_str::<Snapshot>(raw) else {
+        outcome.skip("unknown", UNREADABLE, 1);
+        return Ok(outcome);
+    };
+    let owner = Owner {
+        conn,
+        project,
+        kind,
+        original,
+        id,
+    };
+    let ids = |field: &str| {
+        snapshot
+            .rows
+            .values()
+            .flatten()
+            .filter_map(|r| key(r, field))
+            .collect::<Vec<_>>()
+    };
+    let before = crate::reference_cascade_feed::collect_for_link_restore(
+        conn,
+        project,
+        &ids("event_id"),
+        &ids("foreshadow_id"),
+    )?;
+    for (name, count) in &snapshot.unreadable {
+        if *count > 0 {
+            outcome.skip(name, UNREADABLE, *count);
+        }
+    }
+    for (name, count) in &snapshot.mismatch {
+        if *count > 0 {
+            outcome.skip(name, MISMATCH, *count);
+        }
+    }
+    for (name, rows) in &snapshot.rows {
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(reason) = owner.insert(name, row, index, &mut outcome.events)? {
+                outcome.skip(name, reason, 1);
+            }
+        }
+    }
+    if kind != "scene"
+        && snapshot
+            .rows
+            .get("tag")
+            .is_some_and(|rows| !rows.is_empty())
+    {
+        owner.rebuild_tags()?;
+    }
+    outcome.events.extend(before.update_events(conn, project)?);
+    Ok(outcome)
+}
+
+type Skip = Option<&'static str>;
+
+impl Owner<'_> {
+    fn peer(&self, table: &str, id: &str) -> anyhow::Result<Skip> {
+        let check = match table {
+            "tree_nodes" => "project_id=?2 AND node_type='scene'",
+            "codex_detail_definitions" => "project_id=?2 AND type_slug=(SELECT type FROM codex_entries WHERE id=?3 AND project_id=?2)",
+            _ => "project_id=?2",
+        };
+        let sql = format!("SELECT {check} FROM {table} WHERE id=?1");
+        let matches = if table == "codex_detail_definitions" {
+            self.conn
+                .query_row(&sql, [id, self.project, self.id], |r| r.get::<_, bool>(0))
+                .optional()?
+        } else {
+            self.conn
+                .query_row(&sql, [id, self.project], |r| r.get::<_, bool>(0))
+                .optional()?
+        };
+        Ok(match matches {
+            None => Some(MISSING),
+            Some(false) => Some(MISMATCH),
+            Some(true) => None,
+        })
+    }
+
+    fn edge(
+        &self,
+        row: &Value,
+        left: &str,
+        right: &str,
+    ) -> anyhow::Result<Result<(String, String), &'static str>> {
+        let (Some(a), Some(b)) = (key(row, left), key(row, right)) else {
+            return Ok(Err(UNREADABLE));
+        };
+        if a == b || (a != self.original && b != self.original) {
+            return Ok(Err(MISMATCH));
+        }
+        let other = if a == self.original { b } else { a };
+        let resolved = match self.peer("codex_entries", other)? {
+            None => other.to_owned(),
+            Some(MISSING) => {
+                let new = restored_codex_peer(self.conn, self.project, other)?;
+                let Some(new) = new else {
+                    return Ok(Err(MISSING));
+                };
+                new
+            }
+            _ => return Ok(Err(MISMATCH)),
+        };
+        if resolved == self.id {
+            return Ok(Err(MISMATCH));
+        }
+        Ok(Ok(if a == self.original {
+            (self.id.to_owned(), resolved)
+        } else {
+            (resolved, self.id.to_owned())
+        }))
+    }
+
+    fn insert(
+        &self,
+        name: &str,
+        row: &Value,
+        index: usize,
+        events: &mut Vec<NarrativeChangeEventInput>,
+    ) -> anyhow::Result<Skip> {
+        let conn = self.conn;
+        let id = self.id;
+        let project = self.project;
+        let undo = id == self.original;
+        let snippet = self.kind == "snippet";
+        let codex = self.kind == "codex-entry";
+        let invalid = Ok(Some(UNREADABLE));
+        let changed = match name {
+            "reveal" | "authorReveal" if self.kind == "scene" => {
+                let Some(event) = key(row, "event_id").filter(|_| shape(row, 1)) else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("events", event)? {
+                    return Ok(Some(reason));
+                }
+                let sql = if name == "authorReveal" {
+                    "UPDATE events SET author_reveal_scene_id=?1 WHERE id=?2 AND project_id=?3 AND author_reveal_scene_id IS NULL"
+                } else {
+                    "UPDATE events SET reveal_scene_id=?1 WHERE id=?2 AND project_id=?3 AND reveal_scene_id IS NULL"
+                };
+                conn.execute(sql, [id, event, project])?
+            }
+            "spotlight" | "anchor" if codex || snippet => {
+                let Some(session) = key(row, "session_id") else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("chat_sessions", session)? {
+                    return Ok(Some(reason));
+                }
+                if name == "spotlight" {
+                    let (Some(children @ (0 | 1)), Some(source @ ("manual" | "chat_mention"))) =
+                        (row["with_children"].as_i64(), row["pin_source"].as_str())
+                    else {
+                        return invalid;
+                    };
+                    if !shape(row, 3) {
+                        return invalid;
+                    }
+                    let column = if snippet {
+                        "snippet_id"
+                    } else {
+                        "codex_entry_id"
+                    };
+                    conn.execute(&format!("INSERT INTO chat_session_pinned_codex(id,session_id,{column},with_children,pin_source)
+                        VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING"),
+                        params![format!("restored-spotlight:{}:{id}:{index}",self.kind),session,id,children,source])?
+                } else {
+                    if !shape(row, 1) {
+                        return invalid;
+                    }
+                    let column = if snippet {
+                        "snippet_anchor_id"
+                    } else {
+                        "codex_anchor_id"
+                    };
+                    conn.execute(&format!("UPDATE chat_sessions SET {column}=?1 WHERE id=?2 AND project_id=?3
+                         AND node_id IS NULL AND codex_anchor_id IS NULL AND snippet_anchor_id IS NULL"),[id,session,project])?
+                }
+            }
+            "tag" if codex || snippet => {
+                let (table, column) = if snippet {
+                    ("snippet_entry_tags", "snippet_id")
+                } else {
+                    ("codex_entry_tags", "entry_id")
+                };
+                let Some(tag) = key(row, "tag_id").filter(|_| row[column] == self.original) else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("codex_tags", tag)? {
+                    return Ok(Some(reason));
+                }
+                let inserted = conn.execute(&format!("INSERT INTO {table}({column},tag_id) VALUES (?1,?2) ON CONFLICT DO NOTHING"),[id,tag])?;
+                if undo && codex {
+                    return Ok(None);
+                }
+                inserted
+            }
+            "scenePin" if codex && row["entry_id"] == self.original => {
+                let (Some(scene), Some(created)) =
+                    (key(row, "scene_id"), row["created_at"].as_str())
+                else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("tree_nodes", scene)? {
+                    return Ok(Some(reason));
+                }
+                let inserted = conn.execute("INSERT INTO scene_codex_pins(scene_id,entry_id,created_at) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",[scene,id,created])?;
+                conn.execute(
+                    "INSERT INTO scene_codex_mentions(scene_id,codex_entry_id,source,role)
+                    VALUES (?1,?2,'relation','mentioned') ON CONFLICT DO NOTHING",
+                    [scene, id],
+                )?;
+                inserted
+            }
+            "quickPin" if codex && row["entry_id"] == self.original => {
+                let Some(created) = row["created_at"].as_str() else {
+                    return invalid;
+                };
+                conn.execute("INSERT INTO codex_quick_pins(entry_id,created_at) VALUES (?1,?2) ON CONFLICT DO NOTHING",[id,created])?
+            }
+            "participant" if codex && row["codex_entry_id"] == self.original => {
+                let Some(event) = key(row, "event_id").filter(|_| optional_text(row, "role"))
+                else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("events", event)? {
+                    return Ok(Some(reason));
+                }
+                conn.execute("INSERT INTO event_participants(event_id,codex_entry_id,role) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",params![event,id,row["role"].as_str()])?
+            }
+            "foreshadow" if codex && row["codex_entry_id"] == self.original => {
+                let Some(foreshadow) = key(row, "foreshadow_id") else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("foreshadows", foreshadow)? {
+                    return Ok(Some(reason));
+                }
+                conn.execute("INSERT INTO foreshadow_codex_links(foreshadow_id,codex_entry_id) VALUES (?1,?2) ON CONFLICT DO NOTHING",[foreshadow,id])?
+            }
+            "dismissed" if codex => {
+                let (a, b) = match self.edge(row, "entry_id", "dismissed_id")? {
+                    Ok(pair) => pair,
+                    Err(reason) => return Ok(Some(reason)),
+                };
+                conn.execute("INSERT INTO codex_dismissed_relations(entry_id,dismissed_id) VALUES (?1,?2) ON CONFLICT DO NOTHING",[a,b])?
+            }
+            "detail" if codex && row["entry_id"] == self.original => {
+                let (Some(old), Some(def), Some(version), Some(created), Some(updated)) = (
+                    key(row, "id"),
+                    key(row, "definition_id"),
+                    row["version"].as_i64(),
+                    row["created_at"].as_str(),
+                    row["updated_at"].as_str(),
+                ) else {
+                    return invalid;
+                };
+                if !optional_text(row, "value") {
+                    return invalid;
+                }
+                if let Some(reason) = self.peer("codex_detail_definitions", def)? {
+                    return Ok(Some(reason));
+                }
+                let value_id = if undo {
+                    old.to_owned()
+                } else {
+                    format!("restored-detail:{id}:{index}")
+                };
+                let inserted = conn.execute(
+                    "INSERT INTO codex_detail_values (id,entry_id,definition_id,value,version,created_at,updated_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT DO NOTHING",
+                    params![value_id, id, def, row["value"].as_str(), version, created, updated],
+                )?;
+                if inserted > 0 {
+                    let after = canonical_codex_detail_snapshot(conn, project, id, def)?;
+                    events.push(restored_cascade_event(
+                        json!({"kind":"codex-detail-value","valueId":value_id}),
+                        &after,
+                        "metadata",
+                        vec!["/".into()],
+                    )?);
+                } else if undo
+                    && conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM codex_detail_values
+                                    WHERE id=?1 AND entry_id=?2 AND definition_id=?3)",
+                        [old, id, def],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Ok(None);
+                }
+                inserted
+            }
+            "relation" if codex && row["project_id"] == project => {
+                let (a, b) = match self.edge(row, "from_codex_id", "to_codex_id")? {
+                    Ok(pair) => pair,
+                    Err(reason) => return Ok(Some(reason)),
+                };
+                let (
+                    Some(old),
+                    Some(relation),
+                    Some(direction @ ("directed" | "symmetric")),
+                    Some(version),
+                    Some(created),
+                    Some(updated),
+                ) = (
+                    key(row, "id"),
+                    row["relation_type"].as_str(),
+                    row["directionality"].as_str(),
+                    row["version"].as_i64(),
+                    row["created_at"].as_str(),
+                    row["updated_at"].as_str(),
+                )
+                else {
+                    return invalid;
+                };
+                if !["label", "inverse_label", "source_map_edge_id"]
+                    .iter()
+                    .all(|n| optional_text(row, n))
+                    || !(row["depth_hint"].is_null() || row["depth_hint"].is_i64())
+                {
+                    return invalid;
+                }
+                if undo
+                    && conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM codex_relations
+                      WHERE id=?1 AND project_id=?2 AND from_codex_id=?3 AND to_codex_id=?4)",
+                        params![old, project, a, b],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Ok(None);
+                }
+                let label = row["label"].as_str();
+                let inverse = row["inverse_label"].as_str();
+                let semantic = build_codex_relation_semantic_key(
+                    project,
+                    &a,
+                    &b,
+                    relation,
+                    direction,
+                    label.unwrap_or_default(),
+                    inverse,
+                );
+                let relation_id = if undo {
+                    old.to_owned()
+                } else {
+                    format!("restored-relation:{id}:{index}")
+                };
+                let inserted = conn.execute(
+                    "INSERT INTO codex_relations (id,project_id,from_codex_id,to_codex_id,
+                        relation_type,label,directionality,inverse_label,semantic_key,version,
+                        depth_hint,source_map_edge_id,created_at,updated_at)
+                     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14
+                     WHERE NOT EXISTS (SELECT 1 FROM codex_relations
+                                        WHERE project_id=?2 AND semantic_key=?9)
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        relation_id,
+                        project,
+                        a,
+                        b,
+                        relation,
+                        label,
+                        direction,
+                        inverse,
+                        semantic,
+                        version,
+                        row["depth_hint"].as_i64(),
+                        row["source_map_edge_id"].as_str(),
+                        created,
+                        updated
+                    ],
+                )?;
+                if inserted > 0 {
+                    let after = canonical_codex_relation_snapshot(conn, project, &relation_id)?;
+                    events.push(restored_cascade_event(
+                        json!({"kind":"codex-relation","relationId":relation_id}),
+                        &after,
+                        "association",
+                        vec!["/".into()],
+                    )?);
+                }
+                inserted
+            }
+            _ => return invalid,
+        };
+        Ok((changed == 0).then_some(OCCUPIED))
+    }
+
+    fn rebuild_tags(&self) -> anyhow::Result<()> {
+        let (owner, links, column) = if self.kind == "snippet" {
+            ("snippets", "snippet_entry_tags", "snippet_id")
+        } else {
+            ("codex_entries", "codex_entry_tags", "entry_id")
+        };
+        self.conn.execute(
+            &format!(
+                "UPDATE {owner} SET tags_cache=(
+             SELECT json_group_array(json_object('name', name, 'color', color)) FROM (
+                 SELECT t.name,t.color FROM {links} l JOIN codex_tags t ON t.id=l.tag_id
+                  WHERE l.{column}=?1 AND t.project_id=?2 ORDER BY t.name,t.id))
+             WHERE id=?1 AND project_id=?2"
+            ),
+            [self.id, self.project],
+        )?;
+        Ok(())
+    }
+}

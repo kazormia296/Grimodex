@@ -8,7 +8,7 @@ use crate::narrative_extraction::{
     collect_phase_snapshot,
 };
 
-fn context_mode(value: Option<&Value>) -> Option<&str> {
+pub(crate) fn context_mode(value: Option<&Value>) -> Option<&str> {
     match value.and_then(Value::as_str) {
         Some(mode @ ("always" | "mentioned" | "suppress" | "hidden")) => Some(mode),
         _ => None,

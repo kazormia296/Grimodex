@@ -13,7 +13,7 @@ use crate::agent_writes::{
     canonical_payload_with_authority_context, canonical_payload_with_derived_authority_context,
     record_agent_field_authority_for_entity, validate_agent_field_authority_for_entity,
     validate_renderer_authority_context, validate_renderer_authority_context_for_routes,
-    RendererCanonicalWriteContext, RendererMutationProvenance,
+    RendererCanonicalWriteContext, RendererDeleteWire, RendererMutationProvenance,
 };
 use crate::change_events::AppendChangeEvent;
 use crate::codex_fts::flush_codex_fts_before_commit;
@@ -2609,6 +2609,8 @@ pub struct TreeNodeCreateWire {
     pub payload: TreeNodeCreatePayload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_state: Option<TreeNodeRestoreState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_receipt_id: Option<String>,
     /// A scan import's write into its own unpublished project (see
     /// `scan_staging_authority`). Not serialized when false, so the request
     /// fingerprint of every other create is unchanged.
@@ -3722,6 +3724,7 @@ pub fn tree_node_create_with_authority(
         TreeNodeCreateWire {
             payload,
             restore_state: None,
+            link_receipt_id: None,
             require_scan_staging: false,
         },
         renderer_context,
@@ -3739,6 +3742,7 @@ pub fn tree_node_create_wire_with_authority(
     let TreeNodeCreateWire {
         payload,
         restore_state,
+        link_receipt_id,
         require_scan_staging,
     } = wire;
     if let Some(restore_state) = restore_state.as_ref() {
@@ -3907,11 +3911,29 @@ pub fn tree_node_create_wire_with_authority(
                 scene_scope_init,
             )?;
         }
-        let row = select_tree_node(&tx, &payload.project_id, &payload.id)?;
         let journal_id = payload
             .undo_journal_id
             .clone()
             .unwrap_or_else(|| payload.request_id.clone());
+        let links = match link_receipt_id.as_deref() {
+            Some(receipt) if payload.node_type == "scene" => {
+                let author_undo = payload.origin == NarrativeChangeOrigin::Undo
+                    && renderer_context.as_ref().is_some_and(|context| {
+                        context.authority_route == "history-replay"
+                    });
+                Some(if author_undo {
+                    crate::trash_bin::links::undo(
+                        &tx, &payload.project_id, "scene", &payload.id, &journal_id, Some(receipt),
+                    )?
+                } else {
+                    crate::trash_bin::links::skipped_scene_links(
+                        &tx, &payload.project_id, &payload.id, &journal_id, receipt,
+                    )?
+                })
+            }
+            _ => None,
+        };
+        let row = select_tree_node(&tx, &payload.project_id, &payload.id)?;
         let after_json = serde_json::to_string(&row)?;
         if !matches!(
             payload.origin,
@@ -3964,6 +3986,19 @@ pub fn tree_node_create_wire_with_authority(
         } else {
             canonical_payload
         };
+        let mut events = vec![tree_feed_event(
+            &payload.id,
+            None,
+            Some(&row),
+            change_kind,
+            "create",
+            vec!["/".to_string()],
+            live_scene_subtree_impact,
+        )?];
+        let notices = links.map(|links| {
+            events.extend(links.events);
+            (links.skipped, links.expired)
+        });
         let maintenance_transaction_id = append_tree_feed(
             &tx,
             TreeFeedAppend {
@@ -3983,23 +4018,19 @@ pub fn tree_node_create_wire_with_authority(
                 origin: payload.origin,
                 original_transaction_id: payload.original_transaction_id.as_deref(),
                 undo_journal_id: Some(&journal_id),
-                events: vec![tree_feed_event(
-                    &payload.id,
-                    None,
-                    Some(&row),
-                    change_kind,
-                    "create",
-                    vec!["/".to_string()],
-                    live_scene_subtree_impact,
-                )?],
+                events,
             },
         )?;
-        let response = tree_write_response(
+        let mut response = tree_write_response(
             row,
             &payload.event_uid,
             &maintenance_transaction_id,
             &journal_id,
         );
+        if let Some((skipped, expired)) = notices {
+            response["skippedLinks"] = json!(skipped);
+            response["linksExpired"] = json!(expired);
+        }
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
         tx.commit()?;
         Ok(response)
@@ -4020,6 +4051,23 @@ pub fn tree_node_delete_with_authority(
     payload: TreeNodeDeletePayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
+    tree_node_delete_wire_with_authority(
+        db,
+        RendererDeleteWire {
+            payload,
+            collect_links: false,
+        },
+        renderer_context,
+    )
+}
+
+pub fn tree_node_delete_wire_with_authority(
+    db: &Database,
+    wire: RendererDeleteWire<TreeNodeDeletePayload>,
+    renderer_context: Option<RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value> {
+    let request_hash = canonical_write_payload_fingerprint("tree_node_delete", &wire)?;
+    let payload = wire.payload;
     require_non_empty(&payload.project_id, "projectId")?;
     require_non_empty(&payload.node_id, "nodeId")?;
     validate_tree_write_identity(
@@ -4056,7 +4104,14 @@ pub fn tree_node_delete_with_authority(
             "tree node delete undoJournalId does not match canonical authority context"
         );
     }
-    let request_hash = canonical_write_payload_fingerprint("tree_node_delete", &payload)?;
+    let collect_links = wire.collect_links
+        && renderer_context.as_ref().is_some_and(|context| {
+            matches!(
+                (context.authority_route.as_str(), context.origin),
+                ("human-direct", NarrativeChangeOrigin::Human)
+                    | ("history-replay", NarrativeChangeOrigin::Redo)
+            )
+        });
     let idempotency_request = IdempotencyRequest {
         domain: "tree_node_delete",
         request_id: Some(&payload.request_id),
@@ -4115,12 +4170,28 @@ pub fn tree_node_delete_with_authority(
             &payload.project_id,
             &deleted_ids,
         )?;
+        let journal_id = payload
+            .undo_journal_id
+            .clone()
+            .unwrap_or_else(|| payload.request_id.clone());
+        let mut snapshots = Vec::new();
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("tree scene snapshot has no id"))?;
+                if collect_links {
+                    let mut snapshot = crate::trash_bin::links::capture(
+                        &tx,
+                        &payload.project_id,
+                        "scene",
+                        node_id,
+                        &journal_id,
+                    )?;
+                    snapshot["sceneId"] = json!(node_id);
+                    snapshots.push(snapshot);
+                }
                 crate::narrative_extraction::propagate_source_change_freshness_in_tx(
                     &tx,
                     &payload.project_id,
@@ -4145,10 +4216,6 @@ pub fn tree_node_delete_with_authority(
         let mut cascade_events =
             crate::phase_cascade_feed::update_events(&tx, phase_cascade, "/anchorNodeId")?;
         cascade_events.extend(references.update_events(&tx, &payload.project_id)?);
-        let journal_id = payload
-            .undo_journal_id
-            .clone()
-            .unwrap_or_else(|| payload.request_id.clone());
         let before_json = serde_json::to_string(&json!({
             "rootId": payload.node_id,
             "nodes": before_nodes,
@@ -4243,13 +4310,16 @@ pub fn tree_node_delete_with_authority(
                     .collect::<anyhow::Result<Vec<_>>>()?,
             },
         )?;
-        let response = json!({
+        let mut response = json!({
             "entityId": payload.node_id,
             "changeEventUid": payload.event_uid,
             "maintenanceTransactionId": maintenance_transaction_id,
             "undoJournalId": journal_id,
             "deletedIds": deleted_ids,
         });
+        if collect_links {
+            response["sceneLinkSnapshots"] = Value::Array(snapshots);
+        }
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
         tx.commit()?;
         Ok(response)

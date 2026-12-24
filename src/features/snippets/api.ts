@@ -326,7 +326,11 @@ export async function updateSnippet(
 export async function deleteSnippet(
   projectId: string,
   id: string,
-  opts?: { baseVersion?: number; writeContext?: CanonicalWriteContext },
+  opts?: {
+    baseVersion?: number;
+    writeContext?: CanonicalWriteContext;
+    collectLinks?: boolean;
+  },
 ): Promise<(CanonicalWriteReceipt & DeletedSnippetFields) | undefined> {
   const deletionAuthority = tryAcquireChatAnchorDeletionLease();
   if (!deletionAuthority) throw new ChatAnchorDeletionBlockedError();
@@ -342,6 +346,7 @@ export async function deleteSnippet(
       >("snippet_delete", {
         payload: {
           ...writeContext,
+          ...(opts?.collectLinks ? { collectLinks: true } : {}),
           projectId,
           snippetId: id,
           baseVersion,
@@ -350,6 +355,7 @@ export async function deleteSnippet(
       });
       notifySnippetDeleted(id);
       return {
+        linkSnapshot: result.linkSnapshot,
         usageCount: result.usageCount,
         sourceChatMessageId: result.sourceChatMessageId,
         changeEventUid: result.changeEventUid,

@@ -15,6 +15,7 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import type { RestoreOutcome } from "./restorers";
 import { restoreStructuralTrashItem } from "./api";
+import { afterLinkRestore } from "./restoreLinks";
 import type { DropTarget, DropPoint } from "@/store/dropTargetRegistry";
 import { getFocusedEditor } from "@/store/focusedContentEditorStore";
 import { isEditorLockedByInlineAiPeer } from "@/features/editor/inlineAi/inlineAiPeerGuard";
@@ -213,7 +214,11 @@ export function notifyRestoreOutcome(result: RestoreOutcome): void {
     toast.warning(
       i18next.t("trashBin.brokenLinkWarning") + ` (${links.join(", ")})`,
     );
-  } else if (!hiddenFallback && !linksNotSaved) {
+  } else if (
+    !hiddenFallback &&
+    !linksNotSaved &&
+    !result.skippedLinks?.length
+  ) {
     toast.success(i18next.t("trashBin.pickupSuccess"));
   }
 }
@@ -224,8 +229,15 @@ export async function pickupAndDispatch(
   dropPoint: DropPoint,
 ): Promise<RestoreOutcome> {
   const result = await dispatchDrop(item, target, dropPoint);
-  if (result.ok) {
+  if (result.ok && item.projectId === getCurrentProjectId()) {
     refreshAfterRestore(target);
+    if (
+      (target.kind === "scenes-panel" && item.subKind === "scene") ||
+      target.kind === "codex-panel" ||
+      target.kind === "snippets-panel"
+    ) {
+      await afterLinkRestore(item.projectId, result);
+    }
   }
   notifyRestoreOutcome(result);
   return result;

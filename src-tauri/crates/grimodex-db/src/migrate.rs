@@ -1,9 +1,9 @@
 use anyhow::Context;
 use grimodex_core::workspace_schema::{
-    codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
+    codex_fts_has_entry_id, has_author_reveal_scene_column,
+    has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
-    has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
-    CODEX_FTS_DIRTY_TRIGGERS,
+    has_v56_checkpoint_invariants_without_author_column, CODEX_FTS_DIRTY_TRIGGERS,
     LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
@@ -572,16 +572,16 @@ impl Database {
             }
         }
 
-        // 版 56 の腕は、述語 has_v56_checkpoint_invariants_without_author_column と同じ版 56 に固定している。
-        // SCHEMA_VERSION を上げる時は、この腕と述語を見直す。
         if (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
-            || (current == SCHEMA_VERSION
+            || ((current == grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION
+                || current == SCHEMA_VERSION)
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
-                && !has_author_reveal_scene_column(&conn)?)
+                && (!has_author_reveal_scene_column(&conn)?
+                    || !grimodex_core::workspace_schema::has_trash_link_storage(&conn)?))
         {
-            // v56 で作者の開示場面の列だけが欠けた場合も、既存行を変える旧移行を通さない。
+            // 作者の開示場面とゴミ箱の表は既存の行を保つ差分移行で追加する。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -5087,6 +5087,9 @@ impl Database {
             "author_reveal_scene_id",
             "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
         )?;
+        for (_, ddl) in grimodex_core::workspace_schema::TRASH_LINK_TABLES {
+            conn.execute_batch(ddl)?;
+        }
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
@@ -11116,7 +11119,7 @@ mod tests {
     fn assert_empty_v56(conn: &Connection) -> anyhow::Result<()> {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
-            56
+            grimodex_core::SCHEMA_VERSION
         );
         assert!(has_current_schema_checkpoint_invariants(conn)?);
         for table in ["codex_state_changes", "codex_state_captures"] {
@@ -11170,7 +11173,7 @@ mod tests {
         fn assert_untouched(conn: &Connection) -> anyhow::Result<()> {
             assert_eq!(
                 conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?,
-                56
+                grimodex_core::SCHEMA_VERSION
             );
             let (mode, payoffs, role): (Option<String>, i64, String) = conn.query_row(
                 "SELECT context_mode,
@@ -11535,14 +11538,16 @@ mod tests {
                                 trigger_name: "grimodex_clock_codex_state_changes_au",
                                 ..
                             },
-                        )
-                        | (
+                        ) => Authorization::Deny,
+                        (
                             Failure::Stamp,
                             AuthAction::Pragma {
                                 pragma_name: "user_version",
-                                pragma_value: Some("56"),
+                                pragma_value: Some(value),
                             },
-                        ) => Authorization::Deny,
+                        ) if value == grimodex_core::SCHEMA_VERSION.to_string() => {
+                            Authorization::Deny
+                        }
                         _ => Authorization::Allow,
                     }
                 }))?;

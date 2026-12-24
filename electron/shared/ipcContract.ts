@@ -740,7 +740,52 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   };
 }
 
+export interface LinkSnapshot {
+  receiptId: string;
+  count: number;
+  unreadable: number;
+}
+
+const LINK_KINDS = [
+  "detail",
+  "relation",
+  "tag",
+  "scenePin",
+  "quickPin",
+  "dismissed",
+  "participant",
+  "foreshadow",
+  "spotlight",
+  "anchor",
+  "reveal",
+  "authorReveal",
+  "unknown",
+] as const;
+const LINK_REASONS = [
+  "missing",
+  "mismatch",
+  "occupied",
+  "unreadable",
+  "unauthorized",
+] as const;
+
+export interface SkippedLink {
+  kind: (typeof LINK_KINDS)[number];
+  reason: (typeof LINK_REASONS)[number];
+  count: number;
+}
+
+export interface LinkRestoreResult {
+  skippedLinks?: SkippedLink[];
+  linksExpired?: boolean;
+}
+
+export interface CodexRestoreResult extends LinkRestoreResult {
+  brokenLinks?: ("entryHidden" | "phaseHidden")[];
+}
+
 export interface DeletedSnippetFields {
+  linkSnapshot?: LinkSnapshot;
   usageCount?: number;
   sourceChatMessageId?: string | null;
 }
@@ -761,6 +806,7 @@ export interface DeletedCodexPhase {
 
 /** codex_delete の応答。控えは削除を実行した時だけ添える。 */
 export interface CodexDeleteResult {
+  linkSnapshot?: LinkSnapshot;
   entityId: string;
   version: number;
   changeEventUid: string;
@@ -4935,7 +4981,40 @@ function requireCanonicalWriterIdentity(
       `invalid authority route for command \`${command}\`: ${String(payload.authorityRoute)} is not allowed`,
     );
   }
-  return payload;
+  return checkedLinkRequest(payload, command);
+}
+
+function checkedLinkRequest(
+  payload: CommandArgs,
+  command: string,
+): CommandArgs {
+  if (!("collectLinks" in payload || "linkReceiptId" in payload))
+    return payload;
+  const { collectLinks, linkReceiptId, ...checked } = payload;
+  const replay = payload.authorityRoute === "history-replay";
+  const journal = command === "agent_apply_undo_journal";
+  if (
+    typeof collectLinks === "boolean" &&
+    (journal ||
+      ["snippet_delete", "codex_delete", "tree_node_delete"].includes(
+        command,
+      )) &&
+    (payload.authorityRoute === "human-direct" ||
+      (replay && payload.origin === "redo"))
+  )
+    checked.collectLinks = collectLinks;
+  if (
+    typeof linkReceiptId === "string" &&
+    linkReceiptId.trim() &&
+    (command === "trash_bin_create" ||
+      (replay &&
+        payload.origin === "undo" &&
+        (journal ||
+          command === "codex_create" ||
+          command === "tree_node_create")))
+  )
+    checked.linkReceiptId = linkReceiptId;
+  return checked;
 }
 
 const CANONICAL_AUTHORITY_POLICIES = {
@@ -7847,7 +7926,7 @@ function requireUndoJournalPayload(args: CommandArgs): CommandArgs {
       );
     }
   }
-  return payload;
+  return checkedLinkRequest(payload, command);
 }
 
 /** Tauri の usize を napi の u32 へ安全に写像する（必須引数）。 */
@@ -8717,8 +8796,53 @@ function isDeletedCodexSticky(value: unknown): value is DeletedCodexSticky {
   );
 }
 
-function parseSnippetDeleteResponse(json: string): unknown {
+function isLinkSnapshot(
+  value: unknown,
+): value is LinkSnapshot & { sceneId?: unknown } {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<LinkSnapshot>;
+  return (
+    typeof row.receiptId === "string" &&
+    row.receiptId.trim().length > 0 &&
+    typeof row.count === "number" &&
+    Number.isSafeInteger(row.count) &&
+    row.count >= 0 &&
+    typeof row.unreadable === "number" &&
+    Number.isSafeInteger(row.unreadable) &&
+    row.unreadable >= 0
+  );
+}
+
+function parseLinkResponse(json: string): unknown {
   const value = parseWire(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as CommandArgs;
+  if (!isLinkSnapshot(receipt.linkSnapshot)) delete receipt.linkSnapshot;
+  if (typeof receipt.linksExpired !== "boolean") delete receipt.linksExpired;
+  if (Array.isArray(receipt.sceneLinkSnapshots)) {
+    receipt.sceneLinkSnapshots = receipt.sceneLinkSnapshots.filter(
+      (row) =>
+        isLinkSnapshot(row) &&
+        typeof row.sceneId === "string" &&
+        row.sceneId.trim(),
+    );
+  } else delete receipt.sceneLinkSnapshots;
+  if (Array.isArray(receipt.skippedLinks)) {
+    receipt.skippedLinks = receipt.skippedLinks.filter(
+      (row) =>
+        LINK_KINDS.includes(row?.kind) &&
+        LINK_REASONS.includes(row.reason) &&
+        Number.isSafeInteger(row.count) &&
+        row.count > 0,
+    );
+  } else delete receipt.skippedLinks;
+  return receipt;
+}
+
+function parseSnippetDeleteResponse(json: string): unknown {
+  const value = parseLinkResponse(json);
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return value;
   const receipt = value as Record<string, unknown>;
@@ -8736,8 +8860,21 @@ function parseSnippetDeleteResponse(json: string): unknown {
   return receipt;
 }
 
+function parseCodexCreateResponse(json: string): unknown {
+  const value = parseLinkResponse(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as CommandArgs;
+  if (Array.isArray(receipt.brokenLinks)) {
+    receipt.brokenLinks = receipt.brokenLinks.filter(
+      (key) => key === "entryHidden" || key === "phaseHidden",
+    );
+  } else delete receipt.brokenLinks;
+  return receipt;
+}
+
 function parseCodexDeleteResponse(json: string): unknown {
-  const value = parseWire(json);
+  const value = parseLinkResponse(json);
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return value;
   const receipt = value as Record<string, unknown>;
@@ -11316,7 +11453,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   tree_node_create: {
     run: async (b, a) =>
-      parseWire(
+      parseLinkResponse(
         await requireNapiMethod(
           b,
           b.treeNodeCreate,
@@ -11326,7 +11463,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   tree_node_delete: {
     run: async (b, a) =>
-      parseWire(
+      parseLinkResponse(
         await requireNapiMethod(
           b,
           b.treeNodeDelete,
@@ -11828,20 +11965,25 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   // structural restore の Native atomic aggregate）。
   // Tauri 側 fn 署名（src-tauri/src/commands/trash_bin.rs）との対応:
   //   create(payload: TrashBinCreatePayload) — struct 内は serde rename_all の
-  //   camelCase なので {payload} をそのまま素通しする
+  //   camelCase に合わせ、控えの受け取り ID を検査する
   //   list(project_id, limit: Option<i64>) / delete(id) / clear_all(project_id)
   //   prune(project_id, retention_days, max_count)
   trash_bin_create: {
     run: async (b, a) =>
       parseWire(
         await b.trashBinCreate(
-          requirePresent(a, "payload", "trash_bin_create"),
+          checkedLinkRequest(
+            requireRecord(a, "payload", "trash_bin_create"),
+            "trash_bin_create",
+          ),
         ),
       ),
   },
   trash_bin_restore: {
     run: async (b, a) =>
-      parseWire(await b.trashBinRestore(requireTrashBinRestorePayload(a))),
+      parseLinkResponse(
+        await b.trashBinRestore(requireTrashBinRestorePayload(a)),
+      ),
   },
   trash_bin_list: {
     run: async (b, a) =>
@@ -13117,7 +13259,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   codex_create: {
     run: async (b, a) =>
-      parseWire(
+      parseCodexCreateResponse(
         await requireNapiMethod(
           b,
           b.codexCreate,
@@ -13279,7 +13421,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   agent_apply_undo_journal: {
     run: async (b, a) =>
-      parseWire(await b.agentApplyUndoJournal(requireUndoJournalPayload(a))),
+      parseLinkResponse(
+        await b.agentApplyUndoJournal(requireUndoJournalPayload(a)),
+      ),
   },
   agent_foreshadow_create: {
     run: async (b, a) =>

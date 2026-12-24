@@ -910,17 +910,69 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v56 は Codex の状態履歴と専用の写しを追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
     Ok(has_v56_checkpoint_invariants_without_author_column(conn)?
-        && has_author_reveal_scene_column(conn)?)
+        && has_author_reveal_scene_column(conn)?
+        && has_trash_link_storage(conn)?)
 }
 
-/// 版 56 の差分移行用。後から加わった作者の開示場面の列の有無だけは問わない。
-/// 版 56 に固定している。SCHEMA_VERSION を上げる時は、この述語と migrate.rs の差分移行の腕を見直す。
+pub const TRASH_LINK_TABLES: [(&str, &str); 3] = [
+    (
+        "trash_link_snapshots",
+        "CREATE TABLE IF NOT EXISTS trash_link_snapshots (
+        receipt_id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        original_id TEXT NOT NULL,
+        item_id TEXT UNIQUE REFERENCES trash_items(id) ON DELETE CASCADE,
+        journal_id TEXT,
+        rows_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )",
+    ),
+    (
+        "trash_restored_ids",
+        "CREATE TABLE IF NOT EXISTS trash_restored_ids (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        original_id TEXT NOT NULL,
+        new_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        receipt_id TEXT,
+        PRIMARY KEY (project_id, kind, new_id)
+    )",
+    ),
+    (
+        "trash_pending_links",
+        "CREATE TABLE IF NOT EXISTS trash_pending_links (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        original_id TEXT NOT NULL,
+        rows_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )",
+    ),
+];
+
+pub fn has_trash_link_storage(conn: &Connection) -> anyhow::Result<bool> {
+    for (table, ddl) in TRASH_LINK_TABLES {
+        if !table_exists(conn, table)?
+            || !table_sql(conn, table)?.split_ascii_whitespace().eq(ddl
+                .replacen(" IF NOT EXISTS", "", 1)
+                .split_ascii_whitespace())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// 作者の開示場面とゴミ箱の表を追加する前の物理構造を検査する。
 pub fn has_v56_checkpoint_invariants_without_author_column(
     conn: &Connection,
 ) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 56
-        && crate::codex_state_storage::has_v56_codex_state_storage(conn)?
-        && has_v55_schema_checkpoint_invariants(conn)?)
+    Ok(
+        crate::codex_state_storage::has_v56_codex_state_storage(conn)?
+            && has_v55_schema_checkpoint_invariants(conn)?,
+    )
 }
 
 /// 作者の開示の場面の列（events.author_reveal_scene_id）。版 56 の DB にも後から足す列なので、

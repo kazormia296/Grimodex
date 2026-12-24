@@ -700,6 +700,7 @@ fn only_the_approved_write_points_name_the_author_reveal_column() {
     ] {
         walk(&root.join(dir), &mut files);
     }
+    files.push(root.join("electron/main/treeUndoRestore.pipeline.spec.ts"));
     let mut hits = Vec::new();
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
@@ -720,7 +721,20 @@ fn only_the_approved_write_points_name_the_author_reveal_column() {
         }
     }
     // 一覧自体を数えないよう、列名だけを @ で表す。同じ行の重複も残す。
+    // ゴミ箱の画面での復元と作者の取り消しは、削除時に控えた出来事の空の欄だけを埋める。
     let approved = r#"
+electron/main/treeUndoRestore.pipeline.spec.ts:"INSERT INTO events (id, project_id, title, reveal_scene_id, @) VALUES (?, ?, '出来事', ?, ?)",
+electron/main/treeUndoRestore.pipeline.spec.ts:"SELECT reveal_scene_id, @ FROM events WHERE id IN (?, ?) ORDER BY id",
+electron/main/treeUndoRestore.pipeline.spec.ts:@: null,
+electron/main/treeUndoRestore.pipeline.spec.ts:@: result.newId,
+src-tauri/crates/grimodex-db/src/trash_bin/links.rs:"SELECT id AS event_id FROM events WHERE project_id=?1 AND @=?2",
+src-tauri/crates/grimodex-db/src/trash_bin/links/apply.rs:"UPDATE events SET @=?1 WHERE id=?2 AND project_id=?3 AND @ IS NULL"
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:INSERT INTO events(id,project_id,reveal_scene_id,@) VALUES
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:UPDATE events SET @='next' WHERE id='other';
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:"SELECT reveal_scene_id,@ FROM events ORDER BY id",
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:assert_eq!(rows[0]["@"], result.new_id);
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:assert_eq!(rows[1]["@"], "next");
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:"SELECT count(*) FROM events WHERE @ IS NOT NULL"
 src-tauri/crates/grimodex-core/src/workspace_schema.rs:.any(|column| column.name == "@"))
 src-tauri/crates/grimodex-db/src/agent_writes.rs:pub @: Option<String>,
 src-tauri/crates/grimodex-db/src/agent_writes.rs:'authorRevealSceneId', @,

@@ -1,0 +1,569 @@
+use super::*;
+
+fn count(db: &Database, sql: &str) -> anyhow::Result<i64> {
+    db.with_conn(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))
+}
+
+fn record(
+    db: &Database,
+    item: &str,
+    kind: &str,
+    original: &str,
+    receipt: &Value,
+) -> anyhow::Result<()> {
+    let payload = structure_payload(
+        item,
+        kind,
+        json!({
+            "originalId": original, "title":"メモ", "category":"lore", "name":"項目",
+            "contextMode":"hidden", "body":"{}", "tags":"[]"
+        }),
+    );
+    let mut request = serde_json::to_value(payload)?;
+    request["linkReceiptId"] = receipt["receiptId"].clone();
+    create(db, serde_json::from_value(request)?)?;
+    Ok(())
+}
+
+#[test]
+fn 読めた数と読めない数を削除の応答と復元の知らせに使う() -> anyhow::Result<()> {
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO snippets (id, project_id) VALUES ('s','default-project');
+            INSERT INTO chat_sessions (id,project_id) VALUES ('chat','default-project');
+            INSERT INTO chat_session_pinned_codex (id,session_id,snippet_id,with_children)
+            VALUES ('pin','chat','s',x'00');",
+        )?;
+        Ok(())
+    })?;
+    let payload = serde_json::from_value::<crate::snippet_writes::SnippetDeletePayload>(json!({
+        "projectId":PROJECT, "requestId":"del", "eventUid":"uid", "sessionId":"session",
+        "authorityRoute":"human-direct", "caller":"human-ui", "origin":"human",
+        "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+        "snippetId":"s", "baseVersion":0, "collectLinks":true
+    }))?;
+    let deleted = crate::snippet_writes::delete(&db, payload.clone())?;
+    assert_eq!(crate::snippet_writes::delete(&db, payload)?, deleted);
+    let receipt = &deleted["linkSnapshot"];
+    assert_eq!(receipt["count"], 0);
+    assert_eq!(receipt["unreadable"], 1);
+    assert!(record(&db, "wrong", "snippet", "other", receipt).is_err());
+    assert!(record(&db, "wrong", "scene", "s", receipt).is_err());
+    record(&db, "item", "snippet", "s", receipt)?;
+    let result = restore(&db, restore_request("item"))?;
+    assert!(result.broken_links.is_empty());
+    assert_eq!(
+        serde_json::to_value(result)?["skippedLinks"],
+        json!([{"kind":"spotlight","reason":"unreadable","count":1}])
+    );
+    Ok(())
+}
+
+#[test]
+fn 掃除の後に届いた記録は期限を過ぎた削除の応答と照合する() -> anyhow::Result<()> {
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO snippets (id, project_id) VALUES ('s',?1)",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    let payload = serde_json::from_value(json!({
+        "projectId":PROJECT, "requestId":"del", "eventUid":"uid", "sessionId":"session",
+        "authorityRoute":"human-direct", "caller":"human-ui", "origin":"human",
+        "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+        "snippetId":"s", "baseVersion":0, "collectLinks":true
+    }))?;
+    let deleted = crate::snippet_writes::delete(&db, payload)?;
+    let receipt = &deleted["linkSnapshot"];
+    db.with_conn(|conn| {
+        conn.execute_batch("UPDATE trash_link_snapshots SET created_at=datetime('now','-25 hours');
+            UPDATE idempotency_requests SET created_at=datetime('now','-25 hours') WHERE request_id='del'")?;
+        Ok(())
+    })?;
+    prune(&db, PROJECT.to_string(), 60, 100)?;
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_link_snapshots")?, 0);
+    assert!(record(&db, "wrong", "snippet", "s", &json!({"receiptId":"other"})).is_err());
+    assert!(record(&db, "wrong", "snippet", "other", receipt).is_err());
+    record(&db, "late", "snippet", "s", receipt)?;
+    assert_eq!(
+        restore(&db, restore_request("late"))?.broken_links,
+        ["linksNotSaved"]
+    );
+    Ok(())
+}
+
+#[test]
+fn 保持期間と件数を作品ごとに適用する() -> anyhow::Result<()> {
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute_batch("INSERT INTO trash_link_snapshots(receipt_id,project_id,kind,original_id,rows_json,created_at) VALUES
+        ('before','default-project','scene','s','{}',datetime('now','-1439 minutes')),
+        ('after','default-project','scene','s','{}',datetime('now','-1441 minutes'));
+        INSERT INTO trash_restored_ids(project_id,kind,original_id,new_id,created_at) VALUES
+        ('default-project','scene','s','early',datetime('now','-6 days')),
+        ('default-project','scene','s','later',datetime('now','-1 day')),
+        ('default-project','scene','s','latest',datetime('now'));")?;
+        Ok(())
+    })?;
+    prune(&db, PROJECT.to_string(), 5, 10)?;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM trash_link_snapshots WHERE receipt_id='before'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM trash_link_snapshots WHERE receipt_id='after'"
+        )?,
+        0
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_restored_ids")?, 2);
+    prune(&db, PROJECT.to_string(), 5, 1)?;
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_restored_ids")?, 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM trash_restored_ids WHERE new_id='latest'"
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn 取り消しは同じ削除の控えだけを一日以内に使う() -> anyhow::Result<()> {
+    let db = test_db();
+    let capture =
+        || db.with_conn(|c| super::super::links::capture(c, PROJECT, "snippet", "s", "journal"));
+    let undo = |receipt: &Value| {
+        db.with_conn(|c| {
+            super::super::links::undo(
+                c,
+                PROJECT,
+                "snippet",
+                "s",
+                "journal",
+                receipt["receiptId"].as_str(),
+            )
+        })
+    };
+    let age_unbound = |age: &str| {
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE trash_link_snapshots SET created_at=datetime('now',?1) WHERE item_id IS NULL",
+                [age],
+            )?;
+            Ok(())
+        })
+    };
+    let old = capture()?;
+    record(&db, "first", "snippet", "s", &old)?;
+    assert!(!undo(&old)?.expired);
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_link_snapshots")?, 1);
+    let unbound = capture()?;
+    let next = capture()?;
+    assert_ne!(old, next);
+    assert!(record(&db, "stale", "snippet", "s", &unbound).is_err());
+    assert!(undo(&unbound)?.expired);
+    assert!(undo(&old)?.expired);
+    age_unbound("-1439 minutes")?;
+    assert!(!undo(&next)?.expired);
+    assert!(undo(&next)?.expired);
+    let expired = capture()?;
+    age_unbound("-1441 minutes")?;
+    record(&db, "late", "snippet", "s", &expired)?;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM trash_link_snapshots WHERE item_id='late'"
+        )?,
+        0
+    );
+    assert!(undo(&expired)?.expired);
+    assert_eq!(
+        restore(&db, restore_request("late"))?.broken_links,
+        ["linksNotSaved"]
+    );
+    let timed_out = capture()?;
+    age_unbound("-1441 minutes")?;
+    assert!(undo(&timed_out)?.expired);
+    prune(&db, PROJECT.to_string(), 9999, 100)?;
+    assert!(undo(&old)?.expired);
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_link_snapshots")?, 1);
+    restore(&db, restore_request("first"))?;
+    assert!(!undo(&old)?.expired);
+    assert!(undo(&expired)?.expired);
+    Ok(())
+}
+
+#[test]
+fn 両端の復元で関係を新しい番号に結び列と時刻を保つ() -> anyhow::Result<()> {
+    let db = test_db();
+    let (a, b) = db.with_conn(|conn| {
+        conn.execute_batch("INSERT INTO codex_entries(id,project_id,type) VALUES ('a','default-project','lore'), ('b','default-project','lore');
+        INSERT INTO codex_relations (id,project_id,from_codex_id,to_codex_id,label,semantic_key,depth_hint) VALUES
+        ('r','default-project','b','a',' 仲  間 ','old-key',3),('copy','default-project','b','a','仲 間','old-key',3);
+        INSERT INTO codex_dismissed_relations VALUES ('a','b'),('b','a');
+        INSERT INTO codex_tags(id,project_id,name) VALUES ('t','default-project','赤');
+        INSERT INTO codex_entry_tags VALUES ('a','t');
+        INSERT INTO codex_quick_pins VALUES ('a','2025');
+        INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('scene','default-project','scene');
+        INSERT INTO scene_codex_pins VALUES ('scene','a','2025');
+        INSERT INTO events(id,project_id) VALUES ('e','default-project');
+        INSERT INTO event_participants VALUES ('e','a','参加');
+        INSERT INTO foreshadows(id,project_id,title,created_at,updated_at) VALUES ('f','default-project','伏線',0,0);
+        INSERT INTO foreshadow_codex_links VALUES ('f','a');
+        INSERT INTO codex_detail_definitions(id,project_id,type_slug,name) VALUES('d','default-project','lore','定義');
+        INSERT INTO codex_detail_values(id,entry_id,definition_id,value,version) VALUES('v','a','d','内容',2);
+        INSERT INTO chat_sessions (id,project_id,codex_anchor_id,title) VALUES ('c','default-project','a','題');
+        INSERT INTO chat_session_pinned_codex (id,session_id,codex_entry_id,with_children,pin_source) VALUES ('p','c','a',1,'chat_mention');")?;
+        let a = super::super::links::capture(conn, PROJECT, "codex-entry", "a", "j-a")?;
+        let raw: String = conn.query_row("SELECT rows_json FROM trash_link_snapshots", [], |r| r.get(0))?;
+        let rows = &serde_json::from_str::<Value>(&raw)?["rows"];
+        for (kind, table) in [
+            ("relation", "codex_relations"),
+            ("dismissed", "codex_dismissed_relations"),
+            ("tag", "codex_entry_tags"),
+            ("quickPin", "codex_quick_pins"),
+            ("scenePin", "scene_codex_pins"),
+            ("participant", "event_participants"),
+            ("foreshadow", "foreshadow_codex_links"),
+            ("detail", "codex_detail_values"),
+        ] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let columns = stmt.query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let row = rows[kind][0].as_object().expect("控え");
+            assert_eq!(columns.len(), row.len(), "{table}");
+            for column in columns {
+                assert!(row.contains_key(&column), "{table}.{column}");
+            }
+        }
+        assert_eq!(rows["spotlight"],json!([{"session_id":"c","with_children":1,"pin_source":"chat_mention"}]));
+        assert_eq!(rows["anchor"],json!([{"session_id":"c"}]));
+        conn.execute("DELETE FROM codex_entries WHERE id='a'",[])?;
+        let b = super::super::links::capture(conn,PROJECT,"codex-entry","b","j-b")?;
+        conn.execute("DELETE FROM codex_entries WHERE id='b'",[])?;
+        Ok((a,b))
+    })?;
+    record(&db, "a", "codex-entry", "a", &a)?;
+    record(&db, "b", "codex-entry", "b", &b)?;
+    let right = restore(&db, restore_request("b"))?;
+    assert!(right.broken_links.is_empty());
+    let left = restore(&db, restore_request("a"))?;
+    assert_eq!(
+        serde_json::to_value(&left)?["skippedLinks"],
+        json!([{"kind":"relation","reason":"occupied","count":1}])
+    );
+    let key = crate::codex_relation_keys::build_codex_relation_semantic_key(
+        PROJECT,
+        &right.new_id,
+        &left.new_id,
+        "custom",
+        "directed",
+        "仲 間",
+        None,
+    );
+    assert_eq!(
+        db.execute(
+            "SELECT semantic_key FROM codex_relations WHERE depth_hint=3",
+            &[],
+            "get"
+        )?[0]["semantic_key"],
+        key
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM codex_relations")?, 1);
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM codex_dismissed_relations")?,
+        2
+    );
+    for sql in [
+        "SELECT count(*) FROM codex_detail_values WHERE version=2 AND value='内容'",
+        "SELECT count(*) FROM codex_quick_pins WHERE created_at='2025'",
+        "SELECT count(*) FROM scene_codex_pins WHERE created_at='2025'",
+        "SELECT count(*) FROM scene_codex_mentions WHERE source='relation' AND role='mentioned'",
+        "SELECT count(*) FROM event_participants WHERE role='参加'",
+        "SELECT count(*) FROM foreshadow_codex_links",
+        "SELECT count(*) FROM codex_entry_tags",
+        "SELECT count(*) FROM chat_session_pinned_codex p JOIN chat_sessions c ON p.session_id=c.id
+          WHERE c.codex_anchor_id=p.codex_entry_id AND p.with_children=1 AND p.pin_source='chat_mention'",
+    ] {
+        assert_eq!(count(&db, sql)?, 1, "{sql}");
+    }
+    Ok(())
+}
+
+#[test]
+fn 復元は今の参加とタグと起点を保ち同じ作品の相手だけに結ぶ() -> anyhow::Result<()> {
+    let db = test_db();
+    let capture = db.with_conn(|c| {
+        c.execute_batch("INSERT INTO projects(id,title) VALUES('other','他');
+        INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore'),('other','default-project','lore');
+        INSERT INTO codex_tags(id,project_id,name) VALUES ('first','default-project','青'),('second','default-project','赤');
+        INSERT INTO codex_entry_tags VALUES ('x','first');
+        INSERT INTO events(id,project_id) VALUES ('e','default-project');
+        INSERT INTO event_participants VALUES('e','x','前');
+        INSERT INTO chat_sessions(id,project_id,codex_anchor_id) VALUES ('busy','default-project','x'), ('away','default-project','x'), ('deleted','default-project','x');
+        INSERT INTO chat_session_pinned_codex(id,session_id,codex_entry_id) VALUES ('p','deleted','x');")?;
+        let receipt = super::super::links::capture(c,PROJECT,"codex-entry","x","j")?;
+        c.execute_batch("DELETE FROM codex_entries WHERE id='x';
+        DELETE FROM chat_sessions WHERE id='deleted';
+        UPDATE chat_sessions SET project_id='other' WHERE id='away';
+        UPDATE chat_sessions SET codex_anchor_id='other' WHERE id='busy';
+        INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore');
+        INSERT INTO event_participants VALUES('e','x','今');
+        INSERT INTO codex_entry_tags VALUES('x','second');")?;
+        Ok(receipt)
+    })?;
+    let undo = |id: &str| {
+        db.with_conn(|c| {
+            super::super::links::undo(
+                c,
+                PROJECT,
+                "codex-entry",
+                id,
+                "j",
+                capture["receiptId"].as_str(),
+            )
+        })
+    };
+    assert!(undo("other")?.expired);
+    let result = undo("x")?;
+    assert_eq!(result.skipped.iter().map(|s| s.count).sum::<usize>(), 5);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM event_participants WHERE role='今'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM codex_entry_tags WHERE entry_id='x'"
+        )?,
+        2
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT json_array_length(tags_cache) FROM codex_entries WHERE id='x'"
+        )?,
+        2
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM chat_sessions WHERE codex_anchor_id='x' OR id='deleted'"
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM chat_sessions WHERE codex_anchor_id='other'"
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn 開示の二つの欄を別々に調べて空の欄だけに書く() -> anyhow::Result<()> {
+    let db = test_db();
+    let receipt = db.with_conn(|c| {
+        c.execute_batch("INSERT INTO tree_nodes(id,project_id,node_type) VALUES('s','default-project','scene'),('next','default-project','scene');
+            INSERT INTO events(id,project_id,reveal_scene_id,author_reveal_scene_id) VALUES
+            ('e','default-project','s','s'),('other','default-project','s','s'),('absent','default-project','s','s');")?;
+        let receipt = super::super::links::capture(c,PROJECT,"scene","s","j")?;
+        let raw: String = c.query_row("SELECT rows_json FROM trash_link_snapshots", [],|r| r.get(0))?;
+        let rows = &serde_json::from_str::<Value>(&raw)?["rows"];
+        for key in ["reveal", "authorReveal"] {
+            let fields = rows[key].as_array().expect("開示");
+            assert_eq!(fields.len(), 3);
+            for row in fields {
+                assert_eq!(row.as_object().expect("欄").len(), 1);
+                assert!(row["event_id"].is_string());
+            }
+        }
+        c.execute_batch("DELETE FROM tree_nodes WHERE id='s';
+        UPDATE events SET reveal_scene_id='next' WHERE id='e';
+        UPDATE events SET author_reveal_scene_id='next' WHERE id='other';
+        DELETE FROM events WHERE id='absent';")?;
+        Ok(receipt)
+    })?;
+    record(&db, "trash", "scene", "s", &receipt)?;
+    let result = restore(&db, restore_request("trash"))?;
+    assert_eq!(result.broken_links, ["linksNotSaved"]);
+    assert_eq!(
+        result.skipped_links.iter().map(|s| s.count).sum::<usize>(),
+        4
+    );
+    let rows = db.execute(
+        "SELECT reveal_scene_id,author_reveal_scene_id FROM events ORDER BY id",
+        &[],
+        "all",
+    )?;
+    assert_eq!(rows[0]["reveal_scene_id"], "next");
+    assert_eq!(rows[0]["author_reveal_scene_id"], result.new_id);
+    assert_eq!(rows[1]["reveal_scene_id"], result.new_id);
+    assert_eq!(rows[1]["author_reveal_scene_id"], "next");
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM events WHERE id='absent'")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn 作品が異なる参加と関係は件数だけを控える() -> anyhow::Result<()> {
+    let db = test_db();
+    let receipt = db.with_conn(|c| {
+        c.execute_batch(
+            "INSERT INTO projects(id,title) VALUES('other','他');
+             INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore'),('y','default-project','lore');
+             INSERT INTO events(id,project_id) VALUES ('e','other');
+             INSERT INTO event_participants VALUES('e','x','別作品の指定');
+             INSERT INTO codex_relations(id,project_id,from_codex_id,to_codex_id,label)
+             VALUES ('edge','other','x','y','別作品の指定');",
+        )?;
+        let receipt = super::super::links::capture(c, PROJECT, "codex-entry", "x", "j")?;
+        let raw:String = c.query_row("SELECT rows_json FROM trash_link_snapshots", [], |r|r.get(0))?;
+        assert!(!raw.contains("別作品の指定"));
+        c.execute("DELETE FROM codex_entries WHERE id='x'", [])?;
+        Ok(receipt)
+    })?;
+    record(&db, "trash", "codex-entry", "x", &receipt)?;
+    let result = restore(&db, restore_request("trash"))?;
+    assert_eq!(result.skipped_links.len(), 2);
+    assert!(result
+        .skipped_links
+        .iter()
+        .all(|row| row.reason == "mismatch" && row.count == 1));
+    Ok(())
+}
+
+#[test]
+fn 作者の指定は控えた形のままの開示先だけに書く() -> anyhow::Result<()> {
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events(id, project_id) VALUES ('e',?1)",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    for (item, raw) in [
+        ("binary", ""),
+        ("invalid", "{"),
+        (
+            "extra",
+            r#"{"rows":{"authorReveal":[{"event_id":"e","confirmed":true}]},"unreadable":{}}"#,
+        ),
+    ] {
+        let receipt = db.with_conn(|conn| {
+            let receipt = super::super::links::capture(conn, PROJECT, "scene", "s", item)?;
+            conn.execute(
+                "UPDATE trash_link_snapshots SET rows_json=CASE WHEN ?1='' THEN x'FF' ELSE ?1 END WHERE journal_id=?2",
+                [raw, item],
+            )?;
+            Ok(receipt)
+        })?;
+        record(&db, item, "scene", "s", &receipt)?;
+        let result = restore(&db, restore_request(item))?;
+        assert_eq!(result.skipped_links[0].reason, "unreadable");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM events WHERE author_reveal_scene_id IS NOT NULL"
+            )?,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn 書き込みが完了するまで記録と控えを一緒に保つ() -> anyhow::Result<()> {
+    let db = test_db();
+    let receipt = db.with_conn(|c| {
+        c.execute_batch("INSERT INTO snippets (id,project_id) VALUES ('s','default-project');
+            INSERT INTO codex_tags(id,project_id,name) VALUES ('t','default-project','赤');
+            INSERT INTO snippet_entry_tags VALUES ('s','t');")?;
+        let receipt = super::super::links::capture(c,PROJECT,"snippet","s","j")?;
+        let raw:String = c.query_row("SELECT rows_json FROM trash_link_snapshots",[],|r|r.get(0))?;
+        let mut stmt = c.prepare("PRAGMA table_info(snippet_entry_tags)")?;
+        let cols = stmt.query_map([],|r|r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = serde_json::from_str::<Value>(&raw)?;
+        for col in cols {assert!(rows["rows"]["tag"][0].get(col).is_some());}
+        c.execute_batch("DELETE FROM snippets WHERE id='s';
+        CREATE TRIGGER reject_tag BEFORE INSERT ON snippet_entry_tags BEGIN SELECT RAISE(ABORT,'reject'); END;")?;
+        Ok(receipt)
+    })?;
+    record(&db, "trash", "snippet", "s", &receipt)?;
+    assert!(restore(&db, restore_request("trash")).is_err());
+    for (table, n) in [
+        ("snippets", 0),
+        ("trash_link_snapshots", 1),
+        ("trash_items", 1),
+        ("trash_restored_ids", 0),
+    ] {
+        assert_eq!(
+            count(&db, &format!("SELECT count(*) FROM {table}"))?,
+            n,
+            "{table}"
+        );
+    }
+    delete(&db, "trash".to_string())?;
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_link_snapshots")?, 0);
+    Ok(())
+}
+
+#[test]
+fn 空の控えを記録に結び復元に使った受け取りを記す() -> anyhow::Result<()> {
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO trash_link_snapshots
+             (receipt_id,project_id,kind,original_id,journal_id,rows_json,created_at)
+             VALUES ('receipt',?1,'snippet','old','journal','{\"rows\":{},\"unreadable\":{}}',datetime('now'))",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    let mut request = serde_json::to_value(structure_payload(
+        "trash",
+        "snippet",
+        json!({"title":"メモ", "originalId":"old", "tags":"[]"}),
+    ))?;
+    request["linkReceiptId"] = json!("receipt");
+    create(&db, serde_json::from_value(request.clone())?)?;
+    create(&db, serde_json::from_value(request.clone())?)?;
+    request["id"] = json!("another");
+    assert!(create(&db, serde_json::from_value(request)?).is_err());
+    let result = restore(&db, restore_request("trash"))?;
+    assert!(result.broken_links.is_empty());
+    assert_eq!(restore(&db, restore_request("trash"))?, result);
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM trash_link_snapshots", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT new_id FROM trash_restored_ids WHERE receipt_id='receipt'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            result.new_id
+        );
+        Ok(())
+    })
+}

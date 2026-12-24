@@ -51,6 +51,9 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "session_work_plans",
   "session_work_tasks",
   "session_work_task_links",
+  "trash_link_snapshots",
+  "trash_restored_ids",
+  "trash_pending_links",
 ];
 
 export const NATIVE_READ_OPEN_TABLES: readonly string[] = [

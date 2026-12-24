@@ -1,6 +1,8 @@
 import type {
   CodexDeleteResult,
   DeletedCodexPhase,
+  CodexRestoreResult,
+  LinkSnapshot,
 } from "@/../electron/shared/ipcContract";
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
@@ -77,12 +79,12 @@ function nativeNullable(value: string | null | undefined): string | undefined {
 export type CodexEntry = typeof codexEntries.$inferSelect;
 export type NewCodexEntry = typeof codexEntries.$inferInsert;
 export type CodexEntryWriteResult = CodexEntry & {
-  __writeReceipt: CanonicalWriteReceipt;
+  __writeReceipt: CanonicalWriteReceipt & CodexRestoreResult;
 };
 
 function attachWriteReceipt(
   entry: CodexEntry,
-  receipt: CanonicalWriteReceipt,
+  receipt: CanonicalWriteReceipt & CodexRestoreResult,
 ): CodexEntryWriteResult {
   // The receipt is control-plane metadata, not a persisted Codex field. Keep
   // it directly accessible to history wiring without allowing object spreads,
@@ -96,7 +98,8 @@ function attachWriteReceipt(
   return entry as CodexEntryWriteResult;
 }
 
-interface NativeCodexWriteResult extends CanonicalWriteReceipt {
+interface NativeCodexWriteResult
+  extends CanonicalWriteReceipt, CodexRestoreResult {
   entityId: string;
   version: number;
   undoJournalId: string;
@@ -326,6 +329,7 @@ export async function createCodexEntry(
   opts?: {
     suppressImeExport?: boolean;
     writeContext?: CanonicalWriteContext;
+    linkReceiptId?: string;
     /** Only the scan import passes this (see `runScanStagingMutation`). */
     scanStagingImport?: boolean;
   },
@@ -335,6 +339,7 @@ export async function createCodexEntry(
     const result = await invoke<NativeCodexWriteResult>("codex_create", {
       payload: {
         ...writeContext,
+        ...(opts?.linkReceiptId ? { linkReceiptId: opts.linkReceiptId } : {}),
         canonicalPayload: {
           type: data.type,
           name: data.name,
@@ -370,6 +375,9 @@ export async function createCodexEntry(
     scheduleCodexIndex(created.id);
     if (!opts?.suppressImeExport) scheduleImeExportRefresh(data.projectId);
     return attachWriteReceipt(created, {
+      ...(result.brokenLinks ? { brokenLinks: result.brokenLinks } : {}),
+      ...(result.skippedLinks ? { skippedLinks: result.skippedLinks } : {}),
+      ...(result.linksExpired ? { linksExpired: true } : {}),
       changeEventUid: result.changeEventUid,
       maintenanceTransactionId: result.maintenanceTransactionId,
       undoJournalId: result.undoJournalId,
@@ -741,9 +749,14 @@ function runCodexEntryWrite(
 export async function deleteCodexEntry(
   projectId: string,
   id: string,
-  opts?: { writeContext?: CanonicalWriteContext; baseVersion?: number },
+  opts?: {
+    writeContext?: CanonicalWriteContext;
+    baseVersion?: number;
+    collectLinks?: boolean;
+  },
 ): Promise<
   | (CanonicalWriteReceipt & {
+      linkSnapshot?: LinkSnapshot;
       deletedEntry?: CodexEntry;
       deletedPhases?: DeletedCodexPhase[] | "unreadable";
       deletedStickies?: CodexDeleteResult["deletedStickies"];
@@ -765,6 +778,7 @@ export async function deleteCodexEntry(
       const result = await invoke<CodexDeleteResult>("codex_delete", {
         payload: {
           ...writeContext,
+          ...(opts?.collectLinks ? { collectLinks: true } : {}),
           canonicalPayload: {
             name: existing?.name ?? null,
             type: existing?.type ?? null,
@@ -791,6 +805,7 @@ export async function deleteCodexEntry(
           )
             ? phases
             : ("unreadable" as const),
+        linkSnapshot: result.linkSnapshot,
         deletedStickies: result.deletedStickies,
         deletedStickiesUnreadable: result.deletedStickiesUnreadable,
         ...(existing?.version === baseVersion

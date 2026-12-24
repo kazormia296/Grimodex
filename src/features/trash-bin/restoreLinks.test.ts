@@ -1,0 +1,152 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { useSceneCodexPinsStore } from "@/features/codex/sceneCodexPinsStore";
+import { useChronicleStore } from "@/features/chronicle/chronicleStore";
+import { useForeshadowStore } from "@/features/foreshadow/foreshadowStore";
+import { useChatHistoryStore } from "@/features/chat/chatHistoryStore";
+import { useChatStore } from "@/features/chat/chatStore";
+import * as chatApi from "@/features/chat/chatApi";
+import { pickupAndDispatch } from "./pickupHandlers";
+import { afterLinkRestore } from "./restoreLinks";
+import { restoreStructuralTrashItem } from "./api";
+import type { TrashItemData } from "./types";
+
+vi.mock("./api", () => ({ restoreStructuralTrashItem: vi.fn() }));
+vi.mock("sonner", () => ({
+  toast: { warning: vi.fn(), error: vi.fn(), success: vi.fn() },
+}));
+
+function restore() {
+  return pickupAndDispatch(
+    { projectId: "p", subKind: "codex-entry" } as TrashItemData,
+    {
+      id: "codex",
+      kind: "codex-panel",
+      rect: () => null,
+      accepts: () => true,
+      onDrop: async () => {},
+    },
+    { x: 0, y: 0 },
+  );
+}
+
+describe("ゴミ箱の復元結果", () => {
+  beforeEach(async () => {
+    await i18next.changeLanguage("ja");
+    useProjectStore.setState({ currentProjectId: "p" });
+    useChatStore.setState({
+      activeProjectId: "p",
+      activeSessionId: "chat",
+      chatScope: "project",
+      pinsVersion: 3,
+    });
+    vi.spyOn(chatApi, "listSessions").mockResolvedValue([]);
+    vi.spyOn(useCodexStore.getState(), "loadEntries").mockResolvedValue();
+    vi.spyOn(
+      useSceneCodexPinsStore.getState(),
+      "loadAllForProject",
+    ).mockResolvedValue();
+    vi.spyOn(useTreeStore.getState(), "loadPinnedCodexIds").mockResolvedValue();
+    vi.spyOn(useChronicleStore.getState(), "bumpRevision").mockImplementation(
+      () => {},
+    );
+    vi.spyOn(useForeshadowStore.getState(), "load").mockResolvedValue();
+    vi.spyOn(
+      useChatHistoryStore.getState(),
+      "loadSessions",
+    ).mockResolvedValue();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  it("記録にある紐づけが空なら警告せず、一覧と開いている会話の範囲を更新する", async () => {
+    vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+      newId: "entry",
+      brokenLinks: [],
+      skippedLinks: [],
+    });
+    await restore();
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(
+      useSceneCodexPinsStore.getState().loadAllForProject,
+    ).toHaveBeenCalledWith("p");
+    expect(useTreeStore.getState().loadPinnedCodexIds).toHaveBeenCalledOnce();
+    expect(useForeshadowStore.getState().load).toHaveBeenCalledOnce();
+    expect(useChronicleStore.getState().bumpRevision).toHaveBeenCalledOnce();
+    expect(useChatHistoryStore.getState().loadSessions).toHaveBeenCalledWith(
+      "p",
+    );
+    expect(chatApi.listSessions).toHaveBeenCalledWith(
+      "p",
+      null,
+      undefined,
+      undefined,
+    );
+    expect(useChatStore.getState()).toMatchObject({
+      activeSessionId: null,
+      pinsVersion: 4,
+    });
+  });
+
+  it("種類ごとの件数を理由でまとめ、一覧を更新する", async () => {
+    vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+      newId: "entry",
+      brokenLinks: [],
+      skippedLinks: [
+        { kind: "spotlight", count: 1, reason: "missing" },
+        { kind: "anchor", count: 2, reason: "missing" },
+        { kind: "spotlight", count: 1, reason: "missing" },
+        { kind: "authorReveal", count: 1, reason: "occupied" },
+      ],
+    });
+    await restore();
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining(
+        "Spotlight 2 件、会話の起点 2 件は、相手が削除されていたため戻していません",
+      ),
+    );
+    expect(toast.warning).toHaveBeenCalledWith(
+      expect.stringContaining("作者の開示場面 1 件"),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(useChronicleStore.getState().bumpRevision).toHaveBeenCalledOnce();
+  });
+
+  it("英語で開示の欄ごとに件数を知らせる", async () => {
+    await i18next.changeLanguage("en");
+    await afterLinkRestore("p", {
+      skippedLinks: [
+        { kind: "reveal", reason: "unreadable", count: 1 },
+        { kind: "authorReveal", reason: "unreadable", count: 2 },
+      ],
+    });
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      "Not restored because the saved links could not be read: Reveal scenes: 1, Author disclosure scenes: 2.",
+    );
+  });
+
+  it("以前の記録について一度だけ知らせる", async () => {
+    vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+      newId: "entry",
+      brokenLinks: ["linksNotSaved"],
+    });
+    await restore();
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      "この記録は紐づけを保存していないため、紐づけは戻りません",
+    );
+  });
+
+  it("取り消しの時に保存期限を知らせる", async () => {
+    await afterLinkRestore("p", { linksExpired: true });
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      "紐づけの保存期限を過ぎていたため戻せません",
+    );
+  });
+});

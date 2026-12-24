@@ -80,6 +80,8 @@ export interface DeleteTreeSubtreePorts {
   /** Whether the Redo stack holds steps after this one. */
   hasLaterRedoSteps(command: HistoryCommand): boolean;
   closeTabs(id: string): void;
+  afterRestore?(): Promise<void>;
+  hasLinkSnapshot?(nodeId: string): boolean;
   captureTrash(input: TrashCapture): void;
   /**
    * Cancel a delayed Trash capture. Returns true when the capture was still
@@ -363,15 +365,15 @@ async function deleteTreeSubtreeWithAuthority(
       const navigationAuthority = ports.tryAcquireNavigationAuthority();
       if (!navigationAuthority) return;
       try {
-        // The delayed Trash captures are cancelled up front, so a scene this
-        // Undo restores is not also written to the Trash. A scene whose
-        // capture was cancelled is in neither the Trash nor the database
-        // until it is restored (it stays so through a Redo, which does not
-        // capture again): if an Undo stops half way, those that were not
-        // restored are given back (below) instead of being lost.
-        for (const [nodeId, tempId] of trashTempIds) {
-          if (outOfTrash.has(nodeId)) continue;
-          if (ports.cancelTrash(tempId) === true) outOfTrash.add(nodeId);
+        // 受け取り ID は一つの記録にだけ結べるため、復元の確定まで元の保留を使う。
+        function cancelCapture(nodeId: string) {
+          const tempId = trashTempIds.get(nodeId);
+          if (tempId && !outOfTrash.has(nodeId) && ports.cancelTrash(tempId)) {
+            outOfTrash.add(nodeId);
+          }
+        }
+        for (const nodeId of trashTempIds.keys()) {
+          if (!ports.hasLinkSnapshot?.(nodeId)) cancelCapture(nodeId);
         }
         try {
           for (const node of parentsFirst(undoNodes)) {
@@ -384,6 +386,7 @@ async function deleteTreeSubtreeWithAuthority(
               : await ports.restorePersisted(node, content);
             if (fields) restoredFields.set(node.id, fields);
             restoredIds.add(node.id);
+            if (ports.hasLinkSnapshot?.(node.id)) cancelCapture(node.id);
           }
         } catch (error) {
           // The database holds the nodes restored so far: show them, and put
@@ -403,6 +406,7 @@ async function deleteTreeSubtreeWithAuthority(
         reflectRestored(true);
       } finally {
         navigationAuthority.release();
+        await ports.afterRestore?.();
       }
     },
     async redo() {

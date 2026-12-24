@@ -100,6 +100,8 @@ pub struct SnippetUpdatePayload {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnippetDeletePayload {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collect_links: bool,
     pub request_id: String,
     pub session_id: String,
     pub event_uid: String,
@@ -757,6 +759,17 @@ pub fn delete(db: &Database, payload: SnippetDeletePayload) -> anyhow::Result<Va
                 payload.base_version,
                 stored_version
             );
+            let links = (payload.collect_links && payload.authority_route == "human-direct")
+                .then(|| {
+                    crate::trash_bin::links::capture(
+                        conn,
+                        &payload.project_id,
+                        "snippet",
+                        &payload.snippet_id,
+                        &payload.request_id,
+                    )
+                })
+                .transpose()?;
             // 利用回数は版を進めずに変わるため、削除した行から読む。
             let usage_count = conn
                 .query_row(
@@ -814,6 +827,9 @@ pub fn delete(db: &Database, payload: SnippetDeletePayload) -> anyhow::Result<Va
                 undo_journal_id: payload.request_id.clone(),
                 maintenance_transaction_id,
             })?;
+            if let Some(links) = links {
+                response["linkSnapshot"] = links;
+            }
             response["usageCount"] = json!(usage_count);
             response["sourceChatMessageId"] = before["sourceChatMessageId"].clone();
             insert_idempotent_response(conn, &request, &payload.project_id, &response)?;

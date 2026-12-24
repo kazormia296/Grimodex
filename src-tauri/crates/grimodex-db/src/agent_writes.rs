@@ -175,6 +175,15 @@ pub struct AgentCodexDeletePayload {
     pub base_version: i64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RendererDeleteWire<T> {
+    #[serde(flatten)]
+    pub payload: T,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collect_links: bool,
+}
+
 /// Renderer-only identity carried alongside the long-lived Agent Codex DTOs.
 ///
 /// The domain payload structs stay source-compatible with standalone MCP
@@ -1738,27 +1747,20 @@ fn renderer_codex_request_hash<T: Serialize>(
 fn attach_maintenance_transaction_id(
     conn: &rusqlite::Connection,
     project_id: &str,
-    result: &AgentWriteResult,
+    mut value: Value,
 ) -> anyhow::Result<Value> {
+    let event_uid = value["changeEventUid"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Agent write receipt must include a change event"))?;
     let transaction_id = crate::narrative_extraction::change_feed::transaction_id_for_source_event(
-        conn,
-        project_id,
-        &result.change_event_uid,
+        conn, project_id, event_uid,
     )?
     .ok_or_else(|| {
         anyhow::anyhow!(
-            "Narrative Change Feed transaction missing for canonical event '{}'",
-            result.change_event_uid
+            "Narrative Change Feed transaction missing for canonical event '{event_uid}'"
         )
     })?;
-    let mut value = serde_json::to_value(result)?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Agent write receipt must serialize as an object"))?;
-    object.insert(
-        "maintenanceTransactionId".to_string(),
-        Value::String(transaction_id),
-    );
+    value["maintenanceTransactionId"] = Value::String(transaction_id);
     Ok(value)
 }
 
@@ -2972,14 +2974,30 @@ fn codex_delete_journal_snapshot(entry: Value, cascade: CodexDeleteCascadeSnapsh
     })
 }
 
+fn normalize_phase_visibility(phases: &mut [Value]) -> anyhow::Result<bool> {
+    let mut hidden = false;
+    for phase in phases {
+        anyhow::ensure!(phase.is_object(), "Invalid Codex phase snapshot");
+        let mode = phase.get("contextModeOverride");
+        if !matches!(mode, Some(Value::Null)) && crate::trash_bin::phases::context_mode(mode).is_none() {
+            phase["contextModeOverride"] = json!("hidden");
+            hidden = true;
+        }
+    }
+    Ok(hidden)
+}
+
 fn restore_deleted_codex_entry_from_snapshot(
     conn: &rusqlite::Connection,
     project_id: &str,
     entry_id: &str,
     journal_snapshot: &Value,
+    cascade: &mut CodexDeleteCascadeSnapshot,
     base_version: i64,
     replay_version: i64,
-) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
+) -> anyhow::Result<(Vec<NarrativeChangeEventInput>, Vec<&'static str>)> {
+    use crate::trash_bin::phases::context_mode;
+
     let entry = journal_snapshot
         .get("entry")
         .ok_or_else(|| anyhow::anyhow!("Codex delete journal snapshot has no entry"))?;
@@ -2988,12 +3006,15 @@ fn restore_deleted_codex_entry_from_snapshot(
             && entry.get("projectId").and_then(Value::as_str) == Some(project_id),
         "Codex delete journal snapshot escaped its project"
     );
-    let cascade: CodexDeleteCascadeSnapshot = serde_json::from_value(
-        journal_snapshot
-            .get("cascade")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Codex delete journal snapshot has no cascade"))?,
-    )?;
+    let mut notices = Vec::new();
+    let phase_hidden = normalize_phase_visibility(&mut cascade.phases)?;
+    let visibility = context_mode(entry.get("contextMode")).filter(|_| !phase_hidden);
+    if visibility.is_none() {
+        notices.push("entryHidden");
+    }
+    if phase_hidden {
+        notices.push("phaseHidden");
+    }
     let existing: i64 = conn.query_row(
         "SELECT COUNT(*) FROM codex_entries WHERE id = ?1",
         rusqlite::params![entry_id],
@@ -3028,10 +3049,7 @@ fn restore_deleted_codex_entry_from_snapshot(
             entry.get("parentId").and_then(Value::as_str),
             entry.get("icon").and_then(Value::as_str),
             entry.get("tagsCache").and_then(Value::as_str),
-            entry
-                .get("contextMode")
-                .and_then(Value::as_str)
-                .unwrap_or("hidden"),
+            visibility.unwrap_or("hidden"),
             entry
                 .get("childrenBudget")
                 .and_then(Value::as_str)
@@ -3068,19 +3086,23 @@ fn restore_deleted_codex_entry_from_snapshot(
             "Codex child '{child_id}' changed before restore"
         );
     }
-    for relation in &cascade.relations {
+    // 台帳には、この取引で書いた行だけを渡す。
+    for relation in std::mem::take(&mut cascade.relations) {
         anyhow::ensure!(
             relation.get("projectId").and_then(Value::as_str) == Some(project_id),
             "Codex relation restore snapshot escaped its project"
         );
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO codex_relations
              (id, project_id, from_codex_id, to_codex_id, relation_type, label,
               directionality, inverse_label, semantic_key, depth_hint,
               source_map_edge_id, version, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                     coalesce(?13, datetime('now')),
-                     coalesce(?14, datetime('now')))",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    coalesce(?13, datetime('now')), coalesce(?14, datetime('now'))
+              WHERE (?3 = ?15 OR ?4 = ?15)
+                AND EXISTS(SELECT 1 FROM codex_entries WHERE id = ?3 AND project_id = ?2)
+                AND EXISTS(SELECT 1 FROM codex_entries WHERE id = ?4 AND project_id = ?2)
+             ON CONFLICT DO NOTHING",
             rusqlite::params![
                 relation.get("id").and_then(Value::as_str),
                 project_id,
@@ -3105,8 +3127,12 @@ fn restore_deleted_codex_entry_from_snapshot(
                 relation.get("version").and_then(Value::as_i64).unwrap_or(1),
                 relation.get("createdAt").and_then(Value::as_str),
                 relation.get("updatedAt").and_then(Value::as_str),
+                entry_id,
             ],
         )?;
+        if inserted == 1 {
+            cascade.relations.push(relation);
+        }
     }
     for phase in &cascade.phases {
         conn.execute(
@@ -3130,13 +3156,15 @@ fn restore_deleted_codex_entry_from_snapshot(
     grimodex_core::snapshots::restore_deleted_codex_spans(
         conn, entry_id, entry, base_version, latest_codex_restore_sequence(conn, project_id)?,
     )?;
-    for detail in &cascade.details {
-        conn.execute(
+    for detail in std::mem::take(&mut cascade.details) {
+        let inserted = conn.execute(
             "INSERT INTO codex_detail_values
              (id, entry_id, definition_id, value, version, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5,
-                     coalesce(?6, datetime('now')),
-                     coalesce(?7, datetime('now')))",
+             SELECT ?1, ?2, ?3, ?4, ?5, coalesce(?6, datetime('now')), coalesce(?7, datetime('now'))
+               FROM codex_detail_definitions d JOIN codex_entries e
+                 ON e.project_id = d.project_id AND e.type = d.type_slug
+              WHERE e.id = ?2 AND d.id = ?3
+             ON CONFLICT DO NOTHING",
             rusqlite::params![
                 detail.get("id").and_then(Value::as_str),
                 entry_id,
@@ -3147,6 +3175,9 @@ fn restore_deleted_codex_entry_from_snapshot(
                 detail.get("updatedAt").and_then(Value::as_str),
             ],
         )?;
+        if inserted == 1 {
+            cascade.details.push(detail);
+        }
     }
     for tag in &cascade.tags {
         anyhow::ensure!(
@@ -3158,7 +3189,8 @@ fn restore_deleted_codex_entry_from_snapshot(
             .ok_or_else(|| anyhow::anyhow!("Codex tag restore snapshot has no tag id"))?;
         conn.execute(
             "INSERT INTO codex_entry_tags (entry_id, tag_id)
-             SELECT ?1, id FROM codex_tags WHERE id = ?2 AND project_id = ?3",
+             SELECT ?1, id FROM codex_tags WHERE id = ?2 AND project_id = ?3
+             ON CONFLICT DO NOTHING",
             rusqlite::params![entry_id, tag_id, project_id],
         )?;
     }
@@ -3173,10 +3205,10 @@ fn restore_deleted_codex_entry_from_snapshot(
     } else {
         Vec::new()
     };
-    Ok(scope_events)
+    Ok((scope_events, notices))
 }
 
-fn restored_cascade_event(
+pub(crate) fn restored_cascade_event(
     object_key: Value,
     after: &Value,
     change_kind: &str,
@@ -3297,18 +3329,23 @@ fn codex_delete_cascade_restore_feed_events(
     Ok(events)
 }
 
-fn collect_json_rows<P: rusqlite::Params>(
+fn collect_cascade_rows(
     conn: &rusqlite::Connection,
     sql: &str,
-    params: P,
+    params: impl rusqlite::Params,
+    count_unreadable_in_trash: bool,
 ) -> anyhow::Result<Vec<Value>> {
     let mut statement = conn.prepare(sql)?;
-    let rows = statement.query_map(params, |row| row.get::<_, String>(0))?;
-    rows.map(|row| {
-        let raw = row?;
-        serde_json::from_str(&raw).map_err(Into::into)
-    })
-    .collect()
+    let mut rows = statement.query(params)?;
+    let mut snapshot = Vec::new();
+    while let Some(row) = rows.next()? {
+        match crate::trash_bin::links::read_row(row) {
+            Some(value) => snapshot.push(value),
+            None if count_unreadable_in_trash => continue,
+            None => anyhow::bail!("Invalid Codex cascade snapshot row"),
+        }
+    }
+    Ok(snapshot)
 }
 
 fn collect_codex_delete_cascade_snapshot(
@@ -3316,68 +3353,55 @@ fn collect_codex_delete_cascade_snapshot(
     project_id: &str,
     entry_id: &str,
 ) -> anyhow::Result<CodexDeleteCascadeSnapshot> {
-    let relations = collect_json_rows(
+    collect_codex_cascade_in_tx(conn, project_id, entry_id, false)
+}
+
+fn collect_codex_cascade_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entry_id: &str,
+    count_unreadable_in_trash: bool,
+) -> anyhow::Result<CodexDeleteCascadeSnapshot> {
+    let relations = collect_cascade_rows(
         conn,
-        "SELECT json_object(
-             'id', relation.id,
-             'projectId', relation.project_id,
-             'fromCodexId', relation.from_codex_id,
-             'toCodexId', relation.to_codex_id,
-             'relationType', relation.relation_type,
-             'label', relation.label,
-             'directionality', relation.directionality,
-             'inverseLabel', relation.inverse_label,
-             'semanticKey', relation.semantic_key,
-             'depthHint', relation.depth_hint,
-             'sourceMapEdgeId', relation.source_map_edge_id,
-             'version', relation.version,
-             'createdAt', relation.created_at,
-             'updatedAt', relation.updated_at
-           )
-           FROM codex_relations relation
-          WHERE relation.project_id = ?1
-            AND (relation.from_codex_id = ?2 OR relation.to_codex_id = ?2)
-          ORDER BY relation.id",
+        "SELECT id, project_id AS projectId, from_codex_id AS fromCodexId,
+                to_codex_id AS toCodexId, relation_type AS relationType, label,
+                directionality, inverse_label AS inverseLabel, semantic_key AS semanticKey,
+                depth_hint AS depthHint, source_map_edge_id AS sourceMapEdgeId,
+                version, created_at AS createdAt, updated_at AS updatedAt
+           FROM codex_relations
+          WHERE project_id = ?1 AND (from_codex_id = ?2 OR to_codex_id = ?2)
+          ORDER BY id",
         rusqlite::params![project_id, entry_id],
+        count_unreadable_in_trash,
     )?;
-    let phases = collect_json_rows(
+    let phases = collect_cascade_rows(
         conn,
-        "SELECT json_object(
-             'id', phase.id,
-             'entryId', phase.entry_id,
-             'anchorNodeId', phase.anchor_node_id,
-             'label', phase.label,
-             'summaryOverride', phase.summary_override,
-             'contentOverride', phase.content_override,
-             'contextModeOverride', phase.context_mode_override,
-             'version', phase.version
-           )
+        "SELECT phase.id, phase.entry_id AS entryId, phase.anchor_node_id AS anchorNodeId,
+                phase.label, phase.summary_override AS summaryOverride,
+                phase.content_override AS contentOverride,
+                phase.context_mode_override AS contextModeOverride, phase.version
            FROM codex_entry_phases phase
            JOIN codex_entries entry ON entry.id = phase.entry_id
           WHERE entry.project_id = ?1 AND phase.entry_id = ?2
           ORDER BY phase.id",
         rusqlite::params![project_id, entry_id],
+        false,
     )?;
-    let details = collect_json_rows(
+    let details = collect_cascade_rows(
         conn,
-        "SELECT json_object(
-             'id', value.id,
-             'entryId', value.entry_id,
-             'definitionId', value.definition_id,
-             'value', value.value,
-             'version', value.version,
-             'createdAt', value.created_at,
-             'updatedAt', value.updated_at
-           )
+        "SELECT value.id, value.entry_id AS entryId, value.definition_id AS definitionId,
+                value.value, value.version, value.created_at AS createdAt, value.updated_at AS updatedAt
            FROM codex_detail_values value
            JOIN codex_entries entry ON entry.id = value.entry_id
           WHERE entry.project_id = ?1 AND value.entry_id = ?2
           ORDER BY value.id",
         rusqlite::params![project_id, entry_id],
+        count_unreadable_in_trash,
     )?;
-    let tags = collect_json_rows(
+    let tags = collect_cascade_rows(
         conn,
-        "SELECT json_object('entryId', association.entry_id, 'tagId', association.tag_id)
+        "SELECT association.entry_id AS entryId, association.tag_id AS tagId
            FROM codex_entry_tags association
            JOIN codex_entries entry ON entry.id = association.entry_id
            JOIN codex_tags tag ON tag.id = association.tag_id
@@ -3385,6 +3409,7 @@ fn collect_codex_delete_cascade_snapshot(
             AND association.entry_id = ?2
           ORDER BY association.tag_id",
         rusqlite::params![project_id, entry_id],
+        count_unreadable_in_trash,
     )?;
     let mut child_ids = conn.prepare(
         "SELECT id FROM codex_entries
@@ -3538,9 +3563,13 @@ fn collect_cascading_codex_relation_ids(
         "SELECT id FROM codex_relations WHERE project_id = ?1
            AND (from_codex_id = ?2 OR to_codex_id = ?2)",
     )?;
-    let ids = stmt
-        .query_map(rusqlite::params![project_id, entry_id], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut rows = stmt.query([project_id, entry_id])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Ok(id) = row.get_ref(0)?.as_str() {
+            ids.push(id.to_owned());
+        }
+    }
     Ok(ids)
 }
 
@@ -3573,6 +3602,7 @@ pub(crate) fn delete_codex_entry_cascade(
         &grimodex_core::undo_journal::UndoJournalRow,
         &str,
         &CodexDeleteCascadeSnapshot,
+        bool,
     )>,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
     crate::structure_health::require_transaction(conn)?;
@@ -3597,9 +3627,18 @@ pub(crate) fn delete_codex_entry_cascade(
     } else {
         std::collections::BTreeSet::new()
     };
-    if let (Some((row, direction, current)), Some(version)) = (history, expected_version) {
+    if let (Some((row, direction, current, links_saved)), Some(version)) =
+        (history, expected_version)
+    {
         checked_codex_source(conn, row, direction == "undo")?;
-        ensure_codex_history_content_preserved_in_tx(conn, row, direction, version, Some(current))?;
+        ensure_codex_history_content_preserved_in_tx(
+            conn,
+            row,
+            direction,
+            version,
+            Some(current),
+            links_saved,
+        )?;
     }
     let references = crate::reference_cascade_feed::collect_for_codex(conn, project_id, entry_id)?;
     let relation_ids = collect_cascading_codex_relation_ids(conn, project_id, entry_id)?;
@@ -3694,6 +3733,7 @@ fn ensure_codex_history_content_preserved_in_tx(
     direction: &str,
     expected_version: i64,
     current: Option<&CodexDeleteCascadeSnapshot>,
+    links_saved: bool,
 ) -> anyhow::Result<()> {
     let undo_create = match (row.entity_kind.as_str(), row.op_kind.as_str(), direction) {
         ("codex_entry", "create", "undo") => true,
@@ -3710,8 +3750,7 @@ fn ensure_codex_history_content_preserved_in_tx(
         return Ok(()); // Let the original DELETE report its version conflict.
     }
     let entry_id = &row.entity_id;
-    // Delete Undo does not restore these links or phase detail overrides.
-    // The renderer recaptures stickies immediately before Delete Redo.
+    // やり直しでは同じ取引で控えた紐づけだけを許可する。
     let has_unrestored_content: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM codex_phase_detail_overrides
                          JOIN codex_entry_phases phase ON phase.id = phase_id
@@ -3720,16 +3759,17 @@ fn ensure_codex_history_content_preserved_in_tx(
                                WHERE codex_entry_id = ?1 OR phase_id IN
                                  (SELECT id FROM codex_entry_phases WHERE entry_id = ?1)))
              OR EXISTS(SELECT 1 FROM tree_nodes WHERE location_id = ?1)
-             OR EXISTS(SELECT 1 FROM scene_codex_pins WHERE entry_id = ?1)
-             OR EXISTS(SELECT 1 FROM codex_quick_pins WHERE entry_id = ?1)
              OR EXISTS(SELECT 1 FROM map_node_positions WHERE codex_entry_id = ?1)
-             OR EXISTS(SELECT 1 FROM foreshadow_codex_links WHERE codex_entry_id = ?1)
              OR EXISTS(SELECT 1 FROM events WHERE primary_codex_id = ?1 OR location_codex_id = ?1)
-             OR EXISTS(SELECT 1 FROM event_participants WHERE codex_entry_id = ?1)
-             OR EXISTS(SELECT 1 FROM chat_session_pinned_codex
-                        WHERE codex_entry_id = ?1 AND pin_source = 'manual')
-             OR EXISTS(SELECT 1 FROM chat_sessions WHERE codex_anchor_id = ?1)",
-        rusqlite::params![entry_id, undo_create],
+             OR (NOT ?3 AND (
+                 EXISTS(SELECT 1 FROM scene_codex_pins WHERE entry_id = ?1)
+                 OR EXISTS(SELECT 1 FROM codex_quick_pins WHERE entry_id = ?1)
+                 OR EXISTS(SELECT 1 FROM foreshadow_codex_links WHERE codex_entry_id = ?1)
+                 OR EXISTS(SELECT 1 FROM event_participants WHERE codex_entry_id = ?1)
+                 OR EXISTS(SELECT 1 FROM chat_session_pinned_codex
+                            WHERE codex_entry_id = ?1 AND pin_source = 'manual')
+                 OR EXISTS(SELECT 1 FROM chat_sessions WHERE codex_anchor_id = ?1)))",
+        rusqlite::params![entry_id, undo_create, links_saved && !undo_create],
         |result| result.get(0),
     )?;
     let added = if has_unrestored_content {
@@ -3791,10 +3831,23 @@ fn ensure_codex_history_content_preserved_in_tx(
                 })
         } else {
             let before: Value = serde_json::from_str(row.before_json.as_deref().unwrap_or("null"))?;
-            let saved: CodexDeleteCascadeSnapshot = match before.get("cascade") {
+            let mut saved: CodexDeleteCascadeSnapshot = match before.get("cascade") {
                 Some(cascade) => serde_json::from_value(cascade.clone())?,
                 None => CodexDeleteCascadeSnapshot::default(),
             };
+            normalize_phase_visibility(&mut saved.phases)?;
+            if links_saved {
+                // 取り消しで結んだ相手は、同じ対応表で照合する。
+                for relation in &mut saved.relations {
+                    for field in ["fromCodexId", "toCodexId"] {
+                        if let Some(peer) = relation[field].as_str().filter(|id| *id != entry_id) {
+                            if let Some(new) = crate::trash_bin::links::restored_codex_peer(conn, &row.project_id, peer)? {
+                                relation[field] = json!(new);
+                            }
+                        }
+                    }
+                }
+            }
             has_added_cascade_rows(
                 &current.phases,
                 &saved.phases,
@@ -3842,9 +3895,9 @@ fn restore_renderer_codex_delete_cascade_in_tx(
     context: &RendererCanonicalWriteContext,
     entry_id: &str,
     event_uid: &str,
-    request_hash: &str,
+    link_receipt_id: Option<&str>,
     timestamp: i64,
-) -> anyhow::Result<Option<AgentWriteResult>> {
+) -> anyhow::Result<Option<Value>> {
     if context.origin != NarrativeChangeOrigin::Undo {
         return Ok(None);
     }
@@ -3871,7 +3924,7 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         // preserves backward compatibility for workspaces created pre-C1.
         return Ok(None);
     };
-    let cascade: CodexDeleteCascadeSnapshot = serde_json::from_value(cascade_value.clone())?;
+    let mut cascade: CodexDeleteCascadeSnapshot = serde_json::from_value(cascade_value.clone())?;
     let child_before = cascade
         .children
         .iter()
@@ -3887,11 +3940,12 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         .base_version
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("Codex delete restore version overflow"))?;
-    let scope_events = restore_deleted_codex_entry_from_snapshot(
+    let (scope_events, notices) = restore_deleted_codex_entry_from_snapshot(
         conn,
         &payload.project_id,
         entry_id,
         &journal_snapshot,
+        &mut cascade,
         journal.base_version,
         replay_version,
     )?;
@@ -3901,6 +3955,14 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         entry_id,
         journal.base_version,
         replay_version,
+    )?;
+    let links = crate::trash_bin::links::undo(
+        conn,
+        &payload.project_id,
+        "codex-entry",
+        entry_id,
+        journal_id,
+        link_receipt_id,
     )?;
     let root_after = collect_codex_entry_snapshot(conn, entry_id)?;
     let mut narrative_events = codex_delete_cascade_restore_feed_events(
@@ -3912,6 +3974,7 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         &child_before,
     )?;
     narrative_events.extend(scope_events);
+    narrative_events.extend(links.events);
     let canonical_payload = context.canonical_payload.clone().unwrap_or_else(|| {
         json!({
             "name": root_after.get("name").cloned().unwrap_or(Value::Null),
@@ -3940,9 +4003,7 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         Some(narrative_events),
         Some(context),
     )?;
-    // Ensure semantically-different retries cannot claim the restored result.
-    let _ = request_hash;
-    Ok(Some(AgentWriteResult {
+    let mut receipt = serde_json::to_value(AgentWriteResult {
         entity_id: entry_id.to_string(),
         version: root_after
             .get("version")
@@ -3950,7 +4011,15 @@ fn restore_renderer_codex_delete_cascade_in_tx(
             .unwrap_or(journal.base_version + 1),
         change_event_uid: event_uid.to_string(),
         undo_journal_id: journal_id.to_string(),
-    }))
+    })?;
+    if !notices.is_empty() {
+        receipt["brokenLinks"] = json!(notices);
+    }
+    if link_receipt_id.is_some() {
+        receipt["skippedLinks"] = json!(links.skipped);
+        receipt["linksExpired"] = json!(links.expired);
+    }
+    Ok(Some(receipt))
 }
 
 pub fn agent_codex_create_impl(
@@ -3958,7 +4027,7 @@ pub fn agent_codex_create_impl(
     payload: AgentCodexCreatePayload,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, None, None, false, SummaryWriter::Ai)
+    agent_codex_create_internal(db, payload, None, None, false, None, SummaryWriter::Ai)
 }
 
 pub fn agent_codex_create_with_tags_impl(
@@ -3967,7 +4036,7 @@ pub fn agent_codex_create_with_tags_impl(
     tags: Option<&[String]>,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, tags, None, false, SummaryWriter::Ai)
+    agent_codex_create_internal(db, payload, tags, None, false, None, SummaryWriter::Ai)
 }
 
 pub fn renderer_codex_create_impl(
@@ -3976,7 +4045,15 @@ pub fn renderer_codex_create_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_create_internal(db, payload, None, Some(context), false, SummaryWriter::Ai)
+    agent_codex_create_internal(
+        db,
+        payload,
+        None,
+        Some(context),
+        false,
+        None,
+        SummaryWriter::Ai,
+    )
 }
 
 /// `codex_create` only. The AI tool command shares `renderer_codex_create_impl`
@@ -3986,6 +4063,7 @@ pub fn renderer_codex_create_impl(
 pub struct RendererCodexCreateWire {
     #[serde(flatten)]
     pub payload: AgentCodexCreatePayload,
+    pub link_receipt_id: Option<String>,
     #[serde(default)]
     pub require_scan_staging: bool,
 }
@@ -4003,6 +4081,7 @@ pub fn renderer_codex_create_wire_impl(
         None,
         Some(context),
         wire.require_scan_staging,
+        wire.link_receipt_id,
         SummaryWriter::Unmarked,
     )
 }
@@ -4027,11 +4106,16 @@ fn agent_codex_create_internal(
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
+    link_receipt_id: Option<String>,
     writer: SummaryWriter,
 ) -> anyhow::Result<Value> {
     let request_hash = match renderer_context.as_ref() {
         Some(context) => {
-            renderer_codex_request_hash("renderer_agent_codex_create", &payload, context, tags)?
+            let mut fingerprint = serde_json::to_value(&payload)?;
+            if let Some(id) = &link_receipt_id {
+                fingerprint["linkReceiptId"] = json!(id);
+            }
+            renderer_codex_request_hash("renderer_agent_codex_create", &fingerprint, context, tags)?
         }
         None => codex_create_request_hash(&payload, tags)?,
     };
@@ -4045,23 +4129,12 @@ fn agent_codex_create_internal(
         .map(|context| context.request_id.clone())
         .or_else(|| payload.request_id.clone())
         .or_else(|| payload.entry_id.clone());
-    let renderer_request_hash = renderer_context
-        .as_ref()
-        .map(|context| {
-            renderer_codex_request_hash("renderer_agent_codex_create", &payload, context, tags)
-        })
-        .transpose()?;
-    let renderer_request =
-        renderer_request_hash
-            .as_deref()
-            .map(|payload_hash| IdempotencyRequest {
-                domain: "renderer_agent_codex_create",
-                request_id: renderer_context
-                    .as_ref()
-                    .map(|context| context.request_id.as_str()),
-                payload_hash,
-                conflict_marker: "AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT",
-            });
+    let renderer_request = renderer_context.as_ref().map(|context| IdempotencyRequest {
+        domain: "renderer_agent_codex_create",
+        request_id: Some(context.request_id.as_str()),
+        payload_hash: &request_hash,
+        conflict_marker: "AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT",
+    });
     let entry_id = payload
         .entry_id
         .clone()
@@ -4095,10 +4168,10 @@ fn agent_codex_create_internal(
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut check_surfaces = false;
-        let result = (|| -> anyhow::Result<AgentWriteResult> {
+        let result = (|| -> anyhow::Result<Value> {
             if let Some(request) = renderer_request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
-                    return serde_json::from_value(existing).map_err(Into::into);
+                    return Ok(existing);
                 }
             }
             validate_renderer_replay_lineage_in_tx(
@@ -4120,16 +4193,11 @@ fn agent_codex_create_internal(
                     context,
                     &entry_id,
                     &event_uid,
-                    &request_hash,
+                    link_receipt_id.as_deref(),
                     timestamp,
                 )? {
                     if let Some(request) = renderer_request.as_ref() {
-                        insert_idempotent_response(
-                            conn,
-                            request,
-                            &payload.project_id,
-                            &serde_json::to_value(&restored)?,
-                        )?;
+                        insert_idempotent_response(conn, request, &payload.project_id, &restored)?;
                     }
                     check_surfaces = true;
                     return Ok(restored);
@@ -4143,7 +4211,7 @@ fn agent_codex_create_internal(
                     "AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT",
                     surface.as_deref(),
                 )? {
-                    return Ok(existing);
+                    return Ok(serde_json::to_value(existing)?);
                 }
             }
             if legacy_entity_request {
@@ -4156,7 +4224,7 @@ fn agent_codex_create_internal(
                     &request_hash,
                     "AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT",
                 )? {
-                    return Ok(existing);
+                    return Ok(serde_json::to_value(existing)?);
                 }
             }
             let replay = is_renderer_replay(renderer_context.as_ref());
@@ -4268,19 +4336,14 @@ fn agent_codex_create_internal(
                     &now,
                 )?;
             }
-            let response = AgentWriteResult {
+            let response = serde_json::to_value(AgentWriteResult {
                 entity_id: created.entity_id,
                 version: created.version,
                 change_event_uid: created.change_event_uid,
                 undo_journal_id: created.undo_journal_id,
-            };
+            })?;
             if let Some(request) = renderer_request.as_ref() {
-                insert_idempotent_response(
-                    conn,
-                    request,
-                    &payload.project_id,
-                    &serde_json::to_value(&response)?,
-                )?;
+                insert_idempotent_response(conn, request, &payload.project_id, &response)?;
             }
             Ok(response)
         })();
@@ -4289,9 +4352,9 @@ fn agent_codex_create_internal(
             Ok(res) => {
                 commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 if renderer_context.is_some() {
-                    attach_maintenance_transaction_id(conn, &payload.project_id, &res)
+                    attach_maintenance_transaction_id(conn, &payload.project_id, res)
                 } else {
-                    Ok(serde_json::to_value(res)?)
+                    Ok(res)
                 }
             }
             Err(e) => {
@@ -4689,7 +4752,7 @@ fn agent_codex_update_internal(
                 commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 if renderer_context.is_some() {
                     let mut value =
-                        attach_maintenance_transaction_id(conn, &payload.project_id, &res)?;
+                        attach_maintenance_transaction_id(conn, &payload.project_id, serde_json::to_value(res)?)?;
                     if codex_patch_invalidates_linked_foreshadows(&payload) {
                         value["relatedForeshadows"] = Value::Array(linked_foreshadow_rows(
                             conn,
@@ -4717,7 +4780,7 @@ pub fn agent_codex_delete_impl(
     db: &Database,
     payload: AgentCodexDeletePayload,
 ) -> anyhow::Result<Value> {
-    agent_codex_delete_internal(db, payload, None)
+    agent_codex_delete_internal(db, payload, None, false)
 }
 
 pub fn renderer_codex_delete_impl(
@@ -4726,7 +4789,23 @@ pub fn renderer_codex_delete_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_delete_internal(db, payload, Some(context))
+    agent_codex_delete_internal(db, payload, Some(context), false)
+}
+
+pub fn renderer_codex_delete_wire_impl(
+    db: &Database,
+    wire: RendererDeleteWire<AgentCodexDeletePayload>,
+    context: RendererCanonicalWriteContext,
+) -> anyhow::Result<Value> {
+    let payload = wire.payload;
+    validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    let collect = wire.collect_links
+        && matches!(
+            (context.authority_route.as_str(), context.origin),
+            ("human-direct", NarrativeChangeOrigin::Human)
+                | ("history-replay", NarrativeChangeOrigin::Redo)
+        );
+    agent_codex_delete_internal(db, payload, Some(context), collect)
 }
 
 fn codex_phases_for_trash(
@@ -4786,11 +4865,16 @@ fn agent_codex_delete_internal(
     db: &Database,
     payload: AgentCodexDeletePayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
+    collect_links: bool,
 ) -> anyhow::Result<Value> {
     let request_hash = renderer_context
         .as_ref()
         .map(|context| {
-            renderer_codex_request_hash("renderer_agent_codex_delete", &payload, context, None)
+            let wire = RendererDeleteWire {
+                payload: &payload,
+                collect_links,
+            };
+            renderer_codex_request_hash("renderer_agent_codex_delete", &wire, context, None)
         })
         .transpose()?;
     let idempotency_request = request_hash
@@ -4817,13 +4901,10 @@ fn agent_codex_delete_internal(
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut check_surfaces = false;
-        // 控えはコミット後の応答にだけ添える。
-        let mut deleted_phases = None;
-        let mut deleted_stickies = None;
-        let result = (|| -> anyhow::Result<AgentWriteResult> {
+        let result = (|| -> anyhow::Result<Value> {
             if let Some(request) = idempotency_request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
-                    return serde_json::from_value(existing).map_err(Into::into);
+                    return Ok(existing);
                 }
             }
             validate_renderer_replay_lineage_in_tx(
@@ -4845,10 +4926,11 @@ fn agent_codex_delete_internal(
                 );
             }
             let before_snapshot = collect_codex_entry_snapshot(conn, &payload.entry_id)?;
-            let cascade_snapshot = collect_codex_delete_cascade_snapshot(
+            let cascade_snapshot = collect_codex_cascade_in_tx(
                 conn,
                 &payload.project_id,
                 &payload.entry_id,
+                collect_links,
             )?;
             let authority_paths = all_authority_paths("codex_entry")
                 .iter()
@@ -4864,20 +4946,37 @@ fn agent_codex_delete_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
+            let mut response = serde_json::to_value(AgentWriteResult {
+                entity_id: payload.entry_id.clone(),
+                version: payload.base_version,
+                change_event_uid: event_uid.clone(),
+                undo_journal_id: undo_id.clone(),
+            })?;
             if let Some(context) = &renderer_context {
-                if context.authority_route == "human-direct" {
-                    deleted_phases = Some(codex_phases_for_trash(conn, &cascade_snapshot)?);
+                if context.authority_route == "human-direct" || collect_links {
+                    response["deletedPhases"] =
+                        Value::Array(codex_phases_for_trash(conn, &cascade_snapshot)?);
                 }
                 if matches!(
                     context.authority_route.as_str(),
                     "human-direct" | "history-replay"
                 ) {
-                    deleted_stickies = Some(codex_stickies_for_deletion(
-                        conn,
-                        &payload.project_id,
-                        &payload.entry_id,
-                    )?);
+                    let (stickies, unreadable) =
+                        codex_stickies_for_deletion(conn, &payload.project_id, &payload.entry_id)?;
+                    response["deletedStickies"] = Value::Array(stickies);
+                    if unreadable {
+                        response["deletedStickiesUnreadable"] = Value::Bool(true);
+                    }
                 }
+            }
+            if collect_links {
+                response["linkSnapshot"] = crate::trash_bin::links::capture(
+                    conn,
+                    &payload.project_id,
+                    "codex-entry",
+                    &payload.entry_id,
+                    &undo_id,
+                )?;
             }
             let mut journal_entry = before_snapshot.clone();
             journal_entry["authorshipSpans"] =
@@ -4920,7 +5019,7 @@ fn agent_codex_delete_internal(
                 Some(payload.base_version),
                 history_journal
                     .as_ref()
-                    .map(|(row, direction)| (row, *direction, &cascade_snapshot)),
+                    .map(|(row, direction)| (row, *direction, &cascade_snapshot, collect_links)),
             )?;
 
             if !is_renderer_replay(renderer_context.as_ref()) {
@@ -5001,19 +5100,8 @@ fn agent_codex_delete_internal(
                 )?;
             }
 
-            let response = AgentWriteResult {
-                entity_id: payload.entry_id.clone(),
-                version: payload.base_version,
-                change_event_uid: event_uid.clone(),
-                undo_journal_id: undo_id.clone(),
-            };
             if let Some(request) = idempotency_request.as_ref() {
-                insert_idempotent_response(
-                    conn,
-                    request,
-                    &payload.project_id,
-                    &serde_json::to_value(&response)?,
-                )?;
+                insert_idempotent_response(conn, request, &payload.project_id, &response)?;
             }
             Ok(response)
         })();
@@ -5022,20 +5110,9 @@ fn agent_codex_delete_internal(
             Ok(res) => {
                 commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 if renderer_context.is_some() {
-                    let mut receipt =
-                        attach_maintenance_transaction_id(conn, &payload.project_id, &res)?;
-                    if let Some(phases) = deleted_phases {
-                        receipt["deletedPhases"] = Value::Array(phases);
-                    }
-                    if let Some((stickies, unreadable)) = deleted_stickies {
-                        receipt["deletedStickies"] = Value::Array(stickies);
-                        if unreadable {
-                            receipt["deletedStickiesUnreadable"] = Value::Bool(true);
-                        }
-                    }
-                    Ok(receipt)
+                    attach_maintenance_transaction_id(conn, &payload.project_id, res)
                 } else {
-                    Ok(serde_json::to_value(res)?)
+                    Ok(res)
                 }
             }
             Err(e) => {
@@ -5869,6 +5946,16 @@ pub struct AgentUndoJournalPayload {
     pub controls: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUndoJournalWire {
+    #[serde(flatten)]
+    pub payload: AgentUndoJournalPayload,
+    #[serde(default)]
+    pub collect_links: bool,
+    pub link_receipt_id: Option<String>,
+}
+
 fn validate_undo_journal_authority(payload: &AgentUndoJournalPayload) -> anyhow::Result<()> {
     anyhow::ensure!(
         payload.authority_route == "history-replay",
@@ -6358,7 +6445,7 @@ fn replay_codex_delete_cascade_in_tx(
             && entry.get("projectId").and_then(Value::as_str) == Some(project_id),
         "Codex delete journal snapshot escaped its project"
     );
-    let cascade: CodexDeleteCascadeSnapshot = serde_json::from_value(
+    let mut cascade: CodexDeleteCascadeSnapshot = serde_json::from_value(
         journal_snapshot
             .get("cascade")
             .cloned()
@@ -6384,11 +6471,12 @@ fn replay_codex_delete_cascade_in_tx(
                 .base_version
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("Codex delete restore version overflow"))?;
-            let scope_events = restore_deleted_codex_entry_from_snapshot(
+            let (scope_events, _) = restore_deleted_codex_entry_from_snapshot(
                 conn,
                 project_id,
                 &row.entity_id,
                 &journal_snapshot,
+                &mut cascade,
                 row.base_version,
                 replay_version,
             )?;
@@ -6426,7 +6514,7 @@ fn replay_codex_delete_cascade_in_tx(
                 project_id,
                 &row.entity_id,
                 Some(row.result_version),
-                Some((row, direction, &cascade_before)),
+                Some((row, direction, &cascade_before, false)),
             )?;
             let mut events = vec![deleted_cascade_event(
                 json!({ "kind": "codex-entry", "entryId": row.entity_id }),
@@ -6634,6 +6722,7 @@ fn replay_undo_journal_via_core_in_tx(
             direction,
             row.result_version,
             None,
+            false,
         )?;
     }
     let references = (guarded && row.op_kind == "create" && direction == "undo")
@@ -6723,19 +6812,38 @@ pub fn agent_undo_journal_impl(
     db: &Database,
     payload: AgentUndoJournalPayload,
 ) -> anyhow::Result<Value> {
+    agent_undo_journal_wire_impl(
+        db,
+        AgentUndoJournalWire {
+            payload,
+            collect_links: false,
+            link_receipt_id: None,
+        },
+    )
+}
+
+pub fn agent_undo_journal_wire_impl(
+    db: &Database,
+    wire: AgentUndoJournalWire,
+) -> anyhow::Result<Value> {
+    let payload = wire.payload;
     validate_undo_journal_authority(&payload)?;
     anyhow::ensure!(
         !payload.request_id.trim().is_empty(),
         "undo journal requestId must not be empty"
     );
-    let request_hash = idempotency_hash(
-        "agent_apply_undo_journal",
-        &json!({
-            "projectId": payload.project_id,
-            "journalId": payload.journal_id,
-            "direction": payload.direction,
-        }),
-    )?;
+    let mut fingerprint = json!({
+        "projectId": payload.project_id,
+        "journalId": payload.journal_id,
+        "direction": payload.direction,
+    });
+    if wire.collect_links {
+        fingerprint["collectLinks"] = json!(true);
+    }
+    if let Some(id) = &wire.link_receipt_id {
+        fingerprint["linkReceiptId"] = json!(id);
+    }
+    let request_hash = idempotency_hash("agent_apply_undo_journal", &fingerprint)?;
     db.with_conn_mut(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -6789,6 +6897,12 @@ pub fn agent_undo_journal_impl(
                 .ok(),
                 _ => None,
             };
+            let snippet_delete = row.entity_kind == "snippet" && row.op_kind == "delete";
+            let snapshot = (snippet_delete && payload.direction == "redo" && wire.collect_links)
+                .then(|| crate::trash_bin::links::capture(
+                    conn, &payload.project_id, "snippet", &row.entity_id, &payload.journal_id,
+                ))
+                .transpose()?;
             let mut replay_narrative_events = None;
             let mut journal_scope_events = Vec::new();
             let mut removed_relation_ids = None;
@@ -6861,6 +6975,15 @@ pub fn agent_undo_journal_impl(
                     &payload.direction,
                     &mut replayed_version,
                 )?;
+            }
+            let mut links = (snippet_delete && payload.direction == "undo" && wire.link_receipt_id.is_some())
+                .then(|| crate::trash_bin::links::undo(
+                    conn, &payload.project_id, "snippet", &row.entity_id,
+                    &payload.journal_id, wire.link_receipt_id.as_deref(),
+                ))
+                .transpose()?;
+            if let Some(links) = &mut links {
+                journal_scope_events.append(&mut links.events);
             }
             let (domain, entity_type, op_type, entity_id) =
                 undo_journal_change_event(&row, &payload.direction)?;
@@ -7000,6 +7123,13 @@ pub fn agent_undo_journal_impl(
             // 同じ取引で再生が行の版を書いた時だけ付ける（書かない・衝突の時は付けない）。
             if let Some(version) = replayed_version {
                 response["resultVersion"] = json!(version);
+            }
+            if let Some(snapshot) = snapshot {
+                response["linkSnapshot"] = snapshot;
+            }
+            if let Some(links) = links {
+                response["skippedLinks"] = json!(links.skipped);
+                response["linksExpired"] = json!(links.expired);
             }
             insert_idempotent_response(conn, &request, &payload.project_id, &response)?;
             if let Some(relation_ids) = removed_relation_ids {
@@ -7645,6 +7775,15 @@ pub(crate) fn collect_event_snapshot(
     conn: &rusqlite::Connection,
     event_id: &str,
 ) -> anyhow::Result<Value> {
+    Ok(collect_event_before_codex_delete(conn, event_id, None)?.0)
+}
+
+pub(crate) fn collect_event_before_codex_delete(
+    conn: &rusqlite::Connection,
+    event_id: &str,
+    deleting_entry: Option<&str>,
+) -> anyhow::Result<(Value, bool)> {
+    let mut unreadable_role = false;
     let event_json: String = conn.query_row(
         "SELECT json_object(
             'id', id, 'projectId', project_id, 'title', title, 'note', note,
@@ -7679,7 +7818,14 @@ pub(crate) fn collect_event_snapshot(
         )?;
         let rows = stmt.query_map(rusqlite::params![event_id], |row| {
             let codex_entry_id: String = row.get(0)?;
-            let role: Option<String> = row.get(1)?;
+            let role: Option<String> = match row.get(1) {
+                Ok(role) => role,
+                Err(_) if deleting_entry == Some(codex_entry_id.as_str()) => {
+                    unreadable_role = true;
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             Ok(json!({ "codexEntryId": codex_entry_id, "role": role }))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
@@ -7725,15 +7871,18 @@ pub(crate) fn collect_event_snapshot(
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
-    Ok(json!({
-        "eventData": event_data,
-        "participants": participants,
-        "sceneLinks": scene_links,
-        "relations": {
-            "asCause": relations_as_cause,
-            "asEffect": relations_as_effect,
-        },
-    }))
+    Ok((
+        json!({
+            "eventData": event_data,
+            "participants": participants,
+            "sceneLinks": scene_links,
+            "relations": {
+                "asCause": relations_as_cause,
+                "asEffect": relations_as_effect,
+            },
+        }),
+        unreadable_role,
+    ))
 }
 
 pub(crate) fn collect_event_snapshot_optional(
@@ -15997,6 +16146,80 @@ pub(crate) mod tests {
             },
             context,
         )
+    }
+
+    #[test]
+    fn codex_delete_receipt_replays_phases_and_stickies() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        tracked_codex_create(&db, &project, "root", "Root", 1);
+        seed_hidden_writer_phase_with_value(&db, &project, "root", "phase");
+        let context = codex_history_renderer_context(&db, NarrativeChangeOrigin::Human, None);
+        let payload = AgentCodexDeletePayload {
+            project_id: project,
+            session_id: "session".into(),
+            surface: Some("manual".into()),
+            entry_id: "root".into(),
+            base_version: 1,
+        };
+        let first = renderer_codex_delete_impl(&db, payload.clone(), context.clone())?;
+        assert_eq!(first["deletedPhases"][0]["contextModeOverride"], "hidden");
+        assert_eq!(first["deletedStickies"], json!([]));
+        assert!(first.get("linkSnapshot").is_none());
+        assert_eq!(renderer_codex_delete_impl(&db, payload, context)?, first);
+        Ok(())
+    }
+
+    #[test]
+    fn codex_delete_undo_uses_hidden_for_unrecognized_visibility() -> anyhow::Result<()> {
+        for mode in [None, Some("future")] {
+            let db = test_db();
+            let project = insert_project(&db);
+            tracked_codex_create(&db, &project, "root", "Root", 1);
+            seed_hidden_writer_phase_with_value(&db, &project, "root", "phase");
+            let receipt = codex_history_renderer_delete(
+                &db,
+                &project,
+                "root",
+                1,
+                NarrativeChangeOrigin::Human,
+                None,
+            )?;
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE undo_journal SET before_json = CASE WHEN ?2 IS NULL THEN
+                       json_remove(before_json, '$.entry.contextMode', '$.cascade.phases[0].contextModeOverride')
+                     ELSE json_set(before_json, '$.entry.contextMode', ?2, '$.cascade.phases[0].contextModeOverride', ?2) END
+                     WHERE id = ?1",
+                    rusqlite::params![receipt["undoJournalId"].as_str(), mode],
+                )?;
+                Ok(())
+            })?;
+            let restored = codex_history_renderer_create(
+                &db,
+                &project,
+                "root",
+                NarrativeChangeOrigin::Undo,
+                Some(&receipt),
+            )?;
+            assert_eq!(restored["brokenLinks"], json!(["entryHidden", "phaseHidden"]));
+            db.with_conn(|conn| {
+                let hidden: bool = conn.query_row(
+                    "SELECT context_mode = 'hidden' AND context_mode_override IS 'hidden'
+                       FROM codex_entries e JOIN codex_entry_phases p ON p.entry_id = e.id
+                      WHERE e.id = 'root' AND p.id = 'phase'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert!(hidden);
+                Ok(())
+            })?;
+            codex_history_renderer_delete(
+                &db, &project, "root", restored["version"].as_i64().unwrap(),
+                NarrativeChangeOrigin::Redo, Some(&receipt),
+            )?;
+        }
+        Ok(())
     }
 
     /// 履歴の再生の取り消しは、作成の行と同じく別名と除外語の NULL を保つ。

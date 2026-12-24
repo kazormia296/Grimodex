@@ -500,7 +500,12 @@ export function createChatTurnStoreActions(
         if (!mayContinue) return;
       }
 
-      // Validate persisted ownership before reading session-scoped pins or summaries.
+      // 起点の復元が一覧の再読込に先行しても、保存済みの範囲で送信する。
+      const { nodeId, codexAnchorId, snippetAnchorId } = resolveScopeSessionKey(
+        chatScope,
+        effectiveSceneId,
+        scopeAnchorId,
+      );
       if (turnSessionId) {
         try {
           const persistedSession = await chatApi.getSessionForProject(
@@ -509,6 +514,14 @@ export function createChatTurnStoreActions(
           );
           if (!persistedSession) {
             throw new Error("chat session project mismatch");
+          }
+          if (
+            (persistedSession.codexAnchorId != null &&
+              persistedSession.codexAnchorId !== codexAnchorId) ||
+            (persistedSession.snippetAnchorId != null &&
+              persistedSession.snippetAnchorId !== snippetAnchorId)
+          ) {
+            throw new Error(i18next.t("chat.loadSessionsFailed"));
           }
         } catch (error) {
           failBeforeTransport(error);
@@ -522,8 +535,6 @@ export function createChatTurnStoreActions(
       // -----------------------------------------------------------------------
       let sessionIdForPersist = activeSessionId;
       if (!sessionIdForPersist) {
-        const { nodeId, codexAnchorId, snippetAnchorId } =
-          resolveScopeSessionKey(chatScope, effectiveSceneId, scopeAnchorId);
         try {
           const session = await createSessionForCurrentRuntime(
             turnProjectId,

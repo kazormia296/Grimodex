@@ -29,6 +29,10 @@ import {
   type CanonicalWriteOrigin,
   type CanonicalWriteReceipt,
 } from "@/features/native-writes/writeContext";
+import type {
+  LinkRestoreResult,
+  LinkSnapshot,
+} from "@/../electron/shared/ipcContract";
 import {
   runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
@@ -113,9 +117,10 @@ export interface TreeNodeUpdateOptions {
   preexistingDraft?: boolean;
 }
 
-export type TreeNodeWriteResult = TreeNode & {
-  __writeReceipt?: CanonicalWriteReceipt;
-};
+export type TreeNodeWriteResult = TreeNode &
+  LinkRestoreResult & {
+    __writeReceipt?: CanonicalWriteReceipt;
+  };
 
 function hideTreeWriteReceipt(
   result: TreeNodeWriteResult,
@@ -653,6 +658,7 @@ export async function createNode(
     timelapseDocumentIdentity?: TimelapseDocumentIdentity;
     /** Only the Undo of a delete passes this (DR-UND-1). */
     restoreState?: TreeNodeRestoreState;
+    linkReceiptId?: string;
     /** Only the scan import passes this (see `runScanStagingMutation`). */
     scanStagingImport?: boolean;
   } = {},
@@ -670,6 +676,7 @@ export async function createNode(
             title: data.title,
           },
           restoreState: options.restoreState,
+          linkReceiptId: options.linkReceiptId,
           requireScanStaging: options.scanStagingImport || undefined,
         }).filter(([, value]) => value !== undefined),
       ),
@@ -964,18 +971,26 @@ export function updateNode(
   );
 }
 
+type TreeDeleteReceipt = CanonicalWriteReceipt & {
+  sceneLinkSnapshots?: (LinkSnapshot & { sceneId: string })[];
+};
+
 export async function deleteNode(
   id: string,
   projectId?: string,
-  options: { writeContext?: CanonicalWriteContext } = {},
-): Promise<CanonicalWriteReceipt | undefined> {
+  options: {
+    writeContext?: CanonicalWriteContext;
+    collectLinks?: boolean;
+  } = {},
+): Promise<TreeDeleteReceipt | undefined> {
   const current = await getNode(id);
   const scopedProjectId = projectId ?? current?.projectId;
   if (!scopedProjectId) return;
   return runOrdinaryTimelapseMutation(scopedProjectId, async () => {
     const writeContext = options.writeContext ?? createCanonicalWriteContext();
-    const result = await invoke<CanonicalWriteReceipt>("tree_node_delete", {
+    const result = await invoke<TreeDeleteReceipt>("tree_node_delete", {
       payload: {
+        ...(options.collectLinks ? { collectLinks: true } : {}),
         projectId: scopedProjectId,
         nodeId: id,
         ...writeContext,

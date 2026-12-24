@@ -1405,6 +1405,32 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
 // calls are made in the order the stores make them: read the stickies before the
 // delete, delete, capture to the Trash, restore from the Trash, then list the
 // stickies by the key the Editor of the restored item uses.
+async function aiView(w: Workspace, entryId: string, sceneId: string | null) {
+  const db = createCoreReadDb(
+    createMainReadDb({ backend: w.readBackend, identity: w.identity }),
+  );
+  const inputs = await readReadInputs(db, {
+    projectId: w.projectId,
+    currentSceneId: sceneId,
+  });
+  const result = await resolveCodexAiVisibility(
+    createMainCodexVisibilityPorts({ db, inputs }),
+    {
+      projectId: w.projectId,
+      entryIds: [entryId],
+      sceneId,
+      withContent: true,
+    },
+  );
+  const text = result.texts.get(entryId);
+  return {
+    hidden: result.hidden.has(entryId),
+    summary: text?.summary ?? null,
+    content: text?.content ?? null,
+    mode: text?.mode ?? null,
+  };
+}
+
 describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
   interface StickyShape {
     body: string;
@@ -1600,6 +1626,371 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     return { scene, entry, snippet, message };
   }
 
+  it.each([
+    ["codex_entries", "ゴミ箱"],
+    ["codex_entries", "取り消し"],
+    ["snippets", "ゴミ箱"],
+    ["snippets", "取り消し"],
+  ] as const)(
+    "%s の%sでタグ・Spotlight・会話の起点と関連行を復元する",
+    async (table, path) => {
+      const { w } = await prepare();
+      const prefix = `links-${table}-${path}`;
+      const codex = table === "codex_entries";
+      const { entry, snippet, scene } = await seedFields(w, prefix, "{}");
+      const id = codex ? entry : snippet;
+      const tagTable = codex ? "codex_entry_tags" : "snippet_entry_tags";
+      const owner = codex ? "entry_id" : "snippet_id";
+      const target = codex ? "codex_entry_id" : "snippet_id";
+      const anchor = codex ? "codex_anchor_id" : "snippet_anchor_id";
+      const db = await openSqliteInChildProcess(w.dbPath);
+      try {
+        await db
+          .prepare(`UPDATE ${table} SET tags_cache = NULL WHERE id = ?`)
+          .run(id);
+        await db
+          .prepare(
+            "INSERT INTO codex_tags (id, project_id, name) VALUES (?, ?, ?)",
+          )
+          .run(prefix, w.projectId, prefix);
+        await db
+          .prepare(`INSERT INTO ${tagTable} (${owner}, tag_id) VALUES (?, ?)`)
+          .run(id, prefix);
+        await db
+          .prepare(
+            `UPDATE chat_sessions SET ${anchor} = ?, title = '会話', updated_at = '固定' WHERE id = ?`,
+          )
+          .run(id, prefix);
+        await db
+          .prepare(
+            `INSERT INTO chat_session_pinned_codex (id, session_id, ${target}, with_children, pin_source) VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            prefix,
+            prefix,
+            id,
+            codex ? 1 : 0,
+            codex ? "manual" : "chat_mention",
+          );
+        if (codex) {
+          await db
+            .prepare(
+              "INSERT INTO scene_codex_pins (scene_id, entry_id, created_at) VALUES (?, ?, '保存時刻')",
+            )
+            .run(scene, entry);
+          await db
+            .prepare(
+              "INSERT INTO codex_quick_pins (entry_id, created_at) VALUES (?, '保存時刻')",
+            )
+            .run(entry);
+          await db
+            .prepare(
+              "INSERT INTO codex_dismissed_relations (entry_id, dismissed_id) VALUES (?, ?), (?, ?)",
+            )
+            .run(entry, w.codexId, w.codexId, entry);
+          await db
+            .prepare(
+              "INSERT INTO events (id, project_id, title) VALUES (?, ?, '出来事')",
+            )
+            .run(prefix, w.projectId);
+          await db
+            .prepare(
+              "INSERT INTO event_participants (event_id, codex_entry_id, role) VALUES (?, ?, '同行')",
+            )
+            .run(prefix, entry);
+          await db
+            .prepare(
+              "INSERT INTO foreshadows (id, project_id, title, created_at, updated_at) VALUES (?, ?, '伏線', 1, 1)",
+            )
+            .run(prefix, w.projectId);
+          await db
+            .prepare(
+              "INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id) VALUES (?, ?)",
+            )
+            .run(prefix, entry);
+          await db
+            .prepare(
+              `INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+          SELECT ?, project_id, type, ? FROM codex_entries WHERE id = ?`,
+            )
+            .run(prefix, prefix, entry);
+          await db
+            .prepare(
+              "INSERT INTO codex_detail_values (id, entry_id, definition_id, value) VALUES (?, ?, ?, '値')",
+            )
+            .run(prefix, entry, prefix);
+          await db
+            .prepare(
+              "INSERT INTO codex_relations (id, project_id, from_codex_id, to_codex_id, label) VALUES (?, ?, ?, ?, '師匠')",
+            )
+            .run(prefix, w.projectId, entry, w.codexId);
+        }
+        const check = async (restored: string) => {
+          const cache = await db
+            .prepare(`SELECT tags_cache FROM ${table} WHERE id = ?`)
+            .get(restored);
+          expect(JSON.parse(String(cache?.tags_cache))).toEqual([
+            { name: prefix, color: null },
+          ]);
+          expect(
+            await db
+              .prepare(`SELECT tag_id FROM ${tagTable} WHERE ${owner} = ?`)
+              .all(restored),
+          ).toEqual([{ tag_id: prefix }]);
+          expect(
+            await db
+              .prepare(
+                `SELECT ${anchor} AS owner, title, updated_at FROM chat_sessions WHERE id = ?`,
+              )
+              .get(prefix),
+          ).toEqual({ owner: restored, title: "会話", updated_at: "固定" });
+          expect(
+            await db
+              .prepare(
+                `SELECT session_id, with_children, pin_source FROM chat_session_pinned_codex WHERE ${target} = ?`,
+              )
+              .all(restored),
+          ).toEqual([
+            {
+              session_id: prefix,
+              with_children: codex ? 1 : 0,
+              pin_source: codex ? "manual" : "chat_mention",
+            },
+          ]);
+          if (!codex) return;
+          expect(await aiView(w, restored, scene)).toMatchObject({
+            hidden: true,
+            content: null,
+          });
+          expect(
+            await db
+              .prepare(
+                "SELECT scene_id, created_at FROM scene_codex_pins WHERE entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ scene_id: scene, created_at: "保存時刻" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT scene_id, role FROM scene_codex_mentions WHERE source = 'relation' AND codex_entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ scene_id: scene, role: "mentioned" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT created_at FROM codex_quick_pins WHERE entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ created_at: "保存時刻" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT entry_id, dismissed_id FROM codex_dismissed_relations WHERE entry_id = ? OR dismissed_id = ?",
+              )
+              .all(restored, restored),
+          ).toEqual(
+            expect.arrayContaining([
+              { entry_id: restored, dismissed_id: w.codexId },
+              { entry_id: w.codexId, dismissed_id: restored },
+            ]),
+          );
+          expect(
+            await db
+              .prepare(
+                "SELECT event_id, role FROM event_participants WHERE codex_entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ event_id: prefix, role: "同行" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT foreshadow_id FROM foreshadow_codex_links WHERE codex_entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ foreshadow_id: prefix }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT definition_id, value FROM codex_detail_values WHERE entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ definition_id: prefix, value: "値" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT to_codex_id, label FROM codex_relations WHERE from_codex_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ to_codex_id: w.codexId, label: "師匠" }]);
+        };
+        const history = await deleteEntry(w, table, id);
+        let restored = id;
+        if (path === "ゴミ箱") {
+          const result = await restoreFromTrash(w.projectId, id);
+          expect(result.brokenLinks).toEqual([]);
+          restored = result.newId;
+        } else {
+          await history.undo();
+          await check(id);
+          await history.redo();
+          expect(
+            await db.prepare(`SELECT id FROM ${table} WHERE id = ?`).all(id),
+          ).toEqual([]);
+          expect(
+            await db
+              .prepare(`SELECT tag_id FROM ${tagTable} WHERE ${owner} = ?`)
+              .all(id),
+          ).toEqual([]);
+          await history.undo();
+        }
+        await check(restored);
+        if (codex) {
+          const api = await renderer("@/features/codex/api");
+          await api.updateCodexEntry(w.projectId, restored, { name: "変更後" });
+          await api.deleteCodexEntry(w.projectId, restored);
+        } else {
+          const api = await renderer("@/features/snippets/api");
+          await api.updateSnippet(w.projectId, restored, { title: "変更後" });
+          await api.deleteSnippet(w.projectId, restored);
+        }
+        expect(
+          await db
+            .prepare(`SELECT id FROM ${table} WHERE id = ?`)
+            .all(restored),
+        ).toEqual([]);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  it.each(["ゴミ箱", "取り消し"])(
+    "章の%sで空の場面ごとに開示の欄を復元し、権限の記録を維持する",
+    async (path) => {
+      const { w } = await prepare();
+      const chapter = `reveal-${path}`;
+      const scenes = [`${chapter}-a`, `${chapter}-b`];
+      const events = scenes.map((id) => `${id}-event`);
+      const api = await treeApi();
+      await api.createNode({
+        id: chapter,
+        projectId: w.projectId,
+        nodeType: "folder",
+        title: chapter,
+        sortOrder: "f1",
+      });
+      const db = await openSqliteInChildProcess(w.dbPath);
+      try {
+        for (const [i, id] of scenes.entries()) {
+          await api.createNode({
+            id,
+            projectId: w.projectId,
+            nodeType: "scene",
+            parentId: chapter,
+            title: id,
+            content: "{}",
+            sortOrder: `f${i}`,
+          });
+          await db
+            .prepare(
+              "INSERT INTO events (id, project_id, title, reveal_scene_id, author_reveal_scene_id) VALUES (?, ?, '出来事', ?, ?)",
+            )
+            .run(events[i], w.projectId, id, id);
+        }
+        await db
+          .prepare(
+            `INSERT INTO narrative_field_authority (project_id, entity_kind, entity_id, field_path, owner_kind, updated_at)
+        VALUES (?, 'chronicle-event', ?, '/title', 'human', '固定')`,
+          )
+          .run(w.projectId, events[0]);
+        const authority = () =>
+          db
+            .prepare(
+              "SELECT * FROM narrative_field_authority WHERE entity_id IN (?, ?) ORDER BY entity_id, field_path",
+            )
+            .all(...events);
+        const reveals = () =>
+          db
+            .prepare(
+              "SELECT reveal_scene_id, author_reveal_scene_id FROM events WHERE id IN (?, ?) ORDER BY id",
+            )
+            .all(...events);
+        const before = await authority();
+        const original = await reveals();
+        const history = await deleteInTree(w, chapter, true);
+        const blank = scenes.map(() => ({
+          reveal_scene_id: null,
+          author_reveal_scene_id: null,
+        }));
+        expect(await reveals()).toEqual(blank);
+        if (path === "ゴミ箱") {
+          const restored = [];
+          for (const id of scenes) {
+            const result = await restoreFromTrash(w.projectId, id);
+            expect(result.brokenLinks).toContain("linksNotSaved");
+            restored.push({
+              reveal_scene_id: result.newId,
+              author_reveal_scene_id: result.newId,
+            });
+          }
+          expect(await reveals()).toEqual(restored);
+        } else {
+          await history.undo();
+          expect(await reveals()).toEqual(original);
+          await history.redo();
+          expect(await reveals()).toEqual(blank);
+          await history.undo();
+          expect(await reveals()).toEqual(original);
+        }
+        expect(await authority()).toEqual(before);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  it("断片の取り消しが失敗した時は保留中の記録を使い、本文の出所の印を復元する", async () => {
+    const { w } = await prepare();
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "文章",
+              marks: [{ type: "authorship", attrs: { source: "ai" } }],
+            },
+          ],
+        },
+      ],
+    });
+    const { snippet } = await seedFields(w, "retry-links", body);
+    const db = await openSqliteInChildProcess(w.dbPath);
+    try {
+      await db.exec(
+        `CREATE TRIGGER test_undo BEFORE INSERT ON snippets WHEN NEW.id = 'retry-links-snippet' BEGIN SELECT RAISE(ABORT, 'test'); END`,
+      );
+      const history = await deleteEntry(w, "snippets", snippet);
+      await expect(history.undo()).rejects.toThrow();
+      expect(
+        await db.prepare("SELECT id FROM snippets WHERE id = ?").all(snippet),
+      ).toEqual([]);
+      const result = await restoreFromTrash(w.projectId, snippet);
+      expect(result.brokenLinks).toEqual([]);
+      expect(
+        await db
+          .prepare("SELECT content FROM snippets WHERE id = ?")
+          .get(result.newId),
+      ).toEqual({ content: body });
+    } finally {
+      await db.exec("DROP TRIGGER IF EXISTS test_undo");
+      await db.close();
+    }
+  });
+
   it("場面の削除を取り消すと本文・狙い・作中日付・別名・視点人物・場所が一致する", async () => {
     const { w } = await prepare();
     const { scene } = await seedFields(w, "history-tree", doc("場面本文"));
@@ -1763,7 +2154,7 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
         source_chat_message_id: message,
       },
     ]);
-    expect(brokenLinks).toEqual(["linksNotSaved"]);
+    expect(brokenLinks).toEqual([]);
     const api = await renderer("@/features/codex/api");
     await api.updateCodexEntry(w.projectId, newId, { name: "変更後" });
     expect((await read())[0].name).toBe("変更後");
@@ -1796,7 +2187,7 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
         source_chat_message_id: message,
       },
     ]);
-    expect(brokenLinks).toEqual(["linksNotSaved"]);
+    expect(brokenLinks).toEqual([]);
     await api.updateSnippet(w.projectId, newId, { title: "変更後" });
     expect((await read())[0].title).toBe("変更後");
     await api.deleteSnippet(w.projectId, newId);
@@ -2230,40 +2621,6 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     return row?.context_mode;
   }
 
-  /**
-   * What the AI is allowed to read of one entry at one scene, decided by the read core's own
-   * `resolveCodexAiVisibility` over the real database (the path Mastra and the main process use).
-   */
-  async function aiView(
-    w: Awaited<ReturnType<typeof workspace>>,
-    entryId: string,
-    sceneId: string | null,
-  ) {
-    const db = createCoreReadDb(
-      createMainReadDb({ backend: w.readBackend, identity: w.identity }),
-    );
-    const inputs = await readReadInputs(db, {
-      projectId: w.projectId,
-      currentSceneId: sceneId,
-    });
-    const result = await resolveCodexAiVisibility(
-      createMainCodexVisibilityPorts({ db, inputs }),
-      {
-        projectId: w.projectId,
-        entryIds: [entryId],
-        sceneId,
-        withContent: true,
-      },
-    );
-    const text = result.texts.get(entryId);
-    return {
-      hidden: result.hidden.has(entryId),
-      summary: text?.summary ?? null,
-      content: text?.content ?? null,
-      mode: text?.mode ?? null,
-    };
-  }
-
   it("削除の応答から段階の表示設定と値とアンカーを復元する", async () => {
     const { w, m, slug, entryOf } = await seed();
     const id = "trash-phase-entry";
@@ -2312,6 +2669,21 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
 
     const deleted = await m.codex.deleteCodexEntry(w.projectId, id);
     const phases = deleted?.deletedPhases;
+    if (!Array.isArray(phases)) throw new Error("段階の控えが必要です");
+    const db = await openSqliteInChildProcess(w.dbPath, { readOnly: true });
+    try {
+      const columns = await db
+        .prepare("PRAGMA table_info(codex_entry_phases)")
+        .all();
+      for (const { name } of columns) {
+        const field = String(name).replace(/_([a-z])/g, (_, c: string) =>
+          c.toUpperCase(),
+        );
+        for (const phase of phases) expect(phase).toHaveProperty(field);
+      }
+    } finally {
+      await db.close();
+    }
     expect(phases).toContainEqual(
       expect.objectContaining({
         id: "trash-phase-hidden",

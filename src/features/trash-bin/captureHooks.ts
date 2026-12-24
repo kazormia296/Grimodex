@@ -8,7 +8,10 @@
  * 1500ms 以内 Ctrl+Z を吸収できる。
  */
 
-import type { DeletedSnippetFields } from "../../../electron/shared/ipcContract.js";
+import type {
+  DeletedSnippetFields,
+  LinkSnapshot,
+} from "../../../electron/shared/ipcContract.js";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
@@ -125,7 +128,12 @@ function allBlank(...parts: Array<string | null | undefined>): boolean {
   return parts.every((p) => !p || p.trim().length === 0);
 }
 
+function hasLinks(snapshot?: LinkSnapshot): boolean {
+  return !!snapshot && (snapshot.count > 0 || snapshot.unreadable > 0);
+}
+
 export interface CaptureSceneOpts {
+  linkSnapshot?: LinkSnapshot;
   projectId: string;
   node: SceneCaptureNodeInput;
   /** ProseMirror JSON serialized (treeApi.loadSceneContent の戻り値) */
@@ -177,6 +185,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
       node.povCharacterId,
       node.locationId,
     ) &&
+    !hasLinks(opts.linkSnapshot) &&
     !sceneFields?.chroniclePrecision &&
     !sceneFields?.chronicleUnreadable &&
     !kept.stickies &&
@@ -214,6 +223,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
       projectId,
       kind: "structure-item",
       subKind: "scene",
+      linkReceiptId: opts.linkSnapshot?.receiptId,
       originSceneId: null,
       originCodexId: null,
       previewText,
@@ -272,6 +282,7 @@ export function captureGridChapterDeletion(opts: CaptureGridChapterOpts): void {
 }
 
 export interface CaptureCodexOpts {
+  linkSnapshot?: LinkSnapshot;
   projectId: string;
   entry: CodexEntry;
   /** Codex 種別の表示用ラベル (e.g. "Character") — meta 表示に使う */
@@ -299,6 +310,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   const readings = entry.readings?.trim();
   if (
     allBlank(summary, bodyText) &&
+    !hasLinks(opts.linkSnapshot) &&
     (!readings || readings === "{}") &&
     !arrayLength(entry.tagsCache) &&
     !kept.stickies &&
@@ -342,6 +354,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
       projectId,
       kind: "structure-item",
       subKind: "codex-entry",
+      linkReceiptId: opts.linkSnapshot?.receiptId,
       originSceneId: null,
       originCodexId: null,
       previewText,
@@ -369,7 +382,12 @@ export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
   const { projectId, snippet, tempId } = opts;
   const bodyText = readSnippetBody(snippet.content);
   const kept = stickyField(opts.stickies);
-  if (allBlank(bodyText) && !kept.stickies && !arrayLength(snippet.tagsCache))
+  if (
+    allBlank(bodyText) &&
+    !hasLinks(opts.linkSnapshot) &&
+    !kept.stickies &&
+    !arrayLength(snippet.tagsCache)
+  )
     return;
   const bodyPreview = truncate(
     bodyText.replace(/\s+/g, " ").trim(),
@@ -394,6 +412,7 @@ export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
       projectId,
       kind: "structure-item",
       subKind: "snippet",
+      linkReceiptId: opts.linkSnapshot?.receiptId,
       originSceneId: null,
       originCodexId: null,
       previewText,
