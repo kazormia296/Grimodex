@@ -1905,8 +1905,10 @@ async function prepareWithRelationPath(
     (generation, i) =>
       generation !== entryExclusionGeneration(path.entryIds[i]),
   );
+  // 外した後に何も選んでいなければ、途中の入れ替えより取り消しを優先する。
+  const cancelled = state.removedRetryToken === token && !state.attachment;
   const replaced =
-    state.replacementRetryToken === token ||
+    (!cancelled && state.replacementRetryToken === token) ||
     (state.attachment && state.attachment.id !== id);
   if (
     pending ||
@@ -1919,9 +1921,7 @@ async function prepareWithRelationPath(
   if (
     resend &&
     (state.removedRetryToken === token || check.kind !== "unavailable") &&
-    (check.kind !== "ok" ||
-      state.preparationToken !== token ||
-      exclusionStarted)
+    (check.kind !== "ok" || state.preparationToken !== token)
   ) {
     // 確認より前に作った文脈にも、後から除外された項目が含まれ得る。
     const rebuilt = await prepareCaptured(input, captured);
@@ -1952,9 +1952,10 @@ async function prepareWithRelationPath(
     if (token !== undefined) state.record(token, "included");
     return result;
   }
-  if (token !== undefined)
+  const notified =
+    token !== undefined &&
     state.reject(token, check.kind === "changed" ? check : check.kind, resend);
-  throw new RelationPathSendError();
+  throw new RelationPathSendError(notified);
 }
 
 export const chatContextPreparationComposition: ChatContextPreparationPort = {

@@ -54,7 +54,8 @@ interface State {
   finish(token: number): void;
   record(token: number, outcome: Outcome): void;
   accept(token: number): void;
-  reject(token: number, reason: Rejection, resend?: boolean): void;
+  /** 戻り値が true なら、知らせだけで済ませて一般のエラーは出さない。 */
+  reject(token: number, reason: Rejection, resend?: boolean): boolean;
   rejectPendingExclusion(token: number): boolean;
   syncTarget(target: Target): void;
 }
@@ -242,7 +243,18 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
       return true;
     },
     reject: (token, reason, resend) => {
-      if (!matches(token)) return;
+      if (!matches(token)) {
+        // 初回の確認中に道を入れ替えた時は、新しい道を残し、見送りだけを知らせる。
+        const { preparationToken, replacementRetryToken } = get();
+        if (
+          resend ||
+          token !== preparationToken ||
+          token !== replacementRetryToken
+        )
+          return false;
+        set({ outcome: null, notices: [11] });
+        return true;
+      }
       const { attachment } = get();
       if (resend) rejectRetry(token);
       else if (typeof reason !== "string" && attachment) {
@@ -258,6 +270,7 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
           outcome: null,
           notices: [{ hidden: 8, missing: 9, unavailable: 10 }[reason], 11],
         });
+      return false;
     },
     syncTarget: (next) => {
       const { target, attachment, preparingId } = get();
