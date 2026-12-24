@@ -347,4 +347,83 @@ describe("buildD4PlotReviewPayload", () => {
       buildD4PlotReviewPayload(source),
     );
   });
+
+  it.each([
+    { kind: "create-new" },
+    { kind: "bind-existing", threadRef: "PT1" },
+    { kind: "unresolved", candidateThreadRefs: ["PT1", "PT2"] },
+  ])("drops unknown keys from the $kind binding", (binding) => {
+    const source = unit();
+    const contaminated = {
+      ...source,
+      threadProposal: {
+        ...source.threadProposal,
+        payload: {
+          ...source.threadProposal.payload,
+          binding: { ...binding, confidence: "high" },
+        },
+      },
+    } as unknown as PlotReviewUnit;
+    const result = buildD4PlotReviewPayload(contaminated);
+    expect(result.ok && result.payload.thread.binding).toStrictEqual(binding);
+  });
+
+  it.each([
+    { kind: "set-on-create", value: "故郷への旅" },
+    { kind: "fill-if-empty", value: "故郷への旅" },
+    { kind: "leave" },
+  ])("drops unknown keys from the $kind description", (description) => {
+    const source = unit();
+    const contaminated = {
+      ...source,
+      threadProposal: {
+        ...source.threadProposal,
+        payload: {
+          ...source.threadProposal.payload,
+          description: { ...description, confidence: "high" },
+        },
+      },
+    } as unknown as PlotReviewUnit;
+    const result = buildD4PlotReviewPayload(contaminated);
+    expect(result.ok && result.payload.thread.description).toStrictEqual(
+      description,
+    );
+  });
+
+  it.each([
+    { status: "same", markerRef: "M1" },
+    { status: "same-scene-different-phase", markerRefs: ["M1"] },
+  ])("drops unknown keys from a $status existing marker", (existing) => {
+    const source = unit();
+    const [marker] = source.markerProposals;
+    const contaminated = {
+      ...source,
+      markerProposals: [
+        {
+          ...marker,
+          payload: {
+            ...marker.payload,
+            existing: { ...existing, confidence: "high" },
+          },
+        },
+      ],
+    } as unknown as PlotReviewUnit;
+    const result = buildD4PlotReviewPayload(contaminated);
+    expect(result.ok && result.payload.markers[0].existing).toStrictEqual(
+      existing,
+    );
+  });
+
+  it("keeps a non-null marker note instead of filling null", () => {
+    const source = unit();
+    const [marker] = source.markerProposals;
+    const noted = {
+      ...source,
+      markerProposals: [
+        { ...marker, payload: { ...marker.payload, note: "帰路の手掛かり" } },
+      ],
+    } as PlotReviewUnit;
+    const result = buildD4PlotReviewPayload(noted);
+    expect(result.ok && result.payload.markers[0].note).toBe("帰路の手掛かり");
+  });
 });
