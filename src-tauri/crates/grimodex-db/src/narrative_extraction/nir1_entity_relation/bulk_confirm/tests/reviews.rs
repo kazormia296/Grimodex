@@ -1,0 +1,241 @@
+use super::*;
+
+#[test]
+fn current_approval_is_distinct_from_draft_and_human_history() -> Result<()> {
+    let db = fixture()?;
+    assert_eq!(row(&db)?["status"], "unconfirmed");
+    assert_eq!(initial(&db)?, "a3-source");
+    let draft = prepare(&db, "nir1", &["nir1-edge"])?;
+    assert_eq!(row(&db)?["status"], "unconfirmed");
+    assert_eq!(initial(&db)?, "a3-source");
+    decide(&db, &draft, "approved")?;
+    let approved = row(&db)?;
+    assert_eq!(approved["status"], "confirmed");
+    assert_eq!(
+        approved["approvedRevisionIds"],
+        json!([draft["revisionId"]])
+    );
+    assert_eq!(initial(&db)?, "nir1");
+    sql(
+        &db,
+        "DELETE FROM scene_codex_pins WHERE entry_id='nir1-bob'",
+    )?;
+    assert_eq!(initial(&db)?, Value::Null);
+    assert_eq!(row(&db)?["currentScenes"][0]["sceneId"], "nir1");
+    decide(&db, &draft, "rejected")?;
+    assert_eq!(initial(&db)?, Value::Null);
+    assert_eq!(row(&db)?["status"], "unconfirmed");
+    assert_eq!(row(&db)?["approvedRevisionIds"], json!([]));
+    sql(
+        &db,
+        "INSERT INTO scene_codex_pins VALUES ('a3-source','nir1-bob','t')",
+    )?;
+    assert_eq!(initial(&db)?, "nir1");
+    restore(&db)?;
+    assert_eq!(initial(&db)?, "nir1");
+    change(
+        &db,
+        "nir1",
+        "archivedAt",
+        json!("2026-12-23T00:00:00Z"),
+        "archive",
+    )?;
+    assert_eq!(initial(&db)?, Value::Null);
+    Ok(())
+}
+
+fn restore(db: &Database) -> Result<()> {
+    db.with_conn(|c| {
+        crate::narrative_extraction::semantic_epoch::create_epoch_in_tx(
+            c,
+            PROJECT,
+            "restore",
+            Some("review-restore"),
+        )
+    })?;
+    Ok(())
+}
+
+#[test]
+fn source_edits_and_restore_keep_the_approved_id_but_require_review() -> Result<()> {
+    for edit in [false, true] {
+        let db = fixture()?;
+        let approved = approve(&db, "nir1", &["nir1-edge"])?;
+        if edit {
+            let version = db.with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT version FROM codex_entries WHERE id='nir1-alice'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })?;
+            crate::narrative_extraction::codex_operations::test_agent_codex_update_for_change_feed(
+                &db,
+                PROJECT,
+                "review-edit",
+                "nir1-alice",
+                version,
+                "Changed",
+            )?;
+        } else {
+            restore(&db)?;
+        }
+        let item = row(&db)?;
+        assert_eq!(item["approvedRevisionIds"], json!([approved["revisionId"]]));
+        assert_eq!(item["currentScenes"], json!([]));
+        assert_eq!(item["status"], "needsReview");
+        assert_eq!(initial(&db)?, "nir1");
+    }
+    Ok(())
+}
+
+#[test]
+fn latest_human_approval_must_resolve_to_one_scene() -> Result<()> {
+    let db = fixture()?;
+    for scene in ["a3-future", "nir1"] {
+        let rev = approve(&db, scene, &["nir1-edge"])?;
+        decide(&db, &rev, "rejected")?;
+    }
+    sql(&db, "UPDATE narrative_proposal_decisions SET created_at='2026-10-01T00:00:00.000Z' WHERE decision='approved'")?;
+    assert_eq!(initial(&db)?, Value::Null);
+    sql(&db, "UPDATE narrative_proposal_decisions SET created_at='2026-10-02T00:00:00.000Z' WHERE decision='approved' AND revision_id IN
+        (SELECT id FROM narrative_proposal_revisions WHERE payload_json LIKE '%scene:nir1%')")?;
+    assert_eq!(initial(&db)?, "nir1");
+    sql(&db, "UPDATE narrative_proposal_revisions SET payload_json='{}' WHERE payload_json LIKE '%scene:nir1%'")?;
+    assert_eq!(initial(&db)?, Value::Null);
+    Ok(())
+}
+
+#[test]
+fn visible_keyset_pages_skip_excluded_prefix_and_count_both_ends() -> Result<()> {
+    let db = fixture()?;
+    sql(&db, "INSERT INTO codex_entries(id,project_id,type,name,context_mode) VALUES
+        ('x','default-project','character','X-only','hidden'),('y','default-project','character','Y-only','suppress');
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<99)
+        INSERT INTO codex_relations(id,project_id,from_codex_id,to_codex_id,created_at,updated_at)
+        SELECT printf('edge-%02d',i),'default-project',
+        CASE WHEN i<12 THEN 'x' WHEN i<25 THEN 'y' ELSE 'nir1-alice' END,
+        CASE WHEN i BETWEEN 25 AND 36 THEN 'x' WHEN i BETWEEN 37 AND 49 THEN 'y' ELSE 'nir1-bob' END,
+        '2000','2000' FROM n;
+        UPDATE codex_entries SET summary='{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Plain\"}]}]}' WHERE id='nir1-alice'")?;
+    let first = list(&db, None, 50)?;
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let last = list(&db, Some(cursor), 50)?;
+    assert_eq!(last["nextCursor"], Value::Null);
+    let mut ids = vec![];
+    for page in [&first, &last] {
+        assert_eq!(page["excludedRelationCount"], 50);
+        assert!(!page.to_string().contains("X-only"));
+        assert!(!page.to_string().contains("Y-only"));
+        for item in page["rows"].as_array().unwrap() {
+            assert_eq!(item["from"]["summary"], "Plain");
+            ids.push(item["relationId"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(first["rows"].as_array().unwrap().len(), 50);
+    assert_eq!(
+        ids,
+        (50..100)
+            .map(|i| format!("edge-{i}"))
+            .chain(["nir1-edge".to_owned()])
+            .collect::<Vec<_>>()
+    );
+    assert!(list(&db, None, 51).is_err());
+    assert!(list(&db, None, 0).is_err());
+    sql(
+        &db,
+        "INSERT INTO projects(id,title) VALUES ('other-project','Other')",
+    )?;
+    assert!(db
+        .with_read_transaction(
+            |c| super::super::read_nir1_entity_relation_bulk_review_list(
+                c,
+                "other-project",
+                Some(cursor),
+                50
+            )
+        )
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn shared_revision_impacts_cover_other_pages_and_count_exclusions_per_revision() -> Result<()> {
+    let db = fixture()?;
+    sql(&db, "INSERT INTO codex_entries(id,project_id,type,name) VALUES ('third','default-project','character','Other');
+        INSERT INTO codex_relations(id,project_id,from_codex_id,to_codex_id,created_at) VALUES
+        ('first','default-project','nir1-alice','nir1-bob','1000'),('second','default-project','nir1-bob','nir1-alice','1001'),
+        ('third-only','default-project','third','nir1-bob','1002')")?;
+    let one = approve(&db, "nir1", &["first", "nir1-edge", "third-only"])?;
+    let two = approve(&db, "nir1", &["second", "nir1-edge", "third-only"])?;
+    let mut both = vec![
+        one["revisionId"].as_str().unwrap(),
+        two["revisionId"].as_str().unwrap(),
+    ];
+    both.sort();
+    let impact = |page: &Value| {
+        page["affectedRelations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["relationId"] == "nir1-edge")
+            .unwrap()
+            .clone()
+    };
+    let page = list(&db, None, 2)?;
+    assert_eq!(impact(&page)["availableRevisionIds"], json!(both));
+    assert_eq!(
+        page["rows"][0]["approvedRevisionIds"],
+        json!([one["revisionId"]])
+    );
+    assert_eq!(
+        page["rows"][1]["approvedRevisionIds"],
+        json!([two["revisionId"]])
+    );
+    let independent = approve(&db, "nir1", &["nir1-edge"])?;
+    let single = list(&db, None, 1)?;
+    let mut all = both.clone();
+    all.push(independent["revisionId"].as_str().unwrap());
+    all.sort();
+    assert_eq!(impact(&single)["availableRevisionIds"], json!(all));
+    decide(&db, &independent, "rejected")?;
+    sql(
+        &db,
+        "UPDATE codex_entries SET context_mode='suppress' WHERE id='third'",
+    )?;
+    let page = list(&db, None, 2)?;
+    assert_eq!(impact(&page)["availableRevisionIds"], json!([]));
+    assert!(!page.to_string().contains("third-only"));
+    assert_eq!(
+        page["excludedByRevision"],
+        json!(both
+            .iter()
+            .map(|id| json!({"revisionId":id,"excludedRelationCount":1}))
+            .collect::<Vec<_>>())
+    );
+    let selected = page["rows"].as_array().unwrap();
+    let affected = page["affectedRelations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            !selected.iter().any(|s| s["relationId"] == r["relationId"])
+                && r["availableRevisionIds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|id| both.contains(&id.as_str().unwrap()))
+        })
+        .count();
+    assert_eq!(
+        affected
+            + page["excludedByRevision"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["excludedRelationCount"].as_u64().unwrap() as usize)
+                .sum::<usize>(),
+        3
+    );
+    Ok(())
+}

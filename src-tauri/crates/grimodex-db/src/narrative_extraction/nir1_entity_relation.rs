@@ -80,6 +80,7 @@ use crate::Database;
 
 #[cfg(test)]
 mod a3_axis_reason_tests;
+pub(super) mod bulk_confirm;
 mod project_reads;
 use project_reads::{load_a3_query_context, A3QueryOutcome, SceneScopes};
 #[cfg(feature = "native-current-human-capture")]

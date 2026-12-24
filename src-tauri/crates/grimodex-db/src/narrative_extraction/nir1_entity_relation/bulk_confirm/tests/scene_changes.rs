@@ -1,0 +1,201 @@
+use super::*;
+use crate::domain_writes::{
+    tree_node_create, tree_node_delete, TreeNodeCreatePayload, TreeNodeDeletePayload,
+};
+use crate::narrative_extraction::{
+    change_feed::NarrativeChangeOrigin, read_narrative_scene_scope, update_narrative_scene_scope,
+    NarrativeSceneScopeUpdatePayload, NarrativeSceneScopeUpdateV1,
+};
+
+fn delete(db: &Database, id: &str) -> Result<Value> {
+    let result = tree_node_delete(
+        db,
+        TreeNodeDeletePayload {
+            project_id: PROJECT.into(),
+            request_id: format!("delete-{id}"),
+            session_id: "session".into(),
+            event_uid: format!("event-delete-{id}"),
+            origin: NarrativeChangeOrigin::Human,
+            original_transaction_id: None,
+            undo_journal_id: None,
+            node_id: id.into(),
+            canonical_payload: None,
+        },
+    )?;
+    Ok(result.get("__writeReceipt").cloned().unwrap_or(result))
+}
+
+fn undo(db: &Database, id: &str, receipt: Value, parent: Option<&str>) -> Result<()> {
+    tree_node_create(
+        db,
+        TreeNodeCreatePayload {
+            id: id.into(),
+            project_id: PROJECT.into(),
+            request_id: format!("undo-{id}"),
+            session_id: "session".into(),
+            event_uid: format!("event-undo-{id}"),
+            origin: NarrativeChangeOrigin::Undo,
+            original_transaction_id: Some(
+                receipt["maintenanceTransactionId"].as_str().unwrap().into(),
+            ),
+            undo_journal_id: Some(receipt["undoJournalId"].as_str().unwrap().into()),
+            parent_id: parent.map(String::from),
+            node_type: if parent.is_some() { "scene" } else { "folder" }.into(),
+            title: id.into(),
+            sort_order: "a0".into(),
+            synopsis: None,
+            status: None,
+            source_uri: None,
+            source_mtime: None,
+            content: Some("{}".into()),
+            canonical_payload: None,
+        },
+    )?;
+    Ok(())
+}
+
+fn retired(db: &Database, revision: &Value) -> Result<()> {
+    for scene in ["a3-source", "nir1", "a3-future"] {
+        assert!(!disclosed(db, revision, scene)?);
+    }
+    let item = row(db)?;
+    assert_eq!(item["status"], "needsReview");
+    assert_eq!(item["currentScenes"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn undo_and_explicit_scope_do_not_restore_an_approval() -> Result<()> {
+    for chapter in [false, true] {
+        let db = fixture()?;
+        sql(&db, "UPDATE scene_codex_pins SET scene_id='nir1'")?;
+        let rev = approve(&db, "a3-source", &["nir1-edge"])?;
+        assert!(disclosed(&db, &rev, "nir1")?);
+        let binding = |scene| {
+            db.with_read_transaction(|c| Ok(read_narrative_scene_scope(c, PROJECT, scene)?.binding))
+        };
+        let saved = binding("a3-source")?;
+        let receipt = delete(&db, "a3-source")?;
+        let folder = chapter.then(|| delete(&db, "chapter")).transpose()?;
+        retired(&db, &rev)?;
+        assert_eq!(initial(&db)?, Value::Null);
+        if let Some(receipt) = folder {
+            undo(&db, "chapter", receipt, None)?;
+        }
+        undo(&db, "a3-source", receipt, Some("chapter"))?;
+        retired(&db, &rev)?;
+        assert_eq!(row(&db)?["initialScene"]["scopeUnset"], true);
+        update_narrative_scene_scope(
+            &db,
+            NarrativeSceneScopeUpdatePayload {
+                project_id: PROJECT.into(),
+                scene_id: "a3-source".into(),
+                request_id: "update".into(),
+                session_id: "session".into(),
+                event_uid: "scope-event".into(),
+                base_version: binding("a3-source")?.version,
+                updated_at: "2026-12-23T00:00:00.000Z".into(),
+                scope: NarrativeSceneScopeUpdateV1 {
+                    schema_version: 1,
+                    compatibility_marker: saved.compatibility_marker,
+                    query_identity: saved.query_identity,
+                    material_constraint: saved.material_constraint,
+                    knowledge_holder: saved.knowledge_holder,
+                    audience: saved.audience,
+                },
+            },
+        )?;
+        retired(&db, &rev)?;
+        assert_eq!(row(&db)?["initialScene"]["scopeUnset"], false);
+    }
+    Ok(())
+}
+
+#[test]
+fn trash_restores_a_different_scene_without_approval() -> Result<()> {
+    use crate::trash_bin::{create, restore, TrashBinRestorePayload};
+    let db = fixture()?;
+    let revision = approve(&db, "nir1", &["nir1-edge"])?;
+    create(
+        &db,
+        serde_json::from_value(json!({
+            "id":"review-trash", "projectId":PROJECT, "kind":"structure-item", "subKind":"scene",
+            "originSceneId":null, "originCodexId":null, "previewText":"Scene", "previewMeta":null,
+            "payload":json!({"originalId":"nir1", "title":"Scene", "body":"{\"type\":\"doc\",\"content\":[]}",
+                "beats":"[]", "povCharacterId":null, "folderHintId":null, "folderHintName":null,
+                "metadata":{"sortOrder":"a1","nodeType":"scene"}, "charCount":0}).to_string(),
+            "charCount":0, "isInteresting":false, "deletedAt":"2026-12-23T00:00:00.000Z"
+        }))?,
+    )?;
+    delete(&db, "nir1")?;
+    let restored = restore(
+        &db,
+        TrashBinRestorePayload {
+            request_id: "restore".into(),
+            session_id: "session".into(),
+            project_id: PROJECT.into(),
+            item_id: "review-trash".into(),
+            board_id_override: None,
+            drop_x: None,
+            drop_y: None,
+        },
+    )?;
+    assert_ne!(restored.new_id, "nir1");
+    retired(&db, &revision)?;
+    assert_eq!(initial(&db)?, Value::Null);
+    Ok(())
+}
+
+#[test]
+fn a_scene_or_chapter_move_and_its_inverse_both_require_review() -> Result<()> {
+    for node in ["a3-source", "chapter"] {
+        let (parent, order) = if node == "chapter" {
+            (Value::Null, "Zz")
+        } else {
+            (json!("chapter"), "a0")
+        };
+        for (field, after, before) in [
+            ("sortOrder", json!("b1"), json!(order)),
+            ("parentId", json!("other"), parent),
+            ("archivedAt", json!("2026-12-23T00:00:00Z"), Value::Null),
+        ] {
+            let db = fixture()?;
+            let revision = approve(&db, "a3-source", &["nir1-edge"])?;
+            assert_eq!(row(&db)?["status"], "confirmed");
+            change(&db, node, field, after, "forward")?;
+            retired(&db, &revision)?;
+            if field == "archivedAt" {
+                assert_eq!(initial(&db)?, Value::Null);
+            }
+            change(&db, node, field, before, "back")?;
+            retired(&db, &revision)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_one_start_does_not_change_the_remaining_disclosure() -> Result<()> {
+    let db = fixture()?;
+    let early = approve(&db, "a3-source", &["nir1-edge"])?;
+    let late = approve(&db, "nir1", &["nir1-edge"])?;
+    assert_eq!(row(&db)?["status"], "needsReview");
+    assert_eq!(row(&db)?["earlierApprovedSceneId"], "a3-source");
+    assert_eq!(
+        row(&db)?["currentScenes"],
+        json!([
+            {"sceneId":"a3-source","scopeUnset":false}, {"sceneId":"nir1","scopeUnset":false}
+        ])
+    );
+    assert_eq!(initial(&db)?, "nir1");
+    assert!(disclosed(&db, &early, "nir1")?);
+    delete(&db, "nir1")?;
+    assert_eq!(initial(&db)?, Value::Null);
+    assert!(disclosed(&db, &early, "a3-future")?);
+    assert!(!disclosed(&db, &late, "a3-future")?);
+    assert_eq!(
+        row(&db)?["currentScenes"],
+        json!([{"sceneId":"a3-source","scopeUnset":false}])
+    );
+    Ok(())
+}
