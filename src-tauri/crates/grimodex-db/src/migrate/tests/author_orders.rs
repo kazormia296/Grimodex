@@ -325,7 +325,7 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
     for (marker, damage, route) in [
         (58, "", Current),
         (58, NO_CONTEXT, Current),
-        (58, "DROP INDEX idx_narrative_author_orders_project", Full),
+        (58, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
         (
             58,
             "DROP TRIGGER grimodex_clock_narrative_author_orders_ai",
@@ -363,6 +363,43 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
             eprintln!("{entry:?} {marker} {damage} {route:?}");
             check_upgrade(entry, marker, damage, route)?;
         }
+    }
+    Ok(())
+}
+
+/// 版 58 で一意の索引・context_mode が欠けた DB を開いても、既に入っている由来と組の行は残る。
+/// 欠けた context_mode は fast 経路では直らないので、この試験は値の残存だけを見る。
+#[test]
+fn version_58_damage_keeps_existing_values() -> anyhow::Result<()> {
+    for (damage, fast) in [
+        ("DROP INDEX uq_narrative_author_orders_semantic_key", false),
+        (NO_CONTEXT, true),
+    ] {
+        let path = temp_database_path("repair");
+        let workspace = path.parent().unwrap();
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            conn.execute_batch("UPDATE events SET date_origin = 'app-provisional' WHERE id = 'e'")?;
+            conn.execute_batch(PAIR)?;
+            conn.execute_batch(damage)?;
+            Ok(())
+        })?;
+        drop(db);
+        let opened = open_workspace(workspace, 58, fast)?;
+        opened.database.with_conn(|conn| {
+            assert_eq!(version(conn)?, 58, "{damage}");
+            assert!(conn
+                .prepare("SELECT 1 FROM events WHERE id='e' AND date_origin='app-provisional'")?
+                .exists([])?, "{damage}");
+            assert!(conn
+                .prepare("SELECT 1 FROM narrative_author_orders WHERE order_id='o'")?
+                .exists([])?, "{damage}");
+            Ok(())
+        })?;
+        drop(opened);
+        std::fs::remove_dir_all(workspace)?;
     }
     Ok(())
 }
@@ -508,7 +545,6 @@ fn previous_marker_requires_all_current_storage() -> anyhow::Result<()> {
             NO_VERSION,
             NO_DIGEST,
             "DROP INDEX uq_narrative_author_orders_semantic_key",
-            "DROP INDEX idx_narrative_author_orders_project",
             "DROP TRIGGER grimodex_clock_narrative_author_orders_ad",
         ] {
             conn.execute_batch("SAVEPOINT probe")?;

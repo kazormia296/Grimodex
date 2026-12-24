@@ -509,7 +509,6 @@ mod schema_compatibility_tests {
                 "DROP TABLE narrative_author_orders",
                 "ALTER TABLE narrative_author_orders DROP COLUMN row_version",
                 "DROP INDEX uq_narrative_author_orders_semantic_key",
-                "DROP INDEX idx_narrative_author_orders_project",
                 "DROP TRIGGER grimodex_clock_narrative_author_orders_au",
                 "ALTER TABLE events DROP COLUMN date_origin",
             ] {

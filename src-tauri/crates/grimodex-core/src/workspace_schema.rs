@@ -967,7 +967,7 @@ fn has_author_order_storage(conn: &Connection) -> anyhow::Result<bool> {
         let primary = name == "order_id";
         if col.name != name
             || col.declared_type != ty
-            || col.not_null == primary
+            || !col.not_null
             || col.primary_key != i32::from(primary)
             || col.default.as_deref() != default
         {
@@ -981,15 +981,7 @@ fn has_author_order_storage(conn: &Connection) -> anyhow::Result<bool> {
                 "SELECT 1 FROM pragma_index_list(?1) WHERE name=?2 AND [unique]=1 AND partial=0",
             )?
             .exists([TABLE, UNIQUE])?
-        && index_columns(conn, UNIQUE)? == ["project_id", "semantic_key"]
-        && has_plain_query_indexes(
-            conn,
-            &[(
-                TABLE,
-                "idx_narrative_author_orders_project",
-                &["project_id"],
-            )],
-        )?)
+        && index_columns(conn, UNIQUE)? == ["project_id", "semantic_key"])
 }
 
 fn has_codex_context_storage(conn: &Connection) -> anyhow::Result<bool> {
@@ -4002,20 +3994,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn author_order_primary_key_refuses_null() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY); INSERT INTO projects VALUES('p');")?;
+        conn.execute_batch(NARRATIVE_AUTHOR_ORDERS_V58_DDL)?;
+        let error = conn
+            .execute_batch(
+                "INSERT INTO narrative_author_orders
+                    (order_id,project_id,before_kind,before_id,after_kind,after_id,semantic_key,created_at)
+                 VALUES (NULL,'p','scene','s','event','e','key','now')",
+            )
+            .expect_err("a NULL order_id must be refused");
+        assert!(error.to_string().contains("NOT NULL"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn author_order_storage_requires_exact_columns_keys_and_indexes() -> anyhow::Result<()> {
         let conn = Connection::open_in_memory()?;
         assert!(!has_author_order_storage(&conn)?);
         conn.execute_batch(NARRATIVE_AUTHOR_ORDERS_V58_DDL)?;
         assert!(has_author_order_storage(&conn)?);
         for (original, changed) in [
-            ("order_id TEXT PRIMARY KEY", "order_id TEXT"),
+            ("order_id TEXT PRIMARY KEY NOT NULL", "order_id TEXT PRIMARY KEY"),
+            ("order_id TEXT PRIMARY KEY NOT NULL", "order_id TEXT"),
             ("before_id TEXT NOT NULL", "before_id TEXT"),
             ("row_version INTEGER", "row_version REAL"),
             ("DEFAULT 0", "DEFAULT 1"),
             ("ON DELETE CASCADE", "ON DELETE RESTRICT"),
             ("CREATE UNIQUE INDEX", "CREATE INDEX"),
             ("project_id, semantic_key", "semantic_key, project_id"),
-            ("(project_id);", "(project_id) WHERE row_version > 0;"),
+            ("(project_id, semantic_key);", "(project_id, semantic_key) WHERE row_version > 0;"),
         ] {
             let db = Connection::open_in_memory()?;
             db.execute_batch(&NARRATIVE_AUTHOR_ORDERS_V58_DDL.replace(original, changed))?;

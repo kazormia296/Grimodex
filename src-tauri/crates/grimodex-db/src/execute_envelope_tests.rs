@@ -234,6 +234,36 @@ fn author_orders_reject_generic_sql_without_changing_rows_or_clocks() -> anyhow:
 }
 
 #[test]
+fn events_date_origin_cannot_be_rewritten_by_untrusted_sql() -> anyhow::Result<()> {
+    // 由来の列は、作者の入力ではなくアプリが書く。画面の汎用 SQL と外部の道具からは
+    // 書き換えも削除もできず、値は変わらない（events は保護台帳の表で、table 単位で拒む）。
+    let (db, _) = seeded_db();
+    db.execute(
+        "INSERT INTO events (id, project_id, date_origin) VALUES ('e', 'project-1', 'app-provisional')",
+        &[],
+        "run",
+    )?;
+    for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+        for sql in [
+            "UPDATE events SET date_origin = NULL WHERE id = 'e'",
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = 'e'",
+            "DELETE FROM events WHERE id = 'e'",
+        ] {
+            let error = db
+                .execute_untrusted(origin, sql, &[], "run")
+                .expect_err(sql);
+            assert!(
+                error.to_string().contains("PROTECTED_WRITER_SQL"),
+                "{origin:?} {sql}: {error}"
+            );
+        }
+    }
+    let rows = db.execute("SELECT date_origin FROM events WHERE id = 'e'", &[], "all")?;
+    assert_eq!(rows[0]["date_origin"], "app-provisional");
+    Ok(())
+}
+
+#[test]
 fn date_origin_reads_distinguish_mcp_from_renderer_on_all_sql_paths() -> anyhow::Result<()> {
     let (db, _) = seeded_db();
     db.execute(
@@ -286,38 +316,6 @@ fn date_origin_reads_distinguish_mcp_from_renderer_on_all_sql_paths() -> anyhow:
         };
         probe()?;
         with_profile_egress_sql(probe)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn observe_generic_sql_reads_of_temporal_constraints_and_saved_event_values() -> anyhow::Result<()>
-{
-    let (db, _) = seeded_db();
-    db.with_conn(|conn| {
-        conn.execute_batch(
-            "INSERT INTO narrative_temporal_constraints
-                (id, project_id, kind, authority, strictness, semantic_key, fingerprint, payload_json, created_at, updated_at)
-             VALUES ('c','project-1','interval-relation','user-confirmed','hard','key','fp',
-                     '{\"relation\":\"before\"}','now','now');
-             INSERT INTO project_snapshots (id, project_id, name) VALUES ('snap','project-1','snap');
-             INSERT INTO project_snapshot_aux (snapshot_id, scope, payload_json)
-             VALUES ('snap','events','[{\"date_origin\":\"app-provisional\"}]');
-             INSERT INTO undo_journal
-                (id, project_id, surface, entity_kind, entity_id, op_kind, before_json, base_version, result_version)
-             VALUES ('j','project-1','chronicle','event','e','update','{\"dateOrigin\":\"app-provisional\"}',0,1);",
-        )?;
-        Ok(())
-    })?;
-    for sql in [
-        "SELECT payload_json FROM narrative_temporal_constraints",
-        "SELECT payload_json FROM project_snapshot_aux",
-        "SELECT before_json FROM undo_journal",
-    ] {
-        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
-            let result = db.execute_untrusted(origin, sql, &[], "all");
-            eprintln!("{origin:?} {sql}: {result:?}");
-        }
     }
     Ok(())
 }
