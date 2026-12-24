@@ -213,6 +213,17 @@ type TreeTextUpdate = (typeof treeTextFields)[number][1];
 type BodyKey = { kind: "tree"; id: string; storage: "database" };
 
 interface RendererModules {
+  "@/features/external-mount/mountManager": {
+    removeExternalMount(rootId: string): Promise<void>;
+  };
+  "@/features/external-mount/externalRootStore": {
+    useExternalRootStore: {
+      setState(state: {
+        roots: Array<{ id: string; path: string; label: string }>;
+        missingRoots: Array<{ id: string; path: string; label: string }>;
+      }): void;
+    };
+  };
   "@/runtime/workspaceIdentity": {
     setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
   };
@@ -707,6 +718,74 @@ it("印への直接操作だけで章と場面の紐付けと登録を一緒に�
   ]);
   expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
     '[{"id":"AB"}]',
+  );
+});
+
+it("印の章がない解除は、移した先の順のまま普通の場面にし、用意した章を残さない", async () => {
+  const w = await workspace();
+  const api = await treeApi();
+  const settings = await renderer("@/features/settings/api");
+  const mount = await renderer("@/features/external-mount/mountManager");
+  const { useExternalRootStore } = await renderer(
+    "@/features/external-mount/externalRootStore",
+  );
+  const projectId = w.projectId;
+  const root = { id: "moved", path: "/not-there", label: "原稿" };
+  await settings.setProjectSetting(
+    projectId,
+    "external.roots",
+    JSON.stringify([root]),
+  );
+  const [dest, before, scene, after] = Array.from({ length: 4 }, () =>
+    crypto.randomUUID(),
+  );
+  await api.createNode({
+    id: dest,
+    projectId,
+    nodeType: "folder",
+    sortOrder: "a5",
+    title: "移した先",
+  });
+  for (const [id, sortOrder, sourceUri] of [
+    [before, "a1", null],
+    [scene, "a2", "external-root://moved/01.md"],
+    [after, "a3", null],
+  ] as const) {
+    await api.createNode({
+      id: id!,
+      projectId,
+      nodeType: "scene",
+      parentId: dest,
+      sortOrder,
+      title: sortOrder,
+      sourceUri,
+    });
+  }
+  const count = async () =>
+    (
+      await w.rows("SELECT id FROM tree_nodes WHERE project_id = ?", [
+        projectId,
+      ])
+    ).length;
+  const rowsBefore = await count();
+  // ディスクに見つからない登録（監視の世代がない）の解除。
+  useExternalRootStore.setState({ roots: [root], missingRoots: [root] });
+
+  await mount.removeExternalMount(root.id);
+
+  expect(await count()).toBe(rowsBefore);
+  expect(await row(w, scene!)).toMatchObject({
+    parent_id: dest,
+    source_uri: null,
+    source_mtime: null,
+  });
+  const children = await w.rows<{ id: string }>(
+    "SELECT id FROM tree_nodes WHERE parent_id = ? ORDER BY sort_order",
+    [dest],
+  );
+  expect(children.map((child) => child.id)).toEqual([before, scene, after]);
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    "[]",
   );
 });
 

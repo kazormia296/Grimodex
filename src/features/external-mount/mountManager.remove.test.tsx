@@ -24,6 +24,9 @@ import { DEFAULT_EXPORT_SETTINGS } from "@/features/export/types";
 import { Editor } from "@tiptap/core";
 import { getFileBackedEditorExtensions } from "./fileBackedEditorExtensions";
 import * as settings from "@/features/settings/api";
+import { restoreGridChapter } from "@/features/trash-bin/restorers/gridChapter";
+import { registerDeleteConfirmGate } from "@/features/tree/deleteConfirmGate";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
 import { useAutoSave } from "@/hooks/useAutoSave";
@@ -449,18 +452,218 @@ it("章の鍵が同じ親の別の項目と同じ時は別の鍵にする", asyn
   expect(detached.sortOrder).not.toBe(marker.sortOrder);
 });
 
-it("印がなく場面の行が残る時は監視と場面をそのままにする", async () => {
-  const folder = (await listNodes(projectId)).find(
+async function mountFolderNode() {
+  return (await listNodes(projectId)).find(
     (n) => n.sourceUri === buildMountFolderUri(root.id),
   )!;
-  const patch = vi.spyOn(treeApi, "updateNode");
-  const all = await treeApi.listAllNodes(projectId);
-  vi.spyOn(treeApi, "listAllNodes").mockResolvedValue(
-    all.filter((node) => node.id !== folder.id),
-  );
-  await expect(removeExternalMount(root.id)).rejects.toThrow();
-  expect(patch).not.toHaveBeenCalled();
+}
+
+/** 結び付いた場面を別の章の中ほどへ移してから、印の章を消した状態にする。 */
+async function moveSceneAndDeleteMountFolder() {
+  const folder = await mountFolderNode();
+  await db.insert(treeNodes).values([
+    {
+      id: "dest",
+      projectId,
+      nodeType: "folder",
+      title: "移した先",
+      sortOrder: "a5",
+    },
+    ...[
+      ["before", "a1"],
+      ["after", "a3"],
+    ].map(([id, sortOrder]) => ({
+      id,
+      projectId,
+      parentId: "dest",
+      nodeType: "scene" as const,
+      title: id,
+      sortOrder,
+    })),
+  ]);
+  // 通知の記録がそろうように、移動と削除は画面と同じ書込みを使う。
+  await treeApi.updateNode(sceneId, { parentId: "dest", sortOrder: "a2" });
+  await treeApi.deleteNode(folder.id, projectId);
+  await useTreeStore.getState().loadTree(projectId);
+}
+
+const allIds = async () =>
+  (await treeApi.listAllNodes(projectId)).map((n) => n.id).sort();
+const movedTree = () => ["after", "before", "dest", sceneId].sort();
+const orderInDest = async () =>
+  (await listNodes(projectId, "dest"))
+    .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder))
+    .map((n) => n.id);
+
+it.each([
+  ["監視中", false],
+  ["起動時に見つからない", true],
+])(
+  "印の章がなく場面を別の章へ移した後も解除でき、章は増えない（%s）",
+  async (_label, offline) => {
+    if (offline) await startOffline();
+    await moveSceneAndDeleteMountFolder();
+    await removeExternalMount(root.id);
+
+    expect(await allIds()).toEqual(movedTree());
+    expect(
+      useTreeStore
+        .getState()
+        .nodes.map((n) => n.id)
+        .sort(),
+    ).toEqual(movedTree());
+    expect(await orderInDest()).toEqual(["before", sceneId, "after"]);
+    expect(await getNode(sceneId)).toMatchObject({
+      nodeType: "scene",
+      parentId: "dest",
+      content: pm(file.content),
+      sourceUri: null,
+      sourceMtime: null,
+      archivedAt: null,
+    });
+    expect(await loadRootsFromSettings()).toEqual([]);
+    expect(useExternalRootStore.getState().roots).toEqual([]);
+    expect(useExternalRootStore.getState().missingRoots).toEqual([]);
+    expect(toast.success).toHaveBeenCalledWith(
+      i18next.t("externalMount.toast.removed"),
+    );
+  },
+);
+
+it("印の章がなく章を用意できない時は、行と登録をそのままにする", async () => {
+  await startOffline();
+  await moveSceneAndDeleteMountFolder();
+  vi.spyOn(treeApi, "createNode").mockRejectedValueOnce(new Error("busy"));
+  await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  expect(await allIds()).toEqual(movedTree());
   await expectStillMounted();
+});
+
+it("章を用意した応答を受け取れない時も章は残らない", async () => {
+  await startOffline();
+  await moveSceneAndDeleteMountFolder();
+  const create = treeApi.createNode;
+  vi.spyOn(treeApi, "createNode").mockImplementationOnce(async (...args) => {
+    await create(...args);
+    throw new Error("response");
+  });
+  await expect(removeExternalMount(root.id)).rejects.toThrow("response");
+  expect(await allIds()).toEqual(movedTree());
+  await expectStillMounted();
+});
+
+it("印の章がない解除の書込みを断られても、用意した章は残らない", async () => {
+  await startOffline();
+  await moveSceneAndDeleteMountFolder();
+  vi.spyOn(treeApi, "updateNode").mockRejectedValueOnce(new Error("busy"));
+  await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  expect(await allIds()).toEqual(movedTree());
+  await expectStillMounted();
+  expect(await orderInDest()).toEqual(["before", sceneId, "after"]);
+
+  await removeExternalMount(root.id);
+  expect(await allIds()).toEqual(movedTree());
+  expect(await loadRootsFromSettings()).toEqual([]);
+});
+
+it("監視中に解除の書込みを断られた時は、用意した章を消してから監視を再開する", async () => {
+  await moveSceneAndDeleteMountFolder();
+  const created = vi.spyOn(treeApi, "createNode");
+  vi.spyOn(treeApi, "updateNode").mockRejectedValueOnce(new Error("busy"));
+  await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  const [temporary, restored] = created.mock.calls.map(([data]) => data.id);
+  expect(await getNode(temporary)).toBeFalsy();
+  // 再開した走査は、今までどおり印の章を作って結び付いた場面をそこへ戻す。
+  expect((await mountFolderNode()).id).toBe(restored);
+  expect((await getNode(sceneId))?.parentId).toBe(restored);
+  expect(await loadRootsFromSettings()).toEqual([root]);
+});
+
+it("確定の応答を受け取れない時も、用意した章は残らない", async () => {
+  await moveSceneAndDeleteMountFolder();
+  const update = treeApi.updateNode;
+  vi.spyOn(treeApi, "updateNode").mockImplementationOnce(async (...args) => {
+    await update(...args);
+    throw new Error("response");
+  });
+  await expect(removeExternalMount(root.id)).rejects.toThrow("response");
+  expect(await allIds()).toEqual(movedTree());
+  expect((await getNode(sceneId))?.parentId).toBe("dest");
+  expect(await loadRootsFromSettings()).toEqual([]);
+  expect(mountApi.registerMount).not.toHaveBeenCalled();
+});
+
+it("用意した章に項目が入った時は、章ごと消さない", async () => {
+  await startOffline();
+  await moveSceneAndDeleteMountFolder();
+  vi.spyOn(treeApi, "updateNode").mockImplementationOnce(async (id) => {
+    await db.insert(treeNodes).values({
+      id: "inside",
+      projectId,
+      parentId: id,
+      nodeType: "scene",
+      title: "中",
+      sortOrder: "a0",
+    });
+    throw new Error("busy");
+  });
+  await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
+  const inside = await getNode("inside");
+  expect(inside?.parentId).toBe((await mountFolderNode()).id);
+});
+
+it("印の章がない時も、書き出せない下書きがあれば章を作らず解除しない", async () => {
+  await moveSceneAndDeleteMountFolder();
+  vi.mocked(mountApi.writeExternalFile).mockRejectedValueOnce(
+    new Error("read only"),
+  );
+  scheduleWriteBack(sceneId, uri, pm("編集中"));
+  const created = vi.spyOn(treeApi, "createNode");
+  await removeExternalMount(root.id);
+  expect(created).not.toHaveBeenCalled();
+  expect(await allIds()).toEqual(movedTree());
+  await expectStillMounted();
+  expect(toast.error).toHaveBeenCalledWith(unsaved);
+});
+
+it("解除の後に消した印の章を取り消しやゴミ箱で戻しても、つながりは戻らない", async () => {
+  registerDeleteConfirmGate(async () => true);
+  useGlobalHistoryStore.getState().clear();
+  await useTreeStore.getState().loadTree(projectId);
+  const folder = await mountFolderNode();
+  await db.insert(treeNodes).values({
+    id: "dest",
+    projectId,
+    nodeType: "folder",
+    title: "移した先",
+    sortOrder: "a5",
+  });
+  await useTreeStore.getState().loadTree(projectId);
+  await useTreeStore.getState().moveNode(sceneId, "dest", null);
+  expect(await useTreeStore.getState().deleteNode(folder.id)).toBe(true);
+  expect(await getNode(folder.id)).toBeFalsy();
+
+  await removeExternalMount(root.id);
+  await useGlobalHistoryStore.getState().undo();
+  const undone = await getNode(folder.id);
+  expect(undone).toMatchObject({ title: root.label, sourceUri: null });
+  const restored = await restoreGridChapter(
+    {
+      subKind: "grid-chapter",
+      payload: {
+        title: folder.title,
+        parentId: null,
+        sortOrder: "a7",
+      },
+    } as Parameters<typeof restoreGridChapter>[0],
+    { projectId },
+  );
+  expect(restored.ok).toBe(true);
+  expect(
+    (await treeApi.listAllNodes(projectId)).filter((n) => n.sourceUri),
+  ).toEqual([]);
+  expect(await loadRootsFromSettings()).toEqual([]);
+  expect(useExternalRootStore.getState().roots).toEqual([]);
 });
 
 it("同じフォルダをつなぎ直すと別の場面ができ、切り離した場面はそのまま", async () => {

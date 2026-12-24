@@ -1111,21 +1111,17 @@ async function detachMount(
       node.nodeType === "folder" &&
       node.sourceUri === buildMountFolderUri(rootId),
   );
-  // 対象の行が 1 件もなければ、監視の停止と登録の削除だけを行う。
-  if (!marker && nodes.length > 0) throw new Error("Mount folder not found");
   let recorded = false;
   let failure: { error: unknown; value: string | null } | undefined;
   try {
     if (!missing) await mountApi.unregisterMount(rootId);
     assertMountAuthorityCurrent(isCurrent);
     if (marker) {
-      const result = await updateNode(marker.id, {
-        sourceUri: null,
-        sourceMtime: null,
-        archivedAt: null,
-      });
-      if (!result) throw new Error("Mount folder not found");
+      await detachMountFolder(marker.id);
+    } else if (nodes.length > 0) {
+      await detachThroughTemporaryFolder(rootId, projectId, isCurrent);
     } else {
+      // 対象の行が 1 件もなければ、監視の停止と登録の削除だけを行う。
       const raw = await getProjectSetting(projectId, EXTERNAL_ROOTS_KEY);
       assertMountAuthorityCurrent(isCurrent);
       const roots: ExternalRoot[] = JSON.parse(raw ?? "[]");
@@ -1221,6 +1217,62 @@ async function detachMount(
   toast.success(i18next.t("externalMount.toast.removed"));
 }
 
+async function detachMountFolder(folderId: string): Promise<void> {
+  const result = await updateNode(folderId, {
+    sourceUri: null,
+    sourceMtime: null,
+    archivedAt: null,
+  });
+  if (!result) throw new Error("Mount folder not found");
+}
+
+/** 印の章がなく場面の行が残る時は、解除の間だけ章を用意する。 */
+async function detachThroughTemporaryFolder(
+  rootId: string,
+  projectId: string,
+  isCurrent: MountAuthorityGuard,
+): Promise<void> {
+  const { roots, missingRoots } = useExternalRootStore.getState();
+  const root = [...roots, ...missingRoots].find((r) => r.id === rootId);
+  const allNodes = await listAllNodes(projectId);
+  assertMountAuthorityCurrent(isCurrent);
+  const folder = mountFolderData(
+    { id: rootId, label: root?.label ?? rootId },
+    projectId,
+    allNodes,
+  );
+  try {
+    await createNode(folder);
+    assertMountAuthorityCurrent(isCurrent);
+    await detachMountFolder(folder.id);
+  } finally {
+    // 章の削除は配下ごと消すため、空の時だけ消す。
+    const nodes = await listAllNodes(projectId);
+    if (
+      nodes.some((n) => n.id === folder.id) &&
+      !nodes.some((n) => n.parentId === folder.id)
+    ) {
+      await deleteNode(folder.id, projectId);
+    }
+  }
+}
+
+function mountFolderData(
+  root: Pick<ExternalRoot, "id" | "label">,
+  projectId: string,
+  allNodes: TreeNodeLite[],
+) {
+  return {
+    id: crypto.randomUUID(),
+    projectId,
+    nodeType: "folder" as const,
+    title: root.label,
+    sortOrder: nextSortOrder(allNodes, null),
+    parentId: null,
+    sourceUri: buildMountFolderUri(root.id),
+  };
+}
+
 function rootPrefix(rootId: string): string {
   return `external-root://${rootId}/`;
 }
@@ -1252,15 +1304,7 @@ async function reconcileRoot(
   let mountFolder = allNodes.find((n) => n.sourceUri === mountFolderUri);
   if (!mountFolder) {
     assertMountAuthorityCurrent(isCurrent);
-    mountFolder = await createNode({
-      id: crypto.randomUUID(),
-      projectId,
-      nodeType: "folder",
-      title: root.label,
-      sortOrder: nextSortOrder(allNodes, null),
-      parentId: null,
-      sourceUri: mountFolderUri,
-    });
+    mountFolder = await createNode(mountFolderData(root, projectId, allNodes));
     assertMountAuthorityCurrent(isCurrent);
   }
 
