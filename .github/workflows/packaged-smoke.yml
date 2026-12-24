@@ -181,7 +181,7 @@ jobs:
 
       - name: Build Electron main, preload, and renderer
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm electron:build
 
       # secrets を使わない無署名の --dir の出力（A 案）。runner の証明書を拾わない
