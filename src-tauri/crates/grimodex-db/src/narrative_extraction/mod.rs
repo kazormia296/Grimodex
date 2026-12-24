@@ -159,7 +159,6 @@ pub(crate) use scene_scope::backfill_scene_scope_storage_in_tx;
 pub(crate) use scene_scope::ensure_scene_scope_binding_in_tx;
 pub(crate) use scene_scope::ensure_scope_registry_in_tx;
 pub(crate) use scene_scope::recreate_scene_scope_binding_in_tx;
-pub(crate) use scene_scope::recreated_scene_scope_feed_event;
 pub(crate) use scene_scope::refresh_scene_scope_source_token_for_scene_in_tx;
 pub(crate) use scene_scope::refresh_scene_scope_source_token_in_tx;
 pub(crate) use scene_scope::refresh_scene_scope_source_tokens_in_tx;
@@ -179,7 +178,10 @@ pub use scene_scope::{
     NarrativeSceneScopeRegistryUpdatePayload, NarrativeSceneScopeUpdatePayload,
     NarrativeSceneScopeUpdateV1,
 };
-pub(crate) use scene_scope::{scene_scope_init_for_create, SceneCreateLineage, SceneScopeInit};
+pub(crate) use scene_scope::{
+    scene_scope_create_event_in_tx, scene_scope_delete_event_in_tx, scene_scope_init_for_create,
+    SceneCreateLineage, SceneScopeInit,
+};
 pub(crate) use scene_scope_default::write_main_line_project_default_in_tx;
 pub use scene_scope_default::{
     read_narrative_scope_project_default, update_narrative_scope_project_default,

@@ -22,8 +22,8 @@ use grimodex_core::narrative_scene_scope::{
 
 use super::change_feed::{
     append_canonical_and_narrative_change_in_tx, narrative_snapshot_digest,
-    AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
-    NarrativeChangeOrigin,
+    previous_event_after_state, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
+    NarrativeChangeEventInput, NarrativeChangeOrigin,
 };
 #[cfg(test)]
 use super::nir1_capacity::project_read_probe;
@@ -924,33 +924,6 @@ pub(crate) fn backfill_scene_scope_storage_in_tx(conn: &Connection) -> Result<()
     Ok(())
 }
 
-/// 削除で外した範囲の行を同じ場面 id で作り直す時、feed の先頭の状態からつなぐ事象を返す。
-/// 先頭が無い場面（範囲を一度も変えていない）には事象を足さない。
-pub(crate) fn recreated_scene_scope_feed_event(
-    conn: &Connection,
-    project_id: &str,
-    scene_id: &str,
-) -> Result<Option<NarrativeChangeEventInput>> {
-    let identity = crate::canonical_feed_snapshots::object_key_identity(&json!({
-        "kind": SCENE_SCOPE_OBJECT_KIND,
-        "sceneId": scene_id,
-    }))?;
-    let Some((Some(version), Some(digest))) =
-        super::change_feed::previous_event_after_state(conn, project_id, &identity)?
-    else {
-        return Ok(None);
-    };
-    let after = canonical_scene_scope_snapshot(conn, project_id, scene_id)?;
-    let mut event = scene_scope_feed_event(
-        scene_id,
-        &json!({ "binding": { "version": version } }),
-        &after,
-        vec!["/binding".to_owned()],
-    )?;
-    event.before_digest = Some(digest);
-    Ok(Some(event))
-}
-
 pub(crate) fn refresh_scene_scope_source_token_in_tx(
     conn: &Connection,
     project_id: &str,
@@ -990,8 +963,8 @@ pub(crate) fn refresh_scene_scope_source_token_in_tx(
     let after = canonical_scene_scope_snapshot(conn, project_id, scene_id)?;
     scene_scope_feed_event(
         scene_id,
-        &before,
-        &after,
+        Some(&before),
+        Some(&after),
         vec![
             "/binding/sourceToken".to_owned(),
             "/binding/updatedAt".to_owned(),
@@ -1000,27 +973,87 @@ pub(crate) fn refresh_scene_scope_source_token_in_tx(
     )
 }
 
+fn scene_scope_object_key(scene_id: &str) -> Value {
+    json!({ "kind": SCENE_SCOPE_OBJECT_KIND, "sceneId": scene_id })
+}
+
+fn scene_scope_head(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> Result<Option<(Option<i64>, Option<String>)>> {
+    let key = scene_scope_object_key(scene_id);
+    let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+    previous_event_after_state(conn, project_id, &identity)
+}
+
+pub(crate) fn scene_scope_delete_event_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> Result<Option<NarrativeChangeEventInput>> {
+    let Some((version, digest)) = scene_scope_head(conn, project_id, scene_id)? else {
+        return Ok(None);
+    };
+    // 範囲を読めない場面もツリーからは削除できる。
+    let Ok(before) = canonical_scene_scope_snapshot(conn, project_id, scene_id) else {
+        return Ok(None);
+    };
+    let event = scene_scope_feed_event(scene_id, Some(&before), None, vec!["/".to_owned()])?;
+    Ok((version == event.before_version && digest == event.before_digest).then_some(event))
+}
+
+/// 場面の作成で Feed に足す範囲の事象（1 回の作成で 1 つまで）。範囲の行を作った後に呼ぶ。
+/// 先頭が無い場面には足さない。削除を記録した先頭には create を、版が残る先頭には
+/// その状態からつなぐ update を返す。
+pub(crate) fn scene_scope_create_event_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> Result<Option<NarrativeChangeEventInput>> {
+    let Some((version, digest)) = scene_scope_head(conn, project_id, scene_id)? else {
+        return Ok(None);
+    };
+    let after = canonical_scene_scope_snapshot(conn, project_id, scene_id)?;
+    if (version, digest.as_deref()) == (None, None) {
+        return scene_scope_feed_event(scene_id, None, Some(&after), vec!["/".to_owned()])
+            .map(Some);
+    }
+    let mut event = scene_scope_feed_event(
+        scene_id,
+        Some(&after),
+        Some(&after),
+        vec!["/binding".to_owned()],
+    )?;
+    event.before_version = version;
+    event.before_digest = digest;
+    Ok(Some(event))
+}
+
 fn scene_scope_feed_event(
     scene_id: &str,
-    before: &Value,
-    after: &Value,
+    before: Option<&Value>,
+    after: Option<&Value>,
     changed_paths: Vec<String>,
 ) -> Result<NarrativeChangeEventInput> {
+    let mutation_kind = match (before, after) {
+        (Some(_), Some(_)) => "update",
+        (Some(_), None) => "delete",
+        (None, Some(_)) => "create",
+        (None, None) => anyhow::bail!("scene scope event requires a snapshot"),
+    };
     let structural_impact = json!({
         "changedPaths": changed_paths.clone(),
         "scopeAuthorityChanged": true,
     });
     Ok(NarrativeChangeEventInput {
-        object_key: json!({
-            "kind": SCENE_SCOPE_OBJECT_KIND,
-            "sceneId": scene_id,
-        }),
+        object_key: scene_scope_object_key(scene_id),
         change_kind: "metadata".to_owned(),
-        mutation_kind: "update".to_owned(),
-        before_version: before["binding"]["version"].as_i64(),
-        before_digest: Some(narrative_snapshot_digest(before)?),
-        after_version: after["binding"]["version"].as_i64(),
-        after_digest: Some(narrative_snapshot_digest(after)?),
+        mutation_kind: mutation_kind.to_owned(),
+        before_version: before.and_then(|v| v["binding"]["version"].as_i64()),
+        before_digest: before.map(narrative_snapshot_digest).transpose()?,
+        after_version: after.and_then(|v| v["binding"]["version"].as_i64()),
+        after_digest: after.map(narrative_snapshot_digest).transpose()?,
         changed_paths,
         text_impact: None,
         structural_impact: Some(structural_impact),
@@ -1848,8 +1881,8 @@ pub(crate) fn invalidate_character_references_with_events_in_tx(
         let after = canonical_scene_scope_snapshot(conn, project_id, &scene_id)?;
         events.push(scene_scope_feed_event(
             &scene_id,
-            &before,
-            &after,
+            Some(&before),
+            Some(&after),
             vec![
                 "/binding/compatibilityMarker".to_owned(),
                 "/binding/queryIdentity".to_owned(),
@@ -2204,8 +2237,8 @@ pub fn update_narrative_scene_scope_registry(
                     canonical_scene_scope_snapshot(tx, &payload.project_id, &scene_id)?;
                 events.push(scene_scope_feed_event(
                     &scene_id,
-                    &before_scope,
-                    &after_scope,
+                    Some(&before_scope),
+                    Some(&after_scope),
                     vec![
                         "/registry".to_owned(),
                         "/binding/sourceToken".to_owned(),

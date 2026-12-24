@@ -116,7 +116,8 @@
 
 ### DR-SRC-10　範囲の外・残るもの
 
-- 場面の削除が scene-scope の event を書かない（head が古いまま残る）こと、復元で消える場面の古い head：直さない（削除の writer の変更、または復元が object ごとの記録を触ることになる。DR-SRC-2）。同じ id の場面を新しく作って Scope を編集する経路で、DISCONTINUITY が残る可能性がある（今も同じ）。
+- 復元で行が無くなる場面の古い head は対象外のままとする（DR-SRC-2）。
+  - 追記（場面の削除と作成）：本文ツリーと AI の計画を対象にする。削除（AI の計画の取り消しを含む）では、scene-scope の head の after が現在の範囲の版・digest と一致する場面に限り、同じ transaction に `delete` を記録する。一致しない場面と範囲を読めない場面には記録せず、head は版を持ったまま残る。作成（削除の取り消し・やり直しと、同じ id の新しい作成を含む）では、binding を作った後に head を読んで 3 つに分ける。(a) head が無ければ記録しない。(b) head の after が空（`delete` を記録済み）なら、binding の版・digest を `create` に記録する。(c) head の after に版が残っていれば（`delete` の記録が無い削除。今の範囲と一致しない head も含む）、head の状態を before にした `update` を記録してつなぐ。1 回の作成の scene-scope の記録は 1 件まで。照合（`ensure_event_history_continuity`）は変えない。ゴミ箱からの復元は新しい id の場面を作るので head が無く、記録しない。
 - プロット・伏線（書き手が before を head から取る）：直さない。今の挙動を固定する試験にとどめる。
 - Codex だけの復元が出来事の参加者を消すこと（データの別の不具合）。
 - 過去の変更の記録の書き換え、壊れた作品の一括診断・修復（次の書き込みで直る）。
