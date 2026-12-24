@@ -1,5 +1,7 @@
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { cmpKeys, generateKeyBetween } from "@/features/tree/fractionalIndex";
+import { isUnknownIpcOutcomeError } from "@/lib/ipcOutcome";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
 import {
   canScheduleQuiescenceMutation,
@@ -88,21 +90,25 @@ async function moveOne(
     parentId,
     sortOrder: nextSortOrder(nodes, id, parentId, anchor),
   };
-  const save = async (placement: Placement) => {
+  const saveIfPresent = async (placement: Placement) => {
+    if (!current()) throw new TreePlacementRefused();
+    const live = ports.getNodes();
     const target = placement.parentId;
-    const valid =
+    const validParent =
       target === null ||
-      ports
-        .getNodes()
-        .some(
-          (n) =>
-            n.id === target &&
-            n.nodeType === "folder" &&
-            n.projectId === node.projectId,
-        );
-    if (!current() || !valid) throw new TreePlacementRefused();
+      live.some(
+        (n) =>
+          n.id === target &&
+          n.nodeType === "folder" &&
+          n.projectId === node.projectId,
+      );
+    const present = live.some(
+      (n) => n.id === id && n.projectId === node.projectId,
+    );
+    if (!present || !validParent) return false;
     const persisted = await ports.persist(id, placement);
-    if (!persisted || !current()) throw new TreePlacementRefused();
+    if (!current()) throw new TreePlacementRefused();
+    if (!persisted) return false;
     // 道具の公開判定にも使うため、確定した順だけを反映する。
     const next = ports.getNodes().map((n) =>
       n.id === id
@@ -115,19 +121,32 @@ async function moveOne(
     );
     ports.applyNodes(next);
     ports.recomputeSceneOrder(next);
+    return true;
   };
   const replay = async (placement: Placement) => {
     const lease = ports.tryAcquireNavigationAuthority();
     if (!lease) throw new TreePlacementRefused();
     try {
-      await save(placement);
+      const refresh = pendingPlacementRefresh();
+      if (refresh) await refresh();
+      if (await saveIfPresent(placement)) return;
     } catch (cause) {
+      if (isVersionConflictError(cause) || isUnknownIpcOutcomeError(cause)) {
+        throw cause;
+      }
       throw new TreePlacementRefused("Tree move refused", { cause });
     } finally {
       lease.release();
     }
+    // 配置の前提が失われた時は、本文の衝突を表示せず段の除外だけを知らせる。
+    throw Object.assign(
+      new Error("version conflict: tree move target missing"),
+      {
+        historyConflictSurfaceSkipped: true,
+      },
+    );
   };
-  await save(after);
+  if (!(await saveIfPresent(after))) throw new TreePlacementRefused();
   ports.pushHistory({
     kind: "scenes",
     treeMove: true,

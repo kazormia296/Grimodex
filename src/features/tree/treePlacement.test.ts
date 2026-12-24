@@ -12,6 +12,7 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { registerSceneAuthorityCommitSink } from "@/application/tree/sceneAuthorityRegistry";
+import { setPlacementRefresh } from "@/application/tree/treePlacement";
 import * as topology from "@/application/tree/treeTopologyMutationRegistry";
 import { pushCommittedWriteHistory } from "@/features/agent-writes/committedWriteHistory";
 import { agentCreateSnippet } from "@/features/agent-writes/snippet";
@@ -25,7 +26,12 @@ import {
 import * as navigation from "@/lib/chatNavigationGuard";
 import { invoke } from "@/lib/tauri";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { notifyHistoryDropped } from "@/features/concurrency/notifyHistoryDropped";
+import {
+  setHistoryDropHandler,
+  setUndoConflictHandler,
+  useGlobalHistoryStore,
+} from "@/store/globalHistoryStore";
 import { applyAiTreePlan } from "./aiScaffold/applyPlan";
 import { updateNode } from "./api";
 import { cmpKeys } from "./fractionalIndex";
@@ -40,10 +46,11 @@ vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: () => false,
 }));
 vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
-vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), warning: vi.fn() } }));
 
 const tree = useTreeStore.getState;
 const history = useGlobalHistoryStore.getState;
+const conflict = vi.fn();
 const write = vi.mocked(updateNode);
 const initial = useTreeStore.getInitialState();
 const children = (parentId: string) =>
@@ -77,6 +84,8 @@ const chat = { isStreaming: false, agentMode: false, pending: false };
 beforeEach(() => {
   publishCurrentProjectId("p");
   history().clear();
+  setHistoryDropHandler(notifyHistoryDropped);
+  setUndoConflictHandler(conflict);
   write.mockReset().mockResolvedValue(receipt);
   Object.assign(chat, { isStreaming: false, agentMode: false, pending: false });
   installChatNavigationBlockers({
@@ -103,6 +112,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setPlacementRefresh();
+  setHistoryDropHandler(null);
+  setUndoConflictHandler(null);
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -397,6 +409,100 @@ describe("木の配置と履歴", () => {
     await move;
     expect(write).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledOnce();
+  });
+
+  describe.each(["undo", "redo"] as const)("移動の %s", (direction) => {
+    it.each(["対象", "移動先", "保存先の対象"])(
+      "%sが無ければその段だけを外し、次の操作で隣の段を再生する",
+      async (missing) => {
+        const adjacent = {
+          kind: "scenes" as const,
+          label: "作成",
+          undo: vi.fn(),
+          redo: vi.fn(),
+        };
+        if (direction === "undo") history().push(adjacent);
+        await tree().moveNode("a", "g", null);
+        if (direction === "redo") {
+          history().push(adjacent);
+          await history().undo();
+          await history().undo();
+        }
+        write.mockClear();
+        if (missing === "保存先の対象") {
+          write.mockResolvedValueOnce(undefined);
+        } else {
+          const parent = direction === "undo" ? "f" : "g";
+          const id = missing === "対象" ? "a" : parent;
+          useTreeStore.setState({
+            nodes: tree().nodes.filter((n) => n.id !== id),
+          });
+        }
+
+        await history()[direction]();
+        expect(write).toHaveBeenCalledTimes(missing === "保存先の対象" ? 1 : 0);
+        expect(history().past).toEqual(direction === "undo" ? [adjacent] : []);
+        expect(history().future).toEqual(
+          direction === "redo" ? [adjacent] : [],
+        );
+        expect(adjacent[direction]).not.toHaveBeenCalled();
+        expect(conflict).not.toHaveBeenCalled();
+        expect(toast.error).not.toHaveBeenCalled();
+        expect(toast.warning).toHaveBeenCalledOnce();
+
+        await history()[direction]();
+        expect(adjacent[direction]).toHaveBeenCalledOnce();
+        expect(toast.warning).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("再読込が済むまでは対象の不在を確定しない", async () => {
+      await tree().moveNode("a", "g", null);
+      if (direction === "redo") await history().undo();
+      const { past, future } = history();
+      const { nodes } = tree();
+      useTreeStore.setState({ nodes: [] });
+      setPlacementRefresh(
+        vi
+          .fn()
+          .mockRejectedValueOnce(new Error("reload"))
+          .mockImplementationOnce(async () => useTreeStore.setState({ nodes })),
+      );
+      await history()[direction]();
+      expect(history()).toMatchObject({ past, future });
+      expect(toast.warning).not.toHaveBeenCalled();
+      await history()[direction]();
+      expect(children(direction === "undo" ? "f" : "g")).toContain("a");
+    });
+
+    it("理由を特定できない保存失敗は段を残して再試行できる", async () => {
+      await tree().moveNode("a", "g", null);
+      if (direction === "redo") await history().undo();
+      const { past, future } = history();
+      write.mockRejectedValueOnce(new Error("write refused"));
+      await history()[direction]();
+      expect(history()).toMatchObject({ past, future });
+      expect(toast.error).toHaveBeenCalledOnce();
+      expect(toast.warning).not.toHaveBeenCalled();
+      await history()[direction]();
+      expect(children(direction === "undo" ? "f" : "g")).toContain("a");
+    });
+
+    it("結果不明は段とエラーを保ち、版の衝突は履歴側で知らせる", async () => {
+      await tree().moveNode("a", "g", null);
+      if (direction === "redo") await history().undo();
+      const { past, future } = history();
+      const unknown = Object.assign(new Error("IPC"), { outcome: "unknown" });
+      write.mockRejectedValueOnce(unknown);
+      await expect(history()[direction]()).rejects.toBe(unknown);
+      expect(history()).toMatchObject({ past, future });
+      write.mockRejectedValueOnce(new Error("version conflict"));
+      await history()[direction]();
+      expect(conflict).toHaveBeenCalledOnce();
+      expect(toast.warning).toHaveBeenCalledOnce();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(history()).toMatchObject({ past: [], future: [] });
+    });
   });
 
   it.each(["静止", "参照削除", "送信受付", "応答保存"])(
