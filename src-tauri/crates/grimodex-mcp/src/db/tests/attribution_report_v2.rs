@@ -342,6 +342,28 @@ fn attribution_v2_counts_split_surrogates_and_keeps_pairs_and_escapes() {
 }
 
 #[test]
+fn attribution_v2_fixes_the_answers_for_the_four_edge_inputs() {
+    let split = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\ud83d","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m1"}}]},{"type":"text","text":"\ude00"}]}]}"#;
+    for (body, uncounted, ai, unmarked) in [
+        (r#"{"type":"doc","content":["#, 1, 0, 0),
+        ("{これは本文}", 1, 0, 0),
+        (split, 0, 1, 1),
+        ("{}", 0, 0, 0),
+    ] {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_scene(&conn, "s", "p1", "s", "draft");
+        conn.execute("UPDATE tree_nodes SET content=?1 WHERE id='s'", [body])
+            .unwrap();
+        let r = report(&conn, "p1", None);
+        assert_eq!(r["uncountedRows"], uncounted, "{body}");
+        assert_eq!(r["totals"]["ai"], ai, "{body}");
+        assert_eq!(r["totals"]["unmarked"], unmarked, "{body}");
+        assert_eq!(r["totals"]["chars"], ai + unmarked, "{body}");
+    }
+}
+
+#[test]
 fn attribution_v2_counts_unreadable_values_apart_from_totals() {
     let conn = make_simple_db();
     insert_project(&conn, "p1", "Novel");
