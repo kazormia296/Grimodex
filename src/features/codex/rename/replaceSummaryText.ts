@@ -134,7 +134,7 @@ export function replaceSummaryText(
     );
     const first = parts[0];
     const last = parts.at(-1);
-    if (!first || !last) {
+    if (!first || !last || span.from < first.from || span.to > last.to) {
       invalid = true;
       continue;
     }
@@ -197,10 +197,12 @@ export function replaceSummaryText(
     const next: unknown[] = [];
     for (let index = 0; index < content.length; index++) {
       const child = content[index];
+      // 元からある空の text は、そのまま残す。
       if (
         !isObject(child) ||
         child.type !== "text" ||
-        typeof child.text !== "string"
+        typeof child.text !== "string" ||
+        child.text === ""
       ) {
         next.push(child);
         continue;

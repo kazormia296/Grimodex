@@ -1,12 +1,22 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   summaryDocFromPlain,
   summaryPlain,
 } from "../../../../electron/shared/summaryDocument";
+import { applyReplacementsToString } from "./applyReplacementsToDoc";
 import type { FlatSpan } from "./applyReplacementsToDoc";
 import { replaceSummaryText, SummaryHeldError } from "./replaceSummaryText";
+
+vi.mock("./applyReplacementsToDoc", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./applyReplacementsToDoc")>();
+  return {
+    ...actual,
+    applyReplacementsToString: vi.fn(actual.applyReplacementsToString),
+  };
+});
 
 const raw =
   '{ "type": "doc", "content": [\n  { "type": "paragraph", "content": [\n    { "type": "text", "text": "😀 Al", "marks": [{ "type": "authorship", "attrs": { "source": "ai", "originalLength": 9007199254740993 } }] },\n    { "text": "ice / Alice", "type": "text", "marks": [{ "type": "authorship", "attrs": { "source": "human", "originalLength": 1.0 } }] },\n    { "type": "hardBreak" },\n    { "type": "text", "text": "Alice" }\n  ] },\n  { "type": "paragraph" },\n  { "type": "paragraph", "content": [{ "type": "text", "text": "Alice の友人", "marks": [{ "type": "authorship", "attrs": { "source": "unknown" } }] }] }\n] }';
@@ -23,6 +33,10 @@ const jsonWithRaw = JSON as typeof JSON & {
 };
 
 describe("replaceSummaryText", () => {
+  beforeEach(() => {
+    vi.mocked(applyReplacementsToString).mockClear();
+  });
+
   it.each([
     [
       "選んだ範囲の文字だけが新しい名前になり、ほかの文字と属性は保存値のまま",
@@ -165,6 +179,17 @@ describe("replaceSummaryText", () => {
     });
   });
 
+  it("選んでいない箇所は保存値のまま", () => {
+    const input =
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":""},{"type":"text","text":"x Al"},{"type":"text","text":"","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":"ice y"},{"type":"text","text":""}]}]}';
+    const expected =
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":""},{"type":"text","text":"x Bobby"},{"type":"text","text":"","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":" y"},{"type":"text","text":""}]}]}';
+    expect(replaceSummaryText(input, [{ from: 2, to: 7 }], "Bobby")).toEqual({
+      value: expected,
+      applied: 1,
+    });
+  });
+
   it.each([
     [
       "段落の境目",
@@ -246,6 +271,44 @@ describe("replaceSummaryText", () => {
       "Bobby",
       false,
     ],
+    [
+      "範囲の終わりが段落の境の改行",
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Alice"}]},{"type":"paragraph","content":[{"type":"text","text":"x"}]}]}',
+      [{ from: 0, to: 6 }],
+      "Bobby",
+      false,
+    ],
+    [
+      "範囲の始まりが段落の境の改行",
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"paragraph","content":[{"type":"text","text":"Alice"}]}]}',
+      [{ from: 1, to: 7 }],
+      "Bobby",
+      false,
+    ],
+    [
+      "範囲の終わりが hardBreak",
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Alice"},{"type":"hardBreak"},{"type":"text","text":"x"}]}]}',
+      [{ from: 0, to: 6 }],
+      "Bobby",
+      false,
+    ],
+    [
+      "親が段落でない範囲と、終わりが改行の範囲",
+      '{"type":"doc","content":[{"type":"x","content":[{"type":"text","text":"Alice"}]},{"type":"paragraph","content":[{"type":"text","text":"Alice"}]},{"type":"paragraph","content":[{"type":"text","text":"z"}]}]}',
+      [
+        { from: 0, to: 5 },
+        { from: 6, to: 12 },
+      ],
+      "Bobby",
+      false,
+    ],
+    [
+      "新しい名前が改行を含む範囲と同じ表記",
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Alice"}]},{"type":"paragraph","content":[{"type":"text","text":"x"}]}]}',
+      [{ from: 0, to: 6 }],
+      "Alice\n",
+      false,
+    ],
   ])(
     "対応付けられない時は値を返さずに止まる (%s)",
     (_label, input, spans, name, held) => {
@@ -257,8 +320,27 @@ describe("replaceSummaryText", () => {
       }
       expect(thrown).toBeInstanceOf(Error);
       expect(thrown instanceof SummaryHeldError).toBe(held);
+      // どの行も、最後の照合より前で止まる。
+      expect(applyReplacementsToString).not.toHaveBeenCalled();
     },
   );
+
+  it("対応付けられない時は値を返さずに止まる (結果の照合)", () => {
+    vi.mocked(applyReplacementsToString).mockReturnValueOnce("x");
+    let thrown: unknown;
+    try {
+      replaceSummaryText(
+        summaryDocFromPlain("Alice"),
+        [{ from: 0, to: 5 }],
+        "Bobby",
+      );
+    } catch (error) {
+      thrown = error;
+    }
+    expect(applyReplacementsToString).toHaveBeenCalledTimes(1);
+    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown).not.toBeInstanceOf(SummaryHeldError);
+  });
 
   it("数を元の表記で書けない時は値を返さずに止まる", () => {
     const rawJson = jsonWithRaw.rawJSON;
