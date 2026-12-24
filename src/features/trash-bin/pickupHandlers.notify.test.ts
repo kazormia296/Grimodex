@@ -115,7 +115,7 @@ describe("notifyRestoreOutcome", () => {
       ],
     });
     expect(toasts.warning).toHaveBeenCalledExactlyOnceWith(
-      "別名 1 件、タグ 2 件は、控えを読み取れなかったため戻していません\nSpotlight 1 件、会話の起点 1 件は、コンテキストが「手動のみ」か「AI から除外」の設定のため戻していません",
+      "別名 1 件、タグ 2 件は、控えを読み取れなかったため戻していません\nSpotlight 1 件、会話の起点 1 件は、コンテキストの設定に合わせるため戻していません",
       LINE_BREAKS,
     );
   });

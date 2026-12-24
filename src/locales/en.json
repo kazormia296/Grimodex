@@ -3851,7 +3851,7 @@
       "occupied": "Not restored because a value was already set: {{items}}.",
       "unreadable": "Not restored because the saved data could not be read: {{items}}.",
       "unauthorized": "Not restored because the author's action is required: {{items}}.",
-      "withheld": "Not restored because the Context setting is \"Manual only\" or \"Exclude from AI\": {{items}}."
+      "withheld": "Not restored to match the Context setting: {{items}}."
     },
     "restoredHiddenWarning": "Some details could not be restored, so this was restored as \"Exclude from AI\". Please review it.",
     "restoredExcludedWarning": "Restored as \"Exclude from AI\" to match the current setting of the same entry. Please review it.",
