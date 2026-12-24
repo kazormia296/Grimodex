@@ -1,8 +1,6 @@
 use super::*;
 use crate::agent_writes::{agent_codex_create_impl, AgentCodexCreatePayload};
-use crate::narrative_extraction::change_feed::{
-    narrative_snapshot_digest, previous_event_after_state,
-};
+use crate::narrative_extraction::change_feed::narrative_snapshot_digest;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -135,7 +133,7 @@ fn appends_one_update_and_next_update_continues() {
     assert_eq!(after_count.0, before_count.0 + 1);
     assert_eq!(after_count.1, before_count.1 + 1);
     assert_eq!(after_count.2, before_count.2 + 1);
-    db.with_conn(|c| {
+    let (appended_event_id, creation_event): (String, (String, String)) = db.with_conn(|c| {
         let (domain, op, entity_type, entity_id): (String,String,String,String) = c.query_row("SELECT domain, op_type, entity_type, entity_id FROM change_events ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         assert_eq!((domain.as_str(), op.as_str(), entity_type.as_str(), entity_id.as_str()), ("test-domain", "test.apply", "project", PROJECT));
         let (source, cause, origin): (String,String,String) = c.query_row("SELECT source_domain, cause_kind, origin FROM narrative_change_transactions ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -145,6 +143,52 @@ fn appends_one_update_and_next_update_continues() {
         let snapshot = crate::canonical_feed_snapshots::canonical_snapshot_for_object_key(c, PROJECT, &json!({"kind":"codex-entry", "entryId":"entry-a"}))?.unwrap();
         assert_eq!(ad.as_deref(), Some(narrative_snapshot_digest(&snapshot)?.as_str()));
         assert!(av.is_some());
+        let (event_id, head_event_id): (String, String) = c.query_row("SELECT e.id, h.event_id FROM narrative_change_events e JOIN narrative_change_object_heads h ON h.project_id=e.project_id AND h.event_id=e.id WHERE e.rowid=(SELECT MAX(rowid) FROM narrative_change_events)", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!(event_id, head_event_id);
+        let creation: (String, String) = c.query_row("SELECT id, after_digest FROM narrative_change_events ORDER BY rowid LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        Ok((event_id, creation))
+    }).unwrap();
+    let next = crate::agent_writes::AgentCodexUpdatePayload {
+        project_id: PROJECT.into(),
+        session_id: "test-session".into(),
+        surface: None,
+        entry_id: "entry-a".into(),
+        base_version: db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT version FROM codex_entries WHERE id='entry-a'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap(),
+        type_slug: None,
+        name: None,
+        summary: None,
+        content: Some("next".into()),
+        timelapse_doc_step_coverage: None,
+        aliases: None,
+        excluded_aliases: None,
+        readings: None,
+        tags_cache: None,
+        parent_id: None,
+        context_mode: None,
+        icon: None,
+        children_budget: None,
+        notes: None,
+        model: None,
+        chat_message_id: None,
+        trace_id: None,
+        authorship_spans: None,
+        authorship_span_lanes: None,
+    };
+    crate::agent_writes::agent_codex_update_impl(&db, next).unwrap();
+    db.with_conn(|c| {
+        let creation: (String, String) = c.query_row("SELECT id, after_digest FROM narrative_change_events ORDER BY rowid LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!(creation, creation_event);
+        let (before_version, before_digest): (Option<i64>, Option<String>) = c.query_row("SELECT before_version, before_digest FROM narrative_change_events ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        let (after_version, after_digest): (Option<i64>, Option<String>) = c.query_row("SELECT after_version, after_digest FROM narrative_change_events WHERE id=?1", [&appended_event_id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!((before_version, before_digest), (after_version, after_digest));
         Ok(())
     }).unwrap();
 }
@@ -258,6 +302,35 @@ fn mismatched_head_is_refused() {
     .unwrap();
 }
 
+type EntryHeadState = (String, i64, String, Option<(String, Option<String>)>);
+
+fn entry_and_head_state(db: &crate::Database) -> Vec<EntryHeadState> {
+    db.with_conn(|conn| {
+        ["entry-a", "entry-b"]
+            .into_iter()
+            .map(|id| {
+                let (content, version, updated_at): (String, i64, String) = conn.query_row(
+                    "SELECT content, version, updated_at FROM codex_entries WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let identity = crate::canonical_feed_snapshots::object_key_identity(
+                    &json!({"kind":"codex-entry", "entryId":id}),
+                )?;
+                let head = conn
+                    .query_row(
+                        "SELECT event_id, after_digest FROM narrative_change_object_heads WHERE project_id=?1 AND object_identity=?2",
+                        params![PROJECT, identity],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                Ok((content, version, updated_at, head))
+            })
+            .collect()
+    })
+    .unwrap()
+}
+
 #[test]
 fn second_event_failure_leaves_everything_unchanged() {
     let db = db();
@@ -265,26 +338,17 @@ fn second_event_failure_leaves_everything_unchanged() {
     create_entry(&db, "entry-a");
     create_entry(&db, "entry-b");
     let before = counts(&db);
+    let entry_state_before = entry_and_head_state(&db);
     db.with_conn_mut(|c| {
         c.execute_batch("CREATE TEMP TRIGGER fail_second_event BEFORE INSERT ON narrative_change_events WHEN NEW.event_ordinal = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END;")?;
         let tx = c.unchecked_transaction()?;
         let result = write_and_append_feed_updates_in_tx(&tx, PROJECT, &[target("entry-a", &["/content"]), target("entry-b", &["/content"])], &audit(), |c| { update_content(c, "entry-a", "a2")?; update_content(c, "entry-b", "b2") });
-        assert!(result.unwrap_err().to_string().contains("injected"));
+        assert!(format!("{:#}", result.unwrap_err()).contains("injected"));
         drop(tx);
         Ok(())
     }).unwrap();
     assert_eq!(counts(&db), before);
-    db.with_conn(|c| {
-        for (id, expected) in [("entry-a", CONTENT), ("entry-b", CONTENT)] {
-            let value: String =
-                c.query_row("SELECT content FROM codex_entries WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })?;
-            assert_eq!(value, expected);
-        }
-        Ok(())
-    })
-    .unwrap();
+    assert_eq!(entry_and_head_state(&db), entry_state_before);
 }
 
 #[test]
@@ -310,7 +374,7 @@ fn same_key_twice_is_one_event() {
     );
     db.with_conn(|c| {
         let paths: String = c.query_row(
-            "SELECT changed_paths FROM narrative_change_events ORDER BY rowid DESC LIMIT 1",
+            "SELECT changed_paths_json FROM narrative_change_events ORDER BY rowid DESC LIMIT 1",
             [],
             |r| r.get(0),
         )?;

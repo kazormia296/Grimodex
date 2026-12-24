@@ -1,3 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::Context;
+use rusqlite::Connection;
+use serde_json::Value;
+
+use crate::change_events::AppendChangeEvent;
+use crate::narrative_extraction::change_feed::{
+    append_canonical_and_narrative_change_in_tx, narrative_snapshot_digest,
+    previous_event_after_state, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
+    NarrativeChangeEventInput, NarrativeChangeOrigin,
+};
+
 /// 監査の記録に書く値。呼び手が決める。
 pub(crate) struct FeedAudit<'a> {
     pub(crate) domain: &'a str,
@@ -9,19 +22,158 @@ pub(crate) struct FeedAudit<'a> {
 
 /// 書き換える保存欄が載る鎖の key。
 pub(crate) struct FeedTarget {
-    pub(crate) object_key: serde_json::Value,
+    pub(crate) object_key: Value,
     pub(crate) change_kind: &'static str,
     pub(crate) changed_paths: Vec<String>,
 }
 
+struct ProjectedTarget {
+    object_key: Value,
+    change_kind: &'static str,
+    changed_paths: BTreeSet<String>,
+    before_head: Option<(Option<i64>, Option<String>)>,
+    before_version: Option<i64>,
+    before_digest: String,
+}
+
 pub(crate) fn write_and_append_feed_updates_in_tx(
-    _conn: &rusqlite::Connection,
-    _project_id: &str,
-    _targets: &[FeedTarget],
-    _audit: &FeedAudit<'_>,
-    _write: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<()>,
+    conn: &Connection,
+    project_id: &str,
+    targets: &[FeedTarget],
+    audit: &FeedAudit<'_>,
+    write: impl FnOnce(&Connection) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
-    anyhow::bail!("not implemented")
+    anyhow::ensure!(
+        !conn.is_autocommit(),
+        "feed update must run inside the caller's transaction"
+    );
+
+    let mut grouped = BTreeMap::<String, (Value, &'static str, BTreeSet<String>)>::new();
+    for target in targets {
+        let identity = crate::canonical_feed_snapshots::object_key_identity(&target.object_key)?;
+        match grouped.entry(identity) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((
+                    target.object_key.clone(),
+                    target.change_kind,
+                    target.changed_paths.iter().cloned().collect(),
+                ));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let (_, change_kind, paths) = entry.get_mut();
+                anyhow::ensure!(
+                    *change_kind == target.change_kind,
+                    "targets for one object identity have conflicting change kinds"
+                );
+                paths.extend(target.changed_paths.iter().cloned());
+            }
+        }
+    }
+
+    let mut projected = BTreeMap::new();
+    for (identity, (object_key, change_kind, changed_paths)) in grouped {
+        let before_head = previous_event_after_state(conn, project_id, &identity)?;
+        let snapshot = crate::canonical_feed_snapshots::canonical_snapshot_for_object_key(
+            conn,
+            project_id,
+            &object_key,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("feed target has no canonical snapshot"))?;
+        let before_version = snapshot.get("version").and_then(Value::as_i64);
+        let before_digest = narrative_snapshot_digest(&snapshot)?;
+        projected.insert(
+            identity,
+            ProjectedTarget {
+                object_key,
+                change_kind,
+                changed_paths,
+                before_head,
+                before_version,
+                before_digest,
+            },
+        );
+    }
+
+    write(conn)?;
+
+    let mut events = Vec::new();
+    for target in projected.into_values() {
+        let after = crate::canonical_feed_snapshots::canonical_snapshot_for_object_key(
+            conn,
+            project_id,
+            &target.object_key,
+        )?;
+        let Some(snapshot) = after else {
+            continue;
+        };
+        let after_version = snapshot.get("version").and_then(Value::as_i64);
+        let after_digest = narrative_snapshot_digest(&snapshot)?;
+        if target.before_digest == after_digest {
+            continue;
+        }
+        let Some(head) = target.before_head else {
+            continue;
+        };
+        anyhow::ensure!(
+            head == (target.before_version, Some(target.before_digest.clone())),
+            "projected change does not continue from the feed head"
+        );
+        events.push(NarrativeChangeEventInput {
+            object_key: target.object_key,
+            change_kind: target.change_kind.to_owned(),
+            mutation_kind: "update".to_owned(),
+            before_version: target.before_version,
+            before_digest: Some(target.before_digest),
+            after_version,
+            after_digest: Some(after_digest),
+            changed_paths: target.changed_paths.into_iter().collect(),
+            text_impact: None,
+            structural_impact: None,
+        });
+    }
+
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let event_uid = uuid::Uuid::new_v4().to_string();
+    let occurred_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(audit.timestamp_ms)
+        .map(|value| value.to_rfc3339())
+        .ok_or_else(|| anyhow::anyhow!("canonical Change Event timestamp is out of range"))?;
+    let canonical_event = AppendChangeEvent {
+        event_uid: event_uid.clone(),
+        scene_id: None,
+        domain: audit.domain.to_owned(),
+        op_type: audit.op_type.to_owned(),
+        entity_type: Some("project".to_owned()),
+        entity_id: Some(project_id.to_owned()),
+        payload: audit.payload.to_owned(),
+        timestamp: audit.timestamp_ms,
+    };
+    let narrative_input = AppendNarrativeChangeTransactionInput {
+        project_id: project_id.to_owned(),
+        request_id: event_uid.clone(),
+        source_domain: audit.op_type.to_owned(),
+        source_change_event_uid: event_uid,
+        cause_kind: NarrativeChangeCauseKind::Forward,
+        origin: NarrativeChangeOrigin::Migration,
+        original_transaction_id: None,
+        commit_id: None,
+        journal_id: None,
+        undo_journal_id: None,
+        application_ids: Vec::new(),
+        occurred_at,
+        events,
+    };
+    let event_count = narrative_input.events.len();
+    append_canonical_and_narrative_change_in_tx(
+        conn,
+        project_id,
+        audit.session_id,
+        &canonical_event,
+        &narrative_input,
+    )
+    .context("append projected feed update")?;
+    Ok(event_count)
 }
 
 #[cfg(test)]
