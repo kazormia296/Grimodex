@@ -81,6 +81,7 @@ vi.mock("@/features/snippets/snippetStore", () => ({
 vi.mock("@/store/globalHistoryStore", () => ({
   useGlobalHistoryStore: {
     getState: () => ({ isReplaying: true, push: vi.fn() }),
+    subscribe: () => () => undefined,
   },
 }));
 vi.mock("@/features/codex/version", () => ({

@@ -155,6 +155,9 @@ describe.each(["project-load", "workspace-open"] as const)("%s", (reason) => {
       title: "Snippet",
       content: `<p>${beforeText}</p>`,
     });
+    if ("readBack" in snippet) {
+      throw new Error("Expected a snippet row for the pending body save");
+    }
     useSnippetStore.setState({ entries: [snippet] });
     const readBody = async () =>
       (await getSnippet(PROJECT_ID, snippet.id))?.content;

@@ -7,6 +7,10 @@ import {
   type CoreCodexEntryContext,
   type CoreReadDbClient,
 } from "../../mastraRead/ports.js";
+import {
+  readableSummaries,
+  unreadableSummary,
+} from "../../summaryTestCases.js";
 import { summaryDocFromPlain } from "../../summaryDocument.js";
 import { extractPlainText } from "../features/codex/prosemirrorTextExtractor.js";
 import {
@@ -132,6 +136,46 @@ function harness(
   };
   return { ctx, sqlite, sent, treeReads: () => treeReads };
 }
+
+async function parentAndChild(summary: string | null) {
+  const { ctx, sqlite } = harness();
+  sqlite.prepare("UPDATE codex_entries SET summary = ?").run(summary);
+  return JSON.stringify((await getCodexEntry(ctx, { id: "e-public" })).content);
+}
+
+function expectedEntry(fields: { summary: string; summary_unreadable?: true }) {
+  return JSON.stringify({
+    id: "e-public",
+    name: "親",
+    type: "character",
+    aliases: ["別名"],
+    ...fields,
+    body: "公開本文",
+    details: [{ field: "年齢", value: "18" }],
+    children: [{ id: "e-child", name: "子", type: "character", ...fields }],
+  });
+}
+
+it("単独サロゲートを含む文書は親と子に印を付ける", async () => {
+  expect(await parentAndChild(summaryDocFromPlain("\ud800"))).toBe(
+    expectedEntry({ summary: "", summary_unreadable: true }),
+  );
+});
+
+it("読めない親と子の概要には本文と別に印を付ける", async () => {
+  expect(await parentAndChild(unreadableSummary)).toBe(
+    expectedEntry({ summary: "", summary_unreadable: true }),
+  );
+});
+
+it.each(readableSummaries)(
+  "親と子の概要の出力: $name",
+  async ({ stored, plain }) => {
+    expect(await parentAndChild(stored)).toBe(
+      expectedEntry({ summary: plain ?? "" }),
+    );
+  },
+);
 
 describe("get_codex_entry の共有 core", () => {
   it("親と子の文書概要を平文で返す", async () => {

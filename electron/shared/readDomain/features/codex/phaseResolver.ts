@@ -1,4 +1,8 @@
 import { summaryPlain, summaryPlainOrNull } from "../../../summaryDocument.js";
+import {
+  summaryForAi,
+  unreadableSummaryMark,
+} from "../../../summaryReadSafety.js";
 import type { TreeNodeData } from "../tree/types.js";
 import type {
   CodexEntryPhase,
@@ -27,6 +31,7 @@ export type {
 };
 
 export interface ResolvedCodexState {
+  summaryUnreadable?: true;
   /** 表示用の平文。保存値として解析し直さない。 */
   summary: string | null;
   content: string;
@@ -112,9 +117,11 @@ export function resolveCodexState(
   modeOrOptions?: PhaseResolutionMode | LegacyResolveCodexStateOptions,
   foldOptions?: ResolveCodexStateOptions,
 ): ResolvedCodexState {
-  // Base stateから初期化
+  // UI と共有する平文は保持し、AI 用の判定だけを併記する。
+  const base = summaryForAi(entry.summary);
   const state: ResolvedCodexState = {
-    summary: summaryPlainOrNull(entry.summary),
+    summary: base.unreadable ? summaryPlainOrNull(entry.summary) : base.text,
+    ...(base.unreadable && { summaryUnreadable: true }),
     content: entry.content,
     contextMode: entry.contextMode,
     detailValues: new Map(baseDetails),
@@ -132,7 +139,14 @@ export function resolveCodexState(
 
     // summaryOverrideがnon-null → summaryを上書き
     if (phase.summaryOverride !== null) {
-      state.summary = summaryPlain(phase.summaryOverride);
+      const override = summaryForAi(phase.summaryOverride);
+      if (override.unreadable) {
+        state.summary = summaryPlain(phase.summaryOverride);
+        state.summaryUnreadable = true;
+      } else {
+        state.summary = override.text;
+        delete state.summaryUnreadable;
+      }
     }
 
     // contentOverrideがnon-null → contentを上書き
@@ -300,21 +314,28 @@ export function formatTimelineContext(
   latestResolved: ResolvedCodexState,
   /** project 言語。en 系のとき見出し/プレースホルダを英語化 (lang 省略=ja 不変)。 */
   lang?: string | null,
+  onUnreadable?: (mark: string) => void,
 ): string {
   const isEn = lang?.startsWith("en") ?? false;
   const lines: string[] = [];
+  const mark = () => {
+    const text = unreadableSummaryMark(lang);
+    onUnreadable?.(text);
+    return text;
+  };
 
   lines.push(`# ${entry.name} (${entry.type})`);
   lines.push(
-    `${isEn ? "Current state" : "現在の状態"}: ${latestResolved.summary ?? (isEn ? "(unset)" : "(未設定)")}`,
+    `${isEn ? "Current state" : "現在の状態"}: ${latestResolved.summaryUnreadable ? mark() : (latestResolved.summary ?? (isEn ? "(unset)" : "(未設定)"))}`,
   );
 
   if (phases.length > 0) {
     lines.push("");
     lines.push(isEn ? "## Changes" : "## 変遷");
     for (const phase of phases) {
+      const summary = summaryForAi(phase.summaryOverride);
       lines.push(
-        `- [${phase.label}] @ ${phase.anchorTitle}: ${summaryPlainOrNull(phase.summaryOverride) ?? (isEn ? "(no change)" : "(変更なし)")}`,
+        `- [${phase.label}] @ ${phase.anchorTitle}: ${summary.unreadable ? mark() : (summary.text ?? (isEn ? "(no change)" : "(変更なし)"))}`,
       );
     }
   }

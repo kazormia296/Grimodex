@@ -115,9 +115,11 @@ export function createConfiguredChatTurnStoreActions(
   const compose = (send: ChatState["sendMessage"]) => ({
     isRateLimitRetryPending: false,
     cancelRateLimitRetry: () => retry.cancel(),
-    stopGeneration: (cause?: Parameters<ChatState["stopGeneration"]>[0]) => {
+    stopGeneration: (
+      ...[cause, origin]: Parameters<ChatState["stopGeneration"]>
+    ) => {
       retry.cancel(true);
-      actions.stopGeneration(cause);
+      actions.stopGeneration(cause, origin);
     },
     sendMessage: (
       content: string,

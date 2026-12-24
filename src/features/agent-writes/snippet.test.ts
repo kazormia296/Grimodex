@@ -5,17 +5,34 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { _resetTimelapseGenesisBarriersForTests } from "@/features/timelapse/genesisBarrier";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
-const h = vi.hoisted(() => ({
-  invoke: vi.fn(),
-  history: {
+const h = vi.hoisted(() => {
+  // 履歴の store の代わり。実物と同じく、再生中は積まず、同じ操作は二度積まず、
+  // 指定の段は参照で外す。残った段を records で見る。
+  const records: HistoryCommand[] = [];
+  const history = {
     isReplaying: true,
-    push: vi.fn<(command: HistoryCommand) => void>(),
-  },
-  applyUndoJournal: vi.fn(),
-  loadEntries: vi.fn(),
-  getSnippet: vi.fn(),
-  entries: [{ id: "snippet-request-1", title: "Excerpt" }],
-}));
+    records,
+    push: vi.fn((command: HistoryCommand): boolean => {
+      if (history.isReplaying) return false;
+      if (records.some((r) => r.operationId === command.operationId))
+        return false;
+      records.push(command);
+      return true;
+    }),
+    discard: vi.fn((command: HistoryCommand): void => {
+      const index = records.lastIndexOf(command);
+      if (index >= 0) records.splice(index, 1);
+    }),
+  };
+  return {
+    invoke: vi.fn(),
+    history,
+    applyUndoJournal: vi.fn(),
+    loadEntries: vi.fn(),
+    getSnippet: vi.fn(),
+    entries: [{ id: "snippet-request-1", title: "Excerpt" }],
+  };
+});
 
 vi.mock("i18next", () => ({ default: { t: (key: string) => key } }));
 vi.mock("@/lib/tauri", () => ({ invoke: h.invoke }));
@@ -65,6 +82,8 @@ describe("agentCreateSnippet idempotency contract", () => {
     h.loadEntries.mockReset();
     h.getSnippet.mockReset();
     h.history.push.mockClear();
+    h.history.discard.mockClear();
+    h.history.records.splice(0);
     h.invoke.mockResolvedValue({
       entityId: "snippet-request-1",
       version: 1,
@@ -115,7 +134,7 @@ describe("agentCreateSnippet idempotency contract", () => {
     );
   });
 
-  it("行なし：不在を確かめたら、取り消しの記録を積まず、入力の題と ID で成功の形を返す", async () => {
+  it("行なし：不在を確かめたら、取り消しの記録は残さず、入力の題と ID で成功の形を返す", async () => {
     h.history.isReplaying = false;
     h.getSnippet.mockResolvedValueOnce(undefined);
     await expect(
@@ -126,7 +145,26 @@ describe("agentCreateSnippet idempotency contract", () => {
       version: 1,
       changeEventUid: "change-1",
     });
-    expect(h.history.push).not.toHaveBeenCalled();
+    // 書込みの応答の直後に積み、行が無いと分かったら、その段だけを外す。
+    expect(h.history.push).toHaveBeenCalledTimes(1);
+    expect(h.history.discard).toHaveBeenCalledTimes(1);
+    expect(h.history.records).toEqual([]);
+  });
+
+  it("一覧の読みの間にも、書込みの記録は段として見えている", async () => {
+    h.history.isReplaying = false;
+    let seenDuringListReload: number | undefined;
+    h.loadEntries.mockImplementationOnce(async () => {
+      seenDuringListReload = h.history.records.length;
+    });
+    h.getSnippet.mockResolvedValueOnce({
+      id: "snippet-request-1",
+      projectId: "project-1",
+      title: "Read title",
+    });
+    await agentCreateSnippet({ requestId: "request", title: "Title" });
+    expect(seenDuringListReload).toBe(1);
+    expect(h.history.records).toHaveLength(1);
   });
 
   it("作品の切り替え：書込みの途中で作品が変われば、読まず、取り消しの記録も積まない", async () => {

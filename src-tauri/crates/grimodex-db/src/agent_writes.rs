@@ -60,6 +60,8 @@ mod snippet_history_feed_tests;
 #[cfg(test)]
 #[path = "agent_writes/author_reveal_tests.rs"]
 mod author_reveal_tests;
+pub mod event_delete_check;
+#[cfg(test)] #[path = "agent_writes/event_delete_check_tests.rs"] mod event_delete_check_tests;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2749,7 +2751,14 @@ fn patch_codex_entry(
     }
     if let Some(aliases) = input.aliases {
         sets.push(format!("aliases = ?{param_idx}"));
-        params.push(Box::new(aliases.to_string()));
+        // 履歴の再生は保存した値を NULL ごと書く。renderer は NULL を空文字で送るため、
+        // 空文字のまま書くと作成の行の写しと一致せず、版が付け替わらない。
+        params.push(Box::new(match replay {
+            Some(target) if target.get("aliases").is_some() => {
+                target["aliases"].as_str().map(str::to_string)
+            }
+            _ => Some(aliases.to_string()),
+        }));
         param_idx += 1;
     }
     if let Some(excluded_aliases) = normalize_nullable_sentinel(input.excluded_aliases) {
@@ -4465,7 +4474,7 @@ fn agent_codex_update_internal(
                 payload.summary = (codex_summary(&source) != codex_summary(&target)).then(String::new);
                 payload.authorship_spans = None;
                 let token = if undo { row.base_version } else { row.result_version };
-                Some((source, target, token))
+                Some((source, target, token, undo))
             } else {
                 None
             };
@@ -4532,19 +4541,31 @@ fn agent_codex_update_internal(
                     write_change_event: false,
                     aliases_and_empty_summary_only: false,
                 },
-                replay.as_ref().map(|(_, target, _)| target),
+                replay.as_ref().map(|(_, target, _, _)| target),
                 writer,
             )?;
-            if let Some((source, target, token)) = replay {
+            if let Some((source, target, token, undo)) = replay {
                 let previous_mode = patched.before_snapshot["contextMode"].as_str().unwrap_or("hidden");
                 check_replay_visibility(&target, &patched.after_snapshot, previous_mode)?;
                 grimodex_core::snapshots::restore_codex_span_changes(
                     conn, &payload.entry_id, Some(&source), &target, true,
                     latest_codex_restore_sequence(conn, &payload.project_id)?,
                 )?;
+                let adjacent = if undo {
+                    grimodex_core::undo_journal::find_adjacent_agent_codex_row(
+                        conn, &payload.project_id, &payload.entry_id, &undo_id, token,
+                    )
+                } else {
+                    grimodex_core::undo_journal::find_adjacent_agent_codex_row_for_redo(
+                        conn, &payload.project_id, &payload.entry_id, &undo_id, token,
+                    )
+                };
                 advance_codex_replay_token(
                     conn, &payload.project_id, &payload.entry_id, token, patched.version, Some(&undo_id),
                 )?;
+                grimodex_core::undo_journal::reattach_adjacent_agent_codex_row(
+                    conn, &payload.project_id, &payload.entry_id, adjacent, token, patched.version,
+                );
             }
             // A renderer proof cannot authorize snapshot suppression. Keep the
             // full Codex body snapshot for every content update until a sealed
@@ -6485,6 +6506,7 @@ fn replay_undo_journal_via_core_in_tx(
     journal_id: &str,
     row: &grimodex_core::undo_journal::UndoJournalRow,
     direction: &str,
+    written_version: &mut Option<i64>,
 ) -> anyhow::Result<(Vec<NarrativeChangeEventInput>, Option<Vec<String>>)> {
     let guarded = row.entity_kind == "codex_entry";
     let before = if guarded {
@@ -6551,7 +6573,7 @@ fn replay_undo_journal_via_core_in_tx(
     } else {
         None
     };
-    match direction {
+    *written_version = match direction {
         "undo" => grimodex_core::undo_journal::revert_undo_journal_in_tx(
             conn, project_id, journal_id, restore_sequence,
         )?,
@@ -6559,7 +6581,7 @@ fn replay_undo_journal_via_core_in_tx(
             conn, project_id, journal_id, restore_sequence,
         )?,
         other => anyhow::bail!("invalid undo direction: {other}"),
-    }
+    };
     let Some((before_type, pov_scene_ids)) = before else {
         return Ok((Vec::new(), None));
     };
@@ -6688,6 +6710,7 @@ pub fn agent_undo_journal_impl(
             let mut replay_narrative_events = None;
             let mut journal_scope_events = Vec::new();
             let mut removed_relation_ids = None;
+            let mut replayed_version: Option<i64> = None;
             // Chronicle events carry a composite snapshot (eventData +
             // participants + sceneLinks + relations) that the single-table
             // grimodex-core restorers don't understand, so they're handled by
@@ -6707,6 +6730,7 @@ pub fn agent_undo_journal_impl(
                             &payload.journal_id,
                             &row,
                             &payload.direction,
+                            &mut replayed_version,
                         )?;
                 }
             } else if row.entity_kind == "foreshadow" && row.op_kind == "delete" {
@@ -6753,6 +6777,7 @@ pub fn agent_undo_journal_impl(
                     &payload.journal_id,
                     &row,
                     &payload.direction,
+                    &mut replayed_version,
                 )?;
             }
             let (domain, entity_type, op_type, entity_id) =
@@ -6884,12 +6909,16 @@ pub fn agent_undo_journal_impl(
                     &[target],
                 )?;
             }
-            let response = json!({
+            let mut response = json!({
                 "ok": true,
                 "changeEventUid": canonical_event.event_uid,
                 "maintenanceTransactionId": append.narrative.transaction_id,
                 "undoJournalId": payload.journal_id,
             });
+            // 同じ取引で再生が行の版を書いた時だけ付ける（書かない・衝突の時は付けない）。
+            if let Some(version) = replayed_version {
+                response["resultVersion"] = json!(version);
+            }
             insert_idempotent_response(conn, &request, &payload.project_id, &response)?;
             if let Some(relation_ids) = removed_relation_ids {
                 resolve_deleted_codex_entry_health_in_tx(
@@ -10258,7 +10287,7 @@ fn validate_event_update_references(
     Ok(())
 }
 
-const AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED: bool = false;
+pub(crate) const AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED: bool = false;
 
 fn agent_event_update_with_request_and_authority_impl(
     db: &Database,
@@ -15884,6 +15913,183 @@ pub(crate) mod tests {
             },
             context,
         )
+    }
+
+    /// 履歴の再生の取り消しは、作成の行と同じく別名と除外語の NULL を保つ。
+    /// renderer は NULL を空文字で送るが、再生は保存した値（NULL）をそのまま書く。
+    #[test]
+    fn codex_history_alias_undo_writes_null_like_the_created_row() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "alias-null-undo";
+        let mut create = tracked_codex_create_payload(&project, entry, "A", 1);
+        create.aliases = None;
+        create.excluded_aliases = None;
+        agent_codex_create_impl(&db, create).expect("create without aliases");
+        db.with_conn(|conn| {
+            let aliases: Option<String> = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            assert_eq!(aliases, None);
+            Ok(())
+        })
+        .expect("created row keeps aliases NULL");
+        let mut forward = tracked_codex_update_payload(&project, entry, 1, "A", 1);
+        forward.name = None;
+        forward.type_slug = None;
+        forward.summary = None;
+        forward.content = None;
+        forward.readings = None;
+        forward.tags_cache = None;
+        forward.context_mode = None;
+        forward.icon = None;
+        forward.children_budget = None;
+        forward.notes = None;
+        forward.authorship_spans = None;
+        forward.aliases = Some(r#"["手"]"#.to_string());
+        forward.excluded_aliases = Some(r#"["除外"]"#.to_string());
+        let updated = agent_codex_update_impl(&db, forward).expect("manual alias update");
+        let version = codex_root_and_spans(&db, entry)["version"]
+            .as_i64()
+            .expect("version after the manual update");
+        let undo = AgentCodexUpdatePayload {
+            project_id: project.clone(),
+            session_id: "sess".to_string(),
+            surface: Some("manual".to_string()),
+            entry_id: entry.to_string(),
+            base_version: version,
+            type_slug: None,
+            name: None,
+            summary: None,
+            content: None,
+            timelapse_doc_step_coverage: None,
+            aliases: Some(String::new()),
+            excluded_aliases: Some(String::new()),
+            readings: None,
+            tags_cache: None,
+            parent_id: None,
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+            authorship_spans: None,
+            authorship_span_lanes: None,
+        };
+        renderer_codex_update_wire_impl(
+            &db,
+            RendererCodexUpdateWire {
+                payload: undo,
+                require_scan_staging: false,
+            },
+            codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
+        )
+        .expect("replay the alias undo through the renderer");
+        db.with_conn(|conn| {
+            let aliases: Option<String> = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            let excluded: Option<String> = conn.query_row(
+                "SELECT excluded_aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            assert_eq!((aliases, excluded), (None, None));
+            Ok(())
+        })
+        .expect("replayed alias undo keeps NULL");
+    }
+
+    /// 空文字の別名は、取り消しでも空文字のまま書く（NULL に変えない）。
+    /// 作成の行と同じく、再生は保存した値（空文字）をそのまま書く。
+    #[test]
+    fn codex_history_alias_undo_keeps_empty_string_like_the_created_row() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "alias-empty-undo";
+        let mut create = tracked_codex_create_payload(&project, entry, "A", 1);
+        create.aliases = Some(String::new());
+        create.excluded_aliases = None;
+        agent_codex_create_impl(&db, create).expect("create with an empty alias");
+        db.with_conn(|conn| {
+            let aliases: Option<String> = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            assert_eq!(aliases, Some(String::new()));
+            Ok(())
+        })
+        .expect("created row keeps the empty alias");
+        let mut forward = tracked_codex_update_payload(&project, entry, 1, "A", 1);
+        forward.name = None;
+        forward.type_slug = None;
+        forward.summary = None;
+        forward.content = None;
+        forward.readings = None;
+        forward.tags_cache = None;
+        forward.context_mode = None;
+        forward.icon = None;
+        forward.children_budget = None;
+        forward.notes = None;
+        forward.authorship_spans = None;
+        forward.aliases = Some(r#"["手"]"#.to_string());
+        forward.excluded_aliases = Some(r#"["除外"]"#.to_string());
+        let updated = agent_codex_update_impl(&db, forward).expect("manual alias update");
+        let version = codex_root_and_spans(&db, entry)["version"]
+            .as_i64()
+            .expect("version after the manual update");
+        let undo = AgentCodexUpdatePayload {
+            project_id: project.clone(),
+            session_id: "sess".to_string(),
+            surface: Some("manual".to_string()),
+            entry_id: entry.to_string(),
+            base_version: version,
+            type_slug: None,
+            name: None,
+            summary: None,
+            content: None,
+            timelapse_doc_step_coverage: None,
+            aliases: Some(String::new()),
+            excluded_aliases: Some(String::new()),
+            readings: None,
+            tags_cache: None,
+            parent_id: None,
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+            authorship_spans: None,
+            authorship_span_lanes: None,
+        };
+        renderer_codex_update_wire_impl(
+            &db,
+            RendererCodexUpdateWire {
+                payload: undo,
+                require_scan_staging: false,
+            },
+            codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
+        )
+        .expect("replay the alias undo through the renderer");
+        db.with_conn(|conn| {
+            let aliases: Option<String> = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry],
+                |row| row.get(0),
+            )?;
+            assert_eq!(aliases, Some(String::new()));
+            Ok(())
+        })
+        .expect("replayed alias undo keeps the empty alias");
     }
 
     #[test]

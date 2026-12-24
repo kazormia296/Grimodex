@@ -20,6 +20,15 @@ import type {
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
+import { isCodexContextModeHiddenFromAi } from "./context/codexVisibilityPolicy";
+import { registerEntryBaseContextMode } from "./phaseExclusion";
+import {
+  beginEntryExclusion,
+  clearEntryUnverified,
+  CodexEntryWriteUnverifiedError,
+  isEntryUnverified,
+  markEntryUnverified,
+} from "./entryExclusion";
 import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
 import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
 import { announceOwnWrite } from "./announceOwnWrite";
@@ -210,6 +219,8 @@ interface CodexState {
   loadEntries: (options?: {
     propagateError?: boolean;
     afterWrite?: () => boolean;
+    /** 通知の読込みでは一覧の反映を必須とし、失敗の知らせをまとめる。 */
+    forFeed?: boolean;
   }) => Promise<void>;
   /** mount 用の dedup 付きロード。同一キー (projectId|filterType) のロードが
    *  進行中ならそれに相乗りする。settle 後は毎回ロードする (remount での
@@ -239,6 +250,11 @@ interface CodexState {
     data: StructuralPatch,
     options?: {
       baseVersion?: number;
+      /**
+       * baseVersion の版の行（保存の直前に読み直した行）。取り消しの値は、一覧の行ではなく
+       * この行から作る。省くと一覧の行から作る。
+       */
+      baseRow?: CodexEntry;
       timelapseDocument?: TimelapseDocumentRef;
     },
   ) => Promise<VersionedSaveOutcome>;
@@ -288,8 +304,190 @@ interface CodexState {
 // mount eager load の in-flight dedup (詳細は ensureEntriesLoaded の docs)
 const entriesLoadTracker = createInFlightTracker();
 let entriesLoadGeneration = 0;
+let lastResetGeneration = 0;
+const MAX_READ_ATTEMPTS = 3;
 // The search field retains its text when the author switches back to a type-filtered list.
 let entriesUseSearch = false;
+
+let writeCount = 0;
+const entryCounts = new Map<string, number>();
+const pendingSelectedRefreshes = new Map<string, "waiting" | "unavailable">();
+let refreshFailureNotified = false;
+
+function pendingSelectionId() {
+  const id = useCodexStore.getState().selectedEntry?.id;
+  return id && pendingSelectedRefreshes.has(id) ? id : undefined;
+}
+
+function isSelectionUnavailable(id: string) {
+  return pendingSelectedRefreshes.get(id) === "unavailable";
+}
+
+function markSelectionUnavailable(id: string) {
+  pendingSelectedRefreshes.set(id, "unavailable");
+  // 未選択の間に照合行だけが確認済みになっている場合もある。
+  if (!isEntryUnverified(id)) {
+    recordWrite(id);
+    markEntryUnverified(id);
+  }
+}
+
+function notifyRefreshFailure() {
+  if (refreshFailureNotified) return;
+  refreshFailureNotified = true;
+  toast.error(i18next.t("codex.store.loadFailed"));
+}
+
+function entryCount(id: string): number {
+  return entryCounts.get(id) ?? 0;
+}
+
+function recordWrite(id: string) {
+  writeCount++;
+  entryCounts.set(id, entryCount(id) + 1);
+}
+
+function recordRows(entries: CodexEntry[], targets: CodexMatchRow[] = []) {
+  const ids = new Set(entries.map(({ id }) => id));
+  for (const { id } of targets) ids.add(id);
+  for (const id of ids) entryCounts.set(id, entryCount(id) + 1);
+}
+
+async function applyEntries(
+  projectId: string,
+  generation: number,
+  entries: CodexEntry[],
+  full?: { types: CodexType[]; completionTargets: CodexMatchRow[] },
+  afterWrite?: () => boolean,
+) {
+  recordRows(entries, full?.completionTargets);
+  const id = pendingSelectionId();
+  const selected = id && entries.find((row) => row.id === id);
+  if (id) {
+    const target = full?.completionTargets.find((row) => row.id === id);
+    if (!selected || (full && selected.contextMode !== target?.contextMode))
+      markSelectionUnavailable(id);
+    else pendingSelectedRefreshes.delete(id);
+  }
+
+  for (const target of full?.completionTargets ?? []) {
+    if (isSelectionUnavailable(target.id)) {
+      // 選択が移った後も、一覧と照合行の両方で確認できた項目だけ再開する。
+      if (target.id === id) continue;
+      const row = entries.find((entry) => entry.id === target.id);
+      if (!row || row.contextMode !== target.contextMode) continue;
+      pendingSelectedRefreshes.delete(target.id);
+    }
+    clearEntryUnverified(target.id);
+  }
+  useCodexStore.setState({
+    entries,
+    ...full,
+    isLoading: false,
+    ...(selected ? { selectedEntry: selected } : {}),
+  });
+  if (id && isSelectionUnavailable(id)) {
+    await refreshPendingSelectedRow(
+      projectId,
+      generation,
+      full ? "full" : "filtered",
+      afterWrite,
+    );
+  } else if (full || selected) {
+    refreshFailureNotified = false;
+  }
+}
+
+async function refreshPendingSelectedRow(
+  projectId: string,
+  generation: number,
+  source: "full" | "filtered" | "exhausted",
+  afterWrite?: () => boolean,
+): Promise<void> {
+  const selectedId = pendingSelectionId();
+  if (!selectedId) return;
+  // 三回尽きた時は、詳細を読み始めた後の世代交代だけを検出する。
+  const detailGeneration =
+    source === "exhausted" ? entriesLoadGeneration : generation;
+  const stillPending = () =>
+    generation >= lastResetGeneration &&
+    afterWrite?.() !== false &&
+    detailGeneration === entriesLoadGeneration &&
+    pendingSelectionId() === selectedId;
+  if (!stillPending()) return;
+  const clearSelection = () => {
+    if (source === "exhausted" && !hasExternalEditConflictForId(selectedId)) {
+      useCodexStore.setState({ selectedEntry: null });
+    }
+  };
+  const start = entryCount(selectedId);
+  const targetMode = useCodexStore
+    .getState()
+    .completionTargets.find(({ id }) => id === selectedId)?.contextMode;
+  const hiddenTarget = excludesEntry(targetMode);
+  let row: CodexEntry | undefined;
+  try {
+    row = await getCodexEntry(projectId, selectedId);
+    if (
+      source === "full" &&
+      row &&
+      hiddenTarget &&
+      targetMode !== row.contextMode &&
+      stillPending() &&
+      entryCount(selectedId) === start
+    ) {
+      row = await getCodexEntry(projectId, selectedId);
+    }
+  } catch (error) {
+    if (!stillPending()) return;
+    clearSelection();
+    notifyRefreshFailure();
+    debugLog.error(
+      "CodexStore",
+      "selected row refresh failed",
+      errorDetail(error),
+    );
+    return;
+  }
+  if (!stillPending()) return;
+  if (!row || entryCount(selectedId) !== start) {
+    clearSelection();
+    return;
+  }
+  // 照合より後に読んだ詳細で更新するが、非表示の照合行を公開にはしない。
+  let { completionTargets } = useCodexStore.getState();
+  if (source !== "full") {
+    pendingSelectedRefreshes.delete(selectedId);
+  } else if (
+    targetMode != null &&
+    (!hiddenTarget || targetMode === row.contextMode)
+  ) {
+    if (targetMode !== row.contextMode)
+      completionTargets = upsertCompletionTarget(completionTargets, row);
+    pendingSelectedRefreshes.delete(selectedId);
+    clearEntryUnverified(selectedId);
+  }
+  refreshFailureNotified = false;
+  recordRows([row]);
+  useCodexStore.setState({ selectedEntry: row, completionTargets });
+}
+
+async function readCurrentEntries(
+  projectId: string,
+  generation: number,
+  read: () => Promise<CodexEntry[]>,
+) {
+  for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt++) {
+    const start = writeCount;
+    const result = await read();
+    if (generation !== entriesLoadGeneration) return;
+    if (start !== writeCount) continue;
+    await applyEntries(projectId, generation, result);
+    return result;
+  }
+  useCodexStore.setState({ isLoading: false });
+  await refreshPendingSelectedRow(projectId, generation, "exhausted");
+}
 
 function entriesLoadKey(
   projectId: string,
@@ -339,10 +537,67 @@ function upsertCompletionTarget(
   return next;
 }
 
-function removeCompletionTarget(
-  targets: CodexMatchRow[],
+function excludesEntry(mode: string | null | undefined): boolean {
+  return mode !== undefined && isCodexContextModeHiddenFromAi(mode ?? "");
+}
+
+function reflectEntryUpdate(
+  id: string,
+  start: number,
+  entry: CodexEntry,
+  scope: "update" | "metadata" | "text",
+) {
+  const changed = start !== entryCount(id);
+  recordWrite(id);
+  if (changed) {
+    markEntryUnverified(id);
+    if (!pendingSelectedRefreshes.has(id))
+      pendingSelectedRefreshes.set(id, "waiting");
+    void useCodexStore.getState().loadEntries({ afterWrite: () => true });
+    return;
+  }
+  useCodexStore.setState((state) => ({
+    entries: state.entries.map((row) => (row.id === id ? entry : row)),
+    completionTargets:
+      scope === "text"
+        ? state.completionTargets
+        : upsertCompletionTarget(state.completionTargets, entry),
+    selectedEntry: state.selectedEntry?.id === id ? entry : state.selectedEntry,
+  }));
+  if (scope === "update" && !isSelectionUnavailable(id))
+    clearEntryUnverified(id);
+}
+
+function reflectUnverifiedWrite(
+  { id, version }: CodexEntryWriteUnverifiedError,
+  patch: StructuralPatch,
+) {
+  recordWrite(id);
+  markEntryUnverified(id);
+  const fields = Object.fromEntries(
+    Object.entries(patch).filter(([, value]) => value !== undefined),
+  );
+  const apply = (row: CodexEntry) =>
+    row.id === id && row.version + 1 === version
+      ? { ...row, ...fields, version }
+      : row;
+  useCodexStore.setState((state) => ({
+    entries: state.entries.map(apply),
+    selectedEntry: state.selectedEntry && apply(state.selectedEntry),
+    // DB の列は非 null。画面の照合用の行だけ null を未確認として扱う。
+    completionTargets: state.completionTargets.map((row) =>
+      row.id === id
+        ? ({ ...row, contextMode: null } as unknown as CodexMatchRow)
+        : row,
+    ),
+  }));
+  debugLog.warn("CodexStore", "書込みの後の読み直しを確かめられなかった");
+}
+
+function withoutEntry<T extends { id: string }>(
+  targets: T[],
   entryId: string,
-): CodexMatchRow[] {
+): T[] {
   const next = targets.filter((target) => target.id !== entryId);
   return next.length === targets.length ? targets : next;
 }
@@ -367,6 +622,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       return;
     }
     set({ selectedEntry: entry });
+    if (entry && isEntryUnverified(entry.id)) {
+      void get().loadEntries({ afterWrite: () => true });
+    }
   },
   previewPhaseByEntry: {},
 
@@ -396,7 +654,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const filterType = get().filterType;
     const key = entriesLoadKey(projectId, filterType);
     const afterWrite = options?.afterWrite;
-    const query = afterWrite && entriesUseSearch ? get().searchQuery : "";
+    const forFeed = options?.forFeed;
     // A read already in flight can predate the committed write.
     const inFlight = !afterWrite && entriesLoadTracker.peek(key);
     if (inFlight) {
@@ -405,38 +663,77 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         : swallowEntriesLoadFailure(inFlight);
     }
     if (!afterWrite) entriesUseSearch = false;
-    const generation = ++entriesLoadGeneration;
+    let generation = ++entriesLoadGeneration;
+    let exhausted = false;
     const run = (async () => {
       set({ isLoading: true });
       try {
-        const [entries, types, completionTargets] = await Promise.all([
-          query.trim()
-            ? searchCodexEntries(query, projectId)
-            : listCodexEntries(projectId, filterType ?? undefined),
-          listCodexTypes(projectId),
-          listCodexMatchTargets(projectId),
-        ]);
-        if (generation !== entriesLoadGeneration) return;
-        if (afterWrite?.() === false) {
-          set({ isLoading: false });
+        for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt++) {
+          const start = writeCount;
+          const query = afterWrite && entriesUseSearch ? get().searchQuery : "";
+          const [entries, types, completionTargets] = await Promise.all([
+            query.trim()
+              ? searchCodexEntries(query, projectId)
+              : listCodexEntries(projectId, get().filterType ?? undefined),
+            listCodexTypes(projectId),
+            listCodexMatchTargets(projectId),
+          ]);
+          if (generation < lastResetGeneration) return;
+          if (afterWrite?.() === false) {
+            if (generation === entriesLoadGeneration) set({ isLoading: false });
+            return;
+          }
+          if (generation !== entriesLoadGeneration) {
+            if (!afterWrite) return;
+            if (attempt + 1 === MAX_READ_ATTEMPTS) break;
+            generation = ++entriesLoadGeneration;
+            set({ isLoading: true });
+            continue;
+          }
+          if (start !== writeCount) continue;
+          await applyEntries(
+            projectId,
+            generation,
+            entries,
+            { types, completionTargets },
+            afterWrite,
+          );
           return;
         }
-        set({ entries, types, completionTargets, isLoading: false });
       } catch (e) {
-        if (generation === entriesLoadGeneration) {
-          set({ isLoading: false });
-          if (afterWrite?.() === false) return;
-          if (!isIpcLifecycleCancellation(e)) {
-            toast.error(i18next.t("codex.store.loadFailed"));
-            debugLog.error("CodexStore", "loadEntries failed", errorDetail(e));
-          }
+        if (generation < lastResetGeneration && afterWrite) return;
+        if (generation === entriesLoadGeneration) set({ isLoading: false });
+        if (afterWrite?.() === false) return;
+        if (
+          generation === entriesLoadGeneration &&
+          !isIpcLifecycleCancellation(e)
+        ) {
+          const id = pendingSelectionId();
+          if (id) markSelectionUnavailable(id);
+          if (forFeed || id) notifyRefreshFailure();
+          else toast.error(i18next.t("codex.store.loadFailed"));
+          debugLog.error("CodexStore", "loadEntries failed", errorDetail(e));
         }
         throw e;
       }
+      if (generation === entriesLoadGeneration) set({ isLoading: false });
+      await refreshPendingSelectedRow(
+        projectId,
+        generation,
+        "exhausted",
+        afterWrite,
+      );
+      exhausted = true;
     })();
     // canonical promise は rejection を保持する。lifecycle はその rejection
     // を degraded state へ伝播し、通常 UI caller は従来どおり吸収する。
     entriesLoadTracker.track(key, run);
+    // 通知の位置を進める条件は、相乗りする呼び手には適用しない。
+    if (forFeed) {
+      return run.then(() => {
+        if (exhausted) throw new Error("Codex refresh could not be applied");
+      });
+    }
     return options?.propagateError ? run : swallowEntriesLoadFailure(run);
   },
 
@@ -458,26 +755,23 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     entriesLoadTracker.clear();
     set({ searchQuery: query, isLoading: true });
     try {
-      if (query.trim() === "") {
-        const { filterType } = get();
-        const entries = await listCodexEntries(
-          getCurrentProjectId(),
-          filterType ?? undefined,
+      const projectId = getCurrentProjectId();
+      const { filterType } = get();
+      const entries = await readCurrentEntries(projectId, generation, () =>
+        query.trim()
+          ? searchCodexEntries(query, projectId)
+          : listCodexEntries(projectId, filterType ?? undefined),
+      );
+      // 後発の検索が始まっていれば以前の件数は読み上げない。
+      if (
+        entries &&
+        generation === entriesLoadGeneration &&
+        query.trim() &&
+        get().searchQuery === query
+      ) {
+        announce(
+          i18next.t("codex.searchResultCount", { count: entries.length }),
         );
-        if (generation !== entriesLoadGeneration) return;
-        set({ entries, isLoading: false });
-      } else {
-        const entries = await searchCodexEntries(query, getCurrentProjectId());
-        if (generation !== entriesLoadGeneration) return;
-        set({ entries, isLoading: false });
-        // 成功パスは toast を出さないため、SR には結果件数が無音になる。
-        // 呼び出し側 (パネル) が debounce 済みなので確定検索ごとに 1 回だけ、
-        // かつ後発の検索が始まっていれば stale な件数は読み上げない。
-        if (get().searchQuery === query) {
-          announce(
-            i18next.t("codex.searchResultCount", { count: entries.length }),
-          );
-        }
       }
     } catch (e) {
       if (generation !== entriesLoadGeneration) return;
@@ -507,6 +801,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         throw new CodexCreateAuthorityChangedError();
       }
       const entry = outcome.value;
+      recordWrite(entry.id);
       const { filterType } = get();
       set((state) => ({
         entries:
@@ -530,20 +825,26 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           label: i18next.t("codex.history.created"),
           entityId: captured.id,
           async undo() {
-            await stickies.capture(captured.id, codexStickyKeys(captured.id));
-            await deleteCodexEntry(captured.projectId, captured.id, {
-              writeContext: undoWrite.acquire(),
-              baseVersion: captured.version,
-            });
-            undoWrite.committed();
-            if (!isCurrentMutationAuthority(authority)) return;
-            set((state) => ({
-              entries: state.entries.filter((e) => e.id !== captured.id),
-              completionTargets: removeCompletionTarget(
-                state.completionTargets,
-                captured.id,
-              ),
-            }));
+            const finish = beginEntryExclusion(captured.id);
+            try {
+              await stickies.capture(captured.id, codexStickyKeys(captured.id));
+              await deleteCodexEntry(captured.projectId, captured.id, {
+                writeContext: undoWrite.acquire(),
+                baseVersion: captured.version,
+              });
+              recordWrite(captured.id);
+              undoWrite.committed();
+              if (!isCurrentMutationAuthority(authority)) return;
+              set((state) => ({
+                entries: withoutEntry(state.entries, captured.id),
+                completionTargets: withoutEntry(
+                  state.completionTargets,
+                  captured.id,
+                ),
+              }));
+            } finally {
+              finish();
+            }
           },
           async redo() {
             await createCodexEntry(
@@ -569,6 +870,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 writeContext: redoWrite.acquire(),
               },
             );
+            recordWrite(captured.id);
             await stickies.restore(captured.id);
             redoWrite.committed();
             if (!isCurrentMutationAuthority(authority)) return;
@@ -603,141 +905,166 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   update: async (id, data, options) => {
-    const snapshot = get();
-    const before =
-      snapshot.entries.find((e) => e.id === id) ??
-      (snapshot.selectedEntry?.id === id ? snapshot.selectedEntry : undefined);
-    let updated: CodexEntryWriteResult | undefined;
-
+    if (isSelectionUnavailable(id)) return SAVE_NOT_PERSISTED;
+    const start = entryCount(id);
+    const finish = excludesEntry(data.contextMode)
+      ? beginEntryExclusion(id)
+      : undefined;
     try {
-      updated =
-        options?.baseVersion === undefined
-          ? await updateCodexEntry(getCurrentProjectId(), id, data)
-          : await updateCodexEntry(getCurrentProjectId(), id, data, {
-              baseVersion: options.baseVersion,
-            });
-      if (!updated) {
-        toast.error(i18next.t("codex.store.updateFailed"));
-        debugLog.warn("CodexStore", `update target missing: ${id}`);
-        return SAVE_NOT_PERSISTED;
-      }
-      const saved = updated;
-      set((state) => ({
-        entries: state.entries.map((e) => (e.id === id ? saved : e)),
-        completionTargets: upsertCompletionTarget(
-          state.completionTargets,
-          saved,
-        ),
-        selectedEntry:
-          state.selectedEntry?.id === id ? saved : state.selectedEntry,
-      }));
-      if (options?.baseVersion === undefined)
-        announceStructuralWrite(saved, data);
-    } catch (e) {
-      if (e instanceof CodexVersionConflictError) {
-        codexEditConflictHandler(id);
-        return SAVE_NOT_PERSISTED;
-      }
-      if (!notifyIfWorkspaceQuarantined(e)) {
-        toast.error(i18next.t("codex.store.updateFailed"));
-      }
-      debugLog.error("CodexStore", "update failed", errorDetail(e));
-      return notPersistedBecause(e);
-    }
+      const snapshot = get();
+      const before =
+        snapshot.entries.find((e) => e.id === id) ??
+        (snapshot.selectedEntry?.id === id
+          ? snapshot.selectedEntry
+          : undefined);
+      let updated: CodexEntryWriteResult | undefined;
 
-    if (!before) return persistedVersion(writtenVersionOf(updated));
-    if (useGlobalHistoryStore.getState().isReplaying) {
+      try {
+        updated =
+          options?.baseVersion === undefined
+            ? await updateCodexEntry(getCurrentProjectId(), id, data)
+            : await updateCodexEntry(getCurrentProjectId(), id, data, {
+                baseVersion: options.baseVersion,
+              });
+        if (!updated) {
+          toast.error(i18next.t("codex.store.updateFailed"));
+          debugLog.warn("CodexStore", `update target missing: ${id}`);
+          return SAVE_NOT_PERSISTED;
+        }
+        reflectEntryUpdate(id, start, updated, "update");
+        if (options?.baseVersion === undefined)
+          announceStructuralWrite(updated, data);
+      } catch (e) {
+        if (e instanceof CodexEntryWriteUnverifiedError) {
+          reflectUnverifiedWrite(e, data);
+          return persistedVersion(e.version);
+        }
+        if (e instanceof CodexVersionConflictError) {
+          codexEditConflictHandler(id);
+          return SAVE_NOT_PERSISTED;
+        }
+        if (!notifyIfWorkspaceQuarantined(e)) {
+          toast.error(i18next.t("codex.store.updateFailed"));
+        }
+        debugLog.error("CodexStore", "update failed", errorDetail(e));
+        return notPersistedBecause(e);
+      }
+
+      if (!before) return persistedVersion(writtenVersionOf(updated));
+      if (useGlobalHistoryStore.getState().isReplaying) {
+        return persistedVersion(writtenVersionOf(updated));
+      }
+
+      // 取り消しの値は、書いた版の行（baseRow）から作る。一覧の行は外の書込みより遅れうる。
+      const undoSource = (options?.baseRow ?? before) as unknown as Record<
+        string,
+        unknown
+      >;
+      const undoPatch: Record<string, unknown> = {};
+      for (const key of Object.keys(data)) {
+        const v = undoSource[key];
+        undoPatch[key] =
+          key !== "summary" && historyTextFields.includes(key)
+            ? (v ?? undefined)
+            : v;
+      }
+      // Defensive copy so later mutation of `data` by the caller cannot change
+      // the redo behavior captured in this closure.
+      const redoPatch = { ...data };
+      const receipt = updated.__writeReceipt;
+      const undoWrite = codexHistoryWriteLease("undo", receipt);
+      const redoWrite = codexHistoryWriteLease("redo", receipt);
+      const versions = historyStepVersions(
+        getCurrentProjectId(),
+        id,
+        before,
+        updated,
+        data,
+      );
+
+      useGlobalHistoryStore.getState().push({
+        kind: "codex",
+        label: labelForPatch(data),
+        entityId: id,
+        async undo() {
+          const start = entryCount(id);
+          const finish = excludesEntry(
+            (undoPatch as StructuralPatch).contextMode,
+          )
+            ? beginEntryExclusion(id)
+            : undefined;
+          try {
+            const restored = await updateCodexEntry(
+              getCurrentProjectId(),
+              id,
+              undoPatch as StructuralPatch,
+              {
+                baseVersion: versions.undoBase(),
+                writeContext: undoWrite.acquire(),
+              },
+            );
+            if (restored) {
+              versions.undone(restored);
+              undoWrite.committed();
+              reflectEntryUpdate(id, start, restored, "update");
+              announceStructuralWrite(restored, redoPatch);
+            }
+          } catch (e) {
+            if (e instanceof CodexEntryWriteUnverifiedError) {
+              reflectUnverifiedWrite(e, undoPatch as StructuralPatch);
+            }
+            throw e;
+          } finally {
+            finish?.();
+          }
+        },
+        async redo() {
+          const start = entryCount(id);
+          const finish = excludesEntry(redoPatch.contextMode)
+            ? beginEntryExclusion(id)
+            : undefined;
+          try {
+            const reapplied = await updateCodexEntry(
+              getCurrentProjectId(),
+              id,
+              redoPatch,
+              {
+                baseVersion: versions.redoBase(),
+                writeContext: redoWrite.acquire(),
+              },
+            );
+            if (reapplied) {
+              versions.redone(reapplied);
+              redoWrite.committed();
+              reflectEntryUpdate(id, start, reapplied, "update");
+              announceStructuralWrite(reapplied, redoPatch);
+            }
+          } catch (e) {
+            if (e instanceof CodexEntryWriteUnverifiedError) {
+              reflectUnverifiedWrite(e, redoPatch);
+            }
+            throw e;
+          } finally {
+            finish?.();
+          }
+        },
+      });
       return persistedVersion(writtenVersionOf(updated));
+    } finally {
+      finish?.();
     }
-
-    const undoPatch: Record<string, unknown> = {};
-    for (const key of Object.keys(data)) {
-      const v = (before as unknown as Record<string, unknown>)[key];
-      undoPatch[key] =
-        key !== "summary" && historyTextFields.includes(key)
-          ? (v ?? undefined)
-          : v;
-    }
-    // Defensive copy so later mutation of `data` by the caller cannot change
-    // the redo behavior captured in this closure.
-    const redoPatch = { ...data };
-    const receipt = updated.__writeReceipt;
-    const undoWrite = codexHistoryWriteLease("undo", receipt);
-    const redoWrite = codexHistoryWriteLease("redo", receipt);
-    const versions = historyStepVersions(
-      getCurrentProjectId(),
-      id,
-      before,
-      updated,
-      data,
-    );
-
-    useGlobalHistoryStore.getState().push({
-      kind: "codex",
-      label: labelForPatch(data),
-      entityId: id,
-      async undo() {
-        const restored = await updateCodexEntry(
-          getCurrentProjectId(),
-          id,
-          undoPatch as StructuralPatch,
-          {
-            baseVersion: versions.undoBase(),
-            writeContext: undoWrite.acquire(),
-          },
-        );
-        if (restored) {
-          versions.undone(restored);
-          undoWrite.committed();
-          set((state) => ({
-            entries: state.entries.map((e) => (e.id === id ? restored : e)),
-            completionTargets: upsertCompletionTarget(
-              state.completionTargets,
-              restored,
-            ),
-            selectedEntry:
-              state.selectedEntry?.id === id ? restored : state.selectedEntry,
-          }));
-          announceStructuralWrite(restored, redoPatch);
-        }
-      },
-      async redo() {
-        const reapplied = await updateCodexEntry(
-          getCurrentProjectId(),
-          id,
-          redoPatch,
-          {
-            baseVersion: versions.redoBase(),
-            writeContext: redoWrite.acquire(),
-          },
-        );
-        if (reapplied) {
-          versions.redone(reapplied);
-          redoWrite.committed();
-          set((state) => ({
-            entries: state.entries.map((e) => (e.id === id ? reapplied : e)),
-            completionTargets: upsertCompletionTarget(
-              state.completionTargets,
-              reapplied,
-            ),
-            selectedEntry:
-              state.selectedEntry?.id === id ? reapplied : state.selectedEntry,
-          }));
-          announceStructuralWrite(reapplied, redoPatch);
-        }
-      },
-    });
-    return persistedVersion(writtenVersionOf(updated));
   },
 
   saveTypeAndSummary: async (id, edits, opened, keep) => {
-    if (blockIfUnlicensed()) return { status: "failed" };
+    if (blockIfUnlicensed() || isSelectionUnavailable(id))
+      return { status: "failed" };
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
       getCurrentProjectId,
     );
     const { projectId } = authority;
+    const start = entryCount(id);
     const patch: typeof edits = {};
     if (edits.type !== undefined) patch.type = edits.type;
     if (edits.summary !== undefined) patch.summary = edits.summary;
@@ -797,19 +1124,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const nextSeen = { version, type, summary };
     const saved = { status: "saved", seen: nextSeen } as const;
 
-    const syncUpdatedEntry = (entry: CodexEntry, replayPatch?: TextPatch) => {
+    const syncUpdatedEntry = (
+      start: number,
+      entry: CodexEntry,
+      replayPatch?: TextPatch,
+    ) => {
       if (!isCurrentMutationAuthority(authority)) return;
-      set((state) => ({
-        entries: state.entries.map((candidate) =>
-          candidate.id === id ? entry : candidate,
-        ),
-        completionTargets: upsertCompletionTarget(
-          state.completionTargets,
-          entry,
-        ),
-        selectedEntry:
-          state.selectedEntry?.id === id ? entry : state.selectedEntry,
-      }));
+      reflectEntryUpdate(id, start, entry, "metadata");
       if (replayPatch) announceStructuralWrite(entry, replayPatch);
     };
     // Persistence is scoped to the project/workspace captured before the
@@ -819,7 +1140,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     if (outcome.status === "stale" || !isCurrentMutationAuthority(authority)) {
       return saved;
     }
-    syncUpdatedEntry(updated);
+    syncUpdatedEntry(start, updated);
 
     const changedPatch: StructuralPatch = {};
     const undoPatch: StructuralPatch = {};
@@ -849,6 +1170,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         label: labelForPatch(changedPatch),
         entityId: id,
         async undo() {
+          const start = entryCount(id);
           const restored = await updateCodexEntry(projectId, id, undoPatch, {
             baseVersion: versions.undoBase(),
             writeContext: undoWrite.acquire(),
@@ -856,9 +1178,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           if (!restored) return;
           versions.undone(restored);
           undoWrite.committed();
-          syncUpdatedEntry(restored, undoPatch);
+          syncUpdatedEntry(start, restored, undoPatch);
         },
         async redo() {
+          const start = entryCount(id);
           const baseVersion = versions.redoBase();
           const reapplied = await updateCodexEntry(
             projectId,
@@ -871,7 +1194,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           if (!reapplied) return;
           versions.redone(reapplied);
           redoWrite.committed();
-          syncUpdatedEntry(reapplied, redoPatch);
+          syncUpdatedEntry(start, reapplied, redoPatch);
         },
       });
     }
@@ -880,11 +1203,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   registerRubyReading: async (expectedEntryId, surface, rawReading) => {
-    if (blockIfUnlicensed()) return false;
+    if (blockIfUnlicensed() || isSelectionUnavailable(expectedEntryId))
+      return false;
     const reading = rawReading.trim();
     if (!expectedEntryId || !surface || !reading) return false;
 
     const projectId = getCurrentProjectId();
+    const start = entryCount(expectedEntryId);
     try {
       // renderer cache は別窓/MCP更新を即時反映しないため、クリック時に DB を再読込する。
       const [freshTargets, before] = await Promise.all([
@@ -921,23 +1246,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       );
       if (!updated) return false;
 
-      const syncReadingWrite = (entry: CodexEntry) => {
-        set((state) => ({
-          entries: state.entries.map((row) =>
-            row.id === expectedEntryId ? entry : row,
-          ),
-          completionTargets: upsertCompletionTarget(
-            state.completionTargets,
-            entry,
-          ),
-          selectedEntry:
-            state.selectedEntry?.id === expectedEntryId
-              ? entry
-              : state.selectedEntry,
-        }));
+      const syncReadingWrite = (start: number, entry: CodexEntry) => {
+        reflectEntryUpdate(expectedEntryId, start, entry, "metadata");
         announceStructuralWrite(entry);
       };
-      syncReadingWrite(updated);
+      syncReadingWrite(start, updated);
 
       if (!useGlobalHistoryStore.getState().isReplaying) {
         const beforeReadings = before.readings;
@@ -951,6 +1264,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           label: labelForPatch(patch),
           entityId: expectedEntryId,
           async undo() {
+            const start = entryCount(expectedEntryId);
             const restored = await updateCodexEntry(
               projectId,
               expectedEntryId,
@@ -965,10 +1279,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             if (restored) {
               redoBaseVersion = writtenVersionOf(restored);
               undoWrite.committed();
-              syncReadingWrite(restored);
+              syncReadingWrite(start, restored);
             }
           },
           async redo() {
+            const start = entryCount(expectedEntryId);
             const reapplied = await updateCodexEntry(
               projectId,
               expectedEntryId,
@@ -981,7 +1296,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             if (reapplied) {
               undoBaseVersion = writtenVersionOf(reapplied);
               redoWrite.committed();
-              syncReadingWrite(reapplied);
+              syncReadingWrite(start, reapplied);
             }
           },
         });
@@ -1004,6 +1319,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   updateText: async (id, data, options) => {
+    if (isSelectionUnavailable(id)) return SAVE_NOT_PERSISTED;
+    const start = entryCount(id);
     const snapshot = get();
     const before =
       snapshot.entries.find((e) => e.id === id) ??
@@ -1027,11 +1344,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         debugLog.warn("CodexStore", `updateText target missing: ${id}`);
         return SAVE_NOT_PERSISTED;
       }
-      set((state) => ({
-        entries: state.entries.map((e) => (e.id === id ? updated! : e)),
-        selectedEntry:
-          state.selectedEntry?.id === id ? updated! : state.selectedEntry,
-      }));
+      reflectEntryUpdate(id, start, updated, "text");
     } catch (e) {
       if (e instanceof CodexVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
@@ -1049,96 +1362,142 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   remove: async (id) => {
-    const before = get().entries.find((e) => e.id === id);
-    stopHistoryLinking(getCurrentProjectId(), id);
-    const stickies = createOwnerStickyMemory(getCurrentProjectId());
-    // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
-    let phases: CodexPhaseSnapshot | undefined;
-    if (before && !useGlobalHistoryStore.getState().isReplaying) {
-      await stickies.capture(id, codexStickyKeys(id));
-      phases = await readCodexPhasesForTrash(id);
-    }
-    let deletionReceipt: CanonicalWriteReceipt | undefined;
+    const finish = beginEntryExclusion(id);
     try {
-      deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id);
-      await get().loadEntries();
-    } catch (e) {
-      toast.error(i18next.t("codex.store.deleteFailed"));
-      debugLog.error("CodexStore", "remove failed", errorDetail(e));
-      return;
-    }
+      const authority = captureMutationAuthority(
+        getCurrentProjectId(),
+        getCurrentProjectId,
+      );
+      const removeDeletedTarget = () => {
+        if (!isCurrentMutationAuthority(authority)) return;
+        set((state) => {
+          const entries = withoutEntry(state.entries, id);
+          const completionTargets = withoutEntry(state.completionTargets, id);
+          return entries === state.entries &&
+            completionTargets === state.completionTargets
+            ? state
+            : { entries, completionTargets };
+        });
+      };
+      const before = get().entries.find((e) => e.id === id);
+      stopHistoryLinking(getCurrentProjectId(), id);
+      const stickies = createOwnerStickyMemory(getCurrentProjectId());
+      // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
+      let phases: CodexPhaseSnapshot | undefined;
+      if (before && !useGlobalHistoryStore.getState().isReplaying) {
+        await stickies.capture(id, codexStickyKeys(id));
+        phases = await readCodexPhasesForTrash(id);
+      }
+      if (!isCurrentMutationAuthority(authority)) {
+        debugLog.warn(
+          "CodexStore",
+          "削除の準備中に作品または作業場所が変わった",
+        );
+        return;
+      }
+      let deletionReceipt: Awaited<ReturnType<typeof deleteCodexEntry>>;
+      try {
+        deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id);
+        recordWrite(id);
+        await get().loadEntries();
+        removeDeletedTarget();
+      } catch (e) {
+        toast.error(i18next.t("codex.store.deleteFailed"));
+        debugLog.error("CodexStore", "remove failed", errorDetail(e));
+        return;
+      }
 
-    if (
-      before &&
-      deletionReceipt &&
-      !useGlobalHistoryStore.getState().isReplaying
-    ) {
-      const captured = { ...before };
-      const undoWrite = codexHistoryWriteLease("undo", deletionReceipt);
-      const redoWrite = codexHistoryWriteLease("redo", deletionReceipt);
-      let redoBaseVersion: number | undefined;
-      const trashTempId = `trash-codex-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const matchedType = get().types.find((t) => t.slug === captured.type);
-      captureCodexDeletion({
-        projectId: captured.projectId,
-        entry: captured,
-        categoryLabel: matchedType?.label ?? null,
-        iconName: matchedType?.icon ?? null,
-        tempId: trashTempId,
-        stickies: stickies.captured(id),
-        phases,
-      });
-      useGlobalHistoryStore.getState().push({
-        kind: "codex",
-        label: i18next.t("codex.history.deleted"),
-        entityId: captured.id,
-        async undo() {
-          const restored = await createCodexEntry(
-            {
-              id: captured.id,
-              projectId: captured.projectId,
-              type: captured.type,
-              name: captured.name,
-              summary: captured.summary ?? undefined,
-              content: captured.content ?? undefined,
-              tagsCache: captured.tagsCache ?? undefined,
-              aliases: captured.aliases ?? undefined,
-              excludedAliases: captured.excludedAliases ?? undefined,
-              readings: captured.readings ?? undefined,
-              parentId: captured.parentId ?? undefined,
-              contextMode: captured.contextMode,
-              icon: captured.icon ?? undefined,
-              childrenBudget: captured.childrenBudget,
-              notes: captured.notes ?? undefined,
-              sourceChatMessageId: captured.sourceChatMessageId ?? undefined,
-            },
-            { writeContext: undoWrite.acquire() },
-          );
-          // 作成が済んでから、保留中のゴミ箱の記録を外す。
-          cancelPendingTrash(trashTempId);
-          redoBaseVersion = restored.version;
-          undoWrite.committed();
-          await stickies.restore(captured.id);
-          await get().loadEntries();
-        },
-        async redo() {
-          await stickies.capture(captured.id, codexStickyKeys(captured.id));
-          await deleteCodexEntry(captured.projectId, captured.id, {
-            baseVersion: redoBaseVersion,
-            writeContext: redoWrite.acquire(),
-          });
-          redoWrite.committed();
-          await get().loadEntries();
-        },
-      });
+      if (
+        before &&
+        deletionReceipt &&
+        !useGlobalHistoryStore.getState().isReplaying
+      ) {
+        const captured = deletionReceipt.deletedEntry ?? {
+          ...before,
+          contextMode: deletionReceipt.deletedContextMode ?? before.contextMode,
+          readings:
+            deletionReceipt.deletedReadings === undefined
+              ? before.readings
+              : deletionReceipt.deletedReadings,
+        };
+        const undoWrite = codexHistoryWriteLease("undo", deletionReceipt);
+        const redoWrite = codexHistoryWriteLease("redo", deletionReceipt);
+        let redoBaseVersion: number | undefined;
+        const trashTempId = `trash-codex-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const matchedType = get().types.find((t) => t.slug === captured.type);
+        captureCodexDeletion({
+          projectId: captured.projectId,
+          entry: captured,
+          categoryLabel: matchedType?.label ?? null,
+          iconName: matchedType?.icon ?? null,
+          tempId: trashTempId,
+          stickies: stickies.captured(id),
+          phases,
+        });
+        useGlobalHistoryStore.getState().push({
+          kind: "codex",
+          label: i18next.t("codex.history.deleted"),
+          entityId: captured.id,
+          async undo() {
+            const restored = await createCodexEntry(
+              {
+                id: captured.id,
+                projectId: captured.projectId,
+                type: captured.type,
+                name: captured.name,
+                summary: captured.summary ?? undefined,
+                content: captured.content ?? undefined,
+                tagsCache: captured.tagsCache ?? undefined,
+                aliases: captured.aliases ?? undefined,
+                excludedAliases: captured.excludedAliases ?? undefined,
+                readings: captured.readings ?? undefined,
+                parentId: captured.parentId ?? undefined,
+                contextMode: captured.contextMode,
+                icon: captured.icon ?? undefined,
+                childrenBudget: captured.childrenBudget,
+                notes: captured.notes ?? undefined,
+                sourceChatMessageId: captured.sourceChatMessageId ?? undefined,
+              },
+              { writeContext: undoWrite.acquire() },
+            );
+            recordWrite(captured.id);
+            // 作成が済んでから、保留中のゴミ箱の記録を外す。
+            cancelPendingTrash(trashTempId);
+            redoBaseVersion = restored.version;
+            undoWrite.committed();
+            await stickies.restore(captured.id);
+            await get().loadEntries();
+          },
+          async redo() {
+            const finish = beginEntryExclusion(captured.id);
+            try {
+              await stickies.capture(captured.id, codexStickyKeys(captured.id));
+              await deleteCodexEntry(captured.projectId, captured.id, {
+                baseVersion: redoBaseVersion,
+                writeContext: redoWrite.acquire(),
+              });
+              recordWrite(captured.id);
+              redoWrite.committed();
+              await get().loadEntries();
+              removeDeletedTarget();
+            } finally {
+              finish();
+            }
+          },
+        });
+      }
+    } finally {
+      finish();
     }
   },
 
   requestSelectEntry: (id) => set({ pendingEntryId: id }),
   clearPendingEntry: () => set({ pendingEntryId: null }),
   resetForProject: () => {
+    pendingSelectedRefreshes.clear();
+    refreshFailureNotified = false;
     entriesUseSearch = false;
-    entriesLoadGeneration++;
+    lastResetGeneration = ++entriesLoadGeneration;
     entriesLoadTracker.clear();
     _clearCodexCrossMentionCaches();
     set({
@@ -1160,12 +1519,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     entriesLoadTracker.clear();
     set({ filterType: type, isLoading: true });
     try {
-      const entries = await listCodexEntries(
-        getCurrentProjectId(),
-        type ?? undefined,
+      const projectId = getCurrentProjectId();
+      await readCurrentEntries(projectId, generation, () =>
+        listCodexEntries(projectId, type ?? undefined),
       );
-      if (generation !== entriesLoadGeneration) return;
-      set({ entries, isLoading: false });
     } catch (e) {
       if (generation !== entriesLoadGeneration) return;
       set({ isLoading: false });
@@ -1174,3 +1531,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     }
   },
 }));
+
+registerEntryBaseContextMode(
+  (entryId) =>
+    useCodexStore.getState().completionTargets.find((row) => row.id === entryId)
+      ?.contextMode,
+);

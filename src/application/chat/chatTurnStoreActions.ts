@@ -52,6 +52,7 @@ import {
   chatFailure,
   createAssistantReplacement,
   createAssistantRowReservation,
+  createAuthorStopToolRecords,
   createRetryableCompletedTurnPersistence,
   createTurnRecovery,
   type createSessionForCurrentRuntime,
@@ -367,7 +368,6 @@ export function createChatTurnStoreActions(
         if (!transportStarted && options?._retryTurn?.current() === false)
           sendControl.aborted = true;
         if (shouldAbortTurn()) {
-          // Emit the specific user-facing reason once at the transport boundary.
           blockIfPolicyOff("chat");
           blockIfUnlicensed();
           throw stopTurnForAuthorityChange(sendControl);
@@ -578,9 +578,15 @@ export function createChatTurnStoreActions(
         commandInstruction,
         workspacePath: turnWorkspaceIdentity?.path,
       });
+      const authorStop = createAuthorStopToolRecords(sendControl, {
+        savesStoppedTools: () => !mastraTurnAdmitted,
+        keepsAfterStopAllowed: () =>
+          !isAiFeatureBlockedByPolicy("chat") && !isWriteRestrictedByLicense(),
+      });
       // Scope changes clear the live session list while the captured turn still
       // owns its persisted session and may need to finish its first title.
       const recovery = createTurnRecovery({
+        getAuthorStoppedTools: authorStop.getAuthorStoppedTools,
         runtime: turnRuntime,
         turnId: sendTurnId,
         workspaceIdentity: turnWorkspaceIdentity,
@@ -750,7 +756,6 @@ export function createChatTurnStoreActions(
               message.id !== assistantMsg.id &&
               !message.isSummarized,
           );
-
           const mentions = agentRun?.captureMentions(options) ?? options;
           const prepared = await get().refreshContextLayers({
             purpose: "send",
@@ -785,7 +790,6 @@ export function createChatTurnStoreActions(
             history: summarizedAgentHistory,
             content,
           });
-
           // Token budget + thinking params
           const aiSettings = useAiSettingsStore.getState().settings;
           // チャットパネルで一時選択したモデル(あれば)。role 未設定時に既定より優先する。
@@ -877,6 +881,8 @@ export function createChatTurnStoreActions(
             workspacePath: turnWorkspaceIdentity?.path ?? null,
             sceneOrigin: { activeSceneId, effectiveSceneId },
             tokenBudget,
+            shouldAbortTurn,
+            toolAssertCurrent: "stop-only",
             assertTurnAuthority,
           });
           const runResearchSubagent = createChatResearchSubagentHandler({
@@ -996,6 +1002,8 @@ export function createChatTurnStoreActions(
                   },
                   isCurrentTurn,
                   isAborted: () => sendControl.aborted,
+                  isAuthorStopRequested: () =>
+                    sendControl.authorStopRequested === true,
                   onSendAccepted: () => {
                     transportStarted = true;
                     sendControl.transportStarted = true;
@@ -1032,6 +1040,7 @@ export function createChatTurnStoreActions(
                 tokenBudget,
                 maxToolCalls,
                 shouldAbort: shouldAbortTurn,
+                keepsAfterStop: authorStop.keepsAfterStop,
                 callLimitMessage: agentControl.callLimitMessage,
                 tokenBudgetMessage: agentControl.tokenBudgetMessage,
                 userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
@@ -1094,24 +1103,16 @@ export function createChatTurnStoreActions(
                     set({ agentProgress: progress });
                   }
                 },
-                onToolComplete: (record) => {
+                onToolComplete: (record, afterStop) => {
                   toolContext.attachUsedIds(record);
-                  if (!isCurrentTurn() || sendControl.aborted) return;
+                  if (
+                    !isCurrentTurn() ||
+                    authorStop.dropsToolCompletion(afterStop)
+                  )
+                    return;
+                  authorStop.noteCompletion(record, afterStop);
                   accToolCalls.push(record);
-                  set((s) => {
-                    const msgs = [...s.messages];
-                    const index = msgs.findIndex(
-                      (message) => message.id === assistantMsg.id,
-                    );
-                    const assistant = index >= 0 ? msgs[index] : undefined;
-                    if (assistant?.role === "assistant") {
-                      msgs[index] = {
-                        ...assistant,
-                        metadata: JSON.stringify({ tool_calls: accToolCalls }),
-                      };
-                    }
-                    return { messages: msgs };
-                  });
+                  recovery.publishToolCalls(assistantMsg.id, accToolCalls);
                 },
                 onTextChunk: (text) => {
                   assistantRow.observeText(text);

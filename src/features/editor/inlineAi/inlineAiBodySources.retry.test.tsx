@@ -8,6 +8,7 @@ import * as audit from "@/features/ai-audit/api";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import * as codexApi from "@/features/codex/api";
 import { useCodexStore } from "@/features/codex/codexStore";
 import * as phaseApi from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
@@ -145,9 +146,19 @@ beforeEach(async () => {
   } as phaseApi.CodexEntryPhase;
   setPhases(null);
   recordLoadedPhaseBodySource(key, source.id);
-  vi.spyOn(phaseApi, "getPhase").mockImplementation(async (id) =>
-    id === source.id ? source : undefined,
-  );
+  // 開いた段階 P は窓と同じ entryId の保存済みの行で返す。参照元 S はそのまま返す。
+  const openedPhase = {
+    id: key.phaseId,
+    entryId: key.id,
+    contextModeOverride: "always",
+  } as phaseApi.CodexEntryPhase;
+  vi.spyOn(phaseApi, "getPhase").mockImplementation(async (id) => {
+    if (id === source.id) return source;
+    return id === key.phaseId ? openedPhase : undefined;
+  });
+  vi.spyOn(codexApi, "getCodexEntry").mockResolvedValue({
+    contextMode: "always",
+  } as NonNullable<Awaited<ReturnType<typeof codexApi.getCodexEntry>>>);
   vi.stubGlobal("grimodex", {
     shell: "electron",
     listen(event: string, handler: (payload: unknown) => void) {
@@ -252,6 +263,20 @@ it.each(["押す前", "監査待ち", "IPC 待ち"])(
     expect(editor.getText()).toBe("本文");
   },
 );
+
+it("保存済みの項目が非表示なら再試行は送らない", async () => {
+  vi.spyOn(codexApi, "getCodexEntry").mockResolvedValue({
+    contextMode: "hidden",
+  } as NonNullable<Awaited<ReturnType<typeof codexApi.getCodexEntry>>>);
+  await retry();
+  await vi.waitFor(() =>
+    expect(useInlineAiStore.getState().status).toBe("idle"),
+  );
+  expect(sent).toBe(1);
+  expect(audit.cancelAiAuditExecution).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(0);
+  expect(editor.getText()).toBe("本文");
+});
 
 it("公開のままなら再試行は一度だけ送る", async () => {
   await retry();

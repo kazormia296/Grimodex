@@ -1,10 +1,12 @@
-import type { Editor } from "@tiptap/react";
+import type { Editor, EditorEvents } from "@tiptap/react";
 import { invoke } from "@/lib/tauri";
 import type { AiSettings } from "@/features/chat/types";
 import { isAiFeatureBlockedByPolicy } from "@/features/ai-policy/policyGuard";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useEditorStore } from "@/features/editor/editorStore";
+import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
   documentKeyForEditor,
   encodeDocumentKey,
@@ -308,8 +310,8 @@ export function stopLiveReaderComments(): void {
   liveReaderServiceStop?.();
 }
 
-function editorText(editor: Editor): string {
-  return editor.state.doc.textBetween(0, editor.state.doc.content.size, "\n");
+function editorText(editor: Editor, doc = editor.state.doc): string {
+  return doc.textBetween(0, doc.content.size, "\n");
 }
 
 /** Attach the live reader listener after the feature has been enabled. */
@@ -353,16 +355,26 @@ export function attachLiveReaderComments({
   let disposed = false;
   const canReadDocument = () => !disposed && (isDocumentCurrent?.() ?? true);
 
+  const blocked = (state = useInlineAiStore.getState()) =>
+    isInlineAiSaveBlocked({
+      inlineAiStatus: state.status,
+      activeEditor: state.activeEditor,
+      editor,
+    });
+  let generation = 0;
+  let held: LiveReaderAccumulator | null = blocked() ? accumulator : null;
+  let settling: LiveReaderAccumulator | null = null;
+  let resumed = false;
+  const ready = () =>
+    !activeRun &&
+    shouldTriggerLiveReader(
+      accumulator,
+      liveReaderThreshold,
+      liveReaderTriggerMode,
+    );
+
   const maybeScheduleNext = () => {
-    if (
-      !disposed &&
-      !activeRun &&
-      shouldTriggerLiveReader(
-        accumulator,
-        liveReaderThreshold,
-        liveReaderTriggerMode,
-      )
-    ) {
+    if (!disposed && ready()) {
       scheduleEditorAnalysisTask({
         key: taskKey,
         kind: "live-reader",
@@ -376,17 +388,7 @@ export function attachLiveReaderComments({
   };
 
   const launch = async (): Promise<void> => {
-    if (
-      !canReadDocument() ||
-      activeRun ||
-      !shouldTriggerLiveReader(
-        accumulator,
-        liveReaderThreshold,
-        liveReaderTriggerMode,
-      )
-    ) {
-      return;
-    }
+    if (!canReadDocument() || !ready()) return;
     if (
       isAiFeatureBlockedByPolicy("analysis") ||
       isWriteRestrictedByLicense()
@@ -395,10 +397,13 @@ export function attachLiveReaderComments({
       return;
     }
 
+    const startedAt = generation;
     const settings = await invoke<AiSettings>("get_ai_settings");
     const projectId = getLoadedProjectId();
-    if (!projectId || !canReadDocument()) return;
+    if (!projectId || !canReadDocument() || startedAt !== generation) return;
+    if (blocked() || settling || !ready()) return;
 
+    resumed = false;
     const { text: addedText, next } = takeLiveReaderInsertion(accumulator);
     accumulator = next;
     const sourceText = editorText(editor);
@@ -543,15 +548,14 @@ export function attachLiveReaderComments({
     }
   };
 
-  const handleUpdate = ({
-    transaction,
-  }: {
-    transaction: { docChanged: boolean; getMeta: (key: string) => unknown };
-  }) => {
+  const handleUpdate = ({ transaction }: EditorEvents["update"]) => {
     if (!transaction.docChanged || !canReadDocument()) return;
     sourceRevision += 1;
     const nextText = editorText(editor);
-    const change = classifyLiveReaderChange(previousText, nextText, {
+    const before = settling
+      ? editorText(editor, transaction.before)
+      : previousText;
+    const change = classifyLiveReaderChange(before, nextText, {
       docChanged: transaction.docChanged,
       isComposing: editor.view.composing,
       isProgrammatic:
@@ -564,23 +568,20 @@ export function attachLiveReaderComments({
     previousText = nextText;
 
     if (change.kind === "insert") {
+      if (settling) {
+        settling = accumulateLiveReaderInsertion(settling, change.addedText);
+        return;
+      }
       accumulator = accumulateLiveReaderInsertion(
         accumulator,
         change.addedText,
       );
-      if (
-        shouldTriggerLiveReader(
-          accumulator,
-          liveReaderThreshold,
-          liveReaderTriggerMode,
-        )
-      ) {
-        maybeScheduleNext();
-      }
+      maybeScheduleNext();
       return;
     }
 
     if (change.kind === "delete" || change.kind === "replace") {
+      resumed = false;
       accumulator = createLiveReaderAccumulator();
       cancelEditorAnalysisTask(taskKey);
       const projectId = getLoadedProjectId();
@@ -589,6 +590,51 @@ export function attachLiveReaderComments({
       }
     }
   };
+
+  const unsubscribeDiff = useInlineAiStore.subscribe((state, previous) => {
+    if (blocked(state) === blocked(previous)) return;
+    if (blocked(state)) {
+      held ??= accumulator;
+      return;
+    }
+    // reset と同じ処理で行われる本文の確定と追記を待つ。
+    if (settling) return;
+    settling = createLiveReaderAccumulator();
+    const pendingAt = generation;
+    queueMicrotask(() => {
+      if (pendingAt !== generation || !canReadDocument() || !settling) return;
+      const text = editorText(editor);
+      const saved =
+        held && text.includes(held.pendingText)
+          ? held
+          : createLiveReaderAccumulator();
+      accumulator = accumulateLiveReaderInsertion(
+        saved,
+        text.includes(settling.pendingText) ? settling.pendingText : "",
+      );
+      previousText = text;
+      settling = null;
+      held = blocked() ? accumulator : null;
+      resumed = accumulator.pendingChars > 0;
+      maybeScheduleNext();
+    });
+  });
+  const clearPending = () => {
+    generation++;
+    held = null;
+    settling = null;
+    resumed = false;
+    accumulator = createLiveReaderAccumulator();
+    cancelEditorAnalysisTask(taskKey);
+  };
+  const unsubscribeScene = useTreeStore.subscribe((state, previous) => {
+    if (
+      state.activeSceneId !== previous.activeSceneId &&
+      (held || settling || resumed)
+    ) {
+      clearPending();
+    }
+  });
 
   const unsubscribeSettings = useSettingsStore.subscribe((state) => {
     const nextThreshold = normalizeLiveReaderThreshold(
@@ -609,8 +655,10 @@ export function attachLiveReaderComments({
   return () => {
     disposed = true;
     unsubscribeSettings();
+    unsubscribeDiff();
+    unsubscribeScene();
     editor.off("update", handleUpdate);
-    cancelEditorAnalysisTask(taskKey);
+    clearPending();
     const projectId = getLoadedProjectId();
     if (activeRunId && projectId) {
       // abort_post_effect_run emits the terminal error that also clears the
