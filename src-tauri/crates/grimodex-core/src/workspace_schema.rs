@@ -4017,7 +4017,7 @@ mod tests {
         assert!(has_author_order_storage(&conn)?);
         for (original, changed) in [
             ("order_id TEXT PRIMARY KEY NOT NULL", "order_id TEXT PRIMARY KEY"),
-            ("order_id TEXT PRIMARY KEY NOT NULL", "order_id TEXT"),
+            ("order_id TEXT PRIMARY KEY NOT NULL", "order_id TEXT NOT NULL"),
             ("before_id TEXT NOT NULL", "before_id TEXT"),
             ("row_version INTEGER", "row_version REAL"),
             ("DEFAULT 0", "DEFAULT 1"),
