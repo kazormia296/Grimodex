@@ -981,6 +981,7 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
@@ -11149,6 +11150,83 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           requireStateId(a, "eventId", "chronicle_event_record_comparison"),
         ),
       ),
+  },
+  author_declaration_summary: {
+    run: async (b, a) => {
+      const command = "author_declaration_summary";
+      const projectId = requireStateId(a, "projectId", command);
+      const read = requireNapiMethod(
+        b,
+        b.authorDeclarationSummary,
+        "authorDeclarationSummary",
+      );
+      try {
+        const value = requireRecord(
+          { result: parseWire(await read(projectId)) },
+          "result",
+          command,
+        );
+        const reasons = requireRecord(value, "notComparableByReason", command);
+        const counts = <K extends string>(
+          record: CommandArgs,
+          keys: K[],
+        ): record is CommandArgs & Record<K, number> =>
+          keys.every((key) => {
+            const n = record[key];
+            return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+          });
+        if (
+          Object.keys(value).length === 17 &&
+          Object.keys(reasons).length === 6 &&
+          counts(value, [
+            "notHandMade",
+            "undeterminable",
+            "notCounted",
+            "fieldsUndeterminable",
+            "matchedConfirmed",
+            "matchedNotConfirmed",
+            "textSame",
+            "titleOnlyDiffers",
+            "noteOnlyDiffers",
+            "titleAndNoteDiffer",
+            "textNotComparable",
+            "titleCompared",
+            "noteCompared",
+            "candidatePending",
+            "notComparable",
+            "declarationOnly",
+          ]) &&
+          counts(reasons, [
+            "sceneNotInScope",
+            "runNotCompleted",
+            "sceneNotInSnapshot",
+            "bodyVersionMismatch",
+            "unknown",
+            "noBoundScene",
+          ])
+        ) {
+          // 各値が安全な整数でも、合計はその範囲を超えうる。
+          const title = BigInt(value.titleOnlyDiffers);
+          const note = BigInt(value.noteOnlyDiffers);
+          const both = BigInt(value.titleAndNoteDiffer);
+          const comparable = BigInt(value.textSame) + title + note + both;
+          const total = comparable + BigInt(value.textNotComparable);
+          if (
+            total ===
+              BigInt(value.matchedConfirmed) +
+                BigInt(value.matchedNotConfirmed) &&
+            title + both <= value.titleCompared &&
+            note + both <= value.noteCompared &&
+            value.titleCompared <= comparable &&
+            value.noteCompared <= comparable
+          )
+            return value;
+        }
+      } catch {
+        // Native の例外と不正な応答は同じ固定の失敗にする。
+      }
+      throw new Error("AUTHOR_DECLARATION_SUMMARY_FAILED");
+    },
   },
   event_set_participants: {
     run: async (b, a) =>

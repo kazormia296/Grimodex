@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { toast } from "sonner";
 import i18next from "i18next";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -36,7 +36,13 @@ import {
 import * as api from "./api";
 import { useCodexStore } from "./codexStore";
 import { CodexVersionConflictError } from "./occ";
-import { usePhaseStore } from "./phaseStore";
+import {
+  codexSettingsStamp,
+  shouldBlockCodexSend,
+} from "./context/codexExclusionCheck";
+import * as phaseApi from "./phaseApi";
+import { PhaseEntryWriteUnverifiedError } from "./phaseExclusion";
+import { hasUnverifiedPhaseList, usePhaseStore } from "./phaseStore";
 import { searchCodexEntries } from "./search";
 import { attachWrittenVersion } from "./writtenVersion";
 
@@ -359,6 +365,35 @@ it.each(
   await done;
   expect([during, check()]).toEqual([true, true]);
 });
+
+it.each([...deletions, "削除失敗", "削除未確定", "作品切り替え"])(
+  "時期の作成後の読み戻しが失敗しても、項目の削除確定後だけ比較を送れる（%s）",
+  async (route) => {
+    const committed = deletions.includes(route);
+    const remove = await prepare(committed ? route : "削除");
+    const phaseStore = usePhaseStore.getState();
+    onTestFinished(phaseStore.resetForProject);
+    vi.spyOn(phaseApi, "createPhase").mockRejectedValueOnce(
+      new PhaseEntryWriteUnverifiedError("new", 1, failure),
+    );
+    await expect(
+      phaseStore.createPhase({ entryId: id, label: "時期" }),
+    ).rejects.toBeInstanceOf(PhaseEntryWriteUnverifiedError);
+    expect(codexSettingsStamp()).toBeNull();
+
+    if (route === "削除未確定") db.delete(key("project", id));
+    const hold = pause(write, route === "削除失敗" ? "失敗" : "成功");
+    const done = remove();
+    await hold.entered;
+    const pending = hasUnverifiedPhaseList([id]);
+    if (route === "作品切り替え") switchScope("作品");
+    hold.open();
+    await done;
+    expect(pending).toBe(true);
+    const stamp = codexSettingsStamp();
+    expect(shouldBlockCodexSend(stamp, codexSettingsStamp())).toBe(!committed);
+  },
+);
 
 it.each([...deletions, "削除の Phase 読込み"])(
   "削除の準備を待つ間も本文を送れない（%s）",

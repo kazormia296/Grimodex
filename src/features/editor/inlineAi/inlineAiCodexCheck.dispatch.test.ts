@@ -35,7 +35,10 @@ import {
   clearEntryUnverified,
   markEntryUnverified,
 } from "@/features/codex/entryExclusion";
+import { AiVisibilityUnconfirmedError } from "@/features/codex/context/codexExclusionCheck";
+import { createPhase } from "@/features/codex/phaseApi";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   beginPhaseExclusion,
   clearPhaseUnverified,
@@ -84,6 +87,7 @@ vi.mock("@/db/client", () => ({
   db: { select: () => ({ from: () => ({ where: readRows }) }) },
 }));
 vi.mock("@/features/codex/phaseApi", () => ({
+  createPhase: vi.fn(),
   listPhasesByEntryIds: () => readPhases(),
 }));
 vi.mock("@/features/ai-audit/api", () => ({
@@ -736,6 +740,48 @@ it("選択とカーソルの文には、言及の保存時の名前を出さな�
   expect(cursor.cursorContext).not.toContain(minato.name);
 });
 
+it("時期の作成中は送信せず、作成後の再試行は一度だけ送る", async () => {
+  const context = await build();
+  let save!: () => void;
+  vi.mocked(createPhase).mockReturnValueOnce(
+    new Promise((resolve) => {
+      save = () => resolve(phase);
+    }),
+  );
+  const creation = usePhaseStore.getState().createPhase(phase);
+  try {
+    await expect(generate(context)).rejects.toBeInstanceOf(
+      AiVisibilityUnconfirmedError,
+    );
+    expect(sent).toHaveLength(0);
+  } finally {
+    save();
+    await creation;
+    useGlobalHistoryStore.getState().clear();
+  }
+  await generate(context);
+  expect(sent).toHaveLength(1);
+});
+
+it.each(["渡し方", "名前"])(
+  "監査待ちに項目の%sを変えた場合の送信",
+  async (change) => {
+    vi.mocked(audit.markAiAuditDispatched).mockImplementationOnce(async () => {
+      if (change === "渡し方") rows[0].contextMode = "suppress";
+      else rows[0].name = "別名";
+      updateStore();
+    });
+    const result = generate(await build());
+    if (change === "渡し方") {
+      await expect(result).rejects.toBeInstanceOf(AiVisibilityUnconfirmedError);
+      expect(sent).toHaveLength(0);
+    } else {
+      await result;
+      expect(sent).toHaveLength(1);
+    }
+  },
+);
+
 it.each(["項目の保存中", "Phase の保存中", "項目の未確認", "Phase の未確認"])(
   "項目と Phase の保存状態を照合する（%s）",
   async (mode) => {
@@ -1118,3 +1164,27 @@ it("読めない概要を持つ項目のビートは印のまま送る", async (
     useCodexHighlightStore.setState({ matchedEntryIds: [] });
   }
 });
+
+it.each([
+  ["always", "mentioned", 0],
+  ["always", "suppress", 0],
+  ["mentioned", "suppress", 0],
+  ["mentioned", "always", 1],
+  ["suppress", "always", 1],
+  ["suppress", "mentioned", 1],
+] as const)(
+  "監査待ちの渡し方 %s → %s で送信は %i 回",
+  async (from, to, count) => {
+    rows[0].contextMode = from;
+    updateStore();
+    vi.mocked(audit.markAiAuditDispatched).mockImplementationOnce(async () => {
+      rows[0].contextMode = to;
+      updateStore();
+    });
+    const result = generate(await build());
+    if (count) await result;
+    else
+      await expect(result).rejects.toBeInstanceOf(AiVisibilityUnconfirmedError);
+    expect(sent).toHaveLength(count);
+  },
+);

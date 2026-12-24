@@ -141,16 +141,18 @@ it.each(["未登録", "false", "例外"])(
     await processExternalEventsForTest([events[0]], projectId);
 
     expect(handler).toHaveBeenCalledTimes(mode === "未登録" ? 0 : 1);
-    expect(useProseStagingStore.getState().pending).toEqual(first);
+    expect(useProseStagingStore.getState().queue[first.sceneId]).toEqual([
+      first,
+    ]);
   },
 );
 
 it("handler が受け持てば確認待ちに渡さない", async () => {
-  const { events } = proposals();
+  const { first, events } = proposals();
   await processExternalEventsForTest([events[0]], projectId);
 
   expect(handler).toHaveBeenCalledTimes(1);
-  expect(useProseStagingStore.getState().pending).toBeNull();
+  expect(useProseStagingStore.getState().queue[first.sceneId]).toBeUndefined();
 });
 
 it.each([
@@ -186,7 +188,7 @@ it.each(["行の読取", "handler の応答"])(
   "%sの間に監視を止めたら、その後の受け渡しをしない",
   async (phase) => {
     const { first, events } = proposals();
-    const enqueue = vi.spyOn(useProseStagingStore.getState(), "enqueue");
+    const enqueue = vi.spyOn(useProseStagingStore.getState(), "enqueueArrival");
     if (phase === "行の読取") {
       read.mockImplementationOnce(async () => {
         stopExternalWriteFeed();
