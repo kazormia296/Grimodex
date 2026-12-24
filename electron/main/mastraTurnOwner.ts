@@ -115,6 +115,10 @@ import {
   projectAiChatPolicyAllows,
   projectAiChatPolicyDamaged,
 } from "./mastraChatPolicy.js";
+import {
+  createAgentWriteCounter,
+  type AgentWriteCounter,
+} from "./agentWriteTicket.js";
 import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
   SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
@@ -427,7 +431,7 @@ export interface MastraTurnOwner {
   handleBackendEvent(channel: string, payload: unknown): void;
   /** How many turns are attached (running or preparing). */
   activeTurnCount(): number;
-  /** Turns plus the Native sends and reads a forced abort detached from (slots in use). */
+  /** Turns plus the Native sends, reads and writes a forced abort detached from. */
   slotsInUse(): number;
   /**
    * The read lifecycle of one attached turn (DR-MP4-5): the `assertLive` and
@@ -474,6 +478,7 @@ interface Turn {
     Promise<MainAgentAuditHandle>,
     MainAgentAuditSink
   >;
+  readonly writes: AgentWriteCounter;
   writeDispatched: boolean;
   userStop: boolean;
   /** A guard ended the turn as cancelled (the user's stop before the dispatch). */
@@ -686,7 +691,7 @@ export function createMastraTurnOwner(
   /** Turns an owner's caller still waits on, by turn ID. */
   const attached = new Map<string, Turn>();
   const bySession = new Map<string, Turn>();
-  /** Turns holding a slot: attached ones, and detached ones whose Native send has not settled. */
+  /** Attached turns and detached turns with a Native send, read or write in flight. */
   const slots = new Set<Turn>();
   /**
    * Turns a forced abort detached from their caller whose ambiguous terminal is
@@ -720,7 +725,12 @@ export function createMastraTurnOwner(
 
   const releaseSlotIfIdle = (turn: Turn): void => {
     if (turn.slotReleased) return;
-    if (turn.finished && turn.nativeInFlight === 0 && turn.readInFlight === 0) {
+    if (
+      turn.finished &&
+      turn.nativeInFlight === 0 &&
+      turn.readInFlight === 0 &&
+      turn.writes.running === 0
+    ) {
       turn.slotReleased = true;
       slots.delete(turn);
     }
@@ -773,6 +783,7 @@ export function createMastraTurnOwner(
     turn: Turn,
     cause: MainAgentAmbiguousCause,
   ): Promise<void> => {
+    turn.writes.closeAll();
     if (turn.forcedTerminal !== null) return turn.forcedTerminal;
     turn.forcedCause = cause;
     closeTurnQuestions(turn, new MastraTurnAborted(cause));
@@ -818,7 +829,7 @@ export function createMastraTurnOwner(
   /**
    * Every turn a wait must cover: the attached ones, the detached ones whose
    * terminal is still being written, and the detached ones Native still holds
-   * (a send or a read).
+   * (a send, read or write).
    */
   const coveredTurns = (): Turn[] => {
     const covered = new Set<Turn>([
@@ -826,7 +837,9 @@ export function createMastraTurnOwner(
       ...forcedPending,
       ...readTurns,
     ]);
-    for (const turn of slots) if (turn.nativeInFlight > 0) covered.add(turn);
+    for (const turn of slots) {
+      if (turn.nativeInFlight > 0 || turn.writes.running > 0) covered.add(turn);
+    }
     return [...covered];
   };
 
@@ -1792,6 +1805,7 @@ export function createMastraTurnOwner(
       handle: null,
       beginPromise: null,
       backgroundExecutions: new Map(),
+      writes: createAgentWriteCounter({ now: Date.now }),
       writeDispatched: false,
       userStop: false,
       cancelObserved: false,
@@ -2222,6 +2236,7 @@ export function createMastraTurnOwner(
                 tokensUsed: result.tokensUsed,
               };
             }
+            const ticket = turn.writes.open();
             if (name === "update_codex_entry") {
               const entryId =
                 typeof normalized.entryId === "string"
@@ -2314,38 +2329,49 @@ export function createMastraTurnOwner(
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_INVALID");
             assertActionLive(turn);
             if (win.isDestroyed()) throw new MastraTurnAborted("sender-gone");
-            turn.writeDispatched = true;
-            const content = await runMastraWriteForAgent(
-              command,
-              request.loop.language,
-              () =>
-                spec.run(backend, { payload: bound }, { backend, shell: {} }),
-            );
-            if (
-              !content ||
-              typeof content !== "object" ||
-              typeof (content as Record<string, unknown>).entityId !==
-                "string" ||
-              typeof (content as Record<string, unknown>).undoJournalId !==
-                "string"
-            ) {
-              throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
+            const finishWrite = ticket.start();
+            try {
+              turn.writeDispatched = true;
+              const content = await runMastraWriteForAgent(
+                command,
+                request.loop.language,
+                () =>
+                  spec.run(backend, { payload: bound }, { backend, shell: {} }),
+              );
+              if (
+                !content ||
+                typeof content !== "object" ||
+                typeof (content as Record<string, unknown>).entityId !==
+                  "string" ||
+                typeof (content as Record<string, unknown>).undoJournalId !==
+                  "string"
+              ) {
+                throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
+              }
+              const result = content as {
+                entityId: string;
+                undoJournalId: string;
+              };
+              writeToolResults.set(key, {
+                content,
+                undoId: result.undoJournalId,
+              });
+              sendWriteCompleted(turn.senderId, {
+                targetId: result.entityId,
+                undoId: result.undoJournalId,
+              });
+              successfulWriteProcessor?.(
+                command,
+                bound,
+                content,
+                turn.senderId,
+              );
+              assertLive(turn);
+              return nativeWriteOutput(name, content);
+            } finally {
+              finishWrite();
+              releaseSlotIfIdle(turn);
             }
-            const result = content as {
-              entityId: string;
-              undoJournalId: string;
-            };
-            writeToolResults.set(key, {
-              content,
-              undoId: result.undoJournalId,
-            });
-            sendWriteCompleted(turn.senderId, {
-              targetId: result.entityId,
-              undoId: result.undoJournalId,
-            });
-            successfulWriteProcessor?.(command, bound, content, turn.senderId);
-            assertLive(turn);
-            return nativeWriteOutput(name, content);
           },
         };
       });
@@ -2841,6 +2867,7 @@ export function createMastraTurnOwner(
       }
       throw endError(turn, error);
     } finally {
+      turn.writes.closeAll();
       closeTurnQuestions(turn, new MastraAgentLoopStopped());
       turn.finished = true;
       attached.delete(turn.turnId);
@@ -2967,8 +2994,11 @@ export function createMastraTurnOwner(
       });
       try {
         const outcome = await Promise.race([
-          // One bound for the terminals and the reads Native still holds.
-          Promise.allSettled([...terminals, drains.settled]),
+          Promise.allSettled([
+            ...terminals,
+            drains.settled,
+            ...turns.map((turn) => turn.writes.whenIdle(forcedBoundMs)),
+          ]),
           bound,
         ]);
         if (outcome === "timeout") {
@@ -3004,9 +3034,12 @@ export function createMastraTurnOwner(
           const bound = new Promise<void>((resolve) => {
             timer = setTimeout(resolve, quitBoundMs);
           });
-          // One bound for the terminals and the reads Native still holds.
           await Promise.race([
-            Promise.all([...terminals, drains.settled]),
+            Promise.all([
+              ...terminals,
+              drains.settled,
+              ...turns.map((turn) => turn.writes.whenIdle(quitBoundMs)),
+            ]),
             bound,
           ]);
         } catch {
