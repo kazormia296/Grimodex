@@ -1835,7 +1835,7 @@ async function prepareWithRelationPath(
         : captured.captured.temporalResolution,
     entryIds: path.entryIds,
     shown: path,
-    phaseUnsettled: (phaseId) => exclusionWatch.unsettled([phaseId]),
+    phaseUnsettled: exclusionWatch.phaseUnsettled,
   });
   if (!current()) {
     debugLog.warn("relation-path", "workspace");

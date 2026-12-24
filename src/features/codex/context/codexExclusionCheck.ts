@@ -33,6 +33,8 @@ export function createEntryExclusionWatch(entryIds: readonly string[]) {
   );
   const generations = entryIds.map(entryExclusionGeneration);
   return {
+    /** 作った時点で控えた、時期の番号 1 件の判定。 */
+    phaseUnsettled,
     unsettled(extraPhaseIds: readonly string[] = []) {
       const { phasesByEntry } = usePhaseStore.getState();
       entryIds.forEach((entryId) =>
