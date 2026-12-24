@@ -1,0 +1,285 @@
+use super::*;
+use crate::db::attribution_v2::attribution_report_v2;
+use serde_json::{json, Value};
+
+const NOTE: &str = "Counts come from authorship marks in the saved text, in UTF-16 code units. v1 summed stored span ranges, so figures can differ.";
+
+fn doc(text: &str, source: &str, model: Option<&str>) -> String {
+    let mut attrs = json!({"source": source});
+    if let Some(model) = model {
+        attrs["model"] = json!(model);
+    }
+    json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":text,"marks":[{"type":"authorship","attrs":attrs}]}]}]}).to_string()
+}
+
+fn report(conn: &Connection, project: &str, scene: Option<&str>) -> Value {
+    serde_json::to_value(attribution_report_v2(conn, project, scene).unwrap()).unwrap()
+}
+
+fn z() -> Value {
+    json!({"chars":0,"human":0,"ai":0,"unknown":0,"unmarked":0,"aiRatio":0.0})
+}
+
+#[test]
+fn attribution_v2_empty_project() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    assert_eq!(
+        report(&conn, "p1", None),
+        json!({"schemaVersion":2,"basis":"authorship-mark","unit":"utf16-code-unit","scope":"project","totals":z(),"byKind":{"scene":z(),"note":z(),"codexContent":z(),"codexSummary":z(),"snippet":z()},"byScene":[],"byModel":[],"note":NOTE})
+    );
+}
+
+#[test]
+fn attribution_v2_counts_each_kind() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    conn.execute("INSERT INTO tree_nodes (id,project_id,node_type,title,sort_order,content) VALUES ('s1','p1','scene','Scene','a1',?1),('n1','p1','note','Note','a0',?2),('f1','p1','folder','Folder','a2',?3)", [&doc("あい","ai",Some("m1")), &doc("うえお","human",None), &doc("フ","ai",Some("m9"))]).unwrap();
+    insert_codex_entry(&conn, "e1", "p1", "Entry", "character");
+    conn.execute(
+        "UPDATE codex_entries SET content=?1, summary=?2 WHERE id='e1'",
+        [&doc("か", "unknown", None), &doc("😀", "ai", Some("m2"))],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO codex_entry_phases (id,entry_id,label,content_override,summary_override) VALUES ('ph','e1','Phase',?1,'くけ')", [&doc("き","ai",Some("m1"))]).unwrap();
+    conn.execute("INSERT INTO snippets (id,project_id,title,content) VALUES ('sn','p1','Snippet','<p><span data-authorship=\"ai\">こさ</span>し</p>')", []).unwrap();
+    let r = report(&conn, "p1", None);
+    assert_eq!(r["byKind"]["scene"]["ai"], 2);
+    assert_eq!(r["byKind"]["note"]["human"], 3);
+    assert_eq!(
+        r["byKind"]["codexContent"],
+        json!({"chars":2,"human":0,"ai":1,"unknown":1,"unmarked":0,"aiRatio":0.5})
+    );
+    assert_eq!(
+        r["byKind"]["codexSummary"],
+        json!({"chars":4,"human":0,"ai":2,"unknown":0,"unmarked":2,"aiRatio":0.5})
+    );
+    assert_eq!(
+        r["byKind"]["snippet"],
+        json!({"chars":3,"human":0,"ai":2,"unknown":0,"unmarked":1,"aiRatio":2.0/3.0})
+    );
+    assert_eq!(
+        r["totals"],
+        json!({"chars":14,"human":3,"ai":7,"unknown":1,"unmarked":3,"aiRatio":0.5})
+    );
+    assert_eq!(
+        r["byScene"],
+        json!([{"sceneId":"n1","sceneTitle":"Note","human":3,"ai":0,"unknown":0,"unmarked":0,"total":3},{"sceneId":"s1","sceneTitle":"Scene","human":0,"ai":2,"unknown":0,"unmarked":0,"total":2}])
+    );
+    assert_eq!(
+        r["byModel"],
+        json!([{"model":"m1","chars":3},{"model":"__unknown_model__","chars":2},{"model":"m2","chars":2}])
+    );
+}
+
+#[test]
+fn attribution_v2_excludes_hidden_and_unknown_codex() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    for (id, mode) in [
+        ("vis", "mentioned"),
+        ("bh", "hidden"),
+        ("bu", "future-mode"),
+        ("ou", "mentioned"),
+    ] {
+        insert_codex_entry(&conn, id, "p1", "secret-name", "character");
+        conn.execute(
+            "UPDATE codex_entries SET context_mode=?1,content=?2,summary=?3 WHERE id=?4",
+            rusqlite::params![
+                mode,
+                doc("秘", "ai", Some("secret-model")),
+                doc("秘", "ai", Some("secret-model")),
+                id
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE codex_entries SET content=?1,summary=?2 WHERE id='vis'",
+        [
+            &doc("あ", "ai", Some("v-base")),
+            &doc("い", "ai", Some("v-sum")),
+        ],
+    )
+    .unwrap();
+    for (id, entry, mode, content, summary) in [
+        (
+            "vp",
+            "vis",
+            "always",
+            Some(doc("う", "ai", Some("v-phase"))),
+            Some(doc("え", "ai", Some("v-phase"))),
+        ),
+        (
+            "vh",
+            "vis",
+            "hidden",
+            Some(doc("秘", "ai", Some("secret-phase"))),
+            Some(doc("秘", "ai", Some("secret-phase"))),
+        ),
+        (
+            "bp",
+            "bh",
+            "always",
+            Some(doc("秘", "ai", Some("secret-model"))),
+            Some(doc("秘", "ai", Some("secret-model"))),
+        ),
+        (
+            "op",
+            "ou",
+            "future-mode",
+            Some(doc("秘", "ai", Some("secret-model"))),
+            Some(doc("秘", "ai", Some("secret-model"))),
+        ),
+    ] {
+        conn.execute("INSERT INTO codex_entry_phases (id,entry_id,label,context_mode_override,content_override,summary_override) VALUES (?1,?2,'phase',?3,?4,?5)", rusqlite::params![id,entry,mode,content,summary]).unwrap();
+    }
+    let r = report(&conn, "p1", None);
+    assert_eq!(r["byKind"]["codexContent"]["chars"], 2);
+    assert_eq!(r["byKind"]["codexSummary"]["chars"], 2);
+    assert_eq!(r["totals"]["chars"], 4);
+    assert_eq!(
+        r["byModel"],
+        json!([{"model":"v-phase","chars":2},{"model":"v-base","chars":1},{"model":"v-sum","chars":1}])
+    );
+    assert!(!r.to_string().contains("secret"));
+}
+
+#[test]
+fn attribution_v2_excludes_hidden_notes() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    conn.execute("INSERT INTO tree_nodes (id,project_id,node_type,title,context_mode,content) VALUES ('h','p1','note','secret-note','hidden',?1),('u','p1','note','secret-note','future-mode',?1),('s','p1','note','Safe','suppress',?1),('scene','p1','scene','Scene','hidden',?1)", [&doc("合","ai",None)]).unwrap();
+    let r = report(&conn, "p1", None);
+    assert_eq!(r["byKind"]["note"]["chars"], 1);
+    assert_eq!(r["byKind"]["scene"]["chars"], 1);
+    assert_eq!(r["byScene"].as_array().unwrap().len(), 2);
+    assert!(!r.to_string().contains("secret"));
+    assert_eq!(
+        report(&conn, "p1", Some("h")),
+        report(&conn, "p1", Some("missing"))
+    );
+}
+
+#[test]
+fn attribution_v2_rejects_other_project_scene_id() {
+    let conn = make_simple_db();
+    for p in ["p1", "p2"] {
+        insert_project(&conn, p, "Novel");
+    }
+    insert_scene(&conn, "s1", "p1", "S1", "draft");
+    insert_scene(&conn, "s2", "p2", "S2", "draft");
+    conn.execute(
+        "UPDATE tree_nodes SET content=?1 WHERE id IN ('s1','s2')",
+        [doc("合", "ai", None)],
+    )
+    .unwrap();
+    assert_eq!(
+        report(&conn, "p1", Some("s2")),
+        report(&conn, "p1", Some("missing"))
+    );
+    let r = report(&conn, "p1", Some("s2"));
+    assert_eq!(r["totals"], z());
+    assert_eq!(r["byScene"], json!([]));
+    assert_eq!(r["byModel"], json!([]));
+    assert_eq!(report(&conn, "p1", Some("s1"))["totals"]["chars"], 1);
+}
+
+#[test]
+fn attribution_v2_project_scope_ignores_other_project() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "One");
+    insert_project(&conn, "p2", "Two");
+    insert_scene(&conn, "s", "p2", "secret", "draft");
+    conn.execute(
+        "UPDATE tree_nodes SET content=?1 WHERE id='s'",
+        [doc("合", "ai", Some("other-project"))],
+    )
+    .unwrap();
+    insert_codex_entry(&conn, "e", "p2", "secret", "character");
+    conn.execute(
+        "UPDATE codex_entries SET content=?1",
+        [doc("合", "ai", Some("other-project"))],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO codex_entry_phases (id,entry_id,label,content_override) VALUES ('ph','e','secret',?1)",
+        [doc("合", "ai", Some("other-project"))],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO snippets (id,project_id,title,content) VALUES ('sn','p2','secret',?1)",
+        [doc("合", "ai", Some("other-project"))],
+    )
+    .unwrap();
+    let r = report(&conn, "p1", None);
+    assert_eq!(r["totals"], z());
+    assert_eq!(r["byScene"], json!([]));
+    assert_eq!(r["byModel"], json!([]));
+    assert!(!r.to_string().contains("other-project"));
+}
+
+#[test]
+fn attribution_v2_scene_scope_counts_only_that_node() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    insert_scene(&conn, "s1", "p1", "S1", "draft");
+    insert_scene(&conn, "s2", "p1", "S2", "draft");
+    conn.execute(
+        "UPDATE tree_nodes SET content=CASE id WHEN 's1' THEN ?1 ELSE ?2 END",
+        [doc("あ", "ai", Some("m1")), doc("いい", "ai", Some("m2"))],
+    )
+    .unwrap();
+    let r = report(&conn, "p1", Some("s1"));
+    assert_eq!(r["scope"], "scene");
+    assert!(r.get("byKind").is_none());
+    assert_eq!(r["byScene"], json!([]));
+    assert_eq!(r["totals"]["chars"], 1);
+    assert_eq!(r["byModel"], json!([{"model":"m1","chars":1}]));
+}
+
+#[test]
+fn attribution_v2_treats_default_braces_as_empty() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    insert_scene(&conn, "s", "p1", "Scene", "draft");
+    conn.execute("UPDATE tree_nodes SET content='{}' WHERE id='s'", [])
+        .unwrap();
+    insert_codex_entry(&conn, "e", "p1", "Entry", "character");
+    conn.execute(
+        "UPDATE codex_entries SET content='{}',summary='{}' WHERE id='e'",
+        [],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO codex_entry_phases (id,entry_id,label,content_override) VALUES ('ph','e','Phase','{}')",[]).unwrap();
+    conn.execute(
+        "INSERT INTO snippets (id,project_id,title,content) VALUES ('sn','p1','Snippet','{}')",
+        [],
+    )
+    .unwrap();
+    let r = report(&conn, "p1", None);
+    for key in ["scene", "codexContent", "snippet"] {
+        assert_eq!(r["byKind"][key], z());
+    }
+    assert_eq!(r["byKind"]["codexSummary"]["chars"], 2);
+    assert_eq!(r["totals"]["chars"], 2);
+    assert_eq!(r["byScene"], json!([]));
+}
+
+#[test]
+fn attribution_v2_reads_inside_caller_transaction() {
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    insert_scene(&conn, "s", "p1", "Scene", "draft");
+    conn.execute(
+        "UPDATE tree_nodes SET content=?1 WHERE id='s'",
+        [doc("合", "ai", None)],
+    )
+    .unwrap();
+    let _ = attribution_report_v2(&conn, "p1", None).unwrap();
+    assert!(conn.is_autocommit());
+    let tx = conn.unchecked_transaction().unwrap();
+    let _ = attribution_report_v2(&tx, "p1", None).unwrap();
+    assert!(!tx.is_autocommit());
+    tx.commit().unwrap();
+}
