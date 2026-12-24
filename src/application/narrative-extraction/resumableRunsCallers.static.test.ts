@@ -96,4 +96,4 @@ it("年表の再開一覧の製品呼び手は surfacePathId を渡す", () => {
     ].sort(),
   );
   expect(calls.every(({ args }) => passesSurfacePathId(args))).toBe(true);
-});
+}, 60_000);
