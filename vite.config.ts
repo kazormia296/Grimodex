@@ -66,6 +66,7 @@ export default defineConfig(async ({ command, mode }) => {
   // 読むので polyfill のまま（Tauri の CLI は beforeBuildCommand に TAURI_ENV_PLATFORM を
   // 立てる）。条件は src/lib/nativeTemporalShim.test.ts で固定する。
   // markdown-it の実体参照も Chromium で照合した desktop build だけ DOM で読む。
+  // Electron の版を上げる時は src/lib/htmlEntitiesDom.browser.test.ts の照合を流し直す。
   const aliasDesktopBuiltins =
     command === "build" && !webEditorOnly && !process.env.TAURI_ENV_PLATFORM;
   const webEditorUnavailableDialogs = path.resolve(
