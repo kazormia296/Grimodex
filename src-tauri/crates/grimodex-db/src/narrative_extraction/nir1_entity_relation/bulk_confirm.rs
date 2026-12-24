@@ -16,6 +16,15 @@ struct Scene<'a> {
     scope_unset: bool,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum InitialSceneReason {
+    EndpointAbsent,
+    BodyLimit,
+    MissingNameRecord,
+    Unverifiable,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Row<'a> {
@@ -25,6 +34,7 @@ struct Row<'a> {
     current_scenes: Vec<Scene<'a>>,
     earlier_approved_scene_id: Option<&'a str>,
     initial_scene: Option<Scene<'a>>,
+    initial_scene_reason: Option<InitialSceneReason>,
     approved_revision_ids: &'a [String],
 }
 
@@ -35,11 +45,8 @@ pub fn read_nir1_entity_relation_bulk_review_list(
     limit: usize,
 ) -> anyhow::Result<Value> {
     let page = catalog::page(conn, project, cursor, limit)?;
-    let scope = load_live_project_scope_authority_with_scene_bindings(
-        conn,
-        project,
-        &format!("project:scope-authority:{project}"),
-    )?;
+    let reads = RegistrationProjectReads::new(project);
+    let scope = reads.scope(conn)?;
     let ranks = scope
         .authority
         .mappings
@@ -58,16 +65,15 @@ pub fn read_nir1_entity_relation_bulk_review_list(
         .collect();
     let first = appearances::first_appearances(conn, project, &ranks, &entries)?;
     let mut cache = HashMap::<String, Revision>::new();
-    let reviews = page
-        .rows
-        .iter()
-        .map(|r| revisions::review(conn, project, &r.relation_id, &mut cache))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let approved = reviews
-        .iter()
-        .flat_map(|r| r.approved.iter().map(String::as_str))
-        .collect();
-    let (affected, excluded) = revisions::impacts(conn, project, approved, &mut cache)?;
+    let mut reviews = BTreeMap::new();
+    for relation in &page.rows {
+        let id = relation.relation_id.as_str();
+        reviews.insert(
+            id,
+            revisions::review(conn, project, id, &reads, &mut cache)?,
+        );
+    }
+    let (affected, excluded) = revisions::impacts(conn, project, &reviews, &reads, &mut cache)?;
     let scene = |id| Scene {
         scene_id: id,
         scope_unset: scope.scene_bindings.get(id).is_none_or(|s| {
@@ -75,16 +81,16 @@ pub fn read_nir1_entity_relation_bulk_review_list(
         }),
     };
     let mut rows = Vec::new();
-    for (relation, review) in page.rows.iter().zip(&reviews) {
-        let ordered = |ids: &[String]| {
-            ids.iter()
-                .flat_map(|id| &cache[id].scenes)
-                .filter_map(|id| Some((*ranks.get(id.as_str())?, id.as_str())))
-                .collect::<BTreeMap<_, _>>()
-        };
-        let starts = ordered(&review.approved);
+    for relation in &page.rows {
+        let review = &reviews[relation.relation_id.as_str()];
+        let starts = review
+            .available
+            .iter()
+            .flat_map(|id| &cache[id].scenes)
+            .filter_map(|id| Some((*ranks.get(id.as_str())?, id.as_str())))
+            .collect::<BTreeMap<_, _>>();
         let earlier = if starts.len() > 1 {
-            starts.into_values().next()
+            starts.values().next().copied()
         } else {
             None
         };
@@ -95,22 +101,20 @@ pub fn read_nir1_entity_relation_bulk_review_list(
         } else {
             "confirmed"
         };
+        let initial = review.initial_scene(relation, &first, &ranks, &cache);
         rows.push(Row {
             relation,
             status,
-            current_scenes: ordered(&review.available)
-                .into_values()
-                .map(scene)
-                .collect(),
+            current_scenes: starts.into_values().map(scene).collect(),
             earlier_approved_scene_id: earlier,
-            initial_scene: review
-                .initial_scene(relation, &first, &ranks, &cache)
-                .map(scene),
+            initial_scene: initial.ok().map(scene),
+            initial_scene_reason: initial.err(),
             approved_revision_ids: &review.approved,
         });
     }
     Ok(json!({
         "rows": rows, "nextCursor": page.next, "excludedRelationCount": page.excluded,
+        "skippedNameRecordCount": first.skipped_names.len(),
         "affectedRelations": affected, "excludedByRevision": excluded,
     }))
 }

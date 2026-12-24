@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn project_reads_are_shared_across_revisions_and_off_page_impacts() -> Result<()> {
+    use crate::narrative_extraction::nir1_capacity::project_read_probe::{recording, Read};
+    let db = fixture()?;
+    sql(
+        &db,
+        "INSERT INTO codex_relations(id,project_id,from_codex_id,to_codex_id,created_at)
+        VALUES ('first','default-project','nir1-alice','nir1-bob','1000')",
+    )?;
+    approve(&db, "nir1", &["first", "nir1-edge"])?;
+    for count in 1..=3 {
+        if count > 1 {
+            approve(&db, "nir1", &["nir1-edge"])?;
+        }
+        let (page, reads) = recording(|| list(&db, None, 1));
+        let page = page?;
+        assert_eq!(page["rows"][0]["status"], "confirmed");
+        assert_eq!(
+            page["affectedRelations"][1]["availableRevisionIds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            count
+        );
+        for read in [
+            Read::AuthorityTree,
+            Read::ScopeExtension,
+            Read::RegistryFull,
+            Read::CurrentEpoch,
+            Read::C2zcMarker,
+        ] {
+            assert_eq!(reads.get(&read), Some(&1), "{count} revisions: {reads:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_available_approvals_can_have_an_earlier_start() -> Result<()> {
+    let db = fixture()?;
+    approve(&db, "a3-source", &["nir1-edge"])?;
+    approve(&db, "nir1", &["nir1-edge"])?;
+    change(&db, "a3-source", "sortOrder", json!("a1"), "move")?;
+    let item = row(&db)?;
+    assert_eq!(item["approvedRevisionIds"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        item["currentScenes"],
+        json!([{"sceneId":"nir1","scopeUnset":false}])
+    );
+    assert_eq!(item["earlierApprovedSceneId"], Value::Null);
+    assert_eq!(item["status"], "confirmed");
+    Ok(())
+}
+
+#[test]
+fn unreadable_approval_blocks_the_start_even_with_an_available_alternative() -> Result<()> {
+    for other in [false, true] {
+        let db = fixture()?;
+        let bad = approve(&db, "nir1", &["nir1-edge"])?;
+        if other {
+            approve(&db, "a3-source", &["nir1-edge"])?;
+        }
+        sql(&db, "UPDATE narrative_proposal_revisions SET payload_json='{}' WHERE payload_json LIKE '%scene:nir1%'")?;
+        let item = row(&db)?;
+        assert!(item["approvedRevisionIds"]
+            .as_array()
+            .unwrap()
+            .contains(&bad["revisionId"]));
+        assert_eq!(
+            item["status"],
+            if other { "confirmed" } else { "needsReview" }
+        );
+        assert_eq!(item["initialScene"], Value::Null);
+        assert_eq!(item["initialSceneReason"], "unverifiable");
+    }
+    Ok(())
+}
+
+#[test]
 fn current_approval_is_distinct_from_draft_and_human_history() -> Result<()> {
     let db = fixture()?;
     assert_eq!(row(&db)?["status"], "unconfirmed");
@@ -98,6 +176,7 @@ fn latest_human_approval_must_resolve_to_one_scene() -> Result<()> {
     }
     sql(&db, "UPDATE narrative_proposal_decisions SET created_at='2026-10-01T00:00:00.000Z' WHERE decision='approved'")?;
     assert_eq!(initial(&db)?, Value::Null);
+    assert_eq!(row(&db)?["initialSceneReason"], "unverifiable");
     sql(&db, "UPDATE narrative_proposal_decisions SET created_at='2026-10-02T00:00:00.000Z' WHERE decision='approved' AND revision_id IN
         (SELECT id FROM narrative_proposal_revisions WHERE payload_json LIKE '%scene:nir1%')")?;
     assert_eq!(initial(&db)?, "nir1");

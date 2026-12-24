@@ -92,6 +92,82 @@ fn the_project_dictionary_resolves_longer_names_exclusions_and_shared_spellings(
 }
 
 #[test]
+fn invalid_name_records_are_counted_without_losing_other_matches() -> Result<()> {
+    let db = mentions()?;
+    body(&db, "Bob", false, 0)?;
+    sql(
+        &db,
+        r#"INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES
+        ('bad1','default-project','character','bad1','["\ud800"]',NULL),
+        ('bad2','default-project','character','bad2','not-json','not-json'),
+        ('bad3','default-project','character','bad3',NULL,'{}')"#,
+    )?;
+    let page = list(&db, None, 1)?;
+    assert_eq!(page["rows"][0]["initialScene"]["sceneId"], "nir1");
+    assert_eq!(
+        page["rows"][0].get("initialSceneReason"),
+        Some(&Value::Null)
+    );
+    assert_eq!(page["skippedNameRecordCount"], 3);
+    assert!(!page.to_string().contains("bad"));
+    sql(
+        &db,
+        "UPDATE codex_entries SET aliases='false' WHERE id='nir1-bob'",
+    )?;
+    let page = list(&db, None, 1)?;
+    assert_eq!(page["skippedNameRecordCount"], 4);
+    assert_eq!(page["rows"][0]["initialScene"], Value::Null);
+    assert_eq!(page["rows"][0]["initialSceneReason"], "missingNameRecord");
+    body(&db, "Bob", true, 0)?;
+    assert_eq!(initial(&db)?, "nir1");
+    Ok(())
+}
+
+#[test]
+fn ambiguous_body_candidates_consume_neither_budget() -> Result<()> {
+    let db = mentions()?;
+    sql(
+        &db,
+        r#"INSERT INTO codex_entries(id,project_id,type,name,aliases,context_mode)
+        VALUES ('third','default-project','character','Other','["Alice"]','hidden');
+        DELETE FROM scene_codex_pins;
+        INSERT INTO scene_codex_pins VALUES ('a3-future','nir1-alice','t');
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200)
+        INSERT INTO tree_nodes(id,project_id,node_type,title,sort_order,content)
+        SELECT 'candidate-'||i,'default-project','scene','candidate','a0'||i,'{}' FROM n;
+        INSERT INTO scene_codex_mentions(scene_id,codex_entry_id,source)
+        SELECT id,'nir1-alice','body' FROM tree_nodes WHERE id LIKE 'candidate-%';"#,
+    )?;
+    body(&db, "Bob", false, 0)?;
+    assert_eq!(initial(&db)?, "a3-future");
+    sql(&db, "DELETE FROM scene_codex_mentions WHERE scene_id LIKE 'candidate-%' AND scene_id!='candidate-1'")?;
+    body(&db, "Bob", false, 8 * 1024 * 1024)?;
+    assert_eq!(initial(&db)?, "a3-future");
+    Ok(())
+}
+
+#[test]
+fn an_endpoint_only_in_an_archived_scene_is_absent() -> Result<()> {
+    let db = fixture()?;
+    sql(
+        &db,
+        "UPDATE scene_codex_pins SET scene_id='nir1' WHERE entry_id='nir1-bob'",
+    )?;
+    assert_eq!(initial(&db)?, "nir1");
+    change(
+        &db,
+        "nir1",
+        "archivedAt",
+        json!("2026-12-20T00:00:00Z"),
+        "archive",
+    )?;
+    let item = row(&db)?;
+    assert_eq!(item["initialScene"], Value::Null);
+    assert_eq!(item["initialSceneReason"], "endpointAbsent");
+    Ok(())
+}
+
+#[test]
 fn body_checks_are_read_only_and_never_publish_the_document() -> Result<()> {
     let db = mentions()?;
     body(&db, "Bob", false, 0)?;
@@ -126,6 +202,7 @@ fn byte_budget_counts_a_shared_scene_once_and_does_not_guess_from_a_later_pin() 
     assert_eq!(initial(&db)?, "nir1");
     body(&db, "Alice Bob", false, 8 * 1024 * 1024 + 1)?;
     assert_eq!(initial(&db)?, Value::Null);
+    assert_eq!(row(&db)?["initialSceneReason"], "bodyLimit");
     Ok(())
 }
 
@@ -141,5 +218,6 @@ fn only_two_hundred_distinct_candidate_scenes_can_be_checked() -> Result<()> {
     assert_eq!(initial(&db)?, "nir1");
     sql(&db, "INSERT INTO scene_codex_mentions(scene_id,codex_entry_id,source) VALUES ('candidate-200','nir1-bob','body')")?;
     assert_eq!(initial(&db)?, Value::Null);
+    assert_eq!(row(&db)?["initialSceneReason"], "bodyLimit");
     Ok(())
 }

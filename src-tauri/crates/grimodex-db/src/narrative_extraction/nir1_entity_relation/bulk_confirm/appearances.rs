@@ -7,6 +7,7 @@ const MAX_BYTES: i64 = 8 * 1024 * 1024;
 struct Dictionary {
     matcher: CachedMatcher,
     ambiguous: HashSet<String>,
+    skipped: HashSet<String>,
 }
 
 fn dictionary(conn: &Connection, project: &str) -> anyhow::Result<Dictionary> {
@@ -17,20 +18,26 @@ fn dictionary(conn: &Connection, project: &str) -> anyhow::Result<Dictionary> {
     let mut entries = Vec::new();
     let mut owners = HashMap::new();
     let mut ambiguous = HashSet::new();
+    let mut skipped = HashSet::new();
     while let Some(row) = rows.next()? {
-        let aliases = |column: usize| -> anyhow::Result<Vec<String>> {
-            let raw = row.get::<_, Option<String>>(column)?.unwrap_or_default();
-            if raw.is_empty() {
-                return Ok(Vec::new());
-            }
-            Ok(serde_json::from_str(&raw)?)
+        let aliases = |column: usize| -> rusqlite::Result<Option<Vec<String>>> {
+            Ok(match row.get_ref(column)? {
+                ValueRef::Null => Some(Vec::new()),
+                ValueRef::Text(raw) => serde_json::from_slice(raw).ok(),
+                _ => None,
+            })
+        };
+        let id: String = row.get(0)?;
+        let (Some(aliases), Some(excluded_aliases)) = (aliases(3)?, aliases(4)?) else {
+            skipped.insert(id);
+            continue;
         };
         let entry = MatchEntry {
-            id: row.get(0)?,
+            id,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            aliases: aliases(3)?,
-            excluded_aliases: aliases(4)?,
+            aliases,
+            excluded_aliases,
         };
         for name in std::iter::once(&entry.name)
             .chain(&entry.aliases)
@@ -48,6 +55,7 @@ fn dictionary(conn: &Connection, project: &str) -> anyhow::Result<Dictionary> {
     Ok(Dictionary {
         matcher: CachedMatcher::build(&entries)?,
         ambiguous,
+        skipped,
     })
 }
 
@@ -90,14 +98,34 @@ fn collect<'a>(node: &'a Value, words: &mut Vec<&'a str>, links: &mut HashSet<&'
     }
 }
 
+pub(crate) struct Appearances {
+    found: HashMap<String, String>,
+    limited: HashSet<String>,
+    pub(super) skipped_names: HashSet<String>,
+}
+
+impl Appearances {
+    pub(super) fn get(&self, id: &str) -> Result<&str, InitialSceneReason> {
+        if let Some(scene) = self.found.get(id) {
+            Ok(scene)
+        } else if self.limited.contains(id) {
+            Err(InitialSceneReason::BodyLimit)
+        } else if self.skipped_names.contains(id) {
+            Err(InitialSceneReason::MissingNameRecord)
+        } else {
+            Err(InitialSceneReason::EndpointAbsent)
+        }
+    }
+}
+
 /// Resolve first appearances for the supplied entries in one live reading order.
-/// A missing result includes an unverified first appearance, not proof of absence.
 pub(crate) fn first_appearances(
     conn: &Connection,
     project: &str,
     ranks: &HashMap<&str, u64>,
     entries: &HashSet<&str>,
-) -> anyhow::Result<HashMap<String, String>> {
+) -> anyhow::Result<Appearances> {
+    let names = dictionary(conn, project)?;
     let mut query = conn.prepare(
         "SELECT scene_id,entry_id,'pin' FROM scene_codex_pins WHERE entry_id IN (SELECT value FROM json_each(?1))
          UNION ALL SELECT scene_id,codex_entry_id,source FROM scene_codex_mentions
@@ -108,17 +136,23 @@ pub(crate) fn first_appearances(
     while let Some(row) = rows.next()? {
         let scene: String = row.get(0)?;
         if let Some(rank) = ranks.get(scene.as_str()) {
+            let id: String = row.get(1)?;
+            let source: String = row.get(2)?;
+            // Keep the whole dictionary for longest matches, but never spend
+            // a scene or byte on an ineligible name alone.
+            if source == "body" && (names.ambiguous.contains(&id) || names.skipped.contains(&id)) {
+                continue;
+            }
             candidates
                 .entry((*rank, scene))
                 .or_insert_with(Vec::new)
-                .push((row.get::<_, String>(1)?, row.get::<_, String>(2)?));
+                .push((id, source));
         }
     }
     let mut found = HashMap::new();
     let mut uncertain = HashSet::new();
     let mut remaining = MAX_BYTES;
     let mut scanned = 0;
-    let names = std::cell::OnceCell::new();
     for ((_, scene), mut hits) in candidates {
         hits.retain(|(id, source)| {
             if source == "pin" && !uncertain.contains(id) {
@@ -159,13 +193,8 @@ pub(crate) fn first_appearances(
         collect(&doc, &mut words, &mut links);
         let mut matched = HashSet::new();
         if hits.iter().any(|(_, source)| source == "body") {
-            // Without a complete dictionary, longest-match resolution is unknown.
-            if let Some(dict) = names.get_or_init(|| dictionary(conn, project).ok()) {
-                for hit in dict.matcher.match_text(&words.join(" "), &[]) {
-                    if !dict.ambiguous.contains(&hit.entry_id) {
-                        matched.insert(hit.entry_id);
-                    }
-                }
+            for hit in names.matcher.match_text(&words.join(" "), &[]) {
+                matched.insert(hit.entry_id);
             }
         }
         for (id, source) in hits {
@@ -176,5 +205,9 @@ pub(crate) fn first_appearances(
             }
         }
     }
-    Ok(found)
+    Ok(Appearances {
+        found,
+        limited: uncertain,
+        skipped_names: names.skipped,
+    })
 }

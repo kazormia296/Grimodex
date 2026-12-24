@@ -8,14 +8,13 @@ pub(super) struct Revision {
     pub available: bool,
 }
 
-fn load(conn: &Connection, project: &str, id: &str, approved: bool) -> anyhow::Result<Revision> {
-    if approved {
-        if let Nir1EntityRelationRevisionRead::Available(revision) =
-            read_nir1_entity_relation_revision(conn, project, id)?
-        {
-            return Ok(Revision::from_bundle(revision.bundle, true));
-        }
-    }
+fn load(
+    conn: &Connection,
+    project: &str,
+    id: &str,
+    approved: bool,
+    reads: &RegistrationProjectReads<'_>,
+) -> anyhow::Result<Revision> {
     // Historical decisions include revoked and pre-restore Revisions.
     let payload = read_stored_revision_document::<StoredNir1EntityRelationPayload>(
         conn,
@@ -32,7 +31,21 @@ fn load(conn: &Connection, project: &str, id: &str, approved: bool) -> anyhow::R
                 && p.revision_id == id
                 && p.bundle.revision_id == id =>
         {
-            Ok(Revision::from_bundle(p.bundle, false))
+            let mut revision = Revision::from_bundle(&p.bundle);
+            revision.available = approved
+                && matches!(
+                    read_typed_revision_core_with_scope_authority(
+                        conn,
+                        project,
+                        (id, Some(p)),
+                        false,
+                        ProjectReadSource::Registration(reads),
+                        DecisionRead::Approval,
+                        |_, _| Ok(()),
+                    )?,
+                    TypedRevisionCoreRead::Available(())
+                );
+            Ok(revision)
         }
         StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => Err(error),
         _ => Ok(Revision::default()),
@@ -40,8 +53,8 @@ fn load(conn: &Connection, project: &str, id: &str, approved: bool) -> anyhow::R
 }
 
 impl Revision {
-    fn from_bundle(bundle: EntityRelationBundle, available: bool) -> Self {
-        let scenes = typed_anchor_scene_ids(&bundle)
+    fn from_bundle(bundle: &EntityRelationBundle) -> Self {
+        let scenes = typed_anchor_scene_ids(bundle)
             .unwrap_or_default()
             .into_iter()
             .map(str::to_owned)
@@ -49,11 +62,11 @@ impl Revision {
         Self {
             members: bundle
                 .relations
-                .into_iter()
-                .map(|edge| edge.edge_id)
+                .iter()
+                .map(|edge| edge.edge_id.clone())
                 .collect(),
             scenes,
-            available,
+            available: false,
         }
     }
 }
@@ -69,6 +82,7 @@ pub(super) fn review(
     conn: &Connection,
     project: &str,
     relation: &str,
+    reads: &RegistrationProjectReads<'_>,
     cache: &mut HashMap<String, Revision>,
 ) -> anyhow::Result<Review> {
     let mut query = conn.prepare_cached(
@@ -101,20 +115,22 @@ pub(super) fn review(
         if !approved && (!result.approved.is_empty() || (latest.is_some() && at != latest)) {
             break;
         }
-        if !cache.contains_key(&id) {
-            cache.insert(id.clone(), load(conn, project, &id, approved)?);
-        }
-        let rev = &cache[&id];
+        let rev = match cache.entry(id.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(load(conn, project, &id, approved, reads)?)
+            }
+        };
         if (!rev.members.is_empty() || !rev.scenes.is_empty()) && !rev.members.contains(relation) {
             continue;
         }
-        if approved && rev.members.contains(relation) {
+        // Keep an unreadable approval as a blocker, never as an available start.
+        if approved {
             if rev.available {
                 result.available.push(id.clone());
             }
             result.approved.push(id);
         } else if at.is_some() {
-            // An unreadable candidate may block a suggestion, but never grants membership.
             let scene = match rev.scenes.as_slice() {
                 [scene] => Some(scene.clone()),
                 _ => None,
@@ -132,39 +148,34 @@ impl Review {
     pub(super) fn initial_scene<'a>(
         &'a self,
         relation: &catalog::Relation,
-        first: &'a HashMap<String, String>,
+        first: &'a appearances::Appearances,
         ranks: &HashMap<&str, u64>,
         cache: &'a HashMap<String, Revision>,
-    ) -> Option<&'a str> {
+    ) -> Result<&'a str, InitialSceneReason> {
+        use InitialSceneReason::Unverifiable;
+        if self.approved.iter().any(|id| cache[id].scenes.is_empty()) {
+            return Err(Unverifiable);
+        }
         let from = first.get(&relation.from.id)?;
         let to = first.get(&relation.to.id)?;
         if !self.approved.is_empty() {
             // No fallback to a remaining or computed start if an anchor disappeared.
             let mut last = None;
-            for id in &self.approved {
-                let anchors = &cache[id].scenes;
-                if anchors.is_empty() {
-                    return None;
-                }
-                for scene in anchors {
-                    let rank = *ranks.get(scene.as_str())?;
-                    last = last.max(Some((rank, scene.as_str())));
-                }
+            for scene in self.approved.iter().flat_map(|id| &cache[id].scenes) {
+                let rank = *ranks.get(scene.as_str()).ok_or(Unverifiable)?;
+                last = last.max(Some((rank, scene.as_str())));
             }
-            return last.map(|(_, scene)| scene);
+            return last.map(|(_, scene)| scene).ok_or(Unverifiable);
         }
         match self.latest.len() {
-            0 => Some(if ranks[from.as_str()] > ranks[to.as_str()] {
-                from
-            } else {
-                to
-            }),
+            0 => Ok(if ranks[from] > ranks[to] { from } else { to }),
             1 => self
                 .latest
-                .first()?
-                .as_deref()
-                .filter(|id| ranks.contains_key(*id)),
-            _ => None,
+                .first()
+                .and_then(Option::as_deref)
+                .filter(|id| ranks.contains_key(*id))
+                .ok_or(Unverifiable),
+            _ => Err(Unverifiable),
         }
     }
 }
@@ -173,14 +184,26 @@ impl Review {
 pub(super) fn impacts(
     conn: &Connection,
     project: &str,
-    approved: BTreeSet<&str>,
+    reviews: &BTreeMap<&str, Review>,
+    reads: &RegistrationProjectReads<'_>,
     cache: &mut HashMap<String, Revision>,
 ) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
-    let members = approved
-        .iter()
-        .flat_map(|id| cache[*id].members.iter().map(String::as_str))
+    let approved: BTreeSet<_> = reviews
+        .values()
+        .flat_map(|r| r.approved.iter().map(String::as_str))
         .collect();
-    let visibility = catalog::visibility(conn, project, &members)?;
+    let mut visibility = BTreeMap::new();
+    let mut off_page = BTreeSet::new();
+    for member in approved.iter().flat_map(|id| &cache[*id].members) {
+        if reviews.contains_key(member.as_str()) {
+            visibility.insert(member.clone(), true);
+        } else {
+            off_page.insert(member.as_str());
+        }
+    }
+    if !off_page.is_empty() {
+        visibility.extend(catalog::visibility(conn, project, &off_page)?);
+    }
     let mut excluded = Vec::new();
     for id in approved {
         let count = cache[id]
@@ -193,7 +216,14 @@ pub(super) fn impacts(
     let mut affected = Vec::new();
     for (id, visible) in visibility {
         if visible {
-            let versions = review(conn, project, &id, cache)?;
+            let other;
+            let versions = match reviews.get(id.as_str()) {
+                Some(row) => row,
+                None => {
+                    other = review(conn, project, &id, reads, cache)?;
+                    &other
+                }
+            };
             affected.push(json!({"relationId":id,"availableRevisionIds":versions.available}));
         }
     }

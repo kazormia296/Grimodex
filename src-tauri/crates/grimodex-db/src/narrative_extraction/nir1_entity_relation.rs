@@ -2508,7 +2508,7 @@ fn read_typed_revision_core_from(
     Ok(read_typed_revision_core_with_scope_authority(
         conn,
         project_id,
-        revision_id,
+        (revision_id, None),
         allow_draft,
         source,
         decision_read,
@@ -2752,7 +2752,7 @@ pub(crate) fn read_nir1_entity_relation_revision_historical(
 fn read_typed_revision_core_with_scope_authority<T>(
     conn: &Connection,
     project_id: &str,
-    revision_id: &str,
+    (revision_id, preloaded): (&str, Option<StoredNir1EntityRelationPayload>),
     allow_draft: bool,
     shared: ProjectReadSource<'_>,
     decision_read: DecisionRead,
@@ -2922,17 +2922,22 @@ fn read_typed_revision_core_with_scope_authority<T>(
     if !typed_run_matches_current_epoch(conn, project_id, &run_id, shared)? {
         return Ok(unavailable("revision-restore-invalidated"));
     }
-    let payload: StoredNir1EntityRelationPayload =
-        match read_stored_revision_document(conn, revision_id, STORED_PAYLOAD_SQL)? {
-            StoredDocument::Parsed(Ok(payload)) => payload,
-            StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => {
-                return Err(error)
-            }
-            StoredDocument::Parsed(Err(_)) | StoredDocument::Absent => {
-                return Ok(unavailable("revision-payload-invalid"))
-            }
-            StoredDocument::Missing => return Ok(unavailable("revision-not-found")),
-        };
+    // A review page also needs the stored anchors of unavailable approvals.
+    // Reuse its same-snapshot document, keeping all binding checks below.
+    let document = match preloaded {
+        Some(payload) => StoredDocument::Parsed(Ok(payload)),
+        None => read_stored_revision_document(conn, revision_id, STORED_PAYLOAD_SQL)?,
+    };
+    let payload = match document {
+        StoredDocument::Parsed(Ok(payload)) => payload,
+        StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => {
+            return Err(error)
+        }
+        StoredDocument::Parsed(Err(_)) | StoredDocument::Absent => {
+            return Ok(unavailable("revision-payload-invalid"))
+        }
+        StoredDocument::Missing => return Ok(unavailable("revision-not-found")),
+    };
     if payload.schema_version != 1
         || payload.kind != NIR1_ENTITY_RELATION_PROPOSAL_KIND
         || payload.producer != ENTITY_RELATION_PRODUCER
@@ -3164,7 +3169,7 @@ fn evaluate_disclosure(
     let result = read_typed_revision_core_with_scope_authority(
         conn,
         project_id,
-        revision_id,
+        (revision_id, None),
         false,
         shared.into(),
         decision_read,
