@@ -417,6 +417,10 @@ vi.mock("@/features/editor/persistSceneBody", async (importOriginal) => ({
         persisted: true,
         version,
         contentStr: harness.rows[id]!.content,
+        contentVersion: version,
+        contentJson: harness.rows[id]!.content,
+        contentUpdatedAt: "",
+        foreshadowRows: [],
         charCount: 0,
       };
     },

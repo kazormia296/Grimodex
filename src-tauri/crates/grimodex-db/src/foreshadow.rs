@@ -1369,6 +1369,34 @@ pub fn update_with_renderer_authority(
                 .map(Value::Object)
                 .unwrap_or(Value::Null);
             let after_feed = load_canonical_foreshadow_snapshot_in_tx(conn, &project_id, &id)?;
+            if let (Some(replayed), Some(replay_version)) = (
+                write_context.undo_journal_id.as_deref(),
+                after_feed.get("version").and_then(Value::as_i64),
+            ) {
+                match write_context.origin {
+                    NarrativeChangeOrigin::Undo => {
+                        grimodex_core::undo_journal::reattach_foreshadow_history_undo(
+                            conn,
+                            &project_id,
+                            &id,
+                            replayed,
+                            base_version,
+                            replay_version,
+                        );
+                    }
+                    NarrativeChangeOrigin::Redo => {
+                        grimodex_core::undo_journal::advance_foreshadow_history_redo(
+                            conn,
+                            &project_id,
+                            &id,
+                            replayed,
+                            base_version,
+                            replay_version,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             if writes_forward_journal {
                 let before_json = before_feed.to_string();
                 let after_json = after_feed.to_string();
@@ -3529,6 +3557,7 @@ mod tests {
     use super::*;
 
     mod note_compatibility;
+    mod undo_adjacent;
 
     fn test_db() -> Database {
         crate::test_support::current_schema_memory().expect("current schema fixture")

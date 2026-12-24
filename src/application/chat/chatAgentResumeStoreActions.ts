@@ -115,6 +115,7 @@ export async function resumeAgentRun(
     chatFailure,
     fetchRequiredProjectContext,
     ChatTurnPersistenceError,
+    createAuthorStopToolRecords,
     createTurnRecovery,
     createAssistantRowReservation,
     parseMetadataRecord,
@@ -417,6 +418,10 @@ export async function resumeAgentRun(
       content: origin.content,
       metadata: userMetadata,
     };
+    const authorStop = createAuthorStopToolRecords(control, {
+      savesStoppedTools: () => !batch && canSaveAuthorStop(),
+      keepsAfterStopAllowed: () => canSaveAuthorStop(),
+    });
     const resumedToolCalls = batch
       ? mergeResumeToolCalls(
           rebuildAgentToolCallRecords(batch.turns),
@@ -593,10 +598,7 @@ export async function resumeAgentRun(
             unrecorded: false,
           });
           if (receipt !== "recorded")
-            debugLog.warn(
-              "ChatStore",
-              "再開時の注入の記録が未確認です",
-            );
+            debugLog.warn("ChatStore", "再開時の注入の記録が未確認です");
           throw error;
         });
         assertTurnAuthority();
@@ -792,6 +794,7 @@ export async function resumeAgentRun(
           tokenBudget,
           maxToolCalls,
           shouldAbort: shouldAbortTurn,
+          keepsAfterStop: authorStop.keepsAfterStop,
           callLimitMessage: agentControl.callLimitMessage,
           tokenBudgetMessage: agentControl.tokenBudgetMessage,
           userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
@@ -857,9 +860,15 @@ export async function resumeAgentRun(
           onProgress: (agentProgress) => {
             if (!shouldAbortTurn()) set({ agentProgress });
           },
-          onToolComplete: (record) => {
+          onToolComplete: (record, afterStop) => {
             toolContext.attachUsedIds(record);
-            if (!resumedToolCalls || shouldAbortTurn()) return;
+            authorStop.noteCompletion(record, afterStop);
+            if (
+              !resumedToolCalls ||
+              (shouldAbortTurn() &&
+                !(afterStop === true && canSaveAuthorStop()))
+            )
+              return;
             resumedToolCalls.push(record);
             const metadata = JSON.stringify({ tool_calls: resumedToolCalls });
             set((current) => ({
@@ -905,6 +914,7 @@ export async function resumeAgentRun(
 
     const createRecovery = () =>
       createTurnRecovery({
+        getAuthorStoppedTools: authorStop.getAuthorStoppedTools,
         runtime: turnRuntime,
         turnId: operationId,
         workspaceIdentity: selection.workspace,

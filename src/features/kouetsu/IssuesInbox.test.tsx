@@ -55,6 +55,7 @@ vi.mock("./triage/useUnifiedIssues", () => ({
 vi.mock("./triage/useEffectLastRuns", () => ({
   useEffectLastRuns: () => ({
     lastRuns: {},
+    consistencyRuns: [],
     refresh: vi.fn(),
     loading: false,
   }),
