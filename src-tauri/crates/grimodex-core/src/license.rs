@@ -375,7 +375,7 @@ pub fn write_license_file(path: &Path, file: &LicenseFile) -> anyhow::Result<()>
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(file)?;
-    std::fs::write(path, json)?;
+    crate::atomic_file::write_atomic(path, json.as_bytes())?;
     Ok(())
 }
 

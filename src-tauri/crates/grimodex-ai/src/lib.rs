@@ -1510,13 +1510,24 @@ pub fn read_ai_settings(path: &Path) -> AiSettings {
     settings
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SETTINGS_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Write AI settings to the given file path.
 pub fn write_ai_settings(path: &Path, settings: &AiSettings) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(settings)?;
-    std::fs::write(path, json)?;
+    grimodex_core::atomic_file::write_atomic_with(path, json.as_bytes(), |from, to| {
+        #[cfg(test)]
+        if FAIL_SETTINGS_REPLACE.replace(false) {
+            return Err(std::io::Error::other("replace"));
+        }
+        std::fs::rename(from, to)
+    })?;
     Ok(())
 }
 
@@ -6621,6 +6632,71 @@ mod tests {
 
         cleanup(&path);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    struct SettingsFile(PathBuf);
+
+    impl SettingsFile {
+        fn existing(name: &str) -> std::io::Result<Self> {
+            let dir = temp_path(&format!("{name}_{}", std::process::id()));
+            fs::create_dir(&dir)?;
+            let file = Self(dir.join("ai-settings.json"));
+            fs::write(&file.0, b"original")?;
+            Ok(file)
+        }
+
+        fn assert_no_tmp(&self) -> std::io::Result<()> {
+            for entry in fs::read_dir(self.0.parent().expect("parent"))? {
+                assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for SettingsFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0.parent().expect("parent"));
+        }
+    }
+
+    #[test]
+    fn replace_error_preserves_original_bytes() -> anyhow::Result<()> {
+        let file = SettingsFile::existing("replace_error")?;
+        FAIL_SETTINGS_REPLACE.set(true);
+        assert!(write_ai_settings(&file.0, &AiSettings::default()).is_err());
+        assert_eq!(fs::read(&file.0)?, b"original");
+        file.assert_no_tmp()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_reader_keeps_original_bytes() -> anyhow::Result<()> {
+        use std::io::Read;
+        let file = SettingsFile::existing("open_reader")?;
+        let mut reader = fs::File::open(&file.0)?;
+        let settings = AiSettings::default();
+        write_ai_settings(&file.0, &settings)?;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"original");
+        assert_eq!(fs::read(&file.0)?, serde_json::to_vec_pretty(&settings)?);
+        Ok(())
+    }
+
+    #[test]
+    fn replaces_existing_settings_twice() -> anyhow::Result<()> {
+        let file = SettingsFile::existing("replace_twice")?;
+        for version in [2, 3] {
+            let settings = AiSettings {
+                model: format!("model-{version}"),
+                ..AiSettings::default()
+            };
+            write_ai_settings(&file.0, &settings)?;
+            assert_eq!(fs::read(&file.0)?, serde_json::to_vec_pretty(&settings)?);
+        }
+        file.assert_no_tmp()?;
+        Ok(())
     }
 
     #[test]

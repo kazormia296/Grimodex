@@ -31,6 +31,7 @@ pub fn now_rfc3339_millis() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+pub mod atomic_file;
 pub mod authorship_count;
 pub mod authorship_count_html;
 pub mod canonical_json;
