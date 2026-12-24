@@ -144,6 +144,7 @@ import {
 } from "@/features/editor/document/saveErrors";
 import { useEditorPaneSave } from "./useEditorPaneSave";
 import { useEditorPaneTipTap } from "./useEditorPaneTipTap";
+import { useEditorPaneFocusHandoff } from "./useEditorPaneFocusHandoff";
 import {
   useEditorPaneDocumentLoad,
   type EditorCursorState,
@@ -1022,42 +1023,11 @@ export function EditorPane({
     },
   });
 
-  useEffect(() => {
-    if (inputProjectionAuthority !== "workspace" || !writableMountedEditor)
-      return;
-    const body = writableMountedEditor.view.dom;
-    const cancelOtherFocus = () => {
-      useTabStore
-        .getState()
-        .consumeEditorFocusRequest(groupIndex === 0 ? 1 : 0);
-    };
-    // ProseMirror が改行・元に戻す・貼り付けを処理すると beforeinput が来ない。
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key === "Enter" ||
-        ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z")
-      )
-        cancelOtherFocus();
-    };
-    body.addEventListener("keydown", onKeyDown);
-    body.addEventListener("paste", cancelOtherFocus);
-    body.addEventListener("beforeinput", cancelOtherFocus);
-    body.addEventListener("compositionstart", cancelOtherFocus);
-    return () => {
-      body.removeEventListener("keydown", onKeyDown);
-      body.removeEventListener("paste", cancelOtherFocus);
-      body.removeEventListener("beforeinput", cancelOtherFocus);
-      body.removeEventListener("compositionstart", cancelOtherFocus);
-    };
-  }, [groupIndex, inputProjectionAuthority, writableMountedEditor]);
-
-  const focusLoadedEditor = useCallback(() => {
-    const ed = editorRef.current;
-    if (!isEditorViewReady(ed)) return;
-    // TipTap の focus コマンドはさらに 1 フレーム待つので、判定した時点で移す。
-    ed.view.focus();
-    ed.commands.scrollIntoView();
-  }, []);
+  const focusLoadedEditor = useEditorPaneFocusHandoff(
+    editorRef,
+    inputProjectionAuthority === "workspace" ? writableMountedEditor : null,
+    groupIndex,
+  );
   useRequestedEditorFocus({
     groupIndex,
     ready:
