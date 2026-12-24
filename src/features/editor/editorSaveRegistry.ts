@@ -104,6 +104,7 @@ type RetainedBase = {
   version: number;
   /** scene 以外の下書きは持たない（undefined）。 */
   beats?: RetainedBeats | null;
+  phaseCopyChoice?: "pending" | "chosen";
 };
 const retainedRecoveryDrafts = new Map<
   string,

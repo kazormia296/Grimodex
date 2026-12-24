@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
@@ -21,7 +28,9 @@ import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
-import { getPhase } from "../phaseApi";
+import { getPhase, type CodexEntryPhase } from "../phaseApi";
+import { PhaseCopyHint, PhaseCopyNotice } from "./PhaseCopyNotice";
+import { usePhaseCopyGate } from "./usePhaseCopyGate";
 import { usePhaseStore } from "../phaseStore";
 import { useCodexStore } from "../codexStore";
 import { isEntryExclusionPending, isEntryUnverified } from "../entryExclusion";
@@ -37,6 +46,8 @@ import { useAutoSave } from "@/hooks/useAutoSave";
 import { isCenterBodyClaimed } from "@/features/editor/centerBodyClaims";
 import {
   assertPhaseStillBased,
+  canSavePhaseDraft,
+  deferPhaseCopy,
   rejectPhaseDraft,
   requestPhaseChoice,
   settlePhaseDraft,
@@ -78,7 +89,7 @@ function phaseConflicts(conflicts: ExternalEditConflict[], entryId: string) {
 }
 
 function hasSaveableDraft(drafts: Map<string, PhaseDraft>) {
-  return [...drafts.values()].some((draft) => !draft.needsChoice);
+  return [...drafts.values()].some(canSavePhaseDraft);
 }
 
 interface DetailsTabProps {
@@ -225,10 +236,16 @@ export function DetailsTab({
     // values and falls back to them when no Phase has touched a definition.
     // Applying every applicable Phase in resolver order preserves inheritance
     // when the active Phase leaves a field unset.
-    const values = new Map<string, string | null>();
+    const values = new Map<
+      string,
+      { value: string | null; source: CodexEntryPhase }
+    >();
     for (const phase of currentPhaseResolution.applicablePhases) {
       for (const override of detailOverrides[phase.id] ?? []) {
-        values.set(override.definitionId, override.value ?? null);
+        values.set(override.definitionId, {
+          value: override.value ?? null,
+          source: phase,
+        });
       }
     }
     return values;
@@ -295,6 +312,28 @@ export function DetailsTab({
   const activePhaseId = isActivePhaseContentMode
     ? (activePhase?.id ?? null)
     : null;
+  const summarySource = activePhaseEditState?.summarySource;
+  const contentSource = activePhaseEditState?.contentSource;
+  const inheritedSummary =
+    summarySource?.id === activePhaseId ? null : summarySource?.summaryOverride;
+  const inheritedContent =
+    contentSource?.id === activePhaseId ? null : contentSource?.contentOverride;
+  const summaryGate = usePhaseCopyGate(
+    activePhaseId,
+    summarySource,
+    activePhaseId
+      ? pendingPhaseSummariesRef.current.get(activePhaseId)
+      : undefined,
+    readOnly || reloadPending,
+  );
+  const contentGate = usePhaseCopyGate(
+    activePhaseId,
+    contentSource,
+    activePhaseId
+      ? pendingPhaseContentsRef.current.get(activePhaseId)
+      : undefined,
+    readOnly || reloadPending || bodyHidden || bodyReadOnly || bodyWriteBlocked,
+  );
   /** 今表示している phase。保存先を読む間に切り替わるので、読んだ後はこれを見る。 */
   const shownPhaseIdRef = useRef(activePhaseId);
   shownPhaseIdRef.current = activePhaseId;
@@ -316,7 +355,10 @@ export function DetailsTab({
     (c) => c.documentKey.phaseId === phaseSessionId && isDraftConflict(c),
   );
   const rootRef = useRef<HTMLDivElement>(null);
+  const summaryRef = useRef<HTMLTextAreaElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const readComposition = useCompositionActivity(rootRef);
+  const [composing, setComposing] = useState(false);
   useDropPhaseDraftConflicts(entry.id);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
 
@@ -382,7 +424,7 @@ export function DetailsTab({
         isCurrent: () =>
           drafts.get(phaseId) === draft &&
           draft.reservation === snapshot.reservation &&
-          !draft.needsChoice,
+          canSavePhaseDraft(draft),
       };
       phaseQueuedWritesRef.current.set(
         phaseId,
@@ -502,14 +544,12 @@ export function DetailsTab({
     [activePhaseEditState?.summary, summary],
   );
   const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(phaseSummary);
-  // アクティブフェーズが変わったときにローカル状態を同期
-  useEffect(() => {
+  const [summaryRestore, setSummaryRestore] = useState(0);
+  // 表示と出所を入力前に一緒に替える。保存中の欄はその下書きが表示の持ち主。
+  useLayoutEffect(() => {
     // 同じ ID の一覧更新では、表示していない値を打ち始めの土台にしない。
     if (activePhase && activePhaseId) {
-      phaseBasesRef.current = {
-        summary: activePhase.summaryOverride,
-        content: activePhase.contentOverride,
-      };
+      phaseBasesRef.current.summary = activePhase.summaryOverride;
     }
     // 保存できていない下書きがある phase は、保存先でなく下書きを出す。
     setPhaseSummaryLocal(
@@ -517,10 +557,26 @@ export function DetailsTab({
         pendingPhaseSummariesRef.current.get(activePhase.id)?.value) ??
         phaseSummary,
     );
-    // intentional: sync only when phase identity changes, not on value update.
-    // activePhaseId はプレビューの開閉でも変わる。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePhase?.id, activePhaseId]);
+  }, [activePhase?.id, activePhaseId, summarySource?.id, inheritedSummary]);
+
+  const displayedBodyPhase = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const samePhase = displayedBodyPhase.current === activePhaseId;
+    displayedBodyPhase.current = activePhaseId;
+    if (!activePhase || !activePhaseId) return;
+    const stored = activePhase.contentOverride;
+    // 切替時は既に別の編集器。自分の初回保存でも入力中の位置と履歴は保つ。
+    if (
+      samePhase &&
+      !pendingPhaseContentsRef.current.has(activePhaseId) &&
+      (stored === null || stored !== phaseBasesRef.current.content)
+    ) {
+      setPhaseContentReloadToken((token) => token + 1);
+    }
+    phaseBasesRef.current.content = stored;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePhaseId, contentSource?.id, inheritedContent]);
 
   // 中央を閉じて読み直した時も、表示を差し替える欄だけ土台を替える。
   useEffect(() => {
@@ -571,7 +627,7 @@ export function DetailsTab({
       if (
         drafts.get(id) !== draft ||
         draft.reservation !== reservation ||
-        draft.needsChoice
+        !canSavePhaseDraft(draft)
       ) {
         continue;
       }
@@ -580,7 +636,9 @@ export function DetailsTab({
       if (saved && field === "content") onBodySaved?.();
     }
     // 破棄未確定・追従予約の拒否を AutoSave の成功にしない。
-    for (const draft of drafts.values()) requirePhaseFollowUp(draft);
+    for (const draft of drafts.values()) {
+      if (draft.copyChoice !== "pending") requirePhaseFollowUp(draft);
+    }
   };
   const phaseSummaryAutoSave = useAutoSave(
     (context) => savePhaseDrafts("summary", context),
@@ -650,12 +708,17 @@ export function DetailsTab({
     fields: {
       summary: {
         drafts: pendingPhaseSummariesRef.current,
+        needsCopyChoice: summaryGate.needsCopyChoice,
         autoSave: phaseSummaryAutoSave,
         canRestore: () => !readOnly && !reloadsRef.current.has(activePhaseId!),
-        show: setPhaseSummaryLocal,
+        show: (value) => {
+          setPhaseSummaryLocal(value);
+          setSummaryRestore((token) => token + 1);
+        },
       },
       content: {
         drafts: pendingPhaseContentsRef.current,
+        needsCopyChoice: contentGate.needsCopyChoice,
         autoSave: phaseContentAutoSave,
         // 中央が本文を持つ間は戻さない。
         canRestore: () =>
@@ -874,7 +937,11 @@ export function DetailsTab({
       const draft = drafts.get(phaseSessionId);
       if (!draft) continue;
       delete draft.needsChoice;
-      if (draft.value === draft.base && !draft.retyped) {
+      if (
+        draft.copyChoice !== "pending" &&
+        draft.value === draft.base &&
+        !draft.retyped
+      ) {
         drafts.delete(phaseSessionId);
       } else {
         draft.keptBase = keptBase;
@@ -901,7 +968,8 @@ export function DetailsTab({
       const checkHandoff = async (bodyUnchanged = true) => {
         const row = bodyUnchanged ? await getPhase(phaseSessionId) : undefined;
         if (
-          pending.has(phaseSessionId) ||
+          (pending.has(phaseSessionId) &&
+            pending.get(phaseSessionId)?.copyChoice !== "pending") ||
           row?.entryId !== entry.id ||
           row.contentOverride !== latest.contentOverride
         ) {
@@ -910,7 +978,7 @@ export function DetailsTab({
         }
       };
       // 中央は本文を照合せず版を取り直す。保持後の変更があれば渡さない。
-      if (summaryDraft) {
+      if (summaryDraft && canSavePhaseDraft(summaryDraft)) {
         const saved = await persistPhasePatch(
           phaseSessionId,
           "summary",
@@ -930,11 +998,11 @@ export function DetailsTab({
       if (!draftConflict) await checkHandoff();
       return needsBodyChoice;
     }
-    if (summaryDraft) {
+    if (summaryDraft && canSavePhaseDraft(summaryDraft)) {
       summaryDraft.reservation = { scheduled: schedulePhaseSummarySave() };
     }
     const contentDraft = pendingPhaseContentsRef.current.get(phaseSessionId);
-    if (contentDraft) {
+    if (contentDraft && canSavePhaseDraft(contentDraft)) {
       contentDraft.reservation = { scheduled: schedulePhaseContentSave() };
     }
   }, [
@@ -1013,7 +1081,7 @@ export function DetailsTab({
   // - base: entry.content
   const contentEditorKey = `${
     isActivePhaseContentMode
-      ? `phase-${activePhase?.id ?? "none"}-${phaseContentReloadToken}`
+      ? `phase-${activePhase?.id ?? "none"}-${phaseContentReloadToken}-${contentGate.locked}`
       : isPreviewMode
         ? `preview-${previewPhaseId}`
         : `base-${contentReloadToken}`
@@ -1040,6 +1108,7 @@ export function DetailsTab({
     phaseId: string,
     field: PhaseDraftField,
     value: string,
+    choice?: "copy" | "empty",
   ) => {
     markPhaseDirty(phaseId);
     markPhaseEdited(field, phaseId);
@@ -1053,9 +1122,14 @@ export function DetailsTab({
       // 打って土台へ戻した欄も、打ち直しとして数える。
       if (value === draft.base) draft.retyped = true;
     } else {
-      draft = { value, base: phaseBasesRef.current[field] };
+      draft = {
+        value,
+        base: phaseBasesRef.current[field],
+        copyChoice: choice ?? "notRequired",
+      };
       drafts.set(phaseId, draft);
     }
+    if (choice) draft.copyChoice = choice;
     if (reloadsRef.current.get(phaseId)?.explicit) draft.needsChoice = true;
     // 帯の出ている間に打った下書きは、閉じ直しても次の選択まで送らない（保持の実行中は保持が勝つ）。
     const draftBanded = phaseConflicts(
@@ -1068,8 +1142,39 @@ export function DetailsTab({
     draft.reservation = { scheduled: schedule() };
   };
 
+  const choosing = summaryGate.open
+    ? "summary"
+    : contentGate.open
+      ? "content"
+      : null;
+  const chooseCopy = (choice: "copy" | "empty" | "cancel") => {
+    summaryGate.close();
+    contentGate.close();
+    if (!activePhaseId || !choosing || choice === "cancel") return;
+    const isSummary = choosing === "summary";
+    if (!isSummary && isCenterBodyClaimed("codex", entry.id)) return;
+    const pending = (
+      isSummary ? pendingPhaseSummariesRef : pendingPhaseContentsRef
+    ).current.get(activePhaseId);
+    if (pending && choice === "empty") {
+      deferPhaseCopy(entry.id, activePhaseId, choosing, pending);
+    }
+    const seed = isSummary ? phaseSummaryLocal : contentForEditor;
+    const value = choice === "copy" ? seed : isSummary ? "" : "{}";
+    if (isSummary) setPhaseSummaryLocal(value);
+    editPhase(activePhaseId, choosing, value, choice);
+    return () => {
+      if (shownPhaseIdRef.current !== activePhaseId) return;
+      if (isSummary) summaryRef.current?.focus();
+      else
+        contentRef.current
+          ?.querySelector<HTMLElement>("[contenteditable=true]")
+          ?.focus();
+    };
+  };
+
   const handlePhaseSummaryChange = (value: string) => {
-    if (!isActivePhaseSummaryMode || !activePhase) return;
+    if (!isActivePhaseSummaryMode || !activePhase || summaryGate.locked) return;
     setPhaseSummaryLocal(value);
     editPhase(activePhase.id, "summary", value);
   };
@@ -1079,7 +1184,7 @@ export function DetailsTab({
     newContent: string,
     timelapseDocument?: TimelapseDocumentRef,
   ) => {
-    if (isPreviewMode) return;
+    if (isPreviewMode || contentGate.locked) return;
     if (isActivePhaseContentMode && activePhase) {
       editPhase(activePhase.id, "content", newContent);
     } else {
@@ -1114,7 +1219,13 @@ export function DetailsTab({
       : undefined;
 
   return (
-    <div ref={rootRef} className="space-y-3">
+    <div
+      ref={rootRef}
+      className="space-y-3"
+      onCompositionStartCapture={() => setComposing(true)}
+      onCompositionEndCapture={() => setComposing(false)}
+    >
+      {choosing && !composing && <PhaseCopyNotice onChoose={chooseCopy} />}
       {phaseSessionId && (
         <ExternalEditConflictBanner
           nodeId={entry.id}
@@ -1172,7 +1283,12 @@ export function DetailsTab({
         ) : isActivePhaseSummaryMode ? (
           // アクティブフェーズがsummaryを上書き中: フェーズ値を編集可能表示
           <div className="border-l-2 border-primary pl-2">
+            {summaryGate.events && <PhaseCopyHint onClick={summaryGate.ask} />}
             <textarea
+              ref={summaryRef}
+              key={`${activePhaseId}:${summaryGate.locked}:${summaryRestore}`}
+              {...summaryGate.events}
+              readOnly={readOnly || summaryGate.locked}
               value={phaseSummaryLocal}
               onChange={(e) => handlePhaseSummaryChange(e.target.value)}
               rows={3}
@@ -1313,8 +1429,12 @@ export function DetailsTab({
           </p>
         )}
         {/* フェーズによるcontentOverrideがある場合は左ボーダーで強調 */}
+        {contentGate.events && <PhaseCopyHint onClick={contentGate.ask} />}
         <div
+          ref={contentRef}
           hidden={bodyHidden}
+          {...contentGate.events}
+          tabIndex={contentGate.events ? 0 : undefined}
           data-codex-phase-content={
             isActivePhaseContentMode || isPreviewMode || undefined
           }
@@ -1330,7 +1450,8 @@ export function DetailsTab({
             onContentChange={isPreviewMode ? () => {} : handleContentChange}
             entryId={contentEntryId}
             projectId={entry.projectId}
-            liveDocumentKey={contentLiveDocumentKey}
+            liveDocumentKey={contentGate.locked ? null : contentLiveDocumentKey}
+            copyLocked={contentGate.locked}
             onExternalSync={contentExternalSync}
             externalContent={contentExternalContent}
             readOnly={readOnly || isPreviewMode || bodyReadOnly}

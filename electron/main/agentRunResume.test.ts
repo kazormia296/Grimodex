@@ -52,10 +52,15 @@ vi.mock("../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../src/features/chat/agent/toolTurnCache.js")>()),
-  beginAgentToolTurn: () => undefined,
-}));
+vi.mock(
+  "../../src/features/chat/agent/toolTurnCache.js",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("../../src/features/chat/agent/toolTurnCache.js")
+    >()),
+    beginAgentToolTurn: () => undefined,
+  }),
+);
 vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: () => null },
   ipcMain: { handle },
@@ -768,6 +773,12 @@ async function batchFixture() {
   ) => {
     f.backend.dbExecute.mockImplementation(async (sql, params) => {
       if (sql.includes("ai_policy")) return dbExecute(sql, params);
+      if (sql.includes("FROM chat_sessions"))
+        return JSON.stringify({
+          rows: [
+            { node_id: null, codex_anchor_id: null, snippet_anchor_id: null },
+          ],
+        });
       if (sql.includes("phase_resolution_mode"))
         return JSON.stringify({ rows: [{ phase_resolution_mode: "reading" }] });
       if (releasedAt && sql.includes("FROM tree_nodes"))
@@ -2095,8 +2106,185 @@ it.each([
   },
 );
 
+const discardTarget = {
+  ...scope,
+  runId: request.runId,
+  expectedVersion: request.expectedVersion,
+};
+
+it.each([
+  ["公開", true, true],
+  ["基本設定を非公開", false, false],
+  ["公開を解除した段階が外れた", false, false],
+  ["読んだ段階を非公開", false, false],
+  ["読んでいない段階を非公開", true, true],
+  ["読んだ段階を削除", true, false],
+  ["項目を完全に削除", true, false],
+  ["公開のままゴミ箱へ", true, true],
+  ["道具で読んだ段階を削除してゴミ箱へ", true, false],
+  ["注入した段階を削除してゴミ箱へ", true, false],
+  ["非公開のままゴミ箱へ", false, false],
+  ["ゴミ箱の段階を読めない", false, false],
+  ["削除の記録がないままゴミ箱へ", true, false],
+  ["公開のまま版が変化", true, true],
+  ["場面の版が変化", true, true],
+  ["版の根拠なし", true, true],
+  ["注入記録なし", false, false],
+  ["道具の記録なし", false, false],
+  ["Codex の読みが失敗", false, false],
+  ["未知の道具", false, false],
+  ["台帳と不一致", false, false],
+  ["台帳の形が不正", false, false],
+  ["現在値の読みが失敗", false, false],
+  ["現在値の形が不正", false, false],
+  ["項目数の上限超過", false, false],
+] as const)("%s の再開と破棄の保存範囲", async (condition, resumable, keep) => {
+  const f = await batchFixture();
+  const { checkpoint } = f.state;
+  checkpoint.turn = { ...checkpoint.turn, effectiveSceneId: "scene" };
+  checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
+  const entry = {
+    entryId: "entry",
+    entryVersion: 1,
+    released: condition === "公開を解除した段階が外れた",
+    appliedPhases: [
+      "読んだ段階を削除",
+      "道具で読んだ段階を削除してゴミ箱へ",
+      "注入した段階を削除してゴミ箱へ",
+      "読んだ段階を非公開",
+      "公開を解除した段階が外れた",
+    ].includes(condition)
+      ? [{ phaseId: "phase", phaseVersion: 1 }]
+      : [],
+  };
+  const injected = condition === "注入した段階を削除してゴミ箱へ";
+  if (injected) checkpoint.injection = { items: [entry], unrecorded: false };
+  const scene = condition === "場面の版が変化" || condition === "版の根拠なし";
+  if (!scene) f.state.ledger[0] = { ...f.ledgerEntry, name: "get_codex_entry" };
+  checkpoint.conversation[1].results.push({
+    toolUseId: "call",
+    content: "道具の本文",
+    summary: "要約",
+    tokensUsed: 2,
+    isError: condition === "Codex の読みが失敗",
+    ...(condition === "場面の版が変化"
+      ? {
+          basis: [{ sourceKind: "tree_node", sourceId: "scene", version: "2" }],
+        }
+      : {}),
+    ...(!scene &&
+    condition !== "道具の記録なし" &&
+    condition !== "Codex の読みが失敗"
+      ? { exposure: injected ? [] : [entry] }
+      : {}),
+  });
+  if (condition === "注入記録なし") delete checkpoint.injection;
+  if (condition === "未知の道具")
+    f.state.ledger[0] = { ...f.ledgerEntry, name: "unknown" };
+  if (condition === "台帳と不一致")
+    f.state.ledger[0] = { ...f.ledgerEntry, toolCallId: "other" };
+  if (condition === "台帳の形が不正") f.state.ledger = [{}];
+  if (condition === "項目数の上限超過")
+    checkpoint.injection = {
+      items: Array.from({ length: 4097 }, (_, i) => ({
+        ...entry,
+        entryId: `other-${i}`,
+      })),
+      unrecorded: false,
+    };
+  f.refreshDigest();
+  const trash = condition.includes("ゴミ箱");
+  f.setEntryMode(
+    condition === "基本設定を非公開" || entry.released ? "hidden" : "mentioned",
+    "scene",
+  );
+  const read = f.backend.dbExecute.getMockImplementation()!;
+  f.backend.dbExecute.mockImplementation(async (sql, params) => {
+    if (condition === "現在値の読みが失敗") throw new Error("SQL");
+    if (condition === "現在値の形が不正") return "{}";
+    if (sql.includes("FROM trash_items"))
+      return JSON.stringify({
+        rows: trash
+          ? [
+              {
+                original_id: "entry",
+                deleted_at: "2026-12-07T10:00:00Z",
+                context_mode:
+                  condition === "非公開のままゴミ箱へ" ? "hidden" : "mentioned",
+                phases_unreadable:
+                  condition === "ゴミ箱の段階を読めない" ? 1 : 0,
+                context_mode_override: null,
+              },
+            ]
+          : [],
+      });
+    // ゴミ箱の行は、対応する削除の記録がある時だけ公開の記録に数える。
+    if (sql.includes("FROM change_events"))
+      return JSON.stringify({
+        rows:
+          trash && condition !== "削除の記録がないままゴミ箱へ"
+            ? [
+                {
+                  id: "entry",
+                  op_type: "entry.delete",
+                  sequence: 1,
+                  timestamp: 1,
+                },
+              ]
+            : [],
+      });
+    if (
+      sql.includes("FROM codex_entries") &&
+      (trash || condition === "項目を完全に削除")
+    )
+      return '{"rows":[]}';
+    if (
+      sql.includes("FROM codex_entry_phases") &&
+      (condition === "読んだ段階を削除" || entry.released)
+    )
+      return '{"rows":[]}';
+    if (sql.includes("SELECT id, version FROM tree_nodes"))
+      return '{"rows":[{"id":"scene","version":3}]}';
+    const result = await read(sql, params);
+    if (
+      sql.includes("FROM codex_entry_phases") &&
+      condition.includes("段階を非公開")
+    )
+      return result.replace("mentioned", "hidden");
+    if (
+      sql.includes("FROM codex_entries") &&
+      condition === "公開のまま版が変化"
+    )
+      return result.replace('"version":1', '"version":2');
+    return result;
+  });
+  await expect(f.status()).resolves.toMatchObject({
+    status: "found",
+    resumable,
+  });
+  f.backend.agentRunReadInteractions.mockClear();
+  await expect(
+    f.invoke(AGENT_RUN_RESUME_COMMANDS.interruptedContent, discardTarget),
+  ).resolves.toEqual({
+    status: "found",
+    next: "discard",
+    userMessage: initial.checkpoint.origin.user,
+    scope: keep ? "user_and_assistant" : "user_only",
+    assistantMessage: keep
+      ? {
+          ...initial.checkpoint.origin.assistant,
+          content: "道具を使う前の応答\n\n応答",
+        }
+      : null,
+  });
+  expect(f.backend.agentRunReadInteractions).not.toHaveBeenCalled();
+  const resumed = await f.resume();
+  if (resumable) expect(resumed).toMatchObject({ status: "claimed" });
+  else expect(f.claim).not.toHaveBeenCalled();
+});
+
 it.each(["承認の形が不正", "承認の読み込み失敗", "digest が不一致"])(
-  "候補の %s でも破棄の計画を返し、本文取得と破棄では判定しない",
+  "候補の %s でも承認を読み直さず、照合できた返答だけ破棄前の保存を求める",
   async (condition) => {
     const f = await batchFixture();
     if (condition === "digest が不一致") f.state.checkpointDigest = "different";
@@ -2129,10 +2317,22 @@ it.each(["承認の形が不正", "承認の読み込み失敗", "digest が不�
     ).resolves.toMatchObject({
       status: "found",
       next: "discard",
-      scope: "user_only",
+      scope:
+        condition === "digest が不一致" ? "user_only" : "user_and_assistant",
       userMessage: initial.checkpoint.origin.user,
     });
     f.persistence.userMessageComplete = true;
+    if (condition !== "digest が不一致") {
+      await expect(
+        f.invoke(AGENT_RUN_RESUME_COMMANDS.closeAfterPreserve, {
+          ...target,
+          operationId: "discard",
+        }),
+      ).resolves.toEqual({ status: "needs_preserve" });
+      expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+      f.persistence.assistantMessageComplete = true;
+      f.persistence.assistantContentPresent = true;
+    }
     await expect(
       f.invoke(AGENT_RUN_RESUME_COMMANDS.closeAfterPreserve, {
         ...target,

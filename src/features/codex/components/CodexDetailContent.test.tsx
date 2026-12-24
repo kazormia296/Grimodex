@@ -24,6 +24,10 @@ import {
 import { summaryDraftFromPlain } from "./summaryDraft";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getCodexEntry } from "../api";
+import {
+  buildDuplicateCodexEntry,
+  DuplicateSourceUnsettledError,
+} from "../buildDuplicateCodexEntry";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { useCodexStore } from "../codexStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -84,6 +88,11 @@ vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
   return { ...actual, getCodexEntry: vi.fn() };
 });
+
+vi.mock("../phaseApi", async (original) => ({
+  ...(await original<typeof import("../phaseApi")>()),
+  listPhasesByEntry: vi.fn(async () => []),
+}));
 
 vi.mock("../codexYomi", () => ({
   inferReadings: vi.fn(() => Promise.resolve(new Map())),
@@ -209,6 +218,7 @@ vi.mock("./RelationsTab", () => ({ RelationsTab: () => null }));
 vi.mock("./TrackingTab", () => ({
   TrackingTab: (props: {
     contextMode: string;
+    onContextModeChange?: (mode: string) => void;
     readings: Record<string, string[]>;
     onReadingsChange: (next: Record<string, string[]>) => void;
     onEstimateReadings: () => void;
@@ -224,6 +234,12 @@ vi.mock("./TrackingTab", () => ({
         onClick={props.onEstimateReadings}
       >
         estimate
+      </button>
+      <button
+        data-testid="set-context-mode-hidden"
+        onClick={() => props.onContextModeChange?.("hidden")}
+      >
+        hidden
       </button>
       <button
         data-testid="add-alias-reading"
@@ -1096,6 +1112,76 @@ describe("CodexDetailContent draft integrity", () => {
     resolveWrite?.({ persisted: true, version: 2 });
     await quiesce;
     expect(settled).toBe(true);
+  });
+
+  it("保存中の指定は、保存が終わってから項目の複製に読まれる", async () => {
+    let storedMode = "mentioned";
+    let finishWrite: (() => void) | undefined;
+    const update = vi.fn(
+      () =>
+        new Promise<{ persisted: true; version: number }>((resolve) => {
+          finishWrite = () => {
+            storedMode = "hidden";
+            resolve({ persisted: true, version: 2 });
+          };
+        }),
+    );
+    useCodexStore.setState({ update });
+    mockGetCodexEntry.mockImplementation(async () => ({
+      ...INITIAL_ENTRY,
+      contextMode: storedMode,
+    }));
+
+    render(
+      <CodexDetailContent
+        entry={INITIAL_ENTRY}
+        onDelete={vi.fn()}
+        initialTab="tracking"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("set-context-mode-hidden"));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+
+    let built: unknown;
+    const duplicate = buildDuplicateCodexEntry(
+      INITIAL_ENTRY.projectId,
+      INITIAL_ENTRY.id,
+    ).then((data) => {
+      built = data;
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(built).toBeUndefined();
+
+    finishWrite?.();
+    await duplicate;
+    expect(built).toMatchObject({ contextMode: "hidden" });
+  });
+
+  it("AI への指定が保存されなかった項目は、後の指定が保存されるまで複製されない", async () => {
+    const update = vi.fn(async () => ({ persisted: false, version: 0 }));
+    useCodexStore.setState({ update });
+
+    render(
+      <CodexDetailContent
+        entry={INITIAL_ENTRY}
+        onDelete={vi.fn()}
+        initialTab="tracking"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("set-context-mode-hidden"));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    await expect(
+      buildDuplicateCodexEntry(INITIAL_ENTRY.projectId, INITIAL_ENTRY.id),
+    ).rejects.toBeInstanceOf(DuplicateSourceUnsettledError);
+
+    update.mockImplementation(async () => ({ persisted: true, version: 3 }));
+    fireEvent.click(screen.getByTestId("set-context-mode-hidden"));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    await expect(
+      buildDuplicateCodexEntry(INITIAL_ENTRY.projectId, INITIAL_ENTRY.id),
+    ).resolves.toMatchObject({ type: INITIAL_ENTRY.type });
   });
 });
 

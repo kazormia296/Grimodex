@@ -953,6 +953,77 @@ fn native_dispatch_precondition_rejects_unbegun_mastra_memory_routes() {
     }
 }
 
+fn memory_embedding_db(input_sha256: &str) -> Database {
+    let db = migrated_db();
+    let mut events = [
+        event("memory-start", "execution.started", 1),
+        event("memory-prepared", "request.prepared", 2),
+        event("memory-dispatched", "request.dispatched", 3),
+    ];
+    for entry in &mut events {
+        entry.path_id = "memory_embedding".into();
+    }
+    events[1].payload = json!({
+        "captureState": "complete",
+        "credentialsExcluded": true,
+        "request": { "inputSha256": input_sha256 },
+    });
+    db.append_ai_audit_events("project-1", &events).unwrap();
+    db
+}
+
+#[test]
+fn memory_embedding_digest_matches_golden_a() {
+    let db =
+        memory_embedding_db("54e5dfba4b952d3baa61dd51bd9479c536bd94b64fb160a54ab494bfa5321045");
+    let texts = ["本文".to_string(), "日本語の文。改行なし".into()];
+    let claim = |texts: &[String]| {
+        db.claim_memory_embedding_ai_audit_dispatch(
+            "project-1",
+            "execution-1",
+            "operation-1",
+            None,
+            "ja",
+            texts,
+        )
+    };
+    assert!(claim(&["別の本文".into(), texts[1].clone()])
+        .unwrap_err()
+        .to_string()
+        .contains("request digest does not match"));
+    assert_eq!(claim(&texts).unwrap().inserted_count, 1);
+    assert!(claim(&texts)
+        .unwrap_err()
+        .to_string()
+        .contains("already has a memory embedding dispatch claim"));
+
+    let mut failed = event("memory-failed", "execution.failed", 4);
+    failed.path_id = "memory_embedding".into();
+    db.append_ai_audit_events("project-1", &[failed]).unwrap();
+    assert!(claim(&texts)
+        .unwrap_err()
+        .to_string()
+        .contains("execution already has a terminal event"));
+}
+
+#[test]
+fn memory_embedding_digest_matches_golden_b() {
+    let db =
+        memory_embedding_db("78a58443ba222959bc0d823a9ce7a17051f8d13c863e39d62537b32c0ae95b47");
+    let texts = ["line1\nline2\t\"q\"\\".into(), "\u{1}\u{1f}".into()];
+    let result = db
+        .claim_memory_embedding_ai_audit_dispatch(
+            "project-1",
+            "execution-1",
+            "operation-1",
+            None,
+            "en",
+            &texts,
+        )
+        .unwrap();
+    assert_eq!(result.inserted_count, 1);
+}
+
 #[test]
 fn cli_dispatch_claim_is_digest_bound_atomic_and_single_use() {
     let db = migrated_db();
