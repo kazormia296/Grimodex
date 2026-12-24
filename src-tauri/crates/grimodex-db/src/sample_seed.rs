@@ -1,5 +1,6 @@
 //! Shell-independent sample-workspace seeding shared by desktop shells.
 
+use grimodex_core::summary_document::{normalize_summary_for_storage, SummaryOrigin};
 use serde::{Deserialize, Serialize};
 
 use crate::{workspace, AppResult, Database, GlobalSettingsPath};
@@ -288,6 +289,10 @@ fn insert_seed_rows(
             .context_mode
             .clone()
             .unwrap_or_else(|| "mentioned".to_string());
+        let summary = entry
+            .summary
+            .as_deref()
+            .map(|value| normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, None));
         conn.execute(
             "INSERT INTO codex_entries
                 (id, project_id, type, name, aliases, summary, content, notes,
@@ -299,7 +304,7 @@ fn insert_seed_rows(
                 entry.entry_type,
                 entry.name,
                 entry.aliases,
-                entry.summary,
+                summary,
                 content,
                 entry.notes,
                 context_mode,
@@ -416,6 +421,7 @@ fn insert_seed_rows(
     // details/phases, Grid/Matrix links, Timeline, Chronicle, Map, lint history,
     // versions, Editor stickies, and Trash all live here. The SQL runs only
     // after every referenced base entity exists.
+    normalize_seed_phase_summaries(conn, project_id)?;
     conn.execute_batch(extra_seed_src)?;
     crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
         conn,
@@ -425,6 +431,35 @@ fn insert_seed_rows(
         crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
     )
     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+    Ok(())
+}
+
+fn normalize_seed_phase_summaries(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> rusqlite::Result<()> {
+    let summaries = {
+        let mut statement = conn.prepare(
+            "SELECT id, summary_override FROM codex_entry_phases
+             WHERE entry_id IN (SELECT id FROM codex_entries WHERE project_id = ?1)
+               AND summary_override IS NOT NULL AND summary_override <> ''
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map([project_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    for (id, summary) in summaries {
+        let normalized = normalize_summary_for_storage(&summary, &SummaryOrigin::Unmarked, None);
+        if normalized != summary {
+            conn.execute(
+                "UPDATE codex_entry_phases SET summary_override = ?1 WHERE id = ?2",
+                rusqlite::params![normalized, id],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -1044,5 +1079,264 @@ mod tests {
             })
             .expect("registry");
         assert_eq!(timeline, "[\"timeline:main\"]");
+    }
+
+    mod sample_seed_summary_storage {
+        use super::*;
+        use grimodex_core::summary_document::{summary_doc_from_plain, summary_plain};
+
+        #[test]
+        fn base_summaries_are_stored_as_unmarked_documents() {
+            for (json, sql, language) in [
+                (SEED_V2, SEED_V2_EXTRA, "ja"),
+                (SEED_V2_EN, SEED_V2_EXTRA_EN, "en"),
+            ] {
+                let mut seed = parse_seed(json);
+                let values = [
+                    None,
+                    Some(String::new()),
+                    Some("short sample".to_string()),
+                    Some(" before\n😀 after ".to_string()),
+                    Some(summary_doc_from_plain("already a document")),
+                ];
+                for (entry, value) in seed.codex_entries.iter_mut().zip(values) {
+                    entry.summary = value;
+                }
+                let db = make_test_db();
+                let now_dt = chrono::Utc::now().to_rfc3339();
+                db.with_conn(|conn| {
+                    insert_seed_rows(conn, &seed, language, FULL_AI_POLICY, &now_dt, 1, sql)?;
+                    crate::codex_fts::flush_codex_fts_dirty(conn)?;
+                    for entry in &seed.codex_entries {
+                        let stored: Option<String> = conn.query_row(
+                            "SELECT summary FROM codex_entries WHERE id = ?1",
+                            [&entry.id],
+                            |row| row.get(0),
+                        )?;
+                        let expected = entry.summary.as_deref().map(|value| {
+                            normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, None)
+                        });
+                        assert!(stored == expected, "{language}: {}", entry.id);
+                        if let Some(input) = entry.summary.as_deref().filter(|value| !value.is_empty()) {
+                            let stored = stored.as_deref().expect("non-empty summary stored");
+                            assert!(summary_plain(stored) == summary_plain(input), "{language}: {}", entry.id);
+                            let indexed: String = conn.query_row(
+                                "SELECT summary FROM codex_fts WHERE entry_id = ?1",
+                                [&entry.id],
+                                |row| row.get(0),
+                            )?;
+                            assert!(indexed == summary_plain(input), "{language}: {}", entry.id);
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+
+        #[test]
+        fn phase_summaries_are_stored_as_unmarked_documents() {
+            for (sql, language) in [(SEED_V2_EXTRA, "ja"), (SEED_V2_EXTRA_EN, "en")] {
+                let (db, seed) = seed_test_database(
+                    if language == "ja" { SEED_V2 } else { SEED_V2_EN },
+                    sql,
+                    language,
+                );
+                db.with_conn(|conn| {
+                    let mut statement = conn.prepare(
+                        "SELECT id, summary_override FROM codex_entry_phases
+                         WHERE summary_override IS NOT NULL AND summary_override <> ''",
+                    )?;
+                    let rows = statement.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    let mut count = 0;
+                    for row in rows {
+                        let (id, summary) = row?;
+                        assert_eq!(summary, summary_doc_from_plain(&summary_plain(&summary)), "{language}: {id}");
+                        count += 1;
+                    }
+                    assert!(count > 0, "{language}: no non-empty phase summaries");
+                    assert_eq!(seed.project.id, "default-project");
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+
+        #[test]
+        fn only_plain_phase_rows_of_the_seeded_project_are_updated() {
+            let db = make_test_db();
+            let seed = parse_seed(SEED_V2);
+            let now_dt = chrono::Utc::now().to_rfc3339();
+            db.with_conn(|conn| {
+                insert_seed_rows(conn, &seed, "ja", FULL_AI_POLICY, &now_dt, 1, SEED_V2_EXTRA)?;
+                conn.execute(
+                    "INSERT INTO projects (id, title, language, ai_policy, is_sample, created_at, updated_at)
+                     SELECT 'other-project', title, language, ai_policy, 0, created_at, updated_at
+                     FROM projects WHERE id = 'default-project'",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, type, name, summary, content, context_mode, created_at, updated_at)
+                     SELECT 'other-entry', 'other-project', type, 'Other', 'plain other', content, context_mode, created_at, updated_at
+                     FROM codex_entries WHERE project_id = 'default-project' LIMIT 1",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO codex_entry_phases (id, entry_id, summary_override, version, updated_at)
+                     VALUES ('other-phase', 'other-entry', 'plain other phase', 7, 'fixed-time')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO codex_entry_phases (id, entry_id, summary_override, version, updated_at)
+                     SELECT 'seed-plain-phase', ph.entry_id, 'plain seeded phase', 9, 'fixed-time'
+                     FROM codex_entry_phases ph JOIN codex_entries ce ON ce.id = ph.entry_id
+                     WHERE ce.project_id = 'default-project' LIMIT 1",
+                    [],
+                )?;
+                conn.execute_batch(
+                    "CREATE TEMP TABLE updated_phase_ids (id TEXT);
+                     CREATE TEMP TRIGGER reject_same_phase_summary BEFORE UPDATE OF summary_override ON codex_entry_phases
+                       WHEN NEW.summary_override IS OLD.summary_override BEGIN SELECT RAISE(ABORT, 'same phase update'); END;
+                     CREATE TEMP TRIGGER reject_base_summary_update BEFORE UPDATE OF summary ON codex_entries
+                       BEGIN SELECT RAISE(ABORT, 'base summary update'); END;
+                     CREATE TEMP TRIGGER record_phase_update AFTER UPDATE OF summary_override ON codex_entry_phases
+                       BEGIN INSERT INTO updated_phase_ids VALUES (NEW.id); END;",
+                )?;
+                normalize_seed_phase_summaries(conn, "default-project")?;
+                let updated_ids: Vec<String> = {
+                    let mut statement = conn.prepare("SELECT id FROM updated_phase_ids ORDER BY id")?;
+                    let rows = statement.query_map([], |row| row.get(0))?;
+                    rows.collect::<rusqlite::Result<_>>()?
+                };
+                assert_eq!(updated_ids, vec!["seed-plain-phase"]);
+                let phase_doc: String = conn.query_row(
+                    "SELECT summary_override FROM codex_entry_phases WHERE id = 'seed-plain-phase'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert!(conn.execute(
+                    "UPDATE codex_entry_phases SET summary_override = ?1 WHERE id = 'seed-plain-phase'",
+                    [&phase_doc],
+                ).is_err());
+                let base_id: String = conn.query_row(
+                    "SELECT id FROM codex_entries WHERE project_id = 'default-project' LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert!(conn.execute(
+                    "UPDATE codex_entries SET summary = summary WHERE id = ?1",
+                    [&base_id],
+                ).is_err());
+                let other: (String, i64, String) = conn.query_row(
+                    "SELECT summary_override, version, updated_at FROM codex_entry_phases WHERE id = 'other-phase'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                assert_eq!(other, ("plain other phase".into(), 7, "fixed-time".into()));
+                let seeded: (String, i64, String) = conn.query_row(
+                    "SELECT summary_override, version, updated_at FROM codex_entry_phases WHERE id = 'seed-plain-phase'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                assert_eq!(seeded, (summary_doc_from_plain("plain seeded phase"), 9, "fixed-time".into()));
+                Ok(())
+            }).unwrap();
+        }
+
+        #[test]
+        fn failed_phase_normalization_is_not_published() {
+            struct TempRoot(std::path::PathBuf);
+            impl Drop for TempRoot {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let root = std::env::temp_dir().join(format!("sample-seed-summary-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let _root = TempRoot(root.clone());
+            let settings_path = root.join("global-settings.json");
+            crate::workspace::write_global_settings(&settings_path, &crate::workspace::GlobalSettings::default()).unwrap();
+            let settings = GlobalSettingsPath { path: settings_path.clone(), write_lock: std::sync::Mutex::new(()) };
+            let bundle = select_seed("en");
+            seed_workspace_from_bundle(&settings, bundle, FULL_AI_POLICY).unwrap();
+            let before_settings = std::fs::read(&settings_path).unwrap();
+            let before_generations = std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("sample-workspace-")).count();
+            let extra_sql = format!(
+                "{}\nCREATE TEMP TRIGGER fail_phase_summary BEFORE UPDATE OF summary_override ON codex_entry_phases BEGIN SELECT RAISE(ABORT, 'seed phase normalization failure'); END;",
+                bundle.extra_sql,
+            );
+            let failing_bundle = SeedBundle { extra_sql: Box::leak(extra_sql.into_boxed_str()), ..bundle };
+            let error = seed_workspace_from_bundle(&settings, failing_bundle, FULL_AI_POLICY).unwrap_err();
+            assert!(error.to_string().contains("seed phase normalization failure"));
+            assert_eq!(std::fs::read(&settings_path).unwrap(), before_settings);
+            let after_generations = std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("sample-workspace-")).count();
+            assert_eq!(after_generations, before_generations);
+            seed_workspace_from_bundle(&settings, bundle, FULL_AI_POLICY).unwrap();
+        }
+
+        #[test]
+        fn bundled_samples_store_summaries_as_unmarked_documents() {
+            for (json, sql, language) in [
+                (SEED_V2, SEED_V2_EXTRA, "ja"),
+                (SEED_V2_EN, SEED_V2_EXTRA_EN, "en"),
+            ] {
+                let (db, seed) = seed_test_database(json, sql, language);
+                db.with_conn(|conn| {
+                    let base_count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM codex_entries WHERE project_id = ?1",
+                        [&seed.project.id],
+                        |row| row.get(0),
+                    )?;
+                    assert!(base_count > 0, "{language}: empty base set");
+                    assert_eq!(base_count as usize, seed.codex_entries.len(), "{language}: base count");
+                    for entry in &seed.codex_entries {
+                        let stored: Option<String> = conn.query_row(
+                            "SELECT summary FROM codex_entries WHERE id = ?1",
+                            [&entry.id],
+                            |row| row.get(0),
+                        )?;
+                        if let Some(value) = stored.as_deref().filter(|value| !value.is_empty()) {
+                            assert!(summary_doc_from_plain(&summary_plain(value)) == value, "{language}: {}", entry.id);
+                            assert!(entry.summary.as_deref().is_some_and(|source| summary_plain(source) == summary_plain(value)), "{language}: {}", entry.id);
+                        }
+                    }
+                    let phase_count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM codex_entry_phases ph JOIN codex_entries ce ON ce.id = ph.entry_id
+                         WHERE ce.project_id = ?1 AND ph.summary_override IS NOT NULL AND ph.summary_override <> ''",
+                        [&seed.project.id],
+                        |row| row.get(0),
+                    )?;
+                    assert!(phase_count > 0, "{language}: no non-empty phase summaries");
+                    let mut statement = conn.prepare(
+                        "SELECT ph.id, ph.summary_override FROM codex_entry_phases ph
+                         JOIN codex_entries ce ON ce.id = ph.entry_id
+                         WHERE ce.project_id = ?1 AND ph.summary_override IS NOT NULL AND ph.summary_override <> ''",
+                    )?;
+                    let rows = statement.query_map([&seed.project.id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    let mut checked_phases = 0;
+                    for row in rows {
+                        let (id, value) = row?;
+                        assert!(summary_doc_from_plain(&summary_plain(&value)) == value, "{language}: {id}");
+                        checked_phases += 1;
+                    }
+                    assert_eq!(checked_phases, phase_count as usize, "{language}: phase count");
+                    let marked_spans: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM authorship_spans
+                         WHERE codex_entry_id IS NOT NULL OR phase_id IS NOT NULL",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(marked_spans, 0, "{language}: unexpected attributed summary rows");
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
     }
 }
