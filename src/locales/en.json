@@ -5557,7 +5557,7 @@
     "connected": "Connected"
   },
   "aiVisibility": {
-    "unconfirmed": "Grimodex could not confirm what can be shared with the AI, so nothing was sent. Start the generation again from the beginning. If this keeps happening, reopen the project."
+    "unconfirmed": "Grimodex could not confirm what can be shared with the AI, so nothing was sent. Try again. If this keeps happening, reopen the project."
   },
   "aiTree": {
     "scaffoldTitle": "Generate outline with AI",
