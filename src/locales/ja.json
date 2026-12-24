@@ -1162,6 +1162,12 @@
       "toolProtocolDesc": "Agent のツール呼び出し形式。auto は model 名に hermes を含む場合のみ Hermes 形式（本文 <tool_call>）として解釈。Qwen 等は hermes を明示選択。",
       "toolProtocolAuto": "auto（推奨）",
       "connectionSettingsConflict": "ほかの画面で接続設定が変わったため、保存しませんでした。内容を確かめて、もう一度操作してください。",
+      "saveConflict": {
+        "title": "この変更はまだ保存されていません",
+        "body": "ほかの画面で接続設定が変わりました。今の設定を表示してから、入力し直してください。",
+        "action": "入力を取り消して今の設定を表示",
+        "hint": "このボタンは、保存済みの API キーや接続先を消しません。"
+      },
       "modelInfoAutoUpdate": "モデル情報の自動更新",
       "modelInfoAutoUpdateDesc": "新しいモデルの文脈長や機能の情報を、配布版では raw.githubusercontent.com（GitHub）から、起動のしばらく後と、起動中は 24 時間ごとに取得します（失敗したときは、同じ周期の中で最大 3 回まで試みます。開発用の起動では取得しません）。取得するのは公開のモデル情報だけで、原稿・設定・API キーは送りません。オフにすると、取得した情報を削除し、アプリに同梱の情報だけを使います。",
       "modelInfoAutoUpdateSaveFailed": "モデル情報の自動更新の設定を保存できませんでした: {{message}}",
@@ -4793,6 +4799,10 @@
     "updateFailed": "Phaseの更新に失敗しました",
     "deleteFailed": "Phaseの削除に失敗しました",
     "updateMissing": "保存できませんでした。このPhaseは削除済みか、見つかりません。",
+    "copyNotice": "この内容は、AI に見せない時期に書いたものです",
+    "copyAction": "写す",
+    "emptyAction": "写さず、空から書く",
+    "cancelAction": "やめる",
     "editConflict": "このPhaseは別のウィンドウで更新されたため保存できませんでした。最新を読み込んでから編集し直してください。",
     "history": {
       "created": "Phase作成",

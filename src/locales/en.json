@@ -1175,6 +1175,12 @@
       "toolProtocolDesc": "Tool-call format for the agent. \"auto\" treats it as Hermes format (in-body <tool_call>) only when the model name contains \"hermes\". Select \"hermes\" explicitly for Qwen, etc.",
       "toolProtocolAuto": "auto (recommended)",
       "connectionSettingsConflict": "Connection settings changed in another window, so this change was not saved. Review them and try again.",
+      "saveConflict": {
+        "title": "This change has not been saved",
+        "body": "Connection settings were changed in another window. Show the current settings, then enter your change again.",
+        "action": "Discard input and show current settings",
+        "hint": "This button does not delete saved API keys or endpoints."
+      },
       "modelInfoAutoUpdate": "Auto-update model information",
       "modelInfoAutoUpdateDesc": "In the packaged app, fetches public model information (context length, capabilities) from raw.githubusercontent.com (GitHub) shortly after each launch and then every 24 hours while the app is running (if a request fails, it is tried up to 3 times in the same cycle; development builds do not fetch). No manuscript text, settings, or API keys are sent. Turn this off to delete the fetched copy and use only the information bundled with the app.",
       "modelInfoAutoUpdateSaveFailed": "Could not save the model information auto-update setting: {{message}}",
@@ -4830,6 +4836,10 @@
     "updateFailed": "Failed to update Phase",
     "deleteFailed": "Failed to delete Phase",
     "updateMissing": "Could not save because this Phase was deleted or could not be found.",
+    "copyNotice": "This content was written in a Phase hidden from AI.",
+    "copyAction": "Copy",
+    "emptyAction": "Start blank without copying",
+    "cancelAction": "Cancel",
     "editConflict": "This Phase was updated in another window. Reload the latest version before editing it again.",
     "history": {
       "created": "Phase created",

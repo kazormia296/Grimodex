@@ -109,7 +109,7 @@ export function WebEditorAiCategory() {
   async function saveKey() {
     const key = apiKeyInput.trim();
     if (!key) return;
-    await saveApiKey(key);
+    if (!(await saveApiKey(key))) return;
     setApiKeyInput("");
     await loadModels();
   }
