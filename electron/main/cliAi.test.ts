@@ -37,6 +37,9 @@ import {
 import * as isolatedHome from "./codexAppServer/isolatedHome.js";
 import { GRIMODEX_CODEX_CONFIG } from "./codexAppServer/isolatedHome.js";
 
+// electron の試験設定は 1 本の上限が既定の 5 秒。waitFor10s の 10 秒を効かせるため、この file だけ 30 秒にする。
+vi.setConfig({ testTimeout: 30_000 });
+
 // vi.waitFor の既定の上限（1 秒）を 10 秒にした待ち。確かめる内容は callback のまま。
 const waitFor10s = <T>(callback: () => T | Promise<T>): Promise<T> =>
   vi.waitFor(callback, { timeout: 10_000 });
