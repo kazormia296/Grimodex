@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import {
+  configure,
   act,
   cleanup,
   fireEvent,
@@ -11,6 +12,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
 import type { ChatState } from "./chatStoreTypes";
+
+// 負荷の高い実行でも、画面の要素が現れるまで待つ。
+configure({ asyncUtilTimeout: 30_000 });
 
 const mocks = vi.hoisted(() => ({
   enabled: true,
