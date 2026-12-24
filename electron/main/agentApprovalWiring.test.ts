@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   AGENT_APPROVAL_ANSWER_COMMAND,
   AGENT_APPROVAL_BEGIN_COMMAND,
@@ -6,7 +6,10 @@ import {
   AGENT_APPROVAL_GET_COMMAND,
 } from "../shared/agentApprovalChannel.js";
 import { dispatchAgentApprovalInvoke } from "./agentApprovalIpc.js";
-import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
+import {
+  createAgentApprovalRuns,
+  type AgentApprovalCallKey,
+} from "./agentApprovalRuns.js";
 import {
   createAgentApprovalWaits,
   type AgentApprovalWaitEntry,
@@ -78,6 +81,20 @@ function fail(): never {
 }
 
 describe("approval IPC wiring", () => {
+  it("画面用の配線には main 用の開始を含めない", () => {
+    type Runs = Parameters<typeof createAgentApprovalIpcWiring>[0]["runs"];
+    expectTypeOf<Runs>().not.toHaveProperty("beginFromMain");
+  });
+
+  it("画面と main の開始は呼び出しの鍵だけを受け取る", () => {
+    expectTypeOf<AgentApprovalRuns["begin"]>().parameters.toEqualTypeOf<
+      [AgentApprovalCallKey]
+    >();
+    expectTypeOf<AgentApprovalRuns["beginFromMain"]>().parameters.toEqualTypeOf<
+      [AgentApprovalCallKey]
+    >();
+  });
+
   it("passes the sender and call IDs directly to runs.begin", () => {
     const { runs, wiring } = fixture();
     const request = { ...call, senderId: owner.senderId };

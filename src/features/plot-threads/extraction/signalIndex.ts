@@ -64,3 +64,34 @@ export function buildThreadSignalIndex(
 
   return { entries, byClusterKey: groups };
 }
+
+export interface ThreadSignalCounts {
+  readonly unresolvedCount: number;
+  readonly nonMaterialCount: number;
+}
+
+export function buildThreadSignalIndexWithCounts(
+  developments: readonly ThreadDevelopmentInference[],
+  options: BuildThreadSignalIndexOptions,
+): ThreadSignalIndex & ThreadSignalCounts {
+  let unresolvedCount = 0;
+  const index = buildThreadSignalIndex(developments, {
+    resolveClusterKey(payload) {
+      const key = options.resolveClusterKey(payload);
+      // 空白だけの鍵は束にせず、未解決として数える。
+      if (!key?.trim()) {
+        unresolvedCount++;
+        return null;
+      }
+      return key;
+    },
+  });
+
+  // 材料の展開だけが鍵の解決に進み、索引に入るか未解決になる。
+  return {
+    ...index,
+    unresolvedCount,
+    nonMaterialCount:
+      developments.length - index.entries.length - unresolvedCount,
+  };
+}

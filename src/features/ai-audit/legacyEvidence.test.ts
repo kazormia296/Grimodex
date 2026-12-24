@@ -853,6 +853,39 @@ describe("legacy AI evidence collection", () => {
     );
   });
 
+  it("場面の控えは未配置ビートを空配列とみなして選択し書き出す", async () => {
+    const aiText = {
+      type: "text",
+      text: "AI",
+      marks: [{ type: "authorship", attrs: { source: "ai" } }],
+    };
+    const aiBody = JSON.stringify({ type: "doc", content: [aiText] });
+    const exportTrash = async (beats: string) => {
+      const collection = await loadLegacyEvidence("project-1", {
+        querySource: querySource({
+          trash_items: ["{}", aiBody].map((body, index) => ({
+            scopeProjectId: "project-1",
+            row: {
+              id: `scene-${index}`,
+              kind: "structure-item",
+              subKind: "scene",
+              payload: JSON.stringify({ body, beats }),
+            },
+          })),
+        }),
+        assertWorkspaceUnchanged: () => undefined,
+      });
+      return collection.artifacts.find((a) => a.sourceTable === "trash_items")!;
+    };
+    const baseline = await exportTrash("[]");
+    expect(artifactRows(baseline.jsonl).map((r) => r.payload)).toEqual([
+      JSON.stringify({ body: aiBody, beats: "[]" }),
+    ]);
+    const aiBeats = JSON.stringify([{ content: [aiText] }]);
+    expect(await exportTrash(aiBeats)).toEqual(baseline);
+    expect(await exportTrash("not-json")).toEqual(baseline);
+  });
+
   it("leaves the Editor stickies kept with a trashed item out of the export", async () => {
     const aiPm = JSON.stringify({
       type: "doc",

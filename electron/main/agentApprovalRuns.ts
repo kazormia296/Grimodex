@@ -45,6 +45,7 @@ interface RunRecord {
 
 interface HeldCall {
   readonly run: RunRecord;
+  readonly side: "renderer" | "main";
   readonly open?: AgentApprovalOpen;
   started: boolean;
   interactionId?: string;
@@ -109,11 +110,17 @@ export function createAgentApprovalRuns(options: {
     call: { readonly executionId: string; readonly toolCallId: string },
     open: AgentApprovalOpen,
   ): boolean;
+  holdForMain(
+    run: AgentApprovalRunKey,
+    call: { readonly executionId: string; readonly toolCallId: string },
+    open: AgentApprovalOpen,
+  ): boolean;
   reserve(
     run: AgentApprovalRunKey,
     call: { readonly executionId: string; readonly toolCallId: string },
   ): AgentApprovalReservation | null;
   begin(call: AgentApprovalCallKey): Promise<AgentApprovalBeginResult>;
+  beginFromMain(call: AgentApprovalCallKey): Promise<AgentApprovalBeginResult>;
   opened(call: AgentApprovalCallKey & { readonly interactionId: string }): void;
   closedState(
     query: AgentApprovalRunsChange,
@@ -181,6 +188,7 @@ export function createAgentApprovalRuns(options: {
   }
 
   function admit(
+    side: HeldCall["side"],
     key: AgentApprovalRunKey,
     call: Omit<AgentApprovalCallKey, "senderId">,
     open?: AgentApprovalOpen,
@@ -208,7 +216,7 @@ export function createAgentApprovalRuns(options: {
       openRuns.set(id, run);
     }
     if (open) run.provisional = false;
-    const entry: HeldCall = { run, open, started: false };
+    const entry: HeldCall = { run, side, open, started: false };
     calls.set(heldId, entry);
     return { id, heldId, entry, run };
   }
@@ -223,12 +231,64 @@ export function createAgentApprovalRuns(options: {
     notify(run.key, interactionId);
   }
 
+  async function begin(
+    key: AgentApprovalCallKey,
+    side: HeldCall["side"],
+  ): Promise<AgentApprovalBeginResult> {
+    const id = callId(key);
+    const call = calls.get(id);
+    const signal = call?.run.controller?.signal;
+    // まとめて閉じる間は、まだ閉じていない回の開始も通さない。
+    if (!call || call.side !== side || call.started || !signal || closingMany) {
+      return unavailable;
+    }
+    const { completion, run } = call;
+    if (completion) {
+      call.started = true;
+      if (!call.settled && call.interactionId !== undefined) {
+        notify(run.key, call.interactionId);
+      }
+      try {
+        const result = await completion;
+        return result.kind === "approved" && signal.aborted ? aborted : result;
+      } finally {
+        calls.delete(id);
+      }
+    }
+    if (!call.open) return unavailable;
+    call.started = true;
+    let result: AgentApprovalBeginResult;
+    try {
+      result = await call.open(signal);
+    } catch {
+      result = signal.aborted
+        ? { kind: "aborted" }
+        : { kind: "refused", reason: "unavailable" };
+    } finally {
+      calls.delete(id);
+    }
+    const interactionId =
+      call.interactionId ??
+      (result.kind === "approved" ? result.interactionId : undefined);
+    if (result.kind === "approved" && signal.aborted)
+      result = { kind: "aborted" };
+    if (interactionId !== undefined) {
+      recordResult(run, interactionId, result);
+    }
+    return result.kind === "approved" && signal.aborted
+      ? { kind: "aborted" }
+      : result;
+  }
+
   return {
     hold(key, call, open) {
-      return admit(key, call, open) !== null;
+      return admit("renderer", key, call, open) !== null;
+    },
+    holdForMain(key, call, open) {
+      return admit("main", key, call, open) !== null;
     },
     reserve(key, call) {
-      const slot = admit(key, call);
+      const slot = admit("renderer", key, call);
       const runSignal = slot?.run.controller?.signal;
       if (!slot || !runSignal) return null;
       const { id, heldId, entry, run } = slot;
@@ -299,53 +359,8 @@ export function createAgentApprovalRuns(options: {
         },
       };
     },
-    async begin(key) {
-      const id = callId(key);
-      const call = calls.get(id);
-      const signal = call?.run.controller?.signal;
-      // まとめて閉じる間は、まだ閉じていない回の開始も通さない。
-      if (!call || call.started || !signal || closingMany) {
-        return unavailable;
-      }
-      const { completion, run } = call;
-      if (completion) {
-        call.started = true;
-        if (!call.settled && call.interactionId !== undefined) {
-          notify(run.key, call.interactionId);
-        }
-        try {
-          const result = await completion;
-          return result.kind === "approved" && signal.aborted
-            ? aborted
-            : result;
-        } finally {
-          calls.delete(id);
-        }
-      }
-      if (!call.open) return unavailable;
-      call.started = true;
-      let result: AgentApprovalBeginResult;
-      try {
-        result = await call.open(signal);
-      } catch {
-        result = signal.aborted
-          ? { kind: "aborted" }
-          : { kind: "refused", reason: "unavailable" };
-      } finally {
-        calls.delete(id);
-      }
-      const interactionId =
-        call.interactionId ??
-        (result.kind === "approved" ? result.interactionId : undefined);
-      if (result.kind === "approved" && signal.aborted)
-        result = { kind: "aborted" };
-      if (interactionId !== undefined) {
-        recordResult(run, interactionId, result);
-      }
-      return result.kind === "approved" && signal.aborted
-        ? { kind: "aborted" }
-        : result;
-    },
+    begin: (key) => begin(key, "renderer"),
+    beginFromMain: (key) => begin(key, "main"),
     opened(key) {
       const call = calls.get(callId(key));
       if (!call?.started || !call.open) return;

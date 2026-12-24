@@ -5190,6 +5190,7 @@ fn save_proposal_set_in_tx(
         payload.set_kind != NIR1_ENTITY_RELATION_SET_KIND,
         "NIR1_ENTITY_RELATION_TYPED_ADAPTER_REQUIRED: use the Native typed Entity/Relation adapter"
     );
+    super::d4_save_check::check_set(conn, payload)?;
     let proposal_set_id = payload
         .proposal_set_id
         .clone()
@@ -5250,12 +5251,14 @@ fn insert_proposal_seed(
     let payload_json = serde_json::to_string(&seed.payload_json)?;
     let revision_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let validated_envelope = validate_reconciliation_envelope(
+    super::d4_save_check::check_seed(conn, run_id, seed)?;
+    let mut validated_envelope = validate_reconciliation_envelope(
         conn,
         project_id,
         run_id,
         seed.reconciliation_envelope.as_ref(),
-    )?;
+    )
+    .map_err(|error| super::d4_save_check::envelope_error(&seed.kind, error))?;
     if let Some(envelope) = seed.reconciliation_envelope.as_ref() {
         if envelope_schema_version(envelope) == Some(2) {
             let envelope_kind = envelope
@@ -5292,6 +5295,13 @@ fn insert_proposal_seed(
             project_id,
             run_id,
             envelope,
+        )?;
+        super::d4_save_check::seal_cited_scenes(
+            conn,
+            project_id,
+            envelope,
+            validated_envelope.as_mut(),
+            validation_owner,
         )?;
     }
     ensure_patch_phase_in_project(conn, project_id, &seed.kind, &seed.payload_json)?;
@@ -5351,6 +5361,14 @@ fn insert_proposal_seed(
             .map(|envelope| envelope.source_basis.as_slice())
             .unwrap_or(&[]),
         &created_at,
+    )?;
+    super::d4_save_check::publish_drift_in_tx(
+        conn,
+        project_id,
+        &seed.kind,
+        &revision_id,
+        &created_at,
+        validation_owner,
     )?;
     if seed
         .reconciliation_envelope
@@ -5829,12 +5847,21 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
         .reconciliation_envelope
         .as_ref()
         .or(inherited_envelope.as_ref());
-    let validated_envelope = validate_reconciliation_envelope(
+    super::d4_save_check::check_revision(
+        conn,
+        payload,
+        &set_kind,
+        &proposal_kind,
+        envelope_input,
+        current_envelope_json.as_deref(),
+    )?;
+    let mut validated_envelope = validate_reconciliation_envelope(
         conn,
         &payload.project_id,
         &payload.run_id,
         envelope_input,
-    )?;
+    )
+    .map_err(|error| super::d4_save_check::envelope_error(&proposal_kind, error))?;
     if let Some(envelope) = envelope_input {
         anyhow::ensure!(
             envelope_schema_version(envelope) != Some(2),
@@ -5848,6 +5875,13 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
             envelope,
             validation_owner,
             catalog_tokens,
+        )?;
+        super::d4_save_check::seal_cited_scenes(
+            conn,
+            &payload.project_id,
+            envelope,
+            validated_envelope.as_mut(),
+            validation_owner,
         )?;
     }
     let origin_kind = if validated_envelope.is_some() {
@@ -5901,6 +5935,14 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
             .map(|envelope| envelope.source_basis.as_slice())
             .unwrap_or(&[]),
         &created_at,
+    )?;
+    super::d4_save_check::publish_drift_in_tx(
+        conn,
+        &payload.project_id,
+        &proposal_kind,
+        &revision_id,
+        &created_at,
+        validation_owner,
     )?;
 
     let updated = conn.execute(
@@ -5997,6 +6039,7 @@ fn append_decision_with_actor(
                     &payload.revision_id,
                     None,
                 )?;
+                super::d4_save_check::check_approval(conn, &payload, false)?;
             }
             append_decision_on_conn(conn, &payload, &actor)
         })
@@ -6650,6 +6693,9 @@ fn revise_and_decide_with_actor(
                 decision_json: payload.decision_json.clone(),
                 created_by: payload.created_by.clone(),
             };
+            if decision_payload.decision == "approved" {
+                super::d4_save_check::check_approval(conn, &decision_payload, true)?;
+            }
             let decision = append_decision_on_conn(conn, &decision_payload, &actor)?;
             let decision_id = decision["decisionId"]
                 .as_str()
@@ -7154,6 +7200,10 @@ mod unit_tests {
     // the semantic boundary of this directory, whose code must not call writers.
     mod event_existence_tests {
         include!("../event_existence_tests.rs");
+    }
+
+    mod author_declaration_tests {
+        include!("../author_declaration_tests.rs");
     }
 
     #[test]

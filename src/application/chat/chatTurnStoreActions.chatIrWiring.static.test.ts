@@ -10,9 +10,10 @@ const source = readFileSync(
   "utf8",
 );
 
-// onToolComplete の署名は（record）と（record, afterStop）のどちらも受ける（停止後の成功した書込みの記録）。
+// onToolComplete の署名は（record）と（record, succeededAfterStop）のどちらも受ける（停止後の成功した書込みの記録）。
 // 針は署名の文字列に縛らず、正規表現で探す（if の条件が改行で折れても同じ位置を見る）。
-const ON_TOOL_COMPLETE = /onToolComplete: \(record(?:, afterStop)?\) => \{/u;
+const ON_TOOL_COMPLETE =
+  /onToolComplete: \(record(?:, succeededAfterStop)?\) => \{/u;
 
 function count(pattern: RegExp): number {
   return source.match(pattern)?.length ?? 0;

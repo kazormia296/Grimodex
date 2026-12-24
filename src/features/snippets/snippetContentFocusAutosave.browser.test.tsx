@@ -55,6 +55,7 @@ vi.mock("@tiptap/react", async (importOriginal) => {
 });
 
 vi.mock("@/features/revision/api", () => ({
+  writeRevision: vi.fn(() => Promise.resolve(null)),
   createRevision: vi.fn(() => Promise.resolve(null)),
   pruneRevisions: vi.fn(() => Promise.resolve()),
 }));

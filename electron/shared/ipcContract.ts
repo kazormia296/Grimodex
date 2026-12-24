@@ -981,6 +981,7 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
@@ -1352,6 +1353,10 @@ export interface NapiBackendLike {
   ): Promise<string>;
   /** Dedicated Native target-aware typed review restore reader. */
   nir1EntityRelationRevisionRestore?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  chronicleTemporalInputsRead?(
     payload: unknown,
     callerIdentity?: string,
   ): Promise<string>;
@@ -9236,6 +9241,107 @@ function requireNir1PackingRequest(args: CommandArgs): CommandArgs {
   return { budgetTokens, items };
 }
 
+function requireChronicleTemporalInputsRequest(args: CommandArgs): CommandArgs {
+  const command = "chronicle_temporal_inputs_read";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "callerIdentity"],
+    command,
+  );
+  return {
+    expectedWorkspacePath: requireNonEmptyString(
+      args,
+      "expectedWorkspacePath",
+      command,
+    ),
+    projectId: requireNonEmptyString(args, "projectId", command),
+  };
+}
+
+function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+  type Check = (v: unknown) => boolean;
+  const text: Check = (v) => typeof v === "string";
+  const nullable =
+    (check: Check): Check =>
+    (v) =>
+      v === null || check(v);
+  const list =
+    (check: Check): Check =>
+    (v) =>
+      Array.isArray(v) && v.every(check);
+  const record = (fields: Record<string, Check>): Check => {
+    const entries = Object.entries(fields);
+    return (v) =>
+      typeof v === "object" &&
+      v !== null &&
+      !Array.isArray(v) &&
+      Object.keys(v).length === entries.length &&
+      entries.every(
+        ([key, check]) =>
+          Object.hasOwn(v, key) && check((v as CommandArgs)[key]),
+      );
+  };
+  const any = record({ kind: (v) => v === "any" });
+  const exact = record({ kind: (v) => v === "exact", ref: text });
+  const unresolved = record({ kind: (v) => v === "unresolved", reason: text });
+  const axis: Check = (v) => any(v) || exact(v) || unresolved(v);
+  const time = nullable(Number.isSafeInteger);
+  const revision = { version: Number.isSafeInteger, updatedAt: text };
+  const valid = record({
+    projectId: text,
+    scenes: list(
+      record({
+        sceneId: text,
+        storyTimeOrder: nullable(text),
+        chronicleStartTime: time,
+        chronicleStartMinute: time,
+        chronicleStartGranularity: text,
+        chronicleEndTime: time,
+        chronicleEndMinute: time,
+        chronicleEndGranularity: text,
+        chroniclePrecision: text,
+        queryIdentity: nullable(
+          record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
+        ),
+        ...revision,
+      }),
+    ),
+    events: list(
+      record({
+        eventId: text,
+        ordinal: text,
+        precision: text,
+        linkedSceneIds: list(text),
+        startTime: time,
+        startMinute: time,
+        startGranularity: text,
+        endTime: time,
+        endMinute: time,
+        endGranularity: text,
+        createdAt: text,
+        ...revision,
+      }),
+    ),
+    calendar: nullable(
+      record({
+        daysPerYear: Number.isSafeInteger,
+        seasonBoundaries: text,
+        startYear: Number.isSafeInteger,
+        months: text,
+        weekdayNames: text,
+        weekdayStartIndex: Number.isSafeInteger,
+        leapRule: text,
+        ageReckoning: text,
+        reform: text,
+        ...revision,
+      }),
+    ),
+  });
+  if (!valid(value))
+    throw new Error("invalid chronicle_temporal_inputs_read response");
+  return value;
+}
+
 function requireSceneScopeReadRequest(args: CommandArgs): CommandArgs {
   const command = "narrative_scene_scope_read";
   const allowedKeys = new Set([
@@ -11180,6 +11286,83 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  author_declaration_summary: {
+    run: async (b, a) => {
+      const command = "author_declaration_summary";
+      const projectId = requireStateId(a, "projectId", command);
+      const read = requireNapiMethod(
+        b,
+        b.authorDeclarationSummary,
+        "authorDeclarationSummary",
+      );
+      try {
+        const value = requireRecord(
+          { result: parseWire(await read(projectId)) },
+          "result",
+          command,
+        );
+        const reasons = requireRecord(value, "notComparableByReason", command);
+        const counts = <K extends string>(
+          record: CommandArgs,
+          keys: K[],
+        ): record is CommandArgs & Record<K, number> =>
+          keys.every((key) => {
+            const n = record[key];
+            return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+          });
+        if (
+          Object.keys(value).length === 17 &&
+          Object.keys(reasons).length === 6 &&
+          counts(value, [
+            "notHandMade",
+            "undeterminable",
+            "notCounted",
+            "fieldsUndeterminable",
+            "matchedConfirmed",
+            "matchedNotConfirmed",
+            "textSame",
+            "titleOnlyDiffers",
+            "noteOnlyDiffers",
+            "titleAndNoteDiffer",
+            "textNotComparable",
+            "titleCompared",
+            "noteCompared",
+            "candidatePending",
+            "notComparable",
+            "declarationOnly",
+          ]) &&
+          counts(reasons, [
+            "sceneNotInScope",
+            "runNotCompleted",
+            "sceneNotInSnapshot",
+            "bodyVersionMismatch",
+            "unknown",
+            "noBoundScene",
+          ])
+        ) {
+          // 各値が安全な整数でも、合計はその範囲を超えうる。
+          const title = BigInt(value.titleOnlyDiffers);
+          const note = BigInt(value.noteOnlyDiffers);
+          const both = BigInt(value.titleAndNoteDiffer);
+          const comparable = BigInt(value.textSame) + title + note + both;
+          const total = comparable + BigInt(value.textNotComparable);
+          if (
+            total ===
+              BigInt(value.matchedConfirmed) +
+                BigInt(value.matchedNotConfirmed) &&
+            title + both <= value.titleCompared &&
+            note + both <= value.noteCompared &&
+            value.titleCompared <= comparable &&
+            value.noteCompared <= comparable
+          )
+            return value;
+        }
+      } catch {
+        // Native の例外と不正な応答は同じ固定の失敗にする。
+      }
+      throw new Error("AUTHOR_DECLARATION_SUMMARY_FAILED");
+    },
+  },
   event_set_participants: {
     run: async (b, a) =>
       parseWire(
@@ -12305,6 +12488,22 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           ),
           requireNir1EntityRelationRevisionRestoreRequest(a),
           callerIdentityWire(a),
+        ),
+      ),
+  },
+  chronicle_temporal_inputs_read: {
+    run: async (b, a) =>
+      requireChronicleTemporalInputsResponse(
+        parseWire(
+          await callPublicationEntry1(
+            requireNapiMethod(
+              b,
+              b.chronicleTemporalInputsRead,
+              "chronicleTemporalInputsRead",
+            ),
+            requireChronicleTemporalInputsRequest(a),
+            callerIdentityWire(a),
+          ),
         ),
       ),
   },

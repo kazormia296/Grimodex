@@ -190,6 +190,7 @@ export function fixture(
       writerSessionId: "writer",
       currentSceneId: "scene",
       chatMessageId: "message",
+      userMessageId: "user",
       messages: [
         { role: "system", content: "system" },
         { role: "user", content: "start" },

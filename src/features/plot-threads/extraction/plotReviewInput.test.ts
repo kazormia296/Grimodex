@@ -213,6 +213,19 @@ describe("parsePlotReviewResponse", () => {
     });
   });
 
+  it("見本の空の JSON の後ろに本回答や途切れた JSON があれば、候補なしにせず失敗にする", () => {
+    const sample = JSON.stringify({ version, candidates: [] });
+    for (const text of [
+      `見本: ${sample}\n本回答: ${JSON.stringify({ version, candidates: [candidate] })}`,
+      `見本: ${sample}\n本回答: {"version"`,
+    ]) {
+      expect(parsePlotReviewResponse(text, known)).toEqual({
+        ok: false,
+        reason: "invalid-json",
+      });
+    }
+  });
+
   it("位置、メモ、モデルが指定した場面や役割は出力に含めない", () => {
     const extra = {
       memo: "メモ",

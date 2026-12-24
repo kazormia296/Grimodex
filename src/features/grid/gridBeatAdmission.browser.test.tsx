@@ -224,7 +224,7 @@ afterEach(async () => {
     .reverse()
     .forEach((dispose) => dispose());
   ai.getState().reset();
-  useProseStagingStore.getState().clear();
+  useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
   useEditorSessionStore.getState().resetForProject();
   useTabStore.setState(useTabStore.getInitialState());
   useUnplacedBeatsStore.getState().resetForProject();

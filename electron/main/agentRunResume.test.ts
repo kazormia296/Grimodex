@@ -52,7 +52,8 @@ vi.mock("../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../src/features/chat/agent/toolTurnCache", () => ({
+vi.mock("../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/features/chat/agent/toolTurnCache.js")>()),
   beginAgentToolTurn: () => undefined,
 }));
 vi.mock("electron", () => ({
@@ -767,6 +768,12 @@ async function batchFixture() {
   ) => {
     f.backend.dbExecute.mockImplementation(async (sql, params) => {
       if (sql.includes("ai_policy")) return dbExecute(sql, params);
+      if (sql.includes("FROM chat_sessions"))
+        return JSON.stringify({
+          rows: [
+            { node_id: null, codex_anchor_id: null, snippet_anchor_id: null },
+          ],
+        });
       if (sql.includes("phase_resolution_mode"))
         return JSON.stringify({ rows: [{ phase_resolution_mode: "reading" }] });
       if (releasedAt && sql.includes("FROM tree_nodes"))
@@ -2320,13 +2327,15 @@ it.each(["interrupted", "running", "waiting_approval"] as const)(
         "db",
         "db",
         "db",
+        "db",
         "markHidden",
       ]);
       expect(f.row.version).toBe(request.expectedVersion);
     } else {
-      expect(f.order().slice(-8)).toEqual([
+      expect(f.order().slice(-9)).toEqual([
         "persistence",
         "checkpoint",
+        "db",
         "db",
         "db",
         "db",
