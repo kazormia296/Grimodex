@@ -8,9 +8,7 @@ import { getProjectSetting, setProjectSetting } from "@/features/settings/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import {
   createNode,
-  deleteNode,
   listAllNodes,
-  listExpiredArchivedNodeIds,
   loadSceneContent,
   loadSceneContents,
   saveSceneContent,
@@ -77,7 +75,6 @@ import { scheduleBodyMentionScan } from "@/features/editor/persistSceneBody";
 import { publishExternalDocumentReload } from "@/lib/externalDocumentReloadRegistry";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
 
-const ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const RENAME_WINDOW_MS = 5000;
 
 interface RecentDelete {
@@ -713,7 +710,6 @@ async function doInitializeExternalMounts(
     const roots = await loadRootsFromSettings(projectId);
     assertMountAuthorityCurrent(isCurrent);
     useExternalRootStore.getState().setRoots(roots);
-    const reconciledRoots = new Map<string, ReadonlySet<string>>();
     for (const root of roots) {
       // Reconciliation may create, update, restore, or archive Tree rows.
       // Conservatively refresh once after all roots instead of trying to infer
@@ -744,8 +740,7 @@ async function doInitializeExternalMounts(
         continue;
       }
       try {
-        const paths = await reconcileRoot(root, scan, projectId, isCurrent);
-        if (paths) reconciledRoots.set(root.id, paths);
+        await reconcileRoot(root, scan, projectId, isCurrent);
       } catch (err) {
         if (err instanceof ExternalMountAuthoritySupersededError) throw err;
         debugLog.error(
@@ -760,11 +755,8 @@ async function doInitializeExternalMounts(
         );
       }
     }
-    if (reconciledRoots.size > 0) {
-      await purgeExpiredArchives(projectId, reconciledRoots, isCurrent);
-    }
   } catch (err) {
-    // loadRootsFromSettings / purgeExpiredArchives が落ちても unscoped boot
+    // loadRootsFromSettings が失敗しても unscoped boot
     // の UI 初期化を永久に止めないよう、下の finally で最終 tree reload と
     // mountInitialized の判定まで進める。tab restore は tree hydration と
     // project/workspace authority を別途証明できた場合だけ実行する。
@@ -995,11 +987,10 @@ function externalFileParentId(
     : (folderIds.get(parentRel) ?? mountFolderId);
 }
 
-function scanAllowsCleanup(
+function scanAllowsArchive(
   rootId: string,
   nodes: Awaited<ReturnType<typeof listAllNodes>>,
   paths: ReadonlySet<string>,
-  scope: "active" | "all",
 ): boolean {
   let total = 0;
   let unseen = 0;
@@ -1008,7 +999,7 @@ function scanAllowsCleanup(
     const source = parseSourceUri(node.sourceUri);
     if (source?.rootId !== rootId || source.relPath === ".mount") continue;
     if (paths.size === 0) return false;
-    if (scope === "active" && node.archivedAt) continue;
+    if (node.archivedAt) continue;
     total++;
     if (!paths.has(source.relPath)) unseen++;
   }
@@ -1097,7 +1088,7 @@ async function reconcileRoot(
   scan: ScanResult,
   projectId = getCurrentProjectId(),
   isCurrent: MountAuthorityGuard = () => true,
-): Promise<ReadonlySet<string> | null> {
+): Promise<void> {
   const failureRevisionAtStart = fileEventFailureRevision;
   assertMountAuthorityCurrent(isCurrent);
   const allNodes = await listAllNodes(projectId);
@@ -1122,9 +1113,7 @@ async function reconcileRoot(
 
   const diskPaths = new Set(scan.files.map((file) => file.relPath));
   const diskFolderPaths = new Set(scan.dirs.map((dir) => dir.relPath));
-  const canArchive = scanAllowsCleanup(root.id, allNodes, diskPaths, "active");
-  const canPurge =
-    canArchive && scanAllowsCleanup(root.id, allNodes, diskPaths, "all");
+  const canArchive = scanAllowsArchive(root.id, allNodes, diskPaths);
   await reconcilePathSpellings(
     root.id,
     allNodes,
@@ -1303,9 +1292,6 @@ async function reconcileRoot(
     assertMountAuthorityCurrent(isCurrent);
   }
   clearFileEventFailuresForRoot(root.id, failureRevisionAtStart);
-  if (!canPurge) return null;
-  for (const path of diskFolderPaths) diskPaths.add(path);
-  return diskPaths;
 }
 
 async function hashForNode(node: { content: string }): Promise<string | null> {
@@ -1689,60 +1675,6 @@ function nextSortOrder(
 
 async function softArchiveNode(nodeId: string): Promise<void> {
   await updateNode(nodeId, { archivedAt: new Date().toISOString() });
-}
-
-async function purgeExpiredArchives(
-  projectId: string,
-  reconciledRoots: ReadonlyMap<string, ReadonlySet<string>>,
-  isCurrent: MountAuthorityGuard,
-): Promise<void> {
-  const cutoff = new Date(Date.now() - ARCHIVE_RETENTION_MS).toISOString();
-  assertMountAuthorityCurrent(isCurrent);
-  const expiredIds = await listExpiredArchivedNodeIds(projectId, cutoff);
-  assertMountAuthorityCurrent(isCurrent);
-  if (!expiredIds.length) return;
-  const nodes = await listAllNodes(projectId);
-  assertMountAuthorityCurrent(isCurrent);
-  const byId = new Map(nodes.map((node) => [node.id, node]));
-  // 親を削除すると期限や登録先を問わず子も対象になるため、末端だけを扱う。
-  const parents = new Set(nodes.map((node) => node.parentId));
-  for (const id of expiredIds) {
-    assertMountAuthorityCurrent(isCurrent);
-    const node = byId.get(id);
-    if (
-      !node?.archivedAt ||
-      node.archivedAt >= cutoff ||
-      parents.has(id) ||
-      !node.sourceUri
-    ) {
-      continue;
-    }
-    const source = parseSourceUri(node.sourceUri);
-    if (!source?.relPath || source.relPath === ".mount") continue;
-    const paths = reconciledRoots.get(source.rootId);
-    if (!paths || paths.has(source.relPath)) continue;
-    const authority = captureMountAuthority(source.rootId);
-    if (
-      !authority ||
-      !(await confirmedAbsent(
-        source.rootId,
-        source.relPath,
-        authority.isCurrent,
-      ))
-    ) {
-      continue;
-    }
-    assertMountAuthorityCurrent(isCurrent);
-    if (
-      !authority.isCurrent() ||
-      hasLocalSceneDraft(id) ||
-      hasReloadConflict(id)
-    ) {
-      continue;
-    }
-    await deleteNode(id);
-    assertMountAuthorityCurrent(isCurrent);
-  }
 }
 
 export function handleFileEvent(event: FileEvent): Promise<void> {
@@ -2280,7 +2212,7 @@ async function handleFileRemoved(
         const scan = await mountApi.scanMount(root.id);
         assertMountAuthorityCurrent(isCurrent);
         const paths = new Set(scan.files.map((file) => file.relPath));
-        if (!scanAllowsCleanup(root.id, nodes, paths, "active")) {
+        if (!scanAllowsArchive(root.id, nodes, paths)) {
           batch.held = true;
           return false;
         }
