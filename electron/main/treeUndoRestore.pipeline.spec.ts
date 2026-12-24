@@ -933,7 +933,11 @@ async function undoLikeTheStore(
   w: Workspace,
   id: string,
   deleted: Deleted,
-  overrides: { restoreState?: Record<string, unknown> } = {},
+  overrides: {
+    restoreState?: Record<string, unknown>;
+    /** A key decided again, and the file link left off. */
+    unlinkedSortOrder?: string;
+  } = {},
 ): Promise<Record<string, unknown>> {
   const api = await treeApi();
   const b = deleted.before;
@@ -946,11 +950,15 @@ async function undoLikeTheStore(
       nodeType: b.node_type,
       title: b.title,
       synopsis: (b.synopsis as string | null) ?? undefined,
-      sortOrder: b.sort_order,
+      sortOrder: overrides.unlinkedSortOrder ?? b.sort_order,
       status: (b.status as string | null) ?? undefined,
       content: snapshot.content,
-      ...(snapshot.sourceUri ? { sourceUri: snapshot.sourceUri } : {}),
-      ...(snapshot.sourceMtime ? { sourceMtime: snapshot.sourceMtime } : {}),
+      ...(snapshot.sourceUri && overrides.unlinkedSortOrder === undefined
+        ? { sourceUri: snapshot.sourceUri }
+        : {}),
+      ...(snapshot.sourceMtime && overrides.unlinkedSortOrder === undefined
+        ? { sourceMtime: snapshot.sourceMtime }
+        : {}),
     },
     {
       writeContext: api.historyWriteContext("undo", deleted.receipt),
@@ -1043,6 +1051,18 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(withoutToken(await row(w, "undo-note-1"))).toEqual(
       withoutToken(deleted.before),
     );
+  });
+
+  it("an Undo that leaves the file link off writes the key decided for it", async () => {
+    const w = await workspace();
+    await makeScene(w, "undo-scene-key");
+    const deleted = await deleteLikeTheStore(w, "undo-scene-key");
+    await undoLikeTheStore(w, "undo-scene-key", deleted, {
+      unlinkedSortOrder: "a0V",
+    });
+    const after = await row(w, "undo-scene-key");
+    expect(after).toMatchObject({ sort_order: "a0V", source_uri: null });
+    expect(after.story_time_order).toBe("b3");
   });
 
   it("(3) a Codex entry that vanished while the node was gone becomes NULL", async () => {
