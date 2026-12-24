@@ -1120,6 +1120,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn plot_thread_contribution_matches_declared_object_key() {
+        let id = "thread:1";
+        assert_eq!(
+            contribution_target_identity("plot_thread", id).expect("plot_thread maps"),
+            ObjectIdentityKind::PlotThread.key(id)
+        );
+    }
+
+    #[test]
+    fn foreshadow_contribution_matches_declared_object_key() {
+        let id = "foreshadow-1";
+        assert_eq!(
+            contribution_target_identity("foreshadow", id).expect("foreshadow maps"),
+            ObjectIdentityKind::Foreshadow.key(id)
+        );
+    }
+
     /// The one kind whose two vocabularies genuinely differ, and the whole
     /// reason a translation is needed rather than a pass-through.
     /// `change-feed-writers.json` declares the `narrative-extraction.apply`

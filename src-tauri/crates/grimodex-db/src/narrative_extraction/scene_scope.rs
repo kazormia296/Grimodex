@@ -501,6 +501,34 @@ pub(crate) fn ensure_scene_scope_binding_in_tx(
     updated_at: &str,
     init: SceneScopeInit,
 ) -> Result<()> {
+    ensure_binding_at_version(conn, project_id, scene_id, updated_at, init, 1)
+}
+
+pub(crate) fn recreate_scene_scope_binding_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+    updated_at: &str,
+    version: i64,
+) -> Result<()> {
+    ensure_binding_at_version(
+        conn,
+        project_id,
+        scene_id,
+        updated_at,
+        SceneScopeInit::UnknownRepairOrRestore,
+        version,
+    )
+}
+
+fn ensure_binding_at_version(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+    updated_at: &str,
+    init: SceneScopeInit,
+    version: i64,
+) -> Result<()> {
     anyhow::ensure!(
         table_exists(conn, "narrative_scope_registries")?
             && table_exists(conn, "narrative_scene_scope_bindings")?,
@@ -539,7 +567,7 @@ pub(crate) fn ensure_scene_scope_binding_in_tx(
                 material_constraint: default_material_constraint(),
                 knowledge_holder: NarrativeScopePrincipalV1::Reader {},
                 audience: NarrativeScopePrincipalV1::Reader {},
-                version: 1,
+                version,
                 source_token: "pending".to_owned(),
                 updated_at: updated_at.to_owned(),
             };
