@@ -71,7 +71,7 @@ vi.mock("./windows.js", () => ({
 const { AGENT_TOOL_COMMANDS, bindRendererAuthorityForIpc, registerIpcRouter } =
   await import("./ipc.js");
 
-/** K3/2 "区分の構成": the 52 own-data-read commands, by group. */
+/** K3/2 "区分の構成": the 53 own-data-read commands, by group. */
 const OWN_DATA_READ_BY_GROUP = {
   search: [
     "fts_search",
@@ -140,6 +140,7 @@ const OWN_DATA_READ_BY_GROUP = {
     "narrative_structure_health_list",
     "narrative_structure_health_detail",
   ],
+  codexRelationRecord: ["codex_relation_extraction_record_ids"],
 } as const;
 const OWN_DATA_READ_COMMANDS: readonly string[] = Object.values(
   OWN_DATA_READ_BY_GROUP,
@@ -287,15 +288,15 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(route(command), command).toBe("own-data-read");
   });
 
-  it("holds exactly the 53 confirmed commands, each a real NAPI command", () => {
+  it("holds exactly the 54 confirmed commands, each a real NAPI command", () => {
     const ledgers = d2aRouteLedgersForTest();
-    expect(OWN_DATA_READ_COMMANDS).toHaveLength(53);
-    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(53);
+    expect(OWN_DATA_READ_COMMANDS).toHaveLength(54);
+    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(54);
     expect([...ledgers.ownDataRead].sort()).toEqual(
       [...OWN_DATA_READ_COMMANDS].sort(),
     );
     expect(Object.values(OWN_DATA_READ_BY_GROUP).map((g) => g.length)).toEqual([
-      7, 4, 9, 2, 2, 3, 2, 7, 13, 1, 1, 2,
+      7, 4, 9, 2, 2, 3, 2, 7, 13, 1, 1, 2, 1,
     ]);
     for (const command of OWN_DATA_READ_COMMANDS) {
       expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);

@@ -981,6 +981,7 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  codexRelationExtractionRecordIds?(projectId: string): Promise<string>;
   chronicleAiEventList?(projectId: string): Promise<string>;
   authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
@@ -11294,6 +11295,22 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
   // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
   // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
+  codex_relation_extraction_record_ids: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.codexRelationExtractionRecordIds,
+          "codexRelationExtractionRecordIds",
+        )(
+          requireStateId(
+            a,
+            "projectId",
+            "codex_relation_extraction_record_ids",
+          ),
+        ),
+      ),
+  },
   chronicle_event_record_comparison: {
     run: async (b, a) =>
       parseWire(

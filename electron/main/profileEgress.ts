@@ -246,6 +246,9 @@ const OWN_DATA_READ_COMMANDS = [
   // Structure health reads (2; DR-M3-70, read only)
   "narrative_structure_health_list",
   "narrative_structure_health_detail",
+  // Codex relation extraction record (1; read only, relation ids)
+  // 利用者の確認済み（2026-12-24）：抽出の記録がある関係の番号だけを作者の画面が読む。
+  "codex_relation_extraction_record_ids",
 ] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
 
 /**
