@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import {
+  summaryDisplay,
   summaryLF,
   summaryPlainOrNull,
 } from "@/../electron/shared/summaryDocument";
@@ -938,11 +939,12 @@ export function DetailsTab({
       const draft = drafts.get(phaseSessionId);
       if (!draft) continue;
       delete draft.needsChoice;
-      if (
-        draft.copyChoice !== "pending" &&
-        draft.value === draft.base &&
-        !draft.retyped
-      ) {
+      const sameAsBase =
+        drafts === pendingPhaseSummariesRef.current
+          ? typeof draft.base === "string" &&
+            summaryDisplay(draft.base) === summaryLF(draft.value)
+          : draft.value === draft.base;
+      if (draft.copyChoice !== "pending" && sameAsBase && !draft.retyped) {
         drafts.delete(phaseSessionId);
       } else {
         draft.keptBase = keptBase;
@@ -1121,12 +1123,23 @@ export function DetailsTab({
     if (draft) {
       draft.value = value;
       // 打って土台へ戻した欄も、打ち直しとして数える。
-      if (value === draft.base) draft.retyped = true;
+      const sameAsBase =
+        field === "summary"
+          ? typeof draft.base === "string" &&
+            summaryDisplay(draft.base) === summaryLF(value)
+          : value === draft.base;
+      if (sameAsBase) draft.retyped = true;
     } else {
+      const base = phaseBasesRef.current[field];
+      const sameAsBase =
+        field === "summary"
+          ? typeof base === "string" &&
+            summaryDisplay(base) === summaryLF(value)
+          : value === base;
       draft = {
         value,
-        base: phaseBasesRef.current[field],
-        ...(value === phaseBasesRef.current[field] ? { retyped: true } : {}),
+        base,
+        ...(sameAsBase ? { retyped: true } : {}),
         copyChoice: choice ?? "notRequired",
       };
       drafts.set(phaseId, draft);
