@@ -3218,30 +3218,44 @@ describe("CliAiManager", () => {
   });
 
   it("main側deadlineでhang childを停止してtimeoutとしてrejectする", async () => {
-    const runner = new FakeRunner();
-    const manager = createCliAiManager(() => {}, {
-      runner,
-      platform: "linux",
-      statFile: noStatFile,
-      isFile: async () => true,
-      realPath: async (candidate) => candidate,
-      detectBinary: async (kind) => `/usr/local/bin/${kind}`,
-      hashFile: stableHashFile,
-      authorizeExecutable: async () => true,
-      chatLaunchBaseDir: chatBase(),
-      streamTimeoutMs: 20,
-      forceKillAfterMs: 20,
-    });
-    const send = manager.handlers.send_cli_chat_stream({
-      streamId: "stream-test",
-      payload: { cli: "claude", prompt: "hello" },
-    });
-    await vi.waitFor(() =>
-      expect(runner.nextRunning.terminate).toHaveBeenCalledWith("SIGTERM"),
-    );
-    runner.nextRunning.finish(null, "SIGTERM");
+    // 期限は偽の時計で進める。実時計のままだと、起動の前のパス解決や照合が遅い時に期限が先に切れる。
+    vi.useFakeTimers();
+    try {
+      const runner = new FakeRunner();
+      // 子の起動を確かめる合図。runner.start の中で解決し、run の登録（同じ同期区間）の後で期限を進める。
+      const started = new Promise<void>((resolve) => {
+        const start = runner.start.bind(runner);
+        vi.spyOn(runner, "start").mockImplementationOnce((spec) => {
+          resolve();
+          return start(spec);
+        });
+      });
+      const manager = createCliAiManager(() => {}, {
+        runner,
+        platform: "linux",
+        statFile: noStatFile,
+        isFile: async () => true,
+        realPath: async (candidate) => candidate,
+        detectBinary: async (kind) => `/usr/local/bin/${kind}`,
+        hashFile: stableHashFile,
+        authorizeExecutable: async () => true,
+        chatLaunchBaseDir: chatBase(),
+        streamTimeoutMs: 20,
+        forceKillAfterMs: 20,
+      });
+      const send = manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      });
+      await Promise.race([started, send]);
+      vi.advanceTimersByTime(20);
+      expect(runner.nextRunning.terminate).toHaveBeenCalledWith("SIGTERM");
+      runner.nextRunning.finish(null, "SIGTERM");
 
-    await expect(send).rejects.toThrow("CLI stream timed out after 20ms");
+      await expect(send).rejects.toThrow("CLI stream timed out after 20ms");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("main側deadlineはpath解決時間も含み、期限後にchildを起動しない", async () => {
