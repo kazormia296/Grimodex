@@ -544,6 +544,35 @@ describe("createAgentRunNotifier", () => {
     expect(order.indexOf("start")).toBeGreaterThan(order.indexOf("finalizing"));
   });
 
+  it("同じ回の終端の再送は、その回の開始が送られた後に送る", async () => {
+    vi.useFakeTimers();
+    const { adopt, forTurn, notify, retryTerminals } = setup();
+    notify.mockImplementation((request) =>
+      request.operationId === "op-1"
+        ? new Promise<Status | "error">(() => {})
+        : Promise.resolve("recorded"),
+    );
+    // 先の回の終端は応答が返らず、保留のまま残る。そのため後の回の開始は待たされる。
+    const earlier = adopt(mastra);
+    void earlier.finalizing("completed");
+    await vi.advanceTimersByTimeAsync(0);
+    const later = forTurn({
+      ...identity,
+      operationId: "op-2",
+      assistantMessageId: "assistant-2",
+    });
+    void later.start();
+    await vi.advanceTimersByTimeAsync(5);
+    // 開始がまだ出ていない時に、後の回の終端を積んで再送を呼ぶ。
+    void later.finalizing("completed");
+    retryTerminals(identity.chatSessionId);
+    await vi.advanceTimersByTimeAsync(200);
+    const laterEvents = notify.mock.calls
+      .filter(([request]) => request.operationId === "op-2")
+      .map(([request]) => request.event);
+    expect(laterEvents).toEqual(["start", "finalizing"]);
+  });
+
   it("同じ回の後続の終端は、先行の再送が返るまで送らない", async () => {
     vi.useFakeTimers();
     const { adopt, notify, retryTerminals } = setup();
