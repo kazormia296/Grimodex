@@ -325,6 +325,50 @@ it.each(["保存", "keep", "reload", "未知属性"])(
   },
 );
 
+// 概要は、本文が同じでも出典の印だけが違えば「変わった」と数える。
+async function leaveDraft() {
+  const view = render(detail());
+  failed = true;
+  appendSummary(field(), "追");
+  await tick(1100);
+  await act(async () => view.unmount());
+  await tick();
+  writes.length = 0;
+  failed = false;
+}
+
+it("戻した下書きは、保存先と本文が同じで出典の印だけが違っても、書かずに競合にする", async () => {
+  await leaveDraft();
+  row = { ...row, summary: doc(text("甲乙丙丁", attrs("human"))), version: 2 };
+  render(detail());
+  await tick(1200);
+  expect(writes).toEqual([]);
+  expect(conflict()).toBeVisible();
+});
+
+it("「保持」は、本文が同じで出典の印だけを変えた概要も手元の変更として書く", async () => {
+  render(detail());
+  const remarked = doc(text("甲乙丙丁", attrs("human")));
+  const { editor } = field() as HTMLElement & { editor: Editor };
+  act(() => {
+    editor.commands.setContent(summaryEditorDoc(remarked));
+  });
+  // 別の欄への外の書込み。
+  row = { ...row, version: 2 };
+  showConflict();
+  await choose("keep");
+  expect(writes).toEqual([remarked]);
+});
+
+it("保存先が平文だけの古い形なら、出典が分からないだけでは競合にせず、戻した下書きを書く", async () => {
+  row = { ...row, summary: "甲乙丙丁" };
+  await leaveDraft();
+  render(detail());
+  await tick(1200);
+  expect(conflict()).toBeNull();
+  expect(writes).toEqual([plain("甲乙丙丁追")]);
+});
+
 function mockSummaryRead(reject: () => boolean) {
   const original = Object.getOwnPropertyDescriptor(
     Editor.prototype,
