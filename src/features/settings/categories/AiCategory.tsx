@@ -281,6 +281,7 @@ export function AiCategory() {
     conflict,
     unsaved,
   } = useAiSettingsDraft(settings, persist);
+  const [resettingDraft, setResettingDraft] = useState(false);
   const [keyCheck, checkKeyInputs] = useReducer((n) => n + 1, 0);
   const [keyReset, resetEndpointKeys] = useReducer((n) => n + 1, 0);
   useEffect(() => {
@@ -326,6 +327,17 @@ export function AiCategory() {
     const saved = await saveDraft(next, keepText);
     if (!saved) checkKeyInputs();
     return saved;
+  }
+
+  async function handleResetDraft() {
+    setResettingDraft(true);
+    try {
+      if (!(await resetDraft())) return;
+      setApiKeyInput(null);
+      resetEndpointKeys();
+    } finally {
+      setResettingDraft(false);
+    }
   }
 
   async function handleProviderChange(provider: AiProvider) {
@@ -611,7 +623,7 @@ export function AiCategory() {
   }
 
   return (
-    <div className="p-6">
+    <div className="p-6" inert={resettingDraft}>
       <SettingScopeHeader title={t("settings.scopeGlobal")} />
       {unsaved && (
         <div className="sticky top-0 z-10 bg-background text-sm text-destructive">
@@ -624,11 +636,8 @@ export function AiCategory() {
               <button
                 type="button"
                 className="underline"
-                onClick={async () => {
-                  if (!(await resetDraft())) return;
-                  setApiKeyInput(null);
-                  resetEndpointKeys();
-                }}
+                disabled={resettingDraft}
+                onClick={handleResetDraft}
               >
                 {t("settings.ai.saveConflict.action")}
               </button>
