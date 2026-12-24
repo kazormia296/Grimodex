@@ -12,14 +12,16 @@ thread_local! {
     static FAIL_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_REPLACE.replace(false) {
+        return Err(io::Error::other("replace"));
+    }
+    fs::rename(from, to)
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic_with(path, bytes, |from, to| {
-        #[cfg(test)]
-        if FAIL_REPLACE.replace(false) {
-            return Err(io::Error::other("replace"));
-        }
-        fs::rename(from, to)
-    })
+    write_atomic_with(path, bytes, replace)
 }
 
 pub fn write_atomic_with(
@@ -27,13 +29,24 @@ pub fn write_atomic_with(
     bytes: &[u8],
     replace: impl FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_inner(path, bytes, replace, |dir| {
-        #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
-        #[cfg(not(unix))]
-        let _ = dir;
-        Ok(())
-    })
+    write_inner(path, bytes, replace, sync_dir, false)
+}
+
+/// 一時ファイルの作成が権限で拒否されたときだけ、直接書き込みに切り替える。
+pub fn write_with_temp_permission_fallback(
+    path: &Path,
+    bytes: &[u8],
+    replace: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    write_inner(path, bytes, replace, sync_dir, true)
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 fn write_inner(
@@ -41,6 +54,7 @@ fn write_inner(
     bytes: &[u8],
     mut replace: impl FnMut(&Path, &Path) -> io::Result<()>,
     sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+    allow_direct: bool,
 ) -> io::Result<()> {
     let existing = match fs::symlink_metadata(path) {
         Ok(meta) => Some(meta),
@@ -60,7 +74,7 @@ fn write_inner(
 
     let (temp, mut file) = match create_temp(path, existing.is_some()) {
         Ok(pair) => pair,
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+        Err(error) if allow_direct && error.kind() == io::ErrorKind::PermissionDenied => {
             return fs::write(path, bytes);
         }
         Err(error) => return Err(error),
@@ -209,8 +223,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn writable_file_in_read_only_directory_is_updated() -> io::Result<()> {
+    fn in_read_only_directory(f: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let file = Fixture::new();
         fs::write(&file.0, b"original")?;
         let parent = file.0.parent().expect("parent");
@@ -220,12 +233,32 @@ mod tests {
             return Ok(());
         }
         fs::set_permissions(parent, fs::Permissions::from_mode(0o500))?;
-        let result = write_atomic(&file.0, b"new");
+        let result = f(&file.0);
         fs::set_permissions(parent, meta.permissions())?;
-        result?;
-        assert_eq!(fs::read(&file.0)?, b"new");
         file.assert_no_tmp();
-        Ok(())
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_write_in_read_only_directory_preserves_original_bytes() -> anyhow::Result<()> {
+        in_read_only_directory(|path| {
+            let result = write_atomic(path, b"new");
+            anyhow::ensure!(result.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied));
+            anyhow::ensure!(fs::read(path)? == b"original");
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_license_in_read_only_directory() -> anyhow::Result<()> {
+        in_read_only_directory(|path| {
+            let settings = Settings::default();
+            save(path, &settings)?;
+            anyhow::ensure!(fs::read(path)? == serde_json::to_vec_pretty(&settings)?);
+            Ok(())
+        })
     }
 
     #[test]
@@ -238,7 +271,8 @@ mod tests {
             io::ErrorKind::ReadOnlyFilesystem,
         ] {
             FAIL_CREATE.set(Some(kind));
-            let error = write_atomic(&file.0, b"new").expect_err("create");
+            let error =
+                write_with_temp_permission_fallback(&file.0, b"new", replace).expect_err("create");
             assert_eq!(error.kind(), kind);
             assert_eq!(fs::read(&file.0)?, b"original");
         }
@@ -250,7 +284,7 @@ mod tests {
     fn permission_denied_on_replace_preserves_original_bytes() -> io::Result<()> {
         let file = Fixture::new();
         fs::write(&file.0, b"original")?;
-        let error = write_atomic_with(&file.0, b"new", |_, _| {
+        let error = write_with_temp_permission_fallback(&file.0, b"new", |_, _| {
             Err(io::ErrorKind::PermissionDenied.into())
         })
         .expect_err("replace");
@@ -337,6 +371,7 @@ mod tests {
                 synced = true;
                 Err(io::Error::other("sync"))
             },
+            true,
         )?;
         assert!(synced);
         assert_eq!(fs::read(&file.0)?, b"new");
